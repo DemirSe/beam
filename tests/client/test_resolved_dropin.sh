@@ -7,7 +7,12 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-BIN="${BEAM_CLIENT_BIN:-$ROOT/target/debug/beam-client}"
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+case "$TARGET_DIR" in
+    /*) ;;
+    *) TARGET_DIR="$ROOT/$TARGET_DIR" ;;
+esac
+BIN="${BEAM_CLIENT_BIN:-$TARGET_DIR/debug/beam-client}"
 CONFIG="${BEAM_CHECK_CONFIG:-$ROOT/config.client.example.toml}"
 RESOLVED_DIR="${BEAM_RESOLVED_DIR:-/etc/systemd/resolved.conf.d}"
 SYSTEMD_DIR="${BEAM_SYSTEMD_DIR:-/etc/systemd}"

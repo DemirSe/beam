@@ -1797,48 +1797,72 @@ fn read_drop_in(path: &Path) -> Option<String> {
 }
 
 /// Applies one drop-in's `[Resolve]` `DNS=` and `Domains=` values in file
-/// order, with the whitespace around `=` removed. Backslash continuations are
-/// joined first, as systemd reads them. Comment lines, other sections, and
-/// other keys are ignored.
+/// order, with the whitespace around `=` removed. A trailing backslash joins
+/// the next non-comment line and becomes a space, and comment lines inside a
+/// continuation are ignored, as `systemd.syntax(7)` specifies. Other sections
+/// and other keys are ignored.
 fn apply_resolve_directives(
     text: &str,
     path: &Path,
     dns_files: &mut BTreeSet<PathBuf>,
     domain_files: &mut BTreeSet<PathBuf>,
 ) {
+    fn apply_line(
+        line: &str,
+        path: &Path,
+        in_resolve: &mut bool,
+        dns_files: &mut BTreeSet<PathBuf>,
+        domain_files: &mut BTreeSet<PathBuf>,
+    ) {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            return;
+        }
+        if line.starts_with('[') {
+            *in_resolve = line == "[Resolve]";
+            return;
+        }
+        if !*in_resolve {
+            return;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return;
+        };
+        match (key.trim_end(), value.trim()) {
+            ("DNS", "") => dns_files.clear(),
+            ("DNS", _) => {
+                dns_files.insert(path.to_path_buf());
+            }
+            ("Domains", "") => domain_files.clear(),
+            ("Domains", value) if has_wildcard_domain(value) => {
+                domain_files.insert(path.to_path_buf());
+            }
+            _ => {}
+        }
+    }
+
     let mut in_resolve = false;
     let mut logical = String::new();
     for raw in text.lines() {
-        let line = raw.trim_end();
-        if let Some(prefix) = line.strip_suffix('\\') {
+        let trimmed = raw.trim();
+        // Comment and empty lines are ignored, also inside a continuation.
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        // Only a literal trailing backslash continues the line; trailing
+        // spaces after it make it an ordinary value.
+        if let Some(prefix) = raw.strip_suffix('\\') {
             logical.push_str(prefix);
+            logical.push(' ');
             continue;
         }
-        logical.push_str(line);
-        let line = logical.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            logical.clear();
-            continue;
-        }
-        if line.starts_with('[') {
-            in_resolve = line == "[Resolve]";
-            logical.clear();
-            continue;
-        }
-        if in_resolve && let Some((key, value)) = line.split_once('=') {
-            match (key.trim_end(), value.trim()) {
-                ("DNS", "") => dns_files.clear(),
-                ("DNS", _) => {
-                    dns_files.insert(path.to_path_buf());
-                }
-                ("Domains", "") => domain_files.clear(),
-                ("Domains", value) if has_wildcard_domain(value) => {
-                    domain_files.insert(path.to_path_buf());
-                }
-                _ => {}
-            }
-        }
+        logical.push_str(raw);
+        apply_line(&logical, path, &mut in_resolve, dns_files, domain_files);
         logical.clear();
+    }
+    // A trailing continuation ends at EOF; keep the value it accumulated.
+    if !logical.is_empty() {
+        apply_line(&logical, path, &mut in_resolve, dns_files, domain_files);
     }
 }
 
@@ -3153,16 +3177,29 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
         let warning = resolved_global_dns_warning(&late).expect("late drop-in warns");
         assert!(warning.contains("zz-after.conf"), "{warning}");
 
-        // A backslash continuation carries the wildcard into the same value.
+        // A continuation joins with a space and ignores comments in between,
+        // as systemd reads them; the wildcard arrives on the second line.
         let continued = resolved_case(&root, "continued");
         std::fs::write(
             continued.join("40-continued.conf"),
-            "[Resolve]\nDomains=example.net \\\n~.\nDNS=127.0.0.1\n",
+            "[Resolve]\nDomains=example.net\\\n# ignored\\\n; ignored too\n~.\nDNS=127.0.0.1\n",
         )
         .expect("write continued drop-in");
         assert!(
             resolved_global_dns_warning(&continued).is_some(),
             "a continued Domains line must be joined before the wildcard check"
+        );
+
+        // A comment ending in a backslash does not swallow the next directive.
+        let comment = resolved_case(&root, "comment-backslash");
+        std::fs::write(
+            comment.join("50-comment.conf"),
+            "[Resolve]\n# comment \\\nDNS=127.0.0.1\nDomains=~.\n",
+        )
+        .expect("write comment drop-in");
+        assert!(
+            resolved_global_dns_warning(&comment).is_some(),
+            "a comment must not continue into the next directive"
         );
 
         let _ = std::fs::remove_dir_all(&root);
@@ -3212,14 +3249,17 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
             ),
         )
         .expect("write oversized drop-in");
-        // A device node and a FIFO must be skipped, never opened as a stream.
+        // A device node and FIFOs must be skipped, never opened as a stream.
         std::os::unix::fs::symlink("/dev/null", mixed.join("80-device.conf"))
             .expect("write device symlink");
         let fifo = mixed.join("90-fifo.conf");
-        let fifo_ok = std::process::Command::new("mkfifo")
+        let fifo_status = std::process::Command::new("mkfifo")
             .arg(&fifo)
             .status()
-            .is_ok_and(|status| status.success());
+            .expect("run mkfifo");
+        assert!(fifo_status.success(), "mkfifo failed");
+        std::os::unix::fs::symlink(&fifo, mixed.join("91-fifo-link.conf"))
+            .expect("write fifo symlink");
         let warning = resolved_global_dns_warning(&mixed).expect("linked drop-in warns");
         assert!(warning.contains("40-link.conf"), "{warning}");
         for skipped in [
@@ -3227,11 +3267,10 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
             "60-binary.conf",
             "70-large.conf",
             "80-device.conf",
+            "90-fifo.conf",
+            "91-fifo-link.conf",
         ] {
             assert!(!warning.contains(skipped), "{skipped} in {warning}");
-        }
-        if fifo_ok {
-            assert!(!warning.contains("90-fifo.conf"), "{warning}");
         }
 
         let _ = std::fs::remove_dir_all(&root);
