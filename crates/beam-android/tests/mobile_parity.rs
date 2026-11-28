@@ -33,6 +33,8 @@ struct DohCase {
     normalized: Option<String>,
     /// Set only where Kotlin normalizes an input the engine parser rejects on
     /// its own. The sanitizer is then the documented bridge between the two.
+    /// Only an accepted case may carry it, and only when `normalized` differs
+    /// from `input`, so the exemption always marks a real normalization.
     #[serde(default)]
     rust_raw: Option<bool>,
 }
@@ -76,6 +78,27 @@ fn limits() -> Limits {
 #[test]
 fn doh_cases_match_the_kotlin_validator() {
     for case in corpus().doh {
+        // `rust_raw: false` skips the comparison below, because Kotlin's
+        // sanitizer is the bridge for inputs the engine parser rejects on its
+        // own. Kotlin's ConfigParityTest pins the normalized string, and this
+        // assertion keeps the exemption narrow: it is valid only for an
+        // accepted case that the sanitizer actually rewrites. A rejected input
+        // needs no exemption, and an input that normalizes to itself would
+        // only hide a real disagreement.
+        if case.rust_raw == Some(false) {
+            assert!(
+                case.accept,
+                "rust_raw: false is only for accepted cases: {:?}",
+                case.input
+            );
+            assert!(
+                case.normalized
+                    .as_deref()
+                    .is_some_and(|normalized| normalized != case.input),
+                "rust_raw: false must mark a real normalization: {:?}",
+                case.input
+            );
+        }
         let parsed = DnsUpstream::parse(&case.input);
         assert_eq!(
             case.rust_raw.unwrap_or(case.accept),

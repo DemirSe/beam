@@ -33,8 +33,7 @@
     },
     {
       "input": "https://2606:4700:4700::1111/dns-query",
-      "accept": false,
-      "rust_raw": false
+      "accept": false
     },
     {
       "input": "",
