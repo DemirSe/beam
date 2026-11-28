@@ -424,6 +424,12 @@ VLESS with `xtls-rprx-vision` is expected to work.
   write pending outer TLS ciphertext before raw data. Each direction can be
   raw independently. There is no outer `close_notify` after Direct; FIN ends
   one direction.
+- Outside a Direct write direction, a relay exit attempts one `close_notify`
+  before FIN, bounded by the 2 s `SHUTDOWN_TIMEOUT`; a timeout increments
+  `upstream_shutdown_timeouts`. A network reset adds none, an already-broken
+  upstream write can fail the attempt, and a shutdown already claimed by
+  another exit is not retried. A Direct write direction still ends with FIN
+  only.
 - Unknown Vision commands, overlong lengths, and malformed state transitions
   are rejected rather than passed through and desynchronized.
 - A TCP destination with port 0 is rejected before any lookup or dial. Port 0

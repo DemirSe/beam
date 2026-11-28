@@ -1053,8 +1053,9 @@ impl RelayIdle {
 }
 
 /// Drains client bytes into the upstream socket until EOF or a write failure.
-/// Write failures only wake the download half; the final path closes upstream
-/// after the flow permit is released, so a stalled write cannot hold the permit.
+/// Write failures only wake the download half. Local EOF and read timeout make
+/// the bounded half-close attempt here, while the flow permit is still held;
+/// the final path releases the permit first and skips a claimed attempt.
 #[allow(clippy::too_many_arguments)]
 async fn relay_c2s<W: AsyncWriteExt + Unpin>(
     mut tun_r: TunTcpReader,
@@ -1176,7 +1177,9 @@ enum TcpRelayExit {
     NetworkReset,
 }
 
-/// Releases the flow permit before any best-effort upstream half-close.
+/// Releases the flow permit, then makes one bounded upstream half-close
+/// attempt for `Complete` and `Shutdown` exits. The attempt is a no-op if an
+/// earlier exit already claimed it; `NetworkReset` skips it.
 async fn finish_tcp_relay<W: AsyncWriteExt + Unpin>(
     permit: tokio::sync::OwnedSemaphorePermit,
     exit: TcpRelayExit,
@@ -1184,7 +1187,7 @@ async fn finish_tcp_relay<W: AsyncWriteExt + Unpin>(
     up_w: &mut W,
 ) {
     drop(permit);
-    if exit == TcpRelayExit::Complete {
+    if matches!(exit, TcpRelayExit::Complete | TcpRelayExit::Shutdown) {
         upstream_shutdown.once(up_w).await;
     }
 }
@@ -2680,6 +2683,44 @@ mod tests {
             calls.load(Ordering::Relaxed),
             0,
             "network reset must skip the best-effort upstream shutdown"
+        );
+        drop(acquired);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_exit_releases_permit_then_half_closes_once() {
+        let permits = Arc::new(Semaphore::new(1));
+        let permit = permits.clone().acquire_owned().await.expect("test permit");
+        let calls = Arc::new(AtomicU64::new(0));
+        let mut sink = PendingShutdownSink::new(Arc::clone(&calls));
+        let mut shutdown = UpstreamShutdown::default();
+
+        let cleanup = tokio::spawn(async move {
+            finish_tcp_relay(permit, TcpRelayExit::Shutdown, &mut shutdown, &mut sink).await;
+        });
+        let acquired = timeout(Duration::from_millis(1), permits.clone().acquire_owned())
+            .await
+            .expect("engine shutdown must release the permit before the half-close")
+            .expect("permit must be available");
+        tokio::task::yield_now().await;
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            1,
+            "engine shutdown must attempt the upstream half-close"
+        );
+        assert!(
+            !cleanup.is_finished(),
+            "the half-close must stay pending on the sink"
+        );
+        tokio::time::advance(SHUTDOWN_TIMEOUT).await;
+        timeout(Duration::from_millis(1), cleanup)
+            .await
+            .expect("half-close must finish within the bounded timeout")
+            .expect("cleanup task");
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            1,
+            "the half-close must not be retried"
         );
         drop(acquired);
     }
