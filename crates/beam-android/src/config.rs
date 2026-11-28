@@ -48,9 +48,11 @@ pub struct AndroidEngineConfig {
     pub server_ip: Option<String>,
     /// TUN interface MTU.
     pub mtu: usize,
-    /// Interface name requested from `VpnService.Builder`. Validation only:
-    /// the detached descriptor is already attached, so the engine cannot rename
-    /// it.
+    /// TUN interface name, kept for validation only.
+    ///
+    /// `VpnService.Builder` chooses the kernel name before `detachFd()`, so the
+    /// engine cannot rename the interface, and `jni_bridge` labels the detached
+    /// descriptor `tun0`. Kotlin does not send this field.
     pub tun_name: String,
     /// IPv4 address of the TUN interface, for display and route checks.
     pub tun_ipv4: String,

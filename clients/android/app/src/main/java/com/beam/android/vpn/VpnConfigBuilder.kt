@@ -7,8 +7,11 @@ import org.json.JSONObject
 
 /**
  * Builds the JSON config consumed by the Rust AndroidEngineConfig.
- * Schema: vless_uri, mtu, tun_name, tun_ipv4, tun_dns_ipv4, doh_url,
- * ipv4_only, reject_ipv6, reject_quic, bypass_cidrs, server_ip, log_level.
+ * Schema: vless_uri, mtu, tun_ipv4, tun_dns_ipv4, doh_url, ipv4_only,
+ * reject_ipv6, reject_quic, bypass_cidrs, server_ip, log_level.
+ *
+ * The interface name is not sent: `VpnService.Builder` fixes the kernel name
+ * before `detachFd()`.
  */
 object VpnConfigBuilder {
     const val MTU = 1500
@@ -80,7 +83,6 @@ object VpnConfigBuilder {
         val json = JSONObject()
             .put("vless_uri", vlessUri)
             .put("mtu", MTU)
-            .put("tun_name", "beam0")
             .put("tun_ipv4", TUN_IPV4)
             .put("tun_dns_ipv4", TUN_DNS_IPV4)
             .put("doh_url", dohUrl)
