@@ -68,9 +68,12 @@ pub const WEIGHT_PERMIT_LOOPBACK: u8 = 15;
 /// Permit everything this executable connects to, including the tunnel server.
 ///
 /// This permit outranks [`WEIGHT_BLOCK_DNS`] on purpose: the built-in DNS
-/// interceptor must reach the physical LAN DNS server for `.lan`, `.local` and
-/// `bypass.domains` names and dial the upstream server itself, while every
-/// other Windows process stays blocked from physical DNS.
+/// interceptor must reach the physical LAN DNS server for local and bypass
+/// names and dial the upstream server itself. Under `strict_kill_switch` the
+/// same address also stays in the machine-wide CIDR permit (see
+/// `permit_cidrs`), so other processes can still reach it on port 53; scoping
+/// that permit to this executable stalled `Resolve-DnsName` until a fail-fast
+/// DNS block (for example a catch-all NRPT rule) exists.
 pub const WEIGHT_PERMIT_SELF: u8 = 14;
 
 /// Permit everything that leaves through the tunnel interface.

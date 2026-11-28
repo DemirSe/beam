@@ -456,6 +456,13 @@ mod imp {
             if !self.server_ip.is_loopback() {
                 out.push((self.server_ip, host_prefix(self.server_ip)));
             }
+            // The physical resolver stays permitted machine-wide under
+            // strict_kill_switch (the default): Windows DNS Client
+            // (Dnscache/SMHNR) queries that address directly, and scoping the
+            // permit to this executable stalled `Resolve-DnsName` for ~12 s
+            // (b76fb45). Closing this needs a fail-fast DNS block (for example
+            // a catch-all NRPT rule) plus a Windows-lab run, not a WFP-only
+            // change.
             if let Some(dns_ip) = self
                 .local_dns_ip
                 .filter(|ip| !ip.is_loopback() && !self.is_in_tun_subnet(*ip))
