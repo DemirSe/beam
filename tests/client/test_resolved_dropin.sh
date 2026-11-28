@@ -9,7 +9,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BIN="${BEAM_CLIENT_BIN:-$ROOT/target/debug/beam-client}"
 CONFIG="${BEAM_CHECK_CONFIG:-$ROOT/config.client.example.toml}"
-RESOLVED_DIR="/etc/systemd/resolved.conf.d"
+RESOLVED_DIR="${BEAM_RESOLVED_DIR:-/etc/systemd/resolved.conf.d}"
+SYSTEMD_DIR="${BEAM_SYSTEMD_DIR:-/etc/systemd}"
 WARNING="systemd-resolved global DNS drop-in"
 
 if [ ! -x "$BIN" ]; then
@@ -19,8 +20,18 @@ if [ ! -x "$BIN" ]; then
     echo "resolved-dropin: missing $BIN" >&2
     exit 1
 fi
-if [ ! -d "$RESOLVED_DIR" ]; then
-    echo "resolved-dropin: skip, $RESOLVED_DIR is absent"
+
+# Mount the fixture's resolver directory over the host one. A CI runner without
+# systemd-resolved configured has no such directory, so mount the whole fixture
+# over /etc/systemd instead; the check reads nothing else from there.
+if [ -d "$RESOLVED_DIR" ]; then
+    MOUNT_BASE="$RESOLVED_DIR"
+    MOUNT_SUFFIX="resolved.conf.d"
+elif [ -d "$SYSTEMD_DIR" ]; then
+    MOUNT_BASE="$SYSTEMD_DIR"
+    MOUNT_SUFFIX=""
+else
+    echo "resolved-dropin: skip, neither $RESOLVED_DIR nor $SYSTEMD_DIR is present"
     exit 0
 fi
 
@@ -38,19 +49,27 @@ trap 'rm -rf "$tmp"' EXIT
 
 # $1 = case dir, $2 = file name, $3 = file body
 write_case() {
-    mkdir -p "$tmp/$1"
-    printf '%s' "$3" > "$tmp/$1/$2"
+    mkdir -p "$tmp/$1/resolved.conf.d"
+    printf '%s' "$3" > "$tmp/$1/resolved.conf.d/$2"
+}
+
+mount_source() {
+    if [ -n "$MOUNT_SUFFIX" ]; then
+        printf '%s/%s/%s' "$tmp" "$1" "$MOUNT_SUFFIX"
+    else
+        printf '%s/%s' "$tmp" "$1"
+    fi
 }
 
 run_case() {
-    local dir="$1"
-    "${NS[@]}" bash -c "mount --bind '$tmp/$dir' '$RESOLVED_DIR' && '$BIN' --check -c '$CONFIG'"
+    "${NS[@]}" bash -c \
+        "mount --bind '$(mount_source "$1")' '$MOUNT_BASE' && '$BIN' --check -c '$CONFIG'"
 }
 
 expect() {
-    local dir="$1" needle="$2" want="$3" out
-    out="$(run_case "$dir" 2>&1)"
-    if printf '%s' "$out" | grep -q "OK: config valid"; then :; else
+    local dir="$1" needle="$2" want="$3" out found
+    out="$(run_case "$dir" 2>&1)" || true
+    if ! printf '%s' "$out" | grep -q "OK: config valid"; then
         echo "resolved-dropin: $dir did not validate the config" >&2
         printf '%s\n' "$out" >&2
         exit 1
@@ -68,7 +87,7 @@ write_case reset 10-a.conf $'[Resolve]\nDNS=127.0.0.1\nDomains=~.\n'
 write_case reset 30-reset.conf $'[Resolve]\nDNS=\nDomains=\n'
 write_case marker 99-beam.conf $'[Resolve]\nDNS=127.0.0.1\nDomains=~.\n'
 write_case marker 99-beam.conf.beam-own ''
-mkdir -p "$tmp/empty"
+mkdir -p "$tmp/empty/resolved.conf.d"
 
 expect match "$WARNING" 1
 expect match "20-custom-dns.conf" 1
