@@ -237,11 +237,12 @@ fn main() -> ExitCode {
             validated.engine.route.reject_quic
         );
         println!("{}", describe_dns(&validated.engine.dns));
-        // A ctrld drop-in is also queried by systemd-resolved, so an operator
-        // sees it before the service starts and not only in the journal. The
-        // gate mirrors the setup path: no per-link DNS peer, no warning.
+        // A global systemd-resolved drop-in that sets `DNS=` and `Domains=~.`
+        // is also queried, so an operator sees it before the service starts
+        // and not only in the journal. The gate mirrors the setup path: no
+        // per-link DNS peer, no warning.
         #[cfg(target_os = "linux")]
-        if let Some(warning) = linux_tun::ctrld_drop_in_warning_default(
+        if let Some(warning) = linux_tun::resolved_global_dns_warning_default(
             validated.auto_route && validated.tun_dns_peer.is_some(),
         ) {
             println!("{warning}");

@@ -10,16 +10,19 @@ Type=simple
 ExecStartPre=/usr/local/bin/beam-client --check -c /etc/beam/client.toml
 ExecStart=/usr/local/bin/beam-client -c /etc/beam/client.toml
 ExecStopPost=/usr/local/bin/beam-client --cleanup-routes
-# On desktop hosts running ctrld with /etc/systemd/resolved.conf.d/10-controld.conf,
-# uncomment the two lines below (`+` runs beam-helper as root outside the sandbox).
+# A systemd-resolved global drop-in under /etc/systemd/resolved.conf.d that
+# sets DNS= and Domains=~. is queried alongside the tunnel's per-link DNS.
+# The two optional lines below (`+` runs beam-helper as root outside the
+# sandbox) move ctrld's drop-in aside, the only adapter that names a product.
 # beam-helper and beam-dns-reset.service come from clients/linux-tray; on a
 # native-client host install those files by hand, because that installer writes
 # its own beam-client.service over this one (docs/CLIENT.md). Also add
 # `After=ctrld.service` to [Unit] so an enabled ctrld starts before the tunnel
-# (ordering only, it does not pull ctrld in). A later ctrld restart can recreate
-# the drop-in; while the saved `.beam-off` copy exists `ctrld-off` does nothing,
-# so remove the recreated `10-controld.conf` and reload systemd-resolved.
-# Stopping ctrld only stops it recreating the file.
+# (ordering only, it does not pull ctrld in). A later ctrld start recreates its
+# drop-in; while the saved `.beam-off` copy exists `ctrld-off` does nothing, so
+# remove the recreated file and reload systemd-resolved. Stopping ctrld only
+# stops it recreating the file. For any other conflicting file, disable or move
+# it and reload systemd-resolved while the tunnel runs.
 # ExecStartPost=+/usr/local/libexec/beam-helper ctrld-off
 # ExecStopPost=+/usr/local/libexec/beam-helper dns-off
 Restart=always

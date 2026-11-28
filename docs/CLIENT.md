@@ -111,10 +111,16 @@ and no autostart entry.
   with no listener. DNS stays broken until another unit starts ctrld or an
   operator moves that file out. This choice avoids a boot-time ctrld start
   that can re-create the drop-in beside the saved copy.
-- Limits: the helper manages only systemd-resolved global drop-ins. The
-  isolated state test proves the drop-in file handling, not the resolver
-  behavior. These paths can bypass or override the helper's file, and they
-  are not tested:
+- Limits: the helper manages only systemd-resolved global drop-ins, and its
+  ctrld path names that product's file. The native client reports any global
+  drop-in that sets `DNS=` and `Domains=~.`, whatever the file name, because
+  systemd-resolved applies the drop-ins in file order and queries such a file
+  alongside the tunnel's per-link DNS. Saved `.beam-off` copies are
+  helper-private state and the client does not report them. New work detects
+  the mechanism, not the product name (see `AGENTS.md`, "Platform
+  integration"). The isolated state test proves the drop-in file handling, not
+  the resolver behavior. These paths can bypass or override the helper's file,
+  and they are not tested:
   - per-link DNS from NetworkManager, systemd-networkd, or DHCP. resolved
     applies it to one link, and it can win over the global `DNS=` for a
     matching name;

@@ -3,7 +3,7 @@
 
 #[cfg(test)]
 use std::cell::Cell;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::io::{self, Read as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
@@ -343,10 +343,11 @@ impl LinuxRouteGuard {
             // systemd-resolved automatically reverts per-link DNS when the TUN closes.
             if let Some(peer_ip) = tun_dns_peer {
                 configure_resolved_link_dns(ifname, peer_ip);
-                // A ctrld drop-in is also queried by systemd-resolved alongside
-                // the per-link DNS set above, and removing it needs root, so
-                // name the file instead of leaking silently.
-                if let Some(warning) = ctrld_drop_in_warning_default(auto_route) {
+                // A global systemd-resolved drop-in that sets `DNS=` and
+                // `Domains=~.` is also queried alongside the per-link DNS set
+                // above, and removing it needs root, so name the files instead
+                // of leaking silently.
+                if let Some(warning) = resolved_global_dns_warning_default(auto_route) {
                     warn!("{warning}");
                 }
             }
@@ -1716,55 +1717,158 @@ fn parse_exact_route_check(stdout: &str) -> RouteCheck {
     }
 }
 
-/// Resolved drop-ins that ctrld owns. `10-controld.conf` is queried by
-/// systemd-resolved alongside the per-link DNS while it exists.
-/// `10-controld.conf.beam-off` is the copy `beam-helper ctrld-off` renamed
-/// aside: systemd-resolved ignores that suffix, so it matters only for the
-/// restore path, not as a live resolver config.
-const CTRLD_LIVE_DROP_IN: &str = "10-controld.conf";
-const CTRLD_SAVED_DROP_IN: &str = "10-controld.conf.beam-off";
+/// The drop-in that the helper writes. It moves a host file of the same name
+/// aside and writes [`BEAM_OWN_MARKER`] beside its own file. Only the marker
+/// proves ownership: a file of the same name without it belongs to the host.
+const BEAM_OWN_DROP_IN: &str = "99-beam.conf";
+const BEAM_OWN_MARKER: &str = "99-beam.conf.beam-own";
 /// Directory that holds the systemd-resolved drop-ins; injectable for tests.
 const RESOLVED_DROP_IN_DIR: &str = "/etc/systemd/resolved.conf.d";
+/// Scan bounds: entries read from the directory, files parsed, and the size of
+/// one file.
+const MAX_DROP_IN_ENTRIES: usize = 256;
+const MAX_DROP_IN_FILES: usize = 64;
+const MAX_DROP_IN_BYTES: u64 = 16 * 1024;
+/// Routing domain that makes a global server answer for every name.
+const WILDCARD_DOMAIN: &str = "~.";
 
-/// Returns a warning when `dir` holds a live or saved ctrld drop-in. The live
-/// file is also queried by systemd-resolved alongside the TUN per-link DNS; the
-/// saved file only means the host is ctrld-managed and a restore may still be
-/// pending. The sentences are stable: startup, `--check`, and the tests quote
-/// them.
-fn ctrld_drop_in_warning(dir: &Path) -> Option<String> {
-    let live = dir.join(CTRLD_LIVE_DROP_IN);
-    if live.exists() {
-        return Some(format!(
-            "ctrld DNS drop-in {} is also used by systemd-resolved while the tunnel runs; \
-             enable the ctrld-off/dns-off helper lines in deploy/beam-client.service \
-             (beam-helper runs as root outside the sandbox, so they stay opt-in)",
-            live.display()
-        ));
+/// Returns the drop-ins in `dir` that leave systemd-resolved with a global
+/// non-empty `DNS=` and a `Domains=~.` wildcard, so it queries them alongside
+/// the TUN per-link DNS. Files are replayed in lexicographical order, because
+/// that is the order systemd-resolved applies the drop-ins. An empty
+/// assignment clears the files collected so far, as it does for the resolver.
+/// The result is empty when either side has no contributor.
+///
+/// At most [`MAX_DROP_IN_ENTRIES`] directory entries, [`MAX_DROP_IN_FILES`]
+/// `.conf` files, and [`MAX_DROP_IN_BYTES`] per file are read. Unreadable,
+/// broken, oversized, and non-UTF-8 entries are skipped without an error.
+fn conflicting_resolved_drop_ins(dir: &Path) -> Vec<PathBuf> {
+    let own_marked = dir.join(BEAM_OWN_MARKER).exists();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .take(MAX_DROP_IN_ENTRIES)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "conf"))
+        .collect();
+    files.sort();
+    files.truncate(MAX_DROP_IN_FILES);
+
+    let mut dns_files = BTreeSet::new();
+    let mut domain_files = BTreeSet::new();
+    for path in files {
+        if own_marked && path.file_name().and_then(|name| name.to_str()) == Some(BEAM_OWN_DROP_IN) {
+            continue;
+        }
+        let Some(text) = read_drop_in(&path) else {
+            continue;
+        };
+        for (key, value) in resolve_directives(&text) {
+            match (key, value.is_empty()) {
+                ("DNS", true) => dns_files.clear(),
+                ("DNS", false) => {
+                    dns_files.insert(path.clone());
+                }
+                ("Domains", true) => domain_files.clear(),
+                ("Domains", false) if has_wildcard_domain(value) => {
+                    domain_files.insert(path.clone());
+                }
+                _ => {}
+            }
+        }
     }
-    let saved = dir.join(CTRLD_SAVED_DROP_IN);
-    saved.exists().then(|| {
-        format!(
-            "saved ctrld DNS drop-in {} means ctrld DNS was moved aside; systemd-resolved ignores \
-             that suffix, but run the dns-off helper (or restore the file) if the tunnel stopped \
-             without restoring it",
-            saved.display()
-        )
-    })
+    if dns_files.is_empty() || domain_files.is_empty() {
+        return Vec::new();
+    }
+    let mut conflicts: Vec<PathBuf> = dns_files.into_iter().chain(domain_files).collect();
+    conflicts.sort();
+    conflicts.dedup();
+    conflicts
 }
 
-/// [`ctrld_drop_in_warning`] gated on auto-route, shared by startup and
-/// `--check`. Only an auto-routed tunnel with DNS interception can also be
-/// queried through the drop-in.
-fn ctrld_setup_warning(auto_route: bool, dir: &Path) -> Option<String> {
+/// Reads one drop-in as UTF-8, or `None` when it is unreadable, broken,
+/// oversized, or not UTF-8, so one damaged file cannot stop the scan.
+fn read_drop_in(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_DROP_IN_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_DROP_IN_BYTES {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Returns the `DNS=` and `Domains=` values of `text`'s `[Resolve]` section in
+/// file order, with the whitespace around `=` removed. Comment lines, other
+/// sections, and other keys are ignored.
+fn resolve_directives(text: &str) -> Vec<(&str, &str)> {
+    let mut directives = Vec::new();
+    let mut in_resolve = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') {
+            in_resolve = line == "[Resolve]";
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim_end();
+        if in_resolve && matches!(key, "DNS" | "Domains") {
+            directives.push((key, value.trim()));
+        }
+    }
+    directives
+}
+
+/// Returns `true` when one `Domains=` token is the `~.` wildcard.
+fn has_wildcard_domain(value: &str) -> bool {
+    value
+        .split_whitespace()
+        .any(|token| token == WILDCARD_DOMAIN)
+}
+
+/// Returns the warning for a global systemd-resolved drop-in that competes with
+/// the TUN per-link DNS, or `None` when no drop-in leaves both `DNS=` and
+/// `Domains=~.`. The sentence is stable: startup, `--check`, and the tests
+/// quote it.
+fn resolved_global_dns_warning(dir: &Path) -> Option<String> {
+    let files = conflicting_resolved_drop_ins(dir);
+    if files.is_empty() {
+        return None;
+    }
+    let paths = files
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "systemd-resolved global DNS drop-in {paths} sets DNS= and Domains=~., so \
+         systemd-resolved will also query it alongside the TUN per-link DNS while the tunnel \
+         runs; disable or move that drop-in and reload systemd-resolved while connected"
+    ))
+}
+
+/// [`resolved_global_dns_warning`] gated on auto-route, shared by startup and
+/// `--check`. Only an auto-routed tunnel with DNS interception is also queried
+/// through a global drop-in.
+fn resolved_setup_warning(auto_route: bool, dir: &Path) -> Option<String> {
     if !auto_route {
         return None;
     }
-    ctrld_drop_in_warning(dir)
+    resolved_global_dns_warning(dir)
 }
 
-/// [`ctrld_setup_warning`] against the host drop-in directory.
-pub(crate) fn ctrld_drop_in_warning_default(auto_route: bool) -> Option<String> {
-    ctrld_setup_warning(auto_route, Path::new(RESOLVED_DROP_IN_DIR))
+/// [`resolved_setup_warning`] against the host drop-in directory.
+pub(crate) fn resolved_global_dns_warning_default(auto_route: bool) -> Option<String> {
+    resolved_setup_warning(auto_route, Path::new(RESOLVED_DROP_IN_DIR))
 }
 
 fn configure_resolved_link_dns(ifname: &str, peer_ip: Ipv4Addr) {
@@ -2942,50 +3046,152 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
         ));
     }
 
+    /// One fresh drop-in directory per case under a shared temp root, so a test
+    /// removes the whole tree at the end.
+    fn resolved_case(root: &Path, name: &str) -> PathBuf {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).expect("resolved drop-in dir");
+        dir
+    }
+
     #[test]
-    fn ctrld_resolved_drop_in_warns_on_live_and_stale_copies() {
-        let dir = test_dir("ctrld-drop-in");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("ctrld drop-in dir");
-        assert!(
-            ctrld_drop_in_warning(&dir).is_none(),
-            "a directory without ctrld files must stay quiet"
-        );
+    fn resolved_drop_in_reports_a_global_dns_and_wildcard_domain() {
+        let root = test_dir("resolved-drop-in");
+        let _ = std::fs::remove_dir_all(&root);
 
-        assert!(
-            ctrld_setup_warning(false, &dir).is_none(),
-            "a tunnel without auto-route cannot be queried through the drop-in"
-        );
+        let empty = resolved_case(&root, "empty");
+        assert!(conflicting_resolved_drop_ins(&empty).is_empty());
+        assert!(resolved_global_dns_warning(&empty).is_none());
 
-        let live = dir.join("10-controld.conf");
-        std::fs::write(&live, "[Resolve]\n").expect("write live drop-in");
-        let warning = ctrld_drop_in_warning(&dir).expect("live drop-in warns");
-        assert!(warning.contains("10-controld.conf"), "{warning}");
+        // The fixture name carries no product name, so a hard-coded one fails.
+        let matched = resolved_case(&root, "match");
+        std::fs::write(
+            matched.join("20-custom-dns.conf"),
+            "[Resolve]\nDNS = 127.0.0.1:5301\nDomains= ~. example.net\n",
+        )
+        .expect("write custom drop-in");
+        let warning = resolved_global_dns_warning(&matched).expect("global drop-in warns");
+        assert!(warning.contains("20-custom-dns.conf"), "{warning}");
         assert!(
-            warning.contains("also used by systemd-resolved"),
+            warning.starts_with("systemd-resolved global DNS drop-in "),
             "{warning}"
         );
-        assert!(warning.contains("deploy/beam-client.service"), "{warning}");
         assert!(
-            ctrld_setup_warning(true, &dir).is_some(),
-            "an auto-routed tunnel with a live drop-in warns"
+            warning.ends_with(
+                "sets DNS= and Domains=~., so systemd-resolved will also query it alongside the \
+                 TUN per-link DNS while the tunnel runs; disable or move that drop-in and reload \
+                 systemd-resolved while connected"
+            ),
+            "{warning}"
+        );
+        assert!(!warning.to_lowercase().contains("ctrld"), "{warning}");
+        assert!(
+            resolved_setup_warning(true, &matched).is_some(),
+            "an auto-routed tunnel with a global drop-in warns"
         );
         assert!(
-            ctrld_setup_warning(false, &dir).is_none(),
-            "the gate wins over a live drop-in"
-        );
-
-        let _ = std::fs::remove_file(&live);
-        let stale = dir.join("10-controld.conf.beam-off");
-        std::fs::write(&stale, "[Resolve]\n").expect("write stale drop-in");
-        let warning = ctrld_drop_in_warning(&dir).expect("stale drop-in warns");
-        assert!(warning.contains("10-controld.conf.beam-off"), "{warning}");
-        assert!(warning.contains("moved aside"), "{warning}");
-        assert!(
-            !warning.contains("also used"),
-            "a saved drop-in is not live config: {warning}"
+            resolved_setup_warning(false, &matched).is_none(),
+            "the auto-route gate wins over a match"
         );
 
-        let _ = std::fs::remove_dir_all(&dir);
+        // One key alone does not make a global conflict.
+        let dns_only = resolved_case(&root, "dns-only");
+        std::fs::write(dns_only.join("10-dns.conf"), "[Resolve]\nDNS=127.0.0.1\n")
+            .expect("write dns-only drop-in");
+        assert!(resolved_global_dns_warning(&dns_only).is_none());
+        let domain_only = resolved_case(&root, "domain-only");
+        std::fs::write(
+            domain_only.join("10-domain.conf"),
+            "[Resolve]\nDomains=~.\n",
+        )
+        .expect("write domain-only drop-in");
+        assert!(resolved_global_dns_warning(&domain_only).is_none());
+
+        // A later empty assignment clears both lists, as the resolver does.
+        let replay = resolved_case(&root, "replay");
+        std::fs::write(
+            replay.join("10-a.conf"),
+            "[Resolve]\nDNS=127.0.0.1\nDomains=~.\n",
+        )
+        .expect("write first drop-in");
+        std::fs::write(replay.join("20-b.conf"), "[Resolve]\nDNS=\nDomains=\n")
+            .expect("write resetting drop-in");
+        assert!(resolved_global_dns_warning(&replay).is_none());
+
+        // Comment lines and other sections do not count.
+        let ignored = resolved_case(&root, "comments");
+        std::fs::write(
+            ignored.join("30-comments.conf"),
+            "# DNS=1.1.1.1\n; Domains=~.\n[Resolve]\n#DNS=1.1.1.1\n[Other]\nDNS=1.1.1.1\n",
+        )
+        .expect("write commented drop-in");
+        assert!(resolved_global_dns_warning(&ignored).is_none());
+
+        // Every file name is read, including one that sorts after 99-beam.conf.
+        let late = resolved_case(&root, "late");
+        std::fs::write(late.join("99-beam.conf"), "[Resolve]\nDNS=10.0.0.1\n")
+            .expect("write host 99-beam.conf");
+        std::fs::write(
+            late.join("zz-after.conf"),
+            "[Resolve]\nDNS=10.0.0.2\nDomains=~.\n",
+        )
+        .expect("write late drop-in");
+        let warning = resolved_global_dns_warning(&late).expect("late drop-in warns");
+        assert!(warning.contains("zz-after.conf"), "{warning}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolved_drop_in_skips_own_file_and_damaged_entries() {
+        let root = test_dir("resolved-drop-in-own");
+        let _ = std::fs::remove_dir_all(&root);
+
+        // The marker makes the 99-beam.conf beside it helper-owned state.
+        let own = resolved_case(&root, "own");
+        std::fs::write(
+            own.join("99-beam.conf"),
+            "[Resolve]\nDNS=127.0.0.1\nDomains=~.\n",
+        )
+        .expect("write helper drop-in");
+        std::fs::write(own.join("99-beam.conf.beam-own"), "").expect("write ownership marker");
+        assert!(resolved_global_dns_warning(&own).is_none());
+
+        // Without the marker the same name belongs to the host and warns.
+        std::fs::remove_file(own.join("99-beam.conf.beam-own")).expect("remove marker");
+        let warning = resolved_global_dns_warning(&own).expect("host-owned file warns");
+        assert!(warning.contains("99-beam.conf"), "{warning}");
+
+        // A symlink is followed, and each damaged entry is skipped.
+        let mixed = resolved_case(&root, "mixed");
+        std::fs::write(
+            mixed.join("real.conf"),
+            "[Resolve]\nDNS=127.0.0.1\nDomains=~.\n",
+        )
+        .expect("write link target");
+        std::os::unix::fs::symlink("real.conf", mixed.join("40-link.conf"))
+            .expect("write drop-in symlink");
+        std::os::unix::fs::symlink("missing.conf", mixed.join("50-broken.conf"))
+            .expect("write broken symlink");
+        std::fs::write(
+            mixed.join("60-binary.conf"),
+            b"[Resolve]\nDNS=127.0.0.1\nDomains=~.\n\xff",
+        )
+        .expect("write non-UTF-8 drop-in");
+        std::fs::write(
+            mixed.join("70-large.conf"),
+            format!(
+                "[Resolve]\nDNS=127.0.0.1\nDomains=~.\n# {}\n",
+                "x".repeat(16 * 1024)
+            ),
+        )
+        .expect("write oversized drop-in");
+        let warning = resolved_global_dns_warning(&mixed).expect("linked drop-in warns");
+        assert!(warning.contains("40-link.conf"), "{warning}");
+        for skipped in ["50-broken.conf", "60-binary.conf", "70-large.conf"] {
+            assert!(!warning.contains(skipped), "{skipped} in {warning}");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

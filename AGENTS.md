@@ -124,6 +124,18 @@ also require the relevant fuzz target to run locally.
 `beam-core` must stay testable without root, without a real network, and without
 a VPS. Tests use loopback, temporary directories, and generated certificates.
 
+## Platform integration
+
+- Do not add a branch for a named DNS resolver, VPN, firewall, or other
+  third-party product. Detect the mechanism it uses: a `systemd-resolved` global
+  drop-in that sets `DNS=` and `Domains=~.`, a competing default route, a
+  foreign packet filter, and so on. The generic path must work with no product
+  installed.
+- When one product needs an adapter, keep its name in a single module or file.
+  Everywhere else (logs, docs, tests) name the mechanism, not the product.
+- Test with a differently named fixture, so a hard-coded file or product name
+  fails the suite.
+
 ## Commits
 
 Use short conventional commits:
