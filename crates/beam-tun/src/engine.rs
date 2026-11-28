@@ -277,6 +277,9 @@ pub struct TunnelActivity {
     bytes_tx: AtomicU64,
     /// Total proxied TCP payload bytes read from upstream (server -> client).
     bytes_rx: AtomicU64,
+    /// Proxied TCP flows whose best-effort upstream half-close hit
+    /// [`SHUTDOWN_TIMEOUT`] instead of finishing, so the final FIN may be lost.
+    upstream_shutdown_timeouts: AtomicU64,
     /// Drop counters shared with the TUN engine, attached once at start.
     drops: OnceLock<Arc<DropCounters>>,
 }
@@ -297,6 +300,7 @@ impl TunnelActivity {
             active_udp_sessions: Arc::new(AtomicU64::new(0)),
             bytes_tx: AtomicU64::new(0),
             bytes_rx: AtomicU64::new(0),
+            upstream_shutdown_timeouts: AtomicU64::new(0),
             drops: OnceLock::new(),
         }
     }
@@ -402,6 +406,17 @@ impl TunnelActivity {
     /// Adds `n` upstream-received payload bytes.
     pub fn record_bytes_rx(&self, n: u64) {
         self.bytes_rx.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// Number of upstream half-closes that timed out instead of completing.
+    pub fn upstream_shutdown_timeout_count(&self) -> u64 {
+        self.upstream_shutdown_timeouts.load(Ordering::Relaxed)
+    }
+
+    /// Records one upstream half-close that exceeded [`SHUTDOWN_TIMEOUT`].
+    pub fn record_upstream_shutdown_timeout(&self) {
+        self.upstream_shutdown_timeouts
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Increments the active TCP flow counter; returns an RAII guard that
@@ -578,6 +593,7 @@ impl EngineTelemetry {
             last_dial_success_age: self.activity.last_success_age(),
             consecutive_dial_failures: self.activity.consecutive_failure_count(),
             last_dial_failure: self.activity.last_failure(),
+            upstream_shutdown_timeouts: self.activity.upstream_shutdown_timeout_count(),
         }
     }
 }
@@ -603,6 +619,10 @@ pub struct TelemetrySnapshot {
     pub consecutive_dial_failures: u64,
     /// Most recent dial failure, if any dial ever failed.
     pub last_dial_failure: Option<DialFailure>,
+    /// Upstream half-closes that hit [`SHUTDOWN_TIMEOUT`] and were abandoned.
+    /// A rising value means the peer stopped reading, so the final FIN may be
+    /// lost; it is internal telemetry and never enters the client status file.
+    pub upstream_shutdown_timeouts: u64,
 }
 
 /// Runs the TUN packet engine with a shared [`EngineTelemetry`] handle.
@@ -1119,9 +1139,19 @@ async fn relay_c2s<W: AsyncWriteExt + Unpin>(
 #[derive(Default)]
 struct UpstreamShutdown {
     done: bool,
+    /// Counts a half-close that hits [`SHUTDOWN_TIMEOUT`]; absent when the
+    /// engine runs without a telemetry handle.
+    tracker: Option<Arc<TunnelActivity>>,
 }
 
 impl UpstreamShutdown {
+    fn new(tracker: Option<Arc<TunnelActivity>>) -> Self {
+        Self {
+            tracker,
+            ..Self::default()
+        }
+    }
+
     async fn once<W: AsyncWriteExt + Unpin>(&mut self, up_w: &mut W) {
         if self.done {
             return;
@@ -1129,7 +1159,13 @@ impl UpstreamShutdown {
         // Claim the shutdown before awaiting it so cancellation cannot leave a
         // second shutdown behind.
         self.done = true;
-        let _ = timeout(SHUTDOWN_TIMEOUT, up_w.shutdown()).await;
+        // A timeout is not retried: the flow is done, but the lost FIN is worth
+        // counting so a peer that stops reading is visible in telemetry.
+        if timeout(SHUTDOWN_TIMEOUT, up_w.shutdown()).await.is_err()
+            && let Some(tracker) = self.tracker.as_ref()
+        {
+            tracker.record_upstream_shutdown_timeout();
+        }
     }
 }
 
@@ -1545,7 +1581,7 @@ fn spawn_tcp_relay(
         // write timeout), so a normal client EOF still drains the download
         // direction and keeps TCP half-close working.
         let c2s_aborted = Notify::new();
-        let mut upstream_shutdown = UpstreamShutdown::default();
+        let mut upstream_shutdown = UpstreamShutdown::new(activity.clone());
 
         let c2s = relay_c2s(
             tun_r,
@@ -2467,6 +2503,32 @@ mod tests {
             calls.load(Ordering::Relaxed),
             1,
             "an EOF half-close must not be repeated at the common exit"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn upstream_shutdown_timeout_is_counted() {
+        let activity = Arc::new(TunnelActivity::new());
+
+        // A half-close that completes inside the deadline is not counted.
+        let mut quick = UpstreamShutdown::new(Some(Arc::clone(&activity)));
+        quick.once(&mut tokio::io::sink()).await;
+        assert_eq!(activity.upstream_shutdown_timeout_count(), 0);
+
+        let calls = Arc::new(AtomicU64::new(0));
+        let mut sink = PendingShutdownSink::new(Arc::clone(&calls));
+        sink.arm();
+        let mut shutdown = UpstreamShutdown::new(Some(Arc::clone(&activity)));
+        let half_close = tokio::spawn(async move {
+            shutdown.once(&mut sink).await;
+        });
+        tokio::time::advance(SHUTDOWN_TIMEOUT).await;
+        half_close.await.expect("half-close task");
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "one bounded shutdown");
+        assert_eq!(
+            activity.upstream_shutdown_timeout_count(),
+            1,
+            "a half-close that hits the deadline must be counted"
         );
     }
 
