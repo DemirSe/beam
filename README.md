@@ -547,6 +547,13 @@ VLESS with `xtls-rprx-vision` is expected to work.
   `handshake_timeout_ms`. Retuning the handshake deadline therefore does not
   change how long UDP work can retain capacity.
 
+### DNS
+
+A TCP/53 query for a local name is retried over TCP to the local resolver when
+the UDP answer is truncated, and a local query above 1232 bytes uses that TCP
+path. A failed retry returns SERVFAIL, never `TC=1`. UDP/53 clients keep the
+`TC=1` fallback, and the tunneled resolver is unchanged.
+
 ### TLS stack, cover, and MTU
 
 - TLS is rustls 0.23 + aws-lc-rs with the `prefer-post-quantum` feature.
@@ -651,9 +658,10 @@ platform-independent core shared with the Android `VpnService` backend.
   also serves RFC 1035 DNS-over-TCP on port 53 from the same resolver. It
   bounds each framed query to 16 KiB and serves queries in order. With a TCP
   or DoH upstream, it returns the full upstream response and keeps EDNS0 DO
-  for queries up to 16 KiB. A UDP-only upstream accepts queries up to 1232
-  bytes. The resolver returns SERVFAIL for a larger query. It never sends a
-  truncated query to a UDP-only upstream. Android has no pre-VPN local DNS
+  for queries up to 16 KiB. A tunneled UDP-only upstream accepts queries up
+  to 1232 bytes and returns SERVFAIL for a larger one. Local-name truncation
+  and TCP/53 handling are described in Compatibility § DNS. Android has no
+  pre-VPN local DNS
   upstream for the interceptor. Its profile sets `single_label_local = false`,
   so dotless names use the tunneled resolver. Other clients keep the local
   resolver default for dotless names. Note the LAN DNS trust

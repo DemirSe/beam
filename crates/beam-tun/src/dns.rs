@@ -23,7 +23,7 @@ use beam_core::client::{
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::UdpSocket;
+use tokio::net::{TcpSocket, UdpSocket};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::time::{Instant as TokioInstant, timeout, timeout_at};
 use tokio_rustls::TlsConnector;
@@ -577,6 +577,12 @@ fn skip_dns_name(wire: &[u8], start: usize) -> Option<usize> {
     }
 }
 
+/// Returns `true` when the DNS header sets `TC=1`. The caller still checks the
+/// length and `QR` bits; this only reads the flag.
+fn is_truncated_response(wire: &[u8]) -> bool {
+    wire.len() >= 4 && (wire[2] & 0x02) != 0
+}
+
 /// Extracts `(cache_ttl_secs, resolved_ips)` from an RFC 1035 DNS response.
 /// Never panics on malformed input.
 pub fn parse_dns_response_meta(wire: &[u8]) -> (Option<u32>, Vec<IpAddr>) {
@@ -588,7 +594,7 @@ pub fn parse_dns_response_meta(wire: &[u8]) -> (Option<u32>, Vec<IpAddr>) {
         return (None, Vec::new());
     }
     // Never cache truncated (`TC=1`) responses.
-    let truncated = (flags & 0x0200) != 0;
+    let truncated = is_truncated_response(wire);
     let rcode = flags & 0x000f;
     let qdcount = usize::from(u16::from_be_bytes([wire[4], wire[5]])).min(MAX_RR_COUNT);
     let ancount = usize::from(u16::from_be_bytes([wire[6], wire[7]])).min(MAX_RR_COUNT);
@@ -1941,11 +1947,13 @@ impl DnsInterceptor {
                     if use_local {
                         match current_local {
                             Some(local_addr) => {
-                                resolve_local_udp(
+                                let is_tcp = matches!(&target, DnsReplySink::Tcp(_));
+                                resolve_local(
                                     &local_udp_pool,
                                     local_addr,
                                     &wire_owned,
                                     query.tx_id,
+                                    is_tcp,
                                     dns_cfg.query_timeout,
                                     dns_cfg.local_protector(),
                                 )
@@ -2257,6 +2265,114 @@ async fn exchange_local_udp(
         io::ErrorKind::InvalidData,
         "local DNS reply tx_id mismatch",
     ))
+}
+
+/// Resolves a local name, using the TCP upstream when the client arrived over
+/// TCP and either needs a larger query or got a truncated UDP answer.
+/// Both legs share one deadline so the caller's wait bound still holds.
+async fn resolve_local(
+    pool: &LocalUdpPool,
+    local_upstream: SocketAddr,
+    query: &[u8],
+    expected_tx_id: u16,
+    allow_tcp_retry: bool,
+    query_timeout: Duration,
+    protector: Option<SocketProtector>,
+) -> io::Result<Vec<u8>> {
+    let deadline = TokioInstant::now() + query_timeout;
+    if allow_tcp_retry && query.len() > MAX_DNS_QUERY_BYTES {
+        return resolve_local_tcp(local_upstream, query, expected_tx_id, deadline, protector).await;
+    }
+    let resp = match timeout_at(
+        deadline,
+        resolve_local_udp(
+            pool,
+            local_upstream,
+            query,
+            expected_tx_id,
+            query_timeout,
+            protector.clone(),
+        ),
+    )
+    .await
+    {
+        Ok(result) => result?,
+        Err(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "local DNS UDP timed out",
+            ));
+        }
+    };
+    if !allow_tcp_retry || !is_truncated_response(&resp) {
+        return Ok(resp);
+    }
+    resolve_local_tcp(local_upstream, query, expected_tx_id, deadline, protector).await
+}
+
+/// Sends one length-prefixed query to the local resolver over TCP and returns
+/// the full reply. A reply that is still truncated is an error: a TCP client
+/// must never receive `TC=1` after its retry.
+async fn resolve_local_tcp(
+    local_upstream: SocketAddr,
+    query: &[u8],
+    expected_tx_id: u16,
+    deadline: TokioInstant,
+    protector: Option<SocketProtector>,
+) -> io::Result<Vec<u8>> {
+    let sock = match local_upstream {
+        SocketAddr::V4(_) => TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => TcpSocket::new_v6()?,
+    };
+    if let Some(protect) = protector.as_ref() {
+        #[cfg(unix)]
+        protect(sock.as_raw_fd())?;
+        #[cfg(windows)]
+        protect(sock.as_raw_socket())?;
+    }
+    let mut stream = timeout_at(deadline, sock.connect(local_upstream))
+        .await
+        .map_err(|_| {
+            io::Error::new(io::ErrorKind::TimedOut, "local DNS TCP connect timed out")
+        })??;
+    let query_len = u16::try_from(query.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "local DNS query too large"))?;
+    timeout_at(deadline, async {
+        stream.write_all(&query_len.to_be_bytes()).await?;
+        stream.write_all(query).await?;
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "local DNS TCP write timed out"))??;
+
+    let mut len_buf = [0u8; 2];
+    timeout_at(deadline, stream.read_exact(&mut len_buf))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "local DNS TCP read timed out"))??;
+    let len = usize::from(u16::from_be_bytes(len_buf));
+    if !(12..=MAX_DOH_RESPONSE_BYTES).contains(&len) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid local DNS TCP reply length",
+        ));
+    }
+    let mut resp = vec![0u8; len];
+    timeout_at(deadline, stream.read_exact(&mut resp))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "local DNS TCP read timed out"))??;
+    if u16::from_be_bytes([resp[0], resp[1]]) != expected_tx_id {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "local DNS TCP reply tx_id mismatch",
+        ));
+    }
+    if is_truncated_response(&resp) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "local DNS TCP reply is still truncated",
+        ));
+    }
+    Ok(resp)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4097,6 +4213,166 @@ mod tests {
         assert_eq!(stats.servfail_upstream, 1);
         assert!(cache.lock().expect("cache lock").entries.is_empty());
 
+        drop(in_tx);
+        timeout(Duration::from_secs(1), serve)
+            .await
+            .expect("stream task ends on EOF")
+            .expect("stream task joined");
+    }
+
+    #[tokio::test]
+    async fn local_tcp_retry_answers_truncated_over_tcp() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind local TCP DNS");
+        let local_addr = listener.local_addr().expect("local TCP addr");
+        let udp = UdpSocket::bind(local_addr)
+            .await
+            .expect("bind local UDP DNS on the same port");
+        let udp_server = tokio::spawn(async move {
+            let mut buf = [0u8; MAX_DNS_QUERY_BYTES];
+            let (n, peer) = timeout(Duration::from_secs(2), udp.recv_from(&mut buf))
+                .await
+                .expect("UDP leg receives the query")
+                .expect("UDP recv");
+            let resp = build_truncated_response(&buf[..n]).expect("truncated response");
+            udp.send_to(&resp, peer).await.expect("send truncated UDP");
+        });
+        let tcp_server = tokio::spawn(async move {
+            let (mut stream, _) = timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .expect("TCP retry connects")
+                .expect("TCP accept");
+            let mut len_buf = [0u8; 2];
+            timeout(Duration::from_secs(2), stream.read_exact(&mut len_buf))
+                .await
+                .expect("TCP length read")
+                .expect("TCP length");
+            let len = usize::from(u16::from_be_bytes(len_buf));
+            let mut query = vec![0u8; len];
+            timeout(Duration::from_secs(2), stream.read_exact(&mut query))
+                .await
+                .expect("TCP query read")
+                .expect("TCP query");
+            let resp = build_a_response(&query, Ipv4Addr::new(203, 0, 113, 9), 120);
+            timeout(Duration::from_secs(2), stream.write_all(&tcp_frame(&resp)))
+                .await
+                .expect("TCP reply write")
+                .expect("TCP write");
+        });
+
+        let (interceptor, _tun_rx) = test_interceptor(Some(local_addr));
+        let cache = Arc::clone(&interceptor.cache);
+        let (stream, in_tx, mut out_rx) = tcp_stream_pair();
+        let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_008);
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
+        let query = build_query(0xAB01, "nas.lan", 1);
+        in_tx.send(tcp_frame(&query)).await.expect("queue query");
+
+        let serve = tokio::spawn(async move {
+            interceptor.serve_tcp_stream(src, dst, stream).await;
+        });
+        let resp = timeout(Duration::from_secs(2), read_tcp_frame(&mut out_rx))
+            .await
+            .expect("full TCP reply")
+            .expect("reply bytes");
+        assert_eq!(u16::from_be_bytes([resp[0], resp[1]]), 0xAB01);
+        assert_eq!(resp[2] & 0x02, 0, "TCP clients must not receive TC=1");
+        assert_eq!(
+            parse_dns_response_meta(&resp).1,
+            vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9))],
+            "the full TCP answer must be delivered"
+        );
+        assert_eq!(
+            cache.lock().expect("cache lock").entries.len(),
+            1,
+            "the retried answer is cached like any other local answer"
+        );
+
+        udp_server.await.expect("UDP leg done");
+        tcp_server.await.expect("TCP leg done");
+        drop(in_tx);
+        timeout(Duration::from_secs(1), serve)
+            .await
+            .expect("stream task ends on EOF")
+            .expect("stream task joined");
+    }
+
+    #[tokio::test]
+    async fn oversized_tcp_query_to_local_name_uses_local_tcp() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind local TCP DNS");
+        let local_addr = listener.local_addr().expect("local TCP addr");
+        let udp = UdpSocket::bind(local_addr)
+            .await
+            .expect("bind local UDP DNS on the same port");
+        let tcp_server = tokio::spawn(async move {
+            let (mut stream, _) = timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .expect("oversized query uses TCP")
+                .expect("TCP accept");
+            let mut len_buf = [0u8; 2];
+            timeout(Duration::from_secs(2), stream.read_exact(&mut len_buf))
+                .await
+                .expect("TCP length read")
+                .expect("TCP length");
+            let len = usize::from(u16::from_be_bytes(len_buf));
+            assert_eq!(len, 2048);
+            let mut query = vec![0u8; len];
+            timeout(Duration::from_secs(2), stream.read_exact(&mut query))
+                .await
+                .expect("TCP query read")
+                .expect("TCP query");
+            // A real resolver answers the question, not the caller's padding.
+            let resp = build_a_response(
+                &build_query(0xAB02, "big.lan", 1),
+                Ipv4Addr::new(203, 0, 113, 10),
+                120,
+            );
+            timeout(Duration::from_secs(2), stream.write_all(&tcp_frame(&resp)))
+                .await
+                .expect("TCP reply write")
+                .expect("TCP write");
+        });
+
+        let (interceptor, _tun_rx) = test_interceptor(Some(local_addr));
+        let pool = Arc::clone(&interceptor.local_udp_pool);
+        let (stream, in_tx, mut out_rx) = tcp_stream_pair();
+        let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_009);
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
+        let mut query = build_query(0xAB02, "big.lan", 1);
+        query.resize(2048, 0);
+        in_tx.send(tcp_frame(&query)).await.expect("queue query");
+
+        let serve = tokio::spawn(async move {
+            interceptor.serve_tcp_stream(src, dst, stream).await;
+        });
+        let resp = timeout(Duration::from_secs(2), read_tcp_frame(&mut out_rx))
+            .await
+            .expect("full TCP reply")
+            .expect("reply bytes");
+        assert_eq!(u16::from_be_bytes([resp[0], resp[1]]), 0xAB02);
+        assert_eq!(resp[2] & 0x02, 0);
+        assert_eq!(
+            parse_dns_response_meta(&resp).1,
+            vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))],
+            "an oversized local query must get the full TCP answer"
+        );
+        assert_eq!(
+            pool.len(),
+            0,
+            "the oversized query must not build a UDP socket"
+        );
+
+        let mut buf = [0u8; MAX_LOCAL_UDP_RECV_BYTES];
+        assert!(
+            timeout(Duration::from_millis(200), udp.recv_from(&mut buf))
+                .await
+                .is_err(),
+            "the oversized query must go straight to TCP"
+        );
+        tcp_server.await.expect("TCP leg done");
         drop(in_tx);
         timeout(Duration::from_secs(1), serve)
             .await
