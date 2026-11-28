@@ -1,0 +1,205 @@
+{
+  "doh": [
+    {
+      "input": "https://dns.example/dns-query",
+      "accept": true,
+      "normalized": "https://dns.example/dns-query"
+    },
+    {
+      "input": "https://1.1.1.1/dns-query",
+      "accept": true,
+      "normalized": "https://1.1.1.1/dns-query"
+    },
+    {
+      "input": "https://dns.example",
+      "accept": true,
+      "normalized": "https://dns.example"
+    },
+    {
+      "input": "https://dns.example:8443/dns-query",
+      "accept": true,
+      "normalized": "https://dns.example:8443/dns-query"
+    },
+    {
+      "input": "https://[2606:4700:4700::1111]:443/dns-query",
+      "accept": true,
+      "normalized": "https://[2606:4700:4700::1111]:443/dns-query"
+    },
+    {
+      "input": "HTTPS://dns.example/dns-query",
+      "accept": true,
+      "normalized": "https://dns.example/dns-query",
+      "rust_raw": false
+    },
+    {
+      "input": "https://2606:4700:4700::1111/dns-query",
+      "accept": false,
+      "rust_raw": false
+    },
+    {
+      "input": "",
+      "accept": false
+    },
+    {
+      "input": "http://dns.example/dns-query",
+      "accept": false
+    },
+    {
+      "input": "https://user@dns.example/dns-query",
+      "accept": false
+    },
+    {
+      "input": "https://dns.example:0/dns-query",
+      "accept": false
+    },
+    {
+      "input": "https://dns.example:65536/dns-query",
+      "accept": false
+    },
+    {
+      "input": "https:///dns-query",
+      "accept": false
+    },
+    {
+      "input": "https://01.2.3.4/dns-query",
+      "accept": false
+    },
+    {
+      "input": "https://[1.1.1.1]/dns-query",
+      "accept": false
+    },
+    {
+      "input": "https://dns.example/dns query",
+      "accept": false
+    }
+  ],
+  "cidr": [
+    {
+      "input": "10.0.0.0/8",
+      "accept_ipv4_only": true,
+      "accept_ipv6": true
+    },
+    {
+      "input": "192.168.0.0/16",
+      "accept_ipv4_only": true,
+      "accept_ipv6": true
+    },
+    {
+      "input": "010.0.0.0/8",
+      "accept_ipv4_only": false,
+      "accept_ipv6": false
+    },
+    {
+      "input": "dns.example/8",
+      "accept_ipv4_only": false,
+      "accept_ipv6": false
+    },
+    {
+      "input": "0.0.0.0/0",
+      "accept_ipv4_only": true,
+      "accept_ipv6": true
+    },
+    {
+      "input": "::/0",
+      "accept_ipv4_only": false,
+      "accept_ipv6": true
+    },
+    {
+      "input": "fd00:be:a::/126",
+      "accept_ipv4_only": false,
+      "accept_ipv6": true
+    },
+    {
+      "input": "::ffff:192.0.2.1/128",
+      "accept_ipv4_only": false,
+      "accept_ipv6": true
+    },
+    {
+      "input": "1.2.3.4/33",
+      "accept_ipv4_only": false,
+      "accept_ipv6": false
+    },
+    {
+      "input": "2001:db8::/129",
+      "accept_ipv4_only": false,
+      "accept_ipv6": false
+    },
+    {
+      "input": "999.1.1.1/8",
+      "accept_ipv4_only": false,
+      "accept_ipv6": false
+    },
+    {
+      "input": "1.2.3.4",
+      "accept_ipv4_only": false,
+      "accept_ipv6": false
+    }
+  ],
+  "bypass": [
+    {
+      "input": "10.0.0.0/8",
+      "kept": true,
+      "parses": true
+    },
+    {
+      "input": "192.168.0.0/16",
+      "kept": true,
+      "parses": true
+    },
+    {
+      "input": "198.19.0.4/30",
+      "kept": true,
+      "parses": true
+    },
+    {
+      "input": "fd00:be:a::/126",
+      "kept": true,
+      "parses": true
+    },
+    {
+      "input": "198.19.0.0/30",
+      "kept": false,
+      "parses": true
+    },
+    {
+      "input": "198.19.0.2/32",
+      "kept": false,
+      "parses": true
+    },
+    {
+      "input": "198.19.0.0/31",
+      "kept": false,
+      "parses": true
+    },
+    {
+      "input": "198.18.0.0/15",
+      "kept": false,
+      "parses": true
+    },
+    {
+      "input": "0.0.0.0/0",
+      "kept": false,
+      "parses": true
+    },
+    {
+      "input": "::/0",
+      "kept": false,
+      "parses": true
+    },
+    {
+      "input": "10.0.0.0/33",
+      "kept": false,
+      "parses": false
+    },
+    {
+      "input": "not-a-cidr",
+      "kept": false,
+      "parses": false
+    },
+    {
+      "input": "",
+      "kept": false,
+      "parses": false
+    }
+  ]
+}

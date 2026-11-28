@@ -1,0 +1,13 @@
+{
+  "mtu": 1500,
+  "min_mtu": 576,
+  "max_mtu": 9000,
+  "default_max_tcp_connections": 128,
+  "high_ram_max_tcp_connections": 256,
+  "high_ram_threshold_bytes": 6442450944,
+  "dns_cache_entries": 512,
+  "idle_timeout_seconds": 60,
+  "max_bypass_cidrs": 256,
+  "min_mobile_tcp_connections": 64,
+  "max_mobile_tcp_connections": 256
+}

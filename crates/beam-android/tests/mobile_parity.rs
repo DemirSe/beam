@@ -1,0 +1,211 @@
+//! Cross-language parity for the Android config rules and mobile limits.
+//!
+//! The Kotlin `ConfigParityTest` reads the same two files through the test
+//! classloader, so a rule that drifts on either side fails one of the suites.
+//! These values are the only shared copy: production code keeps its constants.
+
+use std::net::{IpAddr, Ipv4Addr};
+
+use beam_android::config::{
+    AndroidEngineConfig, DEFAULT_MTU, MAX_BYPASS_CIDRS, MAX_MOBILE_TCP_CONNECTIONS, MAX_MTU,
+    MIN_MOBILE_TCP_CONNECTIONS, MIN_MTU, MOBILE_DNS_CACHE_SIZE, MOBILE_IDLE_TIMEOUT,
+};
+use beam_tun::{DnsUpstream, IpNet, TcpStackConfig};
+use serde::Deserialize;
+
+const CORPUS: &str =
+    include_str!("../../../clients/android/app/src/test/resources/config-corpus.json");
+const LIMITS: &str =
+    include_str!("../../../clients/android/app/src/test/resources/mobile-limits.json");
+
+#[derive(Deserialize)]
+struct Corpus {
+    doh: Vec<DohCase>,
+    cidr: Vec<CidrCase>,
+    bypass: Vec<BypassCase>,
+}
+
+#[derive(Deserialize)]
+struct DohCase {
+    input: String,
+    accept: bool,
+    #[serde(default)]
+    normalized: Option<String>,
+    /// Set only where Kotlin normalizes an input the engine parser rejects on
+    /// its own. The sanitizer is then the documented bridge between the two.
+    #[serde(default)]
+    rust_raw: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct CidrCase {
+    input: String,
+    accept_ipv4_only: bool,
+    accept_ipv6: bool,
+}
+
+#[derive(Deserialize)]
+struct BypassCase {
+    input: String,
+    kept: bool,
+    parses: bool,
+}
+
+#[derive(Deserialize)]
+struct Limits {
+    mtu: usize,
+    min_mtu: usize,
+    max_mtu: usize,
+    default_max_tcp_connections: usize,
+    high_ram_max_tcp_connections: usize,
+    dns_cache_entries: usize,
+    idle_timeout_seconds: u64,
+    max_bypass_cidrs: usize,
+    min_mobile_tcp_connections: usize,
+    max_mobile_tcp_connections: usize,
+}
+
+fn corpus() -> Corpus {
+    serde_json::from_str(CORPUS).expect("config corpus")
+}
+
+fn limits() -> Limits {
+    serde_json::from_str(LIMITS).expect("mobile limits")
+}
+
+#[test]
+fn doh_cases_match_the_kotlin_validator() {
+    for case in corpus().doh {
+        let parsed = DnsUpstream::parse(&case.input);
+        assert_eq!(
+            case.rust_raw.unwrap_or(case.accept),
+            parsed.is_ok(),
+            "raw DoH input {:?}",
+            case.input
+        );
+        if !case.accept {
+            assert!(
+                case.normalized.is_none(),
+                "rejected DoH has normalized: {}",
+                case.input
+            );
+            continue;
+        }
+        let Some(normalized) = case.normalized.as_deref() else {
+            panic!("accepted DoH needs normalized: {}", case.input);
+        };
+        let reference = DnsUpstream::parse(normalized)
+            .unwrap_or_else(|error| panic!("normalized DoH {normalized:?}: {error}"));
+        // Only a raw input the engine also accepts must normalize to the same
+        // upstream; the uppercase case is bridged by Kotlin's sanitizer.
+        if parsed.is_ok() {
+            assert_eq!(parsed, Ok(reference), "DoH input {:?}", case.input);
+        }
+    }
+}
+
+#[test]
+fn cidr_cases_match_the_kotlin_parser() {
+    for case in corpus().cidr {
+        let parses = IpNet::parse_cidr(&case.input).is_some();
+        // Rust has no API-level IPv6 gate; the permissive Kotlin verdict is the
+        // one the engine parser must agree with.
+        assert_eq!(case.accept_ipv6, parses, "CIDR input {:?}", case.input);
+        // `allowIpv6 = false` keeps exactly the parsable IPv4 prefixes.
+        assert_eq!(
+            case.accept_ipv4_only,
+            parses && !case.input.contains(':'),
+            "IPv4-only CIDR input {:?}",
+            case.input
+        );
+    }
+}
+
+/// True when `net` covers any address of the TUN subnet `198.19.0.0/30`.
+fn covers_tun_subnet(net: IpNet) -> bool {
+    (0..4).any(|host| net.contains(IpAddr::V4(Ipv4Addr::new(198, 19, 0, host))))
+}
+
+/// True for a `/0` prefix, which Kotlin drops so it cannot capture all traffic.
+fn is_zero_prefix(net: IpNet) -> bool {
+    matches!(net, IpNet::V4 { mask: 0, .. } | IpNet::V6 { mask: 0, .. })
+}
+
+#[test]
+fn bypass_cases_match_the_kotlin_sanitizer() {
+    for case in corpus().bypass {
+        let parsed = IpNet::parse_cidr(&case.input);
+        assert_eq!(
+            case.parses,
+            parsed.is_some(),
+            "bypass input {:?}",
+            case.input
+        );
+        // Kotlin keeps a prefix only when it parses, is not `/0`, and does not
+        // cover the TUN /30. Repeating the three-part rule here compares the
+        // actual verdict instead of only the parse result.
+        let kept = parsed.is_some_and(|net| !is_zero_prefix(net) && !covers_tun_subnet(net));
+        assert_eq!(case.kept, kept, "bypass verdict {:?}", case.input);
+    }
+}
+
+#[test]
+fn constants_match_the_limits_table() {
+    let limits = limits();
+    assert_eq!(limits.mtu, DEFAULT_MTU);
+    assert_eq!(limits.min_mtu, MIN_MTU);
+    assert_eq!(limits.max_mtu, MAX_MTU);
+    assert_eq!(
+        limits.default_max_tcp_connections,
+        TcpStackConfig::mobile().max_connections
+    );
+    assert_eq!(
+        limits.high_ram_max_tcp_connections,
+        MAX_MOBILE_TCP_CONNECTIONS
+    );
+    assert_eq!(limits.dns_cache_entries, MOBILE_DNS_CACHE_SIZE);
+    assert_eq!(limits.idle_timeout_seconds, MOBILE_IDLE_TIMEOUT.as_secs());
+    assert_eq!(limits.max_bypass_cidrs, MAX_BYPASS_CIDRS);
+    assert_eq!(
+        limits.min_mobile_tcp_connections,
+        MIN_MOBILE_TCP_CONNECTIONS
+    );
+    assert_eq!(
+        limits.max_mobile_tcp_connections,
+        MAX_MOBILE_TCP_CONNECTIONS
+    );
+    assert_eq!(AndroidEngineConfig::default().mtu, limits.mtu);
+    assert!(limits.min_mobile_tcp_connections <= limits.default_max_tcp_connections);
+}
+
+#[test]
+fn validate_accepts_the_limits_and_rejects_one_step_past_them() {
+    let limits = limits();
+    let config = |mtu: usize, max_tcp: Option<usize>, bypass: usize| AndroidEngineConfig {
+        mtu,
+        max_tcp_connections: max_tcp,
+        bypass_cidrs: vec!["192.168.0.0/16".to_owned(); bypass],
+        ..AndroidEngineConfig::default()
+    };
+
+    config(
+        limits.min_mtu,
+        Some(limits.min_mobile_tcp_connections),
+        limits.max_bypass_cidrs,
+    )
+    .validate()
+    .expect("lower limits must validate");
+    config(limits.max_mtu, Some(limits.max_mobile_tcp_connections), 0)
+        .validate()
+        .expect("upper limits must validate");
+
+    for cfg in [
+        config(limits.min_mtu - 1, None, 0),
+        config(limits.max_mtu + 1, None, 0),
+        config(limits.mtu, Some(limits.min_mobile_tcp_connections - 1), 0),
+        config(limits.mtu, Some(limits.max_mobile_tcp_connections + 1), 0),
+        config(limits.mtu, None, limits.max_bypass_cidrs + 1),
+    ] {
+        assert!(cfg.validate().is_err(), "{cfg:?} must be rejected");
+    }
+}
