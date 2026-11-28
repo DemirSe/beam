@@ -20,19 +20,22 @@ if [ -n "${BEAM_CLIENT_BIN:-}" ]; then
     BIN="$BEAM_CLIENT_BIN"
 else
     BIN="$(
-        cd "$ROOT" && cargo build -q -p beam-client --message-format=json 2>/dev/null |
+        cd "$ROOT" && cargo build -q -p beam-client --message-format=json |
             python3 -c 'import json, sys
+found = None
 for line in sys.stdin:
     try:
         msg = json.loads(line)
     except Exception:
         continue
     target = msg.get("target") or {}
-    if (msg.get("reason") == "compiler-artifact"
+    if (found is None
+            and msg.get("reason") == "compiler-artifact"
             and msg.get("executable")
             and target.get("name") == "beam-client"):
-        print(msg["executable"])
-        break'
+        found = msg["executable"]
+if found:
+    print(found)'
     )"
 fi
 if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
