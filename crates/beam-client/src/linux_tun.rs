@@ -1843,10 +1843,20 @@ fn apply_resolve_directives(
 
     let mut in_resolve = false;
     let mut logical = String::new();
+    let mut continuing = false;
     for raw in text.lines() {
         let trimmed = raw.trim();
-        // Comment and empty lines are ignored, also inside a continuation.
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+        // Comment lines are ignored everywhere, also inside a continuation.
+        if trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        // A blank line ends a continuation; it is not part of the value.
+        if trimmed.is_empty() {
+            if continuing {
+                apply_line(&logical, path, &mut in_resolve, dns_files, domain_files);
+                logical.clear();
+                continuing = false;
+            }
             continue;
         }
         // Only a literal trailing backslash continues the line; trailing
@@ -1854,11 +1864,13 @@ fn apply_resolve_directives(
         if let Some(prefix) = raw.strip_suffix('\\') {
             logical.push_str(prefix);
             logical.push(' ');
+            continuing = true;
             continue;
         }
         logical.push_str(raw);
         apply_line(&logical, path, &mut in_resolve, dns_files, domain_files);
         logical.clear();
+        continuing = false;
     }
     // A trailing continuation ends at EOF; keep the value it accumulated.
     if !logical.is_empty() {
@@ -3200,6 +3212,43 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
         assert!(
             resolved_global_dns_warning(&comment).is_some(),
             "a comment must not continue into the next directive"
+        );
+
+        // A blank line ends a continuation, so the next directive is separate.
+        let blank = resolved_case(&root, "blank-line");
+        std::fs::write(
+            blank.join("60-blank.conf"),
+            "[Resolve]\nDomains=~.\\\n\nDNS=127.0.0.1\n",
+        )
+        .expect("write blank-line drop-in");
+        assert!(
+            resolved_global_dns_warning(&blank).is_some(),
+            "a blank line must end the continuation"
+        );
+
+        // Trailing spaces after the backslash make it an ordinary value, so
+        // `DNS=\` is set and the following Domains line still counts.
+        let spaced = resolved_case(&root, "trailing-space");
+        std::fs::write(
+            spaced.join("70-spaced.conf"),
+            "[Resolve]\nDNS=\\   \nDomains=~.\n",
+        )
+        .expect("write trailing-space drop-in");
+        assert!(
+            resolved_global_dns_warning(&spaced).is_some(),
+            "a backslash followed by spaces does not continue the line"
+        );
+
+        // A continuation at EOF keeps its value.
+        let eof = resolved_case(&root, "eof-continuation");
+        std::fs::write(
+            eof.join("80-eof.conf"),
+            "[Resolve]\nDomains=~.\nDNS=127.0.0.1\\\n",
+        )
+        .expect("write eof drop-in");
+        assert!(
+            resolved_global_dns_warning(&eof).is_some(),
+            "a trailing continuation must be flushed at EOF"
         );
 
         let _ = std::fs::remove_dir_all(&root);

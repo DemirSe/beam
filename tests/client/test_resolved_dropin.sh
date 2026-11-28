@@ -7,24 +7,36 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
-case "$TARGET_DIR" in
-    /*) ;;
-    *) TARGET_DIR="$ROOT/$TARGET_DIR" ;;
-esac
-BIN="${BEAM_CLIENT_BIN:-$TARGET_DIR/debug/beam-client}"
 CONFIG="${BEAM_CHECK_CONFIG:-$ROOT/config.client.example.toml}"
 RESOLVED_DIR="${BEAM_RESOLVED_DIR:-/etc/systemd/resolved.conf.d}"
 SYSTEMD_DIR="${BEAM_SYSTEMD_DIR:-/etc/systemd}"
 WARNING="systemd-resolved global DNS drop-in"
 
 # Always rebuild when the caller did not point at a binary, so `make verify`
-# never exercises a stale `target/debug/beam-client` from an earlier tree.
-if [ -z "${BEAM_CLIENT_BIN:-}" ]; then
-    cargo build -q -p beam-client --manifest-path "$ROOT/Cargo.toml"
+# never exercises a stale client. Cargo reports the artifact path, which honors
+# CARGO_TARGET_DIR, CARGO_BUILD_TARGET, and config files from any working
+# directory.
+if [ -n "${BEAM_CLIENT_BIN:-}" ]; then
+    BIN="$BEAM_CLIENT_BIN"
+else
+    BIN="$(
+        cd "$ROOT" && cargo build -q -p beam-client --message-format=json 2>/dev/null |
+            python3 -c 'import json, sys
+for line in sys.stdin:
+    try:
+        msg = json.loads(line)
+    except Exception:
+        continue
+    target = msg.get("target") or {}
+    if (msg.get("reason") == "compiler-artifact"
+            and msg.get("executable")
+            and target.get("name") == "beam-client"):
+        print(msg["executable"])
+        break'
+    )"
 fi
-if [ ! -x "$BIN" ]; then
-    echo "resolved-dropin: missing $BIN" >&2
+if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
+    echo "resolved-dropin: cannot locate the built client (got '$BIN')" >&2
     exit 1
 fi
 
