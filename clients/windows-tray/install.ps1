@@ -422,17 +422,31 @@ function Invoke-Uninstall {
 
     Stop-BeamServiceIfRunning
 
+    # A stale bypass route points this host into a tunnel that is about to
+    # disappear, so the service is deleted only after the routes are gone. A
+    # failed cleanup stops the uninstall with everything still installed, and a
+    # retry is safe because cleanup is idempotent.
     $installedClient = Join-Path $InstallDir "beam-client.exe"
     if (Test-Path -LiteralPath $installedClient) {
-        Write-Host "Running route cleanup (best-effort)..."
+        Write-Host "Running route cleanup..."
+        $cleanupCode = 0
+        $cleanupError = ""
         try {
             & $installedClient --cleanup-routes | Out-Null
-            if ($LASTEXITCODE -ne 0) {
-                Write-Warning "Route cleanup exited with code $LASTEXITCODE."
-            }
+            $cleanupCode = $LASTEXITCODE
         } catch {
-            Write-Warning "Route cleanup returned an error: $($_.Exception.Message)"
+            $cleanupCode = -1
+            $cleanupError = $_.Exception.Message
         }
+        if ($cleanupCode -ne 0) {
+            if ($cleanupError) {
+                $detail = "error: $cleanupError"
+            } else {
+                $detail = "exit code $cleanupCode"
+            }
+            throw "Route cleanup failed ($detail). Nothing was removed. Retry uninstall.cmd as administrator, or run '$installedClient --cleanup-routes' to see the error before uninstalling again."
+        }
+        Write-Host "  [OK] Removed bypass routes." -ForegroundColor Green
     }
 
     $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue

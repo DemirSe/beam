@@ -421,32 +421,83 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
+/// Why the allowed-user SID file could not be used.
+///
+/// Every variant makes the pipe DACL fall back to `SYSTEM` +
+/// `Administrators` instead of guessing a principal, so the unelevated tray
+/// cannot open the pipe. The variant names the cause, which the service logs so
+/// a refused tray user can see why instead of only "service unavailable".
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SidFileError {
+    /// Opening or reading the file failed, holding the Win32 error code.
+    Io(i32),
+    /// The file is larger than the SID bound.
+    TooLarge,
+    /// The file is not valid UTF-8.
+    NotUtf8,
+    /// The file is empty or whitespace only.
+    Empty,
+    /// The text is not a SID `validate_windows_sid` accepts.
+    Invalid,
+}
+
+#[cfg(windows)]
+impl SidFileError {
+    /// Stable token for logs and diagnostics.
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Io(_) => "sid_file_io",
+            Self::TooLarge => "sid_file_too_large",
+            Self::NotUtf8 => "sid_file_not_utf8",
+            Self::Empty => "sid_file_empty",
+            Self::Invalid => "sid_file_invalid",
+        }
+    }
+
+    /// Win32 error code behind [`Self::Io`], when the OS reported one.
+    pub const fn os_code(self) -> Option<i32> {
+        match self {
+            Self::Io(code) => Some(code),
+            Self::TooLarge | Self::NotUtf8 | Self::Empty | Self::Invalid => None,
+        }
+    }
+}
+
 /// Reads the unelevated tray user's SID from `path`.
 ///
-/// Returns `None` for a missing, unreadable, empty, oversized, or malformed
-/// file, which makes the pipe DACL fall back to `SYSTEM` + `Administrators`
-/// instead of guessing a principal.
+/// Returns [`SidFileError`] for a missing, unreadable, empty, oversized, or
+/// malformed file, which makes the pipe DACL fall back to `SYSTEM` +
+/// `Administrators` instead of guessing a principal.
 #[cfg(windows)]
-pub fn read_allowed_user_sid(path: &Path) -> Option<String> {
+pub fn read_allowed_user_sid(path: &Path) -> Result<String, SidFileError> {
     use std::io::Read as _;
 
     // A SID string is a few dozen characters; the bound keeps a hostile or
     // accidentally huge file from being read into memory at all.
     const MAX_SID_FILE_BYTES: u64 = 512;
 
-    let mut reader = std::fs::File::open(path).ok()?.take(MAX_SID_FILE_BYTES + 1);
-    let mut bytes = Vec::new();
-    reader.read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 > MAX_SID_FILE_BYTES {
-        return None;
+    fn io_error(err: &std::io::Error) -> SidFileError {
+        SidFileError::Io(err.raw_os_error().unwrap_or(0))
     }
-    let text = String::from_utf8(bytes).ok()?;
+
+    let mut reader = std::fs::File::open(path)
+        .map_err(|err| io_error(&err))?
+        .take(MAX_SID_FILE_BYTES + 1);
+    let mut bytes = Vec::new();
+    reader
+        .read_to_end(&mut bytes)
+        .map_err(|err| io_error(&err))?;
+    if bytes.len() as u64 > MAX_SID_FILE_BYTES {
+        return Err(SidFileError::TooLarge);
+    }
+    let text = String::from_utf8(bytes).map_err(|_| SidFileError::NotUtf8)?;
     let sid = text.trim();
     if sid.is_empty() {
-        return None;
+        return Err(SidFileError::Empty);
     }
-    beam_sys::windows::pipe::validate_windows_sid(sid).ok()?;
-    Some(sid.to_owned())
+    beam_sys::windows::pipe::validate_windows_sid(sid).map_err(|_| SidFileError::Invalid)?;
+    Ok(sid.to_owned())
 }
 
 /// Number of unique temporary names tried before an atomic write gives up.

@@ -42,7 +42,12 @@ typedef enum {
     TRAY_STATE_STOPPING         = 6,
     TRAY_STATE_ERROR            = 7,
     TRAY_STATE_UNAVAILABLE      = 8,
-    TRAY_STATE_IDLE             = 9
+    TRAY_STATE_IDLE             = 9,
+    /* Reachable pipe refused this user: the service runs, but its IPC DACL
+     * grants only SYSTEM and Administrators because allowed-user.sid is
+     * missing, invalid, or names a different user. Distinct from an absent or
+     * stopped service. */
+    TRAY_STATE_ACCESS_DENIED    = 10
 } TrayState;
 
 /* One parsed `STATUS` (or `ERR`) reply line. */
@@ -334,6 +339,22 @@ static inline TrayState beam_ipc_derive_tray_state(const BeamIpcStatus *st)
     return TRAY_STATE_ERROR;
 }
 
+/* Win32 ERROR_ACCESS_DENIED. It is spelled out here so this header stays free
+ * of Win32 headers, and the C tests pin the value. */
+#define BEAM_IPC_ERROR_ACCESS_DENIED 5u
+
+/*
+ * Maps the Win32 error from the last failed pipe open to a tray state.
+ * Access denied means the service answered but refused this user: the pipe
+ * DACL fell back to SYSTEM + Administrators because allowed-user.sid could not
+ * be read, so the tray must not report the generic "service unavailable".
+ */
+static inline TrayState beam_ipc_unreachable_state(unsigned long open_error)
+{
+    return open_error == BEAM_IPC_ERROR_ACCESS_DENIED ? TRAY_STATE_ACCESS_DENIED
+                                                      : TRAY_STATE_UNAVAILABLE;
+}
+
 static inline bool beam_tray_can_connect(TrayState state)
 {
     return state == TRAY_STATE_DISCONNECTED || state == TRAY_STATE_ERROR;
@@ -348,7 +369,7 @@ static inline bool beam_tray_can_disconnect(TrayState state)
 
 /*
  * Writes the tooltip / menu-header text for `state`. `out_cap` 128 matches the
- * Win32 NOTIFYICONDATA `szTip` bound; the longest string is 45 characters.
+ * Win32 NOTIFYICONDATA `szTip` bound; the longest string is 55 characters.
  */
 static inline void beam_ipc_format_status_text(const BeamIpcStatus *st, TrayState state,
                                                char *out, size_t out_cap)
@@ -403,6 +424,9 @@ static inline void beam_ipc_format_status_text(const BeamIpcStatus *st, TrayStat
         break;
     case TRAY_STATE_UNAVAILABLE:
         beam_ipc_copy(out, out_cap, "beam: Service unavailable");
+        break;
+    case TRAY_STATE_ACCESS_DENIED:
+        beam_ipc_copy(out, out_cap, "beam: Access denied - reinstall to set allowed-user.sid");
         break;
     case TRAY_STATE_ERROR:
     default:

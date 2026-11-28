@@ -27,7 +27,8 @@
 #   BEAM_RELEASE_VERSION        override the workspace version
 #   BEAM_WINDOWS_TARGET         override the target triple (default x86_64-pc-windows-msvc)
 #   BEAM_RELEASE_OUT            output directory
-#   BEAM_WINDOWS_SKIP_WINTUN_PIN  set to 1 only for stub contract tests
+#   BEAM_WINDOWS_SKIP_WINTUN_PIN  set to 1 only with BEAM_STUB_CONTRACT_TESTS=1
+#   BEAM_STUB_CONTRACT_TESTS      set to 1 to allow the unpinned stub contract test run
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -76,7 +77,12 @@ sha256_file() {
 }
 
 WINTUN_SHA="$(sha256_file "$BEAM_WINDOWS_WINTUN_DLL")"
-if [ "${BEAM_WINDOWS_SKIP_WINTUN_PIN:-0}" != "1" ]; then
+if [ "${BEAM_WINDOWS_SKIP_WINTUN_PIN:-0}" = "1" ]; then
+  # The hash pin is the only integrity check on this path, so skipping it is
+  # valid only for the stub contract tests that ship a fake wintun.dll.
+  [ "${BEAM_STUB_CONTRACT_TESTS:-0}" = "1" ] ||
+    die "BEAM_WINDOWS_SKIP_WINTUN_PIN=1 requires BEAM_STUB_CONTRACT_TESTS=1 (stub contract tests only)"
+else
   [ "$WINTUN_SHA" = "$WINTUN_AMD64_SHA256" ] ||
     die "wintun.dll SHA-256 mismatch: got $WINTUN_SHA, expected $WINTUN_AMD64_SHA256"
 fi

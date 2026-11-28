@@ -415,6 +415,7 @@ static void test_menu_actions(void)
     assert(!beam_tray_can_connect(TRAY_STATE_IDLE));
     assert(!beam_tray_can_connect(TRAY_STATE_STOPPING));
     assert(!beam_tray_can_connect(TRAY_STATE_UNAVAILABLE));
+    assert(!beam_tray_can_connect(TRAY_STATE_ACCESS_DENIED));
 
     assert(!beam_tray_can_disconnect(TRAY_STATE_DISCONNECTED));
     assert(!beam_tray_can_disconnect(TRAY_STATE_ERROR));
@@ -426,6 +427,21 @@ static void test_menu_actions(void)
     assert(beam_tray_can_disconnect(TRAY_STATE_IDLE));
     assert(!beam_tray_can_disconnect(TRAY_STATE_STOPPING));
     assert(!beam_tray_can_disconnect(TRAY_STATE_UNAVAILABLE));
+    assert(!beam_tray_can_disconnect(TRAY_STATE_ACCESS_DENIED));
+}
+
+static void test_unreachable_state(void)
+{
+    /* Only an ACL refusal is separated from an absent or stopped service: the
+     * service answered with access denied because allowed-user.sid could not
+     * be read. Other errors stay "service unavailable". */
+    assert(beam_ipc_unreachable_state(BEAM_IPC_ERROR_ACCESS_DENIED) ==
+           TRAY_STATE_ACCESS_DENIED);
+    assert(beam_ipc_unreachable_state(0) == TRAY_STATE_UNAVAILABLE);
+    /* ERROR_FILE_NOT_FOUND: the pipe does not exist. */
+    assert(beam_ipc_unreachable_state(2) == TRAY_STATE_UNAVAILABLE);
+    /* ERROR_SEM_TIMEOUT: another client held the pipe for too long. */
+    assert(beam_ipc_unreachable_state(121) == TRAY_STATE_UNAVAILABLE);
 }
 
 static void test_format_status_text(void)
@@ -481,6 +497,8 @@ static void test_format_status_text(void)
     assert(strcmp(text, "beam: Error") == 0);
     beam_ipc_format_status_text(&st, TRAY_STATE_UNAVAILABLE, text, sizeof(text));
     assert(strcmp(text, "beam: Service unavailable") == 0);
+    beam_ipc_format_status_text(&st, TRAY_STATE_ACCESS_DENIED, text, sizeof(text));
+    assert(strcmp(text, "beam: Access denied - reinstall to set allowed-user.sid") == 0);
 
     /* Missing status never crashes. */
     beam_ipc_format_status_text(NULL, TRAY_STATE_CONNECTED, text, sizeof(text));
@@ -499,7 +517,7 @@ static void test_format_status_text(void)
     /* Every state stays inside the Win32 tooltip bound (127 characters). */
     {
         int state;
-        for (state = 0; state <= (int)TRAY_STATE_IDLE; ++state) {
+        for (state = 0; state <= (int)TRAY_STATE_ACCESS_DENIED; ++state) {
             beam_ipc_format_status_text(&st, (TrayState)state, text, sizeof(text));
             assert(strlen(text) > 0 && strlen(text) <= 127);
         }
@@ -606,6 +624,7 @@ int main(void)
     test_parse_command_reply();
     test_derive_tray_state();
     test_menu_actions();
+    test_unreachable_state();
     test_format_status_text();
     test_prepare_import_link();
     printf("windows-tray logic tests: OK\n");

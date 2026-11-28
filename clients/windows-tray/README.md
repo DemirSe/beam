@@ -25,7 +25,7 @@ dependency**.
 | Gray (`-`) | Disconnected / Unavailable | Tunnel is stopped, or `BeamClient` is unreachable. |
 | Amber (`...`) | Connecting / Reconnecting / WaitingNetwork / Stopping / Degraded | Tunnel is starting, recovering, waiting for network, stopping, or degraded (for example, missing bypass or dial failures). |
 | Green (`✓`) | Connected | Tunnel is up and healthy; tooltip shows live RTT. |
-| Red (`!`) | Error | Service reported a fatal or configuration error. |
+| Red (`!`) | Error / Access denied | The service reported a fatal or configuration error, or the tray user cannot open the service pipe because `allowed-user.sid` is missing, is invalid, or names a different user. Reinstall from the tray user's account to restore the file. |
 
 ## Install and uninstall (easy path)
 
@@ -45,6 +45,11 @@ required beforehand.
 To remove everything cleanly, double-click **`uninstall.cmd`** (or run
 `install.ps1 -Uninstall`; pass `-KeepConfig` to preserve
 `%ProgramData%\beam\client.toml`).
+
+Uninstall deletes the `BeamClient` service only after
+`beam-client.exe --cleanup-routes` succeeds. If route cleanup fails, uninstall
+stops with the service and the files in place. Make sure that the problem is
+resolved, then run `uninstall.cmd` again.
 
 ## Crash safety and DNS leak protection
 

@@ -106,6 +106,8 @@ static wchar_t   g_log_path[MAX_PATH * 2];
 static CRITICAL_SECTION g_lock;
 static BeamIpcStatus    g_status;
 static BOOL             g_reachable;
+/* Win32 error from the last failed pipe open; 0 when the last poll succeeded. */
+static DWORD            g_open_error;
 static char             g_queue[IPC_QUEUE_LEN][IPC_CMD_MAX];
 static int              g_queue_kind[IPC_QUEUE_LEN];
 static int              g_queue_head;
@@ -115,6 +117,9 @@ static char             g_cmd_err[256];
 static volatile LONG g_worker_stop;
 static HANDLE        g_worker_wake;
 static HANDLE        g_worker_thread;
+
+/* Last connect error, written and read only by the IPC worker thread. */
+static DWORD s_connect_error;
 
 /* Tray state is owned by the UI thread. */
 static TrayState g_tray_state = TRAY_STATE_UNAVAILABLE;
@@ -224,6 +229,10 @@ static HICON icon_for_state(TrayState state)
         icon = g_icon_amber;
         break;
     case TRAY_STATE_ERROR:
+        icon = g_icon_red;
+        break;
+    case TRAY_STATE_ACCESS_DENIED:
+        /* Action is required from an administrator, like an error state. */
         icon = g_icon_red;
         break;
     case TRAY_STATE_DISCONNECTED:
@@ -347,11 +356,13 @@ static void apply_state(TrayState state, const BeamIpcStatus *st)
         tray_balloon(st, state);
 }
 
-static void snapshot_status(BeamIpcStatus *st, BOOL *reachable)
+static void snapshot_status(BeamIpcStatus *st, BOOL *reachable, DWORD *open_error)
 {
     EnterCriticalSection(&g_lock);
     *st = g_status;
     *reachable = g_reachable;
+    if (open_error)
+        *open_error = g_open_error;
     LeaveCriticalSection(&g_lock);
 }
 
@@ -426,17 +437,24 @@ static HANDLE ipc_connect(void)
     DWORD flags = SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
     HANDLE pipe;
 
+    s_connect_error = ERROR_SUCCESS;
     pipe = CreateFileW(IPC_PIPE_NAME, GENERIC_READ | GENERIC_WRITE, 0, NULL,
                        OPEN_EXISTING, flags, NULL);
     if (pipe != INVALID_HANDLE_VALUE)
         return pipe;
-    if (GetLastError() != ERROR_PIPE_BUSY)
+    s_connect_error = GetLastError();
+    if (s_connect_error != ERROR_PIPE_BUSY)
         return INVALID_HANDLE_VALUE;
-    if (!WaitNamedPipeW(IPC_PIPE_NAME, IPC_PIPE_WAIT_MS))
+    if (!WaitNamedPipeW(IPC_PIPE_NAME, IPC_PIPE_WAIT_MS)) {
+        s_connect_error = GetLastError();
         return INVALID_HANDLE_VALUE;
+    }
 
-    return CreateFileW(IPC_PIPE_NAME, GENERIC_READ | GENERIC_WRITE, 0, NULL,
+    pipe = CreateFileW(IPC_PIPE_NAME, GENERIC_READ | GENERIC_WRITE, 0, NULL,
                        OPEN_EXISTING, flags, NULL);
+    if (pipe == INVALID_HANDLE_VALUE)
+        s_connect_error = GetLastError();
+    return pipe;
 }
 
 /*
@@ -595,6 +613,7 @@ static void poll_status(void)
 
     EnterCriticalSection(&g_lock);
     g_reachable = reachable;
+    g_open_error = reachable ? ERROR_SUCCESS : s_connect_error;
     if (reachable)
         g_status = status;
     LeaveCriticalSection(&g_lock);
@@ -705,7 +724,7 @@ static void show_menu(void)
     if (!g_window)
         return;
 
-    snapshot_status(&status, &reachable);
+    snapshot_status(&status, &reachable, NULL);
 
     menu = CreatePopupMenu();
     if (!menu)
@@ -852,11 +871,12 @@ static void on_ipc_status(void)
 {
     BeamIpcStatus status;
     BOOL reachable = FALSE;
+    DWORD open_error = ERROR_SUCCESS;
     TrayState state;
 
-    snapshot_status(&status, &reachable);
+    snapshot_status(&status, &reachable, &open_error);
     state = reachable ? beam_ipc_derive_tray_state(&status)
-                      : TRAY_STATE_UNAVAILABLE;
+                      : beam_ipc_unreachable_state(open_error);
     apply_state(state, &status);
 }
 

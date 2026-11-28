@@ -429,6 +429,7 @@ class WindowsTrayReleaseArtifactTest(unittest.TestCase):
                 "BEAM_WINDOWS_TRAY_BIN": str(self.tray_bin),
                 "BEAM_WINDOWS_WINTUN_DLL": str(self.wintun_dll),
                 "BEAM_WINDOWS_SKIP_WINTUN_PIN": "1",
+                "BEAM_STUB_CONTRACT_TESTS": "1",
                 "BEAM_RELEASE_VERSION": VERSION,
                 "BEAM_RELEASE_COMMIT": COMMIT,
                 "BEAM_WINDOWS_TARGET": WIN_TARGET,
@@ -511,6 +512,15 @@ class WindowsTrayReleaseArtifactTest(unittest.TestCase):
         )
         self.assertNotEqual(bad_wintun.returncode, 0)
         self.assertIn("wintun.dll SHA-256 mismatch", bad_wintun.stderr)
+
+        # The pin bypass is only for the stub contract tests, never a shortcut
+        # for a real release.
+        unguarded_skip = self.run_script(
+            BEAM_STUB_CONTRACT_TESTS="",
+            BEAM_RELEASE_OUT=str(self.tmp / "out-guard"),
+        )
+        self.assertNotEqual(unguarded_skip.returncode, 0)
+        self.assertIn("BEAM_STUB_CONTRACT_TESTS", unguarded_skip.stderr)
 
         for key in (
             "BEAM_WINDOWS_CLIENT_BIN",
@@ -772,6 +782,7 @@ class ReleasePublishStepTest(unittest.TestCase):
                 "BEAM_WINDOWS_TRAY_BIN": str(self.win_tray_bin),
                 "BEAM_WINDOWS_WINTUN_DLL": str(self.win_wintun_dll),
                 "BEAM_WINDOWS_SKIP_WINTUN_PIN": "1",
+                "BEAM_STUB_CONTRACT_TESTS": "1",
                 "BEAM_RELEASE_VERSION": VERSION,
                 "BEAM_RELEASE_COMMIT": COMMIT,
                 "BEAM_WINDOWS_TARGET": WIN_TARGET,

@@ -173,7 +173,23 @@ impl Agent {
             let command_tx = command_tx.clone();
             Arc::new(move |request: IpcRequest| handle_request(&shared, &command_tx, request))
         };
-        let allowed_sid = read_allowed_user_sid(&allowed_user_sid_path(data_dir));
+        let sid_path = allowed_user_sid_path(data_dir);
+        let allowed_sid = match read_allowed_user_sid(&sid_path) {
+            Ok(sid) => Some(sid),
+            Err(reason) => {
+                // Fail closed, but never silently: the tray user then sees
+                // ERROR_ACCESS_DENIED on the pipe and reports "access denied"
+                // instead of "service unavailable", while this line names the
+                // cause and the Win32 code for the operator.
+                warn!(
+                    code = reason.code(),
+                    os_code = ?reason.os_code(),
+                    path = %sid_path.display(),
+                    "allowed-user.sid is unusable; IPC pipe access is restricted to SYSTEM and Administrators"
+                );
+                None
+            }
+        };
         let ipc = run_ipc_server_thread(
             DEFAULT_PIPE_NAME.to_owned(),
             allowed_sid,

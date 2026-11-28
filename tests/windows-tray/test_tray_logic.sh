@@ -72,6 +72,20 @@ for required in (
 
 assert "sing-box.exe" not in install_ps1, "install.ps1 must not reference or launch sing-box.exe"
 
+# 5. A failed route cleanup must stop the uninstall before the service is
+#    deleted, and must not grow a force switch that skips the cleanup.
+cleanup_failure = install_ps1.index("Route cleanup failed")
+service_delete = install_ps1.index("& sc.exe delete $ServiceName")
+assert cleanup_failure < service_delete, (
+    "install.ps1 must stop the uninstall before 'sc.exe delete' "
+    "when route cleanup fails"
+)
+assert "& $installedClient --cleanup-routes | Out-Null" in install_ps1, (
+    "install.ps1 must run '--cleanup-routes' without a force flag"
+)
+for hint in ("Nothing was removed", "Retry uninstall.cmd"):
+    assert hint in install_ps1, f"install.ps1 missing fail-closed hint: {hint}"
+
 install_cmd = Path("clients/windows-tray/install.cmd").read_text(encoding="utf-8")
 assert "install.ps1" in install_cmd and "-ExecutionPolicy Bypass" in install_cmd
 
