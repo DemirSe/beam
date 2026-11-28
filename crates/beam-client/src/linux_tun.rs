@@ -343,6 +343,12 @@ impl LinuxRouteGuard {
             // systemd-resolved automatically reverts per-link DNS when the TUN closes.
             if let Some(peer_ip) = tun_dns_peer {
                 configure_resolved_link_dns(ifname, peer_ip);
+                // A ctrld drop-in is also queried by systemd-resolved alongside
+                // the per-link DNS set above, and removing it needs root, so
+                // name the file instead of leaking silently.
+                if let Some(warning) = ctrld_drop_in_warning_default(auto_route) {
+                    warn!("{warning}");
+                }
             }
         }
 
@@ -1710,6 +1716,57 @@ fn parse_exact_route_check(stdout: &str) -> RouteCheck {
     }
 }
 
+/// Resolved drop-ins that ctrld owns. `10-controld.conf` is queried by
+/// systemd-resolved alongside the per-link DNS while it exists.
+/// `10-controld.conf.beam-off` is the copy `beam-helper ctrld-off` renamed
+/// aside: systemd-resolved ignores that suffix, so it matters only for the
+/// restore path, not as a live resolver config.
+const CTRLD_LIVE_DROP_IN: &str = "10-controld.conf";
+const CTRLD_SAVED_DROP_IN: &str = "10-controld.conf.beam-off";
+/// Directory that holds the systemd-resolved drop-ins; injectable for tests.
+const RESOLVED_DROP_IN_DIR: &str = "/etc/systemd/resolved.conf.d";
+
+/// Returns a warning when `dir` holds a live or saved ctrld drop-in. The live
+/// file is also queried by systemd-resolved alongside the TUN per-link DNS; the
+/// saved file only means the host is ctrld-managed and a restore may still be
+/// pending. The sentences are stable: startup, `--check`, and the tests quote
+/// them.
+fn ctrld_drop_in_warning(dir: &Path) -> Option<String> {
+    let live = dir.join(CTRLD_LIVE_DROP_IN);
+    if live.exists() {
+        return Some(format!(
+            "ctrld DNS drop-in {} is also used by systemd-resolved while the tunnel runs; \
+             enable the ctrld-off/dns-off helper lines in deploy/beam-client.service \
+             (beam-helper runs as root outside the sandbox, so they stay opt-in)",
+            live.display()
+        ));
+    }
+    let saved = dir.join(CTRLD_SAVED_DROP_IN);
+    saved.exists().then(|| {
+        format!(
+            "saved ctrld DNS drop-in {} means ctrld DNS was moved aside; systemd-resolved ignores \
+             that suffix, but run the dns-off helper (or restore the file) if the tunnel stopped \
+             without restoring it",
+            saved.display()
+        )
+    })
+}
+
+/// [`ctrld_drop_in_warning`] gated on auto-route, shared by startup and
+/// `--check`. Only an auto-routed tunnel with DNS interception can also be
+/// queried through the drop-in.
+fn ctrld_setup_warning(auto_route: bool, dir: &Path) -> Option<String> {
+    if !auto_route {
+        return None;
+    }
+    ctrld_drop_in_warning(dir)
+}
+
+/// [`ctrld_setup_warning`] against the host drop-in directory.
+pub(crate) fn ctrld_drop_in_warning_default(auto_route: bool) -> Option<String> {
+    ctrld_setup_warning(auto_route, Path::new(RESOLVED_DROP_IN_DIR))
+}
+
 fn configure_resolved_link_dns(ifname: &str, peer_ip: Ipv4Addr) {
     let bin = if Path::new("/usr/bin/resolvectl").is_file() {
         "/usr/bin/resolvectl"
@@ -2883,5 +2940,52 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
             Some(now),
             now + DYNAMIC_BYPASS_CAP_WARN_INTERVAL
         ));
+    }
+
+    #[test]
+    fn ctrld_resolved_drop_in_warns_on_live_and_stale_copies() {
+        let dir = test_dir("ctrld-drop-in");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("ctrld drop-in dir");
+        assert!(
+            ctrld_drop_in_warning(&dir).is_none(),
+            "a directory without ctrld files must stay quiet"
+        );
+
+        assert!(
+            ctrld_setup_warning(false, &dir).is_none(),
+            "a tunnel without auto-route cannot be queried through the drop-in"
+        );
+
+        let live = dir.join("10-controld.conf");
+        std::fs::write(&live, "[Resolve]\n").expect("write live drop-in");
+        let warning = ctrld_drop_in_warning(&dir).expect("live drop-in warns");
+        assert!(warning.contains("10-controld.conf"), "{warning}");
+        assert!(
+            warning.contains("also used by systemd-resolved"),
+            "{warning}"
+        );
+        assert!(warning.contains("deploy/beam-client.service"), "{warning}");
+        assert!(
+            ctrld_setup_warning(true, &dir).is_some(),
+            "an auto-routed tunnel with a live drop-in warns"
+        );
+        assert!(
+            ctrld_setup_warning(false, &dir).is_none(),
+            "the gate wins over a live drop-in"
+        );
+
+        let _ = std::fs::remove_file(&live);
+        let stale = dir.join("10-controld.conf.beam-off");
+        std::fs::write(&stale, "[Resolve]\n").expect("write stale drop-in");
+        let warning = ctrld_drop_in_warning(&dir).expect("stale drop-in warns");
+        assert!(warning.contains("10-controld.conf.beam-off"), "{warning}");
+        assert!(warning.contains("moved aside"), "{warning}");
+        assert!(
+            !warning.contains("also used"),
+            "a saved drop-in is not live config: {warning}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

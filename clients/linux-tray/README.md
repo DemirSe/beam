@@ -59,10 +59,11 @@ Switch in this order:
 3. Install the other path.
 4. Reload systemd, then start the unit.
 
-`beam-helper` and its `99-beam.conf` handling belong to the sing-box path only.
-The native unit does not call the helper and does not write `99-beam.conf`.
-The native unit uses per-link DNS on `beamtun0` when the built-in DNS
-interceptor is enabled.
+`99-beam.conf` handling belongs to the sing-box path only. The native unit
+calls `beam-helper` only for the optional ctrld drop-in (`ctrld-off`/`dns-off`),
+whose two lines ship commented in `deploy/beam-client.service`; it never writes
+`99-beam.conf`. The native unit uses per-link DNS on `beamtun0` when the
+built-in DNS interceptor is enabled.
 
 See [`docs/CLIENT.md`](../../docs/CLIENT.md#linux-tray-and-dns-switch) for the
 sing-box DNS behaviour and recovery steps.

@@ -16,6 +16,25 @@ CLIENT_DOC = ROOT / "docs" / "CLIENT.md"
 TRAY_README = ROOT / "clients" / "linux-tray" / "README.md"
 CLIENT_CONFIG = ROOT / "config.client.example.toml"
 
+# The native client's sandbox block. The opt-in ctrld helpers must not weaken it.
+CLIENT_SANDBOX = {
+    "NoNewPrivileges": "yes",
+    "ProtectSystem": "strict",
+    "ProtectHome": "yes",
+    "PrivateTmp": "yes",
+    "ProtectKernelTunables": "yes",
+    "ProtectKernelModules": "yes",
+    "ProtectKernelLogs": "yes",
+    "ProtectControlGroups": "yes",
+    "ProtectClock": "yes",
+    "ProtectHostname": "yes",
+    "RestrictNamespaces": "yes",
+    "RestrictSUIDSGID": "yes",
+    "LockPersonality": "yes",
+    "SystemCallArchitectures": "native",
+    "MemoryDenyWriteExecute": "yes",
+}
+
 
 def unit_settings(path):
     """Parses a systemd unit file into `{(section, key): value}` (last wins)."""
@@ -169,30 +188,33 @@ class NativeClientUnitTest(unittest.TestCase):
 
     def test_sandbox_directives_are_present(self):
         unit = self.unit()
-        required = {
-            "NoNewPrivileges": "yes",
-            "ProtectSystem": "strict",
-            "ProtectHome": "yes",
-            "PrivateTmp": "yes",
-            "ProtectKernelTunables": "yes",
-            "ProtectKernelModules": "yes",
-            "ProtectKernelLogs": "yes",
-            "ProtectControlGroups": "yes",
-            "ProtectClock": "yes",
-            "ProtectHostname": "yes",
-            "RestrictNamespaces": "yes",
-            "RestrictSUIDSGID": "yes",
-            "LockPersonality": "yes",
-            "SystemCallArchitectures": "native",
-            "MemoryDenyWriteExecute": "yes",
-        }
-        for key, value in required.items():
+        for key, value in CLIENT_SANDBOX.items():
             self.assertEqual(unit[("Service", key)], value, key)
         self.assertIn("@system-service", unit[("Service", "SystemCallFilter")])
         families = unit[("Service", "RestrictAddressFamilies")].split()
         # TUN, netlink route watching, and loopback control all need a family.
         for family in ("AF_INET", "AF_INET6", "AF_UNIX", "AF_NETLINK"):
             self.assertIn(family, families)
+
+    def test_ctrld_helpers_stay_opt_in(self):
+        """The root helpers need a manual choice, so both lines stay comments."""
+        path = DEPLOY / "beam-client.service"
+        lines = [line.strip() for line in path.read_text().splitlines()]
+        self.assertIn("# ExecStartPost=+/usr/local/libexec/beam-helper ctrld-off", lines)
+        self.assertIn("# ExecStopPost=+/usr/local/libexec/beam-helper dns-off", lines)
+        for line in lines:
+            self.assertFalse(
+                line.startswith("ExecStartPost=+") or line.startswith("ExecStopPost=+"),
+                f"the ctrld helper hangs off the sandbox and must stay opt-in: {line}",
+            )
+        # Only the route cleanup may run after the service, and the sandbox that
+        # would be bypassed by an uncommented `+` line is still the same.
+        all_settings = unit_settings_all(path)
+        self.assertNotIn(("Service", "ExecStartPost"), all_settings)
+        self.assertEqual(len(all_settings[("Service", "ExecStopPost")]), 1)
+        unit = unit_settings(path)
+        for key, value in CLIENT_SANDBOX.items():
+            self.assertEqual(unit[("Service", key)], value, key)
 
     def test_config_example_parity_with_the_unit(self):
         unit = self.unit()
