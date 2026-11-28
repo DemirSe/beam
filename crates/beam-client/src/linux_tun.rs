@@ -1741,7 +1741,8 @@ const WILDCARD_DOMAIN: &str = "~.";
 ///
 /// At most [`MAX_DROP_IN_ENTRIES`] directory entries, [`MAX_DROP_IN_FILES`]
 /// `.conf` files, and [`MAX_DROP_IN_BYTES`] per file are read. Unreadable,
-/// broken, oversized, and non-UTF-8 entries are skipped without an error.
+/// non-regular, broken, oversized, and non-UTF-8 entries are skipped without
+/// an error.
 fn conflicting_resolved_drop_ins(dir: &Path) -> Vec<PathBuf> {
     let own_marked = dir.join(BEAM_OWN_MARKER).exists();
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -1765,19 +1766,7 @@ fn conflicting_resolved_drop_ins(dir: &Path) -> Vec<PathBuf> {
         let Some(text) = read_drop_in(&path) else {
             continue;
         };
-        for (key, value) in resolve_directives(&text) {
-            match (key, value.is_empty()) {
-                ("DNS", true) => dns_files.clear(),
-                ("DNS", false) => {
-                    dns_files.insert(path.clone());
-                }
-                ("Domains", true) => domain_files.clear(),
-                ("Domains", false) if has_wildcard_domain(value) => {
-                    domain_files.insert(path.clone());
-                }
-                _ => {}
-            }
-        }
+        apply_resolve_directives(&text, &path, &mut dns_files, &mut domain_files);
     }
     if dns_files.is_empty() || domain_files.is_empty() {
         return Vec::new();
@@ -1788,9 +1777,14 @@ fn conflicting_resolved_drop_ins(dir: &Path) -> Vec<PathBuf> {
     conflicts
 }
 
-/// Reads one drop-in as UTF-8, or `None` when it is unreadable, broken,
-/// oversized, or not UTF-8, so one damaged file cannot stop the scan.
+/// Reads one drop-in as UTF-8, or `None` when it is unreadable, not a regular
+/// file, broken, oversized, or not UTF-8, so one damaged entry cannot stop the
+/// scan. A FIFO or device node named `*.conf` must never block startup or
+/// `--check`.
 fn read_drop_in(path: &Path) -> Option<String> {
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
     let file = std::fs::File::open(path).ok()?;
     let mut bytes = Vec::new();
     file.take(MAX_DROP_IN_BYTES + 1)
@@ -1802,30 +1796,50 @@ fn read_drop_in(path: &Path) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-/// Returns the `DNS=` and `Domains=` values of `text`'s `[Resolve]` section in
-/// file order, with the whitespace around `=` removed. Comment lines, other
-/// sections, and other keys are ignored.
-fn resolve_directives(text: &str) -> Vec<(&str, &str)> {
-    let mut directives = Vec::new();
+/// Applies one drop-in's `[Resolve]` `DNS=` and `Domains=` values in file
+/// order, with the whitespace around `=` removed. Backslash continuations are
+/// joined first, as systemd reads them. Comment lines, other sections, and
+/// other keys are ignored.
+fn apply_resolve_directives(
+    text: &str,
+    path: &Path,
+    dns_files: &mut BTreeSet<PathBuf>,
+    domain_files: &mut BTreeSet<PathBuf>,
+) {
     let mut in_resolve = false;
-    for line in text.lines() {
-        let line = line.trim();
+    let mut logical = String::new();
+    for raw in text.lines() {
+        let line = raw.trim_end();
+        if let Some(prefix) = line.strip_suffix('\\') {
+            logical.push_str(prefix);
+            continue;
+        }
+        logical.push_str(line);
+        let line = logical.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            logical.clear();
             continue;
         }
         if line.starts_with('[') {
             in_resolve = line == "[Resolve]";
+            logical.clear();
             continue;
         }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        let key = key.trim_end();
-        if in_resolve && matches!(key, "DNS" | "Domains") {
-            directives.push((key, value.trim()));
+        if in_resolve && let Some((key, value)) = line.split_once('=') {
+            match (key.trim_end(), value.trim()) {
+                ("DNS", "") => dns_files.clear(),
+                ("DNS", _) => {
+                    dns_files.insert(path.to_path_buf());
+                }
+                ("Domains", "") => domain_files.clear(),
+                ("Domains", value) if has_wildcard_domain(value) => {
+                    domain_files.insert(path.to_path_buf());
+                }
+                _ => {}
+            }
         }
+        logical.clear();
     }
-    directives
 }
 
 /// Returns `true` when one `Domains=` token is the `~.` wildcard.
@@ -3139,6 +3153,18 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
         let warning = resolved_global_dns_warning(&late).expect("late drop-in warns");
         assert!(warning.contains("zz-after.conf"), "{warning}");
 
+        // A backslash continuation carries the wildcard into the same value.
+        let continued = resolved_case(&root, "continued");
+        std::fs::write(
+            continued.join("40-continued.conf"),
+            "[Resolve]\nDomains=example.net \\\n~.\nDNS=127.0.0.1\n",
+        )
+        .expect("write continued drop-in");
+        assert!(
+            resolved_global_dns_warning(&continued).is_some(),
+            "a continued Domains line must be joined before the wildcard check"
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -3186,10 +3212,26 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
             ),
         )
         .expect("write oversized drop-in");
+        // A device node and a FIFO must be skipped, never opened as a stream.
+        std::os::unix::fs::symlink("/dev/null", mixed.join("80-device.conf"))
+            .expect("write device symlink");
+        let fifo = mixed.join("90-fifo.conf");
+        let fifo_ok = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|status| status.success());
         let warning = resolved_global_dns_warning(&mixed).expect("linked drop-in warns");
         assert!(warning.contains("40-link.conf"), "{warning}");
-        for skipped in ["50-broken.conf", "60-binary.conf", "70-large.conf"] {
+        for skipped in [
+            "50-broken.conf",
+            "60-binary.conf",
+            "70-large.conf",
+            "80-device.conf",
+        ] {
             assert!(!warning.contains(skipped), "{skipped} in {warning}");
+        }
+        if fifo_ok {
+            assert!(!warning.contains("90-fifo.conf"), "{warning}");
         }
 
         let _ = std::fs::remove_dir_all(&root);

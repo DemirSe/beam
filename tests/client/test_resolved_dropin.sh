@@ -13,7 +13,9 @@ RESOLVED_DIR="${BEAM_RESOLVED_DIR:-/etc/systemd/resolved.conf.d}"
 SYSTEMD_DIR="${BEAM_SYSTEMD_DIR:-/etc/systemd}"
 WARNING="systemd-resolved global DNS drop-in"
 
-if [ ! -x "$BIN" ]; then
+# Always rebuild when the caller did not point at a binary, so `make verify`
+# never exercises a stale `target/debug/beam-client` from an earlier tree.
+if [ -z "${BEAM_CLIENT_BIN:-}" ]; then
     cargo build -q -p beam-client --manifest-path "$ROOT/Cargo.toml"
 fi
 if [ ! -x "$BIN" ]; then
