@@ -122,7 +122,10 @@ class BeamVpnService : VpnService() {
     /** Bumped by every connect()/disconnect()/onRevoke()/onDestroy(); stale attempts abort. */
     private val connectGeneration = AtomicLong(0L)
     /** Guarded by [stateLock]; bounded restart budget for an engine that exits on its own. */
-    private var engineRetryCount = 0
+    private val engineRetryBudget = VpnServiceDecisions.EngineRetryBudget(
+        ENGINE_RETRY_BACKOFF_MS,
+        ENGINE_RETRY_RESET_AFTER_MS,
+    )
     /** Guarded by [stateLock]; [SystemClock.elapsedRealtime] when the engine became active. */
     private var connectedSinceMs = 0L
     /** Monotonic counter ordering concurrent network-switch re-resolutions. */
@@ -279,7 +282,7 @@ class BeamVpnService : VpnService() {
                     return
                 }
                 // A user or external connect starts with a full restart budget.
-                engineRetryCount = 0
+                engineRetryBudget.reset()
             }
             myGen = connectGeneration.incrementAndGet()
             connectJob?.cancel()
@@ -472,7 +475,7 @@ class BeamVpnService : VpnService() {
 
             var staleRelease: ReleasedResources? = null
             synchronized(stateLock) {
-                if (connectGeneration.get() != myGen) {
+                if (!VpnServiceDecisions.adoptsHandle(connectGeneration.get(), myGen)) {
                     staleRelease = ReleasedResources(
                         handle = handle,
                         tun = pfd,
@@ -1003,7 +1006,7 @@ class BeamVpnService : VpnService() {
         // this teardown; callbackLock orders this against startForeground().
         if (released.stopForeground) {
             synchronized(callbackLock) {
-                if (connectGeneration.get() == released.generation) {
+                if (VpnServiceDecisions.mayStopForeground(connectGeneration.get(), released.generation)) {
                     runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
                         .onSuccess { lastNotifiedState = VpnState.DISCONNECTED }
                 }
@@ -1021,17 +1024,13 @@ class BeamVpnService : VpnService() {
             if (connectGeneration.get() != myGen || destroyed) return
             val profileId = activeProfileId ?: return
             // A tunnel that stayed up long enough earns a fresh retry budget.
-            if (connectedSinceMs != 0L &&
-                SystemClock.elapsedRealtime() - connectedSinceMs >= ENGINE_RETRY_RESET_AFTER_MS
-            ) {
-                engineRetryCount = 0
-            }
-            if (engineRetryCount >= ENGINE_RETRY_BACKOFF_MS.size) {
+            val now = SystemClock.elapsedRealtime()
+            engineRetryBudget.resetIfStable(connectedSinceMs, now)
+            val backoffMs = engineRetryBudget.nextDelayMs()
+            if (backoffMs == null) {
                 null
             } else {
-                val backoffMs = ENGINE_RETRY_BACKOFF_MS[engineRetryCount]
-                engineRetryCount += 1
-                val attempt = engineRetryCount
+                val attempt = engineRetryBudget.recordAttempt()
                 // Release the dead engine and TUN, but keep the notification up.
                 val released = detachResources(keepForeground = true)
                 updateStateLocked(VpnState.CONNECTING, "")
