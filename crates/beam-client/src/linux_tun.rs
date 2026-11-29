@@ -258,6 +258,33 @@ impl LinuxRouteGuard {
         tun_dns_peer: Option<Ipv4Addr>,
         bypass_cidrs: &[String],
     ) -> io::Result<Self> {
+        Self::setup_with_state(
+            ifname,
+            cidr,
+            mtu,
+            auto_route,
+            server_ip,
+            local_dns_ip,
+            tun_dns_peer,
+            bypass_cidrs,
+            PathBuf::from(DEFAULT_ROUTES_STATE_PATH),
+        )
+    }
+
+    /// Same as [`Self::setup`] with an explicit route-state path, so a test can
+    /// exercise a partial failure without touching the host filesystem.
+    #[allow(clippy::too_many_arguments)]
+    pub fn setup_with_state(
+        ifname: &str,
+        cidr: &str,
+        mtu: usize,
+        auto_route: bool,
+        server_ip: IpAddr,
+        local_dns_ip: Option<IpAddr>,
+        tun_dns_peer: Option<Ipv4Addr>,
+        bypass_cidrs: &[String],
+        routes_state_path: PathBuf,
+    ) -> io::Result<Self> {
         run_ip(&["addr", "replace", cidr, "dev", ifname])?;
         run_ip(&["link", "set", "dev", ifname, "mtu", &mtu.to_string(), "up"])?;
 
@@ -275,7 +302,7 @@ impl LinuxRouteGuard {
         let mut guard = Self {
             ifname: ifname.to_owned(),
             auto_route,
-            routes_state_path: PathBuf::from(DEFAULT_ROUTES_STATE_PATH),
+            routes_state_path,
             tun_v4_net: IpNet::parse_cidr(cidr),
             server_ip,
             local_dns_ip,
@@ -3323,5 +3350,62 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn partial_setup_failure_rolls_back_installed_routes() {
+        let dir = test_dir("partial-setup-rollback");
+        let log = dir.join("ip.log");
+        let state_dir = dir.join("run");
+        std::fs::create_dir_all(&state_dir).expect("state dir");
+        let state_path = state_dir.join("routes.state");
+        // Answer the IPv4 default route only, report an empty route table, and
+        // fail the second split route so `setup` returns early.
+        let _fake = FakeIp::new_in(
+            dir,
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> \"{}\"\n\
+                 case \"$1\" in -6) exit 0 ;; esac\n\
+                 case \"$*\" in\n\
+                   *\"route replace 128.0.0.0/1\"*) exit 1 ;;\n\
+                   *\"route show default\"*) printf '%s\\n' 'default via 192.168.1.1 dev eth0' ;;\n\
+                 esac\n\
+                 exit 0\n",
+                log.display(),
+            ),
+        );
+
+        let result = LinuxRouteGuard::setup_with_state(
+            "lo",
+            "172.19.0.1/30",
+            1500,
+            true,
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)),
+            None,
+            None,
+            &["198.18.0.0/15".to_owned()],
+            state_path.clone(),
+        );
+        assert!(result.is_err(), "a failed split route must fail setup");
+
+        let log = read_fake_ip_log(&_fake.log_path());
+        assert!(
+            log.contains("route del 0.0.0.0/1 dev lo"),
+            "installed split route survived: {log}"
+        );
+        assert!(
+            log.contains("route del 203.0.113.10/32"),
+            "server bypass route survived: {log}"
+        );
+        assert!(
+            log.contains("route del 198.18.0.0/15"),
+            "bypass CIDR route survived: {log}"
+        );
+        assert!(
+            !log.contains("route del 128.0.0.0/1"),
+            "removed a route that was never installed: {log}"
+        );
+        assert!(!state_path.exists(), "routes.state survived the rollback");
     }
 }
