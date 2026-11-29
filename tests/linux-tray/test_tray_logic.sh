@@ -5,12 +5,20 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TMP_BIN="$(mktemp -t beam-linux-tray-test.XXXXXX)"
-trap 'rm -f "$TMP_BIN"' EXIT
+TMP_STICKY="$(mktemp -t beam-linux-tray-sticky.XXXXXX)"
+trap 'rm -f "$TMP_BIN" "$TMP_STICKY"' EXIT
 
 CC="${CC:-cc}"
 "$CC" -std=c11 -Wall -Wextra -Werror -O2 \
     -o "$TMP_BIN" "$HERE/test_tray_logic.c"
 "$TMP_BIN"
+
+# Drives the real tray.c publish path with stubbed GTK/AppIndicator symbols and
+# a faked tunnel, so the stale-error scenario is behavioural rather than a grep.
+"$CC" -std=c11 -Wall -Wextra -Werror -O2 -ffunction-sections -fdata-sections \
+    -o "$TMP_STICKY" "$HERE/test_tray_sticky.c" \
+    -Wl,--gc-sections -Wl,--wrap=if_nametoindex
+"$TMP_STICKY"
 
 # The pure logic only helps when the tray uses it: the watched command carries
 # the intent, and the poll clears the label once the tunnel reached that state.
