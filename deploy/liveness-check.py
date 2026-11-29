@@ -28,6 +28,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import time
 import tomllib
 
 COUNTER = "/run/beam-liveness.failures"
@@ -36,12 +37,14 @@ LIMIT = 3
 # source of the probe address and the cover name.
 CONFIG = "/etc/beam/config.toml"
 
-# beam bounds every cover step: 5 s for the pre-auth ClientHello read, 5 s for
-# the cover dial, 5 s for the cover write, then 30 s of cover relay idle. A
+# beam bounds every cover step (crates/beam-core/src/tls/server.rs): 5 s for
+# the pre-auth ClientHello read, 5 s for the cover dial, 5 s for the cover
+# write, then one lifetime of COVER_MAX_LIFETIME (120 s) for the whole cover
+# relay. The relay idle timeout is inside that lifetime, not on top of it. A
 # probe deadline above that sum keeps a timeout meaning "beam itself did not
 # answer", which is the only failure that justifies a restart.
-COVER_BOUND_SECONDS = 45
-TIMEOUT = 60
+COVER_BOUND_SECONDS = 135
+TIMEOUT = 180
 
 
 def split_listen(listen: str) -> tuple[str, int]:
@@ -89,11 +92,25 @@ def probe_target() -> tuple[str, int, str] | None:
 
 
 def probe(host: str, port: int, sni: str) -> str:
-    """Finish one TLS handshake through beam, which relays it to the cover."""
+    """Finish one TLS handshake through beam, which relays it to the cover.
+
+    The connect and the handshake share one deadline, so a slow cover dial
+    cannot leave a second full timeout for the rest of the probe.
+    """
+    deadline = time.monotonic() + TIMEOUT
+
+    def remaining() -> float:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("probe deadline expired")
+        return left
+
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
-    with socket.create_connection((host, port), timeout=TIMEOUT) as sock:
+    with socket.create_connection((host, port), timeout=remaining()) as sock:
+        # The handshake runs on this socket, so this timeout is its deadline.
+        sock.settimeout(remaining())
         with ctx.wrap_socket(sock, server_hostname=sni) as tls:
             return tls.version() or "unknown"
 

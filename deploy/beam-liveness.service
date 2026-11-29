@@ -4,10 +4,10 @@ After=beam.service
 
 [Service]
 Type=oneshot
-# The probe waits up to 60 s for a handshake, and a restart of a hung beam can
-# add the 20 s TimeoutStopSec of beam.service. The systemd default of 90 s
-# leaves no margin for that case.
-TimeoutStartSec=150
+# The probe waits up to 180 s for a handshake, and a restart of a hung beam can
+# add the 20 s TimeoutStopSec of beam.service. 200 s keeps that case inside the
+# unit, and the systemd default of 90 s would kill the probe early.
+TimeoutStartSec=200
 ExecStart=/usr/local/lib/beam/liveness-check.py
 ProtectHome=yes
 PrivateTmp=yes

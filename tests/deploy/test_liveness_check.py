@@ -223,12 +223,13 @@ class LivenessCheckTest(unittest.TestCase):
     # The probe itself.
 
     def test_the_cover_bound_matches_the_server(self):
-        # beam ends a failing cover relay after the ClientHello read, the dial,
-        # the ClientHello write, and the relay idle timeout.
+        # beam bounds the whole cover relay with one lifetime, so the probe
+        # budget is the ClientHello read, the dial, the ClientHello write, and
+        # that lifetime. COVER_IDLE_TIMEOUT is inside the lifetime, not on top.
         bound = (
             rust_seconds("PREAUTH_HANDSHAKE_TIMEOUT")
             + 2 * rust_seconds("MAX_DIAL_TIMEOUT")
-            + rust_seconds("COVER_IDLE_TIMEOUT")
+            + rust_seconds("COVER_MAX_LIFETIME")
         )
         self.assertGreaterEqual(
             self.module.COVER_BOUND_SECONDS,
@@ -241,6 +242,72 @@ class LivenessCheckTest(unittest.TestCase):
             "a timeout must mean that beam did not answer, not that the cover "
             "relay is still running",
         )
+
+    def test_connect_and_handshake_share_one_deadline(self):
+        """The cover dial's cost must come out of the probe's budget.
+
+        With a timeout per stage, a slow dial and a slow handshake each get
+        the full TIMEOUT, and the probe outlives the bound it claims.
+        """
+        now = [1000.0]
+
+        def monotonic():
+            return now[0]
+
+        fake_sock = mock.MagicMock()
+        fake_sock.__enter__.return_value = fake_sock
+        fake_tls = mock.MagicMock()
+        fake_tls.version.return_value = "TLSv1.3"
+        fake_ctx = mock.MagicMock()
+        fake_ctx.wrap_socket.return_value.__enter__.return_value = fake_tls
+
+        def connect(address, timeout):
+            self.assertLessEqual(timeout, self.module.TIMEOUT)
+            # The cover dial uses all but one second of the probe budget.
+            now[0] += self.module.TIMEOUT - 1
+            return fake_sock
+
+        with mock.patch.object(
+            self.module, "time", create=True, new=mock.MagicMock(monotonic=monotonic)
+        ), mock.patch.object(
+            self.module.socket, "create_connection", side_effect=connect
+        ), mock.patch.object(
+            self.module.ssl, "create_default_context", return_value=fake_ctx
+        ):
+            self.assertEqual(self.module.probe(*TARGET), "TLSv1.3")
+
+        # The handshake inherits the one second that is left, not a new budget.
+        handshake = [call.args[0] for call in fake_sock.settimeout.call_args_list]
+        self.assertEqual(len(handshake), 1, "the handshake has no shared deadline")
+        self.assertGreater(handshake[0], 0)
+        self.assertLessEqual(handshake[0], 1.0)
+
+    def test_an_exhausted_budget_times_out_instead_of_hanging(self):
+        now = [1000.0]
+
+        def monotonic():
+            return now[0]
+
+        fake_sock = mock.MagicMock()
+        fake_sock.__enter__.return_value = fake_sock
+        fake_ctx = mock.MagicMock()
+
+        def connect(address, timeout):
+            now[0] += self.module.TIMEOUT
+            return fake_sock
+
+        with mock.patch.object(
+            self.module, "time", create=True, new=mock.MagicMock(monotonic=monotonic)
+        ), mock.patch.object(
+            self.module.socket, "create_connection", side_effect=connect
+        ), mock.patch.object(
+            self.module.ssl, "create_default_context", return_value=fake_ctx
+        ):
+            with self.assertRaises(TimeoutError):
+                self.module.probe(*TARGET)
+        # A timeout is a local fault, so the streak keeps counting.
+        self.assertFalse(self.module.is_cover_fault(TimeoutError()))
+        fake_ctx.wrap_socket.assert_not_called()
 
     def test_the_unit_allows_the_probe_and_a_hung_restart(self):
         start = seconds(unit_settings(UNIT)["Service"]["TimeoutStartSec"])
@@ -324,9 +391,11 @@ class LivenessCheckTest(unittest.TestCase):
             self.module.ssl, "create_default_context", return_value=fake_ctx
         ):
             self.assertEqual(self.module.probe(*TARGET), "TLSv1.3")
-        connect.assert_called_once_with(
-            (TARGET[0], TARGET[1]), timeout=self.module.TIMEOUT
-        )
+        address = connect.call_args.args[0]
+        timeout = connect.call_args.kwargs["timeout"]
+        self.assertEqual(address, (TARGET[0], TARGET[1]))
+        self.assertGreater(timeout, 0)
+        self.assertLessEqual(timeout, self.module.TIMEOUT)
         fake_ctx.wrap_socket.assert_called_once()
         self.assertEqual(
             fake_ctx.wrap_socket.call_args.kwargs["server_hostname"], TARGET[2]
