@@ -85,22 +85,36 @@ fn corpus() -> Corpus {
     serde_json::from_str(CORPUS).expect("config corpus")
 }
 
-/// The `const val NAME = N` pairs of a Kotlin file, in declaration order.
-fn kotlin_const_vals(source: &str) -> Vec<(String, i64)> {
-    source
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("const val "))
-        .map(|declaration| {
-            let (name, value) = declaration
-                .split_once('=')
-                .unwrap_or_else(|| panic!("unparsable const val: {declaration}"));
-            let value: i64 = value
-                .trim()
-                .parse()
-                .unwrap_or_else(|_| panic!("non-integer const val: {declaration}"));
-            (name.trim().to_owned(), value)
-        })
-        .collect()
+/// The `const val NAME = N` pairs declared by `object VpnState`, in source order.
+///
+/// Only that block is read: every other constant in the file belongs to another
+/// owner and must not affect the state contract. A declaration inside the block
+/// that is not `const val NAME = N` is ignored, so the caller's length check is
+/// what fails when a value is added.
+fn vpn_state_ordinals(source: &str) -> Vec<(String, i64)> {
+    let mut found = Vec::new();
+    let mut inside = false;
+    for line in source.lines().map(str::trim) {
+        if !inside {
+            inside = line == "object VpnState {";
+            continue;
+        }
+        if line == "}" {
+            break;
+        }
+        let Some(declaration) = line.strip_prefix("const val ") else {
+            continue;
+        };
+        let (name, value) = declaration
+            .split_once('=')
+            .unwrap_or_else(|| panic!("unparsable const val: {declaration}"));
+        let value: i64 = value
+            .trim()
+            .parse()
+            .unwrap_or_else(|_| panic!("non-integer const val: {declaration}"));
+        found.push((name.trim().to_owned(), value));
+    }
+    found
 }
 
 fn limits() -> Limits {
@@ -210,7 +224,7 @@ fn state_ordinals_match_the_kotlin_bridge() {
         ("DEGRADED", STATE_DEGRADED),
         ("DISCONNECTING", STATE_DISCONNECTING),
     ];
-    let kotlin = kotlin_const_vals(BRIDGE_KT);
+    let kotlin = vpn_state_ordinals(BRIDGE_KT);
     assert_eq!(
         kotlin.len(),
         engine.len(),
