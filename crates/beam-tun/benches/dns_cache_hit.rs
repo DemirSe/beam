@@ -9,10 +9,10 @@
 use std::hint::black_box;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use beam_tun::dns::{DnsCache, parse_dns_query};
-use beam_tun::packet::{build_ip_udp_packet, build_ip_udp_packet_patched};
+use beam_tun::packet::{PayloadPatch, build_ip_udp_packet, build_ip_udp_packet_patched};
 
 const ROUNDS: usize = 50_000;
 
@@ -124,13 +124,41 @@ fn main() {
             src.ip(),
             src.port(),
             &hit,
-            Some((0, (round as u16).to_be_bytes())),
+            PayloadPatch {
+                tx_id: Some(round as u16),
+                ..Default::default()
+            },
         )
         .expect("reply packet");
         new_bytes += black_box(pkt).len();
     }
     let new = start.elapsed();
     assert_eq!(old_bytes, new_bytes);
+
+    // Aged hit: the same cached answer read 7 s later, so the RR TTL fields are
+    // rewritten inside the packet while it is assembled.
+    let aged_at = Instant::now() + Duration::from_secs(7);
+    let start = Instant::now();
+    let mut aged_bytes = 0usize;
+    for round in 0..ROUNDS {
+        let hit = cache.get_hit(&parsed, aged_at).expect("cache hit");
+        let pkt = build_ip_udp_packet_patched(
+            dst.ip(),
+            dst.port(),
+            src.ip(),
+            src.port(),
+            &hit.wire,
+            PayloadPatch {
+                tx_id: Some(round as u16),
+                ttl_fields: &hit.ttl_fields,
+                elapsed_secs: hit.elapsed_secs,
+            },
+        )
+        .expect("reply packet");
+        aged_bytes += black_box(pkt).len();
+    }
+    let aged = start.elapsed();
+    assert_eq!(aged_bytes, new_bytes);
 
     let old_ns = old.as_secs_f64() * 1e9 / ROUNDS as f64;
     let new_ns = new.as_secs_f64() * 1e9 / ROUNDS as f64;
@@ -147,6 +175,11 @@ fn main() {
         "  saved                {:8.1} ns/hit ({:.0}%)",
         old_ns - new_ns,
         (old_ns - new_ns) / old_ns * 100.0
+    );
+    println!(
+        "  aged hit (7 s, TTL)  {:8.1} ns/hit   {:?} total",
+        aged.as_secs_f64() * 1e9 / ROUNDS as f64,
+        aged
     );
 
     // Isolate the allocation the change removes.
@@ -189,7 +222,10 @@ fn main() {
             src.ip(),
             src.port(),
             &hit,
-            Some((0, q.tx_id.to_be_bytes())),
+            PayloadPatch {
+                tx_id: Some(q.tx_id),
+                ..Default::default()
+            },
         )
         .expect("reply packet");
         fast_bytes += black_box(pkt).len();

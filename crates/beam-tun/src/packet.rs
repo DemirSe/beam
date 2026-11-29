@@ -507,21 +507,40 @@ pub fn build_ip_udp_packet(
     dst_port: u16,
     payload: &[u8],
 ) -> Option<Vec<u8>> {
-    build_ip_udp_packet_patched(src_ip, src_port, dst_ip, dst_port, payload, None)
+    build_ip_udp_packet_patched(
+        src_ip,
+        src_port,
+        dst_ip,
+        dst_port,
+        payload,
+        PayloadPatch::default(),
+    )
+}
+
+/// In-place rewrites applied to a DNS payload while its packet is assembled,
+/// so a cache hit never clones the shared wire buffer (#168).
+#[derive(Clone, Copy, Default)]
+pub struct PayloadPatch<'a> {
+    /// New 2-byte DNS `tx_id`, written at payload offset 0.
+    pub tx_id: Option<u16>,
+    /// `(payload offset, original TTL)` for every RR TTL field to age.
+    pub ttl_fields: &'a [(u32, u32)],
+    /// Whole seconds since the answer was stored, subtracted from each TTL.
+    pub elapsed_secs: u32,
 }
 
 /// Builds a UDP/IPv4 or UDP/IPv6 packet like [`build_ip_udp_packet`], but
-/// overwrites the two payload bytes at `patch.0` with `patch.1` while copying.
+/// applies `patch` to the payload while copying.
 ///
-/// The DNS interceptor uses this to rewrite the 2-byte DNS `tx_id` of a cached
-/// reply without cloning the shared wire buffer (#168).
+/// The DNS interceptor uses this to rewrite the 2-byte DNS `tx_id` and the RR
+/// TTLs of a cached reply without cloning the shared wire buffer (#168).
 pub fn build_ip_udp_packet_patched(
     src_ip: IpAddr,
     src_port: u16,
     dst_ip: IpAddr,
     dst_port: u16,
     payload: &[u8],
-    patch: Option<(usize, [u8; 2])>,
+    patch: PayloadPatch<'_>,
 ) -> Option<Vec<u8>> {
     let udp_len = UDP_HEADER_LEN.checked_add(payload.len())?;
     let udp_len_u16 = u16::try_from(udp_len).ok()?;
@@ -717,15 +736,20 @@ fn internet_checksum(data: &[u8]) -> u16 {
     fold_checksum(sum_bytes(data))
 }
 
-/// Applies an optional `(offset, bytes)` patch inside a UDP segment, returning
-/// `None` when the patch does not fit.
-fn apply_payload_patch(udp: &mut [u8], patch: Option<(usize, [u8; 2])>) -> Option<()> {
-    let Some((offset, bytes)) = patch else {
-        return Some(());
-    };
-    let start = UDP_HEADER_LEN.checked_add(offset)?;
-    let slot = udp.get_mut(start..start.checked_add(2)?)?;
-    slot.copy_from_slice(&bytes);
+/// Applies `patch` inside a UDP segment, returning `None` when a check fails.
+/// The caller runs this before the L4 checksum, so both rewrites are covered.
+fn apply_payload_patch(udp: &mut [u8], patch: PayloadPatch<'_>) -> Option<()> {
+    if let Some(tx_id) = patch.tx_id {
+        let start = UDP_HEADER_LEN;
+        let slot = udp.get_mut(start..start.checked_add(2)?)?;
+        slot.copy_from_slice(&tx_id.to_be_bytes());
+    }
+    for &(offset, original) in patch.ttl_fields {
+        let start = UDP_HEADER_LEN.checked_add(usize::try_from(offset).ok()?)?;
+        let slot = udp.get_mut(start..start.checked_add(4)?)?;
+        let remaining = original.saturating_sub(patch.elapsed_secs);
+        slot.copy_from_slice(&remaining.to_be_bytes());
+    }
     Some(())
 }
 

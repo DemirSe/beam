@@ -6,6 +6,7 @@
 //! - Caches answers in a bounded LRU TTL cache with instant `tx_id` rewriting.
 //! - Zero panics / zero `unwrap` on network input.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -29,7 +30,7 @@ use tokio::time::{Instant as TokioInstant, timeout, timeout_at};
 use tokio_rustls::TlsConnector;
 use tracing::{debug, error, info, warn};
 
-use crate::packet::build_ip_udp_packet_patched;
+use crate::packet::{PayloadPatch, build_ip_udp_packet_patched};
 use crate::ratelimit::RateLimiter;
 use crate::stack::TunTcpStream;
 use crate::stats::{DnsCounters, DnsSnapshot};
@@ -673,6 +674,62 @@ pub fn parse_dns_response_meta(wire: &[u8]) -> (Option<u32>, Vec<IpAddr>) {
     (ttl, ips)
 }
 
+/// Returns `(offset, original TTL)` for every RR TTL field in the AN, NS and AR
+/// sections of a DNS response. The EDNS0 OPT (type 41) is skipped because its
+/// TTL word holds the extended RCODE and flags, not a lifetime.
+///
+/// `None` when any bound fails, so a malformed answer is cached and served
+/// exactly as before instead of being dropped.
+pub fn response_ttl_fields(wire: &[u8]) -> Option<Arc<[(u32, u32)]>> {
+    if wire.len() < 12 || wire.len() > MAX_DOH_RESPONSE_BYTES {
+        return None;
+    }
+    let qdcount = usize::from(u16::from_be_bytes([wire[4], wire[5]])).min(MAX_RR_COUNT);
+    let ancount = usize::from(u16::from_be_bytes([wire[6], wire[7]])).min(MAX_RR_COUNT);
+    let nscount = usize::from(u16::from_be_bytes([wire[8], wire[9]])).min(MAX_RR_COUNT);
+    let arcount = usize::from(u16::from_be_bytes([wire[10], wire[11]])).min(MAX_RR_COUNT);
+
+    let mut pos = 12usize;
+    for _ in 0..qdcount {
+        let next = skip_dns_name(wire, pos)?;
+        let after_q = next.checked_add(4)?;
+        if after_q > wire.len() {
+            return None;
+        }
+        pos = after_q;
+    }
+
+    let rrs = ancount
+        .saturating_add(nscount)
+        .saturating_add(arcount)
+        .min(MAX_RR_COUNT.saturating_mul(3));
+    let mut fields: Vec<(u32, u32)> = Vec::with_capacity(rrs);
+    for _ in 0..rrs {
+        let next = skip_dns_name(wire, pos)?;
+        let rd_header_end = next.checked_add(10)?;
+        if rd_header_end > wire.len() {
+            return None;
+        }
+        let rtype = u16::from_be_bytes([wire[next], wire[next + 1]]);
+        let rdlength = usize::from(u16::from_be_bytes([wire[next + 8], wire[next + 9]]));
+        let rdata_end = rd_header_end.checked_add(rdlength)?;
+        if rdata_end > wire.len() {
+            return None;
+        }
+        if rtype != 41 {
+            let ttl = u32::from_be_bytes([
+                wire[next + 4],
+                wire[next + 5],
+                wire[next + 6],
+                wire[next + 7],
+            ]);
+            fields.push((u32::try_from(next.checked_add(4)?).ok()?, ttl));
+        }
+        pos = rdata_end;
+    }
+    Some(Arc::from(fields.as_slice()))
+}
+
 /// Builds a minimal RFC 1035 `SERVFAIL` reply matching `query_wire`'s `tx_id`
 /// and question section.
 pub fn build_servfail_response(query_wire: &[u8]) -> Option<Vec<u8>> {
@@ -688,13 +745,17 @@ fn build_servfail_response_bounded(query_wire: &[u8], max_len: usize) -> Option<
     if question_end > query_wire.len() {
         return None;
     }
-    build_empty_dns_response(query_wire, question_end, 2)
+    build_empty_dns_response(query_wire, question_end, 2, max_len)
 }
 
 /// Builds a minimal `NOERROR` (0 answers) response matching `query_wire`'s
 /// `tx_id` and question (used to suppress `AAAA` records in `ipv4_only` mode).
 pub fn build_empty_noerror_response(query_wire: &[u8]) -> Option<Vec<u8>> {
-    if query_wire.len() < 12 {
+    build_empty_noerror_response_bounded(query_wire, MAX_DNS_QUERY_BYTES)
+}
+
+fn build_empty_noerror_response_bounded(query_wire: &[u8], max_len: usize) -> Option<Vec<u8>> {
+    if query_wire.len() < 12 || query_wire.len() > max_len {
         return None;
     }
     let (_, next_offset) = parse_dns_name(query_wire, 12)?;
@@ -702,18 +763,22 @@ pub fn build_empty_noerror_response(query_wire: &[u8]) -> Option<Vec<u8>> {
     if question_end > query_wire.len() {
         return None;
     }
-    build_empty_dns_response(query_wire, question_end, 0)
+    build_empty_dns_response(query_wire, question_end, 0, max_len)
 }
 
 /// Builds a minimal RFC 1035 `NOERROR` response with `TC=1` (truncated)
 /// matching `query_wire`'s `tx_id`, question section, and optional EDNS0 OPT
 /// record so local UDP stubs fall back cleanly to TCP.
 pub fn build_truncated_response(query_wire: &[u8]) -> Option<Vec<u8>> {
-    build_truncated_response_with_rcode(query_wire, 0)
+    build_truncated_response_with_rcode(query_wire, 0, MAX_DNS_QUERY_BYTES)
 }
 
-fn build_truncated_response_with_rcode(query_wire: &[u8], rcode: u8) -> Option<Vec<u8>> {
-    if query_wire.len() < 12 || query_wire.len() > MAX_DNS_QUERY_BYTES {
+fn build_truncated_response_with_rcode(
+    query_wire: &[u8],
+    rcode: u8,
+    max_len: usize,
+) -> Option<Vec<u8>> {
+    if query_wire.len() < 12 || query_wire.len() > max_len {
         return None;
     }
     let (_, q_end) = parse_dns_name(query_wire, 12)?;
@@ -721,7 +786,7 @@ fn build_truncated_response_with_rcode(query_wire: &[u8], rcode: u8) -> Option<V
     if question_end > query_wire.len() {
         return None;
     }
-    build_synthetic_dns_response(query_wire, question_end, rcode, true)
+    build_synthetic_dns_response(query_wire, question_end, rcode, true, max_len)
 }
 
 /// Returns the client's advertised RFC 6891 EDNS0 UDP payload size (clamped to
@@ -739,6 +804,18 @@ fn query_edns0(query_wire: &[u8]) -> Option<(usize, bool)> {
 }
 
 fn query_edns0_bounded(query_wire: &[u8], max_len: usize) -> Option<(usize, bool)> {
+    let next = edns0_opt_offset(query_wire, max_len)?;
+    let class = query_wire.get(next + 2..next + 4)?;
+    let advertised = usize::from(u16::from_be_bytes([class[0], class[1]]));
+    // RFC 3225: DO is the top bit of the OPT TTL flags word.
+    let dnssec_ok = *query_wire.get(next + 6)? & 0x80 != 0;
+    Some((advertised.max(CLASSIC_UDP_DNS_RESPONSE_BYTES), dnssec_ok))
+}
+
+/// Returns the offset of the fixed part of the first EDNS0 `OPT` (type 41)
+/// pseudo-RR in `query_wire`'s Additional section, or `None` when there is none
+/// or any bound fails. Strictly bounded and never panics.
+fn edns0_opt_offset(query_wire: &[u8], max_len: usize) -> Option<usize> {
     if query_wire.len() < 12 || query_wire.len() > max_len {
         return None;
     }
@@ -786,13 +863,7 @@ fn query_edns0_bounded(query_wire: &[u8], max_len: usize) -> Option<(usize, bool
         }
         let rtype = u16::from_be_bytes([query_wire[next], query_wire[next + 1]]);
         if rtype == 41 {
-            let advertised = usize::from(u16::from_be_bytes([
-                query_wire[next + 2],
-                query_wire[next + 3],
-            ]));
-            // RFC 3225: DO is the top bit of the OPT TTL flags word.
-            let dnssec_ok = query_wire[next + 6] & 0x80 != 0;
-            return Some((advertised.max(CLASSIC_UDP_DNS_RESPONSE_BYTES), dnssec_ok));
+            return Some(next);
         }
         let rdlength = usize::from(u16::from_be_bytes([
             query_wire[next + 8],
@@ -808,10 +879,32 @@ fn query_edns0_bounded(query_wire: &[u8], max_len: usize) -> Option<(usize, bool
     None
 }
 
+/// Returns `query` with the EDNS0 advertised UDP payload clamped to
+/// [`MAX_LOCAL_UDP_RECV_BYTES`], the buffer that receives the local upstream's
+/// answer, so a client cannot ask for a datagram this socket cannot hold.
+/// Every other byte is preserved; no OPT, a smaller advertisement, or a
+/// malformed option leaves the query borrowed and unchanged.
+pub fn clamped_local_query(query: &[u8]) -> Cow<'_, [u8]> {
+    let Some(next) = edns0_opt_offset(query, MAX_DNS_QUERY_BYTES) else {
+        return Cow::Borrowed(query);
+    };
+    let Some(class) = query.get(next + 2..next + 4) else {
+        return Cow::Borrowed(query);
+    };
+    let advertised = usize::from(u16::from_be_bytes([class[0], class[1]]));
+    if advertised <= MAX_LOCAL_UDP_RECV_BYTES {
+        return Cow::Borrowed(query);
+    }
+    let mut clamped = query.to_vec();
+    let clamp = u16::try_from(MAX_LOCAL_UDP_RECV_BYTES).unwrap_or(u16::MAX);
+    clamped[next + 2..next + 4].copy_from_slice(&clamp.to_be_bytes());
+    Cow::Owned(clamped)
+}
+
 /// Returns `true` if `query_wire` carries an RFC 6891 EDNS0 `OPT` (type 41)
-/// pseudo-RR in its Additional section.
-fn query_has_edns0_opt(query_wire: &[u8]) -> bool {
-    query_edns0_udp_payload_size(query_wire).is_some()
+/// pseudo-RR in its Additional section, within `max_len` bytes.
+fn query_has_edns0_opt_bounded(query_wire: &[u8], max_len: usize) -> bool {
+    query_edns0_bounded(query_wire, max_len).is_some()
 }
 
 /// Computes the safe UDP DNS reply size limit for `query_wire`, respecting the
@@ -832,11 +925,16 @@ fn fit_response_for_udp(query_wire: &[u8], resp: Vec<u8>) -> Option<Vec<u8>> {
         return Some(resp);
     }
     let rcode = resp.get(3).map_or(0, |b| b & 0x0f);
-    build_truncated_response_with_rcode(query_wire, rcode)
+    build_truncated_response_with_rcode(query_wire, rcode, MAX_DNS_QUERY_BYTES)
 }
 
-fn build_empty_dns_response(query_wire: &[u8], question_end: usize, rcode: u8) -> Option<Vec<u8>> {
-    build_synthetic_dns_response(query_wire, question_end, rcode, false)
+fn build_empty_dns_response(
+    query_wire: &[u8],
+    question_end: usize,
+    rcode: u8,
+    max_len: usize,
+) -> Option<Vec<u8>> {
+    build_synthetic_dns_response(query_wire, question_end, rcode, false, max_len)
 }
 
 fn build_synthetic_dns_response(
@@ -844,8 +942,9 @@ fn build_synthetic_dns_response(
     question_end: usize,
     rcode: u8,
     truncated: bool,
+    max_len: usize,
 ) -> Option<Vec<u8>> {
-    let has_opt = query_has_edns0_opt(query_wire);
+    let has_opt = query_has_edns0_opt_bounded(query_wire, max_len);
     let mut resp = Vec::with_capacity(question_end + if has_opt { EDNS0_OPT_RR.len() } else { 0 });
     resp.extend_from_slice(&query_wire[..2]); // tx_id
     let rd = query_wire[2] & 0x01;
@@ -902,12 +1001,27 @@ impl CacheRest {
 }
 
 struct CacheEntry {
-    /// Shared wire response; the `tx_id` is patched at reply time so a cache
-    /// hit never clones the whole DNS message (#168).
+    /// Shared wire response; the `tx_id` and the RR TTLs are patched at reply
+    /// time so a cache hit never clones the whole DNS message (#168).
     wire: Arc<[u8]>,
+    /// `(offset, original TTL)` of every RR TTL field that must age on a hit.
+    ttl_fields: Arc<[(u32, u32)]>,
+    /// When the answer was stored, so a hit serves `original - elapsed`.
+    inserted_at: Instant,
     expires_at: Instant,
     last_used: u64,
     is_local: bool,
+}
+
+/// One cache hit: the shared answer, its ageable TTL fields, and the whole
+/// seconds since it was stored.
+pub struct CacheHit {
+    /// Shared wire answer; it still carries the responder's `tx_id`.
+    pub wire: Arc<[u8]>,
+    /// `(offset, original TTL)` of every RR TTL field that must age.
+    pub ttl_fields: Arc<[(u32, u32)]>,
+    /// Whole seconds since the answer was stored.
+    pub elapsed_secs: u32,
 }
 
 /// Bounded LRU + TTL DNS response cache.
@@ -949,6 +1063,12 @@ impl DnsCache {
     /// The returned buffer still carries the original responder's `tx_id`; the
     /// caller patches bytes `0..2` when it builds the reply packet.
     pub fn get(&mut self, query: &DnsQuery, now: Instant) -> Option<Arc<[u8]>> {
+        self.get_hit(query, now).map(|hit| hit.wire)
+    }
+
+    /// Looks up a cached response together with its age, so the caller can serve
+    /// the remaining TTLs without mutating the shared buffer.
+    pub fn get_hit(&mut self, query: &DnsQuery, now: Instant) -> Option<CacheHit> {
         if self.max_entries == 0 {
             return None;
         }
@@ -970,7 +1090,12 @@ impl DnsCache {
         }
         self.seq = self.seq.wrapping_add(1);
         entry.last_used = self.seq;
-        Some(Arc::clone(&entry.wire))
+        Some(CacheHit {
+            wire: Arc::clone(&entry.wire),
+            ttl_fields: Arc::clone(&entry.ttl_fields),
+            elapsed_secs: u32::try_from(now.saturating_duration_since(entry.inserted_at).as_secs())
+                .unwrap_or(u32::MAX),
+        })
     }
 
     /// Inserts a DNS response with `ttl_secs`, evicting expired or LRU entries
@@ -1023,7 +1148,9 @@ impl DnsCache {
         }
         self.seq = self.seq.wrapping_add(1);
         let entry = CacheEntry {
+            ttl_fields: response_ttl_fields(&wire).unwrap_or_else(|| Arc::from(Vec::new())),
             wire,
+            inserted_at: now,
             expires_at: now + Duration::from_secs(u64::from(ttl_secs)),
             last_used: self.seq,
             is_local,
@@ -1478,7 +1605,7 @@ impl DnsReplySink {
         &mut self,
         wire: &[u8],
         reply: &[u8],
-        tx_id: Option<u16>,
+        patch: PayloadPatch<'_>,
         fit_for_udp: bool,
         counters: &DnsCounters,
     ) {
@@ -1486,17 +1613,21 @@ impl DnsReplySink {
             Self::Udp { src, dst, tun_tx } => {
                 if fit_for_udp {
                     if let Some(reply) = fit_response_for_udp(wire, reply.to_vec()) {
-                        send_udp_reply(tun_tx, counters, *src, *dst, &reply, None);
+                        send_udp_reply(
+                            tun_tx,
+                            counters,
+                            *src,
+                            *dst,
+                            &reply,
+                            PayloadPatch::default(),
+                        );
                     }
                 } else {
-                    send_udp_reply(tun_tx, counters, *src, *dst, reply, tx_id);
+                    send_udp_reply(tun_tx, counters, *src, *dst, reply, patch);
                 }
             }
             Self::Tcp(sender) => {
-                let reply = match tx_id {
-                    Some(id) => patch_tx_id(reply, id),
-                    None => reply.to_vec(),
-                };
+                let reply = patch_reply(reply, patch);
                 if let Some(sender) = sender.take() {
                     let _ = sender.send(reply);
                 }
@@ -1793,7 +1924,7 @@ impl DnsInterceptor {
                 );
             }
             if let Some(sf) = build_servfail_response_bounded(wire, max_query_bytes) {
-                target.send(wire, &sf, None, false, &self.counters);
+                target.send(wire, &sf, PayloadPatch::default(), false, &self.counters);
             }
             return;
         }
@@ -1813,7 +1944,7 @@ impl DnsInterceptor {
                 );
             }
             if let Some(sf) = build_servfail_response_bounded(wire, max_query_bytes) {
-                target.send(wire, &sf, None, false, &self.counters);
+                target.send(wire, &sf, PayloadPatch::default(), false, &self.counters);
             }
             return;
         }
@@ -1822,16 +1953,17 @@ impl DnsInterceptor {
         // queries with an empty `NOERROR` response so IPv4-only upstream
         // servers never cause dual-stack apps to stall or fail on IPv6.
         if self.dns_config.ipv4_only && !use_local && query.qtype == 28 {
-            if let Some(empty) = build_empty_noerror_response(wire) {
-                target.send(wire, &empty, None, false, &self.counters);
+            if let Some(empty) = build_empty_noerror_response_bounded(wire, max_query_bytes) {
+                target.send(wire, &empty, PayloadPatch::default(), false, &self.counters);
             }
             return;
         }
 
         // Fast path: synchronous cache hit (0 ms latency). The hit shares the
-        // cached wire buffer and patches only the 2-byte `tx_id` (#168).
+        // cached wire buffer and patches only the `tx_id` and the RR TTLs
+        // (#168), so a stale answer never keeps its original lifetime.
         let cached = match self.cache.lock() {
-            Ok(mut cache) => cache.get(&query, Instant::now()),
+            Ok(mut cache) => cache.get_hit(&query, Instant::now()),
             Err(_) => {
                 log_pool_poisoned("dns_cache");
                 None
@@ -1843,8 +1975,18 @@ impl DnsInterceptor {
             // spawn) is best-effort bypass bookkeeping that must not delay
             // the already-cached answer. It reads only `cached`/`query`, so
             // running it after the send is semantically identical.
-            let fits_udp = cached.len() <= udp_dns_response_limit(wire);
-            target.send(wire, &cached, Some(query.tx_id), !fits_udp, &self.counters);
+            let fits_udp = cached.wire.len() <= udp_dns_response_limit(wire);
+            target.send(
+                wire,
+                &cached.wire,
+                PayloadPatch {
+                    tx_id: Some(query.tx_id),
+                    ttl_fields: &cached.ttl_fields,
+                    elapsed_secs: cached.elapsed_secs,
+                },
+                !fits_udp,
+                &self.counters,
+            );
             // Re-fire `on_bypass_ips` on bypass-domain cache hits so a
             // previously failed route install (e.g. no gateway at first
             // lookup) recovers without waiting for TTL expiry. The spawn
@@ -1865,7 +2007,7 @@ impl DnsInterceptor {
                 && let Some(cb) = self.dns_config.on_bypass_ips.clone()
             {
                 // Parse the cached reply only once a re-fire can actually run.
-                let (_, refire_ips) = parse_dns_response_meta(&cached);
+                let (_, refire_ips) = parse_dns_response_meta(&cached.wire);
                 if !refire_ips.is_empty() {
                     let qname = query.qname.clone();
                     tokio::spawn(async move {
@@ -1911,7 +2053,7 @@ impl DnsInterceptor {
                 );
             }
             if let Some(sf) = build_servfail_response_bounded(wire, max_query_bytes) {
-                target.send(wire, &sf, None, false, &self.counters);
+                target.send(wire, &sf, PayloadPatch::default(), false, &self.counters);
             }
             return;
         };
@@ -2007,7 +2149,13 @@ impl DnsInterceptor {
                         if let Some(resp) =
                             build_servfail_response_bounded(&wire_owned, max_query_bytes)
                         {
-                            target.send(&wire_owned, &resp, None, false, &counters);
+                            target.send(
+                                &wire_owned,
+                                &resp,
+                                PayloadPatch::default(),
+                                false,
+                                &counters,
+                            );
                         }
                         return;
                     };
@@ -2125,24 +2273,40 @@ impl DnsInterceptor {
             };
 
             if let Some(resp) = reply_wire {
-                target.send(&wire_owned, &resp, None, true, &counters);
+                target.send(&wire_owned, &resp, PayloadPatch::default(), true, &counters);
             }
         });
     }
 }
 
-/// Copies `wire` and overwrites its 2-byte `tx_id`.
-fn patch_tx_id(wire: &[u8], tx_id: u16) -> Vec<u8> {
+/// Copies `wire` and applies `patch` to the copy, so a cache hit never mutates
+/// the shared cached buffer.
+fn patch_reply(wire: &[u8], patch: PayloadPatch<'_>) -> Vec<u8> {
     let mut out = wire.to_vec();
-    if out.len() >= 2 {
+    if let Some(tx_id) = patch.tx_id
+        && out.len() >= 2
+    {
         out[0..2].copy_from_slice(&tx_id.to_be_bytes());
+    }
+    for &(offset, original) in patch.ttl_fields {
+        let Ok(offset) = usize::try_from(offset) else {
+            continue;
+        };
+        let Some(end) = offset.checked_add(4) else {
+            continue;
+        };
+        let Some(slot) = out.get_mut(offset..end) else {
+            continue;
+        };
+        let remaining = original.saturating_sub(patch.elapsed_secs);
+        slot.copy_from_slice(&remaining.to_be_bytes());
     }
     out
 }
 
 /// Builds and queues one synthesized UDP/53 reply, counting `tun_tx` drops.
 ///
-/// `tx_id` rewrites the first two payload bytes while the packet is assembled,
+/// `patch` rewrites the `tx_id` and the RR TTLs while the packet is assembled,
 /// so a cache hit never clones its shared wire buffer.
 fn send_udp_reply(
     tun_tx: &mpsc::Sender<Vec<u8>>,
@@ -2150,9 +2314,8 @@ fn send_udp_reply(
     src: SocketAddr,
     dst: SocketAddr,
     payload: &[u8],
-    tx_id: Option<u16>,
+    patch: PayloadPatch<'_>,
 ) {
-    let patch = tx_id.map(|id| (0usize, id.to_be_bytes()));
     let pkt =
         build_ip_udp_packet_patched(dst.ip(), dst.port(), src.ip(), src.port(), payload, patch);
     match pkt {
@@ -2242,7 +2405,11 @@ async fn exchange_local_udp(
     query_timeout: Duration,
 ) -> io::Result<(Vec<u8>, bool)> {
     let deadline = TokioInstant::now() + query_timeout;
-    timeout_at(deadline, sock.send(query))
+    // A local upstream that honors the client's advertised payload size can
+    // otherwise answer above `MAX_LOCAL_UDP_RECV_BYTES`, and `recv` would keep
+    // the prefix and drop the tail.
+    let query = clamped_local_query(query);
+    timeout_at(deadline, sock.send(&query))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "local DNS send timed out"))??;
     let mut buf = vec![0u8; MAX_LOCAL_UDP_RECV_BYTES];
@@ -4949,7 +5116,14 @@ mod tests {
         let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
 
         // Larger than a UDP datagram can carry: building the packet returns None.
-        send_udp_reply(&tun_tx, &counters, src, dst, &vec![0u8; 70_000], None);
+        send_udp_reply(
+            &tun_tx,
+            &counters,
+            src,
+            dst,
+            &vec![0u8; 70_000],
+            PayloadPatch::default(),
+        );
 
         assert_eq!(counters.tun_tx_dropped.get(), 1);
         assert!(tun_rx.try_recv().is_err());
@@ -4970,7 +5144,7 @@ mod tests {
         let mut q_edns = build_query(0x1234, "example.com", 28);
         q_edns[11] = 1; // ARCOUNT=1
         q_edns.extend_from_slice(&EDNS0_OPT_RR);
-        assert!(query_has_edns0_opt(&q_edns));
+        assert!(query_has_edns0_opt_bounded(&q_edns, MAX_DNS_QUERY_BYTES));
 
         let resp_edns = build_empty_noerror_response(&q_edns).expect("noerror edns0");
         assert_eq!(u16::from_be_bytes([resp_edns[10], resp_edns[11]]), 1);
@@ -4985,7 +5159,7 @@ mod tests {
         let mut q_trunc = build_query(0x5678, "example.com", 28);
         q_trunc[11] = 1;
         q_trunc.extend_from_slice(&[0x00, 0x00, 0x29]); // truncated OPT
-        assert!(!query_has_edns0_opt(&q_trunc));
+        assert!(!query_has_edns0_opt_bounded(&q_trunc, MAX_DNS_QUERY_BYTES));
     }
 
     #[tokio::test]
@@ -6096,6 +6270,384 @@ mod tests {
                 .windows(b"/secret-path-abc123".len())
                 .any(|w| w == b"/secret-path-abc123"),
             "the raw bytes must still hold the path for the request itself"
+        );
+    }
+
+    /// Appends one RR owned by the question name at offset 12 and returns the
+    /// byte offset of its TTL field.
+    fn push_rr(out: &mut Vec<u8>, rtype: u16, ttl: u32, rdata: &[u8]) -> usize {
+        out.extend_from_slice(&[0xc0, 0x0c]);
+        out.extend_from_slice(&rtype.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        let ttl_offset = out.len();
+        out.extend_from_slice(&ttl.to_be_bytes());
+        let rdlength = u16::try_from(rdata.len()).expect("test rdata fits");
+        out.extend_from_slice(&rdlength.to_be_bytes());
+        out.extend_from_slice(rdata);
+        ttl_offset
+    }
+
+    /// Builds a `len`-byte query whose Additional section holds one EDNS0 OPT
+    /// that advertises 1232 bytes and pads with a PADDING option.
+    fn build_padded_edns0_query(tx_id: u16, qtype: u16, len: usize) -> Vec<u8> {
+        let mut q = build_query(tx_id, "huge.example", qtype);
+        q[10..12].copy_from_slice(&1u16.to_be_bytes()); // ARCOUNT=1
+        let rdata_len = len
+            .checked_sub(q.len() + EDNS0_OPT_RR.len())
+            .expect("room for OPT");
+        assert!(rdata_len >= 4, "at least one option header must fit");
+        q.push(0); // root owner
+        q.extend_from_slice(&41u16.to_be_bytes()); // OPT
+        q.extend_from_slice(&[0x04, 0xd0]); // advertised UDP payload 1232
+        q.extend_from_slice(&[0x00, 0x00, 0x80, 0x00]); // TTL: DO set
+        let rdlength = u16::try_from(rdata_len).expect("rdata fits");
+        q.extend_from_slice(&rdlength.to_be_bytes());
+        q.push(0x00);
+        q.push(0x0c); // PADDING option
+        let pad_len = u16::try_from(rdata_len - 4).expect("padding fits");
+        q.extend_from_slice(&pad_len.to_be_bytes());
+        q.resize(len, 0);
+        assert_eq!(q.len(), len);
+        q
+    }
+
+    fn test_ipv4_only_interceptor() -> (DnsInterceptor, mpsc::Receiver<Vec<u8>>) {
+        let (tun_tx, tun_rx) = mpsc::channel(8);
+        let dummy_reality = beam_core::reality::RealityClientConfig::new(
+            [1u8; 32],
+            "0123456789abcdef",
+            "whatsapp.net",
+        )
+        .expect("reality");
+        let client_cfg = BeamClientConfig::new(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 1),
+            dummy_reality,
+            [2u8; 16],
+        );
+        let mut dns_cfg = DnsConfig::new(
+            DnsUpstream::PlainTcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53)),
+            None,
+        );
+        dns_cfg.query_timeout = Duration::from_millis(300);
+        dns_cfg.ipv4_only = true;
+        (DnsInterceptor::new(client_cfg, dns_cfg, tun_tx), tun_rx)
+    }
+
+    /// Returns `true` when the IPv4 header and the UDP checksum of `pkt`
+    /// validate, so a rewritten TTL is covered by the checksum the stub checks.
+    fn udp4_checksum_ok(pkt: &[u8]) -> bool {
+        const IP_HEADER: usize = 20;
+        const UDP_HEADER: usize = 8;
+        if pkt.len() < IP_HEADER + UDP_HEADER {
+            return false;
+        }
+        let udp_len = usize::from(u16::from_be_bytes([pkt[IP_HEADER + 4], pkt[IP_HEADER + 5]]));
+        let Some(udp) = pkt.get(IP_HEADER..IP_HEADER.saturating_add(udp_len)) else {
+            return false;
+        };
+        let pseudo = sum_words(&pkt[12..20]) + u64::from(17u8) + udp_len as u64;
+        fold_checksum(sum_words(&pkt[..IP_HEADER])) == 0
+            && fold_checksum(pseudo + sum_words(udp)) == 0
+    }
+
+    fn sum_words(data: &[u8]) -> u64 {
+        let (pairs, odd) = data.as_chunks::<2>();
+        let mut sum = pairs
+            .iter()
+            .map(|pair| u64::from(u16::from_be_bytes(*pair)))
+            .sum::<u64>();
+        if let Some(&byte) = odd.first() {
+            sum += u64::from(byte) << 8;
+        }
+        sum
+    }
+
+    fn fold_checksum(mut sum: u64) -> u16 {
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    #[tokio::test]
+    async fn cached_answer_serves_the_remaining_ttl() {
+        let (interceptor, mut tun_rx) = test_interceptor(None);
+        let query = build_query(0x2323, "ttl.example", 1);
+
+        // AN A 300, NS 200, AR A 100, AR OPT (its TTL word is flags, not a TTL).
+        let mut resp = query.clone();
+        resp[2] = 0x81; // QR=1, RD=1
+        resp[3] = 0x80; // RA=1, NOERROR
+        resp[6..8].copy_from_slice(&1u16.to_be_bytes()); // ANCOUNT=1
+        resp[8..10].copy_from_slice(&1u16.to_be_bytes()); // NSCOUNT=1
+        resp[10..12].copy_from_slice(&2u16.to_be_bytes()); // ARCOUNT=2
+        let an_ttl = push_rr(&mut resp, 1, 300, &[203, 0, 113, 7]);
+        let ns_ttl = push_rr(&mut resp, 2, 200, &[3, b'n', b's', b'1', 0]);
+        let ar_ttl = push_rr(&mut resp, 1, 100, &[198, 51, 100, 1]);
+        let opt_off = resp.len();
+        resp.extend_from_slice(&EDNS0_OPT_RR);
+
+        // Seed the cache as if the answer had been stored 7 s ago.
+        let parsed = parse_dns_query(&query).expect("query");
+        interceptor.cache.lock().expect("cache lock").insert(
+            &parsed,
+            Arc::from(resp.as_slice()),
+            300,
+            false,
+            Instant::now() - Duration::from_secs(7),
+        );
+
+        let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_000);
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
+        interceptor.handle_query(src, dst, &query);
+        let pkt = tun_rx
+            .try_recv()
+            .expect("a cache hit answers synchronously");
+        let payload = crate::packet::parse_udp(crate::packet::parse_ip(&pkt).expect("ip").payload)
+            .expect("udp")
+            .payload;
+        assert_eq!(
+            u16::from_be_bytes([payload[0], payload[1]]),
+            0x2323,
+            "the served answer must carry the client tx_id"
+        );
+        for (offset, original, remaining) in [
+            (an_ttl, 300u32, 293u32),
+            (ns_ttl, 200, 193),
+            (ar_ttl, 100, 93),
+        ] {
+            assert_eq!(
+                u32::from_be_bytes(payload[offset..offset + 4].try_into().expect("4 bytes")),
+                remaining,
+                "a 7 s old cached RR (original {original} s) must serve its remaining TTL"
+            );
+        }
+        assert_eq!(
+            &payload[opt_off..],
+            &resp[opt_off..],
+            "the OPT class, flags and options must never be aged"
+        );
+        assert_eq!(
+            payload.len(),
+            resp.len(),
+            "a TTL rewrite must not resize it"
+        );
+        assert!(
+            udp4_checksum_ok(&pkt),
+            "the rewritten TTLs must be covered by the packet checksums"
+        );
+        let mut corrupt = pkt.clone();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0xff;
+        assert!(
+            !udp4_checksum_ok(&corrupt),
+            "the checksum check must reject a changed payload"
+        );
+
+        // The extractor skips the OPT TTL word and fails safe on a bad tail.
+        let fields = response_ttl_fields(&resp).expect("well-formed response");
+        assert_eq!(fields.len(), 3, "AN, NS and AR non-OPT TTLs only");
+        assert_eq!(
+            fields[0],
+            (u32::try_from(an_ttl).expect("offset fits u32"), 300)
+        );
+        assert!(
+            fields
+                .iter()
+                .all(|&(offset, _)| offset as usize != opt_off + 4),
+            "the OPT TTL word holds flags, never a lifetime"
+        );
+        let mut cut = resp.clone();
+        cut.truncate(resp.len() - 3);
+        assert!(
+            response_ttl_fields(&cut).is_none(),
+            "an unparsable RR tail disables aging instead of dropping the answer"
+        );
+        assert!(response_ttl_fields(&[]).is_none());
+        assert!(response_ttl_fields(&resp[..11]).is_none());
+
+        // A hit at insert time still serves the cached bytes unchanged.
+        let query2 = build_query(0x2424, "now.example", 1);
+        let resp2 = build_a_response(&query2, Ipv4Addr::new(203, 0, 113, 8), 240);
+        let parsed2 = parse_dns_query(&query2).expect("query");
+        interceptor.cache.lock().expect("cache lock").insert(
+            &parsed2,
+            Arc::from(resp2.as_slice()),
+            240,
+            false,
+            Instant::now(),
+        );
+        interceptor.handle_query(src, dst, &query2);
+        let pkt2 = tun_rx
+            .try_recv()
+            .expect("a cache hit answers synchronously");
+        let payload2 =
+            crate::packet::parse_udp(crate::packet::parse_ip(&pkt2).expect("ip").payload)
+                .expect("udp")
+                .payload;
+        assert_eq!(
+            u16::from_be_bytes([payload2[0], payload2[1]]),
+            0x2424,
+            "the served answer must carry the client tx_id"
+        );
+        assert_eq!(
+            &payload2[2..],
+            &resp2[2..],
+            "a hit at insert time must serve the cached bytes unchanged"
+        );
+        assert!(udp4_checksum_ok(&pkt2), "checksums must still validate");
+    }
+
+    #[tokio::test]
+    async fn tcp_synthetic_answers_keep_the_client_opt_above_the_udp_limit() {
+        let query = build_padded_edns0_query(0x4343, 28, 2048);
+        let opt_len = EDNS0_OPT_RR.len();
+
+        // SERVFAIL for a >1232-byte TCP query keeps the client's OPT record.
+        let servfail =
+            build_servfail_response_bounded(&query, MAX_DOH_RESPONSE_BYTES).expect("servfail");
+        assert_eq!(
+            u16::from_be_bytes([servfail[10], servfail[11]]),
+            1,
+            "a synthetic TCP answer to a >1232-byte query must keep ARCOUNT=1 for the OPT"
+        );
+        assert_eq!(
+            &servfail[servfail.len() - opt_len..],
+            &EDNS0_OPT_RR[..],
+            "the 11-byte OPT record must be echoed at the end of the synthetic answer"
+        );
+
+        // The UDP-bound wrapper still rejects the same query above 1232 bytes.
+        assert!(
+            build_servfail_response_bounded(&query, MAX_DNS_QUERY_BYTES).is_none(),
+            "UDP/53 stays pinned at 1232"
+        );
+
+        // The `ipv4_only` AAAA suppression on TCP/53 keeps it too.
+        let (stream, in_tx, mut out_rx) = tcp_stream_pair();
+        let (interceptor, _tun_rx) = test_ipv4_only_interceptor();
+        let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_001);
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
+        in_tx.send(tcp_frame(&query)).await.expect("queue query");
+        let serve = tokio::spawn(async move {
+            interceptor.serve_tcp_stream(src, dst, stream).await;
+        });
+        let reply = timeout(Duration::from_secs(2), read_tcp_frame(&mut out_rx))
+            .await
+            .expect("framed reply")
+            .expect("reply bytes");
+        assert_eq!(u16::from_be_bytes([reply[0], reply[1]]), 0x4343);
+        assert_eq!(reply[3] & 0x0f, 0, "AAAA suppression answers NOERROR");
+        assert_eq!(
+            u16::from_be_bytes([reply[10], reply[11]]),
+            1,
+            "the ipv4_only synthetic answer must keep the client's OPT"
+        );
+        assert_eq!(&reply[reply.len() - opt_len..], &EDNS0_OPT_RR[..]);
+
+        drop(in_tx);
+        timeout(Duration::from_secs(1), serve)
+            .await
+            .expect("stream task ends on EOF")
+            .expect("stream task joined");
+
+        // Every synthetic builder keeps the OPT only within its own limit.
+        let empty = build_empty_noerror_response_bounded(&query, MAX_DOH_RESPONSE_BYTES)
+            .expect("bounded empty answer");
+        assert_eq!(u16::from_be_bytes([empty[10], empty[11]]), 1);
+        assert_eq!(&empty[empty.len() - opt_len..], &EDNS0_OPT_RR[..]);
+        let truncated = build_truncated_response_with_rcode(&query, 3, MAX_DOH_RESPONSE_BYTES)
+            .expect("bounded truncated answer");
+        assert_eq!(truncated[2] & 0x02, 0x02, "TC=1 must be set");
+        assert_eq!(truncated[3] & 0x0f, 3, "the rcode must be preserved");
+        assert_eq!(u16::from_be_bytes([truncated[10], truncated[11]]), 1);
+        assert_eq!(&truncated[truncated.len() - opt_len..], &EDNS0_OPT_RR[..]);
+
+        // UDP/53 stays pinned at 1232 and above 16384 every builder refuses.
+        assert!(build_empty_noerror_response_bounded(&query, MAX_DNS_QUERY_BYTES).is_none());
+        assert!(build_truncated_response_with_rcode(&query, 0, MAX_DNS_QUERY_BYTES).is_none());
+        assert!(parse_dns_query_bounded(&query, MAX_DNS_QUERY_BYTES).is_none());
+        let oversized = build_padded_edns0_query(0x4345, 28, MAX_DOH_RESPONSE_BYTES + 1);
+        assert!(build_servfail_response_bounded(&oversized, MAX_DOH_RESPONSE_BYTES).is_none());
+    }
+
+    #[tokio::test]
+    async fn local_query_advertises_no_more_than_the_local_receive_buffer() {
+        let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind");
+        let server_addr = server.local_addr().expect("addr");
+        let seen = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let (n, peer) = server.recv_from(&mut buf).await.expect("query");
+            let forwarded = buf[..n].to_vec();
+            server.send_to(&forwarded, peer).await.expect("echo reply");
+            forwarded
+        });
+
+        // A client-controlled OPT that advertises 65535 bytes.
+        let mut query = build_query(0x5454, "nas.lan", 1);
+        query[10..12].copy_from_slice(&1u16.to_be_bytes()); // ARCOUNT=1
+        let opt_class = query.len() + 3; // root owner, type, then the CLASS field
+        query.extend_from_slice(&[
+            0x00, 0x00, 0x29, 0xff, 0xff, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00,
+        ]);
+
+        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind client");
+        client.connect(server_addr).await.expect("connect");
+        exchange_local_udp(&client, &query, 0x5454, Duration::from_secs(1))
+            .await
+            .expect("local exchange");
+        let forwarded = seen.await.expect("server task");
+
+        assert_eq!(
+            forwarded.len(),
+            query.len(),
+            "the forwarded query keeps its size"
+        );
+        assert_eq!(
+            &forwarded[..opt_class],
+            &query[..opt_class],
+            "everything before the OPT CLASS is unchanged"
+        );
+        assert_eq!(
+            &forwarded[opt_class + 2..],
+            &query[opt_class + 2..],
+            "OPT type, TTL flags and options are unchanged"
+        );
+        assert_eq!(
+            u16::from_be_bytes([forwarded[opt_class], forwarded[opt_class + 1]]),
+            u16::try_from(MAX_LOCAL_UDP_RECV_BYTES).expect("4096 fits u16"),
+            "a local query must not advertise more than the 4096-byte receive buffer"
+        );
+
+        // The clamp is fail-safe and idempotent.
+        assert_eq!(
+            query_edns0_bounded(&forwarded, MAX_DNS_QUERY_BYTES),
+            Some((MAX_LOCAL_UDP_RECV_BYTES, true)),
+            "the DO bit and every other OPT byte must survive the clamp"
+        );
+        assert!(
+            matches!(clamped_local_query(&forwarded), Cow::Borrowed(_)),
+            "clamping a clamped query is a no-op"
+        );
+        let no_opt = build_query(0x5455, "nas.lan", 1);
+        assert!(
+            matches!(clamped_local_query(&no_opt), Cow::Borrowed(_)),
+            "a query without OPT is forwarded unchanged"
+        );
+        let small = build_padded_edns0_query(0x5456, 1, 70);
+        assert!(
+            matches!(clamped_local_query(&small), Cow::Borrowed(_)),
+            "an advertisement of 1232 fits the receive buffer"
+        );
+        let mut malformed = query.clone();
+        malformed.truncate(query.len() - 1);
+        assert!(
+            matches!(clamped_local_query(&malformed), Cow::Borrowed(_)),
+            "a malformed OPT is forwarded unchanged"
         );
     }
 }
