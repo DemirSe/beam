@@ -1003,6 +1003,38 @@ fn relay_write_idle(relay_idle: Option<Duration>, client_idle: Duration) -> Dura
     relay_idle.unwrap_or(client_idle)
 }
 
+/// Writes `buf` in `write` steps, each bounded by `idle`, and refreshes the
+/// shared relay clock after every step that made progress.
+///
+/// One deadline over the whole buffer would kill a slow but steadily draining
+/// upload, which is not an idle sink. The outer `Err` means the current step hit
+/// `idle`; the inner one is the I/O error. `Ok(0)` ends the direction exactly as
+/// [`AsyncWriteExt::write_all`] does.
+async fn write_all_with_progress<W: AsyncWriteExt + Unpin>(
+    w: &mut W,
+    mut rest: &[u8],
+    idle: Duration,
+    activity: Option<&RelayIdle>,
+) -> Result<io::Result<()>, ()> {
+    while !rest.is_empty() {
+        match timeout(idle, w.write(rest)).await {
+            Ok(Ok(0)) => {
+                return Ok(Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                )));
+            }
+            Ok(Ok(n)) => {
+                rest = &rest[n.min(rest.len())..];
+                touch_relay(activity);
+            }
+            Ok(Err(err)) => return Ok(Err(err)),
+            Err(_) => return Err(()),
+        }
+    }
+    Ok(Ok(()))
+}
+
 /// One idle timestamp shared by both directions of a TCP relay. Any successful
 /// read or write in either direction refreshes it, so a quiet download does not
 /// kill a flow whose upload is still active. `touch` does not wake the idle
@@ -1091,12 +1123,11 @@ async fn relay_c2s<W: AsyncWriteExt + Unpin>(
         // so multi-flow uploads write full TLS records with fewer syscalls.
         let coalesced = coalesce_c2s(&chunk, &mut scratch, || tun_r.try_recv_chunk());
         let out: &[u8] = if coalesced { &scratch } else { &chunk };
-        match with_relay_idle(Some(write_idle), up_w.write_all(out)).await {
+        match write_all_with_progress(up_w, out, write_idle, relay_activity).await {
             Ok(Ok(())) => {
                 if let Some(tracker) = tracker.as_ref() {
                     tracker.record_bytes_tx(out.len() as u64);
                 }
-                touch_relay(relay_activity);
             }
             Ok(Err(err)) => {
                 warn_relay_io(dst, "write", &err);
@@ -2743,11 +2774,7 @@ mod tests {
         // 1 KiB per 5 ms tick: the whole chunk needs 320 ms of write time,
         // more than six times `write_idle`, but no single step stalls.
         let written = Arc::new(AtomicU64::new(0));
-        let mut sink = TrickleUpstream::new(
-            Arc::clone(&written),
-            1024,
-            Duration::from_millis(5),
-        );
+        let mut sink = TrickleUpstream::new(Arc::clone(&written), 1024, Duration::from_millis(5));
         let c2s_aborted = Notify::new();
         let mut shutdown = UpstreamShutdown::default();
         let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
@@ -2773,6 +2800,35 @@ mod tests {
             written.load(Ordering::Relaxed),
             CHUNK as u64,
             "every byte must reach an upstream that keeps accepting data"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn progress_refreshed_write_keeps_the_shared_relay_clock_recent() {
+        let idle = Duration::from_millis(50);
+        let activity = RelayIdle::new(idle);
+        let written = Arc::new(AtomicU64::new(0));
+        let mut sink = TrickleUpstream::new(Arc::clone(&written), 1024, Duration::from_millis(5));
+        write_all_with_progress(
+            &mut sink,
+            &vec![0x22; C2S_COALESCE_TARGET],
+            idle,
+            Some(&activity),
+        )
+        .await
+        .expect("a progressing write must not time out")
+        .expect("no I/O error");
+        assert_eq!(written.load(Ordering::Relaxed), C2S_COALESCE_TARGET as u64);
+
+        // The write took 320 ms, over six times `idle`. The shared clock must be
+        // recent, so the next read waits a full idle instead of failing on a
+        // timestamp the write left behind.
+        let start = tokio::time::Instant::now();
+        assert!(activity.read(std::future::pending::<()>()).await.is_err());
+        assert!(
+            start.elapsed() >= idle - Duration::from_millis(10),
+            "the next read must wait a full idle, not fail at once: {:?}",
+            start.elapsed()
         );
     }
 
