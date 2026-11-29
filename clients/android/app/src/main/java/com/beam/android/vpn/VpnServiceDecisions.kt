@@ -1,8 +1,15 @@
 package com.beam.android.vpn
 
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
+import kotlinx.coroutines.delay
+
 /**
  * Pure decisions for [BeamVpnService]. A plain JVM test covers them: there are
- * no Android imports, and the caller passes every clock reading.
+ * no Android imports, and the caller passes every clock reading. The only
+ * exception is [retryRegistration], whose bounded delay runs on the caller's
+ * coroutine.
  */
 object VpnServiceDecisions {
 
@@ -25,6 +32,51 @@ object VpnServiceDecisions {
      */
     fun mayStopForeground(currentGeneration: Long, teardownGeneration: Long): Boolean =
         currentGeneration == teardownGeneration
+
+    /**
+     * A detached engine/TUN may be queued for release only while the cleanup
+     * queue has room. A saturated queue keeps the live tunnel instead of
+     * pinning more engines and TUN descriptors.
+     */
+    fun canQueueRelease(pendingReleases: Int, maxPendingReleases: Int): Boolean =
+        pendingReleases < maxPendingReleases
+
+    /**
+     * Runs [register] until one attempt reports success, with one bounded delay
+     * from [backoffMs] between attempts, and returns whether one succeeded. The
+     * caller runs this on the connect coroutine, so a cancelled connect aborts
+     * the retry with it.
+     */
+    suspend fun retryRegistration(backoffMs: LongArray, register: () -> Boolean): Boolean {
+        for (backoff in backoffMs) {
+            if (register()) return true
+            delay(backoff)
+        }
+        return register()
+    }
+
+    /**
+     * True when the same default network lost an address that flows may still
+     * use, so the caller must reset them: an IPv4 address that disappeared, or
+     * the last IPv6 address of a `/64`. Additions, DNS or MTU changes and
+     * link-local churn never reset, and a `/64` that keeps one address counts as
+     * temporary-address rotation. [old] is null before the first observation.
+     *
+     * A narrower IPv6 prefix that shares the first 8 bytes is treated as
+     * rotation: an accepted under-reset.
+     */
+    fun linkChangeNeedsReset(old: List<InetAddress>?, new: List<InetAddress>): Boolean {
+        if (old == null) return false
+        val before = old.filterNot(::isLinkLocal)
+        val after = new.filterNot(::isLinkLocal)
+        if (!after.containsAll(before.filterIsInstance<Inet4Address>())) return true
+        val afterPrefixes = after.filterIsInstance<Inet6Address>().map(::prefix64)
+        return before.filterIsInstance<Inet6Address>().any { prefix64(it) !in afterPrefixes }
+    }
+
+    private fun isLinkLocal(address: InetAddress): Boolean = address.isLinkLocalAddress
+
+    private fun prefix64(address: Inet6Address): List<Byte> = address.address.take(8)
 
     /**
      * Bounded engine restart budget. The caller keeps it under its existing

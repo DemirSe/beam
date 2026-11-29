@@ -27,6 +27,10 @@ import java.net.Inet4Address
 import java.net.InetAddress
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
@@ -67,6 +71,12 @@ class BeamVpnService : VpnService() {
 
         /** Doze freezes monotonic clocks; a longer gap means the flows are stale. */
         private const val DOZE_RECOVERY_MIN_SLEEP_MS = 120_000L
+
+        /** Backoff delays between default-network callback registration attempts. */
+        private val NETWORK_MONITOR_RETRY_BACKOFF_MS = longArrayOf(1_000L, 2_000L)
+
+        /** Bound on queued engine/TUN releases; saturation keeps the live tunnel. */
+        private const val MAX_PENDING_RELEASES = 8
     }
 
     private data class ActiveEngine(val handle: Long, val generation: Long)
@@ -102,13 +112,26 @@ class BeamVpnService : VpnService() {
     private lateinit var notifications: VpnNotificationManager
     private val callbacks = RemoteCallbackList<IBeamStateCallback>()
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    /** Bounded non-cancellable pool so rapid profile switches do not serialize 2 s shutdowns. */
+    /** Bounded cleanup pool so rapid profile switches do not serialize 2 s shutdowns. */
     private val cleanupThreadCounter = AtomicInteger(1)
-    private val cleanupExecutor: ExecutorService = Executors.newFixedThreadPool(2) { runnable ->
+    private val cleanupThreadFactory = ThreadFactory { runnable ->
         Thread(runnable, "beam-cleanup-${cleanupThreadCounter.getAndIncrement()}").apply {
             isDaemon = true
         }
     }
+    private val cleanupExecutor: ExecutorService = ThreadPoolExecutor(
+        2,
+        2,
+        60L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue<Runnable>(MAX_PENDING_RELEASES),
+        cleanupThreadFactory,
+    )
+    /** One reused daemon thread for a release the bounded queue rejected. */
+    private val cleanupSpillExecutor: ExecutorService =
+        Executors.newSingleThreadExecutor(cleanupThreadFactory)
+    /** Queued releases that have not finished [releaseResources]; gates new detaches. */
+    private val pendingReleases = AtomicInteger(0)
 
     /** Serialises state transitions and detach() against teardown(). */
     private val stateLock = Any()
@@ -268,6 +291,22 @@ class BeamVpnService : VpnService() {
      * completing through the new [connectJob] assignment.
      */
     private fun connect(profileId: String, retryGen: Long? = null) {
+        // Never detach an engine/TUN into a full cleanup queue: keeping the live
+        // tunnel is better than pinning more descriptors and threads. The pool
+        // queue itself stays the hard bound when two callers pass this check.
+        if (!VpnServiceDecisions.canQueueRelease(pendingReleases.get(), MAX_PENDING_RELEASES)) {
+            Log.w(TAG, "cleanup queue saturated; keeping the current tunnel")
+            if (retryGen != null) {
+                // Never strand CONNECTING behind a refused restart.
+                disconnect(expectedGen = retryGen, detail = getString(R.string.vpn_error_native))
+            } else {
+                val changed = synchronized(stateLock) {
+                    updateStateLocked(state, getString(R.string.vpn_error_generic))
+                }
+                if (changed) publishCurrentState()
+            }
+            return
+        }
         val myGen: Long
         val previous: ReleasedResources
         synchronized(stateLock) {
@@ -522,7 +561,74 @@ class BeamVpnService : VpnService() {
             if (liveChanged) publishCurrentState()
 
             val cm = getSystemService(ConnectivityManager::class.java)
-            val newMonitor = NetworkMonitor(
+            val newMonitor = installNetworkMonitor(cm, myGen)
+
+            val keepMonitor = synchronized(stateLock) {
+                if (connectGeneration.get() == myGen) {
+                    monitor = newMonitor
+                    true
+                } else {
+                    false
+                }
+            }
+            if (!keepMonitor) {
+                newMonitor?.stop()
+                return
+            }
+            registerIdleExitReceiver(myGen)
+
+            // Only persist active profile if this attempt still owns the tunnel and
+            // the profile was not deleted during connect. Transient Keystore/I/O
+            // errors here are advisory and must not tear down a healthy tunnel.
+            if (connectGeneration.get() != myGen) return
+            val stillPresent = runCatching { store.setActiveProfileIdIfExists(profile.id) }
+                .onFailure { Log.w(TAG, "failed to persist active profile id", it) }
+                .getOrDefault(true)
+            if (!stillPresent) {
+                disconnect(expectedGen = myGen)
+                return
+            }
+        } catch (c: CancellationException) {
+            // A cancelling connect()/disconnect() owns the cleanup of whatever
+            // was already established.
+            throw c
+        } catch (t: Throwable) {
+            // Stale attempt: a newer connect() or disconnect() already owns the lifecycle.
+            if (connectGeneration.get() != myGen) return
+            // Throwable, not Exception: a missing or stale libbeam_android.so
+            // surfaces as LinkageError/ExceptionInInitializerError.
+            Log.e(TAG, "connect failed", t)
+            val released = synchronized(stateLock) {
+                if (connectGeneration.get() != myGen) return
+                detachResources()
+            }
+            releaseResources(released)
+            val errChanged = synchronized(stateLock) {
+                if (connectGeneration.get() != myGen) return
+                updateStateLocked(VpnState.DISCONNECTED, userFacingError(t))
+            }
+            if (errChanged) publishCurrentState()
+            synchronized(stateLock) {
+                if (connectGeneration.get() == myGen) {
+                    stopSelf()
+                }
+            }
+        }
+    }
+
+    /**
+     * Builds and registers the default-network callback, retrying a failed
+     * registration a bounded number of times on the connect coroutine so that a
+     * disconnect cancels it. Returns null when the tunnel must run without
+     * monitoring; the caller still brings the tunnel up.
+     */
+    private suspend fun installNetworkMonitor(
+        cm: ConnectivityManager,
+        myGen: Long,
+    ): NetworkMonitor? {
+        var candidate: NetworkMonitor? = null
+        val registered = VpnServiceDecisions.retryRegistration(NETWORK_MONITOR_RETRY_BACKOFF_MS) {
+            val next = NetworkMonitor(
                 cm,
                 onInitialNetwork = { network ->
                     // A superseded attempt must not reseat the underlying network
@@ -568,59 +674,15 @@ class BeamVpnService : VpnService() {
                         }
                     }
                 },
-            ).also { it.start() }
-
-            val keepMonitor = synchronized(stateLock) {
-                if (connectGeneration.get() == myGen) {
-                    monitor = newMonitor
-                    true
-                } else {
-                    false
-                }
-            }
-            if (!keepMonitor) {
-                newMonitor.stop()
-                return
-            }
-            registerIdleExitReceiver(myGen)
-
-            // Only persist active profile if this attempt still owns the tunnel and
-            // the profile was not deleted during connect. Transient Keystore/I/O
-            // errors here are advisory and must not tear down a healthy tunnel.
-            if (connectGeneration.get() != myGen) return
-            val stillPresent = runCatching { store.setActiveProfileIdIfExists(profile.id) }
-                .onFailure { Log.w(TAG, "failed to persist active profile id", it) }
-                .getOrDefault(true)
-            if (!stillPresent) {
-                disconnect(expectedGen = myGen)
-                return
-            }
-        } catch (c: CancellationException) {
-            // A cancelling connect()/disconnect() owns the cleanup of whatever
-            // was already established.
-            throw c
-        } catch (t: Throwable) {
-            // Stale attempt: a newer connect() or disconnect() already owns the lifecycle.
-            if (connectGeneration.get() != myGen) return
-            // Throwable, not Exception: a missing or stale libbeam_android.so
-            // surfaces as LinkageError/ExceptionInInitializerError.
-            Log.e(TAG, "connect failed", t)
-            val released = synchronized(stateLock) {
-                if (connectGeneration.get() != myGen) return
-                detachResources()
-            }
-            releaseResources(released)
-            val errChanged = synchronized(stateLock) {
-                if (connectGeneration.get() != myGen) return
-                updateStateLocked(VpnState.DISCONNECTED, userFacingError(t))
-            }
-            if (errChanged) publishCurrentState()
-            synchronized(stateLock) {
-                if (connectGeneration.get() == myGen) {
-                    stopSelf()
-                }
-            }
+            )
+            candidate = next
+            next.start().also { started -> if (!started) next.stop() }
         }
+        if (!registered) {
+            Log.w(TAG, "default-network callback unavailable; continuing without monitoring")
+            return null
+        }
+        return candidate
     }
 
     private fun recommendedMaxTcpConnections(): Int = runCatching {
@@ -827,6 +889,11 @@ class BeamVpnService : VpnService() {
         val generation: Long,
     )
 
+    /** True when [releaseResources] has anything to do. */
+    private val ReleasedResources.hasWork: Boolean
+        get() = handle != 0L || tun != null || monitor != null || idleReceiver != null ||
+            stopForeground
+
     /** Bounded engine restart after the native engine exited on its own. */
     private data class EngineRetry(
         val profileId: String,
@@ -867,13 +934,7 @@ class BeamVpnService : VpnService() {
         if (disconnectingChanged) publishCurrentState()
         // Release native engine (up to 2 s shutdown) and TUN off the caller's
         // binder thread so UI/tile toggles never stall behind nativeStop().
-        if (released.handle == 0L && released.tun == null && released.monitor == null &&
-            released.idleReceiver == null && !released.stopForeground
-        ) {
-            finalizeDisconnect(myGen, detail)
-        } else {
-            scheduleRelease(released) { finalizeDisconnect(myGen, detail) }
-        }
+        scheduleRelease(released) { finalizeDisconnect(myGen, detail) }
     }
 
     private fun finalizeDisconnect(myGen: Long, detail: String = "") {
@@ -916,6 +977,7 @@ class BeamVpnService : VpnService() {
         // Graceful shutdown (not shutdownNow) so queued engine releases finish
         // nativeStop() + tun.close() off the main thread.
         cleanupExecutor.shutdown()
+        cleanupSpillExecutor.shutdown()
         synchronized(callbackLock) {
             destroyed = true
             callbacks.kill()
@@ -927,31 +989,41 @@ class BeamVpnService : VpnService() {
         released: ReleasedResources,
         onDone: (() -> Unit)? = null,
     ) {
-        if (released.handle == 0L && released.tun == null && released.monitor == null &&
-            released.idleReceiver == null && !released.stopForeground
-        ) {
+        if (!released.hasWork) {
             onDone?.invoke()
             return
         }
+        // Counted here and only here: this is the only point that fills the queue,
+        // so [pendingReleases] stays exact even when a release is rejected.
+        pendingReleases.incrementAndGet()
         val task = Runnable {
             try {
                 releaseResources(released)
             } finally {
+                pendingReleases.decrementAndGet()
                 onDone?.invoke()
             }
         }
         if (cleanupExecutor.isShutdown) {
-            Thread(task, "beam-cleanup-fallback").apply {
-                isDaemon = true
-            }.start()
+            spillRelease(task)
             return
         }
-        runCatching { cleanupExecutor.execute(task) }
-            .onFailure {
-                Thread(task, "beam-cleanup-fallback").apply {
-                    isDaemon = true
-                }.start()
-            }
+        runCatching { cleanupExecutor.execute(task) }.onFailure { spillRelease(task) }
+    }
+
+    /**
+     * Absorbs a release the bounded cleanup queue rejected on one reused daemon
+     * thread instead of a new thread per call. A last-resort thread still covers
+     * the post-[onDestroy] case, where it is bounded by a single lifecycle.
+     */
+    private fun spillRelease(task: Runnable) {
+        val executed = !cleanupSpillExecutor.isShutdown &&
+            runCatching { cleanupSpillExecutor.execute(task) }.isSuccess
+        if (executed) return
+        Log.e(TAG, "cleanup executors are shut down; releasing on a last-resort thread")
+        Thread(task, "beam-cleanup-fallback").apply {
+            isDaemon = true
+        }.start()
     }
 
     /**

@@ -57,7 +57,7 @@ class BeamTileService : TileService() {
             // Use the cached profile flag refreshed on bind/listen instead of
             // triggering a Keystore AES-GCM decrypt on every state push.
             val hasProfile = cachedHasProfile
-            mainHandler.post { if (isListening) updateTile(state, hasProfile) }
+            mainHandler.post { if (isListening) updateTile(state, hasProfile, detail.orEmpty()) }
         }
     }
 
@@ -272,10 +272,12 @@ class BeamTileService : TileService() {
     private fun refreshTile(bound: IBeamVpnService?) {
         val state = bound?.let { runCatching { it.getState() }.getOrNull() }
             ?: VpnState.DISCONNECTED
+        // Same worker thread as getState() so a failed connect keeps its reason.
+        val detail = bound?.let { runCatching { it.getStateDetail() }.getOrNull() }.orEmpty()
         val hasProfile = (bound?.let { runCatching { it.getActiveProfileId() }.getOrNull() } != null) ||
             (activeProfileId() != null)
         cachedHasProfile = hasProfile
-        mainHandler.post { if (isListening) updateTile(state, hasProfile) }
+        mainHandler.post { if (isListening) updateTile(state, hasProfile, detail) }
     }
 
     private fun activeProfileId(): String? = runCatching {
@@ -286,7 +288,7 @@ class BeamTileService : TileService() {
         state == VpnState.DEGRADED ||
         state == VpnState.CONNECTING
 
-    private fun updateTile(state: Int, hasProfile: Boolean) {
+    private fun updateTile(state: Int, hasProfile: Boolean, detail: String = "") {
         lastState = state
         val tile = qsTile ?: return
         val newTileState = when {
@@ -295,8 +297,12 @@ class BeamTileService : TileService() {
             service == null && isBound -> Tile.STATE_UNAVAILABLE
             else -> Tile.STATE_INACTIVE
         }
-        val newDescription =
-            getString(if (hasProfile) statusLabel(state) else R.string.tile_no_profile)
+        val newDescription = tileDescription(
+            state = state,
+            statusText = getString(statusLabel(state)),
+            detail = detail,
+            noProfileText = if (hasProfile) null else getString(R.string.tile_no_profile),
+        )
         if (newTileState == lastRenderedTileState && newDescription == lastRenderedDescription) {
             return
         }

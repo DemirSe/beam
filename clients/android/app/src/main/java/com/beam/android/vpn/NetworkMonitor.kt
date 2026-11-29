@@ -1,11 +1,13 @@
 package com.beam.android.vpn
 
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import java.net.InetAddress
 
 /**
  * Debounced (300 ms) default-network callback. On switch: updates
@@ -33,8 +35,15 @@ class NetworkMonitor(
     @Volatile private var registered: Boolean = false
     @Volatile private var lastNetworkHandle: Long? = null
     @Volatile private var lastValidated: Boolean = false
+    /** Addresses of [lastNetworkHandle]; null means no baseline for the current network. */
+    @Volatile private var lastLinkAddrs: List<InetAddress>? = null
 
-    fun start() {
+    /**
+     * Registers the default-network callback and seeds the switch baseline.
+     * Returns false when registration failed, so the caller can report and
+     * retry instead of following a dead network until flows time out.
+     */
+    fun start(): Boolean {
         stopped = false
         // Seed baseline from the already-active default network so the immediate
         // onAvailable()/onCapabilitiesChanged() delivered by registerDefaultNetworkCallback()
@@ -51,11 +60,13 @@ class NetworkMonitor(
         if (active != null && !isVpnNetwork(caps)) {
             lastNetworkHandle = active.networkHandle
             lastValidated = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+            lastLinkAddrs = linkAddresses(active)
             onInitialNetwork(active)
         }
-        runCatching { connectivityManager.registerDefaultNetworkCallback(this) }
+        val result = runCatching { connectivityManager.registerDefaultNetworkCallback(this) }
             .onSuccess { registered = true }
             .onFailure { Log.w(TAG, "registerDefaultNetworkCallback failed", it) }
+        return result.isSuccess
     }
 
     fun markStopped() {
@@ -67,6 +78,7 @@ class NetworkMonitor(
             pendingLoss = null
             lastNetworkHandle = null
             lastValidated = false
+            lastLinkAddrs = null
         }
     }
 
@@ -101,7 +113,32 @@ class NetworkMonitor(
             }
             lastNetworkHandle = handle
             lastValidated = false
+            // onLinkPropertiesChanged() for this network follows onAvailable().
+            lastLinkAddrs = null
             debounceLocked(network)
+        }
+    }
+
+    /**
+     * A default network can lose or replace its own addresses without a new
+     * handle: a DHCP lease drop or an IPv6 prefix renumbering. Reset flows only
+     * when the lost set means they can no longer be used.
+     */
+    override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+        // Never take the VPN's own addresses as the underlying link.
+        val caps = runCatching { connectivityManager.getNetworkCapabilities(network) }.getOrNull()
+        if (isVpnNetwork(caps)) return
+        val next = linkProperties.linkAddresses.map { it.address }
+        synchronized(callbackLock) {
+            if (stopped) return
+            if (network.networkHandle != lastNetworkHandle) {
+                // First properties callback of a switch: record only.
+                lastLinkAddrs = null
+                return
+            }
+            val previous = lastLinkAddrs
+            lastLinkAddrs = next
+            if (VpnServiceDecisions.linkChangeNeedsReset(previous, next)) debounceLocked(network)
         }
     }
 
@@ -127,6 +164,7 @@ class NetworkMonitor(
             if (lastNetworkHandle == null) {
                 lastNetworkHandle = handle
                 lastValidated = validated
+                lastLinkAddrs = null
                 debounceLocked(network)
                 return
             }
@@ -143,6 +181,7 @@ class NetworkMonitor(
             if (lastNetworkHandle == handle) return
             lastNetworkHandle = handle
             lastValidated = validated
+            lastLinkAddrs = null
             debounceLocked(network)
         }
     }
@@ -162,6 +201,7 @@ class NetworkMonitor(
                     if (stopped) return@Runnable
                     lastNetworkHandle = null
                     lastValidated = false
+                    lastLinkAddrs = null
                 }
                 onNetworkLost()
             }
@@ -172,6 +212,10 @@ class NetworkMonitor(
 
     private fun isVpnNetwork(caps: NetworkCapabilities?): Boolean =
         caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+
+    private fun linkAddresses(network: Network): List<InetAddress>? = runCatching {
+        connectivityManager.getLinkProperties(network)?.linkAddresses?.map { it.address }
+    }.getOrNull()
 
     private fun debounceLocked(network: Network) {
         if (stopped) return

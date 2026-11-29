@@ -1,5 +1,7 @@
 package com.beam.android.vpn
 
+import java.net.InetAddress
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -58,5 +60,77 @@ class VpnServiceDecisionsTest {
         // A user connect resets it too.
         budget.reset()
         assertEquals(2_000L, budget.nextDelayMs())
+    }
+
+    @Test
+    fun `the cleanup queue refuses a release only when it is full`() {
+        assertTrue(VpnServiceDecisions.canQueueRelease(0, 8))
+        assertTrue(VpnServiceDecisions.canQueueRelease(7, 8))
+        // An unbounded queue accepted both; a bounded one must refuse them.
+        assertFalse(VpnServiceDecisions.canQueueRelease(8, 8))
+        assertFalse(VpnServiceDecisions.canQueueRelease(9, 8))
+    }
+
+    @Test
+    fun `a failed registration is retried and then reported`() = runBlocking {
+        val backoffMs = longArrayOf(1L, 1L)
+        var attempts = 0
+        // The old start() swallowed the failure and kept the tunnel unmonitored.
+        assertFalse(
+            VpnServiceDecisions.retryRegistration(backoffMs) {
+                attempts += 1
+                false
+            },
+        )
+        assertEquals(backoffMs.size + 1, attempts)
+
+        attempts = 0
+        assertTrue(
+            VpnServiceDecisions.retryRegistration(backoffMs) {
+                attempts += 1
+                attempts == 2
+            },
+        )
+        assertEquals(2, attempts)
+
+        attempts = 0
+        assertTrue(VpnServiceDecisions.retryRegistration(backoffMs) { attempts += 1; true })
+        assertEquals(1, attempts)
+    }
+
+    @Test
+    fun `a lost link address resets only when flows cannot keep using one`() {
+        val v4A = InetAddress.getByName("192.0.2.10")
+        val v4B = InetAddress.getByName("192.0.2.11")
+        val v6A = InetAddress.getByName("2001:db8:1:1::a")
+        val v6B = InetAddress.getByName("2001:db8:1:1::b")
+        val v6Renumbered = InetAddress.getByName("2001:db8:2:2::a")
+        val linkLocal6 = InetAddress.getByName("fe80::1")
+        val linkLocal4 = InetAddress.getByName("169.254.1.1")
+
+        // The first observation only records a baseline.
+        assertFalse(VpnServiceDecisions.linkChangeNeedsReset(null, listOf(v4A)))
+        assertFalse(VpnServiceDecisions.linkChangeNeedsReset(emptyList(), emptyList()))
+        // Additions, an unchanged set and link-local churn must never reset.
+        assertFalse(VpnServiceDecisions.linkChangeNeedsReset(listOf(v4A), listOf(v4A, v4B)))
+        assertFalse(VpnServiceDecisions.linkChangeNeedsReset(listOf(v4A), listOf(v4A)))
+        assertFalse(
+            VpnServiceDecisions.linkChangeNeedsReset(
+                listOf(v4A, linkLocal6, linkLocal4),
+                listOf(v4A),
+            ),
+        )
+        // One address left in the same /64 is temporary-address rotation.
+        assertFalse(VpnServiceDecisions.linkChangeNeedsReset(listOf(v6A, v6B), listOf(v6B)))
+        // Adding an IPv6 prefix is not a loss.
+        assertFalse(VpnServiceDecisions.linkChangeNeedsReset(listOf(v6A), listOf(v6A, v6Renumbered)))
+        // Losing the last address of a /64, an IPv6 renumbering, every address gone,
+        // and any IPv4 removal or replacement must reset.
+        assertTrue(VpnServiceDecisions.linkChangeNeedsReset(listOf(v6A, v6B), emptyList()))
+        assertTrue(VpnServiceDecisions.linkChangeNeedsReset(listOf(v6A), listOf(v6Renumbered)))
+        assertTrue(VpnServiceDecisions.linkChangeNeedsReset(listOf(v4A), emptyList()))
+        assertTrue(VpnServiceDecisions.linkChangeNeedsReset(listOf(v4A, v4B), listOf(v4B)))
+        assertTrue(VpnServiceDecisions.linkChangeNeedsReset(listOf(v4A), listOf(v4B)))
+        assertTrue(VpnServiceDecisions.linkChangeNeedsReset(listOf(v4A), listOf(v6A)))
     }
 }
