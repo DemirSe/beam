@@ -384,7 +384,14 @@ impl ClientFileConfig {
         let mut fixed_local_dns = None;
         let mut initial_local_dns = None;
         let tun_dns_peer = if self.dns.enabled {
-            derive_tun_peer_ipv4(&self.tun.address)
+            // Without a peer address the resolver has no tunnel address to
+            // answer on, and DNS would stay in the clear while appearing routed.
+            Some(derive_tun_peer_ipv4(&self.tun.address).ok_or_else(|| {
+                ConfigError::Invalid(format!(
+                    "tun.address {} has no DNS peer address; with [dns] enabled = true the prefix must be <= /30",
+                    self.tun.address
+                ))
+            })?)
         } else {
             None
         };
@@ -942,6 +949,29 @@ mod tests {
             "local_upstream = \"192.168.1.1:0\"",
         );
         assert!(ClientFileConfig::parse_and_validate(&zero_port).is_err());
+    }
+
+    #[test]
+    fn rejects_tun_address_without_dns_peer() {
+        // With [dns] enabled the built-in resolver needs a neighbour address
+        // inside tun.address; /31 and /32 have none, and the resolver would
+        // silently leave DNS in the clear.
+        for cidr in ["172.19.0.1/31", "172.19.0.1/32"] {
+            let raw = EXAMPLE.replace("172.19.0.1/30", cidr);
+            let err = ClientFileConfig::parse_and_validate(&raw)
+                .expect_err("tun.address without a DNS peer must fail");
+            let message = err.to_string();
+            assert!(
+                message.contains("tun.address") && message.contains("<= /30"),
+                "unexpected error for {cidr}: {message}"
+            );
+        }
+
+        // Without the built-in resolver the same prefix is fine.
+        let dns_disabled = EXAMPLE
+            .replace("172.19.0.1/30", "172.19.0.1/32")
+            .replace("enabled = true", "enabled = false");
+        assert!(ClientFileConfig::parse_and_validate(&dns_disabled).is_ok());
     }
 
     #[test]
