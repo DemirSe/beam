@@ -41,9 +41,11 @@ const MAX_PACKETADDR_TABLE_BUDGET: u64 = 512 * 1024 * 1024;
 
 /// Combined ceiling for the XUDP socket buffers and the packetaddr tables.
 /// Each component has its own 512 MiB cap above, so without this bound an
-/// accepted config can reserve 1 GiB. Like the two caps, it is an estimate,
+/// accepted config can reserve 1 GiB. 640 MiB keeps the documented
+/// `max_udp_destinations = 16384` and `tests/stress/config_matrix.py`
+/// `packetaddr-budget` cases valid. Like the two caps, it is an estimate,
 /// not a measured resident size.
-const MAX_COMBINED_UDP_MEMORY_BUDGET: u64 = 512 * 1024 * 1024;
+const MAX_COMBINED_UDP_MEMORY_BUDGET: u64 = 640 * 1024 * 1024;
 
 /// Errors produced while loading a configuration file.
 #[derive(Debug, Error)]
@@ -1178,12 +1180,13 @@ idle_timeout_ms = 300000
     #[test]
     fn packetaddr_destination_table_budget_boundary() {
         let key = private_key();
-        // 14,336 destinations is 448 MiB of tables. With the helper's default
-        // 64 MiB of XUDP buffers the sum is exactly the 512 MiB combined
-        // budget, which is the largest table a valid config can ask for.
+        // 16,384 destinations at the default 256 sessions is exactly the
+        // 512 MiB table cap, which is the largest table a valid config can ask
+        // for; with the default 64 MiB of XUDP buffers it also stays under the
+        // combined budget, so only the component cap decides.
         let at_budget = config_toml(&key).replace(
             "max_udp_destinations = 2048",
-            "max_udp_destinations = 14336",
+            "max_udp_destinations = 16384",
         );
         assert!(Config::from_toml_str(&at_budget).is_ok());
 
@@ -1210,23 +1213,28 @@ idle_timeout_ms = 300000
     #[test]
     fn combined_xudp_packetaddr_budget_boundary() {
         let key = private_key();
-        // 268,435,456 bytes of XUDP buffers plus 268,435,456 bytes of
-        // packetaddr tables is exactly the 512 MiB combined budget.
-        let at_budget = config_toml(&key).replace(
-            "max_xudp_sessions = 256",
-            "max_xudp_sessions = 1024\nxudp_recv_buffer_bytes = 131072",
-        );
+        // 268,435,456 bytes of XUDP buffers plus 402,653,184 bytes of
+        // packetaddr tables is exactly the 640 MiB combined budget.
+        let at_budget = config_toml(&key)
+            .replace(
+                "max_xudp_sessions = 256",
+                "max_xudp_sessions = 1024\nxudp_recv_buffer_bytes = 131072",
+            )
+            .replace("max_udp_destinations = 2048", "max_udp_destinations = 3072");
         assert!(
             Config::from_toml_str(&at_budget).is_ok(),
             "a config at the combined budget must validate"
         );
 
+        // One more destination adds 1024 * 128 bytes, the smallest step above
+        // the cap for this shape; each component stays under its own cap, so
+        // only the combined check can reject it.
         let over_budget =
-            at_budget.replace("max_udp_destinations = 2048", "max_udp_destinations = 2049");
+            at_budget.replace("max_udp_destinations = 3072", "max_udp_destinations = 3073");
         let error = Config::from_toml_str(&over_budget).unwrap_err();
         let message = error.to_string();
         // The message must name both components, the aggregate, and the cap.
-        for expected in ["268435456", "268566528", "537001984", "536870912"] {
+        for expected in ["268435456", "402784256", "671219712", "671088640"] {
             assert!(
                 message.contains(expected),
                 "combined budget error omits {expected}: {message}"

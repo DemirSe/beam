@@ -94,7 +94,7 @@ effective per-mux XUDP session cap is
 the per-mux XUDP cap; `--check` and startup logs report the binding limit). The
 derived packetaddr budget also limits `max_udp_destinations * max_xudp_sessions`
 to 4,194,304 entries (512 MiB at an estimated 128 bytes per table entry). The
-two derived UDP budgets are also capped at 512 MiB together, so an accepted
+two derived UDP budgets are also capped at 640 MiB together, so an accepted
 config cannot reserve more than that for XUDP socket buffers plus packetaddr
 tables; a config that reaches one component's cap while the other is nonzero
 is rejected at startup with both components in the message. Keep
