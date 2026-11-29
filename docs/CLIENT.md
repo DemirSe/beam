@@ -376,7 +376,9 @@ The client publishes `/run/beam-client/status` as `key=value` lines for
 `beam-tray`: `state`, `ifname`, `ts`, `pid`, `rtt_ms`, `reason`, `generation`,
 `bypass_ok`, `dial_failures`, and, when non-zero, `drops`. DNS outcome counters
 stay internal/API-level and are not published in the status file. The tray ignores keys
-it does not know, so this list can grow without breaking an older tray. A
+it does not know, so this list can grow without breaking an older tray.
+`bypass_ok` reports the result of the last route check, not only that of the
+current poll tick. A
 `reason` of `dial_failures` means authenticated upstream dials keep failing, so
 a bare TCP connect to the server no longer reports the link as connected. The
 client reports this state while a new dial failure is no more than 20 s old, and
