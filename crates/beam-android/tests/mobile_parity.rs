@@ -1,14 +1,19 @@
-//! Cross-language parity for the Android config rules and mobile limits.
+//! Cross-language parity for the Android config rules, mobile limits, and the
+//! state ordinals the UI shares with the engine.
 //!
 //! The Kotlin `ConfigParityTest` reads the same two files through the test
 //! classloader, so a rule that drifts on either side fails one of the suites.
 //! These values are the only shared copy: production code keeps its constants.
+//! The state ordinals have no resource: this suite reads the Kotlin source.
 
 use std::net::{IpAddr, Ipv4Addr};
 
 use beam_android::config::{
     AndroidEngineConfig, DEFAULT_MTU, MAX_BYPASS_CIDRS, MAX_MOBILE_TCP_CONNECTIONS, MAX_MTU,
     MIN_MOBILE_TCP_CONNECTIONS, MIN_MTU, MOBILE_DNS_CACHE_SIZE, MOBILE_IDLE_TIMEOUT,
+};
+use beam_android::engine::{
+    STATE_CONNECTED, STATE_CONNECTING, STATE_DEGRADED, STATE_DISCONNECTED, STATE_DISCONNECTING,
 };
 use beam_tun::{DnsUpstream, IpNet, TcpStackConfig};
 use serde::Deserialize;
@@ -17,6 +22,11 @@ const CORPUS: &str =
     include_str!("../../../clients/android/app/src/test/resources/config-corpus.json");
 const LIMITS: &str =
     include_str!("../../../clients/android/app/src/test/resources/mobile-limits.json");
+/// The Kotlin half of the state and JNI contract, read at compile time so an
+/// ordinal or a declaration that drifts fails this suite.
+const BRIDGE_KT: &str = include_str!(
+    "../../../clients/android/app/src/main/java/com/beam/android/vpn/BeamNativeBridge.kt"
+);
 
 #[derive(Deserialize)]
 struct Corpus {
@@ -71,8 +81,54 @@ fn corpus() -> Corpus {
     serde_json::from_str(CORPUS).expect("config corpus")
 }
 
+/// The `const val NAME = N` pairs of a Kotlin file, in declaration order.
+fn kotlin_const_vals(source: &str) -> Vec<(String, i64)> {
+    source
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("const val "))
+        .map(|declaration| {
+            let (name, value) = declaration
+                .split_once('=')
+                .unwrap_or_else(|| panic!("unparsable const val: {declaration}"));
+            let value: i64 = value
+                .trim()
+                .parse()
+                .unwrap_or_else(|_| panic!("non-integer const val: {declaration}"));
+            (name.trim().to_owned(), value)
+        })
+        .collect()
+}
+
 fn limits() -> Limits {
     serde_json::from_str(LIMITS).expect("mobile limits")
+}
+
+#[test]
+fn state_ordinals_match_the_kotlin_bridge() {
+    // The engine publishes these ordinals over JNI; the Kotlin `VpnState` decides
+    // the notification text and the UI. An inserted, reordered, or renumbered
+    // value on either side must fail here instead of reaching a user.
+    let engine = [
+        ("DISCONNECTED", STATE_DISCONNECTED),
+        ("CONNECTING", STATE_CONNECTING),
+        ("CONNECTED", STATE_CONNECTED),
+        ("DEGRADED", STATE_DEGRADED),
+        ("DISCONNECTING", STATE_DISCONNECTING),
+    ];
+    let kotlin = kotlin_const_vals(BRIDGE_KT);
+    assert_eq!(
+        kotlin.len(),
+        engine.len(),
+        "Kotlin VpnState must declare exactly the engine states: {kotlin:?}"
+    );
+    for ((name, ordinal), (kotlin_name, kotlin_ordinal)) in engine.iter().zip(&kotlin) {
+        assert_eq!(*name, kotlin_name.as_str(), "VpnState declaration order");
+        assert_eq!(
+            i64::from(*ordinal),
+            *kotlin_ordinal,
+            "VpnState.{name} must equal the engine ordinal"
+        );
+    }
 }
 
 #[test]
