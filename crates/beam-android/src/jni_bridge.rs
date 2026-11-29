@@ -176,6 +176,16 @@ fn throw_illegal_state(env: &mut JNIEnv, message: &str) {
     }
 }
 
+/// Claims the detached descriptor and maps a rejection to the message
+/// `nativeStart` throws.
+///
+/// Split from [`start_engine`] so the documented rejection is testable without a
+/// `JNIEnv`, which only a running JVM can provide.
+fn claim_tun(tun_fd: jint) -> Result<LinuxTun, String> {
+    LinuxTun::from_detached_fd(tun_fd, DETACHED_TUN_NAME)
+        .map_err(|error| format!("TUN descriptor rejected: {error}"))
+}
+
 fn start_engine(
     env: &mut JNIEnv,
     tun_fd: jint,
@@ -185,8 +195,7 @@ fn start_engine(
 ) -> Result<jlong, String> {
     // Claim the descriptor before any other work: `LinuxTun` owns it from here,
     // so every `?` below closes the fd that `detachFd()` handed over.
-    let tun = LinuxTun::from_detached_fd(tun_fd, DETACHED_TUN_NAME)
-        .map_err(|error| format!("TUN descriptor rejected: {error}"))?;
+    let tun = claim_tun(tun_fd)?;
     let raw: String = env
         .get_string(config_json)
         .map_err(|_| "config JSON is not readable".to_owned())?
@@ -443,6 +452,21 @@ mod tests {
         })
         .expect("engine start");
         (engine, peer)
+    }
+
+    #[test]
+    fn negative_tun_fd_is_rejected_with_the_documented_message() {
+        // `nativeStart` maps this error to `java/lang/IllegalStateException`.
+        // The entrypoint itself needs a `JNIEnv`, so the descriptor claim is the
+        // documented rejection a host test can reach.
+        let Err(message) = claim_tun(-1) else {
+            panic!("a negative descriptor must be rejected");
+        };
+        assert!(
+            message.starts_with("TUN descriptor rejected: "),
+            "{message}"
+        );
+        assert!(message.contains("negative"), "{message}");
     }
 
     #[test]

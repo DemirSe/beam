@@ -1,14 +1,21 @@
-//! Cross-language parity for the Android config rules and mobile limits.
+//! Cross-language parity for the Android config rules, mobile limits, the JNI
+//! entrypoints, and the state ordinals the UI shares with the engine.
 //!
 //! The Kotlin `ConfigParityTest` reads the same two files through the test
 //! classloader, so a rule that drifts on either side fails one of the suites.
 //! These values are the only shared copy: production code keeps its constants.
+//! The JNI and state contracts have no resource: this suite reads the Kotlin
+//! source and the bridge module.
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 
 use beam_android::config::{
     AndroidEngineConfig, DEFAULT_MTU, MAX_BYPASS_CIDRS, MAX_MOBILE_TCP_CONNECTIONS, MAX_MTU,
     MIN_MOBILE_TCP_CONNECTIONS, MIN_MTU, MOBILE_DNS_CACHE_SIZE, MOBILE_IDLE_TIMEOUT,
+};
+use beam_android::engine::{
+    STATE_CONNECTED, STATE_CONNECTING, STATE_DEGRADED, STATE_DISCONNECTED, STATE_DISCONNECTING,
 };
 use beam_tun::{DnsUpstream, IpNet, TcpStackConfig};
 use serde::Deserialize;
@@ -17,6 +24,13 @@ const CORPUS: &str =
     include_str!("../../../clients/android/app/src/test/resources/config-corpus.json");
 const LIMITS: &str =
     include_str!("../../../clients/android/app/src/test/resources/mobile-limits.json");
+/// The Kotlin half of the state and JNI contract, read at compile time so an
+/// ordinal or a declaration that drifts fails this suite.
+const BRIDGE_KT: &str = include_str!(
+    "../../../clients/android/app/src/main/java/com/beam/android/vpn/BeamNativeBridge.kt"
+);
+/// The Rust half of the JNI contract.
+const JNI_BRIDGE_RS: &str = include_str!("../src/jni_bridge.rs");
 
 #[derive(Deserialize)]
 struct Corpus {
@@ -71,8 +85,159 @@ fn corpus() -> Corpus {
     serde_json::from_str(CORPUS).expect("config corpus")
 }
 
+/// The `const val NAME = N` pairs declared by `object VpnState`, in source order.
+///
+/// Only that block is read: every other constant in the file belongs to another
+/// owner and must not affect the state contract. A declaration inside the block
+/// that is not `const val NAME = N` is ignored, so the caller's length check is
+/// what fails when a value is added.
+fn vpn_state_ordinals(source: &str) -> Vec<(String, i64)> {
+    let mut found = Vec::new();
+    let mut inside = false;
+    for line in source.lines().map(str::trim) {
+        if !inside {
+            inside = line == "object VpnState {";
+            continue;
+        }
+        if line == "}" {
+            break;
+        }
+        let Some(declaration) = line.strip_prefix("const val ") else {
+            continue;
+        };
+        let (name, value) = declaration
+            .split_once('=')
+            .unwrap_or_else(|| panic!("unparsable const val: {declaration}"));
+        let value: i64 = value
+            .trim()
+            .parse()
+            .unwrap_or_else(|_| panic!("non-integer const val: {declaration}"));
+        found.push((name.trim().to_owned(), value));
+    }
+    found
+}
+
 fn limits() -> Limits {
     serde_json::from_str(LIMITS).expect("mobile limits")
+}
+
+/// Parameter count of the parenthesised list that `signature` starts with.
+///
+/// Neither side nests parentheses inside a parameter list, so a depth counter
+/// over one slice is enough; a nested list would fail loudly here.
+fn param_count(signature: &str) -> usize {
+    let open = signature.find('(').expect("a parameter list");
+    let mut depth = 0usize;
+    let mut close = None;
+    for (offset, ch) in signature[open..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(open + offset);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close.expect("a closing parenthesis");
+    signature[open + 1..close]
+        .split(',')
+        .filter(|param| !param.trim().is_empty())
+        .count()
+}
+
+/// `external fun` declarations of a Kotlin file and their parameter counts.
+fn kotlin_external_funs(source: &str) -> BTreeMap<String, usize> {
+    const MARKER: &str = "external fun ";
+    let mut found = BTreeMap::new();
+    let mut rest = source;
+    while let Some(offset) = rest.find(MARKER) {
+        let after = &rest[offset + MARKER.len()..];
+        let name: String = after
+            .chars()
+            .take_while(|ch| ch.is_alphanumeric() || *ch == '_')
+            .collect();
+        assert!(!name.is_empty(), "unparsable declaration: {after}");
+        found.insert(name, param_count(after));
+        rest = after;
+    }
+    found
+}
+
+/// Exported JNI functions of the bridge module and their parameter counts.
+fn rust_jni_exports(source: &str) -> BTreeMap<String, usize> {
+    const MARKER: &str = "pub extern \"system\" fn Java_com_beam_android_vpn_BeamNativeBridge_";
+    source
+        .match_indices(MARKER)
+        .map(|(offset, _)| {
+            let after = &source[offset + MARKER.len()..];
+            let name: String = after
+                .chars()
+                .take_while(|ch| ch.is_alphanumeric() || *ch == '_')
+                .collect();
+            assert!(!name.is_empty(), "unparsable export: {after}");
+            (name, param_count(after))
+        })
+        .collect()
+}
+
+#[test]
+fn jni_entrypoints_match_the_kotlin_declarations() {
+    // A renamed export or a changed parameter count is a `LinkageError` or a
+    // wrong JNI call on a device, which only the emulator job would catch. The
+    // names and the arity are compile-time facts on both sides, so compare them
+    // here as well.
+    let kotlin = kotlin_external_funs(BRIDGE_KT);
+    let rust = rust_jni_exports(JNI_BRIDGE_RS);
+    assert!(
+        !kotlin.is_empty() && !rust.is_empty(),
+        "parsed no declarations: kotlin {kotlin:?}, rust {rust:?}"
+    );
+    assert_eq!(
+        kotlin.keys().collect::<Vec<_>>(),
+        rust.keys().collect::<Vec<_>>(),
+        "every external fun needs one Rust export of the same name"
+    );
+    for (name, kotlin_params) in &kotlin {
+        // `JNIEnv` and the class reference are the two parameters the JVM passes
+        // implicitly, so Kotlin declares two fewer.
+        assert_eq!(
+            rust[name],
+            kotlin_params + 2,
+            "{name} must keep its parameter count"
+        );
+    }
+}
+
+#[test]
+fn state_ordinals_match_the_kotlin_bridge() {
+    // The engine publishes these ordinals over JNI; the Kotlin `VpnState` decides
+    // the notification text and the UI. An inserted, reordered, or renumbered
+    // value on either side must fail here instead of reaching a user.
+    let engine = [
+        ("DISCONNECTED", STATE_DISCONNECTED),
+        ("CONNECTING", STATE_CONNECTING),
+        ("CONNECTED", STATE_CONNECTED),
+        ("DEGRADED", STATE_DEGRADED),
+        ("DISCONNECTING", STATE_DISCONNECTING),
+    ];
+    let kotlin = vpn_state_ordinals(BRIDGE_KT);
+    assert_eq!(
+        kotlin.len(),
+        engine.len(),
+        "Kotlin VpnState must declare exactly the engine states: {kotlin:?}"
+    );
+    for ((name, ordinal), (kotlin_name, kotlin_ordinal)) in engine.iter().zip(&kotlin) {
+        assert_eq!(*name, kotlin_name.as_str(), "VpnState declaration order");
+        assert_eq!(
+            i64::from(*ordinal),
+            *kotlin_ordinal,
+            "VpnState.{name} must equal the engine ordinal"
+        );
+    }
 }
 
 #[test]
