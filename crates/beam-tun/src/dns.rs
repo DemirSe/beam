@@ -689,13 +689,17 @@ fn build_servfail_response_bounded(query_wire: &[u8], max_len: usize) -> Option<
     if question_end > query_wire.len() {
         return None;
     }
-    build_empty_dns_response(query_wire, question_end, 2)
+    build_empty_dns_response(query_wire, question_end, 2, max_len)
 }
 
 /// Builds a minimal `NOERROR` (0 answers) response matching `query_wire`'s
 /// `tx_id` and question (used to suppress `AAAA` records in `ipv4_only` mode).
 pub fn build_empty_noerror_response(query_wire: &[u8]) -> Option<Vec<u8>> {
-    if query_wire.len() < 12 {
+    build_empty_noerror_response_bounded(query_wire, MAX_DNS_QUERY_BYTES)
+}
+
+fn build_empty_noerror_response_bounded(query_wire: &[u8], max_len: usize) -> Option<Vec<u8>> {
+    if query_wire.len() < 12 || query_wire.len() > max_len {
         return None;
     }
     let (_, next_offset) = parse_dns_name(query_wire, 12)?;
@@ -703,18 +707,22 @@ pub fn build_empty_noerror_response(query_wire: &[u8]) -> Option<Vec<u8>> {
     if question_end > query_wire.len() {
         return None;
     }
-    build_empty_dns_response(query_wire, question_end, 0)
+    build_empty_dns_response(query_wire, question_end, 0, max_len)
 }
 
 /// Builds a minimal RFC 1035 `NOERROR` response with `TC=1` (truncated)
 /// matching `query_wire`'s `tx_id`, question section, and optional EDNS0 OPT
 /// record so local UDP stubs fall back cleanly to TCP.
 pub fn build_truncated_response(query_wire: &[u8]) -> Option<Vec<u8>> {
-    build_truncated_response_with_rcode(query_wire, 0)
+    build_truncated_response_with_rcode(query_wire, 0, MAX_DNS_QUERY_BYTES)
 }
 
-fn build_truncated_response_with_rcode(query_wire: &[u8], rcode: u8) -> Option<Vec<u8>> {
-    if query_wire.len() < 12 || query_wire.len() > MAX_DNS_QUERY_BYTES {
+fn build_truncated_response_with_rcode(
+    query_wire: &[u8],
+    rcode: u8,
+    max_len: usize,
+) -> Option<Vec<u8>> {
+    if query_wire.len() < 12 || query_wire.len() > max_len {
         return None;
     }
     let (_, q_end) = parse_dns_name(query_wire, 12)?;
@@ -722,7 +730,7 @@ fn build_truncated_response_with_rcode(query_wire: &[u8], rcode: u8) -> Option<V
     if question_end > query_wire.len() {
         return None;
     }
-    build_synthetic_dns_response(query_wire, question_end, rcode, true)
+    build_synthetic_dns_response(query_wire, question_end, rcode, true, max_len)
 }
 
 /// Returns the client's advertised RFC 6891 EDNS0 UDP payload size (clamped to
@@ -838,9 +846,9 @@ pub fn clamped_local_query(query: &[u8]) -> Cow<'_, [u8]> {
 }
 
 /// Returns `true` if `query_wire` carries an RFC 6891 EDNS0 `OPT` (type 41)
-/// pseudo-RR in its Additional section.
-fn query_has_edns0_opt(query_wire: &[u8]) -> bool {
-    query_edns0_udp_payload_size(query_wire).is_some()
+/// pseudo-RR in its Additional section, within `max_len` bytes.
+fn query_has_edns0_opt_bounded(query_wire: &[u8], max_len: usize) -> bool {
+    query_edns0_bounded(query_wire, max_len).is_some()
 }
 
 /// Computes the safe UDP DNS reply size limit for `query_wire`, respecting the
@@ -861,11 +869,16 @@ fn fit_response_for_udp(query_wire: &[u8], resp: Vec<u8>) -> Option<Vec<u8>> {
         return Some(resp);
     }
     let rcode = resp.get(3).map_or(0, |b| b & 0x0f);
-    build_truncated_response_with_rcode(query_wire, rcode)
+    build_truncated_response_with_rcode(query_wire, rcode, MAX_DNS_QUERY_BYTES)
 }
 
-fn build_empty_dns_response(query_wire: &[u8], question_end: usize, rcode: u8) -> Option<Vec<u8>> {
-    build_synthetic_dns_response(query_wire, question_end, rcode, false)
+fn build_empty_dns_response(
+    query_wire: &[u8],
+    question_end: usize,
+    rcode: u8,
+    max_len: usize,
+) -> Option<Vec<u8>> {
+    build_synthetic_dns_response(query_wire, question_end, rcode, false, max_len)
 }
 
 fn build_synthetic_dns_response(
@@ -873,8 +886,9 @@ fn build_synthetic_dns_response(
     question_end: usize,
     rcode: u8,
     truncated: bool,
+    max_len: usize,
 ) -> Option<Vec<u8>> {
-    let has_opt = query_has_edns0_opt(query_wire);
+    let has_opt = query_has_edns0_opt_bounded(query_wire, max_len);
     let mut resp = Vec::with_capacity(question_end + if has_opt { EDNS0_OPT_RR.len() } else { 0 });
     resp.extend_from_slice(&query_wire[..2]); // tx_id
     let rd = query_wire[2] & 0x01;
@@ -1851,7 +1865,7 @@ impl DnsInterceptor {
         // queries with an empty `NOERROR` response so IPv4-only upstream
         // servers never cause dual-stack apps to stall or fail on IPv6.
         if self.dns_config.ipv4_only && !use_local && query.qtype == 28 {
-            if let Some(empty) = build_empty_noerror_response(wire) {
+            if let Some(empty) = build_empty_noerror_response_bounded(wire, max_query_bytes) {
                 target.send(wire, &empty, None, false, &self.counters);
             }
             return;
@@ -5003,7 +5017,7 @@ mod tests {
         let mut q_edns = build_query(0x1234, "example.com", 28);
         q_edns[11] = 1; // ARCOUNT=1
         q_edns.extend_from_slice(&EDNS0_OPT_RR);
-        assert!(query_has_edns0_opt(&q_edns));
+        assert!(query_has_edns0_opt_bounded(&q_edns, MAX_DNS_QUERY_BYTES));
 
         let resp_edns = build_empty_noerror_response(&q_edns).expect("noerror edns0");
         assert_eq!(u16::from_be_bytes([resp_edns[10], resp_edns[11]]), 1);
@@ -5018,7 +5032,7 @@ mod tests {
         let mut q_trunc = build_query(0x5678, "example.com", 28);
         q_trunc[11] = 1;
         q_trunc.extend_from_slice(&[0x00, 0x00, 0x29]); // truncated OPT
-        assert!(!query_has_edns0_opt(&q_trunc));
+        assert!(!query_has_edns0_opt_bounded(&q_trunc, MAX_DNS_QUERY_BYTES));
     }
 
     #[tokio::test]
@@ -6339,6 +6353,25 @@ mod tests {
             .await
             .expect("stream task ends on EOF")
             .expect("stream task joined");
+
+        // Every synthetic builder keeps the OPT only within its own limit.
+        let empty = build_empty_noerror_response_bounded(&query, MAX_DOH_RESPONSE_BYTES)
+            .expect("bounded empty answer");
+        assert_eq!(u16::from_be_bytes([empty[10], empty[11]]), 1);
+        assert_eq!(&empty[empty.len() - opt_len..], &EDNS0_OPT_RR[..]);
+        let truncated = build_truncated_response_with_rcode(&query, 3, MAX_DOH_RESPONSE_BYTES)
+            .expect("bounded truncated answer");
+        assert_eq!(truncated[2] & 0x02, 0x02, "TC=1 must be set");
+        assert_eq!(truncated[3] & 0x0f, 3, "the rcode must be preserved");
+        assert_eq!(u16::from_be_bytes([truncated[10], truncated[11]]), 1);
+        assert_eq!(&truncated[truncated.len() - opt_len..], &EDNS0_OPT_RR[..]);
+
+        // UDP/53 stays pinned at 1232 and above 16384 every builder refuses.
+        assert!(build_empty_noerror_response_bounded(&query, MAX_DNS_QUERY_BYTES).is_none());
+        assert!(build_truncated_response_with_rcode(&query, 0, MAX_DNS_QUERY_BYTES).is_none());
+        assert!(parse_dns_query_bounded(&query, MAX_DNS_QUERY_BYTES).is_none());
+        let oversized = build_padded_edns0_query(0x4345, 28, MAX_DOH_RESPONSE_BYTES + 1);
+        assert!(build_servfail_response_bounded(&oversized, MAX_DOH_RESPONSE_BYTES).is_none());
     }
 
     #[tokio::test]
