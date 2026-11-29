@@ -1003,21 +1003,32 @@ fn relay_write_idle(relay_idle: Option<Duration>, client_idle: Duration) -> Dura
     relay_idle.unwrap_or(client_idle)
 }
 
+/// A single relay write may use at most this many idle budgets in total. A
+/// trickle sink that accepts one byte per step would otherwise hold its relay
+/// slot for hours; eight budgets still carry a slow but steady upload.
+const WRITE_TOTAL_BUDGET_IDLES: u32 = 8;
+
 /// Writes `buf` in `write` steps, each bounded by `idle`, and refreshes the
-/// shared relay clock after every step that made progress.
+/// shared relay clock after every step that made progress. The whole buffer
+/// also has a total budget of [`WRITE_TOTAL_BUDGET_IDLES`] idle periods.
 ///
 /// One deadline over the whole buffer would kill a slow but steadily draining
-/// upload, which is not an idle sink. The outer `Err` means the current step hit
-/// `idle`; the inner one is the I/O error. `Ok(0)` ends the direction exactly as
-/// [`AsyncWriteExt::write_all`] does.
+/// upload, which is not an idle sink. The outer `Err` means the step or the
+/// total budget ran out; the inner one is the I/O error. `Ok(0)` ends the
+/// direction exactly as [`AsyncWriteExt::write_all`] does.
 async fn write_all_with_progress<W: AsyncWriteExt + Unpin>(
     w: &mut W,
     mut rest: &[u8],
     idle: Duration,
     activity: Option<&RelayIdle>,
 ) -> Result<io::Result<()>, ()> {
+    let deadline = tokio::time::Instant::now() + idle.saturating_mul(WRITE_TOTAL_BUDGET_IDLES);
     while !rest.is_empty() {
-        match timeout(idle, w.write(rest)).await {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(());
+        }
+        match timeout(remaining.min(idle), w.write(rest)).await {
             Ok(Ok(0)) => {
                 return Ok(Err(io::Error::new(
                     io::ErrorKind::WriteZero,
@@ -2800,6 +2811,33 @@ mod tests {
             written.load(Ordering::Relaxed),
             CHUNK as u64,
             "every byte must reach an upstream that keeps accepting data"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_byte_per_step_trickle_ends_at_the_total_write_budget() {
+        let idle = Duration::from_millis(50);
+        let written = Arc::new(AtomicU64::new(0));
+        // One byte per (idle - 5 ms): every step progresses, so only a total
+        // budget can end it, and the full 64 KiB would need 49 minutes.
+        let mut sink =
+            TrickleUpstream::new(Arc::clone(&written), 1, idle - Duration::from_millis(5));
+        let start = tokio::time::Instant::now();
+        let result =
+            write_all_with_progress(&mut sink, &vec![0x33; C2S_COALESCE_TARGET], idle, None).await;
+        assert!(
+            result.is_err(),
+            "a one-byte-per-step trickle must end at the total write budget"
+        );
+        assert_eq!(
+            written.load(Ordering::Relaxed),
+            u64::from(WRITE_TOTAL_BUDGET_IDLES),
+            "the total budget is {WRITE_TOTAL_BUDGET_IDLES} idle periods"
+        );
+        assert!(
+            start.elapsed() <= idle * WRITE_TOTAL_BUDGET_IDLES + Duration::from_millis(10),
+            "the direction must end within the total budget: {:?}",
+            start.elapsed()
         );
     }
 
