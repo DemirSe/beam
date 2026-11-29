@@ -71,6 +71,7 @@ test-scripts:
 	python3 tests/release/test_release_artifact.py
 	bash tests/deploy/test_beam_install.sh
 	bash tests/linux-tray/test_dns_state.sh
+	bash tests/linux-tray/test_tray_logic.sh
 	bash tests/windows-tray/test_tray_logic.sh
 	bash tests/client/test_resolved_dropin.sh
 

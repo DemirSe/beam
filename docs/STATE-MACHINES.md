@@ -943,14 +943,17 @@ to 4096..131072 (`445-518`).
 
 ### 21. Client try / DNS helper / Windows supervision
 
-**Linux tray (`tray.c:76-160`).** `g_busy`, `g_helper_failed`,
-`g_cooldown_until`, and live `tunnel_present()` form 16 nominal combinations but
-four meaningful states: idle-connected, idle-disconnected, busy, error/cooldown.
-Toggle is ignored while busy or cooling; `helper_done` clears `g_busy`, sets the
-error flag from the exit status, and starts a 3 s cooldown (`116-123`). Polling
-is 1 s (`214-215`). There is **no timeout** on the spawned helper: a hung helper
-leaves the UI at "working..." indefinitely. The error label is sticky until the
-next toggle even if the tunnel recovers externally.
+**Linux tray (`tray.c:83-85`).** `g_busy`, `g_failed_intent`,
+`g_cooldown_until`, and live `tunnel_present()` form the tray state:
+idle-connected, idle-disconnected, busy, error/cooldown. Toggle is ignored
+while busy or cooling; `helper_done` clears `g_busy`, records which command
+failed from the watched command, and starts a 3 s cooldown (`322-330`).
+Polling is 1 s (`315-319`, `423`). There is **no timeout** on the spawned
+helper: a hung helper leaves the UI at "working..." indefinitely. The error
+label clears on the next poll once the tunnel reaches the state the failed
+command wanted: a failed `up` once the tunnel appears, a failed `down` once it
+disappears (`234-253`, `tray_logic.h`), so a tunnel change outside the tray no
+longer leaves a stale `Beam: error`.
 
 **Linux DNS helper (`helper.c:208-500`).** State is filesystem presence of
 `10-controld.conf`, `.beam-off`, `99-beam.conf`, `.beam-prev`, and the
