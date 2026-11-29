@@ -1,11 +1,13 @@
-//! Cross-language parity for the Android config rules, mobile limits, and the
-//! state ordinals the UI shares with the engine.
+//! Cross-language parity for the Android config rules, mobile limits, the JNI
+//! entrypoints, and the state ordinals the UI shares with the engine.
 //!
 //! The Kotlin `ConfigParityTest` reads the same two files through the test
 //! classloader, so a rule that drifts on either side fails one of the suites.
 //! These values are the only shared copy: production code keeps its constants.
-//! The state ordinals have no resource: this suite reads the Kotlin source.
+//! The JNI and state contracts have no resource: this suite reads the Kotlin
+//! source and the bridge module.
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 
 use beam_android::config::{
@@ -27,6 +29,8 @@ const LIMITS: &str =
 const BRIDGE_KT: &str = include_str!(
     "../../../clients/android/app/src/main/java/com/beam/android/vpn/BeamNativeBridge.kt"
 );
+/// The Rust half of the JNI contract.
+const JNI_BRIDGE_RS: &str = include_str!("../src/jni_bridge.rs");
 
 #[derive(Deserialize)]
 struct Corpus {
@@ -101,6 +105,97 @@ fn kotlin_const_vals(source: &str) -> Vec<(String, i64)> {
 
 fn limits() -> Limits {
     serde_json::from_str(LIMITS).expect("mobile limits")
+}
+
+/// Parameter count of the parenthesised list that `signature` starts with.
+///
+/// Neither side nests parentheses inside a parameter list, so a depth counter
+/// over one slice is enough; a nested list would fail loudly here.
+fn param_count(signature: &str) -> usize {
+    let open = signature.find('(').expect("a parameter list");
+    let mut depth = 0usize;
+    let mut close = None;
+    for (offset, ch) in signature[open..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(open + offset);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close.expect("a closing parenthesis");
+    signature[open + 1..close]
+        .split(',')
+        .filter(|param| !param.trim().is_empty())
+        .count()
+}
+
+/// `external fun` declarations of a Kotlin file and their parameter counts.
+fn kotlin_external_funs(source: &str) -> BTreeMap<String, usize> {
+    const MARKER: &str = "external fun ";
+    let mut found = BTreeMap::new();
+    let mut rest = source;
+    while let Some(offset) = rest.find(MARKER) {
+        let after = &rest[offset + MARKER.len()..];
+        let name: String = after
+            .chars()
+            .take_while(|ch| ch.is_alphanumeric() || *ch == '_')
+            .collect();
+        assert!(!name.is_empty(), "unparsable declaration: {after}");
+        found.insert(name, param_count(after));
+        rest = after;
+    }
+    found
+}
+
+/// Exported JNI functions of the bridge module and their parameter counts.
+fn rust_jni_exports(source: &str) -> BTreeMap<String, usize> {
+    const MARKER: &str = "pub extern \"system\" fn Java_com_beam_android_vpn_BeamNativeBridge_";
+    source
+        .match_indices(MARKER)
+        .map(|(offset, _)| {
+            let after = &source[offset + MARKER.len()..];
+            let name: String = after
+                .chars()
+                .take_while(|ch| ch.is_alphanumeric() || *ch == '_')
+                .collect();
+            assert!(!name.is_empty(), "unparsable export: {after}");
+            (name, param_count(after))
+        })
+        .collect()
+}
+
+#[test]
+fn jni_entrypoints_match_the_kotlin_declarations() {
+    // A renamed export or a changed parameter count is a `LinkageError` or a
+    // wrong JNI call on a device, which only the emulator job would catch. The
+    // names and the arity are compile-time facts on both sides, so compare them
+    // here as well.
+    let kotlin = kotlin_external_funs(BRIDGE_KT);
+    let rust = rust_jni_exports(JNI_BRIDGE_RS);
+    assert!(
+        !kotlin.is_empty() && !rust.is_empty(),
+        "parsed no declarations: kotlin {kotlin:?}, rust {rust:?}"
+    );
+    assert_eq!(
+        kotlin.keys().collect::<Vec<_>>(),
+        rust.keys().collect::<Vec<_>>(),
+        "every external fun needs one Rust export of the same name"
+    );
+    for (name, kotlin_params) in &kotlin {
+        // `JNIEnv` and the class reference are the two parameters the JVM passes
+        // implicitly, so Kotlin declares two fewer.
+        assert_eq!(
+            rust[name],
+            kotlin_params + 2,
+            "{name} must keep its parameter count"
+        );
+    }
 }
 
 #[test]
