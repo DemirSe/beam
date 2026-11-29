@@ -558,7 +558,10 @@ VLESS with `xtls-rprx-vision` is expected to work.
 A TCP/53 query for a local name is retried over TCP to the local resolver when
 the UDP answer is truncated, and a local query above 1232 bytes uses that TCP
 path. A failed retry returns SERVFAIL, never `TC=1`. UDP/53 clients keep the
-`TC=1` fallback, and the tunneled resolver is unchanged.
+`TC=1` fallback, and the tunneled resolver is unchanged. A query sent to the
+local resolver carries an EDNS0 UDP payload of at most 4096 bytes, the size of
+the receive buffer, so the resolver cannot answer with a datagram that this
+socket would truncate.
 
 ### TLS stack, cover, and MTU
 

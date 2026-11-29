@@ -6,6 +6,7 @@
 //! - Caches answers in a bounded LRU TTL cache with instant `tx_id` rewriting.
 //! - Zero panics / zero `unwrap` on network input.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -739,6 +740,18 @@ fn query_edns0(query_wire: &[u8]) -> Option<(usize, bool)> {
 }
 
 fn query_edns0_bounded(query_wire: &[u8], max_len: usize) -> Option<(usize, bool)> {
+    let next = edns0_opt_offset(query_wire, max_len)?;
+    let class = query_wire.get(next + 2..next + 4)?;
+    let advertised = usize::from(u16::from_be_bytes([class[0], class[1]]));
+    // RFC 3225: DO is the top bit of the OPT TTL flags word.
+    let dnssec_ok = *query_wire.get(next + 6)? & 0x80 != 0;
+    Some((advertised.max(CLASSIC_UDP_DNS_RESPONSE_BYTES), dnssec_ok))
+}
+
+/// Returns the offset of the fixed part of the first EDNS0 `OPT` (type 41)
+/// pseudo-RR in `query_wire`'s Additional section, or `None` when there is none
+/// or any bound fails. Strictly bounded and never panics.
+fn edns0_opt_offset(query_wire: &[u8], max_len: usize) -> Option<usize> {
     if query_wire.len() < 12 || query_wire.len() > max_len {
         return None;
     }
@@ -786,13 +799,7 @@ fn query_edns0_bounded(query_wire: &[u8], max_len: usize) -> Option<(usize, bool
         }
         let rtype = u16::from_be_bytes([query_wire[next], query_wire[next + 1]]);
         if rtype == 41 {
-            let advertised = usize::from(u16::from_be_bytes([
-                query_wire[next + 2],
-                query_wire[next + 3],
-            ]));
-            // RFC 3225: DO is the top bit of the OPT TTL flags word.
-            let dnssec_ok = query_wire[next + 6] & 0x80 != 0;
-            return Some((advertised.max(CLASSIC_UDP_DNS_RESPONSE_BYTES), dnssec_ok));
+            return Some(next);
         }
         let rdlength = usize::from(u16::from_be_bytes([
             query_wire[next + 8],
@@ -806,6 +813,28 @@ fn query_edns0_bounded(query_wire: &[u8], max_len: usize) -> Option<(usize, bool
     }
 
     None
+}
+
+/// Returns `query` with the EDNS0 advertised UDP payload clamped to
+/// [`MAX_LOCAL_UDP_RECV_BYTES`], the buffer that receives the local upstream's
+/// answer, so a client cannot ask for a datagram this socket cannot hold.
+/// Every other byte is preserved; no OPT, a smaller advertisement, or a
+/// malformed option leaves the query borrowed and unchanged.
+pub fn clamped_local_query(query: &[u8]) -> Cow<'_, [u8]> {
+    let Some(next) = edns0_opt_offset(query, MAX_DNS_QUERY_BYTES) else {
+        return Cow::Borrowed(query);
+    };
+    let Some(class) = query.get(next + 2..next + 4) else {
+        return Cow::Borrowed(query);
+    };
+    let advertised = usize::from(u16::from_be_bytes([class[0], class[1]]));
+    if advertised <= MAX_LOCAL_UDP_RECV_BYTES {
+        return Cow::Borrowed(query);
+    }
+    let mut clamped = query.to_vec();
+    let clamp = u16::try_from(MAX_LOCAL_UDP_RECV_BYTES).unwrap_or(u16::MAX);
+    clamped[next + 2..next + 4].copy_from_slice(&clamp.to_be_bytes());
+    Cow::Owned(clamped)
 }
 
 /// Returns `true` if `query_wire` carries an RFC 6891 EDNS0 `OPT` (type 41)
@@ -2242,7 +2271,11 @@ async fn exchange_local_udp(
     query_timeout: Duration,
 ) -> io::Result<(Vec<u8>, bool)> {
     let deadline = TokioInstant::now() + query_timeout;
-    timeout_at(deadline, sock.send(query))
+    // A local upstream that honors the client's advertised payload size can
+    // otherwise answer above `MAX_LOCAL_UDP_RECV_BYTES`, and `recv` would keep
+    // the prefix and drop the tail.
+    let query = clamped_local_query(query);
+    timeout_at(deadline, sock.send(&query))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "local DNS send timed out"))??;
     let mut buf = vec![0u8; MAX_LOCAL_UDP_RECV_BYTES];
@@ -6118,7 +6151,9 @@ mod tests {
     fn build_padded_edns0_query(tx_id: u16, qtype: u16, len: usize) -> Vec<u8> {
         let mut q = build_query(tx_id, "huge.example", qtype);
         q[10..12].copy_from_slice(&1u16.to_be_bytes()); // ARCOUNT=1
-        let rdata_len = len.checked_sub(q.len() + EDNS0_OPT_RR.len()).expect("room for OPT");
+        let rdata_len = len
+            .checked_sub(q.len() + EDNS0_OPT_RR.len())
+            .expect("room for OPT");
         assert!(rdata_len >= 4, "at least one option header must fit");
         q.push(0); // root owner
         q.extend_from_slice(&41u16.to_be_bytes()); // OPT
@@ -6137,9 +6172,12 @@ mod tests {
 
     fn test_ipv4_only_interceptor() -> (DnsInterceptor, mpsc::Receiver<Vec<u8>>) {
         let (tun_tx, tun_rx) = mpsc::channel(8);
-        let dummy_reality =
-            beam_core::reality::RealityClientConfig::new([1u8; 32], "0123456789abcdef", "whatsapp.net")
-                .expect("reality");
+        let dummy_reality = beam_core::reality::RealityClientConfig::new(
+            [1u8; 32],
+            "0123456789abcdef",
+            "whatsapp.net",
+        )
+        .expect("reality");
         let client_cfg = BeamClientConfig::new(
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 1),
             dummy_reality,
@@ -6185,7 +6223,9 @@ mod tests {
         let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_000);
         let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
         interceptor.handle_query(src, dst, &query);
-        let pkt = tun_rx.try_recv().expect("a cache hit answers synchronously");
+        let pkt = tun_rx
+            .try_recv()
+            .expect("a cache hit answers synchronously");
         let payload = crate::packet::parse_udp(crate::packet::parse_ip(&pkt).expect("ip").payload)
             .expect("udp")
             .payload;
@@ -6194,9 +6234,11 @@ mod tests {
             0x2323,
             "the served answer must carry the client tx_id"
         );
-        for (offset, original, remaining) in
-            [(an_ttl, 300u32, 293u32), (ns_ttl, 200, 193), (ar_ttl, 100, 93)]
-        {
+        for (offset, original, remaining) in [
+            (an_ttl, 300u32, 293u32),
+            (ns_ttl, 200, 193),
+            (ar_ttl, 100, 93),
+        ] {
             assert_eq!(
                 u32::from_be_bytes(payload[offset..offset + 4].try_into().expect("4 bytes")),
                 remaining,
@@ -6208,7 +6250,11 @@ mod tests {
             &resp[opt_off..],
             "the OPT class, flags and options must never be aged"
         );
-        assert_eq!(payload.len(), resp.len(), "a TTL rewrite must not resize it");
+        assert_eq!(
+            payload.len(),
+            resp.len(),
+            "a TTL rewrite must not resize it"
+        );
 
         // A hit at insert time still serves the cached bytes unchanged.
         let query2 = build_query(0x2424, "now.example", 1);
@@ -6222,7 +6268,9 @@ mod tests {
             Instant::now(),
         );
         interceptor.handle_query(src, dst, &query2);
-        let pkt2 = tun_rx.try_recv().expect("a cache hit answers synchronously");
+        let pkt2 = tun_rx
+            .try_recv()
+            .expect("a cache hit answers synchronously");
         let payload2 =
             crate::packet::parse_udp(crate::packet::parse_ip(&pkt2).expect("ip").payload)
                 .expect("udp")
@@ -6343,6 +6391,33 @@ mod tests {
             u16::from_be_bytes([forwarded[opt_class], forwarded[opt_class + 1]]),
             u16::try_from(MAX_LOCAL_UDP_RECV_BYTES).expect("4096 fits u16"),
             "a local query must not advertise more than the 4096-byte receive buffer"
+        );
+
+        // The clamp is fail-safe and idempotent.
+        assert_eq!(
+            query_edns0_bounded(&forwarded, MAX_DNS_QUERY_BYTES),
+            Some((MAX_LOCAL_UDP_RECV_BYTES, true)),
+            "the DO bit and every other OPT byte must survive the clamp"
+        );
+        assert!(
+            matches!(clamped_local_query(&forwarded), Cow::Borrowed(_)),
+            "clamping a clamped query is a no-op"
+        );
+        let no_opt = build_query(0x5455, "nas.lan", 1);
+        assert!(
+            matches!(clamped_local_query(&no_opt), Cow::Borrowed(_)),
+            "a query without OPT is forwarded unchanged"
+        );
+        let small = build_padded_edns0_query(0x5456, 1, 70);
+        assert!(
+            matches!(clamped_local_query(&small), Cow::Borrowed(_)),
+            "an advertisement of 1232 fits the receive buffer"
+        );
+        let mut malformed = query.clone();
+        malformed.truncate(query.len() - 1);
+        assert!(
+            matches!(clamped_local_query(&malformed), Cow::Borrowed(_)),
+            "a malformed OPT is forwarded unchanged"
         );
     }
 }
