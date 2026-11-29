@@ -30,7 +30,7 @@ use tokio::time::{Instant as TokioInstant, timeout, timeout_at};
 use tokio_rustls::TlsConnector;
 use tracing::{debug, error, info, warn};
 
-use crate::packet::build_ip_udp_packet_patched;
+use crate::packet::{PayloadPatch, build_ip_udp_packet_patched};
 use crate::ratelimit::RateLimiter;
 use crate::stack::TunTcpStream;
 use crate::stats::{DnsCounters, DnsSnapshot};
@@ -674,6 +674,62 @@ pub fn parse_dns_response_meta(wire: &[u8]) -> (Option<u32>, Vec<IpAddr>) {
     (ttl, ips)
 }
 
+/// Returns `(offset, original TTL)` for every RR TTL field in the AN, NS and AR
+/// sections of a DNS response. The EDNS0 OPT (type 41) is skipped because its
+/// TTL word holds the extended RCODE and flags, not a lifetime.
+///
+/// `None` when any bound fails, so a malformed answer is cached and served
+/// exactly as before instead of being dropped.
+pub fn response_ttl_fields(wire: &[u8]) -> Option<Arc<[(u32, u32)]>> {
+    if wire.len() < 12 || wire.len() > MAX_DOH_RESPONSE_BYTES {
+        return None;
+    }
+    let qdcount = usize::from(u16::from_be_bytes([wire[4], wire[5]])).min(MAX_RR_COUNT);
+    let ancount = usize::from(u16::from_be_bytes([wire[6], wire[7]])).min(MAX_RR_COUNT);
+    let nscount = usize::from(u16::from_be_bytes([wire[8], wire[9]])).min(MAX_RR_COUNT);
+    let arcount = usize::from(u16::from_be_bytes([wire[10], wire[11]])).min(MAX_RR_COUNT);
+
+    let mut pos = 12usize;
+    for _ in 0..qdcount {
+        let next = skip_dns_name(wire, pos)?;
+        let after_q = next.checked_add(4)?;
+        if after_q > wire.len() {
+            return None;
+        }
+        pos = after_q;
+    }
+
+    let rrs = ancount
+        .saturating_add(nscount)
+        .saturating_add(arcount)
+        .min(MAX_RR_COUNT.saturating_mul(3));
+    let mut fields: Vec<(u32, u32)> = Vec::with_capacity(rrs);
+    for _ in 0..rrs {
+        let next = skip_dns_name(wire, pos)?;
+        let rd_header_end = next.checked_add(10)?;
+        if rd_header_end > wire.len() {
+            return None;
+        }
+        let rtype = u16::from_be_bytes([wire[next], wire[next + 1]]);
+        let rdlength = usize::from(u16::from_be_bytes([wire[next + 8], wire[next + 9]]));
+        let rdata_end = rd_header_end.checked_add(rdlength)?;
+        if rdata_end > wire.len() {
+            return None;
+        }
+        if rtype != 41 {
+            let ttl = u32::from_be_bytes([
+                wire[next + 4],
+                wire[next + 5],
+                wire[next + 6],
+                wire[next + 7],
+            ]);
+            fields.push((u32::try_from(next.checked_add(4)?).ok()?, ttl));
+        }
+        pos = rdata_end;
+    }
+    Some(Arc::from(fields.as_slice()))
+}
+
 /// Builds a minimal RFC 1035 `SERVFAIL` reply matching `query_wire`'s `tx_id`
 /// and question section.
 pub fn build_servfail_response(query_wire: &[u8]) -> Option<Vec<u8>> {
@@ -945,12 +1001,27 @@ impl CacheRest {
 }
 
 struct CacheEntry {
-    /// Shared wire response; the `tx_id` is patched at reply time so a cache
-    /// hit never clones the whole DNS message (#168).
+    /// Shared wire response; the `tx_id` and the RR TTLs are patched at reply
+    /// time so a cache hit never clones the whole DNS message (#168).
     wire: Arc<[u8]>,
+    /// `(offset, original TTL)` of every RR TTL field that must age on a hit.
+    ttl_fields: Arc<[(u32, u32)]>,
+    /// When the answer was stored, so a hit serves `original - elapsed`.
+    inserted_at: Instant,
     expires_at: Instant,
     last_used: u64,
     is_local: bool,
+}
+
+/// One cache hit: the shared answer, its ageable TTL fields, and the whole
+/// seconds since it was stored.
+pub struct CacheHit {
+    /// Shared wire answer; it still carries the responder's `tx_id`.
+    pub wire: Arc<[u8]>,
+    /// `(offset, original TTL)` of every RR TTL field that must age.
+    pub ttl_fields: Arc<[(u32, u32)]>,
+    /// Whole seconds since the answer was stored.
+    pub elapsed_secs: u32,
 }
 
 /// Bounded LRU + TTL DNS response cache.
@@ -992,6 +1063,12 @@ impl DnsCache {
     /// The returned buffer still carries the original responder's `tx_id`; the
     /// caller patches bytes `0..2` when it builds the reply packet.
     pub fn get(&mut self, query: &DnsQuery, now: Instant) -> Option<Arc<[u8]>> {
+        self.get_hit(query, now).map(|hit| hit.wire)
+    }
+
+    /// Looks up a cached response together with its age, so the caller can serve
+    /// the remaining TTLs without mutating the shared buffer.
+    pub fn get_hit(&mut self, query: &DnsQuery, now: Instant) -> Option<CacheHit> {
         if self.max_entries == 0 {
             return None;
         }
@@ -1013,7 +1090,12 @@ impl DnsCache {
         }
         self.seq = self.seq.wrapping_add(1);
         entry.last_used = self.seq;
-        Some(Arc::clone(&entry.wire))
+        Some(CacheHit {
+            wire: Arc::clone(&entry.wire),
+            ttl_fields: Arc::clone(&entry.ttl_fields),
+            elapsed_secs: u32::try_from(now.saturating_duration_since(entry.inserted_at).as_secs())
+                .unwrap_or(u32::MAX),
+        })
     }
 
     /// Inserts a DNS response with `ttl_secs`, evicting expired or LRU entries
@@ -1066,7 +1148,9 @@ impl DnsCache {
         }
         self.seq = self.seq.wrapping_add(1);
         let entry = CacheEntry {
+            ttl_fields: response_ttl_fields(&wire).unwrap_or_else(|| Arc::from(Vec::new())),
             wire,
+            inserted_at: now,
             expires_at: now + Duration::from_secs(u64::from(ttl_secs)),
             last_used: self.seq,
             is_local,
@@ -1521,7 +1605,7 @@ impl DnsReplySink {
         &mut self,
         wire: &[u8],
         reply: &[u8],
-        tx_id: Option<u16>,
+        patch: PayloadPatch<'_>,
         fit_for_udp: bool,
         counters: &DnsCounters,
     ) {
@@ -1529,17 +1613,21 @@ impl DnsReplySink {
             Self::Udp { src, dst, tun_tx } => {
                 if fit_for_udp {
                     if let Some(reply) = fit_response_for_udp(wire, reply.to_vec()) {
-                        send_udp_reply(tun_tx, counters, *src, *dst, &reply, None);
+                        send_udp_reply(
+                            tun_tx,
+                            counters,
+                            *src,
+                            *dst,
+                            &reply,
+                            PayloadPatch::default(),
+                        );
                     }
                 } else {
-                    send_udp_reply(tun_tx, counters, *src, *dst, reply, tx_id);
+                    send_udp_reply(tun_tx, counters, *src, *dst, reply, patch);
                 }
             }
             Self::Tcp(sender) => {
-                let reply = match tx_id {
-                    Some(id) => patch_tx_id(reply, id),
-                    None => reply.to_vec(),
-                };
+                let reply = patch_reply(reply, patch);
                 if let Some(sender) = sender.take() {
                     let _ = sender.send(reply);
                 }
@@ -1836,7 +1924,7 @@ impl DnsInterceptor {
                 );
             }
             if let Some(sf) = build_servfail_response_bounded(wire, max_query_bytes) {
-                target.send(wire, &sf, None, false, &self.counters);
+                target.send(wire, &sf, PayloadPatch::default(), false, &self.counters);
             }
             return;
         }
@@ -1856,7 +1944,7 @@ impl DnsInterceptor {
                 );
             }
             if let Some(sf) = build_servfail_response_bounded(wire, max_query_bytes) {
-                target.send(wire, &sf, None, false, &self.counters);
+                target.send(wire, &sf, PayloadPatch::default(), false, &self.counters);
             }
             return;
         }
@@ -1866,15 +1954,16 @@ impl DnsInterceptor {
         // servers never cause dual-stack apps to stall or fail on IPv6.
         if self.dns_config.ipv4_only && !use_local && query.qtype == 28 {
             if let Some(empty) = build_empty_noerror_response_bounded(wire, max_query_bytes) {
-                target.send(wire, &empty, None, false, &self.counters);
+                target.send(wire, &empty, PayloadPatch::default(), false, &self.counters);
             }
             return;
         }
 
         // Fast path: synchronous cache hit (0 ms latency). The hit shares the
-        // cached wire buffer and patches only the 2-byte `tx_id` (#168).
+        // cached wire buffer and patches only the `tx_id` and the RR TTLs
+        // (#168), so a stale answer never keeps its original lifetime.
         let cached = match self.cache.lock() {
-            Ok(mut cache) => cache.get(&query, Instant::now()),
+            Ok(mut cache) => cache.get_hit(&query, Instant::now()),
             Err(_) => {
                 log_pool_poisoned("dns_cache");
                 None
@@ -1886,8 +1975,18 @@ impl DnsInterceptor {
             // spawn) is best-effort bypass bookkeeping that must not delay
             // the already-cached answer. It reads only `cached`/`query`, so
             // running it after the send is semantically identical.
-            let fits_udp = cached.len() <= udp_dns_response_limit(wire);
-            target.send(wire, &cached, Some(query.tx_id), !fits_udp, &self.counters);
+            let fits_udp = cached.wire.len() <= udp_dns_response_limit(wire);
+            target.send(
+                wire,
+                &cached.wire,
+                PayloadPatch {
+                    tx_id: Some(query.tx_id),
+                    ttl_fields: &cached.ttl_fields,
+                    elapsed_secs: cached.elapsed_secs,
+                },
+                !fits_udp,
+                &self.counters,
+            );
             // Re-fire `on_bypass_ips` on bypass-domain cache hits so a
             // previously failed route install (e.g. no gateway at first
             // lookup) recovers without waiting for TTL expiry. The spawn
@@ -1908,7 +2007,7 @@ impl DnsInterceptor {
                 && let Some(cb) = self.dns_config.on_bypass_ips.clone()
             {
                 // Parse the cached reply only once a re-fire can actually run.
-                let (_, refire_ips) = parse_dns_response_meta(&cached);
+                let (_, refire_ips) = parse_dns_response_meta(&cached.wire);
                 if !refire_ips.is_empty() {
                     let qname = query.qname.clone();
                     tokio::spawn(async move {
@@ -1954,7 +2053,7 @@ impl DnsInterceptor {
                 );
             }
             if let Some(sf) = build_servfail_response_bounded(wire, max_query_bytes) {
-                target.send(wire, &sf, None, false, &self.counters);
+                target.send(wire, &sf, PayloadPatch::default(), false, &self.counters);
             }
             return;
         };
@@ -2050,7 +2149,13 @@ impl DnsInterceptor {
                         if let Some(resp) =
                             build_servfail_response_bounded(&wire_owned, max_query_bytes)
                         {
-                            target.send(&wire_owned, &resp, None, false, &counters);
+                            target.send(
+                                &wire_owned,
+                                &resp,
+                                PayloadPatch::default(),
+                                false,
+                                &counters,
+                            );
                         }
                         return;
                     };
@@ -2168,24 +2273,40 @@ impl DnsInterceptor {
             };
 
             if let Some(resp) = reply_wire {
-                target.send(&wire_owned, &resp, None, true, &counters);
+                target.send(&wire_owned, &resp, PayloadPatch::default(), true, &counters);
             }
         });
     }
 }
 
-/// Copies `wire` and overwrites its 2-byte `tx_id`.
-fn patch_tx_id(wire: &[u8], tx_id: u16) -> Vec<u8> {
+/// Copies `wire` and applies `patch` to the copy, so a cache hit never mutates
+/// the shared cached buffer.
+fn patch_reply(wire: &[u8], patch: PayloadPatch<'_>) -> Vec<u8> {
     let mut out = wire.to_vec();
-    if out.len() >= 2 {
+    if let Some(tx_id) = patch.tx_id
+        && out.len() >= 2
+    {
         out[0..2].copy_from_slice(&tx_id.to_be_bytes());
+    }
+    for &(offset, original) in patch.ttl_fields {
+        let Ok(offset) = usize::try_from(offset) else {
+            continue;
+        };
+        let Some(end) = offset.checked_add(4) else {
+            continue;
+        };
+        let Some(slot) = out.get_mut(offset..end) else {
+            continue;
+        };
+        let remaining = original.saturating_sub(patch.elapsed_secs);
+        slot.copy_from_slice(&remaining.to_be_bytes());
     }
     out
 }
 
 /// Builds and queues one synthesized UDP/53 reply, counting `tun_tx` drops.
 ///
-/// `tx_id` rewrites the first two payload bytes while the packet is assembled,
+/// `patch` rewrites the `tx_id` and the RR TTLs while the packet is assembled,
 /// so a cache hit never clones its shared wire buffer.
 fn send_udp_reply(
     tun_tx: &mpsc::Sender<Vec<u8>>,
@@ -2193,9 +2314,8 @@ fn send_udp_reply(
     src: SocketAddr,
     dst: SocketAddr,
     payload: &[u8],
-    tx_id: Option<u16>,
+    patch: PayloadPatch<'_>,
 ) {
-    let patch = tx_id.map(|id| (0usize, id.to_be_bytes()));
     let pkt =
         build_ip_udp_packet_patched(dst.ip(), dst.port(), src.ip(), src.port(), payload, patch);
     match pkt {
@@ -4996,7 +5116,14 @@ mod tests {
         let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
 
         // Larger than a UDP datagram can carry: building the packet returns None.
-        send_udp_reply(&tun_tx, &counters, src, dst, &vec![0u8; 70_000], None);
+        send_udp_reply(
+            &tun_tx,
+            &counters,
+            src,
+            dst,
+            &vec![0u8; 70_000],
+            PayloadPatch::default(),
+        );
 
         assert_eq!(counters.tun_tx_dropped.get(), 1);
         assert!(tun_rx.try_recv().is_err());
@@ -6206,6 +6333,42 @@ mod tests {
         (DnsInterceptor::new(client_cfg, dns_cfg, tun_tx), tun_rx)
     }
 
+    /// Returns `true` when the IPv4 header and the UDP checksum of `pkt`
+    /// validate, so a rewritten TTL is covered by the checksum the stub checks.
+    fn udp4_checksum_ok(pkt: &[u8]) -> bool {
+        const IP_HEADER: usize = 20;
+        const UDP_HEADER: usize = 8;
+        if pkt.len() < IP_HEADER + UDP_HEADER {
+            return false;
+        }
+        let udp_len = usize::from(u16::from_be_bytes([pkt[IP_HEADER + 4], pkt[IP_HEADER + 5]]));
+        let Some(udp) = pkt.get(IP_HEADER..IP_HEADER.saturating_add(udp_len)) else {
+            return false;
+        };
+        let pseudo = sum_words(&pkt[12..20]) + u64::from(17u8) + udp_len as u64;
+        fold_checksum(sum_words(&pkt[..IP_HEADER])) == 0
+            && fold_checksum(pseudo + sum_words(udp)) == 0
+    }
+
+    fn sum_words(data: &[u8]) -> u64 {
+        let (pairs, odd) = data.as_chunks::<2>();
+        let mut sum = pairs
+            .iter()
+            .map(|pair| u64::from(u16::from_be_bytes(*pair)))
+            .sum::<u64>();
+        if let Some(&byte) = odd.first() {
+            sum += u64::from(byte) << 8;
+        }
+        sum
+    }
+
+    fn fold_checksum(mut sum: u64) -> u16 {
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
     #[tokio::test]
     async fn cached_answer_serves_the_remaining_ttl() {
         let (interceptor, mut tun_rx) = test_interceptor(None);
@@ -6269,6 +6432,39 @@ mod tests {
             resp.len(),
             "a TTL rewrite must not resize it"
         );
+        assert!(
+            udp4_checksum_ok(&pkt),
+            "the rewritten TTLs must be covered by the packet checksums"
+        );
+        let mut corrupt = pkt.clone();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0xff;
+        assert!(
+            !udp4_checksum_ok(&corrupt),
+            "the checksum check must reject a changed payload"
+        );
+
+        // The extractor skips the OPT TTL word and fails safe on a bad tail.
+        let fields = response_ttl_fields(&resp).expect("well-formed response");
+        assert_eq!(fields.len(), 3, "AN, NS and AR non-OPT TTLs only");
+        assert_eq!(
+            fields[0],
+            (u32::try_from(an_ttl).expect("offset fits u32"), 300)
+        );
+        assert!(
+            fields
+                .iter()
+                .all(|&(offset, _)| offset as usize != opt_off + 4),
+            "the OPT TTL word holds flags, never a lifetime"
+        );
+        let mut cut = resp.clone();
+        cut.truncate(resp.len() - 3);
+        assert!(
+            response_ttl_fields(&cut).is_none(),
+            "an unparsable RR tail disables aging instead of dropping the answer"
+        );
+        assert!(response_ttl_fields(&[]).is_none());
+        assert!(response_ttl_fields(&resp[..11]).is_none());
 
         // A hit at insert time still serves the cached bytes unchanged.
         let query2 = build_query(0x2424, "now.example", 1);
@@ -6299,6 +6495,7 @@ mod tests {
             &resp2[2..],
             "a hit at insert time must serve the cached bytes unchanged"
         );
+        assert!(udp4_checksum_ok(&pkt2), "checksums must still validate");
     }
 
     #[tokio::test]

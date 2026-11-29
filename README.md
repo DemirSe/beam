@@ -563,7 +563,9 @@ local resolver carries an EDNS0 UDP payload of at most 4096 bytes, the size of
 the receive buffer, so the resolver cannot answer with a datagram that this
 socket would truncate. A synthetic answer to a TCP/53 query keeps the client's
 EDNS0 OPT for queries up to 16 384 bytes; a UDP/53 answer stays bounded at 1232
-bytes.
+bytes. A cache hit serves every answer, authority, and additional record with
+its remaining TTL, `original - elapsed`; the OPT TTL word is never changed, and
+a TTL of 0 tells the stub not to cache.
 
 ### TLS stack, cover, and MTU
 
