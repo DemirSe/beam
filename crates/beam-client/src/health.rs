@@ -154,7 +154,7 @@ pub fn spawn_network_monitor(
         let mut last_reset_at: Option<Instant> = None;
         let mut probe_seq: u64 = u64::from(std::process::id());
         let mut fallback_poll_secs = FALLBACK_POLL_TICK.as_secs();
-        let mut bypass_ok;
+        let mut bypass_ok = true;
 
         loop {
             if *shutdown.borrow() {
@@ -286,7 +286,7 @@ pub fn spawn_network_monitor(
                 route_retry_backoff_secs = INITIAL_OFFLINE_BACKOFF_SECS;
             }
 
-            bypass_ok = !bypass_missing;
+            bypass_ok = latch_bypass_ok(bypass_ok, should_check_routes, bypass_missing);
             let mut probe_failed = false;
             if Instant::now() >= next_probe_at {
                 let recent_window = match last_reset_at {
@@ -507,6 +507,12 @@ fn fallback_poll_stable(
     probe_failed: bool,
 ) -> bool {
     !gw_changed && !slept_from_suspend && !bypass_missing && !probe_failed
+}
+
+/// `bypass_ok` reports the result of the last route check. A tick that skips
+/// the check keeps that value instead of publishing a false green.
+fn latch_bypass_ok(prev: bool, checked: bool, missing: bool) -> bool {
+    if checked { !missing } else { prev }
 }
 
 /// Computes one monitor sleep. With `auto_route` and no netlink watcher the
@@ -1022,6 +1028,19 @@ mod tests {
             next_fallback_poll(FALLBACK_POLL_MAX_SECS, stable),
             FALLBACK_POLL_TICK.as_secs()
         );
+    }
+
+    #[test]
+    fn bypass_ok_latches_across_unchecked_ticks() {
+        // A tick that checked the routes reports the result of that check.
+        assert!(!latch_bypass_ok(true, true, true));
+        assert!(latch_bypass_ok(false, true, false));
+        // A tick that skipped the check keeps the last reported result instead
+        // of publishing a false green.
+        assert!(!latch_bypass_ok(false, false, false));
+        assert!(latch_bypass_ok(true, false, true));
+        // A later checked tick replaces it again.
+        assert!(latch_bypass_ok(false, true, false));
     }
 
     #[tokio::test]

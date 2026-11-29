@@ -236,23 +236,10 @@ make verify
 
 It runs `cargo fmt --all --check`,
 `cargo clippy --workspace --all-targets -- -D warnings`, and
-`cargo test --workspace`. The `test` target runs these rootless script suites
-before the cargo tests:
-
-```bash
-python3 tests/bench/test_report.py
-python3 tests/bench/test_workflow_budget.py
-python3 tests/tun/test_protocol_report.py
-python3 tests/preprod/test_preprod_gate.py
-python3 tests/test_ipv4_only.py
-python3 tests/deploy/test_deploy_contracts.py
-python3 tests/deploy/test_restart_policy.py
-python3 tests/deploy/test_liveness_check.py
-python3 tests/release/test_release_artifact.py
-bash tests/deploy/test_beam_install.sh
-bash tests/linux-tray/test_dns_state.sh
-bash tests/windows-tray/test_tray_logic.sh
-```
+`cargo test --workspace`. The `test` target runs the rootless script suites
+before the cargo tests. Run them alone with `make test-scripts`; the
+`test-scripts` target in [`Makefile`](Makefile) is the single list of required
+checks.
 
 Parser changes also require the relevant fuzz target; hot-path changes require
 a benchmark comparison. Root, TUN, netem, stress, soak, and long benchmark

@@ -64,12 +64,14 @@ test-scripts:
 	python3 tests/tun/test_protocol_report.py
 	python3 tests/preprod/test_preprod_gate.py
 	python3 tests/test_ipv4_only.py
+	python3 tests/test_readme_gate.py
 	python3 tests/deploy/test_deploy_contracts.py
 	python3 tests/deploy/test_restart_policy.py
 	python3 tests/deploy/test_liveness_check.py
 	python3 tests/release/test_release_artifact.py
 	bash tests/deploy/test_beam_install.sh
 	bash tests/linux-tray/test_dns_state.sh
+	bash tests/linux-tray/test_tray_logic.sh
 	bash tests/windows-tray/test_tray_logic.sh
 	bash tests/client/test_resolved_dropin.sh
 

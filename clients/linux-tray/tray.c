@@ -23,6 +23,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "tray_logic.h"
+
 #define HELPER "/usr/local/libexec/beam-helper"
 #define TUN_IFACE_NATIVE "beamtun0"
 #define TUN_IFACE_LEGACY "sbtun0"
@@ -79,7 +81,7 @@ static AppIndicator *g_indicator;
 static GtkWidget *g_status_item;
 static GtkWidget *g_action_item;
 static int g_busy;
-static int g_helper_failed;
+static int g_failed_intent;
 static time_t g_cooldown_until;
 
 /*
@@ -248,7 +250,11 @@ static void update_ui(void)
         return;
     }
 
-    if (g_helper_failed) {
+    if (g_failed_intent &&
+        tray_should_clear_helper_error(g_failed_intent, tunnel_present()))
+        g_failed_intent = TRAY_INTENT_NONE;
+
+    if (g_failed_intent) {
         set_status_label("Beam: error");
     } else if (native_up && read_client_status(state, sizeof(state), &rtt_ms,
                                               &bypass_ok, reason, sizeof(reason))) {
@@ -315,10 +321,11 @@ static gboolean poll_state(gpointer data)
 
 static void helper_done(pid_t pid, gint status, gpointer data)
 {
+    const char *intent = data;
+    int exit_ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
     (void)pid;
-    (void)data;
     g_busy = 0;
-    g_helper_failed = !(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    g_failed_intent = exit_ok ? TRAY_INTENT_NONE : tray_intent_for_command(intent);
     g_cooldown_until = time(NULL) + 3;
     update_ui();
 }
@@ -343,7 +350,7 @@ static void on_toggle(GtkWidget *item, gpointer data)
         return;
 
     command = tunnel_present() ? "down" : "up";
-    g_helper_failed = 0;
+    g_failed_intent = TRAY_INTENT_NONE;
     g_busy = 1;
     update_ui();
 
@@ -352,11 +359,12 @@ static void on_toggle(GtkWidget *item, gpointer data)
     argv[2] = NULL;
     if (!g_spawn_async(NULL, argv, envp, flags, NULL, NULL, &pid, NULL)) {
         g_busy = 0;
-        g_helper_failed = 1;
+        g_failed_intent = tray_intent_for_command(command);
         update_ui();
         return;
     }
-    g_child_watch_add(pid, helper_done, NULL);
+    /* `command` is a string literal with static storage duration. */
+    g_child_watch_add(pid, helper_done, (gpointer)command);
 }
 
 static void on_quit(GtkWidget *item, gpointer data)
