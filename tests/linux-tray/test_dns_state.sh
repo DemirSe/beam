@@ -63,6 +63,38 @@ bbr_line=$(grep -n 'install -m 0644 "$HERE/99-beam-client-bbr.conf"' "$INSTALL" 
   exit 1
 }
 
+# BBR/fq is applied to the running kernel, which rollback cannot undo. It must
+# therefore be the last fallible live write: after every file write and directly
+# before the commit marker, so an aborted install leaves no applied state.
+committed_line=$(grep -n '^INSTALL_COMMITTED=1' "$INSTALL" | cut -d: -f1 || true)
+desktop_line=$(grep -n '^chmod 0644 /usr/share/applications/beam-tray.desktop' "$INSTALL" \
+  | cut -d: -f1 || true)
+sysctl_line=$(grep -n 'sysctl -p /etc/sysctl.d/99-beam-client-bbr.conf' "$INSTALL" \
+  | cut -d: -f1 || true)
+rm_line=$(grep -n 'rm -f /etc/sysctl.d/99-beam-client-bbr.conf' "$INSTALL" \
+  | cut -d: -f1 || true)
+[ -n "$committed_line" ] && [ -n "$desktop_line" ] && [ -n "$sysctl_line" ] &&
+  [ -n "$rm_line" ] || {
+  echo "install.sh: missing BBR apply, sysctl file removal, or commit marker" >&2
+  exit 1
+}
+[ "$bbr_line" -lt "$committed_line" ] || {
+  echo "install.sh: BBR files are written after the install commit" >&2
+  exit 1
+}
+[ "$sysctl_line" -lt "$committed_line" ] || {
+  echo "install.sh: BBR sysctl is applied after the install commit" >&2
+  exit 1
+}
+[ "$rm_line" -lt "$committed_line" ] || {
+  echo "install.sh: the BBR sysctl file is removed after the install commit" >&2
+  exit 1
+}
+[ "$desktop_line" -lt "$bbr_line" ] || {
+  echo "install.sh: BBR is applied before the desktop entry is written" >&2
+  exit 1
+}
+
 # The DNS switch needs the real resolver and its drop-in directory. Both
 # checks must run before the service is stopped or any live file is replaced.
 resolved_line=$(grep -n 'systemctl is-active --quiet systemd-resolved' "$INSTALL" \
