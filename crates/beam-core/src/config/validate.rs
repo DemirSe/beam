@@ -39,6 +39,12 @@ const PACKETADDR_DESTINATION_ENTRY_BYTES: u64 = 128;
 /// `max_udp_destinations` entries.
 const MAX_PACKETADDR_TABLE_BUDGET: u64 = 512 * 1024 * 1024;
 
+/// Combined ceiling for the XUDP socket buffers and the packetaddr tables.
+/// Each component has its own 512 MiB cap above, so without this bound an
+/// accepted config can reserve 1 GiB. Like the two caps, it is an estimate,
+/// not a measured resident size.
+const MAX_COMBINED_UDP_MEMORY_BUDGET: u64 = 512 * 1024 * 1024;
+
 /// Errors produced while loading a configuration file.
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -165,6 +171,21 @@ pub enum ValidationError {
         /// Estimated table bytes at `PACKETADDR_DESTINATION_ENTRY_BYTES` per entry.
         bytes: u64,
         /// Supported budget.
+        max: u64,
+    },
+
+    /// The XUDP socket buffers and packetaddr tables together exceed the budget.
+    #[error(
+        "limits.max_xudp_sessions * limits.xudp_recv_buffer_bytes and limits.max_udp_destinations * limits.max_xudp_sessions need about {bytes} bytes together ({xudp_bytes} + {packetaddr_bytes}), above the {max}-byte combined budget"
+    )]
+    CombinedUdpBudget {
+        /// Estimated XUDP kernel buffer bytes.
+        xudp_bytes: u64,
+        /// Estimated packetaddr table bytes.
+        packetaddr_bytes: u64,
+        /// Sum of the two estimates.
+        bytes: u64,
+        /// Supported combined budget.
         max: u64,
     },
 }
@@ -578,6 +599,17 @@ fn validate_limits(raw: RawLimits) -> Result<LimitsConfig, ValidationError> {
             entries: packetaddr_entries,
             bytes: packetaddr_table_bytes,
             max: MAX_PACKETADDR_TABLE_BUDGET,
+        });
+    }
+    // Both components pass on their own; the sum is what an accepted config
+    // can reserve, so it needs its own bound.
+    let combined_udp_budget = xudp_socket_budget.saturating_add(packetaddr_table_bytes);
+    if combined_udp_budget > MAX_COMBINED_UDP_MEMORY_BUDGET {
+        return Err(ValidationError::CombinedUdpBudget {
+            xudp_bytes: xudp_socket_budget,
+            packetaddr_bytes: packetaddr_table_bytes,
+            bytes: combined_udp_budget,
+            max: MAX_COMBINED_UDP_MEMORY_BUDGET,
         });
     }
     if raw.listen_backlog == 0 {
@@ -1146,12 +1178,17 @@ idle_timeout_ms = 300000
     #[test]
     fn packetaddr_destination_table_budget_boundary() {
         let key = private_key();
+        // 14,336 destinations is 448 MiB of tables. With the helper's default
+        // 64 MiB of XUDP buffers the sum is exactly the 512 MiB combined
+        // budget, which is the largest table a valid config can ask for.
         let at_budget = config_toml(&key).replace(
             "max_udp_destinations = 2048",
-            "max_udp_destinations = 16384",
+            "max_udp_destinations = 14336",
         );
         assert!(Config::from_toml_str(&at_budget).is_ok());
 
+        // Above the component cap the packetaddr check still fires first, so
+        // the error type and order are unchanged.
         let over_budget = config_toml(&key).replace(
             "max_udp_destinations = 2048",
             "max_udp_destinations = 16385",
@@ -1167,6 +1204,37 @@ idle_timeout_ms = 300000
                 })
             ),
             "unexpected error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn combined_xudp_packetaddr_budget_boundary() {
+        let key = private_key();
+        // 268,435,456 bytes of XUDP buffers plus 268,435,456 bytes of
+        // packetaddr tables is exactly the 512 MiB combined budget.
+        let at_budget = config_toml(&key).replace(
+            "max_xudp_sessions = 256",
+            "max_xudp_sessions = 1024\nxudp_recv_buffer_bytes = 131072",
+        );
+        assert!(
+            Config::from_toml_str(&at_budget).is_ok(),
+            "a config at the combined budget must validate"
+        );
+
+        let over_budget =
+            at_budget.replace("max_udp_destinations = 2048", "max_udp_destinations = 2049");
+        let error = Config::from_toml_str(&over_budget).unwrap_err();
+        let message = error.to_string();
+        // The message must name both components, the aggregate, and the cap.
+        for expected in ["268435456", "268566528", "537001984", "536870912"] {
+            assert!(
+                message.contains(expected),
+                "combined budget error omits {expected}: {message}"
+            );
+        }
+        assert!(
+            message.contains("combined budget"),
+            "combined budget error is not named: {message}"
         );
     }
 
