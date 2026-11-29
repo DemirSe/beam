@@ -140,6 +140,30 @@ class RestartPolicyTest(unittest.TestCase):
         self.assertGreater(int(limit.group(1)) * 5 * 60, interval)
 
 
+class ServerUnitProcTest(unittest.TestCase):
+    """beam reports the host listen-backlog cap, so it must read /proc/sys."""
+
+    def test_the_unit_keeps_proc_sys_readable(self):
+        # crates/beam-sys reads /proc/sys/net/core/somaxconn to report the cap
+        # that actually clamps listen_backlog. `ProcSubset=pid` mounts /proc
+        # with subset=pid, so the read fails with ENOENT and --check plus the
+        # startup log always say "unreadable".
+        sysctl_read = (ROOT / "crates" / "beam-sys" / "src" / "lib.rs").read_text()
+        self.assertIn("/proc/sys/net/core/somaxconn", sysctl_read)
+
+        unit = unit_settings(DEPLOY / "beam.service")
+        self.assertNotEqual(
+            unit.get(("Service", "ProcSubset"), ""),
+            "pid",
+            "ProcSubset=pid hides the /proc/sys/net/core/somaxconn that "
+            "crates/beam-sys reads, so the host cap is always unreadable",
+        )
+        # The rest of the /proc hardening stays: other processes stay hidden
+        # and kernel tunables stay read-only.
+        self.assertEqual(unit[("Service", "ProtectProc")], "invisible")
+        self.assertEqual(unit[("Service", "ProtectKernelTunables")], "yes")
+
+
 class NativeClientUnitTest(unittest.TestCase):
     """`deploy/beam-client.service` must keep its device access and sandbox."""
 
