@@ -471,19 +471,12 @@ chmod 0644 /usr/share/applications/beam-tray.desktop
 # BBR is sender-side: it helps TCP uploads on lossy/high-RTT links, not
 # downloads. Enable it only when this kernel actually exposes the algorithm.
 # Keep the install usable on old kernels without BBR. This runs last, after
-# every live file write has succeeded: the sysctl apply changes the running
-# kernel, which rollback cannot undo.
+# every live file write has succeeded, and the sysctl apply is its final
+# fallible step: it changes the running kernel, which rollback cannot undo.
 if command -v modprobe >/dev/null 2>&1; then
     modprobe tcp_bbr 2>/dev/null || true
 fi
 if grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
-    install -m 0644 "$HERE/99-beam-client-bbr.conf" /etc/sysctl.d/99-beam-client-bbr.conf
-    sysctl -p /etc/sysctl.d/99-beam-client-bbr.conf >/dev/null 2>&1 || true
-    if [ "$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null)" = bbr ]; then
-        echo "enabled: bbr congestion control and fq default qdisc"
-    else
-        echo "warning: BBR is available but did not become the live default" >&2
-    fi
     if command -v modinfo >/dev/null 2>&1 && modinfo tcp_bbr >/dev/null 2>&1; then
         install -d -m 0755 /etc/modules-load.d
         {
@@ -493,6 +486,13 @@ if grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null;
             fi
         } > /etc/modules-load.d/beam-bbr.conf
         chmod 0644 /etc/modules-load.d/beam-bbr.conf
+    fi
+    install -m 0644 "$HERE/99-beam-client-bbr.conf" /etc/sysctl.d/99-beam-client-bbr.conf
+    sysctl -p /etc/sysctl.d/99-beam-client-bbr.conf >/dev/null 2>&1 || true
+    if [ "$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null)" = bbr ]; then
+        echo "enabled: bbr congestion control and fq default qdisc"
+    else
+        echo "warning: BBR is available but did not become the live default" >&2
     fi
 else
     rm -f /etc/sysctl.d/99-beam-client-bbr.conf

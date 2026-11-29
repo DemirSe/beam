@@ -94,6 +94,24 @@ rm_line=$(grep -n 'rm -f /etc/sysctl.d/99-beam-client-bbr.conf' "$INSTALL" \
   echo "install.sh: BBR is applied before the desktop entry is written" >&2
   exit 1
 }
+# The live sysctl apply is the last fallible write: any install, chmod, move,
+# module load, or /etc write between it and the commit marker can fail and leave
+# the running kernel changed after the files roll back.
+late_writes=$(awk -v first="$sysctl_line" -v last="$committed_line" '
+  NR > first && NR < last {
+    # The `else` branch runs only when no apply happened, so skip it; a `fi` at
+    # column 0 closes it and the scan resumes.
+    if ($0 == "else") { in_else = 1; next }
+    if (in_else) { if ($0 == "fi") in_else = 0; next }
+    if ($0 ~ /(^|[[:space:]])(install|chmod|chown|mv|cp|rm|mkdir|modprobe|sysctl|systemctl|tee)[[:space:]]/ ||
+        $0 ~ /[[:space:]]>[[:space:]]*\/etc\//)
+      printf "%d: %s\n", NR, $0
+  }' "$INSTALL")
+[ -z "$late_writes" ] || {
+  echo "install.sh: fallible live write after the BBR sysctl apply:" >&2
+  printf '%s\n' "$late_writes" >&2
+  exit 1
+}
 
 # The DNS switch needs the real resolver and its drop-in directory. Both
 # checks must run before the service is stopped or any live file is replaced.
