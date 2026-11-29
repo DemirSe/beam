@@ -2660,6 +2660,122 @@ mod tests {
         );
     }
 
+    /// Accepts `step` bytes per `tick` and re-arms a `Sleep` between steps, so
+    /// `write_all` sees steady progress that is much slower than a flat write
+    /// deadline while the paused clock still advances.
+    struct TrickleUpstream {
+        written: Arc<AtomicU64>,
+        step: usize,
+        tick: Duration,
+        sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    }
+
+    impl TrickleUpstream {
+        fn new(written: Arc<AtomicU64>, step: usize, tick: Duration) -> Self {
+            Self {
+                written,
+                step,
+                tick,
+                sleep: None,
+            }
+        }
+    }
+
+    impl tokio::io::AsyncWrite for TrickleUpstream {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            if buf.is_empty() {
+                return std::task::Poll::Ready(Ok(0));
+            }
+            let tick = this.tick;
+            let sleep = this
+                .sleep
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(tick)));
+            if std::future::Future::poll(sleep.as_mut(), cx).is_pending() {
+                return std::task::Poll::Pending;
+            }
+            this.sleep = None;
+            let n = buf.len().min(this.step);
+            this.written.fetch_add(n as u64, Ordering::Relaxed);
+            std::task::Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_progressing_c2s_write_is_not_aborted_by_a_flat_deadline() {
+        const CHUNK: usize = C2S_COALESCE_TARGET;
+        let write_idle = Duration::from_millis(50);
+        let (stack_tx, stack_rx) = mpsc::channel(4);
+        stack_tx
+            .try_send(vec![0x11; CHUNK])
+            .expect("one test chunk fits the channel");
+        let (to_stack_tx, _to_stack_rx) = mpsc::channel(4);
+        let stream = TunTcpStream::new_with_accounting(
+            stack_rx,
+            to_stack_tx,
+            Arc::new(Notify::new()),
+            None,
+            None,
+            None,
+            RelayBufPool::new(),
+        );
+        let (tun_r, _tun_w) = stream.into_split();
+        drop(stack_tx);
+
+        // 1 KiB per 5 ms tick: the whole chunk needs 320 ms of write time,
+        // more than six times `write_idle`, but no single step stalls.
+        let written = Arc::new(AtomicU64::new(0));
+        let mut sink = TrickleUpstream::new(
+            Arc::clone(&written),
+            1024,
+            Duration::from_millis(5),
+        );
+        let c2s_aborted = Notify::new();
+        let mut shutdown = UpstreamShutdown::default();
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
+        let relay = tokio::spawn(async move {
+            relay_c2s(
+                tun_r,
+                &mut sink,
+                dst,
+                None,
+                None,
+                None,
+                write_idle,
+                &c2s_aborted,
+                &mut shutdown,
+            )
+            .await;
+        });
+        timeout(Duration::from_secs(600), relay)
+            .await
+            .expect("a steadily progressing write must not be aborted at write_idle")
+            .expect("relay task");
+        assert_eq!(
+            written.load(Ordering::Relaxed),
+            CHUNK as u64,
+            "every byte must reach an upstream that keeps accepting data"
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn network_reset_releases_tcp_permit_without_upstream_shutdown() {
         let permits = Arc::new(Semaphore::new(1));

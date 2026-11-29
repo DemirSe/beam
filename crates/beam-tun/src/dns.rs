@@ -6098,4 +6098,251 @@ mod tests {
             "the raw bytes must still hold the path for the request itself"
         );
     }
+
+    /// Appends one RR owned by the question name at offset 12 and returns the
+    /// byte offset of its TTL field.
+    fn push_rr(out: &mut Vec<u8>, rtype: u16, ttl: u32, rdata: &[u8]) -> usize {
+        out.extend_from_slice(&[0xc0, 0x0c]);
+        out.extend_from_slice(&rtype.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        let ttl_offset = out.len();
+        out.extend_from_slice(&ttl.to_be_bytes());
+        let rdlength = u16::try_from(rdata.len()).expect("test rdata fits");
+        out.extend_from_slice(&rdlength.to_be_bytes());
+        out.extend_from_slice(rdata);
+        ttl_offset
+    }
+
+    /// Builds a `len`-byte query whose Additional section holds one EDNS0 OPT
+    /// that advertises 1232 bytes and pads with a PADDING option.
+    fn build_padded_edns0_query(tx_id: u16, qtype: u16, len: usize) -> Vec<u8> {
+        let mut q = build_query(tx_id, "huge.example", qtype);
+        q[10..12].copy_from_slice(&1u16.to_be_bytes()); // ARCOUNT=1
+        let rdata_len = len.checked_sub(q.len() + EDNS0_OPT_RR.len()).expect("room for OPT");
+        assert!(rdata_len >= 4, "at least one option header must fit");
+        q.push(0); // root owner
+        q.extend_from_slice(&41u16.to_be_bytes()); // OPT
+        q.extend_from_slice(&[0x04, 0xd0]); // advertised UDP payload 1232
+        q.extend_from_slice(&[0x00, 0x00, 0x80, 0x00]); // TTL: DO set
+        let rdlength = u16::try_from(rdata_len).expect("rdata fits");
+        q.extend_from_slice(&rdlength.to_be_bytes());
+        q.push(0x00);
+        q.push(0x0c); // PADDING option
+        let pad_len = u16::try_from(rdata_len - 4).expect("padding fits");
+        q.extend_from_slice(&pad_len.to_be_bytes());
+        q.resize(len, 0);
+        assert_eq!(q.len(), len);
+        q
+    }
+
+    fn test_ipv4_only_interceptor() -> (DnsInterceptor, mpsc::Receiver<Vec<u8>>) {
+        let (tun_tx, tun_rx) = mpsc::channel(8);
+        let dummy_reality =
+            beam_core::reality::RealityClientConfig::new([1u8; 32], "0123456789abcdef", "whatsapp.net")
+                .expect("reality");
+        let client_cfg = BeamClientConfig::new(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 1),
+            dummy_reality,
+            [2u8; 16],
+        );
+        let mut dns_cfg = DnsConfig::new(
+            DnsUpstream::PlainTcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53)),
+            None,
+        );
+        dns_cfg.query_timeout = Duration::from_millis(300);
+        dns_cfg.ipv4_only = true;
+        (DnsInterceptor::new(client_cfg, dns_cfg, tun_tx), tun_rx)
+    }
+
+    #[tokio::test]
+    async fn cached_answer_serves_the_remaining_ttl() {
+        let (interceptor, mut tun_rx) = test_interceptor(None);
+        let query = build_query(0x2323, "ttl.example", 1);
+
+        // AN A 300, NS 200, AR A 100, AR OPT (its TTL word is flags, not a TTL).
+        let mut resp = query.clone();
+        resp[2] = 0x81; // QR=1, RD=1
+        resp[3] = 0x80; // RA=1, NOERROR
+        resp[6..8].copy_from_slice(&1u16.to_be_bytes()); // ANCOUNT=1
+        resp[8..10].copy_from_slice(&1u16.to_be_bytes()); // NSCOUNT=1
+        resp[10..12].copy_from_slice(&2u16.to_be_bytes()); // ARCOUNT=2
+        let an_ttl = push_rr(&mut resp, 1, 300, &[203, 0, 113, 7]);
+        let ns_ttl = push_rr(&mut resp, 2, 200, &[3, b'n', b's', b'1', 0]);
+        let ar_ttl = push_rr(&mut resp, 1, 100, &[198, 51, 100, 1]);
+        let opt_off = resp.len();
+        resp.extend_from_slice(&EDNS0_OPT_RR);
+
+        // Seed the cache as if the answer had been stored 7 s ago.
+        let parsed = parse_dns_query(&query).expect("query");
+        interceptor.cache.lock().expect("cache lock").insert(
+            &parsed,
+            Arc::from(resp.as_slice()),
+            300,
+            false,
+            Instant::now() - Duration::from_secs(7),
+        );
+
+        let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_000);
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
+        interceptor.handle_query(src, dst, &query);
+        let pkt = tun_rx.try_recv().expect("a cache hit answers synchronously");
+        let payload = crate::packet::parse_udp(crate::packet::parse_ip(&pkt).expect("ip").payload)
+            .expect("udp")
+            .payload;
+        assert_eq!(
+            u16::from_be_bytes([payload[0], payload[1]]),
+            0x2323,
+            "the served answer must carry the client tx_id"
+        );
+        for (offset, original, remaining) in
+            [(an_ttl, 300u32, 293u32), (ns_ttl, 200, 193), (ar_ttl, 100, 93)]
+        {
+            assert_eq!(
+                u32::from_be_bytes(payload[offset..offset + 4].try_into().expect("4 bytes")),
+                remaining,
+                "a 7 s old cached RR (original {original} s) must serve its remaining TTL"
+            );
+        }
+        assert_eq!(
+            &payload[opt_off..],
+            &resp[opt_off..],
+            "the OPT class, flags and options must never be aged"
+        );
+        assert_eq!(payload.len(), resp.len(), "a TTL rewrite must not resize it");
+
+        // A hit at insert time still serves the cached bytes unchanged.
+        let query2 = build_query(0x2424, "now.example", 1);
+        let resp2 = build_a_response(&query2, Ipv4Addr::new(203, 0, 113, 8), 240);
+        let parsed2 = parse_dns_query(&query2).expect("query");
+        interceptor.cache.lock().expect("cache lock").insert(
+            &parsed2,
+            Arc::from(resp2.as_slice()),
+            240,
+            false,
+            Instant::now(),
+        );
+        interceptor.handle_query(src, dst, &query2);
+        let pkt2 = tun_rx.try_recv().expect("a cache hit answers synchronously");
+        let payload2 =
+            crate::packet::parse_udp(crate::packet::parse_ip(&pkt2).expect("ip").payload)
+                .expect("udp")
+                .payload;
+        assert_eq!(
+            u16::from_be_bytes([payload2[0], payload2[1]]),
+            0x2424,
+            "the served answer must carry the client tx_id"
+        );
+        assert_eq!(
+            &payload2[2..],
+            &resp2[2..],
+            "a hit at insert time must serve the cached bytes unchanged"
+        );
+    }
+
+    #[tokio::test]
+    async fn tcp_synthetic_answers_keep_the_client_opt_above_the_udp_limit() {
+        let query = build_padded_edns0_query(0x4343, 28, 2048);
+        let opt_len = EDNS0_OPT_RR.len();
+
+        // SERVFAIL for a >1232-byte TCP query keeps the client's OPT record.
+        let servfail =
+            build_servfail_response_bounded(&query, MAX_DOH_RESPONSE_BYTES).expect("servfail");
+        assert_eq!(
+            u16::from_be_bytes([servfail[10], servfail[11]]),
+            1,
+            "a synthetic TCP answer to a >1232-byte query must keep ARCOUNT=1 for the OPT"
+        );
+        assert_eq!(
+            &servfail[servfail.len() - opt_len..],
+            &EDNS0_OPT_RR[..],
+            "the 11-byte OPT record must be echoed at the end of the synthetic answer"
+        );
+
+        // The UDP-bound wrapper still rejects the same query above 1232 bytes.
+        assert!(
+            build_servfail_response_bounded(&query, MAX_DNS_QUERY_BYTES).is_none(),
+            "UDP/53 stays pinned at 1232"
+        );
+
+        // The `ipv4_only` AAAA suppression on TCP/53 keeps it too.
+        let (stream, in_tx, mut out_rx) = tcp_stream_pair();
+        let (interceptor, _tun_rx) = test_ipv4_only_interceptor();
+        let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_001);
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
+        in_tx.send(tcp_frame(&query)).await.expect("queue query");
+        let serve = tokio::spawn(async move {
+            interceptor.serve_tcp_stream(src, dst, stream).await;
+        });
+        let reply = timeout(Duration::from_secs(2), read_tcp_frame(&mut out_rx))
+            .await
+            .expect("framed reply")
+            .expect("reply bytes");
+        assert_eq!(u16::from_be_bytes([reply[0], reply[1]]), 0x4343);
+        assert_eq!(reply[3] & 0x0f, 0, "AAAA suppression answers NOERROR");
+        assert_eq!(
+            u16::from_be_bytes([reply[10], reply[11]]),
+            1,
+            "the ipv4_only synthetic answer must keep the client's OPT"
+        );
+        assert_eq!(&reply[reply.len() - opt_len..], &EDNS0_OPT_RR[..]);
+
+        drop(in_tx);
+        timeout(Duration::from_secs(1), serve)
+            .await
+            .expect("stream task ends on EOF")
+            .expect("stream task joined");
+    }
+
+    #[tokio::test]
+    async fn local_query_advertises_no_more_than_the_local_receive_buffer() {
+        let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind");
+        let server_addr = server.local_addr().expect("addr");
+        let seen = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let (n, peer) = server.recv_from(&mut buf).await.expect("query");
+            let forwarded = buf[..n].to_vec();
+            server.send_to(&forwarded, peer).await.expect("echo reply");
+            forwarded
+        });
+
+        // A client-controlled OPT that advertises 65535 bytes.
+        let mut query = build_query(0x5454, "nas.lan", 1);
+        query[10..12].copy_from_slice(&1u16.to_be_bytes()); // ARCOUNT=1
+        let opt_class = query.len() + 3; // root owner, type, then the CLASS field
+        query.extend_from_slice(&[
+            0x00, 0x00, 0x29, 0xff, 0xff, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00,
+        ]);
+
+        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind client");
+        client.connect(server_addr).await.expect("connect");
+        exchange_local_udp(&client, &query, 0x5454, Duration::from_secs(1))
+            .await
+            .expect("local exchange");
+        let forwarded = seen.await.expect("server task");
+
+        assert_eq!(
+            forwarded.len(),
+            query.len(),
+            "the forwarded query keeps its size"
+        );
+        assert_eq!(
+            &forwarded[..opt_class],
+            &query[..opt_class],
+            "everything before the OPT CLASS is unchanged"
+        );
+        assert_eq!(
+            &forwarded[opt_class + 2..],
+            &query[opt_class + 2..],
+            "OPT type, TTL flags and options are unchanged"
+        );
+        assert_eq!(
+            u16::from_be_bytes([forwarded[opt_class], forwarded[opt_class + 1]]),
+            u16::try_from(MAX_LOCAL_UDP_RECV_BYTES).expect("4096 fits u16"),
+            "a local query must not advertise more than the 4096-byte receive buffer"
+        );
+    }
 }
