@@ -1225,4 +1225,56 @@ mod tests {
         }
         panic!("AsyncFd<NetlinkRouteWatcher> remained permanently ready after draining");
     }
+
+    fn read_bypass_ok(path: &Path) -> Option<u8> {
+        let text = std::fs::read_to_string(path).ok()?;
+        text.lines()
+            .find_map(|line| line.strip_prefix("bypass_ok="))
+            .and_then(|value| value.parse().ok())
+    }
+
+    #[test]
+    fn published_bypass_ok_survives_an_unchecked_tick() {
+        let dir = std::env::temp_dir().join(format!("beam-bypass-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("status");
+        let activity = TunnelActivity::new();
+        let publish = |bypass_ok: bool| {
+            write_status_atomic(
+                &path,
+                &StatusInfo::new(
+                    "beamtun0",
+                    LinkState::Idle,
+                    None,
+                    "probe_ok",
+                    0,
+                    bypass_ok,
+                    &activity,
+                ),
+            );
+            read_bypass_ok(&path)
+        };
+
+        // A checked tick publishes the state it just read.
+        let checked = latch_bypass_ok(true, true, true);
+        assert_eq!(
+            publish(checked),
+            Some(0),
+            "a checked tick must report the missing route"
+        );
+
+        // The next tick skips the route check, so it must keep that value.
+        let unchecked = latch_bypass_ok(checked, false, false);
+        assert_eq!(
+            publish(unchecked),
+            Some(0),
+            "an unchecked tick published a green bypass state over a known missing route"
+        );
+
+        // The same latch keeps a known-good state from flipping red.
+        let unchecked_ok = latch_bypass_ok(true, false, false);
+        assert_eq!(publish(unchecked_ok), Some(1));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
