@@ -32,6 +32,12 @@ TasksMax=4096
 OOMPolicy=stop
 RestrictRealtime=yes
 LimitNOFILE=65536
+# The Vision relay takes its splice permits from the blocking pool minus 40.
+# The default pool of 160 leaves 120 permits, which a few dozen concurrent
+# flows exhaust, so the relay falls back to the async copy path and copies in
+# user space. 256 leaves 216 permits and keeps the zero-copy path in use; the
+# stacks are mostly untouched pages and stay well inside MemoryMax.
+Environment=BEAM_MAX_BLOCKING_THREADS=256
 MemoryHigh=512M
 MemoryMax=768M
 MemorySwapMax=512M
