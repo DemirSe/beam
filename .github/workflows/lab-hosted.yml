@@ -447,12 +447,12 @@ jobs:
           source scripts/dev-env.sh
           rustc --version
           cargo build --locked --release -p beam
-          if [ "${{ inputs.suite }}" = "client-bench" ]; then
-            cargo build --locked --release -p beam-client
-            ls -l target/release/beam-client
-          fi
+          # The TUN suite adds a beam-client arm (beam's own TUN stack, IPv4
+          # reassembly), so this binary is never optional.
+          cargo build --locked --release -p beam-client
           cargo build --locked --manifest-path tests/tun/h3-origin/Cargo.toml
-          ls -l target/release/beam tests/tun/h3-origin/target/debug/h3-origin \
+          ls -l target/release/beam target/release/beam-client \
+                tests/tun/h3-origin/target/debug/h3-origin \
                 tests/tun/h3-origin/target/debug/h2-client
 
       - name: Preprod unit and configuration gates
@@ -491,6 +491,7 @@ jobs:
             TUN_ALLOW_ROOT=1 TUN_OUT="$out" \
             SING_BOX="$RUNNER_TEMP/tools/sing-box" \
             XRAY_BIN="$RUNNER_TEMP/tools/xray-bin" \
+            BEAM_CLIENT_BIN="$GITHUB_WORKSPACE/target/release/beam-client" \
             TEST_CONFIG="$GITHUB_WORKSPACE/config.example.toml" \
             H3_ORIGIN_BIN="$GITHUB_WORKSPACE/tests/tun/h3-origin/target/debug/h3-origin" \
             timeout -s INT --kill-after=120 "$TUN_TIMEOUT" \
@@ -511,6 +512,7 @@ jobs:
               IMAGE_OS="${ImageOS:-local}" GIT_COMMIT="$GITHUB_SHA" \
               SING_BOX="$RUNNER_TEMP/tools/sing-box" \
               XRAY_BIN="$RUNNER_TEMP/tools/xray-bin" \
+              BEAM_CLIENT_BIN="$GITHUB_WORKSPACE/target/release/beam-client" \
               TEST_CONFIG="$GITHUB_WORKSPACE/config.example.toml" \
               H3_ORIGIN_BIN="$GITHUB_WORKSPACE/tests/tun/h3-origin/target/debug/h3-origin" \
               timeout -s INT --kill-after=120 "$TUN_TIMEOUT" \
@@ -670,6 +672,13 @@ jobs:
               echo "|---|---|---|"
               awk -F'\t' '{printf "| %s | %s | %s |\n", $1, $2, substr($3, 1, 70)}' \
                 "$RUNNER_TEMP/tun-out/results-beam.tsv"
+              if [ -f "$RUNNER_TEMP/tun-out/results-beam-client.tsv" ]; then
+                echo ""
+                echo "| Test (beam-client TUN arm) | Result | Detail |"
+                echo "|---|---|---|"
+                awk -F'\t' '{printf "| %s | %s | %s |\n", $1, $2, substr($3, 1, 70)}' \
+                  "$RUNNER_TEMP/tun-out/results-beam-client.tsv"
+              fi
             } >> "$GITHUB_STEP_SUMMARY"
           else
             echo "TUN: no results-beam.tsv produced." >> "$GITHUB_STEP_SUMMARY"
@@ -728,6 +737,7 @@ jobs:
             ${{ runner.temp }}/bench-out/raw
             ${{ runner.temp }}/bench-out/logs
             ${{ runner.temp }}/tun-out/results-beam.tsv
+            ${{ runner.temp }}/tun-out/results-beam-client.tsv
             ${{ runner.temp }}/tun-out/results-xray.tsv
             ${{ runner.temp }}/tun-out/environment.txt
             ${{ runner.temp }}/tun-out/network.txt
@@ -736,6 +746,7 @@ jobs:
             ${{ runner.temp }}/tun-out/logs
             ${{ runner.temp }}/tun-out/probes
             ${{ runner.temp }}/preprod-tun/*/results-beam.tsv
+            ${{ runner.temp }}/preprod-tun/*/results-beam-client.tsv
             ${{ runner.temp }}/preprod-tun/*/environment.txt
             ${{ runner.temp }}/preprod-tun/*/network.txt
             ${{ runner.temp }}/preprod-tun/*/logs
@@ -763,7 +774,8 @@ jobs:
           cp -a "$out/raw" "$stage/run/raw" 2>/dev/null || true
           cp -a "$out"/logs/. "$stage/run/logs/" 2>/dev/null || true
           tun="$RUNNER_TEMP/tun-out"
-          cp -a "$tun/results-beam.tsv" "$tun/results-xray.tsv" \
+          cp -a "$tun/results-beam.tsv" "$tun/results-beam-client.tsv" \
+                "$tun/results-xray.tsv" \
                 "$tun/environment.txt" "$tun/network.txt" \
                 "$stage/run/tun/" 2>/dev/null || true
           cp -a "$RUNNER_TEMP/bench-run.log" "$stage/run/" 2>/dev/null || true

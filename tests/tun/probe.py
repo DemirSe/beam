@@ -18,6 +18,8 @@ import time
 from pathlib import Path
 
 MARKER = b"beam-tun-ok"
+# Largest UDP payload over IPv4; bigger sizes are not sendable at all.
+MAX_UDP_PAYLOAD = 65507
 
 
 def _family(host: str) -> int:
@@ -107,6 +109,69 @@ def _udp(host: str, port: int, timeout: float) -> dict:
                 pass
 
 
+def _sizes(value: str) -> list[int]:
+    try:
+        sizes = [int(item) for item in value.split(",") if item]
+    except ValueError as error:
+        raise SystemExit(f"--sizes: {error}") from error
+    if not sizes or any(not 1 <= size <= MAX_UDP_PAYLOAD for size in sizes):
+        raise SystemExit(f"--sizes must be 1..{MAX_UDP_PAYLOAD}: {value}")
+    return sizes
+
+
+def _size_payload(size: int) -> bytes:
+    """Deterministic, self-describing payload: the same bytes on every run."""
+    head = f"beam-udp-size-{size}-".encode("ascii")
+    return (head * (size // len(head) + 1))[:size]
+
+
+def _udp_sizes(host: str, port: int, sizes: list[int], timeout: float) -> dict:
+    """One datagram per size, each on its own socket, each echoed exactly.
+
+    A size that is dropped, truncated or reassembled wrongly is reported by
+    that size: an oversized inner datagram must never look like a pass. A
+    fresh socket per size keeps a late reply out of the next size's verdict.
+    """
+    started = time.monotonic()
+    results = []
+    sent = 0
+    received = 0
+    for size in sizes:
+        payload = _size_payload(size)
+        sent += size
+        sock = socket.socket(_family(host), socket.SOCK_DGRAM)
+        try:
+            sock.settimeout(timeout)
+            sock.connect((host, port))
+            sock.send(payload)
+            data = sock.recv(MAX_UDP_PAYLOAD)
+            received += len(data)
+            if data == payload:
+                entry = {"size": size, "ok": True, "detail": "ok"}
+            elif len(data) < size:
+                entry = {"size": size, "ok": False, "detail": f"short {len(data)}B"}
+            else:
+                entry = {"size": size, "ok": False, "detail": "echo differed"}
+        except Exception as error:  # noqa: BLE001 - report the exact failure
+            entry = {
+                "size": size,
+                "ok": False,
+                "detail": f"{type(error).__name__}: {error}",
+            }
+        finally:
+            sock.close()
+        results.append(entry)
+    detail = " ".join(f"{entry['size']}B={entry['detail']}" for entry in results)
+    return {
+        "ok": all(entry["ok"] for entry in results),
+        "detail": detail or "no sizes requested",
+        "sizes": results,
+        "sent_bytes": sent,
+        "received_bytes": received,
+        "elapsed_ms": round((time.monotonic() - started) * 1000, 1),
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="mode", required=True)
@@ -122,14 +187,26 @@ def main() -> int:
     udp.add_argument("--port", required=True, type=int)
     udp.add_argument("--timeout", type=float, default=5.0)
 
-    for item in (http, udp):
+    sizes = sub.add_parser("udp-sizes")
+    sizes.add_argument("--host", required=True)
+    sizes.add_argument("--port", required=True, type=int)
+    sizes.add_argument(
+        "--sizes",
+        default="1200,1472,1473,2000,3000",
+        help="comma list of inner datagram sizes, one datagram each",
+    )
+    sizes.add_argument("--timeout", type=float, default=3.0)
+
+    for item in (http, udp, sizes):
         item.add_argument("--out", required=True, type=Path)
 
     args = parser.parse_args()
     if args.mode == "http":
         result = _http(args.host, args.port, args.tls, args.timeout)
-    else:
+    elif args.mode == "udp":
         result = _udp(args.host, args.port, args.timeout)
+    else:
+        result = _udp_sizes(args.host, args.port, _sizes(args.sizes), args.timeout)
 
     args.out.write_text(json.dumps(result) + "\n", encoding="utf-8")
     print(json.dumps(result), flush=True)
