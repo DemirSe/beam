@@ -77,17 +77,24 @@ const COVER_MAX_LIFETIME: Duration = Duration::from_secs(120);
 
 /// Maximum number of unauthenticated cover relays in flight at once.
 ///
-/// Cover relays and authenticated Vision Direct relays share the process
-/// blocking pool. A cover flood must not be able to occupy that pool and
-/// starve the VPN data path. The limit is global rather than per-IP because
-/// the deployment intentionally does not filter by client address.
+/// A cover flood must not be able to hold every unauthenticated socket, relay
+/// buffer, and task. The limit is global because the deployment intentionally
+/// does not filter by client address; the per-source bound exists only as a
+/// guard for a future increase of this cap and must never be the reachable
+/// ceiling.
 const COVER_MAX_CONCURRENCY: usize = 32;
 
 /// Maximum unauthenticated cover relays from one source address.
 ///
-/// The global cap bounds the shared blocking pool; the per-source cap prevents
-/// one scanner from consuming every cover slot during a probe burst.
-const COVER_MAX_PER_IP: u32 = 8;
+/// Equal to the global cap on purpose. A lower per-source cap is itself a
+/// fingerprint: a real cover under the same load answers every probe from one
+/// address, so closing a source below the global bound is observable. Keeping
+/// both equal makes the global cap the only ceiling a probe can reach.
+const COVER_MAX_PER_IP: u32 = COVER_MAX_CONCURRENCY as u32;
+
+// A single source must be able to use the whole global cover bound. Lowering
+// the per-source cap below it reintroduces the fingerprinted ceiling.
+const _: () = assert!(COVER_MAX_PER_IP as usize >= COVER_MAX_CONCURRENCY);
 
 /// Maximum time a connection may hold a pre-auth slot for its ClientHello.
 ///
@@ -478,8 +485,9 @@ pub enum ConnectionOutcome {
     /// The peer closed or sent nothing before a plausible ClientHello.
     /// No cover connection was dialed.
     ClosedBeforeHello,
-    /// The connection was not authenticated and was closed because the cover
-    /// concurrency limit was reached.
+    /// The connection was not authenticated and was closed because the global
+    /// cover concurrency limit was reached. The cover was not dialed and the
+    /// probe receives no bytes.
     CoverLimited,
     /// The REALITY handshake succeeded but the authenticated connection limit
     /// was already in use.
@@ -1774,10 +1782,13 @@ async fn forward_to_cover(
     preauth: Option<IpPermit>,
     config: &TlsServerConfig,
 ) -> Result<ConnectionOutcome, TlsServerError> {
-    // Fail fast rather than queueing an unbounded number of cover relays in
-    // the shared blocking pool. The permit is held through the relay so a
-    // cover connection cannot outlive the cap, and the per-source bound keeps
-    // one scanner from consuming every global cover slot.
+    // Fail fast rather than queueing an unbounded number of cover relays. The
+    // permit is held through the relay so a cover connection cannot outlive
+    // the cap. The per-source bound equals the global bound, so this arm is
+    // only reachable while the global cap is exhausted; a source below the
+    // global cap is never closed here. Dialing the cover without a permit
+    // would remove the only bound on unauthenticated sockets, buffers, and
+    // tasks, so the rejected probe is closed instead.
     let peer = client.peer_addr().map_err(TlsServerError::Io)?;
     let _cover_permit = match config.cover_limiter.try_acquire(peer.ip()) {
         Ok(permit) => permit,
@@ -2188,7 +2199,7 @@ async fn relay_vision(
             }
 
             let Some(splice_permit) = up_splice_permits.try_acquire_owned().ok() else {
-                up_metrics.record_splice_fallback();
+                up_metrics.record_splice_permit_exhausted();
                 tracing::debug!(
                     copied_up,
                     "Vision splice task limit reached; using async upload copy"
@@ -2207,7 +2218,7 @@ async fn relay_vision(
                 Ok(descriptors) => descriptors,
                 Err(error) => {
                     drop(splice_permit);
-                    up_metrics.record_splice_fallback();
+                    up_metrics.record_splice_fd_error();
                     tracing::debug!(
                         %error,
                         copied_up,
@@ -2281,7 +2292,7 @@ async fn relay_vision(
         }
 
         let Some(splice_permit) = down_splice_permits.try_acquire_owned().ok() else {
-            down_metrics.record_splice_fallback();
+            down_metrics.record_splice_permit_exhausted();
             tracing::debug!(
                 copied_down,
                 "Vision splice task limit reached; using async download copy"
@@ -2300,7 +2311,7 @@ async fn relay_vision(
             Ok(descriptors) => descriptors,
             Err(error) => {
                 drop(splice_permit);
-                down_metrics.record_splice_fallback();
+                down_metrics.record_splice_fd_error();
                 tracing::debug!(
                     %error,
                     copied_down,
@@ -4028,6 +4039,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exhausted_cover_bound_closes_the_probe_without_dialing() {
+        let front_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("front listener");
+        let front_port = front_listener.local_addr().expect("front address").port();
+        let connect = tokio::spawn(async move {
+            TcpStream::connect((Ipv4Addr::LOCALHOST, front_port))
+                .await
+                .expect("client connect")
+        });
+        let (client, _) = front_listener.accept().await.expect("front accept");
+        let mut peer = connect.await.expect("connect task");
+
+        let mut config = test_config();
+        // The cover port is bound but unlistening, so a dial from the rejection
+        // arm would fail the call instead of returning `CoverLimited`.
+        let closed_cover = TcpSocket::new_v4().expect("cover socket");
+        closed_cover
+            .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .expect("cover bind");
+        config.cover = NetLocation {
+            address: Address::Ipv4(Ipv4Addr::LOCALHOST),
+            port: closed_cover.local_addr().expect("cover address").port(),
+        };
+        // Fill the global pool from other sources, so this source sees the
+        // global arm rather than its own per-source bucket.
+        let mut permits = Vec::new();
+        for index in 0..COVER_MAX_CONCURRENCY {
+            let other = IpAddr::V4(Ipv4Addr::new(10, 0, 0, index as u8));
+            permits.push(
+                config
+                    .cover_limiter
+                    .try_acquire(other)
+                    .expect("cover permit"),
+            );
+        }
+
+        let outcome = timeout(
+            Duration::from_secs(2),
+            forward_to_cover(client, b"hello", None, &config),
+        )
+        .await
+        .expect("the rejection arm must return without dialing")
+        .expect("a limited probe is not an error");
+        assert_eq!(outcome, ConnectionOutcome::CoverLimited);
+
+        let mut buffer = [0u8; 8];
+        let read = timeout(Duration::from_secs(2), peer.read(&mut buffer))
+            .await
+            .expect("the rejected probe must be closed, not held open")
+            .expect("peer read");
+        assert_eq!(read, 0, "the rejected probe must receive no bytes");
+
+        let snapshot = config.metrics().snapshot();
+        assert_eq!(snapshot.cover_limited, 1);
+        assert_eq!(snapshot.cover_limited_global, 1);
+        assert_eq!(
+            snapshot.cover_limited_per_ip, 0,
+            "the per-source bound must not be the reachable ceiling"
+        );
+        assert_eq!(config.cover_inflight(), COVER_MAX_CONCURRENCY);
+        drop(permits);
+        drop(closed_cover);
+    }
+
+    #[tokio::test]
     async fn cover_limit_is_global_and_bounded() {
         let config = test_config();
         let mut permits = Vec::new();
@@ -4058,27 +4135,56 @@ mod tests {
     }
 
     #[test]
-    fn cover_limit_is_bounded_per_source() {
+    fn one_source_can_use_the_whole_cover_bound() {
         let config = test_config();
         let ip = std::net::IpAddr::from([10, 0, 0, 1]);
         let mut permits = Vec::new();
-        for _ in 0..COVER_MAX_PER_IP {
+        for _ in 0..COVER_MAX_CONCURRENCY {
             permits.push(
                 config
                     .cover_limiter
                     .try_acquire(ip)
-                    .expect("per-source cover permit must be available"),
+                    .expect("a single source must reach the global cover bound"),
             );
         }
+        assert_eq!(config.cover_inflight(), COVER_MAX_CONCURRENCY);
+        // The global bound, not the per-source bound, is the observable ceiling.
         assert_eq!(
             config
                 .cover_limiter
-                .try_acquire(ip)
-                .expect_err("per-IP cap"),
-            crate::admission::IpLimitReject::PerIp
+                .try_acquire(std::net::IpAddr::from([10, 0, 1, 1]))
+                .expect_err("the global cover bound must still hold"),
+            crate::admission::IpLimitReject::Global
         );
         permits.pop();
         assert!(config.cover_limiter.try_acquire(ip).is_ok());
+    }
+
+    #[test]
+    fn two_cover_sources_do_not_block_each_other() {
+        let config = test_config();
+        let first = std::net::IpAddr::from([10, 0, 0, 1]);
+        let second = std::net::IpAddr::from([10, 0, 0, 2]);
+        let half = COVER_MAX_CONCURRENCY / 2;
+        let mut permits = Vec::new();
+        for _ in 0..half {
+            permits.push(
+                config
+                    .cover_limiter
+                    .try_acquire(first)
+                    .expect("the first source must reach half the bound"),
+            );
+        }
+        for _ in 0..half {
+            permits.push(
+                config
+                    .cover_limiter
+                    .try_acquire(second)
+                    .expect("the second source must not be blocked by the first"),
+            );
+        }
+        // Only the shared global pool limits the pair.
+        assert_eq!(config.cover_inflight(), COVER_MAX_CONCURRENCY);
     }
 
     #[test]

@@ -934,3 +934,101 @@ async fn tun_ipv6_tcp_and_udp_loopback_end_to_end() {
     .await
     .expect("tun_ipv6_tcp_and_udp_loopback_end_to_end timed out");
 }
+
+/// #260: the loop must turn the first IPv4 UDP fragment into exactly one ICMP
+/// Type 3 Code 4 carrying the TUN MTU. A trailing fragment and a same-source
+/// repeat inside the window must both stay silent.
+#[tokio::test]
+async fn tun_first_udp_fragment_gets_one_frag_needed_reply() {
+    timeout(Duration::from_secs(5), async {
+        let inner_dst = Ipv4Addr::new(142, 250, 1, 1);
+        // Never dialed: the fragment branch answers before the route policy.
+        let (engine_tun, mut host_tun) = MemoryTun::pair(1500, 8);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let engine_cfg = TunEngineConfig {
+            client: make_client_config(SocketAddr::from((Ipv4Addr::LOCALHOST, 9))),
+            route: RoutePolicy {
+                reject_quic: false,
+                reject_ipv6: false,
+                drop_private_destinations: false,
+                exclude_ips: Default::default(),
+                bypass_cidrs: Default::default(),
+                intercept_dns: false,
+            },
+            max_tcp_connections: 4,
+            tcp_relay_idle_timeout: None,
+            udp: UdpBridgeConfig::default(),
+            dns: None,
+            network_reset: None,
+        };
+        let stack = ProxyTcpStack::new(TcpStackConfig::default());
+        let engine_task = tokio::spawn(run_tun_engine(engine_tun, stack, engine_cfg, shutdown_rx));
+
+        // A 1501-byte datagram never fits: the sender kernel emits a 1500-byte
+        // first fragment with MF set and one trailing byte.
+        let first_fragment = |src: Ipv4Addr| {
+            let pkt = build_ipv4_udp_packet(src, 40_000, inner_dst, 443, &[0x22; 1473])
+                .expect("udp packet");
+            assert_eq!(pkt.len(), 1501, "the datagram must not fit the TUN MTU");
+            let mut frag = pkt[..1500].to_vec();
+            frag[2..4].copy_from_slice(&1500u16.to_be_bytes());
+            frag[6..8].copy_from_slice(&0x2000u16.to_be_bytes()); // MF, offset 0
+            frag
+        };
+        let mut trailing = first_fragment(Ipv4Addr::new(172, 19, 0, 1));
+        trailing.truncate(21);
+        trailing[2..4].copy_from_slice(&21u16.to_be_bytes());
+        trailing[6..8].copy_from_slice(&185u16.to_be_bytes()); // offset 1480
+
+        let mut buf = vec![0u8; 2048];
+        host_tun
+            .send(&first_fragment(Ipv4Addr::new(172, 19, 0, 1)))
+            .await
+            .expect("send first fragment");
+        let n = timeout(Duration::from_secs(2), host_tun.recv(&mut buf))
+            .await
+            .expect("frag needed timed out")
+            .expect("recv frag needed");
+        let first_reply = parse_ipv4(&buf[..n]).expect("parse reply");
+        assert_eq!(first_reply.protocol, IP_PROTO_ICMP);
+        assert_eq!(first_reply.dst_ip, Ipv4Addr::new(172, 19, 0, 1));
+        assert_eq!((first_reply.payload[0], first_reply.payload[1]), (3, 4));
+        assert_eq!(
+            u16::from_be_bytes([first_reply.payload[6], first_reply.payload[7]]),
+            1500,
+            "the reply must carry the TUN MTU"
+        );
+
+        // The trailing fragment and a same-source repeat queue before a fresh
+        // source's first fragment, so the next packet read is the fresh reply.
+        host_tun.send(&trailing).await.expect("send trailing");
+        host_tun
+            .send(&first_fragment(Ipv4Addr::new(172, 19, 0, 1)))
+            .await
+            .expect("send same-source repeat");
+        host_tun
+            .send(&first_fragment(Ipv4Addr::new(172, 19, 0, 2)))
+            .await
+            .expect("send other source");
+        let n = timeout(Duration::from_secs(2), host_tun.recv(&mut buf))
+            .await
+            .expect("second reply timed out")
+            .expect("recv second reply");
+        let second_reply = parse_ipv4(&buf[..n]).expect("parse second reply");
+        assert_eq!(
+            second_reply.dst_ip,
+            Ipv4Addr::new(172, 19, 0, 2),
+            "a trailing fragment or a same-source burst must not answer"
+        );
+        assert!(
+            host_tun.try_recv().is_none(),
+            "one reply per source per window"
+        );
+
+        let _ = shutdown_tx.send(true);
+        let _ = engine_task.await;
+        drop(host_tun);
+    })
+    .await
+    .expect("fragment e2e timed out");
+}

@@ -8,6 +8,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -18,9 +19,10 @@ use beam_core::client::{
 use beam_core::xudp::MAX_PAYLOAD_LEN;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::packet::build_ip_udp_packet;
+use crate::ratelimit::RateLimiter;
 use crate::stats::DropCounters;
 
 const DEFAULT_MAX_UDP_SESSIONS: usize = 256;
@@ -29,6 +31,27 @@ const PER_SESSION_SEND_QUEUE: usize = 32;
 const MAX_PENDING_CONNECT_DATAGRAMS: usize = 64;
 const INITIAL_CONNECT_BACKOFF_MS: u64 = 250;
 const MAX_CONNECT_BACKOFF_MS: u64 = 10_000;
+
+/// At most one session-limit line per 30 s window, so a datagram flood cannot
+/// flood the journal with identical lines.
+static UDP_SESSION_LIMIT_LOG: LazyLock<RateLimiter> =
+    LazyLock::new(|| RateLimiter::new(1, Duration::from_secs(30)));
+
+/// Counts one rejected datagram against `udp_session_table_full` and reports it
+/// at most once per window. Returns `true` when the operator line was emitted.
+fn note_session_limit(drops: &DropCounters, max_sessions: usize, limiter: &RateLimiter) -> bool {
+    drops.udp_session_table_full.incr();
+    match limiter.allow() {
+        Some(suppressed) => {
+            info!(
+                max_sessions,
+                suppressed, "UDP NAT session table full; dropping datagrams"
+            );
+            true
+        }
+        None => false,
+    }
+}
 
 /// Tuning parameters for [`UdpNatBridge`].
 #[derive(Clone, Copy, Debug)]
@@ -284,8 +307,11 @@ impl UdpNatBridge {
         if self.sessions.len() >= self.bridge_config.max_sessions {
             self.sweep_idle();
             if self.sessions.len() >= self.bridge_config.max_sessions {
-                self.drops.udp_session_table_full.incr();
-                debug!(%src, "UDP NAT session table full; dropping datagram");
+                note_session_limit(
+                    &self.drops,
+                    self.bridge_config.max_sessions,
+                    &UDP_SESSION_LIMIT_LOG,
+                );
                 return;
             }
         }
@@ -614,6 +640,21 @@ mod tests {
             },
         );
         rx
+    }
+
+    #[test]
+    fn session_limit_line_is_rate_limited_under_a_burst() {
+        let drops = DropCounters::default();
+        let limiter = RateLimiter::new(1, Duration::from_millis(50));
+        let fired = (0..6)
+            .filter(|_| note_session_limit(&drops, 8, &limiter))
+            .count();
+        assert_eq!(
+            drops.udp_session_table_full.get(),
+            6,
+            "every rejected datagram is counted"
+        );
+        assert_eq!(fired, 1, "one line per window under a burst");
     }
 
     #[tokio::test]

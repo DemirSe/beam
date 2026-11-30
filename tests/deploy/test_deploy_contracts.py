@@ -1,17 +1,26 @@
 #!/usr/bin/env python3
-"""Contract tests for the general systemd deploy units and client docs.
+"""Contract tests for the general systemd deploy units, host firewall, and
+client docs.
 
 These tests verify the restart/liveness invariants of `deploy/beam.service`
-and `deploy/beam-liveness.timer`, plus the documented Linux client pins.
+and `deploy/beam-liveness.timer`, the inbound policy of
+`deploy/beam-hardening.nft`, plus the documented Linux client pins.
 No network, root, or host service is needed.
 """
 
 import re
+import shutil
+import subprocess
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DEPLOY = ROOT / "deploy"
+FIREWALL = DEPLOY / "beam-hardening.nft"
+# Kernel default ephemeral range. beam's legacy UDP relay does not filter the
+# reply source, so admitting this range inbound lets a third party inject into
+# a live client flow (#261).
+EPHEMERAL = (32768, 60999)
 CLIENT_DOC = ROOT / "docs" / "CLIENT.md"
 TRAY_README = ROOT / "clients" / "linux-tray" / "README.md"
 CLIENT_CONFIG = ROOT / "config.client.example.toml"
@@ -138,6 +147,107 @@ class RestartPolicyTest(unittest.TestCase):
         # systemd refuses a start until the window clears, so the timer's
         # retry must land after it.
         self.assertGreater(int(limit.group(1)) * 5 * 60, interval)
+
+
+class HostFirewallTest(unittest.TestCase):
+    """The inbound policy admits only host-started flows and counting rules."""
+
+    def lines(self):
+        return FIREWALL.read_text().splitlines()
+
+    def rules(self):
+        """The rule lines only: no comments, no table/chain wrapper."""
+        rules = []
+        for line in self.lines():
+            rule = line.strip()
+            if not rule or rule.startswith("#"):
+                continue
+            if rule.startswith(("table ", "chain ", "type ", "}")):
+                continue
+            rules.append(rule)
+        return rules
+
+    def port_ranges(self, rule):
+        """Every port or `lo-hi` that a rule names after its dport match."""
+        match = re.search(r"\bdport\b(.*)", rule.split("comment", 1)[0])
+        if match is None:
+            return []
+        ranges = []
+        for token in re.findall(r"\d+(?:-\d+)?", match.group(1)):
+            low, _, high = token.partition("-")
+            ranges.append((int(low), int(high or low)))
+        return ranges
+
+    def test_no_inbound_datagram_reaches_the_ephemeral_range(self):
+        rules = self.rules()
+        self.assertTrue(rules, "beam-hardening.nft has no rules")
+        for rule in rules:
+            with self.subTest(rule=rule):
+                # No inbound UDP allow without conntrack state: a client
+                # datagram makes the host send first, so every reply is an
+                # established flow. A rule that accepts UDP and carries no
+                # dport and no state is the injection hole from #261.
+                accepts_udp = (
+                    "udp" in rule or "l4proto udp" in rule
+                ) and "accept" in rule
+                carries_state = "established" in rule or "related" in rule
+                self.assertFalse(
+                    accepts_udp and not carries_state and "dport" not in rule,
+                    f"rule accepts unclassified inbound UDP: {rule}",
+                )
+                for low, high in self.port_ranges(rule):
+                    overlaps = low <= EPHEMERAL[1] and high >= EPHEMERAL[0]
+                    self.assertFalse(
+                        overlaps and "accept" in rule,
+                        f"rule accepts the ephemeral range {EPHEMERAL}: {rule}",
+                    )
+
+    def test_established_replies_pass_before_the_policy_drops(self):
+        lines = [line.strip() for line in self.lines()]
+        header = next(i for i, line in enumerate(lines) if line.startswith("type "))
+        self.assertIn("policy drop", lines[header])
+        established = next(
+            i for i, line in enumerate(lines) if "ct state established,related" in line
+        )
+        self.assertIn("accept", lines[established])
+        close = max(i for i, line in enumerate(lines) if line == "}")
+        self.assertGreater(established, header, "the accept rule is outside the chain")
+        self.assertLess(
+            established, close, "the accept rule is after the closing brace"
+        )
+        drops = [
+            i
+            for i, line in enumerate(lines)
+            if i != header and re.search(r"\bdrop\b", line.split("comment", 1)[0])
+        ]
+        self.assertTrue(drops, "no drop rule exists, so the policy is untested")
+        self.assertLess(established, drops[0])
+
+    def test_every_rule_is_counted(self):
+        for rule in self.rules():
+            with self.subTest(rule=rule):
+                self.assertIn(
+                    "counter",
+                    rule,
+                    "a rule without a counter hides traffic in an incident (O7)",
+                )
+
+    @unittest.skipUnless(
+        shutil.which("nft") and shutil.which("unshare"),
+        "nft or unshare is missing, so the ruleset check is text level only",
+    )
+    def test_the_rendered_ruleset_is_valid(self):
+        # `nft -c` needs a netlink cache, which a rootless run cannot open.
+        # A private user and network namespace supplies one, so this stays a
+        # rootless check that still parses and validates against the kernel.
+        result = subprocess.run(
+            ["unshare", "-rn", "nft", "-c", "-f", str(FIREWALL)],
+            capture_output=True,
+            text=True,
+        )
+        if "Operation not permitted" in result.stderr:
+            self.skipTest("user namespaces are disabled; only text checks ran")
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 class ServerUnitProcTest(unittest.TestCase):

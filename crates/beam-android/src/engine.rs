@@ -324,6 +324,9 @@ impl AndroidEngine {
         if let Some(runtime) = runtime {
             runtime.shutdown_timeout(SHUTDOWN_DEADLINE);
         }
+        // The spawned task's own stop line is lost when the deadline drops it,
+        // so the stop is logged here where the caller always reaches it.
+        tracing::info!("android engine stopped");
         self.notify_state(STATE_DISCONNECTED, state_label(STATE_DISCONNECTED));
     }
 

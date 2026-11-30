@@ -1,6 +1,7 @@
 //! Main async TUN engine loop connecting [`TunDevice`], [`RoutePolicy`],
 //! [`NetStack`], `beam_core::client::dial_tcp`, and [`UdpNatBridge`].
 
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,8 +18,8 @@ use tracing::{debug, info, warn};
 use crate::device::TunDevice;
 use crate::dns::{DnsConfig, DnsInterceptor};
 use crate::packet::{
-    IP_PROTO_TCP, IpPacketView, build_icmp_port_unreachable, build_tcp_rst_for_packet, is_fragment,
-    parse_ip, parse_tcp, parse_udp,
+    IP_PROTO_TCP, IP_PROTO_UDP, IpPacketView, build_icmp_frag_needed, build_icmp_port_unreachable,
+    build_tcp_rst_for_packet, is_fragment, parse_ip, parse_ipv4_fragment, parse_tcp, parse_udp,
 };
 use crate::ratelimit::RateLimiter;
 use crate::router::{RouteDecision, RoutePolicy};
@@ -69,6 +70,47 @@ static TCP_LIMIT_LOG: LazyLock<RateLimiter> =
 /// At most 2 transient TUN send warnings per 10 s window.
 static TUN_SEND_LOG: LazyLock<RateLimiter> =
     LazyLock::new(|| RateLimiter::new(2, Duration::from_secs(10)));
+/// One fragmentation-needed reply per source and second; a sender needs very
+/// few of them to learn the path MTU, and this is an amplification surface.
+const ICMP_FRAG_SOURCE_WINDOW: Duration = Duration::from_secs(1);
+/// Global cap on fragmentation-needed replies per second.
+const ICMP_FRAG_GLOBAL_MAX: u32 = 32;
+/// Bound on tracked sources, so spoofed source addresses cannot grow the table.
+const ICMP_FRAG_MAX_SOURCES: usize = 256;
+
+/// Bounds ICMP fragmentation-needed replies per source and globally.
+#[derive(Debug)]
+struct IcmpFragLimit {
+    global: RateLimiter,
+    per_source: HashMap<IpAddr, Instant>,
+}
+
+impl IcmpFragLimit {
+    fn new() -> Self {
+        Self {
+            global: RateLimiter::new(ICMP_FRAG_GLOBAL_MAX, ICMP_FRAG_SOURCE_WINDOW),
+            per_source: HashMap::new(),
+        }
+    }
+
+    /// Returns `true` when one reply for `src` may be sent at `now`.
+    fn allow(&mut self, src: IpAddr, now: Instant) -> bool {
+        if let Some(&last) = self.per_source.get(&src)
+            && now.saturating_duration_since(last) < ICMP_FRAG_SOURCE_WINDOW
+        {
+            return false;
+        }
+        if !self.per_source.contains_key(&src) && self.per_source.len() >= ICMP_FRAG_MAX_SOURCES {
+            self.per_source
+                .retain(|_, at| now.saturating_duration_since(*at) < ICMP_FRAG_SOURCE_WINDOW);
+            if self.per_source.len() >= ICMP_FRAG_MAX_SOURCES {
+                return false;
+            }
+        }
+        self.per_source.insert(src, now);
+        self.global.allow().is_some()
+    }
+}
 
 /// Configuration for [`run_tun_engine`].
 #[derive(Clone, Debug)]
@@ -715,6 +757,10 @@ where
     let client_config = Arc::new(config.client);
 
     let mut recv_buf = vec![0u8; device.mtu().clamp(2048, MAX_PACKET_BUF)];
+    // Largest inner IP packet this tunnel accepts unfragmented; reported as the
+    // path MTU when a sender fragments at the TUN interface instead.
+    let tun_mtu = u16::try_from(device.mtu()).unwrap_or(u16::MAX);
+    let mut icmp_frag = IcmpFragLimit::new();
     let mut tx_batch: Vec<Vec<u8>> = Vec::with_capacity(64);
     let mut accepted: Vec<AcceptedTcpStream> = Vec::with_capacity(16);
     let mut next_udp_sweep_at: Option<Instant> = None;
@@ -898,6 +944,14 @@ where
                             }
                         } else if is_fragment(raw) {
                             drops.fragment.incr();
+                            let reply =
+                                frag_needed_reply(raw, &config.route, tun_mtu, &mut icmp_frag);
+                            if let Some(reply) = reply {
+                                match tun_tx.try_reserve() {
+                                    Ok(permit) => permit.send(reply),
+                                    Err(_) => drops.tun_tx_full.incr(),
+                                }
+                            }
                         } else {
                             drops.ip_parse.incr();
                         }
@@ -950,6 +1004,31 @@ async fn drain_reply_queue<D: TunDevice>(
         send_tun_packet(device, &pkt, drops).await?;
     }
     Ok(())
+}
+
+/// Builds the ICMPv4 fragmentation-needed reply for one fragmented inner
+/// datagram, or `None` when the tunnel must stay silent.
+///
+/// Silent for anything but a first UDP fragment (so an ICMP error can never
+/// trigger another ICMP), for a destination the route policy drops, and once
+/// the per-source or global reply budget is spent.
+fn frag_needed_reply(
+    raw: &[u8],
+    route: &RoutePolicy,
+    tun_mtu: u16,
+    limit: &mut IcmpFragLimit,
+) -> Option<Vec<u8>> {
+    let frag = parse_ipv4_fragment(raw)?;
+    if frag.protocol != IP_PROTO_UDP || frag.fragment_offset != 0 || !frag.more_fragments {
+        return None;
+    }
+    if route.is_silently_dropped_destination(IpAddr::V4(frag.dst_ip)) {
+        return None;
+    }
+    if !limit.allow(IpAddr::V4(frag.src_ip), Instant::now()) {
+        return None;
+    }
+    build_icmp_frag_needed(&frag, tun_mtu)
 }
 
 /// Emits a rate-limited warning for an upstream relay I/O failure while the
@@ -2957,6 +3036,102 @@ mod tests {
             .expect("relay must observe shutdown at once")
             .expect("relay task");
         assert_eq!(won, "shutdown");
+    }
+
+    const INNER_SRC: Ipv4Addr = Ipv4Addr::new(172, 19, 0, 1);
+    const INNER_DST: Ipv4Addr = Ipv4Addr::new(142, 250, 1, 1);
+
+    /// Builds the first fragment of an oversized inner UDP datagram exactly as
+    /// the sender kernel emits it: same header, `MF=1`, offset 0, TUN MTU bytes.
+    fn first_fragment(payload_len: usize, mtu: usize) -> Vec<u8> {
+        let pkt = crate::packet::build_ip_udp_packet(
+            IpAddr::V4(INNER_SRC),
+            40_000,
+            IpAddr::V4(INNER_DST),
+            443,
+            &vec![0x22; payload_len],
+        )
+        .expect("udp packet");
+        assert!(pkt.len() > mtu, "datagram must not fit the TUN MTU");
+        let mut frag = pkt[..mtu].to_vec();
+        frag[2..4].copy_from_slice(&(mtu as u16).to_be_bytes());
+        frag[6..8].copy_from_slice(&0x2000u16.to_be_bytes()); // MF=1, offset 0
+        frag
+    }
+
+    #[test]
+    fn fragmented_udp_gets_one_frag_needed_reply_with_the_tun_mtu() {
+        let route = RoutePolicy::default();
+        let mut limit = IcmpFragLimit::new();
+        let frag = first_fragment(1473, 1500);
+
+        let reply = frag_needed_reply(&frag, &route, 1400, &mut limit).expect("frag needed");
+        let ip = parse_ip(&reply).expect("icmp ip");
+        assert_eq!(ip.protocol, crate::packet::IP_PROTO_ICMP);
+        assert_eq!(ip.dst_ip, IpAddr::V4(INNER_SRC));
+        assert_eq!((ip.payload[0], ip.payload[1]), (3, 4));
+        assert_eq!(u16::from_be_bytes([ip.payload[6], ip.payload[7]]), 1400);
+
+        // The same source inside the window is rate-limited; the sender already
+        // has the MTU.
+        assert!(frag_needed_reply(&frag, &route, 1400, &mut limit).is_none());
+    }
+
+    #[test]
+    fn a_datagram_that_fits_and_a_private_destination_stay_silent() {
+        let route = RoutePolicy::default();
+        let mut limit = IcmpFragLimit::new();
+
+        // 1472 payload bytes fill exactly 1500 bytes and never fragment.
+        let fits = crate::packet::build_ip_udp_packet(
+            IpAddr::V4(INNER_SRC),
+            40_000,
+            IpAddr::V4(INNER_DST),
+            443,
+            &[0x11; 1472],
+        )
+        .expect("fits");
+        assert_eq!(fits.len(), 1500);
+        assert!(frag_needed_reply(&fits, &route, 1500, &mut limit).is_none());
+
+        // A private destination stays a silent policy drop.
+        let mut lan = crate::packet::build_ip_udp_packet(
+            IpAddr::V4(INNER_SRC),
+            40_000,
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+            443,
+            &[0x33; 1473],
+        )
+        .expect("lan udp");
+        lan.truncate(1500);
+        lan[2..4].copy_from_slice(&1500u16.to_be_bytes());
+        lan[6..8].copy_from_slice(&0x2000u16.to_be_bytes());
+        assert!(frag_needed_reply(&lan, &route, 1500, &mut limit).is_none());
+    }
+
+    #[test]
+    fn frag_needed_replies_are_capped_globally_across_sources() {
+        let route = RoutePolicy::default();
+        let mut limit = IcmpFragLimit::new();
+        // One fresh source address per datagram, all inside one limiter window.
+        let mut sent = 0usize;
+        for host in 1..=40u8 {
+            let pkt = crate::packet::build_ip_udp_packet(
+                IpAddr::V4(Ipv4Addr::new(172, 19, host, 1)),
+                40_000,
+                IpAddr::V4(INNER_DST),
+                443,
+                &[0x44; 1473],
+            )
+            .expect("udp");
+            let mut frag = pkt[..1500].to_vec();
+            frag[2..4].copy_from_slice(&1500u16.to_be_bytes());
+            frag[6..8].copy_from_slice(&0x2000u16.to_be_bytes());
+            if frag_needed_reply(&frag, &route, 1500, &mut limit).is_some() {
+                sent += 1;
+            }
+        }
+        assert_eq!(sent, ICMP_FRAG_GLOBAL_MAX as usize, "global cap must hold");
     }
 
     #[tokio::test]

@@ -150,6 +150,53 @@ pub fn is_fragment(packet: &[u8]) -> bool {
     }
 }
 
+/// Parsed view of one IPv4 fragment, used to quote it in an ICMP error without
+/// reassembly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ipv4FragmentView<'a> {
+    /// IPv4 header length in bytes (`20..=60`).
+    pub header_len: usize,
+    /// Transport protocol of the original datagram.
+    pub protocol: u8,
+    pub src_ip: Ipv4Addr,
+    pub dst_ip: Ipv4Addr,
+    /// Fragment offset in bytes (0 for the first fragment).
+    pub fragment_offset: usize,
+    /// More-fragments flag.
+    pub more_fragments: bool,
+    /// Complete fragment packet (`..total_len`).
+    pub raw: &'a [u8],
+}
+
+/// Parses a fragmented IPv4 packet header without reassembly.
+///
+/// Unlike [`parse_ipv4`] this accepts the MF flag and a non-zero fragment
+/// offset; it only validates the header the way an ICMP quote needs it.
+pub fn parse_ipv4_fragment(packet: &[u8]) -> Option<Ipv4FragmentView<'_>> {
+    if packet.len() < IPV4_MIN_HEADER_LEN || (packet[0] >> 4) != 4 {
+        return None;
+    }
+    let ihl = usize::from(packet[0] & 0x0f) * 4;
+    if ihl < IPV4_MIN_HEADER_LEN || ihl > packet.len() {
+        return None;
+    }
+    let total_len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+    if total_len < ihl || total_len > packet.len() {
+        return None;
+    }
+    // Flags in the top 3 bits, fragment offset in the low 13 bits (8-byte units).
+    let flags_frag = u16::from_be_bytes([packet[6], packet[7]]);
+    Some(Ipv4FragmentView {
+        header_len: ihl,
+        protocol: packet[9],
+        src_ip: Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]),
+        dst_ip: Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]),
+        fragment_offset: usize::from(flags_frag & 0x1fff) * 8,
+        more_fragments: (flags_frag & 0x2000) != 0,
+        raw: &packet[..total_len],
+    })
+}
+
 /// Parses an IPv4 packet, rejecting truncated, non-IPv4, or fragmented packets.
 pub fn parse_ipv4(packet: &[u8]) -> Option<Ipv4PacketView<'_>> {
     if packet.len() < IPV4_MIN_HEADER_LEN {
@@ -645,28 +692,7 @@ pub fn build_icmp_port_unreachable(original: &IpPacketView<'_>) -> Option<Vec<u8
                 .raw
                 .len()
                 .min(original.header_len.saturating_add(8));
-            let quote = &original.raw[..quote_len];
-            let icmp_len = 8 + quote.len();
-            let total_len = IPV4_MIN_HEADER_LEN + icmp_len;
-            let total_len_u16 = u16::try_from(total_len).ok()?;
-
-            let mut pkt = vec![0u8; total_len];
-            pkt[0] = 0x45;
-            pkt[2..4].copy_from_slice(&total_len_u16.to_be_bytes());
-            pkt[8] = 64;
-            pkt[9] = IP_PROTO_ICMP;
-            pkt[12..16].copy_from_slice(&dst4.octets());
-            pkt[16..20].copy_from_slice(&src4.octets());
-            let ip_cksum = internet_checksum(&pkt[..IPV4_MIN_HEADER_LEN]);
-            pkt[10..12].copy_from_slice(&ip_cksum.to_be_bytes());
-
-            let icmp = &mut pkt[IPV4_MIN_HEADER_LEN..];
-            icmp[0] = 3; // Destination Unreachable
-            icmp[1] = 3; // Port Unreachable
-            icmp[8..].copy_from_slice(quote);
-            let icmp_cksum = internet_checksum(icmp);
-            icmp[2..4].copy_from_slice(&icmp_cksum.to_be_bytes());
-            Some(pkt)
+            build_icmpv4_error(dst4, src4, 3, None, &original.raw[..quote_len])
         }
         (IpAddr::V6(src6), IpAddr::V6(dst6)) => {
             let quote_len = original.raw.len().min(1232);
@@ -693,6 +719,60 @@ pub fn build_icmp_port_unreachable(original: &IpPacketView<'_>) -> Option<Vec<u8
         }
         _ => None,
     }
+}
+
+/// Builds an ICMPv4 Destination Unreachable reply addressed to `reply_dst` and
+/// sourced from `reply_src`, with `code` and the original datagram `quote`.
+///
+/// Code 4 (Fragmentation Needed, RFC 1191) carries the path MTU in the low 16
+/// bits of the otherwise unused field; every other code leaves it zero.
+fn build_icmpv4_error(
+    reply_src: Ipv4Addr,
+    reply_dst: Ipv4Addr,
+    code: u8,
+    next_hop_mtu: Option<u16>,
+    quote: &[u8],
+) -> Option<Vec<u8>> {
+    let icmp_len = 8usize.checked_add(quote.len())?;
+    let total_len = IPV4_MIN_HEADER_LEN.checked_add(icmp_len)?;
+    let total_len_u16 = u16::try_from(total_len).ok()?;
+
+    let mut pkt = vec![0u8; total_len];
+    pkt[0] = 0x45;
+    pkt[2..4].copy_from_slice(&total_len_u16.to_be_bytes());
+    pkt[8] = 64;
+    pkt[9] = IP_PROTO_ICMP;
+    pkt[12..16].copy_from_slice(&reply_src.octets());
+    pkt[16..20].copy_from_slice(&reply_dst.octets());
+    let ip_cksum = internet_checksum(&pkt[..IPV4_MIN_HEADER_LEN]);
+    pkt[10..12].copy_from_slice(&ip_cksum.to_be_bytes());
+
+    let icmp = &mut pkt[IPV4_MIN_HEADER_LEN..];
+    icmp[0] = 3; // Destination Unreachable
+    icmp[1] = code;
+    if let Some(mtu) = next_hop_mtu {
+        icmp[6..8].copy_from_slice(&mtu.to_be_bytes());
+    }
+    icmp[8..].copy_from_slice(quote);
+    let icmp_cksum = internet_checksum(icmp);
+    icmp[2..4].copy_from_slice(&icmp_cksum.to_be_bytes());
+    Some(pkt)
+}
+
+/// Builds an ICMPv4 Type 3 Code 4 (Fragmentation Needed) reply for a first UDP
+/// fragment, quoting the original IP header and its first 8 payload bytes.
+///
+/// Returns `None` for non-first fragments (the transport header is missing),
+/// for non-UDP datagrams, and when the fragment holds fewer than the 8 quoted
+/// payload bytes. TCP needs no reply because its MSS is clamped on the tunnel,
+/// and a UDP-only rule means an ICMP error can never trigger another ICMP.
+pub fn build_icmp_frag_needed(frag: &Ipv4FragmentView<'_>, next_hop_mtu: u16) -> Option<Vec<u8>> {
+    if frag.protocol != IP_PROTO_UDP || frag.fragment_offset != 0 || !frag.more_fragments {
+        return None;
+    }
+    let quote_len = frag.header_len.checked_add(8)?;
+    let quote = frag.raw.get(..quote_len)?;
+    build_icmpv4_error(frag.dst_ip, frag.src_ip, 4, Some(next_hop_mtu), quote)
 }
 
 /// Sums `data` as big-endian 16-bit words for the internet checksum.
@@ -812,6 +892,99 @@ mod tests {
         assert_eq!(reply_ip.protocol, IP_PROTO_ICMP);
         assert_eq!(reply_ip.payload[0], 3);
         assert_eq!(reply_ip.payload[1], 3);
+    }
+
+    /// Splits an IPv4 packet into `mtu`-sized fragments the way a sending
+    /// kernel would, so the engine sees exactly what the kernel emits.
+    fn fragment_ipv4(pkt: &[u8], mtu: usize) -> Vec<Vec<u8>> {
+        assert!(pkt.len() > mtu, "packet already fits");
+        let ihl = usize::from(pkt[0] & 0x0f) * 4;
+        let per_fragment = (mtu - ihl) & !7;
+        let body = &pkt[ihl..];
+        let mut fragments = Vec::new();
+        let mut offset = 0usize;
+        while offset < body.len() {
+            let end = (offset + per_fragment).min(body.len());
+            let more = end < body.len();
+            let mut frag = Vec::with_capacity(ihl + end - offset);
+            frag.extend_from_slice(&pkt[..ihl]);
+            let total = (ihl + end - offset) as u16;
+            frag[2..4].copy_from_slice(&total.to_be_bytes());
+            let flags_frag = ((offset / 8) as u16) | if more { 0x2000 } else { 0 };
+            frag[6..8].copy_from_slice(&flags_frag.to_be_bytes());
+            frag[10..12].copy_from_slice(&[0, 0]);
+            let ip_cksum = internet_checksum(&frag[..ihl]);
+            frag[10..12].copy_from_slice(&ip_cksum.to_be_bytes());
+            frag.extend_from_slice(&body[offset..end]);
+            fragments.push(frag);
+            offset = end;
+        }
+        fragments
+    }
+
+    #[test]
+    fn oversized_udp_yields_one_frag_needed_and_1472_yields_none() {
+        let src = Ipv4Addr::new(172, 19, 0, 1);
+        let dst = Ipv4Addr::new(142, 250, 1, 1);
+
+        // 1472 payload bytes fill a 1500-byte packet exactly: no fragment, so
+        // the engine forwards it and must not answer with an ICMP error.
+        let fits = build_ipv4_udp_packet(src, 40_000, dst, 443, &[0x11; 1472]).expect("fits");
+        assert_eq!(fits.len(), 1500);
+        assert!(!is_fragment(&fits));
+        let unfragmented = parse_ipv4_fragment(&fits).expect("view");
+        assert!(build_icmp_frag_needed(&unfragmented, 1500).is_none());
+
+        // One more payload byte is fragmented at the TUN MTU and currently lost.
+        let oversized = build_ipv4_udp_packet(src, 40_000, dst, 443, &[0x22; 1473]).expect("big");
+        assert_eq!(oversized.len(), 1501);
+        let fragments = fragment_ipv4(&oversized, 1500);
+        assert_eq!(fragments.len(), 2);
+        assert!(parse_ip(&fragments[0]).is_none(), "fragments stay rejected");
+
+        let first = parse_ipv4_fragment(&fragments[0]).expect("first fragment");
+        assert_eq!(first.fragment_offset, 0);
+        assert!(first.more_fragments);
+        let icmp = build_icmp_frag_needed(&first, 1400).expect("frag needed");
+        assert_eq!(internet_checksum(&icmp[..20]), 0);
+        assert_eq!(internet_checksum(&icmp[20..]), 0);
+
+        let reply = parse_ip(&icmp).expect("parse icmp");
+        assert_eq!(reply.src_ip, IpAddr::V4(dst));
+        assert_eq!(reply.dst_ip, IpAddr::V4(src));
+        assert_eq!(reply.protocol, IP_PROTO_ICMP);
+        let body = reply.payload;
+        assert_eq!(body[0], 3);
+        assert_eq!(body[1], 4);
+        assert_eq!(u16::from_be_bytes([body[6], body[7]]), 1400);
+        // Quote: the original IP header plus the first 8 payload bytes.
+        assert_eq!(&body[8..28], &fragments[0][..20]);
+        assert_eq!(&body[28..36], &fragments[0][20..28]);
+
+        // The trailing fragment carries no transport header, so it must not
+        // produce a second reply.
+        let second = parse_ipv4_fragment(&fragments[1]).expect("second fragment");
+        assert!(build_icmp_frag_needed(&second, 1400).is_none());
+    }
+
+    #[test]
+    fn fragmented_icmp_error_never_gets_a_frag_needed_reply() {
+        let src = Ipv4Addr::new(172, 19, 0, 1);
+        let dst = Ipv4Addr::new(142, 250, 1, 1);
+        let mut pkt = vec![0u8; 1500];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&1500u16.to_be_bytes());
+        pkt[6..8].copy_from_slice(&0x2000u16.to_be_bytes()); // MF
+        pkt[8] = 64;
+        pkt[9] = IP_PROTO_ICMP;
+        pkt[12..16].copy_from_slice(&src.octets());
+        pkt[16..20].copy_from_slice(&dst.octets());
+        pkt[20] = 3; // an ICMP Destination Unreachable error
+        pkt[21] = 4;
+
+        assert!(is_fragment(&pkt));
+        let frag = parse_ipv4_fragment(&pkt).expect("fragment");
+        assert!(build_icmp_frag_needed(&frag, 1500).is_none());
     }
 
     #[test]

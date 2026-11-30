@@ -7,14 +7,17 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 
 use tokio::sync::{Notify, mpsc};
+use tracing::warn;
 
 use crate::packet::{
     IP_PROTO_TCP, TCP_ACK, TCP_FIN, TCP_PSH, TCP_RST, TCP_SYN, build_ip_tcp_packet_slices,
     build_ip_tcp_packet_slices_into, parse_ip, parse_tcp, parse_tcp_syn_options,
 };
+use crate::ratelimit::RateLimiter;
 use crate::stack::{
     AcceptedTcpStream, FlowWaker, NetStack, RelayBufPool, TcpStackConfig, TunTcpStream,
 };
@@ -72,6 +75,33 @@ const SOFT_EVICT_ESTABLISHED_IDLE_MS: i64 = 180_000;
 /// Mobile adaptive buffer threshold: flows admitted above 128 on high-RAM mobile
 /// profiles use half the per-socket buffer (64 KiB) to preserve the native RAM ceiling.
 const ADAPTIVE_BUF_HALVE_FLOW_THRESHOLD: usize = 128;
+
+/// At most 2 connection-limit warnings per 10 s window, so a SYN flood cannot
+/// flood the journal with identical lines.
+static TCP_CONN_LIMIT_LOG: LazyLock<RateLimiter> =
+    LazyLock::new(|| RateLimiter::new(2, Duration::from_secs(10)));
+
+/// Counts one connection-limit rejection against `tcp_limit` and warns at most
+/// twice per window. Returns `true` when the operator warning was emitted.
+fn note_conn_limit(
+    drops: Option<&DropCounters>,
+    max_connections: usize,
+    limiter: &RateLimiter,
+) -> bool {
+    if let Some(drops) = drops {
+        drops.tcp_limit.incr();
+    }
+    match limiter.allow() {
+        Some(suppressed) => {
+            warn!(
+                max_connections,
+                suppressed, "TCP connection limit reached; resetting new flows"
+            );
+            true
+        }
+        None => false,
+    }
+}
 
 /// Well-known mobile push / messaging ports exempt from Tier-3 idle eviction so
 /// Google Play Services FCM (`5228..=5230`), WhatsApp/XMPP (`5222`/`5223`), and
@@ -1227,9 +1257,7 @@ impl ProxyTcpStack {
         if conns.len() >= config.max_connections
             && !Self::evict_one_stale_conn(conns, poll_batch, now_ms, tx_out)
         {
-            if let Some(drops) = drops {
-                drops.tcp_limit.incr();
-            }
+            note_conn_limit(drops, config.max_connections, &TCP_CONN_LIMIT_LOG);
             if let Some(rst) = build_ip_tcp_packet_slices(
                 ip.dst_ip,
                 seg.dst_port,
@@ -3670,6 +3698,29 @@ mod tests {
     }
 
     #[cfg(not(target_os = "android"))]
+    #[test]
+    fn conn_limit_warning_is_rate_limited_under_a_burst() {
+        let drops = DropCounters::default();
+        let limiter = RateLimiter::new(1, Duration::from_millis(50));
+        let fired = (0..8)
+            .filter(|_| note_conn_limit(Some(&drops), 4, &limiter))
+            .count();
+        assert_eq!(drops.tcp_limit.get(), 8, "every rejection is counted");
+        assert_eq!(fired, 1, "one warning line per window under a burst");
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(
+            note_conn_limit(Some(&drops), 4, &limiter),
+            "the next window must warn again"
+        );
+    }
+
+    #[test]
+    fn conn_limit_warning_without_counters_still_rate_limits() {
+        let limiter = RateLimiter::new(1, Duration::from_secs(10));
+        assert!(note_conn_limit(None, 4, &limiter));
+        assert!(!note_conn_limit(None, 4, &limiter));
+    }
+
     #[test]
     fn relay_read_chunk_matches_linux_production() {
         assert_eq!(S2C_READ_CHUNK_BYTES, 64 * 1024);

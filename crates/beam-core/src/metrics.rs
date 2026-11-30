@@ -26,7 +26,8 @@ pub struct Metrics {
     replay_cache_full: AtomicU64,
     xudp_end_dropped: AtomicU64,
     legacy_udp_limited: AtomicU64,
-    splice_fallback: AtomicU64,
+    splice_permit_exhausted: AtomicU64,
+    splice_fd_error: AtomicU64,
     xudp_new_frames: AtomicU64,
     xudp_new_global_id: AtomicU64,
     xudp_new_failed: AtomicU64,
@@ -89,9 +90,16 @@ pub struct MetricsSnapshot {
     pub xudp_end_dropped: u64,
     /// Legacy UDP / packetaddr streams rejected by their separate cap.
     pub legacy_udp_limited: u64,
-    /// Vision relays that used the async copy path because a splice permit was
-    /// unavailable or a raw descriptor could not be duplicated.
+    /// Vision relays that used the async copy path instead of `splice`; the
+    /// sum of `splice_permit_exhausted` and `splice_fd_error`.
     pub splice_fallback: u64,
+    /// Vision relays that fell back because no splice permit was available.
+    /// This is the only splice fallback that reports capacity pressure.
+    pub splice_permit_exhausted: u64,
+    /// Vision relays that fell back because a raw socket descriptor could not
+    /// be duplicated. This is a per-connection descriptor error, not capacity
+    /// pressure.
+    pub splice_fd_error: u64,
     /// XUDP `New` frames that reached an outcome, either in the session layer
     /// or as a queued frame whose destination lookup failed.
     pub xudp_new_frames: u64,
@@ -220,10 +228,16 @@ impl Metrics {
         self.legacy_udp_limited.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Counts one Vision relay async fallback after a splice permit was
-    /// unavailable or a raw descriptor could not be duplicated.
-    pub fn record_splice_fallback(&self) {
-        self.splice_fallback.fetch_add(1, Ordering::Relaxed);
+    /// Counts one Vision relay async fallback because no splice permit was
+    /// available.
+    pub fn record_splice_permit_exhausted(&self) {
+        self.splice_permit_exhausted.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts one Vision relay async fallback because a raw descriptor could
+    /// not be duplicated.
+    pub fn record_splice_fd_error(&self) {
+        self.splice_fd_error.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Counts one XUDP `New` frame and whether it carried a GlobalID.
@@ -327,6 +341,8 @@ impl Metrics {
         let preauth_rejected_per_ip = self.preauth_rejected_per_ip.load(Ordering::Relaxed);
         let cover_limited_global = self.cover_limited_global.load(Ordering::Relaxed);
         let cover_limited_per_ip = self.cover_limited_per_ip.load(Ordering::Relaxed);
+        let splice_permit_exhausted = self.splice_permit_exhausted.load(Ordering::Relaxed);
+        let splice_fd_error = self.splice_fd_error.load(Ordering::Relaxed);
         MetricsSnapshot {
             preauth_rejected: preauth_rejected_global.saturating_add(preauth_rejected_per_ip),
             preauth_rejected_global,
@@ -346,7 +362,9 @@ impl Metrics {
             replay_cache_full: self.replay_cache_full.load(Ordering::Relaxed),
             xudp_end_dropped: self.xudp_end_dropped.load(Ordering::Relaxed),
             legacy_udp_limited: self.legacy_udp_limited.load(Ordering::Relaxed),
-            splice_fallback: self.splice_fallback.load(Ordering::Relaxed),
+            splice_fallback: splice_permit_exhausted.saturating_add(splice_fd_error),
+            splice_permit_exhausted,
+            splice_fd_error,
             xudp_new_frames: self.xudp_new_frames.load(Ordering::Relaxed),
             xudp_new_global_id: self.xudp_new_global_id.load(Ordering::Relaxed),
             xudp_new_failed: self.xudp_new_failed.load(Ordering::Relaxed),
@@ -392,7 +410,8 @@ mod tests {
         metrics.record_legacy_udp_limit();
         metrics.record_replay_rejected();
         metrics.record_replay_cache_full();
-        metrics.record_splice_fallback();
+        metrics.record_splice_permit_exhausted();
+        metrics.record_splice_fd_error();
         metrics.record_xudp_new(true);
         metrics.record_xudp_new_failed();
         metrics.record_xudp_resolution_rejected();
@@ -428,7 +447,9 @@ mod tests {
         assert_eq!(snapshot.legacy_udp_limited, 1);
         assert_eq!(snapshot.replay_rejected, 1);
         assert_eq!(snapshot.replay_cache_full, 1);
-        assert_eq!(snapshot.splice_fallback, 1);
+        assert_eq!(snapshot.splice_fallback, 2);
+        assert_eq!(snapshot.splice_permit_exhausted, 1);
+        assert_eq!(snapshot.splice_fd_error, 1);
         assert_eq!(snapshot.xudp_new_frames, 1);
         assert_eq!(snapshot.xudp_new_global_id, 1);
         assert_eq!(snapshot.xudp_new_failed, 1);

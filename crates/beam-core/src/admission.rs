@@ -4,6 +4,8 @@
 //! limiter keeps the global bound and adds a per-IP bound so a scanner cannot
 //! deny admission to every other peer. The map is bounded by the global permit
 //! count because an entry is removed as soon as its last permit is released.
+//! A caller that sets the per-IP bound equal to the global bound gets source
+//! independence below that bound and no reachable per-source ceiling.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -186,6 +188,59 @@ mod tests {
         let permit = limiter.try_acquire(ip(2)).expect("permit");
         assert_eq!(limiter.tracked_ips(), 1);
         drop(permit);
+    }
+
+    #[test]
+    fn one_source_can_hold_the_whole_global_bound() {
+        // The production cover limiter uses one value for both bounds; a single
+        // source must reach it without a per-source rejection.
+        let limiter = Arc::new(IpLimiter::new(32, 32));
+        let mut permits = Vec::new();
+        for _ in 0..32 {
+            permits.push(
+                limiter
+                    .try_acquire(ip(1))
+                    .expect("a single source must reach the global bound"),
+            );
+        }
+        assert_eq!(limiter.available_permits(), 0);
+        assert_eq!(limiter.tracked_ips(), 1);
+        assert_eq!(
+            limiter.try_acquire(ip(2)).expect_err("global limit"),
+            IpLimitReject::Global,
+            "the global bound must be the observed ceiling"
+        );
+        permits.pop();
+        assert!(limiter.try_acquire(ip(1)).is_ok());
+    }
+
+    #[test]
+    fn sources_do_not_block_each_other_below_the_global_bound() {
+        let limiter = Arc::new(IpLimiter::new(32, 32));
+        let mut permits = Vec::new();
+        for _ in 0..16 {
+            permits.push(
+                limiter
+                    .try_acquire(ip(1))
+                    .expect("the first source must not be capped below the global bound"),
+            );
+        }
+        for _ in 0..16 {
+            permits.push(
+                limiter
+                    .try_acquire(ip(2))
+                    .expect("the second source must not be blocked by the first"),
+            );
+        }
+        assert_eq!(limiter.available_permits(), 0);
+        assert_eq!(limiter.tracked_ips(), 2);
+        assert_eq!(
+            limiter.try_acquire(ip(3)).expect_err("global limit"),
+            IpLimitReject::Global
+        );
+        drop(permits);
+        assert_eq!(limiter.available_permits(), 32);
+        assert_eq!(limiter.tracked_ips(), 0);
     }
 
     #[test]

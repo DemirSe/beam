@@ -39,6 +39,9 @@ MAX_PREAUTH_PER_IP = 8
 HANDSHAKE_MS = 1000
 DRAIN_MS = 2000
 COVER_MAX_CONCURRENCY = 32
+# The harness keeps the pre-auth cap at 8 per source, so the cover fill also
+# stays at 8 per source. One source filling the whole pool is covered by the
+# unit test `one_source_can_use_the_whole_cover_bound`.
 COVER_MAX_PER_IP = 8
 
 CONFIG_TEMPLATE = """\

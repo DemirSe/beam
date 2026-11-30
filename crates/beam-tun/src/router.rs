@@ -289,6 +289,20 @@ pub enum RouteDecision {
 }
 
 impl RoutePolicy {
+    /// Returns `true` when policy suppresses a packet to `dst_ip` for exclusion
+    /// or privacy, where the tunnel must stay silent: an excluded address, a
+    /// bypass CIDR, or (with `drop_private_destinations`) a non-global address.
+    ///
+    /// The engine uses this to keep a fragmentation-needed reply silent for a
+    /// destination it would never forward; the reply itself still goes back to
+    /// the TUN-side sender, which is a private address by design.
+    pub fn is_silently_dropped_destination(&self, dst_ip: IpAddr) -> bool {
+        let dst_ip = normalize_destination(dst_ip);
+        self.exclude_ips.contains(dst_ip)
+            || (!self.bypass_cidrs.is_empty() && self.bypass_cidrs.contains(dst_ip))
+            || (self.drop_private_destinations && is_non_global_ip(dst_ip))
+    }
+
     /// Classifies an IPv4 or IPv6 packet read from the TUN interface.
     pub fn classify(&self, pkt: &IpPacketView<'_>) -> RouteDecision {
         let dst_ip = normalize_destination(pkt.dst_ip);
@@ -306,10 +320,7 @@ impl RoutePolicy {
         {
             return RouteDecision::InterceptDns;
         }
-        if !self.bypass_cidrs.is_empty() && self.bypass_cidrs.contains(dst_ip) {
-            return RouteDecision::Drop;
-        }
-        if self.drop_private_destinations && is_non_global_ip(dst_ip) {
+        if self.is_silently_dropped_destination(dst_ip) {
             return RouteDecision::Drop;
         }
         if self.reject_ipv6 && pkt.dst_ip.is_ipv6() {

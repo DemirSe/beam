@@ -1,0 +1,39 @@
+#!/usr/sbin/nft -f
+# Inbound host firewall for a beam server.
+#
+# Install as /etc/nftables.d/beam-hardening.nft (0644 root:root) and load it
+# from its own oneshot unit, so a second firewall manager cannot flush it. See
+# docs/DEPLOY.md, section "Firewall".
+#
+# Allowed inbound: loopback, replies of flows the host started, SSH and beam's
+# listening TCP port, and the ICMP/ICMPv6 types the path needs (PMTU, NDP, MLD,
+# echo).
+#
+# There is deliberately no `udp dport 32768-60999 accept`. The legacy UDP relay
+# accepts a reply from any source and does not filter the reply source (stock
+# Xray parity, see crates/beam-core/src/udp/legacy.rs), so a rule that admits
+# inbound datagrams to the ephemeral range lets a third party inject into a
+# live client flow (#261). A client datagram makes the host send first, so each
+# reply matches the conntrack entry that send created and passes rule 2.
+#
+# Change the SSH port to match sshd before you load this file. Every rule
+# carries a counter, so `nft list ruleset` shows admitted and dropped traffic
+# during an incident (O7).
+
+table inet beam_hardening {
+    chain input {
+        type filter hook input priority filter; policy drop;
+
+        iif lo counter accept comment "loopback"
+
+        ct state established,related counter accept comment "replies of host-started flows"
+
+        tcp dport { 22, 443 } counter accept comment "ssh and beam"
+
+        meta l4proto icmp icmp type { echo-request, echo-reply, destination-unreachable, time-exceeded, parameter-problem } counter accept comment "ipv4 path essentials"
+
+        meta l4proto ipv6-icmp icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, echo-request, echo-reply, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert, mld-listener-query, mld-listener-report, mld-listener-done, mld2-listener-report } counter accept comment "ipv6 path essentials, NDP, MLD"
+
+        counter drop comment "count what the policy drops"
+    }
+}

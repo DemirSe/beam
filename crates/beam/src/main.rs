@@ -569,6 +569,8 @@ async fn async_main(
                     replay_in_flight = replay.in_flight,
                     replay_capacity = replay.capacity,
                     splice_fallback = current.splice_fallback,
+                    splice_permit_exhausted = current.splice_permit_exhausted,
+                    splice_fd_error = current.splice_fd_error,
                     xudp_new_frames = current.xudp_new_frames,
                     xudp_new_global_id = current.xudp_new_global_id,
                     xudp_new_failed = current.xudp_new_failed,
@@ -973,9 +975,10 @@ fn warn_socket_option_once(
 /// Named snapshot of counters surfaced by the periodic warn-level summary.
 ///
 /// Using named fields prevents positional transposition between `MetricsSnapshot`
-/// and the `tracing::warn!` fields. `splice_fallback` is tracked alongside
-/// pressure counters so operators see fallback activity at the default `warn`
-/// level, even though not every fallback indicates resource exhaustion.
+/// and the `tracing::warn!` fields. Only counters that report genuine capacity
+/// pressure belong here. A splice descriptor duplication error is not pressure
+/// and stays in the info-level counter line, so a steady per-connection fd
+/// error cannot turn into a warning on every sampling interval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct PressureCounters {
     preauth_rejected: u64,
@@ -994,7 +997,7 @@ struct PressureCounters {
     replay_rejected: u64,
     replay_cache_full: u64,
     xudp_resolution_rejected: u64,
-    splice_fallback: u64,
+    splice_permit_exhausted: u64,
 }
 
 impl PressureCounters {
@@ -1016,7 +1019,7 @@ impl PressureCounters {
             replay_rejected: snapshot.replay_rejected,
             replay_cache_full: snapshot.replay_cache_full,
             xudp_resolution_rejected: snapshot.xudp_resolution_rejected,
-            splice_fallback: snapshot.splice_fallback,
+            splice_permit_exhausted: snapshot.splice_permit_exhausted,
         }
     }
 
@@ -1068,9 +1071,9 @@ impl PressureCounters {
             xudp_resolution_rejected: self
                 .xudp_resolution_rejected
                 .saturating_sub(previous.xudp_resolution_rejected),
-            splice_fallback: self
-                .splice_fallback
-                .saturating_sub(previous.splice_fallback),
+            splice_permit_exhausted: self
+                .splice_permit_exhausted
+                .saturating_sub(previous.splice_permit_exhausted),
         }
     }
 }
@@ -1078,10 +1081,10 @@ impl PressureCounters {
 /// Emits the periodic warn-level summary for counter deltas and gauges.
 ///
 /// The full counter line is info-only, so without this a DNS burst, replay
-/// pressure, or splice fallback could happen without any journal entry an
-/// operator sees at the default `warn` level. `splice_fallback` can also occur
-/// when a descriptor cannot be duplicated and does not always mean resource
-/// exhaustion.
+/// pressure, or splice permit exhaustion could happen without any journal entry
+/// an operator sees at the default `warn` level. The caller runs this from the
+/// 60 s metrics tick and only when a pressure counter changed, so a recurring
+/// condition cannot add more than one warning per tick.
 fn emit_pressure_warning(
     delta: PressureCounters,
     replay: beam_core::tls::ReplayStats,
@@ -1106,7 +1109,7 @@ fn emit_pressure_warning(
         replay_rejected = delta.replay_rejected,
         replay_cache_full = delta.replay_cache_full,
         xudp_resolution_rejected = delta.xudp_resolution_rejected,
-        splice_fallback = delta.splice_fallback,
+        splice_permit_exhausted = delta.splice_permit_exhausted,
         replay_cache_entries_snapshot = replay.entries,
         replay_in_flight_snapshot = replay.in_flight,
         replay_capacity = replay.capacity,
@@ -1759,7 +1762,8 @@ mod tests {
             replay_rejected: 14,
             replay_cache_full: 15,
             xudp_resolution_rejected: 16,
-            splice_fallback: 17,
+            splice_permit_exhausted: 17,
+            splice_fd_error: 18,
             ..Default::default()
         };
         // Give every field a distinct delta (with totals equal to global + per_ip).
@@ -1780,7 +1784,8 @@ mod tests {
             replay_rejected: 14 + 71,
             replay_cache_full: 15 + 73,
             xudp_resolution_rejected: 16 + 79,
-            splice_fallback: 17 + 83,
+            splice_permit_exhausted: 17 + 83,
+            splice_fd_error: 18 + 89,
             ..Default::default()
         };
 
@@ -1807,7 +1812,7 @@ mod tests {
                 replay_rejected: 71,
                 replay_cache_full: 73,
                 xudp_resolution_rejected: 79,
-                splice_fallback: 83,
+                splice_permit_exhausted: 83,
             }
         );
 
@@ -1849,7 +1854,7 @@ mod tests {
             "replay_rejected=71",
             "replay_cache_full=73",
             "xudp_resolution_rejected=79",
-            "splice_fallback=83",
+            "splice_permit_exhausted=83",
             "replay_cache_entries_snapshot=89",
             "replay_in_flight_snapshot=97",
             "replay_capacity=4096",
@@ -1862,6 +1867,23 @@ mod tests {
                 "missing `{expected}` in pressure warning: {rendered}"
             );
         }
+        assert!(
+            !rendered.contains("splice_fd_error"),
+            "a descriptor duplication error is not pressure: {rendered}"
+        );
+
+        // A fallback caused by a descriptor duplication error, or the combined
+        // total, must not change the pressure snapshot at all.
+        let fd_error_only = beam_core::metrics::MetricsSnapshot {
+            splice_fd_error: 999,
+            splice_fallback: 999,
+            ..current
+        };
+        assert_eq!(
+            PressureCounters::from_snapshot(&fd_error_only),
+            PressureCounters::from_snapshot(&current),
+            "splice descriptor errors are not capacity pressure"
+        );
     }
 
     #[test]
