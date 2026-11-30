@@ -1352,6 +1352,7 @@ export TUN_MTU
   --listen "$BEAM_ADDR" \
   --cover "$COVER" \
   --singbox \
+  --beam-client \
   --packet-encoding "$UDP_MODE" \
   "${XRAY_FLAG[@]}" \
   || { fail_harness "could not render the beam/sing-box/Xray configs"; exit 1; }
