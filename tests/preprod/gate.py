@@ -23,6 +23,10 @@ PROBES = (
     "tcp-http-v4", "tcp-http-v6", "udp-echo", "udp-echo-v6",
     "dns-udp", "dns-udp-v6", "quic-udp", "https-direct",
 )
+# Probes that only the beam-client TUN arm can decide: sing-tun drops every
+# IPv4 fragment, so the inner-datagram sizes above the MTU are unobservable on
+# the sing-box arm and it reports SKIP there.
+CLIENT_PROBES = ("udp-inner-size",)
 SHA = re.compile(r"^[0-9a-f]{40}$")
 
 
@@ -91,6 +95,23 @@ def _tun(root: Path, commit: str, problems: list[str]) -> None:
             ]
             if statuses != ["PASS"]:
                 problems.append(f"tun/{mode}: {probe}={statuses or ['MISSING']}")
+        client_rows = _text(base / "results-beam-client.tsv", problems)
+        if client_rows is None:
+            problems.append(
+                f"tun/{mode}: beam-client evidence missing "
+                f"(results-beam-client.tsv, needed for {', '.join(CLIENT_PROBES)})"
+            )
+            continue
+        for probe in CLIENT_PROBES:
+            statuses = [
+                fields[1]
+                for line in client_rows.splitlines()
+                if len(fields := line.split("\t")) >= 2 and fields[0] == probe
+            ]
+            if statuses != ["PASS"]:
+                problems.append(
+                    f"tun/{mode}: beam-client {probe}={statuses or ['MISSING']}"
+                )
 
 
 def _protocols(root: Path, commit: str, problems: list[str]) -> None:

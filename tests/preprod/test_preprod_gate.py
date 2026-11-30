@@ -52,6 +52,12 @@ class GateTests(unittest.TestCase):
             (base / "results-beam.tsv").write_text(
                 "".join(f"{probe}\tPASS\tdetail\n" for probe in gate.PROBES), encoding="utf-8"
             )
+            (base / "results-beam-client.tsv").write_text(
+                "".join(
+                    f"{probe}\tPASS\tdetail\n" for probe in gate.CLIENT_PROBES
+                ),
+                encoding="utf-8",
+            )
         protocols = self.root / "protocols"
         protocols.mkdir()
         (protocols / "protocol-report-beam.json").write_text(json.dumps({
@@ -140,6 +146,18 @@ class GateTests(unittest.TestCase):
         path.write_text(rows.replace(f"{gate.PROBES[0]}\tPASS", f"{gate.PROBES[0]}\tFAIL"), encoding="utf-8")
         problems = self._check()
         self.assertTrue(any(f"tun/legacy: {gate.PROBES[0]}" in item for item in problems))
+
+    def test_a_missing_beam_client_row_fails(self) -> None:
+        # The inner-datagram sizes are decided only by the beam-client arm, so
+        # a run without that evidence must not pass.
+        self._good()
+        path = self.root / "tun" / "xudp" / "results-beam-client.tsv"
+        path.write_text("udp-inner-size\tSKIP\tnot applicable\n", encoding="utf-8")
+        problems = self._check()
+        self.assertTrue(any("beam-client" in item for item in problems))
+        path.unlink()
+        problems = self._check()
+        self.assertTrue(any("beam-client" in item for item in problems))
 
     def test_wrong_sha_in_a_report_fails(self) -> None:
         self._good()
