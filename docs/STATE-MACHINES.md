@@ -293,7 +293,8 @@ released.
 
 **Tests.** `admission.rs` (global, per-IP, per-IP-before-global, zero limit,
 mapped v4, idle removal); `cover_limit_is_global_and_bounded`,
-`exhausted_cover_bound_closes_the_probe_without_dialing`,
+`exhausted_cover_bound_answers_with_a_tls_alert_without_dialing`,
+`exhausted_cover_bound_still_silently_closes_a_non_tls_prefix`,
 `one_source_can_use_the_whole_cover_bound`,
 `two_cover_sources_do_not_block_each_other`.
 
@@ -436,9 +437,10 @@ usually keeps its stage, because the peer stopped reading mid-record and the
 probe was truncated. `tokio::select!` polls its branches in random order, so a
 `relay read` timeout can beat a stalled write on an idle connection and report
 `IdleClosed`. A half-close maps to `CoverForwarded` and any other error keeps
-its stage. Dial or ClientHello write failure closes the probe; no TLS
-alert is ever synthesized. A full cover limiter closes immediately
-(`CoverLimited`), never queues.
+its stage. Dial or ClientHello write failure closes the probe with no bytes. A
+full cover limiter never queues: a complete ClientHello gets one fatal
+`internal_error` alert and a close, and a probe that is not a complete
+ClientHello keeps the silent close (`CoverLimited`).
 
 **Tests.** `cover_relays_with_async_copy` (3700),
 `cover_relay_ends_when_the_probe_half_closes` (3791),

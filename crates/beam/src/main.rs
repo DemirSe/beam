@@ -14,6 +14,7 @@ use anyhow::Context;
 use beam_core::address::{Address, NetLocation};
 use beam_core::admission::IpLimiter;
 use beam_core::config::{Config, LogLevel, format_path};
+use beam_core::tls::server::COVER_MAX_CONCURRENCY;
 use beam_core::tls::{
     MAX_RECORD_LEN, TLS_RECORD_HEADER_LEN, TlsServerConfig, handle_connection_admitted,
 };
@@ -135,6 +136,22 @@ fn preauth_limits(max_connections: u32, configured_max_preauth_per_ip: u32) -> (
     let effective_max_preauth_per_ip =
         configured_max_preauth_per_ip.min(max_pending_handshakes as u32);
     (max_pending_handshakes, effective_max_preauth_per_ip)
+}
+
+/// Computes the observable ceiling on a simultaneous unauthenticated probe
+/// burst.
+///
+/// The pre-auth limiter is checked before a ClientHello is read, so every
+/// connection in flight during a burst needs a pre-auth slot, while a relay
+/// keeps its cover slot until it ends. A burst above the effective per-source
+/// pre-auth cap is therefore dropped at accept and never reaches the cover cap;
+/// the ceiling an observer can measure is
+/// `min(effective max_preauth_per_ip, COVER_MAX_CONCURRENCY)`. The deployment
+/// also needs `clamp(max_connections, 16, 256)` pre-auth slots. A drip is not
+/// bounded by this number: pre-auth slots recycle, so it can hold up to the
+/// cover cap in relays.
+fn cover_ceiling(effective_max_preauth_per_ip: u32) -> u32 {
+    effective_max_preauth_per_ip.min(COVER_MAX_CONCURRENCY as u32)
 }
 
 /// Resolves the soft pipe-page limit and identifies whether it came from
@@ -342,6 +359,20 @@ async fn async_main(
             "max_preauth_per_ip clamped to the pre-auth slot count"
         );
     }
+    // A pre-auth cap below the cover cap is the observable ceiling: the excess
+    // probes are dropped before their ClientHello is read, so the cover is
+    // never dialed. Warn because a generated or copied config can set it
+    // without the owner knowing it lowers the cover behaviour.
+    let effective_cover_ceiling = cover_ceiling(max_preauth_per_ip);
+    if effective_cover_ceiling < COVER_MAX_CONCURRENCY as u32 {
+        tracing::warn!(
+            cover_max_concurrency = COVER_MAX_CONCURRENCY,
+            max_preauth_per_ip,
+            effective_cover_ceiling,
+            "a configured limit lowers the cover ceiling below the cover cap; \
+             a probe burst above it is dropped without a cover dial"
+        );
+    }
     let (xudp_per_mux_limit, xudp_per_mux_binding) = effective_xudp_per_mux_limit(
         config.limits.max_xudp_sessions,
         config.limits.max_udp_destinations,
@@ -387,6 +418,12 @@ async fn async_main(
             )
             .context("could not write configuration check result")?;
         }
+        writeln!(
+            stdout,
+            "effective cover ceiling for a probe burst: {effective_cover_ceiling} \
+             (min of limits.max_preauth_per_ip {max_preauth_per_ip} and cover cap {COVER_MAX_CONCURRENCY})"
+        )
+        .context("could not write configuration check result")?;
         writeln!(stdout, "effective fd budget basis: {}", fd_basis.describe())
             .context("could not write configuration check result")?;
         writeln!(
@@ -1914,6 +1951,22 @@ mod tests {
         assert_eq!(preauth_limits(1024, 512), (256, 256));
         assert_eq!(preauth_limits(8, 32), (16, 16));
         assert_eq!(preauth_limits(64, 100), (64, 64));
+    }
+
+    #[test]
+    fn cover_ceiling_is_the_smaller_of_the_preauth_and_cover_caps() {
+        // Shipped defaults (max_connections 1024, max_preauth_per_ip 128) leave
+        // the cover cap as the binding limit.
+        assert_eq!(cover_ceiling(preauth_limits(1024, 128).1), 32);
+        // A configured per-source pre-auth cap below the cover cap is the
+        // observable ceiling: those probes are dropped before the ClientHello.
+        assert_eq!(cover_ceiling(preauth_limits(1024, 16).1), 16);
+        // A small connection pool lowers it through the pre-auth slot clamp.
+        assert_eq!(cover_ceiling(preauth_limits(16, 128).1), 16);
+        assert_eq!(cover_ceiling(preauth_limits(64, 100).1), 32);
+        // Equal caps agree, and nothing can raise the ceiling above the cap.
+        assert_eq!(cover_ceiling(preauth_limits(32, 128).1), 32);
+        assert_eq!(cover_ceiling(4_096), 32);
     }
 
     #[test]

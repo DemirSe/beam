@@ -36,8 +36,17 @@ pub struct DropCounters {
     pub tun_tx_full: Counter,
     /// Packet rejected by the IP/UDP parser (truncated, bad header, ...).
     pub ip_parse: Counter,
-    /// Packet rejected because it was fragmented (never reassembled).
+    /// Packet rejected because it was fragmented and the reassembly table did
+    /// not accept it, such as an IPv6 fragment or a table that is full.
     pub fragment: Counter,
+    /// IPv4 fragments reassembled into one inner datagram.
+    pub reassembled: Counter,
+    /// Fragment rejected as overlapping, duplicate, or contradictory.
+    pub reassembly_dropped: Counter,
+    /// Incomplete reassembly dropped after the deadline.
+    pub reassembly_timeout: Counter,
+    /// Fragment refused by the reassembly table or byte budget.
+    pub reassembly_table_full: Counter,
     /// Packet dropped by routing policy (excluded IP, bypass CIDR, private).
     pub route: Counter,
     /// New TCP flow aborted with RST because `max_tcp_connections` was reached.
@@ -66,6 +75,10 @@ pub struct DropSnapshot {
     pub tun_tx_full: u64,
     pub ip_parse: u64,
     pub fragment: u64,
+    pub reassembled: u64,
+    pub reassembly_dropped: u64,
+    pub reassembly_timeout: u64,
+    pub reassembly_table_full: u64,
     pub route: u64,
     pub tcp_limit: u64,
     pub dial_throttled: u64,
@@ -85,6 +98,10 @@ impl DropCounters {
             tun_tx_full: self.tun_tx_full.get(),
             ip_parse: self.ip_parse.get(),
             fragment: self.fragment.get(),
+            reassembled: self.reassembled.get(),
+            reassembly_dropped: self.reassembly_dropped.get(),
+            reassembly_timeout: self.reassembly_timeout.get(),
+            reassembly_table_full: self.reassembly_table_full.get(),
             route: self.route.get(),
             tcp_limit: self.tcp_limit.get(),
             dial_throttled: self.dial_throttled.get(),
@@ -108,7 +125,7 @@ impl DropSnapshot {
     /// Compact `key:value` form for the `beam-client` status file.
     pub fn as_status_value(&self) -> String {
         format!(
-            "tun_tx_full:{},ip_parse:{},frag:{},route:{},tcp_limit:{},dial_throttled:{},tcp_rx_ovf:{},udp_mux_q:{},udp_sess_q:{},udp_pending:{},udp_payload:{},udp_sess_tbl:{},udp_dropped:{}",
+            "tun_tx_full:{},ip_parse:{},frag:{},route:{},tcp_limit:{},dial_throttled:{},tcp_rx_ovf:{},udp_mux_q:{},udp_sess_q:{},udp_pending:{},udp_payload:{},udp_sess_tbl:{},udp_dropped:{},reasm:{},reasm_drop:{},reasm_timeout:{},reasm_full:{}",
             self.tun_tx_full,
             self.ip_parse,
             self.fragment,
@@ -121,7 +138,11 @@ impl DropSnapshot {
             self.udp_pending_full,
             self.udp_payload_invalid,
             self.udp_session_table_full,
-            self.udp_dropped
+            self.udp_dropped,
+            self.reassembled,
+            self.reassembly_dropped,
+            self.reassembly_timeout,
+            self.reassembly_table_full
         )
     }
 }
@@ -214,6 +235,10 @@ mod tests {
         counters.tcp_rx_overflow.add(3);
         counters.udp_mux_q.add(4);
         counters.udp_dropped.add(5);
+        counters.reassembled.add(6);
+        counters.reassembly_dropped.add(7);
+        counters.reassembly_timeout.add(8);
+        counters.reassembly_table_full.add(9);
         let snap = counters.snapshot();
         assert_eq!(snap.tun_tx_full, 1);
         assert_eq!(snap.route, 2);
@@ -222,6 +247,10 @@ mod tests {
         assert_eq!(snap.tcp_rx_overflow, 3);
         assert_eq!(snap.udp_mux_q, 4);
         assert_eq!(snap.udp_dropped, 5);
+        assert_eq!(snap.reassembled, 6);
+        assert_eq!(snap.reassembly_dropped, 7);
+        assert_eq!(snap.reassembly_timeout, 8);
+        assert_eq!(snap.reassembly_table_full, 9);
         assert!(!snap.is_empty());
         assert!(snap.as_status_value().starts_with("tun_tx_full:1,"));
         assert!(snap.as_status_value().contains("route:2"));
@@ -230,6 +259,10 @@ mod tests {
         assert!(snap.as_status_value().contains("tcp_rx_ovf:3"));
         assert!(snap.as_status_value().contains("udp_mux_q:4"));
         assert!(snap.as_status_value().contains("udp_dropped:5"));
+        assert!(snap.as_status_value().contains("reasm:6"));
+        assert!(snap.as_status_value().contains("reasm_drop:7"));
+        assert!(snap.as_status_value().contains("reasm_timeout:8"));
+        assert!(snap.as_status_value().contains("reasm_full:9"));
 
         let dns = DnsCounters::default();
         dns.hits.incr();

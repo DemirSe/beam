@@ -22,6 +22,7 @@ use crate::packet::{
     build_tcp_rst_for_packet, is_fragment, parse_ip, parse_ipv4_fragment, parse_tcp, parse_udp,
 };
 use crate::ratelimit::RateLimiter;
+use crate::reassembly::{Reassembled, Reassembler};
 use crate::router::{RouteDecision, RoutePolicy};
 use crate::stack::{AcceptedTcpStream, NetStack, TunTcpReader};
 use crate::stats::{DnsCounters, DnsSnapshot, DropCounters, DropSnapshot};
@@ -761,6 +762,7 @@ where
     // path MTU when a sender fragments at the TUN interface instead.
     let tun_mtu = u16::try_from(device.mtu()).unwrap_or(u16::MAX);
     let mut icmp_frag = IcmpFragLimit::new();
+    let mut fragments = Reassembler::default();
     let mut tx_batch: Vec<Vec<u8>> = Vec::with_capacity(64);
     let mut accepted: Vec<AcceptedTcpStream> = Vec::with_capacity(16);
     let mut next_udp_sweep_at: Option<Instant> = None;
@@ -832,11 +834,19 @@ where
             udp_delay_ms,
             Instant::now(),
         );
-        let next_timer_ms = match (tcp_delay, udp_delay) {
-            (Some(a), Some(b)) => Some(a.min(b).max(1)),
-            (Some(a), None) | (None, Some(a)) => Some(a.max(1)),
-            (None, None) => None,
-        };
+        let reassembly_delay = fragments.next_deadline().map(|deadline| {
+            u64::try_from(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis(),
+            )
+            .unwrap_or(u64::MAX)
+        });
+        let next_timer_ms = [tcp_delay, udp_delay, reassembly_delay]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(|delay_ms| delay_ms.max(1));
 
         let now = Instant::now();
         if timer_deadline.is_some_and(|deadline| deadline <= now) {
@@ -892,8 +902,30 @@ where
                 let mut n = read_res?;
                 for batch_idx in 0..RX_BATCH_MAX {
                     if n > 0 {
-                        let raw = &recv_buf[..n];
-                        if let Some(ip) = parse_ip(raw) {
+                        // A fragmented inner IPv4 datagram is buffered until every
+                        // fragment is present; the completed packet then takes the
+                        // same path as an unfragmented one.
+                        let mut completed = None;
+                        let mut raw = &recv_buf[..n];
+                        let mut parsed = parse_ip(raw);
+                        let mut quiet = false;
+                        let mut quote = None;
+                        if parsed.is_none() && is_fragment(raw) {
+                            match fragments.push(raw, Instant::now(), &drops) {
+                                Reassembled::Complete(pkt) => completed = Some(pkt),
+                                Reassembled::Incomplete => quiet = true,
+                                Reassembled::Rejected(stored) => {
+                                    quiet = true;
+                                    quote = stored;
+                                }
+                                Reassembled::Fallback => {}
+                            }
+                        }
+                        if let Some(pkt) = completed.as_deref() {
+                            raw = pkt;
+                            parsed = parse_ip(raw);
+                        }
+                        if let Some(ip) = parsed {
                             let decision = if is_tun_dns_tcp_packet(&ip, tun_dns_peer) {
                                 // The peer is a private address, so the normal
                                 // private-drop policy would blackhole the
@@ -942,6 +974,18 @@ where
                                 },
                                 RouteDecision::Drop => drops.route.incr(),
                             }
+                        } else if quiet {
+                            // The fragment table already counted the drop; answer
+                            // a too-large datagram with the existing ICMP reply.
+                            let reply = quote.as_deref().and_then(|stored| {
+                                frag_needed_reply(stored, &config.route, tun_mtu, &mut icmp_frag)
+                            });
+                            if let Some(reply) = reply {
+                                match tun_tx.try_reserve() {
+                                    Ok(permit) => permit.send(reply),
+                                    Err(_) => drops.tun_tx_full.incr(),
+                                }
+                            }
                         } else if is_fragment(raw) {
                             drops.fragment.incr();
                             let reply =
@@ -978,7 +1022,9 @@ where
                 }
             } => {
                 timer_deadline = None;
-                if next_udp_sweep_at.is_some_and(|deadline| Instant::now() >= deadline) {
+                let now = Instant::now();
+                fragments.expire(now, &drops);
+                if next_udp_sweep_at.is_some_and(|deadline| now >= deadline) {
                     udp_bridge.sweep_idle();
                     next_udp_sweep_at = None;
                 }

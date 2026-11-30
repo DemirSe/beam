@@ -82,7 +82,14 @@ const COVER_MAX_LIFETIME: Duration = Duration::from_secs(120);
 /// does not filter by client address; the per-source bound exists only as a
 /// guard for a future increase of this cap and must never be the reachable
 /// ceiling.
-const COVER_MAX_CONCURRENCY: usize = 32;
+///
+/// This is the cover half of the observable ceiling only. The pre-auth per-IP
+/// cap (`limits.max_preauth_per_ip`, clamped to the pre-auth slot count) is
+/// checked before a ClientHello is read, so a smaller value there closes a
+/// burst before the cover cap is reached and becomes the real ceiling. The two
+/// are published together as the effective cover ceiling at startup and by
+/// `--check`.
+pub const COVER_MAX_CONCURRENCY: usize = 32;
 
 /// Maximum unauthenticated cover relays from one source address.
 ///
@@ -95,6 +102,17 @@ const COVER_MAX_PER_IP: u32 = COVER_MAX_CONCURRENCY as u32;
 // A single source must be able to use the whole global cover bound. Lowering
 // the per-source cap below it reintroduces the fingerprinted ceiling.
 const _: () = assert!(COVER_MAX_PER_IP as usize >= COVER_MAX_CONCURRENCY);
+
+/// Fatal TLS alert written when the cover pool is exhausted and the probe sent
+/// a complete ClientHello.
+///
+/// `internal_error` (80) is the RFC 8446 code for a local condition that makes
+/// the handshake impossible, which is what an exhausted cover pool is. A real
+/// overloaded TLS listener answers inside the TLS layer, so a bare FIN with no
+/// bytes is a limiter signature; this alert removes that signature without
+/// granting a permit. It is a record-layer alert (`0x15`) under TLS 1.2 record
+/// version `0x0303`, two-byte body, fatal level (`0x02`).
+const COVER_LIMIT_ALERT: [u8; 7] = [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x50];
 
 /// Maximum time a connection may hold a pre-auth slot for its ClientHello.
 ///
@@ -1091,7 +1109,7 @@ pub async fn handle_connection_admitted(
                 drop(preauth);
                 return Ok(ConnectionOutcome::ClosedBeforeHello);
             }
-            return forward_to_cover(stream, &prefix, preauth, &config).await;
+            return forward_to_cover(stream, &prefix, false, preauth, &config).await;
         }
     };
     let auth = match ClientHello::parse(payload.record()) {
@@ -1143,7 +1161,7 @@ pub async fn handle_connection_admitted(
         }
         None => {
             let wire = payload.into_wire();
-            forward_to_cover(stream, &wire, preauth, &config).await
+            forward_to_cover(stream, &wire, true, preauth, &config).await
         }
     }
 }
@@ -1777,8 +1795,9 @@ fn vision_seed() -> u64 {
 }
 
 async fn forward_to_cover(
-    client: TcpStream,
+    mut client: TcpStream,
     record: &[u8],
+    client_hello_read: bool,
     preauth: Option<IpPermit>,
     config: &TlsServerConfig,
 ) -> Result<ConnectionOutcome, TlsServerError> {
@@ -1788,13 +1807,32 @@ async fn forward_to_cover(
     // only reachable while the global cap is exhausted; a source below the
     // global cap is never closed here. Dialing the cover without a permit
     // would remove the only bound on unauthenticated sockets, buffers, and
-    // tasks, so the rejected probe is closed instead.
+    // tasks, so the rejected probe is answered at the TLS layer and closed.
     let peer = client.peer_addr().map_err(TlsServerError::Io)?;
     let _cover_permit = match config.cover_limiter.try_acquire(peer.ip()) {
         Ok(permit) => permit,
         Err(reject) => {
             config.metrics.record_cover_limit(reject);
-            tracing::debug!(%peer, ?reject, "cover limit reached; closing probe");
+            tracing::debug!(%peer, ?reject, "cover limit reached; answering and closing probe");
+            // A complete ClientHello means a real TLS listener would answer
+            // inside TLS. Send the same class of answer and close: a probe that
+            // instead sees a bare FIN can tell the limiter from an overloaded
+            // server. The alert is best effort and bounded, a probe that
+            // stopped reading must not hold this task, and a failed write only
+            // means it is already gone. Its bytes are constant, so they carry
+            // nothing about the probe's authentication result and create no
+            // oracle. A junk or truncated prefix gets no alert, because a TLS
+            // listener would not answer non-record bytes either.
+            if client_hello_read {
+                // No cover relay starts on this arm, so pre-auth is not needed
+                // to cover the permit handoff. Drop it before the bounded write.
+                drop(preauth);
+                let _ = timeout(
+                    cover_timeout(config.handshake_timeout),
+                    client.write_all(&COVER_LIMIT_ALERT),
+                )
+                .await;
+            }
             return Ok(ConnectionOutcome::CoverLimited);
         }
     };
@@ -3800,7 +3838,9 @@ mod tests {
         });
         let (client, _) = front_listener.accept().await.expect("front accept");
         let proxy =
-            tokio::spawn(async move { forward_to_cover(client, b"hello", None, &config).await });
+            tokio::spawn(
+                async move { forward_to_cover(client, b"hello", false, None, &config).await },
+            );
         let mut peer = connect.await.expect("connect task");
 
         let mut response = [0u8; 5];
@@ -3893,7 +3933,9 @@ mod tests {
         });
         let (client, _) = front_listener.accept().await.expect("front accept");
         let proxy =
-            tokio::spawn(async move { forward_to_cover(client, b"hello", None, &config).await });
+            tokio::spawn(
+                async move { forward_to_cover(client, b"hello", false, None, &config).await },
+            );
         let mut peer = connect.await.expect("connect task");
 
         // The probe disconnects without waiting for a cover reply. This is
@@ -3941,7 +3983,9 @@ mod tests {
         });
         let (client, _) = front_listener.accept().await.expect("front accept");
         let proxy =
-            tokio::spawn(async move { forward_to_cover(client, b"hello", None, &config).await });
+            tokio::spawn(
+                async move { forward_to_cover(client, b"hello", false, None, &config).await },
+            );
         let mut peer = connect.await.expect("connect task");
 
         // The client stays open; only the cover closes.
@@ -4021,7 +4065,7 @@ mod tests {
         assert_eq!(preauth_limiter.available_permits(), 3);
         let result = timeout(
             Duration::from_secs(2),
-            forward_to_cover(client, b"hello", Some(permit), &config),
+            forward_to_cover(client, b"hello", false, Some(permit), &config),
         )
         .await
         .expect("cover forward did not finish");
@@ -4039,7 +4083,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exhausted_cover_bound_closes_the_probe_without_dialing() {
+    async fn exhausted_cover_bound_answers_with_a_tls_alert_without_dialing() {
         let front_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .expect("front listener");
@@ -4076,21 +4120,47 @@ mod tests {
             );
         }
 
+        let started = Instant::now();
         let outcome = timeout(
             Duration::from_secs(2),
-            forward_to_cover(client, b"hello", None, &config),
+            forward_to_cover(client, b"hello", true, None, &config),
         )
         .await
         .expect("the rejection arm must return without dialing")
         .expect("a limited probe is not an error");
         assert_eq!(outcome, ConnectionOutcome::CoverLimited);
 
-        let mut buffer = [0u8; 8];
+        // The observable response is one fatal `internal_error` alert and then
+        // a close. The exact bytes matter: a probe that instead sees a bare FIN
+        // can tell the limiter from a real overloaded server.
+        assert_eq!(
+            COVER_LIMIT_ALERT,
+            [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x50],
+            "alert must be a fatal internal_error record"
+        );
+        let mut buffer = [0u8; 32];
         let read = timeout(Duration::from_secs(2), peer.read(&mut buffer))
             .await
-            .expect("the rejected probe must be closed, not held open")
+            .expect("the rejected probe must be answered, not held open")
             .expect("peer read");
-        assert_eq!(read, 0, "the rejected probe must receive no bytes");
+        assert_eq!(
+            &buffer[..read],
+            &COVER_LIMIT_ALERT,
+            "the rejected probe must receive exactly the alert"
+        );
+        // Timing class: the answer is immediate. A deliberate delay would also
+        // hide the limiter, but it would pin the task and give the probe a
+        // different, easily timed signature.
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the alert must be immediate, took {:?}",
+            started.elapsed()
+        );
+        let eof = timeout(Duration::from_secs(2), peer.read(&mut buffer))
+            .await
+            .expect("the rejected probe must be closed after the alert")
+            .expect("peer read after alert");
+        assert_eq!(eof, 0, "the alert must be followed by a close");
 
         let snapshot = config.metrics().snapshot();
         assert_eq!(snapshot.cover_limited, 1);
@@ -4102,6 +4172,345 @@ mod tests {
         assert_eq!(config.cover_inflight(), COVER_MAX_CONCURRENCY);
         drop(permits);
         drop(closed_cover);
+    }
+
+    #[tokio::test]
+    async fn exhausted_cover_bound_still_silently_closes_a_non_tls_prefix() {
+        // A plaintext probe must not receive a TLS alert: the cover would not
+        // answer a non-record stream inside TLS either, so a synthetic alert
+        // there would add a signature instead of removing one.
+        let front_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("front listener");
+        let front_port = front_listener.local_addr().expect("front address").port();
+        let connect = tokio::spawn(async move {
+            TcpStream::connect((Ipv4Addr::LOCALHOST, front_port))
+                .await
+                .expect("client connect")
+        });
+        let (client, _) = front_listener.accept().await.expect("front accept");
+        let mut peer = connect.await.expect("connect task");
+
+        let config = test_config();
+        let mut permits = Vec::new();
+        for index in 0..COVER_MAX_CONCURRENCY {
+            let other = IpAddr::V4(Ipv4Addr::new(10, 0, 0, index as u8));
+            permits.push(
+                config
+                    .cover_limiter
+                    .try_acquire(other)
+                    .expect("cover permit"),
+            );
+        }
+
+        let outcome = timeout(
+            Duration::from_secs(2),
+            forward_to_cover(client, b"GET / HTTP/1.1\r\n\r\n", false, None, &config),
+        )
+        .await
+        .expect("the rejection arm must return without dialing")
+        .expect("a limited probe is not an error");
+        assert_eq!(outcome, ConnectionOutcome::CoverLimited);
+
+        let mut buffer = [0u8; 32];
+        let read = timeout(Duration::from_secs(2), peer.read(&mut buffer))
+            .await
+            .expect("the rejected probe must be closed, not held open")
+            .expect("peer read");
+        assert_eq!(
+            read, 0,
+            "a non-TLS prefix must be closed without a synthetic TLS response"
+        );
+        assert_eq!(config.metrics().snapshot().cover_limited_global, 1);
+        drop(permits);
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_client_hello_gets_the_alert_only_when_the_pool_is_full() {
+        // The end-to-end path: a wrong-key ClientHello goes to the cover, and
+        // only capacity changes the answer. That is the no-oracle property the
+        // alert must keep.
+        const HELLO: &[u8] = include_bytes!("../../tests/fixtures/stock-client-hello.bin");
+        let cover_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("cover listener");
+        let cover_port = cover_listener.local_addr().expect("cover address").port();
+        let cover_task = tokio::spawn(async move {
+            let (mut cover, _) = cover_listener.accept().await.expect("cover accept");
+            let mut buffer = vec![0u8; HELLO.len()];
+            cover.read_exact(&mut buffer).await.expect("cover read");
+            cover.write_all(b"served").await.expect("cover write");
+            cover.shutdown().await.expect("cover shutdown");
+        });
+
+        let mut config = test_config();
+        config.cover = NetLocation {
+            address: Address::Ipv4(Ipv4Addr::LOCALHOST),
+            port: cover_port,
+        };
+        let config = Arc::new(config);
+        let front_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("front listener");
+        let front_port = front_listener.local_addr().expect("front address").port();
+
+        let mut permits = Vec::new();
+        for index in 0..COVER_MAX_CONCURRENCY {
+            let other = IpAddr::V4(Ipv4Addr::new(10, 0, 0, index as u8));
+            permits.push(
+                config
+                    .cover_limiter
+                    .try_acquire(other)
+                    .expect("cover permit"),
+            );
+        }
+
+        // Full pool: the wrong-key ClientHello is a capacity rejection.
+        let connect = tokio::spawn(async move {
+            let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, front_port))
+                .await
+                .expect("rejected client connect");
+            client.write_all(HELLO).await.expect("send ClientHello");
+            client
+        });
+        let (server, _) = front_listener.accept().await.expect("front accept");
+        let outcome = timeout(
+            Duration::from_secs(2),
+            handle_connection_admitted(server, Arc::clone(&config), None),
+        )
+        .await
+        .expect("the limited probe must return")
+        .expect("a limited probe is not an error");
+        assert_eq!(outcome, ConnectionOutcome::CoverLimited);
+        let mut rejected_client = connect.await.expect("rejected connect task");
+        let mut alert = [0u8; 32];
+        let read = timeout(Duration::from_secs(2), rejected_client.read(&mut alert))
+            .await
+            .expect("alert read")
+            .expect("alert read result");
+        assert_eq!(&alert[..read], &COVER_LIMIT_ALERT);
+        drop(rejected_client);
+
+        // One free slot: the same unauthenticated ClientHello reaches cover.
+        drop(permits);
+        let connect = tokio::spawn(async move {
+            let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, front_port))
+                .await
+                .expect("forwarded client connect");
+            client.write_all(HELLO).await.expect("send ClientHello");
+            client
+        });
+        let (server, _) = front_listener.accept().await.expect("front accept");
+        let forward_config = Arc::clone(&config);
+        let proxy =
+            tokio::spawn(
+                async move { handle_connection_admitted(server, forward_config, None).await },
+            );
+        let mut client = connect.await.expect("forwarded connect task");
+        let mut response = [0u8; 6];
+        timeout(Duration::from_secs(2), client.read_exact(&mut response))
+            .await
+            .expect("the wrong-key probe must reach the cover when a slot is free")
+            .expect("cover response read");
+        assert_eq!(&response, b"served");
+        client.shutdown().await.expect("client shutdown");
+        let outcome = timeout(Duration::from_secs(2), proxy)
+            .await
+            .expect("cover relay did not finish")
+            .expect("cover relay task");
+        assert!(matches!(outcome, Ok(ConnectionOutcome::CoverForwarded)));
+        assert_eq!(config.metrics().snapshot().cover_limited, 1);
+        cover_task.await.expect("cover task");
+    }
+
+    #[tokio::test]
+    async fn cover_slot_is_reusable_immediately_after_a_rejected_burst() {
+        let cover_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("cover listener");
+        let cover_port = cover_listener.local_addr().expect("cover address").port();
+        let cover_task = tokio::spawn(async move {
+            let (mut cover, _) = cover_listener.accept().await.expect("cover accept");
+            let mut record = [0u8; 5];
+            cover.read_exact(&mut record).await.expect("cover read");
+            assert_eq!(&record, b"hello");
+            cover.write_all(b"world").await.expect("cover write");
+            cover.shutdown().await.expect("cover shutdown");
+        });
+
+        let mut config = test_config();
+        config.cover = NetLocation {
+            address: Address::Ipv4(Ipv4Addr::LOCALHOST),
+            port: cover_port,
+        };
+        let config = Arc::new(config);
+        let front_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("front listener");
+        let front_port = front_listener.local_addr().expect("front address").port();
+
+        let mut permits = Vec::new();
+        for index in 0..COVER_MAX_CONCURRENCY {
+            let other = IpAddr::V4(Ipv4Addr::new(10, 0, 0, index as u8));
+            permits.push(
+                config
+                    .cover_limiter
+                    .try_acquire(other)
+                    .expect("cover permit"),
+            );
+        }
+
+        // Probe 1 meets the full pool and is answered with the alert.
+        let connect = tokio::spawn(async move {
+            TcpStream::connect((Ipv4Addr::LOCALHOST, front_port))
+                .await
+                .expect("rejected client connect")
+        });
+        let (client, _) = front_listener.accept().await.expect("front accept");
+        let mut rejected_peer = connect.await.expect("rejected connect task");
+        assert_eq!(
+            forward_to_cover(client, b"hello", true, None, &config)
+                .await
+                .expect("limited probe"),
+            ConnectionOutcome::CoverLimited
+        );
+        let mut alert = [0u8; 32];
+        let read = timeout(Duration::from_secs(2), rejected_peer.read(&mut alert))
+            .await
+            .expect("alert read")
+            .expect("alert read result");
+        assert_eq!(&alert[..read], &COVER_LIMIT_ALERT);
+        drop(rejected_peer);
+
+        // The burst ends and every slot is free again.
+        drop(permits);
+        assert_eq!(config.cover_inflight(), 0);
+
+        // Probe 2 is served by the cover at once: no permit leaks and no task
+        // from the rejected burst keeps a slot.
+        let connect = tokio::spawn(async move {
+            TcpStream::connect((Ipv4Addr::LOCALHOST, front_port))
+                .await
+                .expect("recovered client connect")
+        });
+        let (client, _) = front_listener.accept().await.expect("front accept");
+        let mut peer = connect.await.expect("recovered connect task");
+        let relay_config = Arc::clone(&config);
+        let proxy = tokio::spawn(async move {
+            forward_to_cover(client, b"hello", false, None, &relay_config).await
+        });
+        let mut response = [0u8; 5];
+        timeout(Duration::from_secs(2), peer.read_exact(&mut response))
+            .await
+            .expect("the next probe must reach the cover immediately")
+            .expect("cover response read");
+        assert_eq!(&response, b"world");
+        peer.shutdown().await.expect("peer shutdown");
+        let outcome = timeout(Duration::from_secs(2), proxy)
+            .await
+            .expect("cover relay did not finish")
+            .expect("cover relay task");
+        assert!(matches!(outcome, Ok(ConnectionOutcome::CoverForwarded)));
+        assert_eq!(config.cover_inflight(), 0);
+        cover_task.await.expect("cover task");
+    }
+
+    #[tokio::test]
+    async fn authenticated_connection_is_admitted_while_the_cover_pool_is_full() {
+        use base64::Engine as _;
+
+        const HELLO: &[u8] = include_bytes!("../../tests/fixtures/stock-client-hello.bin");
+        let key: [u8; 32] = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode("YLxrYleugiQ4iDDvCtbKHw3SNGAlEHJO6PR-BN6ypH4")
+            .expect("test key")
+            .try_into()
+            .expect("32-byte key");
+
+        let front_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("front listener");
+        let front_port = front_listener.local_addr().expect("front address").port();
+
+        let conn_permits = Arc::new(Semaphore::new(8));
+        let config = Arc::new(
+            TlsServerConfig::new(
+                key,
+                vec!["0123456789abcdef".to_string()],
+                vec!["whatsapp.net".to_string()],
+                [0, 0, 0],
+                [255, 255, 255],
+                None,
+                NetLocation {
+                    address: Address::Ipv4(Ipv4Addr::LOCALHOST),
+                    port: 9,
+                },
+                Duration::from_secs(5),
+                TLS_RECORD_HEADER_LEN + MAX_RECORD_LEN,
+                [0x22; 16],
+            )
+            .expect("config")
+            .with_connection_limiter(Arc::clone(&conn_permits)),
+        );
+
+        // Hold every cover slot before the authenticated ClientHello arrives.
+        let mut permits = Vec::new();
+        for index in 0..COVER_MAX_CONCURRENCY {
+            let other = IpAddr::V4(Ipv4Addr::new(10, 0, 0, index as u8));
+            permits.push(
+                config
+                    .cover_limiter
+                    .try_acquire(other)
+                    .expect("cover permit"),
+            );
+        }
+        assert_eq!(config.cover_inflight(), COVER_MAX_CONCURRENCY);
+
+        let connect = tokio::spawn(async move {
+            let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, front_port))
+                .await
+                .expect("authenticated client connect");
+            client.write_all(HELLO).await.expect("send ClientHello");
+            client
+        });
+        let (server, _) = front_listener.accept().await.expect("front accept");
+        let server_config = Arc::clone(&config);
+        let task =
+            tokio::spawn(
+                async move { handle_connection_admitted(server, server_config, None).await },
+            );
+        let mut client = connect.await.expect("authenticated connect task");
+
+        // The authenticated path must take its own connection permit and never
+        // touch the full cover pool.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while conn_permits.available_permits() > 7 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            conn_permits.available_permits(),
+            7,
+            "an authenticated connection must still get its permit while the cover pool is full"
+        );
+        assert_eq!(config.cover_inflight(), COVER_MAX_CONCURRENCY);
+        assert_eq!(config.metrics().snapshot().cover_limited, 0);
+
+        // The fixture has no client flight, so the handshake cannot finish;
+        // the outcome must still be a handshake failure, never `CoverLimited`.
+        client.shutdown().await.expect("client shutdown");
+        drop(client);
+        let outcome = timeout(Duration::from_secs(10), task)
+            .await
+            .expect("authenticated handler must exit")
+            .expect("authenticated handler task");
+        assert!(outcome.is_err(), "aborted handshake must fail: {outcome:?}");
+        assert_eq!(conn_permits.available_permits(), 8);
+        assert_eq!(config.cover_inflight(), COVER_MAX_CONCURRENCY);
+        assert_eq!(
+            config.metrics().snapshot().cover_limited,
+            0,
+            "an authenticated ClientHello must never be counted as a limited probe"
+        );
+        drop(permits);
     }
 
     #[tokio::test]

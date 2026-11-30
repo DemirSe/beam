@@ -17,6 +17,7 @@ pub mod engine;
 pub mod packet;
 pub mod proxy_tcp;
 pub mod ratelimit;
+pub mod reassembly;
 pub mod router;
 pub mod rx_batch;
 pub mod stack;

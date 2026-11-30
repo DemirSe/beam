@@ -935,11 +935,12 @@ async fn tun_ipv6_tcp_and_udp_loopback_end_to_end() {
     .expect("tun_ipv6_tcp_and_udp_loopback_end_to_end timed out");
 }
 
-/// #260: the loop must turn the first IPv4 UDP fragment into exactly one ICMP
-/// Type 3 Code 4 carrying the TUN MTU. A trailing fragment and a same-source
-/// repeat inside the window must both stay silent.
+/// #260: a datagram that the reassembly table cannot hold is still answered
+/// with exactly one ICMP Type 3 Code 4 that carries the TUN MTU. A same-source
+/// repeat inside the rate-limit window stays silent, and a fresh source gets
+/// its own reply.
 #[tokio::test]
-async fn tun_first_udp_fragment_gets_one_frag_needed_reply() {
+async fn tun_unreassemblable_udp_fragment_gets_one_frag_needed_reply() {
     timeout(Duration::from_secs(5), async {
         let inner_dst = Ipv4Addr::new(142, 250, 1, 1);
         // Never dialed: the fragment branch answers before the route policy.
@@ -964,27 +965,21 @@ async fn tun_first_udp_fragment_gets_one_frag_needed_reply() {
         let stack = ProxyTcpStack::new(TcpStackConfig::default());
         let engine_task = tokio::spawn(run_tun_engine(engine_tun, stack, engine_cfg, shutdown_rx));
 
-        // A 1501-byte datagram never fits: the sender kernel emits a 1500-byte
-        // first fragment with MF set and one trailing byte.
-        let first_fragment = |src: Ipv4Addr| {
-            let pkt = build_ipv4_udp_packet(src, 40_000, inner_dst, 443, &[0x22; 1473])
+        // 9000 payload bytes exceed the reassembly limit, so the datagram can
+        // never be forwarded and the sender must get the ICMP error.
+        let fragments = |src: Ipv4Addr| {
+            let pkt = build_ipv4_udp_packet(src, 40_000, inner_dst, 443, &[0x22; 9000])
                 .expect("udp packet");
-            assert_eq!(pkt.len(), 1501, "the datagram must not fit the TUN MTU");
-            let mut frag = pkt[..1500].to_vec();
-            frag[2..4].copy_from_slice(&1500u16.to_be_bytes());
-            frag[6..8].copy_from_slice(&0x2000u16.to_be_bytes()); // MF, offset 0
-            frag
+            assert_eq!(pkt.len(), 9028, "the datagram must exceed the TUN MTU");
+            [
+                payload_fragment(&pkt, 0, 1480, true),
+                payload_fragment(&pkt, 7400, 1480, true),
+            ]
         };
-        let mut trailing = first_fragment(Ipv4Addr::new(172, 19, 0, 1));
-        trailing.truncate(21);
-        trailing[2..4].copy_from_slice(&21u16.to_be_bytes());
-        trailing[6..8].copy_from_slice(&185u16.to_be_bytes()); // offset 1480
-
         let mut buf = vec![0u8; 2048];
-        host_tun
-            .send(&first_fragment(Ipv4Addr::new(172, 19, 0, 1)))
-            .await
-            .expect("send first fragment");
+        for frag in fragments(Ipv4Addr::new(172, 19, 0, 1)) {
+            host_tun.send(&frag).await.expect("send fragment");
+        }
         let n = timeout(Duration::from_secs(2), host_tun.recv(&mut buf))
             .await
             .expect("frag needed timed out")
@@ -999,17 +994,14 @@ async fn tun_first_udp_fragment_gets_one_frag_needed_reply() {
             "the reply must carry the TUN MTU"
         );
 
-        // The trailing fragment and a same-source repeat queue before a fresh
-        // source's first fragment, so the next packet read is the fresh reply.
-        host_tun.send(&trailing).await.expect("send trailing");
-        host_tun
-            .send(&first_fragment(Ipv4Addr::new(172, 19, 0, 1)))
-            .await
-            .expect("send same-source repeat");
-        host_tun
-            .send(&first_fragment(Ipv4Addr::new(172, 19, 0, 2)))
-            .await
-            .expect("send other source");
+        // A same-source repeat inside the window and a fresh source queue
+        // before the next reply, so the next packet read is the fresh reply.
+        for frag in fragments(Ipv4Addr::new(172, 19, 0, 1)) {
+            host_tun.send(&frag).await.expect("send same-source repeat");
+        }
+        for frag in fragments(Ipv4Addr::new(172, 19, 0, 2)) {
+            host_tun.send(&frag).await.expect("send other source");
+        }
         let n = timeout(Duration::from_secs(2), host_tun.recv(&mut buf))
             .await
             .expect("second reply timed out")
@@ -1018,7 +1010,7 @@ async fn tun_first_udp_fragment_gets_one_frag_needed_reply() {
         assert_eq!(
             second_reply.dst_ip,
             Ipv4Addr::new(172, 19, 0, 2),
-            "a trailing fragment or a same-source burst must not answer"
+            "a same-source burst must not answer"
         );
         assert!(
             host_tun.try_recv().is_none(),
@@ -1031,4 +1023,16 @@ async fn tun_first_udp_fragment_gets_one_frag_needed_reply() {
     })
     .await
     .expect("fragment e2e timed out");
+}
+
+/// Returns the IPv4 fragment of `pkt` that starts at payload byte `offset` and
+/// carries `len` bytes. The header checksum is left stale because the engine
+/// does not verify it and reassembly writes a fresh one.
+fn payload_fragment(pkt: &[u8], offset: usize, len: usize, more: bool) -> Vec<u8> {
+    let mut frag = pkt[..20].to_vec();
+    frag[2..4].copy_from_slice(&((20 + len) as u16).to_be_bytes());
+    let flags_frag = ((offset / 8) as u16) | if more { 0x2000 } else { 0 };
+    frag[6..8].copy_from_slice(&flags_frag.to_be_bytes());
+    frag.extend_from_slice(&pkt[20 + offset..20 + offset + len]);
+    frag
 }

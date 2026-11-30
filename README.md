@@ -379,7 +379,9 @@ VLESS with `xtls-rprx-vision` is expected to work.
   first-wins: a second Finished handshake is closed rather than served. This
   bounds the in-flight permit race, the post-cache window, and cache pressure.
 - Unauthenticated traffic is relayed to the configured cover. Never send a
-  TLS alert or a synthetic response on authentication failure.
+  TLS alert or a synthetic response on authentication failure. An exhausted
+  cover pool is a capacity rejection, not an authentication failure, and is
+  answered as the cover bullets below describe.
 - A cover relay ends on the first half-close: once the probe's write side
   finishes (FIN or reset), beam releases the relay and its cover permit as
   soon as that direction's shutdown completes, instead of holding them until
@@ -400,12 +402,36 @@ VLESS with `xtls-rprx-vision` is expected to work.
   per-source cap is a fingerprint: a real cover under the same load answers
   every probe from one address, so closing one source earlier is observable.
   Two sources do not block each other while their total stays below the global
-  cap; they share one global pool. When the global cap is reached, beam closes
-  the probe immediately, without a cover dial and without sending bytes. A dial
-  without a permit would remove the bound on unauthenticated sockets, buffers,
-  and tasks that the cap exists to enforce. Under that flood the immediate
-  close is therefore the only observable difference from the cover;
-  `cover_limited_global` and the `cover limit reached` message record it.
+  cap; they share one global pool.
+- The observable cover ceiling for a simultaneous probe burst is
+  `min(effective max_preauth_per_ip, COVER_MAX_CONCURRENCY)`, not the cover
+  constant alone. The pre-auth limiter is checked before the ClientHello is
+  read, so a burst above the effective per-source pre-auth cap is dropped at
+  accept and never reaches the cover cap. The effective `max_preauth_per_ip` is
+  the configured value clamped to the pre-auth slot count, which is
+  `clamp(max_connections, 16, 256)`. The shipped defaults
+  (`max_connections = 1024`, `max_preauth_per_ip = 128`) give a ceiling of 32.
+  A config with `max_preauth_per_ip` below 32, or `max_connections` below 32,
+  lowers the ceiling and makes a smaller burst observable. Startup warns when
+  this happens, and `--check` prints the effective ceiling together with the
+  value that binds it. A slow drip is not bounded by this number: a pre-auth
+  slot is released once the ClientHello is classified, so a drip can hold up to
+  32 concurrent cover relays from one source.
+- When the global cap is reached, beam does not dial the cover. If the probe
+  sent a complete ClientHello, beam sends one fatal TLS `internal_error` alert
+  and closes. A real overloaded TLS listener also answers at the TLS layer; a
+  close with no bytes would be a limiter signature. A probe that did not send a
+  complete TLS record, such as plaintext, a truncated record, or a non-TLS
+  prefix, is closed without bytes: a TLS listener does not answer
+  non-record bytes inside TLS, and a synthetic answer there would be a new
+  signature. The alert is constant and carries no
+  information about the authentication result, so it is not an oracle: this is
+  a capacity rejection, not an authentication failure, and a wrong key still
+  reaches the cover while a slot is free. A dial without a permit would remove
+  the bound on unauthenticated sockets, buffers, and tasks that the cap exists
+  to enforce. Under that flood the alert is the only observable difference from
+  the cover; `cover_limited_global` and the `cover limit reached` message record
+  it.
 
 ### VLESS and Vision
 
@@ -658,19 +684,26 @@ platform-independent core shared with the Android `VpnService` backend.
   keeps capacity slack, so this is not a hard RSS cap. The stack uses zero-copy
   `VecDeque::as_slices()` TX segmentation, immediate dup-ACKs on
   out-of-order segments, and prompt window updates. The packet parser walks
-  IPv6 extension headers (Hop-by-Hop, Routing, Destination Options) and drops
-  fragmented IPv4 and IPv6 packets. No throughput result is claimed for the
+  IPv6 extension headers (Hop-by-Hop, Routing, Destination Options), reassembles
+  IPv4 fragments before routing, and drops fragmented IPv6 packets. No
+  throughput result is claimed for the
   64 KiB Linux chunk; a paired benchmark comparison is a follow-up.
-- **Oversized UDP:** a first UDP fragment of an IPv4 datagram larger than the
-  TUN MTU gets one ICMP Type 3 Code 4 (Fragmentation Needed) reply. The reply
-  carries the TUN MTU and quotes the original IP header plus 8 payload bytes,
-  so the sender gets an error instead of a silent timeout. The reported value
-  equals the sender's own MTU, so an RFC 1191 sender does not lower its
-  payload, and a socket that fragments locally still loses the datagram.
-  Replies are capped
-  at one per source per second and 32 per second in total, a destination that
-  policy drops stays silent, and an ICMP error never triggers another ICMP.
-  IPv6 fragments stay silent. TCP needs no reply because its MSS is clamped.
+- **Oversized UDP:** the TUN reassembles IPv4 fragments and forwards the
+  completed datagram as one inner UDP datagram. A 1473-byte UDP payload, which
+  the local kernel splits at MTU 1500, therefore arrives intact. The table
+  holds at most 64 datagrams, 256 KiB of buffered payload, 8192 UDP payload
+  bytes per datagram, and 16 fragments per datagram. The engine drops an
+  incomplete datagram after 1 second. It discards the whole datagram when a
+  fragment overlaps, repeats an offset, or contradicts the total length. The
+  drop snapshot counts every outcome as `reasm`, `reasm_drop`, `reasm_timeout`,
+  and `reasm_full`. A datagram that the table cannot reassemble still gets one
+  ICMP Type 3 Code 4 (Fragmentation Needed) reply. This applies when the
+  datagram is too large or the table is full. The reply carries the TUN MTU
+  and quotes the original IP header plus 8 payload bytes. The sender gets an
+  error instead of a silent timeout. The engine caps these replies at one per
+  source per second and 32 per second in total. A destination that policy
+  drops stays silent, and an ICMP error never triggers another ICMP. IPv6
+  fragments stay silent. TCP needs no reply because its MSS is clamped.
 - **Limit visibility:** a rejected SYN over `max_tcp_connections` logs a
   rate-limited `warn` (2 lines per 10 s), and a full UDP session table logs a
   rate-limited `info` (1 line per 30 s). Both lines carry the number of

@@ -407,8 +407,15 @@ healthy again.
 
 The `drops` value holds `key:value` pairs. The keys are `tun_tx_full`,
 `ip_parse`, `frag`, `route`, `tcp_limit`, `tcp_rx_ovf`, `udp_mux_q`,
-`udp_sess_q`, `udp_pending`, `udp_payload`, and `udp_sess_tbl`. `tcp_limit`
+`udp_sess_q`, `udp_pending`, `udp_payload`, `udp_sess_tbl`, `reasm`,
+`reasm_drop`, `reasm_timeout`, and `reasm_full`. `tcp_limit`
 counts new TCP flows that the client resets when it reaches
 `max_tcp_connections`. These resets are not `route` drops. `tcp_rx_ovf` counts
 TCP packets dropped because the stack RX queue was full, and `udp_mux_q`
 counts UDP frames dropped by a full XUDP mux queue (outbound or inbound).
+`frag` counts a fragmented packet that the reassembly table did not accept,
+such as an IPv6 fragment. `reasm` counts IPv4 datagrams reassembled from
+fragments. `reasm_drop` counts a datagram with an overlapping, duplicate, or
+contradictory fragment. `reasm_timeout` counts an incomplete datagram that
+reached the deadline, and `reasm_full` counts a fragment refused by the table
+or byte budget.

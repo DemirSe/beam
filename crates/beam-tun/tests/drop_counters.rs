@@ -56,17 +56,18 @@ fn engine_config() -> TunEngineConfig {
     }
 }
 
-/// Builds an IPv4 fragment (`MF=1`, offset 0) so `parse_ip` rejects it.
+/// Builds a fragmented IPv6 packet so `parse_ip` rejects it. IPv4 fragments
+/// are reassembled now; an IPv6 fragment stays a silent reject.
 fn fragment_packet() -> Vec<u8> {
-    let mut pkt = beam_tun::packet::build_ip_udp_packet(
-        IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)),
-        40_000,
-        IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
-        53,
-        b"frag",
-    )
-    .expect("udp packet");
-    pkt[6..8].copy_from_slice(&0x2000u16.to_be_bytes()); // MF=1
+    let mut pkt = vec![0u8; 40 + 16];
+    pkt[0] = 0x60;
+    pkt[4..6].copy_from_slice(&16u16.to_be_bytes()); // payload length
+    pkt[6] = 44; // Fragment header: never reassembled
+    pkt[7] = 64;
+    pkt[8..24].copy_from_slice(&[0xfd; 16]);
+    pkt[24..40].copy_from_slice(&[0xfe; 16]);
+    pkt[40] = 17; // next header: UDP
+    pkt[43] = 1; // identification
     pkt
 }
 
@@ -85,7 +86,7 @@ async fn engine_counts_parse_fragment_and_route_drops() {
 
     // A truncated packet: fewer than 20 bytes, no parseable IP header.
     host_tun_send(&mut host_tun, &[0x45; 8]).await;
-    // A fragmented IPv4 packet.
+    // A fragmented IPv6 packet.
     host_tun_send(&mut host_tun, &fragment_packet()).await;
     // A UDP/9999 packet inside a configured bypass CIDR.
     let bypassed = beam_tun::packet::build_ip_udp_packet(

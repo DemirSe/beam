@@ -160,6 +160,8 @@ pub struct Ipv4FragmentView<'a> {
     pub protocol: u8,
     pub src_ip: Ipv4Addr,
     pub dst_ip: Ipv4Addr,
+    /// IPv4 identification field, shared by every fragment of one datagram.
+    pub id: u16,
     /// Fragment offset in bytes (0 for the first fragment).
     pub fragment_offset: usize,
     /// More-fragments flag.
@@ -191,6 +193,7 @@ pub fn parse_ipv4_fragment(packet: &[u8]) -> Option<Ipv4FragmentView<'_>> {
         protocol: packet[9],
         src_ip: Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]),
         dst_ip: Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]),
+        id: u16::from_be_bytes([packet[4], packet[5]]),
         fragment_offset: usize::from(flags_frag & 0x1fff) * 8,
         more_fragments: (flags_frag & 0x2000) != 0,
         raw: &packet[..total_len],
@@ -773,6 +776,61 @@ pub fn build_icmp_frag_needed(frag: &Ipv4FragmentView<'_>, next_hop_mtu: u16) ->
     let quote_len = frag.header_len.checked_add(8)?;
     let quote = frag.raw.get(..quote_len)?;
     build_icmpv4_error(frag.dst_ip, frag.src_ip, 4, Some(next_hop_mtu), quote)
+}
+
+/// Builds the unfragmented IPv4 packet for a completed reassembly.
+///
+/// `first_header` is the header of the offset-0 fragment and `payload_len` the
+/// payload length implied by the last fragment. The fragment flags are cleared,
+/// the total length and header checksum are rewritten, and the payload stays
+/// zeroed for the caller to fill. Returns `None` for an invalid header or a
+/// total length that does not fit in an IPv4 packet.
+pub fn build_reassembled_ipv4(first_header: &[u8], payload_len: usize) -> Option<Vec<u8>> {
+    if first_header.len() < IPV4_MIN_HEADER_LEN || (first_header[0] >> 4) != 4 {
+        return None;
+    }
+    let ihl = usize::from(first_header[0] & 0x0f) * 4;
+    if ihl < IPV4_MIN_HEADER_LEN || ihl > first_header.len() {
+        return None;
+    }
+    let total_len = ihl.checked_add(payload_len)?;
+    let total_len_u16 = u16::try_from(total_len).ok()?;
+
+    let mut pkt = vec![0u8; total_len];
+    pkt[..ihl].copy_from_slice(&first_header[..ihl]);
+    pkt[2..4].copy_from_slice(&total_len_u16.to_be_bytes());
+    pkt[6..8].copy_from_slice(&0u16.to_be_bytes());
+    pkt[10..12].copy_from_slice(&[0, 0]);
+    let ip_cksum = internet_checksum(&pkt[..ihl]);
+    pkt[10..12].copy_from_slice(&ip_cksum.to_be_bytes());
+    Some(pkt)
+}
+
+/// Frames a first fragment as the small self-contained fragment packet that
+/// [`build_icmp_frag_needed`] quotes: its IPv4 header plus the first 8 payload
+/// bytes, with a matching total length and header checksum.
+///
+/// The result keeps the `MF` flag and offset 0, so it is still a first fragment
+/// for the ICMP builder. Returns `None` when the header is invalid or the
+/// payload prefix is shorter than the 8 bytes an ICMP quote needs.
+pub fn ipv4_fragment_quote(header: &[u8], payload_prefix: &[u8]) -> Option<Vec<u8>> {
+    if header.len() < IPV4_MIN_HEADER_LEN || (header[0] >> 4) != 4 {
+        return None;
+    }
+    let ihl = usize::from(header[0] & 0x0f) * 4;
+    if ihl < IPV4_MIN_HEADER_LEN || ihl > header.len() || payload_prefix.len() < 8 {
+        return None;
+    }
+    let quote_len = ihl.checked_add(8)?;
+    let quote_len_u16 = u16::try_from(quote_len).ok()?;
+    let mut quote = vec![0u8; quote_len];
+    quote[..ihl].copy_from_slice(&header[..ihl]);
+    quote[2..4].copy_from_slice(&quote_len_u16.to_be_bytes());
+    quote[10..12].copy_from_slice(&[0, 0]);
+    let ip_cksum = internet_checksum(&quote[..ihl]);
+    quote[10..12].copy_from_slice(&ip_cksum.to_be_bytes());
+    quote[ihl..].copy_from_slice(&payload_prefix[..8]);
+    Some(quote)
 }
 
 /// Sums `data` as big-endian 16-bit words for the internet checksum.
