@@ -31,4 +31,4 @@ harness = false
 [dev-dependencies]
 smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp", "alloc"] }
 tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }
-x25519-dalek = { version = "2", features = ["static_secrets"] }
+x25519-dalek = { version = "3", features = ["static_secrets"] }
