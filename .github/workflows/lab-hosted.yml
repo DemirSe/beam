@@ -945,6 +945,7 @@ jobs:
                 mkdir -p "$stage/tun/$mode"
                 cp "$RUNNER_TEMP/preprod-tun/$mode/environment.txt" \
                    "$RUNNER_TEMP/preprod-tun/$mode/results-beam.tsv" \
+                   "$RUNNER_TEMP/preprod-tun/$mode/results-beam-client.tsv" \
                    "$RUNNER_TEMP/preprod-tun-$mode.log" "$stage/tun/$mode/"
               done ;;
             protocols)
