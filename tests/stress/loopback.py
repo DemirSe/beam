@@ -476,7 +476,14 @@ def probe_admission(beam: Path, out: Path, results: list[dict]) -> None:
                     holders.append(connect(server.port, src))
                 except OSError:
                     pass
-        time.sleep(0.5)
+        # The accept loop works through 320 queued connections; on a loaded
+        # runner 0.5 s can leave one still queued, which reads as a shortfall.
+        # Wait for the pool to fill instead of sampling once.
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            if sum(1 for sock in holders if is_open(sock)) == MAX_CONNECTIONS:
+                break
+            time.sleep(0.1)
         open_holders = [sock for sock in holders if is_open(sock)]
         full = len(open_holders) == MAX_CONNECTIONS
         rejected = False
