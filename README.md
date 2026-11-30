@@ -393,6 +393,19 @@ VLESS with `xtls-rprx-vision` is expected to work.
   (`COVER_MAX_LIFETIME`), because the idle timeout never fires while a probe
   keeps both directions busy. Cutting an active relay bounds unauthenticated
   admission retention; no config key controls it.
+- The cover concurrency cap is global, not per source. `COVER_MAX_CONCURRENCY`
+  (32) bounds unauthenticated cover relays, their sockets, their relay buffers,
+  and their tasks. `COVER_MAX_PER_IP` equals that global cap, so one source can
+  hold every cover slot and no source is closed below the global cap. A smaller
+  per-source cap is a fingerprint: a real cover under the same load answers
+  every probe from one address, so closing one source earlier is observable.
+  Two sources do not block each other while their total stays below the global
+  cap; they share one global pool. When the global cap is reached, beam closes
+  the probe immediately, without a cover dial and without sending bytes. A dial
+  without a permit would remove the bound on unauthenticated sockets, buffers,
+  and tasks that the cap exists to enforce. Under that flood the immediate
+  close is therefore the only observable difference from the cover;
+  `cover_limited_global` and the `cover limit reached` message record it.
 
 ### VLESS and Vision
 
@@ -590,6 +603,11 @@ a TTL of 0 tells the stub not to cache.
   timeout, so a half-open sink is not recorded as a completed copy. That error
   also drops the opposite Vision direction: an upload that stalls at the
   shutdown deadline truncates a download that was still working.
+- The splice fallback is counted by cause. `splice_permit_exhausted` means the
+  Vision splice task budget was reached, and it is the only splice field that
+  raises the periodic `warn`. `splice_fd_error` means a descriptor could not be
+  duplicated, which is not resource pressure, so it appears in the info counter
+  line only. Both feed the `splice_fallback` total on that line.
 - Keep `net.ipv4.tcp_mtu_probing=0` unless a measured PMTU failure justifies a
   change. Client TUN profiles use MTU 1500; lowering that MTU loses some
   HTTP/3 paths and stalls large H3 bodies in gVisor.
@@ -643,6 +661,20 @@ platform-independent core shared with the Android `VpnService` backend.
   IPv6 extension headers (Hop-by-Hop, Routing, Destination Options) and drops
   fragmented IPv4 and IPv6 packets. No throughput result is claimed for the
   64 KiB Linux chunk; a paired benchmark comparison is a follow-up.
+- **Oversized UDP:** a first UDP fragment of an IPv4 datagram larger than the
+  TUN MTU gets one ICMP Type 3 Code 4 (Fragmentation Needed) reply. The reply
+  carries the TUN MTU and quotes the original IP header plus 8 payload bytes,
+  so the sender gets an error instead of a silent timeout. The reported value
+  equals the sender's own MTU, so an RFC 1191 sender does not lower its
+  payload, and a socket that fragments locally still loses the datagram.
+  Replies are capped
+  at one per source per second and 32 per second in total, a destination that
+  policy drops stays silent, and an ICMP error never triggers another ICMP.
+  IPv6 fragments stay silent. TCP needs no reply because its MSS is clamped.
+- **Limit visibility:** a rejected SYN over `max_tcp_connections` logs a
+  rate-limited `warn` (2 lines per 10 s), and a full UDP session table logs a
+  rate-limited `info` (1 line per 30 s). Both lines carry the number of
+  suppressed lines, so a flood cannot fill the journal.
 - **Destination policy:** unless `drop_private_destinations = false`, the stack
   drops destinations outside global unicast: `0.0.0.0/8`, RFC 1918, CGNAT
   (`100.64.0.0/10`), IETF protocol assignments (`192.0.0.0/24`, excluding

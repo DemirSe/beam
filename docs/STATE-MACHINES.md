@@ -293,7 +293,9 @@ released.
 
 **Tests.** `admission.rs` (global, per-IP, per-IP-before-global, zero limit,
 mapped v4, idle removal); `cover_limit_is_global_and_bounded`,
-`cover_limit_is_bounded_per_source`.
+`exhausted_cover_bound_closes_the_probe_without_dialing`,
+`one_source_can_use_the_whole_cover_bound`,
+`two_cover_sources_do_not_block_each_other`.
 
 ### 4. Connection classification
 

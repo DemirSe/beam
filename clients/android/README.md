@@ -63,6 +63,27 @@ cd clients/android
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
+## Update an installed app
+
+The app on the device is signed with the CI release keystore. A local build uses
+a different key. Android refuses to replace the installed app with a build that
+has a different signature, and the error is
+`INSTALL_FAILED_UPDATE_INCOMPATIBLE`. The only workaround is an uninstall, and
+an uninstall deletes the app data.
+
+To update an installed app, use the CI artifact:
+
+1. Push the commit to `main`. The `android-build.yml` workflow starts.
+2. Download the `beam-android-apk` artifact from the run.
+3. Run `adb install -r app-release.apk`.
+
+The version code of a CI build is the workflow run number, so it always
+increases.
+
+A local build is still correct for the emulator, and for a device without the
+CI-signed app. To upgrade the CI-signed app from a local build, restore the same
+release keystore on the local machine.
+
 ## First run
 
 1. Open **Profiles**.
@@ -125,9 +146,16 @@ adb shell dumpsys batterystats --reset
 adb shell dumpsys deviceidle force-idle
 adb shell dumpsys batterystats | grep -A 20 "com.beam.android"
 
-# Service state changes only
-adb logcat -s BeamVpnService
+# Tunnel state changes
+adb logcat -s BeamVpnService beam
 ```
+
+Connect and disconnect lines come from the `beam` tag. The `BeamVpnService`
+tag carries warnings, errors, and the retry notice.
+
+Do not key monitoring on the VPN network id. Each reconnect gets a new id, so
+a monitor that follows it loses the tunnel. The app tracks its own handle and
+reports the state through the `beam` tag.
 
 ## Known limits
 

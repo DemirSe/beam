@@ -158,6 +158,12 @@ Use a default-drop inbound policy and allow only:
 - Your SSH port (verify it matches `sshd` before enabling the firewall)
 - `beam`'s listening TCP port (default `443`)
 
+`beam` opens outbound UDP sockets on ephemeral ports. Their replies pass as
+`established,related`, so keep the inbound UDP range closed. Do not add a rule
+such as `udp dport 32768-60999 accept`: it admits new datagrams from any source
+into a live relay. A ready template is in
+[`deploy/beam-hardening.nft`](../deploy/beam-hardening.nft).
+
 Ensure only one firewall manager (`nftables`, `firewalld`, or `ufw`) is active
 so rules are not flushed by a second daemon.
 
@@ -204,13 +210,18 @@ sudo journalctl -u beam --since "24 hours ago" -p warning --no-pager
 
 Expect `active (running)`, `NRestarts=0`, `:443` owned by `beam`, and a quiet
 warn-level journal. `runtime pressure counters increased` is actionable;
-inspect its deltas. Counter fields in that warning are deltas over the sampling
-window, while `replay_cache_entries_snapshot`, `replay_in_flight_snapshot`,
-`preauth_active`, and `authenticated_active` are periodic snapshots and
-`xudp_high_water` is a lifetime high-water mark. A warning where only
-`splice_fallback` increased means the splice task budget or descriptor limit
-was hit and traffic continued over the async-copy fallback (under sustained
-Vision load above the splice budget, this warning repeats once per interval).
+inspect its deltas. At most one warning is emitted per 60 s metrics tick.
+`splice_permit_exhausted` is the only splice field in that warning;
+`splice_fd_error` appears in the info-level counter line only, because a failed
+descriptor duplication is not resource pressure. Counter fields in that warning
+are deltas over the sampling window, while `replay_cache_entries_snapshot`,
+`replay_in_flight_snapshot`, `preauth_active`, and `authenticated_active` are
+periodic snapshots and `xudp_high_water` is a lifetime high-water mark. A
+warning where only `splice_permit_exhausted` increased means the Vision splice
+task budget was reached and traffic continued over the async-copy fallback
+(under sustained Vision load above the splice budget, this warning repeats once
+per interval). Descriptor duplication failures are counted separately in the
+info line as `splice_fd_error` and do not raise the warning.
 
 To roll back to a previous release:
 
