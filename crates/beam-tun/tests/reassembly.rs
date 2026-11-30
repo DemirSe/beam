@@ -7,7 +7,7 @@
 
 #![cfg(any(target_os = "linux", target_os = "android"))]
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,7 +17,9 @@ use beam_core::reality::RealityClientConfig;
 use beam_core::tls::server::{TlsServerConfig, handle_connection};
 use beam_core::tls::{MAX_RECORD_LEN, TLS_RECORD_HEADER_LEN};
 use beam_tun::device::{MemoryTun, TunDevice};
-use beam_tun::packet::{IP_PROTO_UDP, build_ipv4_udp_packet, parse_ipv4, parse_udp};
+use beam_tun::packet::{
+    IP_PROTO_ICMPV6, IP_PROTO_UDP, build_ipv4_udp_packet, parse_ip, parse_ipv4, parse_udp,
+};
 use beam_tun::reassembly::{MAX_FRAGMENTS, MAX_REASSEMBLIES, MAX_REASSEMBLY_BYTES};
 use beam_tun::{
     DropSnapshot, ProxyTcpStack, RoutePolicy, TcpStackConfig, TunEngineConfig, TunnelActivity,
@@ -126,7 +128,7 @@ fn payload_fragment(id: u16, offset: usize, len: usize, more: bool) -> Vec<u8> {
     frag
 }
 
-/// Builds a fragmented IPv6 packet: it must still stay a silent reject.
+/// Builds a first IPv6 fragment (offset 0, more-fragments set).
 fn ipv6_fragment() -> Vec<u8> {
     let mut pkt = vec![0u8; 40 + 16];
     pkt[0] = 0x60;
@@ -400,7 +402,7 @@ async fn invalid_fragments_discard_the_datagram_and_are_counted() {
 }
 
 #[tokio::test]
-async fn ipv6_fragment_rejection_is_unchanged() {
+async fn an_ipv6_fragment_gets_one_packet_too_big_and_is_never_reassembled() {
     let mut engine = OfflineEngine::start();
     engine
         .host
@@ -413,9 +415,38 @@ async fn ipv6_fragment_rejection_is_unchanged() {
     assert_eq!(snapshot.reassembly_dropped, 0);
     assert_eq!(snapshot.reassembly_timeout, 0);
     assert_eq!(snapshot.reassembly_table_full, 0);
+
+    // The fragment is still rejected, but the sender now learns the TUN MTU
+    // instead of retrying into silence.
+    let reply = timeout(WAIT, async {
+        loop {
+            if let Some(pkt) = engine.host.try_recv() {
+                return pkt;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("packet too big timed out");
+    let icmp = parse_ip(&reply).expect("icmpv6 ip");
+    assert_eq!(icmp.protocol, IP_PROTO_ICMPV6);
+    assert_eq!(icmp.dst_ip, IpAddr::V6(Ipv6Addr::from([0xfd; 16])));
+    assert_eq!((icmp.payload[0], icmp.payload[1]), (2, 0));
+    assert_eq!(
+        u32::from_be_bytes([
+            icmp.payload[4],
+            icmp.payload[5],
+            icmp.payload[6],
+            icmp.payload[7]
+        ]),
+        1500,
+        "the MTU field carries the TUN MTU"
+    );
+
+    // One reply per source per second.
     assert!(
         engine.host.try_recv().is_none(),
-        "a fragmented IPv6 packet stays silent"
+        "a second fragment inside the window stays silent"
     );
     engine.stop().await;
 }

@@ -19,6 +19,10 @@ const MAX_IPV6_EXT_HEADERS: usize = 8;
 pub const IPV4_MIN_HEADER_LEN: usize = 20;
 /// Fixed IPv6 header length in bytes.
 pub const IPV6_HEADER_LEN: usize = 40;
+/// Largest quoted original packet in an ICMPv6 error: the IPv6 minimum MTU
+/// (1280, RFC 8200 § 5) minus the 40-byte IPv6 header and the 8-byte ICMPv6
+/// header, so an error reply never exceeds 1280 bytes.
+pub const ICMPV6_QUOTE_MAX: usize = 1232;
 /// UDP header length in bytes.
 pub const UDP_HEADER_LEN: usize = 8;
 /// Minimum TCP header length in bytes.
@@ -256,33 +260,10 @@ pub fn parse_ipv6(packet: &[u8]) -> Option<IpPacketView<'_>> {
     let dst_bytes: [u8; 16] = packet[24..40].try_into().ok()?;
     let raw = &packet[..total_len];
 
-    let mut protocol = packet[6];
-    let mut offset = IPV6_HEADER_LEN;
-    let mut ext_hops = 0usize;
-    loop {
-        match protocol {
-            IPV6_NEXT_HOP_BY_HOP | IPV6_NEXT_ROUTING | IPV6_NEXT_DEST_OPTS => {
-                if ext_hops >= MAX_IPV6_EXT_HEADERS {
-                    return None;
-                }
-                let prefix_end = offset.checked_add(2)?;
-                if prefix_end > total_len {
-                    return None;
-                }
-                let next_header = raw[offset];
-                let ext_len = usize::from(raw[offset + 1])
-                    .checked_add(1)?
-                    .checked_mul(8)?;
-                offset = offset.checked_add(ext_len)?;
-                if offset > total_len {
-                    return None;
-                }
-                protocol = next_header;
-                ext_hops += 1;
-            }
-            IPV6_NEXT_FRAGMENT => return None,
-            _ => break,
-        }
+    let (offset, protocol) = walk_ipv6_ext_headers(raw, total_len)?;
+    // Fragments are rejected instead of reassembled.
+    if protocol == IPV6_NEXT_FRAGMENT {
+        return None;
     }
 
     Some(IpPacketView {
@@ -292,6 +273,102 @@ pub fn parse_ipv6(packet: &[u8]) -> Option<IpPacketView<'_>> {
         dst_ip: IpAddr::V6(Ipv6Addr::from(dst_bytes)),
         raw,
         payload: &raw[offset..total_len],
+    })
+}
+
+/// Walks the skippable IPv6 extension headers of `raw` (`total_len` bytes) and
+/// returns the offset and next-header value of the first header that is not
+/// Hop-by-Hop, Routing, or Destination Options.
+///
+/// A Fragment header stops the walk, so [`parse_ipv6`] can reject it and
+/// [`parse_ipv6_fragment`] can parse it. Returns `None` for a truncated chain or
+/// one longer than [`MAX_IPV6_EXT_HEADERS`].
+fn walk_ipv6_ext_headers(raw: &[u8], total_len: usize) -> Option<(usize, u8)> {
+    let mut next = raw.get(6).copied()?;
+    let mut offset = IPV6_HEADER_LEN;
+    let mut ext_hops = 0usize;
+    while matches!(
+        next,
+        IPV6_NEXT_HOP_BY_HOP | IPV6_NEXT_ROUTING | IPV6_NEXT_DEST_OPTS
+    ) {
+        if ext_hops >= MAX_IPV6_EXT_HEADERS {
+            return None;
+        }
+        let prefix_end = offset.checked_add(2)?;
+        if prefix_end > total_len {
+            return None;
+        }
+        let header = raw.get(offset..prefix_end)?;
+        // Byte 0 is the next header, byte 1 the length in 8-byte units.
+        next = header[0];
+        let ext_len = usize::from(header[1]).checked_add(1)?.checked_mul(8)?;
+        offset = offset.checked_add(ext_len)?;
+        if offset > total_len {
+            return None;
+        }
+        ext_hops += 1;
+    }
+    Some((offset, next))
+}
+
+/// Parsed view of one IPv6 fragment, used to quote it in an ICMPv6 error
+/// without reassembly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ipv6FragmentView<'a> {
+    /// Byte offset where the fragment header ends: the transport header of a
+    /// first fragment starts here.
+    pub header_len: usize,
+    /// Transport protocol carried by the fragment header.
+    pub protocol: u8,
+    pub src_ip: Ipv6Addr,
+    pub dst_ip: Ipv6Addr,
+    /// Fragment identification, shared by every fragment of one datagram.
+    pub identification: u32,
+    /// Fragment offset in bytes (0 for the first fragment).
+    pub fragment_offset: usize,
+    /// More-fragments flag.
+    pub more_fragments: bool,
+    /// Complete fragment packet (`..total_len`).
+    pub raw: &'a [u8],
+}
+
+/// Parses a fragmented IPv6 packet header without reassembly.
+///
+/// Unlike [`parse_ipv6`] this stops at the Fragment header and accepts a
+/// non-zero offset; it only validates what an ICMPv6 quote needs. Returns
+/// `None` when the packet is not IPv6, is truncated, or carries no fragment
+/// header.
+pub fn parse_ipv6_fragment(packet: &[u8]) -> Option<Ipv6FragmentView<'_>> {
+    if packet.len() < IPV6_HEADER_LEN || (packet[0] >> 4) != 6 {
+        return None;
+    }
+    let payload_len = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+    let total_len = IPV6_HEADER_LEN.checked_add(payload_len)?;
+    if total_len > packet.len() {
+        return None;
+    }
+    let src_bytes: [u8; 16] = packet[8..24].try_into().ok()?;
+    let dst_bytes: [u8; 16] = packet[24..40].try_into().ok()?;
+    let raw = &packet[..total_len];
+
+    let (fragment_offset, next) = walk_ipv6_ext_headers(raw, total_len)?;
+    if next != IPV6_NEXT_FRAGMENT {
+        return None;
+    }
+    let header_len = fragment_offset.checked_add(8)?;
+    let header = raw.get(fragment_offset..header_len)?;
+    // Byte 0 is the next header, bytes 2..4 hold the offset and flags, and
+    // bytes 4..8 the identification (RFC 8200 § 4.5).
+    let offset_flags = u16::from_be_bytes([header[2], header[3]]);
+    Some(Ipv6FragmentView {
+        header_len,
+        protocol: header[0],
+        src_ip: Ipv6Addr::from(src_bytes),
+        dst_ip: Ipv6Addr::from(dst_bytes),
+        identification: u32::from_be_bytes([header[4], header[5], header[6], header[7]]),
+        fragment_offset: usize::from(offset_flags >> 3) * 8,
+        more_fragments: (offset_flags & 1) != 0,
+        raw,
     })
 }
 
@@ -698,7 +775,7 @@ pub fn build_icmp_port_unreachable(original: &IpPacketView<'_>) -> Option<Vec<u8
             build_icmpv4_error(dst4, src4, 3, None, &original.raw[..quote_len])
         }
         (IpAddr::V6(src6), IpAddr::V6(dst6)) => {
-            let quote_len = original.raw.len().min(1232);
+            let quote_len = original.raw.len().min(ICMPV6_QUOTE_MAX);
             let quote = &original.raw[..quote_len];
             let icmp_len = 8 + quote.len();
             let icmp_len_u16 = u16::try_from(icmp_len).ok()?;
@@ -776,6 +853,53 @@ pub fn build_icmp_frag_needed(frag: &Ipv4FragmentView<'_>, next_hop_mtu: u16) ->
     let quote_len = frag.header_len.checked_add(8)?;
     let quote = frag.raw.get(..quote_len)?;
     build_icmpv4_error(frag.dst_ip, frag.src_ip, 4, Some(next_hop_mtu), quote)
+}
+
+/// Builds an ICMPv6 Type 2 Code 0 (Packet Too Big) reply for a first IPv6
+/// fragment, sourced from `reply_src` and quoting the fragment.
+///
+/// The quote is the whole fragment up to [`ICMPV6_QUOTE_MAX`] bytes, which
+/// always covers the IPv6 header and the 8-byte fragment header, so the whole
+/// reply stays within the IPv6 minimum MTU.
+///
+/// Returns `None` for a later fragment, an atomic or unfragmented packet, and a
+/// fragmented ICMPv6 error: an ICMPv6 error must never answer another one
+/// (RFC 4443 § 2.4).
+pub fn build_icmpv6_packet_too_big(
+    frag: &Ipv6FragmentView<'_>,
+    next_hop_mtu: u16,
+    reply_src: Ipv6Addr,
+) -> Option<Vec<u8>> {
+    if frag.fragment_offset != 0 || !frag.more_fragments {
+        return None;
+    }
+    if frag.protocol == IP_PROTO_ICMPV6 {
+        // Errors are types below 128 (RFC 4443 § 2); a missing type byte cannot
+        // be verified as a query, so it stays silent too.
+        match frag.raw.get(frag.header_len) {
+            Some(type_byte) if *type_byte >= 128 => {}
+            _ => return None,
+        }
+    }
+    let quote = frag.raw.get(..frag.raw.len().min(ICMPV6_QUOTE_MAX))?;
+    let icmp_len = 8usize.checked_add(quote.len())?;
+    let icmp_len_u16 = u16::try_from(icmp_len).ok()?;
+
+    let mut pkt = vec![0u8; IPV6_HEADER_LEN.checked_add(icmp_len)?];
+    pkt[0] = 0x60;
+    pkt[4..6].copy_from_slice(&icmp_len_u16.to_be_bytes());
+    pkt[6] = IP_PROTO_ICMPV6;
+    pkt[7] = 64;
+    pkt[8..24].copy_from_slice(&reply_src.octets());
+    pkt[24..40].copy_from_slice(&frag.src_ip.octets());
+
+    let icmp = &mut pkt[IPV6_HEADER_LEN..];
+    icmp[0] = 2; // Packet Too Big, Code 0
+    icmp[4..8].copy_from_slice(&u32::from(next_hop_mtu).to_be_bytes());
+    icmp[8..].copy_from_slice(quote);
+    let icmp_cksum = l4_ipv6_checksum(reply_src, frag.src_ip, IP_PROTO_ICMPV6, icmp);
+    icmp[2..4].copy_from_slice(&icmp_cksum.to_be_bytes());
+    Some(pkt)
 }
 
 /// Builds the unfragmented IPv4 packet for a completed reassembly.
@@ -1043,6 +1167,137 @@ mod tests {
         assert!(is_fragment(&pkt));
         let frag = parse_ipv4_fragment(&pkt).expect("fragment");
         assert!(build_icmp_frag_needed(&frag, 1500).is_none());
+    }
+
+    /// Builds one IPv6 fragment: a fragment header plus `payload`, behind the
+    /// 40-byte IPv6 header.
+    fn ipv6_fragment(
+        src: Ipv6Addr,
+        dst: Ipv6Addr,
+        fragment_offset_bytes: usize,
+        more_fragments: bool,
+        next_header: u8,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut body = vec![0u8; 8];
+        body[0] = next_header;
+        let offset_flags = (((fragment_offset_bytes / 8) as u16) << 3) | u16::from(more_fragments);
+        body[2..4].copy_from_slice(&offset_flags.to_be_bytes());
+        body[4..8].copy_from_slice(&0x1122_3344u32.to_be_bytes());
+        body.extend_from_slice(payload);
+        build_ipv6_with_headers(src, dst, IPV6_NEXT_FRAGMENT, &body)
+    }
+
+    const V6_SRC: Ipv6Addr = Ipv6Addr::new(0xfd00, 0xbe, 0xa, 0, 0, 0, 0, 2);
+    const V6_DST: Ipv6Addr = Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111);
+    const V6_TUN: Ipv6Addr = Ipv6Addr::new(0xfd00, 0xbe, 0xa, 0, 0, 0, 0, 1);
+
+    #[test]
+    fn packet_too_big_carries_the_mtu_and_swaps_the_addresses() {
+        let payload = vec![0x5a; 1472];
+        let frag_pkt = ipv6_fragment(V6_SRC, V6_DST, 0, true, IP_PROTO_UDP, &payload);
+        assert!(is_fragment(&frag_pkt));
+        assert!(parse_ip(&frag_pkt).is_none(), "fragments stay rejected");
+
+        let frag = parse_ipv6_fragment(&frag_pkt).expect("first fragment");
+        assert_eq!(frag.fragment_offset, 0);
+        assert!(frag.more_fragments);
+        assert_eq!(frag.protocol, IP_PROTO_UDP);
+        assert_eq!(frag.identification, 0x1122_3344);
+        assert_eq!(frag.header_len, IPV6_HEADER_LEN + 8);
+
+        let reply = build_icmpv6_packet_too_big(&frag, 1400, V6_TUN).expect("packet too big");
+        // The IPv6 minimum MTU caps the quote, so the reply is exactly 1280.
+        assert_eq!(reply.len(), IPV6_HEADER_LEN + 8 + ICMPV6_QUOTE_MAX);
+        assert_eq!(reply.len(), 1280);
+        assert_eq!(reply[0], 0x60);
+        assert_eq!(
+            usize::from(u16::from_be_bytes([reply[4], reply[5]])),
+            reply.len() - IPV6_HEADER_LEN
+        );
+        assert_eq!(reply[6], IP_PROTO_ICMPV6);
+        assert_eq!(reply[7], 64);
+        assert_eq!(&reply[8..24], &V6_TUN.octets());
+        assert_eq!(&reply[24..40], &V6_SRC.octets());
+
+        let icmp = &reply[IPV6_HEADER_LEN..];
+        assert_eq!((icmp[0], icmp[1]), (2, 0), "Type 2 Code 0");
+        assert_eq!(
+            u32::from_be_bytes([icmp[4], icmp[5], icmp[6], icmp[7]]),
+            1400,
+            "MTU field carries the TUN MTU"
+        );
+        assert_eq!(
+            l4_ipv6_checksum(V6_TUN, V6_SRC, IP_PROTO_ICMPV6, icmp),
+            0,
+            "valid ICMPv6 checksum"
+        );
+        // Quote: the IPv6 header, the fragment header, and the payload prefix.
+        assert_eq!(&icmp[8..], &frag_pkt[..ICMPV6_QUOTE_MAX]);
+    }
+
+    #[test]
+    fn packet_too_big_stays_silent_for_later_atomic_and_whole_packets() {
+        // A later fragment holds no transport header.
+        let later = ipv6_fragment(V6_SRC, V6_DST, 1408, false, IP_PROTO_UDP, &[0u8; 8]);
+        let later = parse_ipv6_fragment(&later).expect("later fragment");
+        assert_eq!(later.fragment_offset, 1408);
+        assert!(!later.more_fragments);
+        assert!(build_icmpv6_packet_too_big(&later, 1400, V6_TUN).is_none());
+
+        // An atomic fragment (offset 0, MF clear) is not a fragmented datagram.
+        let atomic = ipv6_fragment(V6_SRC, V6_DST, 0, false, IP_PROTO_UDP, &[0u8; 8]);
+        let atomic = parse_ipv6_fragment(&atomic).expect("atomic fragment");
+        assert!(build_icmpv6_packet_too_big(&atomic, 1400, V6_TUN).is_none());
+
+        // An unfragmented packet carries no fragment header at all.
+        let plain = build_ip_udp_packet(IpAddr::V6(V6_SRC), 40_000, IpAddr::V6(V6_DST), 443, b"x")
+            .expect("plain v6 udp");
+        assert!(parse_ipv6_fragment(&plain).is_none());
+    }
+
+    #[test]
+    fn a_fragmented_icmpv6_error_never_gets_a_packet_too_big() {
+        // Type 1 (Destination Unreachable) is an error.
+        let error = ipv6_fragment(
+            V6_SRC,
+            V6_DST,
+            0,
+            true,
+            IP_PROTO_ICMPV6,
+            &[1, 4, 0, 0, 0, 0, 0, 0, 0, 0],
+        );
+        let error = parse_ipv6_fragment(&error).expect("icmpv6 error fragment");
+        assert!(build_icmpv6_packet_too_big(&error, 1400, V6_TUN).is_none());
+
+        // Type 128 (Echo Request) is a query, so it may be answered.
+        let echo = ipv6_fragment(
+            V6_SRC,
+            V6_DST,
+            0,
+            true,
+            IP_PROTO_ICMPV6,
+            &[128, 0, 0, 0, 0, 1, 0, 1],
+        );
+        let echo = parse_ipv6_fragment(&echo).expect("icmpv6 echo fragment");
+        assert!(build_icmpv6_packet_too_big(&echo, 1400, V6_TUN).is_some());
+    }
+
+    #[test]
+    fn ipv6_fragment_header_is_found_behind_an_extension_header() {
+        let mut body = vec![IPV6_NEXT_FRAGMENT, 0, 0, 0, 0, 0, 0, 0];
+        body.extend_from_slice(&[IP_PROTO_UDP, 0, 0, 1, 0, 0, 0, 9]); // offset 0, MF
+        body.extend_from_slice(&[0u8; 8]);
+        let pkt = build_ipv6_with_headers(V6_SRC, V6_DST, IPV6_NEXT_DEST_OPTS, &body);
+        assert!(parse_ipv6(&pkt).is_none(), "parse_ipv6 still rejects it");
+
+        let frag = parse_ipv6_fragment(&pkt).expect("fragment behind a dest-opts header");
+        assert_eq!(frag.header_len, IPV6_HEADER_LEN + 8 + 8);
+        assert_eq!(frag.fragment_offset, 0);
+        assert!(frag.more_fragments);
+        assert_eq!(frag.identification, 9);
+        assert_eq!(frag.src_ip, V6_SRC);
+        assert_eq!(frag.dst_ip, V6_DST);
     }
 
     #[test]

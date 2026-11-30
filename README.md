@@ -685,7 +685,7 @@ platform-independent core shared with the Android `VpnService` backend.
   `VecDeque::as_slices()` TX segmentation, immediate dup-ACKs on
   out-of-order segments, and prompt window updates. The packet parser walks
   IPv6 extension headers (Hop-by-Hop, Routing, Destination Options), reassembles
-  IPv4 fragments before routing, and drops fragmented IPv6 packets. No
+  IPv4 fragments before routing, and rejects fragmented IPv6 packets. No
   throughput result is claimed for the
   64 KiB Linux chunk; a paired benchmark comparison is a follow-up.
 - **Oversized UDP:** the TUN reassembles IPv4 fragments and forwards the
@@ -703,7 +703,12 @@ platform-independent core shared with the Android `VpnService` backend.
   error instead of a silent timeout. The engine caps these replies at one per
   source per second and 32 per second in total. A destination that policy
   drops stays silent, and an ICMP error never triggers another ICMP. IPv6
-  fragments stay silent. TCP needs no reply because its MSS is clamped.
+  fragments are still not reassembled, but the first one gets one ICMPv6
+  Type 2 (Packet Too Big) reply. That reply carries the same TUN MTU and
+  shares the same budget. It is sourced from the TUN address `fd00:be:a::1`
+  and quotes up to 1232 bytes of the fragment, so the whole reply stays within
+  the IPv6 minimum MTU of 1280. A later fragment, or a fragmented ICMPv6
+  message, stays silent. TCP needs no reply because its MSS is clamped.
 - **Limit visibility:** a rejected SYN over `max_tcp_connections` logs a
   rate-limited `warn` (2 lines per 10 s), and a full UDP session table logs a
   rate-limited `info` (1 line per 30 s). Both lines carry the number of

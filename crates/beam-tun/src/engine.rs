@@ -19,11 +19,12 @@ use crate::device::TunDevice;
 use crate::dns::{DnsConfig, DnsInterceptor};
 use crate::packet::{
     IP_PROTO_TCP, IP_PROTO_UDP, IpPacketView, build_icmp_frag_needed, build_icmp_port_unreachable,
-    build_tcp_rst_for_packet, is_fragment, parse_ip, parse_ipv4_fragment, parse_tcp, parse_udp,
+    build_icmpv6_packet_too_big, build_tcp_rst_for_packet, is_fragment, parse_ip,
+    parse_ipv4_fragment, parse_ipv6_fragment, parse_tcp, parse_udp,
 };
 use crate::ratelimit::RateLimiter;
 use crate::reassembly::{Reassembled, Reassembler};
-use crate::router::{RouteDecision, RoutePolicy};
+use crate::router::{RouteDecision, RoutePolicy, TUN_V6_ADDR};
 use crate::stack::{AcceptedTcpStream, NetStack, TunTcpReader};
 use crate::stats::{DnsCounters, DnsSnapshot, DropCounters, DropSnapshot};
 use crate::udp::{UdpBridgeConfig, UdpNatBridge};
@@ -1052,13 +1053,28 @@ async fn drain_reply_queue<D: TunDevice>(
     Ok(())
 }
 
-/// Builds the ICMPv4 fragmentation-needed reply for one fragmented inner
-/// datagram, or `None` when the tunnel must stay silent.
+/// Builds the ICMP error for one fragmented inner datagram: ICMPv4 Type 3 Code
+/// 4 (Fragmentation Needed) for IPv4, ICMPv6 Type 2 (Packet Too Big) for IPv6,
+/// or `None` when the tunnel must stay silent.
 ///
-/// Silent for anything but a first UDP fragment (so an ICMP error can never
-/// trigger another ICMP), for a destination the route policy drops, and once
-/// the per-source or global reply budget is spent.
+/// Silent for anything but a first fragment (so an ICMP error can never trigger
+/// another ICMP), for a destination the route policy drops, and once the
+/// per-source or global reply budget is spent.
 fn frag_needed_reply(
+    raw: &[u8],
+    route: &RoutePolicy,
+    tun_mtu: u16,
+    limit: &mut IcmpFragLimit,
+) -> Option<Vec<u8>> {
+    match raw.first().map(|first| first >> 4) {
+        Some(4) => frag_needed_reply_v4(raw, route, tun_mtu, limit),
+        Some(6) => frag_needed_reply_v6(raw, route, tun_mtu, limit),
+        _ => None,
+    }
+}
+
+/// IPv4 half of [`frag_needed_reply`]: one reply for a first UDP fragment.
+fn frag_needed_reply_v4(
     raw: &[u8],
     route: &RoutePolicy,
     tun_mtu: u16,
@@ -1075,6 +1091,34 @@ fn frag_needed_reply(
         return None;
     }
     build_icmp_frag_needed(&frag, tun_mtu)
+}
+
+/// IPv6 half of [`frag_needed_reply`]: one ICMPv6 Packet Too Big for a first
+/// fragment, sourced from the TUN's own address so the sender can route it.
+///
+/// A fragmented ICMPv6 error stays silent inside
+/// [`build_icmpv6_packet_too_big`], and a multicast, unspecified, or loopback
+/// source gets no reply at all (RFC 4443 § 2.4).
+fn frag_needed_reply_v6(
+    raw: &[u8],
+    route: &RoutePolicy,
+    tun_mtu: u16,
+    limit: &mut IcmpFragLimit,
+) -> Option<Vec<u8>> {
+    let frag = parse_ipv6_fragment(raw)?;
+    if frag.fragment_offset != 0 || !frag.more_fragments {
+        return None;
+    }
+    if route.is_silently_dropped_destination(IpAddr::V6(frag.dst_ip)) {
+        return None;
+    }
+    if frag.src_ip.is_multicast() || frag.src_ip.is_unspecified() || frag.src_ip.is_loopback() {
+        return None;
+    }
+    if !limit.allow(IpAddr::V6(frag.src_ip), Instant::now()) {
+        return None;
+    }
+    build_icmpv6_packet_too_big(&frag, tun_mtu, TUN_V6_ADDR)
 }
 
 /// Emits a rate-limited warning for an upstream relay I/O failure while the
@@ -1939,6 +1983,7 @@ mod tests {
     use crate::packet::build_ip_tcp_packet_slices;
     use crate::stack::{RelayBufPool, TunTcpStream};
     use std::collections::VecDeque;
+    use std::net::Ipv6Addr;
 
     fn test_failure() -> DialFailure {
         DialFailure {
@@ -3178,6 +3223,76 @@ mod tests {
             }
         }
         assert_eq!(sent, ICMP_FRAG_GLOBAL_MAX as usize, "global cap must hold");
+    }
+
+    /// Builds a first IPv6 fragment carrying a UDP header plus `payload_len`
+    /// bytes: fragment offset 0, more-fragments set.
+    fn first_fragment_v6(src: Ipv6Addr, payload_len: usize) -> Vec<u8> {
+        let dst: Ipv6Addr = "2606:4700:4700::1111".parse().expect("v6 dst");
+        let body_len = 8 + 8 + payload_len;
+        let mut pkt = vec![0u8; 40 + body_len];
+        pkt[0] = 0x60;
+        pkt[4..6].copy_from_slice(&(body_len as u16).to_be_bytes());
+        pkt[6] = 44; // fragment header
+        pkt[7] = 64;
+        pkt[8..24].copy_from_slice(&src.octets());
+        pkt[24..40].copy_from_slice(&dst.octets());
+        pkt[40] = 17; // UDP behind the fragment header
+        pkt[42..44].copy_from_slice(&1u16.to_be_bytes()); // offset 0, MF
+        pkt[44..48].copy_from_slice(&0xabcd_u32.to_be_bytes());
+        pkt[48..50].copy_from_slice(&40_000u16.to_be_bytes());
+        pkt[50..52].copy_from_slice(&443u16.to_be_bytes());
+        pkt[52..54].copy_from_slice(&((8 + payload_len) as u16).to_be_bytes());
+        pkt
+    }
+
+    #[test]
+    fn fragmented_ipv6_gets_one_packet_too_big_with_the_tun_mtu() {
+        let route = RoutePolicy::default();
+        let mut limit = IcmpFragLimit::new();
+        let src: Ipv6Addr = "fd00:be:a::2".parse().expect("v6 src");
+        let frag = first_fragment_v6(src, 1440);
+
+        let reply = frag_needed_reply(&frag, &route, 1400, &mut limit).expect("packet too big");
+        let ip = parse_ip(&reply).expect("icmp ip");
+        assert_eq!(ip.protocol, crate::packet::IP_PROTO_ICMPV6);
+        assert_eq!(ip.src_ip, IpAddr::V6(TUN_V6_ADDR));
+        assert_eq!(ip.dst_ip, IpAddr::V6(src));
+        assert_eq!((ip.payload[0], ip.payload[1]), (2, 0));
+        assert_eq!(
+            u32::from_be_bytes([ip.payload[4], ip.payload[5], ip.payload[6], ip.payload[7]]),
+            1400
+        );
+
+        // The same source inside the window is rate-limited.
+        assert!(frag_needed_reply(&frag, &route, 1400, &mut limit).is_none());
+    }
+
+    #[test]
+    fn packet_too_big_replies_are_capped_globally_across_ipv6_sources() {
+        let route = RoutePolicy::default();
+        let mut limit = IcmpFragLimit::new();
+        let mut sent = 0usize;
+        for host in 1..=40u16 {
+            let src = Ipv6Addr::new(0xfd00, 0xbe, 0xa, 0, 0, 0, 0, host);
+            if frag_needed_reply(&first_fragment_v6(src, 64), &route, 1500, &mut limit).is_some() {
+                sent += 1;
+            }
+        }
+        assert_eq!(sent, ICMP_FRAG_GLOBAL_MAX as usize, "global cap must hold");
+    }
+
+    #[test]
+    fn a_fragmented_icmpv6_error_gets_no_reply_from_the_engine() {
+        let route = RoutePolicy::default();
+        let mut limit = IcmpFragLimit::new();
+        let src: Ipv6Addr = "fd00:be:a::2".parse().expect("v6 src");
+        let mut frag = first_fragment_v6(src, 32);
+        // Type 1: an ICMPv6 error must never be answered with another error.
+        frag[40] = crate::packet::IP_PROTO_ICMPV6;
+        frag[48] = 1;
+        frag[49] = 4;
+        assert!(frag_needed_reply(&frag, &route, 1400, &mut limit).is_none());
     }
 
     #[tokio::test]

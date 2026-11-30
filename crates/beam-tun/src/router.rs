@@ -12,6 +12,11 @@ pub const TUN_V6_NET: IpNet = IpNet::V6 {
     mask: u128::MAX << 2,
 };
 
+/// The TUN interface's own IPv6 address, `fd00:be:a::1` inside [`TUN_V6_NET`].
+/// The Linux, Windows, and Android clients all configure exactly this address,
+/// so it is the source an ICMPv6 error from the stack carries.
+pub(crate) const TUN_V6_ADDR: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x00be, 0x000a, 0, 0, 0, 0, 1);
+
 /// Minimal zero-dependency IPv4/IPv6 CIDR network.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IpNet {
