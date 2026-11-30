@@ -162,7 +162,7 @@ class HostFirewallTest(unittest.TestCase):
             rule = line.strip()
             if not rule or rule.startswith("#"):
                 continue
-            if rule.startswith(("table ", "chain ", "type ", "}")):
+            if rule.startswith(("table ", "delete table", "chain ", "type ", "}")):
                 continue
             rules.append(rule)
         return rules
@@ -231,6 +231,13 @@ class HostFirewallTest(unittest.TestCase):
                     rule,
                     "a rule without a counter hides traffic in an incident (O7)",
                 )
+
+    def test_the_reload_is_idempotent(self):
+        # `nft -f` appends to an existing chain, so a reload without the delete
+        # duplicates every rule and leaves a removed rule alive.
+        text = FIREWALL.read_text()
+        self.assertIn("\ntable inet beam_hardening\n", text)
+        self.assertIn("\ndelete table inet beam_hardening\n", text)
 
     @unittest.skipUnless(
         shutil.which("nft") and shutil.which("unshare"),

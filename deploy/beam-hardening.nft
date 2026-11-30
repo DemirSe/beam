@@ -19,6 +19,13 @@
 # Change the SSH port to match sshd before you load this file. Every rule
 # carries a counter, so `nft list ruleset` shows admitted and dropped traffic
 # during an incident (O7).
+#
+# The declare-then-delete pair makes the file idempotent: `nft -f` adds rules to
+# an existing chain instead of replacing it, so without the delete a reload
+# duplicates every rule and keeps a removed rule alive.
+
+table inet beam_hardening
+delete table inet beam_hardening
 
 table inet beam_hardening {
     chain input {
