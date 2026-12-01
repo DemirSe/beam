@@ -1,7 +1,8 @@
 # Implicit state machines — audit and hardening plan
 
 > **Historical evidence.** This audit records the 2026-11-11 state-machine
-> review. Current issue status is in `ISSUES.md`.
+> review. Current issue status is in `ISSUES.md`. Bare line ranges refer to the
+> tree at the audit date; use the symbol name next to each to find it today.
 
 Read-only audit, 2026-11-11. No production code was changed by this audit; this
 document is the deliverable. It inventories every stateful mechanism in the

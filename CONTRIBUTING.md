@@ -21,9 +21,9 @@ The Makefile defines the local commands:
 
 ## Change rules
 
-- Put unit tests in an inline `#[cfg(test)] mod tests` block. When the test
-  block is larger than the code it tests, move it to `<stem>/tests.rs` and
-  declare it with `#[cfg(test)] mod tests;`.
+- Put unit tests in an inline `#[cfg(test)] mod tests` block. If that block
+  would exceed about 500 lines, move it to `<stem>/tests.rs` and declare it
+  with `#[cfg(test)] mod tests;`.
 - Cite symbol names, not line numbers, in documents and comments. A line number
   drifts on the first edit; the name survives.
 - Use short conventional commits, for example `fix(xudp): reject zero-length
@@ -35,13 +35,16 @@ The Makefile defines the local commands:
 
 ## Where things are
 
+Crate rules live in [AGENTS.md](AGENTS.md#architecture-boundaries); this table
+only says what each path is.
+
 | Path | What it is |
 | --- | --- |
 | `crates/beam` | Server binary: CLI, config, signals, log setup |
 | `crates/beam-core` | Protocol core: TLS records, REALITY, VLESS, Vision, XUDP, relay |
 | `crates/beam-tun` | Client TUN stack: packet handling, DNS, TCP/UDP proxying |
 | `crates/beam-client` | Headless client binary, desktop service, Windows IPC |
-| `crates/beam-sys` | The only crate with `unsafe`: `splice`, WinTun, WFP, IP Helper, socket options |
+| `crates/beam-sys` | Low-level primitives: `splice`, WinTun, WFP, IP Helper, socket options (unsafe rule: [AGENTS.md](AGENTS.md#golden-rules)) |
 | `crates/beam-android` | JNI entry point for the Android `VpnService` client |
 | `clients/` | The three graphical clients: Android, Linux tray, Windows tray |
 | `tests/` | Scripted end-to-end, stress, deploy, and release suites |

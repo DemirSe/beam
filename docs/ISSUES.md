@@ -28,7 +28,7 @@ three are closed in this tree. The evidence is below.
   `replay_cache_entries`. The regression test is
   `failed_replay_insert_keeps_the_in_flight_bound`.
 - **Mux teardown.** `MuxTeardown` has a `Drop` implementation
-  (`crates/beam-core/src/xudp/server.rs:884`). The regression test is
+  (`crates/beam-core/src/xudp/server.rs`). The regression test is
   `aborting_the_mux_handler_releases_sessions_and_permits`.
 - **Legacy/packetaddr UDP.** The code no longer uses a fixed 64-stream pool.
   The limit comes

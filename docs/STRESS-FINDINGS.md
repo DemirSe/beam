@@ -2,7 +2,9 @@
 
 > **Historical evidence.** This file holds the lab evidence from the 2026-11-11
 > stress pass. Current status of each finding is in [ISSUES.md](ISSUES.md). Do
-> not add new findings here. Add them to [ISSUES.md](ISSUES.md) instead.
+> not add new findings here. Add them to [ISSUES.md](ISSUES.md) instead. Bare
+> line ranges refer to the tree at the audit date; use the symbol name next to
+> each to find it today.
 >
 > The current wire contract is in the
 > [README.md Compatibility section](../README.md#compatibility).
