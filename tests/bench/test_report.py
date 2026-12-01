@@ -192,6 +192,33 @@ class ReportContractTests(unittest.TestCase):
             any("role core saturated" in reason for reason in summary["invalid_reasons"])
         )
 
+    def test_wide_within_arm_spread_is_flagged(self):
+        """A 2x outlier inside one arm must surface as a spread, not as a ratio."""
+        import tempfile
+
+        # Everything steady except one beam repetition 4x above the rest.
+        results = _results(4)
+        for item in results:
+            if (
+                item["scenario"] == "tcp-dl-1"
+                and item["arm"] == "beam"
+                and item["rep"] == 1
+            ):
+                item["metrics"]["throughput_bps"] *= 4.0
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _write(tmp, results, _meta(4))
+            summary = report.build(root)
+        spread = summary["comparisons"]["tcp-dl-1"]["spread"]
+        self.assertIsNotNone(spread)
+        self.assertGreater(spread, report.NOISY_CELL_SPREAD)
+
+        # A steady cell reports a spread near 1.
+        steady = _results(4)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _write(tmp, steady, _meta(4))
+            summary = report.build(root)
+        self.assertAlmostEqual(summary["comparisons"]["tcp-dl-1"]["spread"], 1.0)
+
     def test_paired_latency_drops_unmatched_repetitions(self):
         import tempfile
 

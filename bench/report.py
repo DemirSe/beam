@@ -28,6 +28,8 @@ LATENCY_SCENARIOS = ("dns-a", "h3-latency", "udp-echo")
 # measure.py flags a single repetition at this utilisation; build() aggregates
 # the repetitions with the median before a scenario is condemned.
 SATURATION_PCT = 85.0
+# Above this within-arm spread the repetitions disagree and the ratio is noise.
+NOISY_CELL_SPREAD = 1.5
 
 
 def _load_perf_module():
@@ -115,6 +117,16 @@ def scenario_values(
         if value is not None:
             values.append(value)
     return values
+
+
+def _arm_spread(results: list[dict], scenario: str, arm: str) -> float | None:
+    """Widest-to-narrowest repetition ratio for one arm's throughput."""
+    values = [value for value in scenario_values(
+        results, scenario, arm, lambda item: item["metrics"]["throughput_bps"]
+    ) if value and value > 0]
+    if len(values) < 2:
+        return None
+    return max(values) / min(values)
 
 
 def scenario_stats(results: list[dict], scenario: str, arm: str, extract) -> dict | None:
@@ -344,11 +356,31 @@ def build(
         )
         current = ratio(beam, stock)
         tcp_ratios[scenario] = current
+        # A wide within-arm spread means the repetitions disagree with each
+        # other, so the ratio between the arms is not a measurement. Report it
+        # instead of letting a 2x outlier pose as a result.
+        widest = max(
+            (
+                value
+                for value in (
+                    _arm_spread(results, scenario, reference_arm),
+                    _arm_spread(results, scenario, candidate_arm),
+                )
+                if value is not None
+            ),
+            default=None,
+        )
+        if widest is not None and widest >= NOISY_CELL_SPREAD:
+            print(
+                f"::warning::{scenario}: repetitions spread {widest:.2f}x within one arm; "
+                "the ratio is not decision-grade"
+            )
         comparisons[scenario] = {
             "stock": stock,
             "beam": beam,
             "ratio": current,
             "unit": "Mbit/s",
+            "spread": widest,
         }
         scale = lambda value: value / 1e6  # noqa: E731 - local formatting only
         stock_m = stats([scale(value) for value in scenario_values(
