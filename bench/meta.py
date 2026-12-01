@@ -28,6 +28,25 @@ def sha256(path: Path) -> str | None:
     return digest.hexdigest()
 
 
+def provenance_gaps(meta: dict) -> tuple[list[str], list[str]]:
+    """Fields a record needs to be comparable with another run.
+
+    A record without these still looks valid downstream, so refuse it here
+    instead of publishing a measurement nobody can reproduce.
+    """
+    gaps = []
+    if not meta.get("git", {}).get("commit"):
+        gaps.append("git.commit")
+    binaries = meta.get("binaries", {})
+    for arm in dict.fromkeys(["beam", *meta.get("arms", [])]):
+        if arm in binaries and not binaries[arm].get("sha256"):
+            gaps.append(f"binaries.{arm}.sha256")
+    warnings = []
+    if meta.get("host_load1_before") is None or meta.get("host_load1_after") is None:
+        warnings.append("host load was not recorded; the load gate cannot apply")
+    return gaps, warnings
+
+
 def command_output(command: list[str], cwd: Path | None = None) -> str | None:
     try:
         completed = subprocess.run(
@@ -302,6 +321,15 @@ def main() -> int:
         "warnings": args.warning,
     }
     args.out.parent.mkdir(parents=True, exist_ok=True)
+    gaps, warnings = provenance_gaps(meta)
+    for warning in warnings:
+        print(f"meta: {warning}", file=sys.stderr)
+    if gaps:
+        print(
+            "meta: refusing to write a record without " + ", ".join(gaps),
+            file=sys.stderr,
+        )
+        return 2
     args.out.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     return 0
 
