@@ -316,7 +316,7 @@ jobs:
             echo "RTT_MS=$rtt"
             echo "SERVER_CPU_QUOTA=$quota"
             echo "LOSS=$loss"
-            [ -z "$INPUT_UPLOAD_PPS" ] || echo "UPLOAD_PPS=$INPUT_UPLOAD_PPS"
+            [ -z "${INPUT_UPLOAD_PPS:-}" ] || echo "UPLOAD_PPS=$INPUT_UPLOAD_PPS"
             echo "REPS=$reps"
             echo "DURATION=$duration"
             echo "QUICK=$quick"

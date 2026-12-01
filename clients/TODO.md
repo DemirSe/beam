@@ -26,6 +26,13 @@ Device/lab evidence (2026-11-06):
 - Lab, 20 Mbps UDP upload, client CUBIC, `30 ms ±8 ms`, 0.5% loss:
   `xudp` **61.5%**, `packetaddr` **51.2%**, `legacy` **73.1%** loss.
   The same client with BBR produced **0–0.74%** loss.
+- Reproduction attempt (2026-12-01, `udp-upload-20mbit`, 19 Mbit/s offered,
+  30 ms, 0.5% loss, no jitter): `xudp` **41.7%**, `packetaddr` **42.8%**,
+  `legacy` **57.0%** delivered loss. The reference client lost the same or
+  more (`xudp` 49.9%, `legacy` 50.7%), so the collapse is a property of one
+  TCP-carried stream at that offered rate, not of one client's congestion
+  control. The BBR contrast above is therefore not reproduced and must not be
+  read as "BBR would fix the upload". See issue #276.
 - Hysteria2/TUIC or other QUIC/UDP transports use userspace congestion control,
   but the WAN packet is UDP, not the visible `whatsapp.net` TCP/REALITY
   stream. They therefore violate the current cover requirement.
