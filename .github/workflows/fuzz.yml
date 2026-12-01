@@ -45,3 +45,9 @@ jobs:
         run: cargo fuzz run legacy_udp -- -max_total_time=60 -timeout=10
       - name: Run config
         run: cargo fuzz run config -- -max_total_time=60 -timeout=10
+      - name: Run reality_cert
+        run: cargo fuzz run reality_cert -- -max_total_time=60 -timeout=10
+      - name: Run tun_packet
+        run: cargo fuzz run tun_packet -- -max_total_time=60 -timeout=10
+      - name: Run client_link
+        run: cargo fuzz run client_link -- -max_total_time=60 -timeout=10
