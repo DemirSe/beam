@@ -2,7 +2,7 @@
 
 > **Historical evidence.** This audit records the 2026-11-11 state-machine
 > review. Current issue status is in `ISSUES.md`. Bare line ranges refer to the
-> tree at the audit date; use the symbol name next to each to find it today.
+> tree at the audit date; use the symbol or section name to find it today.
 
 Read-only audit, 2026-11-11. No production code was changed by this audit; this
 document is the deliverable. It inventories every stateful mechanism in the
@@ -593,7 +593,7 @@ drops the still-armed sibling on the first error, and that drop calls `stop()`.
 The comment now states that, instead of describing only the success path.
 
 **Tests.** `one_way_relays_over_tcp_loopback`, `one_way_copies_and_half_closes`,
-`bidirectional_relay_keeps_a_one_way_transfer_alive` (in `tls/server/tests.rs`),
+`bidirectional_relay_keeps_a_one_way_transfer_alive`,
 `an_idle_relay_polls_within_the_stop_bound`,
 `a_failed_wakeup_still_bounds_a_blocked_relay`, `idle_timeout_returns_timed_out`,
 `one_way_drains_after_a_slow_sink`,
@@ -1084,10 +1084,11 @@ tree; the status column names the test or symbol that enforces it.
 D8 sub-items, all verified, with the status of each fix:
 
 - **a.** `xudp_send_dropped` is recorded (`metrics.rs`) but absent from
-  `pressure_counters` (`main.rs`) and the `runtime counters` line
-  (`main.rs`). A send-drop spike is invisible at any log level.
-  **Fixed:** `pressure_counters` is a 9-tuple, the pressure `warn!` logs
-  `xudp_send_dropped` as a delta, and the info line carries the snapshot field
+  `PressureCounters` and the `runtime counters` line (`main.rs`). A send-drop
+  spike is invisible at any log level.
+  **Fixed:** `PressureCounters` carries the field as a 17-field struct, the
+  pressure `warn!` logs `xudp_send_dropped` as a delta, and the info line
+  carries the snapshot field
   (`pressure_counters_maps_every_field_and_emits_distinct_warning_labels`).
 - **b.** An empty `Forward` prefix returns `CoverForwarded` with no cover dial
   (`tls/server.rs`). **Fixed:** `ConnectionOutcome::ClosedBeforeHello`

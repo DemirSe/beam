@@ -3,8 +3,8 @@
 > **Historical evidence.** This file holds the lab evidence from the 2026-11-11
 > stress pass. Current status of each finding is in [ISSUES.md](ISSUES.md). Do
 > not add new findings here. Add them to [ISSUES.md](ISSUES.md) instead. Bare
-> line ranges refer to the tree at the audit date; use the symbol name next to
-> each to find it today.
+> line ranges refer to the tree at the audit date; use the symbol or section
+> name to find it today.
 >
 > The current wire contract is in the
 > [README.md Compatibility section](../README.md#compatibility).
@@ -266,7 +266,7 @@ for at most the configured handshake budget, not a multiple of it.
 
 ### 8. [RESOLVED] Replay cache completion and timestamp window — MEDIUM security/DoS
 
-`crates/beam-core/src/tls/server.rs:704-728`, `1036`;
+`crates/beam-core/src/tls/server.rs` (`ReplayCache`, `replay_deadline`);
 `crates/beam/src/main.rs`
 
 The concurrent-copy permit pressure is bounded: `647623b` adds a maximum of

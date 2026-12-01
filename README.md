@@ -491,8 +491,9 @@ VLESS with `xtls-rprx-vision` is expected to work.
   never use GlobalID as identity or policy.
 - XUDP datagram payloads are capped at 8192 bytes. A frame that declares a
   larger payload closes the mux stream; a payload above the configured
-  `max_datagram_size` closes that session with an error End. A frame without a
-  payload is not sent. Legacy UDP is capped at 8190 bytes. packetaddr uses
+  `max_datagram_size` closes that session with an error End. An empty Data
+  payload is not forwarded; payload-less control frames are still sent. Legacy
+  UDP is capped at 8190 bytes. packetaddr uses
   the magic `sp.packet-addr.v2fly.arpa` destination and carries an inner
   address per datagram. A new packetaddr destination occupies a table slot
   after its first successful send. A 100 ms send timeout or a transient send error

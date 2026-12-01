@@ -22,8 +22,8 @@ The Makefile defines the local commands:
 ## Change rules
 
 - Put unit tests in an inline `#[cfg(test)] mod tests` block. If that block
-  would exceed about 500 lines, move it to `<stem>/tests.rs` and declare it
-  with `#[cfg(test)] mod tests;`.
+  would exceed about 500 lines, put it in a sibling `tests.rs` and declare it
+  with `#[cfg(test)] mod tests;`. Existing files are not retrofitted.
 - Cite symbol names, not line numbers, in documents and comments. A line number
   drifts on the first edit; the name survives.
 - Use short conventional commits, for example `fix(xudp): reject zero-length
