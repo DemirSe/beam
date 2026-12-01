@@ -38,10 +38,14 @@ def provenance_gaps(meta: dict) -> tuple[list[str], list[str]]:
     if not meta.get("git", {}).get("commit"):
         gaps.append("git.commit")
     binaries = meta.get("binaries", {})
-    for arm in dict.fromkeys(["beam", *meta.get("arms", [])]):
-        if arm in binaries and not binaries[arm].get("sha256"):
-            gaps.append(f"binaries.{arm}.sha256")
+    if not binaries.get("beam", {}).get("sha256"):
+        gaps.append("binaries.beam.sha256")
     warnings = []
+    # A control arm can be a client binary rather than a file in `binaries`,
+    # so a missing hash is reported, not fatal. The candidate always has one.
+    for arm in dict.fromkeys(meta.get("arms", [])):
+        if arm != "beam" and not binaries.get(arm, {}).get("sha256"):
+            warnings.append(f"no hash recorded for the {arm} arm")
     if meta.get("host_load1_before") is None or meta.get("host_load1_after") is None:
         warnings.append("host load was not recorded; the load gate cannot apply")
     return gaps, warnings

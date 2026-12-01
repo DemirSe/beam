@@ -50,6 +50,11 @@ class ProvenanceGapsTest(unittest.TestCase):
         gaps, _ = meta.provenance_gaps(record(arms=("beam",)))
         self.assertEqual(gaps, [])
 
+    def test_control_arm_without_a_hash_warns(self):
+        gaps, warnings = meta.provenance_gaps(record(arms=("baseline", "beam")))
+        self.assertEqual(gaps, [])
+        self.assertTrue(any("baseline" in w for w in warnings))
+
     def test_missing_host_load_warns_but_passes(self):
         gaps, warnings = meta.provenance_gaps(record(load=None))
         self.assertEqual(gaps, [])
