@@ -1022,13 +1022,17 @@ def case_udp_realtime(args) -> int:
     reorder_pct = 100.0 * reorder / max(len(received), 1)
     p95 = nearest_rank(rtts, 95)
     warnings: list[str] = []
-    if loss_pct > 2.0:
+    # The saturating upload exists to report delivered loss in the 20 Mbit/s
+    # regime; there, loss is the measurement, not a regression. Only the
+    # low-rate realtime probe carries the tight thresholds.
+    saturating = args.case == "udp-upload-20mbit"
+    if not saturating and loss_pct > 2.0:
         warnings.append(f"loss {loss_pct:.1f}% > 2%")
-    if reorder_pct > 1.0:
+    if not saturating and reorder_pct > 1.0:
         warnings.append(f"reorder {reorder_pct:.2f}% > 1%")
     if duplicates:
         warnings.append(f"{duplicates} duplicate replies")
-    if p95 > 1000:
+    if not saturating and p95 > 1000:
         warnings.append(f"p95 {p95:.0f}ms > 1000ms")
     if len(received) == 0:
         ok = False
