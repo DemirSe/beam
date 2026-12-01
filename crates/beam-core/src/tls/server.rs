@@ -2038,6 +2038,27 @@ fn interleave_address_families(addresses: &[SocketAddr]) -> Vec<SocketAddr> {
     ordered
 }
 
+/// Outbound TCP keepalive idle delay before probing an idle destination.
+const TARGET_TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
+
+/// Interval between consecutive outbound TCP keepalive probes.
+const TARGET_TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Unanswered keepalive probes before declaring an idle destination dead when
+/// `TCP_USER_TIMEOUT` is unavailable (`30 s + 4 * 10 s = 70 s`).
+const TARGET_TCP_KEEPALIVE_COUNT: u32 = 4;
+
+/// Maximum time unacknowledged data may sit in an outbound destination socket's
+/// send buffer before the kernel aborts the connection (instead of Linux's
+/// default ~15-minute retransmission backoff).
+///
+/// Sized to `idle + (count - 1) * interval = 60 s` so Linux's
+/// `tcp_keepalive_timer` (where `TCP_USER_TIMEOUT` takes precedence over
+/// `TCP_KEEPCNT` once `probes_out > 0`) still sends 3 keepalive probes at
+/// 30 s, 40 s, and 50 s before aborting at 60 s, tolerating transient packet
+/// loss instead of killing an idle socket on the first dropped probe.
+const TARGET_TCP_USER_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Warns once per process about a destination socket option that failed.
 ///
 /// The options tune the outbound socket, so the connection continues. A
@@ -2046,7 +2067,9 @@ fn interleave_address_families(addresses: &[SocketAddr]) -> Vec<SocketAddr> {
 /// failing option does not demote a different option that fails later.
 static TCP_MAXSEG_WARNED: AtomicBool = AtomicBool::new(false);
 static TCP_NODELAY_WARNED: AtomicBool = AtomicBool::new(false);
+static TCP_KEEPCNT_WARNED: AtomicBool = AtomicBool::new(false);
 static TCP_KEEPALIVE_WARNED: AtomicBool = AtomicBool::new(false);
+static TCP_USER_TIMEOUT_WARNED: AtomicBool = AtomicBool::new(false);
 
 fn warn_destination_option_once(warned: &AtomicBool, error: &io::Error, option: &'static str) {
     if warned.swap(true, Ordering::Relaxed) {
@@ -2078,12 +2101,19 @@ async fn connect_target_socket(address: SocketAddr) -> io::Result<TcpStream> {
     if let Err(error) = stream.set_nodelay(true) {
         warn_destination_option_once(&TCP_NODELAY_WARNED, &error, "TCP_NODELAY");
     }
+    if let Err(error) = beam_sys::set_tcp_keepcnt(stream.as_raw_fd(), TARGET_TCP_KEEPALIVE_COUNT) {
+        warn_destination_option_once(&TCP_KEEPCNT_WARNED, &error, "TCP_KEEPCNT");
+    }
     if let Err(error) = beam_sys::set_tcp_keepalive(
         stream.as_raw_fd(),
-        Duration::from_secs(60),
-        Duration::from_secs(15),
+        TARGET_TCP_KEEPALIVE_IDLE,
+        TARGET_TCP_KEEPALIVE_INTERVAL,
     ) {
         warn_destination_option_once(&TCP_KEEPALIVE_WARNED, &error, "TCP keepalive");
+    }
+    if let Err(error) = beam_sys::set_tcp_user_timeout(stream.as_raw_fd(), TARGET_TCP_USER_TIMEOUT)
+    {
+        warn_destination_option_once(&TCP_USER_TIMEOUT_WARNED, &error, "TCP_USER_TIMEOUT");
     }
     Ok(stream)
 }

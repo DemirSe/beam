@@ -705,12 +705,7 @@ async fn async_main(
         let tls_config = Arc::clone(&tls_config);
 
         tokio::spawn(async move {
-            if let Err(error) = stream.set_nodelay(true) {
-                warn_socket_option_once(&TCP_NODELAY_WARNED, &error, "TCP_NODELAY", peer);
-            }
-            // Leave client-facing TCP keepalive to the client so mobile
-            // devices are not woken every 60 s during Doze. Dead connections
-            // are still bounded by `handshake_timeout_ms` and `idle_timeout_ms`.
+            configure_accepted_socket(&stream, peer);
 
             match handle_connection_admitted(stream, tls_config, Some(preauth_permit)).await {
                 Ok(outcome) => tracing::debug!(%peer, ?outcome, "connection finished"),
@@ -983,6 +978,15 @@ fn record_accept_failure(metrics: &beam_core::metrics::Metrics, failure: beam_sy
     metrics.record_accept_error(failure == beam_sys::AcceptError::ResourceShortage);
 }
 
+/// Maximum time unacknowledged data may sit in an accepted client socket's
+/// send buffer before the kernel aborts the connection.
+///
+/// Unlike `SO_KEEPALIVE`, `TCP_USER_TIMEOUT` sends zero probes on idle sockets
+/// (preserving mobile Doze battery) while reclaiming half-open transfers after
+/// a Wi-Fi/cellular handover in 45 s instead of waiting for `idle_timeout_ms`
+/// or Linux's ~15-minute retransmission backoff.
+const CLIENT_TCP_USER_TIMEOUT: Duration = Duration::from_secs(45);
+
 /// Warns once per process about a socket option that could not be applied.
 ///
 /// The option is tuning, not correctness, so the connection continues. Warning
@@ -990,6 +994,21 @@ fn record_accept_failure(metrics: &beam_core::metrics::Metrics, failure: beam_sy
 /// rejects the option for all of them. Each option has its own flag, so one
 /// failing option does not demote a different option that fails later.
 static TCP_NODELAY_WARNED: AtomicBool = AtomicBool::new(false);
+static TCP_USER_TIMEOUT_WARNED: AtomicBool = AtomicBool::new(false);
+
+fn configure_accepted_socket(stream: &tokio::net::TcpStream, peer: SocketAddr) {
+    if let Err(error) = stream.set_nodelay(true) {
+        warn_socket_option_once(&TCP_NODELAY_WARNED, &error, "TCP_NODELAY", peer);
+    }
+    // Leave client-facing TCP keepalive to the client so mobile devices are
+    // not woken every 60 s during Doze. Apply `TCP_USER_TIMEOUT` instead: it
+    // only fires when unacknowledged bytes are in flight, reclaiming dead
+    // transfers promptly without waking idle clients.
+    if let Err(error) = beam_sys::set_tcp_user_timeout(stream.as_raw_fd(), CLIENT_TCP_USER_TIMEOUT)
+    {
+        warn_socket_option_once(&TCP_USER_TIMEOUT_WARNED, &error, "TCP_USER_TIMEOUT", peer);
+    }
+}
 
 fn warn_socket_option_once(
     warned: &AtomicBool,
@@ -1982,5 +2001,34 @@ mod tests {
     fn resolve_page_size_distinguishes_sysconf_from_fallback() {
         assert_eq!(resolve_page_size(Some(65_536)), (65_536, "sysconf"));
         assert_eq!(resolve_page_size(None), (DEFAULT_PAGE_SIZE, "fallback"));
+    }
+
+    #[tokio::test]
+    async fn accepted_socket_sets_nodelay_and_user_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let client_fut = tokio::net::TcpStream::connect(addr);
+        let (accept_res, connect_res) = tokio::join!(listener.accept(), client_fut);
+        let (server_stream, peer) = accept_res.expect("accept");
+        let _client_stream = connect_res.expect("connect");
+
+        configure_accepted_socket(&server_stream, peer);
+
+        assert!(
+            server_stream.nodelay().expect("read TCP_NODELAY"),
+            "accepted client socket must enable TCP_NODELAY"
+        );
+        assert_eq!(
+            beam_sys::get_tcp_user_timeout(server_stream.as_raw_fd())
+                .expect("read TCP_USER_TIMEOUT"),
+            CLIENT_TCP_USER_TIMEOUT,
+            "accepted client socket must bound unacked writes with TCP_USER_TIMEOUT"
+        );
+        assert!(
+            !beam_sys::get_tcp_keepalive(server_stream.as_raw_fd()).expect("read SO_KEEPALIVE"),
+            "accepted client socket must leave SO_KEEPALIVE disabled for mobile Doze"
+        );
     }
 }

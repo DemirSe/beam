@@ -78,6 +78,22 @@ pub fn set_tcp_keepcnt(fd: RawFd, count: u32) -> io::Result<()> {
     setsockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, count)
 }
 
+/// Returns whether `SO_KEEPALIVE` is currently enabled on `fd`.
+pub fn get_tcp_keepalive(fd: RawFd) -> io::Result<bool> {
+    Ok(getsockopt_int(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE)? != 0)
+}
+
+/// Returns the current `TCP_KEEPCNT` value for `fd`.
+pub fn get_tcp_keepcnt(fd: RawFd) -> io::Result<u32> {
+    let value = getsockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT)?;
+    u32::try_from(value).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "kernel returned a negative TCP keepalive count",
+        )
+    })
+}
+
 /// Sets `TCP_USER_TIMEOUT` on `fd`.
 ///
 /// The timeout is expressed in milliseconds as a positive `c_int`. Zero
@@ -86,6 +102,19 @@ pub fn set_tcp_keepcnt(fd: RawFd, count: u32) -> io::Result<()> {
 pub fn set_tcp_user_timeout(fd: RawFd, timeout: Duration) -> io::Result<()> {
     let millis = duration_millis(timeout, "TCP user timeout")?;
     setsockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, millis)
+}
+
+/// Returns the current `TCP_USER_TIMEOUT` value for `fd`.
+pub fn get_tcp_user_timeout(fd: RawFd) -> io::Result<Duration> {
+    let value = getsockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT)?;
+    u64::try_from(value)
+        .map(Duration::from_millis)
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "kernel returned a negative TCP user timeout",
+            )
+        })
 }
 
 /// Sets the TCP maximum segment size for `fd`.
@@ -239,9 +268,9 @@ fn setsockopt_int(
 #[cfg(test)]
 mod tests {
     use super::{
-        AcceptError, get_ipv6_v6only, get_tcp_maxseg, getsockopt_int, set_reuse_addr,
-        set_tcp_keepalive, set_tcp_keepcnt, set_tcp_maxseg, set_tcp_nodelay, set_tcp_user_timeout,
-        set_udp_recv_buffer,
+        AcceptError, get_ipv6_v6only, get_tcp_keepcnt, get_tcp_maxseg, get_tcp_user_timeout,
+        getsockopt_int, set_reuse_addr, set_tcp_keepalive, set_tcp_keepcnt, set_tcp_maxseg,
+        set_tcp_nodelay, set_tcp_user_timeout, set_udp_recv_buffer,
     };
     use std::io;
     use std::net::{TcpListener, TcpStream, UdpSocket};
@@ -484,13 +513,12 @@ mod tests {
         let (client, _server) = loopback_pair();
 
         set_tcp_user_timeout(client.as_raw_fd(), Duration::from_secs(30)).unwrap();
-        let observed = getsockopt_int(
-            client.as_raw_fd(),
-            libc::IPPROTO_TCP,
-            libc::TCP_USER_TIMEOUT,
-        )
-        .unwrap();
-        assert_eq!(observed, 30_000);
+        assert_eq!(
+            get_tcp_user_timeout(client.as_raw_fd()).unwrap(),
+            Duration::from_secs(30)
+        );
+        set_tcp_keepcnt(client.as_raw_fd(), 4).unwrap();
+        assert_eq!(get_tcp_keepcnt(client.as_raw_fd()).unwrap(), 4);
 
         let zero_err = set_tcp_user_timeout(client.as_raw_fd(), Duration::ZERO).unwrap_err();
         assert_eq!(zero_err.kind(), io::ErrorKind::InvalidInput);

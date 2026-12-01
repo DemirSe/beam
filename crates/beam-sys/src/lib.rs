@@ -47,8 +47,9 @@ pub use netlink::NetlinkRouteWatcher;
 pub use poll::{PollEvents, PollFd, poll};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use socket::{
-    AcceptError, get_ipv6_v6only, get_tcp_maxseg, set_reuse_addr, set_tcp_keepalive,
-    set_tcp_keepcnt, set_tcp_maxseg, set_tcp_nodelay, set_tcp_user_timeout, set_udp_recv_buffer,
+    AcceptError, get_ipv6_v6only, get_tcp_keepalive, get_tcp_keepcnt, get_tcp_maxseg,
+    get_tcp_user_timeout, set_reuse_addr, set_tcp_keepalive, set_tcp_keepcnt, set_tcp_maxseg,
+    set_tcp_nodelay, set_tcp_user_timeout, set_udp_recv_buffer,
 };
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use splice::{SpliceFlags, pipe, splice};

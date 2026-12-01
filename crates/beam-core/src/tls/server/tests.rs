@@ -2553,3 +2553,42 @@ async fn admitted_tls_replay_lifecycle_stays_consistent_across_outcomes() {
 
     cover_task.abort();
 }
+
+#[tokio::test]
+async fn destination_socket_sets_nodelay_keepcnt_and_user_timeout() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback destination");
+    let addr = listener.local_addr().expect("destination addr");
+    let accept_task = tokio::spawn(async move { listener.accept().await });
+
+    let stream = connect_target_socket(addr)
+        .await
+        .expect("connect destination");
+    let _accepted = accept_task.await.expect("accept join").expect("accept");
+
+    assert!(
+        stream.nodelay().expect("read TCP_NODELAY"),
+        "destination socket must enable TCP_NODELAY"
+    );
+    assert!(
+        beam_sys::get_tcp_keepalive(stream.as_raw_fd()).expect("read SO_KEEPALIVE"),
+        "destination socket must enable SO_KEEPALIVE"
+    );
+    assert_eq!(
+        beam_sys::get_tcp_keepcnt(stream.as_raw_fd()).expect("read TCP_KEEPCNT"),
+        TARGET_TCP_KEEPALIVE_COUNT,
+        "destination socket must bound keepalive probe count"
+    );
+    assert_eq!(
+        beam_sys::get_tcp_user_timeout(stream.as_raw_fd()).expect("read TCP_USER_TIMEOUT"),
+        TARGET_TCP_USER_TIMEOUT,
+        "destination socket must bound unacked writes with TCP_USER_TIMEOUT"
+    );
+    assert!(
+        TARGET_TCP_USER_TIMEOUT
+            >= TARGET_TCP_KEEPALIVE_IDLE
+                + TARGET_TCP_KEEPALIVE_INTERVAL * (TARGET_TCP_KEEPALIVE_COUNT - 1),
+        "TCP_USER_TIMEOUT must allow multiple keepalive probes before aborting an idle socket"
+    );
+}
