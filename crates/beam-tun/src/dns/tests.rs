@@ -3352,3 +3352,322 @@ async fn local_query_advertises_no_more_than_the_local_receive_buffer() {
         "a malformed OPT is forwarded unchanged"
     );
 }
+
+#[tokio::test]
+async fn concurrent_identical_queries_coalesce_to_single_upstream_lookup() {
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const BURST: u16 = 16;
+
+    let local_dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind local dns");
+    let local_addr = local_dns.local_addr().expect("local dns addr");
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let upstream_hits_srv = Arc::clone(&upstream_hits);
+    let release = Arc::new(tokio::sync::Notify::new());
+    let release_srv = Arc::clone(&release);
+
+    let server_task = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        // Wait for the first query, hold until the test signals that all
+        // concurrent queries have been submitted, then answer any received.
+        let (len, peer) = local_dns.recv_from(&mut buf).await.expect("recv first");
+        upstream_hits_srv.fetch_add(1, Ordering::SeqCst);
+        let first_req = buf[..len].to_vec();
+        release_srv.notified().await;
+        let first_resp = build_a_response(&first_req, Ipv4Addr::new(192, 168, 1, 42), 60);
+        local_dns
+            .send_to(&first_resp, peer)
+            .await
+            .expect("send first");
+
+        // Drain any duplicate queries that should NOT have been sent.
+        while let Ok(Ok((len, peer))) =
+            timeout(Duration::from_millis(50), local_dns.recv_from(&mut buf)).await
+        {
+            upstream_hits_srv.fetch_add(1, Ordering::SeqCst);
+            let resp = build_a_response(&buf[..len], Ipv4Addr::new(192, 168, 1, 42), 60);
+            let _ = local_dns.send_to(&resp, peer).await;
+        }
+    });
+
+    let (tun_tx, mut tun_rx) = mpsc::channel(64);
+    let dummy_reality =
+        beam_core::reality::RealityClientConfig::new([1u8; 32], "aabb", "example.com")
+            .expect("reality");
+    let client_cfg = BeamClientConfig::new(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 1),
+        dummy_reality,
+        [2u8; 16],
+    );
+    let dns_cfg = DnsConfig::new(
+        DnsUpstream::PlainTcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53)),
+        Some(local_addr),
+    );
+    let interceptor = DnsInterceptor::new(client_cfg, dns_cfg, tun_tx);
+
+    let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_200);
+    let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
+    for i in 0..BURST {
+        let wire = build_query(0x4000 + i, "burst.lan", 1);
+        interceptor.handle_query(src, dst, &wire);
+    }
+
+    // Give spawned tasks a moment to send any uncoalesced queries before releasing.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    release.notify_one();
+
+    let mut seen_tx_ids = HashSet::with_capacity(usize::from(BURST));
+    for _ in 0..BURST {
+        let pkt = timeout(Duration::from_secs(2), tun_rx.recv())
+            .await
+            .expect("reply timeout")
+            .expect("reply pkt");
+        let ip = crate::packet::parse_ip(&pkt).expect("ip");
+        let udp = crate::packet::parse_udp(ip.payload).expect("udp");
+        let tx_id = u16::from_be_bytes([udp.payload[0], udp.payload[1]]);
+        let (ttl, ips) = parse_dns_response_meta(udp.payload);
+        assert_eq!(ttl, Some(60));
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42))]);
+        assert!(
+            seen_tx_ids.insert(tx_id),
+            "duplicate tx_id {tx_id:#x} received"
+        );
+    }
+    assert_eq!(seen_tx_ids.len(), usize::from(BURST));
+    server_task.await.expect("server task");
+
+    let hits = upstream_hits.load(Ordering::SeqCst);
+    eprintln!("[dns-coalesce] burst={BURST}  upstream_queries={hits}");
+    assert_eq!(
+        hits, 1,
+        "16 concurrent identical queries must coalesce into 1 upstream lookup (got {hits})"
+    );
+}
+
+#[tokio::test]
+async fn coalesced_upstream_failure_sends_servfail_to_all_waiters_and_clears_inflight() {
+    use std::collections::HashSet;
+
+    const WAITERS: u16 = 4;
+
+    // Bind a UDP socket that ignores the first wave (causing timeout), then
+    // answers the follow-up query to prove the in-flight slot was cleared.
+    let local_dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind local dns");
+    let local_addr = local_dns.local_addr().expect("local dns addr");
+    let answer_now = Arc::new(tokio::sync::Notify::new());
+    let answer_now_srv = Arc::clone(&answer_now);
+
+    let server_task = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        // Read and drop the leader query so the wave times out.
+        let _ = local_dns.recv_from(&mut buf).await;
+        answer_now_srv.notified().await;
+        // Now answer the retry query.
+        let (len, peer) = local_dns.recv_from(&mut buf).await.expect("recv retry");
+        let resp = build_a_response(&buf[..len], Ipv4Addr::new(192, 168, 1, 77), 30);
+        local_dns.send_to(&resp, peer).await.expect("send retry");
+    });
+
+    let (tun_tx, mut tun_rx) = mpsc::channel(32);
+    let dummy_reality =
+        beam_core::reality::RealityClientConfig::new([1u8; 32], "aabb", "example.com")
+            .expect("reality");
+    let client_cfg = BeamClientConfig::new(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 1),
+        dummy_reality,
+        [2u8; 16],
+    );
+    let mut dns_cfg = DnsConfig::new(
+        DnsUpstream::PlainTcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53)),
+        Some(local_addr),
+    );
+    dns_cfg.query_timeout = Duration::from_millis(80);
+    let interceptor = DnsInterceptor::new(client_cfg, dns_cfg, tun_tx);
+
+    let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_201);
+    let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
+    for i in 0..WAITERS {
+        let wire = build_query(0x5000 + i, "timeout-wave.lan", 1);
+        interceptor.handle_query(src, dst, &wire);
+    }
+
+    let mut seen = HashSet::new();
+    for _ in 0..WAITERS {
+        let pkt = timeout(Duration::from_secs(2), tun_rx.recv())
+            .await
+            .expect("servfail timeout")
+            .expect("servfail pkt");
+        let ip = crate::packet::parse_ip(&pkt).expect("ip");
+        let udp = crate::packet::parse_udp(ip.payload).expect("udp");
+        let tx_id = u16::from_be_bytes([udp.payload[0], udp.payload[1]]);
+        let rcode = udp.payload[3] & 0x0f;
+        assert_eq!(rcode, 2, "failed coalesced wave must return SERVFAIL");
+        seen.insert(tx_id);
+    }
+    assert_eq!(seen.len(), usize::from(WAITERS));
+
+    // Subsequent query must succeed (not stuck on a stale in-flight entry).
+    answer_now.notify_one();
+    let retry = build_query(0x5099, "timeout-wave.lan", 1);
+    interceptor.handle_query(src, dst, &retry);
+    let ok_pkt = timeout(Duration::from_secs(2), tun_rx.recv())
+        .await
+        .expect("retry timeout")
+        .expect("retry pkt");
+    let ip = crate::packet::parse_ip(&ok_pkt).expect("ip");
+    let udp = crate::packet::parse_udp(ip.payload).expect("udp");
+    assert_eq!(u16::from_be_bytes([udp.payload[0], udp.payload[1]]), 0x5099);
+    let (_, ips) = parse_dns_response_meta(udp.payload);
+    assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 77))]);
+    server_task.await.expect("server task");
+}
+
+#[tokio::test]
+async fn mixed_edns0_and_classic_udp_queries_do_not_cross_contaminate_tc() {
+    let local_dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind local dns");
+    let local_addr = local_dns.local_addr().expect("local dns addr");
+
+    // Upstream returns TC=1 to classic no-EDNS0 queries and a full A answer
+    // to EDNS0 queries, holding the first reply briefly so both overlap.
+    let server_task = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        let mut pending = Vec::new();
+        for _ in 0..2 {
+            let (len, peer) = local_dns.recv_from(&mut buf).await.expect("recv query");
+            pending.push((buf[..len].to_vec(), peer));
+        }
+        for (req, peer) in pending {
+            let has_opt = query_has_edns0_opt_bounded(&req, MAX_DNS_QUERY_BYTES);
+            let resp = if has_opt {
+                let tx_id = u16::from_be_bytes([req[0], req[1]]);
+                let base = build_query(tx_id, "mixed-edns.lan", 1);
+                build_a_response(&base, Ipv4Addr::new(192, 168, 1, 88), 60)
+            } else {
+                build_truncated_response_with_rcode(&req, 0, MAX_DNS_QUERY_BYTES)
+                    .expect("tc response")
+            };
+            local_dns.send_to(&resp, peer).await.expect("send reply");
+        }
+    });
+
+    let (tun_tx, mut tun_rx) = mpsc::channel(16);
+    let dummy_reality =
+        beam_core::reality::RealityClientConfig::new([1u8; 32], "aabb", "example.com")
+            .expect("reality");
+    let client_cfg = BeamClientConfig::new(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 1),
+        dummy_reality,
+        [2u8; 16],
+    );
+    let dns_cfg = DnsConfig::new(
+        DnsUpstream::PlainTcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53)),
+        Some(local_addr),
+    );
+    let interceptor = DnsInterceptor::new(client_cfg, dns_cfg, tun_tx);
+
+    let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_202);
+    let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
+
+    // Classic 512 B query (no OPT) first, followed immediately by EDNS0 1232 B query.
+    let classic = build_query(0x6101, "mixed-edns.lan", 1);
+    let mut edns = build_query(0x6102, "mixed-edns.lan", 1);
+    edns[10..12].copy_from_slice(&1u16.to_be_bytes());
+    edns.extend_from_slice(&EDNS0_OPT_RR);
+
+    interceptor.handle_query(src, dst, &classic);
+    interceptor.handle_query(src, dst, &edns);
+
+    let mut got_classic = false;
+    let mut got_edns = false;
+    for _ in 0..2 {
+        let pkt = timeout(Duration::from_secs(2), tun_rx.recv())
+            .await
+            .expect("reply timeout")
+            .expect("reply pkt");
+        let ip = crate::packet::parse_ip(&pkt).expect("ip");
+        let udp = crate::packet::parse_udp(ip.payload).expect("udp");
+        let tx_id = u16::from_be_bytes([udp.payload[0], udp.payload[1]]);
+        let tc = (udp.payload[2] & 0x02) != 0;
+        if tx_id == 0x6101 {
+            assert!(tc, "classic query must preserve its TC=1 response");
+            got_classic = true;
+        } else if tx_id == 0x6102 {
+            assert!(!tc, "EDNS0 follower must not receive classic leader's TC=1");
+            let (_, ips) = parse_dns_response_meta(udp.payload);
+            assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 88))]);
+            got_edns = true;
+        } else {
+            panic!("unexpected tx_id {tx_id:#x}");
+        }
+    }
+    assert!(got_classic && got_edns);
+    server_task.await.expect("server task");
+}
+
+#[tokio::test]
+async fn network_change_cancels_coalesced_followers_without_reply() {
+    let local_dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind local dns");
+    let local_addr = local_dns.local_addr().expect("local dns addr");
+
+    // Upstream never replies, keeping leader + followers suspended until handover.
+    let (tun_tx, mut tun_rx) = mpsc::channel(16);
+    let dummy_reality =
+        beam_core::reality::RealityClientConfig::new([1u8; 32], "aabb", "example.com")
+            .expect("reality");
+    let client_cfg = BeamClientConfig::new(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 1),
+        dummy_reality,
+        [2u8; 16],
+    );
+    let dns_cfg = DnsConfig::new(
+        DnsUpstream::PlainTcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53)),
+        Some(local_addr),
+    );
+    let interceptor = DnsInterceptor::new(client_cfg, dns_cfg, tun_tx);
+
+    let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_203);
+    let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
+    for i in 0..4u16 {
+        let wire = build_query(0x6200 + i, "handover-coalesce.lan", 1);
+        interceptor.handle_query(src, dst, &wire);
+    }
+
+    // Wait until the leader query reaches the upstream socket, then trigger handover.
+    let mut buf = [0u8; 512];
+    timeout(Duration::from_secs(1), local_dns.recv_from(&mut buf))
+        .await
+        .expect("leader recv timeout")
+        .expect("leader recv");
+
+    interceptor.on_network_change();
+    // Wait briefly: all 4 inflight permits must be released and zero replies emitted.
+    let mut released = false;
+    for _ in 0..50 {
+        if interceptor.inflight.available_permits() == MAX_INFLIGHT_DNS_QUERIES {
+            released = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        released,
+        "on_network_change must release leader and follower inflight permits"
+    );
+    assert!(
+        tun_rx.try_recv().is_err(),
+        "handover-cancelled coalesced queries must not emit stale replies"
+    );
+    assert!(
+        interceptor.in_flight.lock().expect("lock").is_empty(),
+        "in_flight map must be empty after handover"
+    );
+}

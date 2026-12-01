@@ -1636,6 +1636,71 @@ impl DnsReplySink {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct InFlightKey {
+    qname: String,
+    qtype: u16,
+    qclass: u16,
+    dnssec_ok: bool,
+    use_local: bool,
+    is_tcp: bool,
+    /// Effective UDP response ceiling (`0` for TCP), so a 512 B no-EDNS0
+    /// leader's `TC=1` reply is never broadcast to an EDNS0 follower.
+    udp_payload_limit: u16,
+    net_gen: u64,
+}
+
+#[derive(Clone)]
+enum CoalescedReply {
+    /// Validated upstream DNS response; followers patch their own `tx_id`.
+    Answer(Arc<[u8]>),
+    /// Upstream failed or mismatched; followers emit their own SERVFAIL.
+    Servfail,
+}
+
+type InFlightMap = HashMap<InFlightKey, watch::Receiver<Option<CoalescedReply>>>;
+
+/// Removes an in-flight DNS coalescing entry on completion, cancellation, or panic.
+struct InFlightGuard {
+    map: Arc<Mutex<InFlightMap>>,
+    key: Option<InFlightKey>,
+}
+
+impl InFlightGuard {
+    fn remove_now(&mut self) {
+        if let Some(key) = self.key.take() {
+            match self.map.lock() {
+                Ok(mut map) => {
+                    map.remove(&key);
+                }
+                Err(_) => log_pool_poisoned("dns_in_flight"),
+            }
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.remove_now();
+    }
+}
+
+async fn wait_coalesced_reply(
+    rx: &mut watch::Receiver<Option<CoalescedReply>>,
+) -> Option<CoalescedReply> {
+    if let Some(reply) = rx.borrow().clone() {
+        return Some(reply);
+    }
+    loop {
+        if rx.changed().await.is_err() {
+            return rx.borrow().clone();
+        }
+        if let Some(reply) = rx.borrow().clone() {
+            return Some(reply);
+        }
+    }
+}
+
 /// Non-blocking DNS interceptor embedded in `beam-tun`'s engine loop.
 pub struct DnsInterceptor {
     // `Arc`-shared so a cache miss clones two pointers instead of copying up
@@ -1652,6 +1717,7 @@ pub struct DnsInterceptor {
     tcp_pool: Arc<TcpDnsPool>,
     udp_mux_pool: Arc<UdpDnsMuxPool>,
     cache: Arc<Mutex<DnsCache>>,
+    in_flight: Arc<Mutex<InFlightMap>>,
     inflight: Arc<Semaphore>,
     /// Bounds concurrent `on_bypass_ips` route installs shared by the
     /// cache-miss path and cache-hit re-fires (each may fork `ip`).
@@ -1749,6 +1815,7 @@ impl DnsInterceptor {
             tcp_pool: Arc::new(TcpDnsPool::default()),
             udp_mux_pool: Arc::new(UdpDnsMuxPool::new()),
             cache,
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
             inflight: Arc::new(Semaphore::new(MAX_INFLIGHT_DNS_QUERIES)),
             bypass_permits: Arc::new(Semaphore::new(MAX_BYPASS_REFIRE_INFLIGHT)),
             bypass_refire_limit: Arc::new(RateLimiter::new(
@@ -1782,6 +1849,10 @@ impl DnsInterceptor {
         match self.cache.lock() {
             Ok(mut cache) => cache.clear_local(),
             Err(_) => log_pool_poisoned("dns_cache"),
+        }
+        match self.in_flight.lock() {
+            Ok(mut map) => map.clear(),
+            Err(_) => log_pool_poisoned("dns_in_flight"),
         }
         self.doh_pool.clear();
         self.tcp_pool.clear();
@@ -2060,6 +2131,91 @@ impl DnsInterceptor {
         self.counters.misses.incr();
 
         let wire_owned = wire.to_vec();
+        let is_tcp = matches!(&target, DnsReplySink::Tcp(_));
+        let udp_payload_limit = if is_tcp {
+            0
+        } else {
+            u16::try_from(udp_dns_response_limit(wire)).unwrap_or(u16::MAX)
+        };
+        let in_flight_key = InFlightKey {
+            qname: query.qname.clone(),
+            qtype: query.qtype,
+            qclass: query.qclass,
+            dnssec_ok: query.dnssec_ok,
+            use_local,
+            is_tcp,
+            udp_payload_limit,
+            net_gen: start_gen,
+        };
+        let leader_notify = if wire.len() > MAX_DNS_QUERY_BYTES {
+            None
+        } else {
+            match self.in_flight.lock() {
+                Ok(mut map) => {
+                    if let Some(mut follower_rx) = map.get(&in_flight_key).cloned() {
+                        drop(map);
+                        let counters = Arc::clone(&self.counters);
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let outcome = tokio::select! {
+                                biased;
+                                _ = net_gen_rx.changed() => return,
+                                outcome = wait_coalesced_reply(&mut follower_rx) => outcome,
+                            };
+                            if *net_gen_rx.borrow() != start_gen {
+                                return;
+                            }
+                            match outcome {
+                                Some(CoalescedReply::Answer(shared_wire)) => {
+                                    let fits_udp =
+                                        shared_wire.len() <= udp_dns_response_limit(&wire_owned);
+                                    target.send(
+                                        &wire_owned,
+                                        &shared_wire,
+                                        PayloadPatch {
+                                            tx_id: Some(query.tx_id),
+                                            ttl_fields: &[],
+                                            elapsed_secs: 0,
+                                        },
+                                        !fits_udp,
+                                        &counters,
+                                    );
+                                }
+                                Some(CoalescedReply::Servfail) | None => {
+                                    if let Some(sf) = build_servfail_response_bounded(
+                                        &wire_owned,
+                                        max_query_bytes,
+                                    ) {
+                                        target.send(
+                                            &wire_owned,
+                                            &sf,
+                                            PayloadPatch::default(),
+                                            false,
+                                            &counters,
+                                        );
+                                    }
+                                }
+                            }
+                        });
+                        return;
+                    }
+                    let (tx, rx) = watch::channel(None);
+                    map.insert(in_flight_key.clone(), rx);
+                    Some((
+                        tx,
+                        InFlightGuard {
+                            map: Arc::clone(&self.in_flight),
+                            key: Some(in_flight_key),
+                        },
+                    ))
+                }
+                Err(_) => {
+                    log_pool_poisoned("dns_in_flight");
+                    None
+                }
+            }
+        };
+
         // Two `Arc` clones: no `String` or `BeamClientConfig` copies per miss.
         let client_cfg = Arc::clone(&self.client_config);
         let dns_cfg = Arc::clone(&self.dns_config);
@@ -2081,6 +2237,7 @@ impl DnsInterceptor {
 
         tokio::spawn(async move {
             let _permit = permit;
+            let mut leader_notify = leader_notify;
             let result = tokio::select! {
                 biased;
                 // A network change cancels the in-flight query immediately.
@@ -2145,6 +2302,10 @@ impl DnsInterceptor {
                                 suppressed,
                                 "DNS response rejected; replying with SERVFAIL"
                             );
+                        }
+                        if let Some((tx, mut guard)) = leader_notify.take() {
+                            guard.remove_now();
+                            let _ = tx.send(Some(CoalescedReply::Servfail));
                         }
                         if let Some(resp) =
                             build_servfail_response_bounded(&wire_owned, max_query_bytes)
@@ -2213,17 +2374,22 @@ impl DnsInterceptor {
                     if *net_gen_rx.borrow() != start_gen {
                         return;
                     }
+                    let shared_wire: Arc<[u8]> = Arc::from(resp.as_slice());
                     if let Some(ttl) = maybe_ttl {
                         match cache.lock() {
                             Ok(mut guard) => guard.insert(
                                 &query,
-                                Arc::from(resp.as_slice()),
+                                Arc::clone(&shared_wire),
                                 ttl,
                                 use_local,
                                 Instant::now(),
                             ),
                             Err(_) => log_pool_poisoned("dns_cache"),
                         }
+                    }
+                    if let Some((tx, mut guard)) = leader_notify.take() {
+                        guard.remove_now();
+                        let _ = tx.send(Some(CoalescedReply::Answer(shared_wire)));
                     }
                     Some(resp)
                 }
@@ -2272,6 +2438,10 @@ impl DnsInterceptor {
                 }
             };
 
+            if let Some((tx, mut guard)) = leader_notify.take() {
+                guard.remove_now();
+                let _ = tx.send(Some(CoalescedReply::Servfail));
+            }
             if let Some(resp) = reply_wire {
                 target.send(&wire_owned, &resp, PayloadPatch::default(), true, &counters);
             }
