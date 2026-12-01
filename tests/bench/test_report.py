@@ -617,9 +617,7 @@ class DnsMeasurementTests(unittest.TestCase):
             def close(self):
                 pass
 
-        args = argparse.Namespace(
-            dns_server="10.10.2.2", dns_port=53, dns_count=3, timeout=1
-        )
+        args = argparse.Namespace(dns_server="10.10.2.2", dns_count=3, timeout=1)
         with mock.patch("socket.socket", FakeSocket):
             outcome, _ = measure.run_dns(args)
         self.assertEqual(outcome["status"], "fail")
