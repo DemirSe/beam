@@ -265,7 +265,7 @@ for at most the configured handshake budget, not a multiple of it.
 ### 8. [RESOLVED] Replay cache completion and timestamp window — MEDIUM security/DoS
 
 `crates/beam-core/src/tls/server.rs:704-728`, `1036`;
-`crates/beam/src/main.rs:440`
+`crates/beam/src/main.rs`
 
 The concurrent-copy permit pressure is bounded: `647623b` adds a maximum of
 four in-flight reservations per exact replay id and releases them on handshake

@@ -23,7 +23,7 @@ A documentation review found the same three defects described in four files:
 this register, `AUDIT.md`, `STRESS-FINDINGS.md`, and `STATE-MACHINES.md`. All
 three are closed in this tree. The evidence is below.
 
-- **Replay cache.** `crates/beam/src/main.rs:29-51` bounds the capacity to
+- **Replay cache.** `crates/beam/src/main.rs` bounds the capacity to
   4 096 to 131 072 entries. The server exports `replay_cache_full` and
   `replay_cache_entries`. The regression test is
   `failed_replay_insert_keeps_the_in_flight_bound`.
@@ -33,7 +33,7 @@ three are closed in this tree. The evidence is below.
 - **Legacy/packetaddr UDP.** The code no longer uses a fixed 64-stream pool.
   The limit comes
   from `beam::legacy_udp_stream_limit`, which config sets
-  (`crates/beam/src/main.rs:193`).
+  (`crates/beam/src/main.rs`).
 
 This check added no open item, because no unresolved defect remained.
 

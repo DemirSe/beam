@@ -108,9 +108,9 @@ Supporting stateful mechanisms (not separate lifecycle machines):
 |S6|`RecordRead`|`tls/stream.rs`|header/body fill and readiness|
 |S7|`FrameDecoder`|`udp/legacy.rs`|need-header/need-payload/has-frame cursor|
 |S8|`DestinationTable`|`udp/legacy.rs`|admit/new/reject set|
-|S9|`SlotGuard` / `ReplyQueueBudget`|`xudp/session.rs:106-127,652-720`|counted permits with RAII release|
+|S9|`SlotGuard` / `ReplyQueueBudget`|`xudp/session.rs`|counted permits with RAII release|
 |S10|`RelayStopGuard`|`tls/server.rs`|armed/disarmed sibling-stop guard|
-|S11|`IpPermit`|`admission.rs:92-108`|held/released per-IP + global permit|
+|S11|`IpPermit`|`admission.rs`|held/released per-IP + global permit|
 
 ## Top-level connection lifecycle
 
@@ -140,7 +140,7 @@ stateDiagram-v2
     Dropped --> [*]
 ```
 
-Key ordering (`tls/server.rs:805-862`): read ClientHello → parse → REALITY
+Key ordering (`tls/server.rs`): read ClientHello → parse → REALITY
 authenticate → replay reserve → authenticated permit → *then* drop pre-auth →
 TLS handshake → replay insert (first wins) → VLESS read → UUID/flow checks →
 command dispatch. Reservation rejection forwards the original wire bytes to the
@@ -218,7 +218,7 @@ the commit recorded by the packaging step. A `-dirty` or `unknown` stamp is not
 a reproducible build identity.
 
 **Observability.** `runtime counters` / `runtime pressure counters`
-(`main.rs:203-283`); no phase field.
+(`main.rs`); no phase field.
 
 **Tests.** `tests/stress/loopback.py` exercises SIGTERM, the drain deadline,
 exit status, and socket closure under a full pre-auth pool. No unit test covers
@@ -344,7 +344,7 @@ first-wins for copies admitted before the first completion.
 **Capacity math.** Fail-closed cache, maximum clamp 131,072 entries with
 301 s typical retention ≈ 435 distinct authenticated handshakes/s;
 601 s worst-case retention ≈ 218/s; the 4,096 minimum is ≈ 13.6/s. Deliberate
-policy, easy to miss when tuning `max_connections` (`main.rs:29-31`,
+policy, easy to miss when tuning `max_connections` (`main.rs`,
 `tls/server.rs` replay constants).
 
 **Clock policy.** Expiry is a monotonic `Instant` computed from the wall-clock
@@ -402,7 +402,7 @@ Closed. The two raw directions are independent; `closed` means rustls reported
 a clean `close_notify`.
 
 - `switch_read_to_raw` / `switch_write_to_raw` are one-way setters
-  (`tls/stream.rs:188-199`); the caller must drain plaintext first
+  (`tls/stream.rs`); the caller must drain plaintext first
   (`take_plaintext`, `201-215`).
 - `poll_shutdown_inner` (`504`) sends `close_notify` only when `!write_raw`, then
   flushes and shuts the socket.
@@ -533,7 +533,7 @@ One enum, one transition function, one illegal-transition error, direct tests.
 
 ### 12. Vision Direct handoff (P1)
 
-**Fields** (`vision/stream.rs:56-83`): `first_read_block`, `write_direct`,
+**Fields** (`vision/stream.rs`): `first_read_block`, `write_direct`,
 `pending_direct_switch`, `direct_publish_pending` (4 booleans); `read_buf`,
 `read_out`, `direct_plaintext`, `write_queue`, `write_carry` (5 buffers);
 `write_direct_tx`, `read_handoff_tx` (2 watches).
@@ -570,7 +570,7 @@ combined watch were removed because the relay did not use them.
 
 **States per direction.** Open → Filling → Draining → ReadDone →
 ShutdownSent → Done, where `is_done() = read_done && in_pipe == 0 &&
-shutdown_sent` (`relay/splice_copy.rs:272-274`); `maybe_shutdown` sends
+shutdown_sent` (`relay/splice_copy.rs`); `maybe_shutdown` sends
 `shutdown(SHUT_WR)` exactly once (`826-832`). `read_ready`, `batch_enabled`,
 `rate_at`, `rate_bytes` drive the poll mask and adaptive batching.
 `RelayActivity` is Running → Stopped; `stop_fd` wakes blocked pollers, and
@@ -683,8 +683,8 @@ close helper — claim → stop → fence enqueue → join ≤100 ms → End →
 (`651-680`).
 
 **Effective active cap.** `min(config.max_sessions,
-max(global_limit / 2, 1))` (`xudp/session.rs:350-351`,
-`xudp/server.rs:1224-1226`).
+max(global_limit / 2, 1))` (`xudp/session.rs`,
+`xudp/server.rs`).
 Retained sockets are separate capacity that still counts toward `total` and the
 global permit; read `max_sessions` as a per-mux total bound.
 
@@ -716,7 +716,7 @@ A reply task removes only its own entry, with the error End ordered under the
 table lock. The closed flag and enqueue gate stop reply work during teardown.
 
 **Observability.** Admitted/closed/retained counters
-(`metrics.rs:157-219`); `XudpStats` active/retained/live tables/handlers; a
+(`metrics.rs`); `XudpStats` active/retained/live tables/handlers; a
 pressure log with the full snapshot. No per-phase gauge.
 
 **Tests.** `new_keep_end_round_trip` (2682),
@@ -934,7 +934,7 @@ The TCP relay idle timeout keeps its configured 300 s.
 **States.** Read → TOML (`deny_unknown_fields`) → semantic validation →
 `Config` → derived `TlsServerConfig`/`XudpConfig`/`LegacyUdpConfig` → `--check`
 or bind. `validate_fd_budget` is a separate caller-gated step; startup and
-`--check` both reach `build_tls_config` (`main.rs:123-130,132-180`), but the fd
+`--check` both reach `build_tls_config` (`main.rs`), but the fd
 check is only at startup (`102-105`).
 
 **Notable derived values.** XUDP `session_idle_timeout` is clamped to 60 s;
@@ -1082,17 +1082,17 @@ tree; the status column names the test or symbol that enforces it.
 
 D8 sub-items, all verified, with the status of each fix:
 
-- **a.** `xudp_send_dropped` is recorded (`metrics.rs:142-144`) but absent from
-  `pressure_counters` (`main.rs:412-425`) and the `runtime counters` line
-  (`main.rs:241-280`). A send-drop spike is invisible at any log level.
+- **a.** `xudp_send_dropped` is recorded (`metrics.rs`) but absent from
+  `pressure_counters` (`main.rs`) and the `runtime counters` line
+  (`main.rs`). A send-drop spike is invisible at any log level.
   **Fixed:** `pressure_counters` is a 9-tuple, the pressure `warn!` logs
   `xudp_send_dropped` as a delta, and the info line carries the snapshot field
   (`pressure_counters_maps_every_field_and_emits_distinct_warning_labels`).
 - **b.** An empty `Forward` prefix returns `CoverForwarded` with no cover dial
-  (`tls/server.rs:818-821`). **Fixed:** `ConnectionOutcome::ClosedBeforeHello`
+  (`tls/server.rs`). **Fixed:** `ConnectionOutcome::ClosedBeforeHello`
   (`empty_probe_reports_closed_before_hello`).
 - **c.** `RelayStopGuard`'s doc comment describes only the successful branch;
-  every branch disarms (`tls/server.rs:1822,1897,2129-2130`). **Fixed:** the
+  every branch disarms (`tls/server.rs`). **Fixed:** the
   comment now states that both directions disarm and that the sibling's armed
   guard is what stops the pair.
 - **d.** The drain loop has no counter for "classified, cover not yet acquired"
