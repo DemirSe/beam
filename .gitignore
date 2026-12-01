@@ -32,4 +32,7 @@ __pycache__/
 # Editor and backup leftovers, never product code
 *.save
 
+# Local code-graph output
+/graphify-out/
+
 /_local/
