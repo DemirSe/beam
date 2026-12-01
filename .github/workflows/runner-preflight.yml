@@ -9,9 +9,6 @@ name: runner-preflight
 #   Informational: unprivileged user namespaces, perf tracepoints, disk, image.
 
 on:
-  push:
-    paths:
-      - .github/workflows/runner-preflight.yml
   workflow_dispatch:
 
 permissions:
