@@ -1022,13 +1022,17 @@ def case_udp_realtime(args) -> int:
     reorder_pct = 100.0 * reorder / max(len(received), 1)
     p95 = nearest_rank(rtts, 95)
     warnings: list[str] = []
-    if loss_pct > 2.0:
+    # The saturating upload exists to report delivered loss in the 20 Mbit/s
+    # regime; there, loss is the measurement, not a regression. Only the
+    # low-rate realtime probe carries the tight thresholds.
+    saturating = args.case == "udp-upload-20mbit"
+    if not saturating and loss_pct > 2.0:
         warnings.append(f"loss {loss_pct:.1f}% > 2%")
-    if reorder_pct > 1.0:
+    if not saturating and reorder_pct > 1.0:
         warnings.append(f"reorder {reorder_pct:.2f}% > 1%")
     if duplicates:
         warnings.append(f"{duplicates} duplicate replies")
-    if p95 > 1000:
+    if not saturating and p95 > 1000:
         warnings.append(f"p95 {p95:.0f}ms > 1000ms")
     if len(received) == 0:
         ok = False
@@ -1055,7 +1059,7 @@ def case_udp_realtime(args) -> int:
     )
     return emit(
         args,
-        "udp-realtime-1200",
+        args.case,
         ok,
         detail,
         metrics,
@@ -2004,6 +2008,17 @@ def build_parser() -> argparse.ArgumentParser:
     item.add_argument("--size", type=int, default=512)
     item.add_argument("--pps", type=float, default=100.0)
     item.add_argument("--drain", type=float, default=2.0)
+
+    # Saturating upload: 20 000 x 1200 B at 2 000 pps offers ~19 Mbit/s for
+    # 10 s, the regime clients/TODO.md tested. The 1200 B size keeps the inner
+    # datagram under the TUN MTU so the case measures the tunnel, not fragment
+    # reassembly.
+    item = common("udp-upload-20mbit", case_udp_realtime)
+    item.add_argument("--udp", default="10.10.2.2:9999")
+    item.add_argument("--packets", type=int, default=20000)
+    item.add_argument("--size", type=int, default=1200)
+    item.add_argument("--pps", type=float, default=2000.0)
+    item.add_argument("--drain", type=float, default=5.0)
 
     item = common("udp-multidest-4", case_udp_multidest)
     item.add_argument("--udp", default="10.10.2.2:9999")

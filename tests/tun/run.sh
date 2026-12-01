@@ -1107,6 +1107,11 @@ run_protocol_suite() {
   run_case "$arm" tcp-upload-8m 150 --tcp "$tcp"
   run_case "$arm" h2-cancel-64m 90 --https "$https_h2" --http "$http"
   run_case "$arm" udp-realtime-1200 90 --udp "$udp"
+  if [ -n "${TUN_UPLOAD_PPS:-}" ]; then
+    run_case "$arm" udp-upload-20mbit 120 --udp "$udp" --pps "$TUN_UPLOAD_PPS"
+  else
+    run_case "$arm" udp-upload-20mbit 120 --udp "$udp"
+  fi
   run_case "$arm" udp-multidest-4 90 --udp "$udp" --ports 9996,9997,9998,9999
   run_case "$arm" udp-alt-source 30 --udp 10.10.2.2:9998
   # The server's UDP idle clock is 60 s, so a 70 s silence proves whether a

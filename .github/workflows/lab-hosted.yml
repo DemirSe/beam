@@ -59,6 +59,11 @@ on:
         required: false
         default: ""
         type: string
+      upload_pps:
+        description: "Optional pps for the saturating UDP upload case"
+        required: false
+        default: ""
+        type: string
       rtt_ms:
         description: "Optional RTT override"
         required: false
@@ -173,6 +178,7 @@ jobs:
           INPUT_SCENARIOS: ${{ inputs.scenarios }}
           INPUT_HTTPS_MIB: ${{ inputs.https_mib }}
           INPUT_HTTPS_PARALLEL: ${{ inputs.https_parallel }}
+          INPUT_UPLOAD_PPS: ${{ inputs.upload_pps }}
           INPUT_RTT_MS: ${{ inputs.rtt_ms }}
           INPUT_LOSS_PCT: ${{ inputs.loss_pct }}
           INPUT_REPS: ${{ inputs.reps }}
@@ -310,6 +316,7 @@ jobs:
             echo "RTT_MS=$rtt"
             echo "SERVER_CPU_QUOTA=$quota"
             echo "LOSS=$loss"
+            [ -z "$INPUT_UPLOAD_PPS" ] || echo "UPLOAD_PPS=$INPUT_UPLOAD_PPS"
             echo "REPS=$reps"
             echo "DURATION=$duration"
             echo "QUICK=$quick"
@@ -552,6 +559,7 @@ jobs:
             PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
             TUN_ALLOW_ROOT=1 TUN_OUT="$out" TUN_SERVER_BOUNDED="$bounded" \
             TUN_RTT_MS="${RTT_MS:-250}" TUN_LOSS_PCT="${LOSS:-0}" \
+            TUN_UPLOAD_PPS="${UPLOAD_PPS:-}" \
             IMAGE_OS="${ImageOS:-local}" GIT_COMMIT="$GITHUB_SHA" \
             SING_BOX="$RUNNER_TEMP/tools/sing-box" \
             XRAY_BIN="$RUNNER_TEMP/tools/xray-bin" \
