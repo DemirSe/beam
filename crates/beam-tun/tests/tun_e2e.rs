@@ -769,13 +769,22 @@ async fn tun_tcp_recovers_after_network_reset() {
 }
 
 #[tokio::test]
-#[ignore = "requires unfirewalled host IPv6 ::1 loopback; run explicitly in CI"]
 async fn tun_ipv6_tcp_and_udp_loopback_end_to_end() {
     use beam_tun::packet::{
         IP_PROTO_TCP, TCP_ACK, TCP_PSH, TCP_SYN, build_ip_tcp_packet_slices, build_ip_udp_packet,
         parse_ip, parse_tcp,
     };
     use std::net::{IpAddr, Ipv6Addr};
+
+    // A host without ::1 cannot run this test. Fail only when the environment
+    // says IPv6 must be present.
+    if std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_err() {
+        assert!(
+            std::env::var_os("BEAM_REQUIRE_IPV6_TESTS").is_none(),
+            "IPv6 loopback unavailable"
+        );
+        return;
+    }
 
     timeout(Duration::from_secs(10), async {
         let cover_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
