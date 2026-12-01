@@ -224,8 +224,8 @@ a reproducible build identity.
 exit status, and socket closure under a full pre-auth pool. No unit test covers
 this boundary. `tests/deploy/test_restart_policy.py` pins the backoff, its
 recovery bound, and the start limit that the backoff cannot fill. Those are
-unit-file contracts; a frozen-process run of the liveness path is still open
-in `TODO.md`.
+unit-file contracts; a frozen-process run of the liveness path is still
+missing.
 `tests/deploy/test_liveness_check.py` pins the restart decision: a cover fault
 does not restart a healthy process, a failed restart is reported and retried,
 the probe follows the listener and cover name of the installed config instead
@@ -1087,7 +1087,7 @@ D8 sub-items, all verified, with the status of each fix:
   (`main.rs:241-280`). A send-drop spike is invisible at any log level.
   **Fixed:** `pressure_counters` is a 9-tuple, the pressure `warn!` logs
   `xudp_send_dropped` as a delta, and the info line carries the snapshot field
-  (`pressure_counters_includes_send_drops`).
+  (`pressure_counters_maps_every_field_and_emits_distinct_warning_labels`).
 - **b.** An empty `Forward` prefix returns `CoverForwarded` with no cover dial
   (`tls/server.rs:818-821`). **Fixed:** `ConnectionOutcome::ClosedBeforeHello`
   (`empty_probe_reports_closed_before_hello`).

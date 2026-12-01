@@ -489,8 +489,10 @@ VLESS with `xtls-rprx-vision` is expected to work.
 - Accept zero GlobalID and per-frame destinations from sing-box. A nonzero
   GlobalID may reattach a retained socket only within the same mux and user;
   never use GlobalID as identity or policy.
-- XUDP datagram payloads are capped at 8192 bytes; empty or oversize
-  datagrams are dropped. Legacy UDP is capped at 8190 bytes. packetaddr uses
+- XUDP datagram payloads are capped at 8192 bytes. A frame that declares a
+  larger payload closes the mux stream; a payload above the configured
+  `max_datagram_size` closes that session with an error End. A frame without a
+  payload is not sent. Legacy UDP is capped at 8190 bytes. packetaddr uses
   the magic `sp.packet-addr.v2fly.arpa` destination and carries an inner
   address per datagram. A new packetaddr destination occupies a table slot
   after its first successful send. A 100 ms send timeout or a transient send error
@@ -778,8 +780,8 @@ platform-independent core shared with the Android `VpnService` backend.
 - Authentication material uses constant-time comparison. `unsafe` stays in
   `beam-sys`, and each block needs a `// SAFETY:` invariant. See
   [AGENTS.md](AGENTS.md#golden-rules).
-- Known gaps and test gaps are tracked in [`ISSUES.md`](docs/ISSUES.md) and
-  [`TODO.md`](docs/TODO.md). Report vulnerabilities privately per
+- Known gaps and test gaps are tracked in [`ISSUES.md`](docs/ISSUES.md).
+  Report vulnerabilities privately per
   [`SECURITY.md`](SECURITY.md); contributions follow
   [`CONTRIBUTING.md`](CONTRIBUTING.md).
 

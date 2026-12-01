@@ -28,12 +28,12 @@ three are closed in this tree. The evidence is below.
   `replay_cache_entries`. The regression test is
   `failed_replay_insert_keeps_the_in_flight_bound`.
 - **Mux teardown.** `MuxTeardown` has a `Drop` implementation
-  (`crates/beam-core/src/xudp/server.rs:586-591`). The regression test is
+  (`crates/beam-core/src/xudp/server.rs:884`). The regression test is
   `aborting_the_mux_handler_releases_sessions_and_permits`.
 - **Legacy/packetaddr UDP.** The code no longer uses a fixed 64-stream pool.
   The limit comes
   from `beam::legacy_udp_stream_limit`, which config sets
-  (`crates/beam-core/src/config/validate.rs:151-152`).
+  (`crates/beam/src/main.rs:193`).
 
 This check added no open item, because no unresolved defect remained.
 
