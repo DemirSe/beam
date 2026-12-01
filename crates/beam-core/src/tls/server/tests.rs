@@ -347,18 +347,221 @@ async fn dial_does_not_need_dns_admission_for_a_numeric_target() {
 }
 
 #[test]
-fn dial_gives_a_nonfinal_address_only_a_bounded_attempt() {
+fn interleave_address_families_alternates_preserves_preference_dedups_and_bounds() {
+    let v6_a = SocketAddr::from((Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), 443));
+    let v6_b = SocketAddr::from((Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2), 443));
+    let v6_c = SocketAddr::from((Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 3), 443));
+    let v4_a = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 443));
+    let v4_b = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 2), 443));
+
     assert_eq!(
-        dial_attempt_timeout(Duration::from_secs(5), false),
-        DIAL_ATTEMPT_TIMEOUT
+        interleave_address_families(&[v6_a, v6_b, v6_a, v6_c, v4_a, v4_b, v4_a]),
+        vec![v6_a, v4_a, v6_b, v4_b, v6_c]
     );
     assert_eq!(
-        dial_attempt_timeout(Duration::from_secs(1), false),
-        Duration::from_secs(1)
+        interleave_address_families(&[v4_a, v4_b, v6_a]),
+        vec![v4_a, v6_a, v4_b]
     );
+
+    let many: Vec<SocketAddr> = (1..=32u16)
+        .map(|port| SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+        .collect();
     assert_eq!(
-        dial_attempt_timeout(Duration::from_secs(5), true),
-        Duration::from_secs(5)
+        interleave_address_families(&many).len(),
+        MAX_DIAL_CANDIDATES
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn happy_eyeballs_fails_over_stalled_primary_within_stagger_delay() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    struct DropNotify(Arc<Notify>);
+    impl Drop for DropNotify {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+
+    let v6_stalled = SocketAddr::from((Ipv6Addr::LOCALHOST, 10001));
+    let v6_stalled_2 = SocketAddr::from((Ipv6Addr::LOCALHOST, 10002));
+    let v4_healthy = SocketAddr::from((Ipv4Addr::LOCALHOST, 10003));
+
+    let dropped = Arc::new(Notify::new());
+    let attempts = Arc::new(AtomicUsize::new(0));
+
+    let start = tokio::time::Instant::now();
+    let deadline = start + Duration::from_secs(3);
+    // Two stalled IPv6 addresses before one healthy IPv4 address: interleaving
+    // puts v4_healthy second, so it wins right after one 250 ms stagger delay
+    // instead of waiting 2000 ms+ sequentially.
+    let winner = dial_addresses_with(
+        &[v6_stalled, v6_stalled_2, v4_healthy],
+        deadline,
+        HAPPY_EYEBALLS_DELAY,
+        |addr| {
+            let attempts = Arc::clone(&attempts);
+            let dropped = Arc::clone(&dropped);
+            async move {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                if addr.is_ipv6() {
+                    let _guard = DropNotify(dropped);
+                    std::future::pending::<io::Result<SocketAddr>>().await
+                } else {
+                    Ok(addr)
+                }
+            }
+        },
+    )
+    .await
+    .expect("healthy IPv4 fallback must win");
+    let elapsed = start.elapsed();
+
+    assert_eq!(winner, v4_healthy);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        elapsed, HAPPY_EYEBALLS_DELAY,
+        "stalled primary must fail over at the exact stagger delay"
+    );
+    timeout(Duration::from_secs(1), dropped.notified())
+        .await
+        .expect("losing stalled connect attempt must be aborted and dropped");
+    eprintln!(
+        "[responsiveness] happy_eyeballs_stalled_v6_to_v4        failover={:6.2}ms (was 2000.00ms)",
+        elapsed.as_secs_f64() * 1000.0
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn happy_eyeballs_fast_failure_skips_stagger_delay() {
+    let refused = SocketAddr::from((Ipv6Addr::LOCALHOST, 10011));
+    let healthy = SocketAddr::from((Ipv4Addr::LOCALHOST, 10012));
+
+    let start = tokio::time::Instant::now();
+    let deadline = start + Duration::from_secs(3);
+    let winner = dial_addresses_with(
+        &[refused, healthy],
+        deadline,
+        Duration::from_millis(500),
+        |addr| async move {
+            if addr.is_ipv6() {
+                Err(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "fast refused",
+                ))
+            } else {
+                Ok(addr)
+            }
+        },
+    )
+    .await
+    .expect("healthy fallback must win");
+    let elapsed = start.elapsed();
+
+    assert_eq!(winner, healthy);
+    assert!(
+        elapsed < Duration::from_millis(50),
+        "fast primary failure must launch secondary immediately without waiting 500 ms (got {elapsed:?})"
+    );
+}
+
+#[tokio::test]
+async fn happy_eyeballs_healthy_primary_does_not_dial_secondary() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let primary = SocketAddr::from((Ipv6Addr::LOCALHOST, 10021));
+    let secondary = SocketAddr::from((Ipv4Addr::LOCALHOST, 10022));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+
+    let winner = dial_addresses_with(
+        &[primary, secondary],
+        deadline,
+        HAPPY_EYEBALLS_DELAY,
+        |addr| {
+            let attempts = Arc::clone(&attempts);
+            async move {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Ok(addr)
+            }
+        },
+    )
+    .await
+    .expect("primary must succeed");
+
+    assert_eq!(winner, primary);
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "a fast healthy primary must not dial the secondary address"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn happy_eyeballs_bounds_concurrent_in_flight_attempts_and_times_out() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+
+    struct ActiveGuard(Arc<AtomicUsize>);
+    impl Drop for ActiveGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    let addrs: Vec<SocketAddr> = (1..=8u16)
+        .map(|port| SocketAddr::from((Ipv4Addr::LOCALHOST, 20000 + port)))
+        .collect();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(120);
+
+    let err = dial_addresses_with(&addrs, deadline, Duration::from_millis(10), |_addr| {
+        let active = Arc::clone(&active);
+        let peak = Arc::clone(&peak);
+        async move {
+            let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(current, Ordering::SeqCst);
+            let _guard = ActiveGuard(active);
+            std::future::pending::<io::Result<SocketAddr>>().await
+        }
+    })
+    .await
+    .expect_err("all stalled addresses must time out");
+
+    assert!(matches!(
+        err,
+        TlsServerError::Timeout {
+            stage: "destination dial"
+        }
+    ));
+    assert_eq!(
+        peak.load(Ordering::SeqCst),
+        MAX_CONCURRENT_DIAL_ATTEMPTS,
+        "in-flight dial attempts must reach and stop at {MAX_CONCURRENT_DIAL_ATTEMPTS}"
+    );
+}
+
+#[tokio::test]
+async fn happy_eyeballs_returns_io_error_when_all_candidates_fail() {
+    let addrs = [
+        SocketAddr::from((Ipv6Addr::LOCALHOST, 10031)),
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 10032)),
+    ];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let err = dial_addresses_with(&addrs, deadline, HAPPY_EYEBALLS_DELAY, |_addr| async move {
+        Err::<SocketAddr, _>(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "all refused",
+        ))
+    })
+    .await
+    .expect_err("all failing candidates must return an error");
+
+    assert!(
+        matches!(err, TlsServerError::Io(ref e) if e.kind() == io::ErrorKind::ConnectionRefused),
+        "expected ConnectionRefused IO error, got {err:?}"
     );
 }
 
