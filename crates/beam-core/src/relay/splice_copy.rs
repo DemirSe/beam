@@ -1,7 +1,6 @@
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use beam_sys::{EventFd, PollEvents, PollFd, SpliceFlags, pipe, poll, splice};
@@ -301,7 +300,8 @@ impl Direction {
 /// directions are split.
 #[derive(Debug)]
 pub struct RelayActivity {
-    last: Mutex<Instant>,
+    started: Instant,
+    last_us: AtomicU64,
     stopped: AtomicBool,
     /// Wakes every direction blocked in `poll` when [`Self::stop`] runs.
     ///
@@ -321,7 +321,8 @@ impl RelayActivity {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            last: Mutex::new(Instant::now()),
+            started: Instant::now(),
+            last_us: AtomicU64::new(0),
             stopped: AtomicBool::new(false),
             stop_fd: EventFd::new().ok(),
             #[cfg(test)]
@@ -338,17 +339,18 @@ impl RelayActivity {
         }
     }
 
-    /// Records activity now.
+    /// Records activity now without taking a lock.
     pub fn touch(&self) {
-        if let Ok(mut last) = self.last.lock() {
-            *last = Instant::now();
-        }
+        let us = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.last_us.fetch_max(us, Ordering::Release);
     }
 
     /// Returns how long ago the most recent activity happened.
     #[must_use]
     pub fn elapsed(&self) -> Option<Duration> {
-        self.last.lock().ok().map(|last| last.elapsed())
+        let now_us = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let last_us = self.last_us.load(Ordering::Acquire);
+        Some(Duration::from_micros(now_us.saturating_sub(last_us)))
     }
 
     /// Asks every relay sharing this clock to stop and wakes blocked pollers.
