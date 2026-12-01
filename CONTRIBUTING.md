@@ -33,6 +33,29 @@ The Makefile defines the local commands:
 - A wire behavior change needs a Compatibility update and a test. See
   [README.md](README.md#compatibility).
 
+## Where things are
+
+| Path | What it is |
+| --- | --- |
+| `crates/beam` | Server binary: CLI, config, signals, log setup |
+| `crates/beam-core` | Protocol core: TLS records, REALITY, VLESS, Vision, XUDP, relay |
+| `crates/beam-tun` | Client TUN stack: packet handling, DNS, TCP/UDP proxying |
+| `crates/beam-client` | Headless client binary, desktop service, Windows IPC |
+| `crates/beam-sys` | The only crate with `unsafe`: `splice`, WinTun, WFP, IP Helper, socket options |
+| `crates/beam-android` | JNI entry point for the Android `VpnService` client |
+| `clients/` | The three graphical clients: Android, Linux tray, Windows tray |
+| `tests/` | Scripted end-to-end, stress, deploy, and release suites |
+| `deploy/` | systemd units, firewall template, installer, liveness probe |
+| `bench/`, `scripts/` | Lab measurement and build helper tools |
+
+## Where to start
+
+- Run `make verify` first; it is the local gate.
+- Server entry: `crates/beam/src/main.rs`. Client entry:
+  `crates/beam-client/src/main.rs`.
+- The data path starts at `crates/beam-core/src/tls/server.rs` (server) and
+  `crates/beam-tun/src/engine.rs` (client).
+
 ## Further reading
 
 - `docs/STATE-MACHINES.md` inventories the implicit state in the server and
