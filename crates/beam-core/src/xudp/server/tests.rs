@@ -957,6 +957,114 @@ async fn aborting_the_mux_handler_releases_sessions_and_permits() {
     drop(client);
 }
 
+#[tokio::test]
+async fn panicking_in_the_mux_stream_releases_sessions_and_permits() {
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    struct PanicOnTriggerStream {
+        inner: DuplexStream,
+        trigger: Arc<AtomicBool>,
+    }
+
+    impl AsyncRead for PanicOnTriggerStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if self.trigger.load(Ordering::Acquire) {
+                panic!("simulated mux stream panic");
+            }
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for PanicOnTriggerStream {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    let echo = spawn_ipv4_echo().await;
+    let destination = net_location(echo.address);
+    let max = 8;
+    let limiter = XudpSessionLimiter::new(max);
+    let trigger = Arc::new(AtomicBool::new(false));
+    let (mut client, server) = tokio::io::duplex(256 * 1024);
+    let stream = PanicOnTriggerStream {
+        inner: server,
+        trigger: Arc::clone(&trigger),
+    };
+    let task = tokio::spawn(handle_mux_stream(stream, test_config(), limiter.clone()));
+
+    for id in 1..=3u16 {
+        write_frame(&mut client, new_spec(id, &destination, b"hello", None)).await;
+    }
+    for _ in 0..200 {
+        if limiter.stats().active >= 3 {
+            break;
+        }
+        sleep(Duration::from_millis(5)).await;
+    }
+    let admitted = limiter.stats();
+    assert_eq!(admitted.active, 3, "sessions did not admit: {admitted:?}");
+    assert_eq!(
+        admitted.available,
+        max - 3,
+        "permits did not account: {admitted:?}"
+    );
+
+    // Arm the panic trigger and poke the reader without failing if the server
+    // task already panicked and dropped its half of the duplex stream.
+    trigger.store(true, Ordering::Release);
+    let _ = client.write_all(&[0]).await;
+
+    let joined = timeout(TEST_TIMEOUT, task)
+        .await
+        .expect("mux handler did not exit within TEST_TIMEOUT");
+    assert!(
+        joined.as_ref().is_err_and(|e| e.is_panic()),
+        "expected handler task to exit via panic, got {joined:?}"
+    );
+
+    // Poll until background reply tasks finish dropping their session permits.
+    for _ in 0..200 {
+        let stats = limiter.stats();
+        if stats.active == 0 && stats.available == max {
+            break;
+        }
+        sleep(Duration::from_millis(5)).await;
+    }
+    let after = limiter.stats();
+    assert_eq!(
+        after.active, 0,
+        "panicking mux left sessions registered: {after:?}"
+    );
+    assert_eq!(
+        after.available, max,
+        "panicking mux leaked session permits: {after:?}"
+    );
+    drop(client);
+}
+
 fn test_config() -> Arc<XudpConfig> {
     Arc::new(XudpConfig {
         session_idle_timeout: Duration::from_secs(30),

@@ -5,7 +5,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CACHE="${BEAM_FUZZ_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/beam/fuzz-corpus}"
 SECONDS_PER_TARGET="${BEAM_FUZZ_SECONDS:-60}"
-TARGETS="${BEAM_FUZZ_TARGETS:-client_hello reality_auth vless vision xudp legacy_udp config}"
+TARGETS="${BEAM_FUZZ_TARGETS:-client_hello reality_auth vless vision xudp legacy_udp config reality_cert tun_packet client_link}"
 
 case "$SECONDS_PER_TARGET" in
     ''|*[!0-9]*) echo "fuzz-smoke: BEAM_FUZZ_SECONDS must be a positive integer" >&2; exit 2 ;;

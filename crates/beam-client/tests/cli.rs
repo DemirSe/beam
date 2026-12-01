@@ -1,0 +1,189 @@
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+fn unique_temp_path(label: &str) -> PathBuf {
+    let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "beam-client-cli-{label}-{}-{n}.toml",
+        std::process::id()
+    ))
+}
+
+fn example_config() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.client.example.toml")
+}
+
+fn bin() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_beam-client"))
+}
+
+#[test]
+fn version_flags_succeed_and_print_package_version() {
+    let expected = format!("beam-client {}", env!("CARGO_PKG_VERSION"));
+    for flag in ["-V", "--version"] {
+        let output = bin().arg(flag).output().expect("spawn beam-client");
+        assert!(output.status.success(), "{flag}: {output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            expected,
+            "{flag}"
+        );
+        assert!(output.stderr.is_empty(), "{flag}: {:?}", output.stderr);
+    }
+}
+
+#[test]
+fn help_flags_succeed_and_print_usage() {
+    for flag in ["-h", "--help"] {
+        let output = bin().arg(flag).output().expect("spawn beam-client");
+        assert!(output.status.success(), "{flag}: {output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("Usage: beam-client"),
+            "{flag}: unexpected stdout {stdout}"
+        );
+        assert!(output.stderr.is_empty(), "{flag}: {:?}", output.stderr);
+    }
+}
+
+#[test]
+fn unknown_argument_exits_with_code_2() {
+    let output = bin()
+        .arg("--does-not-exist")
+        .output()
+        .expect("spawn beam-client");
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("unknown argument: --does-not-exist"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn missing_config_value_exits_with_code_2() {
+    for flag in ["-c", "--config"] {
+        let output = bin().arg(flag).output().expect("spawn beam-client");
+        assert_eq!(output.status.code(), Some(2), "{flag}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("missing path argument"),
+            "{flag}: unexpected stderr: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn check_missing_config_file_exits_with_code_1() {
+    let missing = unique_temp_path("missing");
+    let _ = std::fs::remove_file(&missing);
+
+    let output = bin()
+        .args(["--check", "--config"])
+        .arg(&missing)
+        .output()
+        .expect("spawn beam-client");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("config error"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn check_example_config_succeeds_without_leaking_identity_secrets() {
+    let output = bin()
+        .args(["--check", "-c"])
+        .arg(example_config())
+        .output()
+        .expect("spawn beam-client");
+    assert!(output.status.success(), "{output:?}");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stdout.contains("OK: config valid (tun=beamtun0, mtu=1500"),
+        "unexpected stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("DNS: enabled"),
+        "expected DNS summary in stdout: {stdout}"
+    );
+
+    for secret in [
+        "00000000-0000-0000-0000-000000000000",
+        "WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo",
+        "0123456789abcdef",
+    ] {
+        assert!(!stdout.contains(secret), "secret leaked in stdout");
+        assert!(!stderr.contains(secret), "secret leaked in stderr");
+    }
+}
+
+struct TempFile(PathBuf);
+
+impl TempFile {
+    fn write(label: &str, contents: &str) -> Self {
+        let path = unique_temp_path(label);
+        std::fs::write(&path, contents).expect("write temp config");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[test]
+fn check_rejects_unknown_config_field() {
+    let base = std::fs::read_to_string(example_config()).expect("read example config");
+    let bad = format!("{base}\n[unknown_section]\nfoo = 1\n");
+    let file = TempFile::write("unknown-field", &bad);
+
+    let output = bin()
+        .args(["--check", "--config"])
+        .arg(file.path())
+        .output()
+        .expect("spawn beam-client");
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("unknown field") && stderr.contains("unknown_section"),
+        "expected unknown_section rejection in stderr, got: {stderr}"
+    );
+}
+
+#[test]
+fn check_reports_disabled_dns() {
+    let base = std::fs::read_to_string(example_config()).expect("read example config");
+    let modified = base.replacen("[dns]\nenabled = true", "[dns]\nenabled = false", 1);
+    assert_ne!(
+        modified, base,
+        "config.client.example.toml did not contain expected [dns] enabled = true block"
+    );
+    let file = TempFile::write("dns-disabled", &modified);
+
+    let output = bin()
+        .args(["--check", "--config"])
+        .arg(file.path())
+        .output()
+        .expect("spawn beam-client");
+
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("DNS: disabled"),
+        "expected disabled DNS summary in stdout: {stdout}"
+    );
+}

@@ -151,8 +151,48 @@ mod tests {
     fn netlink_route_watcher_opens_and_drains_when_idle() {
         let watcher = NetlinkRouteWatcher::open().expect("open netlink route watcher");
         assert!(watcher.as_raw_fd() >= 0);
+        assert_eq!(watcher.as_fd().as_raw_fd(), watcher.as_raw_fd());
         // Immediately after open with no route changes, drain should succeed
         // without blocking (returning false or true if a concurrent event fired).
         let _ = watcher.drain_events().expect("drain netlink events");
+    }
+
+    #[test]
+    fn netlink_route_watcher_sets_nonblock_and_cloexec() {
+        let watcher = NetlinkRouteWatcher::open().expect("open netlink route watcher");
+        let fd = watcher.as_raw_fd();
+        // SAFETY: `F_GETFL` takes no variadic argument and does not dereference
+        // user pointers. `watcher` owns a valid descriptor here.
+        let fl = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert!(fl >= 0, "F_GETFL failed: {}", io::Error::last_os_error());
+        assert_ne!(
+            fl & libc::O_NONBLOCK,
+            0,
+            "netlink socket must be O_NONBLOCK"
+        );
+
+        // SAFETY: `F_GETFD` takes no variadic argument and does not dereference
+        // user pointers. `watcher` owns a valid descriptor here.
+        let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert!(
+            fd_flags >= 0,
+            "F_GETFD failed: {}",
+            io::Error::last_os_error()
+        );
+        assert_ne!(
+            fd_flags & libc::FD_CLOEXEC,
+            0,
+            "netlink socket must be FD_CLOEXEC"
+        );
+    }
+
+    #[test]
+    fn netlink_route_watcher_drain_status_reaches_exhausted() {
+        let watcher = NetlinkRouteWatcher::open().expect("open netlink route watcher");
+        // Drain twice so even if an initial notification arrived, the second
+        // bounded drain reaches EAGAIN and reports exhausted.
+        let _ = watcher.drain_events_status().expect("first drain");
+        let status = watcher.drain_events_status().expect("second drain");
+        assert!(status.exhausted, "idle netlink drain must reach exhausted");
     }
 }

@@ -228,10 +228,14 @@ mod tests {
     fn validate_ifname_accepts_valid_and_rejects_invalid_names() {
         assert!(validate_ifname("beamtun0").is_ok());
         assert!(validate_ifname("tun_1-a").is_ok());
+        assert!(validate_ifname("a").is_ok());
+        assert!(validate_ifname("0123456789abcde").is_ok()); // exact 15-byte max
         assert!(validate_ifname("").is_err());
         assert!(validate_ifname("0123456789abcdef").is_err()); // 16 bytes
         assert!(validate_ifname("tun/0").is_err());
         assert!(validate_ifname("tun 0").is_err());
+        assert!(validate_ifname("tun\0a").is_err());
+        assert!(validate_ifname("tunğ0").is_err());
     }
 
     mod detached_fd {
@@ -311,6 +315,33 @@ mod tests {
                 peer_saw_eof(&mut peer),
                 "dropping the TUN must close its descriptor"
             );
+        }
+
+        #[test]
+        fn read_and_write_packet_round_trip_and_would_block() {
+            use std::io::Write;
+
+            let (raw, mut peer) = detached_socket();
+            let tun = LinuxTun::from_detached_fd(raw, "beamtun0").expect("valid detached fd");
+
+            // Empty nonblocking socket must return WouldBlock without blocking.
+            let mut buf = [0u8; 64];
+            let err = tun.read_packet(&mut buf).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+
+            // Peer -> TUN read_packet
+            let inbound = b"\x45\x00\x00\x14inbound-pkt";
+            peer.write_all(inbound).unwrap();
+            let n = tun.read_packet(&mut buf).unwrap();
+            assert_eq!(&buf[..n], inbound);
+
+            // TUN -> peer write_packet
+            let outbound = b"\x45\x00\x00\x14outbound-pkt";
+            let written = tun.write_packet(outbound).unwrap();
+            assert_eq!(written, outbound.len());
+            let mut received = [0u8; 64];
+            let m = peer.read(&mut received).unwrap();
+            assert_eq!(&received[..m], outbound);
         }
     }
 }

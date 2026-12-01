@@ -87,8 +87,6 @@ Not defects; these are the places where the current evidence stops.
 - A client-initiated FIN cannot be exercised through sing-box, which resets the
   stream instead of propagating it. Server-side half-close is covered with a
   target-initiated FIN.
-- The teardown guard's panic path relies on the same `Drop` mechanism as the tested
-  abort path; it is not separately tested.
 - Stable-promotion validation remains open: privileged syscall/wakeup/splice
   measurements and cgroup OOM sampling. The five-hour soak passed on 2026-11-10
   and the short fuzz campaign is clean; exhaustive fuzzing is not claimed.
@@ -115,7 +113,8 @@ Not defects; these are the places where the current evidence stops.
   admitted copies drain, and `replay_cache_full`/occupancy are observable.
 - **Mux teardown skipped on cancellation.** Sessions, sockets, and global permits
   survived an aborted or panicking handler. Fixed with a lifetime guard; pinned by
-  `aborting_the_mux_handler_releases_sessions_and_permits`.
+  `aborting_the_mux_handler_releases_sessions_and_permits` and
+  `panicking_in_the_mux_stream_releases_sessions_and_permits`.
 - **Replay rejections were unobservable.** `replay_rejected` now counts both
   reservation-level and post-handshake rejections, and appears in the pressure
   warning and the periodic counter line.

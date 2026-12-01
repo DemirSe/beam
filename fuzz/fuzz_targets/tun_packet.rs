@@ -5,12 +5,16 @@ use beam_tun::dns::{
     response_ttl_fields, try_decode_chunked_body,
 };
 use beam_tun::packet::{
-    build_icmp_port_unreachable, parse_ip, parse_tcp, parse_tcp_syn_options, parse_udp,
+    build_icmp_port_unreachable, is_fragment, parse_ip, parse_ipv4_fragment, parse_ipv6_fragment,
+    parse_tcp, parse_tcp_syn_options, parse_udp,
 };
 use beam_tun::{NetStack, ProxyTcpStack, TcpStackConfig};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
+    let _ = is_fragment(data);
+    let _ = parse_ipv4_fragment(data);
+    let _ = parse_ipv6_fragment(data);
     if let Some(ip) = parse_ip(data) {
         let _ = build_icmp_port_unreachable(&ip);
         if let Some(udp) = parse_udp(ip.payload) {

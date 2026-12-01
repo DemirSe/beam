@@ -239,4 +239,34 @@ mod tests {
         pipe_read.read_to_end(&mut received).unwrap();
         assert_eq!(received, payload);
     }
+
+    #[test]
+    fn pipe_sets_nonblock_and_cloexec_on_both_ends() {
+        let (read_end, write_end) = pipe().unwrap();
+        for fd in [read_end.as_raw_fd(), write_end.as_raw_fd()] {
+            // SAFETY: `F_GETFL` and `F_GETFD` take no variadic argument and do
+            // not dereference user pointers. Both pipe ends are valid owned FDs.
+            let (fl, fd_flags) = unsafe {
+                (
+                    libc::fcntl(fd, libc::F_GETFL),
+                    libc::fcntl(fd, libc::F_GETFD),
+                )
+            };
+            assert!(fl >= 0);
+            assert!(fd_flags >= 0);
+            assert_ne!(fl & libc::O_NONBLOCK, 0, "pipe end must be O_NONBLOCK");
+            assert_ne!(
+                fd_flags & libc::FD_CLOEXEC,
+                0,
+                "pipe end must be FD_CLOEXEC"
+            );
+        }
+    }
+
+    #[test]
+    fn splice_invalid_fd_returns_ebadf() {
+        let (_pipe_read, pipe_write) = pipe().unwrap();
+        let err = splice(-1, pipe_write.as_raw_fd(), 16, SpliceFlags::NONBLOCK).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+    }
 }
