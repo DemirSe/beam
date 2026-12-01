@@ -201,7 +201,7 @@ floor; allocator capacity slack above that estimate is not charged.
 
 ### 3. [RESOLVED] Burst `End` closes still serialize on 250 ms — MEDIUM-HIGH, code-confirmed
 
-`crates/beam-core/src/xudp/server.rs:1350-1389`
+`crates/beam-core/src/xudp/server.rs` (`try_send_now`, `enqueue_datagram`)
 
 All `End` enqueue paths now use nonblocking `try_send`. A full queue drops that
 flow's End and increments `xudp_end_dropped`; it cannot stall the mux read
@@ -256,7 +256,7 @@ behavioral regression test.
 
 ### 7. [RESOLVED] Authenticated handshake stages do not share one absolute deadline — MEDIUM
 
-`crates/beam-core/src/tls/server.rs:1018-1149`
+`crates/beam-core/src/tls/server.rs` (`handle_authenticated`)
 
 TLS handshake, VLESS request, dial, response, and initial body write now share
 one absolute `tokio::time::Instant` deadline. A slow client can hold a permit

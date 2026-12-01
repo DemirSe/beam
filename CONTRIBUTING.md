@@ -21,6 +21,11 @@ The Makefile defines the local commands:
 
 ## Change rules
 
+- Put unit tests in an inline `#[cfg(test)] mod tests` block. When the test
+  block is larger than the code it tests, move it to `<stem>/tests.rs` and
+  declare it with `#[cfg(test)] mod tests;`.
+- Cite symbol names, not line numbers, in documents and comments. A line number
+  drifts on the first edit; the name survives.
 - Use short conventional commits, for example `fix(xudp): reject zero-length
   frames`. See [AGENTS.md](AGENTS.md#commits) for more examples.
 - Keep `unsafe` in `crates/beam-sys`. See

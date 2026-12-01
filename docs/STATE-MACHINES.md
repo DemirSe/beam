@@ -109,7 +109,7 @@ Supporting stateful mechanisms (not separate lifecycle machines):
 |S7|`FrameDecoder`|`udp/legacy.rs`|need-header/need-payload/has-frame cursor|
 |S8|`DestinationTable`|`udp/legacy.rs`|admit/new/reject set|
 |S9|`SlotGuard` / `ReplyQueueBudget`|`xudp/session.rs:106-127,652-720`|counted permits with RAII release|
-|S10|`RelayStopGuard`|`tls/server.rs:2129-2155`|armed/disarmed sibling-stop guard|
+|S10|`RelayStopGuard`|`tls/server.rs`|armed/disarmed sibling-stop guard|
 |S11|`IpPermit`|`admission.rs:92-108`|held/released per-IP + global permit|
 
 ## Top-level connection lifecycle
@@ -592,7 +592,7 @@ drops the still-armed sibling on the first error, and that drop calls `stop()`.
 The comment now states that, instead of describing only the success path.
 
 **Tests.** `one_way_relays_over_tcp_loopback`, `one_way_copies_and_half_closes`,
-`bidirectional_relay_keeps_a_one_way_transfer_alive` (in `tls/server.rs`),
+`bidirectional_relay_keeps_a_one_way_transfer_alive` (in `tls/server/tests.rs`),
 `an_idle_relay_polls_within_the_stop_bound`,
 `a_failed_wakeup_still_bounds_a_blocked_relay`, `idle_timeout_returns_timed_out`,
 `one_way_drains_after_a_slow_sink`,

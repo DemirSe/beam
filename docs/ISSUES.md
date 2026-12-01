@@ -63,7 +63,7 @@ This check added no open item, because no unresolved defect remained.
   601 s worst case), and a settled entry with admitted copies remains until those
   copies drain; capacity is `clamp(128 × max_connections, 4096, 131072)`;
   `replay_cache_full` and occupancy/in-flight counters are exported. Pinned by
-  the replay tests in `tls/server.rs`.
+  the replay tests in `tls/server/tests.rs`.
 
 ## I2 — a client restart appeared to be refused as a replay (fixed)
 
