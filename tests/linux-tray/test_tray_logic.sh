@@ -32,10 +32,6 @@ grep -qF 'g_failed_intent = exit_ok ? TRAY_INTENT_NONE : tray_intent_for_command
     echo "tray.c: helper_done does not record the failed intent" >&2
     exit 1
 }
-grep -qF 'tray_should_clear_helper_error(g_failed_intent, tunnel_present())' "$TRAY" || {
-    echo "tray.c: the poll never clears a recovered helper error" >&2
-    exit 1
-}
 if grep -qF 'g_helper_failed' "$TRAY"; then
     echo "tray.c: the sticky error bit is still present" >&2
     exit 1

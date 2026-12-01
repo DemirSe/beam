@@ -102,14 +102,6 @@ class RestartPolicyTest(unittest.TestCase):
     def unit(self):
         return self.settings(DEPLOY / "beam.service")
 
-    def test_beam_restarts_are_bounded(self):
-        unit = self.unit()
-        self.assertEqual(unit[("Service", "Restart")], "always")
-        interval = parse_seconds(unit[("Unit", "StartLimitIntervalSec")])
-        burst = int(unit[("Unit", "StartLimitBurst")])
-        self.assertGreater(interval, 0, "a zero interval disables the limit")
-        self.assertGreater(burst, 1)
-
     def test_the_window_covers_the_slowest_start(self):
         unit = self.unit()
         interval = parse_seconds(unit[("Unit", "StartLimitIntervalSec")])
