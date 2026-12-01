@@ -30,6 +30,10 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 GIB = 1024.0 * 1024.0 * 1024.0
+# Fixed by protocol: no run has ever varied these.
+DNS_PORT = 53
+H3_RETRIES = 3
+H3_GAP_MS = 50
 CLK_TCK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
 
 
@@ -524,7 +528,7 @@ def run_dns(args: argparse.Namespace) -> tuple[dict, list[str]]:
     sent = 0
     received = 0
     try:
-        sock.connect((args.dns_server, args.dns_port))
+        sock.connect((args.dns_server, DNS_PORT))
         for index in range(args.dns_count):
             qid = index & 0xFFFF
             query = _dns_query(qid)
@@ -606,7 +610,7 @@ def run_h3(args: argparse.Namespace) -> tuple[dict, list[str]]:
         command = []
         request_ok = False
         last_error = None
-        for attempt in range(max(1, args.h3_retries)):
+        for attempt in range(H3_RETRIES):
             attempts_total += 1
             command = [
                 "curl",
@@ -657,13 +661,13 @@ def run_h3(args: argparse.Namespace) -> tuple[dict, list[str]]:
                             samples_us.append(seconds * 1e6)
                             request_ok = True
                             break
-            if attempt + 1 < args.h3_retries:
-                time.sleep(max(0, args.h3_gap_ms) / 1000.0)
+            if attempt + 1 < H3_RETRIES:
+                time.sleep(H3_GAP_MS / 1000.0)
         if not request_ok:
             failures += 1
             failure = last_error or "HTTP/3 request failed"
             break
-        time.sleep(max(0, args.h3_gap_ms) / 1000.0)
+        time.sleep(H3_GAP_MS / 1000.0)
     metrics = {
         "codes": codes,
         "attempts": attempts_total,
@@ -749,11 +753,8 @@ def main() -> int:
     parser.add_argument("--window", type=int, default=32)
     parser.add_argument("--latency-count", type=int, default=200)
     parser.add_argument("--dns-server", default="10.10.2.2")
-    parser.add_argument("--dns-port", type=int, default=53)
     parser.add_argument("--dns-count", type=int, default=200)
     parser.add_argument("--timeout", type=float, default=2.0)
-    parser.add_argument("--h3-retries", type=int, default=3)
-    parser.add_argument("--h3-gap-ms", type=int, default=50)
     args = parser.parse_args()
     if args.https_parallel < 1:
         parser.error("--https-parallel must be >= 1")
