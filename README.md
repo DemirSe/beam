@@ -311,7 +311,7 @@ process-wide session limiter.
 
 | Path | Holds |
 |---|---|
-| `crates/` | The Rust workspace: `beam`, `beam-core`, `beam-sys`. |
+| `crates/` | The Rust workspace: `beam`, `beam-core`, `beam-sys`, `beam-tun`, `beam-client`, `beam-android`. |
 | `deploy/` | Distribution-agnostic systemd service install: `beam.service`, `beam-install.sh`, and the optional liveness probe/timer. |
 | `scripts/` | Developer tooling that runs on your machine and is never installed. |
 | `bench/` | The TUN A/B benchmark and soak harness. Its own test is `tests/bench/`. |

@@ -120,6 +120,9 @@ also require the relevant fuzz target to run locally.
   `io_uring`, `WinTun`, `WFP`, `IP Helper`, socket options, etc.). This is the
   only crate allowed to use `unsafe` (besides the narrow JNI entrypoint
   declarations in `crates/beam-android/src/jni_bridge.rs`).
+- `beam-tun`: client TUN packet engine, proxy TCP/IP stack, DNS, and routing.
+- `beam-client`: headless client binary, desktop service, and Windows IPC.
+- `beam-android`: JNI entry point for the Android `VpnService` client.
 
 `beam-core` must stay testable without root, without a real network, and without
 a VPS. Tests use loopback, temporary directories, and generated certificates.
