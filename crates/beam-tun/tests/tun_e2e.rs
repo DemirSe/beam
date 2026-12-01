@@ -783,6 +783,7 @@ async fn tun_ipv6_tcp_and_udp_loopback_end_to_end() {
             std::env::var_os("BEAM_REQUIRE_IPV6_TESTS").is_none(),
             "IPv6 loopback unavailable"
         );
+        eprintln!("tun_e2e: no ::1 loopback; skipping the IPv6 test");
         return;
     }
 
