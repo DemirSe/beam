@@ -232,8 +232,8 @@ covers the eight-End bound.
 
 ### 5. [RESOLVED] Process-wide 32 MiB reply budget couples slow and fast mux streams — MEDIUM, code-confirmed
 
-`crates/beam-core/src/xudp/session.rs:94`, `404-409`;
-`crates/beam-core/src/xudp/server.rs:258-285`
+`crates/beam-core/src/xudp/session.rs` (`ReplyQueueBudget`);
+`crates/beam-core/src/xudp/server.rs`
 
 A slow reader can hold the process-wide reply budget while frames sit in its
 queue. Other mux streams then drop replies until the slow writer times out or
@@ -250,7 +250,7 @@ reservation, release, and the starvation regression.
 
 ### 6. [RESOLVED] 1 ms timeouts pass `--check` — HIGH operational risk
 
-`crates/beam-core/src/config/validate.rs:400-441`
+`crates/beam-core/src/config/validate.rs`
 
 `handshake_timeout_ms` now requires at least 100 ms and `idle_timeout_ms` at
 least 1 s; both still cap at 24 h. `rejects_sub_minimum_timeouts` is the
@@ -316,26 +316,26 @@ shutdown. `empty_mux_keepalive_does_not_extend_idle` and
   Cover now always uses the async cancellable relay and is counted in shutdown
   drain; the blocking cover splice path was removed.
 - ~~`handle_mux_stream` cleanup is skipped if the handler future is aborted or
-  panics (`crates/beam-core/src/xudp/server.rs:192-221`); no in-process abort
+  panics (`crates/beam-core/src/xudp/server.rs`); no in-process abort
   path was found, so this is a shutdown/panic concern.~~ Fixed by the
   `MuxTeardown` lifetime guard and pinned by
   `aborting_the_mux_handler_releases_sessions_and_permits`. The panic path uses
   the same `Drop` mechanism but is not separately tested (see `ISSUES.md` test
   gaps).
 - ~~Vision padding-only input still uses `wake_by_ref` after the empty-block
-  budget (`crates/beam-core/src/vision/stream.rs:562-572`), so an authenticated
+  budget (`crates/beam-core/src/vision/stream.rs`), so an authenticated
   hostile client can burn CPU while staying connected.~~ Fixed in `abdc033`:
   after 64 consecutive empty blocks with no coalesced content the stream
   returns `InvalidData`; regression tested.
 - ~~`take_idle` holds the session-table lock while taking up to 2048 session
-  locks (`crates/beam-core/src/xudp/session.rs:865-876`); bounded, no lock
+  locks (`crates/beam-core/src/xudp/session.rs`); bounded, no lock
   cycle found.~~ Resolved: idle checks read `last_activity_ms` atomically. The
   sweep still scans up to 2048 active entries under the table lock, but takes no
   per-session locks.
 
 ### 11. [RESOLVED] Legacy UDP dropped replies and quadratic decoder — MEDIUM
 
-`crates/beam-core/src/udp/legacy.rs:318-341`, `379-399`, `442-492`, `835-922`
+`crates/beam-core/src/udp/legacy.rs` (`FrameDecoder`, reply buffering)
 
 Dropped/oversized legacy and packetaddr replies no longer refresh the idle
 clock, matching the XUDP fix. `FrameDecoder` now keeps a consumed cursor and
