@@ -52,7 +52,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: windows-msvc
+          key: windows-msvc-live-e2e
 
       - uses: ilammy/msvc-dev-cmd@v1
 
