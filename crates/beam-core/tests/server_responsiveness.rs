@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use beam_core::address::{Address, NetLocation};
 use beam_core::client::{BeamClientConfig, XudpClient, XudpClientConfig, dial_tcp};
+use beam_core::metrics::Metrics;
 use beam_core::reality::RealityClientConfig;
 use beam_core::tls::server::{TlsServerConfig, handle_connection};
 use beam_core::tls::{MAX_RECORD_LEN, TLS_RECORD_HEADER_LEN};
@@ -21,7 +22,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, Serve
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use tokio::time::timeout;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -34,27 +35,6 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn server_public_key() -> [u8; 32] {
     PublicKey::from(&StaticSecret::from(SERVER_SECRET)).to_bytes()
-}
-
-fn server_config(cover_port: u16) -> Arc<TlsServerConfig> {
-    Arc::new(
-        TlsServerConfig::new(
-            SERVER_SECRET,
-            vec![SHORT_ID_HEX.to_string()],
-            vec![COVER_SNI.to_string()],
-            [0, 0, 0],
-            [255, 255, 255],
-            Some(Duration::from_secs(300)),
-            NetLocation {
-                address: Address::Ipv4(Ipv4Addr::LOCALHOST),
-                port: cover_port,
-            },
-            Duration::from_secs(5),
-            TLS_RECORD_HEADER_LEN + MAX_RECORD_LEN,
-            USER_ID,
-        )
-        .expect("server config"),
-    )
 }
 
 fn client_config(server_addr: SocketAddr) -> BeamClientConfig {
@@ -100,12 +80,17 @@ fn report(label: &str, samples: &[Duration]) -> LatencySummary {
 /// (`TCP_NODELAY` on accepted sockets). Stops cleanly when dropped.
 struct TestServer {
     addr: SocketAddr,
+    metrics: Arc<Metrics>,
     _cover: TcpListener,
     accept_task: tokio::task::JoinHandle<()>,
 }
 
 impl TestServer {
     async fn start() -> Self {
+        Self::start_with_splice_permits(None).await
+    }
+
+    async fn start_with_splice_permits(splice_permits: Option<Arc<Semaphore>>) -> Self {
         let cover = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .expect("bind cover");
@@ -115,7 +100,27 @@ impl TestServer {
             .await
             .expect("bind beam");
         let addr = listener.local_addr().expect("beam addr");
-        let cfg = server_config(cover_port);
+        let mut cfg = TlsServerConfig::new(
+            SERVER_SECRET,
+            vec![SHORT_ID_HEX.to_string()],
+            vec![COVER_SNI.to_string()],
+            [0, 0, 0],
+            [255, 255, 255],
+            Some(Duration::from_secs(300)),
+            NetLocation {
+                address: Address::Ipv4(Ipv4Addr::LOCALHOST),
+                port: cover_port,
+            },
+            Duration::from_secs(5),
+            TLS_RECORD_HEADER_LEN + MAX_RECORD_LEN,
+            USER_ID,
+        )
+        .expect("server config");
+        if let Some(permits) = splice_permits {
+            cfg = cfg.with_splice_limiter(permits);
+        }
+        let metrics = cfg.metrics();
+        let cfg = Arc::new(cfg);
 
         let accept_task = tokio::spawn(async move {
             loop {
@@ -132,6 +137,7 @@ impl TestServer {
 
         Self {
             addr,
+            metrics,
             _cover: cover,
             accept_task,
         }
@@ -663,4 +669,263 @@ async fn xudp_interactive_latency_and_burst() {
     })
     .await
     .expect("xudp_interactive_latency_and_burst timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vision_idle_connections_do_not_exhaust_splice_permits() {
+    timeout(TEST_TIMEOUT, async {
+        const PERMIT_BUDGET: usize = 4;
+        const IDLE_CONNS: usize = 8;
+        const BULK_BYTES: usize = 256 * 1024;
+
+        let splice_permits = Arc::new(Semaphore::new(PERMIT_BUDGET));
+        let server = TestServer::start_with_splice_permits(Some(Arc::clone(&splice_permits))).await;
+        let client_cfg = client_config(server.addr);
+
+        let (inner_acceptor, inner_connector) = make_inner_tls_pair();
+        let tls_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind inner tls target");
+        let tls_port = tls_listener.local_addr().expect("inner tls addr").port();
+
+        // Target protocol over inner TLS 1.3:
+        // - b'I': echo 1 byte and stay open idle until peer closes.
+        // - b'B': send BULK_BYTES of deterministic pattern, then wait for peer close
+        //   so the test can observe the live splice permit before teardown.
+        let tls_target = tokio::spawn(async move {
+            let bulk_payload: Vec<u8> = (0..BULK_BYTES).map(|i| (i % 251) as u8).collect();
+            loop {
+                let Ok((sock, _)) = tls_listener.accept().await else {
+                    break;
+                };
+                let _ = sock.set_nodelay(true);
+                let acceptor = inner_acceptor.clone();
+                let payload = bulk_payload.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(sock).await else {
+                        return;
+                    };
+                    let mut cmd = [0u8; 1];
+                    if tls.read_exact(&mut cmd).await.is_err() {
+                        return;
+                    }
+                    match cmd[0] {
+                        b'I' => {
+                            if tls.write_all(b"i").await.is_err() || tls.flush().await.is_err() {
+                                return;
+                            }
+                            let mut drain = [0u8; 64];
+                            while let Ok(n) = tls.read(&mut drain).await {
+                                if n == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                        b'B' => {
+                            if tls.write_all(&payload).await.is_err() || tls.flush().await.is_err()
+                            {
+                                return;
+                            }
+                            let mut drain = [0u8; 64];
+                            while let Ok(n) = tls.read(&mut drain).await {
+                                if n == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                        b'U' => {
+                            let mut got = vec![0u8; BULK_BYTES];
+                            if tls.read_exact(&mut got).await.is_err() {
+                                return;
+                            }
+                            let ok = got
+                                .iter()
+                                .enumerate()
+                                .all(|(idx, byte)| *byte == (idx % 251) as u8);
+                            let reply = if ok { b"u" } else { b"x" };
+                            if tls.write_all(reply).await.is_err() || tls.flush().await.is_err() {
+                                return;
+                            }
+                            let mut drain = [0u8; 64];
+                            while let Ok(n) = tls.read(&mut drain).await {
+                                if n == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                });
+            }
+        });
+
+        let sni = ServerName::try_from("inner.example").expect("inner sni");
+        let mut idle_streams = Vec::with_capacity(IDLE_CONNS);
+        for _ in 0..IDLE_CONNS {
+            let stream = dial_tcp(
+                &client_cfg,
+                NetLocation {
+                    address: Address::Ipv4(Ipv4Addr::LOCALHOST),
+                    port: tls_port,
+                },
+            )
+            .await
+            .expect("idle dial_tcp");
+            let mut inner = inner_connector
+                .connect(sni.clone(), stream)
+                .await
+                .expect("idle inner tls connect");
+            inner.write_all(b"I").await.expect("idle cmd write");
+            inner.flush().await.expect("idle cmd flush");
+            let mut ack = [0u8; 1];
+            inner.read_exact(&mut ack).await.expect("idle ack read");
+            assert_eq!(&ack, b"i");
+            idle_streams.push(inner);
+        }
+
+        // Give server tasks a brief moment to settle after Vision handoff.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let idle_available = splice_permits.available_permits();
+        let idle_exhausted = server.metrics.snapshot().splice_permit_exhausted;
+        eprintln!(
+            "[responsiveness] vision_idle_8x_splice_permits          available={idle_available}/{PERMIT_BUDGET}  exhausted={idle_exhausted}",
+        );
+
+        // Now start a real 256 KiB download while all 8 idle keep-alive flows stay open.
+        let bulk_stream = dial_tcp(
+            &client_cfg,
+            NetLocation {
+                address: Address::Ipv4(Ipv4Addr::LOCALHOST),
+                port: tls_port,
+            },
+        )
+        .await
+        .expect("bulk dial_tcp");
+        let mut bulk_inner = inner_connector
+            .connect(sni.clone(), bulk_stream)
+            .await
+            .expect("bulk inner tls connect");
+        bulk_inner.write_all(b"B").await.expect("bulk cmd write");
+        bulk_inner.flush().await.expect("bulk cmd flush");
+
+        let mut received = vec![0u8; BULK_BYTES];
+        bulk_inner
+            .read_exact(&mut received)
+            .await
+            .expect("bulk payload read");
+        for (idx, byte) in received.iter().enumerate() {
+            assert_eq!(*byte, (idx % 251) as u8, "bulk byte mismatch at {idx}");
+        }
+
+        // Wait briefly for server splice promotion to be observable while bulk is open.
+        let mut observed_promoted = false;
+        for _ in 0..20 {
+            if splice_permits.available_permits() == PERMIT_BUDGET - 1 {
+                observed_promoted = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let bulk_available = splice_permits.available_permits();
+        let bulk_exhausted = server.metrics.snapshot().splice_permit_exhausted;
+        eprintln!(
+            "[responsiveness] vision_bulk_256k_with_8_idle           available={bulk_available}/{PERMIT_BUDGET}  exhausted={bulk_exhausted}",
+        );
+
+        assert_eq!(
+            idle_available, PERMIT_BUDGET,
+            "idle keep-alive Vision connections must not consume splice permits"
+        );
+        assert_eq!(
+            idle_exhausted, 0,
+            "idle keep-alive Vision connections must not exhaust splice permits"
+        );
+        assert!(
+            observed_promoted,
+            "bulk download direction (>64 KiB) must promote to one splice permit (got available={bulk_available}/{PERMIT_BUDGET})"
+        );
+        assert_eq!(
+            bulk_exhausted, 0,
+            "bulk download must acquire a splice permit without exhaustion"
+        );
+
+        drop(bulk_inner);
+        // Verify download permit is released once the bulk connection closes.
+        let mut released = false;
+        for _ in 0..50 {
+            if splice_permits.available_permits() == PERMIT_BUDGET {
+                released = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(released, "bulk splice permit must be released on close");
+
+        // Also verify upload-direction (>64 KiB) Vision promotion while idle flows stay open.
+        let upload_stream = dial_tcp(
+            &client_cfg,
+            NetLocation {
+                address: Address::Ipv4(Ipv4Addr::LOCALHOST),
+                port: tls_port,
+            },
+        )
+        .await
+        .expect("upload dial_tcp");
+        let mut upload_inner = inner_connector
+            .connect(sni, upload_stream)
+            .await
+            .expect("upload inner tls connect");
+        let upload_payload: Vec<u8> = (0..BULK_BYTES).map(|i| (i % 251) as u8).collect();
+        upload_inner.write_all(b"U").await.expect("upload cmd");
+        upload_inner
+            .write_all(&upload_payload)
+            .await
+            .expect("upload payload");
+        upload_inner.flush().await.expect("upload flush");
+        let mut upload_ack = [0u8; 1];
+        upload_inner
+            .read_exact(&mut upload_ack)
+            .await
+            .expect("upload ack");
+        assert_eq!(
+            &upload_ack, b"u",
+            "upload bytes must arrive intact across the splice promotion boundary"
+        );
+
+        let mut observed_upload_promoted = false;
+        for _ in 0..20 {
+            if splice_permits.available_permits() == PERMIT_BUDGET - 1 {
+                observed_upload_promoted = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            observed_upload_promoted,
+            "bulk upload direction (>64 KiB) must promote to one splice permit"
+        );
+        assert_eq!(
+            server.metrics.snapshot().splice_permit_exhausted,
+            0,
+            "bulk upload must acquire a splice permit without exhaustion"
+        );
+
+        drop(upload_inner);
+        drop(idle_streams);
+        let mut upload_released = false;
+        for _ in 0..50 {
+            if splice_permits.available_permits() == PERMIT_BUDGET {
+                upload_released = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            upload_released,
+            "upload splice permit must be released on close"
+        );
+        tls_target.abort();
+    })
+    .await
+    .expect("vision_idle_connections_do_not_exhaust_splice_permits timed out");
 }

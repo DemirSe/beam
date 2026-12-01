@@ -495,6 +495,14 @@ impl Drop for ReplayReservation<'_> {
 /// Relay buffer large enough for one maximum-size inner TLS record, including
 /// its five-byte header.
 const RELAY_BUFFER_LEN: usize = 16_384 + 256 + 5;
+/// Raw post-handoff bytes one Vision direction must transfer before it is
+/// promoted from async copy to a blocking `splice(2)` task.
+///
+/// Idle keep-alive HTTPS connections and short exchanges stay on the async
+/// path without consuming a splice permit, blocking thread, kernel pipe, or
+/// duplicated descriptors. Bulk streams promote once they cross this
+/// threshold, and one-way downloads only promote the download direction.
+const SPLICE_PROMOTION_BYTES: u64 = 64 * 1024;
 
 /// Result of one accepted connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2367,6 +2375,23 @@ async fn relay_vision(
                 return Ok(());
             }
 
+            let (pre_splice_up, promote_up) = copy_direction_bounded(
+                &mut vision_read,
+                &mut target_write,
+                idle_timeout,
+                Some(&up_activity),
+                Some(SPLICE_PROMOTION_BYTES),
+            )
+            .await?;
+            let copied_up = copied_up.saturating_add(pre_splice_up);
+            if !promote_up {
+                tracing::debug!(
+                    copied_up,
+                    "Vision upload finished below splice promotion threshold"
+                );
+                return Ok(());
+            }
+
             let Some(splice_permit) = up_splice_permits.try_acquire_owned().ok() else {
                 up_metrics.record_splice_permit_exhausted();
                 tracing::debug!(
@@ -2457,6 +2482,23 @@ async fn relay_vision(
         .await?;
         if !raw_write {
             tracing::debug!(copied_down, "Vision relay finished without a raw write");
+            return Ok(());
+        }
+
+        let (pre_splice_down, promote_down) = copy_direction_bounded(
+            &mut target_read,
+            &mut vision_write,
+            idle_timeout,
+            Some(&down_activity),
+            Some(SPLICE_PROMOTION_BYTES),
+        )
+        .await?;
+        let copied_down = copied_down.saturating_add(pre_splice_down);
+        if !promote_down {
+            tracing::debug!(
+                copied_down,
+                "Vision download finished below splice promotion threshold"
+            );
             return Ok(());
         }
 
@@ -2698,6 +2740,25 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    let (relayed, _) =
+        copy_direction_bounded(reader, writer, idle_timeout, activity_clock, None).await?;
+    Ok(relayed)
+}
+
+/// Copies one direction of an authenticated relay, optionally stopping without
+/// shutting down `writer` once `promotion_bytes` have been forwarded so the
+/// caller can promote the live direction to `splice(2)`.
+async fn copy_direction_bounded<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    idle_timeout: Duration,
+    activity_clock: Option<&RelayActivity>,
+    promotion_bytes: Option<u64>,
+) -> Result<(u64, bool), TlsServerError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let mut buffer = [0u8; RELAY_BUFFER_LEN];
     let mut relayed = 0_u64;
     loop {
@@ -2737,6 +2798,9 @@ where
             break;
         }
         relayed = relayed.saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
+        if promotion_bytes.is_some_and(|limit| relayed >= limit) {
+            return Ok((relayed, true));
+        }
     }
     let shutdown = timeout(idle_timeout, writer.shutdown())
         .await
@@ -2748,7 +2812,7 @@ where
         Err(error) if is_peer_closed(&error) => {}
         Err(error) => return Err(TlsServerError::Io(error)),
     }
-    Ok(relayed)
+    Ok((relayed, false))
 }
 
 fn is_peer_closed(error: &io::Error) -> bool {
