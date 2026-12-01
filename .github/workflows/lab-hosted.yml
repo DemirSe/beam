@@ -376,14 +376,28 @@ jobs:
             tests/tun/h3-origin -> target
           cache-on-failure: true
 
+      - name: Restore pinned lab tools
+        if: inputs.suite != 'stress'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/beam-lab-tools
+          key: lab-tools-${{ env.SING_BOX_VERSION }}-${{ env.XRAY_VERSION }}-${{ env.CURL_VERSION }}-iperf3-3.22-${{ env.SING_BOX_SHA256 }}-${{ env.XRAY_SHA256 }}-${{ env.CURL_SHA256 }}
+
       - name: Install tools
         if: inputs.suite != 'stress'
         run: |
           set -euo pipefail
+          # Downloads are pinned by version and digest; the cache key carries
+          # both, so a hit is byte-identical to what the checksums accept.
+          tools_cache="$HOME/.cache/beam-lab-tools"
+          mkdir -p "$tools_cache"
           # The hosted mirror is occasionally unreachable. The other packages
           # are in the runner image; iperf3 is the only one that is not.
           sudo apt-get update -qq || true
           sudo apt-get install -y -qq iperf3 iproute2 iputils-ping unzip xz-utils dnsutils || true
+          if ! command -v iperf3 >/dev/null 2>&1 && [ -x "$tools_cache/iperf3-3.22" ]; then
+            sudo install -m 0755 "$tools_cache/iperf3-3.22" /usr/local/bin/iperf3
+          fi
           if ! command -v iperf3 >/dev/null 2>&1; then
             iperf_url="https://github.com/esnet/iperf/releases/download/3.22/iperf-3.22.tar.gz"
             curl -fsSL -o "$RUNNER_TEMP/iperf.tar.gz" "$iperf_url"
@@ -395,6 +409,7 @@ jobs:
               make -j"$(nproc)" >/dev/null
             )
             sudo install -m 0755 "$RUNNER_TEMP/iperf-3.22/src/iperf3" /usr/local/bin/iperf3
+            install -m 0755 "$RUNNER_TEMP/iperf-3.22/src/iperf3" "$tools_cache/iperf3-3.22"
           fi
           for tool in dig iperf3 unzip xz systemd-run; do
             command -v "$tool" >/dev/null || { echo "::error::missing $tool"; exit 1; }
@@ -403,26 +418,41 @@ jobs:
           tools="$RUNNER_TEMP/tools"
           mkdir -p "$tools"
 
-          sing_url="https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/sing-box-${SING_BOX_VERSION}-linux-amd64-glibc.tar.gz"
-          curl -fsSL -o "$RUNNER_TEMP/sing-box.tgz" "$sing_url"
-          echo "${SING_BOX_SHA256}  $RUNNER_TEMP/sing-box.tgz" | sha256sum -c -
-          tar -xzf "$RUNNER_TEMP/sing-box.tgz" -C "$tools"
-          install -m 0755 "$tools/sing-box-${SING_BOX_VERSION}-linux-amd64-glibc/sing-box" "$tools/sing-box"
+          if [ -x "$tools_cache/sing-box-${SING_BOX_VERSION}" ]; then
+            install -m 0755 "$tools_cache/sing-box-${SING_BOX_VERSION}" "$tools/sing-box"
+          else
+            sing_url="https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/sing-box-${SING_BOX_VERSION}-linux-amd64-glibc.tar.gz"
+            curl -fsSL -o "$RUNNER_TEMP/sing-box.tgz" "$sing_url"
+            echo "${SING_BOX_SHA256}  $RUNNER_TEMP/sing-box.tgz" | sha256sum -c -
+            tar -xzf "$RUNNER_TEMP/sing-box.tgz" -C "$tools"
+            install -m 0755 "$tools/sing-box-${SING_BOX_VERSION}-linux-amd64-glibc/sing-box" "$tools/sing-box"
+            install -m 0755 "$tools/sing-box" "$tools_cache/sing-box-${SING_BOX_VERSION}"
+          fi
 
-          xray_url="https://github.com/XTLS/Xray-core/releases/download/v${XRAY_VERSION}/Xray-linux-64.zip"
-          curl -fsSL -o "$RUNNER_TEMP/xray.zip" "$xray_url"
-          echo "${XRAY_SHA256}  $RUNNER_TEMP/xray.zip" | sha256sum -c -
-          unzip -q -o "$RUNNER_TEMP/xray.zip" -d "$tools/xray"
-          install -m 0755 "$tools/xray/xray" "$tools/xray-bin"
+          if [ -x "$tools_cache/xray-${XRAY_VERSION}" ]; then
+            install -m 0755 "$tools_cache/xray-${XRAY_VERSION}" "$tools/xray-bin"
+          else
+            xray_url="https://github.com/XTLS/Xray-core/releases/download/v${XRAY_VERSION}/Xray-linux-64.zip"
+            curl -fsSL -o "$RUNNER_TEMP/xray.zip" "$xray_url"
+            echo "${XRAY_SHA256}  $RUNNER_TEMP/xray.zip" | sha256sum -c -
+            unzip -q -o "$RUNNER_TEMP/xray.zip" -d "$tools/xray"
+            install -m 0755 "$tools/xray/xray" "$tools/xray-bin"
+            install -m 0755 "$tools/xray-bin" "$tools_cache/xray-${XRAY_VERSION}"
+          fi
 
           # The runner image's curl has no HTTP/3, which would turn quic-udp into
           # a permanent BLOCKED row. A pinned static build is installed instead;
           # if it ever loses HTTP/3 the job fails closed.
-          curl_url="https://github.com/stunnel/static-curl/releases/download/${CURL_VERSION}/curl-linux-x86_64-glibc-${CURL_VERSION}.tar.xz"
-          curl -fsSL -o "$RUNNER_TEMP/curl.tar.xz" "$curl_url"
-          echo "${CURL_SHA256}  $RUNNER_TEMP/curl.tar.xz" | sha256sum -c -
-          tar -xJf "$RUNNER_TEMP/curl.tar.xz" -C "$RUNNER_TEMP"
-          sudo install -m 0755 "$RUNNER_TEMP/curl" /usr/local/bin/curl
+          if [ -x "$tools_cache/curl-${CURL_VERSION}" ]; then
+            sudo install -m 0755 "$tools_cache/curl-${CURL_VERSION}" /usr/local/bin/curl
+          else
+            curl_url="https://github.com/stunnel/static-curl/releases/download/${CURL_VERSION}/curl-linux-x86_64-glibc-${CURL_VERSION}.tar.xz"
+            curl -fsSL -o "$RUNNER_TEMP/curl.tar.xz" "$curl_url"
+            echo "${CURL_SHA256}  $RUNNER_TEMP/curl.tar.xz" | sha256sum -c -
+            tar -xJf "$RUNNER_TEMP/curl.tar.xz" -C "$RUNNER_TEMP"
+            sudo install -m 0755 "$RUNNER_TEMP/curl" /usr/local/bin/curl
+            install -m 0755 "$RUNNER_TEMP/curl" "$tools_cache/curl-${CURL_VERSION}"
+          fi
           # bash hashed the runner's /usr/bin/curl while downloading; drop the
           # stale entry and check the installed path explicitly.
           hash -r
