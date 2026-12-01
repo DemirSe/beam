@@ -60,6 +60,13 @@ SELF="$HERE/run.sh"
 INNER="${BENCH_INNER:-0}"
 ORIGINAL_ARGS=("$@")
 
+# meta.py refuses a record without a commit, and it runs after the measurement
+# window. Check here so a run in a copied tree fails in seconds, not in an hour.
+[ -d "$ROOT/.git" ] || {
+    echo "bench: $ROOT is not a git worktree; the record would have no commit" >&2
+    exit 1
+}
+
 REPS="${BENCH_REPS:-3}"
 DURATION="${BENCH_DURATION:-10}"
 ARMS="${BENCH_ARMS:-stock,beam}"
