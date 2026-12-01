@@ -463,7 +463,7 @@ jobs:
                 tests/tun/h3-origin/target/debug/h2-client
 
       - name: Preprod unit and configuration gates
-        if: inputs.suite == 'preprod'
+        if: inputs.suite == 'preprod' && matrix.phase == 'tun'
         timeout-minutes: 20
         run: |
           set -euo pipefail
