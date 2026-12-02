@@ -1000,7 +1000,7 @@ mod imp {
             }
         }
         if let Some(err) = first_err {
-            write_routes_state_atomic(path, &format_routes_state(&remaining));
+            write_routes_state_atomic(path, &remaining);
             return Err(err);
         }
         let _ = std::fs::remove_file(path);
