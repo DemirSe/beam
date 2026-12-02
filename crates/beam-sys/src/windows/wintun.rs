@@ -25,7 +25,8 @@ use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_NO_MORE_ITEMS, FreeLibrary, HANDLE, HMODULE, WAIT_FAILED, WAIT_OBJECT_0,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, FreeLibrary,
+    HANDLE, HMODULE, WAIT_FAILED, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LoadLibraryExW,
@@ -99,6 +100,7 @@ type AllocateSendPacketFn =
     unsafe extern "system" fn(session: *mut c_void, packet_size: u32) -> *mut u8;
 type SendPacketFn = unsafe extern "system" fn(session: *mut c_void, packet: *const u8);
 type RunningDriverVersionFn = unsafe extern "system" fn() -> u32;
+type DeleteDriverFn = unsafe extern "system" fn() -> i32;
 
 /// Resolves every WinTun export into a struct field.
 ///
@@ -141,6 +143,7 @@ struct Exports {
     allocate_send_packet: AllocateSendPacketFn,
     send_packet: SendPacketFn,
     running_driver_version: RunningDriverVersionFn,
+    delete_driver: DeleteDriverFn,
 }
 
 impl Exports {
@@ -161,6 +164,7 @@ impl Exports {
                 allocate_send_packet: AllocateSendPacketFn = c"WintunAllocateSendPacket",
                 send_packet: SendPacketFn = c"WintunSendPacket",
                 running_driver_version: RunningDriverVersionFn = c"WintunGetRunningDriverVersion",
+                delete_driver: DeleteDriverFn = c"WintunDeleteDriver",
             }
         ))
     }
@@ -298,20 +302,61 @@ impl WinTunAdapter {
     /// The adapter GUID is derived from `name`, so a given name always maps to
     /// the same Windows network interface instead of a new "Network 2", "3",
     /// "4" each time the service restarts.
+    ///
+    /// During rapid service restarts, Windows PnP can leave the previous
+    /// deterministic devnode in `CR_INVALID_DEVNODE`, causing
+    /// `WintunCreateAdapter` to fail with `ERROR_FILE_NOT_FOUND` (2) or
+    /// `ERROR_ALREADY_EXISTS` (183). In that case we flush the stale driver
+    /// via `WintunDeleteDriver`, wait briefly for PnP to settle, retry with
+    /// the deterministic GUID, and finally fall back to a fresh OS-assigned
+    /// GUID (`NULL`) so the tunnel never stays stuck offline.
     pub fn create(lib: Arc<WinTunLib>, name: &str, tunnel_type: &str) -> io::Result<Self> {
         super::validate_ifname(name)?;
         validate_tunnel_type(tunnel_type)?;
         let name_wide = wide_str(name, super::MAX_IFNAME_LEN)?;
         let tunnel_type_wide = wide_str(tunnel_type, MAX_TUNNEL_TYPE_LEN)?;
+        let guid = adapter_guid(name);
+
         // SAFETY: both name buffers are NUL-terminated and live for the call,
-        // the `GUID` temporary returned by `adapter_guid` lives until the end of
-        // the statement, and the export has the documented signature.
+        // `guid` lives on the stack for the duration, and the export has the
+        // documented signature.
         let handle = unsafe {
-            (lib.exports.create_adapter)(
-                name_wide.as_ptr(),
-                tunnel_type_wide.as_ptr(),
-                &adapter_guid(name),
-            )
+            (lib.exports.create_adapter)(name_wide.as_ptr(), tunnel_type_wide.as_ptr(), &guid)
+        };
+        if !handle.is_null() {
+            return Self::from_handle(lib, handle, name, "WintunCreateAdapter");
+        }
+        let first_err = io::Error::last_os_error();
+        let recoverable_pnp = matches!(
+            first_err.raw_os_error(),
+            Some(code) if code == ERROR_FILE_NOT_FOUND as i32 || code == ERROR_ALREADY_EXISTS as i32
+        );
+        if !recoverable_pnp {
+            return Err(os_error_with("WintunCreateAdapter", name, first_err));
+        }
+
+        // Flush any stale/orphaned Wintun driver state and retry with the
+        // deterministic GUID after a brief PnP settle pause.
+        // SAFETY: `WintunDeleteDriver` takes no arguments and is safe to call
+        // from any thread; it is a no-op if another adapter holds the driver.
+        let _ = unsafe { (lib.exports.delete_driver)() };
+        std::thread::sleep(std::time::Duration::from_millis(500));
+
+        // SAFETY: same as above.
+        let handle = unsafe {
+            (lib.exports.create_adapter)(name_wide.as_ptr(), tunnel_type_wide.as_ptr(), &guid)
+        };
+        if !handle.is_null() {
+            return Self::from_handle(lib, handle, name, "WintunCreateAdapter");
+        }
+
+        // If the deterministic GUID is still stuck in Windows PnP
+        // (`CR_INVALID_DEVNODE`), let WinTun allocate a fresh GUID (`NULL`)
+        // instead of failing closed.
+        // SAFETY: WinTun documents `RequestedGUID = NULL` to generate a fresh
+        // adapter GUID.
+        let handle = unsafe {
+            (lib.exports.create_adapter)(name_wide.as_ptr(), tunnel_type_wide.as_ptr(), ptr::null())
         };
         Self::from_handle(lib, handle, name, "WintunCreateAdapter")
     }

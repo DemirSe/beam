@@ -287,14 +287,27 @@ pub fn run_windows_service(config_path: &Path, data_dir: &Path) -> Result<(), Ag
     let data_dir = data_dir.to_path_buf();
     let body_stop = stop_tx;
     let body = move |status: ServiceStatusHandle| -> u32 {
-        run_service_body(
-            &status,
-            &config_path,
-            &data_dir,
-            &body_stop,
-            power_rx,
-            cancel,
-        )
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_service_body(
+                &status,
+                &config_path,
+                &data_dir,
+                &body_stop,
+                power_rx,
+                cancel,
+            )
+        })) {
+            Ok(code) => code,
+            Err(payload) => {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("non-string panic payload");
+                error!(panic = %msg, "Windows service body panicked");
+                1
+            }
+        }
     };
     run_service(SERVICE_NAME, on_event, body)?;
     Ok(())
@@ -372,6 +385,10 @@ fn run_service_body(
 
     let _ = status.set_state(ServiceState::StopPending, STOP_WAIT_HINT_MS);
     agent.stop(&runtime);
+    // Ensure any blocking teardown task (WinTun close / route cleanup) finishes
+    // before SCM receives `SERVICE_STOPPED` and potentially starts a new process.
+    runtime.shutdown_timeout(Duration::from_secs(5));
+    info!("beam-client service stopped cleanly");
     0
 }
 
