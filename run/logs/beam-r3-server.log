@@ -1,0 +1,2 @@
+2026-12-02T22:58:45.011281Z  WARN beam: process soft fd limit is below the deployment floor; validate the service limit actual_fd_limit=1024 deployment_floor=65536
+2026-12-02T22:58:45.011318Z  WARN beam: sample identity values are unchanged; replace them before deployment fields=user.id, reality.private_key, reality.short_ids[0]

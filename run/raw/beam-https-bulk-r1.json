@@ -1,0 +1,106 @@
+{
+  "schema": "beam-bench-run/1",
+  "run_id": "20261202T223707Z-3509",
+  "arm": "beam",
+  "scenario": "https-bulk",
+  "rep": 1,
+  "kind": "https",
+  "started_at": "2026-12-02T22:42:39Z",
+  "status": "ok",
+  "reason": null,
+  "command": [
+    "curl",
+    "--http1.1",
+    "--noproxy",
+    "*",
+    "-k",
+    "-sS",
+    "--max-time",
+    "120.0",
+    "-o",
+    "/dev/null",
+    "-w",
+    "%{http_code} %{size_download} %{time_total} %{speed_download}\\n",
+    "https://10.10.2.2:4443/large.bin"
+  ],
+  "parameters": {
+    "https_parallel": 1
+  },
+  "elapsed_s": 22.306,
+  "metrics": {
+    "samples": [
+      {
+        "http_code": 200,
+        "bytes": 67108864,
+        "seconds": 7.516167,
+        "mib_per_s": 8.515,
+        "speed_download": 8928640.0
+      },
+      {
+        "http_code": 200,
+        "bytes": 67108864,
+        "seconds": 7.512243,
+        "mib_per_s": 8.519,
+        "speed_download": 8933460.0
+      },
+      {
+        "http_code": 200,
+        "bytes": 67108864,
+        "seconds": 7.266538,
+        "mib_per_s": 8.807,
+        "speed_download": 9235531.0
+      }
+    ],
+    "bytes": 201326592,
+    "seconds": 22.294948,
+    "mib_per_s": 8.612,
+    "mib_per_s_samples": [
+      8.515,
+      8.519,
+      8.807
+    ]
+  },
+  "cpu": {
+    "server_s": 0.03,
+    "client_s": 0.38,
+    "target_s": 0.15,
+    "server_core_busy_pct": 0.31,
+    "client_core_busy_pct": 1.62,
+    "client_core_busy_pct_avg": 1.37,
+    "client_cores": [
+      0,
+      1
+    ],
+    "server_cpu_max": "50000 100000",
+    "server_cpu_max_harness": "50000 100000",
+    "server_memory_max": "1073741824",
+    "server_memory_peak": "21913600",
+    "server_memory_max_harness": "1073741824",
+    "target_core_busy_pct": 0.85,
+    "driver_core_busy_pct": 1.62,
+    "non_role_core_busy_pct_max": null,
+    "server_core_mhz_before": null,
+    "server_core_mhz_after": null,
+    "client_core_mhz_before": null,
+    "client_core_mhz_after": null,
+    "target_core_mhz_before": null,
+    "target_core_mhz_after": null,
+    "driver_core_mhz_before": null,
+    "driver_core_mhz_after": null,
+    "server_s_per_gib": 0.16,
+    "client_s_per_gib": 2.0267
+  },
+  "mem": {
+    "rss_after_warmup_kib": 9292,
+    "rss_kib": 9312,
+    "hwm_kib": 9312,
+    "fds": 13,
+    "threads": 3,
+    "client_rss_kib": 19504,
+    "client_threads": 3,
+    "client_fds": 10
+  },
+  "warnings": [],
+  "host_load1_before": 0.11,
+  "host_load1_after": 0.08
+}

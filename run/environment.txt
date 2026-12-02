@@ -1,0 +1,20 @@
+run_id=20261202T223707Z-3509
+worktree=/home/runner/work/beam/beam
+reps=3
+duration_s=10
+arms=baseline,beam
+udp_window=32
+baseline_bin=/home/runner/work/_temp/beam-baseline
+server_cpu=2 client_cpus=0,1 target_cpu=3 driver_cpu=0 server_cpu_quota=50%
+rtt_ms=250
+singbox=/home/runner/work/_temp/tools/sing-box
+xray=/home/runner/work/_temp/tools/xray-bin
+beam=/home/runner/work/beam/beam/target/release/beam
+iperf3=/usr/bin/iperf3
+iperf3_lib=
+h3_origin=/home/runner/work/beam/beam/tests/tun/h3-origin/target/debug/h3-origin
+h3_ready=1
+https_mib=64
+https_sha256=3f560c0a2fc406a43342a15f18c445b9cf799e6077f1b3852e645a2c53f864d2
+host_load_before=2.09
+loss_pct=0

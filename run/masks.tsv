@@ -1,0 +1,30 @@
+server_cpu_max=50000 100000 server_memory_max=1073741824 scope=beam-bench-baseline-1-3509 cgroup=/system.slice/beam-bench-baseline-1-3509.scope
+baseline	1	server	2	2
+baseline	1	client	1	0,1
+baseline	1	target	3	3
+baseline	1	server-resources	-	memory_peak=22265856 oom=0 oom_kill=0 memory_max=1073741824 cgroup=/system.slice/beam-bench-baseline-1-3509.scope
+server_cpu_max=50000 100000 server_memory_max=1073741824 scope=beam-bench-beam-1-3509 cgroup=/system.slice/beam-bench-beam-1-3509.scope
+beam	1	server	2	2
+beam	1	client	1	0,1
+beam	1	target	3	3
+beam	1	server-resources	-	memory_peak=21913600 oom=0 oom_kill=0 memory_max=1073741824 cgroup=/system.slice/beam-bench-beam-1-3509.scope
+server_cpu_max=50000 100000 server_memory_max=1073741824 scope=beam-bench-beam-2-3509 cgroup=/system.slice/beam-bench-beam-2-3509.scope
+beam	2	server	2	2
+beam	2	client	1	0,1
+beam	2	target	3	3
+beam	2	server-resources	-	memory_peak=22003712 oom=0 oom_kill=0 memory_max=1073741824 cgroup=/system.slice/beam-bench-beam-2-3509.scope
+server_cpu_max=50000 100000 server_memory_max=1073741824 scope=beam-bench-baseline-2-3509 cgroup=/system.slice/beam-bench-baseline-2-3509.scope
+baseline	2	server	2	2
+baseline	2	client	1	0,1
+baseline	2	target	3	3
+baseline	2	server-resources	-	memory_peak=21970944 oom=0 oom_kill=0 memory_max=1073741824 cgroup=/system.slice/beam-bench-baseline-2-3509.scope
+server_cpu_max=50000 100000 server_memory_max=1073741824 scope=beam-bench-baseline-3-3509 cgroup=/system.slice/beam-bench-baseline-3-3509.scope
+baseline	3	server	2	2
+baseline	3	client	1	0,1
+baseline	3	target	3	3
+baseline	3	server-resources	-	memory_peak=22253568 oom=0 oom_kill=0 memory_max=1073741824 cgroup=/system.slice/beam-bench-baseline-3-3509.scope
+server_cpu_max=50000 100000 server_memory_max=1073741824 scope=beam-bench-beam-3-3509 cgroup=/system.slice/beam-bench-beam-3-3509.scope
+beam	3	server	2	2
+beam	3	client	1	0,1
+beam	3	target	3	3
+beam	3	server-resources	-	memory_peak=21999616 oom=0 oom_kill=0 memory_max=1073741824 cgroup=/system.slice/beam-bench-beam-3-3509.scope

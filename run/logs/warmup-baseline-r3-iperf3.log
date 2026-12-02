@@ -1,0 +1,11 @@
+Connecting to host 10.10.2.2, port 5201
+[  5] local 198.18.0.1 port 32858 connected to 10.10.2.2 port 5201
+[ ID] Interval           Transfer     Bitrate         Retr  Cwnd
+[  5]   0.00-1.00   sec  1.75 MBytes  14.7 Mbits/sec    4    182 KBytes       
+[  5]   1.00-2.00   sec  4.00 MBytes  33.5 Mbits/sec    3    235 KBytes       
+- - - - - - - - - - - - - - - - - - - - - - - - -
+[ ID] Interval           Transfer     Bitrate         Retr
+[  5]   0.00-2.00   sec  5.75 MBytes  24.1 Mbits/sec    7             sender
+[  5]   0.00-2.25   sec   896 KBytes  3.26 Mbits/sec                  receiver
+
+iperf Done.
