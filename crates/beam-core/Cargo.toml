@@ -37,6 +37,10 @@ zeroize = { version = "1", features = ["derive"] }
 name = "xudp_writer"
 harness = false
 
+[[bench]]
+name = "splice_relay"
+harness = false
+
 [dev-dependencies]
 proptest = "1"
 tempfile = "3"

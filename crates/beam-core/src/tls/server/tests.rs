@@ -1230,13 +1230,13 @@ async fn a_stalled_splice_write_survives_a_recent_shared_clock() {
     });
 
     let started = std::time::Instant::now();
-    let source_fd = source.as_raw_fd();
-    let sink_fd = sink.as_raw_fd();
+    let source_fd: OwnedFd = source.into();
+    let sink_fd: OwnedFd = sink.into();
+    beam_sys::set_nonblocking(source_fd.as_raw_fd()).expect("nonblocking source");
+    beam_sys::set_nonblocking(sink_fd.as_raw_fd()).expect("nonblocking sink");
     let relay_activity = Arc::clone(&activity);
-    let relay = tokio::task::spawn_blocking(move || {
-        beam_sys::set_nonblocking(source_fd)?;
-        beam_sys::set_nonblocking(sink_fd)?;
-        copy_one_way(source_fd, sink_fd, &config, Some(&relay_activity))
+    let relay = tokio::spawn(async move {
+        copy_one_way_async(source_fd, sink_fd, &config, Some(&relay_activity)).await
     });
     let result = timeout(Duration::from_secs(5), relay)
         .await
@@ -1254,8 +1254,6 @@ async fn a_stalled_splice_write_survives_a_recent_shared_clock() {
             .kind(),
         io::ErrorKind::TimedOut
     );
-    drop(source);
-    drop(sink);
     feeder.join().expect("feeder thread");
 }
 

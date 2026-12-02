@@ -44,7 +44,7 @@ use crate::metrics::Metrics;
 use crate::prepend_stream::PrependStream;
 use crate::reality::auth::decode_short_id;
 use crate::reality::{Auth, RealityAuthConfig, authenticate};
-use crate::relay::{DEFAULT_PIPE_SIZE, RelayActivity, RelayConfig, copy_one_way};
+use crate::relay::{DEFAULT_PIPE_SIZE, RelayActivity, RelayConfig, copy_one_way_async};
 use crate::tls::stream::{TlsStream, TlsStreamError};
 use crate::tls::{
     ClientHello, MAX_CLIENT_HELLO_RECORDS, MAX_RECORD_LEN, TLS_HANDSHAKE_HEADER_LEN,
@@ -2464,18 +2464,9 @@ async fn relay_vision(
                 "Vision read switched to raw; starting one-way upload splice"
             );
             let config = splice_config(idle_timeout, pipe_size);
-            let relay_activity = Arc::clone(&up_activity);
-            let result = tokio::task::spawn_blocking(move || {
-                let _splice_permit = splice_permit;
-                copy_one_way(
-                    client_dup.as_raw_fd(),
-                    target_dup.as_raw_fd(),
-                    &config,
-                    Some(&relay_activity),
-                )
-            })
-            .await
-            .map_err(join_error)?;
+            let _splice_permit = splice_permit;
+            let result =
+                copy_one_way_async(client_dup, target_dup, &config, Some(&up_activity)).await;
             match result {
                 Ok(stats) => tracing::debug!(
                     copied_up,
@@ -2574,18 +2565,14 @@ async fn relay_vision(
             "Vision write switched to raw; starting one-way download splice"
         );
         let config = splice_config(idle_timeout, pipe_size);
-        let relay_activity = Arc::clone(&down_activity);
-        let result = tokio::task::spawn_blocking(move || {
-            let _splice_permit = splice_permit;
-            copy_one_way(
-                target_dup.as_raw_fd(),
-                client_dup.as_raw_fd(),
-                &config,
-                Some(&relay_activity),
-            )
-        })
-        .await
-        .map_err(join_error)?;
+        let _splice_permit = splice_permit;
+        let result = copy_one_way_async(
+            target_dup,
+            client_dup,
+            &config,
+            Some(&down_activity),
+        )
+        .await;
         match result {
             Ok(stats) => tracing::debug!(
                 copied_down,
@@ -2694,11 +2681,13 @@ where
     Ok((relayed, false))
 }
 
-/// Duplicates the client and target descriptors for one blocking splice.
+/// Duplicates the client and target descriptors for one async splice.
 ///
-/// The returned descriptors are owned so they stay open for `copy_one_way`
-/// after the split halves that own the originals drop. Callers duplicate only
-/// after a direction's raw handoff is published and a splice permit is held.
+/// The returned descriptors are owned so `copy_one_way_async` can register them
+/// with Tokio's `AsyncFd` without colliding with the `TcpStream` reactor
+/// registrations on the original descriptors, and so they stay open until the
+/// splice future finishes or drops. Callers duplicate only after a direction's
+/// raw handoff is published and a splice permit is held.
 fn clone_splice_fds(client_fd: RawFd, target_fd: RawFd) -> io::Result<(OwnedFd, OwnedFd)> {
     let client = beam_sys::try_clone_fd(client_fd)?;
     let target = beam_sys::try_clone_fd(target_fd)?;
@@ -2710,24 +2699,16 @@ fn splice_config(idle_timeout: Duration, pipe_size: usize) -> RelayConfig {
         .with_idle_timeout(idle_timeout)
         .with_pipe_size(pipe_size)
         // A half-closed direction no longer needs the full VPN idle budget.
-        // Bound it so a finished mobile flow releases its blocking thread and
+        // Bound it so a finished mobile flow releases its splice permit and
         // kernel pipe promptly instead of lingering for five minutes.
         .with_shutdown_timeout(Duration::from_secs(30))
 }
 
-fn join_error(error: tokio::task::JoinError) -> TlsServerError {
-    TlsServerError::Io(io::Error::other(error))
-}
-
 /// Stops the sibling relay if this future is dropped or fails.
 ///
-/// A `spawn_blocking` join handle cannot be aborted after the task starts, and
-/// dropping it detaches the task. The guard therefore publishes a cooperative
-/// stop flag before the handle is lost; the shared eventfd wakes a blocked
-/// relay immediately, and its 250 ms poll cap still ends a worker whose wakeup
-/// failed. Both directions disarm before returning. When
-/// one direction fails, `try_join!` drops the other future while its guard is
-/// still armed, and that drop stops the shared activity.
+/// Both directions disarm before returning. When one direction fails,
+/// `try_join!` drops the other future while its guard is still armed, and that
+/// drop stops the shared activity so any sibling future wakes immediately.
 struct RelayStopGuard<'a> {
     activity: &'a RelayActivity,
     armed: bool,
@@ -2869,7 +2850,7 @@ enum ChunkWrite {
 ///
 /// Idle is a property of the whole connection (issue #89). A sink that stops
 /// accepting bytes is not cut while the opposite direction keeps the shared
-/// [`RelayActivity`] clock recent, which is the same policy `copy_one_way`
+/// [`RelayActivity`] clock recent, which is the same policy `copy_one_way_async`
 /// applies to a blocked splice. The retry is bounded: each `write` call has
 /// its own `idle_timeout` deadline, a retry requires a clock tick inside that
 /// window, a partial write is progress, and a zero-length write cannot spin.

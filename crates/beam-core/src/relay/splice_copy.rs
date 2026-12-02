@@ -3,7 +3,10 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use beam_sys::{EventFd, PollEvents, PollFd, SpliceFlags, pipe, poll, splice};
+use beam_sys::{PollEvents, PollFd, SpliceFlags, pipe, poll, splice};
+use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
+use tokio::sync::Notify;
 
 /// Avoid one warning per relay if the kernel refuses the pipe-size request.
 static PIPE_SIZE_WARNED: AtomicBool = AtomicBool::new(false);
@@ -42,10 +45,8 @@ const RESERVE_PAGES: u64 = 1024;
 /// the only way to avoid an 8x-64x splice-syscall cliff.
 #[must_use]
 pub fn pipe_size_for_budget(soft_pages: u64, splice_tasks: usize, page_size: u64) -> usize {
-    if soft_pages == 0 {
-        return MIN_PIPE_SIZE;
-    }
-    if splice_tasks == 0 {
+    // Linux uses zero to disable the per-uid soft pipe-page limit.
+    if soft_pages == 0 || splice_tasks == 0 {
         return DEFAULT_PIPE_SIZE;
     }
     let page = page_size.max(1);
@@ -62,9 +63,14 @@ pub fn pipe_size_for_budget(soft_pages: u64, splice_tasks: usize, page_size: u64
     size as usize
 }
 
-/// Maximum bytes moved by one fill or drain phase in one loop iteration.
-/// Bounds the work before the relay checks cancellation and timeouts again.
+/// Maximum bytes moved before yielding back to the Tokio executor.
+/// Bounds the work before the relay checks cancellation, timeouts, and sibling
+/// tasks on the same worker thread.
 const WORK_PER_ROUND: usize = 1024 * 1024;
+
+/// Maximum consecutive non-waiting loop iterations before yielding to the
+/// Tokio executor, bounding repeated `EINTR` or small-chunk bursts.
+const MAX_ROUNDS_WITHOUT_YIELD: usize = 16;
 
 /// Bytes after which a slow bulk direction starts batching reads.
 const BATCH_THRESHOLD: u64 = 256 * 1024;
@@ -91,13 +97,6 @@ const BATCH_RESET: Duration = Duration::from_millis(100);
 /// Rate-check window used to decide whether a bulk direction is still slow.
 const BATCH_RATE_WINDOW_BYTES: u64 = 2 * 1024 * 1024;
 const BATCH_RATE_WINDOW_TIME: Duration = Duration::from_millis(50);
-
-/// Cancellation poll interval for a relay that shares an activity clock.
-///
-/// The normal path wakes immediately through the shared [`EventFd`]. The
-/// eventfd write has a bounded retry count, though, so this cap also bounds a
-/// poller that missed the wakeup because the write failed.
-const STOP_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Relay tuning and limits.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -217,7 +216,7 @@ impl RelayConfig {
     }
 }
 
-/// Counters collected by [`copy_one_way`].
+/// Counters collected by [`copy_one_way_async`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RelayStats {
     /// Bytes delivered from source to sink.
@@ -227,7 +226,7 @@ pub struct RelayStats {
     /// `splice(2)` calls attempted, including calls that returned `EAGAIN` or
     /// observed EOF.
     pub splice_calls: u64,
-    /// `poll(2)` calls attempted.
+    /// Async readiness waits and nonblocking readiness probes attempted.
     pub polls: u64,
     /// Source EOF observations, zero or one.
     pub eofs: u64,
@@ -244,13 +243,13 @@ impl RelayStats {
 }
 
 struct Direction {
-    source: RawFd,
-    sink: RawFd,
+    source: AsyncFd<OwnedFd>,
+    sink: AsyncFd<OwnedFd>,
     pipe_read: OwnedFd,
     pipe_write: OwnedFd,
     /// Bytes handed to the pipe by `fill` but not yet delivered by `drain`.
     in_pipe: usize,
-    /// The last `fill` call found the pipe full.
+    /// The last `fill` call found the pipe full while the source still had data.
     pipe_full: bool,
     /// No more bytes will be read from `source`.
     read_done: bool,
@@ -258,8 +257,10 @@ struct Direction {
     shutdown_sent: bool,
     /// Bytes delivered to `sink`.
     bytes: u64,
-    /// The main poll reported source readiness since the last fill.
-    read_ready: bool,
+    /// The last `fill` call observed `WouldBlock` on an empty source.
+    source_would_block: bool,
+    /// The last `drain` call observed `WouldBlock` on a full sink.
+    sink_would_block: bool,
     /// Start of the current rate-check window.
     rate_at: Option<Instant>,
     /// Bytes delivered at the start of the current rate-check window.
@@ -269,7 +270,12 @@ struct Direction {
 }
 
 impl Direction {
-    fn new(source: RawFd, sink: RawFd, pipe_read: OwnedFd, pipe_write: OwnedFd) -> Self {
+    fn new(
+        source: AsyncFd<OwnedFd>,
+        sink: AsyncFd<OwnedFd>,
+        pipe_read: OwnedFd,
+        pipe_write: OwnedFd,
+    ) -> Self {
         Self {
             source,
             sink,
@@ -280,7 +286,8 @@ impl Direction {
             read_done: false,
             shutdown_sent: false,
             bytes: 0,
-            read_ready: true,
+            source_would_block: false,
+            sink_would_block: false,
             rate_at: None,
             rate_bytes: 0,
             batch_enabled: false,
@@ -294,26 +301,16 @@ impl Direction {
 
 /// Shared activity clock for the two halves of an asymmetric Vision relay.
 ///
-/// The async upload and the blocking download relay both touch this clock. An
-/// idle timeout is measured from the most recent activity in either direction,
-/// which preserves the bidirectional relay's idle semantics after the
-/// directions are split.
+/// Both directions touch this clock. An idle timeout is measured from the most
+/// recent activity in either direction, which preserves the bidirectional
+/// relay's idle semantics after the directions are split.
 #[derive(Debug)]
 pub struct RelayActivity {
     started: Instant,
     last_us: AtomicU64,
     stopped: AtomicBool,
-    /// Wakes every direction blocked in `poll` when [`Self::stop`] runs.
-    ///
-    /// Eventfd creation is best-effort: if the process is out of descriptors,
-    /// the relay keeps its bounded-poll cancellation path instead of failing
-    /// the connection.
-    stop_fd: Option<EventFd>,
-    /// Test-only: models a wakeup that the bounded eventfd retries gave up on.
-    /// The descriptor stays in the poll set, so only the poll cap can end a
-    /// blocked relay.
-    #[cfg(test)]
-    fail_notify: AtomicBool,
+    /// Wakes async splice relays immediately when [`Self::stop`] runs.
+    stop_notify: Notify,
 }
 
 impl RelayActivity {
@@ -324,18 +321,7 @@ impl RelayActivity {
             started: Instant::now(),
             last_us: AtomicU64::new(0),
             stopped: AtomicBool::new(false),
-            stop_fd: EventFd::new().ok(),
-            #[cfg(test)]
-            fail_notify: AtomicBool::new(false),
-        }
-    }
-
-    /// Test-only clock with a live stop descriptor whose wakeup fails.
-    #[cfg(test)]
-    fn with_failing_notify() -> Self {
-        Self {
-            fail_notify: AtomicBool::new(true),
-            ..Self::new()
+            stop_notify: Notify::new(),
         }
     }
 
@@ -353,22 +339,10 @@ impl RelayActivity {
         Some(Duration::from_micros(now_us.saturating_sub(last_us)))
     }
 
-    /// Asks every relay sharing this clock to stop and wakes blocked pollers.
-    ///
-    /// The flag alone cannot end a poller that is already blocked, so a failed
-    /// wakeup relies on the [`STOP_POLL_INTERVAL`] poll cap in
-    /// [`copy_one_way`].
+    /// Asks every relay sharing this clock to stop and wakes waiting tasks.
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
-        #[cfg(test)]
-        if self.fail_notify.load(Ordering::Relaxed) {
-            return;
-        }
-        if let Some(stop_fd) = &self.stop_fd
-            && let Err(error) = stop_fd.notify()
-        {
-            tracing::debug!(%error, "could not wake a stopped relay");
-        }
+        self.stop_notify.notify_waiters();
     }
 
     /// Returns `true` after [`Self::stop`].
@@ -377,9 +351,15 @@ impl RelayActivity {
         self.stopped.load(Ordering::Acquire)
     }
 
-    /// Returns the wakeup descriptor used in `poll`, when one is available.
-    fn stop_fd(&self) -> Option<RawFd> {
-        self.stop_fd.as_ref().map(AsRawFd::as_raw_fd)
+    /// Resolves as soon as [`Self::stop`] has been called.
+    async fn wait_stopped(&self) {
+        let notified = self.stop_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_stopped() {
+            return;
+        }
+        notified.await;
     }
 }
 
@@ -389,22 +369,36 @@ impl Default for RelayActivity {
     }
 }
 
-/// Copies one direction between two connected, nonblocking stream sockets.
+/// Copies one direction between two connected, nonblocking stream sockets using
+/// Tokio's epoll reactor and zero-copy `splice(2)`.
 ///
-/// It is used when only one Vision direction has switched to raw, so the bulk
-/// download can use `splice(2)` while the framed upload continues on its async
-/// path. It shuts down the sink's write half when the source reaches EOF.
+/// It is used when a Vision direction has switched to raw so bulk transfers
+/// move through a kernel pipe without consuming a Tokio blocking thread. It
+/// shuts down the sink's write half when the source reaches EOF.
 ///
-/// `activity_clock` is shared with the opposite async direction so the idle
-/// timeout measures activity in either direction. Slow bulk transfers batch
-/// source reads; fast and small transfers keep the low-latency path.
-pub fn copy_one_way(
-    source: RawFd,
-    sink: RawFd,
+/// `source` and `sink` must be owned descriptors not already registered with
+/// the current Tokio reactor (for example, duplicated via
+/// [`beam_sys::try_clone_fd`]). Dropping the returned future immediately
+/// deregisters both descriptors from epoll and closes the descriptors and pipe.
+///
+/// `activity_clock` is shared with the opposite direction so the idle timeout
+/// measures activity in either direction. Slow bulk transfers batch source
+/// reads; fast and small transfers keep the low-latency path.
+pub async fn copy_one_way_async(
+    source: OwnedFd,
+    sink: OwnedFd,
     config: &RelayConfig,
     activity_clock: Option<&RelayActivity>,
 ) -> io::Result<RelayStats> {
     config.validate()?;
+
+    // `OwnedFd` owns its descriptor for its full lifetime, satisfying Tokio's
+    // I/O safety invariant while keeping `beam-core` free of `unsafe`
+    // (`AsyncFd::register_with_interest` requires `unsafe`).
+    #[allow(deprecated)]
+    let source = AsyncFd::with_interest(source, Interest::READABLE)?;
+    #[allow(deprecated)]
+    let sink = AsyncFd::with_interest(sink, Interest::WRITABLE)?;
 
     let (pipe_read, pipe_write) = pipe()?;
     match beam_sys::set_pipe_size(pipe_write.as_raw_fd(), config.pipe_size) {
@@ -418,7 +412,7 @@ pub fn copy_one_way(
 
     let mut direction = Direction::new(source, sink, pipe_read, pipe_write);
     let mut stats = RelayStats::default();
-    let result = run_one_way(&mut direction, &mut stats, config, activity_clock);
+    let result = run_one_way_async(&mut direction, &mut stats, config, activity_clock).await;
 
     stats.bytes_a_to_b = direction.bytes;
     let bytes_per_splice = stats
@@ -433,14 +427,14 @@ pub fn copy_one_way(
         bytes_per_splice,
         batch_enabled = direction.batch_enabled,
         error = ?result.as_ref().err(),
-        "one-way relay finished"
+        "one-way async relay finished"
     );
 
     result?;
     Ok(stats)
 }
 
-fn run_one_way(
+async fn run_one_way_async(
     direction: &mut Direction,
     stats: &mut RelayStats,
     config: &RelayConfig,
@@ -449,7 +443,8 @@ fn run_one_way(
     let mut committed = 0_u64;
     let mut last_activity = Instant::now();
     let mut shutdown_started: Option<Instant> = None;
-    let stop_fd = activity_clock.and_then(RelayActivity::stop_fd);
+    let mut bytes_since_yield = 0_usize;
+    let mut rounds_since_yield = 0_usize;
 
     loop {
         if activity_clock.is_some_and(RelayActivity::is_stopped) {
@@ -475,32 +470,53 @@ fn run_one_way(
             ));
         }
 
-        if direction.batch_enabled && direction.in_pipe == 0 && !direction.read_done {
+        if direction.batch_enabled
+            && direction.in_pipe == 0
+            && !direction.read_done
+            && !direction.source_would_block
+        {
             if now.saturating_duration_since(last_activity) > BATCH_RESET {
                 direction.batch_enabled = false;
                 direction.rate_at = None;
                 direction.rate_bytes = direction.bytes;
             } else {
-                std::thread::sleep(BATCH_SLEEP);
+                tokio::select! {
+                    biased;
+                    () = wait_clock_stopped(activity_clock), if activity_clock.is_some() => {
+                        return Ok(());
+                    }
+                    () = tokio::time::sleep(BATCH_SLEEP) => {}
+                }
             }
         }
 
         let mut activity = false;
-        if direction.read_ready {
-            activity |= fill(
+
+        if !direction.read_done && !direction.pipe_full && !direction.source_would_block {
+            let moved = fill_async(
                 direction,
                 WORK_PER_ROUND,
                 config.max_bytes,
                 &mut committed,
                 stats,
             )?;
-            direction.read_ready = false;
+            if moved > 0 || direction.read_done {
+                activity = true;
+                bytes_since_yield = bytes_since_yield.saturating_add(moved);
+            }
         }
         if config.max_bytes.is_some_and(|limit| committed >= limit) {
             direction.read_done = true;
         }
 
-        activity |= drain(direction, WORK_PER_ROUND, stats)?;
+        if direction.in_pipe > 0 && !direction.sink_would_block {
+            let moved = drain_async(direction, WORK_PER_ROUND, stats)?;
+            if moved > 0 {
+                activity = true;
+                bytes_since_yield = bytes_since_yield.saturating_add(moved);
+            }
+        }
+
         maybe_update_batch(direction);
         maybe_shutdown(direction, stats)?;
 
@@ -519,36 +535,57 @@ fn run_one_way(
             break;
         }
 
-        let mut fds = [
-            poll_source(direction),
-            poll_pipe_write(direction),
-            poll_sink(direction),
-            stop_fd.map_or(PollFd::ignored(), |fd| PollFd::new(fd, PollEvents::READ)),
-        ];
-        stats.polls = stats.polls.saturating_add(1);
-        let poll_timeout =
-            inactivity_limit(config, shutdown_started.is_some()).saturating_sub(idle_elapsed);
-        // The eventfd wakes both directions immediately, but its write is
-        // bounded and can fail. An already blocked poller would then sleep
-        // until the idle timeout with its pipe, sockets, and thread retained.
-        // Cap every poll of a shared clock so a missed wakeup costs at most
-        // STOP_POLL_INTERVAL; the cost is four wakeups per second while a
-        // direction is blocked.
-        let poll_timeout = if activity_clock.is_some() {
-            poll_timeout.min(STOP_POLL_INTERVAL)
-        } else {
-            poll_timeout
-        };
-        match poll(&mut fds, Some(poll_timeout)) {
-            Ok(_) => {
-                direction.read_ready = !fds[0].revents().is_empty() || !fds[1].revents().is_empty();
+        let can_fill =
+            !direction.read_done && !direction.pipe_full && !direction.source_would_block;
+        let can_drain = direction.in_pipe > 0 && !direction.sink_would_block;
+        if can_fill || can_drain {
+            rounds_since_yield = rounds_since_yield.saturating_add(1);
+            if bytes_since_yield >= WORK_PER_ROUND || rounds_since_yield >= MAX_ROUNDS_WITHOUT_YIELD
+            {
+                bytes_since_yield = 0;
+                rounds_since_yield = 0;
+                tokio::task::yield_now().await;
             }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
+            continue;
+        }
+
+        bytes_since_yield = 0;
+        rounds_since_yield = 0;
+        let wait_read = !direction.read_done && !direction.pipe_full;
+        let wait_write = direction.in_pipe > 0;
+        let local_elapsed = now.saturating_duration_since(last_activity);
+        let idle_elapsed = activity_clock
+            .and_then(RelayActivity::elapsed)
+            .map_or(local_elapsed, |shared| shared.min(local_elapsed));
+        let remaining =
+            inactivity_limit(config, shutdown_started.is_some()).saturating_sub(idle_elapsed);
+        stats.polls = stats.polls.saturating_add(1);
+
+        tokio::select! {
+            biased;
+            () = wait_clock_stopped(activity_clock), if activity_clock.is_some() => {
+                return Ok(());
+            }
+            result = direction.source.readable(), if wait_read => {
+                let _guard = result?;
+                direction.source_would_block = false;
+            }
+            result = direction.sink.writable(), if wait_write => {
+                let _guard = result?;
+                direction.sink_would_block = false;
+            }
+            () = tokio::time::sleep(remaining) => {}
         }
     }
 
     Ok(())
+}
+
+async fn wait_clock_stopped(activity_clock: Option<&RelayActivity>) {
+    match activity_clock {
+        Some(clock) => clock.wait_stopped().await,
+        None => std::future::pending().await,
+    }
 }
 
 fn maybe_update_batch(direction: &mut Direction) {
@@ -581,15 +618,22 @@ fn maybe_update_batch(direction: &mut Direction) {
     direction.rate_bytes = direction.bytes;
 }
 
-fn fill(
+enum FillOutcome {
+    Eof,
+    Moved(usize),
+    PipeFull,
+    Interrupted,
+}
+
+fn fill_async(
     direction: &mut Direction,
     budget: usize,
     max_bytes: Option<u64>,
     committed: &mut u64,
     stats: &mut RelayStats,
-) -> io::Result<bool> {
+) -> io::Result<usize> {
     if direction.read_done {
-        return Ok(false);
+        return Ok(0);
     }
 
     let allowance = match max_bytes {
@@ -598,39 +642,63 @@ fn fill(
     };
     if allowance == 0 {
         direction.read_done = true;
-        return Ok(false);
+        return Ok(0);
     }
 
     let len = budget.min(usize::try_from(allowance).unwrap_or(usize::MAX));
     if len == 0 {
-        return Ok(false);
+        return Ok(0);
     }
 
-    stats.splice_calls = stats.splice_calls.saturating_add(1);
-    match splice(
-        direction.source,
-        direction.pipe_write.as_raw_fd(),
-        len,
-        SpliceFlags::MOVE | SpliceFlags::NONBLOCK,
-    ) {
-        Ok(0) => {
+    let pipe_write_fd = direction.pipe_write.as_raw_fd();
+    let in_pipe = direction.in_pipe;
+
+    match direction.source.try_io(Interest::READABLE, |source_fd| {
+        stats.splice_calls = stats.splice_calls.saturating_add(1);
+        match splice(
+            source_fd.as_raw_fd(),
+            pipe_write_fd,
+            len,
+            SpliceFlags::MOVE | SpliceFlags::NONBLOCK,
+        ) {
+            Ok(0) => Ok(FillOutcome::Eof),
+            Ok(moved) => Ok(FillOutcome::Moved(moved)),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                // `EAGAIN` can mean the source is empty or the pipe is full.
+                // If the source still has data, the pipe must be full; return
+                // `Ok(PipeFull)` so `AsyncFd` retains `READABLE` readiness and
+                // does not miss an edge once `drain` frees pipe space.
+                if in_pipe > 0 && source_has_data(source_fd.as_raw_fd(), stats)? {
+                    Ok(FillOutcome::PipeFull)
+                } else {
+                    Err(error)
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                Ok(FillOutcome::Interrupted)
+            }
+            Err(error) => Err(error),
+        }
+    }) {
+        Ok(FillOutcome::Eof) => {
             direction.read_done = true;
             stats.eofs = stats.eofs.saturating_add(1);
-            Ok(true)
+            Ok(0)
         }
-        Ok(moved) => {
+        Ok(FillOutcome::Moved(moved)) => {
             direction.in_pipe = direction.in_pipe.saturating_add(moved);
             *committed = committed.saturating_add(u64::try_from(moved).unwrap_or(u64::MAX));
-            Ok(true)
+            Ok(moved)
         }
+        Ok(FillOutcome::PipeFull) => {
+            direction.pipe_full = true;
+            Ok(0)
+        }
+        Ok(FillOutcome::Interrupted) => Ok(0),
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-            // `EAGAIN` can mean the source is empty or the pipe is full.
-            // If the source still has data, the pipe must be full.
-            direction.pipe_full =
-                direction.in_pipe > 0 && source_has_data(direction.source, stats)?;
-            Ok(false)
+            direction.source_would_block = true;
+            Ok(0)
         }
-        Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(false),
         Err(error) => Err(error),
     }
 }
@@ -640,79 +708,81 @@ fn source_has_data(fd: RawFd, stats: &mut RelayStats) -> io::Result<bool> {
 
     stats.polls = stats.polls.saturating_add(1);
     match poll(&mut fds, Some(Duration::ZERO)) {
-        Ok(ready) => Ok(ready > 0 && fds[0].revents().contains(PollEvents::READ)),
-        Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(false),
+        // Any returned event (`POLLIN`, `POLLHUP`, `POLLERR`) means the source
+        // still has pending data, EOF, or an error to observe, so we must not
+        // clear `AsyncFd`'s edge-triggered `READABLE` readiness.
+        Ok(ready) => Ok(ready > 0 && !fds[0].revents().is_empty()),
+        // Conservatively treat `EINTR` as `pipe_full` so `AsyncFd` retains
+        // `READABLE` readiness; `drain_async` will clear `pipe_full` on the
+        // next write and retry `fill_async`.
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(true),
         Err(error) => Err(error),
     }
 }
 
-fn drain(direction: &mut Direction, budget: usize, stats: &mut RelayStats) -> io::Result<bool> {
-    let mut progress = false;
+enum DrainOutcome {
+    Moved(usize),
+    Interrupted,
+}
+
+fn drain_async(
+    direction: &mut Direction,
+    budget: usize,
+    stats: &mut RelayStats,
+) -> io::Result<usize> {
+    let mut total_moved = 0_usize;
     let mut remaining = budget;
+    let pipe_read_fd = direction.pipe_read.as_raw_fd();
+
     while direction.in_pipe > 0 && remaining > 0 {
         let len = direction.in_pipe.min(remaining);
-        stats.splice_calls = stats.splice_calls.saturating_add(1);
-        match splice(
-            direction.pipe_read.as_raw_fd(),
-            direction.sink,
-            len,
-            SpliceFlags::MOVE | SpliceFlags::NONBLOCK,
-        ) {
-            Ok(0) => {
-                return Err(io::Error::new(
+        match direction.sink.try_io(Interest::WRITABLE, |sink_fd| {
+            stats.splice_calls = stats.splice_calls.saturating_add(1);
+            match splice(
+                pipe_read_fd,
+                sink_fd.as_raw_fd(),
+                len,
+                SpliceFlags::MOVE | SpliceFlags::NONBLOCK,
+            ) {
+                Ok(0) => Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "relay pipe reported EOF with buffered data",
-                ));
+                )),
+                Ok(moved) => Ok(DrainOutcome::Moved(moved)),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    Ok(DrainOutcome::Interrupted)
+                }
+                Err(error) => Err(error),
             }
-            Ok(moved) => {
+        }) {
+            Ok(DrainOutcome::Moved(moved)) => {
                 direction.in_pipe = direction.in_pipe.saturating_sub(moved);
                 direction.bytes = direction
                     .bytes
                     .saturating_add(u64::try_from(moved).unwrap_or(u64::MAX));
                 remaining = remaining.saturating_sub(moved);
+                total_moved = total_moved.saturating_add(moved);
                 direction.pipe_full = false;
-                progress = true;
             }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(progress),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => return Ok(progress),
+            Ok(DrainOutcome::Interrupted) => return Ok(total_moved),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                direction.sink_would_block = true;
+                return Ok(total_moved);
+            }
             Err(error) => return Err(error),
         }
     }
 
-    Ok(progress)
+    Ok(total_moved)
 }
 
 fn maybe_shutdown(direction: &mut Direction, stats: &mut RelayStats) -> io::Result<()> {
     if direction.read_done && direction.in_pipe == 0 && !direction.shutdown_sent {
-        beam_sys::shutdown_write(direction.sink)?;
+        beam_sys::shutdown_write(direction.sink.as_raw_fd())?;
         direction.shutdown_sent = true;
         stats.half_closes = stats.half_closes.saturating_add(1);
     }
     Ok(())
-}
-
-fn poll_source(direction: &Direction) -> PollFd {
-    if !direction.read_done && !direction.pipe_full {
-        PollFd::new(direction.source, PollEvents::READ)
-    } else {
-        PollFd::ignored()
-    }
-}
-
-fn poll_pipe_write(direction: &Direction) -> PollFd {
-    if !direction.read_done && direction.pipe_full {
-        PollFd::new(direction.pipe_write.as_raw_fd(), PollEvents::WRITE)
-    } else {
-        PollFd::ignored()
-    }
-}
-
-fn poll_sink(direction: &Direction) -> PollFd {
-    if direction.in_pipe > 0 {
-        PollFd::new(direction.sink, PollEvents::WRITE)
-    } else {
-        PollFd::ignored()
-    }
 }
 
 fn inactivity_limit(config: &RelayConfig, shutting_down: bool) -> Duration {
@@ -726,15 +796,14 @@ fn inactivity_limit(config: &RelayConfig, shutting_down: bool) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_PIPE_SIZE, MAX_PIPE_SIZE, MIN_PIPE_SIZE, RelayConfig, RelayStats, copy_one_way,
-        pipe_size_for_budget,
+        DEFAULT_PIPE_SIZE, MAX_PIPE_SIZE, MIN_PIPE_SIZE, RelayActivity, RelayConfig, RelayStats,
+        copy_one_way_async, pipe_size_for_budget,
     };
     use std::io::{self, Read, Write};
     use std::net::{Shutdown, TcpListener, TcpStream};
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsRawFd, OwnedFd};
     use std::os::unix::net::UnixStream;
     use std::sync::Arc;
-    use std::sync::mpsc::{self, Receiver};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -760,45 +829,42 @@ mod tests {
         }
     }
 
-    fn run_relay<A, B>(
+    fn into_nonblocking_fd<T: Into<OwnedFd>>(stream: T) -> OwnedFd {
+        let fd: OwnedFd = stream.into();
+        beam_sys::set_nonblocking(fd.as_raw_fd()).unwrap();
+        fd
+    }
+
+    fn spawn_relay<A, B>(
         relay_a: A,
         relay_b: B,
-        config: RelayConfig,
-    ) -> Receiver<io::Result<RelayStats>>
+        cfg: RelayConfig,
+        activity: Option<Arc<RelayActivity>>,
+    ) -> tokio::task::JoinHandle<io::Result<RelayStats>>
     where
-        A: AsRawFd + Send + 'static,
-        B: AsRawFd + Send + 'static,
+        A: Into<OwnedFd>,
+        B: Into<OwnedFd>,
     {
-        let (sender, receiver) = mpsc::channel();
-        thread::spawn(move || {
-            let result = (|| {
-                beam_sys::set_nonblocking(relay_a.as_raw_fd())?;
-                beam_sys::set_nonblocking(relay_b.as_raw_fd())?;
-                copy_one_way(relay_a.as_raw_fd(), relay_b.as_raw_fd(), &config, None)
-            })();
-            let _ = sender.send(result);
-        });
-        receiver
+        let source = into_nonblocking_fd(relay_a);
+        let sink = into_nonblocking_fd(relay_b);
+        tokio::spawn(
+            async move { copy_one_way_async(source, sink, &cfg, activity.as_deref()).await },
+        )
     }
 
-    fn wait(receiver: Receiver<io::Result<RelayStats>>) -> io::Result<RelayStats> {
-        receiver
-            .recv_timeout(Duration::from_secs(10))
+    async fn wait_handle(
+        handle: tokio::task::JoinHandle<io::Result<RelayStats>>,
+    ) -> io::Result<RelayStats> {
+        tokio::time::timeout(Duration::from_secs(10), handle)
+            .await
             .expect("relay did not finish within the test deadline")
+            .expect("relay task panicked")
     }
 
-    #[test]
-    fn one_way_copies_and_half_closes() {
+    #[tokio::test]
+    async fn one_way_copies_and_half_closes() {
         let (client, relay_a, relay_b, mut target) = relay_pair();
-        let (sender, receiver) = mpsc::channel();
-        thread::spawn(move || {
-            let result = (|| {
-                beam_sys::set_nonblocking(relay_a.as_raw_fd())?;
-                beam_sys::set_nonblocking(relay_b.as_raw_fd())?;
-                copy_one_way(relay_a.as_raw_fd(), relay_b.as_raw_fd(), &config(), None)
-            })();
-            let _ = sender.send(result);
-        });
+        let handle = spawn_relay(relay_a, relay_b, config(), None);
 
         let payload = vec![0x5a; 2 * 1024 * 1024 + 17];
         let expected = payload.clone();
@@ -807,241 +873,321 @@ mod tests {
             client_writer.write_all(&payload).unwrap();
             client_writer.shutdown(Shutdown::Write).unwrap();
         });
+        let reader_thread = thread::spawn(move || {
+            let mut received = Vec::new();
+            target.read_to_end(&mut received).unwrap();
+            received
+        });
 
-        let mut received = Vec::new();
-        target.read_to_end(&mut received).unwrap();
+        let stats = wait_handle(handle).await.unwrap();
         client_thread.join().unwrap();
-
-        let stats = receiver
-            .recv_timeout(Duration::from_secs(10))
-            .expect("one-way relay did not finish")
-            .unwrap();
+        let received = reader_thread.join().unwrap();
         assert_eq!(received, expected);
         assert_eq!(stats.bytes_a_to_b, expected.len() as u64);
         assert_eq!(stats.bytes_b_to_a, 0);
         assert_eq!(stats.eofs, 1);
         assert_eq!(stats.half_closes, 1);
         assert!(stats.splice_calls > 0);
-        assert!(stats.polls > 0);
     }
 
-    #[test]
-    fn stop_wakes_a_blocked_one_way_relay() {
+    #[tokio::test]
+    async fn stop_wakes_a_blocked_one_way_relay() {
         let (_client, relay_a, relay_b, _target) = relay_pair();
-        let activity = Arc::new(super::RelayActivity::new());
-        let relay_activity = Arc::clone(&activity);
-        let config = RelayConfig {
+        let activity = Arc::new(RelayActivity::new());
+        let cfg = RelayConfig {
             idle_timeout: Duration::from_secs(30),
             shutdown_timeout: Duration::from_secs(30),
             ..config()
         };
-        let (sender, receiver) = mpsc::channel();
-        thread::spawn(move || {
-            let result = (|| {
-                beam_sys::set_nonblocking(relay_a.as_raw_fd())?;
-                beam_sys::set_nonblocking(relay_b.as_raw_fd())?;
-                copy_one_way(
-                    relay_a.as_raw_fd(),
-                    relay_b.as_raw_fd(),
-                    &config,
-                    Some(&relay_activity),
-                )
-            })();
-            let _ = sender.send(result);
-        });
+        let handle = spawn_relay(relay_a, relay_b, cfg, Some(Arc::clone(&activity)));
 
-        thread::sleep(Duration::from_millis(50));
-        activity.stop();
-        let result = receiver
-            .recv_timeout(Duration::from_secs(2))
-            .expect("stopped relay did not wake");
-        assert!(result.is_ok(), "stopped relay failed: {result:?}");
-    }
-
-    #[test]
-    fn an_idle_relay_polls_within_the_stop_bound() {
-        let (_client, relay_a, relay_b, _target) = relay_pair();
-        let activity = Arc::new(super::RelayActivity::new());
-        assert!(
-            activity.stop_fd().is_some(),
-            "the test requires eventfd support"
-        );
-        let relay_activity = Arc::clone(&activity);
-        let config = RelayConfig {
-            idle_timeout: Duration::from_secs(30),
-            shutdown_timeout: Duration::from_secs(30),
-            ..config()
-        };
-        let (sender, receiver) = mpsc::channel();
-        thread::spawn(move || {
-            let result = (|| {
-                beam_sys::set_nonblocking(relay_a.as_raw_fd())?;
-                beam_sys::set_nonblocking(relay_b.as_raw_fd())?;
-                copy_one_way(
-                    relay_a.as_raw_fd(),
-                    relay_b.as_raw_fd(),
-                    &config,
-                    Some(&relay_activity),
-                )
-            })();
-            let _ = sender.send(result);
-        });
-
-        // An idle shared clock still polls at the cancellation bound; the
-        // eventfd only makes the usual wakeup immediate.
-        thread::sleep(Duration::from_millis(600));
+        tokio::time::sleep(Duration::from_millis(50)).await;
         let started = Instant::now();
         activity.stop();
-        let result = receiver
-            .recv_timeout(Duration::from_secs(2))
-            .expect("stopped relay did not wake");
-        let stats = result.expect("stopped relay failed");
+        let result = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("stopped relay did not wake")
+            .unwrap();
+        assert!(result.is_ok(), "stopped relay failed: {result:?}");
         assert!(
-            started.elapsed() < Duration::from_millis(500),
+            started.elapsed() < Duration::from_millis(200),
             "cancellation took {:?}",
             started.elapsed()
         );
-        // It polls at the cap instead of sleeping through the idle timeout.
+    }
+
+    #[tokio::test]
+    async fn stop_before_start_returns_immediately() {
+        let (_client, relay_a, relay_b, _target) = relay_pair();
+        let activity = Arc::new(RelayActivity::new());
+        activity.stop();
+        let cfg = RelayConfig {
+            idle_timeout: Duration::from_secs(30),
+            shutdown_timeout: Duration::from_secs(30),
+            ..config()
+        };
+        let started = Instant::now();
+        let stats = copy_one_way_async(
+            into_nonblocking_fd(relay_a),
+            into_nonblocking_fd(relay_b),
+            &cfg,
+            Some(&activity),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stats.bytes_a_to_b, 0);
+        assert_eq!(stats.polls, 0);
+        assert!(started.elapsed() < Duration::from_millis(100));
+    }
+
+    #[tokio::test]
+    async fn drop_cancels_blocked_relay_immediately() {
+        let (_client, relay_a, relay_b, _target) = relay_pair();
+        let cfg = RelayConfig {
+            idle_timeout: Duration::from_secs(30),
+            shutdown_timeout: Duration::from_secs(30),
+            ..config()
+        };
+        let started = Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_millis(50),
+            copy_one_way_async(
+                into_nonblocking_fd(relay_a),
+                into_nonblocking_fd(relay_b),
+                &cfg,
+                None,
+            ),
+        )
+        .await;
+        assert!(result.is_err(), "idle relay should be cancelled by timeout");
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[tokio::test]
+    async fn idle_relay_does_not_wake_periodically() {
+        let (_client, relay_a, relay_b, _target) = relay_pair();
+        let activity = Arc::new(RelayActivity::new());
+        let cfg = RelayConfig {
+            idle_timeout: Duration::from_secs(30),
+            shutdown_timeout: Duration::from_secs(30),
+            ..config()
+        };
+        let handle = spawn_relay(relay_a, relay_b, cfg, Some(Arc::clone(&activity)));
+
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let started = Instant::now();
+        activity.stop();
+        let stats = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("stopped relay did not wake")
+            .unwrap()
+            .unwrap();
         assert!(
-            (2..=8).contains(&stats.polls),
-            "an idle relay polled {} times in 600 ms",
+            started.elapsed() < Duration::from_millis(100),
+            "cancellation took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            stats.polls <= 1,
+            "idle relay woke {} times in 600 ms (expected <= 1 with async epoll)",
             stats.polls
         );
     }
 
     #[test]
-    fn a_failed_wakeup_still_bounds_a_blocked_relay() {
-        let (_client, relay_a, relay_b, _target) = relay_pair();
-        let activity = Arc::new(super::RelayActivity::with_failing_notify());
-        assert!(
-            activity.stop_fd().is_some(),
-            "the test requires eventfd support"
-        );
-        let relay_activity = Arc::clone(&activity);
-        let config = RelayConfig {
-            idle_timeout: Duration::from_secs(30),
-            shutdown_timeout: Duration::from_secs(30),
-            ..config()
-        };
-        let (sender, receiver) = mpsc::channel();
-        thread::spawn(move || {
-            let result = (|| {
-                beam_sys::set_nonblocking(relay_a.as_raw_fd())?;
-                beam_sys::set_nonblocking(relay_b.as_raw_fd())?;
-                copy_one_way(
-                    relay_a.as_raw_fd(),
-                    relay_b.as_raw_fd(),
-                    &config,
-                    Some(&relay_activity),
-                )
-            })();
-            let _ = sender.send(result);
-        });
+    fn many_concurrent_relays_do_not_starve_a_tiny_blocking_pool() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
 
-        // Let the worker block in poll before the wakeup fails.
-        thread::sleep(Duration::from_millis(50));
-        let started = Instant::now();
-        activity.stop();
-        let result = receiver
-            .recv_timeout(Duration::from_secs(2))
-            .expect("a failed wakeup left the relay blocked past the idle timeout");
-        assert!(result.is_ok(), "stopped relay failed: {result:?}");
-        assert!(
-            started.elapsed() < Duration::from_millis(800),
-            "cancellation took {:?}",
-            started.elapsed()
-        );
+        rt.block_on(async {
+            const CONCURRENCY: usize = 64;
+            let mut clients = Vec::with_capacity(CONCURRENCY);
+            let mut targets = Vec::with_capacity(CONCURRENCY);
+            let mut tasks = Vec::with_capacity(CONCURRENCY);
+
+            for i in 0..CONCURRENCY {
+                let (client, relay_a, relay_b, target) = relay_pair();
+                let task = spawn_relay(relay_a, relay_b, config(), None);
+                clients.push((i as u8, client));
+                targets.push((i as u8, target));
+                tasks.push(task);
+            }
+
+            // Send 1 byte through ALL 64 relays while keeping all 64 open.
+            for (tag, client) in &mut clients {
+                client.write_all(&[*tag]).unwrap();
+            }
+
+            let verify = tokio::time::timeout(Duration::from_secs(5), async {
+                for (tag, target) in &mut targets {
+                    let mut buf = [0u8; 1];
+                    beam_sys::set_nonblocking(target.as_raw_fd()).unwrap();
+                    loop {
+                        match target.read(&mut buf) {
+                            Ok(1) => {
+                                assert_eq!(buf[0], *tag);
+                                break;
+                            }
+                            Ok(_) => panic!("unexpected EOF"),
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                tokio::time::sleep(Duration::from_millis(2)).await;
+                            }
+                            Err(e) => panic!("read error: {e}"),
+                        }
+                    }
+                }
+            })
+            .await;
+
+            for (_, client) in clients {
+                let _ = client.shutdown(Shutdown::Write);
+            }
+            assert!(
+                verify.is_ok(),
+                "concurrent relays deadlocked / starved under max_blocking_threads(1)"
+            );
+            for task in tasks {
+                let stats = wait_handle(task).await.unwrap();
+                assert_eq!(stats.bytes_a_to_b, 1);
+                assert_eq!(stats.eofs, 1);
+                assert_eq!(stats.half_closes, 1);
+            }
+        });
     }
 
-    #[test]
-    fn shared_activity_keeps_one_way_alive() {
+    #[tokio::test]
+    async fn shared_activity_keeps_one_way_alive() {
         let (client, relay_a, relay_b, mut target) = relay_pair();
-        let activity = Arc::new(super::RelayActivity::new());
-        let relay_activity = Arc::clone(&activity);
-        let config = RelayConfig {
+        let activity = Arc::new(RelayActivity::new());
+        let cfg = RelayConfig {
             idle_timeout: Duration::from_millis(300),
             shutdown_timeout: Duration::from_secs(1),
             ..config()
         };
+        let handle = spawn_relay(relay_a, relay_b, cfg, Some(Arc::clone(&activity)));
 
-        let (sender, receiver) = mpsc::channel();
-        thread::spawn(move || {
-            let result = (|| {
-                beam_sys::set_nonblocking(relay_a.as_raw_fd())?;
-                beam_sys::set_nonblocking(relay_b.as_raw_fd())?;
-                copy_one_way(
-                    relay_a.as_raw_fd(),
-                    relay_b.as_raw_fd(),
-                    &config,
-                    Some(&relay_activity),
-                )
-            })();
-            let _ = sender.send(result);
-        });
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            activity.touch();
+        }
 
-        let heartbeat = thread::spawn(move || {
-            for _ in 0..10 {
-                thread::sleep(Duration::from_millis(50));
-                activity.touch();
-            }
-        });
-
-        heartbeat.join().unwrap();
         client.shutdown(Shutdown::Write).unwrap();
-        let mut received = Vec::new();
-        target.read_to_end(&mut received).unwrap();
-        assert!(received.is_empty());
+        let reader_thread = thread::spawn(move || {
+            let mut received = Vec::new();
+            target.read_to_end(&mut received).unwrap();
+            received
+        });
 
-        let stats = receiver
-            .recv_timeout(Duration::from_secs(5))
-            .expect("one-way relay did not finish")
-            .unwrap();
+        let stats = wait_handle(handle).await.unwrap();
+        let received = reader_thread.join().unwrap();
+        assert!(received.is_empty());
         assert_eq!(stats.bytes_a_to_b, 0);
         assert_eq!(stats.eofs, 1);
         assert_eq!(stats.half_closes, 1);
     }
 
-    #[test]
-    fn one_way_relays_over_tcp_loopback() {
+    #[tokio::test]
+    async fn one_way_relays_over_tcp_loopback() {
         let (mut client, relay_a) = tcp_pair();
         let (relay_b, mut target) = tcp_pair();
-        let receiver = run_relay(relay_a, relay_b, config());
+        let handle = spawn_relay(relay_a, relay_b, config(), None);
+
         client.write_all(b"hello").unwrap();
         client.shutdown(Shutdown::Write).unwrap();
-        let mut received = Vec::new();
-        target.read_to_end(&mut received).unwrap();
-        let stats = wait(receiver).unwrap();
+        let reader_thread = thread::spawn(move || {
+            let mut received = Vec::new();
+            target.read_to_end(&mut received).unwrap();
+            received
+        });
+
+        let stats = wait_handle(handle).await.unwrap();
+        let received = reader_thread.join().unwrap();
         assert_eq!(received, b"hello");
         assert_eq!(stats.bytes_a_to_b, 5);
         assert_eq!(stats.eofs, 1);
         assert_eq!(stats.half_closes, 1);
     }
 
-    #[test]
-    fn one_way_drains_after_a_slow_sink() {
+    #[tokio::test]
+    async fn one_way_drains_after_a_slow_sink() {
         let (mut client, relay_a, relay_b, mut target) = relay_pair();
-        let receiver = run_relay(relay_a, relay_b, config());
-        let (written_tx, written_rx) = mpsc::channel();
+        let handle = spawn_relay(relay_a, relay_b, config(), None);
+        let (written_tx, written_rx) = tokio::sync::oneshot::channel();
         let writer = thread::spawn(move || {
             client.write_all(&vec![0x33; 2 * 1024 * 1024]).unwrap();
             client.shutdown(Shutdown::Write).unwrap();
-            written_tx.send(()).unwrap();
+            let _ = written_tx.send(());
         });
 
         // A stalled sink fills the socket and pipe before reading resumes.
-        assert!(written_rx.recv_timeout(Duration::from_millis(50)).is_err());
-        let mut received = Vec::new();
-        target.read_to_end(&mut received).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), written_rx)
+                .await
+                .is_err()
+        );
+        let reader = thread::spawn(move || {
+            let mut received = Vec::new();
+            target.read_to_end(&mut received).unwrap();
+            received
+        });
+
+        let stats = wait_handle(handle).await.unwrap();
         writer.join().unwrap();
-        let stats = wait(receiver).unwrap();
+        let received = reader.join().unwrap();
         assert_eq!(received.len(), 2 * 1024 * 1024);
         assert!(received.iter().all(|&byte| byte == 0x33));
         assert_eq!(stats.bytes_a_to_b, received.len() as u64);
         assert_eq!(stats.half_closes, 1);
     }
 
-    #[test]
-    fn a_stalled_sink_reports_the_shutdown_deadline() {
+    #[tokio::test]
+    async fn pipe_full_backpressure_drains_cleanly_in_small_chunks() {
+        let (mut client, relay_a, relay_b, mut target) = relay_pair();
+        // Use the smallest legal pipe size (4 KiB) to force repeated
+        // `pipe_full` transitions under edge-triggered `AsyncFd`.
+        let cfg = RelayConfig {
+            pipe_size: MIN_PIPE_SIZE,
+            ..config()
+        };
+        let handle = spawn_relay(relay_a, relay_b, cfg, None);
+
+        let total = 512 * 1024;
+        let expected: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        let payload = expected.clone();
+        let writer = thread::spawn(move || {
+            client.write_all(&payload).unwrap();
+            client.shutdown(Shutdown::Write).unwrap();
+        });
+
+        // Wait so the source fills the pipe and sink send buffer completely.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let reader = thread::spawn(move || {
+            let mut received = Vec::with_capacity(total);
+            let mut chunk = [0u8; 1024];
+            loop {
+                match target.read(&mut chunk).unwrap() {
+                    0 => break,
+                    n => received.extend_from_slice(&chunk[..n]),
+                }
+            }
+            received
+        });
+
+        let stats = wait_handle(handle).await.unwrap();
+        writer.join().unwrap();
+        let received = reader.join().unwrap();
+        assert_eq!(received, expected);
+        assert_eq!(stats.bytes_a_to_b, total as u64);
+        assert_eq!(stats.eofs, 1);
+        assert_eq!(stats.half_closes, 1);
+    }
+
+    #[tokio::test]
+    async fn a_stalled_sink_reports_the_shutdown_deadline() {
         let (mut client, relay_a, relay_b, target) = relay_pair();
         // Pre-fill the sink's send queue so the sink cannot accept the bytes
         // the source still has. The relay then reaches EOF with data stuck in
@@ -1055,7 +1201,7 @@ mod tests {
                 Err(error) => panic!("could not fill the sink queue: {error}"),
             }
         }
-        let receiver = run_relay(
+        let handle = spawn_relay(
             relay_a,
             relay_b,
             RelayConfig {
@@ -1063,31 +1209,35 @@ mod tests {
                 shutdown_timeout: Duration::from_millis(100),
                 ..config()
             },
+            None,
         );
 
         client.write_all(&[0x5a; 128]).unwrap();
         client.shutdown(Shutdown::Write).unwrap();
 
-        let error = wait(receiver).expect_err("a stalled sink must not report success");
+        let error = wait_handle(handle)
+            .await
+            .expect_err("a stalled sink must not report success");
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         drop(client);
         drop(target);
     }
 
-    #[test]
-    fn idle_timeout_returns_timed_out() {
+    #[tokio::test]
+    async fn idle_timeout_returns_timed_out() {
         let (client, relay_a, relay_b, target) = relay_pair();
         let started = Instant::now();
-        let receiver = run_relay(
+        let handle = spawn_relay(
             relay_a,
             relay_b,
             RelayConfig {
                 idle_timeout: Duration::from_millis(50),
                 ..config()
             },
+            None,
         );
 
-        let result = wait(receiver);
+        let result = wait_handle(handle).await;
         let elapsed = started.elapsed();
 
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
@@ -1098,43 +1248,69 @@ mod tests {
         drop(target);
     }
 
-    #[test]
-    fn max_bytes_stops_the_relay_cleanly() {
+    #[tokio::test]
+    async fn max_bytes_stops_the_relay_cleanly() {
         let (mut client, relay_a, relay_b, mut target) = relay_pair();
-        let receiver = run_relay(
+        let handle = spawn_relay(
             relay_a,
             relay_b,
             RelayConfig {
                 max_bytes: Some(1024),
                 ..config()
             },
+            None,
         );
 
         let payload = vec![0x7c; 8 * 1024];
         client.write_all(&payload).unwrap();
         client.shutdown(Shutdown::Write).unwrap();
 
-        let mut received = Vec::new();
-        target.read_to_end(&mut received).unwrap();
-        assert_eq!(received, &payload[..1024]);
+        let reader = thread::spawn(move || {
+            let mut received = Vec::new();
+            target.read_to_end(&mut received).unwrap();
+            received
+        });
 
-        let stats = wait(receiver).unwrap();
+        let stats = wait_handle(handle).await.unwrap();
+        let received = reader.join().unwrap();
+        assert_eq!(received, &payload[..1024]);
         assert_eq!(stats.bytes_a_to_b, 1024);
         assert_eq!(stats.bytes_b_to_a, 0);
         assert_eq!(stats.total_bytes(), 1024);
         assert_eq!(stats.half_closes, 1);
     }
 
-    #[test]
-    fn invalid_pipe_sizes_are_rejected() {
-        let (a, b) = UnixStream::pair().unwrap();
+    #[tokio::test]
+    async fn broken_pipe_returns_error_promptly() {
+        let (mut client, relay_a, relay_b, target) = relay_pair();
+        drop(target);
+        let handle = spawn_relay(relay_a, relay_b, config(), None);
 
+        client.write_all(b"boom").unwrap();
+        let error = wait_handle(handle)
+            .await
+            .expect_err("dropping sink peer must fail the relay");
+        assert!(
+            matches!(
+                error.kind(),
+                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+            ),
+            "unexpected error kind: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_pipe_sizes_are_rejected() {
         for pipe_size in [0, 1, 1000, MIN_PIPE_SIZE / 2, MAX_PIPE_SIZE * 2] {
-            let config = RelayConfig {
+            let (a, b) = UnixStream::pair().unwrap();
+            let cfg = RelayConfig {
                 pipe_size,
                 ..RelayConfig::default()
             };
-            let error = copy_one_way(a.as_raw_fd(), b.as_raw_fd(), &config, None).unwrap_err();
+            let error =
+                copy_one_way_async(into_nonblocking_fd(a), into_nonblocking_fd(b), &cfg, None)
+                    .await
+                    .unwrap_err();
             assert_eq!(
                 error.kind(),
                 io::ErrorKind::InvalidInput,
@@ -1197,7 +1373,7 @@ mod tests {
         assert_eq!(pipe_size_for_budget(16_384, 472, 4096), 128 * 1024);
         assert_eq!(pipe_size_for_budget(4_096, 120, 4096), 64 * 1024);
         assert_eq!(pipe_size_for_budget(1_024, 120, 4096), MIN_PIPE_SIZE);
-        assert_eq!(pipe_size_for_budget(0, 120, 4096), MIN_PIPE_SIZE);
+        assert_eq!(pipe_size_for_budget(0, 120, 4096), DEFAULT_PIPE_SIZE);
         assert_eq!(pipe_size_for_budget(16_384, 0, 4096), DEFAULT_PIPE_SIZE);
     }
 
@@ -1241,5 +1417,143 @@ mod tests {
         };
 
         assert_eq!(stats.total_bytes(), u64::MAX);
+    }
+
+    #[test]
+    fn continuous_bulk_splice_yields_to_peer_tasks_on_single_worker() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let (mut client, relay_a, relay_b, mut target) = relay_pair();
+            // 128 KiB pipe (< 512 KiB) where a single fill+drain moves at most
+            // 256 KiB; cumulative accounting must still yield on a single-worker
+            // runtime so peer tasks make progress mid-transfer.
+            let cfg = RelayConfig {
+                pipe_size: 128 * 1024,
+                ..config()
+            };
+            let handle = spawn_relay(relay_a, relay_b, cfg, None);
+
+            const TOTAL: usize = 32 * 1024 * 1024;
+            let writer = thread::spawn(move || {
+                let buf = [0x42u8; 64 * 1024];
+                let mut left = TOTAL;
+                while left > 0 {
+                    let n = left.min(buf.len());
+                    client.write_all(&buf[..n]).unwrap();
+                    left -= n;
+                }
+                client.shutdown(Shutdown::Write).unwrap();
+            });
+            let reader = thread::spawn(move || {
+                let mut buf = [0u8; 64 * 1024];
+                let mut total = 0_usize;
+                loop {
+                    let n = target.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                }
+                total
+            });
+
+            // A peer task on the same current_thread runtime must get scheduled
+            // promptly while the 32 MiB bulk splice is actively running.
+            let peer = tokio::spawn(async {
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+                42_u32
+            });
+            let peer_val = tokio::time::timeout(Duration::from_secs(2), peer)
+                .await
+                .expect("peer task was starved by bulk splice")
+                .unwrap();
+            assert_eq!(peer_val, 42);
+
+            let stats = wait_handle(handle).await.unwrap();
+            writer.join().unwrap();
+            assert_eq!(reader.join().unwrap(), TOTAL);
+            assert_eq!(stats.bytes_a_to_b, TOTAL as u64);
+        });
+    }
+
+    #[tokio::test]
+    async fn idle_past_shutdown_timeout_then_stalled_eof_waits_full_shutdown_timeout() {
+        let (mut client, relay_a, relay_b, target) = relay_pair();
+        relay_b.set_nonblocking(true).unwrap();
+        let chunk = [0_u8; 4096];
+        loop {
+            match (&relay_b).write(&chunk) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("could not fill the sink queue: {error}"),
+            }
+        }
+        let handle = spawn_relay(
+            relay_a,
+            relay_b,
+            RelayConfig {
+                idle_timeout: Duration::from_secs(5),
+                shutdown_timeout: Duration::from_millis(120),
+                ..config()
+            },
+            None,
+        );
+
+        // Stay idle longer than shutdown_timeout before sending data + EOF.
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        let eof_at = Instant::now();
+        client.write_all(&[0x5a; 128]).unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+
+        let error = wait_handle(handle)
+            .await
+            .expect_err("stalled sink after EOF must time out");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            eof_at.elapsed() >= Duration::from_millis(80),
+            "shutdown timeout fired prematurely after {:?}",
+            eof_at.elapsed()
+        );
+        drop(client);
+        drop(target);
+    }
+
+    #[tokio::test]
+    async fn source_eof_while_pipe_full_drains_and_half_closes() {
+        let (mut client, relay_a, relay_b, mut target) = relay_pair();
+        let cfg = RelayConfig {
+            pipe_size: MIN_PIPE_SIZE,
+            ..config()
+        };
+        let handle = spawn_relay(relay_a, relay_b, cfg, None);
+
+        // Fill sink buffer + 4 KiB pipe so pipe_full == true, then immediately
+        // close source while pipe_full is still set.
+        let payload = vec![0x99u8; 512 * 1024];
+        let expected = payload.clone();
+        let writer = thread::spawn(move || {
+            client.write_all(&payload).unwrap();
+            client.shutdown(Shutdown::Write).unwrap();
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let reader = thread::spawn(move || {
+            let mut received = Vec::new();
+            target.read_to_end(&mut received).unwrap();
+            received
+        });
+
+        let stats = wait_handle(handle).await.unwrap();
+        writer.join().unwrap();
+        assert_eq!(reader.join().unwrap(), expected);
+        assert_eq!(stats.bytes_a_to_b, expected.len() as u64);
+        assert_eq!(stats.eofs, 1);
+        assert_eq!(stats.half_closes, 1);
     }
 }

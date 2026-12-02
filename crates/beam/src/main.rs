@@ -252,12 +252,9 @@ fn main() -> anyhow::Result<()> {
     if let Some(Command::Generate(args)) = &cli.command {
         return generate::run(args);
     }
-    // Each Vision Direct relay can occupy up to two blocking splice tasks.
-    // The default covers about 60 fully spliced relay pairs (120 splice
-    // permits); max_connections is an admission cap, not a promise of 1024
-    // concurrent bulk relays. Directions above the splice cap use the async
-    // copy path. Operators can raise the pool for a burst-heavy host without
-    // changing the admission limit.
+    // `BEAM_MAX_BLOCKING_THREADS` sizes Tokio's blocking pool used by DNS
+    // resolution and file I/O; Vision `splice(2)` runs asynchronously on
+    // Tokio's epoll reactor and does not consume blocking threads.
     let (max_blocking_threads, blocking_threads_fallback) =
         parse_max_blocking_threads(std::env::var_os("BEAM_MAX_BLOCKING_THREADS"));
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -270,9 +267,9 @@ fn main() -> anyhow::Result<()> {
         max_blocking_threads,
         blocking_threads_fallback,
     ));
-    // A blocking splice cannot be aborted once it has started. The shutdown
-    // path drains normal connections briefly; this bound is the final backstop
-    // for a wedged relay so systemd can restart the service.
+    // A blocking DNS lookup (`getaddrinfo`) cannot be aborted once it has
+    // started. The shutdown path drains normal connections briefly; this bound
+    // is the final backstop so systemd can restart the service promptly.
     runtime.shutdown_timeout(Duration::from_secs(3));
     result
 }
@@ -464,9 +461,8 @@ async fn async_main(
 
     let authenticated = Arc::new(Semaphore::new(max_connections));
     let preauth = Arc::new(IpLimiter::new(max_pending_handshakes, max_preauth_per_ip));
-    // Leave room in the blocking pool for cover relays, DNS resolution, and
-    // destination dials. Vision directions above this cap use the async copy
-    // path instead of queueing forever in `spawn_blocking`.
+    // Size async splice permits from `max_connections` and the per-uid kernel
+    // pipe-page soft budget; directions above this cap use the async copy path.
     let measured_pipe_pages_soft = beam_sys::pipe_user_pages_soft();
     let (pipe_pages_soft, soft_pages_source) = resolve_pipe_pages_soft(measured_pipe_pages_soft);
     if measured_pipe_pages_soft.is_none() {
@@ -485,10 +481,8 @@ async fn async_main(
             "could not query sysconf(_SC_PAGESIZE); using fallback page size"
         );
     }
-    let requested_splice_tasks = splice_capacity(max_blocking_threads);
-    let supported_splice_tasks =
-        beam_core::relay::RelayConfig::supported_splice_tasks(pipe_pages_soft, page_size);
-    let max_splice_tasks = requested_splice_tasks.min(supported_splice_tasks);
+    let requested_splice_tasks = max_connections.saturating_mul(2);
+    let max_splice_tasks = splice_capacity(max_connections, pipe_pages_soft, page_size);
     if max_splice_tasks < requested_splice_tasks {
         tracing::warn!(
             soft_pages = pipe_pages_soft,
@@ -780,8 +774,29 @@ async fn drain_connections(
     DrainOutcome::Complete
 }
 
-fn splice_capacity(blocking_threads: usize) -> usize {
-    blocking_threads.saturating_sub(40)
+/// Target minimum pipe size when sizing async splice permits against
+/// `/proc/sys/fs/pipe-user-pages-soft`.
+const TARGET_SPLICE_PIPE_SIZE: usize = 128 * 1024;
+const PIPE_RESERVE_PAGES: u64 = 1024;
+
+fn splice_capacity(max_connections: usize, pipe_pages_soft: u64, page_size: u64) -> usize {
+    let max_directions = max_connections.saturating_mul(2);
+    let supported =
+        beam_core::relay::RelayConfig::supported_splice_tasks(pipe_pages_soft, page_size);
+    if pipe_pages_soft == 0 {
+        return max_directions.min(supported);
+    }
+    let page = page_size.max(1);
+    let pages_per_target_pipe = (TARGET_SPLICE_PIPE_SIZE as u64).div_ceil(page);
+    let target_tasks =
+        usize::try_from(pipe_pages_soft.saturating_sub(PIPE_RESERVE_PAGES) / pages_per_target_pipe)
+            .unwrap_or(usize::MAX);
+    let budget_cap = if target_tasks > 0 {
+        target_tasks
+    } else {
+        supported
+    };
+    max_directions.min(budget_cap).min(supported)
 }
 
 const DEPLOYMENT_FD_FLOOR: u64 = 65_536;
@@ -1497,10 +1512,24 @@ mod tests {
     }
 
     #[test]
-    fn blocking_pool_keeps_its_non_splice_reserve() {
-        for (threads, splice) in [(1, 0), (40, 0), (41, 1), (160, 120), (512, 472)] {
-            assert_eq!(splice_capacity(threads), splice);
-        }
+    fn splice_capacity_scales_with_connections_and_pipe_budget() {
+        // Default Linux soft limit (16,384 pages, 4 KiB pages) fits 480 pipes
+        // at 128 KiB each, independent of BEAM_MAX_BLOCKING_THREADS.
+        assert_eq!(splice_capacity(60, 16_384, 4096), 120);
+        assert_eq!(splice_capacity(1024, 16_384, 4096), 480);
+        // Unlimited pipe soft limit (0) scales up to 2 * max_connections and
+        // preserves DEFAULT_PIPE_SIZE (512 KiB) instead of clamping to 4 KiB.
+        let unlimited_tasks = splice_capacity(1024, 0, 4096);
+        assert_eq!(unlimited_tasks, 2048);
+        assert_eq!(
+            beam_core::relay::pipe_size_for_budget(0, unlimited_tasks, 4096),
+            beam_core::relay::DEFAULT_PIPE_SIZE
+        );
+        // Budget at or below the 1024-page reserve yields zero permits.
+        assert_eq!(splice_capacity(1024, 1_024, 4096), 0);
+        // Budget above the reserve but below one 128 KiB pipe falls back to
+        // smaller pipes so splice still works.
+        assert_eq!(splice_capacity(1024, 1_040, 4096), 16);
     }
 
     #[test]

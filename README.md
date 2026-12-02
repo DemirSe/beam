@@ -110,10 +110,11 @@ Supported environment overrides:
   filter. An empty `RUST_LOG=""` is ignored with a warning and falls back to
   `[log] level`.
 - `BEAM_MAX_BLOCKING_THREADS` — overrides Tokio's blocking-thread pool size
-  (valid range `1..=512`, default `160`; splice permits are
-  `max_blocking_threads.saturating_sub(40)`). Invalid, out-of-range, or
-  non-UTF-8 values emit an operator-facing warning on stderr and fall back to
-  the default.
+  (valid range `1..=512`, default `160`; used for blocking DNS lookups and
+  file I/O — Vision `splice(2)` runs asynchronously on Tokio's epoll reactor
+  and is sized from `max_connections` and `/proc/sys/fs/pipe-user-pages-soft`).
+  Invalid, out-of-range, or non-UTF-8 values emit an operator-facing warning on
+  stderr and fall back to the default.
 - `BEAM_BUILD_GIT_HASH` (build-time) — overrides the Git revision stamped into
   `beam --version`. Must be 7–40 hexadecimal characters with an optional
   `-dirty` suffix; malformed or non-UTF-8 values fail the build.
@@ -297,13 +298,15 @@ Actions artifact.
   and eventfd. See [AGENTS.md](AGENTS.md#golden-rules) for the `unsafe` rule.
 
 The TLS path pre-reads and authenticates ClientHello, then uses rustls through
-a record-bounded `TlsStream` that owns the TLS record boundary. TCP uses a
-blocking `splice(2)` fast path with a bounded async-copy fallback. Startup
-clamps splice concurrency to the pipe-page soft budget at the 4 KiB minimum
-pipe size and logs soft pages, requested tasks, and used tasks; a soft limit of
-zero means unlimited, and a soft limit that leaves no capacity above the
-1024-page reserve sets a zero-task limiter so every direction uses the async
-copy fallback. XUDP uses
+a record-bounded `TlsStream` that owns the TLS record boundary. TCP uses an
+async `AsyncFd`-driven `splice(2)` fast path with a bounded async-copy
+fallback. Startup sizes splice concurrency from `max_connections * 2` and the
+per-uid pipe-page soft budget (targeting 128 KiB pipes under Linux's default
+16,384-page soft limit, falling back to smaller pipes down to 4 KiB on tight
+budgets) and logs soft pages, requested tasks, and used tasks; a soft limit of
+zero means unlimited (`DEFAULT_PIPE_SIZE`, 512 KiB), and a soft limit that
+leaves no capacity above the 1024-page reserve sets a zero-task limiter so
+every direction uses the async copy fallback. XUDP uses
 one outbound UDP socket per session, a per-mux session table, and a
 process-wide session limiter.
 
