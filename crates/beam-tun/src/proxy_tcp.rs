@@ -259,6 +259,7 @@ struct TcpConn {
     relay_pending: Option<(Vec<u8>, usize)>,
     relay_eof: bool,
     aborted: Arc<AtomicBool>,
+    relay_pool: Arc<RelayBufPool>,
 }
 
 impl TcpConn {
@@ -828,12 +829,13 @@ impl TcpConn {
             return;
         }
         let chunk = if self.rcv_coalesce.len() >= RELAY_COALESCE_BYTES {
-            // Keep one full coalesce window allocated for the next upload
-            // instead of reallocating on every flushed bulk chunk.
-            std::mem::replace(
-                &mut self.rcv_coalesce,
-                Vec::with_capacity(RELAY_COALESCE_BYTES),
-            )
+            // Reuse a pooled 64 KiB buffer for the next upload window so
+            // steady-state bulk uploads avoid allocating a fresh Vec per chunk.
+            let next_buf = self
+                .relay_pool
+                .take_at_least(RELAY_COALESCE_BYTES)
+                .unwrap_or_else(|| Vec::with_capacity(RELAY_COALESCE_BYTES));
+            std::mem::replace(&mut self.rcv_coalesce, next_buf)
         } else {
             std::mem::take(&mut self.rcv_coalesce)
         };
@@ -1263,6 +1265,7 @@ impl ProxyTcpStack {
         now_ms: i64,
         tx_out: &mut Vec<Vec<u8>>,
         drops: Option<&DropCounters>,
+        relay_pool: &Arc<RelayBufPool>,
     ) -> bool {
         if conns.len() >= config.max_connections
             && !Self::evict_one_stale_conn(conns, poll_batch, now_ms, tx_out)
@@ -1357,6 +1360,7 @@ impl ProxyTcpStack {
             relay_pending: None,
             relay_eof: false,
             aborted: Arc::new(AtomicBool::new(false)),
+            relay_pool: Arc::clone(relay_pool),
         };
         conn.send_syn_ack(now_ms, tx_out);
         conns.insert(flow, conn);
@@ -1452,6 +1456,7 @@ impl NetStack for ProxyTcpStack {
                     now_ms,
                     tx_out,
                     self.drops.as_deref(),
+                    &self.relay_pool,
                 ) && let Some(conn) = self.conns.get_mut(&flow)
                 {
                     conn.in_poll_batch = true;

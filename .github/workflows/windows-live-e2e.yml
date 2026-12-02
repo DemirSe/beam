@@ -31,7 +31,7 @@ on:
       multi_flow:
         description: 'Measure 4-flow concurrent download (multi4_mbps) in head-to-head comparison'
         required: false
-        default: true
+        default: false
         type: boolean
 
 permissions:

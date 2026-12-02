@@ -65,6 +65,7 @@ fn raw_socket<S: AsRawSocket>(socket: &S) -> RawSocket {
 
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+#[cfg(target_os = "android")]
 const UPSTREAM_TCP_MSS: u16 = 1400;
 const DEFAULT_KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
 const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
@@ -221,6 +222,7 @@ pub(crate) async fn dial_vless(
         stage: STAGE_TCP_CONNECT,
         source: err,
     })?;
+    #[cfg(target_os = "android")]
     if let Err(err) = beam_sys::set_tcp_maxseg(raw_socket(&tcp_socket), UPSTREAM_TCP_MSS) {
         tracing::debug!(error = %err, mss = UPSTREAM_TCP_MSS, "failed to set upstream TCP_MAXSEG");
     }

@@ -1205,7 +1205,21 @@ async fn write_all_with_progress<W: AsyncWriteExt + Unpin>(
         if remaining.is_zero() {
             return Err(());
         }
-        match timeout(remaining.min(idle), w.write(rest)).await {
+        // Non-blocking fast path avoids registering/cancelling a Tokio timer
+        // wheel entry when the upstream socket accepts the write immediately.
+        let immediate =
+            std::future::poll_fn(
+                |cx| match std::pin::Pin::new(&mut *w).poll_write(cx, rest) {
+                    std::task::Poll::Ready(res) => std::task::Poll::Ready(Some(res)),
+                    std::task::Poll::Pending => std::task::Poll::Ready(None),
+                },
+            )
+            .await;
+        let write_res = match immediate {
+            Some(res) => Ok(res),
+            None => timeout(remaining.min(idle), w.write(rest)).await,
+        };
+        match write_res {
             Ok(Ok(0)) => {
                 return Ok(Err(io::Error::new(
                     io::ErrorKind::WriteZero,
@@ -1341,10 +1355,13 @@ async fn relay_c2s<W: AsyncWriteExt + Unpin>(
         // so multi-flow uploads write full TLS records with fewer syscalls.
         let coalesced = coalesce_c2s(&chunk, &mut scratch, || tun_r.try_recv_chunk());
         let out: &[u8] = if coalesced { &scratch } else { &chunk };
-        match write_all_with_progress(up_w, out, write_idle, relay_activity).await {
+        let write_result = write_all_with_progress(up_w, out, write_idle, relay_activity).await;
+        let written_len = out.len() as u64;
+        tun_r.return_buf(chunk);
+        match write_result {
             Ok(Ok(())) => {
                 if let Some(tracker) = tracker.as_ref() {
-                    tracker.record_bytes_tx(out.len() as u64);
+                    tracker.record_bytes_tx(written_len);
                 }
             }
             Ok(Err(err)) => {
@@ -1369,7 +1386,17 @@ async fn relay_c2s<W: AsyncWriteExt + Unpin>(
         if tun_r.has_queued() {
             continue;
         }
-        match with_relay_idle(Some(write_idle), up_w.flush()).await {
+        let immediate_flush =
+            std::future::poll_fn(|cx| match std::pin::Pin::new(&mut *up_w).poll_flush(cx) {
+                std::task::Poll::Ready(res) => std::task::Poll::Ready(Some(res)),
+                std::task::Poll::Pending => std::task::Poll::Ready(None),
+            })
+            .await;
+        let flush_res = match immediate_flush {
+            Some(res) => Ok(res),
+            None => with_relay_idle(Some(write_idle), up_w.flush()).await,
+        };
+        match flush_res {
             Ok(Ok(())) => touch_relay(relay_activity),
             Ok(Err(err)) => {
                 warn_relay_io(dst, "flush", &err);

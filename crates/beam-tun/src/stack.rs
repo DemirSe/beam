@@ -48,7 +48,7 @@ impl RelayBufPool {
         self.free.lock().ok()?.pop()
     }
 
-    fn take_at_least(&self, min_cap: usize) -> Option<Vec<u8>> {
+    pub(crate) fn take_at_least(&self, min_cap: usize) -> Option<Vec<u8>> {
         let mut free = self.free.lock().ok()?;
         let idx = free.iter().rposition(|b| b.capacity() >= min_cap)?;
         Some(free.swap_remove(idx))
@@ -376,9 +376,15 @@ pub struct TunTcpReader {
     waker: Arc<Notify>,
     flow_waker: Option<Arc<dyn FlowWaker>>,
     in_flight_relay: Option<Arc<AtomicUsize>>,
+    pool: Arc<RelayBufPool>,
 }
 
 impl TunTcpReader {
+    /// Returns a consumed upload chunk buffer back to the shared relay pool
+    /// so steady-state uploads stop allocating a fresh 64 KiB buffer per chunk.
+    pub fn return_buf(&self, buf: Vec<u8>) {
+        self.pool.put(buf);
+    }
     /// Receives the next chunk from the TUN TCP socket, or `None` on EOF.
     pub async fn recv_chunk(&mut self) -> Option<Vec<u8>> {
         let chunk = self.from_stack.recv().await?;
@@ -598,6 +604,7 @@ impl TunTcpStream {
                 waker: Arc::clone(&waker),
                 flow_waker: flow_waker.clone(),
                 in_flight_relay,
+                pool: Arc::clone(&pool),
             },
             TunTcpWriter {
                 to_stack,
