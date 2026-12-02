@@ -326,6 +326,10 @@ pub struct TunnelActivity {
     upstream_shutdown_timeouts: AtomicU64,
     /// Drop counters shared with the TUN engine, attached once at start.
     drops: OnceLock<Arc<DropCounters>>,
+    /// Wakes a waiting health monitor when a dial succeeds or fails so it can
+    /// transition out of `idle` or into `reconnecting` without waiting for the
+    /// next periodic probe timer.
+    activity_notify: Notify,
 }
 
 impl TunnelActivity {
@@ -346,7 +350,13 @@ impl TunnelActivity {
             bytes_rx: AtomicU64::new(0),
             upstream_shutdown_timeouts: AtomicU64::new(0),
             drops: OnceLock::new(),
+            activity_notify: Notify::new(),
         }
+    }
+
+    /// Returns a future that resolves when a dial success or failure is recorded.
+    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.activity_notify.notified()
     }
 
     /// Records a successful upstream tunnel dial with its observed RTT in ms.
@@ -356,6 +366,7 @@ impl TunnelActivity {
         self.consecutive_failures.store(0, Ordering::Relaxed);
         self.last_success_ms_plus_one
             .store(elapsed_ms.saturating_add(1), Ordering::Release);
+        self.activity_notify.notify_one();
     }
 
     /// Forgets the last successful dial so a pre-reset success cannot be read
@@ -382,6 +393,7 @@ impl TunnelActivity {
             .store(failure.kind.code(), Ordering::Relaxed);
         self.last_failure_ms_plus_one
             .store(elapsed_ms.saturating_add(1), Ordering::Release);
+        self.activity_notify.notify_one();
     }
 
     /// Returns the most recently recorded dial RTT in ms if a dial succeeded
@@ -794,9 +806,11 @@ where
         // bounded so a sustained reply stream cannot postpone TUN reads.
         drain_reply_queue(&mut device, &mut tun_rx, &drops).await?;
 
-        for pkt in tx_batch.drain(..) {
-            send_tun_packet(&mut device, &pkt, &drops).await?;
-            stack.recycle_tx_buf(pkt);
+        if !tx_batch.is_empty() {
+            send_tun_batch(&mut device, &tx_batch, &drops).await?;
+            for pkt in tx_batch.drain(..) {
+                stack.recycle_tx_buf(pkt);
+            }
         }
 
         for conn in accepted.drain(..) {
@@ -1442,27 +1456,60 @@ fn is_fatal_tun_send_error(err: &io::Error) -> bool {
     }
     #[cfg(windows)]
     {
-        // A WinTun session handle that closed or detached surfaces as one of
-        // these codes; nothing but a new adapter recovers from them.
-        // `ERROR_NO_MORE_ITEMS` (259) is deliberately excluded: WinTun returns
-        // it when the TX ring is transiently full (backpressure, like ENOBUFS).
-        const ERROR_INVALID_HANDLE: i32 = 6;
-        const ERROR_HANDLE_EOF: i32 = 38;
-        const ERROR_BROKEN_PIPE: i32 = 109;
-        const ERROR_DEVICE_NOT_CONNECTED: i32 = 1167;
-        if matches!(
-            err.raw_os_error(),
-            Some(
-                ERROR_INVALID_HANDLE
-                    | ERROR_HANDLE_EOF
-                    | ERROR_BROKEN_PIPE
-                    | ERROR_DEVICE_NOT_CONNECTED
-            )
-        ) {
+        if err
+            .raw_os_error()
+            .is_some_and(is_fatal_windows_tun_send_code)
+        {
             return true;
         }
     }
     false
+}
+
+/// Returns `true` when a Win32 error code from `WintunAllocateSendPacket` means
+/// the WinTun session handle is permanently closed or detached.
+///
+/// `ERROR_BUFFER_OVERFLOW` (111) is deliberately excluded: WinTun returns it
+/// when the TX ring is transiently full (backpressure, like `ENOBUFS`).
+#[cfg(any(windows, test))]
+fn is_fatal_windows_tun_send_code(code: i32) -> bool {
+    const ERROR_INVALID_HANDLE: i32 = 6;
+    const ERROR_HANDLE_EOF: i32 = 38;
+    const ERROR_BROKEN_PIPE: i32 = 109;
+    const ERROR_DEVICE_NOT_CONNECTED: i32 = 1167;
+    matches!(
+        code,
+        ERROR_INVALID_HANDLE | ERROR_HANDLE_EOF | ERROR_BROKEN_PIPE | ERROR_DEVICE_NOT_CONNECTED
+    )
+}
+
+async fn send_tun_batch<D: TunDevice>(
+    device: &mut D,
+    packets: &[Vec<u8>],
+    drops: &DropCounters,
+) -> Result<(), EngineError> {
+    let mut offset = 0;
+    while offset < packets.len() {
+        let (sent, err) = device.send_batch(&packets[offset..]).await;
+        offset += sent;
+        let Some(err) = err else {
+            break;
+        };
+        if is_fatal_tun_send_error(&err) {
+            return Err(EngineError::Device(err));
+        }
+        drops.tun_tx_full.incr();
+        if let Some(suppressed) = TUN_SEND_LOG.allow() {
+            warn!(
+                error = %err,
+                kind = ?err.kind(),
+                suppressed,
+                "transient TUN send error; dropping packet"
+            );
+        }
+        offset += 1;
+    }
+    Ok(())
 }
 
 async fn send_tun_packet<D: TunDevice>(
@@ -2364,6 +2411,36 @@ mod tests {
         assert_eq!(activity.recent_rtt(Duration::from_secs(1)), None);
     }
 
+    #[tokio::test]
+    async fn tunnel_activity_notifies_on_dial_success_and_failure() {
+        let activity = Arc::new(TunnelActivity::new());
+
+        let waiter = {
+            let activity = Arc::clone(&activity);
+            tokio::spawn(async move { activity.notified().await })
+        };
+        tokio::task::yield_now().await;
+        activity.record_dial_success(15);
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("dial success must wake notified")
+            .expect("waiter task ok");
+
+        let waiter = {
+            let activity = Arc::clone(&activity);
+            tokio::spawn(async move { activity.notified().await })
+        };
+        tokio::task::yield_now().await;
+        activity.record_dial_failure(DialFailure {
+            stage: DialFailureStage::TcpConnect,
+            kind: DialFailureKind::Refused,
+        });
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("dial failure must wake notified")
+            .expect("waiter task ok");
+    }
+
     #[test]
     fn tunnel_activity_tracks_recent_dial_rtt_and_expires() {
         let activity = TunnelActivity::new();
@@ -2526,16 +2603,26 @@ mod tests {
             assert!(is_fatal_tun_send_error(&io::Error::from_raw_os_error(19))); // ENODEV
             assert!(!is_fatal_tun_send_error(&io::Error::from_raw_os_error(12))); // ENOMEM
         }
+        // Fatal Win32 codes: ERROR_INVALID_HANDLE (6), ERROR_HANDLE_EOF (38),
+        // ERROR_BROKEN_PIPE (109), ERROR_DEVICE_NOT_CONNECTED (1167).
+        // Transient: ERROR_NOT_ENOUGH_MEMORY (8), ERROR_INVALID_DATA (13),
+        // ERROR_BUFFER_OVERFLOW (111, WinTun TX ring full), ERROR_NO_MORE_ITEMS (259).
+        assert!(is_fatal_windows_tun_send_code(6));
+        assert!(is_fatal_windows_tun_send_code(38));
+        assert!(is_fatal_windows_tun_send_code(109));
+        assert!(is_fatal_windows_tun_send_code(1167));
+        assert!(!is_fatal_windows_tun_send_code(8));
+        assert!(!is_fatal_windows_tun_send_code(13));
+        assert!(!is_fatal_windows_tun_send_code(111));
+        assert!(!is_fatal_windows_tun_send_code(259));
         #[cfg(windows)]
         {
-            // Fatal: ERROR_INVALID_HANDLE, ERROR_HANDLE_EOF, ERROR_BROKEN_PIPE,
-            // ERROR_DEVICE_NOT_CONNECTED. Transient: ERROR_NOT_ENOUGH_MEMORY (8)
-            // and ERROR_NO_MORE_ITEMS (259, WinTun full ring backpressure).
             assert!(is_fatal_tun_send_error(&io::Error::from_raw_os_error(6)));
             assert!(is_fatal_tun_send_error(&io::Error::from_raw_os_error(38)));
             assert!(is_fatal_tun_send_error(&io::Error::from_raw_os_error(109)));
             assert!(is_fatal_tun_send_error(&io::Error::from_raw_os_error(1167)));
             assert!(!is_fatal_tun_send_error(&io::Error::from_raw_os_error(8)));
+            assert!(!is_fatal_tun_send_error(&io::Error::from_raw_os_error(111)));
             assert!(!is_fatal_tun_send_error(&io::Error::from_raw_os_error(259)));
         }
     }

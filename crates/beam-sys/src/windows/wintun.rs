@@ -20,6 +20,7 @@ use std::fs::File;
 use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
@@ -483,6 +484,18 @@ impl WinTunSession {
             return Err(err);
         }
         let packet_size = packet_size as usize;
+        if packet_size > MAX_PACKET_LEN {
+            // SAFETY: `packet` was returned by `WintunReceivePacket` on this
+            // session and must be released even when its reported length is
+            // out of bounds.
+            unsafe {
+                (self.adapter.lib.exports.release_receive_packet)(self.session.as_ptr(), packet);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("WinTun packet of {packet_size} bytes exceeds MAX_PACKET_LEN"),
+            ));
+        }
         // SAFETY: a non-null return means WinTun handed over a packet of
         // `packet_size` valid bytes inside the ring, which stays readable until
         // `WintunReleaseReceivePacket`.
@@ -508,6 +521,121 @@ impl WinTunSession {
         }
     }
 
+    /// Drains up to `max_packets` already-queued packets under a single
+    /// `rx_lock` acquisition, passing each ring slice directly to `on_packet`
+    /// with zero intermediate copy.
+    ///
+    /// Stops early if the ring empties (`ERROR_NO_MORE_ITEMS`), if `on_packet`
+    /// returns `false` (for example, because the caller's batch buffer is full
+    /// and carried the packet over), or if shutdown has been signaled.
+    pub fn drain_rx_batch(
+        &self,
+        max_packets: usize,
+        mut on_packet: impl FnMut(&[u8]) -> bool,
+    ) -> io::Result<usize> {
+        if self.shutdown.is_signaled() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("WinTun session on {:?} was shut down", self.adapter.name),
+            ));
+        }
+        if max_packets == 0 {
+            return Ok(0);
+        }
+        let _rx = self
+            .rx_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let mut drained = 0;
+        while drained < max_packets {
+            if self.shutdown.is_signaled() {
+                if drained > 0 {
+                    return Ok(drained);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("WinTun session on {:?} was shut down", self.adapter.name),
+                ));
+            }
+            let mut packet_size = 0_u32;
+            // SAFETY: `self.session` is a live session owned by this value, and
+            // the export writes the packet length to the `u32` it is given.
+            let packet = unsafe {
+                (self.adapter.lib.exports.receive_packet)(
+                    self.session.as_ptr(),
+                    &raw mut packet_size,
+                )
+            };
+            if packet.is_null() {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(ERROR_NO_MORE_ITEMS as i32) {
+                    break;
+                }
+                return Err(err);
+            }
+            let packet_size = packet_size as usize;
+            if packet_size > MAX_PACKET_LEN {
+                // SAFETY: `packet` was returned by `WintunReceivePacket` on
+                // this session and is released exactly once here.
+                unsafe {
+                    (self.adapter.lib.exports.release_receive_packet)(
+                        self.session.as_ptr(),
+                        packet,
+                    );
+                }
+                continue;
+            }
+            // SAFETY: a non-null return means WinTun handed over a packet of
+            // `packet_size` valid bytes inside the ring, which stays readable
+            // until `WintunReleaseReceivePacket`.
+            let received = unsafe { std::slice::from_raw_parts(packet, packet_size) };
+            let keep_going = on_packet(received);
+            // SAFETY: `packet` was returned by `WintunReceivePacket` on this
+            // session and is released exactly once here, before the ring slot
+            // can be reused.
+            unsafe {
+                (self.adapter.lib.exports.release_receive_packet)(self.session.as_ptr(), packet);
+            }
+            drained += 1;
+            if !keep_going {
+                break;
+            }
+        }
+        Ok(drained)
+    }
+
+    /// Waits until either a packet arrives in the ring or shutdown is signaled.
+    ///
+    /// Returns `Err(UnexpectedEof)` when [`WinTunSession::shutdown_handle`]
+    /// has been signaled.
+    pub fn wait_for_rx(&self) -> io::Result<()> {
+        if self.shutdown.is_signaled() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("WinTun session on {:?} was shut down", self.adapter.name),
+            ));
+        }
+        let handles: [HANDLE; 2] = [self.shutdown.handle, self.read_wait];
+        // SAFETY: `handles` holds two live handles for the whole call,
+        // `bwaitall` is false, and no pointer outlives the wait.
+        let result = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+        if result == WAIT_OBJECT_0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("WinTun session on {:?} was shut down", self.adapter.name),
+            ));
+        }
+        if result == WAIT_OBJECT_0 + 1 {
+            return Ok(());
+        }
+        if result == WAIT_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Err(io::Error::other(format!(
+            "unexpected WaitForMultipleObjects result {result}"
+        )))
+    }
+
     /// Receives one packet, waiting until one arrives or the session shuts
     /// down.
     ///
@@ -515,29 +643,16 @@ impl WinTunSession {
     /// [`WinTunSession::shutdown_handle`] was signaled on any thread.
     pub fn recv_blocking(&self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
-            if let Some(len) = self.try_recv_into(buf)? {
-                return Ok(len);
-            }
-            let handles: [HANDLE; 2] = [self.shutdown.handle, self.read_wait];
-            // SAFETY: `handles` holds two live handles for the whole call,
-            // `bwaitall` is false, and no pointer outlives the wait.
-            let result = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
-            if result == WAIT_OBJECT_0 {
+            if self.shutdown.is_signaled() {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     format!("WinTun session on {:?} was shut down", self.adapter.name),
                 ));
             }
-            if result == WAIT_OBJECT_0 + 1 {
-                // The read-wait event is signaled: the ring has a packet.
-                continue;
+            if let Some(len) = self.try_recv_into(buf)? {
+                return Ok(len);
             }
-            if result == WAIT_FAILED {
-                return Err(io::Error::last_os_error());
-            }
-            return Err(io::Error::other(format!(
-                "unexpected WaitForMultipleObjects result {result}"
-            )));
+            self.wait_for_rx()?;
         }
     }
 
@@ -565,6 +680,41 @@ impl WinTunSession {
             .tx_lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        self.send_packet_locked(packet, size)
+    }
+
+    /// Sends a batch of IP packets under a single `tx_lock` acquisition,
+    /// returning `(sent, first_err)`.
+    pub fn send_packets(&self, packets: &[Vec<u8>]) -> (usize, Option<io::Error>) {
+        if packets.is_empty() {
+            return (0, None);
+        }
+        let _tx = self
+            .tx_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        for (index, packet) in packets.iter().enumerate() {
+            if packet.is_empty() || packet.len() > MAX_PACKET_LEN {
+                return (
+                    index,
+                    Some(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "WinTun packet must be 1..={MAX_PACKET_LEN} bytes, got {}",
+                            packet.len()
+                        ),
+                    )),
+                );
+            }
+            if let Err(err) = self.send_packet_locked(packet, packet.len() as u32) {
+                return (index, Some(err));
+            }
+        }
+        (packets.len(), None)
+    }
+
+    /// Allocates and sends one validated packet while `tx_lock` is held.
+    fn send_packet_locked(&self, packet: &[u8], size: u32) -> io::Result<()> {
         // SAFETY: `self.session` is a live session owned by this value, and the
         // length is validated to fit the packet size WinTun accepts.
         let slot =
@@ -625,6 +775,7 @@ impl WinTunShutdown {
 /// Owned manual-reset Win32 event used as the shutdown signal.
 struct ShutdownEvent {
     handle: HANDLE,
+    signaled: AtomicBool,
 }
 
 impl ShutdownEvent {
@@ -636,10 +787,18 @@ impl ShutdownEvent {
         if handle.is_null() {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self { handle })
+        Ok(Self {
+            handle,
+            signaled: AtomicBool::new(false),
+        })
+    }
+
+    fn is_signaled(&self) -> bool {
+        self.signaled.load(Ordering::Acquire)
     }
 
     fn signal(&self) -> io::Result<()> {
+        self.signaled.store(true, Ordering::Release);
         // SAFETY: `self.handle` is a live event owned by this value and valid
         // until `Drop`, and `SetEvent` only sets its state.
         let result = unsafe { SetEvent(self.handle) };

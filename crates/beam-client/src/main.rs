@@ -12,16 +12,17 @@ mod config;
 mod health;
 #[cfg(target_os = "linux")]
 mod linux_tun;
-// Cross-platform on purpose: the `vless://` import and the named-pipe message
-// parsing are pure TOML/text logic, so their unit tests run on Linux CI too.
-#[cfg(windows)]
+// Cross-platform on purpose: the `vless://` import, named-pipe message parsing,
+// and health/route decision logic are pure Rust, so their unit tests run on
+// Linux CI too.
+#[cfg_attr(not(windows), allow(dead_code))]
 mod win_health;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod win_ipc;
 mod win_routes;
 #[cfg(windows)]
 mod win_service;
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod win_tun;
 
 #[cfg(target_os = "linux")]

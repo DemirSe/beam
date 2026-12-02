@@ -22,6 +22,26 @@ pub trait TunDevice: Send + 'static {
 
     /// Sends one complete IP packet to the OS / peer.
     fn send(&mut self, packet: &[u8]) -> impl Future<Output = io::Result<()>> + Send;
+
+    /// Sends a batch of complete IP packets, returning `(sent, first_err)`.
+    ///
+    /// If `first_err` is `Some(err)`, `packets[sent]` is the packet that failed;
+    /// callers can inspect `err`, account for a transient drop, and continue at
+    /// `sent + 1`. Implementations such as WinTun override this to amortize
+    /// ring-buffer locking across the whole batch.
+    fn send_batch<'a>(
+        &'a mut self,
+        packets: &'a [Vec<u8>],
+    ) -> impl Future<Output = (usize, Option<io::Error>)> + Send + 'a {
+        async move {
+            for (index, packet) in packets.iter().enumerate() {
+                if let Err(err) = self.send(packet).await {
+                    return (index, Some(err));
+                }
+            }
+            (packets.len(), None)
+        }
+    }
 }
 
 /// An in-memory bidirectional [`TunDevice`] pair for rootless tests.

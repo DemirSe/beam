@@ -128,10 +128,24 @@ impl BatchDecoder {
     /// A corrupt tail can never become a frame, so it is released here too
     /// instead of pinning up to [`RX_BATCH_MAX_BYTES`] until the next batch.
     pub fn release_if_drained(&mut self) {
-        if self.off >= self.batch.len() || !self.has_complete_frame() {
-            self.batch = Vec::new();
+        let _ = self.take_if_drained();
+    }
+
+    /// Takes the underlying batch buffer (cleared, capacity preserved) once no
+    /// complete frame remains, allowing the caller to recycle it instead of
+    /// allocating a fresh `Vec<u8>` on every batch.
+    pub fn take_if_drained(&mut self) -> Option<Vec<u8>> {
+        if self.batch.is_empty() {
             self.off = 0;
+            return None;
         }
+        if self.off >= self.batch.len() || !self.has_complete_frame() {
+            let mut buf = std::mem::take(&mut self.batch);
+            buf.clear();
+            self.off = 0;
+            return Some(buf);
+        }
+        None
     }
 
     /// True when a whole frame remains at the current offset.

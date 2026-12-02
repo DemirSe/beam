@@ -13,7 +13,8 @@ use std::time::Duration;
 use windows_sys::Win32::Networking::WinSock::{
     IP_UNICAST_IF, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_TCP, IPV6_UNICAST_IF, SIO_KEEPALIVE_VALS,
     SO_KEEPALIVE, SOCKET, SOCKET_ERROR, SOL_SOCKET, TCP_KEEPCNT, TCP_KEEPIDLE, TCP_KEEPINTVL,
-    TCP_NODELAY, WSAENOPROTOOPT, WSAGetLastError, WSAIoctl, setsockopt, tcp_keepalive,
+    TCP_MAXRT, TCP_MAXRTMS, TCP_NODELAY, WSAENOPROTOOPT, WSAGetLastError, WSAIoctl, setsockopt,
+    tcp_keepalive,
 };
 
 /// Maximum `TCP_KEEPCNT` value accepted by Windows (`1..=255`).
@@ -76,21 +77,37 @@ pub fn set_tcp_maxseg(_sock: RawSocket, mss: u16) -> io::Result<()> {
     ))
 }
 
-/// Rejects a zero timeout and reports that `TCP_USER_TIMEOUT` is unavailable.
+/// Sets the TCP retransmission user timeout on `sock` using `TCP_MAXRTMS`
+/// (milliseconds, Windows 10 1903+) with fallback to `TCP_MAXRT` (whole
+/// seconds, rounded up) on older builds that return `WSAENOPROTOOPT`.
 ///
-/// Windows has no equivalent socket option, so the relay relies on keepalive
-/// probes and the relay's own read and write deadlines instead.
-pub fn set_tcp_user_timeout(_sock: RawSocket, timeout: Duration) -> io::Result<()> {
-    if timeout.as_millis() == 0 {
+/// Matches Linux `TCP_USER_TIMEOUT` semantics for active transfers: unacked
+/// segments abort the connection once the timeout elapses, without sending any
+/// probes on idle sockets.
+pub fn set_tcp_user_timeout(sock: RawSocket, timeout: Duration) -> io::Result<()> {
+    let millis = timeout.as_millis();
+    if millis == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "TCP user timeout must be at least one millisecond",
         ));
     }
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "TCP_USER_TIMEOUT is not supported on Windows",
-    ))
+    let millis = u32::try_from(millis)
+        .ok()
+        .filter(|&v| v <= i32::MAX as u32)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "TCP user timeout exceeds maximum supported duration",
+            )
+        })?;
+    match setsockopt_uint(sock, IPPROTO_TCP, TCP_MAXRTMS, millis) {
+        Err(error) if error.raw_os_error() == Some(WSAENOPROTOOPT) => {
+            let secs = millis.div_ceil(1000).max(1);
+            setsockopt_uint(sock, IPPROTO_TCP, TCP_MAXRT, secs)
+        }
+        result => result,
+    }
 }
 
 /// Pins an IPv4 socket to the interface with index `if_index`.
@@ -325,9 +342,12 @@ mod tests {
             set_tcp_user_timeout(0, Duration::ZERO).unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
-        let error = set_tcp_user_timeout(0, Duration::from_millis(1)).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-        assert!(error.to_string().contains("TCP_USER_TIMEOUT"));
+        assert_eq!(
+            set_tcp_user_timeout(0, Duration::from_millis(u64::from(i32::MAX as u32) + 1))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 
     #[test]
@@ -373,5 +393,6 @@ mod tests {
         set_tcp_nodelay(sock).unwrap();
         set_tcp_keepalive(sock, Duration::from_secs(30), Duration::from_secs(5)).unwrap();
         set_tcp_keepcnt(sock, 5).unwrap();
+        set_tcp_user_timeout(sock, Duration::from_secs(30)).unwrap();
     }
 }
