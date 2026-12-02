@@ -25,7 +25,7 @@ use crate::packet::{
 use crate::ratelimit::RateLimiter;
 use crate::reassembly::{Reassembled, Reassembler};
 use crate::router::{RouteDecision, RoutePolicy, TUN_V6_ADDR};
-use crate::stack::{AcceptedTcpStream, NetStack, TunTcpReader};
+use crate::stack::{AcceptedTcpStream, NetStack, TrySendChunkError, TunTcpReader};
 use crate::stats::{DnsCounters, DnsSnapshot, DropCounters, DropSnapshot};
 use crate::udp::{UdpBridgeConfig, UdpNatBridge};
 
@@ -797,7 +797,8 @@ where
             break;
         }
 
-        let now_ms = start.elapsed().as_millis() as i64;
+        let now = Instant::now();
+        let now_ms = now.saturating_duration_since(start).as_millis() as i64;
         udp_bridge.poll_connect();
         stack.poll(now_ms, &mut tx_batch, &mut accepted);
 
@@ -839,23 +840,17 @@ where
             );
         }
 
-        let tcp_delay = stack.poll_delay_ms(start.elapsed().as_millis() as i64);
+        let after_poll = Instant::now();
+        let tcp_delay =
+            stack.poll_delay_ms(after_poll.saturating_duration_since(start).as_millis() as i64);
         // Sweep due NAT entries before the biased select: a continuously ready
         // device branch would otherwise starve the timer branch below it.
         let (swept, udp_delay_ms) = udp_bridge.sweep_if_due();
-        let udp_delay = update_udp_sweep_after_scan(
-            &mut next_udp_sweep_at,
-            swept,
-            udp_delay_ms,
-            Instant::now(),
-        );
+        let udp_delay =
+            update_udp_sweep_after_scan(&mut next_udp_sweep_at, swept, udp_delay_ms, after_poll);
         let reassembly_delay = fragments.next_deadline().map(|deadline| {
-            u64::try_from(
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis(),
-            )
-            .unwrap_or(u64::MAX)
+            u64::try_from(deadline.saturating_duration_since(after_poll).as_millis())
+                .unwrap_or(u64::MAX)
         });
         let next_timer_ms = [tcp_delay, udp_delay, reassembly_delay]
             .into_iter()
@@ -863,11 +858,10 @@ where
             .min()
             .map(|delay_ms| delay_ms.max(1));
 
-        let now = Instant::now();
-        if timer_deadline.is_some_and(|deadline| deadline <= now) {
+        if timer_deadline.is_some_and(|deadline| deadline <= after_poll) {
             timer_deadline = None;
         }
-        if let Some(deadline) = rearm_deadline(timer_deadline, now, next_timer_ms) {
+        if let Some(deadline) = rearm_deadline(timer_deadline, after_poll, next_timer_ms) {
             timer_sleep
                 .as_mut()
                 .reset(tokio::time::Instant::from_std(deadline));
@@ -1258,20 +1252,41 @@ impl RelayIdle {
             .store(self.now_ms(), Ordering::Release);
     }
 
+    #[cfg(test)]
     async fn read<T>(&self, fut: impl std::future::Future<Output = T>) -> Result<T, ()> {
+        let mut sleep = std::pin::pin!(tokio::time::sleep_until(tokio::time::Instant::now()));
+        let mut armed = false;
+        self.read_with_sleep(&mut sleep, &mut armed, fut).await
+    }
+
+    async fn read_with_sleep<T>(
+        &self,
+        sleep: &mut std::pin::Pin<&mut tokio::time::Sleep>,
+        armed: &mut bool,
+        fut: impl std::future::Future<Output = T>,
+    ) -> Result<T, ()> {
         let mut fut = std::pin::pin!(fut);
         loop {
             let last = self.last_activity_ms.load(Ordering::Acquire);
-            let wait_ms = last
-                .saturating_add(self.idle_ms)
-                .saturating_sub(self.now_ms());
+            if !*armed {
+                let target_ms = last.saturating_add(self.idle_ms);
+                sleep
+                    .as_mut()
+                    .reset(self.origin + Duration::from_millis(target_ms));
+                *armed = true;
+            }
             tokio::select! {
                 biased;
                 out = &mut fut => return Ok(out),
-                _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {
-                    if self.last_activity_ms.load(Ordering::Acquire) == last {
+                _ = sleep.as_mut() => {
+                    let current_last = self.last_activity_ms.load(Ordering::Acquire);
+                    let target_ms = current_last.saturating_add(self.idle_ms);
+                    if current_last == last && self.now_ms() >= target_ms {
                         return Err(());
                     }
+                    sleep
+                        .as_mut()
+                        .reset(self.origin + Duration::from_millis(target_ms));
                 }
             }
         }
@@ -1297,8 +1312,17 @@ async fn relay_c2s<W: AsyncWriteExt + Unpin>(
     // Reused across iterations so coalescing never grows a fresh Vec per
     // write; stays empty (zero allocation) when no coalescing is needed.
     let mut scratch: Vec<u8> = Vec::new();
+    let mut idle_sleep = std::pin::pin!(tokio::time::sleep_until(tokio::time::Instant::now()));
+    let mut idle_armed = false;
     loop {
-        let chunk = match relay_read(relay_activity, tun_r.recv_chunk()).await {
+        let chunk = match relay_read_with_sleep(
+            relay_activity,
+            &mut idle_sleep,
+            &mut idle_armed,
+            tun_r.recv_chunk(),
+        )
+        .await
+        {
             Ok(Some(chunk)) => chunk,
             Ok(None) => {
                 upstream_shutdown.once(up_w).await;
@@ -1423,7 +1447,22 @@ fn touch_relay(clock: Option<&RelayIdle>) {
     }
 }
 
-/// Applies the shared relay idle clock to a read when one is configured.
+/// Applies the shared relay idle clock to a read when one is configured,
+/// reusing one pinned `Sleep` across reads to avoid per-chunk timer churn.
+async fn relay_read_with_sleep<T>(
+    clock: Option<&RelayIdle>,
+    sleep: &mut std::pin::Pin<&mut tokio::time::Sleep>,
+    armed: &mut bool,
+    fut: impl std::future::Future<Output = T>,
+) -> Result<T, ()> {
+    match clock {
+        Some(clock) => clock.read_with_sleep(sleep, armed, fut).await,
+        None => Ok(fut.await),
+    }
+}
+
+/// Test helper preserving the 2-argument signature for unit tests.
+#[cfg(test)]
 async fn relay_read<T>(
     clock: Option<&RelayIdle>,
     fut: impl std::future::Future<Output = T>,
@@ -1857,6 +1896,9 @@ fn spawn_tcp_relay(
         );
 
         let s2c = async {
+            let mut idle_sleep =
+                std::pin::pin!(tokio::time::sleep_until(tokio::time::Instant::now()));
+            let mut idle_armed = false;
             loop {
                 // Read directly into a pooled buffer's uninitialized spare
                 // capacity (`read_buf`) and move it into the stack channel so
@@ -1875,7 +1917,12 @@ fn spawn_tcp_relay(
                         tun_w.return_buf(buf);
                         break;
                     }
-                    res = relay_read(relay_activity.as_ref(), up_r.read_buf(&mut buf)) => res,
+                    res = relay_read_with_sleep(
+                        relay_activity.as_ref(),
+                        &mut idle_sleep,
+                        &mut idle_armed,
+                        up_r.read_buf(&mut buf),
+                    ) => res,
                 };
                 let n = match read_res {
                     Ok(Ok(0)) => {
@@ -1899,7 +1946,19 @@ fn spawn_tcp_relay(
                         break;
                     }
                 };
-                match with_relay_idle(Some(write_idle), tun_w.send_chunk(buf)).await {
+                // Non-blocking fast path skips `tokio::time::timeout` timer
+                // registration whenever the bounded reply channel has room.
+                let send_res = match tun_w.try_send_chunk(buf) {
+                    Ok(()) => Ok(Ok(())),
+                    Err(TrySendChunkError::Closed) => Ok(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "TUN TCP socket closed",
+                    ))),
+                    Err(TrySendChunkError::Full(buf)) => {
+                        with_relay_idle(Some(write_idle), tun_w.send_chunk(buf)).await
+                    }
+                };
+                match send_res {
                     Ok(Ok(())) => {
                         if let Some(tracker) = s2c_tracker.as_ref() {
                             tracker.record_bytes_rx(n as u64);
@@ -3123,6 +3182,50 @@ mod tests {
         assert!(
             start.elapsed() >= idle - Duration::from_millis(10),
             "the next read must wait a full idle, not fail at once: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_idle_reuses_pinned_sleep_across_reads_and_expires_when_idle() {
+        let idle = Duration::from_millis(100);
+        let activity = RelayIdle::new(idle);
+        let mut sleep = std::pin::pin!(tokio::time::sleep_until(tokio::time::Instant::now()));
+        let mut armed = false;
+
+        // First read arms the pinned sleep and succeeds immediately.
+        let v = activity
+            .read_with_sleep(&mut sleep, &mut armed, async { 1u8 })
+            .await
+            .expect("first read");
+        assert_eq!(v, 1);
+        assert!(armed);
+
+        // Activity halfway through the window keeps the subsequent read alive
+        // past the original 100 ms deadline by re-arming once the sleep fires.
+        tokio::time::advance(Duration::from_millis(60)).await;
+        activity.touch();
+        let v2 = activity
+            .read_with_sleep(&mut sleep, &mut armed, async {
+                tokio::time::sleep(Duration::from_millis(70)).await;
+                2u8
+            })
+            .await
+            .expect("second read after touch must not time out early");
+        assert_eq!(v2, 2);
+
+        // Once traffic stops, the reused sleep expires after `idle`.
+        activity.touch();
+        let start = tokio::time::Instant::now();
+        assert!(
+            activity
+                .read_with_sleep(&mut sleep, &mut armed, std::future::pending::<()>())
+                .await
+                .is_err()
+        );
+        assert!(
+            start.elapsed() >= idle - Duration::from_millis(10),
+            "idle expiry fired too early: {:?}",
             start.elapsed()
         );
     }

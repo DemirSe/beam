@@ -30,21 +30,31 @@ const MAX_INCOMING_PACKETS: usize = 2048;
 const MAX_INCOMING_BYTES: usize = 4 * 1024 * 1024;
 const MAX_OOO_SEGMENTS: usize = 256;
 const STREAM_CHANNEL_CAP: usize = 16;
-/// Upper bound on relay -> stack reply bytes queued per flow. This is charged
-/// on top of the two socket buffers.
+/// Upper bound on relay -> stack reply bytes queued per flow on mobile profiles
+/// (`socket_buffer_bytes <= 128 KiB`). This is charged on top of the two socket buffers.
 pub(crate) const S2C_QUEUE_BYTES_PER_FLOW: usize = 64 * 1024;
+/// Upper bound on relay -> stack reply bytes queued per flow on desktop profiles
+/// (`socket_buffer_bytes > 128 KiB`), giving 4 pipelined 64 KiB chunks so the
+/// upstream reader never stalls in lockstep with the TUN packet engine.
+pub(crate) const S2C_DESKTOP_QUEUE_BYTES_PER_FLOW: usize = 256 * 1024;
 /// Relay read chunk size. Keep in sync with `engine::S2C_READ_BUF_BYTES`.
 #[cfg(target_os = "android")]
 pub(crate) const S2C_READ_CHUNK_BYTES: usize = 16 * 1024;
 #[cfg(not(target_os = "android"))]
 pub(crate) const S2C_READ_CHUNK_BYTES: usize = 64 * 1024;
-/// Depth of the per-flow relay -> stack reply queue, derived from the chunk
-/// size so queued bytes never exceed [`S2C_QUEUE_BYTES_PER_FLOW`].
+/// Depth of the per-flow relay -> stack reply queue on mobile profiles.
 pub(crate) const S2C_STREAM_CHANNEL_CAP: usize = S2C_QUEUE_BYTES_PER_FLOW / S2C_READ_CHUNK_BYTES;
+/// Depth of the per-flow relay -> stack reply queue on desktop profiles.
+pub(crate) const S2C_DESKTOP_STREAM_CHANNEL_CAP: usize =
+    S2C_DESKTOP_QUEUE_BYTES_PER_FLOW / S2C_READ_CHUNK_BYTES;
 const RELAY_COALESCE_BYTES: usize = 64 * 1024;
 /// Upper bound on recycled outbound IP/TCP packet buffers held by [`ProxyTcpStack`].
-/// Capped at 128 entries <= 4096 B each (<= 512 KiB worst case, ~192 KiB at MTU).
+/// Android keeps 128 entries (<= 512 KiB worst case); desktop keeps 1024 entries
+/// (~1.5 MiB at 1500 B MTU) so multi-flow high-BDP bursts never churn heap allocations.
+#[cfg(target_os = "android")]
 const TX_BUF_POOL_MAX: usize = 128;
+#[cfg(not(target_os = "android"))]
+const TX_BUF_POOL_MAX: usize = 1024;
 /// Do not retain oversized buffers in `tx_buf_pool`.
 const TX_BUF_MAX_RETAIN_CAP: usize = 4096;
 const INITIAL_RTO_MS: i64 = 200;
@@ -1534,8 +1544,13 @@ impl NetStack for ProxyTcpStack {
                 if !conn.accepted
                     && matches!(conn.state, TcpState::Established | TcpState::CloseWait)
                 {
+                    let s2c_cap = if self.config.socket_buffer_bytes <= 128 * 1024 {
+                        S2C_STREAM_CHANNEL_CAP
+                    } else {
+                        S2C_DESKTOP_STREAM_CHANNEL_CAP
+                    };
                     let (to_relay_tx, to_relay_rx) = mpsc::channel(STREAM_CHANNEL_CAP);
-                    let (from_relay_tx, from_relay_rx) = mpsc::channel(S2C_STREAM_CHANNEL_CAP);
+                    let (from_relay_tx, from_relay_rx) = mpsc::channel(s2c_cap);
                     let handle = Arc::new(FlowDirtyHandle::new(flow, Arc::clone(&self.dirty)));
                     let flow_waker: Arc<dyn FlowWaker> = Arc::clone(&handle) as Arc<dyn FlowWaker>;
                     conn.accepted = true;

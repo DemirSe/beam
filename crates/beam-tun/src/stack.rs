@@ -17,7 +17,10 @@ const DEFAULT_MAX_TCP_CONNECTIONS: usize = 256;
 const DEFAULT_TCP_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_HANDSHAKE_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_IDLE_TIMEOUT_MS: u64 = 300_000;
+#[cfg(target_os = "android")]
 const RELAY_BUF_POOL_MAX: usize = 24;
+#[cfg(not(target_os = "android"))]
+const RELAY_BUF_POOL_MAX: usize = 64;
 /// Upper capacity bound for buffers retained in [`RelayBufPool`], preventing an
 /// oversized caller buffer from pinning memory in the pool.
 const RELAY_BUF_MAX_RETAIN_CAP: usize = 64 * 1024;
@@ -135,6 +138,43 @@ mod pool_tests {
         writer.return_buf(Vec::with_capacity(RELAY_BUF_MAX_RETAIN_CAP + 1));
         assert_eq!(pool.len(), before);
     }
+
+    #[tokio::test]
+    async fn try_send_chunk_reports_ok_full_and_closed_with_wake() {
+        let (_tx_in, rx_in) = mpsc::channel::<Vec<u8>>(1);
+        let (tx_out, mut rx_out) = mpsc::channel::<Vec<u8>>(1);
+        let waker = Arc::new(Notify::new());
+        let stream = TunTcpStream::new_with_accounting(
+            rx_in,
+            tx_out,
+            Arc::clone(&waker),
+            None,
+            None,
+            None,
+            RelayBufPool::new(),
+        );
+        let (_reader, mut writer) = stream.into_split();
+
+        let notified = waker.notified();
+        assert!(writer.try_send_chunk(vec![1, 2, 3]).is_ok());
+        // Successful fast-path send must wake the stack.
+        notified.await;
+
+        // Second send hits Full and returns the buffer intact.
+        match writer.try_send_chunk(vec![4, 5]) {
+            Err(TrySendChunkError::Full(buf)) => assert_eq!(buf, vec![4, 5]),
+            _ => panic!("expected Full(buf)"),
+        }
+
+        assert_eq!(rx_out.recv().await, Some(vec![1, 2, 3]));
+        drop(rx_out);
+
+        // Once the stack drops its receiver, try_send_chunk reports Closed.
+        assert!(matches!(
+            writer.try_send_chunk(vec![6]),
+            Err(TrySendChunkError::Closed)
+        ));
+    }
 }
 
 /// Tuning parameters for a [`NetStack`] implementation.
@@ -188,7 +228,8 @@ impl TcpStackConfig {
 mod mobile_tests {
     use super::*;
     use crate::proxy_tcp::{
-        S2C_QUEUE_BYTES_PER_FLOW, S2C_READ_CHUNK_BYTES, S2C_STREAM_CHANNEL_CAP,
+        S2C_DESKTOP_QUEUE_BYTES_PER_FLOW, S2C_DESKTOP_STREAM_CHANNEL_CAP, S2C_QUEUE_BYTES_PER_FLOW,
+        S2C_READ_CHUNK_BYTES, S2C_STREAM_CHANNEL_CAP,
     };
 
     #[test]
@@ -198,11 +239,16 @@ mod mobile_tests {
         assert_eq!(
             S2C_STREAM_CHANNEL_CAP * S2C_READ_CHUNK_BYTES,
             S2C_QUEUE_BYTES_PER_FLOW,
-            "relay queue depth must be derived from the read chunk size"
+            "mobile relay queue depth must be derived from the read chunk size"
+        );
+        assert_eq!(
+            S2C_DESKTOP_STREAM_CHANNEL_CAP * S2C_READ_CHUNK_BYTES,
+            S2C_DESKTOP_QUEUE_BYTES_PER_FLOW,
+            "desktop relay queue depth must be derived from the read chunk size"
         );
         // `beam-client` derives 512 KiB per direction at the default 256 flows.
         let socket_bytes_per_direction = 512 * 1024;
-        let per_flow = socket_bytes_per_direction * 2 + S2C_QUEUE_BYTES_PER_FLOW;
+        let per_flow = socket_bytes_per_direction * 2 + S2C_DESKTOP_QUEUE_BYTES_PER_FLOW;
         let total = per_flow * cfg.max_connections;
         assert!(
             total <= 384 * 1024 * 1024,
@@ -398,7 +444,35 @@ pub struct TunTcpWriter {
     pool: Arc<RelayBufPool>,
 }
 
+/// Outcome of a non-blocking [`TunTcpWriter::try_send_chunk`] attempt.
+pub enum TrySendChunkError {
+    /// Channel is currently full; returns the buffer so the caller can await
+    /// backpressure via [`TunTcpWriter::send_chunk`].
+    Full(Vec<u8>),
+    /// TUN TCP socket closed.
+    Closed,
+}
+
 impl TunTcpWriter {
+    /// Non-blocking fast path for sending a chunk to the TUN TCP socket.
+    ///
+    /// Returns `Ok(())` without registering any async waiter or timeout when
+    /// the bounded reply channel has room, and returns `Err(Full(data))` when
+    /// the caller must fall back to [`Self::send_chunk`].
+    pub fn try_send_chunk(&mut self, data: Vec<u8>) -> Result<(), TrySendChunkError> {
+        let Some(tx) = self.to_stack.as_ref() else {
+            return Err(TrySendChunkError::Closed);
+        };
+        match tx.try_send(data) {
+            Ok(()) => {
+                wake_stack(&self.waker, self.flow_waker.as_ref());
+                Ok(())
+            }
+            Err(mpsc::error::TrySendError::Full(data)) => Err(TrySendChunkError::Full(data)),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(TrySendChunkError::Closed),
+        }
+    }
+
     /// Sends a chunk to the TUN TCP socket, awaiting backpressure without spinning.
     pub async fn send_chunk(&mut self, data: Vec<u8>) -> io::Result<()> {
         let Some(tx) = self.to_stack.as_ref() else {

@@ -508,21 +508,28 @@ pub fn build_ip_tcp_packet_slices_into(
                 return false;
             };
             pkt.reserve(total_len);
-            // Zero only the fixed IPv4 + TCP header; options and payload are
-            // appended below without redundant zero-filling.
-            pkt.resize(IPV4_MIN_HEADER_LEN + TCP_MIN_HEADER_LEN, 0);
-            pkt[0] = 0x45;
-            pkt[2..4].copy_from_slice(&total_len_u16.to_be_bytes());
-            pkt[6..8].copy_from_slice(&0x4000u16.to_be_bytes()); // DF
-            pkt[8] = 64;
-            pkt[9] = IP_PROTO_TCP;
-            pkt[12..16].copy_from_slice(&s4.octets());
-            pkt[16..20].copy_from_slice(&d4.octets());
-            let ip_cksum = internet_checksum(&pkt[..IPV4_MIN_HEADER_LEN]);
-            pkt[10..12].copy_from_slice(&ip_cksum.to_be_bytes());
+            let s4_octets = s4.octets();
+            let d4_octets = d4.octets();
+            let s4_hi = u64::from(u16::from_be_bytes([s4_octets[0], s4_octets[1]]));
+            let s4_lo = u64::from(u16::from_be_bytes([s4_octets[2], s4_octets[3]]));
+            let d4_hi = u64::from(u16::from_be_bytes([d4_octets[0], d4_octets[1]]));
+            let d4_lo = u64::from(u16::from_be_bytes([d4_octets[2], d4_octets[3]]));
+            // Constant IPv4 header words: ver/ihl/dscp (0x4500) + DF (0x4000) +
+            // ttl/proto (64<<8 | 6 = 0x4006) = 0xc506.
+            let addr_sum = s4_hi + s4_lo + d4_hi + d4_lo;
+            let ip_cksum = fold_checksum(0xc506 + u64::from(total_len_u16) + addr_sum);
 
+            let mut hdr = [0u8; IPV4_MIN_HEADER_LEN + TCP_MIN_HEADER_LEN];
+            hdr[0] = 0x45;
+            hdr[2..4].copy_from_slice(&total_len_u16.to_be_bytes());
+            hdr[6..8].copy_from_slice(&0x4000u16.to_be_bytes()); // DF
+            hdr[8] = 64;
+            hdr[9] = IP_PROTO_TCP;
+            hdr[10..12].copy_from_slice(&ip_cksum.to_be_bytes());
+            hdr[12..16].copy_from_slice(&s4_octets);
+            hdr[16..20].copy_from_slice(&d4_octets);
             write_tcp_header(
-                &mut pkt[IPV4_MIN_HEADER_LEN..],
+                &mut hdr[IPV4_MIN_HEADER_LEN..],
                 src_port,
                 dst_port,
                 seq,
@@ -531,6 +538,7 @@ pub fn build_ip_tcp_packet_slices_into(
                 window,
                 tcp_header_len,
             );
+            pkt.extend_from_slice(&hdr);
             if !options.is_empty() {
                 pkt.extend_from_slice(options);
             }
@@ -541,7 +549,8 @@ pub fn build_ip_tcp_packet_slices_into(
                 pkt.extend_from_slice(payload_b);
             }
             let tcp = &mut pkt[IPV4_MIN_HEADER_LEN..];
-            let tcp_cksum = l4_ipv4_checksum(s4, d4, IP_PROTO_TCP, tcp);
+            let tcp_sum = addr_sum + u64::from(IP_PROTO_TCP) + tcp.len() as u64 + sum_bytes(tcp);
+            let tcp_cksum = fold_checksum(tcp_sum);
             tcp[16..18].copy_from_slice(&tcp_cksum.to_be_bytes());
             true
         }
@@ -960,37 +969,75 @@ pub fn ipv4_fragment_quote(header: &[u8], payload_prefix: &[u8]) -> Option<Vec<u
 /// Sums `data` as big-endian 16-bit words for the internet checksum.
 ///
 /// The result equals the plain word sum modulo 65535, which is what the checksum
-/// fold consumes. Reads two 32-bit words per 64-bit chunk into two `u64`
-/// accumulators; one holds 16 GB of maximum-valued words before it could
-/// overflow, far above any packet or the usual callers.
+/// fold consumes. Exploits RFC 1071 endian independence: accumulates native
+/// 32-bit words in 8-way unrolled `u64` lanes (no per-word byte swap, so LLVM
+/// auto-vectorizes the loop with SIMD `paddq`) and performs a single 16-bit
+/// byte swap after folding on little-endian hosts.
 ///
 /// Public because the `packet_checksum` benchmark compares it with a scalar
 /// reference for the same bytes; hidden so it stays out of the public docs.
 #[doc(hidden)]
 pub fn sum_bytes(data: &[u8]) -> u64 {
-    let (chunks, remainder) = data.as_chunks::<8>();
-    let mut high = 0u64;
-    let mut low = 0u64;
-    for chunk in chunks {
-        let word = u64::from_be_bytes(*chunk);
-        high += word >> 32;
-        low += word & 0xffff_ffff;
+    let (blocks, tail) = data.as_chunks::<32>();
+    let mut s0 = 0u64;
+    let mut s1 = 0u64;
+    let mut s2 = 0u64;
+    let mut s3 = 0u64;
+    let mut s4 = 0u64;
+    let mut s5 = 0u64;
+    let mut s6 = 0u64;
+    let mut s7 = 0u64;
+    for b in blocks {
+        s0 += u64::from(u32::from_ne_bytes([b[0], b[1], b[2], b[3]]));
+        s1 += u64::from(u32::from_ne_bytes([b[4], b[5], b[6], b[7]]));
+        s2 += u64::from(u32::from_ne_bytes([b[8], b[9], b[10], b[11]]));
+        s3 += u64::from(u32::from_ne_bytes([b[12], b[13], b[14], b[15]]));
+        s4 += u64::from(u32::from_ne_bytes([b[16], b[17], b[18], b[19]]));
+        s5 += u64::from(u32::from_ne_bytes([b[20], b[21], b[22], b[23]]));
+        s6 += u64::from(u32::from_ne_bytes([b[24], b[25], b[26], b[27]]));
+        s7 += u64::from(u32::from_ne_bytes([b[28], b[29], b[30], b[31]]));
     }
-    let (pairs, last) = remainder.as_chunks::<2>();
-    let mut sum = high + low;
+    let mut sum = (s0 + s1) + (s2 + s3) + (s4 + s5) + (s6 + s7);
+    let (words, rem) = tail.as_chunks::<4>();
+    for w in words {
+        sum += u64::from(u32::from_ne_bytes(*w));
+    }
+    let (pairs, last) = rem.as_chunks::<2>();
     for pair in pairs {
-        sum += u64::from(u16::from_be_bytes(*pair));
+        sum += u64::from(u16::from_ne_bytes(*pair));
     }
     if let Some(&odd_byte) = last.first() {
-        sum += u64::from(odd_byte) << 8;
+        #[cfg(target_endian = "little")]
+        {
+            sum += u64::from(odd_byte);
+        }
+        #[cfg(target_endian = "big")]
+        {
+            sum += u64::from(odd_byte) << 8;
+        }
     }
-    sum
+    #[cfg(target_endian = "little")]
+    {
+        // Fold to 16 bits in native little-endian, then swap once to big-endian.
+        // Three 16-bit folds handle carries even when the 32-bit fold overflows 32 bits.
+        sum = (sum & 0xffff_ffff) + (sum >> 32);
+        sum = (sum & 0xffff) + (sum >> 16);
+        sum = (sum & 0xffff) + (sum >> 16);
+        sum = (sum & 0xffff) + (sum >> 16);
+        u64::from((sum as u16).swap_bytes())
+    }
+    #[cfg(target_endian = "big")]
+    {
+        sum
+    }
 }
 
+#[inline]
 fn fold_checksum(mut sum: u64) -> u16 {
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
+    sum = (sum & 0xffff_ffff) + (sum >> 32);
+    sum = (sum & 0xffff) + (sum >> 16);
+    sum = (sum & 0xffff) + (sum >> 16);
+    sum = (sum & 0xffff) + (sum >> 16);
     !(sum as u16)
 }
 
@@ -1490,7 +1537,7 @@ mod tests {
     }
 
     fn scalar_checksum(data: &[u8]) -> u16 {
-        let mut sum = scalar_sum_bytes(data) as u32;
+        let mut sum = scalar_sum_bytes(data);
         while (sum >> 16) != 0 {
             sum = (sum & 0xffff) + (sum >> 16);
         }
@@ -1519,6 +1566,22 @@ mod tests {
                     "checksum mismatch at offset {offset} len {len}"
                 );
             }
+        }
+        // Edge cases: all-zero, all-0xFF, and >256 KiB where the 32-bit fold
+        // itself carries past 32 bits (262_152 bytes of 0xFF -> 0x1_0000_ffff).
+        for data in [vec![0u8; 1500], vec![0xffu8; 1500], vec![0xffu8; 262_152]] {
+            assert_eq!(
+                sum_bytes(&data) % 65_535,
+                scalar_sum_bytes(&data) % 65_535,
+                "edge-case word sum mismatch for len {}",
+                data.len()
+            );
+            assert_eq!(
+                internet_checksum(&data),
+                scalar_checksum(&data),
+                "edge-case checksum mismatch for len {}",
+                data.len()
+            );
         }
     }
 }

@@ -2029,3 +2029,30 @@ fn relay_drain_bounds_tx_buf_before_extending() {
         "staged bytes must keep their order"
     );
 }
+
+#[test]
+fn desktop_and_mobile_profiles_select_expected_s2c_channel_cap() {
+    // Mobile profile (<= 128 KiB socket buffer) keeps the tight S2C_STREAM_CHANNEL_CAP.
+    let mut mobile_stack = ProxyTcpStack::new(TcpStackConfig::mobile());
+    let (_srv_nxt, mobile_accepted) = handshake(&mut mobile_stack, 100);
+    let (_r, mut mobile_w) = mobile_accepted.stream.into_split();
+    for _ in 0..S2C_STREAM_CHANNEL_CAP {
+        assert!(mobile_w.try_send_chunk(vec![1u8; 4]).is_ok());
+    }
+    assert!(matches!(
+        mobile_w.try_send_chunk(vec![1u8; 4]),
+        Err(crate::stack::TrySendChunkError::Full(_))
+    ));
+
+    // Desktop profile (> 128 KiB socket buffer) gets S2C_DESKTOP_STREAM_CHANNEL_CAP.
+    let mut desktop_stack = ProxyTcpStack::new(TcpStackConfig::default());
+    let (_srv_nxt, desktop_accepted) = handshake(&mut desktop_stack, 200);
+    let (_r, mut desktop_w) = desktop_accepted.stream.into_split();
+    for _ in 0..S2C_DESKTOP_STREAM_CHANNEL_CAP {
+        assert!(desktop_w.try_send_chunk(vec![2u8; 4]).is_ok());
+    }
+    assert!(matches!(
+        desktop_w.try_send_chunk(vec![2u8; 4]),
+        Err(crate::stack::TrySendChunkError::Full(_))
+    ));
+}
