@@ -181,7 +181,7 @@ try {
     while ([DateTime]::UtcNow -lt $deadline) {
         Start-Sleep -Seconds 2
         $status = Read-Status
-        if ($status['state'] -eq 'connected') {
+        if (($status['state'] -eq 'connected') -or (($status['state'] -eq 'idle') -and ($status['reason'] -eq 'probe_ok'))) {
             $connected = $true
             $rttMs = $status['rtt_ms']
             break

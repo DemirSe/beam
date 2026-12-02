@@ -158,6 +158,113 @@ jobs:
           export BEAM_RELEASE_COMMIT
           bash scripts/release-windows-tray.sh | tee "$RUNNER_TEMP/windows-client-artifact/release-windows-tray.txt"
 
+      - name: Service install, concurrent IPC, upgrade-in-place, and uninstall smoke test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Get-ChildItem -Path (Join-Path $env:RUNNER_TEMP 'windows-client-artifact') -Filter '*.zip' |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $zip) { throw 'packaged zip not found' }
+          $pkgDir = Join-Path $env:RUNNER_TEMP 'pkg-smoke'
+          if (Test-Path $pkgDir) { Remove-Item -Recurse -Force $pkgDir }
+          Expand-Archive -Path $zip -DestinationPath $pkgDir -Force
+          $installPs1 = Join-Path $pkgDir 'install.ps1'
+          $sidPath = 'C:\ProgramData\beam\allowed-user.sid'
+          $runKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'
+
+          function Invoke-PipeLine([string]$Line) {
+            $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'beam-client-ipc', [System.IO.Pipes.PipeDirection]::InOut)
+            try {
+              $pipe.Connect(3000)
+              $utf8 = New-Object System.Text.UTF8Encoding($false)
+              $bytes = $utf8.GetBytes($Line + "`n")
+              $pipe.Write($bytes, 0, $bytes.Length)
+              $pipe.Flush()
+              $reader = New-Object System.IO.StreamReader($pipe, $utf8, $false, 1024, $true)
+              return $reader.ReadLine()
+            } finally {
+              $pipe.Dispose()
+            }
+          }
+
+          try {
+            # 1. Fresh install with -AutoStart -NoStart -NonInteractive
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installPs1 -AutoStart -NoStart -NonInteractive
+            if ($LASTEXITCODE -ne 0) { throw "fresh install failed exit=$LASTEXITCODE" }
+            $svc = Get-Service -Name 'BeamClient' -ErrorAction Stop
+            if ($svc.Status -ne 'Running') { throw "BeamClient not running: $($svc.Status)" }
+            if (-not (Test-Path -LiteralPath $sidPath)) { throw 'allowed-user.sid missing' }
+            $origSid = (Get-Content -LiteralPath $sidPath -Raw).Trim()
+            if (-not (Get-ItemProperty -Path $runKey -Name 'BeamTray' -ErrorAction SilentlyContinue)) {
+              throw 'HKLM Run BeamTray missing after -AutoStart'
+            }
+
+            # 2. Wait for IPC pipe + test STATUS, negative commands, and 6 concurrent callers
+            $ready = $false
+            for ($i = 0; $i -lt 15; $i++) {
+              try {
+                $r = Invoke-PipeLine 'STATUS'
+                if ($r -and $r.StartsWith('OK ')) { $ready = $true; break }
+              } catch {
+                Start-Sleep -Milliseconds 300
+              }
+            }
+            if (-not $ready) { throw 'IPC pipe never answered STATUS' }
+
+            $bad = Invoke-PipeLine 'BOGUS_CMD'
+            if (-not $bad.StartsWith('ERR ')) { throw "expected ERR for BOGUS_CMD, got: $bad" }
+            $badImp = Invoke-PipeLine 'IMPORT_LINK not-a-vless-link'
+            if (-not $badImp.StartsWith('ERR ')) { throw "expected ERR for bad IMPORT_LINK, got: $badImp" }
+
+            $jobs = 1..6 | ForEach-Object {
+              Start-Job -ScriptBlock {
+                $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'beam-client-ipc', [System.IO.Pipes.PipeDirection]::InOut)
+                try {
+                  $pipe.Connect(4000)
+                  $utf8 = New-Object System.Text.UTF8Encoding($false)
+                  $bytes = $utf8.GetBytes("STATUS`n")
+                  $pipe.Write($bytes, 0, $bytes.Length)
+                  $pipe.Flush()
+                  $reader = New-Object System.IO.StreamReader($pipe, $utf8, $false, 1024, $true)
+                  return $reader.ReadLine()
+                } finally {
+                  $pipe.Dispose()
+                }
+              }
+            }
+            $results = $jobs | Wait-Job -Timeout 15 | Receive-Job
+            $jobs | Remove-Job -Force -ErrorAction SilentlyContinue
+            if (($results.Count -ne 6) -or ($results | Where-Object { -not $_ -or -not $_.StartsWith('OK ') })) {
+              throw "concurrent IPC STATUS failed: $($results -join ' | ')"
+            }
+            Write-Host 'Concurrent 6x IPC STATUS: PASS'
+
+            # 3. Non-interactive upgrade-in-place must preserve a distinct
+            # allowed-user.sid (not overwrite it with the elevated runner's SID)
+            # and keep HKLM Run BeamTray intact.
+            $distinctSid = 'S-1-5-21-1000-2000-3000-1001'
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            [System.IO.File]::WriteAllText($sidPath, $distinctSid, $utf8NoBom)
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installPs1 -NoStart -NonInteractive
+            if ($LASTEXITCODE -ne 0) { throw "upgrade install failed exit=$LASTEXITCODE" }
+            $afterSid = (Get-Content -LiteralPath $sidPath -Raw).Trim()
+            if ($afterSid -ne $distinctSid) { throw "allowed-user.sid overwritten on upgrade: expected $distinctSid, got $afterSid" }
+            if (-not (Get-ItemProperty -Path $runKey -Name 'BeamTray' -ErrorAction SilentlyContinue)) {
+              throw 'HKLM Run BeamTray was deleted by non-interactive upgrade'
+            }
+            Write-Host 'Upgrade-in-place preservation: PASS'
+          } finally {
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installPs1 -Uninstall -NonInteractive
+            if ($LASTEXITCODE -ne 0) { throw "uninstall failed exit=$LASTEXITCODE" }
+            if (Get-Service -Name 'BeamClient' -ErrorAction SilentlyContinue) {
+              throw 'BeamClient service survived uninstall'
+            }
+            if (Test-Path -LiteralPath 'C:\Program Files\beam') {
+              throw 'C:\Program Files\beam survived uninstall'
+            }
+            Write-Host 'Clean uninstall: PASS'
+          }
+
       - name: Upload Windows client artifact
         uses: actions/upload-artifact@v4
         with:

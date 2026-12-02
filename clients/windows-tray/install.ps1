@@ -320,9 +320,15 @@ function Stop-BeamServiceIfRunning {
                     [TimeSpan]::FromSeconds(15)
                 )
             } catch {
-                Write-Warning "Service '$ServiceName' did not stop cleanly within 15s: $($_.Exception.Message)"
-                return
+                throw "Service '$ServiceName' did not stop cleanly within 15s: $($_.Exception.Message)"
             }
+        }
+        # Wait briefly for beam-client.exe handles on wintun.dll / beam-client.exe to close.
+        $deadline = [DateTime]::UtcNow.AddSeconds(5)
+        while ([DateTime]::UtcNow -lt $deadline) {
+            $procs = Get-Process -Name "beam-client" -ErrorAction SilentlyContinue
+            if (-not $procs) { break }
+            Start-Sleep -Milliseconds 150
         }
         Write-Host "  [OK] Service $ServiceName is stopped." -ForegroundColor Green
     }
@@ -532,8 +538,23 @@ function Invoke-Install {
     }
 
     # Resolve AllowedUserSid (already captured pre-elevation if UAC ran).
+    # On an elevated upgrade where -AllowedUserSid was not supplied, preserve
+    # the existing valid allowed-user.sid so an Admin/SYSTEM upgrade never
+    # locks the interactive desktop user out of the tray IPC pipe.
+    $destSid = Join-Path $DataDir "allowed-user.sid"
     if ([string]::IsNullOrWhiteSpace($AllowedUserSid)) {
-        $AllowedUserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        if (Test-Path -LiteralPath $destSid) {
+            try {
+                $existingSid = (Get-Content -LiteralPath $destSid -Raw -ErrorAction Stop).Trim()
+                if ($existingSid -match '^S-1-[0-9-]+$') {
+                    $AllowedUserSid = $existingSid
+                }
+            } catch {
+            }
+        }
+        if ([string]::IsNullOrWhiteSpace($AllowedUserSid)) {
+            $AllowedUserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        }
     }
     if ($AllowedUserSid -notmatch '^S-1-[0-9-]+$') {
         throw "Invalid AllowedUserSid '$AllowedUserSid'."
@@ -617,12 +638,18 @@ function Invoke-Install {
     New-StartMenuShortcut -ExePath $destTray
 
     # Auto-start decision (unelevated HKLM Run entry, zero UAC).
+    # On a non-interactive upgrade where neither -AutoStart nor -NoAutoStart
+    # was passed, preserve any existing Run entry instead of deleting it.
     $wantAutoStart = $false
     if ($AutoStart) {
         $wantAutoStart = $true
     } elseif ($NoAutoStart) {
         $wantAutoStart = $false
-    } elseif (-not $NonInteractive) {
+    } elseif ($NonInteractive) {
+        $runKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
+        $existingRun = Get-ItemProperty -Path $runKey -Name "BeamTray" -ErrorAction SilentlyContinue
+        $wantAutoStart = ($null -ne $existingRun)
+    } else {
         $ans = Read-Host "Start beam tray automatically when Windows logs in (no UAC prompt)? [Y/n]"
         $wantAutoStart = ([string]::IsNullOrWhiteSpace($ans) -or $ans -match '^[YyEe]')
     }

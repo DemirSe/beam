@@ -323,9 +323,12 @@ function Measure-Multi4DownloadMbps {
     # Four concurrent 10 MB transfers (one curl.exe each), timed as one group.
     # Aggregate is flows x chunk over wall time; any non-2xx or non-zero exit
     # fails. Off unless -MultiFlow is passed.
-    $script:LastMulti4CurlExit = -1
     $script:LastMulti4HttpCode = 'n/a'
-    if (-not $script:MultiFlowEnabled) { return 'n/a' }
+    if (-not $script:MultiFlowEnabled) {
+        $script:LastMulti4CurlExit = 'n/a'
+        return 'n/a'
+    }
+    $script:LastMulti4CurlExit = -1
     $flows = $MultiFlows
     $tmpFiles = @()
     $procs = @()
@@ -336,13 +339,15 @@ function Measure-Multi4DownloadMbps {
         }
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         for ($i = 0; $i -lt $flows; $i++) {
-            $p = Start-Process -FilePath 'curl.exe' -ArgumentList @('-sS', '-o', 'NUL', '-w', '%{http_code}', '--max-time', '60', $DownUrlWarmShort) -NoNewWindow -PassThru -RedirectStandardOutput $tmpFiles[$i]
+            $p = Start-Process -FilePath 'curl.exe' -ArgumentList @('-sS', '-o', 'NUL', '-w', '%{http_code}', '--max-time', '60', '-r', '0-9999999', $DownUrlMeas) -NoNewWindow -PassThru -RedirectStandardOutput $tmpFiles[$i]
             $procs += $p
         }
+        $deadline = [DateTime]::UtcNow.AddSeconds(65)
         $allExited = $true
         foreach ($p in $procs) {
             try {
-                $exited = $p.WaitForExit(65000)
+                $remMs = [int][math]::Max(1, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
+                $exited = $p.WaitForExit($remMs)
                 if (-not $exited) {
                     $allExited = $false
                     try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {
@@ -546,21 +551,29 @@ function Format-AggCell {
     $fmt = 'F' + $Decimals
     $vals = New-Object System.Collections.Generic.List[double]
     $total = 0
+    $naCount = 0
     if ($null -ne $Rows) {
         foreach ($r in $Rows) {
             if ($null -eq $r) { continue }
             $total++
             $s = ''
             if ($null -ne $r[$Key]) { $s = [string]$r[$Key] }
+            if ($s -eq 'n/a') {
+                $naCount++
+                continue
+            }
             $v = 0.0
-            if (($s -ne '') -and ($s -ne 'fail') -and ($s -ne 'n/a')) {
+            if (($s -ne '') -and ($s -ne 'fail')) {
                 if ([double]::TryParse($s, [System.Globalization.NumberStyles]::Float, $inv, [ref]$v)) {
                     $vals.Add($v)
                 }
             }
         }
     }
-    if ($vals.Count -eq 0) { return 'fail' }
+    if ($vals.Count -eq 0) {
+        if (($total -gt 0) -and ($naCount -eq $total)) { return 'n/a' }
+        return 'fail'
+    }
     $arr = $vals.ToArray()
     $med = Get-MedianDouble -Values $arr
     $min = $arr[0]
@@ -699,7 +712,7 @@ function Run-BeamRound {
         while ([DateTime]::UtcNow -lt $deadline) {
             Start-Sleep -Seconds 2
             $st = Read-BeamStatus
-            if ($st['state'] -eq 'connected') { $connected = $true; break }
+            if (($st['state'] -eq 'connected') -or (($st['state'] -eq 'idle') -and ($st['reason'] -eq 'probe_ok'))) { $connected = $true; break }
             if ($st['state'] -eq 'error') { break }
         }
         if (-not $connected) { throw 'never_connected' }

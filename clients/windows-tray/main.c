@@ -292,12 +292,20 @@ static void tray_notify(DWORD action, const BeamIpcStatus *st, TrayState state)
         g_tray_added = (action != NIM_DELETE);
 }
 
+static void snapshot_status(BeamIpcStatus *st, BOOL *reachable, DWORD *open_error);
+
 static void tray_add(void)
 {
     BeamIpcStatus status;
+    BOOL reachable = FALSE;
+    DWORD open_error = ERROR_SUCCESS;
+    TrayState state;
 
-    ZeroMemory(&status, sizeof status);
-    tray_notify(NIM_ADD, &status, g_tray_state);
+    snapshot_status(&status, &reachable, &open_error);
+    state = reachable ? beam_ipc_derive_tray_state(&status)
+                      : beam_ipc_unreachable_state(open_error);
+    g_tray_state = state;
+    tray_notify(NIM_ADD, &status, state);
 }
 
 static void tray_remove(void)
@@ -349,10 +357,12 @@ static void apply_state(TrayState state, const BeamIpcStatus *st)
     TrayState previous = g_tray_state;
 
     g_tray_state = state;
-    if (g_tray_added)
-        tray_notify(NIM_MODIFY, st, state);
+    /* Retry NIM_ADD if the initial WM_CREATE registration lost a logon race
+     * against Explorer's taskbar startup. */
+    tray_notify(g_tray_added ? NIM_MODIFY : NIM_ADD, st, state);
     if (state != previous &&
-        (state == TRAY_STATE_ERROR || state == TRAY_STATE_DEGRADED))
+        (state == TRAY_STATE_ERROR || state == TRAY_STATE_DEGRADED ||
+         state == TRAY_STATE_ACCESS_DENIED))
         tray_balloon(st, state);
 }
 
@@ -616,6 +626,8 @@ static void poll_status(void)
     g_open_error = reachable ? ERROR_SUCCESS : s_connect_error;
     if (reachable)
         g_status = status;
+    else
+        ZeroMemory(&g_status, sizeof g_status);
     LeaveCriticalSection(&g_lock);
 
     PostMessageW(g_window, WM_IPC_STATUS, 0, 0);
@@ -639,6 +651,8 @@ static DWORD WINAPI ipc_worker(LPVOID param)
             break;
 
         drain_commands();
+        if (InterlockedCompareExchange(&g_worker_stop, 0, 0) != 0)
+            break;
         poll_status();
     }
 
@@ -662,13 +676,27 @@ static void open_config_admin(void)
 {
     SHELLEXECUTEINFOW info;
     wchar_t parameters[MAX_PATH * 2 + 2];
+    DWORD attrs;
+    DWORD err;
 
-    if (g_config_path[0] == L'\0' ||
-        GetFileAttributesW(g_config_path) == INVALID_FILE_ATTRIBUTES) {
+    if (g_config_path[0] == L'\0') {
         MessageBoxW(g_window,
                     L"No config file yet. Use \"Import vless:// link...\" first.",
                     APP_TITLE, MB_OK | MB_ICONINFORMATION);
         return;
+    }
+    /* An unelevated user cannot read client.toml's ACL, so GetFileAttributesW
+     * may return ERROR_ACCESS_DENIED when the file exists; only treat explicit
+     * missing-file errors as absent. */
+    attrs = GetFileAttributesW(g_config_path);
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+            MessageBoxW(g_window,
+                        L"No config file yet. Use \"Import vless:// link...\" first.",
+                        APP_TITLE, MB_OK | MB_ICONINFORMATION);
+            return;
+        }
     }
 
     if (FAILED(StringCchPrintfW(parameters, ARRAYSIZE(parameters), L"\"%s\"",
@@ -762,7 +790,8 @@ static void show_menu(void)
                 IDM_RESTART, L"Restart");
 
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(menu, MF_STRING, IDM_IMPORT, L"Import vless:// link...");
+    AppendMenuW(menu, MF_STRING | (reachable ? MF_ENABLED : MF_GRAYED),
+                IDM_IMPORT, L"Import vless:// link...");
     AppendMenuW(menu, MF_STRING, IDM_CONFIG, L"Open Config (Admin)...");
     AppendMenuW(menu, MF_STRING, IDM_LOG, L"Open Log");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
@@ -887,10 +916,12 @@ static void on_command_done(CommandKind kind, BOOL ok)
     wchar_t text[768];
 
     if (ok) {
-        if (kind == CMD_IMPORT)
-            MessageBoxW(g_window,
-                        L"vless:// link imported. Use Connect if the tunnel is stopped.",
-                        APP_TITLE, MB_OK | MB_ICONINFORMATION);
+        if (kind == CMD_IMPORT) {
+            const wchar_t *msg = beam_tray_can_disconnect(g_tray_state)
+                ? L"vless:// link imported. Click Restart to switch to the new server."
+                : L"vless:// link imported. Click Connect to start the tunnel.";
+            MessageBoxW(g_window, msg, APP_TITLE, MB_OK | MB_ICONINFORMATION);
+        }
         return;
     }
 

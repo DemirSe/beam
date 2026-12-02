@@ -311,10 +311,18 @@ function Test-BeamAdapterUp {
     return $false
 }
 
+function Test-TunnelReadyStatus {
+    param([hashtable]$Status)
+    if ($null -eq $Status) { return $false }
+    if ($Status['state'] -eq 'connected') { return $true }
+    if (($Status['state'] -eq 'idle') -and ($Status['reason'] -eq 'probe_ok')) { return $true }
+    return $false
+}
+
 function Test-ConnectedState {
     try {
         $st = Read-Status
-        if ($st['state'] -eq 'connected') { return $true }
+        if (Test-TunnelReadyStatus -Status $st) { return $true }
     } catch {
     }
     return $false
@@ -327,7 +335,7 @@ function Wait-Connected {
         Start-Sleep -Seconds 2
         try {
             $st = Read-Status
-            if ($st['state'] -eq 'connected') { return $true }
+            if (Test-TunnelReadyStatus -Status $st) { return $true }
             if ($st['state'] -eq 'error') { return $false }
         } catch {
         }
@@ -672,7 +680,7 @@ function Test-ServiceRestart {
             # test, so a service that restarts idle must fail this check.
             try {
                 $st = Read-Status
-                if ($st['state'] -eq 'connected') { $connected = $true; break }
+                if (Test-TunnelReadyStatus -Status $st) { $connected = $true; break }
             } catch {
             }
         }
