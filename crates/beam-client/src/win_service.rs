@@ -237,7 +237,11 @@ impl Agent {
         let _ = self.cancel.set();
         let _ = self.stop.send(true);
         let mut supervisor = self.supervisor;
-        let stopped = runtime.block_on(tokio::time::timeout(AGENT_STOP_TIMEOUT, &mut supervisor));
+        // `tokio::time::timeout` registers a timer synchronously when
+        // constructed, so it must be built inside `async { ... }` once
+        // `block_on` has entered the Tokio runtime context.
+        let stopped = runtime
+            .block_on(async { tokio::time::timeout(AGENT_STOP_TIMEOUT, &mut supervisor).await });
         if stopped.is_err() {
             warn!("tunnel supervisor did not stop in time; aborting it");
             supervisor.abort();
