@@ -1,5 +1,3 @@
-#![cfg(windows)]
-
 //! Windows analogue of `health.rs`: always-on network transition detection,
 //! sleep/resume handling, bounded reachability probes, and the atomic status
 //! file that `beam-tray` reads.
@@ -21,28 +19,48 @@
 //! reply and the status file, so the tray can never read a state the service
 //! would deny.
 
+#[cfg(windows)]
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::Ipv4Addr;
+#[cfg(windows)]
+use std::net::{IpAddr, SocketAddr};
+#[cfg(windows)]
 use std::os::windows::io::AsRawSocket;
+#[cfg(windows)]
 use std::path::PathBuf;
+#[cfg(windows)]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(windows)]
 use std::sync::{Arc, LazyLock, Mutex, RwLock, RwLockWriteGuard};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(windows)]
+use std::time::Instant;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(windows)]
 use beam_sys::boottime_offset;
+#[cfg(windows)]
 use beam_sys::windows::iphelper::{
-    NetworkChangeWatcher, PhysicalGateways, detect_physical_gateways, detect_system_local_dns,
+    NetworkChangeWatcher, PhysicalGateways, detect_physical_gateways,
+    detect_system_local_dns_for_luid,
 };
-use beam_tun::{IpNet, RateLimiter, TunnelActivity};
+#[cfg(windows)]
+use beam_tun::RateLimiter;
+use beam_tun::{IpNet, TunnelActivity};
+#[cfg(windows)]
 use tokio::net::TcpSocket;
+#[cfg(windows)]
 use tokio::sync::watch;
+#[cfg(windows)]
 use tokio::time::{sleep, timeout};
+#[cfg(windows)]
 use tracing::{debug, info, warn};
 
+#[cfg(windows)]
+use crate::win_ipc::write_status_atomic;
 use crate::win_ipc::{
     IpcStatus, MAX_DROPS_CHARS, MAX_IFNAME_CHARS, MAX_KEY_CHARS, STATE_IDLE, wire_token,
-    write_status_atomic,
 };
+#[cfg(windows)]
 use crate::win_routes::{ActivePhysicalInterface, WindowsRouteGuard};
 
 /// `connected` state token, shared with the tray and the status file.
@@ -78,12 +96,15 @@ const INITIAL_OFFLINE_BACKOFF_SECS: u64 = 2;
 const MAX_OFFLINE_BACKOFF_SECS: u64 = 10;
 
 /// At most 1 status-write warning per 30 s window.
+#[cfg(windows)]
 static STATUS_WRITE_LOG: LazyLock<RateLimiter> =
     LazyLock::new(|| RateLimiter::new(1, Duration::from_secs(30)));
 /// At most 3 degraded-link warnings per 30 s window.
+#[cfg(windows)]
 static DEGRADED_LOG: LazyLock<RateLimiter> =
     LazyLock::new(|| RateLimiter::new(3, Duration::from_secs(30)));
 /// At most 3 probe-failure warnings per 30 s window.
+#[cfg(windows)]
 static PROBE_LOG: LazyLock<RateLimiter> =
     LazyLock::new(|| RateLimiter::new(3, Duration::from_secs(30)));
 
@@ -91,17 +112,24 @@ static PROBE_LOG: LazyLock<RateLimiter> =
 ///
 /// Every reader (IPC `STATUS`, the tray file) sees the same snapshot, and every
 /// write publishes both, so a state change cannot reach one consumer only.
+#[cfg(windows)]
 pub struct StatusPublisher {
     path: PathBuf,
     status: RwLock<IpcStatus>,
+    /// Serializes atomic status-file rewrites so concurrent callers (monitor
+    /// ticks and IPC `IMPORT_LINK`) cannot write an older snapshot over a newer
+    /// one.
+    file_lock: Mutex<()>,
 }
 
+#[cfg(windows)]
 impl StatusPublisher {
     /// Creates a publisher for `path`.
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
             status: RwLock::new(IpcStatus::disconnected(None)),
+            file_lock: Mutex::new(()),
         }
     }
 
@@ -113,8 +141,7 @@ impl StatusPublisher {
     /// Replaces the status and rewrites the status file.
     pub fn publish(&self, status: IpcStatus) {
         *self.lock_write() = status;
-        let snapshot = self.snapshot();
-        self.write_file(&snapshot);
+        self.write_latest();
     }
 
     /// Edits the status in place and rewrites the status file.
@@ -123,6 +150,16 @@ impl StatusPublisher {
             let mut status = self.lock_write();
             edit(&mut status);
         }
+        self.write_latest();
+    }
+
+    /// Takes the file serialization lock, snapshots the latest in-memory
+    /// status, and writes it atomically to disk.
+    fn write_latest(&self) {
+        let _guard = self
+            .file_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let snapshot = self.snapshot();
         self.write_file(&snapshot);
     }
@@ -220,6 +257,7 @@ pub fn format_status_file(status: &IpcStatus) -> String {
 /// 4. Tracks liveness from live tunnel dials, falling back to a protected
 ///    reachability probe only when idle or recovering from an outage, and
 ///    publishes the status that `STATUS` and `beam-tray` read.
+#[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_windows_network_monitor(
     ifname: String,
@@ -228,7 +266,7 @@ pub fn spawn_windows_network_monitor(
     server_addr: SocketAddr,
     auto_route: bool,
     fixed_local_dns: Option<IpAddr>,
-    routes: Arc<Mutex<WindowsRouteGuard>>,
+    routes: Arc<Mutex<Option<WindowsRouteGuard>>>,
     active_if: ActivePhysicalInterface,
     activity: Arc<TunnelActivity>,
     status: Arc<StatusPublisher>,
@@ -267,6 +305,7 @@ pub fn spawn_windows_network_monitor(
         let mut generation: u64 = 0;
         let mut last_reset_at: Option<Instant> = None;
         let mut probe_seq: u64 = u64::from(std::process::id());
+        let mut last_published_state: Option<&'static str> = None;
 
         loop {
             if *shutdown.borrow() {
@@ -305,21 +344,38 @@ pub fn spawn_windows_network_monitor(
                 next_route_check_at = now_mono + ROUTE_HEALTH_CHECK_INTERVAL;
             }
 
-            let (current_gw, bypass_missing) = if should_check_routes {
+            let (current_gw, bypass_missing, ran_reconcile) = if should_check_routes {
                 let gateways = detect_gateways(tun_luid).await;
-                let installed = reconcile_routes(
-                    Arc::clone(&routes),
-                    &gateways,
-                    tun_luid,
-                    tun_net,
-                    fixed_local_dns,
-                    auto_route,
-                )
-                .await;
-                let missing = auto_route && !installed;
-                (gateways, missing)
+                let gw_moved = gateways != last_gw;
+                // When a previous reconcile left bypass routes incomplete and
+                // armed `next_route_retry_at`, self-induced `NotifyRouteChange2`
+                // events must not bypass the backoff unless the gateway itself
+                // changed or we woke from suspend.
+                let run_reconcile = gw_moved
+                    || slept_from_suspend
+                    || route_retry_due
+                    || route_periodic_due
+                    || next_route_retry_at.is_none();
+                if run_reconcile {
+                    let installed = reconcile_routes(
+                        Arc::clone(&routes),
+                        &gateways,
+                        tun_luid,
+                        tun_net,
+                        fixed_local_dns,
+                        auto_route,
+                    )
+                    .await;
+                    (gateways, auto_route && !installed, true)
+                } else {
+                    (gateways, auto_route && next_route_retry_at.is_some(), false)
+                }
             } else {
-                (last_gw.clone(), false)
+                (
+                    last_gw.clone(),
+                    auto_route && next_route_retry_at.is_some(),
+                    false,
+                )
             };
 
             let gw_changed = current_gw != last_gw;
@@ -329,7 +385,10 @@ pub fn spawn_windows_network_monitor(
             };
             let any_gw = current_gw.v4.is_some() || current_gw.v6.is_some();
 
-            if gw_changed || slept_from_suspend || (any_gw && (bypass_missing || route_retry_due)) {
+            if gw_changed
+                || slept_from_suspend
+                || (ran_reconcile && any_gw && (bypass_missing || route_retry_due))
+            {
                 info!(
                     ifname = %ifname,
                     gw_changed,
@@ -366,7 +425,7 @@ pub fn spawn_windows_network_monitor(
                 }
                 offline_backoff_secs = INITIAL_OFFLINE_BACKOFF_SECS;
                 next_probe_at = Instant::now();
-            } else if should_check_routes && !bypass_missing {
+            } else if ran_reconcile && !bypass_missing {
                 next_route_retry_at = None;
                 route_retry_backoff_secs = INITIAL_OFFLINE_BACKOFF_SECS;
             }
@@ -393,7 +452,7 @@ pub fn spawn_windows_network_monitor(
                 {
                     decision
                 } else {
-                    match probe_server_rtt(server_addr, active_if.clone()).await {
+                    match probe_server_rtt(server_addr, active_if.clone(), auto_route).await {
                         Ok(rtt_ms) => bare_probe_tick_decision(rtt_ms),
                         Err(err) => {
                             log_probe_failure(server_addr, &err);
@@ -423,46 +482,84 @@ pub fn spawn_windows_network_monitor(
                     next_probe_at = Instant::now() + Duration::from_secs(offline_backoff_secs);
                     offline_backoff_secs = next_offline_backoff(offline_backoff_secs);
                 }
+                last_published_state = Some(state);
                 publish_state(
                     &status, state, reason, rtt_ms, generation, bypass_ok, &activity,
                 );
             }
 
-            let wait_dur = next_wait_duration(
-                next_probe_at.saturating_duration_since(now_mono),
-                next_route_check_at.saturating_duration_since(now_mono),
-                next_route_retry_at
-                    .map(|due| due.saturating_duration_since(now_mono))
-                    .unwrap_or(Duration::MAX),
-            );
+            let mut stop_requested = false;
+            loop {
+                let wait_base = Instant::now();
+                let wait_dur = next_wait_duration(
+                    next_probe_at.saturating_duration_since(wait_base),
+                    next_route_check_at.saturating_duration_since(wait_base),
+                    next_route_retry_at
+                        .map(|due| due.saturating_duration_since(wait_base))
+                        .unwrap_or(Duration::MAX),
+                );
 
-            tokio::select! {
-                biased;
-                stop = shutdown.changed() => {
-                    // A dropped sender means the tunnel is gone, so the monitor
-                    // must end instead of spinning on a closed channel.
-                    if stop.is_err() || *shutdown.borrow() {
-                        break;
+                tokio::select! {
+                    biased;
+                    stop = shutdown.changed() => {
+                        // A dropped sender means the tunnel is gone, so the monitor
+                        // must end instead of spinning on a closed channel.
+                        if stop.is_err() || *shutdown.borrow() {
+                            stop_requested = true;
+                            break;
+                        }
                     }
-                }
-                resumed = power_resume_rx.changed(), if power_alive => {
-                    if resumed.is_err() {
-                        power_alive = false;
-                    } else {
-                        power_woke = true;
+                    resumed = power_resume_rx.changed(), if power_alive => {
+                        if resumed.is_err() {
+                            power_alive = false;
+                        } else {
+                            power_woke = true;
+                            break;
+                        }
                     }
-                }
-                changed = change_rx.changed(), if change_alive => {
-                    if changed.is_err() {
-                        change_alive = false;
-                    } else {
-                        // Coalesce the DHCP / route-update burst that follows a
-                        // link change before reading the forward table again.
-                        sleep(NETWORK_COALESCE_DELAY).await;
-                        change_woke = true;
+                    changed = change_rx.changed(), if change_alive => {
+                        if changed.is_err() {
+                            change_alive = false;
+                        } else {
+                            // Coalesce the DHCP / route-update burst that follows a
+                            // link change before reading the forward table again.
+                            sleep(NETWORK_COALESCE_DELAY).await;
+                            let _ = change_rx.borrow_and_update();
+                            change_woke = true;
+                            break;
+                        }
                     }
+                    () = activity.notified() => {
+                        let recent_window = match last_reset_at {
+                            Some(reset_at) => RECENT_ACTIVITY_WINDOW
+                                .min(Instant::now().saturating_duration_since(reset_at)),
+                            None => RECENT_ACTIVITY_WINDOW,
+                        };
+                        let degraded_window = recent_window.min(DEGRADED_WINDOW);
+                        let failure_streak = if degraded_window.is_zero() {
+                            0
+                        } else {
+                            activity.recent_failure_streak(degraded_window)
+                        };
+                        let has_recent_rtt =
+                            !recent_window.is_zero() && activity.recent_rtt(recent_window).is_some();
+                        if activity_should_wake_monitor(
+                            last_published_state,
+                            failure_streak,
+                            has_recent_rtt,
+                        ) {
+                            next_probe_at = Instant::now();
+                            break;
+                        }
+                        // Non-transition dial activity stays inside the wait
+                        // loop without re-running `boottime_offset()` or
+                        // gateway/route checks.
+                    }
+                    () = sleep(wait_dur) => break,
                 }
-                () = sleep(wait_dur) => {}
+            }
+            if stop_requested {
+                break;
             }
         }
 
@@ -471,6 +568,7 @@ pub fn spawn_windows_network_monitor(
 }
 
 /// Publishes one health snapshot to the shared status and the status file.
+#[cfg(windows)]
 fn publish_state(
     status: &StatusPublisher,
     state: &'static str,
@@ -502,6 +600,7 @@ fn publish_state(
 /// A missing gateway is not an error state for the monitor: it turns into
 /// `waiting_network` or a failed protected probe, and the next notification
 /// re-reads the table.
+#[cfg(windows)]
 async fn detect_gateways(tun_luid: u64) -> PhysicalGateways {
     match tokio::task::spawn_blocking(move || detect_physical_gateways(tun_luid)).await {
         Ok(Ok(gateways)) => gateways,
@@ -521,8 +620,9 @@ async fn detect_gateways(tun_luid: u64) -> PhysicalGateways {
 /// Returns whether the required bypass routes are installed afterwards. With
 /// `auto_route = false` no route is required, so the answer is always true and
 /// only the physical interface binding is refreshed.
+#[cfg(windows)]
 async fn reconcile_routes(
-    routes: Arc<Mutex<WindowsRouteGuard>>,
+    routes: Arc<Mutex<Option<WindowsRouteGuard>>>,
     gateways: &PhysicalGateways,
     tun_luid: u64,
     tun_net: IpNet,
@@ -531,17 +631,25 @@ async fn reconcile_routes(
 ) -> bool {
     let gateways = gateways.clone();
     tokio::task::spawn_blocking(move || {
+        let preferred_luid = gateways
+            .v4
+            .as_ref()
+            .or(gateways.v6.as_ref())
+            .map(|gw| gw.interface_luid);
         let local_dns = fixed_local_dns.or_else(|| {
-            detect_system_local_dns(tun_luid, tun_v4_exclusion(tun_net))
+            detect_system_local_dns_for_luid(tun_luid, preferred_luid, tun_v4_exclusion(tun_net))
                 .ok()
                 .flatten()
                 .map(|server| server.ip())
         });
         match routes.lock() {
-            Ok(mut guard) => {
-                let reconciled = guard.update_bypass_gateway(&gateways, local_dns);
-                !auto_route || (reconciled && guard.bypass_routes_installed())
-            }
+            Ok(mut slot) => match slot.as_mut() {
+                Some(guard) => {
+                    let reconciled = guard.update_bypass_gateway(&gateways, local_dns);
+                    !auto_route || (reconciled && guard.bypass_routes_installed())
+                }
+                None => !auto_route,
+            },
             Err(_) => !auto_route,
         }
     })
@@ -601,6 +709,24 @@ fn bare_probe_tick_decision(rtt_ms: u64) -> (&'static str, &'static str, Option<
     (STATE_IDLE, "probe_ok", Some(rtt_ms))
 }
 
+/// Decides whether a [`TunnelActivity`] wakeup should force an immediate health
+/// tick instead of waiting for the 60–75 s periodic probe timer.
+///
+/// Wakes on state-changing transitions only (e.g. `idle` -> `connected` on the
+/// first authenticated dial, or any state -> `reconnecting` when a dial-failure
+/// streak crosses [`DEGRADED_DIAL_FAILURE_STREAK`]), avoiding wakeup churn
+/// during steady-state `connected` traffic.
+fn activity_should_wake_monitor(
+    last_published_state: Option<&str>,
+    failure_streak: u64,
+    has_recent_rtt: bool,
+) -> bool {
+    if failure_streak >= DEGRADED_DIAL_FAILURE_STREAK {
+        return last_published_state != Some(STATE_RECONNECTING);
+    }
+    has_recent_rtt && last_published_state != Some(STATE_CONNECTED)
+}
+
 /// Whether a reconcile left the routes in an acceptable state: installed, or
 /// nothing to install because the host has no gateway at all.
 fn installed_or_idle(bypass_missing: bool, any_gw: bool) -> bool {
@@ -621,21 +747,26 @@ fn next_wait_duration(
         .max(Duration::from_millis(50))
 }
 
-/// Measures a TCP connect RTT to the server through the physical interface.
+/// Measures a TCP connect RTT to the server.
 ///
-/// The protector runs before `connect` and binds the socket to the active
-/// physical interface, so the probe cannot be routed back into the WinTun
-/// adapter and cannot report a healthy link while the physical path is down.
+/// When `auto_route` is enabled, the protector binds the socket to the active
+/// physical interface so the probe cannot loop back into the WinTun adapter.
+/// When `auto_route` is disabled, the host keeps its own default route and a
+/// loopback or gateway-less setup works without binding.
+#[cfg(windows)]
 async fn probe_server_rtt(
     server_addr: SocketAddr,
     active_if: ActivePhysicalInterface,
+    auto_route: bool,
 ) -> io::Result<u64> {
     let socket = match server_addr {
         SocketAddr::V4(_) => TcpSocket::new_v4(),
         SocketAddr::V6(_) => TcpSocket::new_v6(),
     }?;
-    let protector = active_if.make_socket_protector(server_addr.is_ipv6());
-    protector(socket.as_raw_socket())?;
+    if auto_route {
+        let protector = active_if.make_socket_protector(server_addr.is_ipv6());
+        protector(socket.as_raw_socket())?;
+    }
     let start = Instant::now();
     match timeout(PROBE_TIMEOUT, socket.connect(server_addr)).await {
         Ok(Ok(stream)) => {
@@ -651,6 +782,7 @@ async fn probe_server_rtt(
 }
 
 /// Logs one probe failure, rate-limited, including `error.kind()`.
+#[cfg(windows)]
 fn log_probe_failure(server_addr: SocketAddr, err: &io::Error) {
     debug!(%server_addr, error = %err, kind = ?err.kind(), "server reachability probe failed");
     if let Some(suppressed) = PROBE_LOG.allow() {
@@ -764,6 +896,47 @@ mod tests {
             bare_probe_tick_decision(12),
             (STATE_IDLE, "probe_ok", Some(12))
         );
+    }
+
+    #[test]
+    fn activity_wakeup_fires_only_on_state_transitions() {
+        // First authenticated dial while idle/connecting/reconnecting wakes
+        // immediately so the monitor does not wait 60-75s.
+        assert!(activity_should_wake_monitor(None, 0, true));
+        assert!(activity_should_wake_monitor(Some(STATE_IDLE), 0, true));
+        assert!(activity_should_wake_monitor(
+            Some(STATE_RECONNECTING),
+            0,
+            true
+        ));
+        // Steady-state connected dials do not churn the monitor loop.
+        assert!(!activity_should_wake_monitor(
+            Some(STATE_CONNECTED),
+            0,
+            true
+        ));
+        assert!(!activity_should_wake_monitor(
+            Some(STATE_CONNECTED),
+            DEGRADED_DIAL_FAILURE_STREAK - 1,
+            true
+        ));
+        // Crossing the failure threshold wakes immediately unless already
+        // reporting reconnecting.
+        assert!(activity_should_wake_monitor(
+            Some(STATE_CONNECTED),
+            DEGRADED_DIAL_FAILURE_STREAK,
+            true
+        ));
+        assert!(activity_should_wake_monitor(
+            Some(STATE_IDLE),
+            DEGRADED_DIAL_FAILURE_STREAK,
+            false
+        ));
+        assert!(!activity_should_wake_monitor(
+            Some(STATE_RECONNECTING),
+            DEGRADED_DIAL_FAILURE_STREAK,
+            false
+        ));
     }
 
     #[test]

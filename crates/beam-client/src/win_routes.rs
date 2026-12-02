@@ -127,8 +127,8 @@ mod imp {
     use beam_sys::bind_socket_to_interface_v6;
     use beam_sys::windows::iphelper::{
         InterfaceRoute, PhysicalGateway, PhysicalGateways, add_route, delete_route,
-        detect_physical_gateways, flush_dns_cache, luid_to_index, route_exists, set_interface_dns,
-        set_interface_mtu_and_metric, set_interface_unicast_ip,
+        detect_physical_gateways, flush_dns_cache, luid_to_index, route_exists, routes_exist,
+        set_interface_dns, set_interface_mtu_and_metric, set_interface_unicast_ip,
     };
     use beam_sys::windows::wfp::{WfpConfig, WfpGuard};
     use beam_tun::{IpNet, RateLimiter, TUN_V6_NET};
@@ -346,9 +346,27 @@ mod imp {
                 )
             })?;
             set_interface_unicast_ip(self.tun_luid, tun_ip, tun_prefix_len)?;
-            set_interface_unicast_ip(self.tun_luid, IpAddr::V6(TUN_V6_ADDR), TUN_V6_PREFIX_LEN)?;
+            if let Err(err) =
+                set_interface_unicast_ip(self.tun_luid, IpAddr::V6(TUN_V6_ADDR), TUN_V6_PREFIX_LEN)
+            {
+                if self.server_ip.is_ipv6() {
+                    return Err(err);
+                }
+                warn!(
+                    error = %err,
+                    "IPv6 TUN address setup failed (IPv6 may be disabled on host); continuing IPv4-only"
+                );
+            }
             set_interface_mtu_and_metric(self.tun_luid, false, mtu, ROUTE_METRIC)?;
-            set_interface_mtu_and_metric(self.tun_luid, true, mtu, ROUTE_METRIC)?;
+            if let Err(err) = set_interface_mtu_and_metric(self.tun_luid, true, mtu, ROUTE_METRIC) {
+                if self.server_ip.is_ipv6() {
+                    return Err(err);
+                }
+                warn!(
+                    error = %err,
+                    "IPv6 TUN MTU/metric setup failed (IPv6 may be disabled on host); continuing IPv4-only"
+                );
+            }
             // Reclaim bypass routes left behind by an unclean exit, whether or
             // not this session routes through the tunnel.
             let _ = cleanup_persisted_routes(&self.routes_state_path);
@@ -387,7 +405,7 @@ mod imp {
         /// tunnel, which covers every global destination without replacing the
         /// physical default routes the bypass routes still need.
         fn install_split_routes(&mut self) -> io::Result<()> {
-            let splits = [
+            let v4_splits = [
                 tun_route(
                     Ipv4Addr::UNSPECIFIED.into(),
                     1,
@@ -400,6 +418,12 @@ mod imp {
                     self.tun_luid,
                     self.tun_index,
                 ),
+            ];
+            for route in v4_splits {
+                add_route(&route)?;
+                self.split_routes.push(route);
+            }
+            let v6_splits = [
                 tun_route(
                     Ipv6Addr::UNSPECIFIED.into(),
                     1,
@@ -413,9 +437,18 @@ mod imp {
                     self.tun_index,
                 ),
             ];
-            for route in splits {
-                add_route(&route)?;
-                self.split_routes.push(route);
+            for route in v6_splits {
+                match add_route(&route) {
+                    Ok(()) => self.split_routes.push(route),
+                    Err(err) if self.server_ip.is_ipv4() => {
+                        warn!(
+                            destination = %route.destination,
+                            error = %err,
+                            "IPv6 split route setup failed (IPv6 may be disabled on host); continuing IPv4-only"
+                        );
+                    }
+                    Err(err) => return Err(err),
+                }
             }
             info!(
                 luid = self.tun_luid,
@@ -519,10 +552,41 @@ mod imp {
             }
         }
 
-        /// Removes and reinstalls the bypass routes for the current gateways.
+        /// Reconciles the bypass routes for the current gateways.
+        ///
+        /// Keeps `server_route` in place when it already targets the current
+        /// gateway and is still present in the routing table, avoiding a live
+        /// traffic drop window during dynamic-bypass or local-DNS updates.
         fn apply_bypass_routes(&mut self) {
-            self.clear_bypass_routes();
-            if !self.server_ip.is_loopback() {
+            let keep_server = if self.server_ip.is_loopback() {
+                false
+            } else if let (Some(existing), Some(gw)) = (
+                self.server_route.as_ref(),
+                gateway_for_ip(&self.current_gw, self.server_ip),
+            ) {
+                existing.destination == self.server_ip
+                    && existing.prefix_len == host_prefix(self.server_ip)
+                    && existing.next_hop == gw.next_hop
+                    && existing.interface_luid == gw.interface_luid
+                    && route_exists(
+                        existing.destination,
+                        existing.prefix_len,
+                        existing.interface_luid,
+                    )
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            if !keep_server && let Some(route) = self.server_route.take() {
+                remove_route(&route);
+            }
+            if let Some(route) = self.dns_route.take() {
+                remove_route(&route);
+            }
+            for route in self.extra_routes.drain(..) {
+                remove_route(&route);
+            }
+            if !keep_server && !self.server_ip.is_loopback() {
                 self.server_route = self.install_bypass(self.server_ip);
             }
             let dns_ip = self.local_dns_ip.filter(|ip| {
@@ -642,22 +706,39 @@ mod imp {
                 queue.pop_front();
                 evicted.push(oldest);
             }
-            queue.push_back((ip, now));
 
+            let mut changed = false;
             for oldest in evicted {
                 let prefix_len = host_prefix(oldest);
+                // Never remove a route that is also explicitly configured in
+                // `static_bypass`.
+                if self.static_bypass.contains(&(oldest, prefix_len)) {
+                    continue;
+                }
                 let position = self.extra_routes.iter().position(|route| {
                     route.destination == oldest && route.prefix_len == prefix_len
                 });
                 if let Some(position) = position {
                     let route = self.extra_routes.remove(position);
                     remove_route(&route);
+                    changed = true;
                 }
             }
 
+            // Only record `ip` in the dynamic bypass table after the OS route
+            // install succeeds, so a failed install can be retried and never
+            // leaks into WFP permits.
             if let Some(route) = self.install_bypass(ip) {
+                let queue = match ip {
+                    IpAddr::V4(_) => &mut self.dynamic_bypass_v4,
+                    IpAddr::V6(_) => &mut self.dynamic_bypass_v6,
+                };
+                queue.push_back((ip, now));
                 info!(ip = %ip, "installed dynamic bypass.domains route");
                 self.extra_routes.push(route);
+                changed = true;
+            }
+            if changed {
                 self.sync_wfp_permits();
                 self.persist_routes_state();
             }
@@ -706,7 +787,8 @@ mod imp {
         }
 
         /// Reports whether the server bypass route and every tracked DNS and
-        /// static bypass route are still present in the routing table.
+        /// static bypass route are still present in the routing table, loading
+        /// `GetIpForwardTable2` once for the entire check.
         ///
         /// A deleted route is detected so the next monitor cycle reinstalls it.
         /// A failed lookup counts as missing (fail-closed).
@@ -714,59 +796,45 @@ mod imp {
             if !self.auto_route {
                 return true;
             }
+            let mut queries: Vec<(IpAddr, u8, u64)> = Vec::new();
             if !self.server_ip.is_loopback() {
                 let Some(gateway) = gateway_for_ip(&self.current_gw, self.server_ip) else {
                     // Fail-closed: without a gateway of the server's family no
                     // bypass route can be installed.
                     return false;
                 };
-                if !Self::route_still_installed(
+                queries.push((
                     self.server_ip,
                     host_prefix(self.server_ip),
                     gateway.interface_luid,
-                ) {
-                    return false;
-                }
+                ));
             }
             if let Some(dns_ip) = self.local_dns_ip.filter(|ip| {
                 !ip.is_loopback() && *ip != self.server_ip && !self.is_in_tun_subnet(*ip)
             }) && let Some(gateway) = gateway_for_ip(&self.current_gw, dns_ip)
-                && !Self::route_still_installed(dns_ip, host_prefix(dns_ip), gateway.interface_luid)
             {
-                return false;
+                queries.push((dns_ip, host_prefix(dns_ip), gateway.interface_luid));
             }
             for &(destination, prefix_len) in &self.static_bypass {
-                if let Some(gateway) = gateway_for_ip(&self.current_gw, destination)
-                    && !Self::route_still_installed(destination, prefix_len, gateway.interface_luid)
-                {
-                    return false;
+                if let Some(gateway) = gateway_for_ip(&self.current_gw, destination) {
+                    queries.push((destination, prefix_len, gateway.interface_luid));
                 }
             }
-            self.dns_route
-                .iter()
-                .chain(self.extra_routes.iter())
-                .all(|route| {
-                    Self::route_still_installed(
-                        route.destination,
-                        route.prefix_len,
-                        route.interface_luid,
-                    )
-                })
-        }
-
-        /// Reports whether one route is still in the routing table.
-        ///
-        /// A failed lookup counts as missing (fail-closed).
-        fn route_still_installed(destination: IpAddr, prefix_len: u8, luid: u64) -> bool {
-            match route_exists(destination, prefix_len, luid) {
+            for route in self.dns_route.iter().chain(self.extra_routes.iter()) {
+                let entry = (route.destination, route.prefix_len, route.interface_luid);
+                if !queries.contains(&entry) {
+                    queries.push(entry);
+                }
+            }
+            match routes_exist(&queries) {
                 Ok(present) => present,
                 Err(err) => {
                     if let Some(suppressed) = ROUTE_CHECK_LOG.allow() {
                         warn!(
-                            ip = %destination,
+                            count = queries.len(),
                             error = %err,
                             suppressed,
-                            "bypass route lookup failed; treating the route as missing"
+                            "bypass route table lookup failed; treating routes as missing"
                         );
                     }
                     false
@@ -883,15 +951,18 @@ mod imp {
             .write_all(body.as_bytes())
             .and_then(|()| file.sync_all());
         drop(file);
-        if written.and_then(|()| std::fs::rename(&tmp, path)).is_err() {
+        if let Err(err) = written.and_then(|()| std::fs::rename(&tmp, path)) {
+            warn!(path = %path.display(), error = %err, "failed to persist routes.state");
             let _ = std::fs::remove_file(&tmp);
         }
     }
 
-    /// Reads `path`, deletes every persisted route, and removes the file.
+    /// Reads `path`, deletes every persisted route, and removes the file once
+    /// all routes are gone.
     ///
-    /// Used at startup and by `--cleanup-routes` to recover the routes an
-    /// unclean exit left behind. A missing file is not an error.
+    /// If any `delete_route` call fails, the remaining routes are written back
+    /// to `path` so a later `--cleanup-routes` run does not lose track of them,
+    /// and the first error is returned. A missing file is not an error.
     pub fn cleanup_persisted_routes(path: &Path) -> io::Result<usize> {
         let content = match std::fs::read_to_string(path) {
             Ok(text) => text,
@@ -899,6 +970,8 @@ mod imp {
             Err(err) => return Err(err),
         };
         let mut removed = 0_usize;
+        let mut remaining = Vec::new();
+        let mut first_err: Option<io::Error> = None;
         for route in parse_routes_state(&content) {
             let Some((destination, prefix_len)) = split_cidr(&route.prefix) else {
                 continue;
@@ -911,9 +984,24 @@ mod imp {
                 interface_index: route.interface_index,
                 metric: route.metric,
             };
-            if delete_route(&row).is_ok() {
-                removed += 1;
+            match delete_route(&row) {
+                Ok(()) => removed += 1,
+                Err(err) => {
+                    warn!(
+                        prefix = %route.prefix,
+                        error = %err,
+                        "failed to remove persisted bypass route"
+                    );
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    remaining.push(route);
+                }
             }
+        }
+        if let Some(err) = first_err {
+            write_routes_state_atomic(path, &format_routes_state(&remaining));
+            return Err(err);
         }
         let _ = std::fs::remove_file(path);
         Ok(removed)

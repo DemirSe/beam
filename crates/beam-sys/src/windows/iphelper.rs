@@ -27,8 +27,8 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetIpInterfaceEntry, IF_TYPE_SOFTWARE_LOOPBACK, IP_ADAPTER_ADDRESSES_LH,
     InitializeIpForwardEntry, InitializeIpInterfaceEntry, InitializeUnicastIpAddressEntry,
     MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE,
-    MIB_UNICASTIPADDRESS_ROW, NotifyIpInterfaceChange, NotifyRouteChange2, SetInterfaceDnsSettings,
-    SetIpInterfaceEntry,
+    MIB_UNICASTIPADDRESS_ROW, NotifyIpInterfaceChange, NotifyRouteChange2,
+    NotifyUnicastIpAddressChange, SetInterfaceDnsSettings, SetIpInterfaceEntry,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::{IfOperStatusUp, NET_LUID_LH};
 use windows_sys::Win32::Networking::WinSock::{
@@ -263,22 +263,40 @@ pub fn delete_route(route: &InterfaceRoute) -> io::Result<()> {
 
 /// Reports whether `destination` is already routed through `interface_luid`.
 pub fn route_exists(destination: IpAddr, prefix_len: u8, interface_luid: u64) -> io::Result<bool> {
-    check_prefix_len(destination, prefix_len)?;
+    routes_exist(&[(destination, prefix_len, interface_luid)])
+}
 
+/// Reports whether every `(destination, prefix_len, interface_luid)` tuple in
+/// `queries` is currently present in the routing table, loading
+/// `GetIpForwardTable2` once for the entire batch.
+pub fn routes_exist(queries: &[(IpAddr, u8, u64)]) -> io::Result<bool> {
+    if queries.is_empty() {
+        return Ok(true);
+    }
+    for &(destination, prefix_len, _) in queries {
+        check_prefix_len(destination, prefix_len)?;
+    }
     let table = ForwardTable::load()?;
+    let mut found = vec![false; queries.len()];
+    let mut remaining = queries.len();
     for row in table.rows() {
-        if row.DestinationPrefix.PrefixLength != prefix_len {
-            continue;
-        }
+        let row_prefix = row.DestinationPrefix.PrefixLength;
+        let row_luid = luid_value(&row.InterfaceLuid);
         let family = sockaddr_inet_family(&row.DestinationPrefix.Prefix);
-        if sockaddr_inet_to_ip(family, &row.DestinationPrefix.Prefix) != Some(destination) {
+        let Some(row_ip) = sockaddr_inet_to_ip(family, &row.DestinationPrefix.Prefix) else {
             continue;
-        }
-        if luid_value(&row.InterfaceLuid) == interface_luid {
-            return Ok(true);
+        };
+        for (idx, &(dest, prefix_len, luid)) in queries.iter().enumerate() {
+            if !found[idx] && prefix_len == row_prefix && luid == row_luid && dest == row_ip {
+                found[idx] = true;
+                remaining -= 1;
+                if remaining == 0 {
+                    return Ok(true);
+                }
+            }
         }
     }
-    Ok(false)
+    Ok(remaining == 0)
 }
 
 /// Finds the default gateway with the lowest effective metric per family.
@@ -348,9 +366,22 @@ pub fn detect_system_local_dns(
     exclude_luid: u64,
     exclude_v4_net: Option<(Ipv4Addr, u8)>,
 ) -> io::Result<Option<SocketAddr>> {
+    detect_system_local_dns_for_luid(exclude_luid, None, exclude_v4_net)
+}
+
+/// Same as [`detect_system_local_dns`], but prefers the DNS server configured
+/// on `preferred_luid` (typically the active physical default gateway's
+/// interface) before falling back to other up physical adapters, so virtual
+/// adapters (WSL, Hyper-V, Docker) cannot hijack local DNS detection.
+pub fn detect_system_local_dns_for_luid(
+    exclude_luid: u64,
+    preferred_luid: Option<u64>,
+    exclude_v4_net: Option<(Ipv4Addr, u8)>,
+) -> io::Result<Option<SocketAddr>> {
     let adapters = AdapterBuffer::load()?;
     let mut adapter = adapters.first();
     let mut scanned_adapters = 0_usize;
+    let mut fallback: Option<SocketAddr> = None;
 
     while !adapter.is_null() && scanned_adapters < MAX_ADAPTERS_SCANNED {
         scanned_adapters += 1;
@@ -360,10 +391,15 @@ pub fn detect_system_local_dns(
         let entry = unsafe { &*adapter };
         adapter = entry.Next;
 
-        if luid_value(&entry.Luid) == exclude_luid
+        let luid = luid_value(&entry.Luid);
+        if luid == exclude_luid
             || entry.OperStatus != IfOperStatusUp
             || entry.IfType == IF_TYPE_SOFTWARE_LOOPBACK
         {
+            continue;
+        }
+        let is_preferred = preferred_luid == Some(luid);
+        if !is_preferred && fallback.is_some() {
             continue;
         }
 
@@ -380,29 +416,36 @@ pub fn detect_system_local_dns(
                 continue;
             };
             if is_usable_dns_server(ip, exclude_v4_net) {
-                return Ok(Some(SocketAddr::new(ip, DNS_PORT)));
+                let addr = SocketAddr::new(ip, DNS_PORT);
+                if is_preferred || preferred_luid.is_none() {
+                    return Ok(Some(addr));
+                }
+                fallback = Some(addr);
+                break;
             }
         }
     }
 
-    Ok(None)
+    Ok(fallback)
 }
 
-/// Event-driven watcher for route and interface changes.
+/// Event-driven watcher for route, interface, and unicast IP address changes.
 ///
-/// Both notifications are registered for `AF_UNSPEC` with no initial
+/// All notifications are registered for `AF_UNSPEC` with no initial
 /// notification, so the callback runs only when the table actually changes.
-/// Dropping the watcher cancels both registrations and then releases the
-/// callback; if either cancellation fails, it leaks the callback state instead
-/// of risking a use-after-free from a notification thread it could not stop.
+/// Dropping the watcher cancels all registrations and then releases the
+/// callback; if any cancellation fails, it leaks the callback state instead of
+/// risking a use-after-free from a notification thread it could not stop.
 pub struct NetworkChangeWatcher {
     context: *mut ChangeContext,
     route: HANDLE,
     interface: HANDLE,
+    unicast: HANDLE,
 }
 
 impl NetworkChangeWatcher {
-    /// Registers the route and interface notifications that call `callback`.
+    /// Registers the route, interface, and unicast-IP notifications that call
+    /// `callback`.
     pub fn start(callback: Arc<dyn Fn() + Send + Sync>) -> io::Result<Self> {
         let context = Box::into_raw(Box::new(ChangeContext {
             callback,
@@ -412,16 +455,17 @@ impl NetworkChangeWatcher {
             context,
             route: ptr::null_mut(),
             interface: ptr::null_mut(),
+            unicast: ptr::null_mut(),
         };
         watcher.register()?;
         Ok(watcher)
     }
 
-    /// Registers both notifications, keeping each handle as it arrives.
+    /// Registers all notifications, keeping each handle as it arrives.
     fn register(&mut self) -> io::Result<()> {
         let mut handle: HANDLE = ptr::null_mut();
         // SAFETY: `self.context` is a live boxed context that is freed only
-        // after both registrations are cancelled in `drop`, and `handle` is a
+        // after all registrations are cancelled in `drop`, and `handle` is a
         // writable local the call fills in.
         let code = unsafe {
             NotifyRouteChange2(
@@ -438,7 +482,7 @@ impl NetworkChangeWatcher {
         self.route = handle;
 
         let mut handle: HANDLE = ptr::null_mut();
-        // SAFETY: same as above; the context outlives both registrations.
+        // SAFETY: same as above; the context outlives all registrations.
         let code = unsafe {
             NotifyIpInterfaceChange(
                 AF_UNSPEC,
@@ -452,6 +496,22 @@ impl NetworkChangeWatcher {
             return Err(win32_error(code));
         }
         self.interface = handle;
+
+        let mut handle: HANDLE = ptr::null_mut();
+        // SAFETY: same as above; the context outlives all registrations.
+        let code = unsafe {
+            NotifyUnicastIpAddressChange(
+                AF_UNSPEC,
+                Some(unicast_change_notification),
+                self.context.cast(),
+                false,
+                &raw mut handle,
+            )
+        };
+        if code != ERROR_SUCCESS {
+            return Err(win32_error(code));
+        }
+        self.unicast = handle;
         Ok(())
     }
 }
@@ -473,7 +533,7 @@ impl Drop for NetworkChangeWatcher {
         // it from inside a callback deadlocks), so a successful cancellation
         // synchronises with the callback threads.
         let mut cancelled = true;
-        for handle in [self.route, self.interface] {
+        for handle in [self.route, self.interface, self.unicast] {
             if handle.is_null() {
                 continue;
             }
@@ -491,7 +551,7 @@ impl Drop for NetworkChangeWatcher {
             return;
         }
         // SAFETY: `self.context` came from `Box::into_raw` and is freed exactly
-        // once, here, after both registrations are cancelled and all in-flight
+        // once, here, after all registrations are cancelled and all in-flight
         // callbacks have returned.
         drop(unsafe { Box::from_raw(self.context) });
     }
@@ -532,6 +592,22 @@ unsafe extern "system" fn route_change_notification(
 unsafe extern "system" fn interface_change_notification(
     context: *const c_void,
     _row: *const MIB_IPINTERFACE_ROW,
+    _kind: MIB_NOTIFICATION_TYPE,
+) {
+    // SAFETY: the caller guarantees `context` stays valid for the call.
+    unsafe { dispatch_change(context) };
+}
+
+/// Routes a `NotifyUnicastIpAddressChange` notification into the shared
+/// callback.
+///
+/// # Safety
+/// `context` must be the value passed to `NotifyUnicastIpAddressChange` and
+/// must stay valid until `CancelMibChangeNotify2` returns for that
+/// registration.
+unsafe extern "system" fn unicast_change_notification(
+    context: *const c_void,
+    _row: *const MIB_UNICASTIPADDRESS_ROW,
     _kind: MIB_NOTIFICATION_TYPE,
 ) {
     // SAFETY: the caller guarantees `context` stays valid for the call.

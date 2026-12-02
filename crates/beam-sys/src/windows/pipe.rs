@@ -20,9 +20,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_CONNECTED,
-    ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
-    WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY,
+    ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, ERROR_SEM_TIMEOUT, GENERIC_READ, GENERIC_WRITE,
+    HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -35,7 +35,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
@@ -270,6 +270,13 @@ impl CancelEvent {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    /// Returns `true` when the cancel event is currently signalled.
+    pub fn is_set(&self) -> bool {
+        // SAFETY: `0` is a live manual-reset event handle that this value owns;
+        // a 0 ms wait polls its state without blocking.
+        unsafe { WaitForSingleObject(self.0.raw(), 0) == WAIT_OBJECT_0 }
     }
 
     /// Returns the raw handle for `WaitForMultipleObjects`.
@@ -533,7 +540,59 @@ impl NamedPipeClient {
         validate_pipe_name(pipe_name)?;
         validate_request(line)?;
         let timeout = checked_timeout(timeout_ms)?;
+        let started = Instant::now();
         let name = nul_terminated(pipe_name);
+        let handle = open_pipe_client(&name, timeout, started)?;
+        let event = create_event()?;
+        let mut overlapped = OVERLAPPED {
+            hEvent: event.raw(),
+            ..OVERLAPPED::default()
+        };
+
+        let mut request = Vec::with_capacity(line.len() + 1);
+        request.extend_from_slice(line);
+        request.push(b'\n');
+        let write_budget = remaining_duration(timeout, started)?;
+        write_all(handle.raw(), &mut overlapped, &request, write_budget)?;
+
+        let raw = handle.raw();
+        let read_budget_ms = remaining_millis_nonzero(timeout, started)?;
+        read_line(
+            MAX_IPC_MESSAGE_BYTES,
+            read_budget_ms,
+            |buffer, budget_ms| read_some(raw, &mut overlapped, buffer, budget_ms),
+        )
+    }
+}
+
+/// Returns the remaining timeout duration, or `TimedOut` once `timeout` has
+/// elapsed.
+fn remaining_duration(timeout: Duration, started: Instant) -> io::Result<Duration> {
+    let elapsed = started.elapsed();
+    if elapsed >= timeout {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "named pipe request timed out",
+        ));
+    }
+    Ok(timeout
+        .saturating_sub(elapsed)
+        .max(Duration::from_millis(1)))
+}
+
+/// Returns the remaining timeout in whole milliseconds (`>= 1`), or `TimedOut`
+/// once `timeout` has elapsed. Never returns `0`, which `WaitNamedPipeW`
+/// interprets as `NMPWAIT_USE_DEFAULT_WAIT` and `checked_timeout` rejects.
+fn remaining_millis_nonzero(timeout: Duration, started: Instant) -> io::Result<u32> {
+    let rem = remaining_duration(timeout, started)?;
+    let ms = u32::try_from(rem.as_millis()).unwrap_or(u32::MAX - 1);
+    Ok(ms.max(1))
+}
+
+/// Opens the named pipe client handle, retrying with `WaitNamedPipeW` on
+/// `ERROR_PIPE_BUSY` within the shared request timeout budget.
+fn open_pipe_client(name: &[u16], timeout: Duration, started: Instant) -> io::Result<OwnedHandle> {
+    loop {
         // SAFETY: `name` is NUL-terminated UTF-16 and outlives the call; there is
         // no template handle and no security attributes, so both pointers are
         // null. `FILE_FLAG_OVERLAPPED` makes every later operation cancellable.
@@ -548,22 +607,32 @@ impl NamedPipeClient {
                 ptr::null_mut(),
             )
         };
-        let handle = OwnedHandle::from_create(handle)?;
-        let event = create_event()?;
-        let mut overlapped = OVERLAPPED {
-            hEvent: event.raw(),
-            ..OVERLAPPED::default()
-        };
-
-        let mut request = Vec::with_capacity(line.len() + 1);
-        request.extend_from_slice(line);
-        request.push(b'\n');
-        write_all(handle.raw(), &mut overlapped, &request, timeout)?;
-
-        let raw = handle.raw();
-        read_line(MAX_IPC_MESSAGE_BYTES, timeout_ms, |buffer, budget_ms| {
-            read_some(raw, &mut overlapped, buffer, budget_ms)
-        })
+        match OwnedHandle::from_create(handle) {
+            Ok(owned) => return Ok(owned),
+            Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                let wait_ms = remaining_millis_nonzero(timeout, started)?;
+                // SAFETY: `name` is NUL-terminated UTF-16 and outlives the call.
+                let ready = unsafe { WaitNamedPipeW(name.as_ptr(), wait_ms) };
+                if ready == 0 {
+                    let wait_err = io::Error::last_os_error();
+                    let raw = wait_err.raw_os_error();
+                    return Err(
+                        if raw == Some(ERROR_SEM_TIMEOUT as i32)
+                            || raw == Some(WAIT_TIMEOUT as i32)
+                            || started.elapsed() >= timeout
+                        {
+                            io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "timed out waiting for busy named pipe",
+                            )
+                        } else {
+                            wait_err
+                        },
+                    );
+                }
+            }
+            Err(err) => return Err(err),
+        }
     }
 }
 

@@ -29,7 +29,7 @@ use windows_sys::Win32::System::Services::{
     SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
+    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMECRITICAL, PBT_APMSUSPEND,
 };
 use windows_sys::core::PWSTR;
 
@@ -235,7 +235,10 @@ fn translate_control(control: u32, event_type: u32) -> Option<ServiceEvent> {
         SERVICE_CONTROL_STOP => Some(ServiceEvent::Stop),
         SERVICE_CONTROL_SHUTDOWN => Some(ServiceEvent::Shutdown),
         SERVICE_CONTROL_POWEREVENT => match event_type {
-            PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => Some(ServiceEvent::PowerResume),
+            // Windows always delivers `PBT_APMRESUMEAUTOMATIC` on every resume
+            // (and additionally `PBT_APMRESUMESUSPEND` on interactive resumes),
+            // so matching automatic + critical avoids double network resets.
+            PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMECRITICAL => Some(ServiceEvent::PowerResume),
             PBT_APMSUSPEND => Some(ServiceEvent::PowerSuspend),
             _ => None,
         },
@@ -580,11 +583,11 @@ mod tests {
         );
         assert_eq!(
             translate_control(SERVICE_CONTROL_POWEREVENT, PBT_APMRESUMESUSPEND),
-            Some(ServiceEvent::PowerResume)
+            None
         );
         assert_eq!(
             translate_control(SERVICE_CONTROL_POWEREVENT, PBT_APMRESUMECRITICAL),
-            None
+            Some(ServiceEvent::PowerResume)
         );
     }
 

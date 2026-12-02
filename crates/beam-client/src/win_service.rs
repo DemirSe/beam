@@ -74,6 +74,13 @@ const AGENT_STOP_TIMEOUT: Duration = Duration::from_secs(40);
 /// Bound on the queued lifecycle commands, so the tray cannot flood the
 /// supervisor faster than it can tear a tunnel down.
 const COMMAND_QUEUE_DEPTH: usize = 16;
+/// Maximum automatic connect attempts at service boot (for example when BFE or
+/// WinTun is not ready yet right after Windows startup).
+const AUTO_CONNECT_MAX_ATTEMPTS: u32 = 5;
+/// Initial delay before retrying a failed boot-time auto-connect.
+const AUTO_CONNECT_INITIAL_BACKOFF_SECS: u64 = 2;
+/// Cap on the boot-time auto-connect retry delay.
+const AUTO_CONNECT_MAX_BACKOFF_SECS: u64 = 10;
 
 /// Error returned by the service and console entry points.
 pub type AgentError = Box<dyn std::error::Error + Send + Sync>;
@@ -82,6 +89,7 @@ pub type AgentError = Box<dyn std::error::Error + Send + Sync>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Command {
     Connect,
+    AutoConnect,
     Disconnect,
     Restart,
 }
@@ -93,10 +101,12 @@ struct Shared {
     status: Arc<StatusPublisher>,
 }
 
-/// One running tunnel: the engine, the network monitor, and their stop signal.
+/// One running tunnel: the engine, the network monitor, their route guard, and
+/// their stop signal.
 struct Running {
     ifname: String,
     shutdown: watch::Sender<bool>,
+    routes: Arc<Mutex<Option<WindowsRouteGuard>>>,
     engine: tokio::task::JoinHandle<Result<(), String>>,
     monitor: tokio::task::JoinHandle<()>,
 }
@@ -106,6 +116,8 @@ enum Wake {
     Stop,
     Command(Option<Command>),
     Engine(Result<(), String>),
+    Monitor(Result<(), String>),
+    AutoConnectRetry,
 }
 
 /// Running agent: IPC pipe server plus tunnel supervisor.
@@ -205,7 +217,9 @@ impl Agent {
         ));
         if auto_connect {
             info!("tun.auto_connect is enabled; connecting");
-            let _ = command_tx.try_send(Command::Connect);
+            if let Err(err) = command_tx.try_send(Command::AutoConnect) {
+                warn!(error = %err, "failed to queue initial auto_connect command");
+            }
         }
 
         Ok(Self {
@@ -378,6 +392,9 @@ async fn supervise(
     power_resume_rx: watch::Receiver<u64>,
 ) {
     let mut running: Option<Running> = None;
+    let mut auto_retry_attempt: u32 = 0;
+    let mut auto_retry_at: Option<tokio::time::Instant> = None;
+
     loop {
         if *stop.borrow() {
             break;
@@ -392,14 +409,24 @@ async fn supervise(
                     Ok(Err(message)) => Err(message),
                     Err(err) => Err(err.to_string()),
                 }),
+                result = &mut tunnel.monitor => Wake::Monitor(match result {
+                    Ok(()) => Ok(()),
+                    Err(err) => Err(err.to_string()),
+                }),
             },
-            None => {
-                tokio::select! {
+            None => match auto_retry_at {
+                Some(deadline) => tokio::select! {
                     biased;
                     _ = wait_for_stop(&mut stop) => Wake::Stop,
                     command = commands.recv() => Wake::Command(command),
-                }
-            }
+                    () = tokio::time::sleep_until(deadline) => Wake::AutoConnectRetry,
+                },
+                None => tokio::select! {
+                    biased;
+                    _ = wait_for_stop(&mut stop) => Wake::Stop,
+                    command = commands.recv() => Wake::Command(command),
+                },
+            },
         };
 
         match wake {
@@ -407,19 +434,31 @@ async fn supervise(
             Wake::Command(None) => break,
             Wake::Engine(Ok(())) => {
                 if let Some(tunnel) = running.take() {
-                    stop_tunnel(tunnel, true).await;
+                    stop_tunnel(tunnel, true, false).await;
                 }
                 info!("tunnel engine exited");
                 publish_idle(&shared, STATE_DISCONNECTED, "tunnel_closed");
             }
             Wake::Engine(Err(message)) => {
                 if let Some(tunnel) = running.take() {
-                    stop_tunnel(tunnel, true).await;
+                    stop_tunnel(tunnel, true, false).await;
                 }
                 error!(%message, "tunnel engine stopped with an error");
                 publish_idle(&shared, STATE_ERROR, "tunnel_error");
             }
+            Wake::Monitor(result) => {
+                if let Some(tunnel) = running.take() {
+                    stop_tunnel(tunnel, false, true).await;
+                }
+                match result {
+                    Ok(()) => warn!("network monitor exited unexpectedly while tunnel was active"),
+                    Err(message) => error!(%message, "network monitor task failed"),
+                }
+                publish_idle(&shared, STATE_ERROR, "monitor_exited");
+            }
             Wake::Command(Some(Command::Connect)) => {
+                auto_retry_at = None;
+                auto_retry_attempt = 0;
                 if running.is_some() {
                     debug!("CONNECT ignored; the tunnel is already running");
                     continue;
@@ -435,14 +474,60 @@ async fn supervise(
                     }
                 }
             }
+            Wake::Command(Some(Command::AutoConnect)) | Wake::AutoConnectRetry => {
+                auto_retry_at = None;
+                if running.is_some() {
+                    auto_retry_attempt = 0;
+                    continue;
+                }
+                match start_tunnel(&shared, power_resume_rx.clone()).await {
+                    Ok(tunnel) => {
+                        info!(ifname = %tunnel.ifname, "tunnel started via auto_connect");
+                        auto_retry_attempt = 0;
+                        running = Some(tunnel);
+                    }
+                    Err(message) => {
+                        auto_retry_attempt = auto_retry_attempt.saturating_add(1);
+                        if auto_retry_attempt < AUTO_CONNECT_MAX_ATTEMPTS {
+                            let delay_secs = AUTO_CONNECT_INITIAL_BACKOFF_SECS
+                                .saturating_mul(
+                                    1_u64 << auto_retry_attempt.saturating_sub(1).min(4),
+                                )
+                                .min(AUTO_CONNECT_MAX_BACKOFF_SECS);
+                            warn!(
+                                %message,
+                                attempt = auto_retry_attempt,
+                                max_attempts = AUTO_CONNECT_MAX_ATTEMPTS,
+                                retry_in_secs = delay_secs,
+                                "auto_connect failed; scheduling retry"
+                            );
+                            publish_idle(&shared, STATE_CONNECTING, "auto_connect_retry");
+                            auto_retry_at =
+                                Some(tokio::time::Instant::now() + Duration::from_secs(delay_secs));
+                        } else {
+                            warn!(
+                                %message,
+                                attempts = auto_retry_attempt,
+                                "auto_connect failed after maximum attempts"
+                            );
+                            auto_retry_attempt = 0;
+                            publish_idle(&shared, STATE_ERROR, "connect_failed");
+                        }
+                    }
+                }
+            }
             Wake::Command(Some(Command::Disconnect)) => {
+                auto_retry_at = None;
+                auto_retry_attempt = 0;
                 if let Some(tunnel) = running.take() {
                     publish_idle(&shared, STATE_STOPPING, "disconnect_requested");
-                    stop_tunnel(tunnel, false).await;
+                    stop_tunnel(tunnel, false, false).await;
                 }
                 publish_idle(&shared, STATE_DISCONNECTED, "disconnected");
             }
             Wake::Command(Some(Command::Restart)) => {
+                auto_retry_at = None;
+                auto_retry_attempt = 0;
                 // Validate first: a broken edit must not tear down a tunnel that
                 // still works.
                 match load_config(&shared.config_path) {
@@ -455,7 +540,7 @@ async fn supervise(
                     Ok(_) => {
                         if let Some(tunnel) = running.take() {
                             publish_idle(&shared, STATE_STOPPING, "restart_requested");
-                            stop_tunnel(tunnel, false).await;
+                            stop_tunnel(tunnel, false, false).await;
                         }
                         match start_tunnel(&shared, power_resume_rx.clone()).await {
                             Ok(tunnel) => {
@@ -475,7 +560,7 @@ async fn supervise(
 
     if let Some(tunnel) = running.take() {
         publish_idle(&shared, STATE_STOPPING, "shutdown");
-        stop_tunnel(tunnel, false).await;
+        stop_tunnel(tunnel, false, false).await;
     }
     publish_idle(&shared, STATE_DISCONNECTED, "stopped");
 }
@@ -500,7 +585,21 @@ async fn start_tunnel(
     let bypass_cidrs = config.bypass_cidrs.clone();
     let routes_path = shared.routes_path.clone();
 
-    let tun = AsyncWinTun::open(&config.tun_name, mtu)
+    // Publish `connecting` before opening WinTun or installing routes so a
+    // `STATUS` poll during startup never observes a stale `error` state.
+    shared.status.update(|status| {
+        status.state = STATE_CONNECTING.to_owned();
+        status.reason = "starting".to_owned();
+        status.server = Some(server_addr);
+        status.ifname.clear();
+        status.rtt_ms = None;
+        status.drops = None;
+    });
+
+    let tun_name = config.tun_name.clone();
+    let tun = tokio::task::spawn_blocking(move || AsyncWinTun::open(&tun_name, mtu))
+        .await
+        .map_err(|err| format!("WinTun open task failed: {err}"))?
         .map_err(|err| format!("cannot open the WinTun adapter: {err}"))?;
     let ifname = tun.name().to_owned();
     let tun_luid = tun.luid();
@@ -528,7 +627,7 @@ async fn start_tunnel(
         .map_err(|err| format!("route setup task failed: {err}"))?
         .map_err(|err| format!("route setup failed: {err}"))?
     };
-    let routes = Arc::new(Mutex::new(guard));
+    let routes = Arc::new(Mutex::new(Some(guard)));
 
     // Both upstream dials and local-DNS queries must leave through the physical
     // adapter, or they loop back into the tunnel they serve. With
@@ -543,7 +642,9 @@ async fn start_tunnel(
         dns.on_bypass_ips = Some(Arc::new(move |ips: Vec<IpAddr>| {
             let routes_background = Arc::clone(&routes_callback);
             tokio::task::spawn_blocking(move || {
-                if let Ok(mut guard) = routes_background.lock() {
+                if let Ok(mut slot) = routes_background.lock()
+                    && let Some(guard) = slot.as_mut()
+                {
                     for ip in ips {
                         guard.install_dynamic_bypass_ip(ip);
                     }
@@ -596,18 +697,21 @@ async fn start_tunnel(
     Ok(Running {
         ifname,
         shutdown: shutdown_tx,
+        routes,
         engine,
         monitor,
     })
 }
 
-/// Signals one tunnel to stop and waits, bounded, for the engine and monitor.
+/// Signals one tunnel to stop and waits, bounded, for the engine, monitor, and
+/// route guard teardown.
 ///
-/// The engine stops first so the adapter closes before the monitor drops the
-/// route guard and removes the routes. When `engine_exited` is `true`, the
-/// engine `JoinHandle` has already been polled to completion by the caller and
-/// must not be polled again (Tokio panics on re-polling a completed handle).
-async fn stop_tunnel(mut tunnel: Running, engine_exited: bool) {
+/// The engine stops first so the adapter closes before the route guard removes
+/// split routes and WFP filters. Taking the guard out of `routes` synchronously
+/// inside a blocking task guarantees that a late-finishing detached
+/// `on_bypass_ips` task cannot drop the previous session's guard after a
+/// subsequent `start_tunnel` has begun.
+async fn stop_tunnel(mut tunnel: Running, engine_exited: bool, monitor_exited: bool) {
     let ifname = tunnel.ifname;
     let _ = tunnel.shutdown.send(true);
     if !engine_exited {
@@ -621,13 +725,28 @@ async fn stop_tunnel(mut tunnel: Running, engine_exited: bool) {
             }
         }
     }
-    match tokio::time::timeout(TUNNEL_STOP_TIMEOUT, &mut tunnel.monitor).await {
-        Ok(Ok(())) => info!(%ifname, "network monitor stopped"),
-        Ok(Err(err)) => warn!(error = %err, %ifname, "network monitor task failed"),
-        Err(_) => {
-            warn!(%ifname, "network monitor did not stop in time; aborting it");
-            tunnel.monitor.abort();
+    if !monitor_exited {
+        match tokio::time::timeout(TUNNEL_STOP_TIMEOUT, &mut tunnel.monitor).await {
+            Ok(Ok(())) => info!(%ifname, "network monitor stopped"),
+            Ok(Err(err)) => warn!(error = %err, %ifname, "network monitor task failed"),
+            Err(_) => {
+                warn!(%ifname, "network monitor did not stop in time; aborting it");
+                tunnel.monitor.abort();
+            }
         }
+    }
+    let routes = tunnel.routes;
+    let teardown = tokio::task::spawn_blocking(move || {
+        let guard = routes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        drop(guard);
+    });
+    match tokio::time::timeout(TUNNEL_STOP_TIMEOUT, teardown).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => warn!(error = %err, %ifname, "route guard teardown task failed"),
+        Err(_) => warn!(%ifname, "route guard teardown did not finish in time"),
     }
 }
 
@@ -722,7 +841,13 @@ fn import_link(shared: &Shared, link: &str) -> String {
     if let Err(err) = write_config_atomic(&shared.config_path, &text) {
         return format_err_reply("import_failed", &format!("cannot write config: {err}"));
     }
-    shared.status.update(|status| status.server = Some(server));
+    // Keep the live tunnel's reported server accurate while a tunnel is up;
+    // the newly imported server takes effect on the next CONNECT or RESTART.
+    shared.status.update(|status| {
+        if status.state == STATE_DISCONNECTED || status.state == STATE_ERROR {
+            status.server = Some(server);
+        }
+    });
     info!(%server, "imported a vless link into the client config");
     format_ok_reply(&[("server", &server.to_string())])
 }

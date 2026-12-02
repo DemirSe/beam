@@ -255,10 +255,14 @@ pub fn format_status_reply(status: &IpcStatus) -> String {
 /// Fields that would push the reply past [`MAX_REPLY_BYTES`] are dropped, so the
 /// result is always one bounded line.
 pub fn format_ok_reply(fields: &[(&str, &str)]) -> String {
+    /// Maximum value length for generic `OK` reply fields (long enough for a
+    /// full bracketed IPv6 `SocketAddr` such as `[2001:db8::...]:65535`).
+    const MAX_VALUE_CHARS: usize = 128;
+
     let mut reply = String::from("OK");
     for (key, value) in fields {
         let key = wire_token(key, MAX_KEY_CHARS);
-        let value = wire_token(value, MAX_KEY_CHARS);
+        let value = wire_token(value, MAX_VALUE_CHARS);
         if key.is_empty() || reply.len() + key.len() + value.len() + 2 > MAX_REPLY_BYTES {
             continue;
         }
@@ -621,7 +625,7 @@ pub fn run_ipc_server_thread(
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     use std::sync::mpsc::sync_channel;
 
-    use beam_sys::windows::pipe::NamedPipeServer;
+    use beam_sys::windows::pipe::{MAX_IPC_MESSAGE_BYTES, NamedPipeServer};
     use tracing::{info, warn};
 
     /// Deadline for reading one request line.
@@ -654,16 +658,23 @@ pub fn run_ipc_server_thread(
                     Ok(true) => {}
                     Ok(false) => break,
                     Err(err) => {
+                        if cancel.is_set() {
+                            break;
+                        }
                         warn!(error = %err, "IPC accept failed");
                         std::thread::sleep(std::time::Duration::from_millis(ACCEPT_RETRY_DELAY_MS));
                         continue;
                     }
                 }
-                match server.read_line_bounded(MAX_REQUEST_BYTES, READ_TIMEOUT_MS) {
+                match server.read_line_bounded(MAX_IPC_MESSAGE_BYTES, READ_TIMEOUT_MS) {
                     Ok(line) if !line.is_empty() => {
-                        let reply = match parse_request(&line) {
-                            Ok(request) => handler(request),
-                            Err((code, message)) => format_err_reply(code, message),
+                        let reply = if line.len() > MAX_REQUEST_BYTES {
+                            format_err_reply("request_too_large", "request exceeds maximum length")
+                        } else {
+                            match parse_request(&line) {
+                                Ok(request) => handler(request),
+                                Err((code, message)) => format_err_reply(code, message),
+                            }
                         };
                         if let Err(err) =
                             server.write_line_bounded(reply.as_bytes(), WRITE_TIMEOUT_MS)
@@ -991,5 +1002,12 @@ level = "debug"
             .expect_err("invalid mtu must be rejected");
         assert!(error.contains("mtu"), "{error}");
         assert!(!error.contains(&public_key()), "{error}");
+    }
+
+    #[test]
+    fn format_ok_reply_preserves_full_ipv6_socket_addr() {
+        let ipv6 = "[2001:0db8:85a3:0000:0000:8a2e:0370:7334]:443";
+        let reply = format_ok_reply(&[("server", ipv6)]);
+        assert_eq!(reply, format!("OK server={ipv6}"));
     }
 }

@@ -263,12 +263,15 @@ impl WfpGuard {
 
     /// Rewrites the filter set. Runs inside the caller's transaction.
     fn apply(&self) -> io::Result<Vec<u64>> {
+        // `FWP_E_FILTER_NOT_FOUND` (0x80320003): an already-absent filter must
+        // not prevent rebuilding the filter set.
+        const FWP_E_FILTER_NOT_FOUND: u32 = 0x8032_0003;
         for id in &self.filter_ids {
             // SAFETY: `id` was returned by `FwpmFilterAdd0` for a filter in the
             // dynamic session that owns `self.engine`, so the delete either
             // removes that filter or fails without touching other objects.
             let code = unsafe { FwpmFilterDeleteById0(self.engine, *id) };
-            if code != 0 {
+            if code != 0 && code != FWP_E_FILTER_NOT_FOUND {
                 return Err(wfp_error("FwpmFilterDeleteById0", code));
             }
         }
