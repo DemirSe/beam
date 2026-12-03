@@ -136,6 +136,7 @@ impl JavaBridge {
             return;
         };
         let Ok(text) = env.new_string(detail) else {
+            let _ = env.exception_clear();
             return;
         };
         let args = [JValue::Int(jint::from(state)), JValue::Object(&text)];
@@ -330,7 +331,13 @@ pub extern "system" fn Java_com_beam_android_vpn_BeamNativeBridge_nativeNotifyNe
         let updated_ip: Option<String> = if server_ip.as_raw().is_null() {
             None
         } else {
-            env.get_string(&server_ip).ok().map(Into::into)
+            match env.get_string(&server_ip) {
+                Ok(text) => Some(text.into()),
+                Err(_) => {
+                    let _ = env.exception_clear();
+                    None
+                }
+            }
         };
         if let Some(engine) = find(handle) {
             engine.notify_network_change_with_server_ip(updated_ip.as_deref());
