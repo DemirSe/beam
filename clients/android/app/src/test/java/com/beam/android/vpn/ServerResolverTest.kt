@@ -16,11 +16,11 @@ class ServerResolverTest {
         val v6 = InetAddress.getByName("2001:db8::1")
         val v4 = InetAddress.getByName("203.0.113.10")
 
-        assertEquals("203.0.113.10", ServerResolver.pickResolvedAddress(listOf(v6, v4), ipv4Only = true))
+        assertEquals(v4.hostAddress, ServerResolver.pickResolvedAddress(listOf(v6, v4), ipv4Only = true))
         // NAT64/DNS64 IPv6-only cellular fallback: returns IPv6 when no IPv4 is present.
-        assertEquals("2001:db8::1", ServerResolver.pickResolvedAddress(listOf(v6), ipv4Only = true))
+        assertEquals(v6.hostAddress, ServerResolver.pickResolvedAddress(listOf(v6), ipv4Only = true))
         // Dual-stack mode keeps resolver order.
-        assertEquals("2001:db8::1", ServerResolver.pickResolvedAddress(listOf(v6, v4), ipv4Only = false))
+        assertEquals(v6.hostAddress, ServerResolver.pickResolvedAddress(listOf(v6, v4), ipv4Only = false))
         assertNull(ServerResolver.pickResolvedAddress(emptyList(), ipv4Only = true))
         assertNull(ServerResolver.pickResolvedAddress(null, ipv4Only = true))
     }
