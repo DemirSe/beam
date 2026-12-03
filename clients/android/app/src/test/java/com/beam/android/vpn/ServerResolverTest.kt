@@ -30,13 +30,13 @@ class ServerResolverTest {
         val v4 = InetAddress.getByName("203.0.113.10")
         val resolved = ServerResolver.resolveWith("example.com", ipv4Only = true) { _, onAnswer, _ ->
             onAnswer(listOf(v4))
-            {}
+            return@resolveWith {}
         }
         assertEquals("203.0.113.10", resolved)
 
         val failed = ServerResolver.resolveWith("example.com", ipv4Only = true) { _, _, onError ->
             onError()
-            {}
+            return@resolveWith {}
         }
         assertNull(failed)
     }
