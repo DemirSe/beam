@@ -2384,7 +2384,7 @@ async fn relay_vision(
     let target_fd = target.as_raw_fd();
 
     let (mut vision_read, mut vision_write) = tokio::io::split(vision);
-    let (mut target_read, mut target_write) = tokio::io::split(target);
+    let (mut target_read, mut target_write) = target.into_split();
 
     let up_activity = Arc::clone(&activity);
     let up_splice_permits = Arc::clone(&splice_permits);
@@ -2465,8 +2465,13 @@ async fn relay_vision(
             );
             let config = splice_config(idle_timeout, pipe_size);
             let _splice_permit = splice_permit;
-            let result =
-                copy_one_way_async(client_dup, target_dup, &config, Some(&up_activity)).await;
+            let result = Box::pin(copy_one_way_async(
+                client_dup,
+                target_dup,
+                &config,
+                Some(&up_activity),
+            ))
+            .await;
             match result {
                 Ok(stats) => tracing::debug!(
                     copied_up,
@@ -2566,12 +2571,12 @@ async fn relay_vision(
         );
         let config = splice_config(idle_timeout, pipe_size);
         let _splice_permit = splice_permit;
-        let result = copy_one_way_async(
+        let result = Box::pin(copy_one_way_async(
             target_dup,
             client_dup,
             &config,
             Some(&down_activity),
-        )
+        ))
         .await;
         match result {
             Ok(stats) => tracing::debug!(
@@ -2611,7 +2616,7 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut buffer = [0u8; RELAY_BUFFER_LEN];
+    let mut buffer = vec![0u8; RELAY_BUFFER_LEN];
     let mut relayed = 0_u64;
     loop {
         if *handoff.borrow() {
@@ -2770,7 +2775,7 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut buffer = [0u8; RELAY_BUFFER_LEN];
+    let mut buffer = vec![0u8; RELAY_BUFFER_LEN];
     let mut relayed = 0_u64;
     loop {
         if activity_clock.is_some_and(RelayActivity::is_stopped) {
