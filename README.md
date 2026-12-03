@@ -301,7 +301,7 @@ The TLS path pre-reads and authenticates ClientHello, then uses rustls through
 a record-bounded `TlsStream` that owns the TLS record boundary. TCP uses an
 async `AsyncFd`-driven `splice(2)` fast path with a bounded async-copy
 fallback. Startup sizes splice concurrency from `max_connections * 2` and the
-per-uid pipe-page soft budget (targeting 128 KiB pipes under Linux's default
+per-uid pipe-page soft budget (targeting 256 KiB pipes under Linux's default
 16,384-page soft limit, falling back to smaller pipes down to 4 KiB on tight
 budgets) and logs soft pages, requested tasks, and used tasks; a soft limit of
 zero means unlimited (`DEFAULT_PIPE_SIZE`, 512 KiB), and a soft limit that

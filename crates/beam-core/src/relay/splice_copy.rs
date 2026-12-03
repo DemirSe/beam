@@ -445,6 +445,11 @@ async fn run_one_way_async(
     let mut shutdown_started: Option<Instant> = None;
     let mut bytes_since_yield = 0_usize;
     let mut rounds_since_yield = 0_usize;
+    // Only coalesce once right after `source.readable()` wakes up, never on
+    // the follow-up `EPOLLET` drain-to-`WouldBlock` iteration of the same burst.
+    let mut batch_sleep_pending = false;
+    let timer = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(timer);
 
     loop {
         if activity_clock.is_some_and(RelayActivity::is_stopped) {
@@ -470,22 +475,28 @@ async fn run_one_way_async(
             ));
         }
 
-        if direction.batch_enabled
-            && direction.in_pipe == 0
-            && !direction.read_done
-            && !direction.source_would_block
-        {
-            if now.saturating_duration_since(last_activity) > BATCH_RESET {
-                direction.batch_enabled = false;
-                direction.rate_at = None;
-                direction.rate_bytes = direction.bytes;
-            } else {
-                tokio::select! {
-                    biased;
-                    () = wait_clock_stopped(activity_clock), if activity_clock.is_some() => {
-                        return Ok(());
+        if batch_sleep_pending {
+            batch_sleep_pending = false;
+            if direction.batch_enabled
+                && direction.in_pipe == 0
+                && !direction.read_done
+                && !direction.source_would_block
+            {
+                if now.saturating_duration_since(last_activity) > BATCH_RESET {
+                    direction.batch_enabled = false;
+                    direction.rate_at = None;
+                    direction.rate_bytes = direction.bytes;
+                } else {
+                    timer
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + BATCH_SLEEP);
+                    tokio::select! {
+                        biased;
+                        () = wait_clock_stopped(activity_clock), if activity_clock.is_some() => {
+                            return Ok(());
+                        }
+                        () = &mut timer => {}
                     }
-                    () = tokio::time::sleep(BATCH_SLEEP) => {}
                 }
             }
         }
@@ -560,6 +571,9 @@ async fn run_one_way_async(
         let remaining =
             inactivity_limit(config, shutdown_started.is_some()).saturating_sub(idle_elapsed);
         stats.polls = stats.polls.saturating_add(1);
+        timer
+            .as_mut()
+            .reset(tokio::time::Instant::now() + remaining);
 
         tokio::select! {
             biased;
@@ -569,12 +583,13 @@ async fn run_one_way_async(
             result = direction.source.readable(), if wait_read => {
                 let _guard = result?;
                 direction.source_would_block = false;
+                batch_sleep_pending = true;
             }
             result = direction.sink.writable(), if wait_write => {
                 let _guard = result?;
                 direction.sink_would_block = false;
             }
-            () = tokio::time::sleep(remaining) => {}
+            () = &mut timer => {}
         }
     }
 

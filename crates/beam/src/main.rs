@@ -776,7 +776,7 @@ async fn drain_connections(
 
 /// Target minimum pipe size when sizing async splice permits against
 /// `/proc/sys/fs/pipe-user-pages-soft`.
-const TARGET_SPLICE_PIPE_SIZE: usize = 128 * 1024;
+const TARGET_SPLICE_PIPE_SIZE: usize = 256 * 1024;
 const PIPE_RESERVE_PAGES: u64 = 1024;
 
 fn splice_capacity(max_connections: usize, pipe_pages_soft: u64, page_size: u64) -> usize {
@@ -1513,10 +1513,10 @@ mod tests {
 
     #[test]
     fn splice_capacity_scales_with_connections_and_pipe_budget() {
-        // Default Linux soft limit (16,384 pages, 4 KiB pages) fits 480 pipes
-        // at 128 KiB each, independent of BEAM_MAX_BLOCKING_THREADS.
+        // Default Linux soft limit (16,384 pages, 4 KiB pages) fits 240 pipes
+        // at 256 KiB each, independent of BEAM_MAX_BLOCKING_THREADS.
         assert_eq!(splice_capacity(60, 16_384, 4096), 120);
-        assert_eq!(splice_capacity(1024, 16_384, 4096), 480);
+        assert_eq!(splice_capacity(1024, 16_384, 4096), 240);
         // Unlimited pipe soft limit (0) scales up to 2 * max_connections and
         // preserves DEFAULT_PIPE_SIZE (512 KiB) instead of clamping to 4 KiB.
         let unlimited_tasks = splice_capacity(1024, 0, 4096);
@@ -1527,7 +1527,7 @@ mod tests {
         );
         // Budget at or below the 1024-page reserve yields zero permits.
         assert_eq!(splice_capacity(1024, 1_024, 4096), 0);
-        // Budget above the reserve but below one 128 KiB pipe falls back to
+        // Budget above the reserve but below one 256 KiB pipe falls back to
         // smaller pipes so splice still works.
         assert_eq!(splice_capacity(1024, 1_040, 4096), 16);
     }
