@@ -43,6 +43,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
+use bytes::{BufMut, Bytes, BytesMut};
 use tokio::net::UdpSocket;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
@@ -586,6 +587,46 @@ pub(super) fn test_resolve_calls() -> u64 {
     TEST_RESOLVE_CALLS.with(std::cell::Cell::get)
 }
 
+fn select_family_address(
+    addresses: &[SocketAddr],
+    family: Option<SocketFamily>,
+) -> Option<SocketAddr> {
+    let mut chosen = None;
+    for &address in addresses {
+        match family {
+            Some(family) if family.matches(address) => {
+                chosen = Some(address);
+                break;
+            }
+            Some(_) => {}
+            None if address.is_ipv4() => {
+                chosen = Some(address);
+                break;
+            }
+            None => {
+                chosen.get_or_insert(address);
+            }
+        }
+    }
+    chosen
+}
+
+/// Synchronous cache lookup for a domain destination using the unified
+/// process-wide DNS cache.
+pub(crate) fn resolve_cached_destination(
+    destination: &NetLocation,
+    family: Option<SocketFamily>,
+) -> Option<SocketAddr> {
+    if destination.port == 0 {
+        return None;
+    }
+    let Address::Domain(domain) = &destination.address else {
+        return None;
+    };
+    let addresses = crate::dns::lookup_cached(domain.as_str(), destination.port)?;
+    select_family_address(&addresses, family)
+}
+
 /// Resolves `destination` to a single socket address.
 ///
 /// `family` is `None` for a `New` frame, where the socket family is chosen by
@@ -633,8 +674,12 @@ pub(crate) async fn resolve_destination(
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 return Ok(SocketAddr::from((Ipv4Addr::LOCALHOST, destination.port)));
             }
-            // The shared lookup keeps its admission permit until the blocking
-            // resolver job finishes, even when this deadline elapses first.
+            #[cfg(test)]
+            if domain.starts_with("slow-ok-cached.") {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                crate::dns::insert_cached_for_test(domain, vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+                return Ok(SocketAddr::from((Ipv4Addr::LOCALHOST, destination.port)));
+            }
             let addresses = crate::dns::lookup_host_until(
                 domain.as_str(),
                 destination.port,
@@ -646,24 +691,7 @@ pub(crate) async fn resolve_destination(
                 _ => ResolveError::Io(error),
             })?;
 
-            let mut chosen = None;
-            for address in addresses {
-                match family {
-                    Some(family) if family.matches(address) => {
-                        chosen = Some(address);
-                        break;
-                    }
-                    Some(_) => {}
-                    None if address.is_ipv4() => {
-                        chosen = Some(address);
-                        break;
-                    }
-                    None => {
-                        chosen.get_or_insert(address);
-                    }
-                }
-            }
-            chosen.ok_or(ResolveError::FamilyMismatch)
+            select_family_address(&addresses, family).ok_or(ResolveError::FamilyMismatch)
         }
     }
 }
@@ -727,7 +755,7 @@ pub(crate) struct QueuedFrame {
 pub(crate) struct ReplyPayload {
     pub(crate) session_id: u16,
     pub(crate) destination: NetLocation,
-    pub(crate) payload: Vec<u8>,
+    pub(crate) payload: Bytes,
 }
 
 impl QueuedFrame {
@@ -749,7 +777,7 @@ impl QueuedFrame {
     pub(crate) fn reply(
         session_id: u16,
         destination: NetLocation,
-        payload: Vec<u8>,
+        payload: Bytes,
         budget: Option<OwnedSemaphorePermit>,
         slot: Option<SlotGuard>,
     ) -> Self {
@@ -1236,6 +1264,141 @@ pub(crate) fn control_queue_reserve(max_queued_replies: usize) -> usize {
         .min(MAX_CONTROL_QUEUE_RESERVE)
 }
 
+/// Maximum number of ready datagrams drained per `select!` wakeup in
+/// [`reply_loop`].
+///
+/// Bounding the drain prevents one saturated UDP socket from starving `stop`
+/// notifications or other tasks on the executor while amortizing `select!` and
+/// reactor wakeups during HTTP/3 or DNS bursts.
+const MAX_REPLY_RECV_BATCH: usize = 16;
+
+/// Target capacity reserved when a reply slab needs to grow or reclaim space.
+///
+/// Large enough to hold a full burst of ~1200-byte QUIC datagrams in one
+/// allocation (so `split_to().freeze()` avoids per-datagram heap allocations),
+/// while idle sessions start at `max_datagram_size + 1`.
+const MIN_REPLY_SLAB_RESERVE: usize = 32 * 1024;
+
+enum AdmitOutcome {
+    Admitted,
+    Dropped,
+    Stop,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn admit_reply_datagram(
+    session: &Session,
+    outbound: &mpsc::Sender<QueuedFrame>,
+    queued: &Arc<AtomicUsize>,
+    config: &XudpConfig,
+    limiter: &XudpSessionLimiter,
+    stream_budget: &ReplyQueueBudget,
+    metrics: &Metrics,
+    data_limit: usize,
+    slab: &mut BytesMut,
+    len: usize,
+    source: SocketAddr,
+) -> AdmitOutcome {
+    if len == 0 {
+        // Stock XUDP writers drop zero-length datagrams.
+        slab.clear();
+        metrics.record_xudp_reply_dropped();
+        return AdmitOutcome::Dropped;
+    }
+    if len > config.max_datagram_size {
+        slab.clear();
+        tracing::trace!(
+            session_id = session.id,
+            length = len,
+            "XUDP reply exceeds the configured limit; dropping a datagram"
+        );
+        metrics.record_xudp_reply_dropped();
+        return AdmitOutcome::Dropped;
+    }
+    let Some(frame_len) = reply_frame_len(source, len) else {
+        slab.clear();
+        tracing::trace!(
+            session_id = session.id,
+            length = len,
+            "XUDP reply size overflows; dropping a datagram"
+        );
+        metrics.record_xudp_reply_dropped();
+        return AdmitOutcome::Dropped;
+    };
+
+    // Count the slot before reserving the channel permit.
+    // Data stops at `data_limit`, so concurrent reply
+    // tasks can never take the slots kept free for End
+    // control frames.
+    let Some(slot) = SlotGuard::try_acquire(queued, data_limit) else {
+        slab.clear();
+        tracing::trace!(
+            session_id = session.id,
+            "XUDP reply queue is reserving control capacity; dropping a datagram"
+        );
+        metrics.record_xudp_reply_dropped();
+        return AdmitOutcome::Dropped;
+    };
+
+    // Reserve the queue slot and the aggregate byte budget
+    // before slicing or encoding. A reply that cannot be
+    // admitted is dropped without paying for its frame.
+    let permit = match outbound.try_reserve() {
+        Ok(permit) => permit,
+        Err(mpsc::error::TrySendError::Full(())) => {
+            slab.clear();
+            tracing::trace!(
+                session_id = session.id,
+                "XUDP reply queue is full; dropping a datagram"
+            );
+            metrics.record_xudp_reply_dropped();
+            return AdmitOutcome::Dropped;
+        }
+        // The stream writer is gone; the main loop is
+        // shutting the mux stream down.
+        Err(mpsc::error::TrySendError::Closed(())) => {
+            slab.clear();
+            return AdmitOutcome::Stop;
+        }
+    };
+    let Some(stream_budget) = stream_budget.try_reserve(frame_len) else {
+        slab.clear();
+        tracing::trace!(
+            session_id = session.id,
+            "XUDP per-stream reply budget is full; dropping a datagram"
+        );
+        metrics.record_xudp_reply_dropped();
+        return AdmitOutcome::Dropped;
+    };
+    let Some(budget) = limiter.try_reserve_reply(frame_len) else {
+        slab.clear();
+        tracing::trace!(
+            session_id = session.id,
+            "XUDP aggregate reply budget is full; dropping a datagram"
+        );
+        metrics.record_xudp_reply_dropped();
+        return AdmitOutcome::Dropped;
+    };
+
+    // Only a reply that is actually handed to the writer
+    // counts as session activity. Zero-length, oversize,
+    // queue-pressure, and allocation drops must not keep
+    // an otherwise idle session (and its global permit)
+    // alive.
+    let destination = socket_addr_to_location(source);
+    let _gate = session.enqueue_guard();
+    if session.is_closed() {
+        slab.clear();
+        return AdmitOutcome::Stop;
+    }
+    let payload = slab.split_to(len).freeze();
+    permit.send(
+        QueuedFrame::reply(session.id, destination, payload, Some(budget), Some(slot))
+            .with_stream_budget(Some(stream_budget)),
+    );
+    AdmitOutcome::Admitted
+}
+
 /// Reads datagrams until the session stops or the socket fails.
 ///
 /// Replies are `Keep + Data` frames carrying the actual source address. They
@@ -1256,9 +1419,11 @@ async fn reply_loop(
         return;
     }
 
-    // One byte above the limit lets `recv_from` reveal an oversize datagram
+    // One byte above the limit lets `recv_buf_from` reveal an oversize datagram
     // instead of silently truncating it to the configured maximum.
-    let mut buffer = vec![0u8; config.max_datagram_size.saturating_add(1)];
+    let receive_len = config.max_datagram_size.saturating_add(1);
+    let slab_reserve = receive_len.saturating_mul(2).max(MIN_REPLY_SLAB_RESERVE);
+    let mut slab = BytesMut::with_capacity(receive_len);
     let mut failed = false;
     let metrics = limiter.metrics();
     // Data replies may only raise the queue counter to this limit. The
@@ -1267,124 +1432,110 @@ async fn reply_loop(
         .max_queued_replies
         .saturating_sub(control_queue_reserve(config.max_queued_replies));
 
-    loop {
-        tokio::select! {
+    'outer: loop {
+        if slab.capacity() < receive_len {
+            slab.reserve(slab_reserve);
+        }
+        let first = tokio::select! {
             changed = stop.changed() => {
                 match changed {
-                    Ok(()) if *stop.borrow() => break,
-                    Ok(()) => {}
-                    Err(_) => break,
+                    Ok(()) if *stop.borrow() => break 'outer,
+                    Ok(()) => continue 'outer,
+                    Err(_) => break 'outer,
                 }
             }
-            received = session.socket.recv_from(&mut buffer) => {
-                match received {
-                    Ok((len, source)) => {
-                        if len == 0 {
-                            // Stock XUDP writers drop zero-length datagrams.
-                            metrics.record_xudp_reply_dropped();
-                            continue;
-                        }
-                        if len > config.max_datagram_size {
-                            tracing::trace!(
-                                session_id = session.id,
-                                length = len,
-                                "XUDP reply exceeds the configured limit; dropping a datagram"
-                            );
-                            metrics.record_xudp_reply_dropped();
-                            continue;
-                        }
-                        let Some(frame_len) = reply_frame_len(source, len) else {
-                            tracing::trace!(
-                                session_id = session.id,
-                                length = len,
-                                "XUDP reply size overflows; dropping a datagram"
-                            );
-                            metrics.record_xudp_reply_dropped();
-                            continue;
-                        };
+            received = async {
+                let mut limited = (&mut slab).limit(receive_len);
+                session.socket.recv_buf_from(&mut limited).await
+            } => received,
+        };
 
-                        // Count the slot before reserving the channel permit.
-                        // Data stops at `data_limit`, so concurrent reply
-                        // tasks can never take the slots kept free for End
-                        // control frames.
-                        let Some(slot) = SlotGuard::try_acquire(&queued, data_limit) else {
-                            tracing::trace!(
-                                session_id = session.id,
-                                "XUDP reply queue is reserving control capacity; dropping a datagram"
-                            );
-                            metrics.record_xudp_reply_dropped();
-                            continue;
-                        };
+        let mut admitted_in_batch = false;
+        match first {
+            Ok((len, source)) => match admit_reply_datagram(
+                &session,
+                &outbound,
+                &queued,
+                &config,
+                &limiter,
+                &stream_budget,
+                &metrics,
+                data_limit,
+                &mut slab,
+                len,
+                source,
+            ) {
+                AdmitOutcome::Admitted => admitted_in_batch = true,
+                AdmitOutcome::Dropped => {}
+                AdmitOutcome::Stop => break 'outer,
+            },
+            Err(error) => {
+                slab.clear();
+                tracing::debug!(
+                    session_id = session.id,
+                    %error,
+                    "XUDP reply receive failed"
+                );
+                session.mark_failed();
+                failed = true;
+                break 'outer;
+            }
+        }
 
-                        // Reserve the queue slot and the aggregate byte budget
-                        // before allocating or encoding. A reply that cannot be
-                        // admitted is dropped without paying for its frame.
-                        let permit = match outbound.try_reserve() {
-                            Ok(permit) => permit,
-                            Err(mpsc::error::TrySendError::Full(())) => {
-                                tracing::trace!(
-                                    session_id = session.id,
-                                    "XUDP reply queue is full; dropping a datagram"
-                                );
-                                metrics.record_xudp_reply_dropped();
-                                continue;
-                            }
-                            // The stream writer is gone; the main loop is
-                            // shutting the mux stream down.
-                            Err(mpsc::error::TrySendError::Closed(())) => break,
-                        };
-                        let Some(stream_budget) = stream_budget.try_reserve(frame_len) else {
-                            tracing::trace!(
-                                session_id = session.id,
-                                "XUDP per-stream reply budget is full; dropping a datagram"
-                            );
-                            metrics.record_xudp_reply_dropped();
-                            continue;
-                        };
-                        let Some(budget) = limiter.try_reserve_reply(frame_len) else {
-                            tracing::trace!(
-                                session_id = session.id,
-                                "XUDP aggregate reply budget is full; dropping a datagram"
-                            );
-                            metrics.record_xudp_reply_dropped();
-                            continue;
-                        };
-
-                        // Only a reply that is actually handed to the writer
-                        // counts as session activity. Zero-length, oversize,
-                        // queue-pressure, and allocation drops must not keep
-                        // an otherwise idle session (and its global permit)
-                        // alive.
-                        let payload = buffer[..len].to_vec();
-                        let destination = socket_addr_to_location(source);
-                        let _gate = session.enqueue_guard();
-                        if session.is_closed() {
-                            break;
+        // Drain a bounded batch of already-queued datagrams without re-entering
+        // `tokio::select!`.
+        for _ in 1..MAX_REPLY_RECV_BATCH {
+            if *stop.borrow() || session.is_closed() {
+                if admitted_in_batch {
+                    session.touch();
+                }
+                break 'outer;
+            }
+            if slab.capacity() < receive_len {
+                slab.reserve(slab_reserve);
+            }
+            let mut limited = (&mut slab).limit(receive_len);
+            match session.socket.try_recv_buf_from(&mut limited) {
+                Ok((len, source)) => match admit_reply_datagram(
+                    &session,
+                    &outbound,
+                    &queued,
+                    &config,
+                    &limiter,
+                    &stream_budget,
+                    &metrics,
+                    data_limit,
+                    &mut slab,
+                    len,
+                    source,
+                ) {
+                    AdmitOutcome::Admitted => admitted_in_batch = true,
+                    AdmitOutcome::Dropped => {}
+                    AdmitOutcome::Stop => {
+                        if admitted_in_batch {
+                            session.touch();
                         }
-                        permit.send(
-                            QueuedFrame::reply(
-                                session.id,
-                                destination,
-                                payload,
-                                Some(budget),
-                                Some(slot),
-                            )
-                            .with_stream_budget(Some(stream_budget)),
-                        );
-                        session.touch();
+                        break 'outer;
                     }
-                    Err(error) => {
-                        tracing::debug!(
-                            session_id = session.id,
-                            %error,
-                            "XUDP reply receive failed"
-                        );
-                        session.mark_failed();
-                        failed = true;
-                        break;
-                    }
+                },
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => break,
+                Err(error) => {
+                    slab.clear();
+                    tracing::debug!(
+                        session_id = session.id,
+                        %error,
+                        "XUDP reply receive failed"
+                    );
+                    session.mark_failed();
+                    failed = true;
+                    break 'outer;
                 }
             }
+        }
+
+        if admitted_in_batch {
+            session.touch();
         }
     }
 
@@ -2247,5 +2398,154 @@ mod tests {
         table.insert_expiring([9; 8], entry);
         assert_eq!(table.expire_retained(now), 1);
         assert_eq!(table.total(), 0);
+    }
+
+    #[tokio::test]
+    async fn reply_loop_reuses_slab_across_burst_without_per_datagram_alloc() {
+        let limiter = XudpSessionLimiter::new(4);
+        let table = Arc::new(std::sync::Mutex::new(SessionTable::default()));
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("test socket"));
+        let address = socket.local_addr().expect("test address");
+        let session = Arc::new(Session::new(
+            7,
+            None,
+            Arc::clone(&socket),
+            SocketFamily::V4,
+            address,
+            None,
+        ));
+        let config = Arc::new(XudpConfig {
+            max_queued_replies: 64,
+            ..XudpConfig::new()
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::channel(config.max_queued_replies);
+        let queued = Arc::new(AtomicUsize::new(0));
+        let stream_budget = ReplyQueueBudget::new(DEFAULT_STREAM_REPLY_BUDGET);
+
+        let task = super::spawn_reply_task(
+            Arc::clone(&session),
+            tx,
+            queued,
+            table,
+            config,
+            limiter,
+            stream_budget,
+        );
+
+        let sender = UdpSocket::bind("127.0.0.1:0").await.expect("sender socket");
+        const COUNT: usize = 20;
+        const LEN: usize = 1200;
+        for idx in 0..COUNT {
+            let payload = vec![idx as u8; LEN];
+            sender
+                .send_to(&payload, address)
+                .await
+                .expect("send burst datagram");
+        }
+
+        let mut received = Vec::with_capacity(COUNT);
+        for idx in 0..COUNT {
+            let frame = timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("burst reply must arrive")
+                .expect("channel open");
+            let reply = frame.reply.expect("data reply");
+            assert_eq!(reply.session_id, 7);
+            assert_eq!(reply.payload.len(), LEN);
+            assert!(
+                reply.payload.iter().all(|&b| b == idx as u8),
+                "datagram {idx} payload must match"
+            );
+            received.push(reply.payload);
+        }
+
+        // Consecutive slices drawn from the same BytesMut slab are contiguous
+        // in memory (`next.as_ptr() == prev.as_ptr().add(LEN)`). Proving most
+        // transitions are contiguous verifies per-datagram heap allocations
+        // were eliminated.
+        let contiguous_pairs = received
+            .windows(2)
+            .filter(|pair| {
+                let prev_end = pair[0].as_ptr() as usize + pair[0].len();
+                pair[1].as_ptr() as usize == prev_end
+            })
+            .count();
+        assert!(
+            contiguous_pairs >= COUNT - 3,
+            "expected slab reuse across burst, got only {contiguous_pairs}/{COUNT} contiguous pairs"
+        );
+
+        session.stop();
+        timeout(Duration::from_secs(2), task)
+            .await
+            .expect("reply task must stop")
+            .expect("reply task join");
+    }
+
+    #[tokio::test]
+    async fn reply_loop_drops_oversize_mid_burst_without_corrupting_neighbors() {
+        let limiter = XudpSessionLimiter::new(4);
+        let table = Arc::new(std::sync::Mutex::new(SessionTable::default()));
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("test socket"));
+        let address = socket.local_addr().expect("test address");
+        let session = Arc::new(Session::new(
+            9,
+            None,
+            Arc::clone(&socket),
+            SocketFamily::V4,
+            address,
+            None,
+        ));
+        let config = Arc::new(XudpConfig {
+            max_datagram_size: 128,
+            max_queued_replies: 32,
+            ..XudpConfig::new()
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::channel(config.max_queued_replies);
+        let queued = Arc::new(AtomicUsize::new(0));
+        let stream_budget = ReplyQueueBudget::new(DEFAULT_STREAM_REPLY_BUDGET);
+
+        let task = super::spawn_reply_task(
+            Arc::clone(&session),
+            tx,
+            queued,
+            table,
+            config,
+            limiter.clone(),
+            stream_budget,
+        );
+
+        let sender = UdpSocket::bind("127.0.0.1:0").await.expect("sender socket");
+        sender
+            .send_to(&[0x11; 64], address)
+            .await
+            .expect("send first valid");
+        sender
+            .send_to(&[0xee; 200], address)
+            .await
+            .expect("send oversize");
+        sender
+            .send_to(&[0x22; 64], address)
+            .await
+            .expect("send second valid");
+
+        let first = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("first reply")
+            .expect("open");
+        let second = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("second reply")
+            .expect("open");
+
+        assert_eq!(first.reply.expect("first").payload.as_ref(), &[0x11; 64]);
+        assert_eq!(second.reply.expect("second").payload.as_ref(), &[0x22; 64]);
+        wait_for_reply_drops(&limiter, 1).await;
+
+        session.stop();
+        timeout(Duration::from_secs(2), task)
+            .await
+            .expect("reply task must stop")
+            .expect("reply task join");
     }
 }

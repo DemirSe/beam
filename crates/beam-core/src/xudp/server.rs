@@ -39,8 +39,8 @@ static UDP_RECV_BUFFER_WARNED: AtomicBool = AtomicBool::new(false);
 use super::session::{
     ActiveSession, DEFAULT_STREAM_REPLY_BUDGET, ExpiringSession, QueuedFrame, ReplyQueueBudget,
     ResolveError, RetainedLookup, Session, SessionTable, SlotGuard, SocketFamily, XudpConfig,
-    XudpConfigError, XudpSessionLimiter, encode_end_frame, resolve_destination,
-    socket_addr_to_location, spawn_reply_task,
+    XudpConfigError, XudpSessionLimiter, encode_end_frame, resolve_cached_destination,
+    resolve_destination, socket_addr_to_location, spawn_reply_task,
 };
 use crate::address::{Address, NetLocation};
 use crate::metrics::Metrics;
@@ -108,12 +108,6 @@ const MAX_PENDING_RESOLUTIONS: usize = 64;
 
 /// Bound on queued frames for one destination still being resolved.
 const MAX_PENDING_FRAMES: usize = 64;
-
-/// Bound on the per-mux resolved-destination cache.
-const MAX_RESOLUTION_CACHE: usize = 256;
-
-/// How long a resolved domain can be reused by one mux stream.
-const RESOLUTION_CACHE_TTL: Duration = Duration::from_secs(300);
 
 /// Owned form of a parsed frame, used only while a domain is resolving.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -223,56 +217,12 @@ struct PendingResolution {
     seq: u64,
 }
 
-/// Cache and in-flight key: domain, port, and requested address family.
+/// In-flight lookup key: domain, port, and requested address family.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct LookupKey {
     domain: String,
     port: u16,
     family: Option<SocketFamily>,
-}
-
-/// Borrowed view used to query `HashMap<LookupKey, _>` without allocating a
-/// `String` on every XUDP DNS cache lookup.
-trait LookupKeyView {
-    fn key_parts(&self) -> (&str, u16, Option<SocketFamily>);
-}
-
-impl LookupKeyView for LookupKey {
-    fn key_parts(&self) -> (&str, u16, Option<SocketFamily>) {
-        (self.domain.as_str(), self.port, self.family)
-    }
-}
-
-struct BorrowedLookupKey<'a> {
-    domain: &'a str,
-    port: u16,
-    family: Option<SocketFamily>,
-}
-
-impl LookupKeyView for BorrowedLookupKey<'_> {
-    fn key_parts(&self) -> (&str, u16, Option<SocketFamily>) {
-        (self.domain, self.port, self.family)
-    }
-}
-
-impl<'a> std::borrow::Borrow<dyn LookupKeyView + 'a> for LookupKey {
-    fn borrow(&self) -> &(dyn LookupKeyView + 'a) {
-        self
-    }
-}
-
-impl PartialEq for dyn LookupKeyView + '_ {
-    fn eq(&self, other: &Self) -> bool {
-        self.key_parts() == other.key_parts()
-    }
-}
-
-impl Eq for dyn LookupKeyView + '_ {}
-
-impl std::hash::Hash for dyn LookupKeyView + '_ {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.key_parts().hash(state);
-    }
 }
 
 /// Specific admission reason when a pending XUDP resolution frame is dropped.
@@ -306,7 +256,6 @@ impl PendingRejectReason {
 /// Once the result arrives the read loop rewrites those frames to the resolved
 /// IP and dispatches them normally. Unrelated IP sessions continue immediately.
 struct ResolutionState {
-    cache: HashMap<LookupKey, (SocketAddr, Instant)>,
     pending: HashMap<u16, PendingResolution>,
     /// One entry per lookup in flight, so sessions that ask for the same
     /// destination share it instead of starting a second lookup.
@@ -352,7 +301,6 @@ impl ResolutionState {
             }
         });
         Self {
-            cache: HashMap::new(),
             pending: HashMap::new(),
             inflight: HashMap::new(),
             requests,
@@ -364,11 +312,8 @@ impl ResolutionState {
         }
     }
 
-    /// Keys the cache by the whole lookup semantics, not only by domain and
-    /// port. A family-constrained lookup and an unconstrained one are
-    /// different requests: the unconstrained lookup prefers IPv4, so a hit on
-    /// an entry stored for one caller must not answer the other.
-    fn cache_key(destination: &NetLocation, family: Option<SocketFamily>) -> Option<LookupKey> {
+    /// Keys in-flight coalescing by domain, port, and requested family.
+    fn lookup_key(destination: &NetLocation, family: Option<SocketFamily>) -> Option<LookupKey> {
         match &destination.address {
             Address::Domain(domain) => Some(LookupKey {
                 domain: domain.clone(),
@@ -377,53 +322,6 @@ impl ResolutionState {
             }),
             Address::Ipv4(_) | Address::Ipv6(_) => None,
         }
-    }
-
-    fn borrowed_key(
-        destination: &NetLocation,
-        family: Option<SocketFamily>,
-    ) -> Option<BorrowedLookupKey<'_>> {
-        match &destination.address {
-            Address::Domain(domain) => Some(BorrowedLookupKey {
-                domain: domain.as_str(),
-                port: destination.port,
-                family,
-            }),
-            Address::Ipv4(_) | Address::Ipv6(_) => None,
-        }
-    }
-
-    fn cache_get(
-        &mut self,
-        destination: &NetLocation,
-        family: Option<SocketFamily>,
-    ) -> Option<SocketAddr> {
-        let key = Self::borrowed_key(destination, family)?;
-        let key_ref: &dyn LookupKeyView = &key;
-        let (address, inserted) = self.cache.get(key_ref)?;
-        if inserted.elapsed() > RESOLUTION_CACHE_TTL {
-            self.cache.remove(key_ref);
-            return None;
-        }
-        if family.is_some_and(|family| !family.matches(*address)) {
-            return None;
-        }
-        Some(*address)
-    }
-
-    fn cache_insert(
-        &mut self,
-        destination: &NetLocation,
-        address: SocketAddr,
-        family: Option<SocketFamily>,
-    ) {
-        let Some(key) = Self::cache_key(destination, family) else {
-            return;
-        };
-        if self.cache.len() >= MAX_RESOLUTION_CACHE {
-            self.cache.clear();
-        }
-        self.cache.insert(key, (address, Instant::now()));
     }
 
     fn has_pending(&self, id: u16) -> bool {
@@ -457,7 +355,7 @@ impl ResolutionState {
         if frames.is_empty() {
             return Err(PendingRejectReason::InvalidInput);
         }
-        let Some(key) = Self::cache_key(&destination, family) else {
+        let Some(key) = Self::lookup_key(&destination, family) else {
             return Err(PendingRejectReason::InvalidInput);
         };
         // Reuse a lookup that is already in flight for the same semantics. The
@@ -560,7 +458,7 @@ async fn apply_resolution(
     resolutions: &mut ResolutionState,
     result: ResolutionResult,
 ) -> Result<bool, MuxError> {
-    let key = ResolutionState::cache_key(&result.destination, result.family);
+    let key = ResolutionState::lookup_key(&result.destination, result.family);
     // This lookup is no longer in flight. Drop the entry first so a frame
     // queued behind it can start a fresh lookup for the same semantics.
     if let Some(key) = &key {
@@ -572,12 +470,6 @@ async fn apply_resolution(
             "a stale resolution must not remove a newer in-flight lookup"
         );
         resolutions.inflight.remove(key);
-    }
-    // Cache the result before the waiters, even when all of them are
-    // superseded: the answer is still valid, and dropping it would make the
-    // replacement attachment start the same lookup again.
-    if let Ok(address) = result.result {
-        resolutions.cache_insert(&result.destination, address, result.family);
     }
     let waiters = match &key {
         Some(key) => resolutions.take_waiters(key, result.generation),
@@ -711,7 +603,7 @@ async fn process_pending_frames(
     while let Some(frame) = frames.pop_front() {
         let mut parsed = frame.frame.as_borrowed();
         if let Some((location, family)) = state.domain_resolution(&parsed) {
-            if let Some(cached) = resolutions.cache_get(location, family) {
+            if let Some(cached) = resolve_cached_destination(location, family) {
                 parsed.destination = Some(socket_addr_to_location(cached));
             } else {
                 let location = location.clone();
@@ -1204,7 +1096,7 @@ where
                     }
 
                     if let Some((destination, family)) = state.domain_resolution(&parsed) {
-                        if let Some(cached) = resolutions.cache_get(destination, family) {
+                        if let Some(cached) = resolve_cached_destination(destination, family) {
                             // Dispatch directly using the borrowed payload slice
                             // and resolved SocketAddr without cloning domain or
                             // payload into an owned frame.

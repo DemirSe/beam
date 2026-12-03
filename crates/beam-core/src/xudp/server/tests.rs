@@ -2362,7 +2362,7 @@ async fn coalesced_waiters_keep_their_arrival_order() {
             .start(1, destination.clone(), None, make_frames(&resolutions))
             .is_ok()
     );
-    let key = ResolutionState::cache_key(&destination, None).expect("domain key");
+    let key = ResolutionState::lookup_key(&destination, None).expect("domain key");
     let generation = resolutions.inflight[&key];
     let waiters = resolutions.take_waiters(&key, generation);
     let order: Vec<u16> = waiters.iter().map(|(id, _)| *id).collect();
@@ -2405,7 +2405,7 @@ async fn coalesced_waiters_keep_their_arrival_order() {
 async fn coalesced_waiters_apply_in_order_when_the_first_is_superseded() {
     let echo = spawn_ipv4_echo().await;
     let destination = NetLocation {
-        address: Address::Domain("slow-ok.test".to_owned()),
+        address: Address::Domain("slow-ok-cached.coalesced.test".to_owned()),
         port: echo.address.port(),
     };
     let (mut client, task) = start_mux(test_config());
@@ -2512,7 +2512,7 @@ async fn a_superseded_lookup_still_populates_the_cache() {
     let echo = spawn_ipv4_echo().await;
     let port = echo.address.port();
     let cached = NetLocation {
-        address: Address::Domain("slow-ok.test".to_owned()),
+        address: Address::Domain("slow-ok-cached.superseded.test".to_owned()),
         port,
     };
     let superseding = NetLocation {
@@ -2560,31 +2560,43 @@ async fn a_superseded_lookup_still_populates_the_cache() {
 
 #[tokio::test]
 async fn resolution_cache_is_keyed_by_the_lookup_family() {
-    let mut resolutions = ResolutionState::new(XudpSessionLimiter::default());
     let destination = NetLocation {
-        address: Address::Domain("localhost".to_owned()),
+        address: Address::Domain("family-cache-test.invalid".to_owned()),
         port: 9,
     };
     let v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
     let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, 9));
 
-    // A family-constrained lookup is a different request from the
-    // unconstrained one, which prefers IPv4 on a fresh lookup.
-    resolutions.cache_insert(&destination, v6, Some(SocketFamily::V6));
+    // A unified cache entry holding only IPv6 must answer V6 lookups and not
+    // return an IPv6 address for an IPv4-constrained lookup.
+    crate::dns::insert_cached_for_test(
+        "family-cache-test.invalid",
+        vec![std::net::IpAddr::V6(Ipv6Addr::LOCALHOST)],
+    );
     assert_eq!(
-        resolutions.cache_get(&destination, Some(SocketFamily::V6)),
+        super::resolve_cached_destination(&destination, Some(SocketFamily::V6)),
         Some(v6)
     );
-    assert_eq!(resolutions.cache_get(&destination, None), None);
     assert_eq!(
-        resolutions.cache_get(&destination, Some(SocketFamily::V4)),
+        super::resolve_cached_destination(&destination, Some(SocketFamily::V4)),
         None
     );
 
-    resolutions.cache_insert(&destination, v4, None);
-    assert_eq!(resolutions.cache_get(&destination, None), Some(v4));
+    // Once both families are cached, unconstrained prefers IPv4 while V6
+    // selects IPv6 from the same unified entry.
+    crate::dns::insert_cached_for_test(
+        "family-cache-test.invalid",
+        vec![
+            std::net::IpAddr::V6(Ipv6Addr::LOCALHOST),
+            std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
+        ],
+    );
     assert_eq!(
-        resolutions.cache_get(&destination, Some(SocketFamily::V6)),
+        super::resolve_cached_destination(&destination, None),
+        Some(v4)
+    );
+    assert_eq!(
+        super::resolve_cached_destination(&destination, Some(SocketFamily::V6)),
         Some(v6)
     );
 }
@@ -4540,7 +4552,7 @@ async fn retained_counters_separate_mux_teardown_replacement_and_expiry() {
 async fn cached_domain_dispatch_reuses_entry_without_repeating_lookup() {
     let echo = spawn_ipv4_echo().await;
     let destination = NetLocation {
-        address: Address::Domain("slow-ok.test".to_owned()),
+        address: Address::Domain("slow-ok-cached.dispatch.test".to_owned()),
         port: echo.address.port(),
     };
     let (mut client, task) = start_mux(test_config());
@@ -4567,8 +4579,9 @@ async fn cached_domain_dispatch_reuses_entry_without_repeating_lookup() {
     assert_eq!(warm_new.payload, b"warm-new");
     assert_eq!(test_resolve_calls(), after_cold);
 
-    // First Keep populates the family-constrained (`Some(V4)`) cache key,
-    // and the subsequent Keep hits that borrowed cache key directly.
+    // With the unified process-wide DNS cache storing all IPs for a hostname,
+    // family-constrained `Keep` (`Some(V4)`) also hits the same cached entry
+    // without triggering a second lookup.
     write_frame(&mut client, keep_spec(2, Some(&destination), b"keep-prime")).await;
     let keep_prime = read_frame(&mut client, &mut buffer)
         .await
@@ -4576,7 +4589,7 @@ async fn cached_domain_dispatch_reuses_entry_without_repeating_lookup() {
     assert_eq!(keep_prime.session_id, 2);
     assert_eq!(keep_prime.payload, b"keep-prime");
     let after_keep_prime = test_resolve_calls();
-    assert_eq!(after_keep_prime, after_cold + 1);
+    assert_eq!(after_keep_prime, after_cold);
 
     write_frame(&mut client, keep_spec(2, Some(&destination), b"warm-keep")).await;
     let warm_keep = read_frame(&mut client, &mut buffer)
