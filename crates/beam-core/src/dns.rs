@@ -679,7 +679,7 @@ pub(crate) async fn hold_all_permits_for_test() -> tokio::sync::OwnedSemaphorePe
 
 /// Inserts a positive entry directly into the unified DNS cache for isolated
 /// tests.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn insert_cached_for_test(host: &str, ips: Vec<IpAddr>) {
     let c = cache();
     let mut state = c.lock_state();

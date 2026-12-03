@@ -5,11 +5,15 @@
 //! `A` and `AAAA` records in parallel, falls back to TCP on truncation (`TC=1`),
 //! and returns actual DNS record TTLs so the unified cache can honor them.
 
+#[cfg(any(unix, test))]
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(unix)]
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant as StdInstant, SystemTime};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::{Instant as StdInstant, SystemTime};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
@@ -26,6 +30,7 @@ pub(crate) const MAX_RECORD_TTL: Duration = Duration::from_secs(300);
 pub(crate) const DEFAULT_RECORD_TTL: Duration = Duration::from_secs(30);
 
 const DNS_HEADER_LEN: usize = 12;
+#[cfg(any(unix, test))]
 const DNS_PORT: u16 = 53;
 const QTYPE_A: u16 = 1;
 const QTYPE_AAAA: u16 = 28;
@@ -45,11 +50,17 @@ const MAX_NAME_LEN: usize = 255;
 const MAX_LABEL_LEN: usize = 63;
 const MAX_NAME_JUMPS: usize = 16;
 const MAX_PARSED_RECORDS: usize = 64;
+#[cfg(any(unix, test))]
 const MAX_NAMESERVERS: usize = 4;
+#[cfg(any(unix, test))]
 const MAX_SEARCH_DOMAINS: usize = 6;
+#[cfg(any(unix, test))]
 const MAX_ATTEMPTS: usize = 3;
+#[cfg(unix)]
 const MAX_ETC_HOSTS_BYTES: usize = 256 * 1024;
+#[cfg(unix)]
 const MAX_RESOLV_CONF_BYTES: usize = 64 * 1024;
+#[cfg(unix)]
 const CONFIG_RELOAD_INTERVAL: Duration = Duration::from_secs(5);
 const DEFAULT_PER_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -83,6 +94,7 @@ impl Default for ResolvConfig {
 }
 
 /// Parses `/etc/resolv.conf` content into a bounded [`ResolvConfig`].
+#[cfg(any(unix, test))]
 pub(crate) fn parse_resolv_conf(contents: &str) -> ResolvConfig {
     let mut cfg = ResolvConfig::default();
     for raw_line in contents.lines() {
@@ -146,6 +158,7 @@ pub(crate) fn parse_resolv_conf(contents: &str) -> ResolvConfig {
 }
 
 /// Parses `/etc/hosts` content into a lowercase-hostname -> IP list map.
+#[cfg(any(unix, test))]
 pub(crate) fn parse_etc_hosts(contents: &str) -> HashMap<String, Vec<IpAddr>> {
     let mut map: HashMap<String, Vec<IpAddr>> = HashMap::new();
     for raw_line in contents.lines() {
@@ -178,6 +191,7 @@ pub(crate) fn parse_etc_hosts(contents: &str) -> HashMap<String, Vec<IpAddr>> {
     map
 }
 
+#[cfg(unix)]
 struct CachedFile<T> {
     value: T,
     mtime: Option<SystemTime>,
