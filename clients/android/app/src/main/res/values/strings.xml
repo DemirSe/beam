@@ -50,6 +50,7 @@
     <string name="profiles_add_invalid">This is not a valid vless:// link.</string>
     <string name="profiles_saved">Profile saved.</string>
     <string name="profiles_save_failed">Could not save the profile.</string>
+    <string name="profiles_paste_empty">No vless:// link found in clipboard.</string>
     <string name="profiles_rename_title">Rename profile</string>
     <string name="profiles_rename_hint">Profile name</string>
     <string name="profiles_rename_invalid">Enter a profile name.</string>
@@ -105,6 +106,7 @@
     <string name="action_cancel">Cancel</string>
     <string name="action_save">Save</string>
     <string name="action_delete">Delete</string>
+    <string name="action_paste">Paste</string>
 
     <!-- Errors and tile -->
     <string name="vpn_consent_denied">VPN permission is required to connect.</string>

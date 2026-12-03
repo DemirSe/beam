@@ -44,8 +44,8 @@ class BeamTileService : TileService() {
     /** One thread, so tile actions keep their click order. */
     private val worker: ExecutorService = Executors.newSingleThreadExecutor()
 
-    /** Last state known to the UI; only [updateTile] writes it. */
-    private var lastState: Int = VpnState.DISCONNECTED
+    /** Last state known to the UI; only [updateTile] writes it, worker reads as fallback. */
+    @Volatile private var lastState: Int = VpnState.DISCONNECTED
     private var pendingToggle: Boolean = false
     private var lastRenderedTileState: Int? = null
     private var lastRenderedDescription: String? = null
@@ -192,7 +192,9 @@ class BeamTileService : TileService() {
     }
 
     override fun onClick() {
-        val connected = isActive(lastState)
+        val snapshotState = lastState
+        if (!tileCanToggle(snapshotState)) return
+        val connected = isActive(snapshotState)
         val current = service
         if (current == null && !connected && !cachedHasProfile && !isBound) {
             // Fast path when no profile exists: avoid spawning :vpn just to open the app.
@@ -224,7 +226,7 @@ class BeamTileService : TileService() {
         }
 
         // Optimistic: the panel must react before the binder round trip ends.
-        val previousState = lastState
+        val previousState = snapshotState
         updateTile(
             if (connected) VpnState.DISCONNECTING else VpnState.CONNECTING,
             hasProfile = cachedHasProfile,
@@ -250,6 +252,10 @@ class BeamTileService : TileService() {
 
     private fun performToggle(bound: IBeamVpnService) {
         val state = runCatching { bound.getState() }.getOrDefault(lastState)
+        if (!tileCanToggle(state)) {
+            mainHandler.post { if (isListening) updateTile(state, hasProfile = cachedHasProfile) }
+            return
+        }
         val connected = isActive(state)
         val profileId = activeProfileId()
         cachedHasProfile = profileId != null

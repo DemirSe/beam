@@ -34,6 +34,17 @@ object VpnServiceDecisions {
         currentGeneration == teardownGeneration
 
     /**
+     * A network-switch or Doze reset applies only while both the service and
+     * the live engine still belong to [expectedGeneration].
+     */
+    fun mayNotifyNetworkChange(
+        currentGeneration: Long,
+        activeEngineGeneration: Long?,
+        expectedGeneration: Long,
+    ): Boolean = currentGeneration == expectedGeneration &&
+        activeEngineGeneration == expectedGeneration
+
+    /**
      * A detached engine/TUN may be queued for release only while the cleanup
      * queue has room. A saturated queue keeps the live tunnel instead of
      * pinning more engines and TUN descriptors.

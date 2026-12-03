@@ -186,16 +186,30 @@ class ProfilesFragment : Fragment() {
                 }
                 positiveButton.isEnabled = false
                 viewLifecycleOwner.lifecycleScope.launch {
-                    val saved = withContext(Dispatchers.IO) {
-                        runCatching { store.saveProfile(profile.copy(name = newName)) }.isSuccess
+                    val renamed = withContext(Dispatchers.IO) {
+                        try {
+                            store.renameProfile(profile.id, newName)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            null
+                        }
                     }
-                    if (saved) {
-                        dialog.dismiss()
-                        reload()
-                        toast(R.string.profiles_renamed)
-                    } else {
-                        positiveButton.isEnabled = true
-                        toast(R.string.profiles_save_failed)
+                    when (renamed) {
+                        true -> {
+                            dialog.dismiss()
+                            reload()
+                            toast(R.string.profiles_renamed)
+                        }
+                        // Profile was deleted while the dialog was open: do not resurrect it.
+                        false -> {
+                            dialog.dismiss()
+                            reload()
+                        }
+                        null -> {
+                            positiveButton.isEnabled = true
+                            toast(R.string.profiles_save_failed)
+                        }
                     }
                 }
             }
@@ -256,13 +270,30 @@ class ProfilesFragment : Fragment() {
         val layout = content.findViewById<TextInputLayout>(R.id.dialogLinkLayout)
         input.doAfterTextChanged { layout.error = null }
 
+        val appContext = requireContext().applicationContext
         val dialog = MaterialAlertDialogBuilder(requireContext())
             .setTitle(R.string.profiles_add_title)
             .setView(content)
+            .setNeutralButton(R.string.action_paste, null)
             .setNegativeButton(R.string.action_cancel, null)
             .setPositiveButton(R.string.action_save, null)
             .create()
         dialog.setOnShowListener {
+            val pasteButton = dialog.getButton(DialogInterface.BUTTON_NEUTRAL)
+            pasteButton.setOnClickListener {
+                // Read clipboard only on explicit user intent (never on dialog open)
+                // and off the UI thread so system-service IPC never stalls the dialog.
+                viewLifecycleOwner.lifecycleScope.launch {
+                    val link = withContext(Dispatchers.IO) { clipVlessLink(appContext) }
+                    if (!dialog.isShowing) return@launch
+                    if (link != null) {
+                        input.setText(link)
+                        input.setSelection(input.text?.length ?: 0)
+                    } else {
+                        toast(R.string.profiles_paste_empty)
+                    }
+                }
+            }
             val positiveButton = dialog.getButton(DialogInterface.BUTTON_POSITIVE)
             positiveButton.setOnClickListener {
                 positiveButton.isEnabled = false
@@ -285,14 +316,6 @@ class ProfilesFragment : Fragment() {
         activeDialog = dialog
         dialog.setOnDismissListener { if (activeDialog === dialog) activeDialog = null }
         dialog.show()
-        // A clipboard read can block on the system service, so never do it on the UI thread.
-        val appContext = requireContext().applicationContext
-        viewLifecycleOwner.lifecycleScope.launch {
-            val link = withContext(Dispatchers.IO) { clipVlessLink(appContext) }
-            if (link != null && dialog.isShowing && input.text.isNullOrEmpty()) {
-                input.setText(link)
-            }
-        }
     }
 
     /** Stores [raw]; [onResult] reports the outcome and nothing is saved when invalid. */
@@ -368,13 +391,13 @@ class ProfilesFragment : Fragment() {
         LinkInfo(fragment?.let { android.net.Uri.decode(it) } ?: host, host, port)
     }.getOrNull()
 
-    private fun clipVlessLink(context: Context): String? {
-        val manager = context.getSystemService(ClipboardManager::class.java) ?: return null
-        val clip = manager.primaryClip ?: return null
-        if (clip.itemCount == 0) return null
+    private fun clipVlessLink(context: Context): String? = runCatching {
+        val manager = context.getSystemService(ClipboardManager::class.java) ?: return@runCatching null
+        val clip = manager.primaryClip ?: return@runCatching null
+        if (clip.itemCount == 0) return@runCatching null
         val text = clip.getItemAt(0).coerceToText(context).toString().trim()
-        return text.takeIf { it.startsWith("vless://", ignoreCase = true) && it.length <= MAX_LINK_LENGTH }
-    }
+        text.takeIf { it.startsWith("vless://", ignoreCase = true) && it.length <= MAX_LINK_LENGTH }
+    }.getOrNull()
 
     private fun toast(resId: Int) {
         context?.let { Toast.makeText(it, resId, Toast.LENGTH_SHORT).show() }

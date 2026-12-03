@@ -23,3 +23,9 @@ fun tileDescription(
     }
     return statusText
 }
+
+/**
+ * A tile tap is ignored while teardown is in progress so it cannot race a
+ * `disconnect()` into an immediate `connect()` mid-shutdown.
+ */
+fun tileCanToggle(state: Int): Boolean = state != VpnState.DISCONNECTING

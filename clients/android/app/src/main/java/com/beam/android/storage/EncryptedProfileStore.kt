@@ -41,6 +41,20 @@ class EncryptedProfileStore(context: Context) {
         writeAll(all, activeIdOf(payload))
     }
 
+    /**
+     * Renames the profile with [id] in place without reordering the list or
+     * resurrecting a profile that was deleted concurrently. Returns false when
+     * no matching profile exists.
+     */
+    @Synchronized
+    fun renameProfile(id: String, newName: String): Boolean = withFileLock(lockFile) {
+        val payload = readPayload()
+        val updated = renameProfileInList(readAll(payload), id, newName)
+            ?: return@withFileLock false
+        writeAll(updated, activeIdOf(payload))
+        true
+    }
+
     @Synchronized
     fun saveProfileAndActivateIfNone(profile: VlessProfile) = withFileLock(lockFile) {
         val payload = readPayload()
@@ -187,6 +201,16 @@ class EncryptedProfileStore(context: Context) {
             existingIds: Set<String>,
         ): String = currentActiveId?.takeIf { it.isNotBlank() && it in existingIds }
             ?: savedProfileId
+
+        fun renameProfileInList(
+            profiles: List<VlessProfile>,
+            id: String,
+            newName: String,
+        ): List<VlessProfile>? {
+            val index = profiles.indexOfFirst { it.id == id }
+            if (index < 0) return null
+            return profiles.mapIndexed { i, p -> if (i == index) p.copy(name = newName) else p }
+        }
 
         fun parseProfiles(payload: JSONObject?): List<VlessProfile> {
             if (payload == null) return emptyList()

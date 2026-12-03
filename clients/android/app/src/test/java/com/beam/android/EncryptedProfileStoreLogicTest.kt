@@ -10,6 +10,7 @@ import org.json.JSONException
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -90,5 +91,27 @@ class EncryptedProfileStoreLogicTest {
             "p2",
             EncryptedProfileStore.resolveActiveIdAfterSave("deleted", "p2", setOf("p2")),
         )
+    }
+
+    @Test
+    fun `renameProfileInList updates name in place without reordering`() {
+        val profiles = listOf(
+            VlessProfile("p1", "First", "vless://u@1.1.1.1:443", "1.1.1.1", 443, 1L),
+            VlessProfile("p2", "Second", "vless://u@2.2.2.2:443", "2.2.2.2", 443, 2L),
+            VlessProfile("p3", "Third", "vless://u@3.3.3.3:443", "3.3.3.3", 443, 3L),
+        )
+        val updated = EncryptedProfileStore.renameProfileInList(profiles, "p1", "Renamed")
+        assertEquals(listOf("p1", "p2", "p3"), updated?.map { it.id })
+        assertEquals("Renamed", updated?.get(0)?.name)
+        assertEquals("Second", updated?.get(1)?.name)
+        assertEquals("Third", updated?.get(2)?.name)
+    }
+
+    @Test
+    fun `renameProfileInList returns null when profile was already deleted`() {
+        val profiles = listOf(
+            VlessProfile("p2", "Second", "vless://u@2.2.2.2:443", "2.2.2.2", 443, 2L),
+        )
+        assertNull(EncryptedProfileStore.renameProfileInList(profiles, "p1", "Ghost"))
     }
 }

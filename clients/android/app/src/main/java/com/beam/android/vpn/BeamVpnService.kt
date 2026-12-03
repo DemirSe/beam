@@ -667,7 +667,7 @@ class BeamVpnService : VpnService() {
                                             .onFailure {
                                                 Log.w(TAG, "setUnderlyingNetworks(null) failed", it)
                                             }
-                                        notifyNativeNetworkChange(serverIp = null)
+                                        notifyNativeNetworkChange(myGen)
                                     }
                                 }
                             }
@@ -783,9 +783,10 @@ class BeamVpnService : VpnService() {
      * engine's flows once. A fresh instance per connect keeps an old release
      * from unregistering the newer registration.
      */
-    private fun newIdleExitReceiver(): BroadcastReceiver = object : BroadcastReceiver() {
+    private fun newIdleExitReceiver(expectedGen: Long): BroadcastReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action != PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED) return
+            if (connectGeneration.get() != expectedGen) return
             val power = getSystemService(PowerManager::class.java) ?: return
             if (power.isDeviceIdleMode) return
             val nowOffset = currentSleepOffset()
@@ -793,12 +794,12 @@ class BeamVpnService : VpnService() {
             lastSleepOffsetMs = nowOffset
             if (sleepDelta < DOZE_RECOVERY_MIN_SLEEP_MS && state != VpnState.DEGRADED) return
             // Native call with its own locks: never run it on the main thread.
-            serviceScope.launch { notifyNativeNetworkChange(null) }
+            serviceScope.launch { notifyNativeNetworkChange(expectedGen) }
         }
     }
 
     private fun registerIdleExitReceiver(expectedGen: Long) {
-        val receiver = newIdleExitReceiver()
+        val receiver = newIdleExitReceiver(expectedGen)
         lastSleepOffsetMs = currentSleepOffset()
         val registered = runCatching {
             ContextCompat.registerReceiver(
@@ -838,7 +839,7 @@ class BeamVpnService : VpnService() {
             .onFailure { Log.w(TAG, "setUnderlyingNetworks failed", it) }
         // Reset stale TCP flows from the old network now instead of leaving them
         // stalled until DNS resolves; server_ip is refreshed below when it changed.
-        notifyNativeNetworkChange(null)
+        notifyNativeNetworkChange(expectedGen)
         val host = activeServerHost
         if (host == null || SettingsValidator.isIpLiteral(host)) return
         val firstIp = withTimeoutOrNull(RESOLVE_TIMEOUT_MS) {
@@ -848,7 +849,7 @@ class BeamVpnService : VpnService() {
             return
         }
         if (firstIp != null) {
-            applyResolvedServerIp(firstIp)
+            applyResolvedServerIp(expectedGen, expectedSwitchGen, firstIp)
             return
         }
         for (backoffMs in NETWORK_SWITCH_RESOLVE_BACKOFF_MS) {
@@ -867,17 +868,36 @@ class BeamVpnService : VpnService() {
                 return
             }
             if (retriedIp != null) {
-                applyResolvedServerIp(retriedIp)
+                applyResolvedServerIp(expectedGen, expectedSwitchGen, retriedIp)
                 return
             }
         }
     }
 
-    /** Pokes the engine with a new server address only when it actually changed. */
-    private fun applyResolvedServerIp(serverIp: String) {
-        if (serverIp == activeServerIp) return
-        notifyNativeNetworkChange(serverIp)
-        activeServerIp = serverIp
+    /** Pokes the engine with a new server address only when it changed for this generation. */
+    private fun applyResolvedServerIp(
+        expectedGen: Long,
+        expectedSwitchGen: Long,
+        serverIp: String,
+    ) {
+        val handle = synchronized(stateLock) {
+            if (!VpnServiceDecisions.mayNotifyNetworkChange(
+                    connectGeneration.get(),
+                    activeEngine?.generation,
+                    expectedGen,
+                ) || networkSwitchGeneration.get() != expectedSwitchGen
+            ) {
+                return
+            }
+            if (serverIp == activeServerIp) return
+            activeServerIp = serverIp
+            activeEngine?.handle ?: return
+        }
+        try {
+            BeamNativeBridge.nativeNotifyNetworkChangeWithServerIp(handle, serverIp)
+        } catch (t: Throwable) {
+            Log.w(TAG, "nativeNotifyNetworkChange failed", t)
+        }
     }
 
     private data class ReleasedResources(
@@ -1165,10 +1185,20 @@ class BeamVpnService : VpnService() {
         }
     }
 
-    private fun notifyNativeNetworkChange(serverIp: String? = null) {
-        val active = activeEngine ?: return
+    private fun notifyNativeNetworkChange(expectedGen: Long) {
+        val handle = synchronized(stateLock) {
+            if (!VpnServiceDecisions.mayNotifyNetworkChange(
+                    connectGeneration.get(),
+                    activeEngine?.generation,
+                    expectedGen,
+                )
+            ) {
+                return
+            }
+            activeEngine?.handle ?: return
+        }
         try {
-            BeamNativeBridge.nativeNotifyNetworkChangeWithServerIp(active.handle, serverIp)
+            BeamNativeBridge.nativeNotifyNetworkChangeWithServerIp(handle, null)
         } catch (t: Throwable) {
             Log.w(TAG, "nativeNotifyNetworkChange failed", t)
         }

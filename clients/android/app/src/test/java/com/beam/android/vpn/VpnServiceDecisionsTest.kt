@@ -46,6 +46,17 @@ class VpnServiceDecisionsTest {
     }
 
     @Test
+    fun `network change applies only when both service and active engine match expected generation`() {
+        assertTrue(VpnServiceDecisions.mayNotifyNetworkChange(7L, 7L, 7L))
+        // A newer connect() superseded the callback's generation.
+        assertFalse(VpnServiceDecisions.mayNotifyNetworkChange(8L, 8L, 7L))
+        // Engine has not been adopted yet or was detached.
+        assertFalse(VpnServiceDecisions.mayNotifyNetworkChange(7L, null, 7L))
+        // Active engine belongs to a different generation.
+        assertFalse(VpnServiceDecisions.mayNotifyNetworkChange(7L, 6L, 7L))
+    }
+
+    @Test
     fun `the retry budget counts attempts and then stops`() {
         val budget = VpnServiceDecisions.EngineRetryBudget(backoffMs, resetAfterMs)
         assertEquals(2_000L, budget.nextDelayMs())

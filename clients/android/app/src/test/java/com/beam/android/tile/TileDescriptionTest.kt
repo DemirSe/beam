@@ -2,6 +2,8 @@ package com.beam.android.tile
 
 import com.beam.android.vpn.VpnState
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TileDescriptionTest {
@@ -54,5 +56,14 @@ class TileDescriptionTest {
             "a".repeat(120),
             tileDescription(disconnected, "Disconnected", "a".repeat(500), null),
         )
+    }
+
+    @Test
+    fun `tile tap is ignored while disconnecting and allowed in other states`() {
+        assertFalse(tileCanToggle(VpnState.DISCONNECTING))
+        assertTrue(tileCanToggle(VpnState.DISCONNECTED))
+        assertTrue(tileCanToggle(VpnState.CONNECTING))
+        assertTrue(tileCanToggle(VpnState.CONNECTED))
+        assertTrue(tileCanToggle(VpnState.DEGRADED))
     }
 }
