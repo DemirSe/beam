@@ -2590,3 +2590,43 @@ async fn destination_socket_sets_nodelay_keepcnt_and_user_timeout() {
         "TCP_USER_TIMEOUT must allow multiple keepalive probes before aborting an idle socket"
     );
 }
+
+#[tokio::test]
+async fn connection_future_size_stays_bounded() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let connect = tokio::net::TcpStream::connect(addr);
+    let (stream, _peer) = tokio::try_join!(connect, listener.accept()).expect("pair");
+    let config = Arc::new(
+        TlsServerConfig::new(
+            [1u8; 32],
+            vec!["0102030405060708".to_owned()],
+            vec!["example.com".to_owned()],
+            [0, 0, 0],
+            [0, 0, 0],
+            None,
+            NetLocation {
+                address: Address::Ipv4(Ipv4Addr::LOCALHOST),
+                port: 443,
+            },
+            Duration::from_secs(10),
+            16_384,
+            [2u8; 16],
+        )
+        .expect("valid config"),
+    );
+
+    let fut = handle_connection_admitted(stream, config, None);
+    let size = std::mem::size_of_val(&fut);
+    // Before #278, inline [0u8; 16645] relay buffers and unboxed TlsStream
+    // bloated handle_connection_admitted to ~35-40+ KiB per spawned task.
+    // Even in debug builds (unoptimized generator layout), it must stay well
+    // below 12 KiB.
+    assert!(
+        size <= 12 * 1024,
+        "handle_connection_admitted future grew to {size} bytes (expected <= 12288)"
+    );
+    drop(fut);
+}

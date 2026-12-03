@@ -173,7 +173,36 @@ where
         self.read_handoff_tx.subscribe()
     }
 
-    fn publish_write_direct(&self) {
+    fn release_read_buffers(&mut self) {
+        if self.read_buf.capacity() > 0 {
+            self.read_buf = Vec::new();
+            self.read_buf_offset = 0;
+        }
+        if self.read_out.capacity() > 0 {
+            self.read_out = Vec::new();
+            self.read_out_offset = 0;
+        }
+        if self.direct_plaintext.capacity() > 0 {
+            self.direct_plaintext = Vec::new();
+            self.direct_plaintext_offset = 0;
+        }
+    }
+
+    fn release_write_buffers(&mut self) {
+        if self.write_queue.capacity() > 0 {
+            self.write_queue = Vec::new();
+            self.write_queue_offset = 0;
+        }
+        if self.write_carry.capacity() > 0 {
+            self.write_carry = Vec::new();
+        }
+        self.write_plan = VisionWritePlan::default();
+    }
+
+    fn publish_write_direct(&mut self) {
+        if self.write_is_raw() && self.write_queue.is_empty() && self.write_carry.is_empty() {
+            self.release_write_buffers();
+        }
         self.write_direct_tx.send_replace(self.write_is_raw());
     }
 
@@ -461,8 +490,10 @@ where
                 }
                 if this.read_is_raw() {
                     // All ordered plaintext before the raw socket is drained.
-                    // Publish before polling the socket so the async relay can
-                    // stop without consuming the first raw bytes.
+                    // Release Vision read-side framing buffers and publish
+                    // before polling the socket so the async relay can stop
+                    // without consuming the first raw bytes.
+                    this.release_read_buffers();
                     this.read_handoff_tx.send_replace(true);
                 }
                 return Pin::new(&mut this.inner).poll_read(cx, buf);

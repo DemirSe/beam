@@ -97,10 +97,9 @@ pub trait RawTlsHandoff: AsyncRead + AsyncWrite + Unpin {
     fn enable_bulk_reads(&mut self) {}
 }
 
-/// TLS stream that reads one record at a time from the socket by default, and
-/// can switch to buffered bulk reads when Vision Direct handoff is impossible.
-pub struct TlsStream {
-    socket: TcpStream,
+/// Heap-boxed TLS session and framing state held by [`TlsStream`] until both
+/// directions switch to raw passthrough and all buffered TLS bytes drain.
+struct TlsState {
     conn: Connection,
     record: RecordRead,
     pending: Vec<u8>,
@@ -110,429 +109,39 @@ pub struct TlsStream {
     outgoing: Vec<u8>,
     outgoing_offset: usize,
     pending_write: Option<usize>,
-    read_raw: bool,
-    write_raw: bool,
-    bulk_reads: bool,
-    /// rustls reported a clean `close_notify`.
-    closed: bool,
 }
 
-impl TlsStream {
-    /// Drives a server handshake, seeding rustls with an already-read
-    /// ClientHello record.
-    ///
-    /// The caller is responsible for bounding this future with a timeout.
-    pub async fn accept(
-        socket: TcpStream,
-        conn: ServerConnection,
-        client_hello: Vec<u8>,
-    ) -> Result<Self, TlsStreamError> {
-        if client_hello.len() > MAX_PENDING_CIPHERTEXT {
-            return Err(TlsStreamError::RecordTooLarge {
-                length: client_hello.len(),
-                max: MAX_PENDING_CIPHERTEXT,
-            });
-        }
-        let mut stream = Self {
-            socket,
-            conn: Connection::Server(conn),
+impl TlsState {
+    fn new(conn: Connection, pending: Vec<u8>) -> Self {
+        Self {
+            conn,
             record: RecordRead::default(),
-            pending: client_hello,
+            pending,
             pending_offset: 0,
             plaintext: Vec::new(),
             plaintext_offset: 0,
             outgoing: Vec::new(),
             outgoing_offset: 0,
             pending_write: None,
-            read_raw: false,
-            write_raw: false,
-            bulk_reads: false,
-            closed: false,
-        };
-        poll_fn(|cx| stream.poll_handshake(cx)).await?;
-        Ok(stream)
-    }
-
-    /// Drives a client TLS handshake over `socket`.
-    ///
-    /// The caller is responsible for bounding this future with a timeout.
-    pub async fn connect(
-        socket: TcpStream,
-        conn: ClientConnection,
-    ) -> Result<Self, TlsStreamError> {
-        let mut stream = Self {
-            socket,
-            conn: Connection::Client(conn),
-            record: RecordRead::default(),
-            pending: Vec::new(),
-            pending_offset: 0,
-            plaintext: Vec::new(),
-            plaintext_offset: 0,
-            outgoing: Vec::new(),
-            outgoing_offset: 0,
-            pending_write: None,
-            read_raw: false,
-            write_raw: false,
-            bulk_reads: false,
-            closed: false,
-        };
-        poll_fn(|cx| stream.poll_handshake(cx)).await?;
-        Ok(stream)
-    }
-
-    /// Switches reads from strict one-record-at-a-time mode to buffered bulk
-    /// reads (`32 KiB` per `read(2)`).
-    ///
-    /// Call only when Vision Direct handoff is impossible (for example, XUDP,
-    /// legacy UDP, non-Vision TCP, or after Vision `Command::End`), because
-    /// bulk reads may pull multiple TLS records in a single socket read.
-    pub fn enable_bulk_reads(&mut self) {
-        if self.read_raw || self.bulk_reads {
-            return;
-        }
-        self.bulk_reads = true;
-        if self.record.body.len() < BULK_READ_LEN {
-            self.record.body.resize(BULK_READ_LEN, 0);
         }
     }
 
-    /// Returns `true` when buffered bulk-read mode is active.
-    pub const fn bulk_reads_enabled(&self) -> bool {
-        self.bulk_reads
+    fn is_releasable(&self) -> bool {
+        self.pending_offset >= self.pending.len()
+            && self.plaintext_offset >= self.plaintext.len()
+            && self.outgoing_offset >= self.outgoing.len()
+            && self.pending_write.is_none()
+            && !self.record.is_partial()
+            && !self.record.filled()
+            && !self.conn.wants_write()
     }
 
-    /// Returns `true` after the read direction switched to raw.
-    pub const fn read_is_raw(&self) -> bool {
-        self.read_raw
-    }
-
-    /// Returns `true` after the write direction switched to raw.
-    pub const fn write_is_raw(&self) -> bool {
-        self.write_raw
-    }
-
-    /// Switches the read path to the raw socket.
-    ///
-    /// The caller must drain plaintext first. Reading raw with pending
-    /// ciphertext or a partial record returns an error.
-    pub fn switch_read_to_raw(&mut self) {
-        self.read_raw = true;
-    }
-
-    /// Switches the write path to the raw socket after queued TLS bytes flush.
-    pub fn switch_write_to_raw(&mut self) {
-        self.write_raw = true;
-    }
-
-    /// Takes buffered decrypted plaintext, preserving order.
-    ///
-    /// `drain_plaintext` first moves any bytes still held inside rustls into
-    /// the local buffer. A Direct handoff must not leave plaintext behind:
-    /// after `switch_read_to_raw` the relay reads the socket directly.
-    pub fn take_plaintext(&mut self) -> Result<Vec<u8>, TlsStreamError> {
-        self.drain_plaintext()?;
-        if self.plaintext_offset == 0 {
-            return Ok(std::mem::take(&mut self.plaintext));
-        }
-        self.plaintext.drain(..self.plaintext_offset);
-        self.plaintext_offset = 0;
-        Ok(std::mem::take(&mut self.plaintext))
-    }
-
-    fn poll_handshake(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), TlsStreamError>> {
-        loop {
-            if self.pending_offset < self.pending.len() {
-                let consumed = self
-                    .conn
-                    .read_tls(&mut &self.pending[self.pending_offset..])?;
-                if consumed == 0 {
-                    return Poll::Ready(Err(TlsStreamError::NoProgress));
-                }
-                self.pending_offset += consumed;
-                if self.pending_offset == self.pending.len() {
-                    self.pending.clear();
-                    self.pending_offset = 0;
-                }
-                self.conn.process_new_packets()?;
-                self.drain_plaintext()?;
-                if self.pending_offset < self.pending.len() {
-                    continue;
-                }
-            }
-
-            if self.conn.wants_write() {
-                match self.poll_drain_outgoing(cx) {
-                    Poll::Ready(Ok(())) => {}
-                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                    Poll::Pending => return Poll::Pending,
-                }
-            }
-            match self.flush_outgoing(cx) {
-                Poll::Ready(Ok(())) => {}
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(TlsStreamError::Io(error))),
-                Poll::Pending => return Poll::Pending,
-            }
-
-            if !self.conn.is_handshaking() {
-                return Poll::Ready(Ok(()));
-            }
-
-            if self.record.filled() {
-                let consumed = self.conn.read_tls(&mut self.record.feed())?;
-                if consumed == 0 {
-                    return Poll::Ready(Err(TlsStreamError::NoProgress));
-                }
-                self.record.advance(consumed);
-                if self.record.complete() {
-                    self.record.reset();
-                    self.conn.process_new_packets()?;
-                    self.drain_plaintext()?;
-                }
-                continue;
-            }
-
-            match self.record.poll(&mut self.socket, cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(TlsStreamError::Io(error))),
-                Poll::Ready(Ok(None)) => {
-                    return Poll::Ready(Err(TlsStreamError::Io(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "TLS peer closed during the handshake",
-                    ))));
-                }
-                Poll::Ready(Ok(Some(_))) => {}
-            }
-        }
-    }
-
-    fn poll_read_inner(
-        &mut self,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<Result<(), TlsStreamError>> {
-        if buf.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
-        loop {
-            if self.plaintext_offset < self.plaintext.len() {
-                let remaining = &self.plaintext[self.plaintext_offset..];
-                let count = remaining.len().min(buf.remaining());
-                buf.put_slice(&remaining[..count]);
-                self.plaintext_offset += count;
-                if self.plaintext_offset == self.plaintext.len() {
-                    self.plaintext.clear();
-                    self.plaintext_offset = 0;
-                }
-                return Poll::Ready(Ok(()));
-            }
-            self.plaintext.clear();
-            self.plaintext_offset = 0;
-
-            if self.outgoing_offset < self.outgoing.len() || self.conn.wants_write() {
-                match self.poll_drain_outgoing(cx) {
-                    Poll::Ready(Ok(())) => {}
-                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                    Poll::Pending => return Poll::Pending,
-                }
-            }
-
-            // A client close_notify is a clean half-close even when its TCP
-            // socket stays open. Once rustls reports it, stop reading the
-            // socket so the relay can half-close the destination promptly.
-            if self.closed {
-                return Poll::Ready(Ok(()));
-            }
-
-            if self.read_raw {
-                if self.bulk_reads
-                    || self.record.is_partial()
-                    || self.pending_offset < self.pending.len()
-                {
-                    return Poll::Ready(Err(TlsStreamError::PartialRecord));
-                }
-                return Pin::new(&mut self.socket)
-                    .poll_read(cx, buf)
-                    .map_err(TlsStreamError::Io);
-            }
-
-            // Always drain rustls's decrypted plaintext buffer before feeding
-            // more ciphertext into `read_tls`, so small caller buffers (such as
-            // XUDP 2-byte prefixes) never fill rustls's 16 KiB received
-            // plaintext limit across buffered bulk reads.
-            if self.drain_plaintext_into(buf)? {
-                return Poll::Ready(Ok(()));
-            }
-            if self.closed {
-                return Poll::Ready(Ok(()));
-            }
-
-            while self.pending_offset < self.pending.len() {
-                let consumed = self
-                    .conn
-                    .read_tls(&mut &self.pending[self.pending_offset..])?;
-                if consumed == 0 {
-                    return Poll::Ready(Err(TlsStreamError::NoProgress));
-                }
-                self.pending_offset += consumed;
-                if self.pending_offset == self.pending.len() {
-                    self.pending.clear();
-                    self.pending_offset = 0;
-                }
-                let io_state = self.conn.process_new_packets()?;
-                if io_state.peer_has_closed() {
-                    self.pending.clear();
-                    self.pending_offset = 0;
-                    self.record.reset();
-                }
-                if self.drain_plaintext_into(buf)? {
-                    return Poll::Ready(Ok(()));
-                }
-                if self.closed {
-                    return Poll::Ready(Ok(()));
-                }
-            }
-            if self.record.filled() {
-                let consumed = self.conn.read_tls(&mut self.record.feed())?;
-                if consumed == 0 {
-                    return Poll::Ready(Err(TlsStreamError::NoProgress));
-                }
-                self.record.advance(consumed);
-                if self.record.complete() {
-                    self.record.reset();
-                }
-                let io_state = self.conn.process_new_packets()?;
-                if io_state.peer_has_closed() {
-                    // Discard any unread bytes coalesced after `close_notify`
-                    // (RFC 8446 §6.1) so the next poll does not call `read_tls`
-                    // and observe `Ok(0)` as a false `NoProgress`.
-                    self.record.reset();
-                    self.pending.clear();
-                    self.pending_offset = 0;
-                }
-                if self.drain_plaintext_into(buf)? {
-                    return Poll::Ready(Ok(()));
-                }
-                if self.closed {
-                    return Poll::Ready(Ok(()));
-                }
-                continue;
-            }
-            if self.plaintext_offset < self.plaintext.len() {
-                continue;
-            }
-            if self.closed {
-                return Poll::Ready(Ok(()));
-            }
-            let read_result = if self.bulk_reads && !self.record.is_partial() {
-                self.record.poll_bulk(&mut self.socket, cx)
-            } else {
-                self.record.poll(&mut self.socket, cx)
-            };
-            match read_result {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(TlsStreamError::Io(error))),
-                Poll::Ready(Ok(None)) => {
-                    // Let rustls classify the TCP EOF. A close_notify that
-                    // arrived earlier yields a clean EOF; a bare FIN yields
-                    // UnexpectedEof instead of being reported as a clean
-                    // application close.
-                    self.conn.read_tls(&mut &[][..])?;
-                    self.conn.process_new_packets()?;
-                    if self.drain_plaintext_into(buf)? {
-                        return Poll::Ready(Ok(()));
-                    }
-                    return Poll::Ready(Ok(()));
-                }
-                Poll::Ready(Ok(Some(_))) => {}
-            }
-        }
-    }
-
-    fn poll_write_inner(
-        &mut self,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<Result<usize, TlsStreamError>> {
-        if let Some(accepted) = self.pending_write {
-            return match self.poll_drain_outgoing(cx) {
-                Poll::Ready(Ok(())) => {
-                    self.pending_write = None;
-                    Poll::Ready(Ok(accepted))
-                }
-                Poll::Ready(Err(error)) => {
-                    self.pending_write = None;
-                    Poll::Ready(Err(error))
-                }
-                Poll::Pending => Poll::Pending,
-            };
-        }
-
-        match self.poll_drain_outgoing(cx) {
-            Poll::Ready(Ok(())) => {}
-            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-            Poll::Pending => return Poll::Pending,
-        }
-
-        if self.write_raw {
-            return Pin::new(&mut self.socket)
-                .poll_write(cx, buf)
-                .map_err(TlsStreamError::Io);
-        }
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-
-        let written = match self.conn.writer().write(buf) {
-            Ok(written) => written,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Poll::Pending,
-            Err(error) => return Poll::Ready(Err(TlsStreamError::Io(error))),
-        };
-        if written == 0 {
-            return Poll::Ready(Err(TlsStreamError::NoProgress));
-        }
-
-        match self.poll_drain_outgoing(cx) {
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(written)),
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-            Poll::Pending => {
-                self.pending_write = Some(written);
-                Poll::Pending
-            }
-        }
-    }
-
-    fn poll_flush_inner(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), TlsStreamError>> {
-        match self.poll_drain_outgoing(cx) {
-            Poll::Ready(Ok(())) => {}
-            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-            Poll::Pending => return Poll::Pending,
-        }
-        Pin::new(&mut self.socket)
-            .poll_flush(cx)
-            .map_err(TlsStreamError::Io)
-    }
-
-    fn poll_shutdown_inner(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), TlsStreamError>> {
-        if !self.write_raw {
-            self.conn.send_close_notify();
-        }
-        match self.poll_drain_outgoing(cx) {
-            Poll::Ready(Ok(())) => {}
-            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-            Poll::Pending => return Poll::Pending,
-        }
-        self.pending_write = None;
-        Pin::new(&mut self.socket)
-            .poll_shutdown(cx)
-            .map_err(TlsStreamError::Io)
-    }
-
-    fn drain_plaintext(&mut self) -> Result<(), TlsStreamError> {
+    fn drain_plaintext(&mut self, closed: &mut bool) -> Result<(), TlsStreamError> {
         let mut buffer = [0u8; READ_CHUNK];
         loop {
             match self.conn.reader().read(&mut buffer) {
                 Ok(0) => {
-                    self.closed = true;
+                    *closed = true;
                     return Ok(());
                 }
                 Ok(count) => {
@@ -557,13 +166,17 @@ impl TlsStream {
     /// caller. This keeps the byte in the caller's `ReadBuf` and lets rustls
     /// retain any excess for the next poll. Returns `true` when at least one
     /// byte was written.
-    fn drain_plaintext_into(&mut self, buf: &mut ReadBuf<'_>) -> Result<bool, TlsStreamError> {
+    fn drain_plaintext_into(
+        &mut self,
+        buf: &mut ReadBuf<'_>,
+        closed: &mut bool,
+    ) -> Result<bool, TlsStreamError> {
         if buf.remaining() == 0 {
             return Ok(false);
         }
         match self.conn.reader().read(buf.initialize_unfilled()) {
             Ok(0) => {
-                self.closed = true;
+                *closed = true;
                 Ok(false)
             }
             Ok(count) => {
@@ -575,12 +188,16 @@ impl TlsStream {
         }
     }
 
-    fn poll_drain_outgoing(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), TlsStreamError>> {
+    fn poll_drain_outgoing(
+        &mut self,
+        socket: &mut TcpStream,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), TlsStreamError>> {
         loop {
             if self.conn.wants_write() {
                 self.pump_outgoing()?;
             }
-            match self.flush_outgoing(cx) {
+            match self.flush_outgoing(socket, cx) {
                 Poll::Ready(Ok(())) => {}
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(TlsStreamError::Io(error))),
                 Poll::Pending => return Poll::Pending,
@@ -614,10 +231,14 @@ impl TlsStream {
         Ok(())
     }
 
-    fn flush_outgoing(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn flush_outgoing(
+        &mut self,
+        socket: &mut TcpStream,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
         while self.outgoing_offset < self.outgoing.len() {
             let remaining = &self.outgoing[self.outgoing_offset..];
-            match Pin::new(&mut self.socket).poll_write(cx, remaining) {
+            match Pin::new(&mut *socket).poll_write(cx, remaining) {
                 Poll::Ready(Ok(0)) => {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::WriteZero,
@@ -632,6 +253,493 @@ impl TlsStream {
         self.outgoing.clear();
         self.outgoing_offset = 0;
         Poll::Ready(Ok(()))
+    }
+}
+
+/// TLS stream that reads one record at a time from the socket by default, and
+/// can switch to buffered bulk reads when Vision Direct handoff is impossible.
+///
+/// Once both directions switch to raw passthrough and all buffered TLS bytes
+/// drain, the boxed [`TlsState`] (including `rustls::Connection` and the
+/// 16 KiB record buffer) is dropped immediately.
+pub struct TlsStream {
+    socket: TcpStream,
+    tls: Option<Box<TlsState>>,
+    read_raw: bool,
+    write_raw: bool,
+    bulk_reads: bool,
+    /// rustls reported a clean `close_notify`.
+    closed: bool,
+}
+
+impl TlsStream {
+    /// Drives a server handshake, seeding rustls with an already-read
+    /// ClientHello record.
+    ///
+    /// The caller is responsible for bounding this future with a timeout.
+    pub async fn accept(
+        socket: TcpStream,
+        conn: ServerConnection,
+        client_hello: Vec<u8>,
+    ) -> Result<Self, TlsStreamError> {
+        if client_hello.len() > MAX_PENDING_CIPHERTEXT {
+            return Err(TlsStreamError::RecordTooLarge {
+                length: client_hello.len(),
+                max: MAX_PENDING_CIPHERTEXT,
+            });
+        }
+        let mut stream = Self {
+            socket,
+            tls: Some(Box::new(TlsState::new(
+                Connection::Server(conn),
+                client_hello,
+            ))),
+            read_raw: false,
+            write_raw: false,
+            bulk_reads: false,
+            closed: false,
+        };
+        poll_fn(|cx| stream.poll_handshake(cx)).await?;
+        Ok(stream)
+    }
+
+    /// Drives a client TLS handshake over `socket`.
+    ///
+    /// The caller is responsible for bounding this future with a timeout.
+    pub async fn connect(
+        socket: TcpStream,
+        conn: ClientConnection,
+    ) -> Result<Self, TlsStreamError> {
+        let mut stream = Self {
+            socket,
+            tls: Some(Box::new(TlsState::new(
+                Connection::Client(conn),
+                Vec::new(),
+            ))),
+            read_raw: false,
+            write_raw: false,
+            bulk_reads: false,
+            closed: false,
+        };
+        poll_fn(|cx| stream.poll_handshake(cx)).await?;
+        Ok(stream)
+    }
+
+    /// Switches reads from strict one-record-at-a-time mode to buffered bulk
+    /// reads (`32 KiB` per `read(2)`).
+    ///
+    /// Call only when Vision Direct handoff is impossible (for example, XUDP,
+    /// legacy UDP, non-Vision TCP, or after Vision `Command::End`), because
+    /// bulk reads may pull multiple TLS records in a single socket read.
+    pub fn enable_bulk_reads(&mut self) {
+        if self.read_raw || self.bulk_reads {
+            return;
+        }
+        self.bulk_reads = true;
+        if let Some(tls) = self.tls.as_deref_mut()
+            && tls.record.body.len() < BULK_READ_LEN
+        {
+            tls.record.body.resize(BULK_READ_LEN, 0);
+        }
+    }
+
+    /// Returns `true` when buffered bulk-read mode is active.
+    pub const fn bulk_reads_enabled(&self) -> bool {
+        self.bulk_reads
+    }
+
+    /// Returns `true` while the outer TLS state and buffers are still retained.
+    pub const fn has_tls_state(&self) -> bool {
+        self.tls.is_some()
+    }
+
+    /// Returns `true` after the read direction switched to raw.
+    pub const fn read_is_raw(&self) -> bool {
+        self.read_raw
+    }
+
+    /// Returns `true` after the write direction switched to raw.
+    pub const fn write_is_raw(&self) -> bool {
+        self.write_raw
+    }
+
+    /// Switches the read path to the raw socket.
+    ///
+    /// The caller must drain plaintext first. Reading raw with pending
+    /// ciphertext or a partial record returns an error.
+    pub fn switch_read_to_raw(&mut self) {
+        self.read_raw = true;
+        self.maybe_release_tls_state();
+    }
+
+    /// Switches the write path to the raw socket after queued TLS bytes flush.
+    pub fn switch_write_to_raw(&mut self) {
+        self.write_raw = true;
+        self.maybe_release_tls_state();
+    }
+
+    /// Drops the boxed TLS state once both directions are raw and all TLS
+    /// buffers (including any decrypted plaintext still inside rustls) have
+    /// drained.
+    fn maybe_release_tls_state(&mut self) {
+        if !self.read_raw || !self.write_raw || self.bulk_reads {
+            return;
+        }
+        let releasable = match self.tls.as_deref_mut() {
+            Some(tls) => {
+                // Drain rustls's internal plaintext buffer before checking
+                // `is_releasable()`: `VisionStream` calls `switch_read_to_raw`
+                // before `take_plaintext()`, and a partially read outer record
+                // may still sit inside `tls.conn.reader()`.
+                tls.drain_plaintext(&mut self.closed).is_ok() && tls.is_releasable()
+            }
+            None => false,
+        };
+        if releasable {
+            self.tls = None;
+        }
+    }
+
+    /// Takes buffered decrypted plaintext, preserving order.
+    ///
+    /// `drain_plaintext` first moves any bytes still held inside rustls into
+    /// the local buffer. A Direct handoff must not leave plaintext behind:
+    /// after `switch_read_to_raw` the relay reads the socket directly.
+    pub fn take_plaintext(&mut self) -> Result<Vec<u8>, TlsStreamError> {
+        let Some(tls) = self.tls.as_deref_mut() else {
+            return Ok(Vec::new());
+        };
+        tls.drain_plaintext(&mut self.closed)?;
+        let out = if tls.plaintext_offset == 0 {
+            std::mem::take(&mut tls.plaintext)
+        } else {
+            tls.plaintext.drain(..tls.plaintext_offset);
+            tls.plaintext_offset = 0;
+            std::mem::take(&mut tls.plaintext)
+        };
+        self.maybe_release_tls_state();
+        Ok(out)
+    }
+
+    fn poll_handshake(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), TlsStreamError>> {
+        let Some(tls) = self.tls.as_deref_mut() else {
+            return Poll::Ready(Ok(()));
+        };
+        loop {
+            if tls.pending_offset < tls.pending.len() {
+                let consumed = tls.conn.read_tls(&mut &tls.pending[tls.pending_offset..])?;
+                if consumed == 0 {
+                    return Poll::Ready(Err(TlsStreamError::NoProgress));
+                }
+                tls.pending_offset += consumed;
+                if tls.pending_offset == tls.pending.len() {
+                    tls.pending.clear();
+                    tls.pending_offset = 0;
+                }
+                tls.conn.process_new_packets()?;
+                tls.drain_plaintext(&mut self.closed)?;
+                if tls.pending_offset < tls.pending.len() {
+                    continue;
+                }
+            }
+
+            if tls.conn.wants_write() {
+                match tls.poll_drain_outgoing(&mut self.socket, cx) {
+                    Poll::Ready(Ok(())) => {}
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            match tls.flush_outgoing(&mut self.socket, cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(TlsStreamError::Io(error))),
+                Poll::Pending => return Poll::Pending,
+            }
+
+            if !tls.conn.is_handshaking() {
+                return Poll::Ready(Ok(()));
+            }
+
+            if tls.record.filled() {
+                let consumed = tls.conn.read_tls(&mut tls.record.feed())?;
+                if consumed == 0 {
+                    return Poll::Ready(Err(TlsStreamError::NoProgress));
+                }
+                tls.record.advance(consumed);
+                if tls.record.complete() {
+                    tls.record.reset();
+                    tls.conn.process_new_packets()?;
+                    tls.drain_plaintext(&mut self.closed)?;
+                }
+                continue;
+            }
+
+            match tls.record.poll(&mut self.socket, cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(TlsStreamError::Io(error))),
+                Poll::Ready(Ok(None)) => {
+                    return Poll::Ready(Err(TlsStreamError::Io(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "TLS peer closed during the handshake",
+                    ))));
+                }
+                Poll::Ready(Ok(Some(_))) => {}
+            }
+        }
+    }
+
+    fn poll_read_inner(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<Result<(), TlsStreamError>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if self.tls.is_none() {
+            if self.closed {
+                return Poll::Ready(Ok(()));
+            }
+            return Pin::new(&mut self.socket)
+                .poll_read(cx, buf)
+                .map_err(TlsStreamError::Io);
+        }
+        loop {
+            let Some(tls) = self.tls.as_deref_mut() else {
+                if self.closed {
+                    return Poll::Ready(Ok(()));
+                }
+                return Pin::new(&mut self.socket)
+                    .poll_read(cx, buf)
+                    .map_err(TlsStreamError::Io);
+            };
+            if tls.plaintext_offset < tls.plaintext.len() {
+                let remaining = &tls.plaintext[tls.plaintext_offset..];
+                let count = remaining.len().min(buf.remaining());
+                buf.put_slice(&remaining[..count]);
+                tls.plaintext_offset += count;
+                if tls.plaintext_offset == tls.plaintext.len() {
+                    tls.plaintext.clear();
+                    tls.plaintext_offset = 0;
+                    self.maybe_release_tls_state();
+                }
+                return Poll::Ready(Ok(()));
+            }
+            tls.plaintext.clear();
+            tls.plaintext_offset = 0;
+
+            if tls.outgoing_offset < tls.outgoing.len() || tls.conn.wants_write() {
+                match tls.poll_drain_outgoing(&mut self.socket, cx) {
+                    Poll::Ready(Ok(())) => {}
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+
+            // A client close_notify is a clean half-close even when its TCP
+            // socket stays open. Once rustls reports it, stop reading the
+            // socket so the relay can half-close the destination promptly.
+            if self.closed {
+                return Poll::Ready(Ok(()));
+            }
+
+            if self.read_raw {
+                if self.bulk_reads
+                    || tls.record.is_partial()
+                    || tls.pending_offset < tls.pending.len()
+                {
+                    return Poll::Ready(Err(TlsStreamError::PartialRecord));
+                }
+                self.maybe_release_tls_state();
+                return Pin::new(&mut self.socket)
+                    .poll_read(cx, buf)
+                    .map_err(TlsStreamError::Io);
+            }
+
+            // Always drain rustls's decrypted plaintext buffer before feeding
+            // more ciphertext into `read_tls`, so small caller buffers (such as
+            // XUDP 2-byte prefixes) never fill rustls's 16 KiB received
+            // plaintext limit across buffered bulk reads.
+            if tls.drain_plaintext_into(buf, &mut self.closed)? {
+                return Poll::Ready(Ok(()));
+            }
+            if self.closed {
+                return Poll::Ready(Ok(()));
+            }
+
+            while tls.pending_offset < tls.pending.len() {
+                let consumed = tls.conn.read_tls(&mut &tls.pending[tls.pending_offset..])?;
+                if consumed == 0 {
+                    return Poll::Ready(Err(TlsStreamError::NoProgress));
+                }
+                tls.pending_offset += consumed;
+                if tls.pending_offset == tls.pending.len() {
+                    tls.pending.clear();
+                    tls.pending_offset = 0;
+                }
+                let io_state = tls.conn.process_new_packets()?;
+                if io_state.peer_has_closed() {
+                    tls.pending.clear();
+                    tls.pending_offset = 0;
+                    tls.record.reset();
+                }
+                if tls.drain_plaintext_into(buf, &mut self.closed)? {
+                    return Poll::Ready(Ok(()));
+                }
+                if self.closed {
+                    return Poll::Ready(Ok(()));
+                }
+            }
+            if tls.record.filled() {
+                let consumed = tls.conn.read_tls(&mut tls.record.feed())?;
+                if consumed == 0 {
+                    return Poll::Ready(Err(TlsStreamError::NoProgress));
+                }
+                tls.record.advance(consumed);
+                if tls.record.complete() {
+                    tls.record.reset();
+                }
+                let io_state = tls.conn.process_new_packets()?;
+                if io_state.peer_has_closed() {
+                    // Discard any unread bytes coalesced after `close_notify`
+                    // (RFC 8446 §6.1) so the next poll does not call `read_tls`
+                    // and observe `Ok(0)` as a false `NoProgress`.
+                    tls.record.reset();
+                    tls.pending.clear();
+                    tls.pending_offset = 0;
+                }
+                if tls.drain_plaintext_into(buf, &mut self.closed)? {
+                    return Poll::Ready(Ok(()));
+                }
+                if self.closed {
+                    return Poll::Ready(Ok(()));
+                }
+                continue;
+            }
+            if tls.plaintext_offset < tls.plaintext.len() {
+                continue;
+            }
+            if self.closed {
+                return Poll::Ready(Ok(()));
+            }
+            let read_result = if self.bulk_reads && !tls.record.is_partial() {
+                tls.record.poll_bulk(&mut self.socket, cx)
+            } else {
+                tls.record.poll(&mut self.socket, cx)
+            };
+            match read_result {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(TlsStreamError::Io(error))),
+                Poll::Ready(Ok(None)) => {
+                    // Let rustls classify the TCP EOF. A close_notify that
+                    // arrived earlier yields a clean EOF; a bare FIN yields
+                    // UnexpectedEof instead of being reported as a clean
+                    // application close.
+                    tls.conn.read_tls(&mut &[][..])?;
+                    tls.conn.process_new_packets()?;
+                    if tls.drain_plaintext_into(buf, &mut self.closed)? {
+                        return Poll::Ready(Ok(()));
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Ok(Some(_))) => {}
+            }
+        }
+    }
+
+    fn poll_write_inner(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<Result<usize, TlsStreamError>> {
+        if let Some(tls) = self.tls.as_deref_mut() {
+            if let Some(accepted) = tls.pending_write {
+                return match tls.poll_drain_outgoing(&mut self.socket, cx) {
+                    Poll::Ready(Ok(())) => {
+                        tls.pending_write = None;
+                        self.maybe_release_tls_state();
+                        Poll::Ready(Ok(accepted))
+                    }
+                    Poll::Ready(Err(error)) => {
+                        tls.pending_write = None;
+                        Poll::Ready(Err(error))
+                    }
+                    Poll::Pending => Poll::Pending,
+                };
+            }
+
+            match tls.poll_drain_outgoing(&mut self.socket, cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+
+        if self.write_raw {
+            self.maybe_release_tls_state();
+            return Pin::new(&mut self.socket)
+                .poll_write(cx, buf)
+                .map_err(TlsStreamError::Io);
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+
+        let Some(tls) = self.tls.as_deref_mut() else {
+            return Pin::new(&mut self.socket)
+                .poll_write(cx, buf)
+                .map_err(TlsStreamError::Io);
+        };
+
+        let written = match tls.conn.writer().write(buf) {
+            Ok(written) => written,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Poll::Pending,
+            Err(error) => return Poll::Ready(Err(TlsStreamError::Io(error))),
+        };
+        if written == 0 {
+            return Poll::Ready(Err(TlsStreamError::NoProgress));
+        }
+
+        match tls.poll_drain_outgoing(&mut self.socket, cx) {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(written)),
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Pending => {
+                tls.pending_write = Some(written);
+                Poll::Pending
+            }
+        }
+    }
+
+    fn poll_flush_inner(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), TlsStreamError>> {
+        if let Some(tls) = self.tls.as_deref_mut() {
+            match tls.poll_drain_outgoing(&mut self.socket, cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
+            }
+            self.maybe_release_tls_state();
+        }
+        Pin::new(&mut self.socket)
+            .poll_flush(cx)
+            .map_err(TlsStreamError::Io)
+    }
+
+    fn poll_shutdown_inner(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), TlsStreamError>> {
+        if let Some(tls) = self.tls.as_deref_mut() {
+            if !self.write_raw {
+                tls.conn.send_close_notify();
+            }
+            match tls.poll_drain_outgoing(&mut self.socket, cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
+            }
+            tls.pending_write = None;
+            self.maybe_release_tls_state();
+        }
+        Pin::new(&mut self.socket)
+            .poll_shutdown(cx)
+            .map_err(TlsStreamError::Io)
     }
 }
 
@@ -999,7 +1107,7 @@ mod tests {
     async fn raw_handoff_preserves_ordered_prefixes() {
         let (mut client, server) = loopback_pair().await;
         let mut stream = test_stream(server);
-        stream.plaintext = b"plain".to_vec();
+        stream.tls.as_deref_mut().expect("tls state").plaintext = b"plain".to_vec();
         assert_eq!(stream.take_plaintext().expect("drain plaintext"), b"plain");
         stream.switch_read_to_raw();
         stream.switch_write_to_raw();
@@ -1013,7 +1121,7 @@ mod tests {
     async fn raw_read_rejects_unfed_outer_ciphertext() {
         let (_client, server) = loopback_pair().await;
         let mut stream = test_stream(server);
-        stream.pending = b"outer-ciphertext".to_vec();
+        stream.tls.as_deref_mut().expect("tls state").pending = b"outer-ciphertext".to_vec();
         stream.switch_read_to_raw();
         let error = stream
             .read(&mut [0u8; 1])
@@ -1036,15 +1144,10 @@ mod tests {
         let conn = ServerConnection::new(test_server_config()).expect("server connection");
         TlsStream {
             socket,
-            conn: Connection::Server(conn),
-            record: RecordRead::default(),
-            pending: Vec::new(),
-            pending_offset: 0,
-            plaintext: Vec::new(),
-            plaintext_offset: 0,
-            outgoing: Vec::new(),
-            outgoing_offset: 0,
-            pending_write: None,
+            tls: Some(Box::new(TlsState::new(
+                Connection::Server(conn),
+                Vec::new(),
+            ))),
             read_raw: false,
             write_raw: false,
             bulk_reads: false,
@@ -1130,7 +1233,7 @@ mod tests {
                     Poll::Ready(Ok(count)) => offset += count,
                     Poll::Ready(Err(error)) => panic!("server write failed: {error}"),
                     Poll::Pending => {
-                        let queued = tls.outgoing.len();
+                        let queued = tls.tls.as_deref().expect("tls state").outgoing.len();
                         assert!(
                             queued <= MAX_OUTGOING,
                             "queued {queued} ciphertext bytes exceed the cap"
@@ -1640,6 +1743,167 @@ mod tests {
             socket.write_all(&wire).await.expect("write coalesced");
             socket.flush().await.expect("flush");
         }
+
+        timeout(Duration::from_secs(2), server)
+            .await
+            .expect("server timed out")
+            .expect("server task");
+        drop(client);
+    }
+
+    #[test]
+    fn tls_stream_stack_size_stays_compact() {
+        // Boxing `TlsState` keeps `TlsStream` small inside connection futures.
+        assert!(
+            std::mem::size_of::<TlsStream>() <= 64,
+            "TlsStream size grew to {} bytes",
+            std::mem::size_of::<TlsStream>()
+        );
+    }
+
+    #[tokio::test]
+    async fn raw_handoff_in_both_directions_releases_tls_state_and_keeps_raw_io() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener");
+        let address = listener.local_addr().expect("local addr");
+        let server_config = test_server_config();
+
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("accept");
+            let conn = ServerConnection::new(server_config).expect("server connection");
+            let mut tls = TlsStream::accept(socket, conn, Vec::new())
+                .await
+                .expect("server handshake");
+            assert!(tls.has_tls_state(), "TLS state must exist after handshake");
+
+            let mut pre = [0u8; 4];
+            tls.read_exact(&mut pre).await.expect("read TLS prefix");
+            assert_eq!(&pre, b"ping");
+
+            // Switch read to raw first; write is still TLS so state must remain.
+            tls.switch_read_to_raw();
+            let leftover = tls.take_plaintext().expect("take plaintext");
+            assert!(leftover.is_empty());
+            assert!(
+                tls.has_tls_state(),
+                "TLS state must stay alive while write side is still encrypted"
+            );
+
+            tls.write_all(b"pong").await.expect("write TLS reply");
+            tls.flush().await.expect("flush TLS reply");
+
+            // Switching write to raw after flushing releases rustls + 16 KiB record buffer.
+            tls.switch_write_to_raw();
+            assert!(
+                !tls.has_tls_state(),
+                "TLS state must be released once both directions are raw and drained"
+            );
+
+            // Raw bidirectional I/O continues cleanly with zero data loss.
+            let mut raw_in = [0u8; 9];
+            tls.read_exact(&mut raw_in).await.expect("read raw bytes");
+            assert_eq!(&raw_in, b"raw-hello");
+            tls.write_all(b"raw-world").await.expect("write raw bytes");
+            tls.flush().await.expect("flush raw bytes");
+        });
+
+        let socket = TcpStream::connect(address).await.expect("client connect");
+        let conn =
+            ClientConnection::new(test_client_config(), "localhost".try_into().expect("name"))
+                .expect("client conn");
+        let mut client = TlsStream::connect(socket, conn)
+            .await
+            .expect("client handshake");
+        client.write_all(b"ping").await.expect("write TLS ping");
+        client.flush().await.expect("flush TLS ping");
+        client.switch_write_to_raw();
+
+        let mut reply = [0u8; 4];
+        client.read_exact(&mut reply).await.expect("read TLS pong");
+        assert_eq!(&reply, b"pong");
+        client.switch_read_to_raw();
+        assert!(client.take_plaintext().expect("take").is_empty());
+        assert!(
+            !client.has_tls_state(),
+            "client TLS state must also be released once both directions are raw"
+        );
+
+        client
+            .write_all(b"raw-hello")
+            .await
+            .expect("write raw bytes");
+        client.flush().await.expect("flush raw bytes");
+        let mut raw_out = [0u8; 9];
+        client
+            .read_exact(&mut raw_out)
+            .await
+            .expect("read raw reply");
+        assert_eq!(&raw_out, b"raw-world");
+
+        timeout(Duration::from_secs(2), server)
+            .await
+            .expect("server timed out")
+            .expect("server task");
+    }
+
+    #[tokio::test]
+    async fn switch_read_to_raw_after_write_raw_preserves_rustls_buffered_plaintext() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener");
+        let address = listener.local_addr().expect("local addr");
+        let server_config = test_server_config();
+
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("accept");
+            let conn = ServerConnection::new(server_config).expect("server connection");
+            let mut tls = TlsStream::accept(socket, conn, Vec::new())
+                .await
+                .expect("server handshake");
+
+            // Write side switches to raw first (common in Vision when server
+            // ServerHello triggers write Direct before client finishes).
+            tls.switch_write_to_raw();
+            assert!(tls.has_tls_state());
+
+            // Read only 4 bytes of a 2048-byte TLS record; the remaining 2044
+            // bytes remain inside rustls's internal plaintext buffer.
+            let mut head = [0u8; 4];
+            tls.read_exact(&mut head).await.expect("read prefix");
+            assert_eq!(&head, b"HEAD");
+
+            // `VisionStream` calls `switch_read_to_raw()` BEFORE `take_plaintext()`.
+            tls.switch_read_to_raw();
+            assert!(
+                tls.has_tls_state(),
+                "TLS state must stay alive while rustls still holds unread plaintext"
+            );
+
+            let tail = tls.take_plaintext().expect("take unread plaintext tail");
+            assert_eq!(tail.len(), 2044);
+            assert!(tail.iter().all(|&b| b == 0x5a));
+            assert!(
+                !tls.has_tls_state(),
+                "TLS state must be released immediately after take_plaintext drains it"
+            );
+        });
+
+        let socket = TcpStream::connect(address).await.expect("client connect");
+        let conn =
+            ClientConnection::new(test_client_config(), "localhost".try_into().expect("name"))
+                .expect("client conn");
+        let mut client = TlsStream::connect(socket, conn)
+            .await
+            .expect("client handshake");
+        let mut payload = Vec::with_capacity(2048);
+        payload.extend_from_slice(b"HEAD");
+        payload.resize(2048, 0x5a);
+        client
+            .write_all(&payload)
+            .await
+            .expect("write 2 KiB record");
+        client.flush().await.expect("flush");
 
         timeout(Duration::from_secs(2), server)
             .await

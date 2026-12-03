@@ -62,9 +62,9 @@ const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Idle timeout for unauthenticated cover relays.
 ///
-/// Cover connections are not authenticated and must not pin a blocking splice
-/// thread for the full VPN idle timeout. A slow cover handshake or an idle
-/// probe is closed after this bound.
+/// Cover connections are not authenticated and must not pin a relay task
+/// or cover slot for the full VPN idle timeout. A slow cover handshake or an
+/// idle probe is closed after this bound.
 const COVER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Maximum lifetime of one unauthenticated cover relay.
@@ -496,12 +496,12 @@ impl Drop for ReplayReservation<'_> {
 /// its five-byte header.
 const RELAY_BUFFER_LEN: usize = 16_384 + 256 + 5;
 /// Raw post-handoff bytes one Vision direction must transfer before it is
-/// promoted from async copy to a blocking `splice(2)` task.
+/// promoted from async copy to an async `splice(2)` loop.
 ///
 /// Idle keep-alive HTTPS connections and short exchanges stay on the async
-/// path without consuming a splice permit, blocking thread, kernel pipe, or
-/// duplicated descriptors. Bulk streams promote once they cross this
-/// threshold, and one-way downloads only promote the download direction.
+/// path without consuming a splice permit, kernel pipe, or duplicated
+/// descriptors. Bulk streams promote once they cross this threshold, and
+/// one-way downloads only promote the download direction.
 const SPLICE_PROMOTION_BYTES: u64 = 64 * 1024;
 
 /// Result of one accepted connection.
