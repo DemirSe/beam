@@ -6,7 +6,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.net.ConnectivityManager
-import android.net.IpPrefix
 import android.net.Network
 import android.net.VpnService
 import android.os.Build
@@ -20,11 +19,10 @@ import androidx.core.content.ContextCompat
 import com.beam.android.R
 import com.beam.android.ipc.IBeamStateCallback
 import com.beam.android.ipc.IBeamVpnService
+import com.beam.android.ipc.VpnStateSnapshot
 import com.beam.android.storage.EncryptedProfileStore
 import com.beam.android.storage.SettingsStore
 import com.beam.android.storage.SettingsValidator
-import java.net.Inet4Address
-import java.net.InetAddress
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
@@ -41,7 +39,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -161,6 +158,10 @@ class BeamVpnService : VpnService() {
             this@BeamVpnService.connect(profileId)
         }
 
+        override fun reconnect(profileId: String) {
+            this@BeamVpnService.connect(profileId, forceReconnect = true)
+        }
+
         override fun disconnect() {
             this@BeamVpnService.disconnect()
         }
@@ -174,6 +175,14 @@ class BeamVpnService : VpnService() {
         override fun getStateDetail(): String = this@BeamVpnService.stateDetail
 
         override fun getActiveProfileId(): String? = this@BeamVpnService.activeProfileId
+
+        override fun getStateSnapshot(): VpnStateSnapshot {
+            if (this@BeamVpnService.activeEngine != null) this@BeamVpnService.refreshNativeState()
+            return synchronized(stateLock) {
+                val snap = this@BeamVpnService.stateSnapshot
+                VpnStateSnapshot(snap.state, snap.detail, this@BeamVpnService.activeProfileId)
+            }
+        }
 
         override fun getTelemetryJson(): String = this@BeamVpnService.pollTelemetry()
 
@@ -290,7 +299,11 @@ class BeamVpnService : VpnService() {
      * from inside [connectJob] and relies on synchronous self-cancellation
      * completing through the new [connectJob] assignment.
      */
-    private fun connect(profileId: String, retryGen: Long? = null) {
+    private fun connect(
+        profileId: String,
+        retryGen: Long? = null,
+        forceReconnect: Boolean = false,
+    ) {
         // Never detach an engine/TUN into a full cleanup queue: keeping the live
         // tunnel is better than pinning more descriptors and threads. The pool
         // queue itself stays the hard bound when two callers pass this check.
@@ -315,7 +328,8 @@ class BeamVpnService : VpnService() {
                 // or a newer connect() can have bumped the generation since.
                 if (connectGeneration.get() != retryGen) return
             } else {
-                if ((state == VpnState.CONNECTING || state == VpnState.CONNECTED) &&
+                if (!forceReconnect &&
+                    (state == VpnState.CONNECTING || state == VpnState.CONNECTED) &&
                     (activeProfileId == profileId || pendingProfileId == profileId)
                 ) {
                     return
@@ -421,14 +435,13 @@ class BeamVpnService : VpnService() {
             val settings = SettingsStore(this).load()
 
             // Resolve before establish(): once the TUN is up, a platform lookup
-            // could stall behind the new route. The 5 s deadline is best effort
-            // because InetAddress.getAllByName is blocking, but failing here on
-            // timeout/error avoids falling through to unbounded Rust getaddrinfo.
+            // could stall behind the new route. ServerResolver uses Android's
+            // async DnsResolver + CancellationSignal so timeout cancels cleanly.
             val serverIp = if (SettingsValidator.isIpLiteral(profile.serverHost)) {
                 profile.serverHost.trim().removePrefix("[").removeSuffix("]")
             } else {
                 withTimeoutOrNull(RESOLVE_TIMEOUT_MS) {
-                    resolveServerHost(profile.serverHost, settings.ipv4Only)
+                    ServerResolver.resolve(profile.serverHost, settings.ipv4Only)
                 } ?: throw DnsResolutionException("server host could not be resolved")
             }
             if (connectGeneration.get() != myGen) return
@@ -705,77 +718,8 @@ class BeamVpnService : VpnService() {
     }
 
     /** Builds the TUN parameters; the caller holds [establishLock] for establish(). */
-    private fun buildTunBuilder(bypass: List<String>, treatAsUnmetered: Boolean): Builder {
-        val builder = Builder()
-            .setMtu(VpnConfigBuilder.MTU)
-            .addAddress(VpnConfigBuilder.TUN_IPV4, VpnConfigBuilder.TUN_PREFIX)
-            // Capture IPv6 so reject_ipv6=true prevents clear IPv6 leaks.
-            .addAddress("fd00:be:a::1", 126)
-            .addRoute("::", 0)
-            .addDnsServer(VpnConfigBuilder.TUN_DNS_IPV4)
-            .setBlocking(false)
-        if (treatAsUnmetered) {
-            builder.setMetered(false)
-        }
-        try {
-            builder.addDisallowedApplication(packageName)
-        } catch (e: Exception) {
-            Log.w(TAG, "self-exclude failed", e)
-        }
-        if (Build.VERSION.SDK_INT >= 33) {
-            builder.addRoute("0.0.0.0", 0)
-            for (cidr in bypass) {
-                // IpPrefix takes an InetAddress and a prefix length, not a CIDR
-                // string. isValidCidr keeps hostnames out of getByName.
-                val text = cidr.trim()
-                if (!Ipv4RouteCalculator.isValidCidr(text, allowIpv6 = true)) {
-                    Log.w(TAG, "ignoring invalid bypass CIDR: $cidr")
-                    continue
-                }
-                try {
-                    builder.excludeRoute(
-                        IpPrefix(
-                            InetAddress.getByName(text.substringBefore('/')),
-                            text.substringAfter('/').toInt(),
-                        ),
-                    )
-                } catch (e: IllegalArgumentException) {
-                    Log.w(TAG, "ignoring invalid bypass CIDR: $cidr")
-                }
-            }
-        } else {
-            // API 31-32 has no excludeRoute(): route the complement instead.
-            // It always covers 198.19.0.0/30 because overlapping CIDRs were
-            // filtered out, and IPv6 bypass is not supported on this path.
-            for ((addr, prefix) in Ipv4RouteCalculator.subtractCidrs(bypass)) {
-                builder.addRoute(addr, prefix)
-            }
-        }
-        return builder
-    }
-
-    /** Resolves the profile host on the default network. */
-    private suspend fun resolveServerHost(host: String, ipv4Only: Boolean): String? =
-        withContext(Dispatchers.IO) {
-            val addresses = runCatching { InetAddress.getAllByName(host) }.getOrNull()
-            pickResolvedAddress(addresses, ipv4Only)
-        }
-
-    /** Resolves the profile host directly over a specific underlying [Network]. */
-    private suspend fun resolveServerHostOnNetwork(
-        network: Network,
-        host: String,
-        ipv4Only: Boolean,
-    ): String? = withContext(Dispatchers.IO) {
-        val addresses = runCatching { network.getAllByName(host) }.getOrNull()
-        pickResolvedAddress(addresses, ipv4Only)
-    }
-
-    private fun pickResolvedAddress(addresses: Array<InetAddress>?, ipv4Only: Boolean): String? {
-        if (addresses.isNullOrEmpty()) return null
-        val preferred = if (ipv4Only) addresses.firstOrNull { it is Inet4Address } else null
-        return (preferred ?: addresses.first()).hostAddress
-    }
+    private fun buildTunBuilder(bypass: List<String>, treatAsUnmetered: Boolean): Builder =
+        TunBuilder.configure(Builder(), packageName, bypass, treatAsUnmetered)
 
     /**
      * Doze freezes every flow without telling the engine. On leaving idle mode
@@ -843,7 +787,7 @@ class BeamVpnService : VpnService() {
         val host = activeServerHost
         if (host == null || SettingsValidator.isIpLiteral(host)) return
         val firstIp = withTimeoutOrNull(RESOLVE_TIMEOUT_MS) {
-            resolveServerHostOnNetwork(network, host, activeIpv4Only)
+            ServerResolver.resolve(host, activeIpv4Only, network)
         }
         if (connectGeneration.get() != expectedGen || networkSwitchGeneration.get() != expectedSwitchGen) {
             return
@@ -860,7 +804,7 @@ class BeamVpnService : VpnService() {
                 return
             }
             val retriedIp = withTimeoutOrNull(RESOLVE_TIMEOUT_MS) {
-                resolveServerHostOnNetwork(network, host, activeIpv4Only)
+                ServerResolver.resolve(host, activeIpv4Only, network)
             }
             if (connectGeneration.get() != expectedGen ||
                 networkSwitchGeneration.get() != expectedSwitchGen

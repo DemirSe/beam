@@ -23,16 +23,15 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.updatePadding
 import com.beam.android.R
 import com.beam.android.databinding.ActivityQrScannerBinding
-import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
-import com.google.zxing.MultiFormatReader
 import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
+import com.google.zxing.qrcode.QRCodeReader
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
-/** CameraX preview plus a ZXing multi-format reader limited to QR codes. */
+/** CameraX preview plus a ZXing QR code reader. */
 class QrScannerActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityQrScannerBinding
@@ -47,18 +46,11 @@ class QrScannerActivity : AppCompatActivity() {
     private var lastAnalyzeAtMs = 0L
     private var analyzedFrames = 0
 
-    private val fastReader = MultiFormatReader().apply {
-        setHints(mapOf(DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE)))
-    }
+    private var cameraProvider: ProcessCameraProvider? = null
 
-    private val hardReader = MultiFormatReader().apply {
-        setHints(
-            mapOf(
-                DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
-                DecodeHintType.TRY_HARDER to true,
-            ),
-        )
-    }
+    private val qrReader = QRCodeReader()
+    private val fastHints: Map<DecodeHintType, Any> = emptyMap()
+    private val hardHints: Map<DecodeHintType, Any> = mapOf(DecodeHintType.TRY_HARDER to true)
 
     private val cameraPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -100,6 +92,8 @@ class QrScannerActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        runCatching { cameraProvider?.unbindAll() }
+        cameraProvider = null
         cameraExecutor.shutdownNow()
         super.onDestroy()
     }
@@ -130,6 +124,7 @@ class QrScannerActivity : AppCompatActivity() {
                 .build()
             analysis.setAnalyzer(cameraExecutor) { proxy -> analyze(proxy) }
             val bound = runCatching {
+                cameraProvider = provider
                 provider.unbindAll()
                 provider.bindToLifecycle(
                     this,
@@ -181,9 +176,9 @@ class QrScannerActivity : AppCompatActivity() {
             proxy.imageInfo.rotationDegrees,
         ) ?: return
         val bitmap = BinaryBitmap(HybridBinarizer(source))
-        val text = decodeWith(fastReader, bitmap)
+        val text = decodeWith(fastHints, bitmap)
             ?: if (analyzedFrames % TRY_HARDER_EVERY_N_FRAMES == 0) {
-                decodeWith(hardReader, bitmap)
+                decodeWith(hardHints, bitmap)
             } else {
                 null
             }
@@ -204,12 +199,12 @@ class QrScannerActivity : AppCompatActivity() {
         }
     }
 
-    private fun decodeWith(reader: MultiFormatReader, bitmap: BinaryBitmap): String? = try {
-        reader.decodeWithState(bitmap)?.text
+    private fun decodeWith(hints: Map<DecodeHintType, Any>, bitmap: BinaryBitmap): String? = try {
+        qrReader.decode(bitmap, hints)?.text
     } catch (_: Exception) {
         null
     } finally {
-        reader.reset()
+        qrReader.reset()
     }
 
     private fun notifyInvalidQr() {

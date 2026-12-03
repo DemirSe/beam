@@ -21,6 +21,7 @@ import com.beam.android.storage.EncryptedProfileStore
 import com.beam.android.ui.MainActivity
 import com.beam.android.vpn.BeamVpnService
 import com.beam.android.vpn.VpnState
+import com.beam.android.vpn.VpnStateLabels
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
@@ -276,12 +277,10 @@ class BeamTileService : TileService() {
 
     /** Reads the service state and the profile store; worker thread only. */
     private fun refreshTile(bound: IBeamVpnService?) {
-        val state = bound?.let { runCatching { it.getState() }.getOrNull() }
-            ?: VpnState.DISCONNECTED
-        // Same worker thread as getState() so a failed connect keeps its reason.
-        val detail = bound?.let { runCatching { it.getStateDetail() }.getOrNull() }.orEmpty()
-        val hasProfile = (bound?.let { runCatching { it.getActiveProfileId() }.getOrNull() } != null) ||
-            (activeProfileId() != null)
+        val snapshot = bound?.let { runCatching { it.getStateSnapshot() }.getOrNull() }
+        val state = snapshot?.state ?: VpnState.DISCONNECTED
+        val detail = snapshot?.detail.orEmpty()
+        val hasProfile = (snapshot?.activeProfileId != null) || (activeProfileId() != null)
         cachedHasProfile = hasProfile
         mainHandler.post { if (isListening) updateTile(state, hasProfile, detail) }
     }
@@ -290,9 +289,7 @@ class BeamTileService : TileService() {
         EncryptedProfileStore(this).getActiveProfileId()
     }.getOrNull()
 
-    private fun isActive(state: Int): Boolean = state == VpnState.CONNECTED ||
-        state == VpnState.DEGRADED ||
-        state == VpnState.CONNECTING
+    private fun isActive(state: Int): Boolean = VpnStateLabels.isActive(state)
 
     private fun updateTile(state: Int, hasProfile: Boolean, detail: String = "") {
         lastState = state
@@ -305,7 +302,7 @@ class BeamTileService : TileService() {
         }
         val newDescription = tileDescription(
             state = state,
-            statusText = getString(statusLabel(state)),
+            statusText = getString(VpnStateLabels.statusLabel(state)),
             detail = detail,
             noProfileText = if (hasProfile) null else getString(R.string.tile_no_profile),
         )
@@ -319,14 +316,6 @@ class BeamTileService : TileService() {
         tile.stateDescription = newDescription
         tile.icon = tileIcon
         tile.updateTile()
-    }
-
-    private fun statusLabel(state: Int): Int = when (state) {
-        VpnState.CONNECTING -> R.string.status_connecting
-        VpnState.CONNECTED -> R.string.status_connected
-        VpnState.DEGRADED -> R.string.status_degraded
-        VpnState.DISCONNECTING -> R.string.status_disconnecting
-        else -> R.string.status_disconnected
     }
 
     // The Intent overload is the only one below API 34; lint's

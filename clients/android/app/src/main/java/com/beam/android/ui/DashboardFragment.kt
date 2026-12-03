@@ -18,6 +18,7 @@ import com.beam.android.databinding.FragmentDashboardBinding
 import com.beam.android.storage.EncryptedProfileStore
 import com.beam.android.vpn.TelemetryDto
 import com.beam.android.vpn.VpnState
+import com.beam.android.vpn.VpnStateLabels
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -240,7 +241,7 @@ class DashboardFragment : Fragment() {
     private fun renderStatus(status: BeamStatus) {
         val binding = _binding ?: return
         val accent = ContextCompat.getColor(requireContext(), statusColor(status.state))
-        setTextIfChanged(binding.statusBadge, getString(statusLabel(status.state)))
+        setTextIfChanged(binding.statusBadge, getString(VpnStateLabels.statusLabel(status.state)))
         binding.statusBadge.setTextColor(accent)
         binding.statusBadge.backgroundTintList =
             ColorStateList.valueOf(ColorUtils.setAlphaComponent(accent, BADGE_ALPHA))
@@ -298,14 +299,6 @@ class DashboardFragment : Fragment() {
             }
             binding.addProfileButton.isVisible = profile == null
         }
-    }
-
-    private fun statusLabel(state: Int): Int = when (state) {
-        VpnState.CONNECTING -> R.string.status_connecting
-        VpnState.CONNECTED -> R.string.status_connected
-        VpnState.DEGRADED -> R.string.status_degraded
-        VpnState.DISCONNECTING -> R.string.status_disconnecting
-        else -> R.string.status_disconnected
     }
 
     private fun statusColor(state: Int): Int = when (state) {

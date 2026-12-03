@@ -28,6 +28,7 @@ import com.beam.android.ipc.IBeamVpnService
 import com.beam.android.storage.EncryptedProfileStore
 import com.beam.android.vpn.BeamVpnService
 import com.beam.android.vpn.VpnState
+import com.beam.android.vpn.VpnStateLabels
 import com.google.android.material.snackbar.Snackbar
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.Dispatchers
@@ -61,6 +62,7 @@ class MainActivity : AppCompatActivity() {
     private var boundDeathRecipient: IBinder.DeathRecipient? = null
     private var isBound = false
     private var pendingProfileId: String? = null
+    private var pendingForceReconnect = false
 
     // Serialises state pushes from the service against snapshot reads and local
     // banner updates so an older read cannot overwrite a newer callback.
@@ -90,20 +92,22 @@ class MainActivity : AppCompatActivity() {
             runCatching { service.registerCallback(stateCallback) }
             val seqBefore = callbackSeq.get()
             lifecycleScope.launch {
-                // Binder reads are I/O: the service polls the engine for state.
+                // Single atomic Binder IPC: avoids torn (state, detail) pairs.
                 val snapshot = withContext(Dispatchers.IO) {
-                    runCatching { service.getState() to service.getStateDetail() }.getOrNull()
+                    runCatching { service.getStateSnapshot() }.getOrNull()
                 } ?: return@launch
                 // A callback that landed during the read is newer than the snapshot.
                 synchronized(statusLock) {
                     if (callbackSeq.get() != seqBefore || beam !== service) return@launch
-                    _status.value = BeamStatus(snapshot.first, snapshot.second?.takeIf { it.isNotBlank() })
+                    _status.value = BeamStatus(snapshot.state, snapshot.detail.takeIf { it.isNotBlank() })
                 }
             }
             val pending = pendingProfileId
             if (pending != null) {
+                val force = pendingForceReconnect
                 pendingProfileId = null
-                startVpn(pending)
+                pendingForceReconnect = false
+                startVpn(pending, forceReconnect = force)
             }
         }
 
@@ -127,14 +131,16 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
         val profileId = pendingProfileId
+        val force = pendingForceReconnect
         pendingProfileId = null
+        pendingForceReconnect = false
         if (result.resultCode != RESULT_OK) {
             synchronized(statusLock) {
                 callbackSeq.incrementAndGet()
                 _status.value = BeamStatus(VpnState.DISCONNECTED, getString(R.string.vpn_consent_denied))
             }
         } else if (profileId != null) {
-            requestConnect(profileId)
+            if (force) requestReconnect(profileId) else requestConnect(profileId)
         }
     }
 
@@ -148,6 +154,7 @@ class MainActivity : AppCompatActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         pendingProfileId = savedInstanceState?.getString(STATE_PENDING_PROFILE_ID)
+        pendingForceReconnect = savedInstanceState?.getBoolean(STATE_PENDING_FORCE_RECONNECT, false) == true
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
         ViewCompat.setOnApplyWindowInsetsListener(binding.mainRoot) { _, insets ->
@@ -184,7 +191,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        pendingProfileId?.let { outState.putString(STATE_PENDING_PROFILE_ID, it) }
+        pendingProfileId?.let {
+            outState.putString(STATE_PENDING_PROFILE_ID, it)
+            outState.putBoolean(STATE_PENDING_FORCE_RECONNECT, pendingForceReconnect)
+        }
     }
 
     override fun onStart() {
@@ -238,6 +248,7 @@ class MainActivity : AppCompatActivity() {
         clearErrorDetail()
         if (beam == null) {
             pendingProfileId = profileId
+            pendingForceReconnect = false
             ensureBound()
             return
         }
@@ -251,10 +262,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    fun isTunnelActive(): Boolean {
-        val s = status.value.state
-        return s == VpnState.CONNECTED || s == VpnState.DEGRADED || s == VpnState.CONNECTING
-    }
+    fun isTunnelActive(): Boolean = VpnStateLabels.isActive(status.value.state)
 
     /** Drop a stale failure message so the next attempt starts from a clean banner. */
     fun clearErrorDetail() {
@@ -284,12 +292,24 @@ class MainActivity : AppCompatActivity() {
         snackbar.setAction(R.string.action_reconnect) {
             lifecycleScope.launch {
                 val activeId = withContext(Dispatchers.IO) {
-                    runCatching { beam?.disconnect() }
                     runCatching { EncryptedProfileStore(this@MainActivity).getActiveProfileId() }.getOrNull()
                 } ?: return@launch
-                requestConnect(activeId)
+                requestReconnect(activeId)
             }
         }.show()
+    }
+
+    /** Atomically reconnects [profileId] without dropping the foreground service. */
+    private fun requestReconnect(profileId: String) {
+        clearErrorDetail()
+        val service = beam
+        if (service == null) {
+            pendingProfileId = profileId
+            pendingForceReconnect = true
+            ensureBound()
+            return
+        }
+        startVpn(profileId, forceReconnect = true)
     }
 
     fun openProfiles() {
@@ -297,7 +317,7 @@ class MainActivity : AppCompatActivity() {
         binding.bottomNav.selectedItemId = R.id.nav_profiles
     }
 
-    private fun startVpn(profileId: String) {
+    private fun startVpn(profileId: String, forceReconnect: Boolean = false) {
         lifecycleScope.launch {
             val consent = withContext(Dispatchers.IO) {
                 runCatching { VpnService.prepare(this@MainActivity) }.getOrNull()
@@ -306,16 +326,19 @@ class MainActivity : AppCompatActivity() {
                 supportFragmentManager.isStateSaved
             ) {
                 pendingProfileId = profileId
+                pendingForceReconnect = forceReconnect
                 return@launch
             }
             if (consent != null) {
                 pendingProfileId = profileId
+                pendingForceReconnect = forceReconnect
                 vpnConsentLauncher.launch(consent)
                 return@launch
             }
             val service = beam
             if (service == null) {
                 pendingProfileId = profileId
+                pendingForceReconnect = forceReconnect
                 ensureBound()
                 return@launch
             }
@@ -323,7 +346,9 @@ class MainActivity : AppCompatActivity() {
             // permission dialog never stacks on top of the VPN consent dialog.
             requestNotificationPermission()
             val connected = withContext(Dispatchers.IO) {
-                runCatching { service.connect(profileId) }.isSuccess
+                runCatching {
+                    if (forceReconnect) service.reconnect(profileId) else service.connect(profileId)
+                }.isSuccess
             }
             if (!connected) {
                 synchronized(statusLock) {
@@ -344,6 +369,7 @@ class MainActivity : AppCompatActivity() {
         if (!isBound) {
             val hadPending = pendingProfileId != null
             pendingProfileId = null
+            pendingForceReconnect = false
             // Only a dropped queued connect is a connect failure; a plain bind
             // failure from a normal resume must not paint an error banner.
             if (hadPending) {
@@ -392,6 +418,7 @@ class MainActivity : AppCompatActivity() {
 
     private companion object {
         const val STATE_PENDING_PROFILE_ID = "pending_profile_id"
+        const val STATE_PENDING_FORCE_RECONNECT = "pending_force_reconnect"
         const val TAG_DASHBOARD = "dashboard"
         const val TAG_PROFILES = "profiles"
         const val TAG_SETTINGS = "settings"

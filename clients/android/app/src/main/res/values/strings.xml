@@ -96,7 +96,7 @@
     <string name="settings_alwayson_summary">Android settings: enable Always-on VPN and Block connections without VPN.</string>
     <string name="settings_battery_title">Unrestricted battery</string>
     <string name="settings_battery_summary">Stops Doze from pausing the tunnel in the background.</string>
-    <string name="settings_samsung_hint">Samsung One UI: Settings → Battery → Background usage limits → Never sleeping apps → add beam (Unrestricted).</string>
+    <string name="settings_background_limits_hint">Some devices enforce extra background app-sleep limits outside Android\'s battery setting. If the tunnel pauses with the screen off, add beam to your device\'s never-sleeping or unrestricted background apps list.</string>
     <string name="settings_save">Save settings</string>
     <string name="settings_saved">Settings saved.</string>
     <string name="settings_save_failed">Could not save settings.</string>
