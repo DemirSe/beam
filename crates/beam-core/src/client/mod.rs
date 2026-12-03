@@ -365,6 +365,10 @@ impl<S: RawTlsHandoff> RawTlsHandoff for VlessClientStream<S> {
         out.extend_from_slice(&inner_bytes);
         Ok(out)
     }
+
+    fn enable_bulk_reads(&mut self) {
+        self.inner.enable_bulk_reads();
+    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for VlessClientStream<S> {

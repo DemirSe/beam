@@ -514,6 +514,8 @@ where
                         this.direct_plaintext = this.inner.take_plaintext()?;
                         this.direct_plaintext_offset = 0;
                         tracing::debug!(content = content_len, "Vision reader switched to Direct");
+                    } else if command == Command::End {
+                        this.inner.enable_bulk_reads();
                     }
                     // End and Direct stop framing. Buffered block content must
                     // be delivered before passthrough bytes and before the raw

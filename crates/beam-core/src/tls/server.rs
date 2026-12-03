@@ -649,6 +649,7 @@ pub struct TlsServerConfig {
     /// Legacy VLESS UDP and packetaddr limits.
     pub udp: LegacyUdpConfig,
     provider: Arc<CryptoProvider>,
+    session_storage: Arc<dyn rustls::server::StoresServerSessions>,
     certificate: TemporaryCertificate,
     /// Global cap on authenticated connections. The accept loop bounds
     /// unauthenticated handshakes separately, so a pre-auth flood cannot
@@ -742,6 +743,7 @@ impl TlsServerConfig {
             xudp_limiter: XudpSessionLimiter::new(DEFAULT_MAX_GLOBAL_SESSIONS),
             udp: LegacyUdpConfig::default(),
             provider: Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+            session_storage: Arc::new(rustls::server::NoServerSessionStorage {}),
             certificate: TemporaryCertificate::generate()?,
             connection_permits: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)),
             splice_permits: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)),
@@ -917,8 +919,10 @@ impl TlsServerConfig {
             .with_cert_resolver(Arc::new(SingleCertAndKey::from(certified)));
         // Stock REALITY does not issue TLS 1.3 session tickets. Disabling them
         // avoids extra post-handshake records and keeps the authenticated
-        // flight closer to the cover.
+        // flight closer to the cover; replacing the default 256-entry session
+        // cache avoids keeping an unused cache alive for every connection.
         config.send_tls13_tickets = 0;
+        config.session_storage = Arc::clone(&self.session_storage);
         Ok(config)
     }
 }
@@ -1701,6 +1705,7 @@ async fn handle_authenticated(
                 )
                 .await?;
             } else {
+                tls.enable_bulk_reads();
                 let mut target = target;
                 if !request.body.is_empty() {
                     timeout_at(deadline, target.write_all(&request.body))
@@ -1742,6 +1747,7 @@ async fn handle_authenticated(
                     stage: "VLESS response write",
                 })??;
 
+            tls.enable_bulk_reads();
             let stream = PrependStream::new(tls, request.body);
             Ok(udp_outcome(
                 handle_udp_stream(stream, destination, &config.udp).await?,
@@ -1760,6 +1766,7 @@ async fn handle_authenticated(
                 let vision = VisionStream::new(tls, request.user_id, request.body, rng);
                 handle_mux_stream(vision, xudp, config.xudp_limiter.clone()).await?;
             } else {
+                tls.enable_bulk_reads();
                 let stream = PrependStream::new(tls, request.body);
                 handle_mux_stream(stream, xudp, config.xudp_limiter.clone()).await?;
             }

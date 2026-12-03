@@ -23,6 +23,7 @@ const MAX_PENDING_CIPHERTEXT: usize = TLS_RECORD_HEADER_LEN + MAX_TLS_RECORD_BOD
 const MAX_PLAINTEXT: usize = 64 * 1024;
 const MAX_OUTGOING: usize = 64 * 1024;
 const READ_CHUNK: usize = 8192;
+const BULK_READ_LEN: usize = 32 * 1024;
 
 /// Errors produced by [`TlsStream`].
 #[derive(Debug, thiserror::Error)]
@@ -90,9 +91,14 @@ pub trait RawTlsHandoff: AsyncRead + AsyncWrite + Unpin {
     /// Implementations must first drain any plaintext still buffered inside
     /// the TLS stack; otherwise a Direct handoff can bypass those bytes.
     fn take_plaintext(&mut self) -> Result<Vec<u8>, TlsStreamError>;
+
+    /// Switches outer TLS reads from strict one-record-at-a-time mode to
+    /// buffered bulk reads once a Direct handoff is no longer possible.
+    fn enable_bulk_reads(&mut self) {}
 }
 
-/// TLS stream that reads one record at a time from the socket.
+/// TLS stream that reads one record at a time from the socket by default, and
+/// can switch to buffered bulk reads when Vision Direct handoff is impossible.
 pub struct TlsStream {
     socket: TcpStream,
     conn: Connection,
@@ -106,6 +112,7 @@ pub struct TlsStream {
     pending_write: Option<usize>,
     read_raw: bool,
     write_raw: bool,
+    bulk_reads: bool,
     /// rustls reported a clean `close_notify`.
     closed: bool,
 }
@@ -139,6 +146,7 @@ impl TlsStream {
             pending_write: None,
             read_raw: false,
             write_raw: false,
+            bulk_reads: false,
             closed: false,
         };
         poll_fn(|cx| stream.poll_handshake(cx)).await?;
@@ -165,10 +173,32 @@ impl TlsStream {
             pending_write: None,
             read_raw: false,
             write_raw: false,
+            bulk_reads: false,
             closed: false,
         };
         poll_fn(|cx| stream.poll_handshake(cx)).await?;
         Ok(stream)
+    }
+
+    /// Switches reads from strict one-record-at-a-time mode to buffered bulk
+    /// reads (`32 KiB` per `read(2)`).
+    ///
+    /// Call only when Vision Direct handoff is impossible (for example, XUDP,
+    /// legacy UDP, non-Vision TCP, or after Vision `Command::End`), because
+    /// bulk reads may pull multiple TLS records in a single socket read.
+    pub fn enable_bulk_reads(&mut self) {
+        if self.read_raw || self.bulk_reads {
+            return;
+        }
+        self.bulk_reads = true;
+        if self.record.body.len() < BULK_READ_LEN {
+            self.record.body.resize(BULK_READ_LEN, 0);
+        }
+    }
+
+    /// Returns `true` when buffered bulk-read mode is active.
+    pub const fn bulk_reads_enabled(&self) -> bool {
+        self.bulk_reads
     }
 
     /// Returns `true` after the read direction switched to raw.
@@ -314,12 +344,26 @@ impl TlsStream {
             }
 
             if self.read_raw {
-                if self.record.is_partial() || self.pending_offset < self.pending.len() {
+                if self.bulk_reads
+                    || self.record.is_partial()
+                    || self.pending_offset < self.pending.len()
+                {
                     return Poll::Ready(Err(TlsStreamError::PartialRecord));
                 }
                 return Pin::new(&mut self.socket)
                     .poll_read(cx, buf)
                     .map_err(TlsStreamError::Io);
+            }
+
+            // Always drain rustls's decrypted plaintext buffer before feeding
+            // more ciphertext into `read_tls`, so small caller buffers (such as
+            // XUDP 2-byte prefixes) never fill rustls's 16 KiB received
+            // plaintext limit across buffered bulk reads.
+            if self.drain_plaintext_into(buf)? {
+                return Poll::Ready(Ok(()));
+            }
+            if self.closed {
+                return Poll::Ready(Ok(()));
             }
 
             while self.pending_offset < self.pending.len() {
@@ -334,7 +378,12 @@ impl TlsStream {
                     self.pending.clear();
                     self.pending_offset = 0;
                 }
-                self.conn.process_new_packets()?;
+                let io_state = self.conn.process_new_packets()?;
+                if io_state.peer_has_closed() {
+                    self.pending.clear();
+                    self.pending_offset = 0;
+                    self.record.reset();
+                }
                 if self.drain_plaintext_into(buf)? {
                     return Poll::Ready(Ok(()));
                 }
@@ -350,7 +399,15 @@ impl TlsStream {
                 self.record.advance(consumed);
                 if self.record.complete() {
                     self.record.reset();
-                    self.conn.process_new_packets()?;
+                }
+                let io_state = self.conn.process_new_packets()?;
+                if io_state.peer_has_closed() {
+                    // Discard any unread bytes coalesced after `close_notify`
+                    // (RFC 8446 §6.1) so the next poll does not call `read_tls`
+                    // and observe `Ok(0)` as a false `NoProgress`.
+                    self.record.reset();
+                    self.pending.clear();
+                    self.pending_offset = 0;
                 }
                 if self.drain_plaintext_into(buf)? {
                     return Poll::Ready(Ok(()));
@@ -363,19 +420,15 @@ impl TlsStream {
             if self.plaintext_offset < self.plaintext.len() {
                 continue;
             }
-            // A close_notify may have been processed in the loop above. Do not
-            // block on the socket after observing it; the relay must see EOF
-            // without waiting for an unrelated wakeup.
             if self.closed {
                 return Poll::Ready(Ok(()));
             }
-            if self.drain_plaintext_into(buf)? {
-                return Poll::Ready(Ok(()));
-            }
-            if self.closed {
-                return Poll::Ready(Ok(()));
-            }
-            match self.record.poll(&mut self.socket, cx) {
+            let read_result = if self.bulk_reads && !self.record.is_partial() {
+                self.record.poll_bulk(&mut self.socket, cx)
+            } else {
+                self.record.poll(&mut self.socket, cx)
+            };
+            match read_result {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(TlsStreamError::Io(error))),
                 Poll::Ready(Ok(None)) => {
@@ -634,6 +687,10 @@ impl RawTlsHandoff for TlsStream {
     fn take_plaintext(&mut self) -> Result<Vec<u8>, TlsStreamError> {
         TlsStream::take_plaintext(self)
     }
+
+    fn enable_bulk_reads(&mut self) {
+        TlsStream::enable_bulk_reads(self);
+    }
 }
 
 #[cfg(unix)]
@@ -788,6 +845,33 @@ impl RecordRead {
             self.body_fed = 0;
             self.ready = true;
             return Poll::Ready(Ok(Some(self.body_len)));
+        }
+    }
+
+    fn poll_bulk<R>(
+        &mut self,
+        socket: &mut R,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<Option<usize>>>
+    where
+        R: AsyncRead + Unpin,
+    {
+        let mut buf = ReadBuf::new(&mut self.body);
+        match Pin::new(socket).poll_read(cx, &mut buf) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Ready(Ok(())) => {
+                let filled = buf.filled().len();
+                if filled == 0 {
+                    return Poll::Ready(Ok(None));
+                }
+                self.header_filled = 0;
+                self.body_len = filled;
+                self.body_filled = 0;
+                self.body_fed = 0;
+                self.ready = true;
+                Poll::Ready(Ok(Some(filled)))
+            }
         }
     }
 }
@@ -963,6 +1047,7 @@ mod tests {
             pending_write: None,
             read_raw: false,
             write_raw: false,
+            bulk_reads: false,
             closed: false,
         }
     }
@@ -1339,6 +1424,226 @@ mod tests {
         timeout(Duration::from_secs(2), server)
             .await
             .expect("server did not observe close_notify")
+            .expect("server task");
+        drop(client);
+    }
+
+    #[tokio::test]
+    async fn bulk_reads_transfers_multi_record_payload_and_clean_eof() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server_config = test_server_config();
+
+        // 256 KiB + 73 bytes spans >16 TLS records and straddles 32 KiB bulk
+        // read chunks.
+        let expected: Vec<u8> = (0..(256 * 1024 + 73)).map(|i| (i % 251) as u8).collect();
+        let expected_server = expected.clone();
+
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("accept");
+            let conn = ServerConnection::new(server_config).expect("server connection");
+            let mut tls = TlsStream::accept(socket, conn, Vec::new())
+                .await
+                .expect("server handshake");
+            assert!(!tls.bulk_reads_enabled());
+            tls.enable_bulk_reads();
+            assert!(tls.bulk_reads_enabled());
+
+            let mut received = Vec::with_capacity(expected_server.len());
+            tls.read_to_end(&mut received)
+                .await
+                .expect("bulk read_to_end");
+            assert_eq!(received, expected_server);
+        });
+
+        let socket = TcpStream::connect(address).await.expect("client connect");
+        let connector = tokio_rustls::TlsConnector::from(test_client_config());
+        let name = rustls::pki_types::ServerName::try_from("localhost").expect("server name");
+        let mut client = connector
+            .connect(name, socket)
+            .await
+            .expect("client handshake");
+        client.write_all(&expected).await.expect("write payload");
+        client.shutdown().await.expect("client shutdown");
+
+        timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server timed out")
+            .expect("server task");
+    }
+
+    #[tokio::test]
+    async fn poll_bulk_reads_multiple_records_in_one_call() {
+        struct CountingReader {
+            data: Vec<u8>,
+            offset: usize,
+            reads: usize,
+        }
+
+        impl AsyncRead for CountingReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                self.reads += 1;
+                let remaining = &self.data[self.offset..];
+                let take = remaining.len().min(buf.remaining());
+                buf.put_slice(&remaining[..take]);
+                self.offset += take;
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        // Build 4 valid 100-byte TLS application-data records (420 bytes total).
+        let mut wire = Vec::new();
+        for _ in 0..4 {
+            wire.extend_from_slice(&[23, 0x03, 0x03, 0, 100]);
+            wire.extend_from_slice(&[0xab; 100]);
+        }
+
+        // Record-bounded mode takes 2 reads per record = 8 reads.
+        let mut record_bounded = RecordRead::default();
+        let mut reader_bounded = CountingReader {
+            data: wire.clone(),
+            offset: 0,
+            reads: 0,
+        };
+        for _ in 0..4 {
+            let n = poll_fn(|cx| record_bounded.poll(&mut reader_bounded, cx))
+                .await
+                .expect("poll")
+                .expect("some");
+            assert_eq!(n, 105);
+            record_bounded.reset();
+        }
+        assert_eq!(reader_bounded.reads, 8);
+
+        // Bulk mode reads all 4 records in a single poll_read call.
+        let mut record_bulk = RecordRead::default();
+        record_bulk.body.resize(BULK_READ_LEN, 0);
+        let mut reader_bulk = CountingReader {
+            data: wire,
+            offset: 0,
+            reads: 0,
+        };
+        let n = poll_fn(|cx| record_bulk.poll_bulk(&mut reader_bulk, cx))
+            .await
+            .expect("poll_bulk")
+            .expect("some");
+        assert_eq!(n, 420);
+        assert_eq!(reader_bulk.reads, 1);
+    }
+
+    #[tokio::test]
+    async fn bulk_reads_with_small_caller_buffer_does_not_overflow_plaintext() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server_config = test_server_config();
+
+        // 96 KiB across multiple TLS records read in 128-byte chunks (mimics
+        // XUDP / Vision-End small caller buffers; would hit rustls's 16 KiB
+        // received_plaintext limit if `read_tls` ran before draining plaintext).
+        let expected: Vec<u8> = (0..(96 * 1024 + 19)).map(|i| (i % 239) as u8).collect();
+        let expected_server = expected.clone();
+
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("accept");
+            let conn = ServerConnection::new(server_config).expect("server connection");
+            let mut tls = TlsStream::accept(socket, conn, Vec::new())
+                .await
+                .expect("server handshake");
+            tls.enable_bulk_reads();
+
+            let mut received = Vec::with_capacity(expected_server.len());
+            let mut small = [0u8; 128];
+            loop {
+                let n = tls.read(&mut small).await.expect("small-buffer bulk read");
+                if n == 0 {
+                    break;
+                }
+                received.extend_from_slice(&small[..n]);
+            }
+            assert_eq!(received, expected_server);
+        });
+
+        let socket = TcpStream::connect(address).await.expect("client connect");
+        let connector = tokio_rustls::TlsConnector::from(test_client_config());
+        let name = rustls::pki_types::ServerName::try_from("localhost").expect("server name");
+        let mut client = connector
+            .connect(name, socket)
+            .await
+            .expect("client handshake");
+        client.write_all(&expected).await.expect("write payload");
+        client.shutdown().await.expect("client shutdown");
+
+        timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server timed out")
+            .expect("server task");
+    }
+
+    #[tokio::test]
+    async fn bulk_reads_handles_coalesced_close_notify_with_trailing_bytes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server_config = test_server_config();
+
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("accept");
+            let conn = ServerConnection::new(server_config).expect("server connection");
+            let mut tls = TlsStream::accept(socket, conn, Vec::new())
+                .await
+                .expect("server handshake");
+            tls.enable_bulk_reads();
+
+            // Read with a 2-byte buffer so `app_data` + `close_notify` +
+            // trailing garbage arrive in one `poll_bulk` call.
+            let mut received = Vec::new();
+            let mut tiny = [0u8; 2];
+            loop {
+                let n = tls.read(&mut tiny).await.expect("read before close_notify");
+                if n == 0 {
+                    break;
+                }
+                received.extend_from_slice(&tiny[..n]);
+            }
+            assert_eq!(received, b"hello world");
+        });
+
+        let socket = TcpStream::connect(address).await.expect("client connect");
+        let connector = tokio_rustls::TlsConnector::from(test_client_config());
+        let name = rustls::pki_types::ServerName::try_from("localhost").expect("server name");
+        let mut client = connector
+            .connect(name, socket)
+            .await
+            .expect("client handshake");
+        {
+            let (socket, connection) = client.get_mut();
+            connection
+                .writer()
+                .write_all(b"hello world")
+                .expect("encode app data");
+            connection.send_close_notify();
+            let mut wire = Vec::new();
+            while connection.wants_write() {
+                connection.write_tls(&mut wire).expect("encode wire");
+            }
+            // Append trailing post-close_notify bytes in the same TCP write.
+            wire.extend_from_slice(&[0x17, 0x03, 0x03, 0x00, 0x04, 1, 2, 3, 4]);
+            socket.write_all(&wire).await.expect("write coalesced");
+            socket.flush().await.expect("flush");
+        }
+
+        timeout(Duration::from_secs(2), server)
+            .await
+            .expect("server timed out")
             .expect("server task");
         drop(client);
     }
