@@ -61,7 +61,7 @@ pub const STATE_IDLE: &str = "idle";
 /// Windows client TOML used when no config exists yet.
 ///
 /// The `[server]` table is inserted by [`import_vless_link_to_toml`]; every
-/// other value matches the approved Windows defaults in `docs/WINDOWS-PLAN.md`.
+/// other value matches the Windows defaults documented in `clients/windows-tray/README.md`.
 const DEFAULT_WINDOWS_CONFIG: &str = r#"[tun]
 name = "Beam"
 address = "172.19.0.1/30"
