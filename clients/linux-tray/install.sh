@@ -358,6 +358,26 @@ chown root:root /usr/local/libexec/beam-helper
 chmod 4755 /usr/local/libexec/beam-helper
 install -m 0755 "$HERE/beam-tray" /usr/local/bin/beam-tray
 
+# Preserve an operator's uncommented ctrld-off/dns-off lines from an existing
+# beam-client.service by migrating them into a systemd drop-in before replacing
+# the base unit.
+if [ -f /etc/systemd/system/beam-client.service ] &&
+   [ ! -f /etc/systemd/system/beam-client.service.d/10-ctrld.conf ] &&
+   grep -qE '^[[:space:]]*ExecStartPost=\+/usr/local/libexec/beam-helper[[:space:]]+ctrld-off' \
+       /etc/systemd/system/beam-client.service; then
+    install -d -m 0755 /etc/systemd/system/beam-client.service.d
+    cat > /etc/systemd/system/beam-client.service.d/10-ctrld.conf <<'EOF'
+[Unit]
+After=ctrld.service
+
+[Service]
+ExecStartPost=+/usr/local/libexec/beam-helper ctrld-off
+ExecStopPost=+/usr/local/libexec/beam-helper dns-off
+EOF
+    chmod 0644 /etc/systemd/system/beam-client.service.d/10-ctrld.conf
+    echo "preserved ctrld helper hooks in /etc/systemd/system/beam-client.service.d/10-ctrld.conf"
+fi
+
 install -m 0644 "$UNIT_SRC" /etc/systemd/system/beam-client.service
 
 cat > /etc/systemd/system/beam-dns-reset.service <<'EOF'
@@ -443,4 +463,9 @@ prune_config_backups
 update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
 
 echo "installed native beam-client and beam-tray; service is not enabled or started"
+if command -v ldconfig >/dev/null 2>&1; then
+    if ! ldconfig -p 2>/dev/null | grep -qE 'lib(ayatana-)?appindicator3\.so\.1'; then
+        echo "note: beam-tray needs libayatana-appindicator3-1 (Debian/Ubuntu) or libayatana-appindicator-gtk3 (Fedora)" >&2
+    fi
+fi
 echo "launch: /usr/local/bin/beam-tray"

@@ -7,7 +7,7 @@ plugins {
 // the GitHub Actions KVM emulator (debug builds only in practice).
 val includeX86_64 = providers.gradleProperty("beam.includeX86_64").orNull == "true"
 val beamVersionCode = providers.gradleProperty("beam.versionCode").orNull?.toIntOrNull()?.coerceAtLeast(1) ?: 1
-val beamVersionName = providers.gradleProperty("beam.versionName").orNull?.takeIf { it.isNotBlank() } ?: "1.0.0"
+val beamVersionName = providers.gradleProperty("beam.versionName").orNull?.takeIf { it.isNotBlank() } ?: "1.0.1"
 
 android {
     namespace = "com.beam.android"

@@ -301,7 +301,9 @@ jobs:
 
   release:
     needs: [build-windows, build-android]
-    runs-on: ubuntu-24.04
+    # Build Linux release binaries on ubuntu-22.04 (glibc 2.35) so they run on
+    # Debian 12, Ubuntu 22.04+, Debian 13, Fedora, and Arch with zero musl tradeoffs.
+    runs-on: ubuntu-22.04
     timeout-minutes: 45
     # The publish step creates the release; the checkout keeps no credentials.
     permissions:
@@ -337,6 +339,9 @@ jobs:
           [[ "$tip" =~ ^[0-9a-f]{40}$ ]] || die "bad prod tip '$tip'"
           [ "$head" = "$tip" ] ||
             die "$GITHUB_REF is at $head; prod is at $tip"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: rustfmt, clippy
@@ -358,7 +363,7 @@ jobs:
       - name: Install Linux tray shared libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libayatana-appindicator3-dev
+          sudo apt-get install -y --no-install-recommends libgtk-3-0
       - name: Build and package
         # Outside target/: a restored build cache must not make a rerun refuse
         # to replace a stale archive.
@@ -548,6 +553,9 @@ jobs:
             echo "tar -xzf $lc_archive"
             echo 'sudo env CONFIG_SRC=config.client.example.toml ./install.sh'
             echo '```'
+            echo
+            echo 'For the optional GTK tray (`beam-tray`), ensure `libayatana-appindicator3-1`'
+            echo '(Debian/Ubuntu) or `libayatana-appindicator-gtk3` (Fedora) is installed.'
             echo
             echo '## Native Windows client'
             echo

@@ -22,16 +22,42 @@ fn bin() -> Command {
 
 #[test]
 fn version_flags_succeed_and_print_package_version() {
-    let expected = format!("beam-client {}", env!("CARGO_PKG_VERSION"));
+    let prefix = format!("beam-client {} (", env!("CARGO_PKG_VERSION"));
     for flag in ["-V", "--version"] {
         let output = bin().arg(flag).output().expect("spawn beam-client");
         assert!(output.status.success(), "{flag}: {output:?}");
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout).trim(),
-            expected,
-            "{flag}"
+        let line = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        assert!(
+            line.starts_with(&prefix) && line.ends_with(')'),
+            "{flag}: expected `{prefix}<hash>)`, got `{line}`"
         );
         assert!(output.stderr.is_empty(), "{flag}: {:?}", output.stderr);
+    }
+}
+
+#[test]
+fn check_warns_on_published_example_placeholders() {
+    let output = bin()
+        .args(["--check", "-c"])
+        .arg(example_config())
+        .output()
+        .expect("spawn beam-client");
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("published example value(s)"),
+        "expected placeholder warning in stderr: {stderr}"
+    );
+    for field in [
+        "server.address",
+        "server.public_key",
+        "server.short_id",
+        "server.user_id",
+    ] {
+        assert!(
+            stderr.contains(field),
+            "missing {field} in stderr: {stderr}"
+        );
     }
 }
 

@@ -9,6 +9,7 @@
  */
 
 #define _GNU_SOURCE
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <net/if.h>
@@ -65,6 +66,7 @@ extern gboolean g_spawn_async(const gchar *working_directory, gchar **argv,
                               gchar **envp, int flags,
                               void (*child_setup)(gpointer), gpointer user_data,
                               pid_t *child_pid, void *error);
+#ifdef BEAM_TRAY_TEST
 extern AppIndicator *app_indicator_new(const gchar *id, const gchar *icon,
                                        int category);
 extern void app_indicator_set_status(AppIndicator *indicator, int status);
@@ -74,6 +76,56 @@ extern void app_indicator_set_icon_full(AppIndicator *indicator,
 extern void app_indicator_set_title(AppIndicator *indicator,
                                     const gchar *title);
 extern void app_indicator_set_menu(AppIndicator *indicator, GtkWidget *menu);
+static int load_appindicator(void) { return 1; }
+#else
+typedef AppIndicator *(*fn_app_indicator_new)(const gchar *, const gchar *, int);
+typedef void (*fn_app_indicator_set_status)(AppIndicator *, int);
+typedef void (*fn_app_indicator_set_icon_full)(AppIndicator *, const gchar *, const gchar *);
+typedef void (*fn_app_indicator_set_title)(AppIndicator *, const gchar *);
+typedef void (*fn_app_indicator_set_menu)(AppIndicator *, GtkWidget *);
+
+static fn_app_indicator_new app_indicator_new;
+static fn_app_indicator_set_status app_indicator_set_status;
+static fn_app_indicator_set_icon_full app_indicator_set_icon_full;
+static fn_app_indicator_set_title app_indicator_set_title;
+static fn_app_indicator_set_menu app_indicator_set_menu;
+
+static int load_appindicator(void)
+{
+    static const char *const libs[] = {
+        "libayatana-appindicator3.so.1",
+        "libappindicator3.so.1",
+        NULL
+    };
+    void *handle = NULL;
+    for (int i = 0; libs[i] != NULL; i++) {
+        handle = dlopen(libs[i], RTLD_LAZY | RTLD_LOCAL);
+        if (handle)
+            break;
+    }
+    if (!handle) {
+        fprintf(stderr,
+                "beam-tray: missing AppIndicator library "
+                "(libayatana-appindicator3.so.1 or libappindicator3.so.1).\n"
+                "Install libayatana-appindicator3-1 (Debian/Ubuntu) or "
+                "libayatana-appindicator-gtk3 (Fedora).\n");
+        return 0;
+    }
+    *(void **)(&app_indicator_new) = dlsym(handle, "app_indicator_new");
+    *(void **)(&app_indicator_set_status) = dlsym(handle, "app_indicator_set_status");
+    *(void **)(&app_indicator_set_icon_full) = dlsym(handle, "app_indicator_set_icon_full");
+    *(void **)(&app_indicator_set_title) = dlsym(handle, "app_indicator_set_title");
+    *(void **)(&app_indicator_set_menu) = dlsym(handle, "app_indicator_set_menu");
+    if (!app_indicator_new || !app_indicator_set_status ||
+        !app_indicator_set_icon_full || !app_indicator_set_title ||
+        !app_indicator_set_menu) {
+        fprintf(stderr, "beam-tray: incomplete AppIndicator library\n");
+        dlclose(handle);
+        return 0;
+    }
+    return 1;
+}
+#endif
 
 static AppIndicator *g_indicator;
 static GtkWidget *g_status_item;
@@ -381,6 +433,11 @@ int main(int argc, char **argv)
     if (flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
         close(lock_fd);
         return 0;
+    }
+
+    if (!load_appindicator()) {
+        close(lock_fd);
+        return 1;
     }
 
     gtk_init(&argc, &argv);

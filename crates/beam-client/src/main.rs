@@ -196,7 +196,11 @@ fn main() -> ExitCode {
     };
 
     if cli.show_version {
-        println!("beam-client {}", env!("CARGO_PKG_VERSION"));
+        println!(
+            "beam-client {} ({})",
+            env!("CARGO_PKG_VERSION"),
+            env!("BEAM_GIT_HASH")
+        );
         return ExitCode::SUCCESS;
     }
 

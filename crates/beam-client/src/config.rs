@@ -278,6 +278,40 @@ pub struct ValidatedConfig {
     pub tcp_stack: TcpStackConfig,
 }
 
+/// Published placeholder values from `config.client.example.toml`.
+const SAMPLE_SERVER_ADDRESS: &str = "203.0.113.10:443";
+const SAMPLE_PUBLIC_KEY: &str = "WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo";
+const SAMPLE_SHORT_ID: &str = "0123456789abcdef";
+
+fn check_sample_placeholders(cfg: &ClientFileConfig) -> Option<String> {
+    let mut fields = Vec::new();
+    if cfg.server.address.to_string() == SAMPLE_SERVER_ADDRESS {
+        fields.push("server.address");
+    }
+    if cfg.server.public_key.trim() == SAMPLE_PUBLIC_KEY {
+        fields.push("server.public_key");
+    }
+    if cfg
+        .server
+        .short_id
+        .trim()
+        .eq_ignore_ascii_case(SAMPLE_SHORT_ID)
+    {
+        fields.push("server.short_id");
+    }
+    if cfg.server.user_id.is_nil() {
+        fields.push("server.user_id");
+    }
+    if fields.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "warning: config still holds published example value(s): {}; replace them before connecting",
+            fields.join(", ")
+        ))
+    }
+}
+
 impl ClientFileConfig {
     /// Loads and validates a TOML configuration file from disk.
     pub fn load(path: &Path) -> Result<ValidatedConfig, ConfigError> {
@@ -285,7 +319,11 @@ impl ClientFileConfig {
             eprintln!("{warning}");
         }
         let raw = std::fs::read_to_string(path)?;
-        Self::parse_and_validate(&raw)
+        let cfg: Self = toml::from_str(&raw)?;
+        if let Some(warning) = check_sample_placeholders(&cfg) {
+            eprintln!("{warning}");
+        }
+        cfg.validate()
     }
 
     /// Parses and validates TOML configuration text.

@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#define BEAM_TRAY_TEST 1
 #define main beam_tray_program_main
 #include "../../clients/linux-tray/tray.c"
 #undef main
