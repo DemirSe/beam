@@ -6,8 +6,15 @@ plugins {
 // Production APK stays arm64-only. `-Pbeam.includeX86_64=true` adds x86_64 for
 // the GitHub Actions KVM emulator (debug builds only in practice).
 val includeX86_64 = providers.gradleProperty("beam.includeX86_64").orNull == "true"
-val beamVersionCode = providers.gradleProperty("beam.versionCode").orNull?.toIntOrNull()?.coerceAtLeast(1) ?: 1
-val beamVersionName = providers.gradleProperty("beam.versionName").orNull?.takeIf { it.isNotBlank() } ?: "1.0.1"
+val beamVersionName = providers.gradleProperty("beam.versionName").orNull?.takeIf { it.isNotBlank() } ?: "1.0.2"
+val semverVersionCode = run {
+    val parts = beamVersionName.substringBefore('-').split('.').mapNotNull { it.toIntOrNull() }
+    val major = parts.getOrElse(0) { 0 }
+    val minor = parts.getOrElse(1) { 0 }
+    val patch = parts.getOrElse(2) { 0 }
+    (major * 1_000_000 + minor * 10_000 + patch * 100).coerceAtLeast(1)
+}
+val beamVersionCode = providers.gradleProperty("beam.versionCode").orNull?.toIntOrNull()?.coerceAtLeast(1) ?: semverVersionCode
 
 android {
     namespace = "com.beam.android"

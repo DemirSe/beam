@@ -132,7 +132,6 @@ jobs:
             SIGN_FLAG="-Pbeam.signReleaseWithDebug=true"
           fi
           ./gradlew \
-            -Pbeam.versionCode="${{ github.run_number }}" \
             $SIGN_FLAG \
             testDebugUnitTest lintDebug lintRelease assembleDebug assembleRelease
           ls -lh app/build/outputs/apk/debug/*.apk app/build/outputs/apk/release/*.apk

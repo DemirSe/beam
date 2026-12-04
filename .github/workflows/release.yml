@@ -263,7 +263,6 @@ jobs:
             fi
             ./gradlew \
               -Pbeam.versionName="$version" \
-              -Pbeam.versionCode="${{ github.run_number }}" \
               $SIGN_FLAG \
               assembleRelease
             MAPPING="app/build/outputs/mapping/release/mapping.txt"
