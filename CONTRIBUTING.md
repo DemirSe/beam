@@ -30,8 +30,8 @@ The Makefile defines the local commands:
   frames`. See [AGENTS.md](AGENTS.md#commits) for more examples.
 - Keep `unsafe` in `crates/beam-sys`. See
   [AGENTS.md](AGENTS.md#golden-rules) for the `// SAFETY:` rule.
-- A wire behavior change needs a Compatibility update and a test. See
-  [README.md](README.md#compatibility).
+- A wire behavior change needs a compatibility update and a test. See
+  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
 
 ## Where things are
 

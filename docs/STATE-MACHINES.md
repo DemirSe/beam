@@ -52,7 +52,7 @@ policy or an admission bound, it is marked **policy**.
   in-repo test evidence. Line numbers are for this checkout; symbol names are
   the durable anchor.
 - Protocol behavior and invariants are defined in the
-  [README.md Compatibility section](../README.md#compatibility). This file adds
+  [docs/COMPATIBILITY.md](COMPATIBILITY.md). This file adds
   the implicit state and the lifecycle risks; it does not restate the wire
   rules.
 - Issue status is tracked in `ISSUES.md`. The defect register below holds the
@@ -760,7 +760,7 @@ socket while counting `xudp_retained_expired`
 `expire_retained`, which keeps only `expires_at > now`.
 
 **Compatibility deviation.** Retention is per mux stream
-(`README.md` Compatibility section); upstream Xray uses a process-wide GlobalID
+(`docs/COMPATIBILITY.md`); upstream Xray uses a process-wide GlobalID
 manager and can migrate across mux workers. Deliberate single-user
 simplification, not byte-for-byte parity; the pinned client matrix has not been
 re-tested for cross-mux migration.

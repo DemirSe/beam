@@ -7,7 +7,7 @@
 > name to find it today.
 >
 > The current wire contract is in the
-> [README.md Compatibility section](../README.md#compatibility).
+> [docs/COMPATIBILITY.md](COMPATIBILITY.md).
 
 Findings 1 and 2 were fixed in `2163c0a`/`e0ca0bc`; findings 3, 6, 7, and 11
 are fixed in `fa0c0ca`; the concurrent-replay bound is in `647623b`; the four

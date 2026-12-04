@@ -6,15 +6,15 @@ supervision.
 
 ## Read order
 
-1. `README.md`
+1. `README.md` and `docs/COMPATIBILITY.md`
 2. `docs/STRESS-FINDINGS.md` for historical lab evidence
 3. The code you are about to change
 
 ## Golden rules
 
 - Correctness first, then performance, then elegance.
-- Never change wire behavior without updating the `README.md` Compatibility
-  section and adding a test.
+- Never change wire behavior without updating `docs/COMPATIBILITY.md`
+  and adding a test.
 - Never commit credentials, private keys, UUIDs from real configs, or captures
   of real traffic.
 - No `unsafe` outside `crates/beam-sys` (which covers Linux, Android, and
@@ -161,4 +161,4 @@ verification commands above.
 - Use constant-time comparison for authentication material.
 - Prefer `subtle` or an equivalent constant-time primitive over `==`.
 - Do not add a feature that weakens the REALITY cover behavior without an
-  explicit decision in the compatibility section of `README.md`.
+  explicit decision in `docs/COMPATIBILITY.md`.

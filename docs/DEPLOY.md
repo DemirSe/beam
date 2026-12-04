@@ -147,7 +147,7 @@ tc qdisc replace dev <iface> root fq
 ```
 
 Keep `net.ipv4.tcp_mtu_probing = 0` unless a measured PMTU failure justifies
-changing it (see [README.md](../README.md#tls-stack-cover-and-mtu)).
+changing it (see [COMPATIBILITY.md](COMPATIBILITY.md#tls-stack-cover-and-mtu)).
 
 ### Firewall
 
