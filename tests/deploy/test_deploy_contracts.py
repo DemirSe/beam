@@ -384,26 +384,26 @@ class NativeClientUnitTest(unittest.TestCase):
 
 
 class ClientInstallPathTest(unittest.TestCase):
-    """The native and the sing-box tray installs must never be mixed."""
+    """The Linux tray installer must use the single native beam-client unit."""
 
-    def test_both_installs_claim_the_same_unit_name(self):
+    def test_installer_uses_native_unit_and_has_no_sing_box_legacy(self):
         native = unit_settings_all(DEPLOY / "beam-client.service")
         exec_start = native[("Service", "ExecStart")]
         self.assertEqual(len(exec_start), 1)
         self.assertTrue(exec_start[0].startswith("/usr/local/bin/beam-client"))
         installer = (ROOT / "clients/linux-tray/install.sh").read_text()
+        self.assertIn("deploy/beam-client.service", installer)
         self.assertIn("/etc/systemd/system/beam-client.service", installer)
-        self.assertIn("sing-box run -c /etc/beam/config.json", installer)
-        self.assertIn("beam-helper dns-on", installer)
+        self.assertIn("/etc/beam/client.toml", installer)
+        for legacy in ("sing-box", "libcronet.so", "sbtun0", "99-beam.conf", "config.json"):
+            self.assertNotIn(legacy, installer, f"legacy token left in install.sh: {legacy}")
 
-    def test_the_install_paths_are_documented_as_exclusive(self):
+    def test_tray_docs_describe_native_install_only(self):
         tray = " ".join(TRAY_README.read_text().split()).lower()
-        for token in ("beamtun0", "sbtun0", "99-beam.conf", "per-link", "do not"):
+        for token in ("beamtun0", "client.toml", "beam-client", "--uninstall"):
             self.assertIn(token, tray, token)
-        client = " ".join(CLIENT_DOC.read_text().split()).lower()
-        self.assertIn("sbtun0", client)
-        self.assertIn("beamtun0", client)
-        self.assertIn("clients/linux-tray/readme.md", client)
+        for legacy in ("sbtun0", "sing-box", "config-policy.py", "99-beam.conf"):
+            self.assertNotIn(legacy, tray, f"legacy token left in linux-tray/README.md: {legacy}")
 
 
 class LinuxClientDocsTest(unittest.TestCase):
@@ -417,31 +417,10 @@ class LinuxClientDocsTest(unittest.TestCase):
 
     def test_client_inputs_are_documented(self):
         section = self.section()
-        for token in ("CONFIG_SRC", "CORE_DIR", "python3", "INSTALL_USER",
-                      "libcronet.so", "LICENSE", "beam.toml"):
+        for token in ("CONFIG_SRC", "BEAM_CLIENT_BIN", "INSTALL_USER", "client.toml", "beamtun0"):
             self.assertIn(token, section, token)
-
-    def test_core_pins_match_the_installer(self):
-        installer = (ROOT / "clients/linux-tray/install.sh").read_text()
-        pins = re.findall(
-            r"^CORE_(?:SING|LIB)_SHA=([0-9a-f]{64})$", installer, re.M
-        )
-        self.assertEqual(len(pins), 2, "install.sh must pin both core files")
-        section = self.section()
-        for pin in pins:
-            self.assertIn(pin, section, pin)
-
-    def test_dns_claims_stay_within_the_isolated_test(self):
-        flat = " ".join(self.section().split())
-        # Content is not ownership: a host file can hold the same bytes.
-        self.assertNotIn("cannot restore a DNS hijack", flat)
-        self.assertIn("Content alone never proves ownership", flat)
-        self.assertIn("99-beam.conf.beam-own", flat)
-        self.assertIn("safe to run by hand", flat)
-        # The resolver path and the live DNS effect are not proven by the
-        # rootless state test, and the docs must say so.
-        self.assertIn("does not prove that live path", flat)
-        self.assertIn("not tested", flat)
+        for legacy in ("CORE_DIR", "libcronet.so", "sbtun0", "99-beam.conf"):
+            self.assertNotIn(legacy, section, f"legacy token left in CLIENT.md: {legacy}")
 
 
 if __name__ == "__main__":

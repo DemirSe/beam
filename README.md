@@ -767,10 +767,8 @@ platform-independent core shared with the Android `VpnService` backend.
   and [`deploy/beam-client.service`](deploy/beam-client.service); validate with
   `beam-client --check -c /etc/beam/client.toml`. With `auto_route = true`,
   `iproute2` (`ip`) must be installed in a fixed system path (`/usr/sbin`,
-  `/sbin`, `/usr/bin`, or `/bin`; `PATH` is never searched). The native unit
-  (`beamtun0`, per-link DNS) and the sing-box tray install (`sbtun0`, global
-  `99-beam.conf`) write the same unit name, so install only one of them. See
-  [`clients/linux-tray/README.md`](clients/linux-tray/README.md).
+  `/sbin`, `/usr/bin`, or `/bin`; `PATH` is never searched). Install the native
+  service and optional GTK tray together using [`clients/linux-tray/install.sh`](clients/linux-tray/README.md).
 
 ## Security notes
 

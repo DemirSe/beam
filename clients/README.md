@@ -1,9 +1,9 @@
 # Clients
 
-The tray clients are optional. The server does not need them, and any standard
-Xray or sing-box client works without them. They are our own wrapper around a
-stock sing-box core, so they add no protocol code to `beam`.
+All three clients run the native Rust `beam-core` + `beam-tun` tunnel engine
+with no external proxy core required. Standard Xray and sing-box clients also
+continue to work against the `beam` server.
 
-- [Linux tray](linux-tray/README.md): GTK tray and a fixed-command root helper.
-- [Windows tray](windows-tray/README.md): Windows tray launcher for sing-box.
-- [Android](android/README.md): native Rust (`beam-android`) + Kotlin Android `VpnService` client. Build and device steps are in the module README.
+- [Linux](linux-tray/README.md): native `beam-client` systemd service, GTK tray (`beam-tray`), and fixed-command root helper (`beam-helper`).
+- [Windows](windows-tray/README.md): native `beam-client.exe` Windows Service (WinTun + WFP) and unelevated `beam-tray.exe` with `vless://` import.
+- [Android](android/README.md): native Rust (`beam-android`) + Kotlin Android `VpnService` app with QR/link import.

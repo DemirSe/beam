@@ -1,12 +1,11 @@
 /*
- * beam-tray: minimal Linux tray for the beam client.
+ * beam-tray: minimal Linux tray for the native beam-client service.
  *
- * The tray is deliberately small: it reports whether beamtun0 (native) or
- * sbtun0 (legacy) is present and calls the fixed-command root helper to
- * bring the tunnel up or down. It also surfaces the beam-client status file
- * (`/run/beam-client/status`), including degraded states when bypass routes
- * are missing or authenticated dials keep failing.
- * DNS switching lives in beam-helper, not in the GUI.
+ * The tray is deliberately small: it reports whether beamtun0 is present and
+ * calls the fixed-command root helper to bring the tunnel up or down. It also
+ * surfaces the beam-client status file (`/run/beam-client/status`), including
+ * degraded states when bypass routes are missing or authenticated dials keep
+ * failing.
  */
 
 #define _GNU_SOURCE
@@ -26,8 +25,7 @@
 #include "tray_logic.h"
 
 #define HELPER "/usr/local/libexec/beam-helper"
-#define TUN_IFACE_NATIVE "beamtun0"
-#define TUN_IFACE_LEGACY "sbtun0"
+#define TUN_IFACE "beamtun0"
 #define STATUS_FILE "/run/beam-client/status"
 #define CATEGORY_SYSTEM_SERVICES 2
 #define INDICATOR_STATUS_ACTIVE 1
@@ -141,14 +139,9 @@ static void set_indicator_icon(const char *icon, const char *desc)
     app_indicator_set_icon_full(g_indicator, icon_buf, desc_buf);
 }
 
-static int native_tunnel_present(void)
-{
-    return if_nametoindex(TUN_IFACE_NATIVE) != 0;
-}
-
 static int tunnel_present(void)
 {
-    return native_tunnel_present() || if_nametoindex(TUN_IFACE_LEGACY) != 0;
+    return if_nametoindex(TUN_IFACE) != 0;
 }
 
 static int read_client_status(char *state_out, size_t state_cap, long *rtt_out,
@@ -233,8 +226,7 @@ static int read_client_status(char *state_out, size_t state_cap, long *rtt_out,
 
 static void update_ui(void)
 {
-    int native_up = native_tunnel_present();
-    int connected = native_up || if_nametoindex(TUN_IFACE_LEGACY) != 0;
+    int connected = tunnel_present();
     int cooling = time(NULL) < g_cooldown_until;
     char state[32];
     char reason[32];
@@ -251,13 +243,13 @@ static void update_ui(void)
     }
 
     if (g_failed_intent &&
-        tray_should_clear_helper_error(g_failed_intent, tunnel_present()))
+        tray_should_clear_helper_error(g_failed_intent, connected))
         g_failed_intent = TRAY_INTENT_NONE;
 
     if (g_failed_intent) {
         set_status_label("Beam: error");
-    } else if (native_up && read_client_status(state, sizeof(state), &rtt_ms,
-                                              &bypass_ok, reason, sizeof(reason))) {
+    } else if (connected && read_client_status(state, sizeof(state), &rtt_ms,
+                                               &bypass_ok, reason, sizeof(reason))) {
         if (strcmp(state, "connected") == 0 && bypass_ok) {
             if (rtt_ms >= 0)
                 snprintf(label, sizeof(label), "Beam: connected (%ld ms)", rtt_ms);

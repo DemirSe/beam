@@ -1,88 +1,77 @@
-# Linux tray client
+# Native Linux client and tray (`beam-client` + `beam-tray`)
 
-`clients/linux-tray/` builds a GTK tray and a root helper. The tray calls the helper for `up` and `down`. The helper handles DNS.
+`clients/linux-tray/` builds the minimal GTK tray (`beam-tray`) and
+fixed-command root helper (`beam-helper`), and installs them alongside the
+native Rust `beam-client` service (`beamtun0`).
 
 ## Build
 
-Dependencies: a C11 compiler (`CC` or `gcc`), AppIndicator 3, GTK 3, GObject 2,
-and GLib 2. Python 3 is needed at install time for `config-policy.py`.
+1. Build the native Rust client from the repository root:
 
-From this directory, run `./build.sh`.
-The output is `beam-tray` and `beam-helper` in this directory.
+   ```bash
+   cargo build --release -p beam-client
+   ```
+
+2. Build the tray and helper (requires a C11 compiler, GTK 3, AppIndicator 3,
+   GObject 2, and GLib 2):
+
+   ```bash
+   cd clients/linux-tray
+   ./build.sh
+   ```
 
 ## Install
 
-`./install.sh` needs root. Run it with sudo from the desktop user, or set
-`INSTALL_USER`. The user name must resolve on the host and must not have uid 0.
-The installer checks these inputs before it changes live files:
+Start from [`config.client.example.toml`](../../config.client.example.toml),
+fill in your server details, and run the installer via `sudo` from your desktop
+user:
 
-- `CONFIG_SRC`: client profile. Default: `/etc/beam/config.json`.
-- `CORE_DIR`: pinned core directory. Default: `/tmp/beam-core`.
-  It must hold `sing-box`, `libcronet.so`, and `LICENSE`.
-  It must not be a symlink. Root must own it.
-  Group and other users must not be able to write to it.
-  `LICENSE` must be a root-owned regular file, not a symlink.
-  Two SHA-256 hashes are checked. The script does not download the core.
-- An active `systemd-resolved` unit and `systemctl`.
+```bash
+sudo env CONFIG_SRC=/path/to/client.toml ./install.sh
+```
 
-The script runs `config-policy.py` and checks the config with `sing-box check`.
-It stages files under `/usr/local/lib` and backs up managed paths.
-It stops `beam-client` before it installs new files.
-It keeps one mode-0600 timestamped copy before it installs the profile. After
-the install succeeds, it keeps the three newest generated copies. It does not
-prune other backup files. It leaves the service stopped and disabled. It disables an inherited unit so
-the new unit cannot start at boot. Failed installs restore the backups. They
-restore only `enabled` and `enabled-runtime` state. The installer refuses a
-masked unit before it writes any unit file.
+Inputs:
 
-## Native `beam-client` or this install: choose one
+- `CONFIG_SRC`: path to your `client.toml`. Defaults to `/etc/beam/client.toml`
+  on reinstalls.
+- `BEAM_CLIENT_BIN`: path to `beam-client`. Defaults to
+  `target/release/beam-client` or `/usr/local/bin/beam-client`.
+- `INSTALL_USER`: desktop user allowed to toggle the tunnel from the tray.
+  Defaults to `SUDO_USER` (must not be `root` / uid 0).
 
-Two install paths exist in this repository. They are not compatible on one
-host, because both write the same unit name. Do not mix them.
+What the installer does:
 
-| | Native (recommended) | This tray install (sing-box) |
-|---|---|---|
-| Unit | `deploy/beam-client.service` | `/etc/systemd/system/beam-client.service` written by `install.sh` |
-| Program | `/usr/local/bin/beam-client` | `/usr/local/lib/beam/sing-box` |
-| TUN interface | `beamtun0` | `sbtun0` |
-| DNS switch | per-link `resolvectl dns` and `resolvectl domain` on the TUN | global `99-beam.conf` drop-in written by `beam-helper` |
-| DNS cleanup | kernel drops the link while the unit stops | `beam-helper dns-off`, `restore-dns`, `beam-dns-reset.service` |
+- Stages `beam-client` and validates `CONFIG_SRC` with `beam-client --check`
+  before stopping the service or changing any live file.
+- Installs `/usr/local/bin/beam-client`, `/usr/local/bin/beam-tray`,
+  `/usr/local/libexec/beam-helper` (setuid root), `/etc/beam/client.toml`
+  (`0600`), `/etc/beam/allowed-user`, and `deploy/beam-client.service`
+  (plus `beam-dns-reset.service` and the desktop entry).
+- Keeps up to 3 timestamped backups of `/etc/beam/client.toml` and rolls back
+  all managed files if installation fails.
+- Enables BBR + `fq` via `/etc/sysctl.d/99-beam-client-bbr.conf` when the
+  kernel exposes `tcp_bbr`.
+- Leaves `beam-client.service` stopped and disabled so you choose when to
+  connect from `/usr/local/bin/beam-tray` or `systemctl`.
 
-`install.sh` replaces `/etc/systemd/system/beam-client.service`. A host that
-still runs the native unit therefore loses that unit definition. Its per-link
-DNS settings stay behind, while the new start path writes a global drop-in.
+## Uninstall
 
-Switch in this order:
+```bash
+sudo ./install.sh --uninstall
+```
 
-1. Stop the running unit.
-2. Remove the unit file of the old install and remove its DNS state.
-3. Install the other path.
-4. Reload systemd, then start the unit.
+Stops `beam-client`, runs `beam-client --cleanup-routes`, and removes the
+installed binaries, units, and desktop entry while keeping
+`/etc/beam/client.toml`. Pass `--purge` to delete `/etc/beam/client.toml` too.
 
-`99-beam.conf` handling belongs to the sing-box path only. The native unit
-calls `beam-helper` only for the optional ctrld drop-in (`ctrld-off`/`dns-off`),
-whose two lines ship commented in `deploy/beam-client.service`; it never writes
-`99-beam.conf`. The native unit uses per-link DNS on `beamtun0` when the
-built-in DNS interceptor is enabled.
+## Optional ctrld drop-in handling
 
-See [`docs/CLIENT.md`](../../docs/CLIENT.md#linux-tray-and-dns-switch) for the
-sing-box DNS behaviour and recovery steps.
+Native `beam-client` configures per-link DNS directly on `beamtun0` via
+`resolvectl`. If your host runs `ctrld` with a global
+`/etc/systemd/resolved.conf.d/10-controld.conf` drop-in, you can uncomment the
+`ctrld-off` / `dns-off` lines in `/etc/systemd/system/beam-client.service`.
+To restore a saved ctrld drop-in by hand, run:
 
-## DNS switch
-
-`dns-on` runs from `ExecStartPost` of `beam-client.service`. It moves the ctrld drop-in aside and saves a host `99-beam.conf`.
-It writes a `99-beam.conf` drop-in with `DNS=1.1.1.1` and `Domains=~.`, then reloads systemd-resolved.
-`dns-off` runs from `ExecStopPost`. It restores the saved files and reloads the resolver.
-`beam-dns-reset.service` runs `restore-dns` at boot.
-The reset unit orders after ctrld but does not start it.
-
-## Recover from a bad DNS state
-
-Run `/usr/local/libexec/beam-helper restore-dns` by hand.
-The helper marks the live files that it writes.
-It keeps an unmarked file and reports it for manual inspection.
-If `dns-on`, `dns-off`, or `ctrld-off` logs `could not reload systemd-resolved`,
-the helper writes `99-beam.conf.beam-reload`. The boot reset retries the reload
-for that file. A later successful switch clears the trigger. To fix it now,
-run `sudo systemctl reload systemd-resolved`, then run
-`sudo /usr/local/libexec/beam-helper restore-dns` to clear the trigger.
+```bash
+sudo /usr/local/libexec/beam-helper restore-dns
+```
