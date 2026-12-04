@@ -90,7 +90,13 @@ fi
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$HERE/../.." && pwd)"
-UNIT_SRC="${UNIT_SRC:-$REPO_ROOT/deploy/beam-client.service}"
+if [ -z "${UNIT_SRC:-}" ]; then
+    if [ -r "$HERE/beam-client.service" ]; then
+        UNIT_SRC="$HERE/beam-client.service"
+    else
+        UNIT_SRC="$REPO_ROOT/deploy/beam-client.service"
+    fi
+fi
 BEAM_CLIENT_BIN="${BEAM_CLIENT_BIN:-}"
 CONFIG_SRC="${CONFIG_SRC:-}"
 INSTALL_USER="${INSTALL_USER:-${SUDO_USER:-}}"
@@ -130,7 +136,9 @@ fi
 INSTALL_USER=$(resolve_install_user "$INSTALL_USER") || exit 1
 
 if [ -z "$BEAM_CLIENT_BIN" ]; then
-    if [ -x "$REPO_ROOT/target/release/beam-client" ]; then
+    if [ -x "$HERE/beam-client" ]; then
+        BEAM_CLIENT_BIN="$HERE/beam-client"
+    elif [ -x "$REPO_ROOT/target/release/beam-client" ]; then
         BEAM_CLIENT_BIN="$REPO_ROOT/target/release/beam-client"
     elif [ -x /usr/local/bin/beam-client ]; then
         BEAM_CLIENT_BIN=/usr/local/bin/beam-client

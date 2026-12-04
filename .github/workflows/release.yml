@@ -13,10 +13,10 @@ name: release
 # workflows from that token, so a published release cannot trigger this
 # workflow again.
 #
-# The GitHub Release is the permanent download: the Linux server archive and the
-# native Windows client zip (plus their SHA-256 pins) are attached as release
-# assets and kept. A short-lived internal Actions artifact passes the Windows
-# build from `build-windows` to `release`.
+# The GitHub Release is the permanent download: the Linux server archive,
+# native Linux client archive, native Windows client zip, and Android APK
+# (plus their SHA-256 pins) are attached as release assets and kept. Short-lived
+# internal Actions artifacts pass the Windows and Android builds into `release`.
 #
 # Publishing creates a draft, downloads its own assets, checks them against the
 # pin, and only then makes the release public.
@@ -151,8 +151,156 @@ jobs:
             ${{ runner.temp }}/release-windows-artifact/release-windows-tray.txt
           retention-days: 1
 
+  build-android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      NDK_VERSION: 27.2.12479018
+    steps:
+      - name: Require the prod branch or a v* tag
+        run: |
+          set -euo pipefail
+          case "$GITHUB_REF" in
+            refs/heads/prod|refs/tags/v*) ;;
+            refs/heads/main)
+              echo "release: main is the development line, not the deployed commit; use prod" >&2
+              exit 1 ;;
+            *)
+              echo "release: build from prod or a v* tag, not $GITHUB_REF" >&2
+              exit 1 ;;
+          esac
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require the prod tip
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          die() { echo "release: $*" >&2; exit 1; }
+          head="$(git rev-parse HEAD)"
+          tip="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/prod" \
+            --jq .object.sha 2>/dev/null)" ||
+            die "cannot read the prod branch; build only from prod"
+          [[ "$tip" =~ ^[0-9a-f]{40}$ ]] || die "bad prod tip '$tip'"
+          [ "$head" = "$tip" ] ||
+            die "$GITHUB_REF is at $head; prod is at $tip"
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-aarch64-release
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-home-cache-cleanup: true
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+      - name: Cache NDK r27c
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+          key: android-ndk-${{ runner.os }}-${{ env.NDK_VERSION }}
+      - name: Install NDK r27c + SDK 35
+        run: |
+          if [ -d "$ANDROID_HOME/ndk/$NDK_VERSION" ]; then
+            sdkmanager "platforms;android-35" "build-tools;35.0.0"
+          else
+            sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;$NDK_VERSION"
+          fi
+      - name: Restore persistent CI debug keystore (if configured)
+        env:
+          BEAM_DEBUG_KEYSTORE_B64: ${{ secrets.BEAM_DEBUG_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$BEAM_DEBUG_KEYSTORE_B64" ]; then
+            mkdir -p "$HOME/.android"
+            printf '%s' "$BEAM_DEBUG_KEYSTORE_B64" | base64 -d > "$HOME/.android/debug.keystore"
+          fi
+      - name: Restore release keystore (if configured)
+        env:
+          BEAM_RELEASE_KEYSTORE_B64: ${{ secrets.BEAM_RELEASE_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$BEAM_RELEASE_KEYSTORE_B64" ]; then
+            printf '%s' "$BEAM_RELEASE_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            echo "BEAM_KEYSTORE_PATH=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+          fi
+      - name: Build libbeam_android.so (aarch64, NDK r27c)
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
+          export CC_aarch64_linux_android="$TOOLCHAIN/bin/aarch64-linux-android31-clang"
+          export AR_aarch64_linux_android="$TOOLCHAIN/bin/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+          cargo build --locked --release -p beam-android --target aarch64-linux-android
+          "$TOOLCHAIN/bin/llvm-strip" target/aarch64-linux-android/release/libbeam_android.so
+          "$TOOLCHAIN/bin/llvm-readelf" -l target/aarch64-linux-android/release/libbeam_android.so | grep -q '0x4000'
+          mkdir -p clients/android/app/src/main/jniLibs/arm64-v8a
+          cp target/aarch64-linux-android/release/libbeam_android.so \
+             clients/android/app/src/main/jniLibs/arm64-v8a/
+      - name: Build and package Android release APK
+        env:
+          BEAM_KEYSTORE_PASSWORD: ${{ secrets.BEAM_KEYSTORE_PASSWORD }}
+          BEAM_KEY_ALIAS: ${{ secrets.BEAM_KEY_ALIAS }}
+          BEAM_KEY_PASSWORD: ${{ secrets.BEAM_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          version="$(awk '/^\[workspace\.package\]/{found=1; next} /^\[/{found=0} found && $1=="version"{gsub(/"/, "", $3); print $3; exit}' Cargo.toml)"
+          commit="$(git rev-parse --short=12 HEAD)"
+          target="arm64-v8a"
+          (
+            cd clients/android
+            SIGN_FLAG=""
+            if [ -z "${BEAM_KEYSTORE_PATH:-}" ]; then
+              SIGN_FLAG="-Pbeam.signReleaseWithDebug=true"
+            fi
+            ./gradlew \
+              -Pbeam.versionName="$version" \
+              -Pbeam.versionCode="${{ github.run_number }}" \
+              $SIGN_FLAG \
+              assembleRelease
+            MAPPING="app/build/outputs/mapping/release/mapping.txt"
+            test -f "$MAPPING"
+            grep -q 'com\.beam\.android\.vpn\.BeamNativeBridge -> com\.beam\.android\.vpn\.BeamNativeBridge:' "$MAPPING"
+            grep -q 'com\.beam\.android\.vpn\.NativeStateListener -> com\.beam\.android\.vpn\.NativeStateListener:' "$MAPPING"
+            grep -q 'onNativeStateChanged(int,java\.lang\.String).* -> onNativeStateChanged' "$MAPPING"
+            grep -q 'com\.beam\.android\.ipc\.IBeamVpnService -> com\.beam\.android\.ipc\.IBeamVpnService:' "$MAPPING"
+          )
+          out="$RUNNER_TEMP/release-android-artifact"
+          mkdir -p "$out"
+          apk_name="beam-android-$version-$commit-$target.apk"
+          cp clients/android/app/build/outputs/apk/release/app-release.apk "$out/$apk_name"
+          (
+            cd "$out"
+            sha256sum "$apk_name" > "$apk_name.sha256"
+          )
+          apk_sha="$(sha256sum "$out/$apk_name" | cut -d' ' -f1)"
+          {
+            echo "android_version=$version"
+            echo "android_commit=$commit"
+            echo "android_target=$target"
+            echo "android_artifact=$out/$apk_name"
+            echo "android_artifact_sha256=$apk_sha"
+          } | tee "$out/release-android.txt"
+      - name: Upload Android release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-android-artifact
+          path: |
+            ${{ runner.temp }}/release-android-artifact/*.apk
+            ${{ runner.temp }}/release-android-artifact/*.apk.sha256
+            ${{ runner.temp }}/release-android-artifact/release-android.txt
+          retention-days: 1
+
   release:
-    needs: [build-windows]
+    needs: [build-windows, build-android]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     # The publish step creates the release; the checkout keeps no credentials.
@@ -202,6 +350,15 @@ jobs:
         with:
           name: release-windows-artifact
           path: ${{ runner.temp }}/release-windows-artifact
+      - name: Download Android release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: release-android-artifact
+          path: ${{ runner.temp }}/release-android-artifact
+      - name: Install Linux tray shared libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libayatana-appindicator3-dev
       - name: Build and package
         # Outside target/: a restored build cache must not make a rerun refuse
         # to replace a stale archive.
@@ -210,7 +367,11 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/release-artifact.sh | tee "$RUNNER_TEMP/release-artifact.txt"
+          (cd clients/linux-tray && ./build.sh)
+          BEAM_RELEASE_OUT="$RUNNER_TEMP/release-linux-client" \
+            bash scripts/release-linux-client.sh | tee "$RUNNER_TEMP/release-linux-client.txt"
           cp "$RUNNER_TEMP/release-windows-artifact/release-windows-tray.txt" "$RUNNER_TEMP/release-windows-tray.txt"
+          cp "$RUNNER_TEMP/release-android-artifact/release-android.txt" "$RUNNER_TEMP/release-android.txt"
       - name: Record the artifact
         run: |
           set -euo pipefail
@@ -219,7 +380,9 @@ jobs:
             echo ''
             echo '```'
             cat "$RUNNER_TEMP/release-artifact.txt"
+            cat "$RUNNER_TEMP/release-linux-client.txt"
             cat "$RUNNER_TEMP/release-windows-tray.txt"
+            cat "$RUNNER_TEMP/release-android.txt"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Publish the GitHub Release
@@ -288,6 +451,58 @@ jobs:
             die "$win_archive does not match the reported SHA-256"
           win_pin="$win_artifact.sha256"
           [ -f "$win_pin" ] || die "no checksum pin next to $win_archive"
+          lc_report="$RUNNER_TEMP/release-linux-client.txt"
+          [ -f "$lc_report" ] || die "no linux client report; the build step did not run"
+          lc_field() { sed -n "s/^$1=//p" "$lc_report" | tail -n 1; }
+          lc_version="$(lc_field linux_client_version)"
+          lc_commit="$(lc_field linux_client_commit)"
+          lc_target="$(lc_field linux_client_target)"
+          lc_artifact="$(lc_field linux_client_artifact)"
+          lc_archive_sha="$(lc_field linux_client_artifact_sha256)"
+          [ "$lc_version" = "$version" ] ||
+            die "linux client version '$lc_version' does not match '$version'"
+          [ "$lc_commit" = "$commit" ] ||
+            die "linux client commit '$lc_commit' does not match '$commit'"
+          [[ "$lc_target" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] ||
+            die "bad linux client target '$lc_target'"
+          lc_archive="$(basename "$lc_artifact")"
+          if [ ! -f "$lc_artifact" ] && [ -f "$RUNNER_TEMP/release-linux-client/$lc_archive" ]; then
+            lc_artifact="$RUNNER_TEMP/release-linux-client/$lc_archive"
+          fi
+          [ -f "$lc_artifact" ] && [ ! -L "$lc_artifact" ] ||
+            die "linux client artifact not found: '$lc_artifact'"
+          [ "$lc_archive" = "beam-linux-client-$version-$commit-$lc_target.tar.gz" ] ||
+            die "linux client artifact '$lc_archive' is not beam-linux-client-$version-$commit-$lc_target.tar.gz"
+          [ "$lc_archive_sha" = "$(sha256sum "$lc_artifact" | cut -d' ' -f1)" ] ||
+            die "$lc_archive does not match the reported SHA-256"
+          lc_pin="$lc_artifact.sha256"
+          [ -f "$lc_pin" ] || die "no checksum pin next to $lc_archive"
+          and_report="$RUNNER_TEMP/release-android.txt"
+          [ -f "$and_report" ] || die "no android report; the build step did not run"
+          and_field() { sed -n "s/^$1=//p" "$and_report" | tail -n 1; }
+          and_version="$(and_field android_version)"
+          and_commit="$(and_field android_commit)"
+          and_target="$(and_field android_target)"
+          and_artifact="$(and_field android_artifact)"
+          and_archive_sha="$(and_field android_artifact_sha256)"
+          [ "$and_version" = "$version" ] ||
+            die "android version '$and_version' does not match '$version'"
+          [ "$and_commit" = "$commit" ] ||
+            die "android commit '$and_commit' does not match '$commit'"
+          [[ "$and_target" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] ||
+            die "bad android target '$and_target'"
+          and_archive="$(basename "$and_artifact")"
+          if [ ! -f "$and_artifact" ] && [ -f "$RUNNER_TEMP/release-android-artifact/$and_archive" ]; then
+            and_artifact="$RUNNER_TEMP/release-android-artifact/$and_archive"
+          fi
+          [ -f "$and_artifact" ] && [ ! -L "$and_artifact" ] ||
+            die "android artifact not found: '$and_artifact'"
+          [ "$and_archive" = "beam-android-$version-$commit-$and_target.apk" ] ||
+            die "android artifact '$and_archive' is not beam-android-$version-$commit-$and_target.apk"
+          [ "$and_archive_sha" = "$(sha256sum "$and_artifact" | cut -d' ' -f1)" ] ||
+            die "$and_archive does not match the reported SHA-256"
+          and_pin="$and_artifact.sha256"
+          [ -f "$and_pin" ] || die "no checksum pin next to $and_archive"
           tag="v$version-$commit"
           # A release or tag is never replaced. A failed run leaves a draft, so
           # the owner removes it before a retry.
@@ -305,7 +520,9 @@ jobs:
             echo
             echo '```'
             sed "s|^artifact=.*|artifact=$archive|" "$report"
+            sed "s|^linux_client_artifact=.*|linux_client_artifact=$lc_archive|" "$lc_report"
             sed "s|^win_artifact=.*|win_artifact=$win_archive|" "$win_report"
+            sed "s|^android_artifact=.*|android_artifact=$and_archive|" "$and_report"
             echo '```'
             echo
             echo '## Install (Linux server)'
@@ -321,32 +538,62 @@ jobs:
             echo '  bash beam-install.sh install'
             echo '```'
             echo
+            echo '## Native Linux client'
+            echo
+            echo "Download \`$lc_archive\` and \`$lc_archive.sha256\`, extract, edit"
+            echo '`config.client.example.toml`, and run:'
+            echo
+            echo '```sh'
+            echo "sha256sum -c $lc_archive.sha256"
+            echo "tar -xzf $lc_archive"
+            echo 'sudo env CONFIG_SRC=config.client.example.toml ./install.sh'
+            echo '```'
+            echo
             echo '## Native Windows client'
             echo
             echo "Download \`$win_archive\` and \`$win_archive.sha256\`, extract the zip"
             echo '(includes `beam-client.exe`, `beam-tray.exe`, `wintun.dll`,'
             echo '`config.client.example.toml`, and `install.cmd`), then double-click'
             echo '`install.cmd` and import your `vless://` link from the tray menu.'
+            echo
+            echo '## Native Android client'
+            echo
+            echo "Download \`$and_archive\` and \`$and_archive.sha256\`, verify the"
+            echo 'checksum, install the APK on Android 12+ (`arm64-v8a`), and scan'
+            echo 'your QR code or paste your `vless://` link.'
           } > "$notes"
           # Draft first: the release becomes public only after the downloaded
-          # bytes match both pins.
+          # bytes match all four pins.
           gh release create "$tag" --draft --target "$GITHUB_SHA" \
             --title "beam $version ($commit)" --notes-file "$notes" \
-            "$artifact" "$pin" "$win_artifact" "$win_pin"
+            "$artifact" "$pin" \
+            "$lc_artifact" "$lc_pin" \
+            "$win_artifact" "$win_pin" \
+            "$and_artifact" "$and_pin"
           download="$RUNNER_TEMP/release-download"
           mkdir -p "$download"
           verify_download() {
             gh release download "$tag" --dir "$download" || return 1
             cmp -s "$pin" "$download/$(basename "$pin")" || return 1
+            cmp -s "$lc_pin" "$download/$(basename "$lc_pin")" || return 1
             cmp -s "$win_pin" "$download/$(basename "$win_pin")" || return 1
+            cmp -s "$and_pin" "$download/$(basename "$and_pin")" || return 1
             [ "$(sha256sum "$download/$archive" | cut -d' ' -f1)" = "$archive_sha" ] || return 1
+            [ "$(sha256sum "$download/$lc_archive" | cut -d' ' -f1)" = "$lc_archive_sha" ] || return 1
             [ "$(sha256sum "$download/$win_archive" | cut -d' ' -f1)" = "$win_archive_sha" ] || return 1
-            ( cd "$download" && sha256sum -c "$(basename "$pin")" && sha256sum -c "$(basename "$win_pin")" )
+            [ "$(sha256sum "$download/$and_archive" | cut -d' ' -f1)" = "$and_archive_sha" ] || return 1
+            (
+              cd "$download" &&
+                sha256sum -c "$(basename "$pin")" &&
+                sha256sum -c "$(basename "$lc_pin")" &&
+                sha256sum -c "$(basename "$win_pin")" &&
+                sha256sum -c "$(basename "$and_pin")"
+            )
           }
           if ! verify_download; then
             gh release delete "$tag" --yes >/dev/null 2>&1 ||
               echo "release: delete the draft $tag by hand" >&2
-            die "downloaded asset does not match $archive or $win_archive"
+            die "downloaded asset does not match release checksum pins"
           fi
           gh release edit "$tag" --draft=false
           {

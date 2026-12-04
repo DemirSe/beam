@@ -27,10 +27,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "release-artifact.sh"
+LINUX_CLIENT_SCRIPT = ROOT / "scripts" / "release-linux-client.sh"
 WIN_SCRIPT = ROOT / "scripts" / "release-windows-tray.sh"
 WORKFLOW = ROOT / ".github" / "workflows" / "release.yml"
 MAKEFILE = ROOT / "Makefile"
 DEPLOY = ROOT / "deploy"
+LINUX_CLIENT = ROOT / "clients" / "linux-tray"
 WIN_CLIENT = ROOT / "clients" / "windows-tray"
 EXAMPLE_CONFIG = ROOT / "config.example.toml"
 CLIENT_EXAMPLE_CONFIG = ROOT / "config.client.example.toml"
@@ -39,9 +41,24 @@ VERSION = "9.9.9"
 COMMIT = "abcdef123456"
 TARGET = "x86_64-unknown-linux-gnu"
 WIN_TARGET = "x86_64-pc-windows-msvc"
+ANDROID_TARGET = "arm64-v8a"
 NAME = f"beam-{VERSION}-{COMMIT}-{TARGET}"
+LINUX_CLIENT_NAME = f"beam-linux-client-{VERSION}-{COMMIT}-{TARGET}"
 WIN_NAME = f"beam-windows-client-{VERSION}-{COMMIT}-{WIN_TARGET}"
+ANDROID_NAME = f"beam-android-{VERSION}-{COMMIT}-{ANDROID_TARGET}"
 FULL_SHA = COMMIT + "0123456789abcdef0123456789abcdef01234567"
+
+LINUX_CLIENT_MEMBERS = {
+    "beam-client": 0o755,
+    "beam-tray": 0o755,
+    "beam-helper": 0o755,
+    "install.sh": 0o755,
+    "beam-client.service": 0o644,
+    "config.client.example.toml": 0o600,
+    "99-beam-client-bbr.conf": 0o644,
+    "README.md": 0o644,
+    "SHA256SUMS": 0o644,
+}
 
 WIN_MEMBERS = [
     "README.md",
@@ -99,19 +116,21 @@ case "${2:-}" in
   create)
     mkdir -p "$GH_STORE" || exit 1
     n=${#args[@]}
-    cp -- "${args[$((n - 4))]}" "${args[$((n - 3))]}" \
+    cp -- "${args[$((n - 8))]}" "${args[$((n - 7))]}" \
+          "${args[$((n - 6))]}" "${args[$((n - 5))]}" \
+          "${args[$((n - 4))]}" "${args[$((n - 3))]}" \
           "${args[$((n - 2))]}" "${args[$((n - 1))]}" "$GH_STORE"/ || exit 1
     if [ "${GH_CORRUPT:-0}" = 1 ]; then
-      echo corrupt >>"$GH_STORE/$(basename "${args[$((n - 4))]}")"
+      echo corrupt >>"$GH_STORE/$(basename "${args[$((n - 8))]}")"
     fi
     if [ "${GH_CORRUPT_WIN:-0}" = 1 ]; then
-      echo corrupt >>"$GH_STORE/$(basename "${args[$((n - 2))]}")"
+      echo corrupt >>"$GH_STORE/$(basename "${args[$((n - 4))]}")"
     fi
     if [ "${GH_CORRUPT_PIN:-0}" = 1 ]; then
       # Tamper both the archive and its downloaded pin so pin-only checks would
       # miss it unless compared against the build report and local pin.
-      echo corrupt >>"$GH_STORE/$(basename "${args[$((n - 4))]}")"
-      ( cd "$GH_STORE" && sha256sum "$(basename "${args[$((n - 4))]}")" > "$(basename "${args[$((n - 3))]}")" )
+      echo corrupt >>"$GH_STORE/$(basename "${args[$((n - 8))]}")"
+      ( cd "$GH_STORE" && sha256sum "$(basename "${args[$((n - 8))]}")" > "$(basename "${args[$((n - 7))]}")" )
     fi
     exit 0 ;;
   download)
@@ -408,6 +427,77 @@ class ReleaseArtifactTest(unittest.TestCase):
         self.assertEqual(list(self.tmp.rglob("*.tar.gz")), [])
 
 
+class LinuxClientReleaseArtifactTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.out = self.tmp / "out"
+        self.client_bin = self.tmp / "beam-client"
+        self.client_bin.write_bytes(b"ELFstub-beam-client-binary")
+        self.client_bin.chmod(0o755)
+        self.tray_bin = self.tmp / "beam-tray"
+        self.tray_bin.write_bytes(b"ELFstub-beam-tray-binary")
+        self.tray_bin.chmod(0o755)
+        self.helper_bin = self.tmp / "beam-helper"
+        self.helper_bin.write_bytes(b"ELFstub-beam-helper-binary")
+        self.helper_bin.chmod(0o755)
+
+    def run_script(self, **env_over):
+        env = os.environ.copy()
+        env.update(
+            {
+                "BEAM_LINUX_CLIENT_BIN": str(self.client_bin),
+                "BEAM_LINUX_TRAY_BIN": str(self.tray_bin),
+                "BEAM_LINUX_HELPER_BIN": str(self.helper_bin),
+                "BEAM_RELEASE_VERSION": VERSION,
+                "BEAM_RELEASE_COMMIT": COMMIT,
+                "BEAM_RELEASE_TARGET": TARGET,
+                "BEAM_RELEASE_OUT": str(self.out),
+            }
+        )
+        env.update(env_over)
+        return subprocess.run(
+            ["bash", str(LINUX_CLIENT_SCRIPT)], capture_output=True, text=True, env=env
+        )
+
+    def test_archive_members_modes_and_checksums(self):
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        archive = self.out / f"{LINUX_CLIENT_NAME}.tar.gz"
+        pin = self.out / f"{LINUX_CLIENT_NAME}.tar.gz.sha256"
+        self.assertTrue(archive.is_file())
+        self.assertTrue(pin.is_file())
+
+        with tarfile.open(archive, "r:gz") as tf:
+            modes = {m.name: m.mode & 0o777 for m in tf.getmembers()}
+            self.assertEqual(modes, LINUX_CLIENT_MEMBERS)
+            sums = tf.extractfile("SHA256SUMS").read().decode()
+            expected_sums = (
+                f"{sha256(self.client_bin)}  beam-client\n"
+                f"{sha256(self.tray_bin)}  beam-tray\n"
+                f"{sha256(self.helper_bin)}  beam-helper\n"
+            )
+            self.assertEqual(sums, expected_sums)
+
+        self.assertEqual(pin.read_text(), f"{sha256(archive)}  {LINUX_CLIENT_NAME}.tar.gz\n")
+        pin_check = subprocess.run(
+            ["sha256sum", "-c", pin.name], cwd=self.out, capture_output=True, text=True
+        )
+        self.assertEqual(pin_check.returncode, 0, pin_check.stdout + pin_check.stderr)
+
+    def test_refuses_to_replace_and_needs_commit(self):
+        self.assertEqual(self.run_script().returncode, 0)
+        second = self.run_script()
+        self.assertNotEqual(second.returncode, 0)
+        self.assertIn("refusing to replace", second.stderr)
+
+        no_commit = self.run_script(BEAM_RELEASE_COMMIT="")
+        self.assertNotEqual(no_commit.returncode, 0)
+        self.assertIn("BEAM_RELEASE_COMMIT", no_commit.stderr)
+
+
 class WindowsTrayReleaseArtifactTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -558,8 +648,14 @@ class ReleaseWorkflowTest(unittest.TestCase):
     def test_publishes_a_github_release_not_an_actions_artifact(self):
         self.assertIn("gh release create", self.code)
         self.assertIn("contents: write", self.code)
-        self.assertIn('"$artifact" "$pin" "$win_artifact" "$win_pin"', self.code)
-        self.assertIn("needs: [build-windows]", self.code)
+        for token in (
+            '"$artifact" "$pin"',
+            '"$lc_artifact" "$lc_pin"',
+            '"$win_artifact" "$win_pin"',
+            '"$and_artifact" "$and_pin"',
+        ):
+            self.assertIn(token, self.code)
+        self.assertIn("needs: [build-windows, build-android]", self.code)
         self.assertNotIn("mingw-w64", self.code)
         self.assertNotIn("sing-box.exe", self.code)
 
@@ -721,8 +817,19 @@ class ReleasePublishStepTest(unittest.TestCase):
         self.win_tray_bin.write_bytes(b"MZstub-beam-tray-binary")
         self.win_wintun_dll = self.tmp / "wintun.dll"
         self.win_wintun_dll.write_bytes(b"MZstub-wintun-dll")
+        self.lc_client_bin = self.tmp / "beam-client"
+        self.lc_client_bin.write_bytes(b"ELFstub-beam-client-binary")
+        self.lc_client_bin.chmod(0o755)
+        self.lc_tray_bin = self.tmp / "beam-tray"
+        self.lc_tray_bin.write_bytes(b"ELFstub-beam-tray-binary")
+        self.lc_tray_bin.chmod(0o755)
+        self.lc_helper_bin = self.tmp / "beam-helper"
+        self.lc_helper_bin.write_bytes(b"ELFstub-beam-helper-binary")
+        self.lc_helper_bin.chmod(0o755)
         self.archive = self.out / f"{NAME}.tar.gz"
+        self.lc_archive = self.out / f"{LINUX_CLIENT_NAME}.tar.gz"
         self.win_archive = self.out / f"{WIN_NAME}.zip"
+        self.and_archive = self.out / f"{ANDROID_NAME}.apk"
 
         stub_dir = self.tmp / "bin"
         stub_dir.mkdir()
@@ -734,8 +841,12 @@ class ReleasePublishStepTest(unittest.TestCase):
         self.runner_temp.mkdir()
         self.report = self.runner_temp / "release-artifact.txt"
         self.report.write_text(self.build_artifact().stdout)
+        self.lc_report = self.runner_temp / "release-linux-client.txt"
+        self.lc_report.write_text(self.build_linux_client_artifact().stdout)
         self.win_report = self.runner_temp / "release-windows-tray.txt"
         self.win_report.write_text(self.build_win_artifact().stdout)
+        self.and_report = self.runner_temp / "release-android.txt"
+        self.and_report.write_text(self.build_android_artifact())
         self.summary = self.tmp / "summary.md"
         self.summary.write_text("")
         self.store = self.tmp / "store"
@@ -773,6 +884,40 @@ class ReleasePublishStepTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         return result
+
+    def build_linux_client_artifact(self):
+        env = os.environ.copy()
+        env.update(
+            {
+                "BEAM_LINUX_CLIENT_BIN": str(self.lc_client_bin),
+                "BEAM_LINUX_TRAY_BIN": str(self.lc_tray_bin),
+                "BEAM_LINUX_HELPER_BIN": str(self.lc_helper_bin),
+                "BEAM_RELEASE_VERSION": VERSION,
+                "BEAM_RELEASE_COMMIT": COMMIT,
+                "BEAM_RELEASE_TARGET": TARGET,
+                "BEAM_RELEASE_OUT": str(self.out),
+            }
+        )
+        result = subprocess.run(
+            ["bash", str(LINUX_CLIENT_SCRIPT)], capture_output=True, text=True, env=env
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result
+
+    def build_android_artifact(self):
+        self.out.mkdir(parents=True, exist_ok=True)
+        self.and_archive.write_bytes(b"PK\x03\x04stub-android-apk")
+        apk_sha = sha256(self.and_archive)
+        (self.out / f"{ANDROID_NAME}.apk.sha256").write_text(
+            f"{apk_sha}  {ANDROID_NAME}.apk\n"
+        )
+        return (
+            f"android_version={VERSION}\n"
+            f"android_commit={COMMIT}\n"
+            f"android_target={ANDROID_TARGET}\n"
+            f"android_artifact={self.and_archive}\n"
+            f"android_artifact_sha256={apk_sha}\n"
+        )
 
     def build_win_artifact(self):
         env = os.environ.copy()
@@ -821,7 +966,10 @@ class ReleasePublishStepTest(unittest.TestCase):
         self.assertIn(f"--target {FULL_SHA}", create)
         self.assertTrue(
             create.endswith(
-                f" {self.archive} {self.archive}.sha256 {self.win_archive} {self.win_archive}.sha256"
+                f" {self.archive} {self.archive}.sha256"
+                f" {self.lc_archive} {self.lc_archive}.sha256"
+                f" {self.win_archive} {self.win_archive}.sha256"
+                f" {self.and_archive} {self.and_archive}.sha256"
             )
         )
         # Draft, then verify its download, then publish, then print the URL.
@@ -835,11 +983,14 @@ class ReleasePublishStepTest(unittest.TestCase):
         self.assertIn(f"tar -xzf {NAME}.tar.gz", notes)
         self.assertIn("bash beam-install.sh install", notes)
         self.assertIn("chmod 600 config.example.toml", notes)
+        self.assertIn(f"{LINUX_CLIENT_NAME}.tar.gz", notes)
+        self.assertIn("./install.sh", notes)
         self.assertIn(f"{WIN_NAME}.zip", notes)
         self.assertIn("beam-client.exe", notes)
         self.assertIn("beam-tray.exe", notes)
         self.assertIn("wintun.dll", notes)
         self.assertIn("install.cmd", notes)
+        self.assertIn(f"{ANDROID_NAME}.apk", notes)
         self.assertNotIn("sing-box.exe", notes)
 
     def test_refuses_an_existing_release(self):
