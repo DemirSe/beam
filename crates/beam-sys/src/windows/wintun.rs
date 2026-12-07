@@ -36,6 +36,8 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::core::{GUID, PCWSTR};
 
+use super::wide_os_str;
+
 /// File name of the WinTun userspace driver API library.
 pub const WINTUN_DLL_NAME: &str = "wintun.dll";
 
@@ -942,21 +944,6 @@ fn wide_str(value: &str, max_units: usize) -> io::Result<Vec<u16>> {
         ));
     }
     let mut wide: Vec<u16> = value.encode_utf16().collect();
-    wide.push(0);
-    Ok(wide)
-}
-
-/// Encodes a path as a NUL-terminated UTF-16 string.
-fn wide_os_str(value: &std::ffi::OsStr) -> io::Result<Vec<u16>> {
-    use std::os::windows::ffi::OsStrExt;
-
-    let mut wide: Vec<u16> = value.encode_wide().collect();
-    if wide.contains(&0) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "path must not contain NUL",
-        ));
-    }
     wide.push(0);
     Ok(wide)
 }

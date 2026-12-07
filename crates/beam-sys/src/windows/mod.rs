@@ -36,6 +36,21 @@ use windows_sys::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime;
 /// matching `MIB_IF_ROW2::Alias = [u16; 257]` excluding the NUL terminator).
 pub const MAX_IFNAME_LEN: usize = 256;
 
+/// Encodes a path as a NUL-terminated UTF-16 string.
+pub(crate) fn wide_os_str(value: &std::ffi::OsStr) -> io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let mut wide: Vec<u16> = value.encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path must not contain NUL",
+        ));
+    }
+    wide.push(0);
+    Ok(wide)
+}
+
 /// Validates a Windows interface name.
 ///
 /// Windows adapter aliases are free-form display names, so the rules stay
