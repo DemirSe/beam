@@ -64,13 +64,10 @@ use crate::win_ipc::{IpcStatus, MAX_DROPS_CHARS, MAX_IFNAME_CHARS, MAX_KEY_CHARS
 use crate::win_routes::{ActivePhysicalInterface, WindowsRouteGuard};
 
 /// Thresholds, intervals, and pure probe/backoff decisions shared with the
-/// Linux monitor (`health`). Re-exported (not merely imported) so the names
-/// stay usable wherever the monitor or its unit tests reference them.
+/// Linux monitor (`health`).
 #[cfg(any(windows, test))]
-pub use crate::health_shared::{
-    DEGRADED_DIAL_FAILURE_STREAK, DEGRADED_WINDOW, HEALTHY_PROBE_INTERVAL,
-    IDLE_PROBE_JITTER_MAX_SECS, MAX_OFFLINE_BACKOFF_SECS, RECENT_ACTIVITY_WINDOW,
-    SLEEP_JUMP_THRESHOLD_SECS, STATE_CONNECTED, STATE_RECONNECTING, STATE_WAITING_NETWORK,
+use crate::health_shared::{
+    DEGRADED_WINDOW, RECENT_ACTIVITY_WINDOW, STATE_CONNECTED, STATE_RECONNECTING,
     activity_should_wake_monitor, bare_probe_tick_decision, detect_boottime_sleep_jump,
     next_healthy_probe_interval, next_offline_backoff,
 };
@@ -730,6 +727,10 @@ async fn probe_server_rtt(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::health_shared::{
+        DEGRADED_DIAL_FAILURE_STREAK, HEALTHY_PROBE_INTERVAL, IDLE_PROBE_JITTER_MAX_SECS,
+        MAX_OFFLINE_BACKOFF_SECS, SLEEP_JUMP_THRESHOLD_SECS, STATE_WAITING_NETWORK,
+    };
 
     #[test]
     fn dial_failures_win_over_a_successful_probe() {

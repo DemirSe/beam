@@ -90,7 +90,7 @@ pub fn bare_probe_tick_decision(rtt_ms: u64) -> (&'static str, &'static str, Opt
 /// Only the Windows monitor calls this outside tests (the Linux monitor wakes
 /// on netlink events instead), so it may be dead on targets where neither the
 /// Windows monitor nor the tests are compiled.
-#[allow(dead_code)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn activity_should_wake_monitor(
     last_published_state: Option<&str>,
     failure_streak: u64,
