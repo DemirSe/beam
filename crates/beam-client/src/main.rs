@@ -10,6 +10,9 @@
 mod config;
 #[cfg(target_os = "linux")]
 mod health;
+// Shared by `health` (Linux) and `win_health`: thresholds, state tokens, and
+// pure probe/backoff decisions, unit-tested on every host.
+mod health_shared;
 #[cfg(target_os = "linux")]
 mod linux_tun;
 // Cross-platform on purpose: the `vless://` import, named-pipe message parsing,
