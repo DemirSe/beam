@@ -53,6 +53,7 @@ use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
 use windows_sys::core::GUID;
 
 use super::wide_os_str;
+use super::wide_str;
 
 /// Key of the Beam WFP sublayer.
 ///
@@ -929,19 +930,6 @@ fn wfp_error(operation: &str, code: u32) -> io::Error {
         source.kind(),
         format!("{operation} failed with WFP error {code:#x} ({source})"),
     )
-}
-
-/// Encodes a string as NUL-terminated UTF-16.
-fn wide_str(value: &str) -> io::Result<Vec<u16>> {
-    if value.contains('\0') {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "display name must not contain NUL",
-        ));
-    }
-    let mut wide: Vec<u16> = value.encode_utf16().collect();
-    wide.push(0);
-    Ok(wide)
 }
 
 #[cfg(test)]

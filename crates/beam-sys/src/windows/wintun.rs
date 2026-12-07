@@ -37,6 +37,7 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::core::{GUID, PCWSTR};
 
 use super::wide_os_str;
+use super::wide_str;
 
 /// File name of the WinTun userspace driver API library.
 pub const WINTUN_DLL_NAME: &str = "wintun.dll";
@@ -315,8 +316,8 @@ impl WinTunAdapter {
     pub fn create(lib: Arc<WinTunLib>, name: &str, tunnel_type: &str) -> io::Result<Self> {
         super::validate_ifname(name)?;
         validate_tunnel_type(tunnel_type)?;
-        let name_wide = wide_str(name, super::MAX_IFNAME_LEN)?;
-        let tunnel_type_wide = wide_str(tunnel_type, MAX_TUNNEL_TYPE_LEN)?;
+        let name_wide = wide_str(name)?;
+        let tunnel_type_wide = wide_str(tunnel_type)?;
         let guid = adapter_guid(name);
 
         // SAFETY: both name buffers are NUL-terminated and live for the call,
@@ -366,7 +367,7 @@ impl WinTunAdapter {
     /// Opens an existing adapter by name.
     pub fn open(lib: Arc<WinTunLib>, name: &str) -> io::Result<Self> {
         super::validate_ifname(name)?;
-        let name_wide = wide_str(name, super::MAX_IFNAME_LEN)?;
+        let name_wide = wide_str(name)?;
         // SAFETY: `name_wide` is NUL-terminated and lives for the call, and the
         // export has the documented signature.
         let handle = unsafe { (lib.exports.open_adapter)(name_wide.as_ptr()) };
@@ -932,20 +933,6 @@ fn validate_tunnel_type(tunnel_type: &str) -> io::Result<()> {
         ));
     }
     Ok(())
-}
-
-/// Encodes `value` as a NUL-terminated UTF-16 string of at most `max_units`
-/// code units.
-fn wide_str(value: &str, max_units: usize) -> io::Result<Vec<u16>> {
-    if value.contains('\0') || value.encode_utf16().count() > max_units {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("string must be at most {max_units} UTF-16 code units without NUL"),
-        ));
-    }
-    let mut wide: Vec<u16> = value.encode_utf16().collect();
-    wide.push(0);
-    Ok(wide)
 }
 
 /// Builds the error for an OS call that failed with `error`.

@@ -202,10 +202,10 @@ pub fn set_interface_mtu_and_metric(
 pub fn set_interface_dns(luid: u64, servers: &[IpAddr]) -> io::Result<()> {
     let interface = luid_to_guid(luid)?;
 
-    let mut nameserver: Vec<u16> = format_dns_nameserver_list(servers).encode_utf16().collect();
-    // Always NUL-terminate, including the empty list: Windows clears the static
-    // servers back to DHCP for `L""` but not reliably for a null pointer.
-    nameserver.push(0);
+    // The encoder always NUL-terminates, including the empty list: Windows
+    // clears the static servers back to DHCP for `L""` but not reliably for a
+    // null pointer.
+    let mut nameserver = super::wide_str(&format_dns_nameserver_list(servers))?;
 
     let settings = DNS_INTERFACE_SETTINGS {
         Version: DNS_INTERFACE_SETTINGS_VERSION1,

@@ -51,6 +51,23 @@ pub(crate) fn wide_os_str(value: &std::ffi::OsStr) -> io::Result<Vec<u16>> {
     Ok(wide)
 }
 
+/// Encodes a string as NUL-terminated UTF-16.
+///
+/// An embedded NUL would end the string early for the Win32 API, so it is
+/// rejected. Length bounds belong to the validator that owns them
+/// ([`validate_ifname`], a pipe name, a service name, a tunnel type).
+pub(crate) fn wide_str(value: &str) -> io::Result<Vec<u16>> {
+    let mut wide: Vec<u16> = value.encode_utf16().collect();
+    if wide.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "string must not contain NUL",
+        ));
+    }
+    wide.push(0);
+    Ok(wide)
+}
+
 /// Validates a Windows interface name.
 ///
 /// Windows adapter aliases are free-form display names, so the rules stay
