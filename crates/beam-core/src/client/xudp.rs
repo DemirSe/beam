@@ -364,9 +364,22 @@ impl XudpClient {
         let reader_task = tokio::spawn(async move {
             let mut buf = Vec::with_capacity(READ_BUF_CAPACITY);
             let mut offset = 0usize;
-            let mut chunk = vec![0u8; 8192];
 
             loop {
+                // Keep one bounded read of spare room so each read lands
+                // directly in `buf` instead of a scratch chunk that has to be
+                // copied in again. Compaction stays rare: only a read that needs
+                // room moves the unconsumed tail.
+                if buf.capacity() - buf.len() < READ_BUF_CAPACITY {
+                    if offset > 0 {
+                        buf.drain(..offset);
+                        offset = 0;
+                    }
+                    buf.reserve(READ_BUF_CAPACITY);
+                }
+                if buf.len() - offset >= MAX_READ_BUF {
+                    break;
+                }
                 let read_res = tokio::select! {
                     biased;
                     _ = reader_closed_rx.changed() => {
@@ -375,20 +388,14 @@ impl XudpClient {
                         }
                         continue;
                     }
-                    res = timeout(idle_timeout, read_half.read(&mut chunk)) => res,
+                    res = timeout(idle_timeout, read_half.read_buf(&mut buf)) => res,
                 };
                 match read_res {
                     Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
-                    Ok(Ok(n)) => {
-                        if buf.len().saturating_sub(offset).saturating_add(n) > MAX_READ_BUF {
+                    Ok(Ok(_)) => {
+                        if buf.len() - offset > MAX_READ_BUF {
                             break;
                         }
-                        if offset > 0 && buf.len() + n > buf.capacity() {
-                            buf.copy_within(offset.., 0);
-                            buf.truncate(buf.len() - offset);
-                            offset = 0;
-                        }
-                        buf.extend_from_slice(&chunk[..n]);
                     }
                 }
 

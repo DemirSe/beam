@@ -1041,7 +1041,6 @@ where
     R: AsyncRead + Unpin,
 {
     let mut buffer = Vec::with_capacity(MAX_FRAME_LEN);
-    let mut chunk = vec![0u8; READ_CHUNK_LEN];
     let mut empty_since = Some(Instant::now());
     let mut resolutions = ResolutionState::new(state.limiter.clone());
     let mut sweep = interval(state.config.sweep_interval());
@@ -1180,6 +1179,12 @@ where
                 buffered: buffer.len(),
             });
         }
+        // Keep one bounded read of spare room so the next read lands directly in
+        // the reassembly buffer instead of a scratch chunk that has to be copied
+        // again. Capacity is retained across rounds, so this usually does nothing.
+        if buffer.capacity() - buffer.len() < READ_CHUNK_LEN {
+            buffer.reserve(READ_CHUNK_LEN);
+        }
 
         tokio::select! {
             changed = writer_failed.changed() => {
@@ -1241,7 +1246,7 @@ where
                     stage: "mux stream read",
                 });
             }
-            received = reader.read(&mut chunk) => {
+            received = reader.read_buf(&mut buffer) => {
                 match received {
                     Err(error) => return Err(MuxError::Io(error)),
                     Ok(0) => {
@@ -1253,18 +1258,17 @@ where
                             })
                         };
                     }
-                    Ok(count) => {
+                    Ok(_) => {
                         // Only bytes from the peer extend the window; timer,
                         // resolution, and failure branches must not.
                         read_deadline
                             .as_mut()
                             .reset(Instant::now() + STREAM_IDLE_TIMEOUT);
-                        if buffer.len().saturating_add(count) > MAX_BUFFERED_LEN {
+                        if buffer.len() > MAX_BUFFERED_LEN {
                             return Err(MuxError::FrameTooLarge {
-                                buffered: buffer.len() + count,
+                                buffered: buffer.len(),
                             });
                         }
-                        buffer.extend_from_slice(&chunk[..count]);
                     }
                 }
             }
