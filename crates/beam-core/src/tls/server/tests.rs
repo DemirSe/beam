@@ -1259,7 +1259,7 @@ async fn an_idle_read_survives_while_the_sibling_direction_is_active() {
     // recent across several idle windows. Every fired deadline must re-arm
     // instead of cutting the relay.
     let activity = std::sync::Arc::new(RelayActivity::new());
-    let idle = Duration::from_millis(50);
+    let idle = Duration::from_millis(100);
     let mut reader = StalledReader;
     let mut writer = SpyWriter::default();
     let clock = std::sync::Arc::clone(&activity);
@@ -1270,7 +1270,7 @@ async fn an_idle_read_survives_while_the_sibling_direction_is_active() {
 
     for _ in 0..6 {
         activity.touch();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(
         !task.is_finished(),

@@ -813,7 +813,7 @@ where
 {
     reply.clear();
     let mut length = first;
-    for _ in 0..MAX_FRAMES_PER_BATCH {
+    for index in 0..MAX_FRAMES_PER_BATCH {
         if length == 0 || length > payload_limit {
             tracing::trace!(
                 length,
@@ -823,7 +823,7 @@ where
         } else {
             append_fixed_reply(&incoming[..length], reply);
         }
-        if reply.len() >= MAX_REPLY_BATCH_BYTES {
+        if index + 1 >= MAX_FRAMES_PER_BATCH || reply.len() >= MAX_REPLY_BATCH_BYTES {
             break;
         }
         match socket.try_recv_from(incoming) {
@@ -914,7 +914,7 @@ where
     };
 
     reply.clear();
-    for _ in 0..MAX_FRAMES_PER_BATCH {
+    for index in 0..MAX_FRAMES_PER_BATCH {
         let reply_limit = packetaddr_reply_limit(config.max_datagram_size, source);
         if length == 0 || length > reply_limit {
             tracing::trace!(
@@ -927,7 +927,7 @@ where
             // packetaddr source header. This is a dropped reply, not activity.
             tracing::trace!(length, "packetaddr reply dropped by the frame limit");
         }
-        if reply.len() >= MAX_REPLY_BATCH_BYTES {
+        if index + 1 >= MAX_FRAMES_PER_BATCH || reply.len() >= MAX_REPLY_BATCH_BYTES {
             break;
         }
         let Some(socket) = socket else {
@@ -1525,6 +1525,123 @@ mod tests {
             "coalesced bytes must equal the single-frame encoding"
         );
         assert_eq!(writer.writes, 1, "a queued burst must use one poll_write");
+    }
+
+    #[tokio::test]
+    async fn a_burst_past_the_batch_cap_loses_no_fixed_reply() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("relay bind");
+        let count = super::MAX_FRAMES_PER_BATCH + 2;
+        let owned: Vec<Vec<u8>> = (0..count)
+            .map(|index| format!("pkt-{index:02}").into_bytes())
+            .collect();
+        let payloads: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+        let mut incoming = vec![0u8; MAX_DATAGRAM_SIZE];
+        let (first, _source) = queue_datagrams(&socket, &payloads, &mut incoming).await;
+
+        let config = test_config(MAX_DATAGRAM_SIZE);
+        let mut writer = CountingWriter::new();
+        let mut reply = Vec::new();
+        assert!(
+            super::write_fixed_replies(
+                &mut writer,
+                &socket,
+                &mut incoming,
+                first,
+                MAX_FRAMED_DATAGRAM_SIZE,
+                &config,
+                &mut reply,
+            )
+            .await
+            .expect("first batch must succeed")
+        );
+        let (next, _source) = timeout(Duration::from_secs(1), socket.recv_from(&mut incoming))
+            .await
+            .expect("remaining datagrams must stay queued on the socket")
+            .expect("second recv_from");
+        assert!(
+            super::write_fixed_replies(
+                &mut writer,
+                &socket,
+                &mut incoming,
+                next,
+                MAX_FRAMED_DATAGRAM_SIZE,
+                &config,
+                &mut reply,
+            )
+            .await
+            .expect("second batch must succeed")
+        );
+
+        let mut expected = Vec::new();
+        for payload in payloads {
+            let mut frame = Vec::new();
+            assert!(super::encode_fixed_reply(payload, &mut frame));
+            expected.extend_from_slice(&frame);
+        }
+        assert_eq!(
+            writer.inner, expected,
+            "datagrams past MAX_FRAMES_PER_BATCH must not be dropped"
+        );
+        assert_eq!(writer.writes, 2, "34 queued frames must take two batches");
+    }
+
+    #[tokio::test]
+    async fn a_burst_past_the_batch_cap_loses_no_packetaddr_reply() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("relay bind");
+        let count = super::MAX_FRAMES_PER_BATCH + 2;
+        let owned: Vec<Vec<u8>> = (0..count)
+            .map(|index| format!("pa-{index:02}").into_bytes())
+            .collect();
+        let payloads: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+        let mut incoming = vec![0u8; MAX_DATAGRAM_SIZE];
+        let (first, source) = queue_datagrams(&socket, &payloads, &mut incoming).await;
+
+        let config = test_config(MAX_DATAGRAM_SIZE);
+        let mut writer = CountingWriter::new();
+        let mut reply = Vec::new();
+        assert!(
+            super::relay_packetaddr_replies(
+                &mut writer,
+                Ok((first, source)),
+                Some(&socket),
+                &mut incoming,
+                &config,
+                &mut reply,
+            )
+            .await
+            .expect("first batch must succeed")
+        );
+        let next = timeout(Duration::from_secs(1), socket.recv_from(&mut incoming))
+            .await
+            .expect("remaining datagrams must stay queued on the socket");
+        assert!(
+            super::relay_packetaddr_replies(
+                &mut writer,
+                next,
+                Some(&socket),
+                &mut incoming,
+                &config,
+                &mut reply,
+            )
+            .await
+            .expect("second batch must succeed")
+        );
+
+        let mut expected = Vec::new();
+        for payload in payloads {
+            let mut frame = Vec::new();
+            assert!(super::encode_packetaddr_reply(source, payload, &mut frame));
+            expected.extend_from_slice(&frame);
+        }
+        assert_eq!(
+            writer.inner, expected,
+            "packetaddr datagrams past MAX_FRAMES_PER_BATCH must not be dropped"
+        );
+        assert_eq!(writer.writes, 2, "34 queued frames must take two batches");
     }
 
     struct InjectedReadError<S> {

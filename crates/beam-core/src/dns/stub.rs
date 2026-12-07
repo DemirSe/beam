@@ -204,7 +204,8 @@ struct CachedFile<T> {
 fn load_resolv_config() -> Arc<ResolvConfig> {
     #[cfg(not(unix))]
     {
-        Arc::new(ResolvConfig::default())
+        static DEFAULT: OnceLock<Arc<ResolvConfig>> = OnceLock::new();
+        Arc::clone(DEFAULT.get_or_init(|| Arc::new(ResolvConfig::default())))
     }
     #[cfg(unix)]
     {
