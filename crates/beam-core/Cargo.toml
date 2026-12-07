@@ -41,6 +41,14 @@ harness = false
 name = "splice_relay"
 harness = false
 
+[[bench]]
+name = "xudp_mux_read"
+harness = false
+
+[[bench]]
+name = "vision_read"
+harness = false
+
 [dev-dependencies]
 proptest = "1"
 tempfile = "3"
