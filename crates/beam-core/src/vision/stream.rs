@@ -70,6 +70,10 @@ pub struct VisionStream<S, R = SmallRng> {
     reader: VisionReaderState,
     first_read_block: bool,
     read_buf: Vec<u8>,
+    /// Number of valid framing bytes in `read_buf`. The vector's length is its
+    /// initialized window, which keeps its size across reads so new bytes can
+    /// land in place without a copy or a fresh zero fill.
+    read_buf_end: usize,
     read_buf_offset: usize,
     read_out: Vec<u8>,
     read_out_offset: usize,
@@ -106,12 +110,14 @@ where
     pub fn new(inner: S, user_id: [u8; 16], initial_body: Vec<u8>, rng: R) -> Self {
         let (write_direct_tx, _) = watch::channel(false);
         let (read_handoff_tx, _) = watch::channel(false);
+        let read_buf_end = initial_body.len();
         Self {
             inner,
             user_id,
             reader: VisionReaderState::new(),
             first_read_block: true,
             read_buf: initial_body,
+            read_buf_end,
             read_buf_offset: 0,
             read_out: Vec::new(),
             read_out_offset: 0,
@@ -176,6 +182,7 @@ where
     fn release_read_buffers(&mut self) {
         if self.read_buf.capacity() > 0 {
             self.read_buf = Vec::new();
+            self.read_buf_end = 0;
             self.read_buf_offset = 0;
         }
         if self.read_out.capacity() > 0 {
@@ -220,17 +227,18 @@ where
     /// needed keeps parsing linear instead of shifting the tail for every
     /// tiny block.
     fn compact_read_buf(&mut self) {
+        debug_assert!(self.read_buf_end <= self.read_buf.len());
         if self.read_buf_offset == 0 {
             return;
         }
-        if self.read_buf_offset >= self.read_buf.len() {
-            self.read_buf.clear();
+        if self.read_buf_offset >= self.read_buf_end {
+            self.read_buf_end = 0;
             self.read_buf_offset = 0;
             return;
         }
-        self.read_buf.copy_within(self.read_buf_offset.., 0);
-        let remaining = self.read_buf.len() - self.read_buf_offset;
-        self.read_buf.truncate(remaining);
+        self.read_buf
+            .copy_within(self.read_buf_offset..self.read_buf_end, 0);
+        self.read_buf_end -= self.read_buf_offset;
         self.read_buf_offset = 0;
     }
 
@@ -464,18 +472,18 @@ where
             }
 
             if !this.reader.is_framed() {
-                if this.read_buf_offset < this.read_buf.len() {
-                    let remaining = &this.read_buf[this.read_buf_offset..];
+                if this.read_buf_offset < this.read_buf_end {
+                    let remaining = &this.read_buf[this.read_buf_offset..this.read_buf_end];
                     let count = remaining.len().min(buf.remaining());
                     buf.put_slice(&remaining[..count]);
                     this.read_buf_offset += count;
-                    if this.read_buf_offset == this.read_buf.len() {
-                        this.read_buf.clear();
+                    if this.read_buf_offset == this.read_buf_end {
+                        this.read_buf_end = 0;
                         this.read_buf_offset = 0;
                     }
                     return Poll::Ready(Ok(()));
                 }
-                this.read_buf.clear();
+                this.read_buf_end = 0;
                 this.read_buf_offset = 0;
                 if this.direct_plaintext_offset < this.direct_plaintext.len() {
                     let remaining = &this.direct_plaintext[this.direct_plaintext_offset..];
@@ -500,7 +508,7 @@ where
             }
 
             match parse_block(
-                &this.read_buf[this.read_buf_offset..],
+                &this.read_buf[this.read_buf_offset..this.read_buf_end],
                 this.first_read_block,
             ) {
                 Ok(Some((block, used))) => {
@@ -531,8 +539,8 @@ where
                         }
                     }
                     this.read_buf_offset = this.read_buf_offset.saturating_add(used);
-                    if this.read_buf_offset >= this.read_buf.len() {
-                        this.read_buf.clear();
+                    if this.read_buf_offset >= this.read_buf_end {
+                        this.read_buf_end = 0;
                         this.read_buf_offset = 0;
                     }
                     this.first_read_block = false;
@@ -595,7 +603,7 @@ where
                         continue;
                     }
                     this.compact_read_buf();
-                    let available = this.read_buf.len();
+                    let available = this.read_buf_end;
                     if available >= MAX_BLOCK_LEN {
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -604,14 +612,20 @@ where
                     }
                     let room = MAX_BLOCK_LEN - available;
                     let read_limit = room.min(READ_CHUNK);
-                    let mut temporary = [0u8; READ_CHUNK];
-                    let mut read_buf = ReadBuf::new(&mut temporary[..read_limit]);
+                    // Grow the initialized window only when it cannot hold this
+                    // read. New bytes then land in the framing buffer itself, so
+                    // the inner read costs one copy instead of two.
+                    if this.read_buf.len() < available + read_limit {
+                        this.read_buf.resize(available + read_limit, 0);
+                    }
+                    let mut read_buf =
+                        ReadBuf::new(&mut this.read_buf[available..available + read_limit]);
                     match Pin::new(&mut this.inner).poll_read(cx, &mut read_buf) {
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                         Poll::Ready(Ok(())) => {
-                            let filled = read_buf.filled();
-                            if filled.is_empty() {
+                            let filled = read_buf.filled().len();
+                            if filled == 0 {
                                 if available == 0 {
                                     return Poll::Ready(Ok(()));
                                 }
@@ -620,7 +634,8 @@ where
                                     "Vision stream ended inside a block",
                                 )));
                             }
-                            this.read_buf.extend_from_slice(filled);
+                            this.read_buf_end = available + filled;
+                            debug_assert!(this.read_buf_end <= this.read_buf.len());
                         }
                     }
                 }
