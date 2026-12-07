@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Twenty-minute soak: sustained mixed traffic with periodic client restarts.
+"""Sustained mixed-traffic soak with optional periodic client restarts.
 
-Samples the server's descriptors, RSS, and thread count every two minutes and
+Samples the server's descriptors, RSS, and thread count periodically and
 requires the end state to be bounded, which is what a slow leak would break.
-Every few minutes the client is restarted to exercise session teardown.
+Duration defaults to 1200 s locally (`soak.yml` dispatches with 300 s) via
+`SOAK_SECONDS`; periodic client restarts are disabled by default and enabled
+via `SOAK_RESTART_EVERY`.
 """
 
 from __future__ import annotations

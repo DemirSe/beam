@@ -1,11 +1,22 @@
 name: pressure
 
-# Session-limit saturation, a datagram blast, and recovery. Runs for main and on
-# demand: it takes about three minutes because it waits for one counter tick.
+# Session-limit saturation, a datagram blast, and recovery. Runs on main code
+# pushes, weekly, and on demand: it takes about three minutes because it waits
+# for one counter tick.
 on:
   push:
     branches: [main]
+    paths:
+      - 'crates/**'
+      - 'tests/stress/**'
+      - '.github/workflows/pressure.yml'
+  schedule:
+    - cron: '0 5 * * 0'
   workflow_dispatch:
+
+concurrency:
+  group: pressure-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   pressure:
@@ -13,19 +24,42 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - name: Load pinned tool versions
+        run: |
+          set -euo pipefail
+          set -a
+          source tests/stress/pinned_versions.env
+          set +a
+          {
+            echo "SING_BOX_VERSION=$SING_BOX_VERSION"
+            echo "SING_BOX_SHA256=$SING_BOX_SHA256"
+          } >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: . -> target
+      - name: Restore pinned sing-box
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/beam-stock-clients
+          key: sing-box-${{ env.SING_BOX_VERSION }}-${{ env.SING_BOX_SHA256 }}
       - name: Build beam
         run: cargo build --locked --release --bin beam
       - name: Install pinned sing-box
         run: |
           set -euo pipefail
-          curl -fsSL -o /tmp/sb.tar.gz https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box-1.14.4-linux-amd64-glibc.tar.gz
-          echo "231e57c18378f780a08de832844a1ca9716e17a7bcf82964b350844d243c03ac  /tmp/sb.tar.gz" | sha256sum -c -
-          tar -xzf /tmp/sb.tar.gz -C /tmp
-          install -m 0755 /tmp/sing-box-1.14.4-linux-amd64-glibc/sing-box /usr/local/bin/sing-box
+          cache_dir="$HOME/.cache/beam-stock-clients"
+          mkdir -p "$cache_dir"
+          if [ -x "$cache_dir/sing-box-${SING_BOX_VERSION}" ]; then
+            sudo install -m 0755 "$cache_dir/sing-box-${SING_BOX_VERSION}" /usr/local/bin/sing-box
+          else
+            curl -fsSL -o /tmp/sb.tar.gz \
+              "https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/sing-box-${SING_BOX_VERSION}-linux-amd64-glibc.tar.gz"
+            echo "${SING_BOX_SHA256}  /tmp/sb.tar.gz" | sha256sum -c -
+            tar -xzf /tmp/sb.tar.gz -C /tmp
+            sudo install -m 0755 "/tmp/sing-box-${SING_BOX_VERSION}-linux-amd64-glibc/sing-box" /usr/local/bin/sing-box
+            install -m 0755 "/tmp/sing-box-${SING_BOX_VERSION}-linux-amd64-glibc/sing-box" "$cache_dir/sing-box-${SING_BOX_VERSION}"
+          fi
       - name: Session pressure
         run: |
           set -o pipefail

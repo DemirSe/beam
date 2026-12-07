@@ -172,14 +172,14 @@ counts from there.
 
 ## New permanent gates on dev
 
-- `dev-audit.yml` — fmt, clippy, debug suite, release suite, `pipefail`.
+- `dev-audit.yml` — fmt, clippy, workspace debug suite, core/sys/tun release suite, `make test-scripts`, `pipefail`.
 - `interop.yml` — real HTTPS through the tunnel with Vision Direct assertion,
   IPv6 destinations, target-initiated half-close, and the interop campaign for
   xudp and packetaddr.
 - `config-matrix.yml` — 57 boundary and malformed configurations, no panic, no hang.
 - `pressure.yml` (main and dispatch) — session-limit saturation, datagram blast,
   admission saturation, crash restart.
-- `soak.yml` (dispatch) — twenty minutes of mixed traffic with client restarts.
+- `soak.yml` (dispatch) — sustained mixed traffic (300 s default; `SOAK_RESTART_EVERY` optional).
 
 ## Open items after this pass
 

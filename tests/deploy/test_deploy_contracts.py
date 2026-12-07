@@ -93,6 +93,9 @@ def config_values(text):
     return values
 
 
+MAX_RECOVERY_SECONDS = 120
+
+
 class RestartPolicyTest(unittest.TestCase):
     """A crash must recover, and a persistent failure must stay bounded."""
 
@@ -101,6 +104,62 @@ class RestartPolicyTest(unittest.TestCase):
 
     def unit(self):
         return self.settings(DEPLOY / "beam.service")
+
+    def delays(self):
+        """The restart intervals systemd will use, in order."""
+        unit = self.unit()
+        base = parse_seconds(unit[("Service", "RestartSec")])
+        steps = int(unit[("Service", "RestartSteps")])
+        cap = parse_seconds(unit[("Service", "RestartMaxDelaySec")])
+        ratio = (cap / base) ** (1 / steps)
+        return [base * ratio**step for step in range(steps)] + [cap]
+
+    def test_a_crash_restarts_and_the_backoff_is_active(self):
+        unit = self.unit()
+        self.assertEqual(unit[("Service", "Restart")], "always")
+        base = parse_seconds(unit[("Service", "RestartSec")])
+        self.assertGreater(base, 0, "backoff needs a non-zero RestartSec")
+        self.assertGreater(
+            int(unit[("Service", "RestartSteps")]), 0, "no steps means no backoff"
+        )
+        cap = parse_seconds(unit[("Service", "RestartMaxDelaySec")])
+        self.assertGreater(
+            cap, base, "systemd resets RestartSec= to RestartMaxDelaySec="
+        )
+
+    def test_the_delay_grows_and_stays_bounded(self):
+        delays = self.delays()
+        self.assertEqual(delays, sorted(delays), "the delay must not shrink")
+        self.assertGreater(delays[-1], delays[0], "the delay never grows")
+        self.assertLessEqual(
+            delays[-1],
+            MAX_RECOVERY_SECONDS,
+            "a fixed unit must come back without an operator waiting",
+        )
+
+    def test_automatic_starts_cannot_hit_the_start_limit(self):
+        unit = self.unit()
+        interval = parse_seconds(unit[("Unit", "StartLimitIntervalSec")])
+        burst = int(unit[("Unit", "StartLimitBurst")])
+        self.assertGreater(interval, 0, "a zero interval disables the limit")
+        self.assertGreater(burst, 1)
+
+        # systemd opens one window at the first start and refuses a start once
+        # the window holds more than `burst` of them. Count what fits.
+        starts, elapsed = 1, 0.0
+        delays = self.delays()
+        while True:
+            elapsed += delays[min(starts - 1, len(delays) - 1)]
+            if elapsed > interval:
+                break
+            starts += 1
+        self.assertLessEqual(
+            starts,
+            burst,
+            f"{starts} starts fit in {interval:.0f} s with a {burst} start "
+            "limit, so a broken unit would end in start-limit-hit and need an "
+            "operator",
+        )
 
     def test_the_window_covers_the_slowest_start(self):
         unit = self.unit()

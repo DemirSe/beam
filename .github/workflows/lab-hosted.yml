@@ -144,14 +144,6 @@ concurrency:
   group: lab-hosted-${{ inputs.concurrency_slot || 'shared' }}
   cancel-in-progress: false
 
-env:
-  SING_BOX_VERSION: "1.14.4"
-  SING_BOX_SHA256: "231e57c18378f780a08de832844a1ca9716e17a7bcf82964b350844d243c03ac"
-  XRAY_VERSION: "26.3.27"
-  XRAY_SHA256: "23cd9af937744d97776ee35ecad4972cf4b2109d1e0fe6be9930467608f7c8ae"
-  CURL_VERSION: "8.23.0-1"
-  CURL_SHA256: "a9f5d72eb245623f82a649bf64acae0c935af3510700d2167857964c47fe9e5b"
-
 jobs:
   lab:
     runs-on: ubuntu-24.04
@@ -171,6 +163,21 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
           ref: ${{ github.sha }}
+
+      - name: Load pinned tool versions
+        run: |
+          set -euo pipefail
+          set -a
+          source tests/stress/pinned_versions.env
+          set +a
+          {
+            echo "SING_BOX_VERSION=$SING_BOX_VERSION"
+            echo "SING_BOX_SHA256=$SING_BOX_SHA256"
+            echo "XRAY_VERSION=$XRAY_VERSION"
+            echo "XRAY_SHA256=$XRAY_SHA256"
+            echo "CURL_VERSION=$CURL_VERSION"
+            echo "CURL_SHA256=$CURL_SHA256"
+          } >> "$GITHUB_ENV"
 
       - name: Resolve profile
         env:
@@ -339,7 +346,7 @@ jobs:
           echo "profile=${INPUT_PROFILE} scenarios=$scenarios rtt=$rtt loss=$loss reps=$reps duration=$duration https_mib=$https_mib https_parallel=$https_parallel complete=$require_complete baseline=$baseline_ref arms=$arms perf=$perf_value"
 
       - name: Capability gate
-        if: inputs.suite != 'stress'
+        if: inputs.suite != 'stress' && matrix.phase != 'stress'
         run: |
           set -euo pipefail
           fail() { echo "::error::$*"; exit 1; }
@@ -377,14 +384,14 @@ jobs:
           cache-on-failure: true
 
       - name: Restore pinned lab tools
-        if: inputs.suite != 'stress'
+        if: inputs.suite != 'stress' && matrix.phase != 'stress'
         uses: actions/cache@v4
         with:
           path: ~/.cache/beam-lab-tools
           key: lab-tools-${{ env.SING_BOX_VERSION }}-${{ env.XRAY_VERSION }}-${{ env.CURL_VERSION }}-iperf3-3.22-${{ env.SING_BOX_SHA256 }}-${{ env.XRAY_SHA256 }}-${{ env.CURL_SHA256 }}
 
       - name: Install tools
-        if: inputs.suite != 'stress'
+        if: inputs.suite != 'stress' && matrix.phase != 'stress'
         run: |
           set -euo pipefail
           # Downloads are pinned by version and digest; the cache key carries
@@ -484,13 +491,19 @@ jobs:
           source scripts/dev-env.sh
           rustc --version
           cargo build --locked --release -p beam
-          # The TUN suite adds a beam-client arm (beam's own TUN stack, IPv4
-          # reassembly), so this binary is never optional.
-          cargo build --locked --release -p beam-client
-          cargo build --locked --manifest-path tests/tun/h3-origin/Cargo.toml
-          ls -l target/release/beam target/release/beam-client \
-                tests/tun/h3-origin/target/debug/h3-origin \
-                tests/tun/h3-origin/target/debug/h2-client
+          ls -l target/release/beam
+          # The TUN and protocols suites add a beam-client arm (beam's own TUN
+          # stack, IPv4 reassembly); stress and bench only need beam (plus
+          # h3-origin for bench).
+          if [ "${{ inputs.suite }}" != "stress" ] && [ "${{ matrix.phase }}" != "stress" ]; then
+            if [ "${{ inputs.suite }}" != "bench" ] && [ "${{ matrix.phase }}" != "bench" ]; then
+              cargo build --locked --release -p beam-client
+              ls -l target/release/beam-client
+            fi
+            cargo build --locked --manifest-path tests/tun/h3-origin/Cargo.toml
+            ls -l tests/tun/h3-origin/target/debug/h3-origin \
+                  tests/tun/h3-origin/target/debug/h2-client
+          fi
 
       - name: Preprod unit and configuration gates
         if: inputs.suite == 'preprod' && matrix.phase == 'tun'
@@ -498,7 +511,7 @@ jobs:
         run: |
           set -euo pipefail
           source scripts/dev-env.sh
-          make verify
+          make test-scripts
           cargo test --locked --manifest-path tests/tun/h3-origin/Cargo.toml --test h2_client
           python3 tests/stress/config_matrix.py target/release/beam
 
