@@ -2260,8 +2260,7 @@ async fn doh_oversized_response_parsed_cleanly_and_truncated_for_udp() {
 
     // For UDP delivery, oversized response must be synthesized as TC=1
     // preserving tx_id, question, and EDNS0 OPT.
-    let udp_reply_edns =
-        fit_response_for_udp(&q_edns, parsed.clone()).expect("truncated edns reply");
+    let udp_reply_edns = fit_response_for_udp(&q_edns, &parsed).expect("truncated edns reply");
     assert!(udp_reply_edns.len() <= MAX_UDP_DNS_RESPONSE_BYTES);
     assert_eq!(
         u16::from_be_bytes([udp_reply_edns[0], udp_reply_edns[1]]),
@@ -2285,7 +2284,7 @@ async fn doh_oversized_response_parsed_cleanly_and_truncated_for_udp() {
     assert!(udp_reply_edns.ends_with(&EDNS0_OPT_RR));
 
     // Non-EDNS0 query must truncate without adding OPT.
-    let udp_reply_plain = fit_response_for_udp(&q_plain, parsed).expect("truncated plain reply");
+    let udp_reply_plain = fit_response_for_udp(&q_plain, &parsed).expect("truncated plain reply");
     assert!(udp_reply_plain.len() <= CLASSIC_UDP_DNS_RESPONSE_BYTES);
     assert_eq!(udp_reply_plain[2] & 0x02, 0x02); // TC=1
     assert_eq!(
@@ -2302,12 +2301,12 @@ async fn doh_oversized_response_parsed_cleanly_and_truncated_for_udp() {
     );
     resp_550.resize(550, 0);
     assert_eq!(
-        fit_response_for_udp(&q_edns_600, resp_550.clone()).expect("fits 600"),
+        fit_response_for_udp(&q_edns_600, &resp_550).expect("fits 600"),
         resp_550
     );
     let mut resp_700 = resp_550;
     resp_700.resize(700, 0);
-    let trunc_700 = fit_response_for_udp(&q_edns_600, resp_700).expect("exceeds 600");
+    let trunc_700 = fit_response_for_udp(&q_edns_600, &resp_700).expect("exceeds 600");
     assert_eq!(trunc_700[2] & 0x02, 0x02); // TC=1
 }
 
@@ -3670,4 +3669,143 @@ async fn network_change_cancels_coalesced_followers_without_reply() {
         interceptor.in_flight.lock().expect("lock").is_empty(),
         "in_flight map must be empty after handover"
     );
+}
+
+#[test]
+fn borrowed_query_matches_owned_on_valid_and_malformed_wires() {
+    // Agreement harness: the borrowed fast-path parser must accept exactly
+    // what the owned parser accepts, with identical fields.
+    fn assert_agrees(wire: &[u8]) {
+        let owned = parse_dns_query(wire);
+        let borrowed = parse_dns_query_borrowed(wire);
+        match (owned, borrowed) {
+            (Some(o), Some(b)) => {
+                assert_eq!(o.tx_id, b.tx_id, "tx_id for {wire:02x?}");
+                assert_eq!(o.qname, b.qname(), "qname for {wire:02x?}");
+                assert_eq!(o.qtype, b.qtype, "qtype");
+                assert_eq!(o.qclass, b.qclass, "qclass");
+                assert_eq!(o.dnssec_ok, b.dnssec_ok, "dnssec_ok");
+            }
+            (None, None) => {}
+            (o, b) => panic!(
+                "owned/borrowed parsers disagree on {wire:02x?}: owned={}, borrowed={}",
+                o.is_some(),
+                b.is_some()
+            ),
+        }
+    }
+
+    assert_agrees(&build_query(0x1234, "Example.COM", 1));
+    assert_agrees(&build_query(0x1234, "a.example", 28));
+    assert_agrees(&build_dot_query(0x1234, ".", 1));
+    assert_agrees(&build_dot_query(0x1234, "example.com.", 1));
+    // 253-char QNAME (63.63.63.61): longest valid dotted form.
+    let long_name = format!(
+        "{}.{}.{}.{}",
+        "a".repeat(63),
+        "b".repeat(63),
+        "c".repeat(63),
+        "d".repeat(61)
+    );
+    assert_eq!(long_name.len(), 253);
+    assert_agrees(&build_query(0x1234, &long_name, 1));
+    // One label too long: both must reject.
+    assert_agrees(&build_query(
+        0x1234,
+        &format!("{}.example", "e".repeat(300)),
+        1,
+    ));
+    // Pointer in the question (to the header): degenerate but deterministic.
+    let mut pointed = vec![0u8; 12];
+    pointed[0..2].copy_from_slice(&0x1234u16.to_be_bytes());
+    pointed[2..4].copy_from_slice(&0x0100u16.to_be_bytes());
+    pointed[4..6].copy_from_slice(&1u16.to_be_bytes());
+    pointed.extend_from_slice(&[0xc0, 0x00, 0x00, 0x01, 0x00, 0x01]);
+    assert_agrees(&pointed);
+    // Self-pointer loop: both must reject via the hop limit.
+    let mut looped = vec![0u8; 12];
+    looped[0..2].copy_from_slice(&0x1234u16.to_be_bytes());
+    looped[2..4].copy_from_slice(&0x0100u16.to_be_bytes());
+    looped[4..6].copy_from_slice(&1u16.to_be_bytes());
+    looped.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01]);
+    assert_agrees(&looped);
+    // Reserved label type, overlong label, QR set, wrong qdcounts, truncation.
+    let mut reserved = build_query(0x1234, "a.example", 1);
+    reserved[12] = 0x40;
+    assert_agrees(&reserved);
+    let mut overlong = build_query(0x1234, "a.example", 1);
+    overlong[12] = 64;
+    assert_agrees(&overlong);
+    let mut qr = build_query(0x1234, "a.example", 1);
+    qr[2] |= 0x80;
+    assert_agrees(&qr);
+    for qdcount in [0u16, 2u16] {
+        let mut q = build_query(0x1234, "a.example", 1);
+        q[4..6].copy_from_slice(&qdcount.to_be_bytes());
+        assert_agrees(&q);
+    }
+    let full = build_query(0x1234, "a.example", 1);
+    for cut in [11usize, 12, 13, full.len() - 1] {
+        assert_agrees(&full[..cut]);
+    }
+    assert_agrees(&[0u8; 4]);
+    assert_agrees(&[]);
+    // Oversized wire rejected by both default-bound entry points.
+    let mut huge = build_query(0x1234, &long_name, 1);
+    huge.resize(MAX_DNS_QUERY_BYTES + 1, 0);
+    assert_agrees(&huge);
+}
+
+#[test]
+fn borrowed_cache_lookup_serves_the_same_hit_as_owned() {
+    let wire = build_query(0x4242, "hit-parity.example", 1);
+    let owned = parse_dns_query(&wire).expect("query");
+    let response = build_a_response(&wire, Ipv4Addr::new(203, 0, 113, 7), 300);
+    let now = Instant::now();
+    let mut cache = DnsCache::new(8);
+    cache.insert(&owned, Arc::from(response.as_slice()), 300, false, now);
+    let borrowed = parse_dns_query_borrowed(&wire).expect("borrowed");
+    let via_owned = cache.get_hit(&owned, now).expect("owned hit");
+    let via_borrowed = cache
+        .get_hit_borrowed(
+            borrowed.qname(),
+            borrowed.qtype,
+            borrowed.qclass,
+            borrowed.dnssec_ok,
+            now,
+        )
+        .expect("borrowed hit");
+    assert_eq!(via_owned.wire.as_ref(), via_borrowed.wire.as_ref());
+    assert_eq!(via_owned.elapsed_secs, via_borrowed.elapsed_secs);
+    assert_eq!(
+        via_owned.ttl_fields.as_ref(),
+        via_borrowed.ttl_fields.as_ref()
+    );
+    // Unknown names still miss without allocating.
+    assert!(
+        cache
+            .get_hit_borrowed("absent.example", 1, 1, false, now)
+            .is_none()
+    );
+}
+
+#[test]
+fn borrowed_udp_limit_matches_the_standalone_cap() {
+    // No EDNS0: classic 512 B ceiling.
+    let plain = build_query(0x1111, "plain.example", 1);
+    let borrowed = parse_dns_query_borrowed(&plain).expect("borrowed");
+    assert_eq!(borrowed.udp_limit, CLASSIC_UDP_DNS_RESPONSE_BYTES);
+    assert_eq!(borrowed.udp_limit, udp_dns_response_limit(&plain));
+    // EDNS0 advertisements clamp to the 1232 B MTU-safe ceiling.
+    for (advertised, expected) in [
+        (600u16, 600usize),
+        (1232u16, 1232usize),
+        (4096u16, MAX_UDP_DNS_RESPONSE_BYTES),
+        (512u16, 512usize),
+    ] {
+        let q = build_query_with_edns0(0x2222, "edns.example", 1, advertised);
+        let borrowed = parse_dns_query_borrowed(&q).expect("borrowed edns");
+        assert_eq!(borrowed.udp_limit, expected, "advertised {advertised}");
+        assert_eq!(borrowed.udp_limit, udp_dns_response_limit(&q));
+    }
 }

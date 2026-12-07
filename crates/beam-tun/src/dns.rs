@@ -401,6 +401,148 @@ fn parse_dns_query_bounded(wire: &[u8], max_len: usize) -> Option<DnsQuery> {
     })
 }
 
+/// Allocation-free parsed DNS query for the cache-hit fast path.
+///
+/// [`parse_dns_query`] returns an owned [`DnsQuery`], which heap-allocates
+/// the QNAME on every query — including cache hits that never store anything.
+/// This borrowed form lowers the QNAME into a stack buffer instead, so
+/// [`DnsInterceptor::answer_query`] can probe the [`DnsCache`] and serve a
+/// hit without any per-query heap allocation besides the reply packet itself.
+///
+/// The validation bounds are identical to [`parse_dns_name`]: a wire the
+/// owned parser accepts parses here with the same lowercase name, type,
+/// class, and DNSSEC bit, and vice versa.
+pub struct BorrowedDnsQuery {
+    /// Query transaction ID, echoed back in the reply.
+    pub tx_id: u16,
+    /// Question type (e.g. 1 for A, 28 for AAAA).
+    pub qtype: u16,
+    /// Question class (almost always 1 for IN).
+    pub qclass: u16,
+    /// EDNS0 `DO` bit, part of the cache key.
+    pub dnssec_ok: bool,
+    /// Safe UDP reply size for this query (see [`udp_dns_response_limit`]),
+    /// computed from the same single EDNS0 scan that yields `dnssec_ok` so
+    /// the reply path never walks the question section twice.
+    pub udp_limit: usize,
+    buf: [u8; MAX_DNS_NAME_LEN + 1],
+    len: usize,
+}
+
+impl BorrowedDnsQuery {
+    /// Lowercase dotted QNAME (`""` for the root). The buffer only ever holds
+    /// lowercase ASCII letters, digits, hyphens, and dots, so UTF-8 decoding
+    /// cannot fail; the empty fallback is unreachable and would only route to
+    /// the owned miss path.
+    pub fn qname(&self) -> &str {
+        self.buf
+            .get(..self.len)
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .unwrap_or("")
+    }
+}
+
+/// Parses a DNS query without heap-allocating the QNAME. See
+/// [`BorrowedDnsQuery`] for the contract.
+pub fn parse_dns_query_borrowed(wire: &[u8]) -> Option<BorrowedDnsQuery> {
+    parse_dns_query_borrowed_bounded(wire, MAX_DNS_QUERY_BYTES)
+}
+
+fn parse_dns_query_borrowed_bounded(wire: &[u8], max_len: usize) -> Option<BorrowedDnsQuery> {
+    if wire.len() < 12 || wire.len() > max_len {
+        return None;
+    }
+    let tx_id = u16::from_be_bytes([wire[0], wire[1]]);
+    let flags = u16::from_be_bytes([wire[2], wire[3]]);
+    // QR bit (0x8000) must be 0 for a query.
+    if (flags & 0x8000) != 0 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([wire[4], wire[5]]);
+    if qdcount != 1 {
+        return None;
+    }
+    let mut query = BorrowedDnsQuery {
+        tx_id,
+        qtype: 0,
+        qclass: 0,
+        dnssec_ok: false,
+        udp_limit: CLASSIC_UDP_DNS_RESPONSE_BYTES,
+        buf: [0u8; MAX_DNS_NAME_LEN + 1],
+        len: 0,
+    };
+    let mut pos = 12usize;
+    let mut end_offset = None;
+    let mut labels = 0usize;
+    let mut hops = 0usize;
+    loop {
+        let b = *wire.get(pos)?;
+        if b == 0 {
+            let next_offset = end_offset.unwrap_or(pos + 1);
+            if next_offset.checked_add(4)? > wire.len() {
+                return None;
+            }
+            query.qtype = u16::from_be_bytes([wire[next_offset], wire[next_offset + 1]]);
+            query.qclass = u16::from_be_bytes([wire[next_offset + 2], wire[next_offset + 3]]);
+            // One EDNS0 scan yields both the cache-key bit and the reply
+            // size cap; `udp_limit` matches `udp_dns_response_limit(wire)`.
+            let (udp_limit, dnssec_ok) = query_edns0_bounded(wire, max_len).map_or(
+                (CLASSIC_UDP_DNS_RESPONSE_BYTES, false),
+                |(payload, dnssec)| (payload.min(MAX_UDP_DNS_RESPONSE_BYTES), dnssec),
+            );
+            query.udp_limit = udp_limit;
+            query.dnssec_ok = dnssec_ok;
+            return Some(query);
+        }
+        if (b & 0xc0) == 0xc0 {
+            hops += 1;
+            if hops > MAX_POINTER_HOPS {
+                return None;
+            }
+            let b2 = *wire.get(pos + 1)?;
+            let ptr = usize::from(u16::from_be_bytes([b & 0x3f, b2]));
+            if ptr >= wire.len() {
+                return None;
+            }
+            if end_offset.is_none() {
+                end_offset = Some(pos + 2);
+            }
+            pos = ptr;
+            continue;
+        }
+        if (b & 0xc0) != 0 {
+            // Reserved label type.
+            return None;
+        }
+        let len = usize::from(b);
+        if len > 63 {
+            return None;
+        }
+        labels += 1;
+        if labels > MAX_DNS_LABELS {
+            return None;
+        }
+        let label_start = pos + 1;
+        let label_end = label_start.checked_add(len)?;
+        let label = wire.get(label_start..label_end)?;
+        // Mirrors `parse_dns_name` exactly: the dot counts toward the limit.
+        // `get_mut` (not indexing) turns an off-by-one into `None`, never a
+        // panic on network input.
+        if query.len > 0 {
+            *query.buf.get_mut(query.len)? = b'.';
+            query.len += 1;
+        }
+        if query.len.saturating_add(len) > MAX_DNS_NAME_LEN {
+            return None;
+        }
+        for &ch in label {
+            *query.buf.get_mut(query.len)? = ch.to_ascii_lowercase();
+            query.len += 1;
+        }
+        pos = label_end;
+    }
+}
+
 /// Transaction ID expected from a response. Plain UDP/TCP and the local
 /// resolver must echo the client ID; DoH uses ID 0 per RFC 8484.
 fn expected_response_tx_id(
@@ -463,7 +605,9 @@ fn validated_response_meta(
 /// Parses a domain name at `start` (supporting RFC 1035 compression pointers
 /// with strict hop and length limits). Returns `(lowercase_name, offset_after_name)`.
 fn parse_dns_name(wire: &[u8], start: usize) -> Option<(String, usize)> {
-    let mut name = String::new();
+    // Reserve the whole remaining question up front so a long QNAME grows the
+    // buffer once instead of once per label.
+    let mut name = String::with_capacity(wire.len().saturating_sub(start).min(MAX_DNS_NAME_LEN));
     let mut pos = start;
     let mut end_offset = None;
     let mut labels = 0usize;
@@ -914,10 +1058,11 @@ fn udp_dns_response_limit(query_wire: &[u8]) -> usize {
 
 /// Returns `resp` unchanged if it fits within the client's safe UDP DNS reply
 /// limit, or synthesizes a `TC=1` truncated DNS response so the stub retries
-/// cleanly over TCP.
-fn fit_response_for_udp(query_wire: &[u8], resp: Vec<u8>) -> Option<Vec<u8>> {
+/// cleanly over TCP. Takes a slice so an oversized cached reply truncates
+/// without cloning up to [`MAX_DOH_RESPONSE_BYTES`] first.
+fn fit_response_for_udp(query_wire: &[u8], resp: &[u8]) -> Option<Vec<u8>> {
     if resp.len() <= udp_dns_response_limit(query_wire) {
-        return Some(resp);
+        return Some(resp.to_vec());
     }
     let rcode = resp.get(3).map_or(0, |b| b & 0x0f);
     build_truncated_response_with_rcode(query_wire, rcode, MAX_DNS_QUERY_BYTES)
@@ -1064,21 +1209,45 @@ impl DnsCache {
     /// Looks up a cached response together with its age, so the caller can serve
     /// the remaining TTLs without mutating the shared buffer.
     pub fn get_hit(&mut self, query: &DnsQuery, now: Instant) -> Option<CacheHit> {
+        self.get_hit_borrowed(
+            query.qname.as_str(),
+            query.qtype,
+            query.qclass,
+            query.dnssec_ok,
+            now,
+        )
+    }
+
+    /// Borrows the QNAME (`&str`) instead of taking the owned [`DnsQuery`], so
+    /// the [`BorrowedDnsQuery`] fast path probes the cache with zero
+    /// allocation. Identical semantics to [`DnsCache::get_hit`].
+    pub fn get_hit_borrowed(
+        &mut self,
+        qname: &str,
+        qtype: u16,
+        qclass: u16,
+        dnssec_ok: bool,
+        now: Instant,
+    ) -> Option<CacheHit> {
         if self.max_entries == 0 {
             return None;
         }
         // Zero-allocation borrowed lookup: `String: Borrow<str>` for the outer
         // map, `Copy` key by value for the inner map.
-        let rest = CacheRest::of(query);
+        let rest = CacheRest {
+            qtype,
+            qclass,
+            dnssec_ok,
+        };
         // Single outer+inner lookup: one `qname` hash on every path.
-        let inner = self.entries.get_mut(query.qname.as_str())?;
+        let inner = self.entries.get_mut(qname)?;
         let entry = inner.get_mut(&rest)?;
         if now >= entry.expires_at {
             inner.remove(&rest);
             self.len = self.len.saturating_sub(1);
             let became_empty = inner.is_empty();
             if became_empty {
-                self.entries.remove(query.qname.as_str());
+                self.entries.remove(qname);
             }
             self.debug_check_len();
             return None;
@@ -1517,7 +1686,7 @@ impl DnsReplySink {
         match self {
             Self::Udp { src, dst, tun_tx } => {
                 if fit_for_udp {
-                    if let Some(reply) = fit_response_for_udp(wire, reply.to_vec()) {
+                    if let Some(reply) = fit_response_for_udp(wire, reply) {
                         send_udp_reply(
                             tun_tx,
                             counters,
@@ -1821,7 +1990,7 @@ impl DnsInterceptor {
             ) {
                 return;
             }
-            if parse_dns_query_bounded(&wire, MAX_DOH_RESPONSE_BYTES).is_none() {
+            if parse_dns_query_borrowed_bounded(&wire, MAX_DOH_RESPONSE_BYTES).is_none() {
                 self.counters.dropped_malformed.incr();
                 return;
             }
@@ -1854,7 +2023,10 @@ impl DnsInterceptor {
         mut target: DnsReplySink,
         max_query_bytes: usize,
     ) {
-        let Some(query) = parse_dns_query_bounded(wire, max_query_bytes) else {
+        // Borrowed parse first: a cache hit is served below without ever
+        // allocating the owned QNAME `String`. Only a miss allocates one,
+        // when the owned `DnsQuery` is built for the slow path.
+        let Some(fast) = parse_dns_query_borrowed_bounded(wire, max_query_bytes) else {
             self.counters.dropped_malformed.incr();
             return;
         };
@@ -1875,15 +2047,15 @@ impl DnsInterceptor {
             .dns_config
             .local_suffixes
             .iter()
-            .any(|s| matches_domain_suffix(&query.qname, s));
+            .any(|s| matches_domain_suffix(fast.qname(), s));
         let is_bypass_domain = self
             .dns_config
             .bypass_domains
             .iter()
-            .any(|s| matches_domain_suffix(&query.qname, s));
+            .any(|s| matches_domain_suffix(fast.qname(), s));
         let is_single_label = self.dns_config.single_label_local
-            && !query.qname.is_empty()
-            && !query.qname.contains('.');
+            && !fast.qname().is_empty()
+            && !fast.qname().contains('.');
         let must_use_local = is_local || is_bypass_domain || is_single_label;
         let use_local = must_use_local && current_local.is_some();
 
@@ -1893,7 +2065,7 @@ impl DnsInterceptor {
         if must_use_local && current_local.is_none() {
             if let Some(suppressed) = DNS_UPSTREAM_LOG.allow() {
                 warn!(
-                    qtype = query.qtype,
+                    qtype = fast.qtype,
                     stage = "no_local_upstream",
                     suppressed,
                     "local DNS name has no local upstream; replying with SERVFAIL"
@@ -1912,7 +2084,7 @@ impl DnsInterceptor {
             self.counters.loop_guard.incr();
             if let Some(suppressed) = DNS_UPSTREAM_LOG.allow() {
                 warn!(
-                    qtype = query.qtype,
+                    qtype = fast.qtype,
                     local = true,
                     stage = "loop_guard",
                     suppressed,
@@ -1928,7 +2100,7 @@ impl DnsInterceptor {
         // In `ipv4_only` mode, immediately answer tunneled `AAAA` (type 28)
         // queries with an empty `NOERROR` response so IPv4-only upstream
         // servers never cause dual-stack apps to stall or fail on IPv6.
-        if self.dns_config.ipv4_only && !use_local && query.qtype == 28 {
+        if self.dns_config.ipv4_only && !use_local && fast.qtype == 28 {
             if let Some(empty) = build_empty_noerror_response_bounded(wire, max_query_bytes) {
                 target.send(wire, &empty, PayloadPatch::default(), false, &self.counters);
             }
@@ -1939,7 +2111,13 @@ impl DnsInterceptor {
         // cached wire buffer and patches only the `tx_id` and the RR TTLs
         // (#168), so a stale answer never keeps its original lifetime.
         let cached = match self.cache.lock() {
-            Ok(mut cache) => cache.get_hit(&query, Instant::now()),
+            Ok(mut cache) => cache.get_hit_borrowed(
+                fast.qname(),
+                fast.qtype,
+                fast.qclass,
+                fast.dnssec_ok,
+                Instant::now(),
+            ),
             Err(_) => {
                 log_pool_poisoned("dns_cache");
                 None
@@ -1949,14 +2127,16 @@ impl DnsInterceptor {
             self.counters.hits.incr();
             // Reply first: everything below (answer parse, limiter, task
             // spawn) is best-effort bypass bookkeeping that must not delay
-            // the already-cached answer. It reads only `cached`/`query`, so
-            // running it after the send is semantically identical.
-            let fits_udp = cached.wire.len() <= udp_dns_response_limit(wire);
+            // the already-cached answer. It reads only `cached`, so running
+            // it after the send is semantically identical.
+            // `fast.udp_limit` is the same single-scan cap `udp_dns_response_limit`
+            // would compute; replies at or under classic 512 B always fit.
+            let fits_udp = cached.wire.len() <= fast.udp_limit;
             target.send(
                 wire,
                 &cached.wire,
                 PayloadPatch {
-                    tx_id: Some(query.tx_id),
+                    tx_id: Some(fast.tx_id),
                     ttl_fields: &cached.ttl_fields,
                     elapsed_secs: cached.elapsed_secs,
                 },
@@ -1985,7 +2165,9 @@ impl DnsInterceptor {
                 // Parse the cached reply only once a re-fire can actually run.
                 let (_, refire_ips) = parse_dns_response_meta(&cached.wire);
                 if !refire_ips.is_empty() {
-                    let qname = query.qname.clone();
+                    // Only the rare re-fire allocates: every plain hit stays
+                    // allocation-free.
+                    let qname = fast.qname().to_owned();
                     tokio::spawn(async move {
                         let mut handle = cb(refire_ips);
                         let outcome = timeout(BYPASS_ROUTE_TIMEOUT, &mut handle).await;
@@ -2015,6 +2197,16 @@ impl DnsInterceptor {
             return;
         }
 
+        // Cache miss: build the owned query once for the slow path (in-flight
+        // coalescing, the spawned resolver, and the cache insert).
+        let query = DnsQuery {
+            tx_id: fast.tx_id,
+            qname: fast.qname().to_owned(),
+            qtype: fast.qtype,
+            qclass: fast.qclass,
+            dnssec_ok: fast.dnssec_ok,
+        };
+
         let Ok(permit) = Arc::clone(&self.inflight).try_acquire_owned() else {
             self.counters.servfail_concurrency.incr();
             debug!(qname = %query.qname, "DNS concurrency limit reached; replying with SERVFAIL");
@@ -2037,10 +2229,12 @@ impl DnsInterceptor {
 
         let wire_owned = wire.to_vec();
         let is_tcp = matches!(&target, DnsReplySink::Tcp(_));
+        // Same single-scan cap the hit path uses; TCP replies are
+        // length-prefixed, so they carry no UDP ceiling in the key.
         let udp_payload_limit = if is_tcp {
             0
         } else {
-            u16::try_from(udp_dns_response_limit(wire)).unwrap_or(u16::MAX)
+            u16::try_from(fast.udp_limit).unwrap_or(u16::MAX)
         };
         let in_flight_key = InFlightKey {
             qname: query.qname.clone(),
@@ -2072,8 +2266,7 @@ impl DnsInterceptor {
                             }
                             match outcome {
                                 Some(CoalescedReply::Answer(shared_wire)) => {
-                                    let fits_udp =
-                                        shared_wire.len() <= udp_dns_response_limit(&wire_owned);
+                                    let fits_udp = shared_wire.len() <= fast.udp_limit;
                                     target.send(
                                         &wire_owned,
                                         &shared_wire,
