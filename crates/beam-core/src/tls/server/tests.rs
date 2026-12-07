@@ -2852,3 +2852,70 @@ async fn connection_future_size_stays_bounded() {
     );
     drop(fut);
 }
+
+/// Feeds a fixed number of bytes in fixed-size chunks and records the largest
+/// read buffer each poll was offered, so a test can observe the relay's own
+/// buffer sizing.
+struct BufferSizingReader {
+    remaining: usize,
+    chunk: usize,
+    peak: usize,
+}
+
+impl AsyncRead for BufferSizingReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.remaining == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        static FILL: [u8; 65_536] = [0x5a; 65_536];
+        self.peak = self.peak.max(buf.remaining());
+        let take = self.chunk.min(self.remaining).min(buf.remaining());
+        buf.put_slice(&FILL[..take]);
+        self.remaining -= take;
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn small_exchanges_keep_the_small_relay_buffer() {
+    let mut reader = BufferSizingReader {
+        remaining: 3 * RELAY_BUFFER_START + 100,
+        chunk: 512,
+        peak: 0,
+    };
+    let mut writer = tokio::io::sink();
+    let copied = copy_direction(&mut reader, &mut writer, Duration::from_secs(5), None)
+        .await
+        .expect("small relay must finish cleanly");
+    assert_eq!(copied, (3 * RELAY_BUFFER_START + 100) as u64);
+    // Pin the per-direction budget in bytes: both sizes are a memory promise,
+    // not just an internal alias.
+    assert_eq!(RELAY_BUFFER_START, 4_096);
+    assert_eq!(RELAY_BUFFER_LEN, 16_645);
+    assert_eq!(
+        reader.peak, 4_096,
+        "a direction that never fills the buffer must not allocate a full record"
+    );
+}
+
+#[tokio::test]
+async fn bulk_directions_grow_to_a_full_record_buffer() {
+    let mut reader = BufferSizingReader {
+        remaining: 4 * RELAY_BUFFER_LEN,
+        chunk: 65_536,
+        peak: 0,
+    };
+    let mut writer = tokio::io::sink();
+    let copied = copy_direction(&mut reader, &mut writer, Duration::from_secs(5), None)
+        .await
+        .expect("bulk relay must finish cleanly");
+    assert_eq!(copied, (4 * RELAY_BUFFER_LEN) as u64);
+    assert_eq!(
+        reader.peak, 16_645,
+        "a direction that fills the starting buffer must grow to one TLS record"
+    );
+}

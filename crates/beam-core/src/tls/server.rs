@@ -495,6 +495,13 @@ impl Drop for ReplayReservation<'_> {
 /// Relay buffer large enough for one maximum-size inner TLS record, including
 /// its five-byte header.
 const RELAY_BUFFER_LEN: usize = 16_384 + 256 + 5;
+/// Room every relay direction starts with.
+///
+/// Idle keep-alive sockets, small exchanges, and cover probes (a scanner opens
+/// many) never read a whole TLS record at once, so they never need the full
+/// buffer. A direction grows to [`RELAY_BUFFER_LEN`] on its first read that
+/// fills this buffer, which is the first sign of bulk data.
+const RELAY_BUFFER_START: usize = 4_096;
 /// Raw post-handoff bytes one Vision direction must transfer before it is
 /// promoted from async copy to an async `splice(2)` loop.
 ///
@@ -2790,7 +2797,7 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut buffer = vec![0u8; RELAY_BUFFER_LEN];
+    let mut buffer = vec![0u8; RELAY_BUFFER_START];
     let mut relayed = 0_u64;
     loop {
         if switch.handover() {
@@ -2851,6 +2858,12 @@ where
             break;
         }
         relayed = relayed.saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
+
+        // A read that fills the starting buffer means this direction carries
+        // bulk data. Grow it once so later reads hold a whole TLS record.
+        if count == buffer.len() && buffer.len() < RELAY_BUFFER_LEN {
+            buffer.resize(RELAY_BUFFER_LEN, 0);
+        }
 
         if switch.handover() {
             return Ok((relayed, true));
