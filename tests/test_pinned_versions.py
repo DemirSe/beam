@@ -67,12 +67,14 @@ LINE_RE = re.compile(r'^([A-Z0-9_]+)="([^"]+)"$')
 
 
 def load_pins() -> dict[str, str]:
+    raw_bytes = PINS_FILE.read_bytes()
+    if b"\r" in raw_bytes:
+        raise AssertionError(f"{PINS_FILE.name} must use LF line endings only")
     pins: dict[str, str] = {}
-    for raw in PINS_FILE.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
+    for raw in raw_bytes.decode("utf-8").splitlines():
+        if not raw or raw.startswith("#"):
             continue
-        match = LINE_RE.match(line)
+        match = LINE_RE.match(raw)
         if not match:
             raise AssertionError(f"Malformed line in {PINS_FILE.name}: {raw!r}")
         key, value = match.groups()
@@ -91,8 +93,12 @@ def strip_yaml_comments(text: str) -> str:
 class PinnedVersionsContractTest(unittest.TestCase):
     def test_pins_file_has_valid_versions_and_digests(self) -> None:
         pins = load_pins()
+        self.assertEqual(
+            set(pins),
+            set(REQUIRED_KEYS),
+            f"{PINS_FILE.name} keys must match REQUIRED_KEYS exactly",
+        )
         for key in REQUIRED_KEYS:
-            self.assertIn(key, pins, f"missing {key} in {PINS_FILE.name}")
             if key.endswith("_SHA256"):
                 self.assertRegex(
                     pins[key],
@@ -104,7 +110,9 @@ class PinnedVersionsContractTest(unittest.TestCase):
 
     def test_expected_workflows_load_and_consume_the_right_pins(self) -> None:
         for name, (required_vars, forbidden_vars) in WORKFLOW_EXPECTATIONS.items():
-            text = (WORKFLOWS_DIR / name).read_text(encoding="utf-8")
+            text = strip_yaml_comments(
+                (WORKFLOWS_DIR / name).read_text(encoding="utf-8")
+            )
             with self.subTest(workflow=name):
                 self.assertIn(
                     "tests/stress/pinned_versions.env",

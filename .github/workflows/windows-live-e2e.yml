@@ -157,10 +157,11 @@ jobs:
           # Load pins from tests/stress/pinned_versions.env (shared with Linux workflows).
           $pins = @{}
           foreach ($raw in Get-Content 'tests/stress/pinned_versions.env') {
-            $line = $raw.Trim()
-            if (-not $line -or $line.StartsWith('#')) { continue }
-            if ($line -match '^([A-Z0-9_]+)="([^"]+)"$') {
+            if (-not $raw -or $raw.StartsWith('#')) { continue }
+            if ($raw -cmatch '^([A-Z0-9_]+)="([^"]+)"$') {
               $pins[$matches[1]] = $matches[2]
+            } else {
+              throw "Malformed line in tests/stress/pinned_versions.env: $raw"
             }
           }
           $version = $pins['SING_BOX_VERSION']

@@ -45,8 +45,10 @@ jobs:
           path: ~/.cache/beam-stock-clients
           key: stock-clients-${{ matrix.encoding }}-${{ env.SING_BOX_VERSION }}-${{ env.XRAY_VERSION }}-${{ env.SING_BOX_SHA256 }}-${{ env.XRAY_SHA256 }}
       - name: Build beam
+        id: build
         run: cargo build --locked --release --bin beam
       - name: Install pinned stock clients
+        id: install
         run: |
           set -euo pipefail
           cache_dir="$HOME/.cache/beam-stock-clients"
@@ -111,7 +113,7 @@ jobs:
           python3 tests/stress/vless_interop.py --beam target/release/beam \
             --sing-box /usr/local/bin/sing-box --repo . --encoding ${{ matrix.encoding }}
       - name: Generated identity through stock clients
-        if: matrix.encoding == 'packetaddr' && !cancelled()
+        if: matrix.encoding == 'packetaddr' && !cancelled() && steps.build.outcome == 'success' && steps.install.outcome == 'success'
         run: |
           set -o pipefail
           python3 tests/stress/vless_generated.py --beam target/release/beam \

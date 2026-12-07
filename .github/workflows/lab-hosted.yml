@@ -483,9 +483,8 @@ jobs:
           rustc --version
           cargo build --locked --release -p beam
           ls -l target/release/beam
-          # The TUN and protocols suites add a beam-client arm (beam's own TUN
-          # stack, IPv4 reassembly); stress and bench only need beam (plus
-          # h3-origin for bench).
+          # The TUN, protocols, and client-bench suites need beam-client; stress
+          # needs only beam, and bench needs beam plus h3-origin.
           if [ "${{ inputs.suite }}" != "stress" ] && [ "${{ matrix.phase }}" != "stress" ]; then
             if [ "${{ inputs.suite }}" != "bench" ] && [ "${{ matrix.phase }}" != "bench" ]; then
               cargo build --locked --release -p beam-client

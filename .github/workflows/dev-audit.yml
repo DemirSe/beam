@@ -1,14 +1,16 @@
 name: dev-audit
 
 # Every code push (except `prod`, which `release.yml` verifies) is gated:
-# formatting, lints, workspace debug tests, core/sys/tun release tests, and
-# the rootless script suites from `make test-scripts`.
+# formatting, lints, workspace debug tests, core/sys/tun/client release tests,
+# and the rootless script suites from `make test-scripts`.
 on:
   push:
     branches-ignore: [prod]
-    paths-ignore:
-      - 'docs/**'
-      - 'LICENSE'
+    paths:
+      - '**'
+      - '!docs/**'
+      - 'docs/CLIENT.md'
+      - '!LICENSE'
   workflow_dispatch:
 
 concurrency:
