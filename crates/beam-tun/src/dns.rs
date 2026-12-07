@@ -2139,8 +2139,8 @@ impl DnsInterceptor {
             // spawn) is best-effort bypass bookkeeping that must not delay
             // the already-cached answer. It reads only `cached`, so running
             // it after the send is semantically identical.
-            // `fast.udp_limit` is the same single-scan cap `udp_dns_response_limit`
-            // would compute; replies at or under classic 512 B always fit.
+            // On UDP (wires <= 1232 B), `fast.udp_limit` matches
+            // `udp_dns_response_limit`; TCP ignores `fit_for_udp`.
             let fits_udp = cached.wire.len() <= fast.udp_limit;
             target.send(
                 wire,

@@ -19,7 +19,7 @@ use crate::config::detect_system_local_dns_excluding;
 use crate::health_shared::{
     DEGRADED_WINDOW, INITIAL_OFFLINE_BACKOFF_SECS, PROBE_TIMEOUT, RECENT_ACTIVITY_WINDOW,
     ROUTE_HEALTH_CHECK_INTERVAL, SLEEP_CHECK_INTERVAL, STATE_CONNECTED, STATE_IDLE,
-    STATE_RECONNECTING,
+    STATE_RECONNECTING, STATE_WAITING_NETWORK,
 };
 use crate::linux_tun::{LinuxRouteGuard, PhysicalGateways, detect_physical_gateways_excluding};
 
@@ -467,7 +467,11 @@ fn link_state_from_token(token: &str) -> LinkState {
         STATE_CONNECTED => LinkState::Connected,
         STATE_IDLE => LinkState::Idle,
         STATE_RECONNECTING => LinkState::Reconnecting,
-        _ => LinkState::WaitingNetwork,
+        STATE_WAITING_NETWORK => LinkState::WaitingNetwork,
+        _ => {
+            debug_assert!(false, "unexpected health_shared state token: {token}");
+            LinkState::WaitingNetwork
+        }
     }
 }
 
