@@ -10,9 +10,9 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
 #[cfg(unix)]
-use std::sync::{OnceLock, RwLock};
+use std::sync::RwLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 #[cfg(unix)]
 use std::time::{Instant as StdInstant, SystemTime};
