@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use bytes::BufMut;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::sync::{Semaphore, mpsc, watch};
@@ -1246,7 +1247,7 @@ where
                     stage: "mux stream read",
                 });
             }
-            received = reader.read_buf(&mut buffer) => {
+            received = read_bounded(reader, &mut buffer, READ_CHUNK_LEN) => {
                 match received {
                     Err(error) => return Err(MuxError::Io(error)),
                     Ok(0) => {
@@ -1274,6 +1275,17 @@ where
             }
         }
     }
+}
+
+/// Reads at most `max_bytes` directly into `buffer` without letting `Vec`
+/// spare-capacity growth widen a single read past `READ_CHUNK_LEN`.
+async fn read_bounded<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buffer: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<usize> {
+    let mut limited = buffer.limit(max_bytes);
+    reader.read_buf(&mut limited).await
 }
 
 /// Send failures that affect one datagram, not the session.

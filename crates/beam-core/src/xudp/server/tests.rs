@@ -4612,3 +4612,61 @@ async fn cached_domain_dispatch_reuses_entry_without_repeating_lookup() {
 
     finish(client, task).await;
 }
+
+#[tokio::test]
+async fn coalesced_valid_burst_after_partial_frame_does_not_trip_frame_too_large() {
+    let echo = spawn_ipv4_echo().await;
+    let destination = NetLocation {
+        address: Address::Ipv4(Ipv4Addr::LOCALHOST),
+        port: echo.address.port(),
+    };
+    let (mut client, server) = tokio::io::duplex(64 * 1024);
+    let task = tokio::spawn(handle_mux_stream(
+        server,
+        test_config(),
+        XudpSessionLimiter::default(),
+    ));
+    let mut reply_buf = Vec::new();
+
+    // Send a >516 B partial prefix of the first frame so the server's
+    // reassembly buffer reserves `READ_CHUNK_LEN` and doubles its capacity
+    // past `MAX_BUFFERED_LEN` (16_900 B).
+    let first_payload = vec![0x41_u8; 1200];
+    let mut first_wire = Vec::new();
+    encode_frame(
+        &mut first_wire,
+        new_spec(1, &destination, &first_payload, None),
+    )
+    .expect("encode");
+    client
+        .write_all(&first_wire[..700])
+        .await
+        .expect("write partial prefix");
+    sleep(Duration::from_millis(20)).await;
+
+    // Now flush the tail of the first frame plus a >20 KiB coalesced burst of
+    // valid Keep frames in one write. A bounded `read_buf` must never swallow
+    // >READ_CHUNK_LEN bytes and falsely trip `MuxError::FrameTooLarge`.
+    let burst_count = 20usize;
+    let mut burst = Vec::with_capacity(24 * 1024);
+    burst.extend_from_slice(&first_wire[700..]);
+    for i in 0..burst_count {
+        let payload = vec![(i as u8).wrapping_add(1); 1024];
+        encode_frame(&mut burst, keep_spec(1, None, &payload)).expect("encode");
+    }
+    assert!(
+        burst.len() > super::MAX_BUFFERED_LEN,
+        "burst must exceed MAX_BUFFERED_LEN to exercise the read cap"
+    );
+    client.write_all(&burst).await.expect("write burst");
+
+    // Verify all 1 + burst_count echoes arrive and the mux stays healthy.
+    for _ in 0..=burst_count {
+        let reply = read_frame(&mut client, &mut reply_buf)
+            .await
+            .expect("burst echo reply");
+        assert_eq!(reply.session_id, 1);
+    }
+
+    finish(client, task).await;
+}

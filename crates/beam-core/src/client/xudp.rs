@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use bytes::BufMut;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -297,6 +298,120 @@ pub async fn run_writer<W: AsyncWriteExt + Unpin>(
     usize::from(carry.is_some()).saturating_add(outbound_rx.len())
 }
 
+/// Reads inbound XUDP reply frames from the mux stream and dispatches them to
+/// active sessions, capping every read to `READ_BUF_CAPACITY` so spare-capacity
+/// growth in `buf` can never falsely trip `MAX_READ_BUF` on valid bursts.
+async fn run_mux_reader<R: AsyncRead + Unpin>(
+    mut read_half: R,
+    reader_table: Arc<Mutex<SessionTable>>,
+    mut reader_closed_rx: watch::Receiver<bool>,
+    closed_tx: watch::Sender<bool>,
+    idle_timeout: Duration,
+) {
+    let mut buf = Vec::with_capacity(READ_BUF_CAPACITY);
+    let mut offset = 0usize;
+
+    loop {
+        // Keep one bounded read of spare room so each read lands directly in
+        // `buf` instead of a scratch chunk that has to be copied in again.
+        // Compaction stays rare: only a read that needs room moves the
+        // unconsumed tail.
+        if buf.capacity() - buf.len() < READ_BUF_CAPACITY {
+            if offset > 0 {
+                buf.drain(..offset);
+                offset = 0;
+            }
+            buf.reserve(READ_BUF_CAPACITY);
+        }
+        if buf.len() - offset >= MAX_READ_BUF {
+            break;
+        }
+        let read_res = tokio::select! {
+            biased;
+            _ = reader_closed_rx.changed() => {
+                if *reader_closed_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            res = timeout(idle_timeout, async {
+                let mut limited = (&mut buf).limit(READ_BUF_CAPACITY);
+                read_half.read_buf(&mut limited).await
+            }) => res,
+        };
+        match read_res {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(_)) => {
+                if buf.len() - offset > MAX_READ_BUF {
+                    break;
+                }
+            }
+        }
+
+        loop {
+            let slice = &buf[offset..];
+            if slice.is_empty() {
+                break;
+            }
+            match parse_frame(slice) {
+                Ok(Some((frame, consumed))) => {
+                    offset += consumed;
+                    match frame.status {
+                        SessionStatus::Keep => {
+                            if !frame.payload.is_empty() {
+                                let target = reader_table
+                                    .lock()
+                                    .ok()
+                                    .and_then(|t| t.reply_target(frame.session_id));
+                                if let Some((tx, dropped_replies)) = target {
+                                    // Reserve first: a full or closed reply
+                                    // queue must not allocate a payload.
+                                    match tx.try_reserve() {
+                                        Ok(permit) => {
+                                            permit.send(XudpReply {
+                                                source: frame.destination,
+                                                payload: frame.payload.to_vec(),
+                                            });
+                                        }
+                                        Err(mpsc::error::TrySendError::Full(())) => {
+                                            dropped_replies.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        Err(mpsc::error::TrySendError::Closed(())) => {}
+                                    }
+                                }
+                            }
+                        }
+                        SessionStatus::End => {
+                            if let Ok(mut t) = reader_table.lock() {
+                                t.remove(frame.session_id);
+                            }
+                        }
+                        SessionStatus::New | SessionStatus::KeepAlive => {}
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    let _ = closed_tx.send(true);
+                    if let Ok(mut t) = reader_table.lock() {
+                        t.close_all();
+                    }
+                    return;
+                }
+            }
+        }
+
+        if offset == buf.len() {
+            buf.clear();
+            offset = 0;
+        }
+    }
+
+    let _ = closed_tx.send(true);
+    if let Ok(mut t) = reader_table.lock() {
+        t.close_all();
+    }
+}
+
 /// Runs the mux writer task, publishing any timed-out frames as session drops.
 async fn run_mux_writer<W: AsyncWriteExt + Unpin>(
     mut write_half: W,
@@ -337,7 +452,7 @@ impl XudpClient {
         xudp_config: XudpClientConfig,
     ) -> Result<Self, XudpClientError> {
         let stream = dial_vless(config, Command::Mux, Addons::empty(), None).await?;
-        let (mut read_half, write_half) = tokio::io::split(stream);
+        let (read_half, write_half) = tokio::io::split(stream);
 
         let closed = Arc::new(AtomicBool::new(false));
         let table = Arc::new(Mutex::new(SessionTable::new(
@@ -347,7 +462,7 @@ impl XudpClient {
         let (outbound_tx, outbound_rx) =
             mpsc::channel::<Vec<u8>>(xudp_config.outbound_queue.max(1));
         let (closed_tx, writer_closed_rx) = watch::channel(false);
-        let mut reader_closed_rx = closed_tx.subscribe();
+        let reader_closed_rx = closed_tx.subscribe();
 
         let writer_drops = Arc::new(AtomicU64::new(0));
         let writer_task = tokio::spawn(run_mux_writer(
@@ -361,107 +476,13 @@ impl XudpClient {
 
         let reader_table = Arc::clone(&table);
         let idle_timeout = effective_mux_idle_timeout(config.idle_timeout);
-        let reader_task = tokio::spawn(async move {
-            let mut buf = Vec::with_capacity(READ_BUF_CAPACITY);
-            let mut offset = 0usize;
-
-            loop {
-                // Keep one bounded read of spare room so each read lands
-                // directly in `buf` instead of a scratch chunk that has to be
-                // copied in again. Compaction stays rare: only a read that needs
-                // room moves the unconsumed tail.
-                if buf.capacity() - buf.len() < READ_BUF_CAPACITY {
-                    if offset > 0 {
-                        buf.drain(..offset);
-                        offset = 0;
-                    }
-                    buf.reserve(READ_BUF_CAPACITY);
-                }
-                if buf.len() - offset >= MAX_READ_BUF {
-                    break;
-                }
-                let read_res = tokio::select! {
-                    biased;
-                    _ = reader_closed_rx.changed() => {
-                        if *reader_closed_rx.borrow() {
-                            break;
-                        }
-                        continue;
-                    }
-                    res = timeout(idle_timeout, read_half.read_buf(&mut buf)) => res,
-                };
-                match read_res {
-                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
-                    Ok(Ok(_)) => {
-                        if buf.len() - offset > MAX_READ_BUF {
-                            break;
-                        }
-                    }
-                }
-
-                loop {
-                    let slice = &buf[offset..];
-                    if slice.is_empty() {
-                        break;
-                    }
-                    match parse_frame(slice) {
-                        Ok(Some((frame, consumed))) => {
-                            offset += consumed;
-                            match frame.status {
-                                SessionStatus::Keep => {
-                                    if !frame.payload.is_empty() {
-                                        let target = reader_table
-                                            .lock()
-                                            .ok()
-                                            .and_then(|t| t.reply_target(frame.session_id));
-                                        if let Some((tx, dropped_replies)) = target {
-                                            // Reserve first: a full or closed reply
-                                            // queue must not allocate a payload.
-                                            match tx.try_reserve() {
-                                                Ok(permit) => {
-                                                    permit.send(XudpReply {
-                                                        source: frame.destination,
-                                                        payload: frame.payload.to_vec(),
-                                                    });
-                                                }
-                                                Err(mpsc::error::TrySendError::Full(())) => {
-                                                    dropped_replies.fetch_add(1, Ordering::Relaxed);
-                                                }
-                                                Err(mpsc::error::TrySendError::Closed(())) => {}
-                                            }
-                                        }
-                                    }
-                                }
-                                SessionStatus::End => {
-                                    if let Ok(mut t) = reader_table.lock() {
-                                        t.remove(frame.session_id);
-                                    }
-                                }
-                                SessionStatus::New | SessionStatus::KeepAlive => {}
-                            }
-                        }
-                        Ok(None) => break,
-                        Err(_) => {
-                            let _ = closed_tx.send(true);
-                            if let Ok(mut t) = reader_table.lock() {
-                                t.close_all();
-                            }
-                            return;
-                        }
-                    }
-                }
-
-                if offset == buf.len() {
-                    buf.clear();
-                    offset = 0;
-                }
-            }
-
-            let _ = closed_tx.send(true);
-            if let Ok(mut t) = reader_table.lock() {
-                t.close_all();
-            }
-        });
+        let reader_task = tokio::spawn(run_mux_reader(
+            read_half,
+            reader_table,
+            reader_closed_rx,
+            closed_tx.clone(),
+            idle_timeout,
+        ));
 
         Ok(Self {
             table,
@@ -1584,5 +1605,66 @@ mod tests {
             effective_mux_idle_timeout(Duration::from_secs(300)),
             Duration::from_secs(300)
         );
+    }
+
+    #[tokio::test]
+    async fn coalesced_valid_reply_burst_after_partial_frame_keeps_client_alive() {
+        let closed = Arc::new(AtomicBool::new(false));
+        let table = Arc::new(Mutex::new(SessionTable::new(4, Arc::clone(&closed))));
+        let (reply_tx, mut reply_rx) = mpsc::channel(128);
+        let (session_id, _dropped, live) = table
+            .lock()
+            .expect("table")
+            .allocate(reply_tx)
+            .expect("alloc");
+
+        let (mut server_io, client_io) = tokio::io::duplex(256 * 1024);
+        let (closed_tx, closed_rx) = watch::channel(false);
+        let reader = tokio::spawn(run_mux_reader(
+            client_io,
+            Arc::clone(&table),
+            closed_rx,
+            closed_tx,
+            Duration::from_secs(5),
+        ));
+
+        // Force `buf` capacity past `MAX_READ_BUF` (64 KiB) via partial frames,
+        // then deliver a >80 KiB coalesced valid-frame burst in one write.
+        let first_wire = encode_test_frame(session_id, SessionStatus::Keep, &[0x11_u8; 4096]);
+        server_io
+            .write_all(&first_wire[..2048])
+            .await
+            .expect("partial");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let burst_count = 80usize;
+        let mut burst = Vec::with_capacity(96 * 1024);
+        burst.extend_from_slice(&first_wire[2048..]);
+        for i in 0..burst_count {
+            burst.extend_from_slice(&encode_test_frame(
+                session_id,
+                SessionStatus::Keep,
+                &[(i as u8).wrapping_add(1); 1024],
+            ));
+        }
+        assert!(
+            burst.len() > MAX_READ_BUF,
+            "burst must exceed MAX_READ_BUF to exercise the read cap"
+        );
+        server_io.write_all(&burst).await.expect("write burst");
+
+        for _ in 0..=burst_count {
+            let reply = timeout(Duration::from_secs(5), reply_rx.recv())
+                .await
+                .expect("reply timeout")
+                .expect("session must stay alive during valid burst");
+            assert!(!reply.payload.is_empty());
+        }
+        assert!(
+            live.load(Ordering::Acquire),
+            "session must remain live after valid burst"
+        );
+        drop(server_io);
+        reader.await.expect("reader join");
     }
 }
