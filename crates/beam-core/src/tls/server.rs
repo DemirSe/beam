@@ -35,7 +35,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
-use tokio::time::{sleep_until, timeout, timeout_at};
+use tokio::time::{Sleep, sleep_until, timeout, timeout_at};
 use zeroize::Zeroizing;
 
 use crate::address::{Address, NetLocation};
@@ -2774,10 +2774,13 @@ impl RelaySwitch<'_> {
 
 /// Wake condition of one [`copy_direction_inner`] iteration.
 enum RelayReady {
-    /// The reader returned, timed out, or failed.
-    Read(Result<io::Result<usize>, tokio::time::error::Elapsed>),
+    /// The reader returned or failed. Idleness is enforced by the shared
+    /// deadline timer, not by a per-read timeout.
+    Read(io::Result<usize>),
     /// The handoff flag changed; `false` means its sender was dropped.
     Handoff(bool),
+    /// The direction's idle deadline fired; both clocks must be rechecked.
+    Deadline,
 }
 
 /// Copies one direction until the reader ends, the relay stops, or the caller
@@ -2799,6 +2802,12 @@ where
 {
     let mut buffer = vec![0u8; RELAY_BUFFER_START];
     let mut relayed = 0_u64;
+    // One timer-wheel entry per direction. Reads and writes share it: progress
+    // only moves `last_local_activity`, and the wheel is reset solely when the
+    // deadline fires while either this direction or its sibling is still active.
+    let mut last_local_activity = Instant::now();
+    let timer = tokio::time::sleep(idle_timeout);
+    tokio::pin!(timer);
     loop {
         if switch.handover() {
             return Ok((relayed, true));
@@ -2812,10 +2821,11 @@ where
         // A completed read must be written before a simultaneous handover.
         let ready = tokio::select! {
             biased;
-            read = timeout(idle_timeout, reader.read(&mut buffer)) => RelayReady::Read(read),
+            read = reader.read(&mut buffer) => RelayReady::Read(read),
             changed = handoff_change(switch.handoff.as_deref_mut()) => {
                 RelayReady::Handoff(changed.is_ok())
             }
+            () = timer.as_mut() => RelayReady::Deadline,
         };
         let count = match ready {
             RelayReady::Handoff(true) => {
@@ -2826,33 +2836,46 @@ where
             }
             // The sender is gone, so no handover can arrive any more.
             RelayReady::Handoff(false) => break,
-            RelayReady::Read(Ok(Ok(count))) => count,
-            RelayReady::Read(Ok(Err(error))) if error.kind() == io::ErrorKind::UnexpectedEof => {
+            RelayReady::Read(Ok(count)) => count,
+            RelayReady::Read(Err(error)) if error.kind() == io::ErrorKind::UnexpectedEof => {
                 // A bare TCP FIN is a half-close, not a fatal relay error.
                 // Let the opposite direction finish and half-close normally.
                 break;
             }
-            RelayReady::Read(Ok(Err(error))) => return Err(TlsServerError::Io(error)),
-            RelayReady::Read(Err(_)) => {
+            RelayReady::Read(Err(error)) => return Err(TlsServerError::Io(error)),
+            RelayReady::Deadline => {
                 if activity_clock.is_some_and(RelayActivity::is_stopped) {
                     break;
                 }
-                if activity_clock
-                    .and_then(RelayActivity::elapsed)
-                    .is_some_and(|elapsed| elapsed < idle_timeout)
-                {
-                    continue;
+                match idle_retry_remaining(last_local_activity, activity_clock, idle_timeout) {
+                    Some(remaining) => {
+                        timer
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + remaining);
+                        continue;
+                    }
+                    None => {
+                        return Err(TlsServerError::Timeout {
+                            stage: "relay read",
+                        });
+                    }
                 }
-                return Err(TlsServerError::Timeout {
-                    stage: "relay read",
-                });
             }
         };
         if count == 0 {
             break;
         }
+        last_local_activity = Instant::now();
 
-        if write_relay_chunk(writer, &buffer[..count], idle_timeout, activity_clock).await?
+        if write_relay_chunk(
+            writer,
+            &buffer[..count],
+            &mut timer,
+            &mut last_local_activity,
+            idle_timeout,
+            activity_clock,
+        )
+        .await?
             == ChunkWrite::Closed
         {
             break;
@@ -2915,19 +2938,44 @@ enum ChunkWrite {
     Closed,
 }
 
+/// Applies one fired relay deadline.
+///
+/// Returns the remaining budget when this direction or its sibling moved
+/// recently, so the caller re-arms the wheel and keeps relaying. Returns
+/// `None` when the whole connection is idle and the caller must fail with
+/// its own stage. Both clocks are sampled once against the same `now`.
+fn idle_retry_remaining(
+    last_local_activity: Instant,
+    activity_clock: Option<&RelayActivity>,
+    idle_timeout: Duration,
+) -> Option<Duration> {
+    let now = Instant::now();
+    let local_elapsed = now.saturating_duration_since(last_local_activity);
+    let shared_elapsed = activity_clock.and_then(|clock| clock.elapsed_at(now));
+    let elapsed = shared_elapsed.map_or(local_elapsed, |shared| shared.min(local_elapsed));
+    if elapsed >= idle_timeout {
+        None
+    } else {
+        Some(idle_timeout - elapsed)
+    }
+}
+
 /// Writes one relay chunk, retrying a blocked write only while the connection
 /// is alive in its other direction.
 ///
-/// Idle is a property of the whole connection (issue #89). A sink that stops
-/// accepting bytes is not cut while the opposite direction keeps the shared
-/// [`RelayActivity`] clock recent, which is the same policy `copy_one_way_async`
-/// applies to a blocked splice. The retry is bounded: each `write` call has
-/// its own `idle_timeout` deadline, a retry requires a clock tick inside that
-/// window, a partial write is progress, and a zero-length write cannot spin.
-/// Without a shared clock the write timeout stays fatal, as before.
+/// Idle is a property of the whole connection (issue #89). The direction's
+/// shared deadline fires while the sink stalls; the wait resumes only while
+/// this direction or its sibling keeps a clock recent, which is the same
+/// policy `copy_one_way_async` applies to a blocked splice. The retry is
+/// bounded: the wheel is re-armed to the remaining budget, a retry still
+/// requires a clock tick inside that window, a partial write is progress, and
+/// a zero-length write cannot spin. Without a shared clock a fired deadline
+/// stays fatal, as before.
 async fn write_relay_chunk<W>(
     writer: &mut W,
     chunk: &[u8],
+    timer: &mut Pin<&mut Sleep>,
+    last_local_activity: &mut Instant,
     idle_timeout: Duration,
     activity_clock: Option<&RelayActivity>,
 ) -> Result<ChunkWrite, TlsServerError>
@@ -2936,34 +2984,45 @@ where
 {
     let mut written = 0usize;
     while written < chunk.len() {
-        match timeout(idle_timeout, writer.write(&chunk[written..])).await {
-            Err(_) => {
+        tokio::select! {
+            biased;
+            result = writer.write(&chunk[written..]) => match result {
+                Ok(0) => {
+                    return Err(TlsServerError::Io(io::Error::from(
+                        io::ErrorKind::WriteZero,
+                    )));
+                }
+                Ok(count) => {
+                    written += count;
+                    *last_local_activity = Instant::now();
+                    if let Some(clock) = activity_clock {
+                        clock.touch_at(*last_local_activity);
+                    }
+                }
+                Err(error) if is_peer_closed(&error) => return Ok(ChunkWrite::Closed),
+                Err(error) => return Err(TlsServerError::Io(error)),
+            },
+            () = timer.as_mut() => {
                 if activity_clock.is_some_and(RelayActivity::is_stopped) {
                     return Ok(ChunkWrite::Closed);
                 }
-                if activity_clock
-                    .and_then(RelayActivity::elapsed)
-                    .is_some_and(|elapsed| elapsed < idle_timeout)
-                {
-                    continue;
+                match idle_retry_remaining(
+                    *last_local_activity,
+                    activity_clock,
+                    idle_timeout,
+                ) {
+                    Some(remaining) => {
+                        timer
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + remaining);
+                    }
+                    None => {
+                        return Err(TlsServerError::Timeout {
+                            stage: "relay write",
+                        });
+                    }
                 }
-                return Err(TlsServerError::Timeout {
-                    stage: "relay write",
-                });
-            }
-            Ok(Ok(0)) => {
-                return Err(TlsServerError::Io(io::Error::from(
-                    io::ErrorKind::WriteZero,
-                )));
-            }
-            Ok(Ok(count)) => {
-                written += count;
-                if let Some(clock) = activity_clock {
-                    clock.touch();
-                }
-            }
-            Ok(Err(error)) if is_peer_closed(&error) => return Ok(ChunkWrite::Closed),
-            Ok(Err(error)) => return Err(TlsServerError::Io(error)),
+            },
         }
     }
     Ok(ChunkWrite::Written)

@@ -325,18 +325,32 @@ impl RelayActivity {
         }
     }
 
+    /// Records activity at `now` without taking a lock.
+    pub fn touch_at(&self, now: Instant) {
+        let us = u64::try_from(now.saturating_duration_since(self.started).as_micros())
+            .unwrap_or(u64::MAX);
+        self.last_us.fetch_max(us, Ordering::Release);
+    }
+
     /// Records activity now without taking a lock.
     pub fn touch(&self) {
-        let us = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
-        self.last_us.fetch_max(us, Ordering::Release);
+        self.touch_at(Instant::now());
+    }
+
+    /// Returns how long ago the most recent activity happened, measured
+    /// against `now` so a loop that already sampled the clock can reuse it.
+    #[must_use]
+    pub fn elapsed_at(&self, now: Instant) -> Option<Duration> {
+        let now_us = u64::try_from(now.saturating_duration_since(self.started).as_micros())
+            .unwrap_or(u64::MAX);
+        let last_us = self.last_us.load(Ordering::Acquire);
+        Some(Duration::from_micros(now_us.saturating_sub(last_us)))
     }
 
     /// Returns how long ago the most recent activity happened.
     #[must_use]
     pub fn elapsed(&self) -> Option<Duration> {
-        let now_us = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
-        let last_us = self.last_us.load(Ordering::Acquire);
-        Some(Duration::from_micros(now_us.saturating_sub(last_us)))
+        self.elapsed_at(Instant::now())
     }
 
     /// Asks every relay sharing this clock to stop and wakes waiting tasks.
@@ -458,7 +472,7 @@ async fn run_one_way_async(
         let now = Instant::now();
         let local_elapsed = now.saturating_duration_since(last_activity);
         let idle_elapsed = activity_clock
-            .and_then(RelayActivity::elapsed)
+            .and_then(|clock| clock.elapsed_at(now))
             .map_or(local_elapsed, |shared| shared.min(local_elapsed));
         let limit = inactivity_limit(config, shutdown_started.is_some());
         if idle_elapsed >= limit {
@@ -528,14 +542,14 @@ async fn run_one_way_async(
             }
         }
 
-        maybe_update_batch(direction);
+        maybe_update_batch(direction, now);
         maybe_shutdown(direction, stats)?;
 
         let now = Instant::now();
         if activity {
             last_activity = now;
             if let Some(clock) = activity_clock {
-                clock.touch();
+                clock.touch_at(now);
             }
         }
         if shutdown_started.is_none() && direction.read_done {
@@ -566,7 +580,7 @@ async fn run_one_way_async(
         let wait_write = direction.in_pipe > 0;
         let local_elapsed = now.saturating_duration_since(last_activity);
         let idle_elapsed = activity_clock
-            .and_then(RelayActivity::elapsed)
+            .and_then(|clock| clock.elapsed_at(now))
             .map_or(local_elapsed, |shared| shared.min(local_elapsed));
         let remaining =
             inactivity_limit(config, shutdown_started.is_some()).saturating_sub(idle_elapsed);
@@ -603,11 +617,10 @@ async fn wait_clock_stopped(activity_clock: Option<&RelayActivity>) {
     }
 }
 
-fn maybe_update_batch(direction: &mut Direction) {
+fn maybe_update_batch(direction: &mut Direction, now: Instant) {
     if direction.bytes < BATCH_THRESHOLD {
         return;
     }
-    let now = Instant::now();
     let Some(start) = direction.rate_at else {
         direction.rate_at = Some(now);
         direction.rate_bytes = direction.bytes;

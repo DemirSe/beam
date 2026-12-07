@@ -1201,6 +1201,72 @@ async fn a_stalled_write_survives_an_active_opposite_direction() {
 }
 
 #[tokio::test]
+async fn an_idle_relay_read_times_out() {
+    let mut reader = StalledReader;
+    let mut writer = SpyWriter::default();
+    let idle = Duration::from_millis(50);
+    let started = Instant::now();
+    let result = copy_direction(&mut reader, &mut writer, idle, None).await;
+    assert!(
+        matches!(
+            result,
+            Err(TlsServerError::Timeout {
+                stage: "relay read"
+            })
+        ),
+        "a fully idle relay must fail as a read timeout, got {result:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the idle deadline must fire promptly"
+    );
+    assert_eq!(
+        writer.shutdowns, 0,
+        "a timed-out relay must not half-close the writer"
+    );
+}
+
+#[tokio::test]
+async fn an_idle_read_survives_while_the_sibling_direction_is_active() {
+    // The read side stalls, but the opposite direction keeps the shared clock
+    // recent across several idle windows. Every fired deadline must re-arm
+    // instead of cutting the relay.
+    let activity = std::sync::Arc::new(RelayActivity::new());
+    let idle = Duration::from_millis(50);
+    let mut reader = StalledReader;
+    let mut writer = SpyWriter::default();
+    let clock = std::sync::Arc::clone(&activity);
+    let task =
+        tokio::spawn(
+            async move { copy_direction(&mut reader, &mut writer, idle, Some(&clock)).await },
+        );
+
+    for _ in 0..6 {
+        activity.touch();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !task.is_finished(),
+        "a stalled read must survive while its sibling direction is active"
+    );
+
+    // Once the sibling goes quiet, the next fired deadline must end the relay.
+    let result = timeout(Duration::from_secs(1), task)
+        .await
+        .expect("an idle relay must finish")
+        .expect("relay task panicked");
+    assert!(
+        matches!(
+            result,
+            Err(TlsServerError::Timeout {
+                stage: "relay read"
+            })
+        ),
+        "an idle relay must fail as a read timeout, got {result:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_stalled_splice_write_survives_a_recent_shared_clock() {
     use std::io::Write as _;
     use std::os::unix::net::UnixStream;
