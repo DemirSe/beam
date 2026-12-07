@@ -127,6 +127,50 @@ async fn backoff_after_transient_recv(error: &io::Error) {
     sleep(RECV_RETRY_BACKOFF).await;
 }
 
+/// Outcome of one datagram send.
+enum SendOutcome {
+    /// The socket accepted the datagram.
+    Sent,
+    /// One datagram failed transiently; the association can continue.
+    Dropped(io::Error),
+    /// The failure affects the association, not only one datagram.
+    Failed(io::Error),
+}
+
+/// Sends one datagram, trying the non-blocking path first.
+///
+/// `try_send_to` removes a timer round trip when the socket has room. Only a
+/// full socket buffer falls back to the awaited send, so the 100 ms drop
+/// deadline stays identical.
+async fn send_datagram(
+    socket: &UdpSocket,
+    payload: &[u8],
+    target: SocketAddr,
+    io_timeout: Duration,
+) -> SendOutcome {
+    match socket.try_send_to(payload, target) {
+        Ok(_) => return SendOutcome::Sent,
+        Err(error) if error.kind() != io::ErrorKind::WouldBlock => {
+            return classify_send_error(error);
+        }
+        Err(_) => {}
+    }
+    match timeout(send_timeout(io_timeout), socket.send_to(payload, target)).await {
+        Ok(Ok(_)) => SendOutcome::Sent,
+        Ok(Err(error)) => classify_send_error(error),
+        // The buffer stayed full for the whole bound: drop one datagram.
+        Err(_) => SendOutcome::Dropped(io::Error::from(io::ErrorKind::TimedOut)),
+    }
+}
+
+fn classify_send_error(error: io::Error) -> SendOutcome {
+    if is_transient_send_error(&error) {
+        SendOutcome::Dropped(error)
+    } else {
+        SendOutcome::Failed(error)
+    }
+}
+
 /// A stream write is bounded independently from DNS/bind setup. A slow client
 /// must not stop the opposite direction from being polled for seconds.
 const MAX_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -137,6 +181,11 @@ const MAX_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bound one drain batch so the outer select can poll replies, idle expiry,
 /// and stream input even when many datagrams arrive coalesced.
 const MAX_FRAMES_PER_BATCH: usize = 32;
+
+/// Soft bound on the reply bytes coalesced into one stream write. The cap is
+/// checked before draining, so a batch never drops a reply it already took from
+/// the socket: the buffer stays bounded at this value plus one datagram.
+const MAX_REPLY_BATCH_BYTES: usize = 64 * 1024;
 
 /// Largest value accepted for either timeout.
 const MAX_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
@@ -364,24 +413,14 @@ where
             }
             batch += 1;
             let payload = &decoder.buffer[frame.clone()];
-            match timeout(
-                send_timeout(config.io_timeout),
-                socket.send_to(payload, resolved),
-            )
-            .await
-            {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) if is_transient_send_error(&error) => {
+            match send_datagram(&socket, payload, resolved, config.io_timeout).await {
+                SendOutcome::Sent => {}
+                SendOutcome::Dropped(error) => {
                     tracing::debug!(%error, "legacy UDP send failed; dropping datagram");
                     decoder.consume(frame.end);
                     continue;
                 }
-                Ok(Err(error)) => break 'session Err(UdpError::io("UDP send", error)),
-                Err(_) => {
-                    tracing::debug!("legacy UDP send timed out; dropping datagram");
-                    decoder.consume(frame.end);
-                    continue;
-                }
+                SendOutcome::Failed(error) => break 'session Err(UdpError::io("UDP send", error)),
             }
             decoder.consume(frame.end);
             idle.as_mut().reset(next_deadline(config.idle_timeout));
@@ -426,33 +465,31 @@ where
                 }
             }
             received = socket.recv_from(&mut incoming) => {
-                let (length, _source) = match received {
-                    Ok(value) => value,
+                let first = match received {
+                    Ok((length, _source)) => length,
                     Err(error) if is_transient_recv_error(&error) => {
                         backoff_after_transient_recv(&error).await;
                         continue 'session;
                     }
                     Err(error) => break Err(UdpError::io("UDP receive", error)),
                 };
-                if length == 0 || length > payload_limit {
-                    tracing::trace!(
-                        length,
-                        limit = payload_limit,
-                        "legacy UDP reply dropped by the datagram limit"
-                    );
-                    continue;
-                }
-                if let Err(error) = write_fixed_reply(
+                match write_fixed_replies(
                     &mut writer,
-                    &incoming[..length],
+                    &socket,
+                    &mut incoming,
+                    first,
+                    payload_limit,
+                    config,
                     &mut reply,
-                    write_timeout(config.io_timeout),
                 )
                 .await
                 {
-                    break Err(error);
+                    // Only a batch that admitted and wrote a valid reply is
+                    // session activity.
+                    Ok(true) => idle.as_mut().reset(next_deadline(config.idle_timeout)),
+                    Ok(false) => {}
+                    Err(error) => break Err(error),
                 }
-                idle.as_mut().reset(next_deadline(config.idle_timeout));
             }
         }
     };
@@ -543,26 +580,19 @@ where
                 continue;
             }
 
-            let sent = timeout(
-                send_timeout(config.io_timeout),
-                socket.send_to(payload, destination),
-            )
-            .await;
+            let sent = send_datagram(socket, payload, destination, config.io_timeout).await;
             match &sent {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => {
+                SendOutcome::Sent => {}
+                SendOutcome::Dropped(error) | SendOutcome::Failed(error) => {
                     // Packetaddr is deliberately multi-destination. One bad
                     // inner destination (broadcast, unreachable family, or a
                     // transient route error) must not tear down every other
                     // datagram on this VLESS UDP connection.
                     tracing::debug!(%destination, %error, "packetaddr send failed; dropping datagram");
                 }
-                Err(_) => {
-                    tracing::debug!(%destination, "packetaddr send timed out; dropping datagram");
-                }
             }
             decoder.consume(frame.end);
-            if matches!(sent, Ok(Ok(_))) {
+            if matches!(sent, SendOutcome::Sent) {
                 table.entries.insert(destination);
                 idle.as_mut().reset(next_deadline(config.idle_timeout));
             }
@@ -607,10 +637,11 @@ where
                 }
             }
             received = recv_optional(v4.as_ref(), &mut v4_incoming) => {
-                match relay_packetaddr_reply(
+                match relay_packetaddr_replies(
                     &mut writer,
                     received,
-                    &v4_incoming,
+                    v4.as_ref(),
+                    &mut v4_incoming,
                     config,
                     &mut reply,
                 )
@@ -622,10 +653,11 @@ where
                 }
             }
             received = recv_optional(v6.as_ref(), &mut v6_incoming) => {
-                match relay_packetaddr_reply(
+                match relay_packetaddr_replies(
                     &mut writer,
                     received,
-                    &v6_incoming,
+                    v6.as_ref(),
+                    &mut v6_incoming,
                     config,
                     &mut reply,
                 )
@@ -759,20 +791,68 @@ async fn recv_optional(
     }
 }
 
-/// Writes one length-prefixed fixed-destination reply.
-async fn write_fixed_reply<W>(
+/// Writes the first fixed-destination reply plus every already-queued reply
+/// from the same socket with one stream write.
+///
+/// `first` is the length `recv_from` already reported. A transient
+/// `try_recv_from` failure ends the batch instead of failing the session, so
+/// the replies that were already collected are still written. Returns whether
+/// at least one valid reply was admitted and written: zero-length, oversize,
+/// and encoding-dropped datagrams never count as activity.
+async fn write_fixed_replies<W>(
     writer: &mut W,
-    payload: &[u8],
+    socket: &UdpSocket,
+    incoming: &mut [u8],
+    first: usize,
+    payload_limit: usize,
+    config: &LegacyUdpConfig,
     reply: &mut Vec<u8>,
-    io_timeout: Duration,
-) -> Result<(), UdpError>
+) -> Result<bool, UdpError>
 where
     W: AsyncWrite + Unpin,
 {
-    if !encode_fixed_reply(payload, reply) {
-        return Ok(());
+    reply.clear();
+    let mut length = first;
+    for _ in 0..MAX_FRAMES_PER_BATCH {
+        if length == 0 || length > payload_limit {
+            tracing::trace!(
+                length,
+                limit = payload_limit,
+                "legacy UDP reply dropped by the datagram limit"
+            );
+        } else {
+            append_fixed_reply(&incoming[..length], reply);
+        }
+        if reply.len() >= MAX_REPLY_BATCH_BYTES {
+            break;
+        }
+        match socket.try_recv_from(incoming) {
+            Ok((next, _source)) => length = next,
+            Err(error) if is_transient_recv_error(&error) => break,
+            Err(error) => {
+                tracing::trace!(%error, "legacy UDP reply drain stopped");
+                break;
+            }
+        }
     }
-    match timeout(io_timeout, writer.write_all(reply)).await {
+    if reply.is_empty() {
+        return Ok(false);
+    }
+    write_batch(writer, reply, write_timeout(config.io_timeout)).await?;
+    Ok(true)
+}
+
+/// Writes a coalesced reply batch and flushes it once.
+async fn write_batch<W>(writer: &mut W, reply: &[u8], io_timeout: Duration) -> Result<(), UdpError>
+where
+    W: AsyncWrite + Unpin,
+{
+    match timeout(io_timeout, async {
+        writer.write_all(reply).await?;
+        writer.flush().await
+    })
+    .await
+    {
         Ok(Ok(())) => Ok(()),
         Ok(Err(error)) => Err(UdpError::io("stream write", error)),
         Err(_) => Err(UdpError::Timeout {
@@ -781,36 +861,50 @@ where
     }
 }
 
-/// Encodes `length | payload`, returning `false` when it cannot fit.
+/// Encodes exactly one `length | payload` frame.
+///
+/// This is the reference encoding the coalesced batch must reproduce; it is
+/// test-only because the relay always appends into one reusable buffer.
+#[cfg(test)]
 fn encode_fixed_reply(payload: &[u8], out: &mut Vec<u8>) -> bool {
+    out.clear();
+    append_fixed_reply(payload, out)
+}
+
+/// Appends `length | payload` to `out` without clearing it.
+///
+/// The appended bytes are exactly the bytes the single-frame encoder produces
+/// on its own, so a coalesced batch decodes as the same sequence of frames.
+fn append_fixed_reply(payload: &[u8], out: &mut Vec<u8>) -> bool {
     let Ok(length) = u16::try_from(payload.len()) else {
         return false;
     };
     if LENGTH_PREFIX_LEN + payload.len() > MAX_DATAGRAM_SIZE {
         return false;
     }
-    out.clear();
     out.extend_from_slice(&length.to_be_bytes());
     out.extend_from_slice(payload);
     true
 }
 
-/// Forwards one received packetaddr datagram to the stream.
+/// Forwards one received packetaddr datagram plus every already-queued datagram
+/// from the same socket to the stream with one write.
 ///
-/// Returns whether the reply counted as session activity. A transient receive
+/// Returns whether the batch counted as session activity. A transient receive
 /// error backs off and a datagram the stream cannot frame is dropped: one bad
 /// inner destination must not end the session.
-async fn relay_packetaddr_reply<W>(
+async fn relay_packetaddr_replies<W>(
     writer: &mut W,
     received: io::Result<(usize, SocketAddr)>,
-    incoming: &[u8],
+    socket: Option<&UdpSocket>,
+    incoming: &mut [u8],
     config: &LegacyUdpConfig,
     reply: &mut Vec<u8>,
 ) -> Result<bool, UdpError>
 where
     W: AsyncWrite + Unpin,
 {
-    let (length, source) = match received {
+    let (mut length, mut source) = match received {
         Ok(value) => value,
         Err(error) if is_transient_recv_error(&error) => {
             backoff_after_transient_recv(&error).await;
@@ -818,52 +912,59 @@ where
         }
         Err(error) => return Err(UdpError::io("UDP receive", error)),
     };
-    let reply_limit = packetaddr_reply_limit(config.max_datagram_size, source);
-    if length == 0 || length > reply_limit {
-        tracing::trace!(
-            length,
-            limit = reply_limit,
-            "packetaddr reply dropped by the datagram limit"
-        );
+
+    reply.clear();
+    for _ in 0..MAX_FRAMES_PER_BATCH {
+        let reply_limit = packetaddr_reply_limit(config.max_datagram_size, source);
+        if length == 0 || length > reply_limit {
+            tracing::trace!(
+                length,
+                limit = reply_limit,
+                "packetaddr reply dropped by the datagram limit"
+            );
+        } else if !append_packetaddr_reply(source, &incoming[..length], reply) {
+            // The payload passed the per-socket limit but cannot fit after the
+            // packetaddr source header. This is a dropped reply, not activity.
+            tracing::trace!(length, "packetaddr reply dropped by the frame limit");
+        }
+        if reply.len() >= MAX_REPLY_BATCH_BYTES {
+            break;
+        }
+        let Some(socket) = socket else {
+            break;
+        };
+        match socket.try_recv_from(incoming) {
+            Ok((next_length, next_source)) => {
+                length = next_length;
+                source = next_source;
+            }
+            Err(error) if is_transient_recv_error(&error) => break,
+            Err(error) => {
+                tracing::trace!(%error, "packetaddr reply drain stopped");
+                break;
+            }
+        }
+    }
+
+    if reply.is_empty() {
         return Ok(false);
     }
-    write_packetaddr_reply(
-        writer,
-        source,
-        &incoming[..length],
-        reply,
-        write_timeout(config.io_timeout),
-    )
-    .await
+    write_batch(writer, reply, write_timeout(config.io_timeout)).await?;
+    Ok(true)
 }
 
-/// Writes one packetaddr reply stamped with its actual source.
-async fn write_packetaddr_reply<W>(
-    writer: &mut W,
-    source: SocketAddr,
-    payload: &[u8],
-    reply: &mut Vec<u8>,
-    io_timeout: Duration,
-) -> Result<bool, UdpError>
-where
-    W: AsyncWrite + Unpin,
-{
-    if !encode_packetaddr_reply(source, payload, reply) {
-        // The payload passed the per-socket limit but cannot fit after the
-        // packetaddr source header. This is a dropped reply, not activity.
-        return Ok(false);
-    }
-    match timeout(io_timeout, writer.write_all(reply)).await {
-        Ok(Ok(())) => Ok(true),
-        Ok(Err(error)) => Err(UdpError::io("stream write", error)),
-        Err(_) => Err(UdpError::Timeout {
-            stage: "stream write",
-        }),
-    }
-}
-
-/// Encodes `length | inner address | payload`, returning `false` on overflow.
+/// Encodes exactly one `length | inner address | payload` frame.
+///
+/// This is the reference encoding the coalesced batch must reproduce; it is
+/// test-only because the relay always appends into one reusable buffer.
+#[cfg(test)]
 fn encode_packetaddr_reply(source: SocketAddr, payload: &[u8], out: &mut Vec<u8>) -> bool {
+    out.clear();
+    append_packetaddr_reply(source, payload, out)
+}
+
+/// Appends `length | inner address | payload` to `out` without clearing it.
+fn append_packetaddr_reply(source: SocketAddr, payload: &[u8], out: &mut Vec<u8>) -> bool {
     let source = normalize_address(source);
     let total = LENGTH_PREFIX_LEN
         .saturating_add(packetaddr_header_len(source))
@@ -875,11 +976,11 @@ fn encode_packetaddr_reply(source: SocketAddr, payload: &[u8], out: &mut Vec<u8>
         return false;
     };
 
-    out.clear();
-    out.resize(LENGTH_PREFIX_LEN, 0);
+    let start = out.len();
+    out.resize(start + LENGTH_PREFIX_LEN, 0);
     encode_packetaddr_address(source, out);
     out.extend_from_slice(payload);
-    out[..LENGTH_PREFIX_LEN].copy_from_slice(&length.to_be_bytes());
+    out[start..start + LENGTH_PREFIX_LEN].copy_from_slice(&length.to_be_bytes());
     true
 }
 
@@ -1291,6 +1392,139 @@ mod tests {
         ] {
             assert!(!super::is_transient_recv_error(&io::Error::from(kind)));
         }
+    }
+
+    /// Records stream write calls so a coalesced batch can be proven to use a
+    /// single write.
+    struct CountingWriter {
+        inner: Vec<u8>,
+        writes: usize,
+    }
+
+    impl CountingWriter {
+        fn new() -> Self {
+            Self {
+                inner: Vec::new(),
+                writes: 0,
+            }
+        }
+    }
+
+    impl AsyncWrite for CountingWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.writes += 1;
+            self.inner.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Queues `payloads` on `socket` from one peer and returns the first length
+    /// as `recv_from` reports it.
+    ///
+    /// Loopback UDP copies every datagram into the receive queue before
+    /// `send_to` returns, so the remaining datagrams are queued when the first
+    /// `recv_from` completes and the drain batch is deterministic.
+    async fn queue_datagrams(
+        socket: &UdpSocket,
+        payloads: &[&[u8]],
+        incoming: &mut [u8],
+    ) -> (usize, SocketAddr) {
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("peer bind");
+        let target = socket.local_addr().expect("relay address");
+        for payload in payloads {
+            peer.send_to(payload, target).await.expect("peer send");
+        }
+        timeout(TEST_TIMEOUT, socket.recv_from(incoming))
+            .await
+            .expect("timed out receiving the first datagram")
+            .expect("first datagram")
+    }
+
+    #[tokio::test]
+    async fn a_queued_reply_burst_is_written_as_one_batch() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("relay bind");
+        let payloads: [&[u8]; 3] = [b"ping", b"pong", b"a longer third reply"];
+        let mut incoming = vec![0u8; MAX_DATAGRAM_SIZE];
+        let (first, _source) = queue_datagrams(&socket, &payloads, &mut incoming).await;
+
+        let mut writer = CountingWriter::new();
+        let mut reply = Vec::new();
+        let wrote = super::write_fixed_replies(
+            &mut writer,
+            &socket,
+            &mut incoming,
+            first,
+            MAX_FRAMED_DATAGRAM_SIZE,
+            &test_config(MAX_DATAGRAM_SIZE),
+            &mut reply,
+        )
+        .await
+        .expect("the batch write must succeed");
+        assert!(wrote, "an admitted reply batch counts as activity");
+
+        let mut expected = Vec::new();
+        for payload in payloads {
+            let mut frame = Vec::new();
+            assert!(super::encode_fixed_reply(payload, &mut frame));
+            expected.extend_from_slice(&frame);
+        }
+        assert_eq!(
+            writer.inner, expected,
+            "coalesced bytes must equal the single-frame encoding"
+        );
+        assert_eq!(writer.writes, 1, "a queued burst must use one poll_write");
+    }
+
+    #[tokio::test]
+    async fn a_queued_packetaddr_reply_burst_is_written_as_one_batch() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("relay bind");
+        let payloads: [&[u8]; 3] = [b"a", b"bb", b"ccc"];
+        let mut incoming = vec![0u8; MAX_DATAGRAM_SIZE];
+        let (first, source) = queue_datagrams(&socket, &payloads, &mut incoming).await;
+
+        let mut writer = CountingWriter::new();
+        let mut reply = Vec::new();
+        let wrote = super::relay_packetaddr_replies(
+            &mut writer,
+            Ok((first, source)),
+            Some(&socket),
+            &mut incoming,
+            &test_config(MAX_DATAGRAM_SIZE),
+            &mut reply,
+        )
+        .await
+        .expect("the batch write must succeed");
+        assert!(wrote, "an admitted reply batch counts as activity");
+
+        let mut expected = Vec::new();
+        for payload in payloads {
+            let mut frame = Vec::new();
+            assert!(super::encode_packetaddr_reply(source, payload, &mut frame));
+            expected.extend_from_slice(&frame);
+        }
+        assert_eq!(
+            writer.inner, expected,
+            "coalesced bytes must equal the single-frame encoding"
+        );
+        assert_eq!(writer.writes, 1, "a queued burst must use one poll_write");
     }
 
     struct InjectedReadError<S> {
