@@ -10,6 +10,9 @@ on:
       - 'crates/**'
       - 'tests/stress/**'
       - 'config.example.toml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
       - '.github/workflows/interop.yml'
   workflow_dispatch:
 
@@ -30,15 +33,8 @@ jobs:
       - name: Load pinned tool versions
         run: |
           set -euo pipefail
-          set -a
-          source tests/stress/pinned_versions.env
-          set +a
-          {
-            echo "SING_BOX_VERSION=$SING_BOX_VERSION"
-            echo "SING_BOX_SHA256=$SING_BOX_SHA256"
-            echo "XRAY_VERSION=$XRAY_VERSION"
-            echo "XRAY_SHA256=$XRAY_SHA256"
-          } >> "$GITHUB_ENV"
+          grep -E '^[A-Z0-9_]+="[^"]+"$' tests/stress/pinned_versions.env \
+            | sed -E 's/^([A-Z0-9_]+)="([^"]+)"$/\1=\2/' >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: Swatinem/rust-cache@v2
         with:
@@ -47,7 +43,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/beam-stock-clients
-          key: stock-clients-${{ env.SING_BOX_VERSION }}-${{ env.XRAY_VERSION }}-${{ env.SING_BOX_SHA256 }}-${{ env.XRAY_SHA256 }}
+          key: stock-clients-${{ matrix.encoding }}-${{ env.SING_BOX_VERSION }}-${{ env.XRAY_VERSION }}-${{ env.SING_BOX_SHA256 }}-${{ env.XRAY_SHA256 }}
       - name: Build beam
         run: cargo build --locked --release --bin beam
       - name: Install pinned stock clients
@@ -115,7 +111,7 @@ jobs:
           python3 tests/stress/vless_interop.py --beam target/release/beam \
             --sing-box /usr/local/bin/sing-box --repo . --encoding ${{ matrix.encoding }}
       - name: Generated identity through stock clients
-        if: matrix.encoding == 'packetaddr'
+        if: matrix.encoding == 'packetaddr' && !cancelled()
         run: |
           set -o pipefail
           python3 tests/stress/vless_generated.py --beam target/release/beam \

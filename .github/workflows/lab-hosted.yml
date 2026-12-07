@@ -167,17 +167,8 @@ jobs:
       - name: Load pinned tool versions
         run: |
           set -euo pipefail
-          set -a
-          source tests/stress/pinned_versions.env
-          set +a
-          {
-            echo "SING_BOX_VERSION=$SING_BOX_VERSION"
-            echo "SING_BOX_SHA256=$SING_BOX_SHA256"
-            echo "XRAY_VERSION=$XRAY_VERSION"
-            echo "XRAY_SHA256=$XRAY_SHA256"
-            echo "CURL_VERSION=$CURL_VERSION"
-            echo "CURL_SHA256=$CURL_SHA256"
-          } >> "$GITHUB_ENV"
+          grep -E '^[A-Z0-9_]+="[^"]+"$' tests/stress/pinned_versions.env \
+            | sed -E 's/^([A-Z0-9_]+)="([^"]+)"$/\1=\2/' >> "$GITHUB_ENV"
 
       - name: Resolve profile
         env:
@@ -388,7 +379,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/beam-lab-tools
-          key: lab-tools-${{ env.SING_BOX_VERSION }}-${{ env.XRAY_VERSION }}-${{ env.CURL_VERSION }}-iperf3-3.22-${{ env.SING_BOX_SHA256 }}-${{ env.XRAY_SHA256 }}-${{ env.CURL_SHA256 }}
+          key: lab-tools-${{ env.SING_BOX_VERSION }}-${{ env.XRAY_VERSION }}-${{ env.CURL_VERSION }}-iperf3-${{ env.IPERF3_VERSION }}-${{ env.SING_BOX_SHA256 }}-${{ env.XRAY_SHA256 }}-${{ env.CURL_SHA256 }}-${{ env.IPERF3_SHA256 }}
 
       - name: Install tools
         if: inputs.suite != 'stress' && matrix.phase != 'stress'
@@ -402,21 +393,21 @@ jobs:
           # are in the runner image; iperf3 is the only one that is not.
           sudo apt-get update -qq || true
           sudo apt-get install -y -qq iperf3 iproute2 iputils-ping unzip xz-utils dnsutils || true
-          if ! command -v iperf3 >/dev/null 2>&1 && [ -x "$tools_cache/iperf3-3.22" ]; then
-            sudo install -m 0755 "$tools_cache/iperf3-3.22" /usr/local/bin/iperf3
+          if ! command -v iperf3 >/dev/null 2>&1 && [ -x "$tools_cache/iperf3-${IPERF3_VERSION}" ]; then
+            sudo install -m 0755 "$tools_cache/iperf3-${IPERF3_VERSION}" /usr/local/bin/iperf3
           fi
           if ! command -v iperf3 >/dev/null 2>&1; then
-            iperf_url="https://github.com/esnet/iperf/releases/download/3.22/iperf-3.22.tar.gz"
+            iperf_url="https://github.com/esnet/iperf/releases/download/${IPERF3_VERSION}/iperf-${IPERF3_VERSION}.tar.gz"
             curl -fsSL -o "$RUNNER_TEMP/iperf.tar.gz" "$iperf_url"
-            echo "1c0d0fb02c52626111d6e132db80edfbf27bbaff8bd9245df2a371dcb0b35a92  $RUNNER_TEMP/iperf.tar.gz" | sha256sum -c -
+            echo "${IPERF3_SHA256}  $RUNNER_TEMP/iperf.tar.gz" | sha256sum -c -
             tar -xzf "$RUNNER_TEMP/iperf.tar.gz" -C "$RUNNER_TEMP"
             (
-              cd "$RUNNER_TEMP/iperf-3.22"
+              cd "$RUNNER_TEMP/iperf-${IPERF3_VERSION}"
               ./configure --without-openssl --disable-shared >/dev/null
               make -j"$(nproc)" >/dev/null
             )
-            sudo install -m 0755 "$RUNNER_TEMP/iperf-3.22/src/iperf3" /usr/local/bin/iperf3
-            install -m 0755 "$RUNNER_TEMP/iperf-3.22/src/iperf3" "$tools_cache/iperf3-3.22"
+            sudo install -m 0755 "$RUNNER_TEMP/iperf-${IPERF3_VERSION}/src/iperf3" /usr/local/bin/iperf3
+            install -m 0755 "$RUNNER_TEMP/iperf-${IPERF3_VERSION}/src/iperf3" "$tools_cache/iperf3-${IPERF3_VERSION}"
           fi
           for tool in dig iperf3 unzip xz systemd-run; do
             command -v "$tool" >/dev/null || { echo "::error::missing $tool"; exit 1; }
@@ -511,7 +502,7 @@ jobs:
         run: |
           set -euo pipefail
           source scripts/dev-env.sh
-          make test-scripts
+          make verify
           cargo test --locked --manifest-path tests/tun/h3-origin/Cargo.toml --test h2_client
           python3 tests/stress/config_matrix.py target/release/beam
 

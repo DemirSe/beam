@@ -5,7 +5,7 @@ name: config-matrix
 on:
   push:
     branches: [main]
-    paths: ['crates/**', 'config.example.toml', 'tests/stress/config_matrix.py', '.github/workflows/config-matrix.yml']
+    paths: ['crates/**', 'config.example.toml', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'tests/stress/config_matrix.py', '.github/workflows/config-matrix.yml']
   workflow_dispatch:
 
 concurrency:

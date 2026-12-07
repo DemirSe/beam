@@ -42,7 +42,7 @@ jobs:
             tail -n 100 "$RUNNER_TEMP/test.log"
             exit 1
           fi
-      - name: Test (release core/sys/tun)
+      - name: Test (release core/sys/tun/client)
         run: |
           set -o pipefail
           if ! make test-release 2>&1 | tee "$RUNNER_TEMP/test-release.log"; then
@@ -56,7 +56,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: dev-audit-logs-${{ github.run_id }}
+          name: dev-audit-logs-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/test.log
             ${{ runner.temp }}/test-release.log

@@ -177,7 +177,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("fromJSON(inputs.suite == 'preprod' && '[\"tun\",\"protocols\",\"bench\",\"stress\"]'", lab)
         self.assertIn("fail-fast: false", lab)
         self.assertIn("timeout-minutes: ${{ fromJSON(inputs.job_timeout_minutes) }}", lab)
-        self.assertIn("make test-scripts", lab)
+        self.assertIn("make verify", lab)
         self.assertIn("config_matrix.py", lab)
         self.assertIn("python3 bench/preprod.py", lab)
         self.assertIn("protocol_report.py", lab)

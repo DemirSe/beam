@@ -68,12 +68,11 @@ def unit_settings_all(path):
 
 
 def parse_seconds(value):
-    if value.endswith("min"):
-        return int(value[:-3]) * 60
-    factors = {"s": 1, "m": 60}
-    if value[-1] in factors:
-        return int(value[:-1]) * factors[value[-1]]
-    return int(value)
+    value = value.strip()
+    for suffix, factor in (("ms", 0.001), ("min", 60), ("h", 3600), ("m", 60), ("s", 1)):
+        if value.endswith(suffix):
+            return float(value[: -len(suffix)]) * factor
+    return float(value)
 
 
 def config_values(text):
@@ -97,7 +96,12 @@ MAX_RECOVERY_SECONDS = 120
 
 
 class RestartPolicyTest(unittest.TestCase):
-    """A crash must recover, and a persistent failure must stay bounded."""
+    """A crash must recover, and a persistent failure must stay bounded.
+
+    `RestartSteps=` and `RestartMaxDelaySec=` (systemd 254+; Debian 13 and
+    AlmaLinux 10 ship 257) grow the restart delay geometrically to a cap inside
+    a fixed-window start limit so automatic recovery never hits start-limit-hit.
+    """
 
     def settings(self, path):
         return unit_settings(path)
@@ -105,24 +109,34 @@ class RestartPolicyTest(unittest.TestCase):
     def unit(self):
         return self.settings(DEPLOY / "beam.service")
 
+    def service(self, key):
+        unit = self.unit()
+        self.assertIn(("Service", key), unit, f"beam.service has no [Service] {key}=")
+        return unit[("Service", key)]
+
+    def limit(self, key):
+        unit = self.unit()
+        self.assertIn(("Unit", key), unit, f"beam.service has no [Unit] {key}=")
+        return unit[("Unit", key)]
+
     def delays(self):
         """The restart intervals systemd will use, in order."""
-        unit = self.unit()
-        base = parse_seconds(unit[("Service", "RestartSec")])
-        steps = int(unit[("Service", "RestartSteps")])
-        cap = parse_seconds(unit[("Service", "RestartMaxDelaySec")])
+        base = parse_seconds(self.service("RestartSec"))
+        steps = int(self.service("RestartSteps"))
+        cap = parse_seconds(self.service("RestartMaxDelaySec"))
+        self.assertGreater(base, 0, "backoff needs a non-zero RestartSec")
+        self.assertGreater(steps, 0, "no steps means no backoff")
         ratio = (cap / base) ** (1 / steps)
         return [base * ratio**step for step in range(steps)] + [cap]
 
     def test_a_crash_restarts_and_the_backoff_is_active(self):
-        unit = self.unit()
-        self.assertEqual(unit[("Service", "Restart")], "always")
-        base = parse_seconds(unit[("Service", "RestartSec")])
+        self.assertEqual(self.service("Restart"), "always")
+        base = parse_seconds(self.service("RestartSec"))
         self.assertGreater(base, 0, "backoff needs a non-zero RestartSec")
         self.assertGreater(
-            int(unit[("Service", "RestartSteps")]), 0, "no steps means no backoff"
+            int(self.service("RestartSteps")), 0, "no steps means no backoff"
         )
-        cap = parse_seconds(unit[("Service", "RestartMaxDelaySec")])
+        cap = parse_seconds(self.service("RestartMaxDelaySec"))
         self.assertGreater(
             cap, base, "systemd resets RestartSec= to RestartMaxDelaySec="
         )
@@ -138,9 +152,8 @@ class RestartPolicyTest(unittest.TestCase):
         )
 
     def test_automatic_starts_cannot_hit_the_start_limit(self):
-        unit = self.unit()
-        interval = parse_seconds(unit[("Unit", "StartLimitIntervalSec")])
-        burst = int(unit[("Unit", "StartLimitBurst")])
+        interval = parse_seconds(self.limit("StartLimitIntervalSec"))
+        burst = int(self.limit("StartLimitBurst"))
         self.assertGreater(interval, 0, "a zero interval disables the limit")
         self.assertGreater(burst, 1)
 
@@ -148,7 +161,7 @@ class RestartPolicyTest(unittest.TestCase):
         # the window holds more than `burst` of them. Count what fits.
         starts, elapsed = 1, 0.0
         delays = self.delays()
-        while True:
+        for _ in range(burst + 2):
             elapsed += delays[min(starts - 1, len(delays) - 1)]
             if elapsed > interval:
                 break
@@ -162,11 +175,10 @@ class RestartPolicyTest(unittest.TestCase):
         )
 
     def test_the_window_covers_the_slowest_start(self):
-        unit = self.unit()
-        interval = parse_seconds(unit[("Unit", "StartLimitIntervalSec")])
-        burst = int(unit[("Unit", "StartLimitBurst")])
-        period = parse_seconds(unit[("Service", "TimeoutStartSec")])
-        period += parse_seconds(unit[("Service", "RestartSec")])
+        interval = parse_seconds(self.limit("StartLimitIntervalSec"))
+        burst = int(self.limit("StartLimitBurst"))
+        period = parse_seconds(self.service("TimeoutStartSec"))
+        period += parse_seconds(self.service("RestartSec"))
         # A shorter window lets old attempts age out before the burst is
         # reached, so the slowest allowed start would loop forever.
         self.assertGreaterEqual(interval, (burst - 1) * period)

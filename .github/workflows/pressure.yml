@@ -9,6 +9,10 @@ on:
     paths:
       - 'crates/**'
       - 'tests/stress/**'
+      - 'config.example.toml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
       - '.github/workflows/pressure.yml'
   schedule:
     - cron: '0 5 * * 0'
@@ -27,13 +31,8 @@ jobs:
       - name: Load pinned tool versions
         run: |
           set -euo pipefail
-          set -a
-          source tests/stress/pinned_versions.env
-          set +a
-          {
-            echo "SING_BOX_VERSION=$SING_BOX_VERSION"
-            echo "SING_BOX_SHA256=$SING_BOX_SHA256"
-          } >> "$GITHUB_ENV"
+          grep -E '^[A-Z0-9_]+="[^"]+"$' tests/stress/pinned_versions.env \
+            | sed -E 's/^([A-Z0-9_]+)="([^"]+)"$/\1=\2/' >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: Swatinem/rust-cache@v2
         with:

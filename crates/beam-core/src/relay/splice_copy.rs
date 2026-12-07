@@ -952,7 +952,7 @@ mod tests {
         .unwrap();
         assert_eq!(stats.bytes_a_to_b, 0);
         assert_eq!(stats.polls, 0);
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(started.elapsed() < Duration::from_millis(100));
     }
 
     #[tokio::test]
@@ -975,7 +975,7 @@ mod tests {
         )
         .await;
         assert!(result.is_err(), "idle relay should be cancelled by timeout");
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(started.elapsed() < Duration::from_millis(500));
     }
 
     #[tokio::test]

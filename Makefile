@@ -12,7 +12,7 @@ help:
 	  'make doctor      report required and optional local tools' \
 	  'make check       fmt + clippy + test' \
 	  'make verify      alias for check' \
-	  'make test-release release-mode tests for core, sys, and tun crates' \
+	  'make test-release release-mode tests for core, sys, tun, and client crates' \
 	  'make test-scripts rootless script suites: reports, deploy, release, client policy' \
 	  'make smoke       release build, config check, shell syntax' \
 	  'make acceptance  verify + smoke' \
@@ -58,7 +58,7 @@ test: test-scripts
 	cargo test --workspace $(CARGO_TEST_ARGS)
 
 test-release:
-	cargo test --release -p beam-core -p beam-sys -p beam-tun $(CARGO_TEST_ARGS)
+	cargo test --release -p beam-core -p beam-sys -p beam-tun -p beam-client $(CARGO_TEST_ARGS)
 
 # Rootless script suites. The dev-audit and release workflows run this same
 # target, so the Makefile stays the one list of required checks.
