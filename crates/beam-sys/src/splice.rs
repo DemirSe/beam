@@ -6,12 +6,10 @@ use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::ptr;
 
 /// Flags accepted by [`splice`].
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct SpliceFlags(u32);
 
 impl SpliceFlags {
-    /// No flags.
-    pub const NONE: Self = Self(0);
     /// Move pages instead of copying when the kernel can.
     pub const MOVE: Self = Self(libc::SPLICE_F_MOVE);
     /// Do not block; report `WouldBlock` instead.

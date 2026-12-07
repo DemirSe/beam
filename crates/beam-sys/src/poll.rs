@@ -101,16 +101,6 @@ impl PollFd {
     pub const fn revents(&self) -> PollEvents {
         PollEvents(self.inner.revents)
     }
-
-    /// Replaces the requested event mask.
-    pub fn set_events(&mut self, events: PollEvents) {
-        self.inner.events = events.0;
-    }
-
-    /// Clears the events reported by a previous [`poll`] call.
-    pub fn clear_revents(&mut self) {
-        self.inner.revents = 0;
-    }
 }
 
 impl fmt::Debug for PollFd {
