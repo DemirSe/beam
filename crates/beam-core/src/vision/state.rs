@@ -498,11 +498,6 @@ impl VisionWriterState {
         Self::with_detector(TlsDetector::new(), PaddingPolicy::default())
     }
 
-    /// Creates a writer with a custom padding policy.
-    pub fn with_policy(policy: PaddingPolicy) -> Self {
-        Self::with_detector(TlsDetector::new(), policy)
-    }
-
     /// Creates a writer with explicit detector and padding state.
     pub fn with_detector(detector: TlsDetector, policy: PaddingPolicy) -> Self {
         Self {

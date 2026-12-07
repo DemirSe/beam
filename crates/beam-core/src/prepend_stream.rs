@@ -25,12 +25,6 @@ impl<S> PrependStream<S> {
             inner,
         }
     }
-
-    /// Returns the inner stream and the unread part of the prefix.
-    pub fn into_inner(self) -> (S, Vec<u8>) {
-        let remaining = self.prefix.get(self.offset..).unwrap_or(&[]).to_vec();
-        (self.inner, remaining)
-    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for PrependStream<S> {

@@ -1672,7 +1672,7 @@ async fn handle_authenticated(
     }
     // Stock rejects an unknown flow instead of silently treating the body as
     // unframed bytes. A typo would otherwise corrupt every destination read.
-    if !is_supported_flow(request.flow.as_deref()) {
+    if !request.flow_allowed {
         return Err(VlessError::UnsupportedFlow.into());
     }
 
@@ -1893,7 +1893,9 @@ struct OwnedRequest {
     command: Command,
     destination: Option<NetLocation>,
     vision: bool,
-    flow: Option<String>,
+    /// Resolved from the addons flow while the header is still borrowed, so no
+    /// per-connection `String` is allocated just to compare it once.
+    flow_allowed: bool,
     body: Vec<u8>,
 }
 
@@ -1930,7 +1932,7 @@ where
                     command: header.command,
                     destination: header.destination,
                     vision: header.addons.is_vision(),
-                    flow: header.addons.flow.map(str::to_owned),
+                    flow_allowed: is_supported_flow(header.addons.flow),
                     body: body.to_vec(),
                 });
             }
