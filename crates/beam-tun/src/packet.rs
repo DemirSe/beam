@@ -665,6 +665,34 @@ pub struct PayloadPatch<'a> {
     pub elapsed_secs: u32,
 }
 
+/// Fills the 8-byte UDP header and payload of `udp` (exactly the UDP slice of
+/// a packet under construction) and applies `patch` to the payload.
+///
+/// Shared by the IPv4 and IPv6 arms of [`build_ip_udp_packet_patched`] so the
+/// port/length/payload fill and the checksum write exist once. Returns `None`
+/// when `patch` does not fit the payload.
+fn fill_udp_header(
+    udp: &mut [u8],
+    src_port: u16,
+    dst_port: u16,
+    udp_len_u16: u16,
+    payload: &[u8],
+    patch: PayloadPatch<'_>,
+) -> Option<()> {
+    udp[0..2].copy_from_slice(&src_port.to_be_bytes());
+    udp[2..4].copy_from_slice(&dst_port.to_be_bytes());
+    udp[4..6].copy_from_slice(&udp_len_u16.to_be_bytes());
+    udp[UDP_HEADER_LEN..].copy_from_slice(payload);
+    apply_payload_patch(udp, patch)
+}
+
+/// Writes a UDP checksum over `udp`, mapping a computed zero to `0xffff` (RFC
+/// 768: a zero field means "no checksum").
+fn store_udp_checksum(udp: &mut [u8], cksum: u16) {
+    let cksum = if cksum == 0 { 0xffff } else { cksum };
+    udp[6..8].copy_from_slice(&cksum.to_be_bytes());
+}
+
 /// Builds a UDP/IPv4 or UDP/IPv6 packet like [`build_ip_udp_packet`], but
 /// applies `patch` to the payload while copying.
 ///
@@ -697,15 +725,10 @@ pub fn build_ip_udp_packet_patched(
             pkt[10..12].copy_from_slice(&ip_cksum.to_be_bytes());
 
             let udp = &mut pkt[IPV4_MIN_HEADER_LEN..];
-            udp[0..2].copy_from_slice(&src_port.to_be_bytes());
-            udp[2..4].copy_from_slice(&dst_port.to_be_bytes());
-            udp[4..6].copy_from_slice(&udp_len_u16.to_be_bytes());
-            udp[UDP_HEADER_LEN..].copy_from_slice(payload);
-            apply_payload_patch(udp, patch)?;
+            fill_udp_header(udp, src_port, dst_port, udp_len_u16, payload, patch)?;
 
             let cksum = l4_ipv4_checksum(s4, d4, IP_PROTO_UDP, udp);
-            let cksum = if cksum == 0 { 0xffff } else { cksum };
-            udp[6..8].copy_from_slice(&cksum.to_be_bytes());
+            store_udp_checksum(udp, cksum);
             Some(pkt)
         }
         (IpAddr::V6(s6), IpAddr::V6(d6)) => {
@@ -719,15 +742,10 @@ pub fn build_ip_udp_packet_patched(
             pkt[24..40].copy_from_slice(&d6.octets());
 
             let udp = &mut pkt[IPV6_HEADER_LEN..];
-            udp[0..2].copy_from_slice(&src_port.to_be_bytes());
-            udp[2..4].copy_from_slice(&dst_port.to_be_bytes());
-            udp[4..6].copy_from_slice(&udp_len_u16.to_be_bytes());
-            udp[UDP_HEADER_LEN..].copy_from_slice(payload);
-            apply_payload_patch(udp, patch)?;
+            fill_udp_header(udp, src_port, dst_port, udp_len_u16, payload, patch)?;
 
             let cksum = l4_ipv6_checksum(s6, d6, IP_PROTO_UDP, udp);
-            let cksum = if cksum == 0 { 0xffff } else { cksum };
-            udp[6..8].copy_from_slice(&cksum.to_be_bytes());
+            store_udp_checksum(udp, cksum);
             Some(pkt)
         }
         _ => None,

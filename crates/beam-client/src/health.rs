@@ -16,6 +16,11 @@ use tokio::time::{sleep, timeout};
 use tracing::{debug, info, warn};
 
 use crate::config::detect_system_local_dns_excluding;
+use crate::health_shared::{
+    DEGRADED_WINDOW, INITIAL_OFFLINE_BACKOFF_SECS, PROBE_TIMEOUT, RECENT_ACTIVITY_WINDOW,
+    ROUTE_HEALTH_CHECK_INTERVAL, SLEEP_CHECK_INTERVAL, STATE_CONNECTED, STATE_IDLE,
+    STATE_RECONNECTING, STATE_WAITING_NETWORK,
+};
 use crate::linux_tun::{LinuxRouteGuard, PhysicalGateways, detect_physical_gateways_excluding};
 
 /// Default runtime status file path (owned by `RuntimeDirectory=beam-client`).
@@ -25,30 +30,13 @@ pub const DEFAULT_STATUS_PATH: &str = "/run/beam-client/status";
 const FALLBACK_POLL_TICK: Duration = Duration::from_secs(2);
 /// Upper bound of the backed-off no-netlink fallback poll interval.
 const FALLBACK_POLL_MAX_SECS: u64 = 30;
-/// Consecutive authenticated dial failures that mark the link degraded.
-const DEGRADED_DIAL_FAILURE_STREAK: u64 = 3;
-const SLEEP_CHECK_INTERVAL: Duration = Duration::from_secs(30);
-const ROUTE_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 const NETLINK_COALESCE_DELAY: Duration = Duration::from_millis(150);
-const SLEEP_JUMP_THRESHOLD_SECS: u64 = 5;
-const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-const HEALTHY_PROBE_INTERVAL: Duration = Duration::from_secs(60);
-const RECENT_ACTIVITY_WINDOW: Duration = Duration::from_secs(75);
-/// Window in which a dial-failure streak keeps the link degraded. Shorter than
-/// [`RECENT_ACTIVITY_WINDOW`], so a brief blip does not keep an idle client red.
-const DEGRADED_WINDOW: Duration = Duration::from_secs(20);
-const IDLE_PROBE_JITTER_MAX_SECS: u64 = 15;
-const INITIAL_OFFLINE_BACKOFF_SECS: u64 = 2;
-const MAX_OFFLINE_BACKOFF_SECS: u64 = 10;
 
 /// At most 1 status-write warning per 30 s window.
 static STATUS_WRITE_LOG: LazyLock<RateLimiter> =
     LazyLock::new(|| RateLimiter::new(1, Duration::from_secs(30)));
 /// At most 3 degraded-link warnings per 30 s window.
 static DEGRADED_LOG: LazyLock<RateLimiter> =
-    LazyLock::new(|| RateLimiter::new(3, Duration::from_secs(30)));
-/// At most 3 probe-failure warnings per 30 s window.
-static PROBE_LOG: LazyLock<RateLimiter> =
     LazyLock::new(|| RateLimiter::new(3, Duration::from_secs(30)));
 
 /// Connection health state written to the status file for `beam-tray`.
@@ -473,7 +461,25 @@ fn activity_tick_decision(
     probe_tick_decision(no_gateway, failure_streak, recent_rtt)
 }
 
+/// Maps a shared [`crate::health_shared`] state token to [`LinkState`].
+fn link_state_from_token(token: &str) -> LinkState {
+    match token {
+        STATE_CONNECTED => LinkState::Connected,
+        STATE_IDLE => LinkState::Idle,
+        STATE_RECONNECTING => LinkState::Reconnecting,
+        STATE_WAITING_NETWORK => LinkState::WaitingNetwork,
+        _ => {
+            debug_assert!(false, "unexpected health_shared state token: {token}");
+            LinkState::WaitingNetwork
+        }
+    }
+}
+
 /// Decides the link state for one probe tick without doing any I/O.
+///
+/// The decision lives in [`crate::health_shared`] so the Windows monitor
+/// decides identically; this wrapper only maps the shared state token to
+/// [`LinkState`].
 ///
 /// Returns `None` when the tick must fall back to a reachability probe. A
 /// dial-failure streak wins over a successful probe, and a degraded or
@@ -483,19 +489,15 @@ fn probe_tick_decision(
     failure_streak: u64,
     recent_rtt: Option<u64>,
 ) -> Option<(LinkState, &'static str, Option<u64>)> {
-    if no_gateway {
-        return Some((LinkState::WaitingNetwork, "no_gateway", None));
-    }
-    if failure_streak >= DEGRADED_DIAL_FAILURE_STREAK {
-        return Some((LinkState::Reconnecting, "dial_failures", None));
-    }
-    recent_rtt.map(|rtt| (LinkState::Connected, "dial_activity", Some(rtt)))
+    crate::health_shared::probe_tick_decision(no_gateway, failure_streak, recent_rtt)
+        .map(|(state, reason, rtt)| (link_state_from_token(state), reason, rtt))
 }
 
 /// A bare TCP connect proves only that the server port answers. Report a
 /// neutral state, not a failure, so an idle healthy link does not look broken.
 fn bare_probe_tick_decision(rtt_ms: u64) -> (LinkState, &'static str, Option<u64>) {
-    (LinkState::Idle, "probe_ok", Some(rtt_ms))
+    let (state, reason, rtt) = crate::health_shared::bare_probe_tick_decision(rtt_ms);
+    (link_state_from_token(state), reason, rtt)
 }
 
 /// The no-netlink fallback poll grows only while nothing changed and no probe
@@ -571,46 +573,22 @@ async fn probe_server_rtt(server_addr: SocketAddr) -> io::Result<u64> {
 }
 
 /// Logs one probe failure, rate-limited, including `error.kind()`.
-fn log_probe_failure(server_addr: SocketAddr, err: &io::Error) {
-    debug!(%server_addr, error = %err, kind = ?err.kind(), "server reachability probe failed");
-    if let Some(suppressed) = PROBE_LOG.allow() {
-        warn!(
-            %server_addr,
-            error = %err,
-            kind = ?err.kind(),
-            suppressed,
-            "server reachability probe failed"
-        );
-    }
-}
+pub use crate::health_shared::log_probe_failure;
 
 /// Detects a suspend/resume jump when `CLOCK_BOOTTIME - CLOCK_MONOTONIC`
 /// advances by at least [`SLEEP_JUMP_THRESHOLD_SECS`].
 ///
 /// Both clocks are monotonic and unaffected by NTP or wall-clock steps, so
 /// forward NTP adjustments cannot trigger false network resets.
-pub fn detect_boottime_sleep_jump(prev_offset: Duration, now_offset: Duration) -> bool {
-    now_offset.saturating_sub(prev_offset) >= Duration::from_secs(SLEEP_JUMP_THRESHOLD_SECS)
-}
+pub use crate::health_shared::detect_boottime_sleep_jump;
 
 /// Computes the next healthy/idle probe interval with deterministic
 /// pseudo-random jitter (`HEALTHY_PROBE_INTERVAL + 0..=15 s`) so idle probes
 /// do not emit a fixed-period beacon.
-pub fn next_healthy_probe_interval(seed: u64) -> Duration {
-    let mut z = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^= z >> 31;
-    let jitter_secs = z % (IDLE_PROBE_JITTER_MAX_SECS + 1);
-    HEALTHY_PROBE_INTERVAL + Duration::from_secs(jitter_secs)
-}
+pub use crate::health_shared::next_healthy_probe_interval;
 
 /// Bounded exponential backoff for offline/reconnecting probes.
-pub fn next_offline_backoff(current_secs: u64) -> u64 {
-    current_secs
-        .saturating_mul(2)
-        .clamp(INITIAL_OFFLINE_BACKOFF_SECS, MAX_OFFLINE_BACKOFF_SECS)
-}
+pub use crate::health_shared::next_offline_backoff;
 
 /// Backs off the no-netlink fallback poll interval while routes stay stable and
 /// snaps back to [`FALLBACK_POLL_TICK`] on any instability (gateway change,
@@ -752,6 +730,10 @@ fn write_status_file(path: &Path, info: &StatusInfo<'_>) -> Result<(), (&'static
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::health_shared::{
+        DEGRADED_DIAL_FAILURE_STREAK, HEALTHY_PROBE_INTERVAL, IDLE_PROBE_JITTER_MAX_SECS,
+        SLEEP_JUMP_THRESHOLD_SECS,
+    };
 
     #[test]
     fn backoff_is_bounded() {

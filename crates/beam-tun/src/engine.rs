@@ -96,20 +96,26 @@ impl IcmpFragLimit {
     }
 
     /// Returns `true` when one reply for `src` may be sent at `now`.
+    ///
+    /// The common case (a known source) does a single map lookup: a fresh
+    /// entry returns early and a stale one is refreshed in place instead of a
+    /// `get` followed by an `insert`.
     fn allow(&mut self, src: IpAddr, now: Instant) -> bool {
-        if let Some(&last) = self.per_source.get(&src)
-            && now.saturating_duration_since(last) < ICMP_FRAG_SOURCE_WINDOW
-        {
-            return false;
-        }
-        if !self.per_source.contains_key(&src) && self.per_source.len() >= ICMP_FRAG_MAX_SOURCES {
-            self.per_source
-                .retain(|_, at| now.saturating_duration_since(*at) < ICMP_FRAG_SOURCE_WINDOW);
-            if self.per_source.len() >= ICMP_FRAG_MAX_SOURCES {
+        if let Some(last) = self.per_source.get_mut(&src) {
+            if now.saturating_duration_since(*last) < ICMP_FRAG_SOURCE_WINDOW {
                 return false;
             }
+            *last = now;
+        } else {
+            if self.per_source.len() >= ICMP_FRAG_MAX_SOURCES {
+                self.per_source
+                    .retain(|_, at| now.saturating_duration_since(*at) < ICMP_FRAG_SOURCE_WINDOW);
+                if self.per_source.len() >= ICMP_FRAG_MAX_SOURCES {
+                    return false;
+                }
+            }
+            self.per_source.insert(src, now);
         }
-        self.per_source.insert(src, now);
         self.global.allow().is_some()
     }
 }
@@ -3497,6 +3503,21 @@ mod tests {
             }
         }
         assert_eq!(sent, ICMP_FRAG_GLOBAL_MAX as usize, "global cap must hold");
+    }
+
+    #[test]
+    fn stale_source_reopens_the_window_and_refreshes_its_timestamp() {
+        let mut limit = IcmpFragLimit::new();
+        let src = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+        let t0 = Instant::now();
+        assert!(limit.allow(src, t0), "first reply passes");
+        assert!(!limit.allow(src, t0), "immediate retry is limited");
+        let later = t0 + ICMP_FRAG_SOURCE_WINDOW + Duration::from_millis(1);
+        assert!(limit.allow(src, later), "a stale source may send again");
+        assert!(
+            !limit.allow(src, later),
+            "the re-admission must refresh the timestamp"
+        );
     }
 
     #[test]

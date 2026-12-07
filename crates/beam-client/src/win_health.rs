@@ -55,45 +55,33 @@ use tokio::time::{sleep, timeout};
 #[cfg(windows)]
 use tracing::{debug, info, warn};
 
+#[cfg(any(windows, test))]
+use crate::win_ipc::STATE_IDLE;
 #[cfg(windows)]
 use crate::win_ipc::write_status_atomic;
-use crate::win_ipc::{
-    IpcStatus, MAX_DROPS_CHARS, MAX_IFNAME_CHARS, MAX_KEY_CHARS, STATE_IDLE, wire_token,
-};
+use crate::win_ipc::{IpcStatus, MAX_DROPS_CHARS, MAX_IFNAME_CHARS, MAX_KEY_CHARS, wire_token};
 #[cfg(windows)]
 use crate::win_routes::{ActivePhysicalInterface, WindowsRouteGuard};
 
-/// `connected` state token, shared with the tray and the status file.
-pub const STATE_CONNECTED: &str = "connected";
-/// `reconnecting` state token.
-pub const STATE_RECONNECTING: &str = "reconnecting";
-/// `waiting_network` state token.
-pub const STATE_WAITING_NETWORK: &str = "waiting_network";
+/// Thresholds, intervals, and pure probe/backoff decisions shared with the
+/// Linux monitor (`health`).
+#[cfg(any(windows, test))]
+use crate::health_shared::{
+    DEGRADED_WINDOW, RECENT_ACTIVITY_WINDOW, STATE_CONNECTED, STATE_RECONNECTING,
+    activity_should_wake_monitor, bare_probe_tick_decision, detect_boottime_sleep_jump,
+    next_healthy_probe_interval, next_offline_backoff,
+};
+/// Monitor-only shared items (route timers, probe deadline, failure logging).
+#[cfg(windows)]
+use crate::health_shared::{
+    INITIAL_OFFLINE_BACKOFF_SECS, PROBE_TIMEOUT, ROUTE_HEALTH_CHECK_INTERVAL, log_probe_failure,
+};
+/// State tokens and the tick decision shared with the Linux monitor; used by
+/// the platform-independent [`activity_tick_decision`] below.
+use crate::health_shared::{SLEEP_CHECK_INTERVAL, probe_tick_decision};
 
-/// Upper bound of one monitor sleep, so a suspend always wakes the loop.
-const SLEEP_CHECK_INTERVAL: Duration = Duration::from_secs(30);
-/// Periodic route re-verification even without a change notification.
-const ROUTE_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// Coalescing window for bursts of route and interface notifications.
 const NETWORK_COALESCE_DELAY: Duration = Duration::from_millis(150);
-/// Suspend jump that forces a route reconcile and reset.
-const SLEEP_JUMP_THRESHOLD_SECS: u64 = 5;
-/// Deadline for one reachability probe.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-/// Base interval of the idle reachability probe.
-const HEALTHY_PROBE_INTERVAL: Duration = Duration::from_secs(60);
-/// Window of live dial activity that suppresses probing.
-const RECENT_ACTIVITY_WINDOW: Duration = Duration::from_secs(75);
-/// Window in which a dial-failure streak keeps the link degraded.
-const DEGRADED_WINDOW: Duration = Duration::from_secs(20);
-/// Consecutive authenticated dial failures that mark the link degraded.
-const DEGRADED_DIAL_FAILURE_STREAK: u64 = 3;
-/// Pseudo-random spread added to the healthy probe interval.
-const IDLE_PROBE_JITTER_MAX_SECS: u64 = 15;
-/// First reconnect backoff.
-const INITIAL_OFFLINE_BACKOFF_SECS: u64 = 2;
-/// Largest reconnect backoff.
-const MAX_OFFLINE_BACKOFF_SECS: u64 = 10;
 
 /// At most 1 status-write warning per 30 s window.
 #[cfg(windows)]
@@ -102,10 +90,6 @@ static STATUS_WRITE_LOG: LazyLock<RateLimiter> =
 /// At most 3 degraded-link warnings per 30 s window.
 #[cfg(windows)]
 static DEGRADED_LOG: LazyLock<RateLimiter> =
-    LazyLock::new(|| RateLimiter::new(3, Duration::from_secs(30)));
-/// At most 3 probe-failure warnings per 30 s window.
-#[cfg(windows)]
-static PROBE_LOG: LazyLock<RateLimiter> =
     LazyLock::new(|| RateLimiter::new(3, Duration::from_secs(30)));
 
 /// Shared live status plus the status file that mirrors it.
@@ -670,7 +654,8 @@ fn tun_v4_exclusion(tun_net: IpNet) -> Option<(Ipv4Addr, u8)> {
 ///
 /// A recent authenticated dial is enough on its own; requiring a prior
 /// `connected` tick here would keep a newly started client in `idle` forever.
-/// Mirrors `activity_tick_decision` in `health.rs`.
+/// The tick decision itself lives in [`crate::health_shared`], mirroring
+/// `activity_tick_decision` in `health.rs`.
 fn activity_tick_decision(
     no_gateway: bool,
     failure_streak: u64,
@@ -683,48 +668,6 @@ fn activity_tick_decision(
         activity.recent_rtt(recent_window)
     };
     probe_tick_decision(no_gateway, failure_streak, recent_rtt)
-}
-
-/// Decides the link state for one probe tick without doing any I/O.
-///
-/// Returns `None` when the tick must fall back to a reachability probe. A
-/// dial-failure streak wins over a successful probe, and a degraded or waiting
-/// state never reports an RTT. Mirrors `probe_tick_decision` in `health.rs`.
-fn probe_tick_decision(
-    no_gateway: bool,
-    failure_streak: u64,
-    recent_rtt: Option<u64>,
-) -> Option<(&'static str, &'static str, Option<u64>)> {
-    if no_gateway {
-        return Some((STATE_WAITING_NETWORK, "no_gateway", None));
-    }
-    if failure_streak >= DEGRADED_DIAL_FAILURE_STREAK {
-        return Some((STATE_RECONNECTING, "dial_failures", None));
-    }
-    recent_rtt.map(|rtt| (STATE_CONNECTED, "dial_activity", Some(rtt)))
-}
-
-/// A bare TCP connect proves reachability, not an authenticated tunnel dial.
-fn bare_probe_tick_decision(rtt_ms: u64) -> (&'static str, &'static str, Option<u64>) {
-    (STATE_IDLE, "probe_ok", Some(rtt_ms))
-}
-
-/// Decides whether a [`TunnelActivity`] wakeup should force an immediate health
-/// tick instead of waiting for the 60–75 s periodic probe timer.
-///
-/// Wakes on state-changing transitions only (e.g. `idle` -> `connected` on the
-/// first authenticated dial, or any state -> `reconnecting` when a dial-failure
-/// streak crosses [`DEGRADED_DIAL_FAILURE_STREAK`]), avoiding wakeup churn
-/// during steady-state `connected` traffic.
-fn activity_should_wake_monitor(
-    last_published_state: Option<&str>,
-    failure_streak: u64,
-    has_recent_rtt: bool,
-) -> bool {
-    if failure_streak >= DEGRADED_DIAL_FAILURE_STREAK {
-        return last_published_state != Some(STATE_RECONNECTING);
-    }
-    has_recent_rtt && last_published_state != Some(STATE_CONNECTED)
 }
 
 /// Whether a reconcile left the routes in an acceptable state: installed, or
@@ -781,51 +724,13 @@ async fn probe_server_rtt(
     }
 }
 
-/// Logs one probe failure, rate-limited, including `error.kind()`.
-#[cfg(windows)]
-fn log_probe_failure(server_addr: SocketAddr, err: &io::Error) {
-    debug!(%server_addr, error = %err, kind = ?err.kind(), "server reachability probe failed");
-    if let Some(suppressed) = PROBE_LOG.allow() {
-        warn!(
-            %server_addr,
-            error = %err,
-            kind = ?err.kind(),
-            suppressed,
-            "server reachability probe failed"
-        );
-    }
-}
-
-/// Detects a suspend jump when the accumulated suspend time advances by at
-/// least [`SLEEP_JUMP_THRESHOLD_SECS`].
-///
-/// Both inputs come from monotonic kernel clocks, so a wall-clock or NTP step
-/// cannot trigger a false network reset. Mirrors `detect_boottime_sleep_jump`.
-fn detect_boottime_sleep_jump(previous: Duration, now: Duration) -> bool {
-    now.saturating_sub(previous) >= Duration::from_secs(SLEEP_JUMP_THRESHOLD_SECS)
-}
-
-/// Computes the next healthy/idle probe interval with deterministic
-/// pseudo-random jitter, so idle probes do not emit a fixed-period beacon.
-fn next_healthy_probe_interval(seed: u64) -> Duration {
-    let mut z = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^= z >> 31;
-    let jitter_secs = z % (IDLE_PROBE_JITTER_MAX_SECS + 1);
-    HEALTHY_PROBE_INTERVAL + Duration::from_secs(jitter_secs)
-}
-
-/// Bounded exponential backoff for reconnect probes and route retries.
-fn next_offline_backoff(current_secs: u64) -> u64 {
-    current_secs
-        .saturating_mul(2)
-        .clamp(INITIAL_OFFLINE_BACKOFF_SECS, MAX_OFFLINE_BACKOFF_SECS)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::health_shared::{
+        DEGRADED_DIAL_FAILURE_STREAK, HEALTHY_PROBE_INTERVAL, IDLE_PROBE_JITTER_MAX_SECS,
+        MAX_OFFLINE_BACKOFF_SECS, SLEEP_JUMP_THRESHOLD_SECS, STATE_WAITING_NETWORK,
+    };
 
     #[test]
     fn dial_failures_win_over_a_successful_probe() {

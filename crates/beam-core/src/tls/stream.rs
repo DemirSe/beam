@@ -261,7 +261,7 @@ impl TlsState {
 ///
 /// Once both directions switch to raw passthrough and all buffered TLS bytes
 /// drain, the boxed [`TlsState`] (including `rustls::Connection` and the
-/// 16 KiB record buffer) is dropped immediately.
+/// record buffer) is dropped immediately.
 pub struct TlsStream {
     socket: TcpStream,
     tls: Option<Box<TlsState>>,
@@ -336,11 +336,6 @@ impl TlsStream {
             return;
         }
         self.bulk_reads = true;
-        if let Some(tls) = self.tls.as_deref_mut()
-            && tls.record.body.len() < BULK_READ_LEN
-        {
-            tls.record.body.resize(BULK_READ_LEN, 0);
-        }
     }
 
     /// Returns `true` when buffered bulk-read mode is active.
@@ -852,7 +847,11 @@ impl Default for RecordRead {
         Self {
             header: [0; TLS_RECORD_HEADER_LEN],
             header_filled: 0,
-            body: vec![0; TLS_RECORD_HEADER_LEN + MAX_TLS_RECORD_BODY],
+            // Grown to the record or bulk-read window on first use: a
+            // handshake-only or Vision connection never needs 16 KiB of
+            // ciphertext room, and the reserved size is the largest window
+            // this connection has already needed.
+            body: Vec::new(),
             body_len: 0,
             body_filled: 0,
             body_fed: 0,
@@ -880,6 +879,16 @@ impl RecordRead {
 
     fn advance(&mut self, consumed: usize) {
         self.body_fed += consumed;
+    }
+
+    /// Grows the ciphertext buffer to hold at least `bytes`.
+    ///
+    /// `body_len` is bounded by [`TLS_RECORD_HEADER_LEN`] plus
+    /// [`MAX_TLS_RECORD_BODY`]; the bulk window is a fixed constant.
+    fn reserve_body(&mut self, bytes: usize) {
+        if self.body.len() < bytes {
+            self.body.resize(bytes, 0);
+        }
     }
 
     fn reset(&mut self) {
@@ -920,6 +929,7 @@ impl RecordRead {
 
                 validate_header(&self.header)?;
                 let body_len = usize::from(u16::from_be_bytes([self.header[3], self.header[4]]));
+                self.reserve_body(TLS_RECORD_HEADER_LEN + body_len);
                 self.body[..TLS_RECORD_HEADER_LEN].copy_from_slice(&self.header);
                 self.body_len = TLS_RECORD_HEADER_LEN + body_len;
                 self.body_filled = TLS_RECORD_HEADER_LEN;
@@ -964,6 +974,7 @@ impl RecordRead {
     where
         R: AsyncRead + Unpin,
     {
+        self.reserve_body(BULK_READ_LEN);
         let mut buf = ReadBuf::new(&mut self.body);
         match Pin::new(socket).poll_read(cx, &mut buf) {
             Poll::Pending => Poll::Pending,
@@ -1059,6 +1070,50 @@ mod tests {
             .expect("complete record");
         assert_eq!(parsed, expected);
         writer.await.expect("writer task");
+    }
+
+    #[tokio::test]
+    async fn record_read_reserves_ciphertext_lazily() {
+        let (mut peer, mut socket) = duplex(8 * 1024);
+        let bytes = record(0x17, &[0xab; 512]);
+        peer.write_all(&bytes).await.expect("write record");
+
+        let mut reader = RecordRead::default();
+        assert_eq!(
+            reader.body.capacity(),
+            0,
+            "a connection must not reserve ciphertext room before its first record"
+        );
+
+        let parsed = read_record(&mut reader, &mut socket, Vec::new())
+            .await
+            .expect("record read")
+            .expect("complete record");
+        assert_eq!(parsed.len(), TLS_RECORD_HEADER_LEN + 512);
+        assert!(
+            reader.body.capacity() >= TLS_RECORD_HEADER_LEN + 512,
+            "the buffer must fit the record it parsed"
+        );
+        assert!(
+            reader.body.capacity() < TLS_RECORD_HEADER_LEN + MAX_TLS_RECORD_BODY,
+            "a small record must not reserve the protocol maximum: {}",
+            reader.body.capacity()
+        );
+    }
+
+    #[tokio::test]
+    async fn record_read_grows_to_a_maximum_size_record() {
+        let (mut peer, mut socket) = duplex(2 * MAX_TLS_RECORD_BODY);
+        let bytes = record(0x17, &vec![0xcd; MAX_TLS_RECORD_BODY]);
+        peer.write_all(&bytes).await.expect("write record");
+
+        let mut reader = RecordRead::default();
+        let parsed = read_record(&mut reader, &mut socket, Vec::new())
+            .await
+            .expect("record read")
+            .expect("complete record");
+        assert_eq!(parsed.len(), TLS_RECORD_HEADER_LEN + MAX_TLS_RECORD_BODY);
+        assert!(reader.body.capacity() >= parsed.len());
     }
 
     #[tokio::test]
@@ -1624,9 +1679,9 @@ mod tests {
         }
         assert_eq!(reader_bounded.reads, 8);
 
-        // Bulk mode reads all 4 records in a single poll_read call.
+        // Bulk mode reads all 4 records in a single poll_read call, and sizes
+        // its own window because the buffer starts empty.
         let mut record_bulk = RecordRead::default();
-        record_bulk.body.resize(BULK_READ_LEN, 0);
         let mut reader_bulk = CountingReader {
             data: wire,
             offset: 0,

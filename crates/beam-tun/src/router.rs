@@ -190,7 +190,13 @@ impl ExcludeIps {
 
     /// Returns `true` when `ip` is explicitly excluded.
     pub fn contains(&self, ip: IpAddr) -> bool {
-        let ip = normalize_destination(ip);
+        self.contains_normalized(normalize_destination(ip))
+    }
+
+    /// `contains` for an already-normalized address (see
+    /// [`normalize_destination`]), so the per-packet [`RoutePolicy::classify`]
+    /// path pays the normalization once instead of three times.
+    fn contains_normalized(&self, ip: IpAddr) -> bool {
         match self.set.as_ref() {
             Some(set) => set.contains(&ip),
             None => self.list.contains(&ip),
@@ -303,15 +309,15 @@ impl RoutePolicy {
     /// the TUN-side sender, which is a private address by design.
     pub fn is_silently_dropped_destination(&self, dst_ip: IpAddr) -> bool {
         let dst_ip = normalize_destination(dst_ip);
-        self.exclude_ips.contains(dst_ip)
+        self.exclude_ips.contains_normalized(dst_ip)
             || (!self.bypass_cidrs.is_empty() && self.bypass_cidrs.contains(dst_ip))
-            || (self.drop_private_destinations && is_non_global_ip(dst_ip))
+            || (self.drop_private_destinations && is_non_global_ip_normalized(dst_ip))
     }
 
     /// Classifies an IPv4 or IPv6 packet read from the TUN interface.
     pub fn classify(&self, pkt: &IpPacketView<'_>) -> RouteDecision {
         let dst_ip = normalize_destination(pkt.dst_ip);
-        if self.exclude_ips.contains(dst_ip) {
+        if self.exclude_ips.contains_normalized(dst_ip) {
             return RouteDecision::Drop;
         }
         let udp = if pkt.protocol == IP_PROTO_UDP {
@@ -325,7 +331,12 @@ impl RoutePolicy {
         {
             return RouteDecision::InterceptDns;
         }
-        if self.is_silently_dropped_destination(dst_ip) {
+        // `exclude_ips` was already checked above; only the bypass list and
+        // the private-destination policy can still drop here. `dst_ip` is
+        // already normalized, so this skips a second normalization and scan.
+        if (!self.bypass_cidrs.is_empty() && self.bypass_cidrs.contains(dst_ip))
+            || (self.drop_private_destinations && is_non_global_ip_normalized(dst_ip))
+        {
             return RouteDecision::Drop;
         }
         if self.reject_ipv6 && pkt.dst_ip.is_ipv6() {
@@ -378,7 +389,14 @@ fn normalize_destination(ip: IpAddr) -> IpAddr {
 /// Returns `true` for loopback, private/ULA, CGNAT, special-purpose,
 /// link-local, multicast, broadcast, or unspecified IP addresses.
 pub fn is_non_global_ip(ip: IpAddr) -> bool {
-    match normalize_destination(ip) {
+    is_non_global_ip_normalized(normalize_destination(ip))
+}
+
+/// `is_non_global_ip` for an already-normalized address (see
+/// [`normalize_destination`]), so [`RoutePolicy::classify`] skips the second
+/// IPv6 mapping scan on every packet.
+fn is_non_global_ip_normalized(ip: IpAddr) -> bool {
+    match ip {
         IpAddr::V4(v4) => is_non_global_ipv4(v4),
         IpAddr::V6(v6) => is_non_global_ipv6(v6),
     }
@@ -1109,5 +1127,77 @@ mod tests {
         assert!(TUN_V6_NET.contains(IpAddr::V6("fd00:be:a::3".parse().expect("v6"))));
         assert!(!TUN_V6_NET.contains(IpAddr::V6("fd00:be:a::4".parse().expect("v6"))));
         assert!(!TUN_V6_NET.contains(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1))));
+    }
+}
+
+#[cfg(test)]
+mod normalized_fast_path_tests {
+    use super::*;
+
+    #[test]
+    fn normalized_helpers_match_the_public_forms() {
+        let v4 = [
+            "1.1.1.1",
+            "8.8.8.8",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "127.0.0.1",
+            "169.254.1.1",
+            "0.0.0.0",
+            "100.64.0.1",
+            "192.0.2.5",
+            "224.0.0.1",
+            "255.255.255.255",
+        ];
+        let v6 = [
+            "::1",
+            "::",
+            "fe80::1",
+            "ff02::1",
+            "fd00::1",
+            "2001:db8::1",
+            "2606:4700:4700::1111",
+            "::ffff:192.168.1.1",
+            "::192.168.1.1",
+            "::ffff:8.8.8.8",
+            "::8.8.8.8",
+        ];
+        let mut ips: Vec<IpAddr> = Vec::new();
+        for raw in v4 {
+            ips.push(IpAddr::V4(raw.parse().expect("v4")));
+        }
+        for raw in v6 {
+            ips.push(IpAddr::V6(raw.parse().expect("v6")));
+        }
+        for ip in ips {
+            assert_eq!(
+                is_non_global_ip(ip),
+                is_non_global_ip_normalized(normalize_destination(ip)),
+                "non-global mismatch for {ip}"
+            );
+        }
+
+        for entries in [
+            vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))],
+            (1..=9)
+                .map(|i| IpAddr::V4(Ipv4Addr::new(198, 18, 0, i)))
+                .collect::<Vec<_>>(),
+        ] {
+            let exclusions = ExcludeIps::new(&entries);
+            for probe in [
+                IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)),
+                IpAddr::V4(Ipv4Addr::new(198, 18, 0, 5)),
+                IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)),
+                "::ffff:203.0.113.7".parse().expect("mapped"),
+                "2001:db8::1".parse().expect("v6"),
+            ] {
+                assert_eq!(
+                    exclusions.contains(probe),
+                    exclusions.contains_normalized(normalize_destination(probe)),
+                    "exclusion mismatch for {probe}"
+                );
+            }
+        }
     }
 }

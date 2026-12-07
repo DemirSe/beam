@@ -33,6 +33,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::core::PWSTR;
 
+use super::wide_str;
+
 /// Maximum service name length the SCM accepts, in UTF-16 code units.
 const MAX_SERVICE_NAME_CHARS: usize = 256;
 
@@ -367,12 +369,7 @@ fn checked_service_name(service_name: &str) -> io::Result<Vec<u16>> {
             "service name must not contain NUL",
         ));
     }
-    Ok(nul_terminated(service_name))
-}
-
-/// Encodes `value` as UTF-16 with a trailing NUL.
-fn nul_terminated(value: &str) -> Vec<u16> {
-    value.encode_utf16().chain(std::iter::once(0)).collect()
+    wide_str(service_name)
 }
 
 /// `SERVICE_MAIN_FUNCTION` that the SCM calls once per service start.

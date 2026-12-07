@@ -607,29 +607,12 @@ where
                 }
             }
             received = recv_optional(v4.as_ref(), &mut v4_incoming) => {
-                let (length, source) = match received {
-                    Ok(value) => value,
-                    Err(error) if is_transient_recv_error(&error) => {
-                        backoff_after_transient_recv(&error).await;
-                        continue;
-                    }
-                    Err(error) => break Err(UdpError::io("UDP receive", error)),
-                };
-                let reply_limit = packetaddr_reply_limit(config.max_datagram_size, source);
-                if length == 0 || length > reply_limit {
-                    tracing::trace!(
-                        length,
-                        limit = reply_limit,
-                        "packetaddr reply dropped by the datagram limit"
-                    );
-                    continue;
-                }
-                match write_packetaddr_reply(
+                match relay_packetaddr_reply(
                     &mut writer,
-                    source,
-                    &v4_incoming[..length],
+                    received,
+                    &v4_incoming,
+                    config,
                     &mut reply,
-                    write_timeout(config.io_timeout),
                 )
                 .await
                 {
@@ -639,29 +622,12 @@ where
                 }
             }
             received = recv_optional(v6.as_ref(), &mut v6_incoming) => {
-                let (length, source) = match received {
-                    Ok(value) => value,
-                    Err(error) if is_transient_recv_error(&error) => {
-                        backoff_after_transient_recv(&error).await;
-                        continue;
-                    }
-                    Err(error) => break Err(UdpError::io("UDP receive", error)),
-                };
-                let reply_limit = packetaddr_reply_limit(config.max_datagram_size, source);
-                if length == 0 || length > reply_limit {
-                    tracing::trace!(
-                        length,
-                        limit = reply_limit,
-                        "packetaddr reply dropped by the datagram limit"
-                    );
-                    continue;
-                }
-                match write_packetaddr_reply(
+                match relay_packetaddr_reply(
                     &mut writer,
-                    source,
-                    &v6_incoming[..length],
+                    received,
+                    &v6_incoming,
+                    config,
                     &mut reply,
-                    write_timeout(config.io_timeout),
                 )
                 .await
                 {
@@ -827,6 +793,48 @@ fn encode_fixed_reply(payload: &[u8], out: &mut Vec<u8>) -> bool {
     out.extend_from_slice(&length.to_be_bytes());
     out.extend_from_slice(payload);
     true
+}
+
+/// Forwards one received packetaddr datagram to the stream.
+///
+/// Returns whether the reply counted as session activity. A transient receive
+/// error backs off and a datagram the stream cannot frame is dropped: one bad
+/// inner destination must not end the session.
+async fn relay_packetaddr_reply<W>(
+    writer: &mut W,
+    received: io::Result<(usize, SocketAddr)>,
+    incoming: &[u8],
+    config: &LegacyUdpConfig,
+    reply: &mut Vec<u8>,
+) -> Result<bool, UdpError>
+where
+    W: AsyncWrite + Unpin,
+{
+    let (length, source) = match received {
+        Ok(value) => value,
+        Err(error) if is_transient_recv_error(&error) => {
+            backoff_after_transient_recv(&error).await;
+            return Ok(false);
+        }
+        Err(error) => return Err(UdpError::io("UDP receive", error)),
+    };
+    let reply_limit = packetaddr_reply_limit(config.max_datagram_size, source);
+    if length == 0 || length > reply_limit {
+        tracing::trace!(
+            length,
+            limit = reply_limit,
+            "packetaddr reply dropped by the datagram limit"
+        );
+        return Ok(false);
+    }
+    write_packetaddr_reply(
+        writer,
+        source,
+        &incoming[..length],
+        reply,
+        write_timeout(config.io_timeout),
+    )
+    .await
 }
 
 /// Writes one packetaddr reply stamped with its actual source.

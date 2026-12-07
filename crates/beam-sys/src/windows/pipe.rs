@@ -41,6 +41,8 @@ use windows_sys::Win32::System::Threading::{
     CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
 };
 
+use super::wide_str;
+
 /// Default pipe the tray and the CLI use to reach the service.
 pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\beam-client-ipc";
 
@@ -155,7 +157,7 @@ pub struct SecurityDescriptor {
 impl SecurityDescriptor {
     /// Converts `sddl` into a security descriptor the kernel accepts.
     pub fn from_sddl(sddl: &str) -> io::Result<Self> {
-        let sddl = nul_terminated(sddl);
+        let sddl = wide_str(sddl)?;
         let mut raw: PSECURITY_DESCRIPTOR = ptr::null_mut();
         let mut size = 0_u32;
         // SAFETY: `sddl` is NUL-terminated UTF-16 and outlives the call; `raw`
@@ -323,7 +325,7 @@ impl NamedPipeServer {
         validate_pipe_name(pipe_name)?;
         let sddl = build_pipe_sddl(allowed_user_sid)?;
         let descriptor = SecurityDescriptor::from_sddl(&sddl)?;
-        let name = nul_terminated(pipe_name);
+        let name = wide_str(pipe_name)?;
         let attributes = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: descriptor.as_ptr(),
@@ -541,7 +543,7 @@ impl NamedPipeClient {
         validate_request(line)?;
         let timeout = checked_timeout(timeout_ms)?;
         let started = Instant::now();
-        let name = nul_terminated(pipe_name);
+        let name = wide_str(pipe_name)?;
         let handle = open_pipe_client(&name, timeout, started)?;
         let event = create_event()?;
         let mut overlapped = OVERLAPPED {
@@ -947,11 +949,6 @@ fn checked_timeout(timeout_ms: u32) -> io::Result<Duration> {
 fn remaining_budget(timeout: Duration, started: Instant) -> u32 {
     let left = timeout.saturating_sub(started.elapsed());
     u32::try_from(left.as_millis()).unwrap_or(INFINITE - 1)
-}
-
-/// Encodes `value` as UTF-16 with a trailing NUL.
-fn nul_terminated(value: &str) -> Vec<u16> {
-    value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 /// Reads the thread's Win32 error code.

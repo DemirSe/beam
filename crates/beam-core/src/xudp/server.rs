@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use bytes::BufMut;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::sync::{Semaphore, mpsc, watch};
@@ -1041,7 +1042,6 @@ where
     R: AsyncRead + Unpin,
 {
     let mut buffer = Vec::with_capacity(MAX_FRAME_LEN);
-    let mut chunk = vec![0u8; READ_CHUNK_LEN];
     let mut empty_since = Some(Instant::now());
     let mut resolutions = ResolutionState::new(state.limiter.clone());
     let mut sweep = interval(state.config.sweep_interval());
@@ -1180,6 +1180,12 @@ where
                 buffered: buffer.len(),
             });
         }
+        // Keep one bounded read of spare room so the next read lands directly in
+        // the reassembly buffer instead of a scratch chunk that has to be copied
+        // again. Capacity is retained across rounds, so this usually does nothing.
+        if buffer.capacity() - buffer.len() < READ_CHUNK_LEN {
+            buffer.reserve(READ_CHUNK_LEN);
+        }
 
         tokio::select! {
             changed = writer_failed.changed() => {
@@ -1241,7 +1247,7 @@ where
                     stage: "mux stream read",
                 });
             }
-            received = reader.read(&mut chunk) => {
+            received = read_bounded(reader, &mut buffer, READ_CHUNK_LEN) => {
                 match received {
                     Err(error) => return Err(MuxError::Io(error)),
                     Ok(0) => {
@@ -1253,23 +1259,33 @@ where
                             })
                         };
                     }
-                    Ok(count) => {
+                    Ok(_) => {
                         // Only bytes from the peer extend the window; timer,
                         // resolution, and failure branches must not.
                         read_deadline
                             .as_mut()
                             .reset(Instant::now() + STREAM_IDLE_TIMEOUT);
-                        if buffer.len().saturating_add(count) > MAX_BUFFERED_LEN {
+                        if buffer.len() > MAX_BUFFERED_LEN {
                             return Err(MuxError::FrameTooLarge {
-                                buffered: buffer.len() + count,
+                                buffered: buffer.len(),
                             });
                         }
-                        buffer.extend_from_slice(&chunk[..count]);
                     }
                 }
             }
         }
     }
+}
+
+/// Reads at most `max_bytes` directly into `buffer` without letting `Vec`
+/// spare-capacity growth widen a single read past `READ_CHUNK_LEN`.
+async fn read_bounded<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buffer: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<usize> {
+    let mut limited = buffer.limit(max_bytes);
+    reader.read_buf(&mut limited).await
 }
 
 /// Send failures that affect one datagram, not the session.

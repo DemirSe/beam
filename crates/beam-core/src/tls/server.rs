@@ -495,6 +495,13 @@ impl Drop for ReplayReservation<'_> {
 /// Relay buffer large enough for one maximum-size inner TLS record, including
 /// its five-byte header.
 const RELAY_BUFFER_LEN: usize = 16_384 + 256 + 5;
+/// Room every relay direction starts with.
+///
+/// Idle keep-alive sockets, small exchanges, and cover probes (a scanner opens
+/// many) never read a whole TLS record at once, so they never need the full
+/// buffer. A direction grows to [`RELAY_BUFFER_LEN`] on its first read that
+/// fills this buffer, which is the first sign of bulk data.
+const RELAY_BUFFER_START: usize = 4_096;
 /// Raw post-handoff bytes one Vision direction must transfer before it is
 /// promoted from async copy to an async `splice(2)` loop.
 ///
@@ -1672,7 +1679,7 @@ async fn handle_authenticated(
     }
     // Stock rejects an unknown flow instead of silently treating the body as
     // unframed bytes. A typo would otherwise corrupt every destination read.
-    if !is_supported_flow(request.flow.as_deref()) {
+    if !request.flow_allowed {
         return Err(VlessError::UnsupportedFlow.into());
     }
 
@@ -1893,7 +1900,9 @@ struct OwnedRequest {
     command: Command,
     destination: Option<NetLocation>,
     vision: bool,
-    flow: Option<String>,
+    /// Resolved from the addons flow while the header is still borrowed, so no
+    /// per-connection `String` is allocated just to compare it once.
+    flow_allowed: bool,
     body: Vec<u8>,
 }
 
@@ -1930,7 +1939,7 @@ where
                     command: header.command,
                     destination: header.destination,
                     vision: header.addons.is_vision(),
-                    flow: header.addons.flow.map(str::to_owned),
+                    flow_allowed: is_supported_flow(header.addons.flow),
                     body: body.to_vec(),
                 });
             }
@@ -2623,74 +2632,17 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut buffer = vec![0u8; RELAY_BUFFER_LEN];
-    let mut relayed = 0_u64;
-    loop {
-        if *handoff.borrow() {
-            return Ok((relayed, true));
-        }
-
-        // A completed read must be written before a simultaneous handoff.
-        let read = tokio::select! {
-            biased;
-            read = timeout(idle_timeout, reader.read(&mut buffer)) => read,
-            changed = handoff.changed() => {
-                if changed.is_err() {
-                    break;
-                }
-                if *handoff.borrow() {
-                    return Ok((relayed, true));
-                }
-                continue;
-            }
-        };
-        let count = match read {
-            Ok(Ok(count)) => count,
-            Ok(Err(error)) if error.kind() == io::ErrorKind::UnexpectedEof => {
-                // A bare TCP FIN is a half-close, not a fatal relay error.
-                // Let the opposite direction finish and half-close normally.
-                break;
-            }
-            Ok(Err(error)) => return Err(TlsServerError::Io(error)),
-            Err(_) => {
-                if activity_clock
-                    .and_then(RelayActivity::elapsed)
-                    .is_some_and(|elapsed| elapsed < idle_timeout)
-                {
-                    continue;
-                }
-                return Err(TlsServerError::Timeout {
-                    stage: "relay read",
-                });
-            }
-        };
-        if count == 0 {
-            break;
-        }
-
-        if write_relay_chunk(writer, &buffer[..count], idle_timeout, activity_clock).await?
-            == ChunkWrite::Closed
-        {
-            break;
-        }
-        relayed = relayed.saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
-
-        if *handoff.borrow() {
-            return Ok((relayed, true));
-        }
-    }
-
-    let shutdown = timeout(idle_timeout, writer.shutdown())
-        .await
-        .map_err(|_| TlsServerError::Timeout {
-            stage: "relay shutdown",
-        })?;
-    match shutdown {
-        Ok(()) => {}
-        Err(error) if is_peer_closed(&error) => {}
-        Err(error) => return Err(TlsServerError::Io(error)),
-    }
-    Ok((relayed, false))
+    copy_direction_inner(
+        reader,
+        writer,
+        idle_timeout,
+        activity_clock,
+        RelaySwitch {
+            handoff: Some(handoff),
+            promotion_bytes: None,
+        },
+    )
+    .await
 }
 
 /// Duplicates the client and target descriptors for one async splice.
@@ -2763,8 +2715,14 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let (relayed, _) =
-        copy_direction_bounded(reader, writer, idle_timeout, activity_clock, None).await?;
+    let (relayed, _) = copy_direction_inner(
+        reader,
+        writer,
+        idle_timeout,
+        activity_clock,
+        RelaySwitch::default(),
+    )
+    .await?;
     Ok(relayed)
 }
 
@@ -2782,22 +2740,100 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut buffer = vec![0u8; RELAY_BUFFER_LEN];
+    copy_direction_inner(
+        reader,
+        writer,
+        idle_timeout,
+        activity_clock,
+        RelaySwitch {
+            promotion_bytes,
+            ..RelaySwitch::default()
+        },
+    )
+    .await
+}
+
+/// Early handover of [`copy_direction_inner`] to its caller.
+#[derive(Default)]
+struct RelaySwitch<'a> {
+    /// Vision raw-handoff flag, armed only for the pre-handoff copy.
+    handoff: Option<&'a mut watch::Receiver<bool>>,
+    /// Hand over after this many forwarded bytes; `None` never promotes.
+    promotion_bytes: Option<u64>,
+}
+
+impl RelaySwitch<'_> {
+    /// Returns `true` when the caller takes the live socket over, so this
+    /// direction must stop without shutting the writer down.
+    fn handover(&self) -> bool {
+        self.handoff
+            .as_deref()
+            .is_some_and(|handoff| *handoff.borrow())
+    }
+}
+
+/// Wake condition of one [`copy_direction_inner`] iteration.
+enum RelayReady {
+    /// The reader returned, timed out, or failed.
+    Read(Result<io::Result<usize>, tokio::time::error::Elapsed>),
+    /// The handoff flag changed; `false` means its sender was dropped.
+    Handoff(bool),
+}
+
+/// Copies one direction until the reader ends, the relay stops, or the caller
+/// takes the socket over.
+///
+/// The three copies of an authenticated relay share this loop. A read that
+/// completes before a handover is always written first, and only a copy that
+/// ends without a handover shuts `writer` down.
+async fn copy_direction_inner<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    idle_timeout: Duration,
+    activity_clock: Option<&RelayActivity>,
+    mut switch: RelaySwitch<'_>,
+) -> Result<(u64, bool), TlsServerError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buffer = vec![0u8; RELAY_BUFFER_START];
     let mut relayed = 0_u64;
     loop {
+        if switch.handover() {
+            return Ok((relayed, true));
+        }
+        // `RelayActivity::stop` is only called when a direction future is
+        // dropped, so this keeps one loop instead of a dead second path.
         if activity_clock.is_some_and(RelayActivity::is_stopped) {
             break;
         }
-        let read = timeout(idle_timeout, reader.read(&mut buffer)).await;
-        let count = match read {
-            Ok(Ok(count)) => count,
-            Ok(Err(error)) if error.kind() == io::ErrorKind::UnexpectedEof => {
+
+        // A completed read must be written before a simultaneous handover.
+        let ready = tokio::select! {
+            biased;
+            read = timeout(idle_timeout, reader.read(&mut buffer)) => RelayReady::Read(read),
+            changed = handoff_change(switch.handoff.as_deref_mut()) => {
+                RelayReady::Handoff(changed.is_ok())
+            }
+        };
+        let count = match ready {
+            RelayReady::Handoff(true) => {
+                if switch.handover() {
+                    return Ok((relayed, true));
+                }
+                continue;
+            }
+            // The sender is gone, so no handover can arrive any more.
+            RelayReady::Handoff(false) => break,
+            RelayReady::Read(Ok(Ok(count))) => count,
+            RelayReady::Read(Ok(Err(error))) if error.kind() == io::ErrorKind::UnexpectedEof => {
                 // A bare TCP FIN is a half-close, not a fatal relay error.
                 // Let the opposite direction finish and half-close normally.
                 break;
             }
-            Ok(Err(error)) => return Err(TlsServerError::Io(error)),
-            Err(_) => {
+            RelayReady::Read(Ok(Err(error))) => return Err(TlsServerError::Io(error)),
+            RelayReady::Read(Err(_)) => {
                 if activity_clock.is_some_and(RelayActivity::is_stopped) {
                     break;
                 }
@@ -2815,16 +2851,28 @@ where
         if count == 0 {
             break;
         }
+
         if write_relay_chunk(writer, &buffer[..count], idle_timeout, activity_clock).await?
             == ChunkWrite::Closed
         {
             break;
         }
         relayed = relayed.saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
-        if promotion_bytes.is_some_and(|limit| relayed >= limit) {
+
+        // A read that fills the starting buffer means this direction carries
+        // bulk data. Grow it once so later reads hold a whole TLS record.
+        if count == buffer.len() && buffer.len() < RELAY_BUFFER_LEN {
+            buffer.resize(RELAY_BUFFER_LEN, 0);
+        }
+
+        if switch.handover() {
+            return Ok((relayed, true));
+        }
+        if switch.promotion_bytes.is_some_and(|limit| relayed >= limit) {
             return Ok((relayed, true));
         }
     }
+
     let shutdown = timeout(idle_timeout, writer.shutdown())
         .await
         .map_err(|_| TlsServerError::Timeout {
@@ -2836,6 +2884,16 @@ where
         Err(error) => return Err(TlsServerError::Io(error)),
     }
     Ok((relayed, false))
+}
+
+/// Waits until the handoff flag changes, or never without a handoff flag.
+async fn handoff_change(
+    handoff: Option<&mut watch::Receiver<bool>>,
+) -> Result<(), watch::error::RecvError> {
+    match handoff {
+        Some(handoff) => handoff.changed().await,
+        None => std::future::pending().await,
+    }
 }
 
 fn is_peer_closed(error: &io::Error) -> bool {

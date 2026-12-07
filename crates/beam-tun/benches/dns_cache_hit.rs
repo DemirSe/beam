@@ -11,7 +11,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use beam_tun::dns::{DnsCache, parse_dns_query};
+use beam_tun::dns::{DnsCache, parse_dns_query, parse_dns_query_borrowed};
 use beam_tun::packet::{PayloadPatch, build_ip_udp_packet, build_ip_udp_packet_patched};
 
 const ROUNDS: usize = 50_000;
@@ -234,4 +234,40 @@ fn main() {
     assert_eq!(fast_bytes, new_bytes);
     let fast_ns = fast.as_secs_f64() * 1e9 / ROUNDS as f64;
     println!("  fast path parse+get+packet {fast_ns:8.1} ns/hit   {fast:?} total");
+
+    // Borrowed parse + borrowed lookup + shared Arc + patch: the post-change
+    // `answer_query` hit path, with no owned QNAME `String` per hit.
+    let start = Instant::now();
+    let mut borrowed_bytes = 0usize;
+    for round in 0..ROUNDS {
+        let wire = &fast_queries[round % FAST_WIRES];
+        let q = parse_dns_query_borrowed(black_box(wire)).expect("query");
+        let hit = fast_cache
+            .lock()
+            .expect("cache lock")
+            .get_hit_borrowed(q.qname(), q.qtype, q.qclass, q.dnssec_ok, Instant::now())
+            .expect("cache hit");
+        let pkt = build_ip_udp_packet_patched(
+            dst.ip(),
+            dst.port(),
+            src.ip(),
+            src.port(),
+            &hit.wire,
+            PayloadPatch {
+                tx_id: Some(q.tx_id),
+                ..Default::default()
+            },
+        )
+        .expect("reply packet");
+        borrowed_bytes += black_box(pkt).len();
+    }
+    let borrowed = start.elapsed();
+    assert_eq!(borrowed_bytes, new_bytes);
+    let borrowed_ns = borrowed.as_secs_f64() * 1e9 / ROUNDS as f64;
+    println!("  borrowed parse+get+packet {borrowed_ns:8.1} ns/hit   {borrowed:?} total");
+    println!(
+        "  saved vs owned fast path {:8.1} ns/hit ({:.0}%)",
+        fast_ns - borrowed_ns,
+        (fast_ns - borrowed_ns) / fast_ns * 100.0
+    );
 }

@@ -574,7 +574,7 @@ async fn query_single_ns(
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS UDP send timed out"))??;
 
-    let mut buf = vec![0u8; MAX_UDP_PACKET_LEN];
+    let mut buf = [0u8; MAX_UDP_PACKET_LEN];
     let n = timeout_at(deadline, socket.recv(&mut buf))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS UDP recv timed out"))??;
