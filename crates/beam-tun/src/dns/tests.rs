@@ -3754,6 +3754,26 @@ fn borrowed_query_matches_owned_on_valid_and_malformed_wires() {
     let mut huge = build_query(0x1234, &long_name, 1);
     huge.resize(MAX_DNS_QUERY_BYTES + 1, 0);
     assert_agrees(&huge);
+
+    // Non-ASCII wire label bytes (`>= 0x80`) must match `parse_dns_name`'s
+    // `(ch as char).to_ascii_lowercase()` UTF-8 encoding verbatim.
+    for raw_label in [&b"caf\xe9"[..], &b"caf\xc3\xa9"[..], &[0xffu8; 63][..]] {
+        let mut wire = vec![
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        wire.push(raw_label.len() as u8);
+        wire.extend_from_slice(raw_label);
+        wire.push(3);
+        wire.extend_from_slice(b"lan");
+        wire.push(0);
+        wire.extend_from_slice(&1u16.to_be_bytes());
+        wire.extend_from_slice(&1u16.to_be_bytes());
+        assert_agrees(&wire);
+        let owned = parse_dns_query(&wire).expect("owned non-ascii");
+        let borrowed = parse_dns_query_borrowed(&wire).expect("borrowed non-ascii");
+        assert_eq!(borrowed.qname(), owned.qname);
+        assert!(!borrowed.qname().is_empty());
+    }
 }
 
 #[test]

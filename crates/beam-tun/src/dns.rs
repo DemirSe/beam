@@ -425,15 +425,17 @@ pub struct BorrowedDnsQuery {
     /// computed from the same single EDNS0 scan that yields `dnssec_ok` so
     /// the reply path never walks the question section twice.
     pub udp_limit: usize,
-    buf: [u8; MAX_DNS_NAME_LEN + 1],
+    // Up to `MAX_DNS_NAME_LEN` UTF-8 bytes before the final label, plus at most
+    // 63 non-ASCII bytes that expand to 2 UTF-8 bytes each (`<= 318` bytes).
+    buf: [u8; MAX_DNS_NAME_LEN + 64],
     len: usize,
 }
 
 impl BorrowedDnsQuery {
-    /// Lowercase dotted QNAME (`""` for the root). The buffer only ever holds
-    /// lowercase ASCII letters, digits, hyphens, and dots, so UTF-8 decoding
-    /// cannot fail; the empty fallback is unreachable and would only route to
-    /// the owned miss path.
+    /// Lowercase dotted QNAME (`""` for the root). Every byte written to `buf`
+    /// is either ASCII or a valid 2-byte UTF-8 Latin-1 scalar (`U+0080..=U+00FF`),
+    /// matching `(ch as char).to_ascii_lowercase()` in [`parse_dns_name`], so
+    /// UTF-8 decoding cannot fail.
     pub fn qname(&self) -> &str {
         self.buf
             .get(..self.len)
@@ -468,7 +470,7 @@ fn parse_dns_query_borrowed_bounded(wire: &[u8], max_len: usize) -> Option<Borro
         qclass: 0,
         dnssec_ok: false,
         udp_limit: CLASSIC_UDP_DNS_RESPONSE_BYTES,
-        buf: [0u8; MAX_DNS_NAME_LEN + 1],
+        buf: [0u8; MAX_DNS_NAME_LEN + 64],
         len: 0,
     };
     let mut pos = 12usize;
@@ -536,8 +538,16 @@ fn parse_dns_query_borrowed_bounded(wire: &[u8], max_len: usize) -> Option<Borro
             return None;
         }
         for &ch in label {
-            *query.buf.get_mut(query.len)? = ch.to_ascii_lowercase();
-            query.len += 1;
+            if ch < 0x80 {
+                *query.buf.get_mut(query.len)? = ch.to_ascii_lowercase();
+                query.len += 1;
+            } else {
+                // Mirrors `(ch as char).to_ascii_lowercase()` in `parse_dns_name`:
+                // bytes `0x80..=0xff` encode as 2-byte UTF-8 (`U+0080..=U+00FF`).
+                *query.buf.get_mut(query.len)? = 0xc0 | (ch >> 6);
+                *query.buf.get_mut(query.len + 1)? = 0x80 | (ch & 0x3f);
+                query.len += 2;
+            }
         }
         pos = label_end;
     }
