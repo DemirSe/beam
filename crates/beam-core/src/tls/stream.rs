@@ -412,13 +412,11 @@ impl TlsStream {
             return Ok(Vec::new());
         };
         tls.drain_plaintext(&mut self.closed)?;
-        let out = if tls.plaintext_offset == 0 {
-            std::mem::take(&mut tls.plaintext)
-        } else {
-            tls.plaintext.drain(..tls.plaintext_offset);
-            tls.plaintext_offset = 0;
-            std::mem::take(&mut tls.plaintext)
-        };
+        // `drain_plaintext` compacts the consumed prefix, so this drain is a
+        // no-op that keeps a stale offset from repeating already-read bytes.
+        tls.plaintext.drain(..tls.plaintext_offset);
+        tls.plaintext_offset = 0;
+        let out = std::mem::take(&mut tls.plaintext);
         self.maybe_release_tls_state();
         Ok(out)
     }

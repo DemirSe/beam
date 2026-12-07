@@ -255,6 +255,7 @@ where
 
     /// Length of the pending raw tail.
     fn write_carry_pending_len(&self) -> usize {
+        debug_assert!(self.write_carry_offset <= self.write_carry.len());
         self.write_carry.len() - self.write_carry_offset
     }
 
@@ -1116,6 +1117,49 @@ mod tests {
             vision.write_carry.capacity(),
             capacity,
             "the drained carry must reuse its capacity"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_a_partially_written_raw_carry() {
+        // The raw tail is already half-written when `poll_shutdown` runs: the
+        // consumed prefix must not be repeated and the pending remainder must
+        // still be delivered.
+        let mut vision = VisionStream::new(ShortInner::new(2), USER_ID, Vec::new(), rng(32));
+        vision.writer.inspect(&server_hello());
+
+        let app = app_data_record(b"payload");
+        let next = app_data_record(b"next-record");
+        write_through_short_inner(&mut vision, &app).await;
+        assert!(vision.write_is_raw(), "the app record must switch to raw");
+
+        let tail = &next[..7];
+        vision.write_carry.extend_from_slice(tail);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut polls = 0usize;
+        while vision.write_carry_offset == 0 {
+            match vision.poll_flush_raw_carry(&mut cx) {
+                Poll::Ready(Ok(())) => break,
+                Poll::Ready(Err(error)) => panic!("raw carry flush failed: {error}"),
+                Poll::Pending => {}
+            }
+            polls += 1;
+            assert!(polls < 64, "the raw carry never started draining");
+        }
+        assert!(vision.write_carry_offset > 0, "the carry drained fully");
+        assert!(vision.write_carry_offset < vision.write_carry.len());
+
+        shutdown_short_inner(&mut vision).await;
+        let raw = std::mem::take(&mut vision.inner.output);
+        let (block, used) = parse_block(&raw, true)
+            .expect("Direct block must parse")
+            .expect("Direct block must be complete");
+        assert_eq!(block.command, Command::Direct);
+        assert_eq!(block.content, app);
+        assert_eq!(
+            &raw[used..],
+            tail,
+            "shutdown must write every carry byte exactly once"
         );
     }
 

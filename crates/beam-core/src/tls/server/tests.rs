@@ -1150,6 +1150,33 @@ async fn a_stalled_write_is_cut_when_the_connection_is_idle() {
 }
 
 #[tokio::test]
+async fn a_stalled_write_without_a_shared_clock_is_cut() {
+    // Only this direction's own progress can re-arm the deadline without a
+    // shared clock, so a stalled sink must end the relay, not retry forever.
+    let (mut reader, mut feed) = tokio::io::duplex(64);
+    // The sink peer never reads, so the writer stops accepting bytes.
+    let (mut writer, _sink) = tokio::io::duplex(64);
+    let task = tokio::spawn(async move {
+        copy_direction(&mut reader, &mut writer, Duration::from_millis(50), None).await
+    });
+
+    feed.write_all(&[0x7a; 128]).await.expect("feed");
+    let result = timeout(Duration::from_secs(1), task)
+        .await
+        .expect("a stalled write must not retry forever")
+        .expect("relay task panicked");
+    assert!(
+        matches!(
+            result,
+            Err(TlsServerError::Timeout {
+                stage: "relay write"
+            })
+        ),
+        "a stalled write without a shared clock must time out, got {result:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_stalled_write_survives_an_active_opposite_direction() {
     let (left, left_peer) = tokio::io::duplex(1024);
     let (right, right_peer) = tokio::io::duplex(1024);

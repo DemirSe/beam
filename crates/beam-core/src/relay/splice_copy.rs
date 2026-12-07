@@ -469,7 +469,7 @@ async fn run_one_way_async(
         if activity_clock.is_some_and(RelayActivity::is_stopped) {
             return Ok(());
         }
-        let now = Instant::now();
+        let mut now = Instant::now();
         let local_elapsed = now.saturating_duration_since(last_activity);
         let idle_elapsed = activity_clock
             .and_then(|clock| clock.elapsed_at(now))
@@ -511,6 +511,9 @@ async fn run_one_way_async(
                         }
                         () = &mut timer => {}
                     }
+                    // The batch sleep consumed part of this round, so the rate
+                    // window must not end at a pre-sleep timestamp.
+                    now = Instant::now();
                 }
             }
         }
