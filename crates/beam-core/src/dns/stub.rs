@@ -5,12 +5,14 @@
 //! `A` and `AAAA` records in parallel, falls back to TCP on truncation (`TC=1`),
 //! and returns actual DNS record TTLs so the unified cache can honor them.
 
+use std::borrow::Cow;
 #[cfg(any(unix, test))]
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(unix)]
-use std::sync::{Mutex, OnceLock};
+use std::sync::RwLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 #[cfg(unix)]
 use std::time::{Instant as StdInstant, SystemTime};
@@ -199,21 +201,37 @@ struct CachedFile<T> {
     last_checked: StdInstant,
 }
 
-fn load_resolv_config() -> ResolvConfig {
+fn load_resolv_config() -> Arc<ResolvConfig> {
     #[cfg(not(unix))]
     {
-        ResolvConfig::default()
+        static DEFAULT: OnceLock<Arc<ResolvConfig>> = OnceLock::new();
+        Arc::clone(DEFAULT.get_or_init(|| Arc::new(ResolvConfig::default())))
     }
     #[cfg(unix)]
     {
-        static CACHE: OnceLock<Mutex<Option<CachedFile<ResolvConfig>>>> = OnceLock::new();
-        let lock = CACHE.get_or_init(|| Mutex::new(None));
-        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        static CACHE: OnceLock<RwLock<Option<CachedFile<Arc<ResolvConfig>>>>> = OnceLock::new();
+        let lock = CACHE.get_or_init(|| RwLock::new(None));
         let now = StdInstant::now();
-        if let Some(cached) = guard.as_ref()
-            && now.duration_since(cached.last_checked) < CONFIG_RELOAD_INTERVAL
+
+        // Hot path: a fresh entry needs only a shared lock, so concurrent
+        // lookups do not serialize behind a reload check.
         {
-            return cached.value.clone();
+            let guard = lock.read().unwrap_or_else(|p| p.into_inner());
+            if let Some(cached) = guard.as_ref()
+                && now.saturating_duration_since(cached.last_checked) < CONFIG_RELOAD_INTERVAL
+            {
+                return Arc::clone(&cached.value);
+            }
+        }
+
+        let mut guard = lock.write().unwrap_or_else(|p| p.into_inner());
+        let now = StdInstant::now();
+        // Double-check after the write lock: another task may have refreshed
+        // the entry while this one waited for exclusive access.
+        if let Some(cached) = guard.as_ref()
+            && now.saturating_duration_since(cached.last_checked) < CONFIG_RELOAD_INTERVAL
+        {
+            return Arc::clone(&cached.value);
         }
         let path = "/etc/resolv.conf";
         let meta = std::fs::metadata(path).ok();
@@ -224,7 +242,7 @@ fn load_resolv_config() -> ResolvConfig {
             && cached.len == len
         {
             cached.last_checked = now;
-            return cached.value.clone();
+            return Arc::clone(&cached.value);
         }
         let parsed = if len <= MAX_RESOLV_CONF_BYTES as u64 {
             std::fs::read_to_string(path)
@@ -233,8 +251,9 @@ fn load_resolv_config() -> ResolvConfig {
         } else {
             ResolvConfig::default()
         };
+        let parsed = Arc::new(parsed);
         *guard = Some(CachedFile {
-            value: parsed.clone(),
+            value: Arc::clone(&parsed),
             mtime,
             len,
             last_checked: now,
@@ -243,56 +262,28 @@ fn load_resolv_config() -> ResolvConfig {
     }
 }
 
-/// Checks `/etc/hosts` (and built-in `localhost` fallback) for static entries.
-pub(crate) fn lookup_etc_hosts(host: &str) -> Option<Vec<IpAddr>> {
-    let key = host.trim_end_matches('.').to_ascii_lowercase();
-    if key.is_empty() {
+/// Returns the `/etc/hosts` lookup key: no trailing dot, lowercase, and
+/// borrowed when the host needs no change.
+fn host_lookup_key(host: &str) -> Option<Cow<'_, str>> {
+    let trimmed = host.trim_end_matches('.');
+    if trimmed.is_empty() {
         return None;
     }
+    if trimmed.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        Some(Cow::Owned(trimmed.to_ascii_lowercase()))
+    } else {
+        Some(Cow::Borrowed(trimmed))
+    }
+}
+
+/// Checks `/etc/hosts` (and built-in `localhost` fallback) for static entries.
+pub(crate) fn lookup_etc_hosts(host: &str) -> Option<Vec<IpAddr>> {
+    let key = host_lookup_key(host)?;
 
     #[cfg(unix)]
     {
-        type HostsMap = HashMap<String, Vec<IpAddr>>;
-        static HOSTS_CACHE: OnceLock<Mutex<Option<CachedFile<HostsMap>>>> = OnceLock::new();
-        let lock = HOSTS_CACHE.get_or_init(|| Mutex::new(None));
-        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-        let now = StdInstant::now();
-        let needs_reload = match guard.as_ref() {
-            Some(cached) => now.duration_since(cached.last_checked) >= CONFIG_RELOAD_INTERVAL,
-            None => true,
-        };
-        if needs_reload {
-            let path = "/etc/hosts";
-            let meta = std::fs::metadata(path).ok();
-            let mtime = meta.as_ref().and_then(|m| m.modified().ok());
-            let len = meta.as_ref().map_or(0, std::fs::Metadata::len);
-            let unchanged = guard
-                .as_ref()
-                .is_some_and(|cached| cached.mtime == mtime && cached.len == len);
-            if unchanged {
-                if let Some(cached) = guard.as_mut() {
-                    cached.last_checked = now;
-                }
-            } else {
-                let parsed = if len <= MAX_ETC_HOSTS_BYTES as u64 {
-                    std::fs::read_to_string(path)
-                        .map(|text| parse_etc_hosts(&text))
-                        .unwrap_or_default()
-                } else {
-                    HashMap::new()
-                };
-                *guard = Some(CachedFile {
-                    value: parsed,
-                    mtime,
-                    len,
-                    last_checked: now,
-                });
-            }
-        }
-        if let Some(ips) = guard.as_ref().and_then(|c| c.value.get(&key))
-            && !ips.is_empty()
-        {
-            return Some(ips.clone());
+        if let Some(ips) = lookup_cached_hosts(key.as_ref()) {
+            return Some(ips);
         }
     }
 
@@ -303,6 +294,67 @@ pub(crate) fn lookup_etc_hosts(host: &str) -> Option<Vec<IpAddr>> {
         ]);
     }
     None
+}
+
+/// Looks one host up in the reload-checked `/etc/hosts` cache.
+#[cfg(unix)]
+fn lookup_cached_hosts(key: &str) -> Option<Vec<IpAddr>> {
+    type HostsMap = HashMap<String, Vec<IpAddr>>;
+    static HOSTS_CACHE: OnceLock<RwLock<Option<CachedFile<Arc<HostsMap>>>>> = OnceLock::new();
+    let lock = HOSTS_CACHE.get_or_init(|| RwLock::new(None));
+    let now = StdInstant::now();
+
+    // Hot path: a fresh entry needs only a shared lock. A miss inside the
+    // reload interval never touches the file or takes the write lock.
+    {
+        let guard = lock.read().unwrap_or_else(|p| p.into_inner());
+        if let Some(cached) = guard.as_ref()
+            && now.saturating_duration_since(cached.last_checked) < CONFIG_RELOAD_INTERVAL
+        {
+            return cached.value.get(key).filter(|ips| !ips.is_empty()).cloned();
+        }
+    }
+
+    let mut guard = lock.write().unwrap_or_else(|p| p.into_inner());
+    let now = StdInstant::now();
+    // Double-check after the write lock: another task may have reloaded while
+    // this one waited for exclusive access.
+    if let Some(cached) = guard.as_ref()
+        && now.saturating_duration_since(cached.last_checked) < CONFIG_RELOAD_INTERVAL
+    {
+        return cached.value.get(key).filter(|ips| !ips.is_empty()).cloned();
+    }
+    let path = "/etc/hosts";
+    let meta = std::fs::metadata(path).ok();
+    let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+    let len = meta.as_ref().map_or(0, std::fs::Metadata::len);
+    let unchanged = guard
+        .as_ref()
+        .is_some_and(|cached| cached.mtime == mtime && cached.len == len);
+    if unchanged {
+        if let Some(cached) = guard.as_mut() {
+            cached.last_checked = now;
+        }
+    } else {
+        let parsed = if len <= MAX_ETC_HOSTS_BYTES as u64 {
+            std::fs::read_to_string(path)
+                .map(|text| parse_etc_hosts(&text))
+                .unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
+        *guard = Some(CachedFile {
+            value: Arc::new(parsed),
+            mtime,
+            len,
+            last_checked: now,
+        });
+    }
+    guard
+        .as_ref()
+        .and_then(|cached| cached.value.get(key))
+        .filter(|ips| !ips.is_empty())
+        .cloned()
 }
 
 /// Encodes a standard recursive DNS query (`RD=1`, `QDCOUNT=1`) for `domain`
@@ -739,7 +791,62 @@ pub(crate) async fn resolve_with_config(
 
 /// Returns the host's current `/etc/resolv.conf` configuration if it contains
 /// at least one usable nameserver.
-pub(crate) fn system_resolv_config() -> Option<ResolvConfig> {
+pub(crate) fn system_resolv_config() -> Option<Arc<ResolvConfig>> {
     let cfg = load_resolv_config();
     (!cfg.nameservers.is_empty()).then_some(cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hosts_lookup_keys_are_case_insensitive_and_mostly_borrowed() {
+        // A lowercase host keeps the caller's buffer; only an uppercase host
+        // pays for a lowercase copy.
+        assert!(matches!(
+            host_lookup_key("mixbox.local"),
+            Some(Cow::Borrowed("mixbox.local"))
+        ));
+        assert!(matches!(
+            host_lookup_key("mixbox.local."),
+            Some(Cow::Borrowed("mixbox.local"))
+        ));
+        assert!(matches!(
+            host_lookup_key("MixBox.Local."),
+            Some(Cow::Owned(_))
+        ));
+        assert_eq!(
+            host_lookup_key("MixBox.Local.").as_deref(),
+            Some("mixbox.local")
+        );
+        assert_eq!(host_lookup_key(""), None);
+        assert_eq!(host_lookup_key("."), None);
+
+        // The parsed map and the lookup key normalize the same way.
+        let hosts = parse_etc_hosts("10.1.2.3 MixBox.Local mixbox.local.\n");
+        let key = host_lookup_key("MIXBOX.local.").expect("valid host");
+        assert_eq!(
+            hosts.get(key.as_ref()),
+            Some(&vec![IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))])
+        );
+    }
+
+    #[test]
+    fn etc_hosts_lookup_ignores_case_and_trailing_dot() {
+        let lower = lookup_etc_hosts("localhost");
+        assert!(lower.is_some());
+        assert_eq!(lookup_etc_hosts("LOCALHOST"), lower);
+        assert_eq!(lookup_etc_hosts("LocalHost."), lower);
+    }
+
+    #[test]
+    fn resolv_config_cache_is_reused_between_calls() {
+        let first = load_resolv_config();
+        let second = load_resolv_config();
+        // A fresh entry is handed back as the same allocation, so a hot path
+        // neither reparses the file nor clones the configuration.
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(*first, *second);
+    }
 }

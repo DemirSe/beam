@@ -147,20 +147,22 @@ impl OwnedFrame {
         }
     }
 
-    /// Approximate retained cost of this queued frame.
+    /// Approximate retained cost of a queued frame, computed from the borrowed
+    /// frame so the budget can be reserved before the owned copy exists.
     ///
     /// The payload budget alone lets an authenticated peer queue many
     /// zero-payload domain frames without charging their metadata, address,
     /// and allocation overhead. Charge a floor for every frame as well.
-    fn budget_len(&self) -> usize {
-        let domain_len = match &self.destination {
+    fn borrowed_budget_len(frame: &Frame<'_>) -> usize {
+        let domain_len = match &frame.destination {
             Some(location) => match &location.address {
                 Address::Domain(domain) => domain.len(),
                 Address::Ipv4(_) | Address::Ipv6(_) => 0,
             },
             None => 0,
         };
-        self.payload
+        frame
+            .payload
             .len()
             .saturating_add(domain_len)
             .saturating_add(std::mem::size_of::<Self>())
@@ -195,10 +197,12 @@ struct PendingFrame {
 }
 
 impl PendingFrame {
-    fn new(frame: OwnedFrame, limiter: &XudpSessionLimiter) -> Option<Self> {
-        let budget = limiter.try_reserve_resolution(frame.budget_len())?;
+    /// Reserves the pending-frame budget before the owned copy exists, so a
+    /// frame the byte budget rejects never allocates.
+    fn new(frame: &Frame<'_>, limiter: &XudpSessionLimiter) -> Option<Self> {
+        let budget = limiter.try_reserve_resolution(OwnedFrame::borrowed_budget_len(frame))?;
         Some(Self {
-            frame,
+            frame: OwnedFrame::from_borrowed(frame),
             _budget: budget,
         })
     }
@@ -329,7 +333,7 @@ impl ResolutionState {
         self.pending.contains_key(&id)
     }
 
-    fn push_frame(&mut self, id: u16, frame: OwnedFrame) -> Result<(), PendingRejectReason> {
+    fn push_frame(&mut self, id: u16, frame: &Frame<'_>) -> Result<(), PendingRejectReason> {
         let Some(frame) = PendingFrame::new(frame, &self.limiter) else {
             return Err(PendingRejectReason::ByteBudget);
         };
@@ -1077,9 +1081,7 @@ where
                         resolutions.cancel_global(global_id);
                     }
                     if resolutions.has_pending(id) {
-                        if let Err(reason) =
-                            resolutions.push_frame(id, OwnedFrame::from_borrowed(&parsed))
-                        {
+                        if let Err(reason) = resolutions.push_frame(id, &parsed) {
                             state.limiter.metrics().record_xudp_resolution_rejected();
                             tracing::debug!(
                                 session_id = id,
@@ -1106,10 +1108,7 @@ where
                                 .handle_frame_with_session_transition(&resolved)
                                 .await?;
                         } else {
-                            let Some(frame) = PendingFrame::new(
-                                OwnedFrame::from_borrowed(&parsed),
-                                &state.limiter,
-                            ) else {
+                            let Some(frame) = PendingFrame::new(&parsed, &state.limiter) else {
                                 // A frame the pending byte budget cannot hold is
                                 // dropped the same way as one the table or the
                                 // queue rejects.
@@ -1419,25 +1418,29 @@ impl MuxState {
         payload: &[u8],
         destination: SocketAddr,
     ) -> io::Result<()> {
-        let datagram = OutboundDatagram {
+        // Reserve the queue slot before copying the payload or cloning the
+        // session handle, so a full queue drops the datagram without paying
+        // for an allocation the send loop can never drain.
+        let permit = match self.send_tx.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Full(())) => {
+                self.limiter.metrics().record_xudp_send_dropped();
+                return Ok(());
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "XUDP send queue closed",
+                ));
+            }
+        };
+        permit.send(OutboundDatagram {
             session: Arc::clone(session),
             destination,
             payload: payload.to_vec(),
-        };
-        match self.send_tx.try_send(datagram) {
-            Ok(()) => {
-                session.touch();
-                Ok(())
-            }
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                self.limiter.metrics().record_xudp_send_dropped();
-                Ok(())
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "XUDP send queue closed",
-            )),
-        }
+        });
+        session.touch();
+        Ok(())
     }
 
     /// Dispatches one parsed frame.

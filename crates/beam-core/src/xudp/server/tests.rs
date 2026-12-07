@@ -2360,8 +2360,10 @@ async fn coalesced_waiters_keep_their_arrival_order() {
         payload: b"x".to_vec(),
     };
     let make_frames = |resolutions: &ResolutionState| {
-        VecDeque::from([PendingFrame::new(frame.clone(), &resolutions.limiter)
-            .expect("test frame fits the pending budget")])
+        VecDeque::from([
+            PendingFrame::new(&frame.as_borrowed(), &resolutions.limiter)
+                .expect("test frame fits the pending budget"),
+        ])
     };
     assert!(
         resolutions
@@ -2387,7 +2389,7 @@ async fn coalesced_waiters_keep_their_arrival_order() {
             .start(3, destination.clone(), None, make_frames(&resolutions))
             .is_ok()
     );
-    assert!(resolutions.push_frame(3, frame.clone()).is_ok());
+    assert!(resolutions.push_frame(3, &frame.as_borrowed()).is_ok());
     assert!(
         resolutions
             .start(1, destination.clone(), None, make_frames(&resolutions))
@@ -4508,11 +4510,12 @@ async fn retained_counters_separate_mux_teardown_replacement_and_expiry() {
     let res_limiter = XudpSessionLimiter::new(4);
     let mut resolutions = ResolutionState::new(res_limiter.clone());
     assert_eq!(
-        resolutions.push_frame(99, make_frame(99, b"x".to_vec())),
+        resolutions.push_frame(99, &make_frame(99, b"x".to_vec()).as_borrowed()),
         Err(PendingRejectReason::NoPendingEntry)
     );
 
-    let owner = PendingFrame::new(make_frame(1, b"o".to_vec()), &res_limiter).unwrap();
+    let owner =
+        PendingFrame::new(&make_frame(1, b"o".to_vec()).as_borrowed(), &res_limiter).unwrap();
     let mut initial = VecDeque::new();
     initial.push_back(owner);
     resolutions
@@ -4521,23 +4524,25 @@ async fn retained_counters_separate_mux_teardown_replacement_and_expiry() {
 
     for _ in 0..MAX_PENDING_FRAMES {
         resolutions
-            .push_frame(1, make_frame(1, b"k".to_vec()))
+            .push_frame(1, &make_frame(1, b"k".to_vec()).as_borrowed())
             .expect("within per-id frame limit");
     }
     assert_eq!(
-        resolutions.push_frame(1, make_frame(1, b"overflow".to_vec())),
+        resolutions.push_frame(1, &make_frame(1, b"overflow".to_vec()).as_borrowed()),
         Err(PendingRejectReason::PerIdFrameLimit)
     );
 
     for id in 2..=u16::try_from(MAX_PENDING_RESOLUTIONS).unwrap() {
-        let owner = PendingFrame::new(make_frame(id, b"o".to_vec()), &res_limiter).unwrap();
+        let owner =
+            PendingFrame::new(&make_frame(id, b"o".to_vec()).as_borrowed(), &res_limiter).unwrap();
         let mut frames = VecDeque::new();
         frames.push_back(owner);
         resolutions
             .start(id, domain_dest.clone(), None, frames)
             .expect("within pending resolution table limit");
     }
-    let extra = PendingFrame::new(make_frame(500, b"o".to_vec()), &res_limiter).unwrap();
+    let extra =
+        PendingFrame::new(&make_frame(500, b"o".to_vec()).as_borrowed(), &res_limiter).unwrap();
     let mut extra_frames = VecDeque::new();
     extra_frames.push_back(extra);
     assert_eq!(
@@ -4553,7 +4558,7 @@ async fn retained_counters_separate_mux_teardown_replacement_and_expiry() {
     }
     let mut budget_res = ResolutionState::new(budget_limiter);
     assert_eq!(
-        budget_res.push_frame(1, make_frame(1, vec![0u8; 4096])),
+        budget_res.push_frame(1, &make_frame(1, vec![0u8; 4096]).as_borrowed()),
         Err(PendingRejectReason::ByteBudget)
     );
     drop(held);

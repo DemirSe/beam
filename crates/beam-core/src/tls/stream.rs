@@ -137,6 +137,17 @@ impl TlsState {
     }
 
     fn drain_plaintext(&mut self, closed: &mut bool) -> Result<(), TlsStreamError> {
+        // Compact once up front instead of shifting the tail on every loop
+        // iteration: the offset only moves in `poll_read_inner` and
+        // `take_plaintext`, both of which leave it stable across this loop.
+        if self.plaintext_offset > 0 {
+            if self.plaintext_offset >= self.plaintext.len() {
+                self.plaintext.clear();
+            } else {
+                self.plaintext.drain(..self.plaintext_offset);
+            }
+            self.plaintext_offset = 0;
+        }
         let mut buffer = [0u8; READ_CHUNK];
         loop {
             match self.conn.reader().read(&mut buffer) {
@@ -145,10 +156,6 @@ impl TlsState {
                     return Ok(());
                 }
                 Ok(count) => {
-                    if self.plaintext_offset > 0 {
-                        self.plaintext.drain(..self.plaintext_offset);
-                        self.plaintext_offset = 0;
-                    }
                     if self.plaintext.len().saturating_add(count) > MAX_PLAINTEXT {
                         return Err(TlsStreamError::PlaintextOverflow);
                     }
@@ -405,13 +412,11 @@ impl TlsStream {
             return Ok(Vec::new());
         };
         tls.drain_plaintext(&mut self.closed)?;
-        let out = if tls.plaintext_offset == 0 {
-            std::mem::take(&mut tls.plaintext)
-        } else {
-            tls.plaintext.drain(..tls.plaintext_offset);
-            tls.plaintext_offset = 0;
-            std::mem::take(&mut tls.plaintext)
-        };
+        // `drain_plaintext` compacts the consumed prefix, so this drain is a
+        // no-op that keeps a stale offset from repeating already-read bytes.
+        tls.plaintext.drain(..tls.plaintext_offset);
+        tls.plaintext_offset = 0;
+        let out = std::mem::take(&mut tls.plaintext);
         self.maybe_release_tls_state();
         Ok(out)
     }
