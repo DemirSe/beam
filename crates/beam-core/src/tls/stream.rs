@@ -137,6 +137,17 @@ impl TlsState {
     }
 
     fn drain_plaintext(&mut self, closed: &mut bool) -> Result<(), TlsStreamError> {
+        // Compact once up front instead of shifting the tail on every loop
+        // iteration: the offset only moves in `poll_read_inner` and
+        // `take_plaintext`, both of which leave it stable across this loop.
+        if self.plaintext_offset > 0 {
+            if self.plaintext_offset >= self.plaintext.len() {
+                self.plaintext.clear();
+            } else {
+                self.plaintext.drain(..self.plaintext_offset);
+            }
+            self.plaintext_offset = 0;
+        }
         let mut buffer = [0u8; READ_CHUNK];
         loop {
             match self.conn.reader().read(&mut buffer) {
@@ -145,10 +156,6 @@ impl TlsState {
                     return Ok(());
                 }
                 Ok(count) => {
-                    if self.plaintext_offset > 0 {
-                        self.plaintext.drain(..self.plaintext_offset);
-                        self.plaintext_offset = 0;
-                    }
                     if self.plaintext.len().saturating_add(count) > MAX_PLAINTEXT {
                         return Err(TlsStreamError::PlaintextOverflow);
                     }

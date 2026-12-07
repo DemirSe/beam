@@ -92,6 +92,9 @@ pub struct VisionStream<S, R = SmallRng> {
     write_queue_offset: usize,
     /// Tail of an inner TLS record that arrived split across two writes.
     write_carry: Vec<u8>,
+    /// Consumed prefix of `write_carry`. The raw tail drains through this
+    /// cursor instead of shifting the remainder on every partial write.
+    write_carry_offset: usize,
     /// Reusable planning scratch buffer to avoid per-write metadata allocations.
     write_plan: VisionWritePlan,
     pending_accept: Option<usize>,
@@ -133,6 +136,7 @@ where
             write_queue: Vec::new(),
             write_queue_offset: 0,
             write_carry: Vec::new(),
+            write_carry_offset: 0,
             write_plan: VisionWritePlan::default(),
             pending_accept: None,
         }
@@ -202,12 +206,14 @@ where
         }
         if self.write_carry.capacity() > 0 {
             self.write_carry = Vec::new();
+            self.write_carry_offset = 0;
         }
         self.write_plan = VisionWritePlan::default();
     }
 
     fn publish_write_direct(&mut self) {
-        if self.write_is_raw() && self.write_queue.is_empty() && self.write_carry.is_empty() {
+        if self.write_is_raw() && self.write_queue.is_empty() && self.write_carry_pending_len() == 0
+        {
             self.release_write_buffers();
         }
         self.write_direct_tx.send_replace(self.write_is_raw());
@@ -215,7 +221,7 @@ where
 
     /// Publishes the raw-write handoff only after any carried tail is written.
     fn publish_direct_when_drained(&mut self) {
-        if self.direct_publish_pending && self.write_carry.is_empty() {
+        if self.direct_publish_pending && self.write_carry_pending_len() == 0 {
             self.publish_write_direct();
             self.direct_publish_pending = false;
         }
@@ -240,6 +246,28 @@ where
             .copy_within(self.read_buf_offset..self.read_buf_end, 0);
         self.read_buf_end -= self.read_buf_offset;
         self.read_buf_offset = 0;
+    }
+
+    /// Pending (not yet written) bytes of the raw tail.
+    fn write_carry_pending(&self) -> &[u8] {
+        &self.write_carry[self.write_carry_offset..]
+    }
+
+    /// Length of the pending raw tail.
+    fn write_carry_pending_len(&self) -> usize {
+        self.write_carry.len() - self.write_carry_offset
+    }
+
+    /// Takes the pending raw tail and resets the cursor.
+    fn take_write_carry(&mut self) -> Vec<u8> {
+        if self.write_carry_offset == 0 {
+            std::mem::take(&mut self.write_carry)
+        } else {
+            let pending = self.write_carry[self.write_carry_offset..].to_vec();
+            self.write_carry.clear();
+            self.write_carry_offset = 0;
+            pending
+        }
     }
 
     fn poll_flush_queue(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -270,8 +298,10 @@ where
     /// arrived after the complete-record prefix. It must not be flushed
     /// through outer TLS; it follows the switch on the raw socket.
     fn poll_flush_raw_carry(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while !self.write_carry.is_empty() {
-            match Pin::new(&mut self.inner).poll_write(cx, &self.write_carry) {
+        while self.write_carry_offset < self.write_carry.len() {
+            match Pin::new(&mut self.inner)
+                .poll_write(cx, &self.write_carry[self.write_carry_offset..])
+            {
                 Poll::Ready(Ok(0)) => {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::WriteZero,
@@ -279,12 +309,14 @@ where
                     )));
                 }
                 Poll::Ready(Ok(count)) => {
-                    self.write_carry.drain(..count);
+                    self.write_carry_offset += count;
                 }
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                 Poll::Pending => return Poll::Pending,
             }
         }
+        self.write_carry.clear();
+        self.write_carry_offset = 0;
         self.publish_direct_when_drained();
         Poll::Ready(Ok(()))
     }
@@ -383,7 +415,7 @@ where
             tracing::debug!("Vision writer switched to raw");
         }
 
-        if !self.writer.padding_enabled() && !self.write_carry.is_empty() {
+        if !self.writer.padding_enabled() && self.write_carry_pending_len() > 0 {
             // Direct and End both stop framing. The carried tail now belongs
             // to the outer byte stream: for Direct it is raw socket data, for
             // End it is ordinary outer-TLS plaintext. It must be written
@@ -406,7 +438,7 @@ where
 
     fn finish_direct_switch(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if !self.pending_direct_switch {
-            if !self.writer.padding_enabled() && !self.write_carry.is_empty() {
+            if !self.writer.padding_enabled() && self.write_carry_pending_len() > 0 {
                 return self.poll_flush_raw_carry(cx);
             }
             self.publish_direct_when_drained();
@@ -676,7 +708,7 @@ where
                     Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                     Poll::Pending => return Poll::Pending,
                 }
-            } else if !this.write_carry.is_empty() {
+            } else if this.write_carry_pending_len() > 0 {
                 match this.poll_flush_raw_carry(cx) {
                     Poll::Ready(Ok(())) => {}
                     Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
@@ -696,19 +728,20 @@ where
         // not be held waiting for a record that will never complete.
         let carry_ok = this.writer.is_tls() || this.writer.is_tls12_or_above();
         let accepted;
-        let switch_direct = if !this.write_carry.is_empty() {
-            let room = MAX_WRITE_BATCH.saturating_sub(this.write_carry.len());
+        let switch_direct = if this.write_carry_pending_len() > 0 {
+            let room = MAX_WRITE_BATCH.saturating_sub(this.write_carry_pending_len());
             let take = buf.len().min(room);
             this.write_carry.extend_from_slice(&buf[..take]);
             accepted = take;
 
-            let prefix = complete_tls_records_len(&this.write_carry);
-            if prefix == this.write_carry.len() {
-                let data = std::mem::take(&mut this.write_carry);
+            let pending = this.write_carry_pending_len();
+            let prefix = complete_tls_records_len(this.write_carry_pending());
+            if prefix == pending {
+                let data = this.take_write_carry();
                 this.plan_and_queue(&data, true)?
             } else if prefix > 0 {
-                let tail = this.write_carry.split_off(prefix);
-                let data = std::mem::take(&mut this.write_carry);
+                let tail = this.write_carry.split_off(this.write_carry_offset + prefix);
+                let data = this.take_write_carry();
                 let switch = this.plan_and_queue(&data, true)?;
                 let tls_after = this.writer.is_tls() || this.writer.is_tls12_or_above();
                 if switch
@@ -721,10 +754,10 @@ where
                     this.plan_and_queue(&tail, false)?;
                     false
                 }
-            } else if carry_ok && is_partial_tls_record(&this.write_carry) {
+            } else if carry_ok && is_partial_tls_record(this.write_carry_pending()) {
                 false
             } else {
-                let data = std::mem::take(&mut this.write_carry);
+                let data = this.take_write_carry();
                 this.plan_and_queue(&data, false)?
             }
         } else {
@@ -734,17 +767,19 @@ where
             if prefix == take {
                 this.plan_and_queue(&buf[..take], true)?
             } else if prefix > 0 {
-                let tail = buf[prefix..take].to_vec();
+                let tail = &buf[prefix..take];
                 let switch = this.plan_and_queue(&buf[..prefix], true)?;
                 let tls_after = this.writer.is_tls() || this.writer.is_tls12_or_above();
                 if switch
                     || !this.writer.padding_enabled()
-                    || (tls_after && is_partial_tls_record(&tail))
+                    || (tls_after && is_partial_tls_record(tail))
                 {
-                    this.write_carry = tail;
+                    this.write_carry.clear();
+                    this.write_carry_offset = 0;
+                    this.write_carry.extend_from_slice(tail);
                     switch
                 } else {
-                    this.plan_and_queue(&tail, false)?;
+                    this.plan_and_queue(tail, false)?;
                     false
                 }
             } else if carry_ok && is_partial_tls_record(&buf[..take]) {
@@ -785,13 +820,13 @@ where
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.as_mut().get_mut();
-        if !this.write_carry.is_empty() {
+        if this.write_carry_pending_len() > 0 {
             if this.write_direct {
-                let data = std::mem::take(&mut this.write_carry);
+                let data = this.take_write_carry();
                 this.write_queue.extend_from_slice(&data);
             } else if !this.pending_direct_switch && this.writer.padding_enabled() {
                 // Still framing: finish the partial record as a Vision block.
-                let data = std::mem::take(&mut this.write_carry);
+                let data = this.take_write_carry();
                 if let Err(error) = this.plan_and_queue(&data, false) {
                     return Poll::Ready(Err(error));
                 }
@@ -806,7 +841,7 @@ where
         }
         if !this.writer.padding_enabled()
             && !this.pending_direct_switch
-            && !this.write_carry.is_empty()
+            && this.write_carry_pending_len() > 0
         {
             match this.poll_flush_raw_carry(cx) {
                 Poll::Ready(Ok(())) => {}
@@ -1038,6 +1073,50 @@ mod tests {
         assert_eq!(blocks[2].uuid, None);
         assert_eq!(blocks[2].command, Command::Continue);
         assert_eq!(blocks[2].content, tail);
+    }
+
+    #[test]
+    fn raw_carry_drains_through_a_cursor_without_reallocating() {
+        // A multi-KiB raw tail drained through a tiny write budget. Every
+        // partial write must advance `write_carry_offset` in place instead of
+        // shifting the remainder, and the drained buffer must keep its
+        // capacity for the next record split.
+        let mut vision = VisionStream::new(ShortInner::new(257), USER_ID, Vec::new(), rng(30));
+        let expected: Vec<u8> = (0..8 * 1024).map(|i| (i % 251) as u8).collect();
+        vision.write_carry.extend_from_slice(&expected);
+        let capacity = vision.write_carry.capacity();
+
+        let mut polls = 0usize;
+        let mut saw_partial = false;
+        loop {
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            match vision.poll_flush_raw_carry(&mut cx) {
+                Poll::Ready(Ok(())) => break,
+                Poll::Ready(Err(error)) => panic!("raw carry flush failed: {error}"),
+                Poll::Pending => {
+                    // A blocked inner write must leave the buffered tail in
+                    // place: no realloc, no memmove of the remainder.
+                    assert_eq!(
+                        vision.write_carry.capacity(),
+                        capacity,
+                        "raw carry reallocated while draining"
+                    );
+                    assert!(vision.write_carry_offset < vision.write_carry.len());
+                    saw_partial |= vision.write_carry_offset > 0;
+                }
+            }
+            polls += 1;
+            assert!(polls < 1024, "raw carry flush stuck");
+        }
+        assert!(saw_partial, "the test never observed a partial write");
+        assert_eq!(vision.inner.output, expected, "carry bytes must match");
+        assert_eq!(vision.write_carry_offset, 0);
+        assert!(vision.write_carry.is_empty());
+        assert_eq!(
+            vision.write_carry.capacity(),
+            capacity,
+            "the drained carry must reuse its capacity"
+        );
     }
 
     #[test]
@@ -1683,7 +1762,7 @@ mod tests {
                     assert!(!*handoff.borrow(), "published on a blocked write");
                     if vision.write_is_raw() {
                         assert!(
-                            !vision.write_carry.is_empty(),
+                            vision.write_carry_pending_len() > 0,
                             "watch stayed false only while write_carry remained pending"
                         );
                         saw_blocked_raw_tail = true;
@@ -1693,7 +1772,7 @@ mod tests {
                     assert_eq!(result.expect("Vision write"), first.len());
                     assert!(saw_blocked_raw_tail);
                     assert!(*handoff.borrow());
-                    assert!(vision.write_carry.is_empty());
+                    assert_eq!(vision.write_carry_pending_len(), 0);
                     assert!(vision.write_queue.is_empty());
                     vision.shutdown().await.expect("shutdown after handoff");
                     peer.read_to_end(&mut wire)
