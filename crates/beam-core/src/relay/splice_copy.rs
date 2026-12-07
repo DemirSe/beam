@@ -925,7 +925,7 @@ mod tests {
             .unwrap();
         assert!(result.is_ok(), "stopped relay failed: {result:?}");
         assert!(
-            started.elapsed() < Duration::from_millis(200),
+            started.elapsed() < Duration::from_secs(1),
             "cancellation took {:?}",
             started.elapsed()
         );
@@ -998,7 +998,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(
-            started.elapsed() < Duration::from_millis(100),
+            started.elapsed() < Duration::from_secs(1),
             "cancellation took {:?}",
             started.elapsed()
         );

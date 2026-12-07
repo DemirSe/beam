@@ -1130,7 +1130,18 @@ async fn resolver_churn_stays_bounded() {
         delta < 100,
         "resolver churn spawned {delta} extra tasks (peak {peak}, baseline {baseline})"
     );
-    finish(client, task).await;
+    // This test intentionally never drains server replies from `client`, so
+    // dropping `client` while a queued frame is flushing can surface
+    // `WriterClosed` on the server writer task.
+    drop(client);
+    let result = timeout(TEST_TIMEOUT, task)
+        .await
+        .expect("mux handler did not finish")
+        .expect("mux handler panicked");
+    assert!(
+        matches!(result, Ok(()) | Err(MuxError::WriterClosed)),
+        "mux handler failed: {result:?}"
+    );
 }
 
 async fn insert_test_session(state: &MuxState, id: u16) {

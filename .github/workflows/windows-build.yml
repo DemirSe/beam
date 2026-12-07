@@ -57,7 +57,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
-          components: rustfmt, clippy
+          components: clippy
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -81,9 +81,6 @@ jobs:
           $env:PATH = "$nasmDir;C:\ProgramData\chocolatey\bin;$env:PATH"
           nasm --version
           cmake --version
-
-      - name: Rust fmt
-        run: cargo fmt --all -- --check
 
       - name: Rust clippy (Windows MSVC)
         run: cargo clippy -p beam-sys -p beam-core -p beam-tun -p beam-client --all-targets -- -D warnings

@@ -182,8 +182,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("python3 bench/preprod.py", lab)
         self.assertIn("protocol_report.py", lab)
         # The capability gate, the tool cache and the install step all skip
-        # the stress suite, which needs neither.
-        self.assertEqual(lab.count("if: inputs.suite != 'stress'"), 3)
+        # the stress suite and preprod stress phase, which need neither.
+        self.assertEqual(lab.count("if: inputs.suite != 'stress' && matrix.phase != 'stress'"), 3)
         self.assertIn("name: Restore pinned lab tools", lab)
         self.assertIn("inputs.baseline_ref != '' && (inputs.suite != 'preprod' || matrix.phase == 'bench')", lab)
         self.assertIn("name: preprod-gate-${{ github.run_id }}-${{ matrix.phase }}", lab)

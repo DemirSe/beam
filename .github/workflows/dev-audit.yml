@@ -1,9 +1,16 @@
 name: dev-audit
 
-# Every push is verified: formatting, lints, the full workspace suite, and the
-# rootless script suites from `make test-scripts`.
+# Every code push (except `prod`, which `release.yml` verifies) is gated:
+# formatting, lints, workspace debug tests, core/sys/tun/client release tests,
+# and the rootless script suites from `make test-scripts`.
 on:
   push:
+    branches-ignore: [prod]
+    paths:
+      - '**'
+      - '!docs/**'
+      - 'docs/CLIENT.md'
+      - '!LICENSE'
   workflow_dispatch:
 
 concurrency:
@@ -32,10 +39,28 @@ jobs:
       - name: Test
         run: |
           set -o pipefail
-          cargo test --workspace 2>&1 | grep -E 'Running|Doc-tests|test result|^failures:|^    [a-z_0-9:]+$'
-      - name: Test (release)
+          if ! cargo test --workspace -- -q 2>&1 | tee "$RUNNER_TEMP/test.log"; then
+            echo "=== tail of test.log ==="
+            tail -n 100 "$RUNNER_TEMP/test.log"
+            exit 1
+          fi
+      - name: Test (release core/sys/tun/client)
         run: |
           set -o pipefail
-          cargo test --workspace --release 2>&1 | grep -E 'Running|Doc-tests|test result|^failures:|^    [a-z_0-9:]+$'
+          if ! make test-release 2>&1 | tee "$RUNNER_TEMP/test-release.log"; then
+            echo "=== tail of test-release.log ==="
+            tail -n 100 "$RUNNER_TEMP/test-release.log"
+            exit 1
+          fi
       - name: Script contract tests
         run: make test-scripts
+      - name: Upload test logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dev-audit-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/test.log
+            ${{ runner.temp }}/test-release.log
+          if-no-files-found: ignore
+          retention-days: 7

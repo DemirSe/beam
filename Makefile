@@ -5,13 +5,14 @@ CACHE_DIR ?= $(HOME)/.cache/beam
 # `CARGO_TEST_ARGS=""` for per-test verbose output.
 CARGO_TEST_ARGS ?= -- -q
 
-.PHONY: help doctor check fmt clippy test test-scripts build verify smoke acceptance fuzz-smoke stress soak bench-cache
+.PHONY: help doctor check fmt clippy test test-release test-scripts build verify smoke acceptance fuzz-smoke stress soak bench-cache
 
 help:
 	@printf '%s\n' \
 	  'make doctor      report required and optional local tools' \
 	  'make check       fmt + clippy + test' \
 	  'make verify      alias for check' \
+	  'make test-release release-mode tests for core, sys, tun, and client crates' \
 	  'make test-scripts rootless script suites: reports, deploy, release, client policy' \
 	  'make smoke       release build, config check, shell syntax' \
 	  'make acceptance  verify + smoke' \
@@ -56,6 +57,9 @@ clippy:
 test: test-scripts
 	cargo test --workspace $(CARGO_TEST_ARGS)
 
+test-release:
+	cargo test --release -p beam-core -p beam-sys -p beam-tun -p beam-client $(CARGO_TEST_ARGS)
+
 # Rootless script suites. The dev-audit and release workflows run this same
 # target, so the Makefile stays the one list of required checks.
 test-scripts:
@@ -65,8 +69,8 @@ test-scripts:
 	python3 tests/tun/test_protocol_report.py
 	python3 tests/preprod/test_preprod_gate.py
 	python3 tests/test_readme_gate.py
+	python3 tests/test_pinned_versions.py
 	python3 tests/deploy/test_deploy_contracts.py
-	python3 tests/deploy/test_restart_policy.py
 	python3 tests/deploy/test_liveness_check.py
 	python3 tests/release/test_release_artifact.py
 	bash tests/deploy/test_beam_install.sh

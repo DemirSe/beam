@@ -223,8 +223,9 @@ a reproducible build identity.
 
 **Tests.** `tests/stress/loopback.py` exercises SIGTERM, the drain deadline,
 exit status, and socket closure under a full pre-auth pool. No unit test covers
-this boundary. `tests/deploy/test_restart_policy.py` pins the backoff, its
-recovery bound, and the start limit that the backoff cannot fill. Those are
+this boundary. `tests/deploy/test_deploy_contracts.py` (`RestartPolicyTest`)
+pins the backoff, its recovery bound, and the start limit that the backoff
+cannot fill. Those are
 unit-file contracts; a frozen-process run of the liveness path is still
 missing.
 `tests/deploy/test_liveness_check.py` pins the restart decision: a cover fault

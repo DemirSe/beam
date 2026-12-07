@@ -26,6 +26,10 @@ on:
       - '.github/workflows/android-build.yml'
   workflow_dispatch:
 
+concurrency:
+  group: android-build-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   NDK_VERSION: 27.2.12479018
 
@@ -39,7 +43,6 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
-          components: rustfmt, clippy
           targets: aarch64-linux-android
 
       - uses: Swatinem/rust-cache@v2
@@ -49,15 +52,6 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-home-cache-cleanup: true
-
-      - name: Rust fmt
-        run: cargo fmt --all -- --check
-
-      - name: Rust clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Rust tests (beam-sys, beam-android)
-        run: cargo test -p beam-sys -p beam-android
 
       - uses: actions/setup-java@v4
         with:

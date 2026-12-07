@@ -149,14 +149,26 @@ jobs:
           }
           Write-Host 'Live secret is present; starting the live end-to-end run.'
 
-      - name: Download and verify sing-box 1.14.4 (Windows amd64)
+      - name: Download and verify pinned sing-box (Windows amd64)
         if: inputs.compare_singbox
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          # Pinned to the same sing-box version as interop.yml / lab-hosted.yml.
-          $version = '1.14.4'
-          $expectedZipSha256 = '99185d75d314a07dbba4a130c8ad986cbeb629a07927975636b341ca61f991df'
+          # Load pins from tests/stress/pinned_versions.env (shared with Linux workflows).
+          $pins = @{}
+          foreach ($raw in Get-Content 'tests/stress/pinned_versions.env') {
+            if (-not $raw -or $raw.StartsWith('#')) { continue }
+            if ($raw -cmatch '^([A-Z0-9_]+)="([^"]+)"$') {
+              $pins[$matches[1]] = $matches[2]
+            } else {
+              throw "Malformed line in tests/stress/pinned_versions.env: $raw"
+            }
+          }
+          $version = $pins['SING_BOX_VERSION']
+          $expectedZipSha256 = $pins['SING_BOX_WIN_SHA256']
+          if (-not $version -or -not $expectedZipSha256) {
+            throw 'Missing SING_BOX_VERSION or SING_BOX_WIN_SHA256 in tests/stress/pinned_versions.env'
+          }
           $sbZip = Join-Path $env:RUNNER_TEMP 'sing-box-windows-amd64.zip'
           $sbDir = Join-Path $env:RUNNER_TEMP 'sing-box-extracted'
           Invoke-WebRequest -Uri "https://github.com/SagerNet/sing-box/releases/download/v$version/sing-box-$version-windows-amd64.zip" -OutFile $sbZip
