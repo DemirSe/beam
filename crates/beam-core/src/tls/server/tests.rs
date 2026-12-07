@@ -1309,6 +1309,228 @@ async fn handoff_waits_for_the_completed_read_to_be_written() {
     );
 }
 
+/// Sink that records whether the relay shut it down.
+#[derive(Default)]
+struct SpyWriter {
+    written: Vec<u8>,
+    shutdowns: usize,
+}
+
+impl AsyncWrite for SpyWriter {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.written.extend_from_slice(buf);
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.shutdowns += 1;
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// Source that never produces another byte.
+struct StalledReader;
+
+impl AsyncRead for StalledReader {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Poll::Pending
+    }
+}
+
+/// Source that closes without sending anything.
+struct ClosedReader;
+
+impl AsyncRead for ClosedReader {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// Source that hands out one chunk and then stalls.
+struct ChunkReader {
+    chunk: &'static [u8],
+    sent: bool,
+}
+
+impl AsyncRead for ChunkReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.sent {
+            return Poll::Pending;
+        }
+        self.sent = true;
+        buf.put_slice(self.chunk);
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn a_published_handoff_skips_the_shutdown() {
+    let (_handoff, mut handoff_rx) = watch::channel(true);
+    let mut reader = StalledReader;
+    let mut writer = SpyWriter::default();
+
+    let (copied, raw_read) = timeout(
+        Duration::from_secs(5),
+        copy_direction_until_handoff(
+            &mut reader,
+            &mut writer,
+            Duration::from_secs(30),
+            &mut handoff_rx,
+            None,
+        ),
+    )
+    .await
+    .expect("an armed handoff must not wait for a read")
+    .expect("relay until handoff");
+
+    assert_eq!(copied, 0);
+    assert!(raw_read);
+    assert_eq!(
+        writer.shutdowns, 0,
+        "the caller keeps writing the socket after a raw handoff"
+    );
+}
+
+#[tokio::test]
+async fn a_handoff_published_while_a_read_blocks_skips_the_shutdown() {
+    let (handoff, mut handoff_rx) = watch::channel(false);
+    let mut reader = StalledReader;
+    let mut writer = SpyWriter::default();
+    let publisher = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = handoff.send(true);
+    });
+
+    let (copied, raw_read) = timeout(
+        Duration::from_secs(5),
+        copy_direction_until_handoff(
+            &mut reader,
+            &mut writer,
+            Duration::from_secs(30),
+            &mut handoff_rx,
+            None,
+        ),
+    )
+    .await
+    .expect("the handoff must wake the blocked read")
+    .expect("relay until handoff");
+
+    publisher.await.expect("publisher task");
+    assert_eq!(copied, 0);
+    assert!(raw_read);
+    assert_eq!(writer.shutdowns, 0);
+}
+
+#[tokio::test]
+async fn a_closed_reader_before_the_handoff_shuts_the_writer_down() {
+    let (_handoff, mut handoff_rx) = watch::channel(false);
+    let mut reader = ClosedReader;
+    let mut writer = SpyWriter::default();
+
+    let (copied, raw_read) = copy_direction_until_handoff(
+        &mut reader,
+        &mut writer,
+        Duration::from_millis(50),
+        &mut handoff_rx,
+        None,
+    )
+    .await
+    .expect("relay until handoff");
+
+    assert_eq!(copied, 0);
+    assert!(!raw_read, "a peer close is not a raw handoff");
+    assert_eq!(writer.shutdowns, 1, "the half-close must be forwarded");
+}
+
+#[tokio::test]
+async fn a_promoted_copy_hands_over_without_shutting_the_writer_down() {
+    let mut reader = ChunkReader {
+        chunk: b"data",
+        sent: false,
+    };
+    let mut writer = SpyWriter::default();
+
+    let (copied, promoted) = timeout(
+        Duration::from_secs(5),
+        copy_direction_bounded(
+            &mut reader,
+            &mut writer,
+            Duration::from_secs(30),
+            None,
+            Some(4),
+        ),
+    )
+    .await
+    .expect("promotion must not wait for a read")
+    .expect("bounded copy");
+
+    assert_eq!(copied, 4);
+    assert!(promoted);
+    assert_eq!(writer.written, b"data");
+    assert_eq!(
+        writer.shutdowns, 0,
+        "splice takes over the socket the writer still owns"
+    );
+}
+
+#[tokio::test]
+async fn a_stopped_relay_ends_the_copy_and_shuts_the_writer_down() {
+    let activity = RelayActivity::new();
+    activity.stop();
+    let mut reader = StalledReader;
+    let mut writer = SpyWriter::default();
+
+    let (copied, promoted) = timeout(
+        Duration::from_secs(5),
+        copy_direction_bounded(
+            &mut reader,
+            &mut writer,
+            Duration::from_secs(30),
+            Some(&activity),
+            None,
+        ),
+    )
+    .await
+    .expect("a stopped relay must not wait for a read")
+    .expect("bounded copy");
+
+    assert_eq!((copied, promoted), (0, false));
+    assert_eq!(writer.shutdowns, 1);
+}
+
+#[tokio::test]
+async fn the_plain_copy_shuts_the_writer_down_at_eof() {
+    let mut reader = ClosedReader;
+    let mut writer = SpyWriter::default();
+
+    let copied = copy_direction(&mut reader, &mut writer, Duration::from_millis(50), None)
+        .await
+        .expect("plain copy");
+
+    assert_eq!(copied, 0);
+    assert_eq!(writer.shutdowns, 1);
+}
+
 #[tokio::test]
 async fn cover_relays_with_async_copy() {
     let cover_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
