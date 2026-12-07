@@ -1279,6 +1279,24 @@ const MAX_REPLY_RECV_BATCH: usize = 16;
 /// while idle sessions start at `max_datagram_size + 1`.
 const MIN_REPLY_SLAB_RESERVE: usize = 32 * 1024;
 
+/// Backoff after a transient reply-receive error.
+///
+/// A failed read must not close an otherwise healthy session, but a repeated
+/// error must not spin either; the session stop signal still bounds the retry.
+const REPLY_RECV_RETRY_BACKOFF: Duration = Duration::from_millis(1);
+
+/// Receive failures that affect one read, not the session.
+///
+/// `recv_buf_from` can surface a signal interruption or a spurious readiness
+/// wakeup on a live socket. Those retry after a short backoff; every other
+/// error means the socket state is unknown and the session must fail.
+fn is_transient_reply_recv_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+    )
+}
+
 enum AdmitOutcome {
     Admitted,
     Dropped,
@@ -1469,6 +1487,27 @@ async fn reply_loop(
                 AdmitOutcome::Dropped => {}
                 AdmitOutcome::Stop => break 'outer,
             },
+            Err(error) if is_transient_reply_recv_error(&error) => {
+                // A signal interruption or a stale readiness event is not a
+                // dead socket: drop the partial read and retry after a short
+                // backoff. The stop signal still bounds the retry, so a broken
+                // session cannot spin here.
+                slab.clear();
+                tracing::debug!(
+                    session_id = session.id,
+                    %error,
+                    "transient XUDP reply receive error; retrying"
+                );
+                tokio::select! {
+                    _ = tokio::time::sleep(REPLY_RECV_RETRY_BACKOFF) => {}
+                    changed = stop.changed() => {
+                        if changed.is_err() || *stop.borrow() {
+                            break 'outer;
+                        }
+                    }
+                }
+                continue 'outer;
+            }
             Err(error) => {
                 slab.clear();
                 tracing::debug!(
@@ -1703,6 +1742,31 @@ mod tests {
         assert!(budget.try_reserve(60).is_none());
         drop(first);
         assert!(budget.try_reserve(60).is_some());
+    }
+
+    #[test]
+    fn transient_reply_receive_errors_are_retried() {
+        for kind in [
+            std::io::ErrorKind::WouldBlock,
+            std::io::ErrorKind::TimedOut,
+            std::io::ErrorKind::Interrupted,
+        ] {
+            assert!(
+                super::is_transient_reply_recv_error(&std::io::Error::from(kind)),
+                "{kind:?} must not close the session"
+            );
+        }
+        for kind in [
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::BrokenPipe,
+            std::io::ErrorKind::InvalidInput,
+            std::io::ErrorKind::PermissionDenied,
+        ] {
+            assert!(
+                !super::is_transient_reply_recv_error(&std::io::Error::from(kind)),
+                "{kind:?} must stay fatal"
+            );
+        }
     }
 
     #[tokio::test]
