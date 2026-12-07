@@ -325,7 +325,12 @@ impl RoutePolicy {
         {
             return RouteDecision::InterceptDns;
         }
-        if self.is_silently_dropped_destination(dst_ip) {
+        // `exclude_ips` was already checked above; only the bypass list and
+        // the private-destination policy can still drop here. `dst_ip` is
+        // already normalized, so this skips a second normalization and scan.
+        if (!self.bypass_cidrs.is_empty() && self.bypass_cidrs.contains(dst_ip))
+            || (self.drop_private_destinations && is_non_global_ip(dst_ip))
+        {
             return RouteDecision::Drop;
         }
         if self.reject_ipv6 && pkt.dst_ip.is_ipv6() {

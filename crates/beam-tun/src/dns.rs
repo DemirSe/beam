@@ -54,10 +54,11 @@ const MIN_CACHE_TTL_SECS: u32 = 5;
 const MAX_CACHE_TTL_SECS: u32 = 3600;
 const NEGATIVE_CACHE_TTL_SECS: u32 = 15;
 const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(4);
-const MAX_DOH_POOL_SIZE: usize = 4;
-const DOH_POOL_IDLE_TTL: Duration = Duration::from_secs(30);
-const MAX_TCP_DNS_POOL_SIZE: usize = 4;
-const TCP_DNS_POOL_IDLE_TTL: Duration = Duration::from_secs(30);
+/// Shared cap and idle TTL for the DoH and DNS-over-TCP keep-alive pools
+/// ([`KeepAlivePool`]): both carry at most 4 idle streams and expire entries
+/// passively after 30 s, so one constant pair keeps the budgets identical.
+const MAX_DNS_POOL_SIZE: usize = 4;
+const DNS_POOL_IDLE_TTL: Duration = Duration::from_secs(30);
 const MAX_LOCAL_UDP_POOL_SIZE: usize = 4;
 const LOCAL_UDP_POOL_IDLE_TTL: Duration = Duration::from_secs(30);
 /// Stale replies discarded while waiting for the reply to the current query.
@@ -901,12 +902,6 @@ pub fn clamped_local_query(query: &[u8]) -> Cow<'_, [u8]> {
     Cow::Owned(clamped)
 }
 
-/// Returns `true` if `query_wire` carries an RFC 6891 EDNS0 `OPT` (type 41)
-/// pseudo-RR in its Additional section, within `max_len` bytes.
-fn query_has_edns0_opt_bounded(query_wire: &[u8], max_len: usize) -> bool {
-    query_edns0_bounded(query_wire, max_len).is_some()
-}
-
 /// Computes the safe UDP DNS reply size limit for `query_wire`, respecting the
 /// client's EDNS0 UDP payload size (or classic 512 bytes when EDNS0 is absent)
 /// while never exceeding [`MAX_UDP_DNS_RESPONSE_BYTES`] for MTU safety.
@@ -944,7 +939,7 @@ fn build_synthetic_dns_response(
     truncated: bool,
     max_len: usize,
 ) -> Option<Vec<u8>> {
-    let has_opt = query_has_edns0_opt_bounded(query_wire, max_len);
+    let has_opt = query_edns0_bounded(query_wire, max_len).is_some();
     let mut resp = Vec::with_capacity(question_end + if has_opt { EDNS0_OPT_RR.len() } else { 0 });
     resp.extend_from_slice(&query_wire[..2]); // tx_id
     let rd = query_wire[2] & 0x01;
@@ -1203,12 +1198,13 @@ fn log_pool_poisoned(what: &str) {
     }
 }
 
-struct PooledDohConn<S> {
+struct PooledConn<S> {
     stream: S,
     last_used: Instant,
 }
 
-/// Passive, bounded HTTP/1.1 keep-alive pool for DoH connections.
+/// Passive, bounded keep-alive pool shared by DoH (HTTP/1.1) and RFC 1035
+/// DNS-over-TCP connections.
 ///
 /// Uses zero background timers or reaper tasks so idle battery consumption is
 /// strictly zero; stale entries are discarded passively on borrow or cleared
@@ -1216,40 +1212,40 @@ struct PooledDohConn<S> {
 /// connections dialed before a network transition from being returned to the
 /// pool after `clear()`.
 ///
-/// Concurrency is bounded by `slots` (`MAX_DOH_POOL_SIZE` permits): each
+/// Concurrency is bounded by `slots` (`MAX_DNS_POOL_SIZE` permits): each
 /// query holds one slot across `take -> (dial if empty) -> request I/O ->
-/// put`, so a cold burst performs at most `MAX_DOH_POOL_SIZE` concurrent
+/// put`, so a cold burst performs at most `MAX_DNS_POOL_SIZE` concurrent
 /// REALITY handshakes, up to that many queries run I/O in parallel, and a
 /// waiter that acquires a freed slot immediately reuses the warm connection
 /// the previous holder `put()` before releasing its permit.
-struct DohPool<S = DohTlsStream> {
-    state: Mutex<DohPoolState<S>>,
+struct KeepAlivePool<S = DohTlsStream> {
+    state: Mutex<KeepAlivePoolState<S>>,
     slots: Semaphore,
+    pool_name: &'static str,
 }
 
-struct DohPoolState<S> {
-    idle: Vec<PooledDohConn<S>>,
+struct KeepAlivePoolState<S> {
+    idle: Vec<PooledConn<S>>,
     generation: u64,
 }
 
-impl<S> Default for DohPool<S> {
-    fn default() -> Self {
+impl<S> KeepAlivePool<S> {
+    fn new(pool_name: &'static str) -> Self {
         Self {
-            state: Mutex::new(DohPoolState {
+            state: Mutex::new(KeepAlivePoolState {
                 idle: Vec::new(),
                 generation: 0,
             }),
-            slots: Semaphore::new(MAX_DOH_POOL_SIZE),
+            slots: Semaphore::new(MAX_DNS_POOL_SIZE),
+            pool_name,
         }
     }
-}
 
-impl<S> DohPool<S> {
     fn generation(&self) -> u64 {
         match self.state.lock() {
             Ok(state) => state.generation,
             Err(_) => {
-                log_pool_poisoned("doh_pool");
+                log_pool_poisoned(self.pool_name);
                 0
             }
         }
@@ -1257,12 +1253,12 @@ impl<S> DohPool<S> {
 
     fn take(&self, now: Instant) -> (Option<S>, u64) {
         let Ok(mut state) = self.state.lock() else {
-            log_pool_poisoned("doh_pool");
+            log_pool_poisoned(self.pool_name);
             return (None, 0);
         };
         let generation = state.generation;
         while let Some(entry) = state.idle.pop() {
-            if now.saturating_duration_since(entry.last_used) < DOH_POOL_IDLE_TTL {
+            if now.saturating_duration_since(entry.last_used) < DNS_POOL_IDLE_TTL {
                 return (Some(entry.stream), generation);
             }
         }
@@ -1271,7 +1267,7 @@ impl<S> DohPool<S> {
 
     fn put(&self, stream: S, expected_generation: u64, now: Instant) {
         let Ok(mut state) = self.state.lock() else {
-            log_pool_poisoned("doh_pool");
+            log_pool_poisoned(self.pool_name);
             return;
         };
         if state.generation != expected_generation {
@@ -1279,9 +1275,9 @@ impl<S> DohPool<S> {
         }
         state
             .idle
-            .retain(|entry| now.saturating_duration_since(entry.last_used) < DOH_POOL_IDLE_TTL);
-        if state.idle.len() < MAX_DOH_POOL_SIZE {
-            state.idle.push(PooledDohConn {
+            .retain(|entry| now.saturating_duration_since(entry.last_used) < DNS_POOL_IDLE_TTL);
+        if state.idle.len() < MAX_DNS_POOL_SIZE {
+            state.idle.push(PooledConn {
                 stream,
                 last_used: now,
             });
@@ -1294,103 +1290,7 @@ impl<S> DohPool<S> {
                 state.generation = state.generation.wrapping_add(1);
                 state.idle.clear();
             }
-            Err(_) => log_pool_poisoned("doh_pool"),
-        }
-    }
-}
-
-trait TcpDnsIo: AsyncRead + AsyncWrite + Send + Unpin {}
-impl<T: AsyncRead + AsyncWrite + Send + Unpin> TcpDnsIo for T {}
-
-type TcpDnsStream = Box<dyn TcpDnsIo>;
-
-struct PooledTcpDnsConn<S> {
-    stream: S,
-    last_used: Instant,
-}
-
-/// Passive, bounded keep-alive pool for RFC 1035 DNS-over-TCP connections.
-///
-/// Mirrors [`DohPool`]: zero background timers; expired entries are discarded
-/// passively on borrow/return or cleared immediately on network transitions.
-/// Concurrency is bounded by `slots` (`MAX_TCP_DNS_POOL_SIZE` permits) held
-/// across `take -> (dial if empty) -> request I/O -> put`, so a cold burst
-/// performs at most pool-capacity concurrent REALITY handshakes, queries run
-/// I/O in parallel, and waiters reuse warm connections `put()` before the
-/// permit is released.
-struct TcpDnsPool<S = TcpDnsStream> {
-    state: Mutex<TcpDnsPoolState<S>>,
-    slots: Semaphore,
-}
-
-struct TcpDnsPoolState<S> {
-    idle: Vec<PooledTcpDnsConn<S>>,
-    generation: u64,
-}
-
-impl<S> Default for TcpDnsPool<S> {
-    fn default() -> Self {
-        Self {
-            state: Mutex::new(TcpDnsPoolState {
-                idle: Vec::new(),
-                generation: 0,
-            }),
-            slots: Semaphore::new(MAX_TCP_DNS_POOL_SIZE),
-        }
-    }
-}
-
-impl<S> TcpDnsPool<S> {
-    fn generation(&self) -> u64 {
-        match self.state.lock() {
-            Ok(state) => state.generation,
-            Err(_) => {
-                log_pool_poisoned("tcp_dns_pool");
-                0
-            }
-        }
-    }
-
-    fn take(&self, now: Instant) -> (Option<S>, u64) {
-        let Ok(mut state) = self.state.lock() else {
-            log_pool_poisoned("tcp_dns_pool");
-            return (None, 0);
-        };
-        let generation = state.generation;
-        while let Some(entry) = state.idle.pop() {
-            if now.saturating_duration_since(entry.last_used) < TCP_DNS_POOL_IDLE_TTL {
-                return (Some(entry.stream), generation);
-            }
-        }
-        (None, generation)
-    }
-
-    fn put(&self, stream: S, expected_gen: u64, now: Instant) {
-        let Ok(mut state) = self.state.lock() else {
-            log_pool_poisoned("tcp_dns_pool");
-            return;
-        };
-        if state.generation != expected_gen {
-            return;
-        }
-        state
-            .idle
-            .retain(|entry| now.saturating_duration_since(entry.last_used) < TCP_DNS_POOL_IDLE_TTL);
-        if state.idle.len() < MAX_TCP_DNS_POOL_SIZE {
-            state.idle.push(PooledTcpDnsConn {
-                stream,
-                last_used: now,
-            });
-        }
-    }
-
-    fn clear(&self) {
-        match self.state.lock() {
-            Ok(mut state) => {
-                state.generation = state.generation.wrapping_add(1);
-                state.idle.clear();
-            }
-            Err(_) => log_pool_poisoned("tcp_dns_pool"),
+            Err(_) => log_pool_poisoned(self.pool_name),
         }
     }
 
@@ -1399,6 +1299,11 @@ impl<S> TcpDnsPool<S> {
         self.state.lock().map(|s| s.idle.len()).unwrap_or(0)
     }
 }
+
+trait TcpDnsIo: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> TcpDnsIo for T {}
+
+type TcpDnsStream = Box<dyn TcpDnsIo>;
 
 trait MuxHealth {
     fn is_open(&self) -> bool;
@@ -1713,8 +1618,8 @@ pub struct DnsInterceptor {
     doh_prefix: Option<DohPrefix>,
     local_upstream: Arc<Mutex<Option<SocketAddr>>>,
     tls_config: Arc<ClientConfig>,
-    doh_pool: Arc<DohPool>,
-    tcp_pool: Arc<TcpDnsPool>,
+    doh_pool: Arc<KeepAlivePool<DohTlsStream>>,
+    tcp_pool: Arc<KeepAlivePool<TcpDnsStream>>,
     udp_mux_pool: Arc<UdpDnsMuxPool>,
     cache: Arc<Mutex<DnsCache>>,
     in_flight: Arc<Mutex<InFlightMap>>,
@@ -1811,8 +1716,8 @@ impl DnsInterceptor {
             doh_prefix,
             local_upstream,
             tls_config,
-            doh_pool: Arc::new(DohPool::default()),
-            tcp_pool: Arc::new(TcpDnsPool::default()),
+            doh_pool: Arc::new(KeepAlivePool::new("doh_pool")),
+            tcp_pool: Arc::new(KeepAlivePool::new("tcp_dns_pool")),
             udp_mux_pool: Arc::new(UdpDnsMuxPool::new()),
             cache,
             in_flight: Arc::new(Mutex::new(HashMap::new())),
@@ -2717,8 +2622,8 @@ async fn resolve_tunneled(
     client_cfg: &BeamClientConfig,
     upstream: &DnsUpstream,
     tls_cfg: &Arc<ClientConfig>,
-    doh_pool: &Arc<DohPool>,
-    tcp_pool: &Arc<TcpDnsPool>,
+    doh_pool: &Arc<KeepAlivePool<DohTlsStream>>,
+    tcp_pool: &Arc<KeepAlivePool<TcpDnsStream>>,
     udp_mux_pool: &Arc<UdpDnsMuxPool>,
     counters: &DnsCounters,
     query: &[u8],
@@ -2820,13 +2725,13 @@ fn tcp_dns_dest(addr: SocketAddr) -> NetLocation {
 
 async fn resolve_tcp_over_beam(
     client_cfg: &BeamClientConfig,
-    tcp_pool: &Arc<TcpDnsPool>,
+    tcp_pool: &Arc<KeepAlivePool<TcpDnsStream>>,
     addr: SocketAddr,
     counters: &DnsCounters,
     query: &[u8],
 ) -> io::Result<Vec<u8>> {
     // Bounded slot held across `take -> (dial if empty) -> request I/O ->
-    // put`: at most `MAX_TCP_DNS_POOL_SIZE` concurrent REALITY handshakes,
+    // put`: at most `MAX_DNS_POOL_SIZE` concurrent REALITY handshakes,
     // up to that many queries run I/O in parallel, and `put()` happens
     // before the permit is released so waiters reuse warm connections.
     let _slot = tcp_pool
@@ -3084,7 +2989,7 @@ async fn dial_doh_stream(
 async fn resolve_doh_over_beam(
     client_cfg: &BeamClientConfig,
     tls_cfg: &Arc<ClientConfig>,
-    doh_pool: &Arc<DohPool>,
+    doh_pool: &Arc<KeepAlivePool<DohTlsStream>>,
     host: &str,
     port: u16,
     path: &str,
@@ -3104,7 +3009,7 @@ async fn resolve_doh_over_beam(
     };
 
     // Bounded slot held across `take -> (dial if empty) -> request I/O ->
-    // put`: at most `MAX_DOH_POOL_SIZE` concurrent REALITY+TLS handshakes,
+    // put`: at most `MAX_DNS_POOL_SIZE` concurrent REALITY+TLS handshakes,
     // up to that many queries run I/O in parallel, and `put()` happens
     // before the permit is released so waiters reuse warm connections.
     let _slot = doh_pool

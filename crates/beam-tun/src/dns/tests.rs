@@ -1878,7 +1878,7 @@ fn empty_noerror_response_for_aaaa_in_ipv4_only_mode() {
     let mut q_edns = build_query(0x1234, "example.com", 28);
     q_edns[11] = 1; // ARCOUNT=1
     q_edns.extend_from_slice(&EDNS0_OPT_RR);
-    assert!(query_has_edns0_opt_bounded(&q_edns, MAX_DNS_QUERY_BYTES));
+    assert!(query_edns0_bounded(&q_edns, MAX_DNS_QUERY_BYTES).is_some());
 
     let resp_edns = build_empty_noerror_response(&q_edns).expect("noerror edns0");
     assert_eq!(u16::from_be_bytes([resp_edns[10], resp_edns[11]]), 1);
@@ -1893,7 +1893,7 @@ fn empty_noerror_response_for_aaaa_in_ipv4_only_mode() {
     let mut q_trunc = build_query(0x5678, "example.com", 28);
     q_trunc[11] = 1;
     q_trunc.extend_from_slice(&[0x00, 0x00, 0x29]); // truncated OPT
-    assert!(!query_has_edns0_opt_bounded(&q_trunc, MAX_DNS_QUERY_BYTES));
+    assert!(query_edns0_bounded(&q_trunc, MAX_DNS_QUERY_BYTES).is_none());
 }
 
 #[tokio::test]
@@ -1940,7 +1940,7 @@ async fn doh_keepalive_reuses_single_stream_for_sequential_queries() {
 #[tokio::test]
 async fn tcp_dns_pool_reuses_expires_bounds_and_clears() {
     let t0 = Instant::now();
-    let pool: TcpDnsPool<u32> = TcpDnsPool::default();
+    let pool: KeepAlivePool<u32> = KeepAlivePool::new("tcp_dns_pool");
 
     // LIFO reuse within idle TTL.
     let (_, g0) = pool.take(t0);
@@ -1953,13 +1953,13 @@ async fn tcp_dns_pool_reuses_expires_bounds_and_clears() {
 
     // Idle expiry discards stale streams passively.
     pool.put(10, g0, t0);
-    assert_eq!(pool.take(t0 + TCP_DNS_POOL_IDLE_TTL).0, None);
+    assert_eq!(pool.take(t0 + DNS_POOL_IDLE_TTL).0, None);
 
-    // Bounded to MAX_TCP_DNS_POOL_SIZE.
-    for i in 0..(MAX_TCP_DNS_POOL_SIZE as u32 + 3) {
+    // Bounded to MAX_DNS_POOL_SIZE.
+    for i in 0..(MAX_DNS_POOL_SIZE as u32 + 3) {
         pool.put(i, g0, t0);
     }
-    assert_eq!(pool.len(), MAX_TCP_DNS_POOL_SIZE);
+    assert_eq!(pool.len(), MAX_DNS_POOL_SIZE);
 
     // Clear empties the pool and rejects stale-generation puts.
     pool.clear();
@@ -2387,7 +2387,7 @@ async fn doh_rejects_invalid_or_missing_content_type() {
 
 #[test]
 fn doh_pool_generation_rejects_stale_put_after_clear() {
-    let pool: DohPool<u32> = DohPool::default();
+    let pool: KeepAlivePool<u32> = KeepAlivePool::new("doh_pool");
     let now = Instant::now();
     let gen0 = pool.generation();
     pool.put(1, gen0, now);
@@ -3544,7 +3544,7 @@ async fn mixed_edns0_and_classic_udp_queries_do_not_cross_contaminate_tc() {
             pending.push((buf[..len].to_vec(), peer));
         }
         for (req, peer) in pending {
-            let has_opt = query_has_edns0_opt_bounded(&req, MAX_DNS_QUERY_BYTES);
+            let has_opt = query_edns0_bounded(&req, MAX_DNS_QUERY_BYTES).is_some();
             let resp = if has_opt {
                 let tx_id = u16::from_be_bytes([req[0], req[1]]);
                 let base = build_query(tx_id, "mixed-edns.lan", 1);
