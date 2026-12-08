@@ -33,10 +33,20 @@ impl AndroidTun {
     /// `WouldBlock`. A burst therefore costs no readiness registration per
     /// packet; only a full queue parks the task.
     async fn write_packet_wait(&self, packet: &[u8]) -> io::Result<()> {
+        // Bounded `Interrupted` retries: a signal flood must surface an
+        // error instead of spinning on this packet forever.
+        const MAX_INTERRUPTED_WRITES: u32 = 16;
+        let mut interrupted = 0u32;
         loop {
             match self.inner.get_ref().write_packet(packet) {
                 Ok(_) => return Ok(()),
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                    interrupted += 1;
+                    if interrupted > MAX_INTERRUPTED_WRITES {
+                        return Err(err);
+                    }
+                    continue;
+                }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
                 Err(err) => return Err(err),
             }
@@ -48,6 +58,12 @@ impl AndroidTun {
                         if err.kind() == io::ErrorKind::Interrupted
                             || err.kind() == io::ErrorKind::WouldBlock =>
                     {
+                        if err.kind() == io::ErrorKind::Interrupted {
+                            interrupted += 1;
+                            if interrupted > MAX_INTERRUPTED_WRITES {
+                                return Err(err);
+                            }
+                        }
                         break;
                     }
                     Ok(Err(err)) => return Err(err),

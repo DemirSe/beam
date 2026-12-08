@@ -289,17 +289,26 @@ impl TlsStream {
     /// tickets and sends nothing before receiving a VLESS request. A
     /// `WouldBlock` result leaves the socket untouched, so the caller reuses
     /// the parked stream; any other outcome retires it for a fresh dial.
-    /// A transient `Interrupted` (`EINTR`) is retried instead of treated as
-    /// peer-gone.
+    /// A transient `Interrupted` (`EINTR`) is retried a bounded number of
+    /// times instead of treated as peer-gone; exhausting the bound reports
+    /// not-gone (conservative reuse) rather than spinning under a signal
+    /// flood while the caller holds the pool lock.
     pub fn is_peer_gone_at_rest(&self) -> bool {
         if self.closed {
             return true;
         }
+        const MAX_INTERRUPTED_PROBES: u32 = 16;
         let mut probe = [0u8; 1];
+        let mut interrupted = 0u32;
         loop {
             match self.socket.try_read(&mut probe) {
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => return false,
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                    interrupted += 1;
+                    if interrupted > MAX_INTERRUPTED_PROBES {
+                        return false;
+                    }
+                }
                 _ => return true,
             }
         }

@@ -1,7 +1,9 @@
 # Implicit state machines — audit and hardening plan
 
 > **Historical evidence.** This audit records the 2026-11-11 state-machine
-> review. All confirmed defects below are fixed in-tree. Bare line ranges refer to the
+> review. All confirmed defects below are fixed in-tree; the test and
+> observability gaps that remain open are listed in
+> [STRESS-FINDINGS.md](STRESS-FINDINGS.md). Bare line ranges refer to the
 > tree at the audit date; use the symbol or section name to find it today.
 
 Read-only audit, 2026-11-11. No production code was changed by this audit; this
@@ -1114,7 +1116,9 @@ D8 sub-items, all verified, with the status of each fix:
 1. **Careful, not proven.** Single-owner tasks, RAII permits, first-claim
    atomics, generation checks, and targeted race tests keep most implicit states
    consistent. The lifecycle bounds this audit found broken (D1–D4) are fixed
-   and pinned by the tests in the register. The remaining risk is future change.
+   and pinned by the tests in the register. The remaining risk is future change
+   and the untested paths noted under the test and observability gaps in
+   [STRESS-FINDINGS.md](STRESS-FINDINGS.md).
 2. **State is duplicated across sources of truth.** XUDP session = table
    membership + `closed` + `failed` + `stop` + permit; Vision Direct = four
    booleans + three watches + five buffers; admission = permit ownership. This

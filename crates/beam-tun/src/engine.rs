@@ -2062,7 +2062,7 @@ impl WarmBurstGate {
             .is_ok()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
     fn spawned_warm_count(&self) -> u64 {
         self.spawned_warms.load(Ordering::Relaxed)
     }
