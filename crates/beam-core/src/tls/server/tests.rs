@@ -3222,6 +3222,27 @@ async fn small_exchanges_keep_the_small_relay_buffer() {
 }
 
 #[tokio::test]
+async fn segment_paced_bulk_directions_grow_to_a_full_record_buffer() {
+    // Reads capped far below the starting buffer: no single read ever fills
+    // it, but the cumulative relayed bytes pass one full record, so the
+    // direction must still grow (the pre-fix rule pinned it at 4 KiB).
+    let mut reader = BufferSizingReader {
+        remaining: 4 * RELAY_BUFFER_LEN,
+        chunk: 512,
+        peak: 0,
+    };
+    let mut writer = tokio::io::sink();
+    let copied = copy_direction(&mut reader, &mut writer, Duration::from_secs(5), None)
+        .await
+        .expect("segment-paced bulk relay must finish cleanly");
+    assert_eq!(copied, (4 * RELAY_BUFFER_LEN) as u64);
+    assert_eq!(
+        reader.peak, 16_645,
+        "a segment-paced bulk direction must grow to one TLS record"
+    );
+}
+
+#[tokio::test]
 async fn bulk_directions_grow_to_a_full_record_buffer() {
     let mut reader = BufferSizingReader {
         remaining: 4 * RELAY_BUFFER_LEN,
