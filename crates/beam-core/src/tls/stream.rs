@@ -280,6 +280,24 @@ pub struct TlsStream {
 }
 
 impl TlsStream {
+    /// Returns `true` when the underlying TCP socket is already readable or
+    /// errored before any VLESS request has been sent on a parked stream.
+    ///
+    /// Because the server disables TLS 1.3 session tickets and sends no bytes
+    /// before receiving a VLESS request, any readiness on a parked stream means
+    /// the peer closed (FIN/RST) or sent an alert (`close_notify`). A `WouldBlock`
+    /// result leaves the socket untouched; any other result causes the caller
+    /// to drop the parked stream and dial fresh.
+    pub fn is_peer_gone_at_rest(&self) -> bool {
+        if self.closed {
+            return true;
+        }
+        !matches!(
+            self.socket.try_read(&mut [0u8; 1]),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock
+        )
+    }
+
     /// Drives a server handshake, seeding rustls with an already-read
     /// ClientHello record.
     ///

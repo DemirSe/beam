@@ -1804,8 +1804,9 @@ fn spawn_dns_tcp_stream(
 }
 
 /// Pre-warmed REALITY TLS pool size: 0 when disabled, 2 on mobile profiles
-/// (`<= 128` flows), and 3 on desktop profiles. Zero sockets are held at rest;
-/// warming only runs on demand after a real TCP dial succeeds.
+/// (`<= 128` flows), and 3 on desktop profiles. Warming only runs on demand
+/// after a real TCP dial succeeds; at most `max_idle` sockets may rest parked
+/// until next use, network reset, or shutdown.
 fn reality_pool_size(max_tcp_connections: usize) -> usize {
     if max_tcp_connections == 0 {
         0
@@ -1823,6 +1824,7 @@ fn maybe_spawn_reality_warm(
     client_config: Arc<BeamClientConfig>,
     dial_gate: Arc<DialGate>,
     reality_pool: Arc<RealityPool>,
+    activity: Option<Arc<TunnelActivity>>,
     mut network_reset: Option<watch::Receiver<u64>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -1838,6 +1840,7 @@ fn maybe_spawn_reality_warm(
         let Some(guard) = reality_pool.try_claim_warm() else {
             return;
         };
+        let warm_start = Instant::now();
         tokio::select! {
             biased;
             () = wait_shutdown(&mut shutdown) => {}
@@ -1849,6 +1852,11 @@ fn maybe_spawn_reality_warm(
             } => {}
             res = dial_reality_tls(&client_config) => {
                 if let Ok(tls) = res {
+                    if let Some(tracker) = activity.as_ref() {
+                        let rtt_ms = u64::try_from(warm_start.elapsed().as_millis())
+                            .unwrap_or(u64::MAX);
+                        tracker.record_dial_success(rtt_ms);
+                    }
                     guard.finish(tls);
                 }
             }
@@ -1964,6 +1972,7 @@ fn spawn_tcp_relay(
                             Arc::clone(&client_config),
                             Arc::clone(&dial_gate),
                             Arc::clone(&reality_pool),
+                            activity.clone(),
                             network_reset.clone(),
                             shutdown.clone(),
                         );

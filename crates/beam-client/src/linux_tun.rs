@@ -135,7 +135,12 @@ impl AsyncLinuxTun {
                 let mut guard = self.inner.writable().await?;
                 match guard.try_io(|inner| inner.get_ref().write_packet(packet)) {
                     Ok(Ok(_)) => return Ok(()),
-                    Ok(Err(err)) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Ok(Err(err))
+                        if err.kind() == io::ErrorKind::Interrupted
+                            || err.kind() == io::ErrorKind::WouldBlock =>
+                    {
+                        break;
+                    }
                     Ok(Err(err)) => return Err(err),
                     Err(_would_block) => continue,
                 }

@@ -6,12 +6,14 @@
 //! latency ~2x while preserving the cover SNI and Vision Direct zero-copy
 //! `splice` path, because the pooled stream is byte-identical to a fresh dial.
 //!
-//! Zero idle cost by construction: there are no timers, no background tasks,
+//! Zero idle wakeups by construction: there are no timers, no background tasks,
 //! and no refill loop. A pooled stream is only created when activity explicitly
-//! claims a [`WarmGuard`], and 0 sockets are held at rest after [`RealityPool::take`]
-//! or [`RealityPool::invalidate`]. Entries expire by `ttl` (default 6 s, safely
-//! below the server's 10 s VLESS header deadline) and are dropped on next
-//! access, never refreshed.
+//! claims a [`WarmGuard`], and at most `max_idle` sockets may rest parked until
+//! next use, [`RealityPool::invalidate`], or shutdown. Entries expire by `ttl`
+//! (default 3 s, below `beam generate`'s 5 s server `handshake_timeout_ms`),
+//! are pruned under lock on every pool access, and are also probed with
+//! [`TlsStream::is_peer_gone_at_rest`] before reuse so a server-side FIN or RST
+//! triggers a transparent fresh dial instead of a broken write.
 
 use std::collections::VecDeque;
 use std::sync::{
@@ -24,16 +26,18 @@ use rand::SeedableRng;
 use rand::rngs::SmallRng;
 
 use super::{
-    BeamClientConfig, BeamTcpStream, ClientError, dial_tcp, open_vless_on_tls, vision_seed,
+    BeamClientConfig, BeamTcpStream, ClientError, dial_tcp, open_vless_on_tls_at, vision_seed,
 };
 use crate::address::NetLocation;
 use crate::tls::stream::TlsStream;
 use crate::vision::VisionStream;
 use crate::vless::{Addons, Command};
 
-/// Default pooled-stream time to live: 6 s, safely below the server's 10 s
-/// VLESS header deadline so a pooled stream never races the server timeout.
-pub const DEFAULT_POOL_TTL: Duration = Duration::from_secs(6);
+/// Default pooled-stream time to live: 3 s, below `beam generate`'s 5 s server
+/// `handshake_timeout_ms` even with typical RTT. Combined with
+/// [`TlsStream::is_peer_gone_at_rest`], even shorter server timeouts fall back
+/// cleanly on FIN/RST.
+pub const DEFAULT_POOL_TTL: Duration = Duration::from_secs(3);
 
 /// Default cap on concurrent in-flight warms.
 pub const DEFAULT_MAX_IN_FLIGHT_WARMS: usize = 2;
@@ -59,6 +63,11 @@ pub struct RealityPool {
     entries: Mutex<VecDeque<PooledTls>>,
 }
 
+fn prune_expired(entries: &mut VecDeque<PooledTls>, generation: u64, ttl: Duration) -> usize {
+    entries.retain(|p| p.generation == generation && p.created_at.elapsed() < ttl);
+    entries.len()
+}
+
 impl RealityPool {
     /// Creates a pool holding at most `max_idle` streams, each living at most
     /// `ttl`. `max_idle == 0` disables pooling entirely. The in-flight warm
@@ -74,9 +83,10 @@ impl RealityPool {
         }
     }
 
-    /// Pops the freshest (LIFO) non-expired entry of the current generation.
-    /// Expired or stale-generation entries are dropped immediately. Returns
-    /// `None` when the pool is empty, so the caller dials fresh.
+    /// Pops the freshest (LIFO) live, non-expired entry of the current
+    /// generation. Expired, stale-generation, or peer-closed (FIN/RST) entries
+    /// are dropped immediately. Returns `None` when no healthy stream is
+    /// parked, so the caller dials fresh.
     pub fn take(&self) -> Option<TlsStream> {
         let mut entries = self.entries.lock().ok()?;
         let generation = self.generation.load(Ordering::Acquire);
@@ -87,13 +97,16 @@ impl RealityPool {
             if pooled.created_at.elapsed() >= self.ttl {
                 continue;
             }
+            if pooled.stream.is_peer_gone_at_rest() {
+                continue;
+            }
             return Some(pooled.stream);
         }
         None
     }
 
     /// Claims permission to warm one stream: succeeds only when pooling is
-    /// enabled, `idle + in-flight < max_idle`, and
+    /// enabled, `live_idle + in-flight < max_idle`, and
     /// `in-flight < max_in_flight_warms`. The caller dials with
     /// [`dial_reality_tls`] and inserts the result via
     /// [`WarmGuard::finish`]; dropping the guard without finishing (warm
@@ -102,49 +115,46 @@ impl RealityPool {
         if self.max_idle == 0 {
             return None;
         }
+        // Reserve an in-flight slot first so concurrent callers cannot both
+        // observe the same idle count and over-admit.
+        let new_in_flight = self
+            .in_flight_warms
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < self.max_in_flight_warms).then_some(current + 1)
+            })
+            .ok()?
+            + 1;
+        let Ok(mut entries) = self.entries.lock() else {
+            self.in_flight_warms.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        };
         let generation = self.generation.load(Ordering::Acquire);
-        let mut in_flight = self.in_flight_warms.load(Ordering::Acquire);
-        loop {
-            if in_flight >= self.max_in_flight_warms {
-                return None;
-            }
-            let idle = self
-                .entries
-                .lock()
-                .map(|entries| entries.len())
-                .unwrap_or(usize::MAX);
-            if idle.saturating_add(in_flight) >= self.max_idle {
-                return None;
-            }
-            match self.in_flight_warms.compare_exchange_weak(
-                in_flight,
-                in_flight + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    return Some(WarmGuard {
-                        pool: self,
-                        generation,
-                    });
-                }
-                Err(actual) => in_flight = actual,
-            }
+        let live_idle = prune_expired(&mut entries, generation, self.ttl);
+        if live_idle.saturating_add(new_in_flight) > self.max_idle {
+            drop(entries);
+            self.in_flight_warms.fetch_sub(1, Ordering::AcqRel);
+            return None;
         }
+        Some(WarmGuard {
+            pool: self,
+            generation,
+        })
     }
 
     /// Drops every idle entry and rejects `finish` calls from guards claimed
     /// before this call. Use on network reset or shutdown.
     pub fn invalidate(&self) {
-        self.generation.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut entries) = self.entries.lock() {
+            self.generation.fetch_add(1, Ordering::AcqRel);
             entries.clear();
+        } else {
+            self.generation.fetch_add(1, Ordering::AcqRel);
         }
     }
 
     /// Cheap check whether claiming a warm slot is currently possible, so
     /// callers can skip spawning a background task when the pool is full or
-    /// disabled.
+    /// disabled. Prunes expired entries so stale corpses never block warming.
     pub fn can_warm(&self) -> bool {
         if self.max_idle == 0 {
             return false;
@@ -153,15 +163,21 @@ impl RealityPool {
         if in_flight >= self.max_in_flight_warms {
             return false;
         }
-        self.idle_len().saturating_add(in_flight) < self.max_idle
+        let Ok(mut entries) = self.entries.lock() else {
+            return false;
+        };
+        let generation = self.generation.load(Ordering::Acquire);
+        let live_idle = prune_expired(&mut entries, generation, self.ttl);
+        live_idle.saturating_add(in_flight) < self.max_idle
     }
 
-    /// Returns the number of parked idle streams (for diagnostics and tests).
+    /// Returns the number of live (unexpired) parked idle streams.
     pub fn idle_len(&self) -> usize {
-        self.entries
-            .lock()
-            .map(|entries| entries.len())
-            .unwrap_or(0)
+        let Ok(mut entries) = self.entries.lock() else {
+            return 0;
+        };
+        let generation = self.generation.load(Ordering::Acquire);
+        prune_expired(&mut entries, generation, self.ttl)
     }
 }
 
@@ -178,15 +194,18 @@ impl WarmGuard<'_> {
     /// and the pool has room; otherwise drops `stream`. Either way the
     /// in-flight slot is released when `self` drops at the end of this call.
     pub fn finish(self, stream: TlsStream) {
-        if self.generation == self.pool.generation.load(Ordering::Acquire)
-            && let Ok(mut entries) = self.pool.entries.lock()
-            && entries.len() < self.pool.max_idle
-        {
-            entries.push_back(PooledTls {
-                stream,
-                created_at: Instant::now(),
-                generation: self.generation,
-            });
+        if let Ok(mut entries) = self.pool.entries.lock() {
+            let current_gen = self.pool.generation.load(Ordering::Acquire);
+            if self.generation == current_gen {
+                let live = prune_expired(&mut entries, current_gen, self.pool.ttl);
+                if live < self.pool.max_idle {
+                    entries.push_back(PooledTls {
+                        stream,
+                        created_at: Instant::now(),
+                        generation: self.generation,
+                    });
+                }
+            }
         }
     }
 }
@@ -208,13 +227,15 @@ pub async fn connect_tcp_vision_pooled(
     destination: NetLocation,
     pool: &RealityPool,
 ) -> Result<(BeamTcpStream, bool), ClientError> {
+    let deadline = tokio::time::Instant::now() + config.handshake_timeout;
     if let Some(tls) = pool.take() {
-        match open_vless_on_tls(
+        match open_vless_on_tls_at(
             tls,
             config,
             Command::Tcp,
             Addons::vision(),
             Some(destination.clone()),
+            deadline,
         )
         .await
         {
@@ -223,13 +244,19 @@ pub async fn connect_tcp_vision_pooled(
                 let stream = VisionStream::new(vless, config.user_id, Vec::new(), rng);
                 return Ok((stream, true));
             }
-            Err(_) => {
-                // The warmed stream died while idle; fall through to a fresh dial.
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    "pooled REALITY stream failed VLESS open; falling back to fresh dial"
+                );
             }
         }
     }
-    dial_tcp(config, destination)
+    tokio::time::timeout_at(deadline, dial_tcp(config, destination))
         .await
+        .map_err(|_| ClientError::Timeout {
+            stage: super::STAGE_TCP_CONNECT,
+        })?
         .map(|stream| (stream, false))
 }
 
@@ -692,6 +719,135 @@ mod tests {
                 }
             );
             echo_task.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn pooled_falls_back_when_server_closes_idle_stream_with_fin() {
+        timeout(TEST_TIMEOUT, async {
+            let beam_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind beam");
+            let beam_addr = beam_listener.local_addr().expect("beam addr");
+            // Server closes idle pre-VLESS streams cleanly (TCP FIN, no RST)
+            // after 150 ms — simulating a server handshake_timeout_ms shorter
+            // than the pool's TTL.
+            let short_timeout_server = Arc::new(
+                TlsServerConfig::new(
+                    SERVER_SECRET,
+                    vec![SHORT_ID_HEX.to_string()],
+                    vec![COVER_SNI.to_string()],
+                    [0, 0, 0],
+                    [255, 255, 255],
+                    Some(Duration::from_secs(300)),
+                    NetLocation {
+                        address: Address::Ipv4(Ipv4Addr::LOCALHOST),
+                        port: 1,
+                    },
+                    Duration::from_millis(150),
+                    TLS_RECORD_HEADER_LEN + MAX_RECORD_LEN,
+                    USER_ID,
+                )
+                .expect("short-timeout server config"),
+            );
+            let normal_server = test_server_config();
+            let (echo_port, echo_task) = start_echo_target().await;
+            let pool = RealityPool::new(3, DEFAULT_POOL_TTL);
+
+            let client_config = test_client_config(beam_addr);
+            let dial = tokio::spawn({
+                let config = client_config.clone();
+                async move { dial_reality_tls(&config).await }
+            });
+            let (server_sock, _) = beam_listener.accept().await.expect("accept warm");
+            let fin_task = tokio::spawn(handle_connection(server_sock, short_timeout_server));
+            let tls = dial.await.expect("dial join").expect("warm");
+            pool.try_claim_warm().expect("claim").finish(tls);
+            assert_eq!(pool.idle_len(), 1);
+
+            // Wait for the server's 150 ms VLESS header deadline to expire and
+            // send a clean FIN (not RST).
+            let _ = fin_task.await;
+            sleep(Duration::from_millis(50)).await;
+
+            // Fresh dial must land here because take() detects peer FIN.
+            let serve_fresh = tokio::spawn({
+                let config = Arc::clone(&normal_server);
+                async move {
+                    let (sock, _) = beam_listener.accept().await.expect("accept fresh");
+                    handle_connection(sock, config).await
+                }
+            });
+            let destination = NetLocation {
+                address: Address::Ipv4(Ipv4Addr::LOCALHOST),
+                port: echo_port,
+            };
+            let (mut stream, used) = connect_tcp_vision_pooled(&client_config, destination, &pool)
+                .await
+                .expect("fallback connect after FIN");
+            assert!(
+                !used,
+                "a stream closed with peer FIN must be rejected and dialed fresh"
+            );
+
+            let payload = b"fin-fallback-ok";
+            stream.write_all(payload).await.expect("write");
+            let mut back = vec![0u8; payload.len()];
+            stream.read_exact(&mut back).await.expect("read");
+            assert_eq!(&back, payload);
+            stream.shutdown().await.expect("shutdown");
+            drop(stream);
+
+            let outcome = serve_fresh.await.expect("serve fresh").expect("outcome");
+            assert_eq!(
+                outcome,
+                ConnectionOutcome::Authenticated {
+                    command: Command::Tcp
+                }
+            );
+            echo_task.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn expired_entries_are_pruned_by_idle_len_and_can_warm() {
+        timeout(TEST_TIMEOUT, async {
+            let beam_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind beam");
+            let addr = beam_listener.local_addr().expect("beam addr");
+            let server_config = test_server_config();
+            let server_task = tokio::spawn(async move {
+                for _ in 0..2 {
+                    let Ok((sock, _)) = beam_listener.accept().await else {
+                        break;
+                    };
+                    let cfg = Arc::clone(&server_config);
+                    tokio::spawn(async move {
+                        let _ = handle_connection(sock, cfg).await;
+                    });
+                }
+            });
+            let config = test_client_config(addr);
+            let pool = RealityPool::new(2, Duration::from_millis(60));
+
+            let s1 = dial_reality_tls(&config).await.expect("warm 1");
+            let s2 = dial_reality_tls(&config).await.expect("warm 2");
+            pool.try_claim_warm().expect("claim 1").finish(s1);
+            pool.try_claim_warm().expect("claim 2").finish(s2);
+            assert_eq!(pool.idle_len(), 2);
+            assert!(!pool.can_warm());
+
+            sleep(Duration::from_millis(100)).await;
+            assert_eq!(pool.idle_len(), 0);
+            assert!(pool.can_warm());
+            assert!(pool.try_claim_warm().is_some());
+
+            server_task.abort();
         })
         .await
         .expect("test timed out");
