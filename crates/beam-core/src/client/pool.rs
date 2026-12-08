@@ -2,8 +2,8 @@
 //!
 //! The pool parks fully handshaked [`TlsStream`]s (TCP + REALITY TLS 1.3 done,
 //! no VLESS bytes sent yet) so a follow-up TCP flow can skip the outer
-//! handshake and go straight to [`super::open_vless_on_tls`]. This cuts setup
-//! latency ~2x while preserving the cover SNI and Vision Direct zero-copy
+//! handshake and go straight to [`super::open_vless_on_tls`]. This skips the
+//! outer-handshake latency while preserving the cover SNI and Vision Direct zero-copy
 //! `splice` path, because the pooled stream is byte-identical to a fresh dial.
 //!
 //! Zero idle wakeups by construction: there are no timers, no background tasks,

@@ -104,8 +104,8 @@ pub enum AndroidEngineError {
 
 /// Counter tuple that the last rendered telemetry JSON was built from.
 ///
-/// An unchanged poll reuses the cached string instead of formatting and
-/// allocating again, so the steady-state dashboard poll is allocation-free.
+/// An unchanged poll reuses the cached string instead of formatting again,
+/// so the steady-state dashboard poll avoids re-rendering the JSON.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct TelemetryFingerprint {
     flows: u64,

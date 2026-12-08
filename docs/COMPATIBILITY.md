@@ -304,11 +304,12 @@ a TTL of 0 tells the stub not to cache.
   - Consecutive TCP dials fall within a 3 s burst window, at least 3 s have
     elapsed since the previous warm (`WARM_COOLDOWN_MS`), and the pool
     currently has no parked idle socket (`idle_len() == 0`). Isolated
-    background syncs, push reconnects, and steady polling do not continuously
-    warm.
-  - The dial that triggers the warm succeeded. An outage therefore never
-    warms, and backoff fast-fails excess dials before they reach the warm
-    path.
+    background syncs and push reconnects do not warm; regular polling can
+    start at most one warm per cooldown.
+  - The dial that triggers the warm succeeded. A failed dial does not start
+    a warm, and backoff fast-fails excess dials before they reach the warm
+    path. (A warm already spawned when an outage begins may still complete
+    its bounded dial.)
   - The pool has an empty slot and in-flight warms below the cap of 2, and at
     least two dial permits are free at the decision: the warm acquires one
     permit first and spawns only if at least one permit remains after that
@@ -323,7 +324,10 @@ a TTL of 0 tells the stub not to cache.
   still). Excess dials queue within the dial wait budget instead of failing
   immediately.
 - `TlsStream::is_peer_gone_at_rest` treats any read that does not return
-  `WouldBlock` as a closed peer. That is exact for the `beam` server, which
+  `WouldBlock` as a closed peer, except that `Interrupted` probes are
+  retried a bounded number of times and report not-gone when the bound is
+  exhausted (the pooled dial then fails its VLESS open and falls back to a
+  fresh dial). That is exact for the `beam` server, which
   sets `send_tls13_tickets = 0` and sends no bytes before the VLESS request.
   A server that emits `NewSessionTicket` at rest therefore retires the parked
   stream and the client dials fresh, with no write to the stale socket and no

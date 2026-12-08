@@ -294,7 +294,7 @@ pub extern "system" fn Java_com_beam_android_vpn_BeamNativeBridge_nativeStop<'lo
 ///
 /// The JVM calls this with a valid `JNIEnv`. `handle` need not be known.
 // SAFETY: The JVM calls this with a valid `JNIEnv`; `handle` need not be
-// known, and the body only toggles an atomic flag on a found engine.
+// known, and the body only updates the found engine's interactive state.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_beam_android_vpn_BeamNativeBridge_nativeSetInteractive<'local>(
     mut env: JNIEnv<'local>,
