@@ -134,7 +134,7 @@ struct NatEntry {
 /// [`UdpNatBridge::sweep_idle`] stays authoritative: a stale cache can only
 /// make a sweep run early (which expires nothing) or late by at most
 /// [`SWEEP_CACHE_REFRESH_MS`].
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct SweepDeadlineCache {
     /// Absolute bridge-clock deadline; `None` when no session needs a sweep.
     deadline_ms: Option<u64>,
@@ -290,20 +290,20 @@ impl UdpNatBridge {
         for (_, entry) in self.sessions.drain() {
             entry.task.abort();
         }
-        self.sweep_cache.invalidate();
+        self.invalidate_sweep_cache();
     }
 
     /// Inserts one NAT entry and drops the cached sweep deadline.
     fn insert_session(&mut self, src: SocketAddr, entry: NatEntry) {
         self.sessions.insert(src, entry);
-        self.sweep_cache.invalidate();
+        self.invalidate_sweep_cache();
     }
 
     /// Removes one NAT entry and drops the cached sweep deadline.
     fn remove_session(&mut self, src: SocketAddr) -> Option<NatEntry> {
         let removed = self.sessions.remove(&src);
         if removed.is_some() {
-            self.sweep_cache.invalidate();
+            self.invalidate_sweep_cache();
         }
         removed
     }
@@ -553,7 +553,7 @@ impl UdpNatBridge {
         });
         // A sweep reads every activity clock, so the next delay query must
         // recompute instead of reusing a deadline this sweep just proved stale.
-        self.sweep_cache.invalidate();
+        self.invalidate_sweep_cache();
         // Drop the shared XUDP mux as soon as all NAT sessions have expired
         // and nothing is queued so its reader/writer tasks and upstream socket
         // close at the NAT idle boundary instead of holding an idle timer.
@@ -570,6 +570,11 @@ impl UdpNatBridge {
                 client.close().await;
             });
         }
+    }
+
+    /// Marks the sweep deadline cache stale after a session-table mutation.
+    fn invalidate_sweep_cache(&mut self) {
+        self.sweep_cache.invalidate();
     }
 
     /// Runs one bounded idle sweep when the cached deadline is due. The engine
@@ -589,25 +594,27 @@ impl UdpNatBridge {
 
     /// Recomputes the cached idle-sweep deadline with one session scan.
     fn refresh_sweep_cache(&mut self, now_ms: u64) {
-        self.sweep_cache.deadline_ms = self.scan_sweep_deadline_ms(now_ms);
-        self.sweep_cache.computed_ms = now_ms;
-        self.sweep_cache.valid = true;
+        let deadline_ms = self.scan_sweep_deadline_ms(now_ms);
+        self.sweep_cache = SweepDeadlineCache {
+            deadline_ms,
+            computed_ms: now_ms,
+            valid: true,
+        };
     }
 
     /// Returns the next timer delay needed for idle UDP session sweeping or
     /// XUDP reconnect backoff retry when datagrams are queued, or `None` when
     /// idle (allowing the TUN engine to sleep with zero idle wakeups).
     ///
-    /// Reads the cached sweep deadline, so the engine can call this on every
-    /// loop iteration without scanning the session table. Only a cache
-    /// invalidated by a session-table mutation falls back to one scan.
-    pub fn next_sweep_delay_ms(&self) -> Option<u64> {
+    /// Reads (and populates on miss) the cached sweep deadline, so repeated
+    /// calls between mutations never rescan the session table.
+    pub fn next_sweep_delay_ms(&mut self) -> Option<u64> {
         let now_ms = self.now_ms();
         let session_delay = if self.sweep_cache.valid {
             self.sweep_cache.delay_ms(now_ms)
         } else {
-            self.scan_sweep_deadline_ms(now_ms)
-                .map(|deadline| deadline.saturating_sub(now_ms))
+            self.refresh_sweep_cache(now_ms);
+            self.sweep_cache.delay_ms(now_ms)
         };
         let backoff_delay = if !self.pending_initial.is_empty()
             && self.connecting.is_none()

@@ -110,26 +110,48 @@ class VpnServiceDecisionsTest {
     }
 
     @Test
-    fun `a network reset is needed only on a real network or address change`() {
+    fun `a network reset is needed only on a real network or link-property change`() {
         val v4A = InetAddress.getByName("192.0.2.10")
         val v4B = InetAddress.getByName("192.0.2.11")
+        val dns1 = InetAddress.getByName("1.1.1.1")
+        val dns2 = InetAddress.getByName("8.8.8.8")
+        fun fp(
+            addrs: List<InetAddress> = listOf(v4A),
+            dns: List<InetAddress> = listOf(dns1),
+            routes: List<String> = listOf("0.0.0.0/0 -> 192.0.2.1"),
+            iface: String? = "wlan0",
+            mtu: Int = 1500,
+        ) = VpnServiceDecisions.NetworkFingerprint(iface, addrs, dns, routes, mtu)
 
+        val base = fp()
         // No baseline yet: the first observation resets, like the old behavior.
-        assertTrue(VpnServiceDecisions.networkResetNeeded(null, null, 7L, listOf(v4A)))
+        assertTrue(VpnServiceDecisions.networkResetNeeded(null, null, 7L, base))
+        // Transient null LinkProperties lookup never resets healthy flows.
+        assertFalse(VpnServiceDecisions.networkResetNeeded(7L, base, 7L, null))
+        assertFalse(VpnServiceDecisions.networkResetNeeded(null, null, 7L, null))
         // Same network handle with unchanged or grown addresses keeps flows.
-        assertFalse(VpnServiceDecisions.networkResetNeeded(7L, listOf(v4A), 7L, listOf(v4A)))
+        assertFalse(VpnServiceDecisions.networkResetNeeded(7L, base, 7L, fp()))
         assertFalse(
-            VpnServiceDecisions.networkResetNeeded(7L, listOf(v4A), 7L, listOf(v4A, v4B)),
+            VpnServiceDecisions.networkResetNeeded(7L, base, 7L, fp(addrs = listOf(v4A, v4B))),
         )
-        // A new handle always resets, even with identical addresses.
-        assertTrue(VpnServiceDecisions.networkResetNeeded(7L, listOf(v4A), 8L, listOf(v4A)))
+        // A new handle always resets, even with identical properties.
+        assertTrue(VpnServiceDecisions.networkResetNeeded(7L, base, 8L, fp()))
         // Same handle but a lost address resets.
-        assertTrue(VpnServiceDecisions.networkResetNeeded(7L, listOf(v4A), 7L, emptyList()))
+        assertTrue(VpnServiceDecisions.networkResetNeeded(7L, base, 7L, fp(addrs = emptyList())))
         assertTrue(
             VpnServiceDecisions.networkResetNeeded(
-                7L, listOf(v4A, v4B), 7L, listOf(v4B),
+                7L, fp(addrs = listOf(v4A, v4B)), 7L, fp(addrs = listOf(v4B)),
             ),
         )
+        // Same handle with DNS, route, interface, or MTU change also resets.
+        assertTrue(VpnServiceDecisions.networkResetNeeded(7L, base, 7L, fp(dns = listOf(dns2))))
+        assertTrue(
+            VpnServiceDecisions.networkResetNeeded(
+                7L, base, 7L, fp(routes = listOf("0.0.0.0/0 -> 192.0.2.254")),
+            ),
+        )
+        assertTrue(VpnServiceDecisions.networkResetNeeded(7L, base, 7L, fp(iface = "rmnet0")))
+        assertTrue(VpnServiceDecisions.networkResetNeeded(7L, base, 7L, fp(mtu = 1400)))
     }
 
     @Test

@@ -45,18 +45,42 @@ object VpnServiceDecisions {
         activeEngineGeneration == expectedGeneration
 
     /**
+     * Pure-JVM snapshot of the underlying network's routing/address properties.
+     * Comparing all fields ensures same-handle DNS, gateway/route, interface,
+     * or MTU changes still trigger a native reset while benign validation flaps
+     * keep healthy flows alive.
+     */
+    data class NetworkFingerprint(
+        val interfaceName: String?,
+        val linkAddresses: List<InetAddress>,
+        val dnsServers: List<InetAddress>,
+        val routeSpecs: List<String>,
+        val mtu: Int,
+    )
+
+    /**
      * True when a debounced network callback must reset engine flows: the first
-     * observation, a different underlying network, or a lost set of link
-     * addresses that flows can no longer use. An unchanged network only reseats
-     * `setUnderlyingNetworks()` without RSTing healthy flows.
+     * observation, a different underlying network, a lost set of link
+     * addresses, or a changed interface/DNS/route/MTU configuration.
+     *
+     * A `null` [fingerprint] indicates a transient `getLinkProperties()` lookup
+     * failure rather than lost addresses; it returns `false` so a failed binder
+     * lookup does not RST healthy flows (and the caller keeps the prior baseline).
      */
     fun networkResetNeeded(
         lastHandle: Long?,
-        lastAddrs: List<InetAddress>?,
+        lastFingerprint: NetworkFingerprint?,
         handle: Long,
-        addrs: List<InetAddress>,
-    ): Boolean =
-        lastHandle == null || lastHandle != handle || linkChangeNeedsReset(lastAddrs, addrs)
+        fingerprint: NetworkFingerprint?,
+    ): Boolean {
+        if (fingerprint == null) return false
+        if (lastHandle == null || lastFingerprint == null || lastHandle != handle) return true
+        if (linkChangeNeedsReset(lastFingerprint.linkAddresses, fingerprint.linkAddresses)) return true
+        return lastFingerprint.interfaceName != fingerprint.interfaceName ||
+            lastFingerprint.dnsServers != fingerprint.dnsServers ||
+            lastFingerprint.routeSpecs != fingerprint.routeSpecs ||
+            lastFingerprint.mtu != fingerprint.mtu
+    }
 
     /**
      * A detached engine/TUN may be queued for release only while the cleanup

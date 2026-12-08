@@ -1030,6 +1030,7 @@ where
             // Kept below `device.recv` so queued replies never starve TUN reads.
             Some(reply_pkt) = tun_rx.recv() => {
                 send_tun_packet(&mut device, &reply_pkt, &drops).await?;
+                udp_bridge.recycle_reply_buf(reply_pkt);
             }
             () = stack_waker.notified() => {}
             () = async {
@@ -1625,10 +1626,16 @@ impl Drop for ActiveTcpFlowGuard {
 }
 
 /// Concurrent upstream handshakes a stack with `max_tcp_connections` local
-/// sockets may run: cold-load bursts fit one round, and the dial pool never
-/// exceeds the local connection limit it serves.
+/// sockets may run: desktop profiles (>128 flows) allow up to 32 concurrent
+/// dials so cold-load bursts finish in one round; mobile profiles (<=128 flows)
+/// stay capped at 16 to avoid CPU/RAM spikes on low-RAM phones.
 fn dial_concurrency(max_tcp_connections: usize) -> usize {
-    max_tcp_connections.clamp(1, MAX_CONCURRENT_DIALS)
+    let cap = if max_tcp_connections <= 128 {
+        16
+    } else {
+        MAX_CONCURRENT_DIALS
+    };
+    max_tcp_connections.clamp(1, cap)
 }
 
 /// Bounds concurrent upstream handshakes (queuing normal bursts rather than
@@ -2758,8 +2765,10 @@ mod tests {
 
     #[test]
     fn dial_concurrency_clamps_to_the_local_connection_limit() {
-        assert_eq!(dial_concurrency(256), 32);
-        assert_eq!(dial_concurrency(MAX_CONCURRENT_DIALS), MAX_CONCURRENT_DIALS);
+        assert_eq!(dial_concurrency(256), MAX_CONCURRENT_DIALS);
+        assert_eq!(dial_concurrency(129), MAX_CONCURRENT_DIALS);
+        assert_eq!(dial_concurrency(128), 16);
+        assert_eq!(dial_concurrency(64), 16);
         assert_eq!(dial_concurrency(8), 8);
         assert_eq!(
             dial_concurrency(0),

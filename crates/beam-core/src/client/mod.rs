@@ -65,11 +65,11 @@ fn raw_socket<S: AsRawSocket>(socket: &S) -> RawSocket {
 
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
-/// Upstream TCP maximum segment size, clamped before connect so PPPoE/VPN
-/// PMTU blackholes do not stall the tunnel (matches server `TARGET_MSS`).
-/// Linux desktop needs it as much as Android: both dial through consumer
-/// paths with 1460-byte PMTUs that drop larger packets without ICMP.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+/// Upstream TCP maximum segment size on Android, clamped before connect so
+/// carrier/mobile PMTU blackholes do not stall the tunnel (matches server
+/// `TARGET_MSS`). Desktop Linux keeps kernel PMTU discovery to avoid a
+/// permanent ~4% packet-count tax on standard 1500-MTU links.
+#[cfg(target_os = "android")]
 const UPSTREAM_TCP_MSS: u16 = 1400;
 const DEFAULT_KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
 const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
@@ -226,7 +226,7 @@ pub(crate) async fn dial_vless(
         stage: STAGE_TCP_CONNECT,
         source: err,
     })?;
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "android")]
     if let Err(err) = beam_sys::set_tcp_maxseg(raw_socket(&tcp_socket), UPSTREAM_TCP_MSS) {
         tracing::debug!(error = %err, mss = UPSTREAM_TCP_MSS, "failed to set upstream TCP_MAXSEG");
     }
@@ -484,7 +484,7 @@ fn vision_seed() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "android")]
     use super::UPSTREAM_TCP_MSS;
     use super::{
         Addons, BeamClientConfig, Command, DEFAULT_KEEPALIVE_COUNT, DEFAULT_KEEPALIVE_IDLE,
@@ -615,14 +615,14 @@ mod tests {
         );
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "android")]
     #[test]
     fn upstream_mss_matches_the_server_target() {
         // The dial path clamps this pre-connect; keep it at the server TARGET_MSS.
         assert_eq!(UPSTREAM_TCP_MSS, 1400);
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "android")]
     #[test]
     fn upstream_mss_clamp_is_accepted_pre_connect() {
         let runtime = tokio::runtime::Builder::new_current_thread()

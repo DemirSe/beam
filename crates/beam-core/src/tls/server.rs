@@ -11,13 +11,15 @@
 //! of scope.
 
 use std::cmp::Reverse;
+use std::collections::hash_map::RandomState;
 use std::collections::{BinaryHeap, HashMap};
 use std::fmt;
+use std::hash::BuildHasher;
 use std::io;
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -243,24 +245,17 @@ fn replay_deadline(
         .unwrap_or_else(|| now + REPLAY_CACHE_TTL)
 }
 
-/// Number of replay-cache shards.
+/// Number of replay-cache shards (must be a power of two).
 ///
 /// Sixteen keeps one shard's map small while staying far below the number of
 /// concurrent handshakes a busy server serves.
 const REPLAY_SHARDS: usize = 16;
+const _: () = assert!(REPLAY_SHARDS.is_power_of_two());
 
-/// Indexes a session id to its replay shard by first-byte prefix.
-///
-/// Session ids are ciphertext and uniformly distributed, so the high nibble
-/// spreads concurrent handshakes across all shards.
-fn replay_shard(id: &[u8; 32]) -> usize {
-    usize::from(id[0] >> 4)
-}
-
-/// Capacity share of one shard. The first `total % REPLAY_SHARDS` shards take
-/// one extra entry, so the shards sum to exactly the total bound.
-fn shard_capacity(total: usize, shard: usize) -> usize {
-    total / REPLAY_SHARDS + usize::from(shard < total % REPLAY_SHARDS)
+/// Initial preallocation hint per shard so `with_capacity` does not
+/// over-allocate `REPLAY_SHARDS × total` up front.
+fn initial_shard_hint(total: usize) -> usize {
+    (total / REPLAY_SHARDS).min(4096)
 }
 
 /// One shard of the bounded exact-replay filter.
@@ -273,7 +268,7 @@ fn shard_capacity(total: usize, shard: usize) -> usize {
 /// in-flight cap; `InFlight -> Unseen` when the last reservation is released;
 /// `InFlight -> Settled(deadline)` on the first completed handshake; `Settled`
 /// stays `Settled` and rejects duplicates; `Settled -> Expired -> Unseen` when
-/// the deadline passes. A full shard rejects a new id without changing its
+/// the deadline passes. A full cache rejects a new id without changing its
 /// `InFlight` phase, so the reservation drop can release it.
 struct ReplayShard {
     states: HashMap<[u8; 32], ReplayPhase>,
@@ -281,22 +276,20 @@ struct ReplayShard {
     settled: usize,
     in_flight: usize,
     window: Option<Duration>,
-    capacity: usize,
 }
 
 impl ReplayShard {
-    fn with_capacity(window: Option<Duration>, capacity: usize) -> Self {
+    fn with_capacity_hint(window: Option<Duration>, hint: usize) -> Self {
         Self {
-            states: HashMap::with_capacity(capacity),
-            deadlines: BinaryHeap::with_capacity(capacity),
+            states: HashMap::with_capacity(hint),
+            deadlines: BinaryHeap::with_capacity(hint),
             settled: 0,
             in_flight: 0,
             window,
-            capacity,
         }
     }
 
-    fn expire(&mut self, now: Instant) {
+    fn expire(&mut self, now: Instant, total_settled: &AtomicUsize) {
         while let Some(&Reverse((deadline, id))) = self.deadlines.peek() {
             if deadline > now {
                 break;
@@ -315,6 +308,7 @@ impl ReplayShard {
             {
                 self.states.remove(&id);
                 self.settled = self.settled.saturating_sub(1);
+                total_settled.fetch_sub(1, Ordering::AcqRel);
             }
             // A settled entry with outstanding reservations stays until the
             // last reservation is released, even after its timestamp
@@ -323,7 +317,7 @@ impl ReplayShard {
         }
     }
 
-    fn expire_one(&mut self, id: [u8; 32]) {
+    fn expire_one(&mut self, id: [u8; 32], total_settled: &AtomicUsize) {
         if matches!(
             self.states.get(&id),
             Some(ReplayPhase::Settled {
@@ -333,6 +327,7 @@ impl ReplayShard {
         ) {
             self.states.remove(&id);
             self.settled = self.settled.saturating_sub(1);
+            total_settled.fetch_sub(1, Ordering::AcqRel);
         }
     }
 
@@ -348,12 +343,12 @@ impl ReplayShard {
     }
 
     /// Reserves one in-flight handshake for an authenticated ClientHello.
-    fn try_reserve(&mut self, id: [u8; 32]) -> bool {
-        self.try_reserve_at(id, Instant::now())
+    fn try_reserve(&mut self, id: [u8; 32], total_settled: &AtomicUsize) -> bool {
+        self.try_reserve_at(id, Instant::now(), total_settled)
     }
 
-    fn try_reserve_at(&mut self, id: [u8; 32], now: Instant) -> bool {
-        self.expire(now);
+    fn try_reserve_at(&mut self, id: [u8; 32], now: Instant, total_settled: &AtomicUsize) -> bool {
+        self.expire(now, total_settled);
         match self.phase(id, now) {
             ReplayPhase::Settled { .. } => false,
             ReplayPhase::InFlight { reservations } => {
@@ -373,7 +368,7 @@ impl ReplayShard {
                 true
             }
             ReplayPhase::Expired => {
-                self.expire_one(id);
+                self.expire_one(id, total_settled);
                 self.states
                     .insert(id, ReplayPhase::InFlight { reservations: 1 });
                 self.in_flight = self.in_flight.saturating_add(1);
@@ -382,11 +377,11 @@ impl ReplayShard {
         }
     }
 
-    fn release(&mut self, id: [u8; 32]) {
-        self.release_at(id, Instant::now());
+    fn release(&mut self, id: [u8; 32], total_settled: &AtomicUsize) {
+        self.release_at(id, Instant::now(), total_settled);
     }
 
-    fn release_at(&mut self, id: [u8; 32], now: Instant) {
+    fn release_at(&mut self, id: [u8; 32], now: Instant, total_settled: &AtomicUsize) {
         match self.states.get(&id).copied() {
             Some(ReplayPhase::InFlight { reservations }) if reservations > 1 => {
                 if let Some(ReplayPhase::InFlight { reservations }) = self.states.get_mut(&id) {
@@ -410,6 +405,7 @@ impl ReplayShard {
                 if deadline <= now {
                     self.states.remove(&id);
                     self.settled = self.settled.saturating_sub(1);
+                    total_settled.fetch_sub(1, Ordering::AcqRel);
                 } else if let Some(ReplayPhase::Settled { reservations, .. }) =
                     self.states.get_mut(&id)
                 {
@@ -425,29 +421,32 @@ impl ReplayShard {
     /// A duplicate returns `Duplicate`; a full cache returns `Full`. Both leave
     /// any `InFlight` phase and count unchanged so the caller's
     /// `ReplayReservation::drop` releases exactly the reservation it holds.
-    fn insert(&mut self, id: [u8; 32], timestamp: u32) -> ReplayInsert {
-        self.insert_at(id, timestamp, Instant::now(), wall_clock_seconds())
-    }
-
     fn insert_at(
         &mut self,
         id: [u8; 32],
         timestamp: u32,
         now: Instant,
         now_wall: Option<u64>,
+        total_settled: &AtomicUsize,
+        total_capacity: usize,
     ) -> ReplayInsert {
-        self.expire(now);
+        self.expire(now, total_settled);
         let phase = self.phase(id, now);
         let remaining = match phase {
             ReplayPhase::Settled { .. } => return ReplayInsert::Duplicate,
             ReplayPhase::InFlight { reservations } => reservations.saturating_sub(1),
             ReplayPhase::Unseen => 0,
             ReplayPhase::Expired => {
-                self.expire_one(id);
+                self.expire_one(id, total_settled);
                 0
             }
         };
-        if self.settled >= self.capacity {
+        if total_settled
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < total_capacity).then_some(current + 1)
+            })
+            .is_err()
+        {
             return ReplayInsert::Full;
         }
         let deadline = replay_deadline(timestamp, now, now_wall, self.window);
@@ -466,25 +465,23 @@ impl ReplayShard {
         ReplayInsert::Inserted
     }
 
-    fn stats(&mut self, now: Instant) -> ReplayStats {
-        self.expire(now);
-        ReplayStats {
-            entries: self.settled,
-            in_flight: self.in_flight,
-            capacity: self.capacity,
-        }
+    fn stats(&mut self, now: Instant, total_settled: &AtomicUsize) -> (usize, usize) {
+        self.expire(now, total_settled);
+        (self.settled, self.in_flight)
     }
 }
 
 /// Sharded exact-replay filter for authenticated ClientHellos.
 ///
-/// Sixteen shards indexed by session-id prefix replace the single global map,
-/// so concurrent REALITY handshakes only serialize within one shard. Phase
-/// semantics, per-id first-wins, the total capacity bound, expiration, and the
-/// exported counters are unchanged: capacities split across shards
-/// ([`shard_capacity`]) and stats sum every shard.
+/// Sixteen shards indexed by a per-instance keyed hash replace the single
+/// global map so concurrent REALITY handshakes only serialize within one shard
+/// and an attacker cannot grind a chosen shard prefix. Admission is enforced
+/// globally via `total_settled`, so the exact configured `capacity` holds for
+/// every `capacity >= 1` regardless of shard distribution.
 struct ReplayCache {
     shards: [Mutex<ReplayShard>; REPLAY_SHARDS],
+    shard_hasher: RandomState,
+    total_settled: AtomicUsize,
     capacity: usize,
 }
 
@@ -496,30 +493,33 @@ impl ReplayCache {
 
     fn with_capacity(window: Option<Duration>, capacity: usize) -> Self {
         let capacity = capacity.max(1);
+        let hint = initial_shard_hint(capacity);
         Self {
-            shards: std::array::from_fn(|shard| {
-                Mutex::new(ReplayShard::with_capacity(
-                    window,
-                    shard_capacity(capacity, shard),
-                ))
+            shards: std::array::from_fn(|_| {
+                Mutex::new(ReplayShard::with_capacity_hint(window, hint))
             }),
+            shard_hasher: RandomState::new(),
+            total_settled: AtomicUsize::new(0),
             capacity,
         }
     }
 
+    fn shard_index(&self, id: &[u8; 32]) -> usize {
+        (self.shard_hasher.hash_one(id) as usize) & (REPLAY_SHARDS - 1)
+    }
+
     fn shard(&self, id: [u8; 32]) -> std::sync::MutexGuard<'_, ReplayShard> {
-        self.shards[replay_shard(&id)]
+        self.shards[self.shard_index(&id)]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    #[cfg(test)]
     fn expire(&self, now: Instant) {
         for shard in &self.shards {
             shard
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .expire(now);
+                .expire(now, &self.total_settled);
         }
     }
 
@@ -530,21 +530,21 @@ impl ReplayCache {
 
     /// Reserves one in-flight handshake for an authenticated ClientHello.
     fn try_reserve(&self, id: [u8; 32]) -> bool {
-        self.shard(id).try_reserve(id)
+        self.shard(id).try_reserve(id, &self.total_settled)
     }
 
     #[cfg(test)]
     fn try_reserve_at(&self, id: [u8; 32], now: Instant) -> bool {
-        self.shard(id).try_reserve_at(id, now)
+        self.shard(id).try_reserve_at(id, now, &self.total_settled)
     }
 
     fn release(&self, id: [u8; 32]) {
-        self.shard(id).release(id);
+        self.shard(id).release(id, &self.total_settled);
     }
 
     #[cfg(test)]
     fn release_at(&self, id: [u8; 32], now: Instant) {
-        self.shard(id).release_at(id, now);
+        self.shard(id).release_at(id, now, &self.total_settled);
     }
 
     /// Records the first completed handshake for an id.
@@ -553,10 +553,9 @@ impl ReplayCache {
     /// any `InFlight` phase and count unchanged so the caller's
     /// `ReplayReservation::drop` releases exactly the reservation it holds.
     fn insert(&self, id: [u8; 32], timestamp: u32) -> ReplayInsert {
-        self.shard(id).insert(id, timestamp)
+        self.insert_at(id, timestamp, Instant::now(), wall_clock_seconds())
     }
 
-    #[cfg(test)]
     fn insert_at(
         &self,
         id: [u8; 32],
@@ -564,7 +563,31 @@ impl ReplayCache {
         now: Instant,
         now_wall: Option<u64>,
     ) -> ReplayInsert {
-        self.shard(id).insert_at(id, timestamp, now, now_wall)
+        let first = self.shard(id).insert_at(
+            id,
+            timestamp,
+            now,
+            now_wall,
+            &self.total_settled,
+            self.capacity,
+        );
+        if first != ReplayInsert::Full {
+            return first;
+        }
+        // Only on the cold full-cache path: purge expired entries in sibling
+        // shards (never holding two shard locks at once) and retry once.
+        self.expire(now);
+        if self.total_settled.load(Ordering::Acquire) >= self.capacity {
+            return ReplayInsert::Full;
+        }
+        self.shard(id).insert_at(
+            id,
+            timestamp,
+            now,
+            now_wall,
+            &self.total_settled,
+            self.capacity,
+        )
     }
 
     fn stats(&self, now: Instant) -> ReplayStats {
@@ -576,9 +599,9 @@ impl ReplayCache {
             let mut guard = shard
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let shard_stats = guard.stats(now);
-            entries += shard_stats.entries;
-            in_flight += shard_stats.in_flight;
+            let (shard_entries, shard_in_flight) = guard.stats(now, &self.total_settled);
+            entries += shard_entries;
+            in_flight += shard_in_flight;
         }
         ReplayStats {
             entries,

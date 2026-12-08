@@ -496,6 +496,12 @@ impl TcpConn {
         if self.pending_to_relay.is_empty() && self.pending_to_relay.capacity() > 16 {
             self.pending_to_relay.shrink_to(0);
         }
+        if self.rcv_coalesce.is_empty()
+            && self.rcv_coalesce.capacity() > 0
+            && now_ms.saturating_sub(self.last_activity_ms) >= IDLE_BUF_SHRINK_AFTER_MS
+        {
+            self.rcv_coalesce.shrink_to(0);
+        }
     }
 
     fn send_rst(&mut self, seq: u32, tx_out: &mut Vec<Vec<u8>>) {
@@ -1292,8 +1298,16 @@ impl ProxyTcpStack {
         *cursor = start.wrapping_add(window);
         let mut examined = 0usize;
 
-        for (&flow, conn) in conns.iter().skip(start).chain(conns.iter()).take(window) {
-            examined += 1;
+        fn inspect_candidate(
+            flow: FlowKey,
+            conn: &TcpConn,
+            now_ms: i64,
+            examined: &mut usize,
+            best_closing: &mut Option<(i64, FlowKey)>,
+            best_syn: &mut Option<(i64, FlowKey)>,
+            best_idle: &mut Option<(i64, FlowKey)>,
+        ) {
+            *examined += 1;
             let age_ms = now_ms.saturating_sub(conn.last_activity_ms);
             match conn.state {
                 TcpState::FinWait1
@@ -1305,11 +1319,11 @@ impl ProxyTcpStack {
                         && !conn.has_buffered_data()
                         && best_closing.is_none_or(|(ts, _)| conn.last_activity_ms < ts) =>
                 {
-                    best_closing = Some((conn.last_activity_ms, flow));
+                    *best_closing = Some((conn.last_activity_ms, flow));
                 }
                 TcpState::SynReceived if age_ms >= SOFT_EVICT_SYN_MIN_AGE_MS => {
                     if best_syn.is_none_or(|(ts, _)| conn.last_activity_ms < ts) {
-                        best_syn = Some((conn.last_activity_ms, flow));
+                        *best_syn = Some((conn.last_activity_ms, flow));
                     }
                 }
                 TcpState::Established
@@ -1318,9 +1332,46 @@ impl ProxyTcpStack {
                         && !conn.has_buffered_data()
                         && best_idle.is_none_or(|(ts, _)| conn.last_activity_ms < ts) =>
                 {
-                    best_idle = Some((conn.last_activity_ms, flow));
+                    *best_idle = Some((conn.last_activity_ms, flow));
                 }
                 _ => {}
+            }
+        }
+
+        for (&flow, conn) in conns.iter().skip(start).chain(conns.iter()).take(window) {
+            inspect_candidate(
+                flow,
+                conn,
+                now_ms,
+                &mut examined,
+                &mut best_closing,
+                &mut best_syn,
+                &mut best_idle,
+            );
+        }
+        // If the bounded rotating window missed a stale victim (e.g. due to
+        // HashMap bucket order), scan the remaining entries so we never RST a
+        // fresh SYN while an evictable closing/idle flow exists.
+        if best_closing.is_none() && best_syn.is_none() && best_idle.is_none() && window < total {
+            for (&flow, conn) in conns
+                .iter()
+                .skip(start)
+                .chain(conns.iter())
+                .skip(window)
+                .take(total - window)
+            {
+                inspect_candidate(
+                    flow,
+                    conn,
+                    now_ms,
+                    &mut examined,
+                    &mut best_closing,
+                    &mut best_syn,
+                    &mut best_idle,
+                );
+                if best_closing.is_some() {
+                    break;
+                }
             }
         }
 

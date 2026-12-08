@@ -3931,3 +3931,12 @@ fn borrowed_udp_limit_matches_the_standalone_cap() {
         assert_eq!(borrowed.udp_limit, udp_dns_response_limit(&q));
     }
 }
+
+#[test]
+fn suffix_set_matches_ascii_case_insensitively() {
+    let set = SuffixSet::new(["lan", "corp.example"]);
+    assert!(set.matches("printer.LAN"));
+    assert!(set.matches("APP.Corp.Example."));
+    assert!(set.matches("LAN"));
+    assert!(!set.matches("NOTLAN"));
+}

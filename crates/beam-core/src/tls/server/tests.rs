@@ -1060,6 +1060,52 @@ fn replay_cache_shards_reserve_concurrently() {
     assert_eq!(stats.in_flight, 0);
 }
 
+#[test]
+fn replay_cache_small_capacity_and_skewed_ids_honor_exact_global_bound() {
+    // Capacity < REPLAY_SHARDS must still admit any id regardless of shard.
+    let small = ReplayCache::with_capacity(Some(Duration::from_secs(60)), 2);
+    let now = Instant::now();
+    let wall = 1_000_000;
+    let id_a = [0xF0; 32];
+    let id_b = [0xE0; 32];
+    let id_c = [0xD0; 32];
+    assert_eq!(
+        small.insert_at(id_a, wall, now, Some(u64::from(wall))),
+        ReplayInsert::Inserted
+    );
+    assert_eq!(
+        small.insert_at(id_b, wall, now, Some(u64::from(wall))),
+        ReplayInsert::Inserted
+    );
+    assert_eq!(
+        small.insert_at(id_c, wall, now, Some(u64::from(wall))),
+        ReplayInsert::Full
+    );
+    // After expiry across shards, a new insert succeeds without manual expire().
+    let later = now + Duration::from_secs(62);
+    assert_eq!(
+        small.insert_at(id_c, wall + 62, later, Some(u64::from(wall + 62))),
+        ReplayInsert::Inserted
+    );
+
+    // Skewed ids sharing the same prefix byte must still fill exact capacity.
+    let skewed = ReplayCache::with_capacity(Some(Duration::from_secs(60)), 64);
+    for i in 0..64_u8 {
+        let mut id = [0xAA; 32];
+        id[31] = i;
+        assert_eq!(
+            skewed.insert_at(id, wall, now, Some(u64::from(wall))),
+            ReplayInsert::Inserted
+        );
+    }
+    let mut overflow = [0xAA; 32];
+    overflow[31] = 64;
+    assert_eq!(
+        skewed.insert_at(overflow, wall, now, Some(u64::from(wall))),
+        ReplayInsert::Full
+    );
+}
+
 #[tokio::test]
 async fn dial_rejects_a_zero_port_without_a_lookup() {
     let destination = NetLocation {

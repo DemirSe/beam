@@ -360,9 +360,15 @@ impl ReplyTargetCache {
         Some((tx, dropped_replies))
     }
 
-    /// Drops the cached handle after the session left the table.
-    fn forget(&mut self) {
-        self.entry = None;
+    /// Drops the cached handle only if it matches `session_id`.
+    fn forget_if(&mut self, session_id: u16) {
+        if self
+            .entry
+            .as_ref()
+            .is_some_and(|e| e.session_id == session_id)
+        {
+            self.entry = None;
+        }
     }
 }
 
@@ -451,7 +457,7 @@ async fn run_mux_reader<R: AsyncRead + Unpin>(
                             if let Ok(mut t) = reader_table.lock() {
                                 t.remove(frame.session_id);
                             }
-                            reply_targets.forget();
+                            reply_targets.forget_if(frame.session_id);
                         }
                         SessionStatus::New | SessionStatus::KeepAlive => {}
                     }

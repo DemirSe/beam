@@ -75,6 +75,9 @@ class BeamVpnService : VpnService() {
 
         /** Bound on queued engine/TUN releases; saturation keeps the live tunnel. */
         private const val MAX_PENDING_RELEASES = 8
+
+        /** Max staleness before a binder state getter re-polls native refresh_state. */
+        private const val STATE_REFRESH_STALE_MS = 5_000L
     }
 
     private data class ActiveEngine(val handle: Long, val generation: Long)
@@ -98,9 +101,11 @@ class BeamVpnService : VpnService() {
     @Volatile private var activeServerHost: String? = null
     /** Resolved address the engine currently dials, compared on network switch. */
     @Volatile private var activeServerIp: String? = null
-    /** Guarded by [stateLock]; network/address baseline of the last native flow reset. */
+    /** Guarded by [stateLock]; network/link baseline of the last native flow reset. */
     private var lastResetNetworkHandle: Long? = null
-    private var lastResetLinkAddrs: List<InetAddress>? = null
+    private var lastResetFingerprint: VpnServiceDecisions.NetworkFingerprint? = null
+    /** Elapsed-realtime ms of the last native state observation (callback or refresh). */
+    @Volatile private var lastStateRefreshAtMs: Long = 0L
     @Volatile private var activeIpv4Only: Boolean = true
     @Volatile private var activeEngine: ActiveEngine? = null
     /** Grows while the device sleeps; a long gap means the engine's flows are stale. */
@@ -170,17 +175,24 @@ class BeamVpnService : VpnService() {
             this@BeamVpnService.disconnect()
         }
 
-        // The cached snapshot: callback and state-change paths keep it fresh, so a
-        // binder poll never pays a synchronous JNI round trip and its wakeups.
-        override fun getState(): Int = this@BeamVpnService.state
+        // Serves the cached snapshot in the common case, but heals missed
+        // callbacks or backgrounded STATE_DEGRADED transitions at most once
+        // every STATE_REFRESH_STALE_MS.
+        override fun getState(): Int {
+            this@BeamVpnService.maybeRefreshStaleState()
+            return this@BeamVpnService.state
+        }
 
         override fun getStateDetail(): String = this@BeamVpnService.stateDetail
 
         override fun getActiveProfileId(): String? = this@BeamVpnService.activeProfileId
 
-        override fun getStateSnapshot(): VpnStateSnapshot = synchronized(stateLock) {
-            val snap = this@BeamVpnService.stateSnapshot
-            VpnStateSnapshot(snap.state, snap.detail, this@BeamVpnService.activeProfileId)
+        override fun getStateSnapshot(): VpnStateSnapshot {
+            this@BeamVpnService.maybeRefreshStaleState()
+            return synchronized(stateLock) {
+                val snap = this@BeamVpnService.stateSnapshot
+                VpnStateSnapshot(snap.state, snap.detail, this@BeamVpnService.activeProfileId)
+            }
         }
 
         override fun getTelemetryJson(): String = this@BeamVpnService.pollTelemetry()
@@ -781,18 +793,30 @@ class BeamVpnService : VpnService() {
         // A debounced callback can fire without any real change (validation or
         // signal churn on the same network). Reseating the underlying network
         // is always safe, but RSTing every healthy flow is not: skip the native
-        // reset when the network handle and link addresses are unchanged.
-        val linkAddrs = runCatching {
+        // reset when the network handle and link properties are unchanged, or
+        // when `getLinkProperties()` transiently returns null.
+        val fingerprint = runCatching {
             getSystemService(ConnectivityManager::class.java)
-                ?.getLinkProperties(network)?.linkAddresses?.map { it.address }
-        }.getOrNull() ?: emptyList()
+                ?.getLinkProperties(network)
+                ?.let { lp ->
+                    VpnServiceDecisions.NetworkFingerprint(
+                        interfaceName = lp.interfaceName,
+                        linkAddresses = lp.linkAddresses.map { it.address },
+                        dnsServers = lp.dnsServers.sortedBy { it.hostAddress ?: "" },
+                        routeSpecs = lp.routes.map { it.toString() }.sorted(),
+                        mtu = lp.mtu,
+                    )
+                }
+        }.getOrNull()
         val needsReset = synchronized(stateLock) {
             if (connectGeneration.get() != expectedGen) return
             val needed = VpnServiceDecisions.networkResetNeeded(
-                lastResetNetworkHandle, lastResetLinkAddrs, network.networkHandle, linkAddrs,
+                lastResetNetworkHandle, lastResetFingerprint, network.networkHandle, fingerprint,
             )
-            lastResetNetworkHandle = network.networkHandle
-            lastResetLinkAddrs = linkAddrs
+            if (fingerprint != null) {
+                lastResetNetworkHandle = network.networkHandle
+                lastResetFingerprint = fingerprint
+            }
             needed
         }
         runCatching { setUnderlyingNetworks(arrayOf(network)) }
@@ -1028,7 +1052,7 @@ class BeamVpnService : VpnService() {
         activeServerHost = null
         activeServerIp = null
         lastResetNetworkHandle = null
-        lastResetLinkAddrs = null
+        lastResetFingerprint = null
         connectedSinceMs = 0L
         val h = activeEngine?.handle ?: 0L
         activeEngine = null
@@ -1139,11 +1163,28 @@ class BeamVpnService : VpnService() {
         }
     }
 
+    /** Refreshes native state at most once per [STATE_REFRESH_STALE_MS] on binder polls. */
+    private fun maybeRefreshStaleState() {
+        val current = activeEngine ?: return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastStateRefreshAtMs < STATE_REFRESH_STALE_MS) return
+        lastStateRefreshAtMs = now
+        val liveState = runCatching { BeamNativeBridge.nativeRefreshState(current.handle) }.getOrNull()
+            ?: return
+        val changed = synchronized(stateLock) {
+            if (activeEngine?.handle != current.handle) return@synchronized false
+            if (stateSnapshot.state == liveState) return@synchronized false
+            updateStateLocked(liveState, "")
+        }
+        if (changed) publishCurrentState()
+    }
+
     /** Updates [stateSnapshot] while holding [stateLock]; call [publishCurrentState] outside. */
     private fun updateStateLocked(s: Int, detail: String): Boolean {
         val prev = stateSnapshot
         val changed = (s != prev.state) || (detail != prev.detail)
         if (changed) stateSnapshot = StateSnapshot(s, detail)
+        lastStateRefreshAtMs = SystemClock.elapsedRealtime()
         return changed
     }
 

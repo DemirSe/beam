@@ -1182,16 +1182,18 @@ impl SuffixSet {
         Self { suffixes: set }
     }
 
-    /// Returns `true` when `qname` equals a suffix or is a subdomain of one.
-    ///
-    /// `qname` must already be lowercase, as [`DnsQuery::qname`] and
-    /// [`BorrowedDnsQuery::qname`] are; every caller in this module passes a
-    /// parsed QNAME.
+    /// Returns `true` when `qname` equals a suffix or is a subdomain of one
+    /// (ASCII case-insensitive; zero-allocation fast path when already lowercase).
     pub(crate) fn matches(&self, qname: &str) -> bool {
         if self.suffixes.is_empty() {
             return false;
         }
-        let mut rest = qname.trim_matches('.');
+        let lowered: std::borrow::Cow<'_, str> = if qname.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(qname.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(qname)
+        };
+        let mut rest = lowered.trim_matches('.');
         if rest.is_empty() {
             return false;
         }
