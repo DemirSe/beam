@@ -124,11 +124,13 @@ class VpnServiceDecisionsTest {
         ) = VpnServiceDecisions.NetworkFingerprint(iface, addrs, dns, routes, mtu)
 
         val base = fp()
-        // No baseline yet: the first observation resets, like the old behavior.
+        // No baseline yet: the first observation resets, even if LinkProperties is null.
         assertTrue(VpnServiceDecisions.networkResetNeeded(null, null, 7L, base))
-        // Transient null LinkProperties lookup never resets healthy flows.
+        assertTrue(VpnServiceDecisions.networkResetNeeded(null, null, 7L, null))
+        // Transient null LinkProperties lookup on the SAME handle never resets healthy flows.
         assertFalse(VpnServiceDecisions.networkResetNeeded(7L, base, 7L, null))
-        assertFalse(VpnServiceDecisions.networkResetNeeded(null, null, 7L, null))
+        // A different handle ALWAYS resets, even when LinkProperties lookup fails transiently.
+        assertTrue(VpnServiceDecisions.networkResetNeeded(7L, base, 8L, null))
         // Same network handle with unchanged or grown addresses keeps flows.
         assertFalse(VpnServiceDecisions.networkResetNeeded(7L, base, 7L, fp()))
         assertFalse(

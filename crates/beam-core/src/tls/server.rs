@@ -19,7 +19,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -258,6 +258,16 @@ fn initial_shard_hint(total: usize) -> usize {
     (total / REPLAY_SHARDS).min(4096)
 }
 
+/// Decrements the global settled count without risking wraparound.
+fn dec_total_settled(total_settled: &AtomicUsize) {
+    let _ = total_settled.try_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1));
+}
+
+/// Minimum interval between full sibling-shard expiry sweeps on the cold
+/// full-cache retry path so sustained saturation cannot re-serialize all
+/// shards on every rejected handshake.
+const REPLAY_FULL_SWEEP_COOLDOWN_MS: u64 = 50;
+
 /// One shard of the bounded exact-replay filter.
 ///
 /// The key is the encrypted 32-byte REALITY session id. It is not a secret and
@@ -307,8 +317,9 @@ impl ReplayShard {
                 && reservations == 0
             {
                 self.states.remove(&id);
+                debug_assert!(self.settled > 0);
                 self.settled = self.settled.saturating_sub(1);
-                total_settled.fetch_sub(1, Ordering::AcqRel);
+                dec_total_settled(total_settled);
             }
             // A settled entry with outstanding reservations stays until the
             // last reservation is released, even after its timestamp
@@ -326,8 +337,9 @@ impl ReplayShard {
             })
         ) {
             self.states.remove(&id);
+            debug_assert!(self.settled > 0);
             self.settled = self.settled.saturating_sub(1);
-            total_settled.fetch_sub(1, Ordering::AcqRel);
+            dec_total_settled(total_settled);
         }
     }
 
@@ -404,8 +416,9 @@ impl ReplayShard {
                 self.in_flight = self.in_flight.saturating_sub(1);
                 if deadline <= now {
                     self.states.remove(&id);
+                    debug_assert!(self.settled > 0);
                     self.settled = self.settled.saturating_sub(1);
-                    total_settled.fetch_sub(1, Ordering::AcqRel);
+                    dec_total_settled(total_settled);
                 } else if let Some(ReplayPhase::Settled { reservations, .. }) =
                     self.states.get_mut(&id)
                 {
@@ -483,6 +496,9 @@ struct ReplayCache {
     shard_hasher: RandomState,
     total_settled: AtomicUsize,
     capacity: usize,
+    created: Instant,
+    last_full_sweep_ms: AtomicU64,
+    expire_cursor: AtomicUsize,
 }
 
 impl ReplayCache {
@@ -501,6 +517,9 @@ impl ReplayCache {
             shard_hasher: RandomState::new(),
             total_settled: AtomicUsize::new(0),
             capacity,
+            created: Instant::now(),
+            last_full_sweep_ms: AtomicU64::new(0),
+            expire_cursor: AtomicUsize::new(0),
         }
     }
 
@@ -514,6 +533,7 @@ impl ReplayCache {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    #[cfg(test)]
     fn expire(&self, now: Instant) {
         for shard in &self.shards {
             shard
@@ -574,9 +594,38 @@ impl ReplayCache {
         if first != ReplayInsert::Full {
             return first;
         }
-        // Only on the cold full-cache path: purge expired entries in sibling
-        // shards (never holding two shard locks at once) and retry once.
-        self.expire(now);
+        // Cold full-cache retry path: sweep sibling shards without holding two
+        // locks at once. Rate-limit full sweeps so sustained saturation cannot
+        // re-serialize all 16 shards on every rejected handshake; between full
+        // sweeps, expire at most one rotating sibling shard.
+        let now_ms = now
+            .saturating_duration_since(self.created)
+            .as_millis()
+            .min(u64::MAX as u128) as u64;
+        let do_full_sweep = self
+            .last_full_sweep_ms
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |last| {
+                (last == 0 || now_ms >= last.saturating_add(REPLAY_FULL_SWEEP_COOLDOWN_MS))
+                    .then_some(now_ms.max(1))
+            })
+            .is_ok();
+        if do_full_sweep {
+            for shard in &self.shards {
+                shard
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .expire(now, &self.total_settled);
+                if self.total_settled.load(Ordering::Acquire) < self.capacity {
+                    break;
+                }
+            }
+        } else {
+            let idx = self.expire_cursor.fetch_add(1, Ordering::Relaxed) & (REPLAY_SHARDS - 1);
+            self.shards[idx]
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .expire(now, &self.total_settled);
+        }
         if self.total_settled.load(Ordering::Acquire) >= self.capacity {
             return ReplayInsert::Full;
         }

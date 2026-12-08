@@ -801,7 +801,9 @@ class BeamVpnService : VpnService() {
                 ?.let { lp ->
                     VpnServiceDecisions.NetworkFingerprint(
                         interfaceName = lp.interfaceName,
-                        linkAddresses = lp.linkAddresses.map { it.address },
+                        linkAddresses = lp.linkAddresses
+                            .map { it.address }
+                            .sortedBy { it.hostAddress ?: "" },
                         dnsServers = lp.dnsServers.sortedBy { it.hostAddress ?: "" },
                         routeSpecs = lp.routes.map { it.toString() }.sorted(),
                         mtu = lp.mtu,
@@ -810,12 +812,15 @@ class BeamVpnService : VpnService() {
         }.getOrNull()
         val needsReset = synchronized(stateLock) {
             if (connectGeneration.get() != expectedGen) return
+            val handleChanged = lastResetNetworkHandle != network.networkHandle
             val needed = VpnServiceDecisions.networkResetNeeded(
                 lastResetNetworkHandle, lastResetFingerprint, network.networkHandle, fingerprint,
             )
+            lastResetNetworkHandle = network.networkHandle
             if (fingerprint != null) {
-                lastResetNetworkHandle = network.networkHandle
                 lastResetFingerprint = fingerprint
+            } else if (handleChanged) {
+                lastResetFingerprint = null
             }
             needed
         }
@@ -1168,9 +1173,15 @@ class BeamVpnService : VpnService() {
         val current = activeEngine ?: return
         val now = SystemClock.elapsedRealtime()
         if (now - lastStateRefreshAtMs < STATE_REFRESH_STALE_MS) return
-        lastStateRefreshAtMs = now
         val liveState = runCatching { BeamNativeBridge.nativeRefreshState(current.handle) }.getOrNull()
             ?: return
+        lastStateRefreshAtMs = now
+        if (liveState == VpnState.DISCONNECTED) {
+            // Never apply DISCONNECTED directly here: route through the
+            // bounded restart/teardown path, matching the native callback.
+            serviceScope.launch { handleUnexpectedEngineExit(current.generation) }
+            return
+        }
         val changed = synchronized(stateLock) {
             if (activeEngine?.handle != current.handle) return@synchronized false
             if (stateSnapshot.state == liveState) return@synchronized false

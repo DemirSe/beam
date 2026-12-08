@@ -1349,31 +1349,6 @@ impl ProxyTcpStack {
                 &mut best_idle,
             );
         }
-        // If the bounded rotating window missed a stale victim (e.g. due to
-        // HashMap bucket order), scan the remaining entries so we never RST a
-        // fresh SYN while an evictable closing/idle flow exists.
-        if best_closing.is_none() && best_syn.is_none() && best_idle.is_none() && window < total {
-            for (&flow, conn) in conns
-                .iter()
-                .skip(start)
-                .chain(conns.iter())
-                .skip(window)
-                .take(total - window)
-            {
-                inspect_candidate(
-                    flow,
-                    conn,
-                    now_ms,
-                    &mut examined,
-                    &mut best_closing,
-                    &mut best_syn,
-                    &mut best_idle,
-                );
-                if best_closing.is_some() {
-                    break;
-                }
-            }
-        }
 
         let Some((_, victim_flow)) = best_closing.or(best_syn).or(best_idle) else {
             return (false, examined);

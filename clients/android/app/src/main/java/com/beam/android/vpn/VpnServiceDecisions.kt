@@ -73,8 +73,9 @@ object VpnServiceDecisions {
         handle: Long,
         fingerprint: NetworkFingerprint?,
     ): Boolean {
+        if (lastHandle == null || lastHandle != handle) return true
         if (fingerprint == null) return false
-        if (lastHandle == null || lastFingerprint == null || lastHandle != handle) return true
+        if (lastFingerprint == null) return true
         if (linkChangeNeedsReset(lastFingerprint.linkAddresses, fingerprint.linkAddresses)) return true
         return lastFingerprint.interfaceName != fingerprint.interfaceName ||
             lastFingerprint.dnsServers != fingerprint.dnsServers ||

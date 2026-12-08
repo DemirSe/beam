@@ -506,6 +506,9 @@ impl UdpNatBridge {
                                 Err(err) => {
                                     task_drops.tun_tx_full.incr();
                                     reply_buf = err.into_inner();
+                                    if reply_buf.capacity() > REPLY_BUF_RETAIN_CAP {
+                                        reply_buf = reply_pool.take();
+                                    }
                                 }
                             }
                         }
@@ -784,17 +787,21 @@ fn build_ip_udp_packet_into(
 ) -> Option<()> {
     let udp_len = UDP_HEADER_LEN.checked_add(payload.len())?;
     let udp_len_u16 = u16::try_from(udp_len).ok()?;
-    let header_len = match (src_ip, dst_ip) {
-        (IpAddr::V4(_), IpAddr::V4(_)) => IPV4_MIN_HEADER_LEN,
-        (IpAddr::V6(_), IpAddr::V6(_)) => IPV6_HEADER_LEN,
+    let (header_len, ipv4_total_len) = match (src_ip, dst_ip) {
+        (IpAddr::V4(_), IpAddr::V4(_)) => {
+            let total = u16::try_from(IPV4_MIN_HEADER_LEN.checked_add(udp_len)?).ok()?;
+            (IPV4_MIN_HEADER_LEN, Some(total))
+        }
+        (IpAddr::V6(_), IpAddr::V6(_)) => (IPV6_HEADER_LEN, None),
         _ => return None,
     };
+    let total_bytes = header_len.checked_add(udp_len)?;
     buf.clear();
-    buf.resize(header_len + udp_len, 0);
+    buf.resize(total_bytes, 0);
 
     match (src_ip, dst_ip) {
         (IpAddr::V4(src), IpAddr::V4(dst)) => {
-            let total_len = u16::try_from(header_len + udp_len).ok()?;
+            let total_len = ipv4_total_len?;
             let ip = &mut buf[..IPV4_MIN_HEADER_LEN];
             ip[0] = 0x45;
             ip[2..4].copy_from_slice(&total_len.to_be_bytes());
