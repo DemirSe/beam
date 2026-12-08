@@ -296,8 +296,11 @@ a TTL of 0 tells the stub not to cache.
   - The host is interactive. Screen off (Android `ACTION_SCREEN_OFF`) stops
     warming and invalidates parked entries at once, so their sockets are
     closed instead of holding FDs until the TTL.
-  - Consecutive TCP dials fall within a 3 s burst window. Isolated background
-    syncs and push reconnects never warm.
+  - Consecutive TCP dials fall within a 3 s burst window, at least 3 s have
+    elapsed since the previous warm (`WARM_COOLDOWN_MS`), and the pool
+    currently has no parked idle socket (`idle_len() == 0`). Isolated
+    background syncs, push reconnects, and steady polling do not continuously
+    warm.
   - The dial that triggers the warm succeeded. An outage therefore never
     warms, and backoff fast-fails excess dials before they reach the warm
     path.

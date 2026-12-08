@@ -148,15 +148,19 @@ async fn full_coalesce_window_keeps_its_capacity_while_a_small_flush_downsizes_i
         "the replacement buffer must stay empty"
     );
 
-    // A second small flush reuses that buffer instead of allocating again.
-    let ptr = conn.rcv_coalesce.as_ptr();
-    conn.rcv_coalesce = vec![0xef; 512];
+    // A second small flush keeps a small reusable buffer instead of pinning
+    // 64 KiB (do not compare raw heap pointers across allocators).
+    conn.rcv_coalesce.extend_from_slice(&[0xef; 512]);
     conn.flush_rcv_to_relay();
     assert!(reader.try_recv_chunk().is_some(), "second partial chunk");
     assert_eq!(
-        conn.rcv_coalesce.as_ptr(),
-        ptr,
-        "a steady small-chunk upload must not reallocate per poll"
+        conn.rcv_coalesce.capacity(),
+        RELAY_SMALL_BUF_BYTES,
+        "a steady small-chunk upload keeps the small reusable buffer class"
+    );
+    assert!(
+        conn.rcv_coalesce.is_empty(),
+        "the replacement buffer must stay empty"
     );
 }
 
