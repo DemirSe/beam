@@ -48,6 +48,17 @@ pub(crate) const S2C_STREAM_CHANNEL_CAP: usize = S2C_QUEUE_BYTES_PER_FLOW / S2C_
 pub(crate) const S2C_DESKTOP_STREAM_CHANNEL_CAP: usize =
     S2C_DESKTOP_QUEUE_BYTES_PER_FLOW / S2C_READ_CHUNK_BYTES;
 const RELAY_COALESCE_BYTES: usize = 64 * 1024;
+/// Replacement capacity a small coalesced upload chunk asks from the relay
+/// pool, so an interactive write keeps a reusable buffer instead of dropping
+/// the coalesce capacity on every poll.
+const RELAY_SMALL_BUF_BYTES: usize = 4 * 1024;
+/// Upper bound on data segments one flow may emit in a single `poll()`.
+const FLOW_TX_SEGMENTS_PER_POLL: usize = 128;
+/// Upper bound on data bytes one flow may emit in a single `poll()`.
+const FLOW_TX_BYTES_PER_POLL: usize = 256 * 1024;
+/// Candidate flows inspected by one SYN-at-capacity eviction attempt, so a SYN
+/// flood cannot turn every handshake into a full connection-table scan.
+const EVICT_CANDIDATE_BUDGET: usize = 16;
 /// Upper bound on recycled outbound IP/TCP packet buffers held by [`ProxyTcpStack`].
 /// Android keeps 128 entries (<= 512 KiB worst case); desktop keeps 1024 entries
 /// (~1.5 MiB at 1500 B MTU) so multi-flow high-BDP bursts never churn heap allocations.
@@ -288,11 +299,14 @@ impl TcpConn {
             || self.relay_pending.is_some()
     }
 
-    fn advertised_window(&self) -> u16 {
-        let wnd = self.rcv_wnd_bytes() >> self.our_wscale;
+    /// Scales an already computed receive window for the wire, so a burst of
+    /// segments costs one window computation instead of one per segment.
+    fn advertised_window_for(&self, rcv_wnd_bytes: u32) -> u16 {
+        let wnd = rcv_wnd_bytes >> self.our_wscale;
         u16::try_from(wnd).unwrap_or(u16::MAX)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_packet_slices_pooled(
         &mut self,
         flags: u8,
@@ -300,9 +314,10 @@ impl TcpConn {
         payload_a: &[u8],
         payload_b: &[u8],
         seq: u32,
+        rcv_wnd_bytes: u32,
         mut tx_pool: Option<&mut Vec<Vec<u8>>>,
     ) -> Option<Vec<u8>> {
-        let wnd_scaled = self.advertised_window();
+        let wnd_scaled = self.advertised_window_for(rcv_wnd_bytes);
         self.last_advertised_wnd = u32::from(wnd_scaled) << self.our_wscale;
         let mut pkt = tx_pool
             .as_deref_mut()
@@ -343,7 +358,16 @@ impl TcpConn {
         payload_b: &[u8],
         seq: u32,
     ) -> Option<Vec<u8>> {
-        self.build_packet_slices_pooled(flags, options, payload_a, payload_b, seq, None)
+        let rcv_wnd_bytes = self.rcv_wnd_bytes();
+        self.build_packet_slices_pooled(
+            flags,
+            options,
+            payload_a,
+            payload_b,
+            seq,
+            rcv_wnd_bytes,
+            None,
+        )
     }
 
     /// Emits a TCP segment slicing `tx_buf[offset..offset+len]` directly via
@@ -351,12 +375,14 @@ impl TcpConn {
     ///
     /// Returns the number of bytes actually sent (`0` when the range does not
     /// fit in `tx_buf`), so the caller never advances `snd_nxt` past sent bytes.
+    #[allow(clippy::too_many_arguments)]
     fn emit_tx_segment(
         &mut self,
         offset: usize,
         len: usize,
         flags: u8,
         seq: u32,
+        rcv_wnd_bytes: u32,
         tx_out: &mut Vec<Vec<u8>>,
         mut tx_pool: Option<&mut Vec<Vec<u8>>>,
     ) -> usize {
@@ -388,7 +414,7 @@ impl TcpConn {
             len,
             "TX segment must resolve exactly len bytes from tx_buf"
         );
-        let wnd_scaled = self.advertised_window();
+        let wnd_scaled = self.advertised_window_for(rcv_wnd_bytes);
         self.last_advertised_wnd = u32::from(wnd_scaled) << self.our_wscale;
         let mut pkt = tx_pool
             .as_deref_mut()
@@ -706,11 +732,13 @@ impl TcpConn {
             self.dup_acks = self.dup_acks.saturating_add(1);
             if self.dup_acks == 3 {
                 let len = self.tx_buf.len().min(self.mss);
+                let rcv_wnd_bytes = self.rcv_wnd_bytes();
                 self.emit_tx_segment(
                     0,
                     len,
                     TCP_ACK | TCP_PSH,
                     self.snd_una,
+                    rcv_wnd_bytes,
                     tx_out,
                     Some(tx_pool),
                 );
@@ -828,17 +856,19 @@ impl TcpConn {
         if self.rcv_coalesce.is_empty() {
             return;
         }
-        let chunk = if self.rcv_coalesce.len() >= RELAY_COALESCE_BYTES {
-            // Reuse a pooled 64 KiB buffer for the next upload window so
-            // steady-state bulk uploads avoid allocating a fresh Vec per chunk.
-            let next_buf = self
-                .relay_pool
-                .take_at_least(RELAY_COALESCE_BYTES)
-                .unwrap_or_else(|| Vec::with_capacity(RELAY_COALESCE_BYTES));
-            std::mem::replace(&mut self.rcv_coalesce, next_buf)
+        // Both branches take their replacement from the shared relay pool, so a
+        // small interactive chunk keeps a reusable buffer instead of dropping
+        // the coalesce capacity on every poll.
+        let min_cap = if self.rcv_coalesce.len() >= RELAY_COALESCE_BYTES {
+            RELAY_COALESCE_BYTES
         } else {
-            std::mem::take(&mut self.rcv_coalesce)
+            RELAY_SMALL_BUF_BYTES
         };
+        let next_buf = self
+            .relay_pool
+            .take_at_least(min_cap)
+            .unwrap_or_else(|| Vec::with_capacity(min_cap));
+        let chunk = std::mem::replace(&mut self.rcv_coalesce, next_buf);
         self.pending_to_relay_bytes = self.pending_to_relay_bytes.saturating_add(chunk.len());
         self.pending_to_relay.push_back(chunk);
     }
@@ -927,7 +957,20 @@ impl TcpConn {
             return;
         }
 
+        // One window computation per burst: every segment in this loop
+        // advertises the same receive window.
+        let rcv_wnd_bytes = self.rcv_wnd_bytes();
+        let mut sent_segments = 0usize;
+        let mut sent_bytes = 0usize;
+        let mut capped = false;
         loop {
+            // Bound what one flow may emit per poll: a full window must leave
+            // room for TUN reads, ACKs of inbound data, and other flows instead
+            // of draining the whole `tx_buf` in a single pass.
+            if sent_segments >= FLOW_TX_SEGMENTS_PER_POLL || sent_bytes >= FLOW_TX_BYTES_PER_POLL {
+                capped = true;
+                break;
+            }
             let in_flight = self.snd_nxt.wrapping_sub(self.snd_una) as usize;
             if in_flight >= self.tx_buf.len() {
                 break;
@@ -953,14 +996,31 @@ impl TcpConn {
                 TCP_ACK
             };
             let seq = self.snd_nxt;
-            let sent = self.emit_tx_segment(in_flight, seg_len, flags, seq, tx_out, Some(tx_pool));
+            let sent = self.emit_tx_segment(
+                in_flight,
+                seg_len,
+                flags,
+                seq,
+                rcv_wnd_bytes,
+                tx_out,
+                Some(tx_pool),
+            );
             if sent == 0 {
                 break;
             }
+            sent_segments += 1;
+            sent_bytes = sent_bytes.saturating_add(sent);
             self.snd_nxt = self.snd_nxt.wrapping_add(sent as u32);
             self.need_ack = false;
             if self.rto_deadline_ms.is_none() {
                 self.rto_deadline_ms = Some(now_ms + self.rto_ms);
+            }
+        }
+        if capped {
+            // Data is still queued: wake the engine so the next poll continues
+            // instead of waiting for an ACK or the RTO timer.
+            if let Some(handle) = self.dirty_handle.as_ref() {
+                handle.wake();
             }
         }
 
@@ -975,6 +1035,7 @@ impl TcpConn {
                 &[],
                 &[],
                 seq,
+                rcv_wnd_bytes,
                 Some(tx_pool),
             ) {
                 tx_out.push(pkt);
@@ -1089,11 +1150,13 @@ impl TcpConn {
                 | TcpState::LastAck => {
                     if !self.tx_buf.is_empty() {
                         let len = self.tx_buf.len().min(self.mss);
+                        let rcv_wnd_bytes = self.rcv_wnd_bytes();
                         self.emit_tx_segment(
                             0,
                             len,
                             TCP_ACK | TCP_PSH,
                             self.snd_una,
+                            rcv_wnd_bytes,
                             tx_out,
                             Some(tx_pool),
                         );
@@ -1124,8 +1187,12 @@ pub struct ProxyTcpStack {
     relay_pool: Arc<RelayBufPool>,
     tx_buf_pool: Vec<Vec<u8>>,
     drops: Option<Arc<DropCounters>>,
+    /// Rotating start of the SYN-at-capacity eviction window.
+    evict_cursor: usize,
     #[cfg(test)]
     last_poll_count: usize,
+    #[cfg(test)]
+    last_evict_candidates: usize,
 }
 
 impl ProxyTcpStack {
@@ -1145,8 +1212,11 @@ impl ProxyTcpStack {
             relay_pool: RelayBufPool::new(),
             tx_buf_pool: Vec::with_capacity(64),
             drops: None,
+            evict_cursor: 0,
             #[cfg(test)]
             last_poll_count: 0,
+            #[cfg(test)]
+            last_evict_candidates: 0,
         }
     }
 
@@ -1196,17 +1266,34 @@ impl ProxyTcpStack {
     ///
     /// A fresh closing flow or a buffered half-closed transfer is not a victim,
     /// so an old idle `Established` flow yields its slot instead.
+    ///
+    /// Cost is bounded: at most [`EVICT_CANDIDATE_BUDGET`] flows are inspected
+    /// per attempt, and `cursor` rotates the window so a SYN flood at capacity
+    /// still reaches every flow instead of rescanning the whole table for each
+    /// handshake. Returns `(evicted, candidates examined)`.
+    #[allow(clippy::too_many_arguments)]
     fn evict_one_stale_conn(
         conns: &mut HashMap<FlowKey, TcpConn>,
-        poll_batch: &mut Vec<FlowKey>,
+        cursor: &mut usize,
         now_ms: i64,
         tx_out: &mut Vec<Vec<u8>>,
-    ) -> bool {
+    ) -> (bool, usize) {
         let mut best_closing: Option<(i64, FlowKey)> = None;
         let mut best_syn: Option<(i64, FlowKey)> = None;
         let mut best_idle: Option<(i64, FlowKey)> = None;
 
-        for (&flow, conn) in conns.iter() {
+        // Round-robin window: each SYN-at-capacity attempt inspects at most
+        // `EVICT_CANDIDATE_BUDGET` flows, and the rotating start means a flood
+        // still visits every flow instead of rescanning the whole table per
+        // handshake.
+        let total = conns.len();
+        let start = if total == 0 { 0 } else { *cursor % total };
+        let window = EVICT_CANDIDATE_BUDGET.min(total);
+        *cursor = start.wrapping_add(window);
+        let mut examined = 0usize;
+
+        for (&flow, conn) in conns.iter().skip(start).chain(conns.iter()).take(window) {
+            examined += 1;
             let age_ms = now_ms.saturating_sub(conn.last_activity_ms);
             match conn.state {
                 TcpState::FinWait1
@@ -1238,27 +1325,28 @@ impl ProxyTcpStack {
         }
 
         let Some((_, victim_flow)) = best_closing.or(best_syn).or(best_idle) else {
-            return false;
+            return (false, examined);
         };
         if let Some(mut victim) = conns.remove(&victim_flow) {
             victim.aborted.store(true, Ordering::Release);
             victim.send_rst(victim.snd_nxt, tx_out);
-            poll_batch.retain(|queued| *queued != victim_flow);
+            // No batch surgery: the poll pass skips a batch entry whose flow is
+            // gone or already polled, so eviction stays O(1) instead of O(batch).
             // Dropping `victim` closes `to_relay`/`from_relay`, waking and
             // tearing down any attached Tokio relay task and upstream socket.
             drop(victim);
-            return true;
+            return (true, examined);
         }
-        false
+        (false, examined)
     }
 
     /// Creates a socket for a pure SYN, or answers `RST|ACK` when the connection
-    /// table is full. Returns `true` when a socket was inserted.
+    /// table is full. Returns `(inserted, eviction candidates examined)`.
     #[allow(clippy::too_many_arguments)]
     fn insert_new_conn(
         config: &TcpStackConfig,
         conns: &mut HashMap<FlowKey, TcpConn>,
-        poll_batch: &mut Vec<FlowKey>,
+        evict_cursor: &mut usize,
         flow: FlowKey,
         ip: &crate::packet::IpPacketView<'_>,
         seg: &crate::packet::TcpSegmentView<'_>,
@@ -1266,27 +1354,31 @@ impl ProxyTcpStack {
         tx_out: &mut Vec<Vec<u8>>,
         drops: Option<&DropCounters>,
         relay_pool: &Arc<RelayBufPool>,
-    ) -> bool {
-        if conns.len() >= config.max_connections
-            && !Self::evict_one_stale_conn(conns, poll_batch, now_ms, tx_out)
-        {
-            note_conn_limit(drops, config.max_connections, &TCP_CONN_LIMIT_LOG);
-            if let Some(rst) = build_ip_tcp_packet_slices(
-                ip.dst_ip,
-                seg.dst_port,
-                ip.src_ip,
-                seg.src_port,
-                0,
-                seg.seq.wrapping_add(1),
-                TCP_RST | TCP_ACK,
-                0,
-                &[],
-                &[],
-                &[],
-            ) {
-                tx_out.push(rst);
+    ) -> (bool, usize) {
+        let mut evict_examined = 0usize;
+        if conns.len() >= config.max_connections {
+            let (evicted, examined) =
+                Self::evict_one_stale_conn(conns, evict_cursor, now_ms, tx_out);
+            evict_examined = examined;
+            if !evicted {
+                note_conn_limit(drops, config.max_connections, &TCP_CONN_LIMIT_LOG);
+                if let Some(rst) = build_ip_tcp_packet_slices(
+                    ip.dst_ip,
+                    seg.dst_port,
+                    ip.src_ip,
+                    seg.src_port,
+                    0,
+                    seg.seq.wrapping_add(1),
+                    TCP_RST | TCP_ACK,
+                    0,
+                    &[],
+                    &[],
+                    &[],
+                ) {
+                    tx_out.push(rst);
+                }
+                return (false, evict_examined);
             }
-            return false;
         }
         let (peer_mss, peer_wscale) = parse_tcp_syn_options(seg.options);
         let header_overhead = match ip.src_ip {
@@ -1364,7 +1456,7 @@ impl ProxyTcpStack {
         };
         conn.send_syn_ack(now_ms, tx_out);
         conns.insert(flow, conn);
-        true
+        (true, evict_examined)
     }
 }
 
@@ -1436,7 +1528,6 @@ impl NetStack for ProxyTcpStack {
                 && let Some(mut stale) = self.conns.remove(&flow)
             {
                 stale.send_rst(stale.snd_nxt, tx_out);
-                self.poll_batch.retain(|queued| *queued != flow);
             }
 
             if let Some(conn) = self.conns.get_mut(&flow) {
@@ -1446,10 +1537,10 @@ impl NetStack for ProxyTcpStack {
                     self.poll_batch.push(flow);
                 }
             } else if pure_syn {
-                if Self::insert_new_conn(
+                let (inserted, _evict_candidates) = Self::insert_new_conn(
                     &self.config,
                     &mut self.conns,
-                    &mut self.poll_batch,
+                    &mut self.evict_cursor,
                     flow,
                     &ip,
                     &seg,
@@ -1457,8 +1548,12 @@ impl NetStack for ProxyTcpStack {
                     tx_out,
                     self.drops.as_deref(),
                     &self.relay_pool,
-                ) && let Some(conn) = self.conns.get_mut(&flow)
+                );
+                #[cfg(test)]
                 {
+                    self.last_evict_candidates = _evict_candidates;
+                }
+                if inserted && let Some(conn) = self.conns.get_mut(&flow) {
                     conn.in_poll_batch = true;
                     self.poll_batch.push(flow);
                 }
@@ -1541,6 +1636,11 @@ impl NetStack for ProxyTcpStack {
         for flow in poll_batch.drain(..) {
             let mut keep = false;
             if let Some(conn) = self.conns.get_mut(&flow) {
+                // A flow evicted or re-inserted during this poll can leave a
+                // stale batch entry; `in_poll_batch` marks the live one.
+                if !conn.in_poll_batch {
+                    continue;
+                }
                 conn.in_poll_batch = false;
                 if let Some(handle) = conn.dirty_handle.as_ref() {
                     handle.clear_queued();
@@ -1640,6 +1740,7 @@ impl NetStack for ProxyTcpStack {
                             &[],
                             &[],
                             conn.snd_nxt,
+                            current_wnd,
                             Some(&mut self.tx_buf_pool),
                         ) {
                             tx_out.push(pkt);

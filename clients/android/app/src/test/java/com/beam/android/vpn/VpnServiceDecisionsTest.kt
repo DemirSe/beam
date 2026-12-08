@@ -110,6 +110,29 @@ class VpnServiceDecisionsTest {
     }
 
     @Test
+    fun `a network reset is needed only on a real network or address change`() {
+        val v4A = InetAddress.getByName("192.0.2.10")
+        val v4B = InetAddress.getByName("192.0.2.11")
+
+        // No baseline yet: the first observation resets, like the old behavior.
+        assertTrue(VpnServiceDecisions.networkResetNeeded(null, null, 7L, listOf(v4A)))
+        // Same network handle with unchanged or grown addresses keeps flows.
+        assertFalse(VpnServiceDecisions.networkResetNeeded(7L, listOf(v4A), 7L, listOf(v4A)))
+        assertFalse(
+            VpnServiceDecisions.networkResetNeeded(7L, listOf(v4A), 7L, listOf(v4A, v4B)),
+        )
+        // A new handle always resets, even with identical addresses.
+        assertTrue(VpnServiceDecisions.networkResetNeeded(7L, listOf(v4A), 8L, listOf(v4A)))
+        // Same handle but a lost address resets.
+        assertTrue(VpnServiceDecisions.networkResetNeeded(7L, listOf(v4A), 7L, emptyList()))
+        assertTrue(
+            VpnServiceDecisions.networkResetNeeded(
+                7L, listOf(v4A, v4B), 7L, listOf(v4B),
+            ),
+        )
+    }
+
+    @Test
     fun `a lost link address resets only when flows cannot keep using one`() {
         val v4A = InetAddress.getByName("192.0.2.10")
         val v4B = InetAddress.getByName("192.0.2.11")

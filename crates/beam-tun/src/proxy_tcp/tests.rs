@@ -23,6 +23,26 @@ fn make_seg(seq: u32, ack: u32, flags: u8, window: u16, opts: &[u8], payload: &[
     .expect("build tcp seg")
 }
 
+/// Pushes one bare segment from `src_port` so a test can fill the table with
+/// distinct 4-tuples.
+fn push_from_port(stack: &mut ProxyTcpStack, src_port: u16, seq: u32, flags: u8, window: u16) {
+    let seg = build_ip_tcp_packet_slices(
+        SRC_IP,
+        src_port,
+        DST_IP,
+        DST_PORT,
+        seq,
+        0,
+        flags,
+        window,
+        &[],
+        &[],
+        &[],
+    )
+    .expect("build tcp seg");
+    stack.push_ip_tcp(&seg);
+}
+
 fn handshake(stack: &mut ProxyTcpStack, client_isn: u32) -> (u32, AcceptedTcpStream) {
     // SYN with MSS=1460 and WScale=6
     let opts = [2, 4, 0x05, 0xb4, 1, 3, 3, 6];
@@ -101,7 +121,7 @@ async fn ooo_reassembly_and_ooo_fin_deliver_in_order_and_emit_dup_acks() {
 }
 
 #[tokio::test]
-async fn full_coalesce_window_keeps_its_capacity_while_a_small_flush_releases_it() {
+async fn full_coalesce_window_keeps_its_capacity_while_a_small_flush_downsizes_it() {
     let mut stack = ProxyTcpStack::new(TcpStackConfig::default());
     let (_srv_nxt, stream) = handshake(&mut stack, 1000);
     let (mut reader, _writer) = stream.stream.into_split();
@@ -120,8 +140,23 @@ async fn full_coalesce_window_keeps_its_capacity_while_a_small_flush_releases_it
     assert!(reader.try_recv_chunk().is_some(), "partial chunk delivered");
     assert_eq!(
         conn.rcv_coalesce.capacity(),
-        0,
-        "a partial chunk must not pin a 64 KiB buffer"
+        RELAY_SMALL_BUF_BYTES,
+        "a partial chunk keeps one small reusable buffer instead of pinning 64 KiB"
+    );
+    assert!(
+        conn.rcv_coalesce.is_empty(),
+        "the replacement buffer must stay empty"
+    );
+
+    // A second small flush reuses that buffer instead of allocating again.
+    let ptr = conn.rcv_coalesce.as_ptr();
+    conn.rcv_coalesce = vec![0xef; 512];
+    conn.flush_rcv_to_relay();
+    assert!(reader.try_recv_chunk().is_some(), "second partial chunk");
+    assert_eq!(
+        conn.rcv_coalesce.as_ptr(),
+        ptr,
+        "a steady small-chunk upload must not reallocate per poll"
     );
 }
 
@@ -1497,6 +1532,118 @@ fn tx_buf_pool_recycles_within_bounds_and_clears_stale_bytes() {
 }
 
 #[test]
+fn a_full_window_is_emitted_in_bounded_bursts_and_continued_on_the_next_poll() {
+    let mut stack = ProxyTcpStack::new(TcpStackConfig::default());
+    let (srv_nxt, stream) = handshake(&mut stack, 1000);
+    let (_reader, _writer) = stream.stream.into_split();
+    let conn = stack.conns.values_mut().next().expect("conn");
+    let mss = conn.mss;
+    assert!(mss >= 536, "the handshake negotiates a usable MSS");
+    let burst = FLOW_TX_SEGMENTS_PER_POLL * mss;
+    // Two polls' worth of queued data.
+    conn.tx_buf.extend(std::iter::repeat_n(0x5a, 2 * burst));
+
+    let mut tx = Vec::new();
+    let mut accepted = Vec::new();
+    // A fresh ACK opens a large peer window and puts the flow in the batch.
+    stack.push_ip_tcp(&make_seg(1001, srv_nxt, TCP_ACK, 65_535, &[], &[]));
+    stack.poll(30, &mut tx, &mut accepted);
+    assert_eq!(
+        tx.len(),
+        FLOW_TX_SEGMENTS_PER_POLL,
+        "one flow must not emit more than its bounded burst per poll"
+    );
+    assert!(
+        tx.len() * mss <= FLOW_TX_BYTES_PER_POLL,
+        "the burst must also respect the per-poll byte bound"
+    );
+    let conn = stack.conns.values().next().expect("conn");
+    let in_flight = conn.snd_nxt.wrapping_sub(conn.snd_una) as usize;
+    assert_eq!(in_flight, FLOW_TX_SEGMENTS_PER_POLL * mss);
+
+    // The remaining window continues on the next poll without a new packet:
+    // `flush_tx` re-queues a capped flow so it is not stranded until the RTO.
+    tx.clear();
+    stack.poll(40, &mut tx, &mut accepted);
+    assert_eq!(
+        tx.len(),
+        FLOW_TX_SEGMENTS_PER_POLL,
+        "the next poll continues the capped flow"
+    );
+    let conn = stack.conns.values().next().expect("conn");
+    assert_eq!(
+        conn.snd_nxt.wrapping_sub(conn.snd_una) as usize,
+        2 * FLOW_TX_SEGMENTS_PER_POLL * mss,
+        "all queued data is in flight after two bounded polls"
+    );
+
+    tx.clear();
+    stack.poll(50, &mut tx, &mut accepted);
+    assert!(
+        tx.is_empty(),
+        "a drained flow must not keep re-queueing itself"
+    );
+}
+
+#[test]
+fn syn_at_capacity_eviction_inspects_only_a_bounded_window() {
+    const FILL: u16 = 64;
+    let mut stack = ProxyTcpStack::new(TcpStackConfig {
+        max_connections: FILL as usize,
+        ..TcpStackConfig::mobile()
+    });
+    let drops = Arc::new(DropCounters::default());
+    stack.set_drop_counters(Arc::clone(&drops));
+
+    let mut tx = Vec::new();
+    let mut accepted = Vec::new();
+    for port in 0..FILL {
+        push_from_port(&mut stack, 40_000 + port, 1000, TCP_SYN, 65_535);
+    }
+    stack.poll(10, &mut tx, &mut accepted);
+    assert_eq!(stack.conns.len(), FILL as usize, "the table is full");
+
+    let probe_now = 200_000i64;
+    for conn in stack.conns.values_mut() {
+        conn.state = TcpState::Established;
+        conn.state_deadline_ms = None;
+        conn.heap_deadline_ms = None;
+        conn.last_activity_ms = probe_now;
+    }
+    let stale_flow = *stack.conns.keys().next().expect("a filler flow");
+    let stale = stack.conns.get_mut(&stale_flow).expect("stale flow");
+    stale.state = TcpState::CloseWait;
+    stale.last_activity_ms = 0;
+
+    // Every attempt inspects at most the candidate budget, however large the
+    // table is, and the rotating cursor still reaches the stale flow.
+    let mut attempts = 0;
+    while stack.conns.contains_key(&stale_flow) && attempts < 32 {
+        tx.clear();
+        push_from_port(&mut stack, 41_000 + attempts as u16, 5000, TCP_SYN, 65_535);
+        stack.poll(probe_now, &mut tx, &mut accepted);
+        assert_eq!(
+            stack.last_evict_candidates, EVICT_CANDIDATE_BUDGET,
+            "a SYN at capacity must inspect only one bounded window"
+        );
+        assert_eq!(
+            stack.conns.len(),
+            FILL as usize,
+            "the table stays at its limit either way"
+        );
+        attempts += 1;
+    }
+    assert!(
+        !stack.conns.contains_key(&stale_flow),
+        "the rotating window must eventually reach the stale flow"
+    );
+    assert!(
+        attempts <= FILL as usize / EVICT_CANDIDATE_BUDGET + 2,
+        "finding the victim costs about one rotation, not a scan per SYN"
+    );
+}
+
+#[test]
 fn soft_eviction_prefers_closing_then_stale_syn_then_idle_established_and_never_active() {
     let mut stack = ProxyTcpStack::new(TcpStackConfig {
         max_connections: 2,
@@ -1841,13 +1988,10 @@ fn soft_eviction_requires_idle_age_for_an_empty_close_wait() {
         .expect("idle flow")
         .last_activity_ms = now - SOFT_EVICT_ESTABLISHED_IDLE_MS;
 
-    let mut batch = Vec::new();
-    assert!(ProxyTcpStack::evict_one_stale_conn(
-        &mut stack.conns,
-        &mut batch,
-        now,
-        &mut tx
-    ));
+    let mut cursor = 0usize;
+    let (evicted, _) =
+        ProxyTcpStack::evict_one_stale_conn(&mut stack.conns, &mut cursor, now, &mut tx);
+    assert!(evicted);
     assert!(
         !stack.conns.contains_key(&idle),
         "the old idle established flow must be evicted"

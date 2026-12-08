@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use beam_core::client::SocketProtector;
-use beam_sys::LinuxTun;
+use beam_sys::{CachedProtect, LinuxTun};
 use jni::JNIEnv;
 use jni::JavaVM;
 use jni::objects::{GlobalRef, JObject, JString, JValue};
@@ -67,6 +67,7 @@ fn find(handle: i64) -> Option<Arc<AndroidEngine>> {
 struct JavaBridge {
     vm: JavaVM,
     vpn_service: GlobalRef,
+    protect_method: CachedProtect,
     listener: Option<GlobalRef>,
 }
 
@@ -83,6 +84,11 @@ impl JavaBridge {
         let vpn_service = env
             .new_global_ref(vpn_service)
             .map_err(|_| "vpnService reference rejected")?;
+        // Resolve `protect(int)` once here: the id is VM-global, so every
+        // upstream dial reuses it instead of a name/signature lookup. The
+        // `unsafe` call itself lives in `beam_sys`; this bridge stays safe.
+        let protect_method = CachedProtect::lookup(env, vpn_service.as_obj())
+            .map_err(|_| "protect method lookup rejected")?;
         let listener = if listener.as_raw().is_null() {
             None
         } else {
@@ -94,6 +100,7 @@ impl JavaBridge {
         Ok(Self {
             vm,
             vpn_service,
+            protect_method,
             listener,
         })
     }
@@ -105,18 +112,9 @@ impl JavaBridge {
     /// connect/disconnect cycles leak no JNI thread peers.
     fn protect(&self, fd: jint) -> io::Result<()> {
         let mut env = self.vm.attach_current_thread().map_err(jni_to_io)?;
-        // shortcut: the method is looked up by name on every fresh socket;
-        // caching the id would need `call_method_unchecked`, and this crate
-        // keeps every `unsafe` block out of the bridge.
-        let protected = env
-            .call_method(
-                self.vpn_service.as_obj(),
-                "protect",
-                "(I)Z",
-                &[JValue::Int(fd)],
-            )
-            .ok()
-            .and_then(|value| value.z().ok())
+        let protected = self
+            .protect_method
+            .call(&mut env, self.vpn_service.as_obj(), fd)
             .unwrap_or(false);
         if protected {
             Ok(())

@@ -29,6 +29,8 @@ pub mod netlink;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod poll;
 #[cfg(any(target_os = "linux", target_os = "android"))]
+pub mod protect;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod socket;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod splice;
@@ -45,6 +47,8 @@ pub use fd::{set_cloexec, set_nonblocking};
 pub use netlink::NetlinkRouteWatcher;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use poll::{PollEvents, PollFd, poll};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub use protect::CachedProtect;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use socket::{
     AcceptError, get_ipv6_v6only, get_tcp_keepalive, get_tcp_keepcnt, get_tcp_maxseg,

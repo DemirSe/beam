@@ -63,8 +63,10 @@
 #define WM_IPC_STATUS          (WM_APP + 2)
 #define WM_IPC_CMD_DONE        (WM_APP + 3)
 
-/* One status poll every two seconds, and immediately after a command. */
-#define IPC_POLL_MS            2000
+/* One steady-state status poll every five seconds; commands and power-resume
+ * wake the worker immediately through g_worker_wake, so actions still
+ * refresh at once. */
+#define IPC_POLL_MS            5000
 /* Bound for WaitNamedPipeW when another client holds the single instance. */
 #define IPC_PIPE_WAIT_MS       2000
 /* Bound for a whole request round trip, so a stuck service cannot block us. */

@@ -133,11 +133,19 @@ impl SessionTable {
         }
     }
 
-    /// Returns the reply queue and drop counter of `id` for the mux reader.
-    fn reply_target(&self, id: u16) -> Option<(mpsc::Sender<XudpReply>, Arc<AtomicU64>)> {
-        self.sessions
-            .get(&id)
-            .map(|e| (e.tx.clone(), Arc::clone(&e.dropped_replies)))
+    /// Returns the reply queue, drop counter, and liveness flag of `id` for the
+    /// mux reader.
+    fn reply_target(
+        &self,
+        id: u16,
+    ) -> Option<(mpsc::Sender<XudpReply>, Arc<AtomicU64>, Arc<AtomicBool>)> {
+        self.sessions.get(&id).map(|e| {
+            (
+                e.tx.clone(),
+                Arc::clone(&e.dropped_replies),
+                Arc::clone(&e.live),
+            )
+        })
     }
 
     fn allocate(
@@ -298,6 +306,66 @@ pub async fn run_writer<W: AsyncWriteExt + Unpin>(
     usize::from(carry.is_some()).saturating_add(outbound_rx.len())
 }
 
+/// One session's reply queue, kept so a frame burst needs one table lock.
+struct CachedReplyTarget {
+    session_id: u16,
+    tx: mpsc::Sender<XudpReply>,
+    dropped_replies: Arc<AtomicU64>,
+    /// Cleared by the table on removal, so a cached handle is never used for a
+    /// closed or replaced session.
+    live: Arc<AtomicBool>,
+}
+
+/// Holds the reply queue of the session that owns the most recent reply frame.
+///
+/// The mux reader would otherwise take the session-table mutex once per inbound
+/// frame, contending with every session's send and teardown. Consecutive frames
+/// for one session now need one lock, and a cached handle is only reused while
+/// the session's `live` flag is still set, so a removed or replaced session
+/// never receives a late reply.
+#[derive(Default)]
+struct ReplyTargetCache {
+    entry: Option<CachedReplyTarget>,
+    #[cfg(test)]
+    table_lookups: usize,
+}
+
+impl ReplyTargetCache {
+    fn resolve(
+        &mut self,
+        table: &Mutex<SessionTable>,
+        session_id: u16,
+    ) -> Option<(mpsc::Sender<XudpReply>, Arc<AtomicU64>)> {
+        if let Some(cached) = self.entry.as_ref()
+            && cached.session_id == session_id
+            && cached.live.load(Ordering::Acquire)
+        {
+            return Some((cached.tx.clone(), Arc::clone(&cached.dropped_replies)));
+        }
+        self.entry = None;
+        #[cfg(test)]
+        {
+            self.table_lookups += 1;
+        }
+        let (tx, dropped_replies, live) = {
+            let guard = table.lock().ok()?;
+            guard.reply_target(session_id)?
+        };
+        self.entry = Some(CachedReplyTarget {
+            session_id,
+            tx: tx.clone(),
+            dropped_replies: Arc::clone(&dropped_replies),
+            live,
+        });
+        Some((tx, dropped_replies))
+    }
+
+    /// Drops the cached handle after the session left the table.
+    fn forget(&mut self) {
+        self.entry = None;
+    }
+}
+
 /// Reads inbound XUDP reply frames from the mux stream and dispatches them to
 /// active sessions, capping every read to `READ_BUF_CAPACITY` so spare-capacity
 /// growth in `buf` can never falsely trip `MAX_READ_BUF` on valid bursts.
@@ -310,6 +378,7 @@ async fn run_mux_reader<R: AsyncRead + Unpin>(
 ) {
     let mut buf = Vec::with_capacity(READ_BUF_CAPACITY);
     let mut offset = 0usize;
+    let mut reply_targets = ReplyTargetCache::default();
 
     loop {
         // Keep one bounded read of spare room so each read lands directly in
@@ -359,10 +428,7 @@ async fn run_mux_reader<R: AsyncRead + Unpin>(
                     match frame.status {
                         SessionStatus::Keep => {
                             if !frame.payload.is_empty() {
-                                let target = reader_table
-                                    .lock()
-                                    .ok()
-                                    .and_then(|t| t.reply_target(frame.session_id));
+                                let target = reply_targets.resolve(&reader_table, frame.session_id);
                                 if let Some((tx, dropped_replies)) = target {
                                     // Reserve first: a full or closed reply
                                     // queue must not allocate a payload.
@@ -385,6 +451,7 @@ async fn run_mux_reader<R: AsyncRead + Unpin>(
                             if let Ok(mut t) = reader_table.lock() {
                                 t.remove(frame.session_id);
                             }
+                            reply_targets.forget();
                         }
                         SessionStatus::New | SessionStatus::KeepAlive => {}
                     }
@@ -1138,7 +1205,7 @@ mod tests {
         assert_eq!(session.take_dropped_replies(), 0);
         {
             let guard = table.lock().expect("table");
-            let (tx, dropped) = guard.reply_target(session.session_id).expect("session");
+            let (tx, dropped, _live) = guard.reply_target(session.session_id).expect("session");
             drop(tx);
             dropped.fetch_add(2, Ordering::Relaxed);
         }
@@ -1314,6 +1381,57 @@ mod tests {
                 .is_none(),
             "the bridge task exits when the session is removed"
         );
+    }
+
+    #[test]
+    fn reply_target_cache_reuses_one_table_lookup_per_frame_burst() {
+        let table = Arc::new(Mutex::new(SessionTable::new(
+            4,
+            Arc::new(AtomicBool::new(false)),
+        )));
+        let (tx, _rx) = mpsc::channel(4);
+        let (id, _, _) = table.lock().expect("table").allocate(tx).expect("allocate");
+        let mut cache = ReplyTargetCache::default();
+        for _ in 0..8 {
+            assert!(
+                cache.resolve(&table, id).is_some(),
+                "every frame of the burst finds its session"
+            );
+        }
+        assert_eq!(
+            cache.table_lookups, 1,
+            "a frame burst must take the session-table lock once, not per frame"
+        );
+
+        // A frame for another session (or an unknown id) takes one new lookup.
+        assert!(cache.resolve(&table, id.wrapping_add(1)).is_none());
+        assert_eq!(cache.table_lookups, 2, "a different id is one lookup");
+    }
+
+    #[test]
+    fn reply_target_cache_never_delivers_to_a_removed_session() {
+        let table = Arc::new(Mutex::new(SessionTable::new(
+            4,
+            Arc::new(AtomicBool::new(false)),
+        )));
+        let (tx, mut rx) = mpsc::channel(4);
+        let (id, dropped_replies, _) = table.lock().expect("table").allocate(tx).expect("allocate");
+        let mut cache = ReplyTargetCache::default();
+        let (cached_tx, cached_drops) = cache.resolve(&table, id).expect("cached session");
+        assert!(Arc::ptr_eq(&cached_drops, &dropped_replies));
+
+        table.lock().expect("table").remove(id);
+        assert!(
+            cache.resolve(&table, id).is_none(),
+            "a removed session must not receive a late reply"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "nothing may be queued to the removed session"
+        );
+        // The stale handle itself is dropped by `resolve`, so it cannot leak a
+        // queue slot once the session object goes away.
+        drop(cached_tx);
     }
 
     #[tokio::test]

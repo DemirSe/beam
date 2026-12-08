@@ -293,6 +293,10 @@ a TTL of 0 tells the stub not to cache.
 - Set `TCP_MAXSEG=1400` before connecting every target and cover socket. This
   creates an effective advertised MSS around 1388 and avoids 1460-byte PMTU
   black holes on some paths. Host TCP traffic is not clamped.
+- Upstream client dials clamp `TCP_MAXSEG=1400` pre-connect on Linux desktops
+  as well as Android (matching the server `TARGET_MSS`), preventing
+  PPPoE/VPN PMTU black holes on consumer paths that drop larger packets
+  without returning ICMP fragmentation-needed.
 - Destination and cover dials share a process-wide 32-job DNS admission
   limit. Address literals are dialed without a lookup, so an exhausted
   resolver budget never delays an IP target. A blocking `getaddrinfo` job

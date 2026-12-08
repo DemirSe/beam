@@ -48,7 +48,9 @@ const S2C_READ_BUF_BYTES: usize = 64 * 1024;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Upper bound on simultaneous upstream REALITY handshakes so an outage or
 /// burst of new flows cannot starve active relay tasks on small worker pools.
-const MAX_CONCURRENT_DIALS: usize = 16;
+/// Sized so a cold browser page load (one dial per origin) fits in a single
+/// round instead of queueing behind a 16-permit pool.
+const MAX_CONCURRENT_DIALS: usize = 32;
 /// Queue budget for excess dials, independent of the whole handshake timeout.
 const DIAL_QUEUE_WAIT: Duration = Duration::from_secs(2);
 /// Consecutive dial failures within [`FAILURE_STREAK_WINDOW`] that engage
@@ -738,7 +740,7 @@ where
     let stack_waker = stack.waker();
     let tcp_permits = Arc::new(Semaphore::new(config.max_tcp_connections.max(1)));
     let dial_gate = Arc::new(DialGate::new(
-        config.max_tcp_connections.clamp(1, MAX_CONCURRENT_DIALS),
+        dial_concurrency(config.max_tcp_connections),
         start,
     ));
     let (tun_tx, mut tun_rx) = mpsc::channel::<Vec<u8>>(TUN_TX_CHANNEL_CAP);
@@ -811,7 +813,7 @@ where
         // Drain interactive UDP/DNS/ICMP reply packets before bulk TCP segments
         // so voice/gaming/DNS traffic does not wait behind a full download burst,
         // bounded so a sustained reply stream cannot postpone TUN reads.
-        drain_reply_queue(&mut device, &mut tun_rx, &drops).await?;
+        drain_reply_queue(&mut device, &mut tun_rx, &drops, &udp_bridge).await?;
 
         if !tx_batch.is_empty() {
             send_tun_batch(&mut device, &tx_batch, &drops).await?;
@@ -1057,12 +1059,15 @@ async fn drain_reply_queue<D: TunDevice>(
     device: &mut D,
     tun_rx: &mut mpsc::Receiver<Vec<u8>>,
     drops: &DropCounters,
+    udp_bridge: &UdpNatBridge,
 ) -> Result<(), EngineError> {
     for _ in 0..TUN_RX_DRAIN_MAX {
         let Ok(pkt) = tun_rx.try_recv() else {
             break;
         };
         send_tun_packet(device, &pkt, drops).await?;
+        // Reuse the packet allocation for the next reply instead of dropping it.
+        udp_bridge.recycle_reply_buf(pkt);
     }
     Ok(())
 }
@@ -1619,6 +1624,13 @@ impl Drop for ActiveTcpFlowGuard {
     }
 }
 
+/// Concurrent upstream handshakes a stack with `max_tcp_connections` local
+/// sockets may run: cold-load bursts fit one round, and the dial pool never
+/// exceeds the local connection limit it serves.
+fn dial_concurrency(max_tcp_connections: usize) -> usize {
+    max_tcp_connections.clamp(1, MAX_CONCURRENT_DIALS)
+}
+
 /// Bounds concurrent upstream handshakes (queuing normal bursts rather than
 /// RSTing them) and fast-fails excess dials during sustained server outages.
 struct DialGate {
@@ -2131,6 +2143,30 @@ mod tests {
         }
     }
 
+    /// A UDP NAT bridge with no server to dial, for reply-drain tests.
+    fn test_udp_bridge() -> (UdpNatBridge, mpsc::Receiver<Vec<u8>>) {
+        let reality = beam_core::reality::RealityClientConfig::new(
+            [1u8; 32],
+            "0123456789abcdef",
+            "whatsapp.net",
+        )
+        .expect("reality");
+        let client = BeamClientConfig::new(
+            std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 1),
+            reality,
+            [2u8; 16],
+        );
+        let (tun_tx, tun_rx) = mpsc::channel(8);
+        let bridge = UdpNatBridge::new(
+            client,
+            UdpBridgeConfig::default(),
+            tun_tx,
+            Arc::new(Notify::new()),
+            Arc::new(DropCounters::default()),
+        );
+        (bridge, tun_rx)
+    }
+
     struct PollCounter(Arc<AtomicU64>);
 
     impl std::future::Future for PollCounter {
@@ -2258,6 +2294,7 @@ mod tests {
     async fn reply_drain_matches_a_sustained_reject_enqueue_rate() {
         let (_peer, mut device) = MemoryTun::pair(1500, TUN_TX_CHANNEL_CAP * 2);
         let (tx, mut rx) = mpsc::channel(TUN_TX_CHANNEL_CAP);
+        let (udp_bridge, _tun_rx) = test_udp_bridge();
         let iterations = 8;
         let drops = DropCounters::default();
         for tick in 0..iterations {
@@ -2265,7 +2302,7 @@ mod tests {
                 tx.try_send(vec![(tick * RX_BATCH_MAX + i) as u8])
                     .expect("one inbound batch fits the bounded reply queue");
             }
-            drain_reply_queue(&mut device, &mut rx, &drops)
+            drain_reply_queue(&mut device, &mut rx, &drops, &udp_bridge)
                 .await
                 .expect("drain");
         }
@@ -2717,6 +2754,54 @@ mod tests {
             assert!(!is_fatal_tun_send_error(&io::Error::from_raw_os_error(111)));
             assert!(!is_fatal_tun_send_error(&io::Error::from_raw_os_error(259)));
         }
+    }
+
+    #[test]
+    fn dial_concurrency_clamps_to_the_local_connection_limit() {
+        assert_eq!(dial_concurrency(256), 32);
+        assert_eq!(dial_concurrency(MAX_CONCURRENT_DIALS), MAX_CONCURRENT_DIALS);
+        assert_eq!(dial_concurrency(8), 8);
+        assert_eq!(
+            dial_concurrency(0),
+            1,
+            "a disabled stack still needs one dial"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cold_load_burst_of_32_dials_runs_in_one_round_without_queueing() {
+        let gate = Arc::new(DialGate::new(dial_concurrency(256), Instant::now()));
+        let mut permits = Vec::with_capacity(MAX_CONCURRENT_DIALS);
+        // A cold page load dials every origin at once. Each dial must get a
+        // permit on the first attempt, without waiting for another to finish.
+        for _ in 0..MAX_CONCURRENT_DIALS {
+            let permit = timeout(
+                Duration::from_millis(1),
+                gate.acquire(None, DIAL_QUEUE_WAIT),
+            )
+            .await
+            .expect("a cold-load burst must not queue into a second round")
+            .expect("dial permit");
+            permits.push(permit);
+        }
+        // The next dial waits for a completing handshake instead of being RST.
+        let queued = tokio::time::timeout(
+            Duration::from_millis(10),
+            gate.acquire(None, DIAL_QUEUE_WAIT),
+        )
+        .await;
+        assert!(queued.is_err(), "a 33rd dial must queue, not fail");
+        drop(permits);
+
+        // Once the burst finishes, the pool serves new dials again.
+        let permit = timeout(
+            Duration::from_millis(1),
+            gate.acquire(None, DIAL_QUEUE_WAIT),
+        )
+        .await
+        .expect("permits are returned")
+        .expect("dial permit");
+        drop(permit);
     }
 
     #[tokio::test(start_paused = true)]

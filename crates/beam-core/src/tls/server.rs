@@ -243,19 +243,39 @@ fn replay_deadline(
         .unwrap_or_else(|| now + REPLAY_CACHE_TTL)
 }
 
-/// Bounded exact-replay filter for authenticated ClientHellos.
+/// Number of replay-cache shards.
+///
+/// Sixteen keeps one shard's map small while staying far below the number of
+/// concurrent handshakes a busy server serves.
+const REPLAY_SHARDS: usize = 16;
+
+/// Indexes a session id to its replay shard by first-byte prefix.
+///
+/// Session ids are ciphertext and uniformly distributed, so the high nibble
+/// spreads concurrent handshakes across all shards.
+fn replay_shard(id: &[u8; 32]) -> usize {
+    usize::from(id[0] >> 4)
+}
+
+/// Capacity share of one shard. The first `total % REPLAY_SHARDS` shards take
+/// one extra entry, so the shards sum to exactly the total bound.
+fn shard_capacity(total: usize, shard: usize) -> usize {
+    total / REPLAY_SHARDS + usize::from(shard < total % REPLAY_SHARDS)
+}
+
+/// One shard of the bounded exact-replay filter.
 ///
 /// The key is the encrypted 32-byte REALITY session id. It is not a secret and
-/// is not logged; the cache never stores a ClientHello, key share, or auth key.
+/// is not logged; the shard never stores a ClientHello, key share, or auth key.
 ///
 /// Phase transitions:
 /// `Unseen -> InFlight(1)` on reserve; `InFlight(n) -> InFlight(n+1)` below the
 /// in-flight cap; `InFlight -> Unseen` when the last reservation is released;
 /// `InFlight -> Settled(deadline)` on the first completed handshake; `Settled`
 /// stays `Settled` and rejects duplicates; `Settled -> Expired -> Unseen` when
-/// the deadline passes. A full cache rejects a new id without changing its
+/// the deadline passes. A full shard rejects a new id without changing its
 /// `InFlight` phase, so the reservation drop can release it.
-struct ReplayCache {
+struct ReplayShard {
     states: HashMap<[u8; 32], ReplayPhase>,
     deadlines: BinaryHeap<Reverse<(Instant, [u8; 32])>>,
     settled: usize,
@@ -264,14 +284,8 @@ struct ReplayCache {
     capacity: usize,
 }
 
-impl ReplayCache {
-    #[cfg(test)]
-    fn new(window: Option<Duration>) -> Self {
-        Self::with_capacity(window, REPLAY_CACHE_CAPACITY)
-    }
-
+impl ReplayShard {
     fn with_capacity(window: Option<Duration>, capacity: usize) -> Self {
-        let capacity = capacity.max(1);
         Self {
             states: HashMap::with_capacity(capacity),
             deadlines: BinaryHeap::with_capacity(capacity),
@@ -462,6 +476,150 @@ impl ReplayCache {
     }
 }
 
+/// Sharded exact-replay filter for authenticated ClientHellos.
+///
+/// Sixteen shards indexed by session-id prefix replace the single global map,
+/// so concurrent REALITY handshakes only serialize within one shard. Phase
+/// semantics, per-id first-wins, the total capacity bound, expiration, and the
+/// exported counters are unchanged: capacities split across shards
+/// ([`shard_capacity`]) and stats sum every shard.
+struct ReplayCache {
+    shards: [Mutex<ReplayShard>; REPLAY_SHARDS],
+    capacity: usize,
+}
+
+impl ReplayCache {
+    #[cfg(test)]
+    fn new(window: Option<Duration>) -> Self {
+        Self::with_capacity(window, REPLAY_CACHE_CAPACITY)
+    }
+
+    fn with_capacity(window: Option<Duration>, capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            shards: std::array::from_fn(|shard| {
+                Mutex::new(ReplayShard::with_capacity(
+                    window,
+                    shard_capacity(capacity, shard),
+                ))
+            }),
+            capacity,
+        }
+    }
+
+    fn shard(&self, id: [u8; 32]) -> std::sync::MutexGuard<'_, ReplayShard> {
+        self.shards[replay_shard(&id)]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[cfg(test)]
+    fn expire(&self, now: Instant) {
+        for shard in &self.shards {
+            shard
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .expire(now);
+        }
+    }
+
+    #[cfg(test)]
+    fn phase(&self, id: [u8; 32], now: Instant) -> ReplayPhase {
+        self.shard(id).phase(id, now)
+    }
+
+    /// Reserves one in-flight handshake for an authenticated ClientHello.
+    fn try_reserve(&self, id: [u8; 32]) -> bool {
+        self.shard(id).try_reserve(id)
+    }
+
+    #[cfg(test)]
+    fn try_reserve_at(&self, id: [u8; 32], now: Instant) -> bool {
+        self.shard(id).try_reserve_at(id, now)
+    }
+
+    fn release(&self, id: [u8; 32]) {
+        self.shard(id).release(id);
+    }
+
+    #[cfg(test)]
+    fn release_at(&self, id: [u8; 32], now: Instant) {
+        self.shard(id).release_at(id, now);
+    }
+
+    /// Records the first completed handshake for an id.
+    ///
+    /// A duplicate returns `Duplicate`; a full cache returns `Full`. Both leave
+    /// any `InFlight` phase and count unchanged so the caller's
+    /// `ReplayReservation::drop` releases exactly the reservation it holds.
+    fn insert(&self, id: [u8; 32], timestamp: u32) -> ReplayInsert {
+        self.shard(id).insert(id, timestamp)
+    }
+
+    #[cfg(test)]
+    fn insert_at(
+        &self,
+        id: [u8; 32],
+        timestamp: u32,
+        now: Instant,
+        now_wall: Option<u64>,
+    ) -> ReplayInsert {
+        self.shard(id).insert_at(id, timestamp, now, now_wall)
+    }
+
+    fn stats(&self, now: Instant) -> ReplayStats {
+        let mut entries = 0;
+        let mut in_flight = 0;
+        // One shard at a time, in index order: no path ever holds two shard
+        // locks, so the counter line cannot deadlock a handshake.
+        for shard in &self.shards {
+            let mut guard = shard
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let shard_stats = guard.stats(now);
+            entries += shard_stats.entries;
+            in_flight += shard_stats.in_flight;
+        }
+        ReplayStats {
+            entries,
+            in_flight,
+            capacity: self.capacity,
+        }
+    }
+
+    /// Total deadline-heap entries across shards, for tests.
+    #[cfg(test)]
+    fn heap_len(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|shard| {
+                shard
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .deadlines
+                    .len()
+            })
+            .sum()
+    }
+
+    /// Ids currently holding an `InFlight` phase across shards, for tests.
+    #[cfg(test)]
+    fn in_flight_states(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|shard| {
+                shard
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .states
+                    .values()
+                    .filter(|phase| matches!(phase, ReplayPhase::InFlight { .. }))
+                    .count()
+            })
+            .sum()
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ReservationState {
     Pending,
@@ -469,7 +627,7 @@ enum ReservationState {
 }
 
 struct ReplayReservation<'a> {
-    cache: &'a Mutex<ReplayCache>,
+    cache: &'a ReplayCache,
     id: [u8; 32],
     state: ReservationState,
 }
@@ -485,10 +643,8 @@ impl Drop for ReplayReservation<'_> {
         if matches!(self.state, ReservationState::Committed) {
             return;
         }
-        match self.cache.lock() {
-            Ok(mut cache) => cache.release(self.id),
-            Err(poisoned) => poisoned.into_inner().release(self.id),
-        }
+        // Locks only this id's shard, not the whole cache.
+        self.cache.release(self.id);
     }
 }
 
@@ -675,8 +831,9 @@ pub struct TlsServerConfig {
     cover_limiter: Arc<IpLimiter>,
     /// Process-wide admission counters.
     metrics: Arc<Metrics>,
-    /// Bounded exact-replay filter for authenticated ClientHellos.
-    replay_cache: Mutex<ReplayCache>,
+    /// Sharded exact-replay filter for authenticated ClientHellos; each shard
+    /// carries its own lock so handshakes only serialize within one shard.
+    replay_cache: ReplayCache,
 }
 
 impl TlsServerConfig {
@@ -757,10 +914,7 @@ impl TlsServerConfig {
             legacy_udp_permits: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)),
             cover_limiter: Arc::new(IpLimiter::new(COVER_MAX_CONCURRENCY, COVER_MAX_PER_IP)),
             metrics: Arc::new(Metrics::default()),
-            replay_cache: Mutex::new(ReplayCache::with_capacity(
-                max_time_diff,
-                REPLAY_CACHE_CAPACITY,
-            )),
+            replay_cache: ReplayCache::with_capacity(max_time_diff, REPLAY_CACHE_CAPACITY),
         })
     }
 
@@ -805,7 +959,7 @@ impl TlsServerConfig {
     /// Overrides the bounded exact-replay cache capacity.
     #[must_use]
     pub fn with_replay_capacity(mut self, capacity: usize) -> Self {
-        self.replay_cache = Mutex::new(ReplayCache::with_capacity(self.max_time_diff, capacity));
+        self.replay_cache = ReplayCache::with_capacity(self.max_time_diff, capacity);
         self
     }
 
@@ -868,11 +1022,7 @@ impl TlsServerConfig {
     }
 
     fn replay_reserve(&self, id: [u8; 32]) -> Option<ReplayReservation<'_>> {
-        let mut cache = match self.replay_cache.lock() {
-            Ok(cache) => cache,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if !cache.try_reserve(id) {
+        if !self.replay_cache.try_reserve(id) {
             return None;
         }
         Some(ReplayReservation {
@@ -884,19 +1034,13 @@ impl TlsServerConfig {
 
     /// Returns the outcome of recording this completed ClientHello.
     fn replay_insert(&self, id: [u8; 32], timestamp: u32) -> ReplayInsert {
-        match self.replay_cache.lock() {
-            Ok(mut cache) => cache.insert(id, timestamp),
-            Err(poisoned) => poisoned.into_inner().insert(id, timestamp),
-        }
+        self.replay_cache.insert(id, timestamp)
     }
 
     /// Returns a consistent snapshot of the replay cache for the counter line.
     #[must_use]
     pub fn replay_stats(&self) -> ReplayStats {
-        match self.replay_cache.lock() {
-            Ok(mut cache) => cache.stats(Instant::now()),
-            Err(poisoned) => poisoned.into_inner().stats(Instant::now()),
-        }
+        self.replay_cache.stats(Instant::now())
     }
 
     fn signed_certificate(&self, auth_key: &[u8]) -> Result<Vec<u8>, TlsServerError> {

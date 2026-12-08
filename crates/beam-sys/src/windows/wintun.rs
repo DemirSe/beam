@@ -66,8 +66,11 @@ pub const MIN_RING_CAPACITY: u32 = 0x2_0000;
 /// (`WINTUN_MAX_RING_CAPACITY`).
 pub const MAX_RING_CAPACITY: u32 = 0x400_0000;
 
-/// Default ring capacity, in bytes (4 MiB).
-pub const DEFAULT_RING_CAPACITY: u32 = 0x40_0000;
+/// Default ring capacity, in bytes (2 MiB).
+///
+/// Still huge relative to the batch sizes the relay drains, while saving
+/// 2 MiB of resident RAM per session ring.
+pub const DEFAULT_RING_CAPACITY: u32 = 0x20_0000;
 
 /// Largest DLL size the SHA-256 check reads, in bytes (16 MiB).
 ///
@@ -417,7 +420,7 @@ impl WinTunAdapter {
     /// Starts a Layer 3 session on this adapter.
     ///
     /// `ring_capacity` is the ring buffer size in bytes and must be a power of
-    /// two in `0x20000..=0x4000000`; [`DEFAULT_RING_CAPACITY`] is 4 MiB.
+    /// two in `0x20000..=0x4000000`; [`DEFAULT_RING_CAPACITY`] is 2 MiB.
     pub fn start_session(self: &Arc<Self>, ring_capacity: u32) -> io::Result<WinTunSession> {
         validate_ring_capacity(ring_capacity)?;
         // SAFETY: `self.handle` is a live adapter owned by this value, and

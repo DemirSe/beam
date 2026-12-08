@@ -7,9 +7,8 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use beam_core::address::{Address, NetLocation};
@@ -21,7 +20,9 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
-use crate::packet::build_ip_udp_packet;
+use crate::packet::{
+    IP_PROTO_UDP, IPV4_MIN_HEADER_LEN, IPV6_HEADER_LEN, UDP_HEADER_LEN, sum_bytes,
+};
 use crate::ratelimit::RateLimiter;
 use crate::stats::DropCounters;
 
@@ -31,6 +32,16 @@ const PER_SESSION_SEND_QUEUE: usize = 32;
 const MAX_PENDING_CONNECT_DATAGRAMS: usize = 64;
 const INITIAL_CONNECT_BACKOFF_MS: u64 = 250;
 const MAX_CONNECT_BACKOFF_MS: u64 = 10_000;
+/// Upper bound on how long a cached idle-sweep deadline may stay unrecomputed.
+/// A session task that finishes is reaped within this window, and the engine's
+/// per-iteration delay query never rescans the session table.
+const SWEEP_CACHE_REFRESH_MS: u64 = 250;
+/// Bounded spare-buffer pool for synthesized TUN reply packets (UDP replies and
+/// DNS answers alike). The engine returns each buffer after writing it to the
+/// device, so a reply stream reuses one allocation per datagram.
+const REPLY_BUF_POOL_MAX: usize = 32;
+/// Upper capacity bound for a pooled reply buffer: a reply is at most one MTU.
+const REPLY_BUF_RETAIN_CAP: usize = 4096;
 
 /// At most one session-limit line per 30 s window, so a datagram flood cannot
 /// flood the journal with identical lines.
@@ -115,6 +126,44 @@ struct NatEntry {
     task: JoinHandle<()>,
 }
 
+/// Cached absolute idle-sweep deadline, so the engine's per-iteration delay
+/// query (`sweep_if_due` -> `next_sweep_delay_ms`) does not scan every NAT
+/// session. Recomputed on any session-table mutation, once the cached deadline
+/// arrives, and at least every [`SWEEP_CACHE_REFRESH_MS`].
+///
+/// [`UdpNatBridge::sweep_idle`] stays authoritative: a stale cache can only
+/// make a sweep run early (which expires nothing) or late by at most
+/// [`SWEEP_CACHE_REFRESH_MS`].
+#[derive(Default)]
+struct SweepDeadlineCache {
+    /// Absolute bridge-clock deadline; `None` when no session needs a sweep.
+    deadline_ms: Option<u64>,
+    /// Bridge clock of the last computation.
+    computed_ms: u64,
+    valid: bool,
+}
+
+impl SweepDeadlineCache {
+    /// Marks the cache stale after a session-table mutation.
+    fn invalidate(&mut self) {
+        self.valid = false;
+    }
+
+    fn needs_refresh(&self, now_ms: u64) -> bool {
+        !self.valid || now_ms >= self.computed_ms.saturating_add(SWEEP_CACHE_REFRESH_MS)
+    }
+
+    /// `true` when the cached deadline has arrived and a sweep must run.
+    fn is_due(&self, now_ms: u64) -> bool {
+        self.valid && self.deadline_ms.is_some_and(|deadline| deadline <= now_ms)
+    }
+
+    fn delay_ms(&self, now_ms: u64) -> Option<u64> {
+        self.deadline_ms
+            .map(|deadline| deadline.saturating_sub(now_ms))
+    }
+}
+
 struct ActiveUdpSessionGuard {
     counter: Option<Arc<AtomicU64>>,
 }
@@ -154,6 +203,10 @@ pub struct UdpNatBridge {
     sessions: HashMap<SocketAddr, NatEntry>,
     drops: Arc<DropCounters>,
     active_sessions: Option<Arc<AtomicU64>>,
+    reply_pool: Arc<ReplyBufPool>,
+    sweep_cache: SweepDeadlineCache,
+    #[cfg(test)]
+    sweep_scans: std::cell::Cell<u64>,
 }
 
 impl UdpNatBridge {
@@ -195,7 +248,17 @@ impl UdpNatBridge {
             sessions: HashMap::new(),
             drops,
             active_sessions,
+            reply_pool: Arc::new(ReplyBufPool::default()),
+            sweep_cache: SweepDeadlineCache::default(),
+            #[cfg(test)]
+            sweep_scans: std::cell::Cell::new(0),
         }
+    }
+
+    /// Returns a TUN reply packet buffer (UDP reply or DNS answer) to the
+    /// bridge's bounded spare-buffer pool after the engine wrote it out.
+    pub fn recycle_reply_buf(&self, buf: Vec<u8>) {
+        self.reply_pool.put(buf);
     }
 
     /// Aborts active XUDP mux & NAT sessions and clears reconnect backoff
@@ -227,6 +290,22 @@ impl UdpNatBridge {
         for (_, entry) in self.sessions.drain() {
             entry.task.abort();
         }
+        self.sweep_cache.invalidate();
+    }
+
+    /// Inserts one NAT entry and drops the cached sweep deadline.
+    fn insert_session(&mut self, src: SocketAddr, entry: NatEntry) {
+        self.sessions.insert(src, entry);
+        self.sweep_cache.invalidate();
+    }
+
+    /// Removes one NAT entry and drops the cached sweep deadline.
+    fn remove_session(&mut self, src: SocketAddr) -> Option<NatEntry> {
+        let removed = self.sessions.remove(&src);
+        if removed.is_some() {
+            self.sweep_cache.invalidate();
+        }
+        removed
     }
 
     fn now_ms(&self) -> u64 {
@@ -299,7 +378,7 @@ impl UdpNatBridge {
                 }
                 return;
             }
-            if let Some(dead) = self.sessions.remove(&src) {
+            if let Some(dead) = self.remove_session(src) {
                 dead.task.abort();
             }
         }
@@ -359,9 +438,13 @@ impl UdpNatBridge {
         let start = self.start;
         let session_guard = ActiveUdpSessionGuard::enter(self.active_sessions.as_ref());
 
+        let reply_pool = Arc::clone(&self.reply_pool);
         let task = tokio::spawn(async move {
             let _session_guard = session_guard;
             let mut last_dst = dst;
+            // One pooled buffer per reply: the engine returns it after writing
+            // the packet, so a reply stream stops allocating per datagram.
+            let mut reply_buf = reply_pool.take();
             // No idle timer here: `sweep_idle` expires the session and aborts
             // this task, so per-datagram timer churn is not needed.
             loop {
@@ -408,15 +491,23 @@ impl UdpNatBridge {
                             Some(NetLocation { address: Address::Ipv6(ip), port }) => (IpAddr::V6(ip), port),
                             _ => (last_dst.ip(), last_dst.port()),
                         };
-                        if let Some(pkt) = build_ip_udp_packet(
+                        if build_ip_udp_packet_into(
+                            &mut reply_buf,
                             src_ip,
                             src_port,
                             src.ip(),
                             src.port(),
                             &reply.payload,
-                        ) && tun_tx.try_send(pkt).is_err()
+                        )
+                        .is_some()
                         {
-                            task_drops.tun_tx_full.incr();
+                            match tun_tx.try_send(std::mem::take(&mut reply_buf)) {
+                                Ok(()) => reply_buf = reply_pool.take(),
+                                Err(err) => {
+                                    task_drops.tun_tx_full.incr();
+                                    reply_buf = err.into_inner();
+                                }
+                            }
                         }
                         sync_mux_drops(&session, &task_mux, &task_drops);
                     }
@@ -426,7 +517,7 @@ impl UdpNatBridge {
             let _ = session.close().await;
         });
 
-        self.sessions.insert(
+        self.insert_session(
             src,
             NatEntry {
                 tx,
@@ -460,6 +551,9 @@ impl UdpNatBridge {
             }
             alive
         });
+        // A sweep reads every activity clock, so the next delay query must
+        // recompute instead of reusing a deadline this sweep just proved stale.
+        self.sweep_cache.invalidate();
         // Drop the shared XUDP mux as soon as all NAT sessions have expired
         // and nothing is queued so its reader/writer tasks and upstream socket
         // close at the NAT idle boundary instead of holding an idle timer.
@@ -478,36 +572,43 @@ impl UdpNatBridge {
         }
     }
 
-    /// Runs one bounded idle sweep when a session is already finished or
-    /// expired. The engine calls this once per tick before its biased select,
-    /// so continuous TUN traffic cannot starve NAT cleanup.
+    /// Runs one bounded idle sweep when the cached deadline is due. The engine
+    /// calls this once per tick before its biased select, so continuous TUN
+    /// traffic cannot starve NAT cleanup.
     pub fn sweep_if_due(&mut self) -> (bool, Option<u64>) {
-        let delay_ms = self.next_sweep_delay_ms();
-        if delay_ms == Some(0) {
+        let now_ms = self.now_ms();
+        if !self.sweep_cache.is_due(now_ms) && self.sweep_cache.needs_refresh(now_ms) {
+            self.refresh_sweep_cache(now_ms);
+        }
+        if self.sweep_cache.is_due(self.now_ms()) {
             self.sweep_idle();
             return (true, self.next_sweep_delay_ms());
         }
-        (false, delay_ms)
+        (false, self.next_sweep_delay_ms())
+    }
+
+    /// Recomputes the cached idle-sweep deadline with one session scan.
+    fn refresh_sweep_cache(&mut self, now_ms: u64) {
+        self.sweep_cache.deadline_ms = self.scan_sweep_deadline_ms(now_ms);
+        self.sweep_cache.computed_ms = now_ms;
+        self.sweep_cache.valid = true;
     }
 
     /// Returns the next timer delay needed for idle UDP session sweeping or
     /// XUDP reconnect backoff retry when datagrams are queued, or `None` when
     /// idle (allowing the TUN engine to sleep with zero idle wakeups).
+    ///
+    /// Reads the cached sweep deadline, so the engine can call this on every
+    /// loop iteration without scanning the session table. Only a cache
+    /// invalidated by a session-table mutation falls back to one scan.
     pub fn next_sweep_delay_ms(&self) -> Option<u64> {
         let now_ms = self.now_ms();
-        let idle_ms = self.bridge_config.idle_timeout.as_millis() as u64;
-        // Single pass: a finished session task is reaped by the next sweep,
-        // so it forces delay 0 instead of keeping its slot until idle
-        // timeout. Otherwise track the earliest real expiry.
-        let mut session_delay: Option<u64> = None;
-        for entry in self.sessions.values() {
-            if entry.task.is_finished() {
-                return Some(0);
-            }
-            let last = entry.last_active_ms.load(Ordering::Acquire);
-            let remaining = last.saturating_add(idle_ms).saturating_sub(now_ms);
-            session_delay = Some(session_delay.map_or(remaining, |min| min.min(remaining)));
-        }
+        let session_delay = if self.sweep_cache.valid {
+            self.sweep_cache.delay_ms(now_ms)
+        } else {
+            self.scan_sweep_deadline_ms(now_ms)
+                .map(|deadline| deadline.saturating_sub(now_ms))
+        };
         let backoff_delay = if !self.pending_initial.is_empty()
             && self.connecting.is_none()
             && self.mux.as_ref().is_none_or(|m| !m.is_open())
@@ -521,6 +622,28 @@ impl UdpNatBridge {
             (Some(a), None) | (None, Some(a)) => Some(a),
             (None, None) => None,
         }
+    }
+
+    /// Returns the absolute bridge-clock deadline of the next idle sweep, or
+    /// `None` when no session needs one.
+    ///
+    /// Single pass: a finished session task is reaped by the next sweep, so it
+    /// forces an immediate deadline instead of keeping its slot until the idle
+    /// timeout. Otherwise the earliest real expiry wins.
+    fn scan_sweep_deadline_ms(&self, now_ms: u64) -> Option<u64> {
+        #[cfg(test)]
+        self.sweep_scans.set(self.sweep_scans.get() + 1);
+        let idle_ms = self.bridge_config.idle_timeout.as_millis() as u64;
+        let mut deadline_ms: Option<u64> = None;
+        for entry in self.sessions.values() {
+            if entry.task.is_finished() {
+                return Some(now_ms);
+            }
+            let last = entry.last_active_ms.load(Ordering::Acquire);
+            let deadline = last.saturating_add(idle_ms);
+            deadline_ms = Some(deadline_ms.map_or(deadline, |min| min.min(deadline)));
+        }
+        deadline_ms
     }
 
     fn start_background_connect(&mut self) {
@@ -570,6 +693,133 @@ fn queued_payload(payload: &[u8]) -> Vec<u8> {
     let mut buf = XudpSession::alloc_payload(payload.len());
     buf.extend_from_slice(payload);
     buf
+}
+
+/// Bounded, passive pool of synthesized TUN reply packet buffers.
+///
+/// Every UDP reply and DNS answer is a fresh `Vec` today. The engine returns
+/// each buffer here after writing it, so the next reply reuses that allocation
+/// instead of calling the allocator per datagram. The pool holds at most
+/// [`REPLY_BUF_POOL_MAX`] buffers and has no background task or timer.
+#[derive(Debug, Default)]
+pub(crate) struct ReplyBufPool {
+    free: Mutex<Vec<Vec<u8>>>,
+}
+
+impl ReplyBufPool {
+    /// Takes one spare buffer, or an empty one when the pool has none.
+    pub(crate) fn take(&self) -> Vec<u8> {
+        match self.free.lock() {
+            Ok(mut free) => free.pop().unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Returns `buf` unless it is empty, oversized, or the pool is full.
+    pub(crate) fn put(&self, mut buf: Vec<u8>) {
+        if buf.capacity() == 0 || buf.capacity() > REPLY_BUF_RETAIN_CAP {
+            return;
+        }
+        let Ok(mut free) = self.free.lock() else {
+            return;
+        };
+        if free.len() >= REPLY_BUF_POOL_MAX {
+            return;
+        }
+        buf.clear();
+        free.push(buf);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.free.lock().map(|free| free.len()).unwrap_or(0)
+    }
+}
+
+/// Folds a ones-complement sum and inverts it, exactly as
+/// `packet::fold_checksum` does for the shared builders.
+fn fold_checksum(mut sum: u64) -> u16 {
+    sum = (sum & 0xffff_ffff) + (sum >> 32);
+    sum = (sum & 0xffff) + (sum >> 16);
+    sum = (sum & 0xffff) + (sum >> 16);
+    sum = (sum & 0xffff) + (sum >> 16);
+    !(sum as u16)
+}
+
+fn l4_udp_checksum(src_ip: IpAddr, dst_ip: IpAddr, segment: &[u8]) -> u16 {
+    // The UDP pseudo-header is the source address, the destination address, a
+    // zero pad byte, the protocol, and the UDP length.
+    let mut sum = match (src_ip, dst_ip) {
+        (IpAddr::V4(s), IpAddr::V4(d)) => sum_bytes(&s.octets()) + sum_bytes(&d.octets()),
+        (IpAddr::V6(s), IpAddr::V6(d)) => sum_bytes(&s.octets()) + sum_bytes(&d.octets()),
+        _ => 0,
+    };
+    sum += u64::from(IP_PROTO_UDP);
+    sum += segment.len() as u64;
+    sum += sum_bytes(segment);
+    fold_checksum(sum)
+}
+
+/// Writes one IPv4 or IPv6 UDP packet with valid checksums into `buf`, reusing
+/// its allocation instead of allocating a fresh packet per datagram.
+///
+/// The wire layout matches `packet::build_ip_udp_packet` byte for byte;
+/// `build_ip_udp_packet_into_matches_the_shared_builder` pins the two together.
+/// Returns `None` when the addresses are mixed-family or the packet does not
+/// fit the 16-bit IP length field.
+fn build_ip_udp_packet_into(
+    buf: &mut Vec<u8>,
+    src_ip: IpAddr,
+    src_port: u16,
+    dst_ip: IpAddr,
+    dst_port: u16,
+    payload: &[u8],
+) -> Option<()> {
+    let udp_len = UDP_HEADER_LEN.checked_add(payload.len())?;
+    let udp_len_u16 = u16::try_from(udp_len).ok()?;
+    let header_len = match (src_ip, dst_ip) {
+        (IpAddr::V4(_), IpAddr::V4(_)) => IPV4_MIN_HEADER_LEN,
+        (IpAddr::V6(_), IpAddr::V6(_)) => IPV6_HEADER_LEN,
+        _ => return None,
+    };
+    buf.clear();
+    buf.resize(header_len + udp_len, 0);
+
+    match (src_ip, dst_ip) {
+        (IpAddr::V4(src), IpAddr::V4(dst)) => {
+            let total_len = u16::try_from(header_len + udp_len).ok()?;
+            let ip = &mut buf[..IPV4_MIN_HEADER_LEN];
+            ip[0] = 0x45;
+            ip[2..4].copy_from_slice(&total_len.to_be_bytes());
+            ip[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+            ip[8] = 64;
+            ip[9] = IP_PROTO_UDP;
+            ip[12..16].copy_from_slice(&src.octets());
+            ip[16..20].copy_from_slice(&dst.octets());
+            let ip_cksum = fold_checksum(sum_bytes(ip));
+            ip[10..12].copy_from_slice(&ip_cksum.to_be_bytes());
+        }
+        (IpAddr::V6(src), IpAddr::V6(dst)) => {
+            let ip = &mut buf[..IPV6_HEADER_LEN];
+            ip[0] = 0x60;
+            ip[4..6].copy_from_slice(&udp_len_u16.to_be_bytes());
+            ip[6] = IP_PROTO_UDP;
+            ip[7] = 64;
+            ip[8..24].copy_from_slice(&src.octets());
+            ip[24..40].copy_from_slice(&dst.octets());
+        }
+        _ => return None,
+    }
+
+    let udp = &mut buf[header_len..];
+    udp[0..2].copy_from_slice(&src_port.to_be_bytes());
+    udp[2..4].copy_from_slice(&dst_port.to_be_bytes());
+    udp[4..6].copy_from_slice(&udp_len_u16.to_be_bytes());
+    udp[UDP_HEADER_LEN..].copy_from_slice(payload);
+    let cksum = l4_udp_checksum(src_ip, dst_ip, udp);
+    // RFC 768: a computed zero checksum field means "no checksum".
+    udp[6..8].copy_from_slice(&(if cksum == 0 { 0xffff } else { cksum }).to_be_bytes());
+    Some(())
 }
 
 /// Moves mux-level reply and writer-timeout drops into the status counters.
@@ -631,7 +881,7 @@ mod tests {
         let task = tokio::spawn(async {
             std::future::pending::<()>().await;
         });
-        bridge.sessions.insert(
+        bridge.insert_session(
             src,
             NatEntry {
                 tx,
@@ -640,6 +890,63 @@ mod tests {
             },
         );
         rx
+    }
+
+    #[test]
+    fn build_ip_udp_packet_into_matches_the_shared_builder() {
+        use crate::packet::build_ip_udp_packet;
+        let v4_src = IpAddr::V4(std::net::Ipv4Addr::new(172, 19, 0, 1));
+        let v4_dst = IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1));
+        let v6_src = IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
+        let v6_dst = IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
+        let payloads: [&[u8]; 5] = [b"", b"x", b"dns-v4", &[0xab; 512], &[0x5a; 1233]];
+        let mut buf = Vec::new();
+        // Prime with the largest packet so every later build fits in place.
+        build_ip_udp_packet_into(&mut buf, v6_src, 40_000, v6_dst, 53, &[0x5a; 1233])
+            .expect("prime the pooled buffer");
+        let (primed_ptr, primed_cap) = (buf.as_ptr(), buf.capacity());
+
+        for payload in payloads {
+            for (src, dst) in [(v4_src, v4_dst), (v6_src, v6_dst)] {
+                let expected =
+                    build_ip_udp_packet(src, 40_000, dst, 53, payload).expect("shared builder");
+                build_ip_udp_packet_into(&mut buf, src, 40_000, dst, 53, payload)
+                    .expect("pooled builder");
+                assert_eq!(buf, expected, "wire bytes must match the shared builder");
+            }
+        }
+        assert_eq!(
+            (buf.as_ptr(), buf.capacity()),
+            (primed_ptr, primed_cap),
+            "a reused buffer must keep its allocation between packets"
+        );
+        // Mixed families cannot be encoded into one IP packet.
+        assert!(
+            build_ip_udp_packet_into(&mut buf, v4_src, 1, v6_dst, 2, b"x").is_none(),
+            "a mixed-family packet must be rejected"
+        );
+    }
+
+    #[test]
+    fn reply_buf_pool_reuses_buffers_and_stays_bounded() {
+        let pool = ReplyBufPool::default();
+        assert_eq!(pool.len(), 0);
+        assert_eq!(pool.take().capacity(), 0);
+
+        for _ in 0..(REPLY_BUF_POOL_MAX + 4) {
+            pool.put(Vec::with_capacity(1500));
+        }
+        assert_eq!(pool.len(), REPLY_BUF_POOL_MAX, "the pool must stay bounded");
+
+        let buf = pool.take();
+        assert!(buf.is_empty(), "pooled buffers are returned cleared");
+        assert!(buf.capacity() >= 1500);
+
+        // Zero-capacity and oversized buffers are not retained.
+        let before = pool.len();
+        pool.put(Vec::new());
+        pool.put(Vec::with_capacity(REPLY_BUF_RETAIN_CAP + 1));
+        assert_eq!(pool.len(), before);
     }
 
     #[test]
@@ -685,7 +992,7 @@ mod tests {
         );
         let (tx, _rx) = mpsc::channel(PER_SESSION_SEND_QUEUE);
         let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 40_100);
-        bridge.sessions.insert(
+        bridge.insert_session(
             src,
             NatEntry {
                 tx,
@@ -722,7 +1029,7 @@ mod tests {
         assert!(task.is_finished(), "the fake session task must finish");
         let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40_100);
         let (tx, _rx) = mpsc::channel(PER_SESSION_SEND_QUEUE);
-        bridge.sessions.insert(
+        bridge.insert_session(
             src,
             NatEntry {
                 tx,
@@ -800,6 +1107,88 @@ mod tests {
         let expired = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 40_002);
         let _rx_expired = insert_fake_entry(&mut bridge, expired, 0);
         assert_eq!(bridge.next_sweep_delay_ms(), Some(0));
+    }
+
+    #[tokio::test]
+    async fn sweep_deadline_is_cached_and_still_exact() {
+        let (tun_tx, _tun_rx) = mpsc::channel(8);
+        let mut bridge = UdpNatBridge::new(
+            dummy_client_config(),
+            UdpBridgeConfig {
+                max_sessions: 8,
+                idle_timeout: Duration::from_secs(60),
+            },
+            tun_tx,
+            Arc::new(Notify::new()),
+            dummy_drops(),
+        );
+        bridge.start = Instant::now() - Duration::from_secs(70);
+        let now_ms = bridge.now_ms();
+        for i in 0..8u16 {
+            let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 41_000 + i);
+            let _rx = insert_fake_entry(&mut bridge, src, now_ms);
+        }
+
+        // One scan computes the deadline; the delay is the exact earliest expiry.
+        let (swept, delay) = bridge.sweep_if_due();
+        assert!(!swept, "nothing has expired yet");
+        assert!(
+            (59_000..=60_000).contains(&delay.expect("a sweep deadline")),
+            "expected about 60000ms, got {delay:?}"
+        );
+        let scans = bridge.sweep_scans.get();
+        assert_eq!(scans, 1, "the first tick computes the deadline once");
+
+        // Steady-state iterations must read the cache, not rescan 8 sessions.
+        for _ in 0..16 {
+            let (swept, delay) = bridge.sweep_if_due();
+            assert!(!swept);
+            assert!((59_000..=60_000).contains(&delay.expect("a sweep deadline")));
+        }
+        assert_eq!(
+            bridge.sweep_scans.get(),
+            scans,
+            "a cached deadline must not rescan the session table per iteration"
+        );
+        let _ = bridge.next_sweep_delay_ms();
+        assert_eq!(
+            bridge.sweep_scans.get(),
+            scans,
+            "next_sweep_delay_ms must read the cache too"
+        );
+
+        // A session-table mutation invalidates the cache and is visible at once.
+        let older = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 41_100);
+        let _rx = insert_fake_entry(&mut bridge, older, now_ms.saturating_sub(58_000));
+        let (swept, delay) = bridge.sweep_if_due();
+        assert!(!swept, "2s of idle time is not an expiry");
+        let delay = delay.expect("a sweep deadline");
+        assert!(
+            (1_900..=2_000).contains(&delay),
+            "the inserted session shortens the delay, got {delay}ms"
+        );
+        assert!(
+            bridge.sweep_scans.get() > scans,
+            "the insert rescan is required"
+        );
+
+        // The cached deadline expiring reaps the expired session and recomputes.
+        let expired = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 41_101);
+        let _rx_expired = insert_fake_entry(&mut bridge, expired, 0);
+        let (swept, delay) = bridge.sweep_if_due();
+        assert!(swept, "an already expired session is reaped at once");
+        assert!(!bridge.sessions.contains_key(&expired));
+        assert_eq!(
+            bridge.sessions.len(),
+            9,
+            "only the expired session was reaped"
+        );
+        // The recomputed deadline still tracks the youngest expiring session.
+        let delay = delay.expect("a sweep deadline");
+        assert!(
+            (1_900..=2_000).contains(&delay),
+            "the sweep must recompute, not reuse, its deadline, got {delay}ms"
+        );
     }
 
     #[tokio::test]
@@ -966,7 +1355,7 @@ mod tests {
             std::future::pending::<()>().await;
         });
         tx.try_send((dst, vec![1u8])).expect("fill session queue");
-        bridge.sessions.insert(
+        bridge.insert_session(
             src,
             NatEntry {
                 tx,
@@ -1022,7 +1411,7 @@ mod tests {
             receivers.push(rx);
             let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 60_100 + i);
             let task = tokio::spawn(std::future::pending::<()>());
-            bridge.sessions.insert(
+            bridge.insert_session(
                 src,
                 NatEntry {
                     tx,
@@ -1072,7 +1461,7 @@ mod tests {
         }
         let sent = 1u64.saturating_add(outbound_rx.len() as u64);
         drop(outbound_rx);
-        let entry = bridge.sessions.remove(&src).expect("session");
+        let entry = bridge.remove_session(src).expect("session");
         let _ = entry.task.await;
         assert_eq!(
             drops.snapshot().udp_dropped,

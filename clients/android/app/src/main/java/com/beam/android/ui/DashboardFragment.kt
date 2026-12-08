@@ -319,7 +319,9 @@ class DashboardFragment : Fragment() {
     }
 
     private companion object {
-        const val POLL_INTERVAL_MS = 2_000L
+        // Steady-state poll only: the Rust side caches unchanged renders, and state
+        // changes still arrive instantly through the state callback path.
+        const val POLL_INTERVAL_MS = 4_000L
         const val CONNECT_PENDING_TIMEOUT_MS = 8_000L
         const val BADGE_ALPHA = 0x26
         const val BANNER_ALPHA = 0x1A

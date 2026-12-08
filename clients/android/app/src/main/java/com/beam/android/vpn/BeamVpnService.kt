@@ -29,6 +29,7 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.net.InetAddress
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
@@ -97,6 +98,9 @@ class BeamVpnService : VpnService() {
     @Volatile private var activeServerHost: String? = null
     /** Resolved address the engine currently dials, compared on network switch. */
     @Volatile private var activeServerIp: String? = null
+    /** Guarded by [stateLock]; network/address baseline of the last native flow reset. */
+    private var lastResetNetworkHandle: Long? = null
+    private var lastResetLinkAddrs: List<InetAddress>? = null
     @Volatile private var activeIpv4Only: Boolean = true
     @Volatile private var activeEngine: ActiveEngine? = null
     /** Grows while the device sleeps; a long gap means the engine's flows are stale. */
@@ -166,22 +170,17 @@ class BeamVpnService : VpnService() {
             this@BeamVpnService.disconnect()
         }
 
-        override fun getState(): Int {
-            // Lightweight JNI state refresh without serializing telemetry JSON.
-            if (this@BeamVpnService.activeEngine != null) this@BeamVpnService.refreshNativeState()
-            return this@BeamVpnService.state
-        }
+        // The cached snapshot: callback and state-change paths keep it fresh, so a
+        // binder poll never pays a synchronous JNI round trip and its wakeups.
+        override fun getState(): Int = this@BeamVpnService.state
 
         override fun getStateDetail(): String = this@BeamVpnService.stateDetail
 
         override fun getActiveProfileId(): String? = this@BeamVpnService.activeProfileId
 
-        override fun getStateSnapshot(): VpnStateSnapshot {
-            if (this@BeamVpnService.activeEngine != null) this@BeamVpnService.refreshNativeState()
-            return synchronized(stateLock) {
-                val snap = this@BeamVpnService.stateSnapshot
-                VpnStateSnapshot(snap.state, snap.detail, this@BeamVpnService.activeProfileId)
-            }
+        override fun getStateSnapshot(): VpnStateSnapshot = synchronized(stateLock) {
+            val snap = this@BeamVpnService.stateSnapshot
+            VpnStateSnapshot(snap.state, snap.detail, this@BeamVpnService.activeProfileId)
         }
 
         override fun getTelemetryJson(): String = this@BeamVpnService.pollTelemetry()
@@ -779,8 +778,29 @@ class BeamVpnService : VpnService() {
         if (connectGeneration.get() != expectedGen || networkSwitchGeneration.get() != expectedSwitchGen) {
             return
         }
+        // A debounced callback can fire without any real change (validation or
+        // signal churn on the same network). Reseating the underlying network
+        // is always safe, but RSTing every healthy flow is not: skip the native
+        // reset when the network handle and link addresses are unchanged.
+        val linkAddrs = runCatching {
+            getSystemService(ConnectivityManager::class.java)
+                ?.getLinkProperties(network)?.linkAddresses?.map { it.address }
+        }.getOrNull() ?: emptyList()
+        val needsReset = synchronized(stateLock) {
+            if (connectGeneration.get() != expectedGen) return
+            val needed = VpnServiceDecisions.networkResetNeeded(
+                lastResetNetworkHandle, lastResetLinkAddrs, network.networkHandle, linkAddrs,
+            )
+            lastResetNetworkHandle = network.networkHandle
+            lastResetLinkAddrs = linkAddrs
+            needed
+        }
         runCatching { setUnderlyingNetworks(arrayOf(network)) }
             .onFailure { Log.w(TAG, "setUnderlyingNetworks failed", it) }
+        if (!needsReset) {
+            Log.i(TAG, "network callback with unchanged addresses; flows kept")
+            return
+        }
         // Reset stale TCP flows from the old network now instead of leaving them
         // stalled until DNS resolves; server_ip is refreshed below when it changed.
         notifyNativeNetworkChange(expectedGen)
@@ -1007,6 +1027,8 @@ class BeamVpnService : VpnService() {
         activeProfileId = null
         activeServerHost = null
         activeServerIp = null
+        lastResetNetworkHandle = null
+        lastResetLinkAddrs = null
         connectedSinceMs = 0L
         val h = activeEngine?.handle ?: 0L
         activeEngine = null
@@ -1086,16 +1108,6 @@ class BeamVpnService : VpnService() {
         connect(retry.profileId, retryGen = myGen)
     }
 
-    private fun refreshNativeState() {
-        val active = activeEngine ?: return
-        try {
-            val reported = BeamNativeBridge.nativeRefreshState(active.handle)
-            applyReportedState(reported, active.generation)
-        } catch (t: Throwable) {
-            Log.w(TAG, "nativeRefreshState failed", t)
-        }
-    }
-
     private fun pollTelemetry(): String {
         val active = activeEngine ?: return "{}"
         return try {
@@ -1105,27 +1117,6 @@ class BeamVpnService : VpnService() {
         } catch (t: Throwable) {
             Log.w(TAG, "telemetry poll failed", t)
             "{}"
-        }
-    }
-
-    private fun applyReportedState(reported: Int, gen: Long) {
-        var changed = false
-        val shouldDisconnect = synchronized(stateLock) {
-            val active = activeEngine ?: return
-            if (gen != connectGeneration.get() || gen != active.generation) return
-            if (reported == VpnState.DISCONNECTED) {
-                true
-            } else {
-                if (reported != state) {
-                    // Telemetry owns the state, not the detail: never forward a stale one.
-                    changed = updateStateLocked(reported, "")
-                }
-                false
-            }
-        }
-        if (changed) publishCurrentState()
-        if (shouldDisconnect) {
-            serviceScope.launch { handleUnexpectedEngineExit(gen) }
         }
     }
 

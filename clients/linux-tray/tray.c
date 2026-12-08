@@ -135,11 +135,11 @@ static int g_failed_intent;
 static time_t g_cooldown_until;
 
 /*
- * Last values pushed to GTK/AppIndicator. The poll runs every second, so
- * repeating an unchanged label or icon would wake the toolkit and the
- * compositor for no visible change. Every comparison uses the same truncated
- * copy that is cached, so two long strings that differ only past the truncation
- * point are treated as equal instead of redrawing the menu every second.
+ * Last values pushed to GTK/AppIndicator. The poll runs every three seconds
+ * when steady, so repeating an unchanged label or icon would wake the toolkit
+ * and the compositor for no visible change. Every comparison uses the same
+ * truncated copy that is cached, so two long strings that differ only past
+ * the truncation point are treated as equal instead of redrawing the menu.
  */
 static char g_last_status_label[96];
 static char g_last_action_label[24];
@@ -469,7 +469,9 @@ int main(int argc, char **argv)
     app_indicator_set_menu(g_indicator, menu);
 
     update_ui();
-    g_timeout_add_seconds(1, poll_state, NULL);
+    /* Steady-state poll only; connect/disconnect/config actions refresh
+     * immediately through on_toggle/helper_done. */
+    g_timeout_add_seconds(3, poll_state, NULL);
     gtk_main();
     close(lock_fd);
 

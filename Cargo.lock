@@ -259,6 +259,7 @@ dependencies = [
 name = "beam-sys"
 version = "1.0.2"
 dependencies = [
+ "jni",
  "libc",
  "sha2",
  "windows-sys 0.61.2",

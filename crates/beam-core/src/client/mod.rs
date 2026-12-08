@@ -65,7 +65,11 @@ fn raw_socket<S: AsRawSocket>(socket: &S) -> RawSocket {
 
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
-#[cfg(target_os = "android")]
+/// Upstream TCP maximum segment size, clamped before connect so PPPoE/VPN
+/// PMTU blackholes do not stall the tunnel (matches server `TARGET_MSS`).
+/// Linux desktop needs it as much as Android: both dial through consumer
+/// paths with 1460-byte PMTUs that drop larger packets without ICMP.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const UPSTREAM_TCP_MSS: u16 = 1400;
 const DEFAULT_KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
 const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
@@ -222,7 +226,7 @@ pub(crate) async fn dial_vless(
         stage: STAGE_TCP_CONNECT,
         source: err,
     })?;
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if let Err(err) = beam_sys::set_tcp_maxseg(raw_socket(&tcp_socket), UPSTREAM_TCP_MSS) {
         tracing::debug!(error = %err, mss = UPSTREAM_TCP_MSS, "failed to set upstream TCP_MAXSEG");
     }
@@ -480,6 +484,8 @@ fn vision_seed() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    use super::UPSTREAM_TCP_MSS;
     use super::{
         Addons, BeamClientConfig, Command, DEFAULT_KEEPALIVE_COUNT, DEFAULT_KEEPALIVE_IDLE,
         DEFAULT_KEEPALIVE_INTERVAL, dial_vless, vision_seed,
@@ -606,6 +612,32 @@ mod tests {
         assert!(
             rendered.contains("socket_protector: Some(\"<socket_protector>\")"),
             "{rendered}"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn upstream_mss_matches_the_server_target() {
+        // The dial path clamps this pre-connect; keep it at the server TARGET_MSS.
+        assert_eq!(UPSTREAM_TCP_MSS, 1400);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn upstream_mss_clamp_is_accepted_pre_connect() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let listener = runtime.block_on(loopback_listener());
+        beam_sys::set_tcp_maxseg(listener.as_raw_fd(), UPSTREAM_TCP_MSS)
+            .expect("pre-connect MSS clamp");
+        let observed = beam_sys::get_tcp_maxseg(listener.as_raw_fd()).expect("read clamped MSS");
+        // Linux 6.5+ reports the value set on an unconnected socket; older
+        // kernels report the pre-connect default until connect.
+        assert!(
+            observed == UPSTREAM_TCP_MSS || observed == 536,
+            "an unconnected socket reports the clamp or the pre-6.5 default, got {observed}"
         );
     }
 

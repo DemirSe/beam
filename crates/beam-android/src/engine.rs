@@ -102,6 +102,22 @@ pub enum AndroidEngineError {
     Runtime(io::Error),
 }
 
+/// Counter tuple that the last rendered telemetry JSON was built from.
+///
+/// An unchanged poll reuses the cached string instead of formatting and
+/// allocating again, so the steady-state dashboard poll is allocation-free.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct TelemetryFingerprint {
+    flows: u64,
+    sessions: u64,
+    bytes_tx: u64,
+    bytes_rx: u64,
+    dial_failures: u64,
+    drops: u64,
+    last_rtt_ms: Option<u64>,
+    state: u8,
+}
+
 /// Synchronized lifecycle state of an [`AndroidEngine`].
 ///
 /// Serializing state transitions together with callback dispatch guarantees
@@ -121,6 +137,7 @@ pub struct AndroidEngine {
     network_reset_tx: watch::Sender<u64>,
     server_addr_override: Arc<RwLock<SocketAddr>>,
     telemetry: Arc<EngineTelemetry>,
+    telemetry_cache: Mutex<(Option<TelemetryFingerprint>, String)>,
     lifecycle: Arc<Mutex<LifecycleState>>,
     on_state: Option<StateCallback>,
 }
@@ -238,6 +255,7 @@ impl AndroidEngine {
             network_reset_tx,
             server_addr_override,
             telemetry,
+            telemetry_cache: Mutex::new((None, String::new())),
             lifecycle,
             on_state,
         })
@@ -327,24 +345,43 @@ impl AndroidEngine {
         let activity = &self.telemetry.activity;
         let last_rtt_ms = activity.recent_rtt(RTT_MAX_AGE);
         let state = self.refresh_state();
+        let fingerprint = TelemetryFingerprint {
+            flows: activity.active_tcp_flows(),
+            sessions: activity.active_udp_sessions(),
+            bytes_tx: activity.bytes_tx(),
+            bytes_rx: activity.bytes_rx(),
+            dial_failures: activity.dial_failure_count(),
+            drops: total_drops,
+            last_rtt_ms,
+            state,
+        };
+        let mut cache = self
+            .telemetry_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cache.0 == Some(fingerprint) {
+            return cache.1.clone();
+        }
         let mut out = String::with_capacity(224);
         let _ = write!(
             out,
             "{{\"active_tcp_flows\":{},\"active_udp_sessions\":{},\"bytes_tx\":{},\"bytes_rx\":{},\"dial_failures\":{},\"drops\":{},\"last_rtt_ms\":",
-            activity.active_tcp_flows(),
-            activity.active_udp_sessions(),
-            activity.bytes_tx(),
-            activity.bytes_rx(),
-            activity.dial_failure_count(),
-            total_drops,
+            fingerprint.flows,
+            fingerprint.sessions,
+            fingerprint.bytes_tx,
+            fingerprint.bytes_rx,
+            fingerprint.dial_failures,
+            fingerprint.drops,
         );
-        match last_rtt_ms {
+        match fingerprint.last_rtt_ms {
             Some(rtt) => {
                 let _ = write!(out, "{rtt}");
             }
             None => out.push_str("null"),
         }
         let _ = write!(out, ",\"state\":{state}}}");
+        cache.0 = Some(fingerprint);
+        cache.1 = out.clone();
         out
     }
 
@@ -575,6 +612,20 @@ mod tests {
         assert!(!json.contains("vless"));
         assert!(!json.contains("203.0.113.10"));
         assert!(!json.contains("b831381d"));
+        engine.stop();
+    }
+
+    #[test]
+    fn unchanged_telemetry_reuses_the_cached_render() {
+        let (engine, _peer) = test_engine(None);
+        let first = engine.telemetry_json();
+        let second = engine.telemetry_json();
+        assert_eq!(first, second);
+        // A counter change must invalidate the cache.
+        engine.telemetry.activity.record_dial_success(7);
+        let third = engine.telemetry_json();
+        assert_ne!(second, third);
+        assert!(third.contains("\"last_rtt_ms\":7"));
         engine.stop();
     }
 

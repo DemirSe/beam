@@ -20,6 +20,106 @@ fn build_query(tx_id: u16, name: &str, qtype: u16) -> Vec<u8> {
     out
 }
 
+#[test]
+fn suffix_set_matches_along_label_boundaries() {
+    let set = SuffixSet::new(["Lan", ".local.", "", "corp.example"]);
+    assert_eq!(set.len(), 3, "empty suffixes are dropped");
+    assert!(set.matches("nas.lan"));
+    assert!(set.matches("lan"), "an exact suffix matches");
+    assert!(set.matches("host.corp.example"));
+    assert!(set.matches("corp.example"));
+    assert!(!set.matches("notlan.com"));
+    assert!(!set.matches("mylan"));
+    assert!(!set.matches("example"));
+    assert!(!set.matches(""));
+    assert!(!SuffixSet::new(Vec::<String>::new()).matches("nas.lan"));
+
+    // The matcher must accept exactly what the linear scan accepted.
+    let suffixes = ["lan", "local", "corp.example.com"];
+    let set = SuffixSet::new(suffixes);
+    for name in [
+        "nas.lan",
+        "lan",
+        "a.b.corp.example.com",
+        "x.local",
+        "corp.example.com",
+        "public.example.com",
+        "notlan.com",
+        "mylan",
+        "lan.invalid",
+        "",
+    ] {
+        let expected = suffixes.iter().any(|s| matches_domain_suffix(name, s));
+        assert_eq!(set.matches(name), expected, "{name}");
+    }
+}
+
+#[test]
+fn mobile_profile_uses_a_smaller_pool_and_shorter_ttl() {
+    let upstream =
+        DnsUpstream::PlainUdp(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53));
+    let desktop = DnsConfig::new(upstream.clone(), None);
+    assert_eq!(desktop.pool_max_size, MAX_DNS_POOL_SIZE);
+    assert_eq!(desktop.pool_idle_ttl, DNS_POOL_IDLE_TTL);
+
+    let mobile = DnsConfig::mobile(upstream, None);
+    assert_eq!(mobile.pool_max_size, MOBILE_DNS_POOL_SIZE);
+    assert_eq!(mobile.pool_idle_ttl, MOBILE_DNS_POOL_IDLE_TTL);
+    assert!(
+        mobile.pool_max_size < desktop.pool_max_size,
+        "mobile must bound warm connections harder"
+    );
+    assert!(
+        mobile.pool_idle_ttl < desktop.pool_idle_ttl,
+        "mobile must release warm connections sooner"
+    );
+    assert!(!mobile.single_label_local);
+    assert_eq!(
+        mobile.cache_size, desktop.cache_size,
+        "the response cache stays at the desktop default"
+    );
+}
+
+#[tokio::test]
+async fn network_change_clears_idle_pools_eagerly() {
+    let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53);
+    let (interceptor, _tun_rx) = test_interceptor(Some(local));
+
+    let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind");
+    let key = sock.local_addr().expect("addr");
+    let (_, generation) = interceptor.local_udp_pool.take(key, Instant::now());
+    interceptor
+        .local_udp_pool
+        .put(sock, key, generation, Instant::now());
+    assert_eq!(
+        interceptor.local_udp_pool.len(),
+        1,
+        "one idle socket pooled"
+    );
+    let doh_generation = interceptor.doh_pool.generation();
+    let tcp_generation = interceptor.tcp_pool.generation();
+
+    interceptor.on_network_change();
+
+    assert_eq!(
+        interceptor.local_udp_pool.len(),
+        0,
+        "a network change drops idle local DNS sockets at once"
+    );
+    assert_ne!(
+        interceptor.doh_pool.generation(),
+        doh_generation,
+        "a DoH stream dialed before the change must not be pooled"
+    );
+    assert_ne!(
+        interceptor.tcp_pool.generation(),
+        tcp_generation,
+        "a DNS-over-TCP stream dialed before the change must not be pooled"
+    );
+}
+
 /// Builds the exact wire form for root (`.`) and trailing-dot names.
 fn build_dot_query(tx_id: u16, name: &str, qtype: u16) -> Vec<u8> {
     let mut out = vec![0u8; 12];
@@ -1733,19 +1833,19 @@ async fn local_udp_pool_evicts_idle_sockets_and_stays_bounded() {
     let key = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53);
 
     // The pool is capped: extra sockets are dropped instead of queued.
-    for _ in 0..(MAX_LOCAL_UDP_POOL_SIZE + 2) {
+    for _ in 0..(MAX_DNS_POOL_SIZE + 2) {
         let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .expect("bind");
         pool.put(sock, key, 0, Instant::now());
     }
-    assert_eq!(pool.len(), MAX_LOCAL_UDP_POOL_SIZE);
+    assert_eq!(pool.len(), MAX_DNS_POOL_SIZE);
 
     // A socket past the idle TTL is evicted on the next borrow, never handed out.
     {
         let mut state = pool.state.lock().expect("pool state");
         let stale = Instant::now()
-            .checked_sub(LOCAL_UDP_POOL_IDLE_TTL + Duration::from_secs(1))
+            .checked_sub(DNS_POOL_IDLE_TTL + Duration::from_secs(1))
             .expect("monotonic clock");
         for entry in state.idle.iter_mut() {
             entry.last_used = stale;
@@ -1940,7 +2040,8 @@ async fn doh_keepalive_reuses_single_stream_for_sequential_queries() {
 #[tokio::test]
 async fn tcp_dns_pool_reuses_expires_bounds_and_clears() {
     let t0 = Instant::now();
-    let pool: KeepAlivePool<u32> = KeepAlivePool::new("tcp_dns_pool");
+    let pool: KeepAlivePool<u32> =
+        KeepAlivePool::new("tcp_dns_pool", MAX_DNS_POOL_SIZE, DNS_POOL_IDLE_TTL);
 
     // LIFO reuse within idle TTL.
     let (_, g0) = pool.take(t0);
@@ -2386,7 +2487,8 @@ async fn doh_rejects_invalid_or_missing_content_type() {
 
 #[test]
 fn doh_pool_generation_rejects_stale_put_after_clear() {
-    let pool: KeepAlivePool<u32> = KeepAlivePool::new("doh_pool");
+    let pool: KeepAlivePool<u32> =
+        KeepAlivePool::new("doh_pool", MAX_DNS_POOL_SIZE, DNS_POOL_IDLE_TTL);
     let now = Instant::now();
     let gen0 = pool.generation();
     pool.put(1, gen0, now);

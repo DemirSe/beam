@@ -45,6 +45,20 @@ object VpnServiceDecisions {
         activeEngineGeneration == expectedGeneration
 
     /**
+     * True when a debounced network callback must reset engine flows: the first
+     * observation, a different underlying network, or a lost set of link
+     * addresses that flows can no longer use. An unchanged network only reseats
+     * `setUnderlyingNetworks()` without RSTing healthy flows.
+     */
+    fun networkResetNeeded(
+        lastHandle: Long?,
+        lastAddrs: List<InetAddress>?,
+        handle: Long,
+        addrs: List<InetAddress>,
+    ): Boolean =
+        lastHandle == null || lastHandle != handle || linkChangeNeedsReset(lastAddrs, addrs)
+
+    /**
      * A detached engine/TUN may be queued for release only while the cleanup
      * queue has room. A saturated queue keeps the live tunnel instead of
      * pinning more engines and TUN descriptors.
