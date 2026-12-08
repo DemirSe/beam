@@ -308,4 +308,394 @@ class VpnServiceDecisionsTest {
             ),
         )
     }
+
+    private fun fp(
+        dns: InetAddress = InetAddress.getByName("1.1.1.1"),
+    ) = VpnServiceDecisions.NetworkFingerprint(
+        "wlan0",
+        listOf(InetAddress.getByName("192.0.2.10")),
+        listOf(dns),
+        listOf("0.0.0.0/0 -> 192.0.2.1"),
+        1500,
+    )
+
+    @Test
+    fun `advance baseline retains prior fingerprint on transient null same handle`() {
+        val base = fp()
+        val next = VpnServiceDecisions.advanceResetBaseline(
+            lastHandle = 7L,
+            lastFingerprint = base,
+            lastFingerprintUnknown = false,
+            handle = 7L,
+            fingerprint = null,
+            resetApplied = false,
+        )
+        assertEquals(7L, next.handle)
+        assertEquals(base, next.fingerprint)
+        assertFalse(next.fingerprintUnknown)
+    }
+
+    @Test
+    fun `advance baseline clears fingerprint on handle change`() {
+        val base = fp()
+        // Valid fingerprint on the new handle becomes the baseline.
+        val valid = fp(InetAddress.getByName("8.8.8.8"))
+        val next = VpnServiceDecisions.advanceResetBaseline(
+            lastHandle = 7L,
+            lastFingerprint = base,
+            lastFingerprintUnknown = false,
+            handle = 8L,
+            fingerprint = valid,
+            resetApplied = true,
+        )
+        assertEquals(8L, next.handle)
+        assertEquals(valid, next.fingerprint)
+        assertFalse(next.fingerprintUnknown)
+        // Null fingerprint on a new handle clears the old fingerprint; the
+        // unknown flag records whether the reset was already applied there.
+        val applied = VpnServiceDecisions.advanceResetBaseline(
+            lastHandle = 7L,
+            lastFingerprint = base,
+            lastFingerprintUnknown = false,
+            handle = 8L,
+            fingerprint = null,
+            resetApplied = true,
+        )
+        assertEquals(8L, applied.handle)
+        assertNull(applied.fingerprint)
+        assertTrue(applied.fingerprintUnknown)
+        val notApplied = VpnServiceDecisions.advanceResetBaseline(
+            lastHandle = 7L,
+            lastFingerprint = base,
+            lastFingerprintUnknown = false,
+            handle = 8L,
+            fingerprint = null,
+            resetApplied = false,
+        )
+        assertNull(notApplied.fingerprint)
+        assertFalse(notApplied.fingerprintUnknown)
+    }
+
+    @Test
+    fun `first valid fingerprint after unknown-fingerprint reset does not reset again`() {
+        val base = fp()
+        // Reset applied for handle 8 with a transiently null lookup.
+        assertTrue(
+            VpnServiceDecisions.networkResetNeeded(7L, base, 8L, null),
+        )
+        val baseline = VpnServiceDecisions.advanceResetBaseline(
+            lastHandle = 7L,
+            lastFingerprint = base,
+            lastFingerprintUnknown = false,
+            handle = 8L,
+            fingerprint = null,
+            resetApplied = true,
+        )
+        // First valid fingerprint on the same handle only records it...
+        assertFalse(
+            VpnServiceDecisions.networkResetNeeded(
+                baseline.handle,
+                baseline.fingerprint,
+                8L,
+                fp(),
+                lastFingerprintUnknown = baseline.fingerprintUnknown,
+            ),
+        )
+        // ...and advancing with it clears the unknown flag.
+        val recorded = VpnServiceDecisions.advanceResetBaseline(
+            lastHandle = baseline.handle,
+            lastFingerprint = baseline.fingerprint,
+            lastFingerprintUnknown = baseline.fingerprintUnknown,
+            handle = 8L,
+            fingerprint = fp(),
+            resetApplied = false,
+        )
+        assertEquals(fp(), recorded.fingerprint)
+        assertFalse(recorded.fingerprintUnknown)
+        // Without the unknown marker, a missing baseline fingerprint still resets.
+        assertTrue(
+            VpnServiceDecisions.networkResetNeeded(8L, null, 8L, fp()),
+        )
+        // Doze exit on the same handle after the unknown-fingerprint reset also skips.
+        assertFalse(
+            VpnServiceDecisions.dozeExitResetNeeded(
+                isDegraded = false,
+                sleepMs = 120_000L,
+                minSleepMs = 120_000L,
+                lastHandle = baseline.handle,
+                lastFingerprint = baseline.fingerprint,
+                handle = 8L,
+                fingerprint = fp(),
+                lastFingerprintUnknown = baseline.fingerprintUnknown,
+            ),
+        )
+    }
+
+    @Test
+    fun `resolve tracking is decoupled from the reset baseline`() {
+        // Never resolved for this handle: resolve even when no reset is needed.
+        assertTrue(VpnServiceDecisions.needsServerResolve(null, 7L))
+        assertTrue(VpnServiceDecisions.needsServerResolve(6L, 7L))
+        assertFalse(VpnServiceDecisions.needsServerResolve(7L, 7L))
+        // The reset decision for the unchanged baseline stays false while the
+        // resolve decision independently fires.
+        assertFalse(VpnServiceDecisions.networkResetNeeded(7L, fp(), 7L, fp()))
+        // Failure never advances the marker, so the next callback retries.
+        assertEquals(6L, VpnServiceDecisions.resolvedHandleAfterResolve(6L, 7L, false))
+        assertNull(VpnServiceDecisions.resolvedHandleAfterResolve(null, 7L, false))
+        // Success (resolve/apply/IP-literal) advances it to this handle only.
+        assertEquals(7L, VpnServiceDecisions.resolvedHandleAfterResolve(6L, 7L, true))
+    }
+
+    @Test
+    fun `a failed server ip apply retains the previous ip so a retry delivers it`() {
+        // The unchanged IP needs no native push and may mark the handle resolved.
+        assertTrue(VpnServiceDecisions.serverIpAlreadyApplied("192.0.2.1", "192.0.2.1"))
+        assertFalse(VpnServiceDecisions.serverIpAlreadyApplied("192.0.2.1", "192.0.2.2"))
+        assertFalse(VpnServiceDecisions.serverIpAlreadyApplied(null, "192.0.2.2"))
+        // Successful delivery advances the applied marker to the resolved IP.
+        assertEquals(
+            "192.0.2.2",
+            VpnServiceDecisions.activeServerIpAfterApply("192.0.2.1", "192.0.2.2", applied = true),
+        )
+        assertEquals(
+            "192.0.2.2",
+            VpnServiceDecisions.activeServerIpAfterApply(null, "192.0.2.2", applied = true),
+        )
+        // A failed delivery retains the prior IP (or null): the next callback
+        // must not short-circuit as already applied, and the resolved marker
+        // must not advance either.
+        val afterFailure = VpnServiceDecisions.activeServerIpAfterApply(
+            "192.0.2.1",
+            "192.0.2.2",
+            applied = false,
+        )
+        assertEquals("192.0.2.1", afterFailure)
+        assertFalse(VpnServiceDecisions.serverIpAlreadyApplied(afterFailure, "192.0.2.2"))
+        assertNull(VpnServiceDecisions.activeServerIpAfterApply(null, "192.0.2.2", applied = false))
+        assertEquals(6L, VpnServiceDecisions.resolvedHandleAfterResolve(6L, 7L, succeeded = false))
+        assertEquals(7L, VpnServiceDecisions.resolvedHandleAfterResolve(6L, 7L, succeeded = true))
+    }
+
+    @Test
+    fun `delivered ip enters the marker even when superseded during apply`() {
+        // Native received the IP, but a newer switch superseded this attempt
+        // during the call: the marker tracks native, resolved-marking is withheld.
+        val superseded = VpnServiceDecisions.serverIpApplyDecision(
+            alreadyApplied = false,
+            genCurrent = true,
+            nativeDelivered = true,
+            supersededDuring = true,
+            resolvedIp = "192.0.2.2",
+            currentMarkerIp = "192.0.2.1",
+        )
+        assertTrue(superseded.deliver)
+        assertEquals("192.0.2.2", superseded.markerIp)
+        assertFalse(superseded.markResolved)
+        // Still current after delivery: marker advances and marking is allowed.
+        val current = VpnServiceDecisions.serverIpApplyDecision(
+            alreadyApplied = false,
+            genCurrent = true,
+            nativeDelivered = true,
+            supersededDuring = false,
+            resolvedIp = "192.0.2.2",
+            currentMarkerIp = "192.0.2.1",
+        )
+        assertTrue(current.deliver)
+        assertEquals("192.0.2.2", current.markerIp)
+        assertTrue(current.markResolved)
+    }
+
+    @Test
+    fun `failed apply retains the marker so the retry delivers again`() {
+        val failed = VpnServiceDecisions.serverIpApplyDecision(
+            alreadyApplied = false,
+            genCurrent = true,
+            nativeDelivered = false,
+            supersededDuring = false,
+            resolvedIp = "192.0.2.2",
+            currentMarkerIp = "192.0.2.1",
+        )
+        assertTrue(failed.deliver)
+        assertEquals("192.0.2.1", failed.markerIp)
+        assertFalse(failed.markResolved)
+        // The retained marker does not look applied, so the next attempt delivers.
+        assertFalse(VpnServiceDecisions.serverIpAlreadyApplied(failed.markerIp, "192.0.2.2"))
+        val retried = VpnServiceDecisions.serverIpApplyDecision(
+            alreadyApplied = VpnServiceDecisions.serverIpAlreadyApplied(
+                failed.markerIp,
+                "192.0.2.2",
+            ),
+            genCurrent = true,
+            nativeDelivered = true,
+            supersededDuring = false,
+            resolvedIp = "192.0.2.2",
+            currentMarkerIp = failed.markerIp,
+        )
+        assertTrue(retried.deliver)
+        assertEquals("192.0.2.2", retried.markerIp)
+        assertTrue(retried.markResolved)
+        // A failed delivery superseded during the call also retains the marker.
+        val failedStale = VpnServiceDecisions.serverIpApplyDecision(
+            alreadyApplied = false,
+            genCurrent = true,
+            nativeDelivered = false,
+            supersededDuring = true,
+            resolvedIp = "192.0.2.2",
+            currentMarkerIp = null,
+        )
+        assertNull(failedStale.markerIp)
+        assertFalse(failedStale.markResolved)
+    }
+
+    @Test
+    fun `already applied ip short-circuits delivery but still marks resolved`() {
+        val decision = VpnServiceDecisions.serverIpApplyDecision(
+            alreadyApplied = true,
+            genCurrent = true,
+            nativeDelivered = false,
+            supersededDuring = false,
+            resolvedIp = "192.0.2.1",
+            currentMarkerIp = "192.0.2.1",
+        )
+        assertFalse(decision.deliver)
+        assertEquals("192.0.2.1", decision.markerIp)
+        assertTrue(decision.markResolved)
+    }
+
+    @Test
+    fun `serialized apply sequence keeps the marker equal to the last delivered ip`() {
+        // The service lock serializes check -> native -> marker, so interleavings
+        // reduce to this order of decisions. Job A delivers ip2 but is superseded
+        // by job B during the call: A's marker still records ip2.
+        val jobA = VpnServiceDecisions.serverIpApplyDecision(
+            alreadyApplied = false,
+            genCurrent = true,
+            nativeDelivered = true,
+            supersededDuring = true,
+            resolvedIp = "192.0.2.2",
+            currentMarkerIp = "192.0.2.1",
+        )
+        assertEquals("192.0.2.2", jobA.markerIp)
+        assertFalse(jobA.markResolved)
+        // Job B resolved the same ip2: it short-circuits against A's marker
+        // and owns the resolved marking A withheld.
+        val jobBSame = VpnServiceDecisions.serverIpApplyDecision(
+            alreadyApplied = VpnServiceDecisions.serverIpAlreadyApplied(
+                jobA.markerIp,
+                "192.0.2.2",
+            ),
+            genCurrent = true,
+            nativeDelivered = false,
+            supersededDuring = false,
+            resolvedIp = "192.0.2.2",
+            currentMarkerIp = jobA.markerIp,
+        )
+        assertFalse(jobBSame.deliver)
+        assertEquals("192.0.2.2", jobBSame.markerIp)
+        assertTrue(jobBSame.markResolved)
+        // Job B with a different ip3 delivers it after A's marker, in order.
+        val jobBNew = VpnServiceDecisions.serverIpApplyDecision(
+            alreadyApplied = VpnServiceDecisions.serverIpAlreadyApplied(
+                jobA.markerIp,
+                "192.0.2.3",
+            ),
+            genCurrent = true,
+            nativeDelivered = true,
+            supersededDuring = false,
+            resolvedIp = "192.0.2.3",
+            currentMarkerIp = jobA.markerIp,
+        )
+        assertTrue(jobBNew.deliver)
+        assertEquals("192.0.2.3", jobBNew.markerIp)
+        assertTrue(jobBNew.markResolved)
+        // A stale job whose generation is no longer current never delivers,
+        // regardless of the outcome flags it might report, and leaves the
+        // marker (== native) untouched.
+        val stale = VpnServiceDecisions.serverIpApplyDecision(
+            alreadyApplied = false,
+            genCurrent = false,
+            nativeDelivered = true,
+            supersededDuring = true,
+            resolvedIp = "192.0.2.9",
+            currentMarkerIp = jobBNew.markerIp,
+        )
+        assertFalse(stale.deliver)
+        assertEquals("192.0.2.3", stale.markerIp)
+        assertFalse(stale.markResolved)
+        // A superseded stale job also withholds resolved-marking on the
+        // already-applied path.
+        val staleApplied = VpnServiceDecisions.serverIpApplyDecision(
+            alreadyApplied = true,
+            genCurrent = false,
+            nativeDelivered = false,
+            supersededDuring = false,
+            resolvedIp = "192.0.2.3",
+            currentMarkerIp = "192.0.2.3",
+        )
+        assertFalse(staleApplied.deliver)
+        assertFalse(staleApplied.markResolved)
+    }
+
+    @Test
+    fun `a switch is current only while both generations match`() {
+        assertTrue(VpnServiceDecisions.isSwitchCurrent(7L, 7L, 3L, 3L))
+        // Superseded by a newer network switch.
+        assertFalse(VpnServiceDecisions.isSwitchCurrent(7L, 7L, 4L, 3L))
+        // Superseded by a newer connect/disconnect.
+        assertFalse(VpnServiceDecisions.isSwitchCurrent(8L, 7L, 3L, 3L))
+        assertFalse(VpnServiceDecisions.isSwitchCurrent(8L, 7L, 4L, 3L))
+    }
+
+    @Test
+    fun `a VPN active network is unverifiable on doze exit`() {
+        val base = fp()
+        // Long sleep with the identical baseline still resets when unverifiable...
+        assertTrue(
+            VpnServiceDecisions.dozeExitResetNeeded(
+                isDegraded = false,
+                sleepMs = 120_000L,
+                minSleepMs = 120_000L,
+                lastHandle = 7L,
+                lastFingerprint = base,
+                handle = null,
+                fingerprint = null,
+                isVpnNetwork = true,
+            ),
+        )
+        // ...even if a handle/fingerprint were (incorrectly) supplied.
+        assertTrue(
+            VpnServiceDecisions.dozeExitResetNeeded(
+                isDegraded = false,
+                sleepMs = 120_000L,
+                minSleepMs = 120_000L,
+                lastHandle = 7L,
+                lastFingerprint = base,
+                handle = 7L,
+                fingerprint = base,
+                isVpnNetwork = true,
+            ),
+        )
+        // Short nap on a healthy tunnel still skips.
+        assertFalse(
+            VpnServiceDecisions.dozeExitResetNeeded(
+                isDegraded = false,
+                sleepMs = 0L,
+                minSleepMs = 120_000L,
+                lastHandle = 7L,
+                lastFingerprint = base,
+                handle = null,
+                fingerprint = null,
+                isVpnNetwork = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `state refresh is stale only after the throttle interval`() {
+        assertFalse(VpnServiceDecisions.isStateRefreshStale(1_000L, 5_999L, 5_000L))
+        assertTrue(VpnServiceDecisions.isStateRefreshStale(1_000L, 6_000L, 5_000L))
+        assertTrue(VpnServiceDecisions.isStateRefreshStale(0L, 5_000L, 5_000L))
+        assertFalse(VpnServiceDecisions.isStateRefreshStale(6_000L, 1_000L, 5_000L))
+    }
 }

@@ -71,7 +71,7 @@ const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// carrier/mobile PMTU blackholes do not stall the tunnel (matches server
 /// `TARGET_MSS`). Desktop Linux keeps kernel PMTU discovery to avoid a
 /// permanent ~4% packet-count tax on standard 1500-MTU links.
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
 const UPSTREAM_TCP_MSS: u16 = 1400;
 const DEFAULT_KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
 const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
@@ -204,7 +204,30 @@ pub async fn dial_tcp(
     config: &BeamClientConfig,
     destination: NetLocation,
 ) -> Result<BeamTcpStream, ClientError> {
-    let vless = dial_vless(config, Command::Tcp, Addons::vision(), Some(destination)).await?;
+    dial_tcp_at(
+        config,
+        destination,
+        Instant::now() + config.handshake_timeout,
+    )
+    .await
+}
+
+/// Like [`dial_tcp`] but under a caller-supplied shared deadline, so a pooled
+/// fallback cannot reset the timeout budget and each stage reports its own
+/// timeout instead of an outer wrapper mislabeling it as TCP connect.
+pub(crate) async fn dial_tcp_at(
+    config: &BeamClientConfig,
+    destination: NetLocation,
+    deadline: Instant,
+) -> Result<BeamTcpStream, ClientError> {
+    let vless = dial_vless_at(
+        config,
+        Command::Tcp,
+        Addons::vision(),
+        Some(destination),
+        deadline,
+    )
+    .await?;
     let rng = SmallRng::seed_from_u64(vision_seed());
     Ok(VisionStream::new(vless, config.user_id, Vec::new(), rng))
 }
@@ -235,7 +258,7 @@ async fn dial_reality_tls_at(
         stage: STAGE_TCP_CONNECT,
         source: err,
     })?;
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
     if let Err(err) = beam_sys::set_tcp_maxseg(raw_socket(&tcp_socket), UPSTREAM_TCP_MSS) {
         tracing::debug!(error = %err, mss = UPSTREAM_TCP_MSS, "failed to set upstream TCP_MAXSEG");
     }
@@ -367,6 +390,17 @@ pub(crate) async fn dial_vless(
     // One shared deadline covers both halves, preserving the combined dial's
     // timeout behavior exactly.
     let deadline = Instant::now() + config.handshake_timeout;
+    dial_vless_at(config, command, addons, destination, deadline).await
+}
+
+/// Like [`dial_vless`] but under a caller-supplied shared deadline.
+pub(crate) async fn dial_vless_at(
+    config: &BeamClientConfig,
+    command: Command,
+    addons: Addons<'_>,
+    destination: Option<NetLocation>,
+    deadline: Instant,
+) -> Result<VlessClientStream<TlsStream>, ClientError> {
     let tls = dial_reality_tls_at(config, deadline).await?;
     open_vless_on_tls_at(tls, config, command, addons, destination, deadline).await
 }
@@ -543,12 +577,14 @@ pub(crate) fn vision_seed() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     use super::UPSTREAM_TCP_MSS;
     use super::{
         Addons, BeamClientConfig, Command, DEFAULT_KEEPALIVE_COUNT, DEFAULT_KEEPALIVE_IDLE,
         DEFAULT_KEEPALIVE_INTERVAL, dial_vless, vision_seed,
     };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    use crate::tls::server::TARGET_MSS;
     use std::io;
     use std::net::{Ipv4Addr, SocketAddr};
     #[cfg(unix)]
@@ -674,29 +710,50 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn upstream_mss_matches_the_server_target() {
         // The dial path clamps this pre-connect; keep it at the server TARGET_MSS.
-        assert_eq!(UPSTREAM_TCP_MSS, 1400);
+        assert_eq!(UPSTREAM_TCP_MSS, TARGET_MSS);
     }
 
-    #[cfg(target_os = "android")]
-    #[test]
-    fn upstream_mss_clamp_is_accepted_pre_connect() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("test runtime");
-        let listener = runtime.block_on(loopback_listener());
-        beam_sys::set_tcp_maxseg(listener.as_raw_fd(), UPSTREAM_TCP_MSS)
-            .expect("pre-connect MSS clamp");
-        let observed = beam_sys::get_tcp_maxseg(listener.as_raw_fd()).expect("read clamped MSS");
-        // Linux 6.5+ reports the value set on an unconnected socket; older
-        // kernels report the pre-connect default until connect.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn upstream_mss_clamp_is_observed_after_connect() {
+        // Exercise the real dial path (`dial_vless` -> `dial_reality_tls_at`),
+        // whose pre-connect clamp is gated on for Linux test builds (see
+        // `UPSTREAM_TCP_MSS` / the clamp in `dial_reality_tls_at`), so
+        // deleting that production clamp fails this test. The listener's
+        // accepted socket reports the MSS negotiated from the client's SYN:
+        // the `TARGET_MSS` clamp, or `TARGET_MSS - 12` when the kernel
+        // reserves 12 bytes for the timestamp SYN option (the ~1388 in
+        // COMPATIBILITY.md). An unclamped loopback socket negotiates a far
+        // larger MSS, so neither accepted value is a no-op pass.
+        let listener = loopback_listener().await;
+        let server_addr = listener.local_addr().expect("listener address");
+        let observed_mss = Arc::new(Mutex::new(None::<u16>));
+        let accept_mss = Arc::clone(&observed_mss);
+        let accept_task = tokio::spawn(async move {
+            if let Ok(Ok((socket, _))) = timeout(Duration::from_secs(2), listener.accept()).await
+                && let Ok(mss) = beam_sys::get_tcp_maxseg(socket.as_raw_fd())
+            {
+                *accept_mss.lock().expect("observed MSS lock") = Some(mss);
+            }
+            // Dropping the accepted socket closes it, so the REALITY
+            // handshake fails fast instead of waiting out the timeout.
+        });
+        let client = config(server_addr);
+        let _ = dial_vless(&client, Command::Tcp, Addons::vision(), None).await;
+        accept_task.await.expect("accept task join");
+        let observed = observed_mss
+            .lock()
+            .expect("observed MSS lock")
+            .expect("accepted socket must report its negotiated MSS");
         assert!(
-            observed == UPSTREAM_TCP_MSS || observed == 536,
-            "an unconnected socket reports the clamp or the pre-6.5 default, got {observed}"
+            observed == TARGET_MSS || observed == TARGET_MSS - 12,
+            "a dial-path socket clamped pre-connect must negotiate the clamp \
+             ({TARGET_MSS}, or {} with TCP timestamps), got {observed}",
+            TARGET_MSS - 12
         );
     }
 

@@ -54,9 +54,14 @@ VLESS with `xtls-rprx-vision` is expected to work.
   the server clock disciplined, because a backward wall-clock step can keep an
   envelope timestamp acceptable past the cache deadline. A full cache rejects
   the new handshake instead of evicting a live id; `replay_cache_full` counts
-  that case separately from a duplicate ClientHello. Concurrent duplicates are
-  first-wins: a second Finished handshake is closed rather than served. This
-  bounds the in-flight permit race, the post-cache window, and cache pressure.
+  that case separately from a duplicate ClientHello. On the cold full-cache
+  path, a failed insert expires settled entries in all 16 shards before
+  `Full` is returned (one shard lock at a time, never holding two), so a
+  `Full` verdict means no expired entry in any shard could free a slot; if
+  expiry frees one, the insert is retried in its own shard. Concurrent
+  duplicates are first-wins: a second Finished handshake is closed rather
+  than served. This bounds the in-flight permit race, the post-cache
+  window, and cache pressure.
 - Unauthenticated traffic is relayed to the configured cover. Never send a
   TLS alert or a synthetic response on authentication failure. An exhausted
   cover pool is a capacity rejection, not an authentication failure, and is
@@ -291,8 +296,8 @@ a TTL of 0 tells the stub not to cache.
 - The default cover is `whatsapp.net:443`, PQ-capable (`X25519MLKEM768`), TLS
   1.3, AES-128-GCM, ALPN `h2`. Authenticated connections do not dial the cover.
 - Native `beam-tun` clients maintain a small activity-gated pre-warmed REALITY
-  TLS pool (2 slots on mobile `<= 128` flows, 3 on desktop, 3 s TTL, no idle
-  timers). A warm starts only when all of these conditions hold:
+  TLS pool (disabled at 0 flows; 2 slots at `<= 128` flows, 3 above 128 flows;
+  3 s TTL, no idle timers). A warm starts only when all of these conditions hold:
   - The host is interactive. Screen off (Android `ACTION_SCREEN_OFF`) stops
     warming and invalidates parked entries at once, so their sockets are
     closed instead of holding FDs until the TTL.
@@ -304,10 +309,19 @@ a TTL of 0 tells the stub not to cache.
   - The dial that triggers the warm succeeded. An outage therefore never
     warms, and backoff fast-fails excess dials before they reach the warm
     path.
-  - The pool has an empty slot and no in-flight warm, and a dial permit is
-    free. Warming never takes a slot from a user flow.
+  - The pool has an empty slot and in-flight warms below the cap of 2, and at
+    least two dial permits are free at the decision: the warm acquires one
+    permit first and spawns only if at least one permit remains after that
+    acquisition (so a gate of 1 never warms). Warming never takes the last
+    dial slot from a user flow.
   - A parked connection that stays unused is closed by the server at its
     `limits.handshake_timeout_ms` deadline.
+- Client upstream dials are capped at 16 concurrent handshakes at `<= 128`
+  flows and 32 above 128 flows, also clamped to `max_tcp_connections` itself
+  (minimum 1, so `max_tcp_connections = 0` still allows one dial even though
+  the warm pool is disabled at 0; a smaller configured limit caps dials lower
+  still). Excess dials queue within the dial wait budget instead of failing
+  immediately.
 - `TlsStream::is_peer_gone_at_rest` treats any read that does not return
   `WouldBlock` as a closed peer. That is exact for the `beam` server, which
   sets `send_tls13_tickets = 0` and sends no bytes before the VLESS request.
@@ -418,7 +432,10 @@ platform-independent core shared with the Android `VpnService` backend.
 - **Limit visibility:** a rejected SYN over `max_tcp_connections` logs a
   rate-limited `warn` (2 lines per 10 s), and a full UDP session table logs a
   rate-limited `info` (1 line per 30 s). Both lines carry the number of
-  suppressed lines, so a flood cannot fill the journal.
+  suppressed lines, so a flood cannot fill the journal. On Android the UDP
+  session table is sized `clamp(max_tcp_connections, 64, 128)`, so a 64-flow
+  low-RAM profile does not carry the full 128-session UDP budget and the
+  table never grows past it.
 - **Destination policy:** unless `drop_private_destinations = false`, the stack
   drops destinations outside global unicast: `0.0.0.0/8`, RFC 1918, CGNAT
   (`100.64.0.0/10`), IETF protocol assignments (`192.0.0.0/24`, excluding
@@ -440,9 +457,11 @@ platform-independent core shared with the Android `VpnService` backend.
   or DoH upstream, it returns the full upstream response and keeps EDNS0 DO
   for queries up to 16 KiB. A tunneled UDP-only upstream accepts queries up
   to 1232 bytes and returns SERVFAIL for a larger one. Local-name truncation
-  and TCP/53 handling are described in Compatibility § DNS. Android has no
-  pre-VPN local DNS
-  upstream for the interceptor. Its profile sets `single_label_local = false`,
+  and TCP/53 handling are described in Compatibility § DNS. The mobile
+  (Android) profile shrinks the DoH/TCP keep-alive DNS pools to 2 idle
+  connections with a 20 s idle TTL, while concurrent pooled queries stay
+  capped at 4 on every profile. Android has no pre-VPN local DNS upstream
+  for the interceptor. Its profile sets `single_label_local = false`,
   so dotless names use the tunneled resolver. Other clients keep the local
   resolver default for dotless names. Note the LAN DNS trust
   boundary for `bypass.domains`: those names are resolved via the unauthenticated

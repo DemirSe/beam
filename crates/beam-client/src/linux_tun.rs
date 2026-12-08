@@ -3442,6 +3442,24 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
         (AsyncLinuxTun { inner, mtu: 1500 }, peer)
     }
 
+    /// Caps the TUN end's send buffer before the queue-full test fills it, so
+    /// `WouldBlock` arrives after a packet or two on any host. Without the
+    /// cap, a host whose `wmem_default` is at least 16 MiB accepts the full
+    /// 4096-packet filler cap without ever refusing, and the fill queues
+    /// that much kernel memory before failing. The kernel doubles the
+    /// request, so the effective value is checked rather than assumed.
+    fn limit_send_buffer(tun: &AsyncLinuxTun) {
+        use std::os::fd::AsRawFd as _;
+
+        let fd = tun.inner.get_ref().as_raw_fd();
+        beam_sys::set_udp_send_buffer(fd, 4096).expect("cap TUN send buffer");
+        let effective = beam_sys::get_udp_send_buffer(fd).expect("read TUN send buffer");
+        assert!(
+            effective > 0 && effective <= 16_384,
+            "send buffer cap did not take effect: effective {effective}"
+        );
+    }
+
     /// Returns a payload larger than a default Unix-datagram send buffer, so the
     /// socket rejects it with `EMSGSIZE` instead of queueing it.
     fn oversized_packet() -> Vec<u8> {
@@ -3475,12 +3493,34 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
     #[tokio::test]
     async fn send_batch_waits_for_writability_when_the_queue_is_full() {
         let (mut tun, peer) = socketpair_tun();
+        limit_send_buffer(&tun);
         let filler = [0_u8; 4096];
         let mut queued: usize = 0;
-        while queued < 4096 && tun.inner.get_ref().write_packet(&filler).is_ok() {
-            queued += 1;
-        }
-        assert!(queued > 0, "the socket buffer accepted no filler packet");
+        // Fill until the descriptor itself refuses with `WouldBlock`. Any
+        // other outcome (the 4096 cap, or a different error) means the queue
+        // was never demonstrably full and the writability wait below would
+        // not be exercised.
+        let hit_would_block = loop {
+            match tun.inner.get_ref().write_packet(&filler) {
+                Ok(_) => {
+                    queued += 1;
+                    if queued >= 4096 {
+                        break false;
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break true,
+                Err(err) => panic!("filler write failed unexpectedly: {err}"),
+            }
+        };
+        assert!(
+            hit_would_block,
+            "filler never hit WouldBlock after {queued} packets; the queue \
+             was not demonstrably full"
+        );
+        assert!(
+            queued > 0 && queued < 4096,
+            "queued {queued} filler packets, expected 1..4096"
+        );
 
         // The batch's first write hits a full queue, and this drain only frees
         // space afterwards, so the batch must park on writability rather than
@@ -3499,11 +3539,16 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
             drained
         });
 
-        let (sent, err) = tun.send_batch(&packets).await;
+        let (sent, err) = tokio::time::timeout(Duration::from_secs(5), tun.send_batch(&packets))
+            .await
+            .expect("send_batch timed out waiting for writability");
         assert_eq!(sent, 2);
         assert!(err.is_none());
 
-        let drained = drain.await.expect("drain task");
+        let drained = tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .expect("drain task timed out")
+            .expect("drain task");
         assert_eq!(&drained[queued..], packets.as_slice());
     }
 

@@ -81,6 +81,159 @@ fn mobile_profile_uses_a_smaller_pool_and_shorter_ttl() {
 }
 
 #[tokio::test]
+async fn mobile_interceptor_pools_enforce_idle_concurrent_and_ttl_limits() {
+    // C-31: exercise the real `DnsInterceptor::new(DnsConfig::mobile(..))`
+    // wiring, not just the config values.
+    let local_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53);
+    let upstream =
+        DnsUpstream::PlainUdp(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53));
+    let dummy_reality =
+        beam_core::reality::RealityClientConfig::new([1u8; 32], "0123456789abcdef", "whatsapp.net")
+            .expect("reality");
+    let client_cfg = BeamClientConfig::new(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1),
+        dummy_reality,
+        [2u8; 16],
+    );
+    let (tun_tx, _tun_rx) = mpsc::channel(8);
+    let interceptor = DnsInterceptor::new(
+        client_cfg,
+        DnsConfig::mobile(upstream, Some(local_addr)),
+        tun_tx,
+    );
+
+    assert_eq!(interceptor.doh_pool.max_idle, 2, "doh idle budget");
+    assert_eq!(
+        interceptor.doh_pool.available_permits(),
+        4,
+        "doh concurrency stays at the desktop value on mobile"
+    );
+    assert_eq!(
+        interceptor.doh_pool.idle_ttl,
+        Duration::from_secs(20),
+        "doh idle TTL"
+    );
+    assert_eq!(interceptor.tcp_pool.max_idle, 2, "tcp idle budget");
+    assert_eq!(
+        interceptor.tcp_pool.available_permits(),
+        4,
+        "tcp concurrency stays at the desktop value on mobile"
+    );
+    assert_eq!(
+        interceptor.tcp_pool.idle_ttl,
+        Duration::from_secs(20),
+        "tcp idle TTL"
+    );
+    assert_eq!(
+        interceptor.local_udp_pool.max_idle, 2,
+        "local UDP idle budget"
+    );
+    assert_eq!(
+        interceptor.local_udp_pool.idle_ttl,
+        Duration::from_secs(20),
+        "local UDP idle TTL"
+    );
+
+    // Local UDP pool, functionally: a fresh socket is reusable inside the
+    // TTL, a socket idle for the full TTL is dropped, and at most two
+    // idle sockets are retained.
+    let t0 = Instant::now();
+    let (_, generation) = interceptor.local_udp_pool.take(local_addr, t0);
+    let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind");
+    interceptor
+        .local_udp_pool
+        .put(sock, local_addr, generation, t0);
+    let (fresh, _) = interceptor
+        .local_udp_pool
+        .take(local_addr, t0 + Duration::from_secs(19));
+    assert!(fresh.is_some(), "socket inside the TTL must be reusable");
+    let sock = fresh.expect("fresh socket");
+    interceptor
+        .local_udp_pool
+        .put(sock, local_addr, generation, t0 + Duration::from_secs(19));
+    let (stale, _) = interceptor
+        .local_udp_pool
+        .take(local_addr, t0 + Duration::from_secs(39));
+    assert!(stale.is_none(), "socket idle for the TTL must expire");
+    assert_eq!(
+        interceptor.local_udp_pool.len(),
+        0,
+        "expired local sockets are dropped passively"
+    );
+
+    for i in 0..3u16 {
+        let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind");
+        let key = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41_000 + i);
+        interceptor.local_udp_pool.put(sock, key, generation, t0);
+    }
+    assert_eq!(
+        interceptor.local_udp_pool.len(),
+        2,
+        "mobile local UDP pool must keep at most two idle sockets"
+    );
+}
+
+#[test]
+fn interceptor_pool_budgets_are_clamped_so_semaphore_never_panics() {
+    // C-14: an embedder passing `usize::MAX` must be clamped instead of
+    // panicking `Semaphore::new` or pinning an unbounded idle pool.
+    let upstream =
+        DnsUpstream::PlainUdp(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53));
+    let make_interceptor = |pool_max_size: usize, pool_max_concurrent: usize| {
+        let dummy_reality = beam_core::reality::RealityClientConfig::new(
+            [1u8; 32],
+            "0123456789abcdef",
+            "whatsapp.net",
+        )
+        .expect("reality");
+        let client_cfg = BeamClientConfig::new(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1),
+            dummy_reality,
+            [2u8; 16],
+        );
+        let mut dns_cfg = DnsConfig::new(upstream.clone(), None);
+        dns_cfg.pool_max_size = pool_max_size;
+        dns_cfg.pool_max_concurrent = pool_max_concurrent;
+        let (tun_tx, _tun_rx) = mpsc::channel(8);
+        DnsInterceptor::new(client_cfg, dns_cfg, tun_tx)
+    };
+
+    let maxed = make_interceptor(usize::MAX, usize::MAX);
+    assert_eq!(maxed.doh_pool.max_idle, DNS_POOL_BUDGET_UPPER_LIMIT);
+    assert_eq!(
+        maxed.doh_pool.available_permits(),
+        DNS_POOL_BUDGET_UPPER_LIMIT
+    );
+    assert_eq!(maxed.tcp_pool.max_idle, DNS_POOL_BUDGET_UPPER_LIMIT);
+    assert_eq!(
+        maxed.tcp_pool.available_permits(),
+        DNS_POOL_BUDGET_UPPER_LIMIT
+    );
+    assert_eq!(maxed.local_udp_pool.max_idle, DNS_POOL_BUDGET_UPPER_LIMIT);
+
+    // Direct pool construction is clamped too, independent of the interceptor.
+    let pool: KeepAlivePool<()> = KeepAlivePool::new(
+        "clamp_test_pool",
+        usize::MAX,
+        usize::MAX,
+        Duration::from_secs(20),
+    );
+    assert_eq!(pool.max_idle, DNS_POOL_BUDGET_UPPER_LIMIT);
+    assert_eq!(pool.available_permits(), DNS_POOL_BUDGET_UPPER_LIMIT);
+
+    let zeroed = make_interceptor(0, 0);
+    assert_eq!(zeroed.doh_pool.max_idle, 1);
+    assert_eq!(zeroed.doh_pool.available_permits(), 1);
+    assert_eq!(zeroed.tcp_pool.max_idle, 1);
+    assert_eq!(zeroed.tcp_pool.available_permits(), 1);
+    assert_eq!(zeroed.local_udp_pool.max_idle, 1);
+}
+
+#[tokio::test]
 async fn network_change_clears_idle_pools_eagerly() {
     let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53);
     let (interceptor, _tun_rx) = test_interceptor(Some(local));
@@ -2040,8 +2193,12 @@ async fn doh_keepalive_reuses_single_stream_for_sequential_queries() {
 #[tokio::test]
 async fn tcp_dns_pool_reuses_expires_bounds_and_clears() {
     let t0 = Instant::now();
-    let pool: KeepAlivePool<u32> =
-        KeepAlivePool::new("tcp_dns_pool", MAX_DNS_POOL_SIZE, DNS_POOL_IDLE_TTL);
+    let pool: KeepAlivePool<u32> = KeepAlivePool::new(
+        "tcp_dns_pool",
+        MAX_DNS_POOL_SIZE,
+        MAX_DNS_POOL_CONCURRENT,
+        DNS_POOL_IDLE_TTL,
+    );
 
     // LIFO reuse within idle TTL.
     let (_, g0) = pool.take(t0);
@@ -2487,8 +2644,12 @@ async fn doh_rejects_invalid_or_missing_content_type() {
 
 #[test]
 fn doh_pool_generation_rejects_stale_put_after_clear() {
-    let pool: KeepAlivePool<u32> =
-        KeepAlivePool::new("doh_pool", MAX_DNS_POOL_SIZE, DNS_POOL_IDLE_TTL);
+    let pool: KeepAlivePool<u32> = KeepAlivePool::new(
+        "doh_pool",
+        MAX_DNS_POOL_SIZE,
+        MAX_DNS_POOL_CONCURRENT,
+        DNS_POOL_IDLE_TTL,
+    );
     let now = Instant::now();
     let gen0 = pool.generation();
     pool.put(1, gen0, now);

@@ -66,7 +66,9 @@ fn find(handle: i64) -> Option<Arc<AndroidEngine>> {
 /// Cached JNI references of the `VpnService` and the optional state listener.
 struct JavaBridge {
     vm: JavaVM,
-    vpn_service: GlobalRef,
+    // No separate `vpn_service` field: `CachedProtect` owns a clone of the
+    // service's `GlobalRef`, so the receiver `protect` invokes on cannot
+    // diverge from the object the method id was resolved on.
     protect_method: CachedProtect,
     listener: Option<GlobalRef>,
 }
@@ -86,8 +88,10 @@ impl JavaBridge {
             .map_err(|_| "vpnService reference rejected")?;
         // Resolve `protect(int)` once here: the id is VM-global, so every
         // upstream dial reuses it instead of a name/signature lookup. The
-        // `unsafe` call itself lives in `beam_sys`; this bridge stays safe.
-        let protect_method = CachedProtect::lookup(env, vpn_service.as_obj())
+        // cache keeps a clone of `vpn_service`'s global reference (see
+        // `CachedProtect`), so it owns the receiver for its whole lifetime.
+        // The `unsafe` call itself lives in `beam_sys`; this bridge stays safe.
+        let protect_method = CachedProtect::lookup(env, &vpn_service)
             .map_err(|_| "protect method lookup rejected")?;
         let listener = if listener.as_raw().is_null() {
             None
@@ -99,7 +103,6 @@ impl JavaBridge {
         };
         Ok(Self {
             vm,
-            vpn_service,
             protect_method,
             listener,
         })
@@ -112,10 +115,7 @@ impl JavaBridge {
     /// connect/disconnect cycles leak no JNI thread peers.
     fn protect(&self, fd: jint) -> io::Result<()> {
         let mut env = self.vm.attach_current_thread().map_err(jni_to_io)?;
-        let protected = self
-            .protect_method
-            .call(&mut env, self.vpn_service.as_obj(), fd)
-            .unwrap_or(false);
+        let protected = self.protect_method.call(&mut env, fd).unwrap_or(false);
         if protected {
             Ok(())
         } else {

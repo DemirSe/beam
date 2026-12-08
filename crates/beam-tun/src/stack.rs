@@ -57,6 +57,17 @@ impl RelayBufPool {
         Some(free.swap_remove(idx))
     }
 
+    /// Takes a pooled buffer whose capacity is in `[min_cap, max_cap]`, leaving
+    /// oversized buffers pooled for large callers instead of pinning them as
+    /// small replacements (C-12). Returns `None` when no pooled buffer fits.
+    pub(crate) fn take_at_least_bounded(&self, min_cap: usize, max_cap: usize) -> Option<Vec<u8>> {
+        let mut free = self.free.lock().ok()?;
+        let idx = free
+            .iter()
+            .rposition(|b| b.capacity() >= min_cap && b.capacity() <= max_cap)?;
+        Some(free.swap_remove(idx))
+    }
+
     /// Returns `buf` to the pool unless it is tiny, oversized, or the pool is
     /// full. Tiny buffers are dropped so they cannot fill the slots that a
     /// large-buffer lookup needs.

@@ -1106,6 +1106,113 @@ fn replay_cache_small_capacity_and_skewed_ids_honor_exact_global_bound() {
     );
 }
 
+#[test]
+fn replay_full_path_expires_all_shards_before_returning_full() {
+    // Two entries expire 20 ms apart (synthetic clock), and the second
+    // probe lands 20 ms after the first probe's cold `Full` -- inside the
+    // removed 50 ms full-sweep cooldown. This fails against the old
+    // throttled path: the first probe took the full-sweep branch (stamping
+    // `last_full_sweep_ms`, never advancing `expire_cursor`), so the
+    // second probe was throttled to expiring only the rotating shard
+    // `cursor.fetch_add(1) & 15 == 0`, plus its own shard via the first
+    // attempt. The second victim is placed in neither shard, so the old
+    // code kept `total_settled == capacity` and returned `Full` despite
+    // the expiry. The current cold path expires every shard before
+    // deciding, so it admits the second probe.
+    //
+    // A zero window makes retention `window + slack == 1s`, so inserting
+    // the victims 20 ms apart puts their deadlines 20 ms apart.
+    let cache = ReplayCache::with_capacity(Some(Duration::ZERO), 2);
+    let wall: u64 = 1_000_000;
+
+    // Shard assignment is keyed by a per-instance random hasher, so search
+    // candidate ids for the shard placement this scenario needs instead
+    // of assuming any id lands in a particular shard.
+    fn pick_id(
+        cache: &ReplayCache,
+        used: &mut Vec<[u8; 32]>,
+        want: impl Fn(usize) -> bool,
+    ) -> [u8; 32] {
+        for n in 0..8192_u32 {
+            let mut id = [0xA5u8; 32];
+            id[..4].copy_from_slice(&n.to_be_bytes());
+            if !used.contains(&id) && want(cache.shard_index(&id)) {
+                used.push(id);
+                return id;
+            }
+        }
+        panic!("no candidate id in a suitable shard within the search bound");
+    }
+
+    let mut used: Vec<[u8; 32]> = Vec::new();
+    let first_victim = pick_id(&cache, &mut used, |_| true);
+    // Not shard 0: the old rotating cursor's first throttled stop.
+    let second_victim = pick_id(&cache, &mut used, |shard| shard != 0);
+    let first_probe = pick_id(&cache, &mut used, |shard| {
+        shard != cache.shard_index(&first_victim)
+    });
+    let second_probe = pick_id(&cache, &mut used, |shard| {
+        shard != 0 && shard != cache.shard_index(&second_victim)
+    });
+    assert_ne!(cache.shard_index(&second_victim), 0);
+    assert_ne!(
+        cache.shard_index(&second_probe),
+        cache.shard_index(&second_victim)
+    );
+    assert_ne!(
+        cache.shard_index(&first_probe),
+        cache.shard_index(&first_victim)
+    );
+
+    let t0 = Instant::now();
+    let first_deadline = t0 + Duration::from_secs(1);
+    let second_deadline = first_deadline + Duration::from_millis(20);
+    let stamp = u32::try_from(wall).expect("wall fits u32");
+    assert_eq!(
+        cache.insert_at(first_victim, stamp, t0, Some(wall)),
+        ReplayInsert::Inserted
+    );
+    assert_eq!(
+        cache.insert_at(
+            second_victim,
+            stamp,
+            t0 + Duration::from_millis(20),
+            Some(wall)
+        ),
+        ReplayInsert::Inserted
+    );
+
+    // First expiry: 5 ms past the first victim's deadline, 15 ms before
+    // the second's. The cache is full and the freed slot is only in a
+    // sibling shard, so admission depends on the cold all-shard sweep.
+    // (No stats/expire call at or after the second deadline before the
+    // second probe: that itself would expire every shard and mask the
+    // throttle regression this test pins.)
+    let first_probe_at = first_deadline + Duration::from_millis(5);
+    assert!(first_probe_at < second_deadline);
+    assert_eq!(
+        cache.insert_at(first_probe, stamp + 1, first_probe_at, Some(wall + 1)),
+        ReplayInsert::Inserted,
+        "first post-expiry probe must be admitted via the all-shard sweep"
+    );
+    assert_eq!(cache.stats(first_probe_at).entries, 2);
+
+    // Second expiry, 20 ms after the first probe (inside the old 50 ms
+    // cooldown) and 5 ms past the second victim's deadline. The freed
+    // slot is only in that victim's sibling shard, so throttled
+    // single-shard (rotating or own-shard) expiry would miss it and
+    // wrongly return `Full`.
+    let second_probe_at = first_probe_at + Duration::from_millis(20);
+    assert!(second_probe_at > second_deadline);
+    assert_eq!(
+        cache.insert_at(second_probe, stamp + 1, second_probe_at, Some(wall + 1)),
+        ReplayInsert::Inserted,
+        "second expiry within 20 ms must be found by expiring all shards \
+         before returning Full"
+    );
+    assert_eq!(cache.stats(second_probe_at).entries, 2);
+}
+
 #[tokio::test]
 async fn dial_rejects_a_zero_port_without_a_lookup() {
     let destination = NetLocation {

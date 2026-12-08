@@ -311,8 +311,10 @@ struct CachedReplyTarget {
     session_id: u16,
     tx: mpsc::Sender<XudpReply>,
     dropped_replies: Arc<AtomicU64>,
-    /// Cleared by the table on removal, so a cached handle is never used for a
-    /// closed or replaced session.
+    /// Cleared by the table on removal. Cache reuse revalidates it, but
+    /// clearing is not atomic with a reply already resolved from this handle:
+    /// one frame resolved just before teardown may still be enqueued during
+    /// that bounded window (see [`ReplyTargetCache`]).
     live: Arc<AtomicBool>,
 }
 
@@ -321,8 +323,16 @@ struct CachedReplyTarget {
 /// The mux reader would otherwise take the session-table mutex once per inbound
 /// frame, contending with every session's send and teardown. Consecutive frames
 /// for one session now need one lock, and a cached handle is only reused while
-/// the session's `live` flag is still set, so a removed or replaced session
-/// never receives a late reply.
+/// the session's `live` flag is still set: once removal clears it, the next
+/// `resolve` misses, reloads under the table lock, and drops the stale handle.
+///
+/// That check cannot retract a handle `resolve` already returned. If teardown
+/// clears `live` between the check and the reader enqueueing, that one reply
+/// may still land in the captured (now removed) session's bounded reply queue
+/// during the teardown window. It can never land in a session that reuses the
+/// numeric id, whose `live` `Arc` differs, and it stays bounded: enqueue goes
+/// through `try_reserve`, which fails closed (drop-counted when full, ignored
+/// when closed) instead of allocating.
 #[derive(Default)]
 struct ReplyTargetCache {
     entry: Option<CachedReplyTarget>,

@@ -73,13 +73,18 @@ object VpnServiceDecisions {
         handle: Long,
         fingerprint: NetworkFingerprint?,
         isDegraded: Boolean = false,
+        lastFingerprintUnknown: Boolean = false,
     ): Boolean {
         // A degraded tunnel may sit on a silently broken path on the same AP:
         // force the reset so it heals promptly instead of waiting for a move.
         if (isDegraded) return true
         if (lastHandle == null || lastHandle != handle) return true
         if (fingerprint == null) return false
-        if (lastFingerprint == null) return true
+        // No baseline fingerprint: only reset when no reset was already applied
+        // for this handle with an unknown fingerprint. When the earlier reset
+        // ran against a transiently null lookup, the first valid fingerprint
+        // just records the baseline instead of RSTing flows a second time.
+        if (lastFingerprint == null) return !lastFingerprintUnknown
         if (linkChangeNeedsReset(lastFingerprint.linkAddresses, fingerprint.linkAddresses)) return true
         return lastFingerprint.interfaceName != fingerprint.interfaceName ||
             lastFingerprint.dnsServers != fingerprint.dnsServers ||
@@ -103,12 +108,150 @@ object VpnServiceDecisions {
         lastFingerprint: NetworkFingerprint?,
         handle: Long?,
         fingerprint: NetworkFingerprint?,
+        lastFingerprintUnknown: Boolean = false,
+        isVpnNetwork: Boolean = false,
     ): Boolean {
         if (isDegraded) return true
         if (sleepMs < minSleepMs) return false
-        if (handle == null || fingerprint == null) return true
-        return networkResetNeeded(lastHandle, lastFingerprint, handle, fingerprint)
+        // A VPN active network is unverifiable as an underlying network:
+        // reset conservatively, and the caller must not store its
+        // handle/fingerprint as the reset baseline.
+        if (isVpnNetwork || handle == null || fingerprint == null) return true
+        return networkResetNeeded(
+            lastHandle,
+            lastFingerprint,
+            handle,
+            fingerprint,
+            lastFingerprintUnknown = lastFingerprintUnknown,
+        )
     }
+
+    /** Reset baseline after one observation; see [advanceResetBaseline]. */
+    data class ResetBaseline(
+        val handle: Long?,
+        val fingerprint: NetworkFingerprint?,
+        val fingerprintUnknown: Boolean,
+    )
+
+    /**
+     * Computes the next reset baseline after observing [handle]/[fingerprint].
+     * A valid fingerprint always becomes the baseline and clears the unknown
+     * flag. A transiently null fingerprint on the same handle retains the prior
+     * baseline untouched. On a handle change with a null fingerprint, the old
+     * fingerprint is cleared and [ResetBaseline.fingerprintUnknown] records
+     * whether a reset was already applied for the new handle, so the first
+     * valid fingerprint on that handle does not trigger a second reset.
+     */
+    fun advanceResetBaseline(
+        lastHandle: Long?,
+        lastFingerprint: NetworkFingerprint?,
+        lastFingerprintUnknown: Boolean,
+        handle: Long,
+        fingerprint: NetworkFingerprint?,
+        resetApplied: Boolean,
+    ): ResetBaseline {
+        if (fingerprint != null) return ResetBaseline(handle, fingerprint, false)
+        return if (lastHandle != handle) {
+            ResetBaseline(handle, null, resetApplied)
+        } else {
+            ResetBaseline(lastHandle, lastFingerprint, lastFingerprintUnknown)
+        }
+    }
+
+    /**
+     * True when the server IP must be (re)resolved for [handle]. Tracked
+     * separately from the reset baseline: even a callback that needs no flow
+     * reset still resolves when this handle was never successfully resolved.
+     */
+    fun needsServerResolve(lastResolvedHandle: Long?, handle: Long): Boolean =
+        lastResolvedHandle != handle
+
+    /**
+     * The resolved-handle marker after a resolve attempt: advances only on
+     * success (a successful resolve/apply or an IP-literal host), never on
+     * failure, so a later callback retries resolution for the same handle.
+     */
+    fun resolvedHandleAfterResolve(
+        lastResolvedHandle: Long?,
+        handle: Long,
+        succeeded: Boolean,
+    ): Long? = if (succeeded) handle else lastResolvedHandle
+
+    /** True when [resolvedIp] is already the active server IP, so no native push is needed. */
+    fun serverIpAlreadyApplied(activeServerIp: String?, resolvedIp: String): Boolean =
+        activeServerIp == resolvedIp
+
+    /**
+     * The active server IP after an apply attempt: advances to [resolvedIp]
+     * only when delivery to native succeeded ([applied]). A failed apply
+     * retains [currentServerIp], so a later callback retries delivery instead
+     * of treating the IP as already applied and marking the handle resolved.
+     */
+    fun activeServerIpAfterApply(
+        currentServerIp: String?,
+        resolvedIp: String,
+        applied: Boolean,
+    ): String? = if (applied) resolvedIp else currentServerIp
+
+    /**
+     * Outcome of one step of the serialized server-IP apply sequence in
+     * `BeamVpnService.applyResolvedServerIp`: whether to make the native
+     * call, the applied-IP marker to store, and whether the caller may mark
+     * the network handle resolved. The caller evaluates this twice under its
+     * apply lock: once before the native call (with placeholder
+     * [nativeDelivered] / [supersededDuring] false values; only [deliver]
+     * is meaningful then) and once after it with the real outcome.
+     */
+    data class ServerIpApplyDecision(
+        val deliver: Boolean,
+        val markerIp: String?,
+        val markResolved: Boolean,
+    )
+
+    /**
+     * Decides one step of the serialized apply sequence from the entry
+     * snapshot ([alreadyApplied], [genCurrent]) and the post-call outcome
+     * ([nativeDelivered], [supersededDuring]). A superseded attempt never
+     * delivers and never marks the handle resolved. An already-applied IP
+     * short-circuits without delivery but may mark resolved. A failed
+     * delivery retains [currentMarkerIp] so the next attempt redelivers.
+     * A successful delivery always advances the marker to [resolvedIp] --
+     * even when superseded during the call -- so the marker equals what
+     * native holds; only resolved-marking is withheld in that case, leaving
+     * it to the superseding switch. The caller stores the marker only while
+     * the delivering engine handle is still active; a handle change means a
+     * new engine owns the marker via its adopt/detach path.
+     */
+    fun serverIpApplyDecision(
+        alreadyApplied: Boolean,
+        genCurrent: Boolean,
+        nativeDelivered: Boolean,
+        supersededDuring: Boolean,
+        resolvedIp: String,
+        currentMarkerIp: String?,
+    ): ServerIpApplyDecision {
+        if (!genCurrent) return ServerIpApplyDecision(false, currentMarkerIp, false)
+        if (alreadyApplied) return ServerIpApplyDecision(false, resolvedIp, true)
+        if (!nativeDelivered) return ServerIpApplyDecision(true, currentMarkerIp, false)
+        return ServerIpApplyDecision(
+            deliver = true,
+            markerIp = resolvedIp,
+            markResolved = !supersededDuring,
+        )
+    }
+
+    /** True only while both the connect and network-switch generations are current. */
+    fun isSwitchCurrent(
+        currentConnectGeneration: Long,
+        expectedConnectGeneration: Long,
+        currentSwitchGeneration: Long,
+        expectedSwitchGeneration: Long,
+    ): Boolean = currentConnectGeneration == expectedConnectGeneration &&
+        currentSwitchGeneration == expectedSwitchGeneration
+
+    /** True when the cached native-state observation is at least [staleMs] old. */
+    fun isStateRefreshStale(lastRefreshAtMs: Long, nowMs: Long, staleMs: Long): Boolean =
+        nowMs - lastRefreshAtMs >= staleMs
 
     /**
      * A detached engine/TUN may be queued for release only while the cleanup

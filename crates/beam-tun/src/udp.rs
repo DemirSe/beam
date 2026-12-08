@@ -404,7 +404,10 @@ impl UdpNatBridge {
 
         let now_ms = self.now_ms();
         if let Some(entry) = self.sessions.get_mut(&src) {
-            if !entry.tx.is_closed() && !entry.task.is_finished() {
+            if !entry.tx.is_closed()
+                && !entry.task.is_finished()
+                && !entry.finished.load(Ordering::Acquire)
+            {
                 entry.last_active_ms.store(now_ms, Ordering::Release);
                 if entry.tx.try_send((dst, queued_payload(payload))).is_err() {
                     self.drops.udp_session_queue_full.incr();

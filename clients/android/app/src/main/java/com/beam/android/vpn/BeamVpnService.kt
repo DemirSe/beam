@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
 import android.os.IBinder
@@ -73,6 +74,9 @@ class BeamVpnService : VpnService() {
         /** Backoff delays between default-network callback registration attempts. */
         private val NETWORK_MONITOR_RETRY_BACKOFF_MS = longArrayOf(1_000L, 2_000L)
 
+        /** Backoff delays between idle-exit receiver registration attempts. */
+        private val IDLE_RECEIVER_RETRY_BACKOFF_MS = longArrayOf(1_000L, 2_000L)
+
         /** Bound on queued engine/TUN releases; saturation keeps the live tunnel. */
         private const val MAX_PENDING_RELEASES = 8
 
@@ -104,6 +108,22 @@ class BeamVpnService : VpnService() {
     /** Guarded by [stateLock]; network/link baseline of the last native flow reset. */
     private var lastResetNetworkHandle: Long? = null
     private var lastResetFingerprint: VpnServiceDecisions.NetworkFingerprint? = null
+    /**
+     * Guarded by [stateLock]; true when a reset was already applied for
+     * [lastResetNetworkHandle] while its fingerprint was unknown (transient
+     * null lookup), so the first valid fingerprint on that handle records the
+     * baseline without a redundant second reset.
+     */
+    private var lastResetFingerprintUnknown: Boolean = false
+    /**
+     * Guarded by [stateLock]; handle whose server IP was last successfully
+     * resolved/applied. Decoupled from the reset baseline above: advanced ONLY
+     * after a successful resolve, an IP-literal host, or a successful apply,
+     * never on resolve failure.
+     */
+    private var lastResolvedNetworkHandle: Long? = null
+    /** Serialises initial and broadcast interactive pushes to native. */
+    private val interactiveLock = Any()
     /** Elapsed-realtime ms of the last native state observation (callback or refresh). */
     @Volatile private var lastStateRefreshAtMs: Long = 0L
     @Volatile private var activeIpv4Only: Boolean = true
@@ -147,6 +167,19 @@ class BeamVpnService : VpnService() {
 
     /** Serialises [publishCurrentState] and `RemoteCallbackList` lifecycle across IO/binder/JNI threads. */
     private val callbackLock = Any()
+
+    /**
+     * Serialises the whole check -> native delivery -> applied-marker
+     * sequence in [applyResolvedServerIp] so no concurrent switch job can
+     * interleave a stale delivery between the check and the marker update.
+     */
+    private val serverIpApplyLock = Any()
+
+    /**
+     * Serialises every [setUnderlyingNetworks] reseat; generation checks run
+     * inside it so a superseded switch cannot reseat after a newer one.
+     */
+    private val reseatUnderlyingLock = Any()
 
     /** Bumped by every connect()/disconnect()/onRevoke()/onDestroy(); stale attempts abort. */
     private val connectGeneration = AtomicLong(0L)
@@ -655,12 +688,10 @@ class BeamVpnService : VpnService() {
             val next = NetworkMonitor(
                 cm,
                 onInitialNetwork = { network ->
-                    // A superseded attempt must not reseat the underlying network
-                    // after a newer connect() or disconnect() took over.
-                    if (connectGeneration.get() == myGen) {
-                        runCatching { setUnderlyingNetworks(arrayOf(network)) }
-                            .onFailure { Log.w(TAG, "initial setUnderlyingNetworks failed", it) }
-                    }
+                    // reseatUnderlyingNetworks rechecks the connect generation
+                    // inside reseatUnderlyingLock, so a superseded attempt
+                    // cannot reseat after a newer connect()/disconnect().
+                    reseatUnderlyingNetworks(arrayOf(network), expectedGen = myGen)
                 },
                 onNetworkSwitch = { network ->
                     if (connectGeneration.get() == myGen) {
@@ -684,15 +715,13 @@ class BeamVpnService : VpnService() {
                                 // Off the network callback thread: setUnderlyingNetworks()
                                 // and the JNI call must never stall the framework callback.
                                 networkSwitchJob = serviceScope.launch {
-                                    if (connectGeneration.get() == myGen &&
-                                        networkSwitchGeneration.get() == lostGen
-                                    ) {
-                                        runCatching { setUnderlyingNetworks(null) }
-                                            .onFailure {
-                                                Log.w(TAG, "setUnderlyingNetworks(null) failed", it)
-                                            }
-                                        notifyNativeNetworkChange(myGen)
-                                    }
+                                    // Both helpers recheck generations under
+                                    // their locks; a superseded lost job does
+                                    // neither. No baseline is recorded here, so
+                                    // a suppressed/failed notify keeps the old
+                                    // baseline and the next callback redelivers.
+                                    reseatUnderlyingNetworks(null, myGen, lostGen)
+                                    notifyNativeNetworkChange(myGen, lostGen)
                                 }
                             }
                         }
@@ -744,10 +773,16 @@ class BeamVpnService : VpnService() {
             when (intent.action) {
                 Intent.ACTION_SCREEN_OFF, Intent.ACTION_SCREEN_ON -> {
                     val interactive = intent.action == Intent.ACTION_SCREEN_ON
-                    val handle = activeEngine?.takeIf { it.generation == expectedGen }?.handle
-                        ?: return
-                    runCatching { BeamNativeBridge.nativeSetInteractive(handle, interactive) }
-                        .onFailure { Log.w(TAG, "nativeSetInteractive failed", it) }
+                    // Same lock as the initial push in registerIdleExitReceiver:
+                    // a broadcast queued behind the initial read still lands
+                    // after it instead of being overwritten by a stale read.
+                    synchronized(interactiveLock) {
+                        val handle = activeEngine
+                            ?.takeIf { it.generation == expectedGen }?.handle
+                            ?: return@synchronized
+                        runCatching { BeamNativeBridge.nativeSetInteractive(handle, interactive) }
+                            .onFailure { Log.w(TAG, "nativeSetInteractive failed", it) }
+                    }
                     return
                 }
                 PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {}
@@ -764,11 +799,22 @@ class BeamVpnService : VpnService() {
             // flows instead of RSTing them, while a degraded tunnel or a
             // changed/unverifiable network still resets once.
             serviceScope.launch {
+                // Snapshot the switch generation at sample time: a concurrent
+                // handleNetworkSwitch must win, so recheck it under stateLock
+                // before advancing the baseline or notifying native.
+                val expectedSwitchGen = networkSwitchGeneration.get()
                 val cm = getSystemService(ConnectivityManager::class.java)
                 val active: Network? = cm?.activeNetwork
-                val currentHandle: Long? = active?.networkHandle
+                // Same TRANSPORT_VPN guard as NetworkMonitor: the tunnel's own
+                // network is never an underlying baseline. Treat it as
+                // unverifiable (conservative reset) and store nothing.
+                val isVpnNetwork = active != null && runCatching {
+                    cm?.getNetworkCapabilities(active)
+                        ?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+                }.getOrDefault(false)
+                val currentHandle: Long? = if (isVpnNetwork) null else active?.networkHandle
                 val currentFingerprint = runCatching {
-                    if (active == null) {
+                    if (active == null || isVpnNetwork) {
                         null
                     } else {
                         cm?.getLinkProperties(active)?.let { lp ->
@@ -785,8 +831,16 @@ class BeamVpnService : VpnService() {
                     }
                 }.getOrNull()
                 val shouldReset = synchronized(stateLock) {
-                    if (connectGeneration.get() != expectedGen) return@synchronized false
-                    val reset = VpnServiceDecisions.dozeExitResetNeeded(
+                    if (!VpnServiceDecisions.isSwitchCurrent(
+                            connectGeneration.get(),
+                            expectedGen,
+                            networkSwitchGeneration.get(),
+                            expectedSwitchGen,
+                        )
+                    ) {
+                        return@synchronized false
+                    }
+                    VpnServiceDecisions.dozeExitResetNeeded(
                         isDegraded = stateSnapshot.state == VpnState.DEGRADED,
                         sleepMs = sleepDelta,
                         minSleepMs = DOZE_RECOVERY_MIN_SLEEP_MS,
@@ -794,26 +848,41 @@ class BeamVpnService : VpnService() {
                         lastFingerprint = lastResetFingerprint,
                         handle = currentHandle,
                         fingerprint = currentFingerprint,
+                        lastFingerprintUnknown = lastResetFingerprintUnknown,
+                        isVpnNetwork = isVpnNetwork,
                     )
-                    // Advance the baseline on a fresh observation, mirroring
-                    // handleNetworkSwitch, so the next callback does not reset twice.
-                    if (currentHandle != null) {
-                        val handleChanged = lastResetNetworkHandle != currentHandle
-                        lastResetNetworkHandle = currentHandle
-                        if (currentFingerprint != null) {
-                            lastResetFingerprint = currentFingerprint
-                        } else if (handleChanged) {
-                            lastResetFingerprint = null
+                }
+                // Advance the baseline only after a delivered reset (or when
+                // no reset is needed, to record the fresh observation). A
+                // suppressed/failed notify leaves the baseline untouched so
+                // the next callback redelivers the reset. A VPN active
+                // network is never stored as the baseline.
+                val delivered = shouldReset &&
+                    notifyNativeNetworkChange(expectedGen, expectedSwitchGen)
+                if (!shouldReset || delivered) {
+                    synchronized(stateLock) {
+                        if (isSwitchCurrentNow(expectedGen, expectedSwitchGen) &&
+                            !isVpnNetwork && currentHandle != null
+                        ) {
+                            val baseline = VpnServiceDecisions.advanceResetBaseline(
+                                lastResetNetworkHandle,
+                                lastResetFingerprint,
+                                lastResetFingerprintUnknown,
+                                currentHandle,
+                                currentFingerprint,
+                                resetApplied = shouldReset && delivered,
+                            )
+                            lastResetNetworkHandle = baseline.handle
+                            lastResetFingerprint = baseline.fingerprint
+                            lastResetFingerprintUnknown = baseline.fingerprintUnknown
                         }
                     }
-                    reset
                 }
-                if (shouldReset) notifyNativeNetworkChange(expectedGen)
             }
         }
     }
 
-    private fun registerIdleExitReceiver(expectedGen: Long) {
+    private suspend fun registerIdleExitReceiver(expectedGen: Long) {
         val receiver = newIdleExitReceiver(expectedGen)
         lastSleepOffsetMs = currentSleepOffset()
         val filter = IntentFilter().apply {
@@ -821,15 +890,19 @@ class BeamVpnService : VpnService() {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
         }
-        val registered = runCatching {
-            ContextCompat.registerReceiver(
-                this,
-                receiver,
-                filter,
-                ContextCompat.RECEIVER_NOT_EXPORTED,
-            )
-        }.onFailure { Log.w(TAG, "idle receiver registration failed", it) }
-            .isSuccess
+        // Bounded retry mirroring installNetworkMonitor, before falling back
+        // to the non-interactive push below.
+        val registered = VpnServiceDecisions.retryRegistration(IDLE_RECEIVER_RETRY_BACKOFF_MS) {
+            runCatching {
+                ContextCompat.registerReceiver(
+                    this,
+                    receiver,
+                    filter,
+                    ContextCompat.RECEIVER_NOT_EXPORTED,
+                )
+            }.onFailure { Log.w(TAG, "idle receiver registration failed", it) }
+                .isSuccess
+        }
         // Capture the live engine handle even when registration failed: the
         // initial interactivity push below must still reach native.
         val activeHandle = synchronized(stateLock) {
@@ -845,11 +918,16 @@ class BeamVpnService : VpnService() {
             return
         }
         if (registered) {
-            val interactive = runCatching {
-                getSystemService(PowerManager::class.java)?.isInteractive ?: true
-            }.getOrDefault(true)
-            runCatching { BeamNativeBridge.nativeSetInteractive(activeHandle, interactive) }
-                .onFailure { Log.w(TAG, "initial nativeSetInteractive failed", it) }
+            // Read isInteractive and push under interactiveLock, the same lock
+            // the SCREEN_ON/OFF handler takes, so a fresher broadcast cannot
+            // be overwritten by this initial read.
+            synchronized(interactiveLock) {
+                val interactive = runCatching {
+                    getSystemService(PowerManager::class.java)?.isInteractive ?: true
+                }.getOrDefault(true)
+                runCatching { BeamNativeBridge.nativeSetInteractive(activeHandle, interactive) }
+                    .onFailure { Log.w(TAG, "initial nativeSetInteractive failed", it) }
+            }
         } else {
             // Fail-safe: without SCREEN_OFF observations the engine must never
             // speculatively warm on screen-off, so report non-interactive.
@@ -890,42 +968,86 @@ class BeamVpnService : VpnService() {
                     )
                 }
         }.getOrNull()
-        val needsReset = synchronized(stateLock) {
-            if (connectGeneration.get() != expectedGen) return
-            val handleChanged = lastResetNetworkHandle != network.networkHandle
-            val needed = VpnServiceDecisions.networkResetNeeded(
-                lastResetNetworkHandle, lastResetFingerprint, network.networkHandle, fingerprint,
-                isDegraded = stateSnapshot.state == VpnState.DEGRADED,
-            )
-            lastResetNetworkHandle = network.networkHandle
-            if (fingerprint != null) {
-                lastResetFingerprint = fingerprint
-            } else if (handleChanged) {
-                lastResetFingerprint = null
+        // Recheck the switch generation under stateLock, and keep resolve
+        // tracking decoupled from the reset baseline: a callback needing no
+        // reset may still need a (re)resolution. The baseline is NOT advanced
+        // yet: a needed reset records it only after a delivered notify, so a
+        // suppressed/failed notify is redelivered by the next callback.
+        val (needsReset, needsResolve) = synchronized(stateLock) {
+            if (!VpnServiceDecisions.isSwitchCurrent(
+                    connectGeneration.get(),
+                    expectedGen,
+                    networkSwitchGeneration.get(),
+                    expectedSwitchGen,
+                )
+            ) {
+                return
             }
-            needed
+            val needed = VpnServiceDecisions.networkResetNeeded(
+                lastResetNetworkHandle,
+                lastResetFingerprint,
+                network.networkHandle,
+                fingerprint,
+                isDegraded = stateSnapshot.state == VpnState.DEGRADED,
+                lastFingerprintUnknown = lastResetFingerprintUnknown,
+            )
+            val resolveNeeded = VpnServiceDecisions.needsServerResolve(
+                lastResolvedNetworkHandle,
+                network.networkHandle,
+            )
+            needed to resolveNeeded
         }
-        runCatching { setUnderlyingNetworks(arrayOf(network)) }
-            .onFailure { Log.w(TAG, "setUnderlyingNetworks failed", it) }
-        if (!needsReset) {
+        // Reseat under reseatUnderlyingLock with the generation check inside
+        // the lock immediately before the framework call.
+        reseatUnderlyingNetworks(arrayOf(network), expectedGen, expectedSwitchGen)
+        val delivered = if (needsReset) {
+            // Reset stale TCP flows from the old network now instead of leaving them
+            // stalled until DNS resolves; server_ip is refreshed below when it changed.
+            // notifyNativeNetworkChange rechecks both generations under stateLock.
+            notifyNativeNetworkChange(expectedGen, expectedSwitchGen)
+        } else {
             Log.i(TAG, "network callback with unchanged addresses; flows kept")
+            false
+        }
+        // Advance the baseline on a delivered reset, or on a no-reset
+        // observation to record its fingerprint; never before delivery.
+        if (!needsReset || delivered) {
+            synchronized(stateLock) {
+                if (isSwitchCurrentNow(expectedGen, expectedSwitchGen)) {
+                    val baseline = VpnServiceDecisions.advanceResetBaseline(
+                        lastResetNetworkHandle,
+                        lastResetFingerprint,
+                        lastResetFingerprintUnknown,
+                        network.networkHandle,
+                        fingerprint,
+                        resetApplied = needsReset && delivered,
+                    )
+                    lastResetNetworkHandle = baseline.handle
+                    lastResetFingerprint = baseline.fingerprint
+                    lastResetFingerprintUnknown = baseline.fingerprintUnknown
+                }
+            }
+        }
+        if (!needsResolve) return
+        val host = activeServerHost ?: return
+        if (SettingsValidator.isIpLiteral(host)) {
+            markServerResolved(expectedGen, expectedSwitchGen, network.networkHandle)
             return
         }
-        // Reset stale TCP flows from the old network now instead of leaving them
-        // stalled until DNS resolves; server_ip is refreshed below when it changed.
-        notifyNativeNetworkChange(expectedGen)
-        val host = activeServerHost
-        if (host == null || SettingsValidator.isIpLiteral(host)) return
         val firstIp = withTimeoutOrNull(RESOLVE_TIMEOUT_MS) {
             ServerResolver.resolve(host, activeIpv4Only, network)
         }
         if (connectGeneration.get() != expectedGen || networkSwitchGeneration.get() != expectedSwitchGen) {
             return
         }
-        if (firstIp != null) {
-            applyResolvedServerIp(expectedGen, expectedSwitchGen, firstIp)
+        if (firstIp != null && applyResolvedServerIp(expectedGen, expectedSwitchGen, firstIp)) {
+            markServerResolved(expectedGen, expectedSwitchGen, network.networkHandle)
             return
         }
+        // Unresolved, or delivery failed while this switch is still current:
+        // fall into the bounded backoff loop (re-resolve + re-apply) instead
+        // of giving up. A superseded switch exits here or in the loop checks.
+        if (!isSwitchCurrentNow(expectedGen, expectedSwitchGen)) return
         for (backoffMs in NETWORK_SWITCH_RESOLVE_BACKOFF_MS) {
             delay(backoffMs)
             if (connectGeneration.get() != expectedGen ||
@@ -942,35 +1064,120 @@ class BeamVpnService : VpnService() {
                 return
             }
             if (retriedIp != null) {
-                applyResolvedServerIp(expectedGen, expectedSwitchGen, retriedIp)
+                if (applyResolvedServerIp(expectedGen, expectedSwitchGen, retriedIp)) {
+                    markServerResolved(expectedGen, expectedSwitchGen, network.networkHandle)
+                    return
+                }
+                if (!isSwitchCurrentNow(expectedGen, expectedSwitchGen)) return
+                // Delivery failed while still current: continue the bounded
+                // loop to re-resolve and re-apply after the next backoff.
+            }
+        }
+        // Resolve failed after bounded retries: leave lastResolvedNetworkHandle
+        // untouched so the next callback for this handle resolves again.
+    }
+
+    /** Advances the resolved marker under [stateLock] only while this switch is current. */
+    private fun markServerResolved(expectedGen: Long, expectedSwitchGen: Long, handle: Long) {
+        synchronized(stateLock) {
+            if (!VpnServiceDecisions.isSwitchCurrent(
+                    connectGeneration.get(),
+                    expectedGen,
+                    networkSwitchGeneration.get(),
+                    expectedSwitchGen,
+                )
+            ) {
                 return
             }
+            lastResolvedNetworkHandle = VpnServiceDecisions.resolvedHandleAfterResolve(
+                lastResolvedNetworkHandle,
+                handle,
+                succeeded = true,
+            )
         }
     }
 
-    /** Pokes the engine with a new server address only when it changed for this generation. */
+    /**
+     * Pokes the engine with a new server address only when it changed for this
+     * generation. The whole check -> native delivery -> applied-marker
+     * sequence runs under [serverIpApplyLock], so no concurrent switch job
+     * can interleave a stale delivery. A delivered IP is always recorded in
+     * the marker (so the marker equals what native holds) even when this
+     * switch was superseded during the call; false then only withholds
+     * resolved-marking from the caller. Returns true only when this switch
+     * is still current (including the unchanged-IP case), so the caller may
+     * advance the resolved marker.
+     */
     private fun applyResolvedServerIp(
         expectedGen: Long,
         expectedSwitchGen: Long,
         serverIp: String,
-    ) {
-        val handle = synchronized(stateLock) {
-            if (!VpnServiceDecisions.mayNotifyNetworkChange(
+    ): Boolean {
+        synchronized(serverIpApplyLock) {
+            var handle: Long? = null
+            var genCurrent = false
+            var alreadyApplied = false
+            var markerAtEntry: String? = null
+            synchronized(stateLock) {
+                handle = activeEngine?.handle
+                genCurrent = VpnServiceDecisions.mayNotifyNetworkChange(
                     connectGeneration.get(),
                     activeEngine?.generation,
                     expectedGen,
-                ) || networkSwitchGeneration.get() != expectedSwitchGen
-            ) {
-                return
+                ) && networkSwitchGeneration.get() == expectedSwitchGen &&
+                    handle != null
+                alreadyApplied = VpnServiceDecisions.serverIpAlreadyApplied(
+                    activeServerIp,
+                    serverIp,
+                )
+                markerAtEntry = activeServerIp
             }
-            if (serverIp == activeServerIp) return
-            activeServerIp = serverIp
-            activeEngine?.handle ?: return
-        }
-        try {
-            BeamNativeBridge.nativeNotifyNetworkChangeWithServerIp(handle, serverIp)
-        } catch (t: Throwable) {
-            Log.w(TAG, "nativeNotifyNetworkChange failed", t)
+            val entryDecision = VpnServiceDecisions.serverIpApplyDecision(
+                alreadyApplied = alreadyApplied,
+                genCurrent = genCurrent,
+                nativeDelivered = false,
+                supersededDuring = false,
+                resolvedIp = serverIp,
+                currentMarkerIp = markerAtEntry,
+            )
+            if (!entryDecision.deliver) return entryDecision.markResolved
+            val engineHandle = handle ?: return false
+            val delivered = try {
+                BeamNativeBridge.nativeNotifyNetworkChangeWithServerIp(engineHandle, serverIp)
+                true
+            } catch (t: Throwable) {
+                Log.w(TAG, "nativeNotifyNetworkChange failed", t)
+                false
+            }
+            // Record the outcome under stateLock. When native delivered, the
+            // marker advances to the delivered IP even if this switch was
+            // superseded during the call (marker == native), while
+            // markResolved stays false so the superseding switch owns the
+            // resolved marking. The marker is written only while the
+            // delivering engine is still active; after a handle change the
+            // new engine owns the marker via its adopt/detach path. A failed
+            // delivery retains the marker, so a retry redelivers the IP.
+            return synchronized(stateLock) {
+                val sameEngine = activeEngine?.handle == engineHandle
+                val stillCurrent = sameEngine &&
+                    VpnServiceDecisions.mayNotifyNetworkChange(
+                        connectGeneration.get(),
+                        activeEngine?.generation,
+                        expectedGen,
+                    ) && networkSwitchGeneration.get() == expectedSwitchGen
+                val decision = VpnServiceDecisions.serverIpApplyDecision(
+                    alreadyApplied = alreadyApplied,
+                    genCurrent = genCurrent,
+                    nativeDelivered = delivered,
+                    supersededDuring = !stillCurrent,
+                    resolvedIp = serverIp,
+                    currentMarkerIp = activeServerIp,
+                )
+                if (sameEngine) {
+                    activeServerIp = decision.markerIp
+                }
+                decision.markResolved
+            }
         }
     }
 
@@ -1139,6 +1346,8 @@ class BeamVpnService : VpnService() {
         activeServerIp = null
         lastResetNetworkHandle = null
         lastResetFingerprint = null
+        lastResetFingerprintUnknown = false
+        lastResolvedNetworkHandle = null
         connectedSinceMs = 0L
         val h = activeEngine?.handle ?: 0L
         activeEngine = null
@@ -1230,22 +1439,69 @@ class BeamVpnService : VpnService() {
         }
     }
 
-    private fun notifyNativeNetworkChange(expectedGen: Long) {
+    /** True only while both generations still match [expectedGen]/[expectedSwitchGen]. */
+    private fun isSwitchCurrentNow(expectedGen: Long, expectedSwitchGen: Long): Boolean =
+        VpnServiceDecisions.isSwitchCurrent(
+            connectGeneration.get(),
+            expectedGen,
+            networkSwitchGeneration.get(),
+            expectedSwitchGen,
+        )
+
+    /**
+     * Reseats the underlying networks under [reseatUnderlyingLock], checking
+     * generation currency inside the lock immediately before the call, so a
+     * superseded switch/lost job cannot reseat after a newer one. With a
+     * null [expectedSwitchGen] only the connect generation is checked (the
+     * initial-network site has no switch generation). Returns false when
+     * superseded or when the framework call threw.
+     */
+    private fun reseatUnderlyingNetworks(
+        networks: Array<Network>?,
+        expectedGen: Long,
+        expectedSwitchGen: Long? = null,
+    ): Boolean {
+        synchronized(reseatUnderlyingLock) {
+            val current = if (expectedSwitchGen == null) {
+                connectGeneration.get() == expectedGen
+            } else {
+                isSwitchCurrentNow(expectedGen, expectedSwitchGen)
+            }
+            if (!current) return false
+            return runCatching { setUnderlyingNetworks(networks) }
+                .onFailure { Log.w(TAG, "setUnderlyingNetworks failed", it) }
+                .isSuccess
+        }
+    }
+
+    /**
+     * Notifies native of a network change (flow reset) for the expected
+     * generations. Returns true only when the native call was actually
+     * delivered; callers must advance the reset baseline only on true so a
+     * suppressed or failed notify is redelivered by the next callback.
+     */
+    private fun notifyNativeNetworkChange(
+        expectedGen: Long,
+        expectedSwitchGen: Long? = null,
+    ): Boolean {
         val handle = synchronized(stateLock) {
             if (!VpnServiceDecisions.mayNotifyNetworkChange(
                     connectGeneration.get(),
                     activeEngine?.generation,
                     expectedGen,
-                )
+                ) || (expectedSwitchGen != null &&
+                    networkSwitchGeneration.get() != expectedSwitchGen)
             ) {
-                return
+                return false
             }
-            activeEngine?.handle ?: return
+            activeEngine?.handle ?: return false
         }
-        try {
+        return try {
             BeamNativeBridge.nativeNotifyNetworkChangeWithServerIp(handle, null)
+            true
         } catch (t: Throwable) {
             Log.w(TAG, "nativeNotifyNetworkChange failed", t)
+            false
         }
     }
 
@@ -1253,7 +1509,14 @@ class BeamVpnService : VpnService() {
     private fun maybeRefreshStaleState() {
         val current = activeEngine ?: return
         val now = SystemClock.elapsedRealtime()
-        if (now - lastStateRefreshAtMs < STATE_REFRESH_STALE_MS) return
+        if (!VpnServiceDecisions.isStateRefreshStale(
+                lastStateRefreshAtMs,
+                now,
+                STATE_REFRESH_STALE_MS,
+            )
+        ) {
+            return
+        }
         val liveState = runCatching { BeamNativeBridge.nativeRefreshState(current.handle) }.getOrNull()
             ?: return
         lastStateRefreshAtMs = now

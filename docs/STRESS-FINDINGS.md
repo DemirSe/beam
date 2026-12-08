@@ -1,7 +1,8 @@
 # Stress findings — historical evidence
 
 > **Historical evidence.** This file holds the lab evidence from the 2026-11-11
-> stress pass. All findings below have been resolved in-tree. Bare
+> stress pass. All findings below have been resolved in-tree or moved (#12,
+> [`clients/TODO.md`](../clients/TODO.md)). Bare
 > line ranges refer to the tree at the audit date; use the symbol or section
 > name to find it today.
 >

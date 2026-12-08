@@ -64,6 +64,10 @@ const DNS_POOL_IDLE_TTL: Duration = Duration::from_secs(30);
 /// RAM cost that shrinks on mobile, but limiting concurrency too would queue a
 /// page-load DNS burst behind four handshakes on Android as well.
 const MAX_DNS_POOL_CONCURRENT: usize = 4;
+/// Upper clamp for embedder-supplied pool budgets, so `usize::MAX` can never
+/// reach `Semaphore::new` (which panics above its permit ceiling) or pin an
+/// unbounded idle pool (C-14).
+const DNS_POOL_BUDGET_UPPER_LIMIT: usize = 64;
 /// Android `VpnService` profile: two pooled connections with a 20 s idle TTL,
 /// so an idle phone keeps no warm TLS handshakes in a bounded RAM budget.
 const MOBILE_DNS_POOL_SIZE: usize = 2;
@@ -1506,25 +1510,28 @@ struct KeepAlivePoolState<S> {
 }
 
 impl<S> KeepAlivePool<S> {
-    fn new(pool_name: &'static str, max_idle: usize, idle_ttl: Duration) -> Self {
-        let max_idle = max_idle.max(1);
+    /// Creates a pool with the final idle and concurrency budgets already
+    /// clamped to `1..=64`, so `Semaphore::new` can never panic on an
+    /// embedder-supplied `usize::MAX` (C-14). Concurrency is set directly
+    /// here instead of via a post-construction builder.
+    fn new(
+        pool_name: &'static str,
+        max_idle: usize,
+        max_concurrent: usize,
+        idle_ttl: Duration,
+    ) -> Self {
+        let max_idle = max_idle.clamp(1, DNS_POOL_BUDGET_UPPER_LIMIT);
+        let max_concurrent = max_concurrent.clamp(1, DNS_POOL_BUDGET_UPPER_LIMIT);
         Self {
             state: Mutex::new(KeepAlivePoolState {
                 idle: Vec::new(),
                 generation: 0,
             }),
-            slots: Semaphore::new(max_idle),
+            slots: Semaphore::new(max_concurrent),
             max_idle,
             idle_ttl,
             pool_name,
         }
-    }
-
-    /// Sets the concurrent-query budget independently of the idle budget, so
-    /// mobile keeps the desktop concurrency with half the parked sockets.
-    fn with_concurrency(mut self, max_concurrent: usize) -> Self {
-        self.slots = Semaphore::new(max_concurrent.max(1));
-        self
     }
 
     fn generation(&self) -> u64 {
@@ -1643,7 +1650,7 @@ impl LocalUdpPool {
     fn new(max_idle: usize, idle_ttl: Duration) -> Self {
         Self {
             state: Mutex::new(LocalUdpPoolState::default()),
-            max_idle: max_idle.max(1),
+            max_idle: max_idle.clamp(1, DNS_POOL_BUDGET_UPPER_LIMIT),
             idle_ttl,
         }
     }
@@ -2020,10 +2027,16 @@ impl DnsInterceptor {
         };
         let cache = Arc::new(Mutex::new(DnsCache::new(dns_config.cache_size)));
         let local_upstream = Arc::new(Mutex::new(dns_config.local_upstream));
-        // Copied before `dns_config` moves into the `Arc` below.
+        // Copied before `dns_config` moves into the `Arc` below, and
+        // upper-clamped so an embedder-supplied `usize::MAX` budget can
+        // neither panic `Semaphore::new` nor pin unbounded idle sockets.
         let (pool_max_concurrent, pool_max_size, pool_idle_ttl) = (
-            dns_config.pool_max_concurrent,
-            dns_config.pool_max_size,
+            dns_config
+                .pool_max_concurrent
+                .clamp(1, DNS_POOL_BUDGET_UPPER_LIMIT),
+            dns_config
+                .pool_max_size
+                .clamp(1, DNS_POOL_BUDGET_UPPER_LIMIT),
             dns_config.pool_idle_ttl,
         );
         Self {
@@ -2034,14 +2047,18 @@ impl DnsInterceptor {
             doh_prefix,
             local_upstream,
             tls_config,
-            doh_pool: Arc::new(
-                KeepAlivePool::new("doh_pool", pool_max_size, pool_idle_ttl)
-                    .with_concurrency(pool_max_concurrent),
-            ),
-            tcp_pool: Arc::new(
-                KeepAlivePool::new("tcp_dns_pool", pool_max_size, pool_idle_ttl)
-                    .with_concurrency(pool_max_concurrent),
-            ),
+            doh_pool: Arc::new(KeepAlivePool::new(
+                "doh_pool",
+                pool_max_size,
+                pool_max_concurrent,
+                pool_idle_ttl,
+            )),
+            tcp_pool: Arc::new(KeepAlivePool::new(
+                "tcp_dns_pool",
+                pool_max_size,
+                pool_max_concurrent,
+                pool_idle_ttl,
+            )),
             udp_mux_pool: Arc::new(UdpDnsMuxPool::new()),
             cache,
             in_flight: Arc::new(Mutex::new(HashMap::new())),
@@ -3674,9 +3691,9 @@ mod pool_concurrency_tests {
         KeepAlivePool::new(
             "concurrency_test_pool",
             cfg.pool_max_size,
+            cfg.pool_max_concurrent,
             cfg.pool_idle_ttl,
         )
-        .with_concurrency(cfg.pool_max_concurrent)
     }
 
     #[test]

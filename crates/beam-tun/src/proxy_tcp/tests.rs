@@ -165,6 +165,54 @@ async fn full_coalesce_window_keeps_its_capacity_while_a_small_flush_downsizes_i
 }
 
 #[test]
+fn stalled_small_pending_chunks_stay_memory_bounded() {
+    // C-12: chunks waiting in `pending_to_relay` (relay stalled, never
+    // flushed) must not retain burst capacity, and the small replacement
+    // must not swallow a pooled 64 KiB bulk buffer.
+    let mut stack = ProxyTcpStack::new(TcpStackConfig::default());
+    let (_srv_nxt, _stream) = handshake(&mut stack, 1000);
+    let conn = stack.conns.values_mut().next().expect("conn");
+    conn.relay_pool
+        .put(Vec::with_capacity(RELAY_COALESCE_BYTES));
+
+    for chunk_idx in 0..32 {
+        let mut buf = Vec::with_capacity(RELAY_COALESCE_BYTES);
+        buf.extend_from_slice(&[0x5a; 128]);
+        conn.rcv_coalesce = buf;
+        conn.queue_coalesce_chunk();
+
+        let queued = conn.pending_to_relay.back().expect("queued chunk");
+        assert_eq!(queued.len(), 128, "chunk {chunk_idx}");
+        assert!(
+            queued.capacity() <= 1024,
+            "stalled chunk {chunk_idx} retained {} bytes of capacity for 128 bytes",
+            queued.capacity()
+        );
+        assert!(
+            conn.rcv_coalesce.capacity() <= RELAY_SMALL_BUF_BYTES * 2,
+            "small replacement {chunk_idx} retained {} bytes of capacity",
+            conn.rcv_coalesce.capacity()
+        );
+        assert!(conn.rcv_coalesce.is_empty(), "chunk {chunk_idx}");
+    }
+
+    assert_eq!(conn.pending_to_relay.len(), 32);
+    assert_eq!(conn.pending_to_relay_bytes, 32 * 128);
+    let retained: usize = conn.pending_to_relay.iter().map(Vec::capacity).sum();
+    assert!(
+        retained <= 32 * 1024,
+        "32 stalled small chunks retained {retained} capacity bytes"
+    );
+    // The bulk buffer was left pooled for the next bulk chunk, not shrunk
+    // into service as a small replacement.
+    let bulk = conn
+        .relay_pool
+        .take_at_least(RELAY_COALESCE_BYTES)
+        .expect("bulk buffer stays pooled");
+    assert!(bulk.capacity() >= RELAY_COALESCE_BYTES);
+}
+
+#[test]
 fn drain_ooo_delivers_across_the_u32_wraparound() {
     let mut stack = ProxyTcpStack::new(TcpStackConfig::default());
     let (_srv_nxt, _acc) = handshake(&mut stack, 1000);
@@ -1586,6 +1634,62 @@ fn a_full_window_is_emitted_in_bounded_bursts_and_continued_on_the_next_poll() {
     assert!(
         tx.is_empty(),
         "a drained flow must not keep re-queueing itself"
+    );
+}
+
+#[test]
+fn flow_tx_byte_cap_stops_emission_below_segment_cap_with_large_mss() {
+    // C-33: with an 8192-byte MSS the 256 KiB byte cap binds long before
+    // the 128-segment cap (32 segments), and the capped flow continues
+    // on the next poll instead of stalling until an ACK/RTO.
+    let mut stack = ProxyTcpStack::new(TcpStackConfig::default());
+    let (srv_nxt, stream) = handshake(&mut stack, 1000);
+    let (_reader, _writer) = stream.stream.into_split();
+    let conn = stack.conns.values_mut().next().expect("conn");
+    conn.mss = 8192;
+    conn.tx_buf
+        .extend(std::iter::repeat_n(0x5a, 2 * FLOW_TX_BYTES_PER_POLL));
+
+    let expected_segments = FLOW_TX_BYTES_PER_POLL / 8192;
+    assert!(
+        expected_segments < FLOW_TX_SEGMENTS_PER_POLL,
+        "test setup: byte cap must bind before the segment cap"
+    );
+
+    let mut tx = Vec::new();
+    let mut accepted = Vec::new();
+    stack.push_ip_tcp(&make_seg(1001, srv_nxt, TCP_ACK, 65_535, &[], &[]));
+    stack.poll(30, &mut tx, &mut accepted);
+    assert_eq!(
+        tx.len(),
+        expected_segments,
+        "byte cap must stop emission at {expected_segments} large segments"
+    );
+    let payload_bytes: usize = tx
+        .iter()
+        .map(|pkt| {
+            parse_tcp(parse_ip(pkt).expect("ip").payload)
+                .expect("tcp")
+                .payload
+                .len()
+        })
+        .sum();
+    assert_eq!(
+        payload_bytes, FLOW_TX_BYTES_PER_POLL,
+        "one poll must emit exactly the byte-capped burst"
+    );
+    let conn = stack.conns.values().next().expect("conn");
+    assert_eq!(
+        conn.snd_nxt.wrapping_sub(conn.snd_una) as usize,
+        FLOW_TX_BYTES_PER_POLL
+    );
+
+    tx.clear();
+    stack.poll(40, &mut tx, &mut accepted);
+    assert_eq!(
+        tx.len(),
+        expected_segments,
+        "the capped remainder must continue on the next poll"
     );
 }
 

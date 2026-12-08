@@ -861,17 +861,31 @@ impl TcpConn {
         }
         // Both branches take their replacement from the shared relay pool, so a
         // small interactive chunk keeps a reusable buffer instead of dropping
-        // the coalesce capacity on every poll.
-        let min_cap = if self.rcv_coalesce.len() >= RELAY_COALESCE_BYTES {
-            RELAY_COALESCE_BYTES
+        // the coalesce capacity on every poll. The small branch only reuses
+        // pooled buffers at most twice the small class: a pooled 64 KiB bulk
+        // buffer left in the pool serves the next bulk chunk instead of
+        // pinning 64 KiB per flow as a small replacement (C-12).
+        let (min_cap, pooled) = if self.rcv_coalesce.len() >= RELAY_COALESCE_BYTES {
+            (
+                RELAY_COALESCE_BYTES,
+                self.relay_pool.take_at_least(RELAY_COALESCE_BYTES),
+            )
         } else {
-            RELAY_SMALL_BUF_BYTES
+            (
+                RELAY_SMALL_BUF_BYTES,
+                self.relay_pool.take_at_least_bounded(
+                    RELAY_SMALL_BUF_BYTES,
+                    RELAY_SMALL_BUF_BYTES.saturating_mul(2),
+                ),
+            )
         };
-        let next_buf = self
-            .relay_pool
-            .take_at_least(min_cap)
-            .unwrap_or_else(|| Vec::with_capacity(min_cap));
-        let chunk = std::mem::replace(&mut self.rcv_coalesce, next_buf);
+        let next_buf = pooled.unwrap_or_else(|| Vec::with_capacity(min_cap));
+        let mut chunk = std::mem::replace(&mut self.rcv_coalesce, next_buf);
+        // A stalled chunk sits in `pending_to_relay` until the relay drains,
+        // so never retain burst capacity far above the bytes it carries.
+        if chunk.capacity() > chunk.len().saturating_mul(2).max(1024) {
+            chunk.shrink_to_fit();
+        }
         self.pending_to_relay_bytes = self.pending_to_relay_bytes.saturating_add(chunk.len());
         self.pending_to_relay.push_back(chunk);
     }

@@ -26,7 +26,7 @@ use rand::SeedableRng;
 use rand::rngs::SmallRng;
 
 use super::{
-    BeamClientConfig, BeamTcpStream, ClientError, dial_tcp, open_vless_on_tls_at, vision_seed,
+    BeamClientConfig, BeamTcpStream, ClientError, dial_tcp_at, open_vless_on_tls_at, vision_seed,
 };
 use crate::address::NetLocation;
 use crate::tls::stream::TlsStream;
@@ -220,7 +220,8 @@ impl Drop for WarmGuard<'_> {
 ///
 /// On a pooled stream the VLESS header is written directly; if that fails
 /// (e.g. the server closed the idle stream during a network blip) the stream
-/// is dropped and a fresh [`dial_tcp`] is used instead. The returned flag is
+/// is dropped and a fresh [`dial_tcp_at`] under the same shared deadline is
+/// used instead, so each handshake stage reports its own timeout. The returned flag is
 /// `true` when the pooled stream was reused, `false` after a fresh dial.
 pub async fn connect_tcp_vision_pooled(
     config: &BeamClientConfig,
@@ -252,11 +253,8 @@ pub async fn connect_tcp_vision_pooled(
             }
         }
     }
-    tokio::time::timeout_at(deadline, dial_tcp(config, destination))
+    dial_tcp_at(config, destination, deadline)
         .await
-        .map_err(|_| ClientError::Timeout {
-            stage: super::STAGE_TCP_CONNECT,
-        })?
         .map(|stream| (stream, false))
 }
 
@@ -305,8 +303,108 @@ mod tests {
         );
         assert_eq!(pool.idle_len(), 0);
     }
+
+    // Portable (non-gated) coverage for `TlsStream::is_peer_gone_at_rest`:
+    // `server_tests` below needs `crate::tls::server`, which is Linux/Android
+    // only, so Windows CI would otherwise never exercise this probe.
+    async fn plain_tls_pair(
+        rst_on_close: bool,
+    ) -> (TlsStream, tokio::sync::oneshot::Receiver<TlsStream>) {
+        use std::net::Ipv4Addr;
+
+        use rustls::{ClientConnection, ServerConnection};
+        use tokio::net::{TcpListener, TcpStream};
+
+        use crate::tls::test_support::{test_client_config, test_server_config};
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("loopback addr");
+        let mut server_config = test_server_config();
+        if let Some(config) = std::sync::Arc::get_mut(&mut server_config) {
+            // No session tickets: any post-handshake bytes would look like a
+            // peer-gone socket to the probe, exactly as on the beam server.
+            config.send_tls13_tickets = 0;
+        }
+        let (server_tx, server_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("accept pair");
+            #[cfg(unix)]
+            if rst_on_close {
+                socket.set_zero_linger().expect("zero linger");
+            }
+            #[cfg(not(unix))]
+            let _ = rst_on_close;
+            let conn = ServerConnection::new(server_config).expect("server connection");
+            let tls = TlsStream::accept(socket, conn, Vec::new())
+                .await
+                .expect("server handshake");
+            let _ = server_tx.send(tls);
+        });
+        let socket = TcpStream::connect(addr).await.expect("client connect");
+        let conn = ClientConnection::new(
+            test_client_config(),
+            "localhost".try_into().expect("server name"),
+        )
+        .expect("client connection");
+        let client = TlsStream::connect(socket, conn)
+            .await
+            .expect("client handshake");
+        (client, server_rx)
+    }
+
+    async fn wait_until_peer_gone(stream: &TlsStream) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if stream.is_peer_gone_at_rest() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("peer closure must become visible promptly");
+    }
+
+    #[tokio::test]
+    async fn peer_gone_probe_classifies_healthy_fin_and_rst() {
+        let (client, server_rx) = plain_tls_pair(false).await;
+        let _server = tokio::time::timeout(Duration::from_secs(5), server_rx)
+            .await
+            .expect("server handshake")
+            .expect("server stream");
+        assert!(
+            !client.is_peer_gone_at_rest(),
+            "a healthy idle peer must not look gone"
+        );
+        drop(_server);
+        wait_until_peer_gone(&client).await;
+        assert!(client.is_peer_gone_at_rest(), "a peer FIN must look gone");
+        drop(client);
+
+        #[cfg(unix)]
+        {
+            let (client, server_rx) = plain_tls_pair(true).await;
+            let server = tokio::time::timeout(Duration::from_secs(5), server_rx)
+                .await
+                .expect("server handshake")
+                .expect("server stream");
+            assert!(
+                !client.is_peer_gone_at_rest(),
+                "a healthy idle peer must not look gone before the RST"
+            );
+            drop(server);
+            wait_until_peer_gone(&client).await;
+            assert!(client.is_peer_gone_at_rest(), "a peer RST must look gone");
+        }
+    }
 }
 
+// `crate::tls::server` is Linux/Android-only (its relay path relies on
+// `splice`), so the REALITY-server integration tests below cannot build on
+// Windows. The portable probe test in `mod tests` above covers
+// `TlsStream::is_peer_gone_at_rest` on every target.
 #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 mod server_tests {
     use super::*;
@@ -558,6 +656,24 @@ mod server_tests {
     }
 
     #[tokio::test]
+    async fn pool_parks_entry_with_long_ttl() {
+        timeout(TEST_TIMEOUT, async {
+            let harness = BeamHarness::start().await;
+            let pool = RealityPool::new(2, DEFAULT_POOL_TTL);
+
+            let tls = harness.warm().await;
+            pool.try_claim_warm().expect("claim").finish(tls);
+            assert_eq!(pool.idle_len(), 1, "the warmed stream must stay parked");
+            assert!(pool.take().is_some(), "the parked stream must be reusable");
+            assert_eq!(pool.idle_len(), 0);
+
+            harness.shutdown();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
     async fn pool_drops_expired_entries() {
         timeout(TEST_TIMEOUT, async {
             let harness = BeamHarness::start().await;
@@ -565,9 +681,19 @@ mod server_tests {
 
             let tls = harness.warm().await;
             pool.try_claim_warm().expect("claim").finish(tls);
-            assert_eq!(pool.idle_len(), 1);
 
-            sleep(Duration::from_millis(150)).await;
+            // Poll with a deadline instead of one fixed sleep plus an
+            // immediate `idle_len == 1` assert: under CI load the parked
+            // entry can pass a 50 ms TTL before a fixed-sleep assert runs.
+            // The parked-with-long-TTL case is covered separately above.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while pool.idle_len() > 0 {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the expired entry must be pruned promptly"
+                );
+                sleep(Duration::from_millis(5)).await;
+            }
             assert!(
                 pool.take().is_none(),
                 "entries past ttl must be dropped, not reused"
@@ -667,8 +793,25 @@ mod server_tests {
             let (echo_port, echo_task) = start_echo_target().await;
             let pool = RealityPool::new(3, DEFAULT_POOL_TTL);
 
-            // Warm one stream against a manually accepted connection.
             let client_config = test_client_config(beam_addr);
+            let destination = NetLocation {
+                address: Address::Ipv4(Ipv4Addr::LOCALHOST),
+                port: echo_port,
+            };
+
+            // Healthy entry first: it sits at the bottom of the LIFO stack.
+            let dial = tokio::spawn({
+                let config = client_config.clone();
+                async move { dial_reality_tls(&config).await }
+            });
+            let (healthy_sock, _) = beam_listener.accept().await.expect("accept healthy");
+            tokio::spawn(handle_connection(healthy_sock, Arc::clone(&server_config)));
+            let healthy = dial.await.expect("dial join").expect("warm healthy");
+            pool.try_claim_warm()
+                .expect("claim healthy")
+                .finish(healthy);
+
+            // Doomed entry on top, against a manually accepted connection.
             let dial = tokio::spawn({
                 let config = client_config.clone();
                 async move { dial_reality_tls(&config).await }
@@ -678,10 +821,59 @@ mod server_tests {
             let doomed = tokio::spawn(handle_connection(server_sock, Arc::clone(&server_config)));
             let tls = dial.await.expect("dial join").expect("warm");
             pool.try_claim_warm().expect("claim").finish(tls);
-            assert_eq!(pool.idle_len(), 1);
+            assert_eq!(pool.idle_len(), 2);
 
             // The server side dies with RST, as on a network blip; the warmed
             // stream is now unusable but the client cannot know yet.
+            doomed.abort();
+            sleep(Duration::from_millis(300)).await;
+
+            // Direct take assertion before testing fallback: `take` must
+            // skip the RST-dead freshest entry and return the healthy second
+            // entry underneath it. Prove the returned stream is the healthy
+            // one by opening VLESS on it and relaying a byte-exact echo.
+            let taken = pool
+                .take()
+                .expect("take must return the healthy second entry");
+            assert_eq!(pool.idle_len(), 0, "dead entry dropped, healthy taken");
+            let vless = open_vless_on_tls_at(
+                taken,
+                &client_config,
+                Command::Tcp,
+                Addons::vision(),
+                Some(destination.clone()),
+                tokio::time::Instant::now() + client_config.handshake_timeout,
+            )
+            .await
+            .expect("the healthy second entry must open VLESS");
+            let rng = SmallRng::seed_from_u64(vision_seed());
+            let mut healthy_stream =
+                VisionStream::new(vless, client_config.user_id, Vec::new(), rng);
+            let healthy_payload = b"healthy-second-take";
+            healthy_stream
+                .write_all(healthy_payload)
+                .await
+                .expect("healthy write");
+            let mut healthy_back = vec![0u8; healthy_payload.len()];
+            healthy_stream
+                .read_exact(&mut healthy_back)
+                .await
+                .expect("healthy read");
+            assert_eq!(&healthy_back, healthy_payload);
+            healthy_stream.shutdown().await.expect("shutdown");
+            drop(healthy_stream);
+
+            // Fallback phase: a fresh RST-doomed entry alone in the pool.
+            let dial = tokio::spawn({
+                let config = client_config.clone();
+                async move { dial_reality_tls(&config).await }
+            });
+            let (server_sock, _) = beam_listener.accept().await.expect("accept doomed");
+            server_sock.set_zero_linger().expect("RST on close");
+            let doomed = tokio::spawn(handle_connection(server_sock, Arc::clone(&server_config)));
+            let tls = dial.await.expect("dial join").expect("warm doomed");
+            pool.try_claim_warm().expect("claim doomed").finish(tls);
+            assert_eq!(pool.idle_len(), 1);
             doomed.abort();
             sleep(Duration::from_millis(300)).await;
 
@@ -761,13 +953,40 @@ mod server_tests {
                 async move { dial_reality_tls(&config).await }
             });
             let (server_sock, _) = beam_listener.accept().await.expect("accept warm");
-            let fin_task = tokio::spawn(handle_connection(server_sock, short_timeout_server));
+            let fin_task = tokio::spawn(handle_connection(
+                server_sock,
+                Arc::clone(&short_timeout_server),
+            ));
             let tls = dial.await.expect("dial join").expect("warm");
             pool.try_claim_warm().expect("claim").finish(tls);
             assert_eq!(pool.idle_len(), 1);
 
             // Wait for the server's 150 ms VLESS header deadline to expire and
             // send a clean FIN (not RST).
+            let _ = fin_task.await;
+            sleep(Duration::from_millis(50)).await;
+
+            // Direct take assertion before testing fallback: the FIN-closed
+            // entry alone in the pool must be rejected by `take` itself.
+            assert!(
+                pool.take().is_none(),
+                "a peer-FIN stream must be rejected directly by take()"
+            );
+            assert_eq!(pool.idle_len(), 0);
+
+            // Fallback phase: a fresh FIN-doomed entry alone in the pool.
+            let dial = tokio::spawn({
+                let config = client_config.clone();
+                async move { dial_reality_tls(&config).await }
+            });
+            let (server_sock, _) = beam_listener.accept().await.expect("accept doomed");
+            let fin_task = tokio::spawn(handle_connection(
+                server_sock,
+                Arc::clone(&short_timeout_server),
+            ));
+            let tls = dial.await.expect("dial join").expect("warm doomed");
+            pool.try_claim_warm().expect("claim doomed").finish(tls);
+            assert_eq!(pool.idle_len(), 1);
             let _ = fin_task.await;
             sleep(Duration::from_millis(50)).await;
 
@@ -821,7 +1040,7 @@ mod server_tests {
             let addr = beam_listener.local_addr().expect("beam addr");
             let server_config = test_server_config();
             let server_task = tokio::spawn(async move {
-                for _ in 0..2 {
+                for _ in 0..4 {
                     let Ok((sock, _)) = beam_listener.accept().await else {
                         break;
                     };
@@ -832,16 +1051,35 @@ mod server_tests {
                 }
             });
             let config = test_client_config(addr);
-            let pool = RealityPool::new(2, Duration::from_millis(60));
 
+            // Parked/full assertions use a long TTL: asserting them under a
+            // 60 ms TTL flaked whenever CI scheduling parked the second
+            // stream past the first stream's deadline.
+            let parked = RealityPool::new(2, DEFAULT_POOL_TTL);
             let s1 = dial_reality_tls(&config).await.expect("warm 1");
             let s2 = dial_reality_tls(&config).await.expect("warm 2");
-            pool.try_claim_warm().expect("claim 1").finish(s1);
-            pool.try_claim_warm().expect("claim 2").finish(s2);
-            assert_eq!(pool.idle_len(), 2);
-            assert!(!pool.can_warm());
+            parked.try_claim_warm().expect("claim 1").finish(s1);
+            parked.try_claim_warm().expect("claim 2").finish(s2);
+            assert_eq!(parked.idle_len(), 2);
+            assert!(!parked.can_warm());
+            drop(parked);
 
-            sleep(Duration::from_millis(100)).await;
+            // Expiry pruning uses a short TTL but polls with a deadline for
+            // the post-TTL state instead of trusting one fixed sleep.
+            let pool = RealityPool::new(2, Duration::from_millis(50));
+            let s3 = dial_reality_tls(&config).await.expect("warm 3");
+            let s4 = dial_reality_tls(&config).await.expect("warm 4");
+            pool.try_claim_warm().expect("claim 3").finish(s3);
+            pool.try_claim_warm().expect("claim 4").finish(s4);
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while pool.idle_len() > 0 {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "expired entries must be pruned promptly"
+                );
+                sleep(Duration::from_millis(5)).await;
+            }
             assert_eq!(pool.idle_len(), 0);
             assert!(pool.can_warm());
             assert!(pool.try_claim_warm().is_some());
