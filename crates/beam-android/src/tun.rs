@@ -28,6 +28,29 @@ impl AndroidTun {
     pub fn name(&self) -> &str {
         self.inner.get_ref().name()
     }
+
+    /// Writes one packet, awaiting writability only when the descriptor reports
+    /// `WouldBlock`. A burst therefore costs no readiness registration per
+    /// packet; only a full queue parks the task.
+    async fn write_packet_wait(&self, packet: &[u8]) -> io::Result<()> {
+        loop {
+            match self.inner.get_ref().write_packet(packet) {
+                Ok(_) => return Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                Err(err) => return Err(err),
+            }
+            loop {
+                let mut guard = self.inner.writable().await?;
+                match guard.try_io(|inner| inner.get_ref().write_packet(packet)) {
+                    Ok(Ok(_)) => return Ok(()),
+                    Ok(Err(err)) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Ok(Err(err)) => return Err(err),
+                    Err(_would_block) => continue,
+                }
+            }
+        }
+    }
 }
 
 impl TunDevice for AndroidTun {
@@ -70,23 +93,16 @@ impl TunDevice for AndroidTun {
     }
 
     async fn send(&mut self, packet: &[u8]) -> io::Result<()> {
-        loop {
-            match self.inner.get_ref().write_packet(packet) {
-                Ok(_) => return Ok(()),
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(err) => return Err(err),
+        self.write_packet_wait(packet).await
+    }
+
+    async fn send_batch(&mut self, packets: &[Vec<u8>]) -> (usize, Option<io::Error>) {
+        for (index, packet) in packets.iter().enumerate() {
+            if let Err(err) = self.write_packet_wait(packet).await {
+                return (index, Some(err));
             }
         }
-        loop {
-            let mut guard = self.inner.writable().await?;
-            match guard.try_io(|inner| inner.get_ref().write_packet(packet)) {
-                Ok(Ok(_)) => return Ok(()),
-                Ok(Err(err)) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Ok(Err(err)) => return Err(err),
-                Err(_would_block) => continue,
-            }
-        }
+        (packets.len(), None)
     }
 }
 
@@ -95,7 +111,7 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::os::fd::IntoRawFd;
-    use std::os::unix::net::UnixStream;
+    use std::os::unix::net::{UnixDatagram, UnixStream};
 
     /// Builds a TUN over one end of a socket pair, standing in for the
     /// `VpnService` descriptor on host tests.
@@ -135,5 +151,96 @@ mod tests {
         let mut buf = [0_u8; 64];
         let n = tun.recv(&mut buf).await.expect("recv");
         assert_eq!(&buf[..n], b"inbound");
+    }
+
+    /// Builds a TUN over one end of a datagram socket pair, so packet
+    /// boundaries and `WouldBlock` behave like a `VpnService` descriptor.
+    fn datagram_tun() -> (AndroidTun, UnixDatagram) {
+        let (local, peer) = UnixDatagram::pair().expect("socketpair");
+        let tun =
+            LinuxTun::from_detached_fd(local.into_raw_fd(), "tun0").expect("detached descriptor");
+        (AndroidTun::new(tun, 1500).expect("registered TUN"), peer)
+    }
+
+    /// Returns a payload larger than a default Unix-datagram send buffer, so the
+    /// socket rejects it with `EMSGSIZE` instead of queueing it.
+    fn oversized_packet() -> Vec<u8> {
+        let wmem_default = std::fs::read_to_string("/proc/sys/net/core/wmem_default")
+            .ok()
+            .and_then(|text| text.trim().parse::<usize>().ok())
+            .unwrap_or(212_992);
+        vec![0_u8; wmem_default.saturating_mul(2).saturating_add(65_536)]
+    }
+
+    #[tokio::test]
+    async fn send_batch_writes_every_packet_in_order() {
+        let (mut tun, peer) = datagram_tun();
+        let packets = vec![
+            b"packet-1".to_vec(),
+            b"packet-2".to_vec(),
+            b"packet-3".to_vec(),
+        ];
+
+        let (sent, err) = tun.send_batch(&packets).await;
+        assert_eq!(sent, 3);
+        assert!(err.is_none());
+
+        let mut buf = [0_u8; 64];
+        for expected in &packets {
+            let n = peer.recv(&mut buf).expect("peer recv");
+            assert_eq!(&buf[..n], expected.as_slice());
+        }
+    }
+
+    #[tokio::test]
+    async fn send_batch_waits_for_writability_when_the_queue_is_full() {
+        let (mut tun, peer) = datagram_tun();
+        let filler = [0_u8; 4096];
+        let mut queued: usize = 0;
+        while queued < 4096 && tun.inner.get_ref().write_packet(&filler).is_ok() {
+            queued += 1;
+        }
+        assert!(queued > 0, "the socket buffer accepted no filler packet");
+
+        // The batch's first write hits a full queue, and this drain only frees
+        // space afterwards, so the batch must park on writability rather than
+        // fail.
+        peer.set_nonblocking(true).expect("nonblocking peer");
+        let peer = tokio::net::UnixDatagram::from_std(peer).expect("async peer");
+        let packets = vec![b"burst-1".to_vec(), b"burst-2".to_vec()];
+        let expected = packets.clone();
+        let drain = tokio::spawn(async move {
+            let mut buf = [0_u8; 8192];
+            let mut drained = Vec::new();
+            for _ in 0..queued + expected.len() {
+                let n = peer.recv(&mut buf).await.expect("peer recv");
+                drained.push(buf[..n].to_vec());
+            }
+            drained
+        });
+
+        let (sent, err) = tun.send_batch(&packets).await;
+        assert_eq!(sent, 2);
+        assert!(err.is_none());
+
+        let drained = drain.await.expect("drain task");
+        assert_eq!(&drained[queued..], packets.as_slice());
+    }
+
+    #[tokio::test]
+    async fn send_batch_reports_the_failing_packet_index() {
+        let (mut tun, peer) = datagram_tun();
+        let packets = vec![b"delivered".to_vec(), oversized_packet()];
+
+        let (sent, err) = tun.send_batch(&packets).await;
+        assert_eq!(sent, 1, "the first packet was written");
+        let err = err.expect("the oversized packet must fail");
+        // Linux and Android use the asm-generic `EMSGSIZE` for this rejection.
+        const EMSGSIZE: i32 = 90;
+        assert_eq!(err.raw_os_error(), Some(EMSGSIZE), "{err}");
+
+        let mut buf = [0_u8; 64];
+        let n = peer.recv(&mut buf).expect("peer recv");
+        assert_eq!(&buf[..n], b"delivered");
     }
 }

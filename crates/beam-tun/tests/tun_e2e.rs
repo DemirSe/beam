@@ -615,7 +615,7 @@ async fn tun_tcp_recovers_after_network_reset() {
         let beam_addr = beam_listener.local_addr().expect("beam addr");
         let srv_cfg = make_server_config(cover_port);
         let server_task = tokio::spawn(async move {
-            for _ in 0..2 {
+            loop {
                 let Ok((sock, _)) = beam_listener.accept().await else {
                     break;
                 };
@@ -798,7 +798,7 @@ async fn tun_ipv6_tcp_and_udp_loopback_end_to_end() {
         let beam_addr = beam_listener.local_addr().expect("beam addr");
         let srv_cfg = make_server_config(cover_port);
         let server_task = tokio::spawn(async move {
-            for _ in 0..2 {
+            loop {
                 let Ok((sock, _)) = beam_listener.accept().await else {
                     break;
                 };

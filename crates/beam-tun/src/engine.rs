@@ -9,7 +9,10 @@ use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
 use beam_core::address::{Address, NetLocation};
-use beam_core::client::{BeamClientConfig, ClientError, dial_tcp};
+use beam_core::client::pool::DEFAULT_POOL_TTL;
+use beam_core::client::{
+    BeamClientConfig, ClientError, RealityPool, connect_tcp_vision_pooled, dial_reality_tls,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Notify, Semaphore, mpsc, watch};
 use tokio::time::timeout;
@@ -371,6 +374,16 @@ impl TunnelActivity {
     pub fn record_dial_success(&self, rtt_ms: u64) {
         let elapsed_ms = u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX - 1);
         self.last_rtt_ms.store(rtt_ms, Ordering::Relaxed);
+        self.consecutive_failures.store(0, Ordering::Relaxed);
+        self.last_success_ms_plus_one
+            .store(elapsed_ms.saturating_add(1), Ordering::Release);
+        self.activity_notify.notify_one();
+    }
+
+    /// Records a successful pooled dial without overwriting `last_rtt_ms` with
+    /// a near-zero local VLESS header write time.
+    pub fn record_pooled_dial_success(&self) {
+        let elapsed_ms = u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX - 1);
         self.consecutive_failures.store(0, Ordering::Relaxed);
         self.last_success_ms_plus_one
             .store(elapsed_ms.saturating_add(1), Ordering::Release);
@@ -743,6 +756,10 @@ where
         dial_concurrency(config.max_tcp_connections),
         start,
     ));
+    let reality_pool = Arc::new(RealityPool::new(
+        reality_pool_size(config.max_tcp_connections),
+        DEFAULT_POOL_TTL,
+    ));
     let (tun_tx, mut tun_rx) = mpsc::channel::<Vec<u8>>(TUN_TX_CHANNEL_CAP);
     stack.set_drop_counters(Arc::clone(&drops));
     if let Some(tracker) = activity.as_ref() {
@@ -840,6 +857,7 @@ where
                 Arc::clone(&client_config),
                 Arc::clone(&tcp_permits),
                 Arc::clone(&dial_gate),
+                Arc::clone(&reality_pool),
                 network_reset.clone(),
                 activity.clone(),
                 Arc::clone(&drops),
@@ -907,6 +925,7 @@ where
                     stack.recycle_tx_buf(pkt);
                 }
                 udp_bridge.reset();
+                reality_pool.invalidate();
                 dial_gate.record_success();
                 if let Some(tracker) = activity.as_ref() {
                     tracker.reset_failure_streak();
@@ -1050,6 +1069,7 @@ where
         }
     }
 
+    reality_pool.invalidate();
     info!("beam-tun engine stopped");
     Ok(())
 }
@@ -1783,12 +1803,66 @@ fn spawn_dns_tcp_stream(
     });
 }
 
+/// Pre-warmed REALITY TLS pool size: 0 when disabled, 2 on mobile profiles
+/// (`<= 128` flows), and 3 on desktop profiles. Zero sockets are held at rest;
+/// warming only runs on demand after a real TCP dial succeeds.
+fn reality_pool_size(max_tcp_connections: usize) -> usize {
+    if max_tcp_connections == 0 {
+        0
+    } else if max_tcp_connections <= 128 {
+        2
+    } else {
+        3
+    }
+}
+
+/// Spawns at most one background REALITY TLS pre-warm when the pool has room
+/// and a non-blocking dial permit is free (so warming never competes with a
+/// real user flow or fires during shutdown/outage).
+fn maybe_spawn_reality_warm(
+    client_config: Arc<BeamClientConfig>,
+    dial_gate: Arc<DialGate>,
+    reality_pool: Arc<RealityPool>,
+    mut network_reset: Option<watch::Receiver<u64>>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    if *shutdown.borrow() || !reality_pool.can_warm() {
+        return;
+    }
+    // Never steal a dial slot from active user flows.
+    let Ok(dial_permit) = Arc::clone(&dial_gate.permits).try_acquire_owned() else {
+        return;
+    };
+    tokio::spawn(async move {
+        let _dial_permit = dial_permit;
+        let Some(guard) = reality_pool.try_claim_warm() else {
+            return;
+        };
+        tokio::select! {
+            biased;
+            () = wait_shutdown(&mut shutdown) => {}
+            Ok(()) = async {
+                match network_reset.as_mut() {
+                    Some(rx) => rx.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {}
+            res = dial_reality_tls(&client_config) => {
+                if let Ok(tls) = res {
+                    guard.finish(tls);
+                }
+            }
+        }
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_tcp_relay(
     mut conn: AcceptedTcpStream,
     client_config: Arc<BeamClientConfig>,
     permits: Arc<Semaphore>,
     dial_gate: Arc<DialGate>,
+    reality_pool: Arc<RealityPool>,
     mut network_reset: Option<watch::Receiver<u64>>,
     activity: Option<Arc<TunnelActivity>>,
     drops: Arc<DropCounters>,
@@ -1872,16 +1946,27 @@ fn spawn_tcp_relay(
                 conn.stream.abort();
                 return;
             }
-            res = dial_tcp(&client_config, dest) => {
+            res = connect_tcp_vision_pooled(&client_config, dest, &reality_pool) => {
                 drop(dial_permit);
                 match res {
-                    Ok(stream) => {
+                    Ok((stream, used_pool)) => {
                         dial_gate.record_success();
                         if let Some(tracker) = activity.as_ref() {
-                            let rtt_ms = u64::try_from(dial_start.elapsed().as_millis())
-                                .unwrap_or(u64::MAX);
-                            tracker.record_dial_success(rtt_ms);
+                            if used_pool {
+                                tracker.record_pooled_dial_success();
+                            } else {
+                                let rtt_ms = u64::try_from(dial_start.elapsed().as_millis())
+                                    .unwrap_or(u64::MAX);
+                                tracker.record_dial_success(rtt_ms);
+                            }
                         }
+                        maybe_spawn_reality_warm(
+                            Arc::clone(&client_config),
+                            Arc::clone(&dial_gate),
+                            Arc::clone(&reality_pool),
+                            network_reset.clone(),
+                            shutdown.clone(),
+                        );
                         stream
                     }
                     Err(err) => {
@@ -2775,6 +2860,10 @@ mod tests {
             1,
             "a disabled stack still needs one dial"
         );
+        assert_eq!(reality_pool_size(0), 0);
+        assert_eq!(reality_pool_size(64), 2);
+        assert_eq!(reality_pool_size(128), 2);
+        assert_eq!(reality_pool_size(256), 3);
     }
 
     #[tokio::test(start_paused = true)]
