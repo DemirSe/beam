@@ -292,13 +292,25 @@ a TTL of 0 tells the stub not to cache.
   1.3, AES-128-GCM, ALPN `h2`. Authenticated connections do not dial the cover.
 - Native `beam-tun` clients maintain a small activity-gated pre-warmed REALITY
   TLS pool (2 slots on mobile `<= 128` flows, 3 on desktop, 3 s TTL, no idle
-  timers). Warmup runs only when the host is interactive (paused on Android
-  `ACTION_SCREEN_OFF`), only during a real connection burst (consecutive TCP
-  dials within 3 s, so isolated background syncs/push reconnects never warm),
-  and only when a dial permit is free; an unused parked connection is closed by
-  the server at its `limits.handshake_timeout_ms` deadline. Before reuse, the
-  client probes for peer FIN/RST (`is_peer_gone_at_rest`) and falls back
-  transparently to a fresh dial if the parked stream closed.
+  timers). A warm starts only when all of these conditions hold:
+  - The host is interactive. Screen off (Android `ACTION_SCREEN_OFF`) stops
+    warming and invalidates parked entries at once, so their sockets are
+    closed instead of holding FDs until the TTL.
+  - Consecutive TCP dials fall within a 3 s burst window. Isolated background
+    syncs and push reconnects never warm.
+  - The dial that triggers the warm succeeded. An outage therefore never
+    warms, and backoff fast-fails excess dials before they reach the warm
+    path.
+  - The pool has an empty slot and no in-flight warm, and a dial permit is
+    free. Warming never takes a slot from a user flow.
+  - A parked connection that stays unused is closed by the server at its
+    `limits.handshake_timeout_ms` deadline.
+- `TlsStream::is_peer_gone_at_rest` treats any read that does not return
+  `WouldBlock` as a closed peer. That is exact for the `beam` server, which
+  sets `send_tls13_tickets = 0` and sends no bytes before the VLESS request.
+  A server that emits `NewSessionTicket` at rest therefore retires the parked
+  stream and the client dials fresh, with no write to the stale socket and no
+  visible error to the flow.
 - Set `TCP_MAXSEG=1400` before connecting every target and cover socket. This
   creates an effective advertised MSS around 1388 and avoids 1460-byte PMTU
   black holes on some paths. Host TCP traffic is not clamped.

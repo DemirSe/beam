@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use beam_core::address::{Address, NetLocation};
@@ -345,6 +345,36 @@ pub struct TunnelActivity {
     /// `ACTION_SCREEN_OFF` flips this to `false` so speculative REALITY pool
     /// pre-warming pauses while background push flows keep running normally.
     interactive: AtomicBool,
+    /// REALITY pool dropped when the device stops being interactive, so parked
+    /// idle TLS sockets release their FDs on screen-off instead of waiting for
+    /// the pool TTL.
+    screen_off_pool: ScreenOffPool,
+}
+
+/// Weak handle to the REALITY pool that [`TunnelActivity::set_interactive`]
+/// invalidates on screen-off. The `Debug` form reports only whether a pool is
+/// attached, because [`RealityPool`] itself is not `Debug`.
+#[derive(Default)]
+struct ScreenOffPool(OnceLock<Weak<RealityPool>>);
+
+impl std::fmt::Debug for ScreenOffPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("ScreenOffPool")
+            .field(&self.0.get().is_some())
+            .finish()
+    }
+}
+
+impl ScreenOffPool {
+    fn attach(&self, pool: &Arc<RealityPool>) {
+        let _ = self.0.set(Arc::downgrade(pool));
+    }
+
+    fn invalidate(&self) {
+        if let Some(pool) = self.0.get().and_then(Weak::upgrade) {
+            pool.invalidate();
+        }
+    }
 }
 
 impl TunnelActivity {
@@ -367,12 +397,26 @@ impl TunnelActivity {
             drops: OnceLock::new(),
             activity_notify: Notify::new(),
             interactive: AtomicBool::new(true),
+            screen_off_pool: ScreenOffPool::default(),
         }
     }
 
     /// Updates whether the host is interactive (e.g. Android screen on/off).
+    ///
+    /// Screen-off also invalidates the attached REALITY pool, so parked warm
+    /// sockets are closed right away instead of holding idle FDs for the pool
+    /// TTL while nothing speculative is dialed.
     pub fn set_interactive(&self, interactive: bool) {
         self.interactive.store(interactive, Ordering::Release);
+        if !interactive {
+            self.screen_off_pool.invalidate();
+        }
+    }
+
+    /// Attaches the REALITY pool whose parked sockets screen-off must release.
+    /// The first attach wins; later calls are ignored.
+    pub fn attach_reality_pool(&self, pool: &Arc<RealityPool>) {
+        self.screen_off_pool.attach(pool);
     }
 
     /// Returns `true` when the host is interactive (default `true`).
@@ -780,6 +824,7 @@ where
     stack.set_drop_counters(Arc::clone(&drops));
     if let Some(tracker) = activity.as_ref() {
         tracker.attach_drop_counters(Arc::clone(&drops));
+        tracker.attach_reality_pool(&reality_pool);
     }
     let mut udp_bridge = UdpNatBridge::with_session_counter(
         config.client.clone(),
@@ -1839,11 +1884,19 @@ fn reality_pool_size(max_tcp_connections: usize) -> usize {
 /// syncs) spaced further apart than this skip speculative warming completely.
 const WARM_BURST_WINDOW_MS: u64 = 3_000;
 
+/// Minimum gap between two speculative warms. A screen-on app that polls every
+/// [`WARM_BURST_WINDOW_MS`] keeps passing the burst test, so without this floor
+/// each poll would double the upstream handshake rate.
+const WARM_COOLDOWN_MS: u64 = 3_000;
+
 /// Lock-free burst detector for speculative REALITY TLS pre-warming.
 struct WarmBurstGate {
     /// Elapsed ms since `engine_start` + 1 of the previous successful TCP dial
     /// (`0` = none yet).
     last_dial_ms_plus_one: AtomicU64,
+    /// Elapsed ms since `engine_start` + 1 of the last admitted warm
+    /// (`0` = none yet).
+    last_warm_ms_plus_one: AtomicU64,
     engine_start: Instant,
 }
 
@@ -1851,6 +1904,7 @@ impl WarmBurstGate {
     fn new(engine_start: Instant) -> Self {
         Self {
             last_dial_ms_plus_one: AtomicU64::new(0),
+            last_warm_ms_plus_one: AtomicU64::new(0),
             engine_start,
         }
     }
@@ -1863,12 +1917,23 @@ impl WarmBurstGate {
     fn record_dial_and_should_warm_at(&self, now_ms: u64) -> bool {
         let stamp = now_ms.saturating_add(1);
         let prev = self.last_dial_ms_plus_one.swap(stamp, Ordering::AcqRel);
-        prev > 0 && now_ms.saturating_sub(prev - 1) <= WARM_BURST_WINDOW_MS
+        let burst = prev > 0 && now_ms.saturating_sub(prev - 1) <= WARM_BURST_WINDOW_MS;
+        if !burst {
+            return false;
+        }
+        // Claiming the cooldown is the admission itself, so two dials in the
+        // same burst window cannot each spawn a redundant handshake.
+        self.last_warm_ms_plus_one
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |last| {
+                (last == 0 || now_ms.saturating_sub(last - 1) >= WARM_COOLDOWN_MS).then_some(stamp)
+            })
+            .is_ok()
     }
 }
 
 /// Spawns at most one background REALITY TLS pre-warm when the host is
-/// interactive, a real connection burst is underway, the pool has room, and a
+/// interactive, a real connection burst is underway, no socket is already
+/// parked, the tunnel is not in an outage, the pool has room, and a
 /// non-blocking dial permit is free (so warming never wastes battery on
 /// screen-off or isolated background syncs and never steals a user dial slot).
 #[allow(clippy::too_many_arguments)]
@@ -1884,13 +1949,18 @@ fn maybe_spawn_reality_warm(
     if *shutdown.borrow() {
         return;
     }
-    if activity
-        .as_deref()
-        .is_some_and(|tracker| !tracker.is_interactive())
-    {
+    if activity.as_deref().is_some_and(|tracker| {
+        !tracker.is_interactive()
+            || tracker.recent_failure_streak(FAILURE_STREAK_WINDOW) >= OUTAGE_BACKOFF_STREAK
+    }) {
         return;
     }
-    if !warm_gate.record_dial_and_should_warm() || !reality_pool.can_warm() {
+    // A parked socket already covers the next flow; warming again would only
+    // multiply upstream handshakes without improving the first byte.
+    if reality_pool.idle_len() != 0
+        || !warm_gate.record_dial_and_should_warm()
+        || !reality_pool.can_warm()
+    {
         return;
     }
     // Never steal a dial slot from active user flows.
@@ -1902,7 +1972,6 @@ fn maybe_spawn_reality_warm(
         let Some(guard) = reality_pool.try_claim_warm() else {
             return;
         };
-        let warm_start = Instant::now();
         tokio::select! {
             biased;
             () = wait_shutdown(&mut shutdown) => {}
@@ -1913,12 +1982,9 @@ fn maybe_spawn_reality_warm(
                 }
             } => {}
             res = dial_reality_tls(&client_config) => {
+                // Deliberately no `record_dial_success`: a speculative warm must
+                // not clear the failure streak built up by real user dials.
                 if let Ok(tls) = res {
-                    if let Some(tracker) = activity.as_ref() {
-                        let rtt_ms = u64::try_from(warm_start.elapsed().as_millis())
-                            .unwrap_or(u64::MAX);
-                        tracker.record_dial_success(rtt_ms);
-                    }
                     guard.finish(tls);
                 }
             }
@@ -2942,15 +3008,26 @@ mod tests {
         let gate = WarmBurstGate::new(Instant::now());
         assert!(!gate.record_dial_and_should_warm_at(10_000));
         assert!(gate.record_dial_and_should_warm_at(10_200));
+        // A warm within the cooldown is refused even though the burst test
+        // still passes, so polling at one dial per burst window cannot double
+        // the upstream handshake rate.
+        assert!(!gate.record_dial_and_should_warm_at(10_400));
+        assert!(!gate.record_dial_and_should_warm_at(13_199));
         assert!(gate.record_dial_and_should_warm_at(13_200));
         assert!(!gate.record_dial_and_should_warm_at(16_201));
 
+        // Screen-off releases a pool attached to the tracker.
+        let pool = Arc::new(RealityPool::new(2, DEFAULT_POOL_TTL));
         let activity = TunnelActivity::new();
+        activity.attach_reality_pool(&pool);
         assert!(activity.is_interactive());
+        assert!(pool.can_warm());
         activity.set_interactive(false);
         assert!(!activity.is_interactive());
+        assert_eq!(pool.idle_len(), 0, "screen-off must park no idle sockets");
         activity.set_interactive(true);
         assert!(activity.is_interactive());
+        assert!(pool.can_warm(), "warming resumes on screen-on");
     }
 
     #[tokio::test(start_paused = true)]

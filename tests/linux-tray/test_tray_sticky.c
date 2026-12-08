@@ -21,13 +21,26 @@ static char g_status_label[96];
 static char g_action_label[96];
 static char g_status_item_tag;
 static char g_action_item_tag;
+static int g_action_sensitive = -1;
 static int g_tun_up;
+
+/* Captured cooldown timer, so the test can fire it without a main loop. */
+static GSourceFunc g_timer_fn;
+static guint g_timer_interval;
 
 unsigned int __wrap_if_nametoindex(const char *name)
 {
     if (g_tun_up && name != NULL && strcmp(name, "beamtun0") == 0)
         return 1;
     return 0;
+}
+
+guint g_timeout_add_seconds(guint interval, GSourceFunc function, gpointer data)
+{
+    (void)data;
+    g_timer_interval = interval;
+    g_timer_fn = function;
+    return 1;
 }
 
 void gtk_menu_item_set_label(void *item, const char *label)
@@ -41,8 +54,8 @@ void gtk_menu_item_set_label(void *item, const char *label)
 
 void gtk_widget_set_sensitive(void *item, int sensitive)
 {
-    (void)item;
-    (void)sensitive;
+    if (item == &g_action_item_tag)
+        g_action_sensitive = sensitive;
 }
 
 void app_indicator_set_icon_full(void *indicator, const char *icon,
@@ -75,7 +88,7 @@ int main(void)
     poll_state(NULL);
     expect_label("failed up, tunnel still down", "Beam: error");
 
-    /* The tunnel comes up outside the tray: the next 1 s poll clears the
+    /* The tunnel comes up outside the tray: the next 3 s poll clears the
      * error and the label falls through to the live state again, instead of
      * staying overwritten by the stale helper status. */
     g_tun_up = 1;
@@ -99,6 +112,32 @@ int main(void)
     g_tun_up = 0;
     poll_state(NULL);
     expect_label("recovered down", "Beam: interface down");
+
+    /* helper_done arms a 3 s one-shot, so the action re-enables at the end of
+     * the cooldown instead of waiting for the next 3 s poll. */
+    if (g_timer_fn == NULL || g_timer_interval != 3) {
+        fprintf(stderr, "tray sticky error: helper_done armed interval %u\n",
+                g_timer_interval);
+        g_failures++;
+    } else {
+        g_cooldown_until = time(NULL) + 2;
+        if (g_timer_fn(NULL) != 1) {
+            fprintf(stderr,
+                    "tray sticky error: an early cooldown fire removed the "
+                    "source\n");
+            g_failures++;
+        }
+        g_cooldown_until = 0;
+        if (g_timer_fn(NULL) != 0) {
+            fprintf(stderr, "tray sticky error: expired cooldown kept the source\n");
+            g_failures++;
+        }
+        if (g_action_sensitive != 1) {
+            fprintf(stderr, "tray sticky error: expired cooldown left the "
+                            "action insensitive\n");
+            g_failures++;
+        }
+    }
 
     if (g_failures != 0)
         return 1;

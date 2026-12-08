@@ -283,19 +283,26 @@ impl TlsStream {
     /// Returns `true` when the underlying TCP socket is already readable or
     /// errored before any VLESS request has been sent on a parked stream.
     ///
-    /// Because the server disables TLS 1.3 session tickets and sends no bytes
-    /// before receiving a VLESS request, any readiness on a parked stream means
-    /// the peer closed (FIN/RST) or sent an alert (`close_notify`). A `WouldBlock`
-    /// result leaves the socket untouched; any other result causes the caller
-    /// to drop the parked stream and dial fresh.
+    /// Any readiness at rest means the peer closed (FIN/RST) or sent
+    /// unexpected post-handshake bytes (e.g. a TLS alert) before VLESS open.
+    /// This is safe for the `beam` server, which disables TLS 1.3 session
+    /// tickets and sends nothing before receiving a VLESS request. A
+    /// `WouldBlock` result leaves the socket untouched, so the caller reuses
+    /// the parked stream; any other outcome retires it for a fresh dial.
+    /// A transient `Interrupted` (`EINTR`) is retried instead of treated as
+    /// peer-gone.
     pub fn is_peer_gone_at_rest(&self) -> bool {
         if self.closed {
             return true;
         }
-        !matches!(
-            self.socket.try_read(&mut [0u8; 1]),
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock
-        )
+        let mut probe = [0u8; 1];
+        loop {
+            match self.socket.try_read(&mut probe) {
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return false,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                _ => return true,
+            }
+        }
     }
 
     /// Drives a server handshake, seeding rustls with an already-read

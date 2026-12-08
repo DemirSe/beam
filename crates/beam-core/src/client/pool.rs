@@ -263,6 +263,53 @@ pub async fn connect_tcp_vision_pooled(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pool_starts_empty_and_disabled_pool_stays_empty() {
+        let pool = RealityPool::new(0, DEFAULT_POOL_TTL);
+        assert_eq!(pool.idle_len(), 0);
+        assert!(pool.take().is_none());
+        assert!(pool.try_claim_warm().is_none());
+    }
+
+    #[test]
+    fn warm_slots_are_released_on_cancel() {
+        let pool = RealityPool::new(1, DEFAULT_POOL_TTL);
+        {
+            let _guard = pool.try_claim_warm().expect("first claim");
+            assert!(
+                pool.try_claim_warm().is_none(),
+                "a second claim must fail while one warm is in flight"
+            );
+        }
+        assert!(
+            pool.try_claim_warm().is_some(),
+            "dropping the guard must free its in-flight slot"
+        );
+        assert_eq!(pool.idle_len(), 0);
+    }
+
+    #[test]
+    fn warm_claims_are_capped_below_idle_capacity() {
+        let pool = RealityPool::new(3, DEFAULT_POOL_TTL);
+        let first = pool.try_claim_warm().expect("first warm slot");
+        let _second = pool.try_claim_warm().expect("second warm slot");
+        assert!(
+            pool.try_claim_warm().is_none(),
+            "in-flight warms must stay capped at 2 even with idle room left"
+        );
+        drop(first);
+        assert!(
+            pool.try_claim_warm().is_some(),
+            "dropping a claim must free its slot"
+        );
+        assert_eq!(pool.idle_len(), 0);
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+mod server_tests {
+    use super::*;
     use std::net::{Ipv4Addr, SocketAddr};
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -434,49 +481,6 @@ mod tests {
         .expect("server must authenticate the flow");
     }
 
-    #[test]
-    fn pool_starts_empty_and_disabled_pool_stays_empty() {
-        let pool = RealityPool::new(0, DEFAULT_POOL_TTL);
-        assert_eq!(pool.idle_len(), 0);
-        assert!(pool.take().is_none());
-        assert!(pool.try_claim_warm().is_none());
-    }
-
-    #[test]
-    fn warm_slots_are_released_on_cancel() {
-        let pool = RealityPool::new(1, DEFAULT_POOL_TTL);
-        {
-            let _guard = pool.try_claim_warm().expect("first claim");
-            assert!(
-                pool.try_claim_warm().is_none(),
-                "a second claim must fail while one warm is in flight"
-            );
-        }
-        assert!(
-            pool.try_claim_warm().is_some(),
-            "dropping the guard must free its in-flight slot"
-        );
-        assert_eq!(pool.idle_len(), 0);
-    }
-
-    #[test]
-    fn warm_claims_are_capped_below_idle_capacity() {
-        let pool = RealityPool::new(3, DEFAULT_POOL_TTL);
-        let first = pool.try_claim_warm().expect("first warm slot");
-        let _second = pool.try_claim_warm().expect("second warm slot");
-        assert!(
-            pool.try_claim_warm().is_none(),
-            "in-flight warms must stay capped at 2 even with idle room left"
-        );
-        drop(first);
-        assert!(
-            pool.try_claim_warm().is_some(),
-            "dropping a claim must free its slot"
-        );
-        assert_eq!(pool.idle_len(), 0);
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[tokio::test]
     async fn pool_respects_max_idle() {
         timeout(TEST_TIMEOUT, async {
@@ -505,7 +509,6 @@ mod tests {
         .expect("test timed out");
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[tokio::test]
     async fn pool_returns_freshest_entry_first() {
         timeout(TEST_TIMEOUT, async {
@@ -554,7 +557,6 @@ mod tests {
         .expect("test timed out");
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[tokio::test]
     async fn pool_drops_expired_entries() {
         timeout(TEST_TIMEOUT, async {
@@ -578,7 +580,6 @@ mod tests {
         .expect("test timed out");
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[tokio::test]
     async fn invalidate_drops_entries_and_rejects_stale_guards() {
         timeout(TEST_TIMEOUT, async {
@@ -617,7 +618,6 @@ mod tests {
         .expect("test timed out");
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[tokio::test]
     async fn pooled_reuse_relays_data_byte_exact() {
         timeout(TEST_TIMEOUT, async {
@@ -656,7 +656,6 @@ mod tests {
         .expect("test timed out");
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[tokio::test]
     async fn pooled_falls_back_when_warmed_stream_dies() {
         timeout(TEST_TIMEOUT, async {

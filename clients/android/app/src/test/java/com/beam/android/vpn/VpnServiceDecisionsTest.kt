@@ -191,4 +191,121 @@ class VpnServiceDecisionsTest {
         assertTrue(VpnServiceDecisions.linkChangeNeedsReset(listOf(v4A), listOf(v4B)))
         assertTrue(VpnServiceDecisions.linkChangeNeedsReset(listOf(v4A), listOf(v6A)))
     }
+
+    @Test
+    fun `a degraded tunnel always resets network flows`() {
+        val v4A = InetAddress.getByName("192.0.2.10")
+        val dns1 = InetAddress.getByName("1.1.1.1")
+        val base = VpnServiceDecisions.NetworkFingerprint(
+            "wlan0",
+            listOf(v4A),
+            listOf(dns1),
+            listOf("0.0.0.0/0 -> 192.0.2.1"),
+            1500,
+        )
+        // Identical handle and fingerprint still reset while DEGRADED.
+        assertTrue(VpnServiceDecisions.networkResetNeeded(7L, base, 7L, base, isDegraded = true))
+        // ... even when the LinkProperties lookup transiently failed.
+        assertTrue(VpnServiceDecisions.networkResetNeeded(7L, base, 7L, null, isDegraded = true))
+        // Without degradation the identical baseline keeps flows.
+        assertFalse(VpnServiceDecisions.networkResetNeeded(7L, base, 7L, base))
+    }
+
+    @Test
+    fun `a doze exit resets only degraded or changed networks after a long sleep`() {
+        val v4A = InetAddress.getByName("192.0.2.10")
+        val dns1 = InetAddress.getByName("1.1.1.1")
+        val dns2 = InetAddress.getByName("8.8.8.8")
+        fun fp(dns: List<InetAddress> = listOf(dns1)) = VpnServiceDecisions.NetworkFingerprint(
+            "wlan0",
+            listOf(v4A),
+            dns,
+            listOf("0.0.0.0/0 -> 192.0.2.1"),
+            1500,
+        )
+        val minSleepMs = 120_000L
+        val base = fp()
+        // Healthy tunnel on the provably unchanged network: no flow-RST storm.
+        assertFalse(
+            VpnServiceDecisions.dozeExitResetNeeded(
+                isDegraded = false,
+                sleepMs = minSleepMs,
+                minSleepMs = minSleepMs,
+                lastHandle = 7L,
+                lastFingerprint = base,
+                handle = 7L,
+                fingerprint = base,
+            ),
+        )
+        // A short nap never resets a healthy tunnel.
+        assertFalse(
+            VpnServiceDecisions.dozeExitResetNeeded(
+                isDegraded = false,
+                sleepMs = minSleepMs - 1,
+                minSleepMs = minSleepMs,
+                lastHandle = 7L,
+                lastFingerprint = base,
+                handle = 8L,
+                fingerprint = fp(dns = listOf(dns2)),
+            ),
+        )
+        // DEGRADED resets even on the identical network after a short nap.
+        assertTrue(
+            VpnServiceDecisions.dozeExitResetNeeded(
+                isDegraded = true,
+                sleepMs = 0L,
+                minSleepMs = minSleepMs,
+                lastHandle = 7L,
+                lastFingerprint = base,
+                handle = 7L,
+                fingerprint = base,
+            ),
+        )
+        // A changed handle or fingerprint resets after a long sleep.
+        assertTrue(
+            VpnServiceDecisions.dozeExitResetNeeded(
+                isDegraded = false,
+                sleepMs = minSleepMs,
+                minSleepMs = minSleepMs,
+                lastHandle = 7L,
+                lastFingerprint = base,
+                handle = 8L,
+                fingerprint = base,
+            ),
+        )
+        assertTrue(
+            VpnServiceDecisions.dozeExitResetNeeded(
+                isDegraded = false,
+                sleepMs = minSleepMs,
+                minSleepMs = minSleepMs,
+                lastHandle = 7L,
+                lastFingerprint = base,
+                handle = 7L,
+                fingerprint = fp(dns = listOf(dns2)),
+            ),
+        )
+        // An unverifiable network after a long sleep resets.
+        assertTrue(
+            VpnServiceDecisions.dozeExitResetNeeded(
+                isDegraded = false,
+                sleepMs = minSleepMs,
+                minSleepMs = minSleepMs,
+                lastHandle = 7L,
+                lastFingerprint = base,
+                handle = null,
+                fingerprint = null,
+            ),
+        )
+        assertTrue(
+            VpnServiceDecisions.dozeExitResetNeeded(
+                isDegraded = false,
+                sleepMs = minSleepMs,
+                minSleepMs = minSleepMs,
+                lastHandle = 7L,
+                lastFingerprint = base,
+                handle = 7L,
+                fingerprint = null,
+            ),
+        )
+    }
 }

@@ -1586,7 +1586,7 @@ fn a_full_window_is_emitted_in_bounded_bursts_and_continued_on_the_next_poll() {
 }
 
 #[test]
-fn syn_at_capacity_eviction_inspects_only_a_bounded_window() {
+fn syn_at_capacity_evicts_the_oldest_stale_flow_on_the_first_attempt() {
     const FILL: u16 = 64;
     let mut stack = ProxyTcpStack::new(TcpStackConfig {
         max_connections: FILL as usize,
@@ -1615,31 +1615,36 @@ fn syn_at_capacity_eviction_inspects_only_a_bounded_window() {
     stale.state = TcpState::CloseWait;
     stale.last_activity_ms = 0;
 
-    // Every attempt inspects at most the candidate budget, however large the
-    // table is, and the rotating cursor still reaches the stale flow.
-    let mut attempts = 0;
-    while stack.conns.contains_key(&stale_flow) && attempts < 32 {
-        tx.clear();
-        push_from_port(&mut stack, 41_000 + attempts as u16, 5000, TCP_SYN, 65_535);
-        stack.poll(probe_now, &mut tx, &mut accepted);
-        assert_eq!(
-            stack.last_evict_candidates, EVICT_CANDIDATE_BUDGET,
-            "a SYN at capacity must inspect only one bounded window"
-        );
-        assert_eq!(
-            stack.conns.len(),
-            FILL as usize,
-            "the table stays at its limit either way"
-        );
-        attempts += 1;
-    }
+    // One SYN finds the only eligible victim, however large the table is: the
+    // scan is a full pass, not a rotating candidate window that could miss it.
+    tx.clear();
+    push_from_port(&mut stack, 41_000, 5000, TCP_SYN, 65_535);
+    stack.poll(probe_now, &mut tx, &mut accepted);
     assert!(
         !stack.conns.contains_key(&stale_flow),
-        "the rotating window must eventually reach the stale flow"
+        "the stale flow is gone"
     );
-    assert!(
-        attempts <= FILL as usize / EVICT_CANDIDATE_BUDGET + 2,
-        "finding the victim costs about one rotation, not a scan per SYN"
+    assert_eq!(
+        stack.last_evict_candidates, FILL as usize,
+        "the first SYN examines the whole table and finds the victim"
+    );
+    assert_eq!(
+        stack.conns.len(),
+        FILL as usize,
+        "the evicted slot is reused by the new SYN"
+    );
+    assert_eq!(
+        drops.tcp_limit.get(),
+        0,
+        "an evictable stale flow must never cost a tcp_limit drop"
+    );
+    let rst_count = tx
+        .iter()
+        .filter(|p| (parse_tcp(parse_ip(p).unwrap().payload).unwrap().flags & TCP_RST) != 0)
+        .count();
+    assert_eq!(
+        rst_count, 1,
+        "exactly one RST (the victim) and no spurious SYN resets"
     );
 }
 
@@ -1988,9 +1993,7 @@ fn soft_eviction_requires_idle_age_for_an_empty_close_wait() {
         .expect("idle flow")
         .last_activity_ms = now - SOFT_EVICT_ESTABLISHED_IDLE_MS;
 
-    let mut cursor = 0usize;
-    let (evicted, _) =
-        ProxyTcpStack::evict_one_stale_conn(&mut stack.conns, &mut cursor, now, &mut tx);
+    let (evicted, _) = ProxyTcpStack::evict_one_stale_conn(&mut stack.conns, now, &mut tx);
     assert!(evicted);
     assert!(
         !stack.conns.contains_key(&idle),

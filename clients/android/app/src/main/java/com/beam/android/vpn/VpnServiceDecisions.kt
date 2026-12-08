@@ -72,7 +72,11 @@ object VpnServiceDecisions {
         lastFingerprint: NetworkFingerprint?,
         handle: Long,
         fingerprint: NetworkFingerprint?,
+        isDegraded: Boolean = false,
     ): Boolean {
+        // A degraded tunnel may sit on a silently broken path on the same AP:
+        // force the reset so it heals promptly instead of waiting for a move.
+        if (isDegraded) return true
         if (lastHandle == null || lastHandle != handle) return true
         if (fingerprint == null) return false
         if (lastFingerprint == null) return true
@@ -81,6 +85,29 @@ object VpnServiceDecisions {
             lastFingerprint.dnsServers != fingerprint.dnsServers ||
             lastFingerprint.routeSpecs != fingerprint.routeSpecs ||
             lastFingerprint.mtu != fingerprint.mtu
+    }
+
+    /**
+     * True when leaving Doze idle mode must reset engine flows: the tunnel is
+     * already degraded, or the device slept long enough that flows are stale
+     * AND the active network cannot be proven unchanged (no trusted baseline,
+     * an unavailable lookup, or a changed handle/fingerprint). A long sleep on
+     * the provably identical network with a healthy tunnel skips the reset so
+     * a Doze exit does not RST every healthy flow.
+     */
+    fun dozeExitResetNeeded(
+        isDegraded: Boolean,
+        sleepMs: Long,
+        minSleepMs: Long,
+        lastHandle: Long?,
+        lastFingerprint: NetworkFingerprint?,
+        handle: Long?,
+        fingerprint: NetworkFingerprint?,
+    ): Boolean {
+        if (isDegraded) return true
+        if (sleepMs < minSleepMs) return false
+        if (handle == null || fingerprint == null) return true
+        return networkResetNeeded(lastHandle, lastFingerprint, handle, fingerprint)
     }
 
     /**

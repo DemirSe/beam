@@ -363,6 +363,21 @@ static gboolean poll_state(gpointer data)
     return 1;
 }
 
+/*
+ * Re-enables the menu action the moment the helper cooldown ends. Without it
+ * the action stays insensitive until the next 3 s poll, i.e. almost 6 s.
+ */
+static gboolean cooldown_expired_cb(gpointer data)
+{
+    (void)data;
+    /* Second-granularity timers coalesce and may fire up to 1 s early, so the
+     * source is kept until the cooldown really ended. */
+    if (time(NULL) < g_cooldown_until)
+        return 1; /* G_SOURCE_CONTINUE */
+    update_ui();
+    return 0; /* G_SOURCE_REMOVE */
+}
+
 static void helper_done(pid_t pid, gint status, gpointer data)
 {
     const char *intent = data;
@@ -372,6 +387,12 @@ static void helper_done(pid_t pid, gint status, gpointer data)
     g_failed_intent = exit_ok ? TRAY_INTENT_NONE : tray_intent_for_command(intent);
     g_cooldown_until = time(NULL) + 3;
     update_ui();
+    /*
+     * One-shot and self-removing. Only one helper runs per cooldown window
+     * (on_toggle refuses while cooling), so no source can pile up, and the
+     * remaining source dies with the main context at shutdown.
+     */
+    g_timeout_add_seconds(3, cooldown_expired_cb, NULL);
 }
 
 static void on_toggle(GtkWidget *item, gpointer data)

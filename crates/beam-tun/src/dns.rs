@@ -55,10 +55,15 @@ const MAX_CACHE_TTL_SECS: u32 = 3600;
 const NEGATIVE_CACHE_TTL_SECS: u32 = 15;
 const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(4);
 /// Shared cap and idle TTL for the DoH and DNS-over-TCP keep-alive pools
-/// ([`KeepAlivePool`]): both carry at most 4 idle streams and expire entries
-/// passively after 30 s, so one constant pair keeps the budgets identical.
+/// ([`KeepAlivePool`]): both carry at most 4 idle streams, allow 4 concurrent
+/// queries, and expire entries passively after 30 s, so one constant pair keeps
+/// the budgets identical.
 const MAX_DNS_POOL_SIZE: usize = 4;
 const DNS_POOL_IDLE_TTL: Duration = Duration::from_secs(30);
+/// Concurrent pooled queries allowed on every profile. Idle sockets are the
+/// RAM cost that shrinks on mobile, but limiting concurrency too would queue a
+/// page-load DNS burst behind four handshakes on Android as well.
+const MAX_DNS_POOL_CONCURRENT: usize = 4;
 /// Android `VpnService` profile: two pooled connections with a 20 s idle TTL,
 /// so an idle phone keeps no warm TLS handshakes in a bounded RAM budget.
 const MOBILE_DNS_POOL_SIZE: usize = 2;
@@ -297,9 +302,10 @@ pub struct DnsConfig {
     pub bypass_domains: Vec<String>,
     /// Maximum cached DNS responses (`0` disables caching).
     pub cache_size: usize,
-    /// Maximum idle DoH / DNS-over-TCP / local-UDP pool entries, and the number
-    /// of concurrent pooled queries (one permit per query).
+    /// Maximum idle DoH / DNS-over-TCP / local-UDP pool entries.
     pub pool_max_size: usize,
+    /// Concurrent pooled DoH / DNS-over-TCP queries (one permit per query).
+    pub pool_max_concurrent: usize,
     /// Idle lifetime after which a pooled connection is discarded passively.
     pub pool_idle_ttl: Duration,
     /// Per-query upstream timeout.
@@ -325,6 +331,7 @@ impl std::fmt::Debug for DnsConfig {
             .field("bypass_domains", &self.bypass_domains)
             .field("cache_size", &self.cache_size)
             .field("pool_max_size", &self.pool_max_size)
+            .field("pool_max_concurrent", &self.pool_max_concurrent)
             .field("pool_idle_ttl", &self.pool_idle_ttl)
             .field("query_timeout", &self.query_timeout)
             .field("ipv4_only", &self.ipv4_only)
@@ -357,6 +364,7 @@ impl DnsConfig {
             bypass_domains: Vec::new(),
             cache_size: DEFAULT_CACHE_SIZE,
             pool_max_size: MAX_DNS_POOL_SIZE,
+            pool_max_concurrent: MAX_DNS_POOL_CONCURRENT,
             pool_idle_ttl: DNS_POOL_IDLE_TTL,
             query_timeout: DEFAULT_QUERY_TIMEOUT,
             ipv4_only: false,
@@ -365,10 +373,10 @@ impl DnsConfig {
         }
     }
 
-    /// Low-RAM always-on profile for Android `VpnService`: two pooled DoH/TCP
-    /// connections with a 20 s idle TTL, dotless names kept on the tunneled
-    /// resolver (no local resolver exists before the VPN), and the desktop
-    /// cache and timeout defaults.
+    /// Low-RAM always-on profile for Android `VpnService`: two idle DoH/TCP
+    /// connections with a 20 s idle TTL (concurrency stays at the desktop
+    /// value), dotless names kept on the tunneled resolver (no local resolver
+    /// exists before the VPN), and the desktop cache and timeout defaults.
     pub fn mobile(upstream: DnsUpstream, local_upstream: Option<SocketAddr>) -> Self {
         Self {
             single_label_local: false,
@@ -1476,16 +1484,16 @@ struct PooledConn<S> {
 /// connections dialed before a network transition from being returned to the
 /// pool after `clear()`.
 ///
-/// Concurrency is bounded by `slots` ([`DnsConfig::pool_max_size`] permits): each
-/// query holds one slot across `take -> (dial if empty) -> request I/O ->
-/// put`, so a cold burst performs at most `pool_max_size` concurrent
-/// REALITY handshakes, up to that many queries run I/O in parallel, and a
-/// waiter that acquires a freed slot immediately reuses the warm connection
-/// the previous holder `put()` before releasing its permit.
+/// Concurrency is bounded by `slots` ([`DnsConfig::pool_max_concurrent`]
+/// permits): each query holds one slot across `take -> (dial if empty) ->
+/// request I/O -> put`, so a cold burst performs at most `max_concurrent`
+/// concurrent REALITY handshakes, up to that many queries run I/O in parallel,
+/// and a waiter that acquires a freed slot immediately reuses the warm
+/// connection the previous holder `put()` before releasing its permit.
 struct KeepAlivePool<S = DohTlsStream> {
     state: Mutex<KeepAlivePoolState<S>>,
     slots: Semaphore,
-    /// Idle entries kept, and concurrent queries allowed, for this pool.
+    /// Idle entries kept by this pool ([`DnsConfig::pool_max_size`]).
     max_idle: usize,
     /// Idle lifetime of a pooled connection.
     idle_ttl: Duration,
@@ -1510,6 +1518,13 @@ impl<S> KeepAlivePool<S> {
             idle_ttl,
             pool_name,
         }
+    }
+
+    /// Sets the concurrent-query budget independently of the idle budget, so
+    /// mobile keeps the desktop concurrency with half the parked sockets.
+    fn with_concurrency(mut self, max_concurrent: usize) -> Self {
+        self.slots = Semaphore::new(max_concurrent.max(1));
+        self
     }
 
     fn generation(&self) -> u64 {
@@ -1568,6 +1583,11 @@ impl<S> KeepAlivePool<S> {
     #[cfg(test)]
     fn len(&self) -> usize {
         self.state.lock().map(|s| s.idle.len()).unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    fn available_permits(&self) -> usize {
+        self.slots.available_permits()
     }
 }
 
@@ -2001,7 +2021,11 @@ impl DnsInterceptor {
         let cache = Arc::new(Mutex::new(DnsCache::new(dns_config.cache_size)));
         let local_upstream = Arc::new(Mutex::new(dns_config.local_upstream));
         // Copied before `dns_config` moves into the `Arc` below.
-        let (pool_max_size, pool_idle_ttl) = (dns_config.pool_max_size, dns_config.pool_idle_ttl);
+        let (pool_max_concurrent, pool_max_size, pool_idle_ttl) = (
+            dns_config.pool_max_concurrent,
+            dns_config.pool_max_size,
+            dns_config.pool_idle_ttl,
+        );
         Self {
             local_suffixes: SuffixSet::new(dns_config.local_suffixes.iter()),
             bypass_domains: SuffixSet::new(dns_config.bypass_domains.iter()),
@@ -2010,12 +2034,14 @@ impl DnsInterceptor {
             doh_prefix,
             local_upstream,
             tls_config,
-            doh_pool: Arc::new(KeepAlivePool::new("doh_pool", pool_max_size, pool_idle_ttl)),
-            tcp_pool: Arc::new(KeepAlivePool::new(
-                "tcp_dns_pool",
-                pool_max_size,
-                pool_idle_ttl,
-            )),
+            doh_pool: Arc::new(
+                KeepAlivePool::new("doh_pool", pool_max_size, pool_idle_ttl)
+                    .with_concurrency(pool_max_concurrent),
+            ),
+            tcp_pool: Arc::new(
+                KeepAlivePool::new("tcp_dns_pool", pool_max_size, pool_idle_ttl)
+                    .with_concurrency(pool_max_concurrent),
+            ),
             udp_mux_pool: Arc::new(UdpDnsMuxPool::new()),
             cache,
             in_flight: Arc::new(Mutex::new(HashMap::new())),
@@ -3045,7 +3071,7 @@ async fn resolve_tcp_over_beam(
     query: &[u8],
 ) -> io::Result<Vec<u8>> {
     // Bounded slot held across `take -> (dial if empty) -> request I/O ->
-    // put`: at most `MAX_DNS_POOL_SIZE` concurrent REALITY handshakes,
+    // put`: at most `pool_max_concurrent` concurrent REALITY handshakes,
     // up to that many queries run I/O in parallel, and `put()` happens
     // before the permit is released so waiters reuse warm connections.
     let _slot = tcp_pool
@@ -3323,7 +3349,7 @@ async fn resolve_doh_over_beam(
     };
 
     // Bounded slot held across `take -> (dial if empty) -> request I/O ->
-    // put`: at most `MAX_DNS_POOL_SIZE` concurrent REALITY+TLS handshakes,
+    // put`: at most `pool_max_concurrent` concurrent REALITY+TLS handshakes,
     // up to that many queries run I/O in parallel, and `put()` happens
     // before the permit is released so waiters reuse warm connections.
     let _slot = doh_pool
@@ -3634,3 +3660,43 @@ pub fn try_decode_chunked_body(raw: &[u8]) -> io::Result<Option<Vec<u8>>> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod pool_concurrency_tests {
+    use super::*;
+
+    fn mobile_pool() -> KeepAlivePool<()> {
+        let cfg = DnsConfig::mobile(
+            DnsUpstream::PlainUdp(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53)),
+            None,
+        );
+        // Mirrors how `DnsInterceptor::new` wires the pool from the config.
+        KeepAlivePool::new(
+            "concurrency_test_pool",
+            cfg.pool_max_size,
+            cfg.pool_idle_ttl,
+        )
+        .with_concurrency(cfg.pool_max_concurrent)
+    }
+
+    #[test]
+    fn mobile_dns_pool_runs_four_concurrent_queries_but_keeps_two_idle() {
+        let pool = mobile_pool();
+        assert_eq!(
+            pool.available_permits(),
+            MAX_DNS_POOL_CONCURRENT,
+            "the mobile profile must keep desktop query concurrency"
+        );
+
+        let now = Instant::now();
+        let generation = pool.generation();
+        for _ in 0..MAX_DNS_POOL_CONCURRENT {
+            pool.put((), generation, now);
+        }
+        assert_eq!(
+            pool.len(),
+            MOBILE_DNS_POOL_SIZE,
+            "only the low-RAM idle budget may stay parked on mobile"
+        );
+    }
+}

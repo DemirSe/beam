@@ -56,9 +56,6 @@ const RELAY_SMALL_BUF_BYTES: usize = 4 * 1024;
 const FLOW_TX_SEGMENTS_PER_POLL: usize = 128;
 /// Upper bound on data bytes one flow may emit in a single `poll()`.
 const FLOW_TX_BYTES_PER_POLL: usize = 256 * 1024;
-/// Candidate flows inspected by one SYN-at-capacity eviction attempt, so a SYN
-/// flood cannot turn every handshake into a full connection-table scan.
-const EVICT_CANDIDATE_BUDGET: usize = 16;
 /// Upper bound on recycled outbound IP/TCP packet buffers held by [`ProxyTcpStack`].
 /// Android keeps 128 entries (<= 512 KiB worst case); desktop keeps 1024 entries
 /// (~1.5 MiB at 1500 B MTU) so multi-flow high-BDP bursts never churn heap allocations.
@@ -1193,8 +1190,6 @@ pub struct ProxyTcpStack {
     relay_pool: Arc<RelayBufPool>,
     tx_buf_pool: Vec<Vec<u8>>,
     drops: Option<Arc<DropCounters>>,
-    /// Rotating start of the SYN-at-capacity eviction window.
-    evict_cursor: usize,
     #[cfg(test)]
     last_poll_count: usize,
     #[cfg(test)]
@@ -1218,7 +1213,6 @@ impl ProxyTcpStack {
             relay_pool: RelayBufPool::new(),
             tx_buf_pool: Vec::with_capacity(64),
             drops: None,
-            evict_cursor: 0,
             #[cfg(test)]
             last_poll_count: 0,
             #[cfg(test)]
@@ -1273,29 +1267,19 @@ impl ProxyTcpStack {
     /// A fresh closing flow or a buffered half-closed transfer is not a victim,
     /// so an old idle `Established` flow yields its slot instead.
     ///
-    /// Cost is bounded: at most [`EVICT_CANDIDATE_BUDGET`] flows are inspected
-    /// per attempt, and `cursor` rotates the window so a SYN flood at capacity
-    /// still reaches every flow instead of rescanning the whole table for each
-    /// handshake. Returns `(evicted, candidates examined)`.
-    #[allow(clippy::too_many_arguments)]
+    /// Cost is bounded by the connection table itself: one pass over at most
+    /// `max_connections` flows, and only for a SYN that arrives at capacity. The
+    /// pass is deterministic, so an idle victim is always found on the first
+    /// SYN instead of waiting for a rotating candidate window to reach it.
+    /// Returns `(evicted, candidates examined)`.
     fn evict_one_stale_conn(
         conns: &mut HashMap<FlowKey, TcpConn>,
-        cursor: &mut usize,
         now_ms: i64,
         tx_out: &mut Vec<Vec<u8>>,
     ) -> (bool, usize) {
         let mut best_closing: Option<(i64, FlowKey)> = None;
         let mut best_syn: Option<(i64, FlowKey)> = None;
         let mut best_idle: Option<(i64, FlowKey)> = None;
-
-        // Round-robin window: each SYN-at-capacity attempt inspects at most
-        // `EVICT_CANDIDATE_BUDGET` flows, and the rotating start means a flood
-        // still visits every flow instead of rescanning the whole table per
-        // handshake.
-        let total = conns.len();
-        let start = if total == 0 { 0 } else { *cursor % total };
-        let window = EVICT_CANDIDATE_BUDGET.min(total);
-        *cursor = start.wrapping_add(window);
         let mut examined = 0usize;
 
         fn inspect_candidate(
@@ -1338,7 +1322,7 @@ impl ProxyTcpStack {
             }
         }
 
-        for (&flow, conn) in conns.iter().skip(start).chain(conns.iter()).take(window) {
+        for (&flow, conn) in conns.iter() {
             inspect_candidate(
                 flow,
                 conn,
@@ -1372,7 +1356,6 @@ impl ProxyTcpStack {
     fn insert_new_conn(
         config: &TcpStackConfig,
         conns: &mut HashMap<FlowKey, TcpConn>,
-        evict_cursor: &mut usize,
         flow: FlowKey,
         ip: &crate::packet::IpPacketView<'_>,
         seg: &crate::packet::TcpSegmentView<'_>,
@@ -1383,8 +1366,7 @@ impl ProxyTcpStack {
     ) -> (bool, usize) {
         let mut evict_examined = 0usize;
         if conns.len() >= config.max_connections {
-            let (evicted, examined) =
-                Self::evict_one_stale_conn(conns, evict_cursor, now_ms, tx_out);
+            let (evicted, examined) = Self::evict_one_stale_conn(conns, now_ms, tx_out);
             evict_examined = examined;
             if !evicted {
                 note_conn_limit(drops, config.max_connections, &TCP_CONN_LIMIT_LOG);
@@ -1566,7 +1548,6 @@ impl NetStack for ProxyTcpStack {
                 let (inserted, _evict_candidates) = Self::insert_new_conn(
                     &self.config,
                     &mut self.conns,
-                    &mut self.evict_cursor,
                     flow,
                     &ip,
                     &seg,

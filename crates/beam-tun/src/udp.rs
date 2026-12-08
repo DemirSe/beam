@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -123,6 +123,7 @@ mod mobile_tests {
 struct NatEntry {
     tx: mpsc::Sender<(SocketAddr, Vec<u8>)>,
     last_active_ms: Arc<AtomicU64>,
+    finished: Arc<AtomicBool>,
     task: JoinHandle<()>,
 }
 
@@ -166,15 +167,33 @@ impl SweepDeadlineCache {
 
 struct ActiveUdpSessionGuard {
     counter: Option<Arc<AtomicU64>>,
+    entry_finished: Option<Arc<AtomicBool>>,
+    bridge_finished: Option<Arc<AtomicBool>>,
+    waker: Option<Arc<Notify>>,
 }
 
 impl ActiveUdpSessionGuard {
+    #[cfg(test)]
     fn enter(counter: Option<&Arc<AtomicU64>>) -> Self {
+        Self::enter_with_notify(counter, None, None, None)
+    }
+
+    fn enter_with_notify(
+        counter: Option<&Arc<AtomicU64>>,
+        entry_finished: Option<Arc<AtomicBool>>,
+        bridge_finished: Option<Arc<AtomicBool>>,
+        waker: Option<Arc<Notify>>,
+    ) -> Self {
         let counter = counter.map(|c| {
             c.fetch_add(1, Ordering::Relaxed);
             Arc::clone(c)
         });
-        Self { counter }
+        Self {
+            counter,
+            entry_finished,
+            bridge_finished,
+            waker,
+        }
     }
 }
 
@@ -182,6 +201,15 @@ impl Drop for ActiveUdpSessionGuard {
     fn drop(&mut self) {
         if let Some(counter) = self.counter.as_ref() {
             counter.fetch_sub(1, Ordering::Relaxed);
+        }
+        if let Some(flag) = self.entry_finished.as_ref() {
+            flag.store(true, Ordering::Release);
+        }
+        if let Some(flag) = self.bridge_finished.as_ref() {
+            flag.store(true, Ordering::Release);
+        }
+        if let Some(waker) = self.waker.as_ref() {
+            waker.notify_one();
         }
     }
 }
@@ -205,6 +233,10 @@ pub struct UdpNatBridge {
     active_sessions: Option<Arc<AtomicU64>>,
     reply_pool: Arc<ReplyBufPool>,
     sweep_cache: SweepDeadlineCache,
+    /// Flipped by [`ActiveUdpSessionGuard::drop`] whenever a session task exits
+    /// so [`sweep_if_due`] and [`next_sweep_delay_ms`] invalidate the cached
+    /// sweep deadline immediately without periodic polling wakeups.
+    finished_sessions: Arc<AtomicBool>,
     #[cfg(test)]
     sweep_scans: std::cell::Cell<u64>,
 }
@@ -250,6 +282,7 @@ impl UdpNatBridge {
             active_sessions,
             reply_pool: Arc::new(ReplyBufPool::default()),
             sweep_cache: SweepDeadlineCache::default(),
+            finished_sessions: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             sweep_scans: std::cell::Cell::new(0),
         }
@@ -436,7 +469,13 @@ impl UdpNatBridge {
         let last_active_ms = Arc::new(AtomicU64::new(now_ms));
         let task_active = Arc::clone(&last_active_ms);
         let start = self.start;
-        let session_guard = ActiveUdpSessionGuard::enter(self.active_sessions.as_ref());
+        let finished = Arc::new(AtomicBool::new(false));
+        let session_guard = ActiveUdpSessionGuard::enter_with_notify(
+            self.active_sessions.as_ref(),
+            Some(Arc::clone(&finished)),
+            Some(Arc::clone(&self.finished_sessions)),
+            Some(Arc::clone(&self.waker)),
+        );
 
         let reply_pool = Arc::clone(&self.reply_pool);
         let task = tokio::spawn(async move {
@@ -525,6 +564,7 @@ impl UdpNatBridge {
             NatEntry {
                 tx,
                 last_active_ms,
+                finished,
                 task,
             },
         );
@@ -548,7 +588,9 @@ impl UdpNatBridge {
         let idle_ms = self.bridge_config.idle_timeout.as_millis() as u64;
         self.sessions.retain(|_, entry| {
             let last = entry.last_active_ms.load(Ordering::Acquire);
-            let alive = !entry.task.is_finished() && now_ms.saturating_sub(last) < idle_ms;
+            let alive = !entry.finished.load(Ordering::Acquire)
+                && !entry.task.is_finished()
+                && now_ms.saturating_sub(last) < idle_ms;
             if !alive {
                 entry.task.abort();
             }
@@ -584,6 +626,9 @@ impl UdpNatBridge {
     /// calls this once per tick before its biased select, so continuous TUN
     /// traffic cannot starve NAT cleanup.
     pub fn sweep_if_due(&mut self) -> (bool, Option<u64>) {
+        if self.finished_sessions.swap(false, Ordering::AcqRel) {
+            self.sweep_cache.invalidate();
+        }
         let now_ms = self.now_ms();
         if !self.sweep_cache.is_due(now_ms) && self.sweep_cache.needs_refresh(now_ms) {
             self.refresh_sweep_cache(now_ms);
@@ -610,8 +655,14 @@ impl UdpNatBridge {
     /// idle (allowing the TUN engine to sleep with zero idle wakeups).
     ///
     /// Reads (and populates on miss) the cached sweep deadline, so repeated
-    /// calls between mutations never rescan the session table.
+    /// calls between mutations never rescan the session table. When a session
+    /// task exits while the cache is warm, [`ActiveUdpSessionGuard::drop`]
+    /// flips `finished_sessions` and wakes the engine via `waker`, so reaping
+    /// happens immediately without waking the CPU periodically while idle.
     pub fn next_sweep_delay_ms(&mut self) -> Option<u64> {
+        if self.finished_sessions.swap(false, Ordering::AcqRel) {
+            self.sweep_cache.invalidate();
+        }
         let now_ms = self.now_ms();
         let session_delay = if self.sweep_cache.valid {
             self.sweep_cache.delay_ms(now_ms)
@@ -646,7 +697,7 @@ impl UdpNatBridge {
         let idle_ms = self.bridge_config.idle_timeout.as_millis() as u64;
         let mut deadline_ms: Option<u64> = None;
         for entry in self.sessions.values() {
-            if entry.task.is_finished() {
+            if entry.finished.load(Ordering::Acquire) || entry.task.is_finished() {
                 return Some(now_ms);
             }
             let last = entry.last_active_ms.load(Ordering::Acquire);
@@ -797,7 +848,11 @@ fn build_ip_udp_packet_into(
     };
     let total_bytes = header_len.checked_add(udp_len)?;
     buf.clear();
-    buf.resize(total_bytes, 0);
+    // Only the IP and UDP headers are zero-filled; the payload is appended, so
+    // a full datagram is never written twice.
+    let header_total = header_len.checked_add(UDP_HEADER_LEN)?;
+    buf.reserve(total_bytes);
+    buf.resize(header_total, 0);
 
     match (src_ip, dst_ip) {
         (IpAddr::V4(src), IpAddr::V4(dst)) => {
@@ -825,11 +880,13 @@ fn build_ip_udp_packet_into(
         _ => return None,
     }
 
+    // The payload is appended rather than copied into a pre-zeroed region, so a
+    // full datagram is written once.
+    buf.extend_from_slice(payload);
     let udp = &mut buf[header_len..];
     udp[0..2].copy_from_slice(&src_port.to_be_bytes());
     udp[2..4].copy_from_slice(&dst_port.to_be_bytes());
     udp[4..6].copy_from_slice(&udp_len_u16.to_be_bytes());
-    udp[UDP_HEADER_LEN..].copy_from_slice(payload);
     let cksum = l4_udp_checksum(src_ip, dst_ip, udp);
     // RFC 768: a computed zero checksum field means "no checksum".
     udp[6..8].copy_from_slice(&(if cksum == 0 { 0xffff } else { cksum }).to_be_bytes());
@@ -892,7 +949,15 @@ mod tests {
         last_active_ms: u64,
     ) -> mpsc::Receiver<(SocketAddr, Vec<u8>)> {
         let (tx, rx) = mpsc::channel(PER_SESSION_SEND_QUEUE);
-        let task = tokio::spawn(async {
+        let finished = Arc::new(AtomicBool::new(false));
+        let task_guard = ActiveUdpSessionGuard::enter_with_notify(
+            None,
+            Some(Arc::clone(&finished)),
+            Some(Arc::clone(&bridge.finished_sessions)),
+            Some(Arc::clone(&bridge.waker)),
+        );
+        let task = tokio::spawn(async move {
+            let _guard = task_guard;
             std::future::pending::<()>().await;
         });
         bridge.insert_session(
@@ -900,6 +965,7 @@ mod tests {
             NatEntry {
                 tx,
                 last_active_ms: Arc::new(AtomicU64::new(last_active_ms)),
+                finished,
                 task,
             },
         );
@@ -1011,6 +1077,7 @@ mod tests {
             NatEntry {
                 tx,
                 last_active_ms: Arc::new(AtomicU64::new(bridge.now_ms())),
+                finished: Arc::new(AtomicBool::new(false)),
                 task,
             },
         );
@@ -1021,6 +1088,52 @@ mod tests {
         );
         bridge.sweep_idle();
         assert!(bridge.sessions.is_empty(), "the finished session is reaped");
+    }
+
+    #[tokio::test]
+    async fn finished_session_wakes_and_invalidates_a_warm_sweep_cache() {
+        let (tun_tx, _tun_rx) = mpsc::channel(8);
+        let waker = Arc::new(Notify::new());
+        let mut bridge = UdpNatBridge::new(
+            dummy_client_config(),
+            UdpBridgeConfig {
+                max_sessions: 4,
+                idle_timeout: Duration::from_secs(300),
+            },
+            tun_tx,
+            Arc::clone(&waker),
+            dummy_drops(),
+        );
+        let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 42_000);
+        let now_ms = bridge.now_ms();
+        let _rx = insert_fake_entry(&mut bridge, src, now_ms);
+
+        // Warm the cache with a full 300s deadline so an idle engine sleeps
+        // with zero periodic wakeups while the session stays alive.
+        let delay = bridge.next_sweep_delay_ms().expect("a sweep deadline");
+        assert!(bridge.sweep_cache.valid, "the cache is warm");
+        assert!(
+            (299_000..=300_000).contains(&delay),
+            "idle session must sleep for full timeout without periodic wakeups, got {delay}ms"
+        );
+
+        // Arm the engine's waker, then exit the session task while the cached
+        // deadline is still minutes out.
+        let woken = waker.notified();
+        bridge.sessions.get_mut(&src).expect("session").task.abort();
+        tokio::time::timeout(Duration::from_millis(200), woken)
+            .await
+            .expect("session exit must wake the engine immediately");
+
+        // Without advancing the clock, the next sweep sees the invalidation
+        // flag and reaps the finished session immediately.
+        let (swept, next_delay) = bridge.sweep_if_due();
+        assert!(swept, "the finished session must be reaped immediately");
+        assert_eq!(next_delay, None, "no sessions remain");
+        assert!(
+            bridge.sessions.is_empty(),
+            "no dead session may linger after task exit"
+        );
     }
 
     #[tokio::test]
@@ -1048,6 +1161,7 @@ mod tests {
             NatEntry {
                 tx,
                 last_active_ms: Arc::new(AtomicU64::new(bridge.now_ms())),
+                finished: Arc::new(AtomicBool::new(false)),
                 task,
             },
         );
@@ -1091,7 +1205,8 @@ mod tests {
             "idle bridge must not wake"
         );
 
-        // A fresh session must schedule its real 60s expiry, not a 10s clamp.
+        // A fresh session schedules its real 60s expiry without periodic
+        // wakeups; task exit invalidates the cache via `waker`.
         let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 40_000);
         // Pretend the bridge has been up for 70s so session ages are meaningful.
         bridge.start = Instant::now() - Duration::from_secs(70);
@@ -1374,6 +1489,7 @@ mod tests {
             NatEntry {
                 tx,
                 last_active_ms: Arc::new(AtomicU64::new(bridge.now_ms())),
+                finished: Arc::new(AtomicBool::new(false)),
                 task,
             },
         );
@@ -1430,6 +1546,7 @@ mod tests {
                 NatEntry {
                     tx,
                     last_active_ms: Arc::new(AtomicU64::new(bridge.now_ms())),
+                    finished: Arc::new(AtomicBool::new(false)),
                     task,
                 },
             );
