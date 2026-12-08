@@ -701,10 +701,11 @@ const RELAY_BUFFER_LEN: usize = 16_384 + 256 + 5;
 /// Room every relay direction starts with.
 ///
 /// Idle keep-alive sockets, small exchanges, and cover probes (a scanner opens
-/// many) never relay a whole TLS record in total, so they never need the full
-/// buffer. A direction grows to [`RELAY_BUFFER_LEN`] once the bytes it has
-/// relayed reach one full record — segment-paced arrivals (no single read
-/// filling this buffer) must not pin a bulk direction at the small size.
+/// many) relay less than this in total, so they never need the full buffer. A
+/// direction grows to [`RELAY_BUFFER_LEN`] once the bytes it has relayed reach
+/// this starting size — segment-paced arrivals (no single read filling this
+/// buffer) must not pin a bulk direction at the small size, and the small
+/// size must be left behind within the first flight, not after a full record.
 const RELAY_BUFFER_START: usize = 4_096;
 /// Raw post-handoff bytes one Vision direction must transfer before it is
 /// promoted from async copy to an async `splice(2)` loop.
@@ -3074,11 +3075,11 @@ where
         }
         relayed = relayed.saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
 
-        // Once this direction has relayed a full record in total it carries
-        // bulk data. Grow it once so later reads hold a whole TLS record;
-        // requiring one read to fill the starting buffer would pin
+        // Once this direction has relayed the starting size in total it
+        // carries bulk data. Grow it once so later reads hold a whole TLS
+        // record; requiring one read to fill the starting buffer would pin
         // segment-paced bulk directions at the small size by lottery.
-        if buffer.len() < RELAY_BUFFER_LEN && relayed >= RELAY_BUFFER_LEN as u64 {
+        if buffer.len() < RELAY_BUFFER_LEN && relayed >= RELAY_BUFFER_START as u64 {
             buffer.resize(RELAY_BUFFER_LEN, 0);
         }
 

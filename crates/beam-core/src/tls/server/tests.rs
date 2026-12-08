@@ -3202,7 +3202,7 @@ impl AsyncRead for BufferSizingReader {
 #[tokio::test]
 async fn small_exchanges_keep_the_small_relay_buffer() {
     let mut reader = BufferSizingReader {
-        remaining: 3 * RELAY_BUFFER_START + 100,
+        remaining: 2 * RELAY_BUFFER_START - 100,
         chunk: 512,
         peak: 0,
     };
@@ -3210,7 +3210,7 @@ async fn small_exchanges_keep_the_small_relay_buffer() {
     let copied = copy_direction(&mut reader, &mut writer, Duration::from_secs(5), None)
         .await
         .expect("small relay must finish cleanly");
-    assert_eq!(copied, (3 * RELAY_BUFFER_START + 100) as u64);
+    assert_eq!(copied, (2 * RELAY_BUFFER_START - 100) as u64);
     // Pin the per-direction budget in bytes: both sizes are a memory promise,
     // not just an internal alias.
     assert_eq!(RELAY_BUFFER_START, 4_096);
