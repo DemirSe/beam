@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -341,6 +341,10 @@ pub struct TunnelActivity {
     /// transition out of `idle` or into `reconnecting` without waiting for the
     /// next periodic probe timer.
     activity_notify: Notify,
+    /// Whether the device/UI is currently interactive (screen on). On mobile,
+    /// `ACTION_SCREEN_OFF` flips this to `false` so speculative REALITY pool
+    /// pre-warming pauses while background push flows keep running normally.
+    interactive: AtomicBool,
 }
 
 impl TunnelActivity {
@@ -362,7 +366,18 @@ impl TunnelActivity {
             upstream_shutdown_timeouts: AtomicU64::new(0),
             drops: OnceLock::new(),
             activity_notify: Notify::new(),
+            interactive: AtomicBool::new(true),
         }
+    }
+
+    /// Updates whether the host is interactive (e.g. Android screen on/off).
+    pub fn set_interactive(&self, interactive: bool) {
+        self.interactive.store(interactive, Ordering::Release);
+    }
+
+    /// Returns `true` when the host is interactive (default `true`).
+    pub fn is_interactive(&self) -> bool {
+        self.interactive.load(Ordering::Acquire)
     }
 
     /// Returns a future that resolves when a dial success or failure is recorded.
@@ -760,6 +775,7 @@ where
         reality_pool_size(config.max_tcp_connections),
         DEFAULT_POOL_TTL,
     ));
+    let warm_gate = Arc::new(WarmBurstGate::new(start));
     let (tun_tx, mut tun_rx) = mpsc::channel::<Vec<u8>>(TUN_TX_CHANNEL_CAP);
     stack.set_drop_counters(Arc::clone(&drops));
     if let Some(tracker) = activity.as_ref() {
@@ -858,6 +874,7 @@ where
                 Arc::clone(&tcp_permits),
                 Arc::clone(&dial_gate),
                 Arc::clone(&reality_pool),
+                Arc::clone(&warm_gate),
                 network_reset.clone(),
                 activity.clone(),
                 Arc::clone(&drops),
@@ -1817,18 +1834,63 @@ fn reality_pool_size(max_tcp_connections: usize) -> usize {
     }
 }
 
-/// Spawns at most one background REALITY TLS pre-warm when the pool has room
-/// and a non-blocking dial permit is free (so warming never competes with a
-/// real user flow or fires during shutdown/outage).
+/// Max gap between two consecutive TCP dials to count as an active burst
+/// worth pre-warming for. Isolated background dials (push reconnects, mail
+/// syncs) spaced further apart than this skip speculative warming completely.
+const WARM_BURST_WINDOW_MS: u64 = 3_000;
+
+/// Lock-free burst detector for speculative REALITY TLS pre-warming.
+struct WarmBurstGate {
+    /// Elapsed ms since `engine_start` + 1 of the previous successful TCP dial
+    /// (`0` = none yet).
+    last_dial_ms_plus_one: AtomicU64,
+    engine_start: Instant,
+}
+
+impl WarmBurstGate {
+    fn new(engine_start: Instant) -> Self {
+        Self {
+            last_dial_ms_plus_one: AtomicU64::new(0),
+            engine_start,
+        }
+    }
+
+    fn record_dial_and_should_warm(&self) -> bool {
+        let now_ms = u64::try_from(self.engine_start.elapsed().as_millis()).unwrap_or(u64::MAX - 1);
+        self.record_dial_and_should_warm_at(now_ms)
+    }
+
+    fn record_dial_and_should_warm_at(&self, now_ms: u64) -> bool {
+        let stamp = now_ms.saturating_add(1);
+        let prev = self.last_dial_ms_plus_one.swap(stamp, Ordering::AcqRel);
+        prev > 0 && now_ms.saturating_sub(prev - 1) <= WARM_BURST_WINDOW_MS
+    }
+}
+
+/// Spawns at most one background REALITY TLS pre-warm when the host is
+/// interactive, a real connection burst is underway, the pool has room, and a
+/// non-blocking dial permit is free (so warming never wastes battery on
+/// screen-off or isolated background syncs and never steals a user dial slot).
+#[allow(clippy::too_many_arguments)]
 fn maybe_spawn_reality_warm(
     client_config: Arc<BeamClientConfig>,
     dial_gate: Arc<DialGate>,
     reality_pool: Arc<RealityPool>,
+    warm_gate: &WarmBurstGate,
     activity: Option<Arc<TunnelActivity>>,
     mut network_reset: Option<watch::Receiver<u64>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    if *shutdown.borrow() || !reality_pool.can_warm() {
+    if *shutdown.borrow() {
+        return;
+    }
+    if activity
+        .as_deref()
+        .is_some_and(|tracker| !tracker.is_interactive())
+    {
+        return;
+    }
+    if !warm_gate.record_dial_and_should_warm() || !reality_pool.can_warm() {
         return;
     }
     // Never steal a dial slot from active user flows.
@@ -1871,6 +1933,7 @@ fn spawn_tcp_relay(
     permits: Arc<Semaphore>,
     dial_gate: Arc<DialGate>,
     reality_pool: Arc<RealityPool>,
+    warm_gate: Arc<WarmBurstGate>,
     mut network_reset: Option<watch::Receiver<u64>>,
     activity: Option<Arc<TunnelActivity>>,
     drops: Arc<DropCounters>,
@@ -1972,6 +2035,7 @@ fn spawn_tcp_relay(
                             Arc::clone(&client_config),
                             Arc::clone(&dial_gate),
                             Arc::clone(&reality_pool),
+                            &warm_gate,
                             activity.clone(),
                             network_reset.clone(),
                             shutdown.clone(),
@@ -2873,6 +2937,20 @@ mod tests {
         assert_eq!(reality_pool_size(64), 2);
         assert_eq!(reality_pool_size(128), 2);
         assert_eq!(reality_pool_size(256), 3);
+
+        // Isolated background dials do not trigger warming; bursts within 3s do.
+        let gate = WarmBurstGate::new(Instant::now());
+        assert!(!gate.record_dial_and_should_warm_at(10_000));
+        assert!(gate.record_dial_and_should_warm_at(10_200));
+        assert!(gate.record_dial_and_should_warm_at(13_200));
+        assert!(!gate.record_dial_and_should_warm_at(16_201));
+
+        let activity = TunnelActivity::new();
+        assert!(activity.is_interactive());
+        activity.set_interactive(false);
+        assert!(!activity.is_interactive());
+        activity.set_interactive(true);
+        assert!(activity.is_interactive());
     }
 
     #[tokio::test(start_paused = true)]

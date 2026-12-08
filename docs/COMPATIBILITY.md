@@ -292,11 +292,13 @@ a TTL of 0 tells the stub not to cache.
   1.3, AES-128-GCM, ALPN `h2`. Authenticated connections do not dial the cover.
 - Native `beam-tun` clients maintain a small activity-gated pre-warmed REALITY
   TLS pool (2 slots on mobile `<= 128` flows, 3 on desktop, 3 s TTL, no idle
-  timers). Warmup runs only after a real TCP dial succeeds and only when a dial
-  permit is free; an unused parked connection is closed by the server at its
-  `limits.handshake_timeout_ms` deadline. Before reuse, the client probes for
-  peer FIN/RST (`is_peer_gone_at_rest`) and falls back transparently to a fresh
-  dial if the parked stream closed.
+  timers). Warmup runs only when the host is interactive (paused on Android
+  `ACTION_SCREEN_OFF`), only during a real connection burst (consecutive TCP
+  dials within 3 s, so isolated background syncs/push reconnects never warm),
+  and only when a dial permit is free; an unused parked connection is closed by
+  the server at its `limits.handshake_timeout_ms` deadline. Before reuse, the
+  client probes for peer FIN/RST (`is_peer_gone_at_rest`) and falls back
+  transparently to a fresh dial if the parked stream closed.
 - Set `TCP_MAXSEG=1400` before connecting every target and cover socket. This
   creates an effective advertised MSS around 1388 and avoids 1460-byte PMTU
   black holes on some paths. Host TCP traffic is not clamped.

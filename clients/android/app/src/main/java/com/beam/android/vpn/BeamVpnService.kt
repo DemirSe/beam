@@ -740,8 +740,19 @@ class BeamVpnService : VpnService() {
      */
     private fun newIdleExitReceiver(expectedGen: Long): BroadcastReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action != PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED) return
             if (connectGeneration.get() != expectedGen) return
+            when (intent.action) {
+                Intent.ACTION_SCREEN_OFF, Intent.ACTION_SCREEN_ON -> {
+                    val interactive = intent.action == Intent.ACTION_SCREEN_ON
+                    val handle = activeEngine?.takeIf { it.generation == expectedGen }?.handle
+                        ?: return
+                    runCatching { BeamNativeBridge.nativeSetInteractive(handle, interactive) }
+                        .onFailure { Log.w(TAG, "nativeSetInteractive failed", it) }
+                    return
+                }
+                PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {}
+                else -> return
+            }
             val power = getSystemService(PowerManager::class.java) ?: return
             if (power.isDeviceIdleMode) return
             val nowOffset = currentSleepOffset()
@@ -756,26 +767,38 @@ class BeamVpnService : VpnService() {
     private fun registerIdleExitReceiver(expectedGen: Long) {
         val receiver = newIdleExitReceiver(expectedGen)
         lastSleepOffsetMs = currentSleepOffset()
+        val filter = IntentFilter().apply {
+            addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+        }
         val registered = runCatching {
             ContextCompat.registerReceiver(
                 this,
                 receiver,
-                IntentFilter(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED),
+                filter,
                 ContextCompat.RECEIVER_NOT_EXPORTED,
             )
         }.onFailure { Log.w(TAG, "idle receiver registration failed", it) }
             .isSuccess
         if (!registered) return
-        val keep = synchronized(stateLock) {
+        val activeHandle = synchronized(stateLock) {
             if (connectGeneration.get() == expectedGen && activeEngine != null && idleReceiver == null) {
                 idleReceiver = receiver
-                true
+                activeEngine?.handle
             } else {
-                false
+                null
             }
         }
-        // A teardown or newer connect that raced this registration already owns the cleanup.
-        if (!keep) runCatching { unregisterReceiver(receiver) }
+        if (activeHandle != null) {
+            val interactive = runCatching {
+                getSystemService(PowerManager::class.java)?.isInteractive ?: true
+            }.getOrDefault(true)
+            runCatching { BeamNativeBridge.nativeSetInteractive(activeHandle, interactive) }
+                .onFailure { Log.w(TAG, "initial nativeSetInteractive failed", it) }
+        } else {
+            runCatching { unregisterReceiver(receiver) }
+        }
     }
 
     /** Grows while the device sleeps: [SystemClock.elapsedRealtime] keeps counting in Doze. */

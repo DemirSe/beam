@@ -261,6 +261,13 @@ impl AndroidEngine {
         })
     }
 
+    /// Updates whether the Android screen is interactive (screen on/off).
+    /// When `false`, speculative REALITY pool pre-warming pauses while existing
+    /// push/notification connections remain untouched.
+    pub fn set_interactive(&self, interactive: bool) {
+        self.telemetry.activity.set_interactive(interactive);
+    }
+
     /// Bumps the network-reset generation so the engine resets TCP flows,
     /// XUDP sessions, and the local DNS cache after a network switch.
     pub fn notify_network_change(&self) {

@@ -15,7 +15,7 @@ use beam_sys::{CachedProtect, LinuxTun};
 use jni::JNIEnv;
 use jni::JavaVM;
 use jni::objects::{GlobalRef, JObject, JString, JValue};
-use jni::sys::{jint, jlong, jstring};
+use jni::sys::{jboolean, jint, jlong, jstring};
 
 use crate::config::{AndroidEngineConfig, parse_vless_link_json};
 use crate::engine::{AndroidEngine, AndroidEngineStart, STATE_DISCONNECTED, StateCallback};
@@ -283,6 +283,30 @@ pub extern "system" fn Java_com_beam_android_vpn_BeamNativeBridge_nativeStop<'lo
     }));
     if outcome.is_err() {
         throw_illegal_state(&mut env, "beam engine panicked during stop");
+    }
+}
+
+/// Updates whether the screen is interactive (`ACTION_SCREEN_ON` /
+/// `ACTION_SCREEN_OFF`) so speculative pool pre-warming pauses while the screen
+/// is off without disturbing open push/notification connections.
+///
+/// # Safety
+///
+/// The JVM calls this with a valid `JNIEnv`. `handle` need not be known.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_beam_android_vpn_BeamNativeBridge_nativeSetInteractive<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JObject<'local>,
+    handle: jlong,
+    interactive: jboolean,
+) {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some(engine) = find(handle) {
+            engine.set_interactive(interactive != 0);
+        }
+    }));
+    if outcome.is_err() {
+        throw_illegal_state(&mut env, "beam engine panicked on interactive toggle");
     }
 }
 

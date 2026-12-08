@@ -33,6 +33,8 @@ object BeamNativeBridge {
 
     @JvmStatic external fun nativeNotifyNetworkChangeWithServerIp(handle: Long, serverIp: String?)
 
+    @JvmStatic external fun nativeSetInteractive(handle: Long, interactive: Boolean)
+
     @JvmStatic external fun nativeRefreshState(handle: Long): Int
 
     @JvmStatic external fun nativePollTelemetry(handle: Long): String?
