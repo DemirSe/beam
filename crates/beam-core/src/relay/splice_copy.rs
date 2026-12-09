@@ -404,6 +404,23 @@ pub async fn copy_one_way_async(
     config: &RelayConfig,
     activity_clock: Option<&RelayActivity>,
 ) -> io::Result<RelayStats> {
+    copy_one_way_async_with_metrics(source, sink, config, activity_clock, None).await
+}
+
+/// Like [`copy_one_way_async`], with a metrics sink for the post-EOF shutdown
+/// timeout: when the shutdown phase (after the source closes but before the
+/// buffered bytes drain and the sink half-closes) exceeds its capped limit,
+/// one `relay_shutdown_timeout` is counted, exactly as the async-copy path
+/// counts its final writer shutdown. An idle timeout while the source is
+/// still open is not counted. Pass `None` where no metrics handle is threaded
+/// through (benches and unit tests).
+pub async fn copy_one_way_async_with_metrics(
+    source: OwnedFd,
+    sink: OwnedFd,
+    config: &RelayConfig,
+    activity_clock: Option<&RelayActivity>,
+    metrics: Option<&crate::metrics::Metrics>,
+) -> io::Result<RelayStats> {
     config.validate()?;
 
     // `OwnedFd` owns its descriptor for its full lifetime, satisfying Tokio's
@@ -426,7 +443,8 @@ pub async fn copy_one_way_async(
 
     let mut direction = Direction::new(source, sink, pipe_read, pipe_write);
     let mut stats = RelayStats::default();
-    let result = run_one_way_async(&mut direction, &mut stats, config, activity_clock).await;
+    let result =
+        run_one_way_async(&mut direction, &mut stats, config, activity_clock, metrics).await;
 
     stats.bytes_a_to_b = direction.bytes;
     let bytes_per_splice = stats
@@ -453,6 +471,7 @@ async fn run_one_way_async(
     stats: &mut RelayStats,
     config: &RelayConfig,
     activity_clock: Option<&RelayActivity>,
+    metrics: Option<&crate::metrics::Metrics>,
 ) -> io::Result<()> {
     let mut committed = 0_u64;
     let mut last_activity = Instant::now();
@@ -478,7 +497,13 @@ async fn run_one_way_async(
         if idle_elapsed >= limit {
             // A shutdown that still holds undelivered bytes never sent
             // `SHUT_WR`, so the sink is stalled and the copy did not finish.
-            // Reporting success here would hide the half-open sink.
+            // Reporting success here would hide the half-open sink. Count it
+            // once, here, as the async-copy final-shutdown timeout is counted.
+            if shutdown_started.is_some()
+                && let Some(metrics) = metrics
+            {
+                metrics.record_relay_shutdown_timeout();
+            }
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 if shutdown_started.is_some() {
@@ -828,8 +853,9 @@ fn inactivity_limit(config: &RelayConfig, shutting_down: bool) -> Duration {
 mod tests {
     use super::{
         DEFAULT_PIPE_SIZE, MAX_PIPE_SIZE, MIN_PIPE_SIZE, RelayActivity, RelayConfig, RelayStats,
-        copy_one_way_async, pipe_size_for_budget,
+        copy_one_way_async, copy_one_way_async_with_metrics, pipe_size_for_budget,
     };
+    use crate::metrics::Metrics;
     use std::io::{self, Read, Write};
     use std::net::{Shutdown, TcpListener, TcpStream};
     use std::os::fd::{AsRawFd, OwnedFd};
@@ -881,6 +907,23 @@ mod tests {
         tokio::spawn(
             async move { copy_one_way_async(source, sink, &cfg, activity.as_deref()).await },
         )
+    }
+
+    fn spawn_relay_with_metrics<A, B>(
+        relay_a: A,
+        relay_b: B,
+        cfg: RelayConfig,
+        metrics: Arc<Metrics>,
+    ) -> tokio::task::JoinHandle<io::Result<RelayStats>>
+    where
+        A: Into<OwnedFd>,
+        B: Into<OwnedFd>,
+    {
+        let source = into_nonblocking_fd(relay_a);
+        let sink = into_nonblocking_fd(relay_b);
+        tokio::spawn(async move {
+            copy_one_way_async_with_metrics(source, sink, &cfg, None, Some(&metrics)).await
+        })
     }
 
     async fn wait_handle(
@@ -1250,6 +1293,72 @@ mod tests {
             .await
             .expect_err("a stalled sink must not report success");
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        drop(client);
+        drop(target);
+    }
+
+    #[tokio::test]
+    async fn splice_relay_shutdown_timeout_counts_with_metrics() {
+        let metrics = Arc::new(Metrics::default());
+        let (mut client, relay_a, relay_b, target) = relay_pair();
+        // Same stalled-sink setup as a_stalled_sink_reports_the_shutdown_deadline:
+        // the sink queue is full, so after the source reaches EOF the buffered
+        // bytes cannot drain and the half-close cannot be sent.
+        relay_b.set_nonblocking(true).unwrap();
+        let chunk = [0_u8; 4096];
+        loop {
+            match (&relay_b).write(&chunk) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("could not fill the sink queue: {error}"),
+            }
+        }
+        let handle = spawn_relay_with_metrics(
+            relay_a,
+            relay_b,
+            RelayConfig {
+                idle_timeout: Duration::from_secs(5),
+                shutdown_timeout: Duration::from_millis(100),
+                ..config()
+            },
+            Arc::clone(&metrics),
+        );
+
+        client.write_all(&[0x5a; 128]).unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+
+        let error = wait_handle(handle)
+            .await
+            .expect_err("a stalled sink must not report success");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(metrics.snapshot().relay_shutdown_timeout, 1);
+        drop(client);
+        drop(target);
+    }
+
+    #[tokio::test]
+    async fn splice_idle_timeout_does_not_count_relay_shutdown_timeout() {
+        let metrics = Arc::new(Metrics::default());
+        let (client, relay_a, relay_b, target) = relay_pair();
+        let started = Instant::now();
+        let handle = spawn_relay_with_metrics(
+            relay_a,
+            relay_b,
+            RelayConfig {
+                idle_timeout: Duration::from_millis(50),
+                ..config()
+            },
+            Arc::clone(&metrics),
+        );
+
+        let result = wait_handle(handle).await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(elapsed >= Duration::from_millis(30));
+        assert!(elapsed < Duration::from_secs(2));
+        assert_eq!(metrics.snapshot().relay_shutdown_timeout, 0);
+
         drop(client);
         drop(target);
     }

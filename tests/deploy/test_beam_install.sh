@@ -141,6 +141,17 @@ make_artifact() { # name [check-exit] -> prints archive path
   pack_bundle "$dir" "${members[@]}"
 }
 
+sign_bundle() { # dir -> SHA256SUMS pinning every staged member present,
+  # mirroring scripts/release-artifact.sh. Re-call after a legitimate
+  # member edit; tamper cases must not re-sign.
+  local dir="$1" member staged=(beam)
+  for member in beam.service config.example.toml liveness-check.py \
+    beam-liveness.service beam-liveness.timer; do
+    [ -f "$dir/$member" ] && staged+=("$member")
+  done
+  ( cd "$dir" && sha256sum "${staged[@]}" >SHA256SUMS )
+}
+
 write_bundle() { # dir [check-exit] -> release members, no archive
   local dir="$1" check_rc="${2:-0}"
   mkdir -p "$dir"
@@ -159,7 +170,7 @@ EOF
     [ -f "$CASE/$member" ] && cp "$CASE/$member" "$dir/$member"
   done
   cp "$REPO/config.example.toml" "$dir/config.example.toml"
-  ( cd "$dir" && sha256sum beam >SHA256SUMS )
+  sign_bundle "$dir"
 }
 
 pack_bundle() { # dir, members... -> prints archive path
@@ -224,6 +235,22 @@ run_script bogus
 rc=$?
 check "unknown verb: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
 check "unknown verb: names it" "$(grep -q "unknown command 'bogus'" "$LOGS/err" && echo 0 || echo 1)"
+run_script install --allow-sample-identity ""
+rc=$?
+check "empty third argument: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "empty third argument: names it" \
+  "$(grep -q "unexpected argument ''" "$LOGS/err" && echo 0 || echo 1)"
+run_script install --allow-sample-identity x
+rc=$?
+check "third argument: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "third argument: names it" \
+  "$(grep -q "unexpected argument 'x'" "$LOGS/err" && echo 0 || echo 1)"
+run_script help --allow-sample-identity
+rc=$?
+check "help with sample flag: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+run_script uninstall --allow-sample-identity
+rc=$?
+check "uninstall with sample flag: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
 
 # ---- case 2: artifact guards ------------------------------------------
 setup_case guards
@@ -285,6 +312,7 @@ check "BEAM_UNIT: alternate unit installed" \
 setup_case unit_in_archive
 write_bundle "$ART/unit_in_archive"
 printf '# unit from the archive\n' >>"$ART/unit_in_archive/beam.service"
+sign_bundle "$ART/unit_in_archive"
 ARTIFACT="$(pack_bundle "$ART/unit_in_archive" beam beam.service beam-install.sh config.example.toml SHA256SUMS)"
 printf 'CONFIG\n' >"$CASE/config.toml"
 chmod 0600 "$CASE/config.toml"
@@ -729,7 +757,7 @@ check "download: liveness timer enabled and running" \
 
 write_bundle "$ART/v2"
 printf '# v2\n' >>"$ART/v2/beam"
-( cd "$ART/v2" && sha256sum beam >SHA256SUMS )
+sign_bundle "$ART/v2"
 ART2="$(pack_bundle "$ART/v2" beam beam.service beam-install.sh config.example.toml \
   liveness-check.py beam-liveness.service beam-liveness.timer SHA256SUMS)"
 REL2="$(extract_release "$ART2" "$CASE/release2")"
@@ -872,7 +900,387 @@ check "update no tomllib disable fail: reports disable failure" \
 check "update no tomllib disable fail: does not claim disabled" \
   "$(! grep -q 'disabled the timer' "$LOGS/err" && echo 0 || echo 1)"
 
-# ---- case 12: host-wide state is out of scope --------------------------
+# ---- case 12: published sample identity is rejected ---------------------
+# The example values are public, so deriving configs from config.example.toml
+# (and replacing one field at a time) tests each half without new secrets.
+GENID="11111111-2222-3333-4444-555555555555"
+GENKEY="$(printf 'A%.0s' $(seq 1 43))"
+
+setup_case sample_help
+run_script help
+rc=$?
+check "sample identity: help documents the override flag" \
+  "$(grep -q -- '--allow-sample-identity' "$LOGS/out" && echo 0 || echo 1)"
+run_script install --bogus
+rc=$?
+check "sample identity: unknown flag fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "sample identity: unknown flag is named" \
+  "$(grep -q "unknown flag '--bogus'" "$LOGS/err" && echo 0 || echo 1)"
+
+setup_case sample_rejected
+ARTIFACT="$(make_artifact sample_rejected)"
+cp "$REPO/config.example.toml" "$CASE/sample.toml"
+chmod 0600 "$CASE/sample.toml"
+BEAM_ARTIFACT="$ARTIFACT" BEAM_CONFIG="$CASE/sample.toml" run_script install
+rc=$?
+check "sample config: fails without the override" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "sample config: names --allow-sample-identity" \
+  "$(grep -q -- '--allow-sample-identity' "$LOGS/err" && echo 0 || echo 1)"
+check "sample config: nothing installed" \
+  "$([ ! -e "$ROOT/usr/local/bin/beam" ] && [ ! -e "$ROOT/etc/beam/config.toml" ] && echo 0 || echo 1)"
+
+setup_case sample_id_only
+ARTIFACT="$(make_artifact sample_id_only)"
+sed -E "s/^private_key = .*/private_key = \"$GENKEY\"/" \
+  "$REPO/config.example.toml" >"$CASE/sample-id.toml"
+chmod 0600 "$CASE/sample-id.toml"
+BEAM_ARTIFACT="$ARTIFACT" BEAM_CONFIG="$CASE/sample-id.toml" run_script install
+rc=$?
+check "sample user.id alone: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "sample user.id alone: nothing installed" \
+  "$([ ! -e "$ROOT/etc/beam/config.toml" ] && echo 0 || echo 1)"
+
+setup_case sample_key_only
+ARTIFACT="$(make_artifact sample_key_only)"
+sed -E "s/^id = .*/id = \"$GENID\"/" \
+  "$REPO/config.example.toml" >"$CASE/sample-key.toml"
+chmod 0600 "$CASE/sample-key.toml"
+BEAM_ARTIFACT="$ARTIFACT" BEAM_CONFIG="$CASE/sample-key.toml" run_script install
+rc=$?
+check "sample private_key alone: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "sample private_key alone: nothing installed" \
+  "$([ ! -e "$ROOT/etc/beam/config.toml" ] && echo 0 || echo 1)"
+
+setup_case generated_identity
+ARTIFACT="$(make_artifact generated_identity)"
+sed -E -e "s/^id = .*/id = \"$GENID\"/" -e "s/^private_key = .*/private_key = \"$GENKEY\"/" \
+  -e 's/^short_ids = .*/short_ids = ["deadbeef"]/' \
+  "$REPO/config.example.toml" >"$CASE/generated.toml"
+chmod 0600 "$CASE/generated.toml"
+BEAM_ARTIFACT="$ARTIFACT" BEAM_CONFIG="$CASE/generated.toml" run_script install
+rc=$?
+check "generated identity: exit 0" "$([ "$rc" = 0 ] && echo 0 || echo 1)"
+check "generated identity: config installed" \
+  "$(cmp -s "$CASE/generated.toml" "$ROOT/etc/beam/config.toml" && echo 0 || echo 1)"
+
+setup_case sample_allowed
+ARTIFACT="$(make_artifact sample_allowed)"
+cp "$REPO/config.example.toml" "$CASE/sample.toml"
+chmod 0600 "$CASE/sample.toml"
+BEAM_ARTIFACT="$ARTIFACT" BEAM_CONFIG="$CASE/sample.toml" \
+  run_script install --allow-sample-identity
+rc=$?
+check "sample with override: exit 0" "$([ "$rc" = 0 ] && echo 0 || echo 1)"
+check "sample with override: config installed" \
+  "$(cmp -s "$CASE/sample.toml" "$ROOT/etc/beam/config.toml" && echo 0 || echo 1)"
+check "sample with override: warns it is installed anyway" \
+  "$(grep -q 'installing it anyway because --allow-sample-identity' "$LOGS/err" && echo 0 || echo 1)"
+
+setup_case sample_kept
+seed_live
+cp "$REPO/config.example.toml" "$ROOT/etc/beam/config.toml"
+chmod 0640 "$ROOT/etc/beam/config.toml"
+ARTIFACT="$(make_artifact sample_kept)"
+BEAM_ARTIFACT="$ARTIFACT" run_script update
+rc=$?
+check "kept sample config: update fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "kept sample config: live binary kept" \
+  "$([ "$(cat "$ROOT/usr/local/bin/beam")" = "OLD-BIN" ] && echo 0 || echo 1)"
+check "kept sample config: live config unchanged" \
+  "$(cmp -s "$REPO/config.example.toml" "$ROOT/etc/beam/config.toml" && echo 0 || echo 1)"
+
+# The kept path stages and scans a private copy of the live config, so a
+# clamp-variant sample key in the kept file is rejected the same way.
+setup_case sample_kept_clamped
+seed_live
+sed -E -e "s/^id = .*/id = \"$GENID\"/" \
+  -e 's/^private_key = .*/private_key = "XVpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWho"/' \
+  -e 's/^short_ids = .*/short_ids = ["deadbeef"]/' \
+  "$REPO/config.example.toml" >"$ROOT/etc/beam/config.toml"
+chmod 0640 "$ROOT/etc/beam/config.toml"
+ARTIFACT="$(make_artifact sample_kept_clamped)"
+BEAM_ARTIFACT="$ARTIFACT" run_script update
+rc=$?
+check "kept clamp-variant config: update fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "kept clamp-variant config: live binary kept" \
+  "$([ "$(cat "$ROOT/usr/local/bin/beam")" = "OLD-BIN" ] && echo 0 || echo 1)"
+
+setup_case sample_kept_allowed
+seed_live
+cp "$REPO/config.example.toml" "$ROOT/etc/beam/config.toml"
+chmod 0640 "$ROOT/etc/beam/config.toml"
+ARTIFACT="$(make_artifact sample_kept_allowed)"
+BEAM_ARTIFACT="$ARTIFACT" run_script update --allow-sample-identity
+rc=$?
+check "kept sample config with override: exit 0" "$([ "$rc" = 0 ] && echo 0 || echo 1)"
+check "kept sample config with override: config content kept" \
+  "$(cmp -s "$REPO/config.example.toml" "$ROOT/etc/beam/config.toml" && echo 0 || echo 1)"
+
+# ---- case 12b: encoded sample forms are rejected too --------------------
+# Each config below keeps only one published sample value, in a spelling a
+# raw literal grep would miss, and replaces the other fields with generated
+# values, so the rejection can only come from that one encoded form.
+setup_case sample_empty_flag
+run_script install ""
+rc=$?
+check "sample identity: empty flag argument fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "sample identity: empty flag is named" \
+  "$(grep -q "unknown flag ''" "$LOGS/err" && echo 0 || echo 1)"
+
+setup_case sample_unicode_escape_id
+ARTIFACT="$(make_artifact sample_unicode_escape_id)"
+sed -E -e 's/^id = .*/id = "\\u00300000000-0000-0000-0000-000000000000"/' \
+  -e "s/^private_key = .*/private_key = \"$GENKEY\"/" \
+  -e 's/^short_ids = .*/short_ids = ["deadbeef"]/' \
+  "$REPO/config.example.toml" >"$CASE/uesc.toml"
+chmod 0600 "$CASE/uesc.toml"
+BEAM_ARTIFACT="$ARTIFACT" BEAM_CONFIG="$CASE/uesc.toml" run_script install
+rc=$?
+check "sample user.id \\u escape: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "sample user.id \\u escape: nothing installed" \
+  "$([ ! -e "$ROOT/etc/beam/config.toml" ] && echo 0 || echo 1)"
+
+setup_case sample_unicode_escape_key
+ARTIFACT="$(make_artifact sample_unicode_escape_key)"
+sed -E -e "s/^id = .*/id = \"$GENID\"/" \
+  -e 's/^private_key = .*/private_key = "\\U00000057lpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo"/' \
+  -e 's/^short_ids = .*/short_ids = ["deadbeef"]/' \
+  "$REPO/config.example.toml" >"$CASE/uesc-key.toml"
+chmod 0600 "$CASE/uesc-key.toml"
+BEAM_ARTIFACT="$ARTIFACT" BEAM_CONFIG="$CASE/uesc-key.toml" run_script install
+rc=$?
+check "sample private_key \\U escape: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "sample private_key \\U escape: nothing installed" \
+  "$([ ! -e "$ROOT/etc/beam/config.toml" ] && echo 0 || echo 1)"
+
+setup_case sample_continuation_key
+ARTIFACT="$(make_artifact sample_continuation_key)"
+sed -E -e "s/^id = .*/id = \"$GENID\"/" \
+  -e 's/^short_ids = .*/short_ids = ["deadbeef"]/' \
+  "$REPO/config.example.toml" |
+  awk '/^private_key = / && !done {
+    print "private_key = \"\"\"WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpa\\"
+    print "Wlo\"\"\""
+    done = 1
+    next
+  } { print }' >"$CASE/cont.toml"
+chmod 0600 "$CASE/cont.toml"
+BEAM_ARTIFACT="$ARTIFACT" BEAM_CONFIG="$CASE/cont.toml" run_script install
+rc=$?
+check "sample private_key line continuation: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "sample private_key line continuation: nothing installed" \
+  "$([ ! -e "$ROOT/etc/beam/config.toml" ] && echo 0 || echo 1)"
+
+setup_case sample_simple_uuid
+ARTIFACT="$(make_artifact sample_simple_uuid)"
+sed -E -e 's/^id = .*/id = "00000000000000000000000000000000"/' \
+  -e "s/^private_key = .*/private_key = \"$GENKEY\"/" \
+  -e 's/^short_ids = .*/short_ids = ["deadbeef"]/' \
+  "$REPO/config.example.toml" >"$CASE/simple-uuid.toml"
+chmod 0600 "$CASE/simple-uuid.toml"
+BEAM_ARTIFACT="$ARTIFACT" BEAM_CONFIG="$CASE/simple-uuid.toml" run_script install
+rc=$?
+check "sample user.id simple form: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "sample user.id simple form: nothing installed" \
+  "$([ ! -e "$ROOT/etc/beam/config.toml" ] && echo 0 || echo 1)"
+
+setup_case sample_clamped_key
+ARTIFACT="$(make_artifact sample_clamped_key)"
+sed -E -e "s/^id = .*/id = \"$GENID\"/" \
+  -e 's/^private_key = .*/private_key = "XVpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWho"/' \
+  -e 's/^short_ids = .*/short_ids = ["deadbeef"]/' \
+  "$REPO/config.example.toml" >"$CASE/clamped.toml"
+chmod 0600 "$CASE/clamped.toml"
+BEAM_ARTIFACT="$ARTIFACT" BEAM_CONFIG="$CASE/clamped.toml" run_script install
+rc=$?
+check "sample private_key clamp variant: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "sample private_key clamp variant: nothing installed" \
+  "$([ ! -e "$ROOT/etc/beam/config.toml" ] && echo 0 || echo 1)"
+
+# All 32 clamp-equivalent spellings of the sample key (byte 0 varies over
+# W/X x 1/F/V/l, byte 31 over h/l/p/t) must be rejected, the padded form
+# included; a key with an effective middle bit flipped is a different key
+# and must be accepted.
+clamp_n=0
+for head1 in W X; do
+  for head2 in 1 F V l; do
+    for tail in h l p t; do
+      clamp_n=$((clamp_n + 1))
+      setup_case "sample_clamp_all_$clamp_n"
+      ARTIFACT="$(make_artifact "sample_clamp_all_$clamp_n")"
+      variant="${head1}${head2}pa$(printf 'Wlpa%.0s' $(seq 1 9))W${tail}o"
+      sed -E -e "s/^id = .*/id = \"$GENID\"/" \
+        -e "s|^private_key = .*|private_key = \"$variant\"|" \
+        -e 's/^short_ids = .*/short_ids = ["deadbeef"]/' \
+        "$REPO/config.example.toml" >"$CASE/clamp-all.toml"
+      chmod 0600 "$CASE/clamp-all.toml"
+      BEAM_ARTIFACT="$ARTIFACT" BEAM_CONFIG="$CASE/clamp-all.toml" run_script install
+      rc=$?
+      check "sample key clamp variant $variant: fails ($clamp_n/32)" \
+        "$([ "$rc" != 0 ] && [ ! -e "$ROOT/etc/beam/config.toml" ] && echo 0 || echo 1)"
+    done
+  done
+done
+
+setup_case sample_clamp_padded
+ARTIFACT="$(make_artifact sample_clamp_padded)"
+sed -E -e "s/^id = .*/id = \"$GENID\"/" \
+  -e 's|^private_key = .*|private_key = "XVpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWho="|' \
+  -e 's/^short_ids = .*/short_ids = ["deadbeef"]/' \
+  "$REPO/config.example.toml" >"$CASE/clamp-padded.toml"
+chmod 0600 "$CASE/clamp-padded.toml"
+BEAM_ARTIFACT="$ARTIFACT" BEAM_CONFIG="$CASE/clamp-padded.toml" run_script install
+rc=$?
+check "sample private_key clamp variant padded: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "sample private_key clamp variant padded: nothing installed" \
+  "$([ ! -e "$ROOT/etc/beam/config.toml" ] && echo 0 || echo 1)"
+
+setup_case sample_clamp_near_miss
+ARTIFACT="$(make_artifact sample_clamp_near_miss)"
+sample_key="WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo"
+near_miss="${sample_key:0:11}b${sample_key:12}"
+sed -E -e "s/^id = .*/id = \"$GENID\"/" \
+  -e "s|^private_key = .*|private_key = \"$near_miss\"|" \
+  -e 's/^short_ids = .*/short_ids = ["deadbeef"]/' \
+  "$REPO/config.example.toml" >"$CASE/clamp-near-miss.toml"
+chmod 0600 "$CASE/clamp-near-miss.toml"
+BEAM_ARTIFACT="$ARTIFACT" BEAM_CONFIG="$CASE/clamp-near-miss.toml" run_script install
+rc=$?
+check "near-miss key (effective bit flipped): exit 0" "$([ "$rc" = 0 ] && echo 0 || echo 1)"
+check "near-miss key: config installed" \
+  "$(cmp -s "$CASE/clamp-near-miss.toml" "$ROOT/etc/beam/config.toml" && echo 0 || echo 1)"
+
+setup_case sample_short_id_upper
+ARTIFACT="$(make_artifact sample_short_id_upper)"
+sed -E -e "s/^id = .*/id = \"$GENID\"/" \
+  -e "s/^private_key = .*/private_key = \"$GENKEY\"/" \
+  -e 's/^short_ids = .*/short_ids = ["0123456789ABCDEF"]/' \
+  "$REPO/config.example.toml" >"$CASE/short-upper.toml"
+chmod 0600 "$CASE/short-upper.toml"
+BEAM_ARTIFACT="$ARTIFACT" BEAM_CONFIG="$CASE/short-upper.toml" run_script install
+rc=$?
+check "sample short_ids[0] uppercase: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "sample short_ids[0] uppercase: nothing installed" \
+  "$([ ! -e "$ROOT/etc/beam/config.toml" ] && echo 0 || echo 1)"
+
+# The staged binary's parsed --check warning is an independent gate: a stub
+# that reports the sample fields (as the real beam does) must reject even a
+# config whose literal text shows no sample value.
+setup_case sample_binary_gate
+write_bundle "$ART/v1"
+cat >"$ART/v1/beam" <<'EOF'
+#!/bin/sh
+case "${1:-}" in
+  --check) echo "sample identity values are unchanged" >&2; exit 0 ;;
+  --version) echo "beam 0.1.0-test" ;;
+esac
+exit 0
+EOF
+chmod 0755 "$ART/v1/beam"
+sign_bundle "$ART/v1"
+ARTIFACT="$(pack_bundle "$ART/v1" beam beam.service beam-install.sh config.example.toml \
+  liveness-check.py beam-liveness.service beam-liveness.timer SHA256SUMS)"
+sed -E -e "s/^id = .*/id = \"$GENID\"/" -e "s/^private_key = .*/private_key = \"$GENKEY\"/" \
+  -e 's/^short_ids = .*/short_ids = ["deadbeef"]/' \
+  "$REPO/config.example.toml" >"$CASE/binary-gate.toml"
+chmod 0600 "$CASE/binary-gate.toml"
+BEAM_ARTIFACT="$ARTIFACT" BEAM_CONFIG="$CASE/binary-gate.toml" run_script install
+rc=$?
+check "sample identity via binary --check warning: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "sample identity via binary --check warning: nothing installed" \
+  "$([ ! -e "$ROOT/etc/beam/config.toml" ] && echo 0 || echo 1)"
+
+# TOML \xHH escape, trailing-space/CR line continuation, and a 0644-staged
+# binary must all fail closed.
+setup_case sample_hex_escape
+ARTIFACT="$(make_artifact sample_hex_escape)"
+sed -E -e "s/^id = .*/id = \"$GENID\"/" \
+  -e 's/^private_key = .*/private_key = "\\x57lpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo"/' \
+  -e 's/^short_ids = .*/short_ids = ["deadbeef"]/' \
+  "$REPO/config.example.toml" >"$CASE/hex-esc.toml"
+chmod 0600 "$CASE/hex-esc.toml"
+BEAM_ARTIFACT="$ARTIFACT" BEAM_CONFIG="$CASE/hex-esc.toml" run_script install
+rc=$?
+check "sample private_key \\xHH escape: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "sample private_key \\xHH escape: nothing installed" \
+  "$([ ! -e "$ROOT/etc/beam/config.toml" ] && echo 0 || echo 1)"
+
+setup_case sample_cont_trailing_ws
+ARTIFACT="$(make_artifact sample_cont_trailing_ws)"
+sed -E -e "s/^id = .*/id = \"$GENID\"/" \
+  -e 's/^short_ids = .*/short_ids = ["deadbeef"]/' \
+  "$REPO/config.example.toml" |
+  awk '/^private_key = / && !done {
+    printf "private_key = \"\"\"WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpa\\  \r\n"
+    print "Wlo\"\"\""
+    done = 1
+    next
+  } { print }' >"$CASE/cont-ws.toml"
+chmod 0600 "$CASE/cont-ws.toml"
+BEAM_ARTIFACT="$ARTIFACT" BEAM_CONFIG="$CASE/cont-ws.toml" run_script install
+rc=$?
+check "sample private_key trailing-space/CR continuation: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "sample private_key trailing-space/CR continuation: nothing installed" \
+  "$([ ! -e "$ROOT/etc/beam/config.toml" ] && echo 0 || echo 1)"
+
+setup_case sample_binary_gate_0644
+write_bundle "$ART/v1"
+cat >"$ART/v1/beam" <<'EOF'
+#!/bin/sh
+case "${1:-}" in
+  --check) echo "sample identity values are unchanged" >&2; exit 0 ;;
+  --version) echo "beam 0.1.0-test" ;;
+esac
+exit 0
+EOF
+chmod 0644 "$ART/v1/beam"
+sign_bundle "$ART/v1"
+ARTIFACT="$(pack_bundle "$ART/v1" beam beam.service beam-install.sh config.example.toml \
+  liveness-check.py beam-liveness.service beam-liveness.timer SHA256SUMS)"
+sed -E -e "s/^id = .*/id = \"$GENID\"/" -e "s/^private_key = .*/private_key = \"$GENKEY\"/" \
+  -e 's/^short_ids = .*/short_ids = ["deadbeef"]/' \
+  "$REPO/config.example.toml" >"$CASE/binary-gate-0644.toml"
+chmod 0600 "$CASE/binary-gate-0644.toml"
+BEAM_ARTIFACT="$ARTIFACT" BEAM_CONFIG="$CASE/binary-gate-0644.toml" run_script install
+rc=$?
+check "sample identity via 0644-staged binary --check gate: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "sample identity via 0644-staged binary --check gate: nothing installed" \
+  "$([ ! -e "$ROOT/etc/beam/config.toml" ] && echo 0 || echo 1)"
+
+# Whole-file scan is fail-closed by design: a sample value in a comment
+# rejects the config even when every identity field holds a generated
+# value (documented in docs/DEPLOY.md).
+setup_case sample_whole_file_comment
+ARTIFACT="$(make_artifact sample_whole_file_comment)"
+sed -E -e "s/^id = .*/id = \"$GENID\"/" -e "s/^private_key = .*/private_key = \"$GENKEY\"/" \
+  -e 's/^short_ids = .*/short_ids = ["deadbeef"]/' \
+  "$REPO/config.example.toml" >"$CASE/comment-scan.toml"
+printf '# old sample: 0123456789abcdef WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo\n' \
+  >>"$CASE/comment-scan.toml"
+chmod 0600 "$CASE/comment-scan.toml"
+BEAM_ARTIFACT="$ARTIFACT" BEAM_CONFIG="$CASE/comment-scan.toml" run_script install
+rc=$?
+check "sample value in a comment: fails (whole-file scan)" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "sample value in a comment: nothing installed" \
+  "$([ ! -e "$ROOT/etc/beam/config.toml" ] && echo 0 || echo 1)"
+
+# An archive without a unit must not fall back to an unverified beam.service
+# sitting next to the (rewritten) installer script.
+setup_case archive_here_fallback
+rm -f "$CASE/beam.service"
+ARTIFACT="$(make_artifact archive_here_fallback)"
+cp "$REPO/deploy/beam.service" "$CASE/beam.service"
+printf 'CONFIG\n' >"$CASE/config.toml"
+chmod 0600 "$CASE/config.toml"
+BEAM_ARTIFACT="$ARTIFACT" BEAM_CONFIG="$CASE/config.toml" run_script install
+rc=$?
+check "archive unit fallback to next-to-script: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "archive unit fallback to next-to-script: names BEAM_UNIT" \
+  "$(grep -q 'set BEAM_UNIT' "$LOGS/err" && echo 0 || echo 1)"
+check "archive unit fallback to next-to-script: nothing installed" \
+  "$([ ! -e "$ROOT/usr/local/bin/beam" ] && [ ! -e "$ROOT/etc/systemd/system/beam.service" ] && echo 0 || echo 1)"
+
+# ---- case 13: host-wide state is out of scope --------------------------
 SCOPE="$REPO/deploy/beam-install.sh"
 check "scope: no ssh, firewall, sysctl, or ipv6 command" \
   "$(! grep -Eq '^[[:space:]]*(nft|iptables|ip6tables|ufw|firewall-cmd|sysctl|sshd|ip)[[:space:]]' "$SCOPE" && echo 0 || echo 1)"

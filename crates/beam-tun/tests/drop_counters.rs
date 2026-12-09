@@ -253,7 +253,9 @@ async fn engine_shares_its_drop_counters_with_the_tcp_stack() {
     }
 
     impl NetStack for CounterProbeStack {
-        fn push_ip_tcp(&mut self, _packet: &[u8]) {}
+        fn push_ip_tcp(&mut self, _packet: &[u8]) -> bool {
+            true
+        }
 
         fn poll(
             &mut self,

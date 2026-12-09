@@ -46,7 +46,9 @@ use crate::metrics::Metrics;
 use crate::prepend_stream::PrependStream;
 use crate::reality::auth::decode_short_id;
 use crate::reality::{Auth, RealityAuthConfig, authenticate};
-use crate::relay::{DEFAULT_PIPE_SIZE, RelayActivity, RelayConfig, copy_one_way_async};
+use crate::relay::{
+    DEFAULT_PIPE_SIZE, RelayActivity, RelayConfig, copy_one_way_async_with_metrics,
+};
 use crate::tls::stream::{TlsStream, TlsStreamError};
 use crate::tls::{
     ClientHello, MAX_CLIENT_HELLO_RECORDS, MAX_RECORD_LEN, TLS_HANDSHAKE_HEADER_LEN,
@@ -61,6 +63,13 @@ use crate::xudp::{
 
 /// Idle timeout for each relay read, write, and shutdown.
 const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Cap for the final shutdown of one async relay direction after a half-close.
+///
+/// The idle timeout budgets inactivity, not teardown: a peer that half-closes
+/// and then never drains must not pin the relay task and its sockets for the
+/// full idle budget. Matches the splice path's shutdown bound.
+const RELAY_SHUTDOWN_TIMEOUT_CAP: Duration = Duration::from_secs(30);
 
 /// Idle timeout for unauthenticated cover relays.
 ///
@@ -1040,6 +1049,11 @@ impl TlsServerConfig {
     }
 
     /// Overrides the inactivity timeout for authenticated TCP relays.
+    ///
+    /// The value is stored as given: a zero timeout is not clamped here, so
+    /// a relay built with it expires immediately. Production config rejects
+    /// `idle_timeout_ms` below 1000 ms before this builder is reached; only
+    /// direct (test) callers can pass a smaller value.
     #[must_use]
     pub fn with_relay_idle_timeout(mut self, timeout: Duration) -> Self {
         self.relay_idle_timeout = timeout;
@@ -1914,7 +1928,13 @@ async fn handle_authenticated(
                             stage: "initial VLESS body write",
                         })??;
                 }
-                relay_bidirectional(tls, target, config.relay_idle_timeout).await?;
+                relay_bidirectional(
+                    tls,
+                    target,
+                    config.relay_idle_timeout,
+                    Some(config.metrics.as_ref()),
+                )
+                .await?;
             }
 
             Ok(ConnectionOutcome::Authenticated {
@@ -2072,7 +2092,14 @@ async fn forward_to_cover(
     // Dropping this future on shutdown cancels the relay promptly, and the
     // relay ends on the first half-close so a disconnected probe cannot pin a
     // cover slot until the idle timeout.
-    relay_cover_bidirectional(client, cover, COVER_IDLE_TIMEOUT, COVER_MAX_LIFETIME).await
+    relay_cover_bidirectional(
+        client,
+        cover,
+        COVER_IDLE_TIMEOUT,
+        COVER_MAX_LIFETIME,
+        Some(config.metrics.as_ref()),
+    )
+    .await
 }
 
 /// Maps a finished legacy UDP relay to a connection outcome.
@@ -2458,6 +2485,7 @@ async fn relay_bidirectional<A, B>(
     left: A,
     right: B,
     idle_timeout: Duration,
+    metrics: Option<&Metrics>,
 ) -> Result<(), TlsServerError>
 where
     A: AsyncRead + AsyncWrite + Unpin,
@@ -2476,12 +2504,14 @@ where
         &mut right_write,
         idle_timeout,
         Some(&activity),
+        metrics,
     );
     let right_to_left = copy_direction(
         &mut right_read,
         &mut left_write,
         idle_timeout,
         Some(&activity),
+        metrics,
     );
     tokio::try_join!(left_to_right, right_to_left)?;
     Ok(())
@@ -2512,6 +2542,7 @@ async fn relay_cover_bidirectional<A, B>(
     right: B,
     idle_timeout: Duration,
     max_lifetime: Duration,
+    metrics: Option<&Metrics>,
 ) -> Result<ConnectionOutcome, TlsServerError>
 where
     A: AsyncRead + AsyncWrite + Unpin,
@@ -2527,12 +2558,14 @@ where
             &mut right_write,
             idle_timeout,
             Some(&activity),
+            metrics,
         ) => cover_outcome(result),
         result = copy_direction(
             &mut right_read,
             &mut left_write,
             idle_timeout,
             Some(&activity),
+            metrics,
         ) => cover_outcome(result),
         () = tokio::time::sleep(max_lifetime) => {
             tracing::debug!(?max_lifetime, "cover relay reached its maximum lifetime; closing");
@@ -2607,6 +2640,7 @@ async fn relay_vision(
                 idle_timeout,
                 &mut read_handoff,
                 Some(&up_activity),
+                Some(&up_metrics),
             )
             .await?;
             if !raw_read {
@@ -2620,6 +2654,7 @@ async fn relay_vision(
                 idle_timeout,
                 Some(&up_activity),
                 Some(SPLICE_PROMOTION_BYTES),
+                Some(&up_metrics),
             )
             .await?;
             let copied_up = copied_up.saturating_add(pre_splice_up);
@@ -2642,6 +2677,7 @@ async fn relay_vision(
                     &mut target_write,
                     idle_timeout,
                     Some(&up_activity),
+                    Some(&up_metrics),
                 )
                 .await?;
                 return Ok(());
@@ -2662,6 +2698,7 @@ async fn relay_vision(
                         &mut target_write,
                         idle_timeout,
                         Some(&up_activity),
+                        Some(&up_metrics),
                     )
                     .await?;
                     return Ok(());
@@ -2674,11 +2711,12 @@ async fn relay_vision(
             );
             let config = splice_config(idle_timeout, pipe_size);
             let _splice_permit = splice_permit;
-            let result = Box::pin(copy_one_way_async(
+            let result = Box::pin(copy_one_way_async_with_metrics(
                 client_dup,
                 target_dup,
                 &config,
                 Some(&up_activity),
+                Some(&up_metrics),
             ))
             .await;
             match result {
@@ -2713,6 +2751,7 @@ async fn relay_vision(
             idle_timeout,
             &mut write_direct,
             Some(&down_activity),
+            Some(&down_metrics),
         )
         .await?;
         if !raw_write {
@@ -2726,6 +2765,7 @@ async fn relay_vision(
             idle_timeout,
             Some(&down_activity),
             Some(SPLICE_PROMOTION_BYTES),
+            Some(&down_metrics),
         )
         .await?;
         let copied_down = copied_down.saturating_add(pre_splice_down);
@@ -2748,6 +2788,7 @@ async fn relay_vision(
                 &mut vision_write,
                 idle_timeout,
                 Some(&down_activity),
+                Some(&down_metrics),
             )
             .await?;
             return Ok(());
@@ -2768,6 +2809,7 @@ async fn relay_vision(
                     &mut vision_write,
                     idle_timeout,
                     Some(&down_activity),
+                    Some(&down_metrics),
                 )
                 .await?;
                 return Ok(());
@@ -2780,11 +2822,12 @@ async fn relay_vision(
         );
         let config = splice_config(idle_timeout, pipe_size);
         let _splice_permit = splice_permit;
-        let result = Box::pin(copy_one_way_async(
+        let result = Box::pin(copy_one_way_async_with_metrics(
             target_dup,
             client_dup,
             &config,
             Some(&down_activity),
+            Some(&down_metrics),
         ))
         .await;
         match result {
@@ -2820,6 +2863,7 @@ async fn copy_direction_until_handoff<R, W>(
     idle_timeout: Duration,
     handoff: &mut watch::Receiver<bool>,
     activity_clock: Option<&RelayActivity>,
+    metrics: Option<&Metrics>,
 ) -> Result<(u64, bool), TlsServerError>
 where
     R: AsyncRead + Unpin,
@@ -2833,6 +2877,7 @@ where
         RelaySwitch {
             handoff: Some(handoff),
             promotion_bytes: None,
+            metrics,
         },
     )
     .await
@@ -2858,7 +2903,7 @@ fn splice_config(idle_timeout: Duration, pipe_size: usize) -> RelayConfig {
         // A half-closed direction no longer needs the full VPN idle budget.
         // Bound it so a finished mobile flow releases its splice permit and
         // kernel pipe promptly instead of lingering for five minutes.
-        .with_shutdown_timeout(Duration::from_secs(30))
+        .with_shutdown_timeout(RELAY_SHUTDOWN_TIMEOUT_CAP)
 }
 
 /// Stops the sibling relay if this future is dropped or fails.
@@ -2903,6 +2948,7 @@ async fn copy_direction<R, W>(
     writer: &mut W,
     idle_timeout: Duration,
     activity_clock: Option<&RelayActivity>,
+    metrics: Option<&Metrics>,
 ) -> Result<u64, TlsServerError>
 where
     R: AsyncRead + Unpin,
@@ -2913,7 +2959,10 @@ where
         writer,
         idle_timeout,
         activity_clock,
-        RelaySwitch::default(),
+        RelaySwitch {
+            metrics,
+            ..RelaySwitch::default()
+        },
     )
     .await?;
     Ok(relayed)
@@ -2928,6 +2977,7 @@ async fn copy_direction_bounded<R, W>(
     idle_timeout: Duration,
     activity_clock: Option<&RelayActivity>,
     promotion_bytes: Option<u64>,
+    metrics: Option<&Metrics>,
 ) -> Result<(u64, bool), TlsServerError>
 where
     R: AsyncRead + Unpin,
@@ -2940,6 +2990,7 @@ where
         activity_clock,
         RelaySwitch {
             promotion_bytes,
+            metrics,
             ..RelaySwitch::default()
         },
     )
@@ -2953,6 +3004,9 @@ struct RelaySwitch<'a> {
     handoff: Option<&'a mut watch::Receiver<bool>>,
     /// Hand over after this many forwarded bytes; `None` never promotes.
     promotion_bytes: Option<u64>,
+    /// Sink for the relay-shutdown timeout counter; `None` where no metrics
+    /// handle is threaded through (unit-test entry points).
+    metrics: Option<&'a Metrics>,
 }
 
 impl RelaySwitch<'_> {
@@ -2974,6 +3028,54 @@ enum RelayReady {
     Handoff(bool),
     /// The direction's idle deadline fired; both clocks must be rechecked.
     Deadline,
+}
+
+/// Bounds the final shutdown of one async relay direction.
+///
+/// A half-close has already ended the data phase, so the shutdown gets at
+/// most [`RELAY_SHUTDOWN_TIMEOUT_CAP`] instead of the full idle budget; a
+/// shorter idle timeout keeps its own (smaller) bound.
+fn relay_shutdown_timeout(idle_timeout: Duration) -> Duration {
+    idle_timeout.min(RELAY_SHUTDOWN_TIMEOUT_CAP)
+}
+
+/// Shuts one relay writer down within `shutdown_timeout`.
+///
+/// A peer that already closed is tolerated, as before; a shutdown that does
+/// not complete in time counts one `relay_shutdown_timeout` (when a metrics
+/// sink is threaded through) and fails with the `relay shutdown` stage.
+async fn shutdown_relay_writer<W>(
+    writer: &mut W,
+    shutdown_timeout: Duration,
+    metrics: Option<&Metrics>,
+) -> Result<(), TlsServerError>
+where
+    W: AsyncWrite + Unpin,
+{
+    match timeout(shutdown_timeout, writer.shutdown()).await {
+        Err(_) => {
+            if let Some(metrics) = metrics {
+                metrics.record_relay_shutdown_timeout();
+            }
+            Err(TlsServerError::Timeout {
+                stage: "relay shutdown",
+            })
+        }
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) if is_peer_closed(&error) => Ok(()),
+        // A writer that reports TimedOut itself (rather than being cut off by
+        // the deadline above) is the same relay-shutdown timeout, not a
+        // generic I/O error.
+        Ok(Err(error)) if error.kind() == io::ErrorKind::TimedOut => {
+            if let Some(metrics) = metrics {
+                metrics.record_relay_shutdown_timeout();
+            }
+            Err(TlsServerError::Timeout {
+                stage: "relay shutdown",
+            })
+        }
+        Ok(Err(error)) => Err(TlsServerError::Io(error)),
+    }
 }
 
 /// Copies one direction until the reader ends, the relay stops, or the caller
@@ -3091,16 +3193,7 @@ where
         }
     }
 
-    let shutdown = timeout(idle_timeout, writer.shutdown())
-        .await
-        .map_err(|_| TlsServerError::Timeout {
-            stage: "relay shutdown",
-        })?;
-    match shutdown {
-        Ok(()) => {}
-        Err(error) if is_peer_closed(&error) => {}
-        Err(error) => return Err(TlsServerError::Io(error)),
-    }
+    shutdown_relay_writer(writer, relay_shutdown_timeout(idle_timeout), switch.metrics).await?;
     Ok((relayed, false))
 }
 
@@ -3225,3 +3318,270 @@ where
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod relay_shutdown_tests {
+    use super::*;
+
+    enum ShutdownOutcome {
+        Pending,
+        Fail(io::ErrorKind),
+    }
+
+    /// Writer that accepts writes but whose shutdown follows `outcome`.
+    struct ScriptedShutdownWriter {
+        outcome: ShutdownOutcome,
+    }
+
+    impl AsyncWrite for ScriptedShutdownWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            match self.outcome {
+                ShutdownOutcome::Pending => Poll::Pending,
+                ShutdownOutcome::Fail(kind) => Poll::Ready(Err(io::Error::from(kind))),
+            }
+        }
+    }
+
+    /// Copies an immediately-empty reader into `writer` at a short idle
+    /// timeout, so the final shutdown runs through `copy_direction` itself
+    /// (its bound is `min(idle, cap)` = the short idle timeout here).
+    async fn copy_to_shutdown(
+        writer: &mut ScriptedShutdownWriter,
+        metrics: &Metrics,
+    ) -> Result<u64, TlsServerError> {
+        let mut reader = tokio::io::empty();
+        copy_direction(
+            &mut reader,
+            writer,
+            Duration::from_millis(10),
+            None,
+            Some(metrics),
+        )
+        .await
+    }
+
+    /// Reader that yields each queued chunk once, then EOF.
+    struct ChunkReader {
+        chunks: std::collections::VecDeque<Vec<u8>>,
+    }
+
+    impl AsyncRead for ChunkReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            match self.chunks.pop_front() {
+                Some(mut chunk) => {
+                    let n = chunk.len().min(buf.remaining());
+                    let rest = chunk.split_off(n);
+                    buf.put_slice(&chunk);
+                    if !rest.is_empty() {
+                        self.chunks.push_front(rest);
+                    }
+                    Poll::Ready(Ok(()))
+                }
+                None => Poll::Ready(Ok(())),
+            }
+        }
+    }
+
+    #[test]
+    fn relay_shutdown_timeout_caps_at_thirty_seconds() {
+        assert_eq!(
+            relay_shutdown_timeout(Duration::from_secs(300)),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            relay_shutdown_timeout(Duration::from_secs(5)),
+            Duration::from_secs(5)
+        );
+        // Boundaries: exactly at the cap stays at the cap; zero stays zero.
+        assert_eq!(
+            relay_shutdown_timeout(Duration::from_secs(30)),
+            Duration::from_secs(30)
+        );
+        assert_eq!(relay_shutdown_timeout(Duration::ZERO), Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn copy_direction_pending_shutdown_bounds_without_metrics() {
+        // metrics=None (the unit-test / unthreaded entry points) must still
+        // bound the pending shutdown promptly; only the counting is skipped.
+        let mut writer = ScriptedShutdownWriter {
+            outcome: ShutdownOutcome::Pending,
+        };
+        let mut reader = tokio::io::empty();
+        let started = Instant::now();
+        let result = copy_direction(
+            &mut reader,
+            &mut writer,
+            Duration::from_millis(10),
+            None,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(
+                result,
+                Err(TlsServerError::Timeout {
+                    stage: "relay shutdown"
+                })
+            ),
+            "a pending shutdown must time out without metrics, got {result:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the capped shutdown must bound promptly without metrics, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn chained_vision_phases_count_shutdown_timeout_once() {
+        // until-handoff (already handed over) -> bounded (promotes at its
+        // byte limit) -> fallback (runs to EOF and the pending shutdown).
+        // Only the phase that attempts the final shutdown may count, and
+        // only once.
+        let metrics = Metrics::default();
+        let mut writer = ScriptedShutdownWriter {
+            outcome: ShutdownOutcome::Pending,
+        };
+        let (_tx, mut rx) = watch::channel(true);
+        let mut idle_reader = tokio::io::empty();
+        let (relayed, handed) = copy_direction_until_handoff(
+            &mut idle_reader,
+            &mut writer,
+            Duration::from_millis(10),
+            &mut rx,
+            None,
+            Some(&metrics),
+        )
+        .await
+        .expect("an already-handed-over phase returns without shutting down");
+        assert_eq!((relayed, handed), (0, true));
+
+        let mut chunk_reader = ChunkReader {
+            chunks: std::collections::VecDeque::from([b"ab".to_vec()]),
+        };
+        let (relayed, promoted) = copy_direction_bounded(
+            &mut chunk_reader,
+            &mut writer,
+            Duration::from_millis(10),
+            None,
+            Some(1),
+            Some(&metrics),
+        )
+        .await
+        .expect("the bounded phase promotes without shutting down");
+        assert_eq!((relayed, promoted), (2, true));
+        assert_eq!(metrics.snapshot().relay_shutdown_timeout, 0);
+
+        let mut tail_reader = tokio::io::empty();
+        let result = copy_direction(
+            &mut tail_reader,
+            &mut writer,
+            Duration::from_millis(10),
+            None,
+            Some(&metrics),
+        )
+        .await;
+        assert!(
+            matches!(
+                result,
+                Err(TlsServerError::Timeout {
+                    stage: "relay shutdown"
+                })
+            ),
+            "the fallback phase must time out at shutdown, got {result:?}"
+        );
+        assert_eq!(metrics.snapshot().relay_shutdown_timeout, 1);
+    }
+
+    #[tokio::test]
+    async fn copy_direction_pending_shutdown_times_out_and_counts_once() {
+        let metrics = Metrics::default();
+        let mut writer = ScriptedShutdownWriter {
+            outcome: ShutdownOutcome::Pending,
+        };
+        let started = Instant::now();
+        let result = copy_to_shutdown(&mut writer, &metrics).await;
+
+        assert!(
+            matches!(
+                result,
+                Err(TlsServerError::Timeout {
+                    stage: "relay shutdown"
+                })
+            ),
+            "a pending shutdown must time out, got {result:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the capped shutdown must bound promptly, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(metrics.snapshot().relay_shutdown_timeout, 1);
+    }
+
+    #[tokio::test]
+    async fn copy_direction_broken_pipe_shutdown_is_tolerated() {
+        let metrics = Metrics::default();
+        let mut writer = ScriptedShutdownWriter {
+            outcome: ShutdownOutcome::Fail(io::ErrorKind::BrokenPipe),
+        };
+        let copied = copy_to_shutdown(&mut writer, &metrics)
+            .await
+            .expect("a peer-closed shutdown is a clean half-close");
+        assert_eq!(copied, 0);
+        assert_eq!(metrics.snapshot().relay_shutdown_timeout, 0);
+    }
+
+    #[tokio::test]
+    async fn copy_direction_self_reported_timed_out_is_a_shutdown_timeout() {
+        let metrics = Metrics::default();
+        let mut writer = ScriptedShutdownWriter {
+            outcome: ShutdownOutcome::Fail(io::ErrorKind::TimedOut),
+        };
+        let result = copy_to_shutdown(&mut writer, &metrics).await;
+        assert!(
+            matches!(
+                result,
+                Err(TlsServerError::Timeout {
+                    stage: "relay shutdown"
+                })
+            ),
+            "a self-reported TimedOut shutdown must classify as a timeout, got {result:?}"
+        );
+        assert_eq!(metrics.snapshot().relay_shutdown_timeout, 1);
+    }
+
+    #[tokio::test]
+    async fn copy_direction_other_shutdown_error_stays_io() {
+        let metrics = Metrics::default();
+        let mut writer = ScriptedShutdownWriter {
+            outcome: ShutdownOutcome::Fail(io::ErrorKind::PermissionDenied),
+        };
+        let result = copy_to_shutdown(&mut writer, &metrics).await;
+        assert!(
+            matches!(
+                &result,
+                Err(TlsServerError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied
+            ),
+            "a non-timeout shutdown error must stay Io, got {result:?}"
+        );
+        assert_eq!(metrics.snapshot().relay_shutdown_timeout, 0);
+    }
+}

@@ -331,7 +331,13 @@ pub struct AcceptedTcpStream {
 /// Pluggable Layer 3 -> Layer 4 TCP stack interface.
 pub trait NetStack: Send + 'static {
     /// Feeds one incoming IPv4 or IPv6 TCP packet from the TUN device into the stack.
-    fn push_ip_tcp(&mut self, packet: &[u8]);
+    ///
+    /// Returns `true` when the packet was queued for processing, `false`
+    /// when it was dropped (for example on receive-queue overflow). Callers
+    /// that treat segment arrival as flow liveness must only count
+    /// `true` results.
+    #[must_use = "callers that treat segment arrival as flow liveness must only count queued (true) segments"]
+    fn push_ip_tcp(&mut self, packet: &[u8]) -> bool;
 
     /// Advances timers, drains relay <-> TCP buffers, emits newly accepted
     /// connections into `accepted`, and appends outbound IPv4 packets to `tx_out`.

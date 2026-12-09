@@ -1483,14 +1483,18 @@ impl ProxyTcpStack {
 }
 
 impl NetStack for ProxyTcpStack {
-    fn push_ip_tcp(&mut self, packet: &[u8]) {
+    fn push_ip_tcp(&mut self, packet: &[u8]) -> bool {
         if self.incoming_lens.len() < MAX_INCOMING_PACKETS
             && self.incoming_buf.len().saturating_add(packet.len()) <= MAX_INCOMING_BYTES
         {
             self.incoming_buf.extend_from_slice(packet);
             self.incoming_lens.push(packet.len());
-        } else if let Some(drops) = self.drops.as_ref() {
-            drops.tcp_rx_overflow.incr();
+            true
+        } else {
+            if let Some(drops) = self.drops.as_ref() {
+                drops.tcp_rx_overflow.incr();
+            }
+            false
         }
     }
 

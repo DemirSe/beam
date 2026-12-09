@@ -40,13 +40,13 @@ fn push_from_port(stack: &mut ProxyTcpStack, src_port: u16, seq: u32, flags: u8,
         &[],
     )
     .expect("build tcp seg");
-    stack.push_ip_tcp(&seg);
+    let _ = stack.push_ip_tcp(&seg); // must_use result intentionally ignored (setup side effect only)
 }
 
 fn handshake(stack: &mut ProxyTcpStack, client_isn: u32) -> (u32, AcceptedTcpStream) {
     // SYN with MSS=1460 and WScale=6
     let opts = [2, 4, 0x05, 0xb4, 1, 3, 3, 6];
-    stack.push_ip_tcp(&make_seg(client_isn, 0, TCP_SYN, 65535, &opts, &[]));
+    let _ = stack.push_ip_tcp(&make_seg(client_isn, 0, TCP_SYN, 65535, &opts, &[])); // must_use result intentionally ignored (setup side effect only)
     let mut tx = Vec::new();
     let mut accepted = Vec::new();
     stack.poll(10, &mut tx, &mut accepted);
@@ -57,7 +57,8 @@ fn handshake(stack: &mut ProxyTcpStack, client_isn: u32) -> (u32, AcceptedTcpStr
     assert_eq!(syn_ack.window, u16::MAX);
 
     let srv_isn = syn_ack.seq;
-    stack.push_ip_tcp(&make_seg(
+    let _ = stack.push_ip_tcp(&make_seg(
+        // must_use result intentionally ignored (setup side effect only)
         client_isn.wrapping_add(1),
         srv_isn.wrapping_add(1),
         TCP_ACK,
@@ -77,7 +78,7 @@ fn i32_min_sequence_offset_does_not_panic() {
     let (srv_nxt, _stream) = handshake(&mut stack, 1000);
     // `seq = rcv_nxt + 0x8000_0000` produces `rel == i32::MIN`.
     let hostile_seq = 1001u32.wrapping_add(0x8000_0000);
-    stack.push_ip_tcp(&make_seg(hostile_seq, srv_nxt, TCP_ACK, 1024, &[], b"boom"));
+    let _ = stack.push_ip_tcp(&make_seg(hostile_seq, srv_nxt, TCP_ACK, 1024, &[], b"boom")); // must_use result intentionally ignored (setup side effect only)
     let mut tx = Vec::new();
     let mut accepted = Vec::new();
     stack.poll(30, &mut tx, &mut accepted);
@@ -93,7 +94,8 @@ async fn ooo_reassembly_and_ooo_fin_deliver_in_order_and_emit_dup_acks() {
     let (mut reader, _writer) = acc.stream.into_split();
 
     // Send second chunk + FIN out-of-order (ahead of rcv_nxt = 5001).
-    stack.push_ip_tcp(&make_seg(
+    let _ = stack.push_ip_tcp(&make_seg(
+        // must_use result intentionally ignored (setup side effect only)
         5006,
         srv_nxt,
         TCP_ACK | TCP_FIN,
@@ -111,7 +113,7 @@ async fn ooo_reassembly_and_ooo_fin_deliver_in_order_and_emit_dup_acks() {
 
     // Now send the missing first chunk ("hello").
     tx.clear();
-    stack.push_ip_tcp(&make_seg(5001, srv_nxt, TCP_ACK, 1024, &[], b"hello"));
+    let _ = stack.push_ip_tcp(&make_seg(5001, srv_nxt, TCP_ACK, 1024, &[], b"hello")); // must_use result intentionally ignored (setup side effect only)
     stack.poll(40, &mut tx, &mut accepted);
 
     let chunk = reader.recv_chunk().await.expect("reassembled data");
@@ -488,7 +490,7 @@ fn drain_ooo_keeps_queued_data_until_the_window_opens() {
     conn.ooo.insert(8003, b"post-fin".to_vec());
     conn.ooo_bytes = 8;
     let fin_seg = make_seg(8002, conn.snd_nxt, TCP_FIN | TCP_ACK, 65535, &[], &[]);
-    stack.push_ip_tcp(&fin_seg);
+    let _ = stack.push_ip_tcp(&fin_seg); // must_use result intentionally ignored (setup side effect only)
     tx_out.clear();
     stack.poll(1030, &mut tx_out, &mut accepted);
     let conn = stack.conns.values().next().expect("conn");
@@ -514,7 +516,7 @@ fn receive_buffer_is_strictly_bounded_by_max_rcv_buf() {
     let mut tx = Vec::new();
     let mut accepted = Vec::new();
     for _ in 0..128 {
-        stack.push_ip_tcp(&make_seg(seq, srv_nxt, TCP_ACK, 1024, &[], &payload));
+        let _ = stack.push_ip_tcp(&make_seg(seq, srv_nxt, TCP_ACK, 1024, &[], &payload)); // must_use result intentionally ignored (setup side effect only)
         seq = seq.wrapping_add(payload.len() as u32);
     }
     stack.poll(50, &mut tx, &mut accepted);
@@ -535,7 +537,7 @@ fn zero_window_persist_probes_and_idle_reclaims_stalled_conn() {
     let (_reader, writer) = acc.stream.into_split();
 
     // Peer advertises zero window.
-    stack.push_ip_tcp(&make_seg(201, srv_nxt, TCP_ACK, 0, &[], &[]));
+    let _ = stack.push_ip_tcp(&make_seg(201, srv_nxt, TCP_ACK, 0, &[], &[])); // must_use result intentionally ignored (setup side effect only)
     let mut tx = Vec::new();
     let mut accepted = Vec::new();
     stack.poll(30, &mut tx, &mut accepted);
@@ -570,7 +572,7 @@ fn zero_window_persist_probes_indefinitely_without_consuming_data_rto_budget() {
     let (srv_nxt, acc) = handshake(&mut stack, 300);
     let (_reader, _writer) = acc.stream.into_split();
 
-    stack.push_ip_tcp(&make_seg(301, srv_nxt, TCP_ACK, 0, &[], &[]));
+    let _ = stack.push_ip_tcp(&make_seg(301, srv_nxt, TCP_ACK, 0, &[], &[])); // must_use result intentionally ignored (setup side effect only)
     let mut tx = Vec::new();
     let mut accepted = Vec::new();
     stack.poll(30, &mut tx, &mut accepted);
@@ -624,7 +626,7 @@ fn zero_window_persist_probes_are_capped_when_the_peer_keeps_zeroing() {
     let (srv_nxt, acc) = handshake(&mut stack, 300);
     let (_reader, _writer) = acc.stream.into_split();
 
-    stack.push_ip_tcp(&make_seg(301, srv_nxt, TCP_ACK, 0, &[], &[]));
+    let _ = stack.push_ip_tcp(&make_seg(301, srv_nxt, TCP_ACK, 0, &[], &[])); // must_use result intentionally ignored (setup side effect only)
     let mut tx = Vec::new();
     let mut accepted = Vec::new();
     stack.poll(30, &mut tx, &mut accepted);
@@ -644,7 +646,7 @@ fn zero_window_persist_probes_are_capped_when_the_peer_keeps_zeroing() {
         now += MAX_RTO_MS;
         let snd_una = stack.conns.values().next().expect("conn").snd_una;
         peer_seq = peer_seq.wrapping_add(1);
-        stack.push_ip_tcp(&make_seg(peer_seq, snd_una, TCP_ACK, 0, &[], &[]));
+        let _ = stack.push_ip_tcp(&make_seg(peer_seq, snd_una, TCP_ACK, 0, &[], &[])); // must_use result intentionally ignored (setup side effect only)
         tx.clear();
         stack.poll(now, &mut tx, &mut accepted);
         assert_eq!(tx.len(), 1, "probe {probe} must be emitted");
@@ -662,7 +664,8 @@ fn zero_window_persist_probes_are_capped_when_the_peer_keeps_zeroing() {
     // The probe budget is exhausted: the next expiry resets the flow.
     now += MAX_RTO_MS;
     peer_seq = peer_seq.wrapping_add(1);
-    stack.push_ip_tcp(&make_seg(
+    let _ = stack.push_ip_tcp(&make_seg(
+        // must_use result intentionally ignored (setup side effect only)
         peer_seq,
         stack.conns.values().next().expect("c").snd_una,
         TCP_ACK,
@@ -737,7 +740,7 @@ async fn unexpected_syn_on_established_flow_resets_old_and_accepts_new() {
     // The local peer restarted and reuses the 4-tuple with a fresh ISN.
     let new_isn = 9_000u32;
     let opts = [2, 4, 0x05, 0xb4, 1, 3, 3, 6];
-    stack.push_ip_tcp(&make_seg(new_isn, 0, TCP_SYN, 65_535, &opts, &[]));
+    let _ = stack.push_ip_tcp(&make_seg(new_isn, 0, TCP_SYN, 65_535, &opts, &[])); // must_use result intentionally ignored (setup side effect only)
     let mut tx = Vec::new();
     let mut accepted = Vec::new();
     stack.poll(30, &mut tx, &mut accepted);
@@ -760,7 +763,8 @@ async fn unexpected_syn_on_established_flow_resets_old_and_accepts_new() {
 
     // The new handshake must complete on the same 4-tuple.
     tx.clear();
-    stack.push_ip_tcp(&make_seg(
+    let _ = stack.push_ip_tcp(&make_seg(
+        // must_use result intentionally ignored (setup side effect only)
         new_isn.wrapping_add(1),
         new_srv_isn.wrapping_add(1),
         TCP_ACK,
@@ -783,7 +787,7 @@ async fn late_duplicate_syn_keeps_flow_while_a_new_isn_replaces_it() {
     let mut accepted = Vec::new();
 
     // Reordered duplicate of the original SYN (same ISN): challenge ACK only.
-    stack.push_ip_tcp(&make_seg(client_isn, 0, TCP_SYN, 65_535, &opts, &[]));
+    let _ = stack.push_ip_tcp(&make_seg(client_isn, 0, TCP_SYN, 65_535, &opts, &[])); // must_use result intentionally ignored (setup side effect only)
     stack.poll(30, &mut tx, &mut accepted);
     assert_eq!(tx.len(), 1, "a duplicate SYN must get exactly one ACK");
     let challenge = parse_tcp(parse_ip(&tx[0]).expect("ip").payload).expect("tcp");
@@ -796,7 +800,8 @@ async fn late_duplicate_syn_keeps_flow_while_a_new_isn_replaces_it() {
 
     // The kept flow still carries data.
     tx.clear();
-    stack.push_ip_tcp(&make_seg(
+    let _ = stack.push_ip_tcp(&make_seg(
+        // must_use result intentionally ignored (setup side effect only)
         client_isn.wrapping_add(1),
         srv_nxt,
         TCP_ACK,
@@ -810,7 +815,7 @@ async fn late_duplicate_syn_keeps_flow_while_a_new_isn_replaces_it() {
     // A different ISN means a new connection on the same 4-tuple: RST + SYN|ACK.
     let new_isn = 9_000u32;
     tx.clear();
-    stack.push_ip_tcp(&make_seg(new_isn, 0, TCP_SYN, 65_535, &opts, &[]));
+    let _ = stack.push_ip_tcp(&make_seg(new_isn, 0, TCP_SYN, 65_535, &opts, &[])); // must_use result intentionally ignored (setup side effect only)
     stack.poll(50, &mut tx, &mut accepted);
     assert_eq!(tx.len(), 2, "expected RST then SYN|ACK");
     let rst = parse_tcp(parse_ip(&tx[0]).expect("ip").payload).expect("tcp");
@@ -836,7 +841,7 @@ fn fill_receive_path(stack: &mut ProxyTcpStack, srv_nxt: u32) {
     let payload = vec![0x42u8; 1024];
     let mut seq = 101u32;
     for _ in 0..64 {
-        stack.push_ip_tcp(&make_seg(seq, srv_nxt, TCP_ACK, 1024, &[], &payload));
+        let _ = stack.push_ip_tcp(&make_seg(seq, srv_nxt, TCP_ACK, 1024, &[], &payload)); // must_use result intentionally ignored (setup side effect only)
         seq = seq.wrapping_add(payload.len() as u32);
     }
     let mut tx = Vec::new();
@@ -893,11 +898,11 @@ fn rx_queue_overflow_is_counted() {
 
     let syn = make_seg(1000, 0, TCP_SYN, 65_535, &[], &[]);
     for _ in 0..MAX_INCOMING_PACKETS {
-        stack.push_ip_tcp(&syn);
+        let _ = stack.push_ip_tcp(&syn); // must_use result intentionally ignored (setup side effect only)
     }
     assert_eq!(drops.snapshot().tcp_rx_overflow, 0);
 
-    stack.push_ip_tcp(&syn);
+    let _ = stack.push_ip_tcp(&syn); // must_use result intentionally ignored (setup side effect only)
     assert_eq!(drops.snapshot().tcp_rx_overflow, 1);
     assert!(
         drops.snapshot().as_status_value().contains("tcp_rx_ovf:1"),
@@ -925,7 +930,8 @@ fn stale_window_advertisement_cannot_rewind_snd_wnd() {
     assert!(window > 0);
 
     // Reordered stale ACK: same SEG.SEQ as SND.WL1, older SEG.ACK, zero window.
-    stack.push_ip_tcp(&make_seg(
+    let _ = stack.push_ip_tcp(&make_seg(
+        // must_use result intentionally ignored (setup side effect only)
         1001,
         srv_nxt.wrapping_sub(1),
         TCP_ACK,
@@ -938,7 +944,7 @@ fn stale_window_advertisement_cannot_rewind_snd_wnd() {
     assert_eq!(conn.snd_wnd, window, "stale ACK must not rewind snd_wnd");
 
     // A newer segment may still update the window.
-    stack.push_ip_tcp(&make_seg(1002, srv_nxt, TCP_ACK, 512, &[], &[]));
+    let _ = stack.push_ip_tcp(&make_seg(1002, srv_nxt, TCP_ACK, 512, &[], &[])); // must_use result intentionally ignored (setup side effect only)
     stack.poll(40, &mut tx, &mut accepted);
     let conn = stack.conns.values().next().expect("conn");
     assert_eq!(conn.snd_wnd, 512u32 << 6);
@@ -953,7 +959,7 @@ async fn u32_sequence_wraparound_transfers_cleanly() {
     let (mut reader, _writer) = acc.stream.into_split();
 
     let seq1 = client_isn.wrapping_add(1); // u32::MAX - 2
-    stack.push_ip_tcp(&make_seg(seq1, srv_nxt, TCP_ACK, 1024, &[], b"123456"));
+    let _ = stack.push_ip_tcp(&make_seg(seq1, srv_nxt, TCP_ACK, 1024, &[], b"123456")); // must_use result intentionally ignored (setup side effect only)
     let mut tx = Vec::new();
     let mut accepted = Vec::new();
     stack.poll(30, &mut tx, &mut accepted);
@@ -978,7 +984,7 @@ async fn window_growth_emits_prompt_window_update_ack() {
     let mut tx = Vec::new();
     let mut accepted = Vec::new();
     for _ in 0..512 {
-        stack.push_ip_tcp(&make_seg(seq, srv_nxt, TCP_ACK, 1024, &[], &payload));
+        let _ = stack.push_ip_tcp(&make_seg(seq, srv_nxt, TCP_ACK, 1024, &[], &payload)); // must_use result intentionally ignored (setup side effect only)
         seq = seq.wrapping_add(payload.len() as u32);
     }
     stack.poll(30, &mut tx, &mut accepted);
@@ -1016,7 +1022,7 @@ async fn zero_window_persist_probe_acknowledges_the_reopened_window() {
     let payload = vec![0x5a_u8; 1024];
     let mut seq = 1001u32;
     for _ in 0..512 {
-        stack.push_ip_tcp(&make_seg(seq, srv_nxt, TCP_ACK, 1024, &[], &payload));
+        let _ = stack.push_ip_tcp(&make_seg(seq, srv_nxt, TCP_ACK, 1024, &[], &payload)); // must_use result intentionally ignored (setup side effect only)
         seq = seq.wrapping_add(payload.len() as u32);
     }
     let mut tx = Vec::new();
@@ -1039,11 +1045,11 @@ async fn zero_window_persist_probe_acknowledges_the_reopened_window() {
     // seq is one before the next byte we expect from it (`rcv_nxt`).
     let probe_seq = conn.rcv_nxt.wrapping_sub(1);
     let unrelated_seq = conn.rcv_nxt.wrapping_sub(2);
-    stack.push_ip_tcp(&make_seg(unrelated_seq, srv_nxt, TCP_ACK, 0, &[], &[]));
+    let _ = stack.push_ip_tcp(&make_seg(unrelated_seq, srv_nxt, TCP_ACK, 0, &[], &[])); // must_use result intentionally ignored (setup side effect only)
     stack.poll(45, &mut tx, &mut accepted);
     assert!(tx.is_empty(), "an unrelated seq must not reopen the window");
 
-    stack.push_ip_tcp(&make_seg(probe_seq, srv_nxt, TCP_ACK, 0, &[], &[]));
+    let _ = stack.push_ip_tcp(&make_seg(probe_seq, srv_nxt, TCP_ACK, 0, &[], &[])); // must_use result intentionally ignored (setup side effect only)
     stack.poll(50, &mut tx, &mut accepted);
     assert_eq!(tx.len(), 1, "persist probe must get one window ACK");
     let ack_seg = parse_tcp(parse_ip(&tx[0]).expect("ip").payload).expect("tcp");
@@ -1055,7 +1061,7 @@ async fn zero_window_persist_probe_acknowledges_the_reopened_window() {
     );
 
     tx.clear();
-    stack.push_ip_tcp(&make_seg(probe_seq, srv_nxt, TCP_ACK, 0, &[], &[]));
+    let _ = stack.push_ip_tcp(&make_seg(probe_seq, srv_nxt, TCP_ACK, 0, &[], &[])); // must_use result intentionally ignored (setup side effect only)
     stack.poll(60, &mut tx, &mut accepted);
     assert!(tx.is_empty(), "repeated must not flood window ACKs");
 }
@@ -1098,7 +1104,7 @@ async fn ipv6_tcp_handshake_data_and_fin() {
         &[],
     )
     .expect("v6 syn");
-    stack.push_ip_tcp(&syn);
+    let _ = stack.push_ip_tcp(&syn); // must_use result intentionally ignored (setup side effect only)
     let mut tx = Vec::new();
     let mut accepted = Vec::new();
     stack.poll(10, &mut tx, &mut accepted);
@@ -1124,7 +1130,7 @@ async fn ipv6_tcp_handshake_data_and_fin() {
     )
     .expect("v6 data");
     tx.clear();
-    stack.push_ip_tcp(&ack_data);
+    let _ = stack.push_ip_tcp(&ack_data); // must_use result intentionally ignored (setup side effect only)
     stack.poll(20, &mut tx, &mut accepted);
     assert_eq!(accepted.len(), 1);
 
@@ -1154,13 +1160,13 @@ async fn zero_window_reopens_without_wscale() {
     let mut stack = ProxyTcpStack::new(cfg);
     // SYN with MSS only (no RFC 7323 WScale -> our_wscale == 0, effective_max_wnd == 65_535).
     let opts = [2, 4, 0x05, 0xb4];
-    stack.push_ip_tcp(&make_seg(1000, 0, TCP_SYN, 65535, &opts, &[]));
+    let _ = stack.push_ip_tcp(&make_seg(1000, 0, TCP_SYN, 65535, &opts, &[])); // must_use result intentionally ignored (setup side effect only)
     let mut tx = Vec::new();
     let mut accepted = Vec::new();
     stack.poll(10, &mut tx, &mut accepted);
     let syn_ack = parse_tcp(parse_ip(&tx[0]).expect("ip").payload).expect("tcp");
     let srv_nxt = syn_ack.seq.wrapping_add(1);
-    stack.push_ip_tcp(&make_seg(1001, srv_nxt, TCP_ACK, 65535, &[], &[]));
+    let _ = stack.push_ip_tcp(&make_seg(1001, srv_nxt, TCP_ACK, 65535, &[], &[])); // must_use result intentionally ignored (setup side effect only)
     tx.clear();
     stack.poll(20, &mut tx, &mut accepted);
     let (_reader, _writer) = accepted.pop().expect("acc").stream.into_split();
@@ -1206,7 +1212,7 @@ fn syn_rejected_with_rst_ack_when_at_max_connections() {
         &[],
     )
     .expect("build second syn");
-    stack.push_ip_tcp(&syn);
+    let _ = stack.push_ip_tcp(&syn); // must_use result intentionally ignored (setup side effect only)
 
     let mut tx = Vec::new();
     let mut accepted = Vec::new();
@@ -1234,7 +1240,8 @@ async fn failed_dial_abort_resets_early_acked_bytes() {
 
     // Application data can arrive while the upstream dial is still pending.
     // The local stack ACKs it and hands it to the relay.
-    stack.push_ip_tcp(&make_seg(
+    let _ = stack.push_ip_tcp(&make_seg(
+        // must_use result intentionally ignored (setup side effect only)
         6001,
         srv_nxt,
         TCP_ACK | TCP_PSH,
@@ -1295,7 +1302,7 @@ async fn dirty_queue_avoids_polling_idle_flows_and_tracks_earliest_deadline() {
             &[],
         )
         .expect("syn");
-        stack.push_ip_tcp(&syn);
+        let _ = stack.push_ip_tcp(&syn); // must_use result intentionally ignored (setup side effect only)
         tx.clear();
         stack.poll(now, &mut tx, &mut accepted);
         let syn_ack = parse_tcp(parse_ip(&tx[0]).expect("ip").payload).expect("tcp");
@@ -1314,7 +1321,7 @@ async fn dirty_queue_avoids_polling_idle_flows_and_tracks_earliest_deadline() {
             &[],
         )
         .expect("ack");
-        stack.push_ip_tcp(&ack);
+        let _ = stack.push_ip_tcp(&ack); // must_use result intentionally ignored (setup side effect only)
         tx.clear();
         stack.poll(now, &mut tx, &mut accepted);
         srv_nxts.push(srv_nxt);
@@ -1356,7 +1363,7 @@ async fn dirty_queue_avoids_polling_idle_flows_and_tracks_earliest_deadline() {
         &[],
     )
     .expect("ack5");
-    stack.push_ip_tcp(&ack5);
+    let _ = stack.push_ip_tcp(&ack5); // must_use result intentionally ignored (setup side effect only)
     tx.clear();
     stack.poll(5150, &mut tx, &mut accepted);
     assert_eq!(stack.last_poll_count, 1);
@@ -1380,7 +1387,8 @@ async fn data_arriving_in_close_wait_and_last_ack_emits_cumulative_ack() {
     let mut accepted = Vec::new();
 
     // Peer sends data ("abc") + FIN -> state transitions to CloseWait, rcv_nxt = 2005.
-    stack.push_ip_tcp(&make_seg(
+    let _ = stack.push_ip_tcp(&make_seg(
+        // must_use result intentionally ignored (setup side effect only)
         2001,
         srv_nxt,
         TCP_ACK | TCP_FIN,
@@ -1395,7 +1403,7 @@ async fn data_arriving_in_close_wait_and_last_ack_emits_cumulative_ack() {
 
     // Retransmitted/duplicate data arrives in CloseWait -> must emit cumulative ACK (ack = 2005).
     tx.clear();
-    stack.push_ip_tcp(&make_seg(2001, srv_nxt, TCP_ACK, 1024, &[], b"abc"));
+    let _ = stack.push_ip_tcp(&make_seg(2001, srv_nxt, TCP_ACK, 1024, &[], b"abc")); // must_use result intentionally ignored (setup side effect only)
     stack.poll(40, &mut tx, &mut accepted);
     assert_eq!(tx.len(), 1, "expected cumulative ACK in CloseWait");
     let ack_cw = parse_tcp(parse_ip(&tx[0]).expect("ip").payload).expect("tcp");
@@ -1414,7 +1422,7 @@ async fn data_arriving_in_close_wait_and_last_ack_emits_cumulative_ack() {
 
     // Retransmitted/duplicate data arrives in LastAck -> must emit cumulative ACK (ack = 2005).
     tx.clear();
-    stack.push_ip_tcp(&make_seg(2001, srv_nxt, TCP_ACK, 1024, &[], b"abc"));
+    let _ = stack.push_ip_tcp(&make_seg(2001, srv_nxt, TCP_ACK, 1024, &[], b"abc")); // must_use result intentionally ignored (setup side effect only)
     stack.poll(60, &mut tx, &mut accepted);
     assert_eq!(tx.len(), 1, "expected cumulative ACK in LastAck");
     let ack_la = parse_tcp(parse_ip(&tx[0]).expect("ip").payload).expect("tcp");
@@ -1435,7 +1443,7 @@ fn custom_handshake_and_idle_timeouts_take_effect() {
     let mut accepted = Vec::new();
 
     // 1. Half-open SYN expires at custom handshake_timeout_ms (1_500 ms), not 10_000 ms.
-    stack.push_ip_tcp(&make_seg(100, 0, TCP_SYN, 65535, &[], &[]));
+    let _ = stack.push_ip_tcp(&make_seg(100, 0, TCP_SYN, 65535, &[], &[])); // must_use result intentionally ignored (setup side effect only)
     stack.poll(100, &mut tx, &mut accepted);
     assert_eq!(stack.conns.len(), 1);
     tx.clear();
@@ -1476,7 +1484,7 @@ fn incoming_buffers_shrink_after_a_large_burst_is_polled() {
     let payload = vec![0x11u8; 1200];
     let mut seq = 1001u32;
     for _ in 0..512 {
-        stack.push_ip_tcp(&make_seg(seq, srv_nxt, TCP_ACK, 65535, &[], &payload));
+        let _ = stack.push_ip_tcp(&make_seg(seq, srv_nxt, TCP_ACK, 65535, &[], &payload)); // must_use result intentionally ignored (setup side effect only)
         seq = seq.wrapping_add(payload.len() as u32);
     }
     assert!(
@@ -1598,7 +1606,7 @@ fn a_full_window_is_emitted_in_bounded_bursts_and_continued_on_the_next_poll() {
     let mut tx = Vec::new();
     let mut accepted = Vec::new();
     // A fresh ACK opens a large peer window and puts the flow in the batch.
-    stack.push_ip_tcp(&make_seg(1001, srv_nxt, TCP_ACK, 65_535, &[], &[]));
+    let _ = stack.push_ip_tcp(&make_seg(1001, srv_nxt, TCP_ACK, 65_535, &[], &[])); // must_use result intentionally ignored (setup side effect only)
     stack.poll(30, &mut tx, &mut accepted);
     assert_eq!(
         tx.len(),
@@ -1658,7 +1666,7 @@ fn flow_tx_byte_cap_stops_emission_below_segment_cap_with_large_mss() {
 
     let mut tx = Vec::new();
     let mut accepted = Vec::new();
-    stack.push_ip_tcp(&make_seg(1001, srv_nxt, TCP_ACK, 65_535, &[], &[]));
+    let _ = stack.push_ip_tcp(&make_seg(1001, srv_nxt, TCP_ACK, 65_535, &[], &[])); // must_use result intentionally ignored (setup side effect only)
     stack.poll(30, &mut tx, &mut accepted);
     assert_eq!(
         tx.len(),
@@ -1786,7 +1794,7 @@ fn soft_eviction_prefers_closing_then_stale_syn_then_idle_established_and_never_
             &[],
         )
         .expect("syn");
-        stack.push_ip_tcp(&syn);
+        let _ = stack.push_ip_tcp(&syn); // must_use result intentionally ignored (setup side effect only)
         stack.poll(100, &mut tx, &mut accepted);
         let syn_ack_pkt = tx.pop().expect("synack");
         let syn_ack = parse_tcp(parse_ip(&syn_ack_pkt).unwrap().payload).unwrap();
@@ -1804,7 +1812,7 @@ fn soft_eviction_prefers_closing_then_stale_syn_then_idle_established_and_never_
             &[],
         )
         .expect("ack");
-        stack.push_ip_tcp(&ack);
+        let _ = stack.push_ip_tcp(&ack); // must_use result intentionally ignored (setup side effect only)
         stack.poll(100, &mut tx, &mut accepted);
     }
     assert_eq!(stack.conns.len(), 2);
@@ -1824,7 +1832,7 @@ fn soft_eviction_prefers_closing_then_stale_syn_then_idle_established_and_never_
         &[],
     )
     .expect("syn3");
-    stack.push_ip_tcp(&syn3);
+    let _ = stack.push_ip_tcp(&syn3); // must_use result intentionally ignored (setup side effect only)
     stack.poll(200, &mut tx, &mut accepted);
     assert_eq!(stack.conns.len(), 2);
     assert_eq!(drops.tcp_limit.get(), 1);
@@ -1844,7 +1852,7 @@ fn soft_eviction_prefers_closing_then_stale_syn_then_idle_established_and_never_
         .extend(b"active");
 
     // Now a 3rd SYN evicts the Closing flow1, sends RST, sets aborted, and admits 40003.
-    stack.push_ip_tcp(&syn3);
+    let _ = stack.push_ip_tcp(&syn3); // must_use result intentionally ignored (setup side effect only)
     stack.poll(300, &mut tx, &mut accepted);
     assert!(
         aborted1.load(Ordering::Acquire),
@@ -1880,7 +1888,7 @@ fn soft_eviction_prefers_closing_then_stale_syn_then_idle_established_and_never_
         &[],
     )
     .expect("syn4");
-    stack.push_ip_tcp(&syn4);
+    let _ = stack.push_ip_tcp(&syn4); // must_use result intentionally ignored (setup side effect only)
     stack.poll(300 + SOFT_EVICT_SYN_MIN_AGE_MS, &mut tx, &mut accepted);
     assert!(!stack.conns.contains_key(&(client, 40003, server, 443)));
     assert!(stack.conns.contains_key(&flow2));
@@ -1916,7 +1924,7 @@ fn soft_eviction_prefers_closing_then_stale_syn_then_idle_established_and_never_
         &[],
     )
     .expect("syn5");
-    stack.push_ip_tcp(&syn5);
+    let _ = stack.push_ip_tcp(&syn5); // must_use result intentionally ignored (setup side effect only)
     stack.poll(
         idle_at + SOFT_EVICT_ESTABLISHED_IDLE_MS,
         &mut tx,
@@ -1965,7 +1973,7 @@ fn idle_buffer_shrink_releases_burst_capacity_without_adding_timers() {
         &[],
     )
     .expect("syn");
-    stack.push_ip_tcp(&syn);
+    let _ = stack.push_ip_tcp(&syn); // must_use result intentionally ignored (setup side effect only)
     stack.poll(100, &mut tx, &mut accepted);
     let syn_ack_pkt = tx.pop().expect("synack");
     let syn_ack = parse_tcp(parse_ip(&syn_ack_pkt).unwrap().payload).unwrap();
@@ -1983,7 +1991,7 @@ fn idle_buffer_shrink_releases_burst_capacity_without_adding_timers() {
         &[],
     )
     .expect("ack");
-    stack.push_ip_tcp(&ack);
+    let _ = stack.push_ip_tcp(&ack); // must_use result intentionally ignored (setup side effect only)
     stack.poll(100, &mut tx, &mut accepted);
 
     // Simulate a completed burst leaving oversized empty capacity.
@@ -2030,7 +2038,7 @@ fn mobile_high_ram_profile_halves_buffers_above_128_flows() {
             &[],
         )
         .expect("syn");
-        stack.push_ip_tcp(&syn);
+        let _ = stack.push_ip_tcp(&syn); // must_use result intentionally ignored (setup side effect only)
         stack.poll(100, &mut tx, &mut accepted);
         tx.clear();
     }
@@ -2064,7 +2072,7 @@ fn soft_eviction_requires_idle_age_for_an_empty_close_wait() {
             &[],
         )
         .expect("syn");
-        stack.push_ip_tcp(&syn);
+        let _ = stack.push_ip_tcp(&syn); // must_use result intentionally ignored (setup side effect only)
         stack.poll(100, &mut tx, &mut accepted);
         let syn_ack_pkt = tx.pop().expect("synack");
         let syn_ack = parse_tcp(parse_ip(&syn_ack_pkt).expect("ip").payload).expect("tcp");
@@ -2082,7 +2090,7 @@ fn soft_eviction_requires_idle_age_for_an_empty_close_wait() {
             &[],
         )
         .expect("ack");
-        stack.push_ip_tcp(&ack);
+        let _ = stack.push_ip_tcp(&ack); // must_use result intentionally ignored (setup side effect only)
         stack.poll(100, &mut tx, &mut accepted);
     }
 
@@ -2146,7 +2154,7 @@ fn soft_eviction_never_evicts_protected_push_ports_and_respects_3m_idle_threshol
             &[],
         )
         .expect("syn");
-        stack.push_ip_tcp(&syn);
+        let _ = stack.push_ip_tcp(&syn); // must_use result intentionally ignored (setup side effect only)
         stack.poll(t, &mut tx, &mut accepted);
         let syn_ack_pkt = tx.pop().expect("synack");
         let syn_ack = parse_tcp(parse_ip(&syn_ack_pkt).unwrap().payload).unwrap();
@@ -2164,7 +2172,7 @@ fn soft_eviction_never_evicts_protected_push_ports_and_respects_3m_idle_threshol
             &[],
         )
         .expect("ack");
-        stack.push_ip_tcp(&ack);
+        let _ = stack.push_ip_tcp(&ack); // must_use result intentionally ignored (setup side effect only)
         stack.poll(t, &mut tx, &mut accepted);
     }
 
@@ -2187,7 +2195,7 @@ fn soft_eviction_never_evicts_protected_push_ports_and_respects_3m_idle_threshol
         &[],
     )
     .expect("syn3");
-    stack.push_ip_tcp(&syn3);
+    let _ = stack.push_ip_tcp(&syn3); // must_use result intentionally ignored (setup side effect only)
     stack.poll(
         200 + SOFT_EVICT_ESTABLISHED_IDLE_MS - 1,
         &mut tx,
@@ -2203,7 +2211,7 @@ fn soft_eviction_never_evicts_protected_push_ports_and_respects_3m_idle_threshol
 
     // At t = 200 + 180_000: https_flow reaches 180 s idle and yields its slot,
     // while the older FCM push_flow (5228) stays untouched.
-    stack.push_ip_tcp(&syn3);
+    let _ = stack.push_ip_tcp(&syn3); // must_use result intentionally ignored (setup side effect only)
     stack.poll(200 + SOFT_EVICT_ESTABLISHED_IDLE_MS, &mut tx, &mut accepted);
     assert!(
         stack.conns.contains_key(&push_flow),

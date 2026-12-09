@@ -18,13 +18,18 @@
 #   liveness-check.py    liveness probe run by the timer, 0755
 #   beam-liveness.service liveness probe unit, 0644
 #   beam-liveness.timer  five-minute liveness timer, 0644
-#   SHA256SUMS           binary pin only
+#   SHA256SUMS           pins beam, beam.service, config.example.toml, and
+#                        the liveness set
 #
-# SHA256SUMS holds the binary line only, so an operator who edits the example
-# config still verifies with `sha256sum -c SHA256SUMS`. The archive pin covers
-# every member and verifies with `sha256sum -c <name>.tar.gz.sha256` next to the
-# archive. The installer reads the unit from the archive, so an extracted
-# directory installs with `bash beam-install.sh install`.
+# SHA256SUMS pins every staged member the installer installs, and the
+# installer verifies each staged member against it, failing closed on a
+# missing entry or a mismatch, so a tampered unit or liveness script in an
+# extracted bundle is refused. Edit copies of the example config, not the
+# bundle member. beam-install.sh is not staged or installed, so it is
+# covered by the archive pin only. The archive pin covers every member and
+# verifies with `sha256sum -c <name>.tar.gz.sha256` next to the archive. The
+# installer reads the unit from the archive, so an extracted directory
+# installs with `bash beam-install.sh install`.
 #
 # Environment (optional; the release workflow sets none of them):
 #   BEAM_RELEASE_BIN      package this binary and skip the build; needs
@@ -79,7 +84,7 @@ TARGET="${BEAM_RELEASE_TARGET:-$(rustc -vV 2>/dev/null | awk '/^host: /{print $2
 NAME="beam-$VERSION-$COMMIT-$TARGET"
 ARCHIVE="$OUT/$NAME.tar.gz"
 mkdir -p "$OUT"
-if [ -e "$ARCHIVE" ] || [ -e "$ARCHIVE.sha256" ]; then
+if [ -e "$ARCHIVE" ] || [ -L "$ARCHIVE" ] || [ -e "$ARCHIVE.sha256" ] || [ -L "$ARCHIVE.sha256" ]; then
   die "refusing to replace $ARCHIVE"
 fi
 
@@ -130,7 +135,11 @@ install -m 0755 "$ROOT/deploy/liveness-check.py" "$STAGE/liveness-check.py"
 install -m 0644 "$ROOT/deploy/beam-liveness.service" "$STAGE/beam-liveness.service"
 install -m 0644 "$ROOT/deploy/beam-liveness.timer" "$STAGE/beam-liveness.timer"
 BIN_SHA="$(sha256sum "$STAGE/beam" | awk '{print $1}')"
-printf '%s  %s\n' "$BIN_SHA" beam > "$STAGE/SHA256SUMS"
+# Pin every member the installer stages and installs (beam-install.sh is
+# not staged; the archive pin below covers it).
+( cd "$STAGE" && sha256sum beam beam.service config.example.toml \
+  liveness-check.py beam-liveness.service beam-liveness.timer ) \
+  > "$STAGE/SHA256SUMS"
 # Artifact modes are part of the contract, so they must not follow the
 # caller's umask. build under `umask 077` still produces a verifiable bundle.
 chmod 0644 "$STAGE/SHA256SUMS"
@@ -138,12 +147,14 @@ chmod 0644 "$STAGE/SHA256SUMS"
 # Fixed ownership and timestamp keep the archive metadata off the hash input
 # that varies between runners.
 MTIME="${SOURCE_DATE_EPOCH:-$(git -C "$ROOT" log -1 --format=%ct 2>/dev/null || echo 0)}"
+[[ "$MTIME" =~ ^[0-9]{1,12}$ ]] || die "invalid SOURCE_DATE_EPOCH '$MTIME'"
 tar -C "$STAGE" --sort=name --owner=0 --group=0 --numeric-owner \
   --mtime="@$MTIME" -czf "$ARCHIVE" \
   beam beam.service beam-install.sh config.example.toml \
   liveness-check.py beam-liveness.service beam-liveness.timer SHA256SUMS
 ARCHIVE_SHA="$(sha256sum "$ARCHIVE" | awk '{print $1}')"
 printf '%s  %s\n' "$ARCHIVE_SHA" "$NAME.tar.gz" > "$ARCHIVE.sha256"
+chmod 0644 "$ARCHIVE" "$ARCHIVE.sha256"
 DONE=1
 
 echo "version=$VERSION"
