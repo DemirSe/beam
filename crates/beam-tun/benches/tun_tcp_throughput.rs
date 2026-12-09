@@ -65,7 +65,7 @@ async fn run_download(flows: usize) -> BenchResult {
             &[],
         )
         .expect("SYN packet");
-        stack.push_ip_tcp(&syn);
+        let _ = stack.push_ip_tcp(&syn); // must_use result intentionally ignored (setup side effect only)
         *snd_nxt = snd_nxt.wrapping_add(1);
     }
     stack.poll(1, &mut tx_batch, &mut accepted);
@@ -95,7 +95,7 @@ async fn run_download(flows: usize) -> BenchResult {
             &[],
         )
         .expect("handshake ACK");
-        stack.push_ip_tcp(&ack);
+        let _ = stack.push_ip_tcp(&ack); // must_use result intentionally ignored (setup side effect only)
     }
     stack.poll(2, &mut tx_batch, &mut accepted);
     assert_eq!(accepted.len(), flows, "all flows must be accepted");
@@ -168,7 +168,7 @@ async fn run_download(flows: usize) -> BenchResult {
                     &[],
                 )
                 .expect("data ACK");
-                stack.push_ip_tcp(&ack);
+                let _ = stack.push_ip_tcp(&ack); // must_use result intentionally ignored (setup side effect only)
                 unacked_per_flow[i] = 0;
             }
         }

@@ -25,7 +25,7 @@ pub mod stats;
 pub mod udp;
 
 pub use beam_core::client::SocketProtector;
-pub use device::{MemoryTun, TunDevice};
+pub use device::{MemoryTun, TUN_TX_WRITABLE_TIMEOUT, TunDevice};
 pub use dns::{DnsConfig, DnsInterceptor, DnsUpstream};
 pub use engine::{
     DialFailure, DialFailureKind, DialFailureStage, EngineError, EngineTelemetry,

@@ -48,7 +48,7 @@ fuzz_target!(|data: &[u8]| {
         if len == 0 || pos + len > data.len() {
             break;
         }
-        stack.push_ip_tcp(&data[pos..pos + len]);
+        let _ = stack.push_ip_tcp(&data[pos..pos + len]);
         stack.poll(now_ms, &mut tx, &mut accepted);
         tx.clear();
         pos += len;

@@ -142,7 +142,15 @@ pub struct TunEngineConfig {
     /// deadline: `None` falls back to
     /// [`BeamClientConfig::idle_timeout`](beam_core::client::BeamClientConfig::idle_timeout),
     /// so a peer that stops draining can never wedge a relay task. `Some(dur)`
-    /// bounds reads and writes with `dur`, the classic per-direction cap.
+    /// bounds reads and writes with `dur`, the classic per-direction cap,
+    /// except that any TCP segment the stack processes for a flow (data,
+    /// pure ACKs, keepalive probes) also refreshes the shared relay *read*
+    /// clock, so a live but application-idle flow is not reaped while its
+    /// local peer keeps signalling liveness. Segment refresh touches only
+    /// the read clock: writes always keep absolute budgets (a per-step
+    /// `dur` deadline plus the total write budget), and a flow whose
+    /// segments keep arriving has no absolute read cap while that
+    /// signalling continues.
     pub tcp_relay_idle_timeout: Option<Duration>,
     /// UDP NAT bridge configuration.
     pub udp: UdpBridgeConfig,
@@ -926,6 +934,11 @@ where
         );
     }
     let stack_waker = stack.waker();
+    // Only built when relay reads carry an idle cap: with `None` there is no
+    // clock to refresh and the engine loop must not pay a lookup per segment.
+    let relay_activity_registry = config
+        .tcp_relay_idle_timeout
+        .map(|_| Arc::new(RelayActivityRegistry::new()));
     let tcp_permits = Arc::new(Semaphore::new(config.max_tcp_connections.max(1)));
     let dial_gate = Arc::new(DialGate::new(
         dial_concurrency(config.max_tcp_connections),
@@ -1040,6 +1053,7 @@ where
                 activity.clone(),
                 Arc::clone(&drops),
                 config.tcp_relay_idle_timeout,
+                relay_activity_registry.clone(),
                 shutdown.clone(),
             );
         }
@@ -1098,9 +1112,26 @@ where
                 }
                 info!(generation, "network transition detected; resetting TCP flows, XUDP mux, and local DNS cache");
                 stack.reset_all(&mut tx_batch);
+                let reset_total = tx_batch.len();
+                let mut reset_attempted = 0usize;
                 for pkt in tx_batch.drain(..) {
-                    send_tun_packet(&mut device, &pkt, &drops).await?;
+                    reset_attempted += 1;
+                    let stalled = send_tun_packet(&mut device, &pkt, &drops).await?;
                     stack.recycle_tx_buf(pkt);
+                    if stalled {
+                        // Stalled device: drop the rest of this reset flush
+                        // instead of re-waiting one TX budget per packet.
+                        // `send_tun_packet` already counted the failed packet;
+                        // count the undrained remainder exactly like
+                        // `send_tun_batch` does for a TimedOut batch, then
+                        // breaking drops it via the drain iterator without
+                        // double-counting the attempted packets.
+                        let remaining = reset_total.saturating_sub(reset_attempted);
+                        if remaining > 0 {
+                            drops.tun_tx_full.add(remaining as u64);
+                        }
+                        break;
+                    }
                 }
                 udp_bridge.reset();
                 reality_pool.invalidate();
@@ -1155,7 +1186,22 @@ where
                             };
                             match decision {
                                 RouteDecision::ProxyTcp => {
-                                    stack.push_ip_tcp(ip.raw);
+                                    // The relay clock only sees data moving
+                                    // through the relay; a segment the stack
+                                    // is about to process (pure ACK, keepalive
+                                    // probe, ...) still proves this flow's
+                                    // local peer is alive, so it refreshes
+                                    // the clock — but only when the stack
+                                    // actually queued the segment. A segment
+                                    // discarded on receive-queue overflow
+                                    // never reaches the stack and must not
+                                    // extend the flow.
+                                    if stack.push_ip_tcp(ip.raw)
+                                        && let Some(registry) =
+                                            relay_activity_registry.as_ref()
+                                    {
+                                        registry.touch_segment(&ip);
+                                    }
                                 }
                                 RouteDecision::ProxyUdp => {
                                     if let Some(udp) = parse_udp(ip.payload) {
@@ -1269,9 +1315,16 @@ async fn drain_reply_queue<D: TunDevice>(
         let Ok(pkt) = tun_rx.try_recv() else {
             break;
         };
-        send_tun_packet(device, &pkt, drops).await?;
+        let stalled = send_tun_packet(device, &pkt, drops).await?;
         // Reuse the packet allocation for the next reply instead of dropping it.
         udp_bridge.recycle_reply_buf(pkt);
+        if stalled {
+            // The device is unwritable for a whole TX budget; pushing the
+            // rest of the queue through it would re-wait per packet and
+            // delay shutdown. Leave the remainder queued for the next
+            // engine iteration (bounded by the channel capacity).
+            break;
+        }
     }
     Ok(())
 }
@@ -1454,8 +1507,11 @@ async fn write_all_with_progress<W: AsyncWriteExt + Unpin>(
 
 /// One idle timestamp shared by both directions of a TCP relay. Any successful
 /// read or write in either direction refreshes it, so a quiet download does not
-/// kill a flow whose upload is still active. `touch` does not wake the idle
-/// direction; each read checks the timestamp only when its sleep expires.
+/// kill a flow whose upload is still active. The engine loop also refreshes it
+/// for every TCP segment the stack processes for the flow (see
+/// [`RelayActivityRegistry`]), covering pure ACKs and keepalive probes that
+/// never become relay chunks. `touch` does not wake the idle direction; each
+/// read checks the timestamp only when its sleep expires.
 #[derive(Clone)]
 struct RelayIdle {
     idle_ms: u64,
@@ -1477,8 +1533,53 @@ impl RelayIdle {
     }
 
     fn touch(&self) {
-        self.last_activity_ms
-            .store(self.now_ms(), Ordering::Release);
+        // `fetch_max` (not `store`): a writer preempted after computing its
+        // timestamp must never regress a newer timestamp another writer
+        // already published.
+        let _ = self
+            .last_activity_ms
+            .fetch_max(self.now_ms(), Ordering::AcqRel);
+    }
+
+    /// Segment-driven refresh, throttled to at most one store per
+    /// `idle / 16` window. Bulk transfers deliver a pure ACK with nearly
+    /// every segment, so an unthrottled store per segment pays a clock read
+    /// and an atomic store at packet rate on the engine hot path for no
+    /// benefit: the read deadline only needs the timestamp refreshed well
+    /// within one idle budget. The stored time can lag real activity by
+    /// less than `idle / 16`, so a flow may expire up to that much earlier
+    /// than an exact touch would allow; relay data-path touches stay exact.
+    ///
+    /// Throttling is disabled when `idle_ms < 16`: there `idle / 16`
+    /// truncates to 0 and `.max(1)` would degenerate the throttle interval
+    /// to the whole idle budget (or a sub-ms `idle_ms` truncates to 0/1),
+    /// so a segment arriving inside the budget could fail to refresh the
+    /// clock at all. Small direct-API configs store on every touch;
+    /// production idles (>= 1 s) keep the `idle / 16` throttle.
+    fn touch_throttled(&self) {
+        let now_ms = self.now_ms();
+        if self.idle_ms >= 16 {
+            let last = self.last_activity_ms.load(Ordering::Acquire);
+            let min_interval_ms = (self.idle_ms / 16).max(1);
+            if now_ms.saturating_sub(last) < min_interval_ms {
+                return;
+            }
+        }
+        // `fetch_max` as in `touch`: a throttled writer preempted between
+        // its load/check and this update cannot regress a newer timestamp.
+        let _ = self.last_activity_ms.fetch_max(now_ms, Ordering::AcqRel);
+    }
+
+    /// `origin + target_ms` without panic on absurd direct-API idles:
+    /// `target_ms` saturates at `u64::MAX` when `idle` (plus last activity)
+    /// overflows, and `Instant + Duration` panics on overflow. `checked_add`
+    /// falls back to a far-future deadline (~1 year from now), which is
+    /// unreachable during any real run for such configs, instead of
+    /// expiring them spuriously or panicking.
+    fn deadline_at_ms(&self, target_ms: u64) -> tokio::time::Instant {
+        self.origin
+            .checked_add(Duration::from_millis(target_ms))
+            .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(31_536_000))
     }
 
     #[cfg(test)]
@@ -1499,25 +1600,144 @@ impl RelayIdle {
             let last = self.last_activity_ms.load(Ordering::Acquire);
             if !*armed {
                 let target_ms = last.saturating_add(self.idle_ms);
-                sleep
-                    .as_mut()
-                    .reset(self.origin + Duration::from_millis(target_ms));
+                sleep.as_mut().reset(self.deadline_at_ms(target_ms));
                 *armed = true;
             }
             tokio::select! {
                 biased;
                 out = &mut fut => return Ok(out),
                 _ = sleep.as_mut() => {
-                    let current_last = self.last_activity_ms.load(Ordering::Acquire);
-                    let target_ms = current_last.saturating_add(self.idle_ms);
+                    let mut current_last = self.last_activity_ms.load(Ordering::Acquire);
+                    let mut target_ms = current_last.saturating_add(self.idle_ms);
                     if current_last == last && self.now_ms() >= target_ms {
-                        return Err(());
+                        // A touch landing between the load above and this
+                        // decision must not be lost to the expiry. Bounded
+                        // recheck loop: a `compare_exchange(last, last)`
+                        // claim-check ordered against writers' `fetch_max`,
+                        // followed by a fresh load as the last step before
+                        // any expiry return. A touch landing before the CAS
+                        // makes it fail / the load differ; one landing
+                        // between CAS and load is seen by the load.
+                        // Residual race (documented, not eliminated): a
+                        // touch whose `fetch_max` lands after the final
+                        // load but before the `Err` return can still be
+                        // lost. Closing that window requires synchronizing
+                        // touch with expiry (a lock or claim state), which
+                        // is a registry/clock redesign out of scope here;
+                        // the window is now a single load-to-return.
+                        let mut attempts = 0u32;
+                        loop {
+                            attempts += 1;
+                            let _ = self.last_activity_ms.compare_exchange(
+                                last,
+                                last,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            );
+                            let rechecked = self.last_activity_ms.load(Ordering::Acquire);
+                            if rechecked != last {
+                                current_last = rechecked;
+                                target_ms = current_last.saturating_add(self.idle_ms);
+                                break;
+                            }
+                            if attempts >= 3 {
+                                return Err(());
+                            }
+                            std::hint::spin_loop();
+                        }
                     }
-                    sleep
-                        .as_mut()
-                        .reset(self.origin + Duration::from_millis(target_ms));
+                    sleep.as_mut().reset(self.deadline_at_ms(target_ms));
                 }
             }
+        }
+    }
+}
+
+/// Four-tuple identifying one proxied TCP flow: `(src_ip, src_port, dst_ip, dst_port)`.
+type TcpFlowKey = (IpAddr, u16, IpAddr, u16);
+
+/// Maps live TCP flows to their shared [`RelayIdle`] clock so the engine loop
+/// can refresh a flow's idle timestamp when the stack processes any segment
+/// for it. Relay reads/writes already touch the clock on data movement, but
+/// pure ACKs and keepalive probes from the local peer are consumed inside
+/// the TCP stack and never surface as relay chunks; without this registry
+/// they would not keep an application-idle flow alive past the relay idle
+/// cap, even though the stack itself counts them as activity. Any parseable
+/// segment refreshes the read clock, so a peer that keeps signalling
+/// liveness at any cadence keeps its flow alive indefinitely (there is no
+/// absolute read cap); a genuinely silent peer sends no segment and still
+/// expires.
+///
+/// Bounded by construction: an entry exists only while the relay task that
+/// registered it runs, and that task holds one TCP flow permit, so the map
+/// never holds more entries than `max_tcp_connections`.
+struct RelayActivityRegistry {
+    flows: Mutex<HashMap<TcpFlowKey, RelayIdle>>,
+}
+
+impl RelayActivityRegistry {
+    fn new() -> Self {
+        Self {
+            flows: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Registers `clock` for `key` until the returned guard is dropped.
+    fn register(self: &Arc<Self>, key: TcpFlowKey, clock: RelayIdle) -> RelayActivityRegistration {
+        self.flows
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key, clock.clone());
+        RelayActivityRegistration {
+            registry: Arc::clone(self),
+            key,
+            clock,
+        }
+    }
+
+    /// Refreshes the idle clock of the flow this segment belongs to, if a
+    /// relay for it is registered. Mirrors the stack's own activity rule:
+    /// any parseable TCP header for a known flow counts, no payload needed.
+    /// The store itself is throttled (see [`RelayIdle::touch_throttled`]);
+    /// the lookup still costs one lock and hash per segment.
+    fn touch_segment(&self, ip: &IpPacketView<'_>) {
+        let Some(seg) = parse_tcp(ip.payload) else {
+            return;
+        };
+        let key = (ip.src_ip, seg.src_port, ip.dst_ip, seg.dst_port);
+        let clock = self
+            .flows
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key)
+            .cloned();
+        if let Some(clock) = clock {
+            clock.touch_throttled();
+        }
+    }
+}
+
+/// Removes one [`RelayActivityRegistry`] entry when the owning relay ends.
+struct RelayActivityRegistration {
+    registry: Arc<RelayActivityRegistry>,
+    key: TcpFlowKey,
+    clock: RelayIdle,
+}
+
+impl Drop for RelayActivityRegistration {
+    fn drop(&mut self) {
+        let mut flows = self
+            .registry
+            .flows
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A re-used four-tuple may already have registered a newer clock;
+        // only remove the entry this guard owns.
+        if flows
+            .get(&self.key)
+            .is_some_and(|clock| Arc::ptr_eq(&clock.last_activity_ms, &self.clock.last_activity_ms))
+        {
+            flows.remove(&self.key);
         }
     }
 }
@@ -1772,7 +1992,9 @@ async fn send_tun_batch<D: TunDevice>(
     let mut offset = 0;
     while offset < packets.len() {
         let (sent, err) = device.send_batch(&packets[offset..]).await;
-        offset += sent;
+        // Saturating/capped so a contract-violating `(len, Some(err))` (or
+        // oversized `sent`) cannot underflow/overflow the accounting below.
+        offset = offset.saturating_add(sent).min(packets.len());
         let Some(err) = err else {
             break;
         };
@@ -1788,20 +2010,36 @@ async fn send_tun_batch<D: TunDevice>(
                 "transient TUN send error; dropping packet"
             );
         }
+        if err.kind() == io::ErrorKind::TimedOut {
+            // The device stayed unwritable for a whole TX budget, so the
+            // remainder of this flush would only re-wait per packet
+            // (128 packets x budget) before the engine loop could notice
+            // shutdown. Drop the remainder now, counted like the failed
+            // packet, and return to the loop top.
+            let remaining = packets.len().saturating_sub(offset).saturating_sub(1);
+            if remaining > 0 {
+                drops.tun_tx_full.add(remaining as u64);
+            }
+            break;
+        }
         offset += 1;
     }
     Ok(())
 }
 
+/// Sends one packet, returning `Ok(true)` when a `TimedOut` transient drop
+/// means the device is stalled and callers should stop draining further
+/// packets into it this round.
 async fn send_tun_packet<D: TunDevice>(
     device: &mut D,
     pkt: &[u8],
     drops: &DropCounters,
-) -> Result<(), EngineError> {
+) -> Result<bool, EngineError> {
     match device.send(pkt).await {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(false),
         Err(err) if is_fatal_tun_send_error(&err) => Err(EngineError::Device(err)),
         Err(err) => {
+            let timed_out = err.kind() == io::ErrorKind::TimedOut;
             drops.tun_tx_full.incr();
             if let Some(suppressed) = TUN_SEND_LOG.allow() {
                 warn!(
@@ -1811,7 +2049,7 @@ async fn send_tun_packet<D: TunDevice>(
                     "transient TUN send error; dropping packet"
                 );
             }
-            Ok(())
+            Ok(timed_out)
         }
     }
 }
@@ -2241,6 +2479,7 @@ fn spawn_tcp_relay(
     activity: Option<Arc<TunnelActivity>>,
     drops: Arc<DropCounters>,
     relay_idle: Option<Duration>,
+    relay_activity_registry: Option<Arc<RelayActivityRegistry>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let Ok(permit) = permits.try_acquire_owned() else {
@@ -2394,6 +2633,22 @@ fn spawn_tcp_relay(
         // Push-safe mode unbounds reads only; otherwise one clock covers both
         // directions. Writes keep a bounded deadline in both modes.
         let relay_activity = relay_idle.map(RelayIdle::new);
+        // Let the engine loop refresh this flow's clock for stack segments
+        // (pure ACKs, keepalive probes) that never become relay chunks. The
+        // guard unregisters when this task ends.
+        let relay_activity_registration =
+            match (relay_activity_registry.as_ref(), relay_activity.as_ref()) {
+                (Some(registry), Some(clock)) => Some(registry.register(
+                    (
+                        conn.src.ip(),
+                        conn.src.port(),
+                        conn.dst.ip(),
+                        conn.dst.port(),
+                    ),
+                    clock.clone(),
+                )),
+                _ => None,
+            };
         let write_idle = relay_write_idle(relay_idle, client_config.idle_timeout);
         let (tun_r, mut tun_w) = conn.stream.into_split();
         let (mut up_r, mut up_w) = tokio::io::split(upstream);
@@ -2510,6 +2765,10 @@ fn spawn_tcp_relay(
             } => TcpRelayExit::NetworkReset,
             _ = async { tokio::join!(c2s, s2c) } => TcpRelayExit::Complete,
         };
+        // Unregister before the bounded half-close so a segment arriving
+        // during shutdown cannot extend a relay that has already decided to
+        // end, and the entry is gone before the permit is released below.
+        drop(relay_activity_registration);
         finish_tcp_relay(permit, exit, &mut upstream_shutdown, &mut up_w).await;
     });
 }
@@ -3148,6 +3407,239 @@ mod tests {
         assert_eq!(expired, Err(()));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn relay_idle_clock_refreshes_on_stack_segment_activity_and_reaps_silent_flows() {
+        let registry = Arc::new(RelayActivityRegistry::new());
+        let src = IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1));
+        let dst = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+        // A payload-free ACK segment (the shape of a keepalive probe/ack):
+        // the stack consumes it without producing a relay chunk.
+        let keepalive = build_ip_tcp_packet_slices(
+            src,
+            54_000,
+            dst,
+            22,
+            999,
+            1_000,
+            0x10,
+            65_535,
+            &[],
+            &[],
+            &[],
+        )
+        .expect("test TCP packet");
+
+        let keepalive_clock = RelayIdle::new(Duration::from_millis(50));
+        let silent_clock = RelayIdle::new(Duration::from_millis(50));
+        let keepalive_registration =
+            registry.register((src, 54_000, dst, 22), keepalive_clock.clone());
+        let silent_registration = registry.register((src, 54_001, dst, 22), silent_clock.clone());
+
+        let keepalive_task_clock = keepalive_clock.clone();
+        let keepalive_task = tokio::spawn(async move {
+            relay_read(
+                Some(&keepalive_task_clock),
+                std::future::pending::<Option<u8>>(),
+            )
+            .await
+        });
+        let silent_task_clock = silent_clock.clone();
+        let silent_task = tokio::spawn(async move {
+            relay_read(
+                Some(&silent_task_clock),
+                std::future::pending::<Option<u8>>(),
+            )
+            .await
+        });
+
+        tokio::time::advance(Duration::from_millis(40)).await;
+        // Segment activity for the keepalive flow only.
+        registry.touch_segment(&parse_ip(&keepalive).expect("test IP packet"));
+        tokio::time::advance(Duration::from_millis(40)).await;
+
+        // 80 ms past origin: past the silent flow's deadline, but only
+        // 40 ms since the keepalive segment refreshed its clock.
+        let silent_expired = timeout(Duration::from_millis(20), silent_task)
+            .await
+            .expect("silent flow must still be reaped")
+            .expect("silent task");
+        assert_eq!(silent_expired, Err(()));
+        assert!(
+            !keepalive_task.is_finished(),
+            "segment activity must keep the flow alive past the original deadline"
+        );
+
+        // With no further segment, the refreshed flow expires too.
+        let keepalive_expired = timeout(Duration::from_millis(60), keepalive_task)
+            .await
+            .expect("flow must expire once segment activity stops")
+            .expect("keepalive task");
+        assert_eq!(keepalive_expired, Err(()));
+
+        drop(keepalive_registration);
+        drop(silent_registration);
+        assert!(
+            registry
+                .flows
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty(),
+            "relay guards must unregister their flows"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_segment_for_wrong_tuple_does_not_refresh_the_clock() {
+        let registry = Arc::new(RelayActivityRegistry::new());
+        let src = IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1));
+        let dst = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+        let clock = RelayIdle::new(Duration::from_millis(50));
+        let _registration = registry.register((src, 54_000, dst, 22), clock.clone());
+        // Same addresses, wrong source port: a different flow's segment.
+        let wrong = build_ip_tcp_packet_slices(
+            src,
+            54_001,
+            dst,
+            22,
+            999,
+            1_000,
+            0x10,
+            65_535,
+            &[],
+            &[],
+            &[],
+        )
+        .expect("test TCP packet");
+
+        let task_clock = clock.clone();
+        let task = tokio::spawn(async move {
+            relay_read(Some(&task_clock), std::future::pending::<Option<u8>>()).await
+        });
+
+        tokio::time::advance(Duration::from_millis(40)).await;
+        registry.touch_segment(&parse_ip(&wrong).expect("test IP packet"));
+        tokio::time::advance(Duration::from_millis(40)).await;
+
+        // 80 ms past origin with no segment for this flow: expired on time.
+        let expired = timeout(Duration::from_millis(20), task)
+            .await
+            .expect("flow must expire when only wrong-tuple segments arrive")
+            .expect("task");
+        assert_eq!(expired, Err(()));
+        assert_eq!(
+            clock.last_activity_ms.load(Ordering::Acquire),
+            0,
+            "a wrong-tuple segment must not touch the registered clock"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_reregistered_tuple_survives_the_old_guard_drop() {
+        let registry = Arc::new(RelayActivityRegistry::new());
+        let src = IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1));
+        let dst = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+        let key = (src, 54_000, dst, 22);
+        let segment = build_ip_tcp_packet_slices(
+            src,
+            54_000,
+            dst,
+            22,
+            999,
+            1_000,
+            0x10,
+            65_535,
+            &[],
+            &[],
+            &[],
+        )
+        .expect("test TCP packet");
+
+        let old_clock = RelayIdle::new(Duration::from_millis(50));
+        let new_clock = RelayIdle::new(Duration::from_millis(50));
+        let old_guard = registry.register(key, old_clock.clone());
+        let new_guard = registry.register(key, new_clock.clone());
+
+        // The superseded flow's guard drops first (same four-tuple reused);
+        // it must not evict the newer registration.
+        drop(old_guard);
+        {
+            let flows = registry
+                .flows
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert!(
+                flows.get(&key).is_some_and(|clock| Arc::ptr_eq(
+                    &clock.last_activity_ms,
+                    &new_clock.last_activity_ms
+                )),
+                "dropping the old guard removed the re-registered entry"
+            );
+        }
+
+        tokio::time::advance(Duration::from_millis(40)).await;
+        registry.touch_segment(&parse_ip(&segment).expect("test IP packet"));
+        assert_eq!(
+            new_clock.last_activity_ms.load(Ordering::Acquire),
+            40,
+            "segment activity must refresh the new registration"
+        );
+        assert_eq!(
+            old_clock.last_activity_ms.load(Ordering::Acquire),
+            0,
+            "segment activity must not refresh the replaced clock"
+        );
+
+        drop(new_guard);
+        assert!(
+            registry
+                .flows
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty(),
+            "the last guard for the tuple must unregister it"
+        );
+    }
+
+    #[tokio::test]
+    async fn aborting_the_task_that_owns_a_registration_unregisters_its_flow() {
+        let registry = Arc::new(RelayActivityRegistry::new());
+        let key = (
+            IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)),
+            54_000,
+            IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+            22,
+        );
+        let (registered_tx, registered_rx) = tokio::sync::oneshot::channel::<()>();
+        let task_registry = Arc::clone(&registry);
+        let task = tokio::spawn(async move {
+            let _guard = task_registry.register(key, RelayIdle::new(Duration::from_secs(60)));
+            let _ = registered_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        registered_rx.await.expect("task registers its flow");
+        assert_eq!(
+            registry
+                .flows
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len(),
+            1,
+            "the spawned task must hold the registration"
+        );
+
+        task.abort();
+        let err = task.await.expect_err("aborted task must not complete");
+        assert!(err.is_cancelled(), "abort must cancel the owning task");
+        assert!(
+            registry
+                .flows
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty(),
+            "aborting the owner must drop its guard and unregister the flow"
+        );
+    }
+
     #[tokio::test]
     async fn relay_idle_none_never_times_out_an_idle_flow() {
         // An idle wait longer than the classic 300 s relay cap still completes.
@@ -3164,6 +3656,139 @@ mod tests {
         })
         .await;
         assert_eq!(capped, Err(()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_idle_touch_never_regresses_a_newer_timestamp() {
+        // Simulate a newer timestamp already published by another writer:
+        // a preempted older writer must not regress it (fetch_max).
+        let clock = RelayIdle::new(Duration::from_millis(50));
+        clock.last_activity_ms.store(1_000, Ordering::Release);
+        tokio::time::advance(Duration::from_millis(5)).await;
+        clock.touch();
+        assert_eq!(
+            clock.last_activity_ms.load(Ordering::Acquire),
+            1_000,
+            "touch must be monotonic (fetch_max), not a plain store"
+        );
+
+        // The throttled path shares the same fetch_max update; with a
+        // sub-16ms idle throttling is disabled so the update always runs.
+        let small = RelayIdle::new(Duration::from_millis(8));
+        small.last_activity_ms.store(1_000, Ordering::Release);
+        small.touch_throttled();
+        assert_eq!(
+            small.last_activity_ms.load(Ordering::Acquire),
+            1_000,
+            "touch_throttled must be monotonic (fetch_max), not a plain store"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_idle_touch_throttled_stores_every_touch_for_sub_16ms_idle() {
+        let clock = RelayIdle::new(Duration::from_millis(4));
+        let task_clock = clock.clone();
+        let task = tokio::spawn(async move {
+            relay_read(Some(&task_clock), std::future::pending::<Option<u8>>()).await
+        });
+
+        // Segments every 3 ms keep refreshing the 4 ms idle clock, so the
+        // flow survives well past its initial deadline; with no further
+        // segment it expires.
+        for step in 1..=3u64 {
+            tokio::time::advance(Duration::from_millis(3)).await;
+            clock.touch_throttled();
+            assert_eq!(
+                clock.last_activity_ms.load(Ordering::Acquire),
+                step * 3,
+                "sub-16ms idle must store on every touch"
+            );
+            assert!(
+                !task.is_finished(),
+                "segment activity inside the idle budget must keep the flow alive"
+            );
+        }
+
+        let expired = timeout(Duration::from_millis(60), task)
+            .await
+            .expect("task must expire once segment activity stops")
+            .expect("relay task");
+        assert_eq!(expired, Err(()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_idle_absurd_idle_does_not_overflow_the_deadline() {
+        let clock = RelayIdle::new(Duration::MAX);
+        // Direct overflow probe: saturating target computation must not panic.
+        let _ = clock.deadline_at_ms(u64::MAX);
+        let task_clock = clock.clone();
+        let task = tokio::spawn(async move {
+            relay_read(Some(&task_clock), std::future::pending::<Option<u8>>()).await
+        });
+        tokio::time::advance(Duration::from_millis(10)).await;
+        assert!(
+            !task.is_finished(),
+            "an absurd idle must park far in the future, not panic or expire"
+        );
+    }
+
+    /// Fake TUN whose `send_batch` reports a scripted `(sent, TimedOut)`.
+    struct ScriptedBatchTun {
+        sent: usize,
+    }
+
+    impl TunDevice for ScriptedBatchTun {
+        fn mtu(&self) -> usize {
+            1500
+        }
+
+        async fn recv(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::UnexpectedEof, "scripted tun"))
+        }
+
+        async fn send(&mut self, _packet: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+
+        async fn send_batch(&mut self, packets: &[Vec<u8>]) -> (usize, Option<io::Error>) {
+            (
+                self.sent.min(packets.len()),
+                Some(io::Error::new(io::ErrorKind::TimedOut, "stalled")),
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn send_tun_batch_timed_out_counts_failed_packet_plus_remainder() {
+        let packets = vec![vec![0u8; 1]; 4];
+        let drops = DropCounters::default();
+        let mut device = ScriptedBatchTun { sent: 1 };
+        send_tun_batch(&mut device, &packets, &drops)
+            .await
+            .expect("transient TimedOut is not fatal");
+        assert_eq!(
+            drops.snapshot().tun_tx_full,
+            3,
+            "one sent, then the failed packet plus the two-packet remainder"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_tun_batch_contract_violating_sent_len_with_error_does_not_underflow() {
+        // `(len, Some(TimedOut))` violates the send_batch contract (the
+        // failed packet is packets[len], which does not exist); accounting
+        // must saturate instead of underflowing `len - offset - 1`.
+        let packets = vec![vec![0u8; 1]; 2];
+        let drops = DropCounters::default();
+        let mut device = ScriptedBatchTun { sent: usize::MAX };
+        send_tun_batch(&mut device, &packets, &drops)
+            .await
+            .expect("transient TimedOut is not fatal");
+        assert_eq!(
+            drops.snapshot().tun_tx_full,
+            1,
+            "only the (phantom) failed packet is counted, remainder saturates to 0"
+        );
     }
 
     #[test]

@@ -1,15 +1,19 @@
 //! Async [`TunDevice`] over the descriptor that `VpnService` detached.
 
 use std::io;
+use std::time::Duration;
 
 use beam_sys::LinuxTun;
-use beam_tun::TunDevice;
+use beam_tun::{TUN_TX_WRITABLE_TIMEOUT, TunDevice};
 use tokio::io::unix::AsyncFd;
 
 /// Tokio adapter around [`LinuxTun`] for a started `VpnService` tunnel.
 pub struct AndroidTun {
     inner: AsyncFd<LinuxTun>,
     mtu: usize,
+    /// Total writability wait budget for one packet (or one batch flush).
+    /// Tests widen it so scheduling jitter cannot race the 50 ms default.
+    tx_writable_timeout: Duration,
 }
 
 impl AndroidTun {
@@ -21,7 +25,11 @@ impl AndroidTun {
         // the registration cannot outlive the descriptor it refers to.
         #[allow(deprecated)]
         let inner = AsyncFd::new(tun)?;
-        Ok(Self { inner, mtu })
+        Ok(Self {
+            inner,
+            mtu,
+            tx_writable_timeout: TUN_TX_WRITABLE_TIMEOUT,
+        })
     }
 
     /// Returns the interface name that `VpnService.Builder` created.
@@ -29,17 +37,56 @@ impl AndroidTun {
         self.inner.get_ref().name()
     }
 
-    /// Writes one packet, awaiting writability only when the descriptor reports
-    /// `WouldBlock`. A burst therefore costs no readiness registration per
-    /// packet; only a full queue parks the task.
+    /// Writes one packet against a fresh [`TUN_TX_WRITABLE_TIMEOUT`] budget.
     async fn write_packet_wait(&self, packet: &[u8]) -> io::Result<()> {
+        let deadline = tokio::time::Instant::now() + self.tx_writable_timeout;
+        self.write_packet_until(packet, deadline).await
+    }
+
+    /// Writes one packet, awaiting writability only when the descriptor reports
+    /// `WouldBlock`, until `deadline` elapses. A burst therefore costs no
+    /// readiness registration per packet; only a full queue parks the task,
+    /// and only until the shared deadline. `send_batch` passes one deadline
+    /// for the whole flush so a stalled batch costs ~one budget, not one
+    /// budget per packet.
+    async fn write_packet_until(
+        &self,
+        packet: &[u8],
+        write_deadline: tokio::time::Instant,
+    ) -> io::Result<()> {
         // Bounded `Interrupted` retries: a signal flood must surface an
         // error instead of spinning on this packet forever.
         const MAX_INTERRUPTED_WRITES: u32 = 16;
         let mut interrupted = 0u32;
+        let mut attempted = false;
         loop {
+            // `timeout_at` alone is a soft deadline: Tokio polls the inner
+            // future before the delay, and the `Interrupted` retry below
+            // breaks back to a direct write with stale readiness. Check the
+            // deadline explicitly before every retry and at the top of the
+            // wait loop. The descriptor is non-blocking, so the first direct
+            // write is one syscall that lands instantly or fails
+            // `WouldBlock` without parking: attempt it even when the
+            // deadline has already passed (a stale shared batch deadline),
+            // and let the deadline govern any wait beyond that attempt.
+            if attempted && tokio::time::Instant::now() >= write_deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "TUN device not writable before the TX deadline",
+                ));
+            }
+            attempted = true;
             match self.inner.get_ref().write_packet(packet) {
-                Ok(_) => return Ok(()),
+                Ok(n) if n == packet.len() => return Ok(()),
+                // Short write: the packet was not fully queued, so it must
+                // surface as an unsent packet (batch index not advanced),
+                // never as a truncated packet counted as sent.
+                Ok(n) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        format!("short TUN write: {n} of {} bytes", packet.len()),
+                    ));
+                }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {
                     interrupted += 1;
                     if interrupted > MAX_INTERRUPTED_WRITES {
@@ -51,23 +98,46 @@ impl AndroidTun {
                 Err(err) => return Err(err),
             }
             loop {
-                let mut guard = self.inner.writable().await?;
+                if tokio::time::Instant::now() >= write_deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "TUN device not writable before the TX deadline",
+                    ));
+                }
+                let mut guard =
+                    match tokio::time::timeout_at(write_deadline, self.inner.writable()).await {
+                        Ok(Ok(guard)) => guard,
+                        Ok(Err(err)) => return Err(err),
+                        Err(_) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "TUN device not writable before the TX deadline",
+                            ));
+                        }
+                    };
                 match guard.try_io(|inner| inner.get_ref().write_packet(packet)) {
-                    Ok(Ok(_)) => return Ok(()),
-                    Ok(Err(err))
-                        if err.kind() == io::ErrorKind::Interrupted
-                            || err.kind() == io::ErrorKind::WouldBlock =>
-                    {
-                        if err.kind() == io::ErrorKind::Interrupted {
-                            interrupted += 1;
-                            if interrupted > MAX_INTERRUPTED_WRITES {
-                                return Err(err);
-                            }
+                    Ok(Ok(n)) if n == packet.len() => return Ok(()),
+                    Ok(Ok(n)) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            format!("short TUN write: {n} of {} bytes", packet.len()),
+                        ));
+                    }
+                    // `try_io` maps a `WouldBlock` from the closure to
+                    // `Err(TryIoError)` (and clears readiness), so an
+                    // `Ok(Err(WouldBlock))` here is unreachable in practice;
+                    // keep it as a defensive break back to the direct write,
+                    // whose loop-top deadline check bounds the retry.
+                    Ok(Err(err)) if err.kind() == io::ErrorKind::WouldBlock => break,
+                    Ok(Err(err)) if err.kind() == io::ErrorKind::Interrupted => {
+                        interrupted += 1;
+                        if interrupted > MAX_INTERRUPTED_WRITES {
+                            return Err(err);
                         }
                         break;
                     }
                     Ok(Err(err)) => return Err(err),
-                    Err(_would_block) => continue,
+                    Err(_try_io) => continue,
                 }
             }
         }
@@ -118,8 +188,14 @@ impl TunDevice for AndroidTun {
     }
 
     async fn send_batch(&mut self, packets: &[Vec<u8>]) -> (usize, Option<io::Error>) {
+        // One shared deadline for the whole flush: a stalled device costs
+        // ~one budget total. Each packet still makes its first instant
+        // direct attempt even past the deadline (see `write_packet_until`);
+        // a `WouldBlock` there surfaces `TimedOut` immediately with no
+        // extra wait, and the caller drops/counts the remainder.
+        let deadline = tokio::time::Instant::now() + self.tx_writable_timeout;
         for (index, packet) in packets.iter().enumerate() {
-            if let Err(err) = self.write_packet_wait(packet).await {
+            if let Err(err) = self.write_packet_until(packet, deadline).await {
                 return (index, Some(err));
             }
         }
@@ -202,6 +278,38 @@ mod tests {
         );
     }
 
+    /// Fills the TUN send queue until the descriptor itself refuses with
+    /// `WouldBlock` and returns how many filler packets were queued. Any
+    /// other outcome (the 4096 cap, or a different error) means the queue
+    /// was never demonstrably full and a writability wait would not be
+    /// exercised.
+    fn fill_until_would_block(tun: &AndroidTun) -> usize {
+        let filler = [0_u8; 4096];
+        let mut queued: usize = 0;
+        let hit_would_block = loop {
+            match tun.inner.get_ref().write_packet(&filler) {
+                Ok(_) => {
+                    queued += 1;
+                    if queued >= 4096 {
+                        break false;
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break true,
+                Err(err) => panic!("filler write failed unexpectedly: {err}"),
+            }
+        };
+        assert!(
+            hit_would_block,
+            "filler never hit WouldBlock after {queued} packets; the queue \
+             was not demonstrably full"
+        );
+        assert!(
+            queued > 0 && queued < 4096,
+            "queued {queued} filler packets, expected 1..4096"
+        );
+        queued
+    }
+
     /// Returns a payload larger than a default Unix-datagram send buffer, so the
     /// socket rejects it with `EMSGSIZE` instead of queueing it.
     fn oversized_packet() -> Vec<u8> {
@@ -236,37 +344,13 @@ mod tests {
     async fn send_batch_waits_for_writability_when_the_queue_is_full() {
         let (mut tun, peer) = datagram_tun();
         limit_send_buffer(&tun);
-        let filler = [0_u8; 4096];
-        let mut queued: usize = 0;
-        // Fill until the descriptor itself refuses with `WouldBlock`. Any
-        // other outcome (the 4096 cap, or a different error) means the queue
-        // was never demonstrably full and the writability wait below would
-        // not be exercised.
-        let hit_would_block = loop {
-            match tun.inner.get_ref().write_packet(&filler) {
-                Ok(_) => {
-                    queued += 1;
-                    if queued >= 4096 {
-                        break false;
-                    }
-                }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break true,
-                Err(err) => panic!("filler write failed unexpectedly: {err}"),
-            }
-        };
-        assert!(
-            hit_would_block,
-            "filler never hit WouldBlock after {queued} packets; the queue \
-             was not demonstrably full"
-        );
-        assert!(
-            queued > 0 && queued < 4096,
-            "queued {queued} filler packets, expected 1..4096"
-        );
+        let queued = fill_until_would_block(&tun);
 
         // The batch's first write hits a full queue, and this drain only frees
         // space afterwards, so the batch must park on writability rather than
-        // fail.
+        // fail. Widen the per-batch budget so the drain task's wakeup cannot
+        // race the 50 ms production deadline under load.
+        tun.tx_writable_timeout = Duration::from_secs(5);
         peer.set_nonblocking(true).expect("nonblocking peer");
         let peer = tokio::net::UnixDatagram::from_std(peer).expect("async peer");
         let packets = vec![b"burst-1".to_vec(), b"burst-2".to_vec()];
@@ -309,5 +393,88 @@ mod tests {
         let mut buf = [0_u8; 64];
         let n = peer.recv(&mut buf).expect("peer recv");
         assert_eq!(&buf[..n], b"delivered");
+    }
+
+    #[tokio::test]
+    async fn send_to_stalled_tun_times_out_instead_of_hanging() {
+        let (mut tun, _peer) = datagram_tun();
+        limit_send_buffer(&tun);
+        let _queued = fill_until_would_block(&tun);
+
+        // The peer never drains, so this send must surface the bounded-wait
+        // error promptly instead of parking on writability forever.
+        let start = std::time::Instant::now();
+        let err = tun
+            .send(b"stalled-packet")
+            .await
+            .expect_err("send to a stalled TUN must fail");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(40),
+            "stalled send gave up before the 50 ms budget: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "stalled send took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_batch_to_stalled_tun_times_out_within_one_shared_budget() {
+        let (mut tun, _peer) = datagram_tun();
+        limit_send_buffer(&tun);
+        let _queued = fill_until_would_block(&tun);
+
+        // The peer never drains. One shared batch deadline must bound the
+        // whole flush to ~50 ms, not 50 ms per packet (8 x 50 ms = 400 ms).
+        let packets: Vec<Vec<u8>> = (0..8).map(|_| b"stalled".to_vec()).collect();
+        let start = std::time::Instant::now();
+        let (sent, err) = tun.send_batch(&packets).await;
+        let err = err.expect("a stalled batch must fail");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        assert_eq!(sent, 0, "no packet fits a full queue");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(40),
+            "stalled batch gave up before the shared 50 ms budget: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "stalled batch took {elapsed:?}; expected ~one shared 50 ms \
+             budget, not one budget per packet"
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_deadline_still_attempts_one_instant_write() {
+        let expired = tokio::time::Instant::now() - Duration::from_secs(1);
+
+        // Instantly writable: the first attempt lands even though the
+        // (shared batch) deadline already passed, with no parking.
+        let (tun, peer) = datagram_tun();
+        tun.write_packet_until(b"past-deadline", expired)
+            .await
+            .expect("first instant write past the deadline must land");
+        let mut buf = [0_u8; 64];
+        let n = peer.recv(&mut buf).expect("peer recv");
+        assert_eq!(&buf[..n], b"past-deadline");
+
+        // Full queue: the first attempt fails WouldBlock and the expired
+        // deadline surfaces TimedOut immediately, without waiting.
+        let (tun, _peer) = datagram_tun();
+        limit_send_buffer(&tun);
+        let _queued = fill_until_would_block(&tun);
+        let start = std::time::Instant::now();
+        let err = tun
+            .write_packet_until(b"stalled", expired)
+            .await
+            .expect_err("a full queue past the deadline must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "expired-deadline write waited instead of failing fast: {:?}",
+            start.elapsed()
+        );
     }
 }

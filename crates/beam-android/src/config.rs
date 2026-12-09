@@ -55,8 +55,16 @@ pub struct AndroidEngineConfig {
     /// descriptor `tun0`. Kotlin does not send this field.
     pub tun_name: String,
     /// IPv4 address of the TUN interface, for display and route checks.
+    ///
+    /// Kotlin is the source of truth for the values: `VpnConfigBuilder`
+    /// hardcodes `TUN_IPV4`/`TUN_DNS_IPV4` inside `198.19.0.0/30`. This
+    /// crate only validates that both fields parse as IPv4 addresses (and,
+    /// in `dns_config`, that the DNS peer parses when DoH is enabled); it
+    /// deliberately does not re-impose the `/30` subnet or inequality
+    /// checks, so non-default TUN addressing (tests, future builders) is
+    /// not rejected here.
     pub tun_ipv4: String,
-    /// IPv4 address the engine answers DNS queries on.
+    /// IPv4 address the engine answers DNS queries on (see `tun_ipv4`).
     pub tun_dns_ipv4: String,
     /// DNS-over-HTTPS endpoint, or empty to run without the DNS interceptor.
     pub doh_url: String,
@@ -252,6 +260,12 @@ impl AndroidEngineConfig {
         dns.single_label_local = false;
         dns.cache_size = MOBILE_DNS_CACHE_SIZE;
         dns.ipv4_only = self.ipv4_only;
+        // `validate()` already rejects a malformed peer on the public path,
+        // but a bad value here must fail loudly instead of silently running
+        // the interceptor without a TUN DNS peer.
+        dns.tun_dns_peer = Some(self.tun_dns_ipv4.trim().parse::<Ipv4Addr>().map_err(|_| {
+            ConfigError::Invalid("tun_dns_ipv4 must be an IPv4 address".to_owned())
+        })?);
         dns.local_socket_protector = socket_protector;
         Ok(Some(dns))
     }
@@ -406,6 +420,47 @@ mod tests {
             !dns.single_label_local,
             "SERVFAIL would replace tunneling without a local resolver"
         );
+    }
+
+    #[test]
+    fn dns_config_sets_tun_dns_peer_from_tun_dns_ipv4() {
+        let cfg = mobile_config();
+        let dns = cfg
+            .dns_config(None)
+            .expect("dns config")
+            .expect("dns enabled");
+        assert_eq!(dns.tun_dns_peer, Some(Ipv4Addr::new(198, 19, 0, 2)));
+
+        // No interceptor without a DoH URL, so there is no peer either.
+        let absent = AndroidEngineConfig::default();
+        assert!(absent.dns_config(None).expect("dns config").is_none());
+
+        // A malformed peer with DoH enabled is a hard error, not a silently
+        // peer-less interceptor.
+        for bad_peer in ["not-an-ip", "::1", ""] {
+            let invalid = AndroidEngineConfig {
+                tun_dns_ipv4: bad_peer.to_owned(),
+                ..mobile_config()
+            };
+            match invalid.dns_config(None) {
+                Err(ConfigError::Invalid(message)) => {
+                    assert!(message.contains("tun_dns_ipv4"), "{message}");
+                }
+                Err(other) => panic!("unexpected error for {bad_peer:?}: {other:?}"),
+                Ok(_) => panic!("tun_dns_ipv4 {bad_peer:?} must be rejected"),
+            }
+        }
+
+        // Surrounding whitespace is tolerated, as in `validate()`.
+        let padded = AndroidEngineConfig {
+            tun_dns_ipv4: " 198.19.0.2 ".to_owned(),
+            ..mobile_config()
+        };
+        let dns = padded
+            .dns_config(None)
+            .expect("dns config")
+            .expect("dns enabled");
+        assert_eq!(dns.tun_dns_peer, Some(Ipv4Addr::new(198, 19, 0, 2)));
     }
 
     #[test]

@@ -5,6 +5,13 @@ use std::io;
 
 use tokio::sync::mpsc;
 
+/// Maximum total time one TUN packet write (or one `send_batch` flush) may
+/// park waiting for the device to become writable. A stalled device surfaces
+/// `TimedOut` on expiry so the caller drops the packet instead of parking
+/// the single-threaded `beam-tun` engine or shutdown forever. Shared by the
+/// Linux and Android adapters so both bound a flush identically.
+pub const TUN_TX_WRITABLE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// A Layer 3 IP packet interface (Linux `/dev/net/tun`, Windows `WinTun`,
 /// Android `VpnService` fd, or an in-memory test channel).
 pub trait TunDevice: Send + 'static {
