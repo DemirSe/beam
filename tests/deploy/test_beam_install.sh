@@ -1190,6 +1190,63 @@ check "sample identity via binary --check warning: fails" "$([ "$rc" != 0 ] && e
 check "sample identity via binary --check warning: nothing installed" \
   "$([ ! -e "$ROOT/etc/beam/config.toml" ] && echo 0 || echo 1)"
 
+# TOML \xHH escape, trailing-space/CR line continuation, and a 0644-staged
+# binary must all fail closed.
+setup_case sample_hex_escape
+ARTIFACT="$(make_artifact sample_hex_escape)"
+sed -E -e "s/^id = .*/id = \"$GENID\"/" \
+  -e 's/^private_key = .*/private_key = "\\x57lpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo"/' \
+  -e 's/^short_ids = .*/short_ids = ["deadbeef"]/' \
+  "$REPO/config.example.toml" >"$CASE/hex-esc.toml"
+chmod 0600 "$CASE/hex-esc.toml"
+BEAM_ARTIFACT="$ARTIFACT" BEAM_CONFIG="$CASE/hex-esc.toml" run_script install
+rc=$?
+check "sample private_key \\xHH escape: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "sample private_key \\xHH escape: nothing installed" \
+  "$([ ! -e "$ROOT/etc/beam/config.toml" ] && echo 0 || echo 1)"
+
+setup_case sample_cont_trailing_ws
+ARTIFACT="$(make_artifact sample_cont_trailing_ws)"
+sed -E -e "s/^id = .*/id = \"$GENID\"/" \
+  -e 's/^short_ids = .*/short_ids = ["deadbeef"]/' \
+  "$REPO/config.example.toml" |
+  awk '/^private_key = / && !done {
+    printf "private_key = \"\"\"WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpa\\  \r\n"
+    print "Wlo\"\"\""
+    done = 1
+    next
+  } { print }' >"$CASE/cont-ws.toml"
+chmod 0600 "$CASE/cont-ws.toml"
+BEAM_ARTIFACT="$ARTIFACT" BEAM_CONFIG="$CASE/cont-ws.toml" run_script install
+rc=$?
+check "sample private_key trailing-space/CR continuation: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "sample private_key trailing-space/CR continuation: nothing installed" \
+  "$([ ! -e "$ROOT/etc/beam/config.toml" ] && echo 0 || echo 1)"
+
+setup_case sample_binary_gate_0644
+write_bundle "$ART/v1"
+cat >"$ART/v1/beam" <<'EOF'
+#!/bin/sh
+case "${1:-}" in
+  --check) echo "sample identity values are unchanged" >&2; exit 0 ;;
+  --version) echo "beam 0.1.0-test" ;;
+esac
+exit 0
+EOF
+chmod 0644 "$ART/v1/beam"
+sign_bundle "$ART/v1"
+ARTIFACT="$(pack_bundle "$ART/v1" beam beam.service beam-install.sh config.example.toml \
+  liveness-check.py beam-liveness.service beam-liveness.timer SHA256SUMS)"
+sed -E -e "s/^id = .*/id = \"$GENID\"/" -e "s/^private_key = .*/private_key = \"$GENKEY\"/" \
+  -e 's/^short_ids = .*/short_ids = ["deadbeef"]/' \
+  "$REPO/config.example.toml" >"$CASE/binary-gate-0644.toml"
+chmod 0600 "$CASE/binary-gate-0644.toml"
+BEAM_ARTIFACT="$ARTIFACT" BEAM_CONFIG="$CASE/binary-gate-0644.toml" run_script install
+rc=$?
+check "sample identity via 0644-staged binary --check gate: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "sample identity via 0644-staged binary --check gate: nothing installed" \
+  "$([ ! -e "$ROOT/etc/beam/config.toml" ] && echo 0 || echo 1)"
+
 # Whole-file scan is fail-closed by design: a sample value in a comment
 # rejects the config even when every identity field holds a generated
 # value (documented in docs/DEPLOY.md).

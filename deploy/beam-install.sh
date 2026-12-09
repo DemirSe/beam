@@ -389,25 +389,30 @@ reject_sample_identity() { # path
   if sample_pattern_found Fi '0123456789abcdef' "$path"; then
     found=1
   fi
-  # TOML \uXXXX /\UXXXXXXXX escapes and backslash-newline continuations in a
-  # basic/multiline string can encode the sample values above without the
-  # literal text appearing; generated identities never use them here.
-  if sample_pattern_found E '\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8}' "$path"; then
+  # TOML \xHH /\uXXXX /\UXXXXXXXX escapes and backslash-newline continuations
+  # (including trailing spaces/tabs or CRLF) in a basic/multiline string can
+  # encode the sample values above without the literal text appearing;
+  # generated identities never use them here.
+  if sample_pattern_found E '\\x[0-9A-Fa-f]{2}|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8}' "$path"; then
     found=1
   fi
-  if sample_pattern_found E '\\$' "$path"; then
+  if sample_pattern_found E "\\\\[[:blank:]]*$(printf '\r')?$" "$path"; then
     found=1
   fi
   # Parsed-value gate: the staged binary's --check names the sample fields
-  # it decoded, however they were spelled in the file. Its exit status is
-  # ignored here (a config that fails --check for another reason is refused
-  # later by run_check); only its sample-identity warning counts.
-  if [ -n "${BIN:-}" ] && [ -x "$BIN" ]; then
-    check_out="$("$BIN" --check -c "$path" 2>&1)" || true
-    case "$check_out" in
-      *"sample identity values are unchanged"*) found=1 ;;
-    esac
+  # it decoded, however they were spelled in the file. Ensure the staged
+  # binary is executable so a 0644-staged copy cannot silently bypass this
+  # gate. Its exit status is ignored here (a config that fails --check for
+  # another reason is refused later by run_check); only its sample-identity
+  # warning counts.
+  [ -n "${BIN:-}" ] && [ -f "$BIN" ] || die "staged beam binary missing before sample-identity check"
+  if [ ! -x "$BIN" ]; then
+    chmod u+x "$BIN" || die "staged beam binary is not executable: $BIN"
   fi
+  check_out="$("$BIN" --check -c "$path" 2>&1)" || true
+  case "$check_out" in
+    *"sample identity values are unchanged"*) found=1 ;;
+  esac
   if [ "$found" = 0 ]; then
     return 0
   fi

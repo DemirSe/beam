@@ -427,9 +427,9 @@ platform-independent core shared with the Android `VpnService` backend.
   both the Linux and Android writers, `TUN_TX_WRITABLE_TIMEOUT`). On expiry
   the write returns `TimedOut` and the engine drops the packet as a
   transient TUN TX drop instead of parking indefinitely; a fatal device
-  error still stops the engine. The Windows writer has no writability
-  bound: it blocks in the device write instead, so this deadline does not
-  apply there.
+  error still stops the engine. The Windows WinTun writer has no 50 ms
+  writability wait: ring allocation fails fast on `ERROR_BUFFER_OVERFLOW` and
+  the engine counts and drops the packet as transient.
 - **Desktop TCP segment refresh:** the desktop (Linux client) config sets
   `tcp_relay_idle_timeout = Some(limits.idle_timeout_ms)`, and any TCP
   segment the stack queues for a flow (data, a pure ACK, or a keepalive
