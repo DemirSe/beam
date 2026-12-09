@@ -352,7 +352,17 @@ a TTL of 0 tells the stub not to cache.
   still buffered in the pipe ends at the 30 s shutdown deadline and reports a
   timeout, so a half-open sink is not recorded as a completed copy. That error
   also drops the opposite Vision direction: an upload that stalls at the
-  shutdown deadline truncates a download that was still working.
+  shutdown deadline truncates a download that was still working. The async
+  (non-splice) copy caps its final writer shutdown the same way, at
+  `min(idle_timeout, 30 s)`, so a half-open sink cannot hold an async relay
+  task for the full idle timeout after its source has finished; expiry there
+  is reported as a `relay shutdown` timeout. Both paths count that expiry
+  once per direction in the `relay_shutdown_timeout` counter: only
+  attempted shutdowns count (a direction dropped as a sibling before its
+  final shutdown does not), a writer that itself reports `TimedOut` counts
+  the same way, and a splice idle timeout while the source is still open
+  does not. The counter is info-line only and never raises the periodic
+  pressure warning.
 - The splice fallback is counted by cause. `splice_permit_exhausted` means the
   Vision splice task budget was reached, and it is the only splice field that
   raises the periodic `warn`. `splice_fd_error` means a descriptor could not be
@@ -412,6 +422,26 @@ platform-independent core shared with the Android `VpnService` backend.
   IPv4 fragments before routing, and rejects fragmented IPv6 packets. No
   throughput result is claimed for the
   64 KiB Linux chunk; a paired benchmark comparison is a follow-up.
+- **TUN TX write bound:** a write that parks waiting for the TUN device to
+  become writable is bounded by one deadline for the whole packet (50 ms in
+  both the Linux and Android writers, `TUN_TX_WRITABLE_TIMEOUT`). On expiry
+  the write returns `TimedOut` and the engine drops the packet as a
+  transient TUN TX drop instead of parking indefinitely; a fatal device
+  error still stops the engine. The Windows writer has no writability
+  bound: it blocks in the device write instead, so this deadline does not
+  apply there.
+- **Desktop TCP segment refresh:** the desktop (Linux client) config sets
+  `tcp_relay_idle_timeout = Some(limits.idle_timeout_ms)`, and any TCP
+  segment the stack queues for a flow (data, a pure ACK, or a keepalive
+  probe) touches that flow's shared `RelayIdle` clock when the stack queues
+  it, so a live but application-idle flow is not reaped while its local
+  peer keeps signalling liveness; a segment dropped on receive-queue
+  overflow never reaches the stack and does not count. The segment-driven
+  refresh is throttled to at most one store per `idle / 16` window, so the
+  stored time can lag real activity by less than that window. A peer that
+  stays silent still expires at the idle timeout. Android sets
+  `tcp_relay_idle_timeout = None`, so its relay reads stay uncapped and
+  are unaffected.
 - **Oversized UDP:** the TUN reassembles IPv4 fragments and forwards the
   completed datagram as one inner UDP datagram. A 1473-byte UDP payload, which
   the local kernel splits at MTU 1500, therefore arrives intact. The table
@@ -465,7 +495,10 @@ platform-independent core shared with the Android `VpnService` backend.
   (Android) profile shrinks the DoH/TCP keep-alive DNS pools to 2 idle
   connections with a 20 s idle TTL, while concurrent pooled queries stay
   capped at 4 on every profile. Android has no pre-VPN local DNS upstream
-  for the interceptor. Its profile sets `single_label_local = false`,
+  for the interceptor, and sets the derived TUN DNS peer from its TUN DNS
+  address (default `198.19.0.2`) whenever the interceptor is enabled, so
+  TCP/53 to that peer is served by the local interceptor on Android too
+  rather than proxied. Its profile sets `single_label_local = false`,
   so dotless names use the tunneled resolver. Other clients keep the local
   resolver default for dotless names. Note the LAN DNS trust
   boundary for `bypass.domains`: those names are resolved via the unauthenticated

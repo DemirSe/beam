@@ -37,7 +37,7 @@ policy or an admission bound, it is marked **policy**.
   under D8e is closed as well: a guard now releases sessions, sockets, and
   permits when the handler is cancelled or panics.
 - **Main structural risk:** a future edit updates one source of truth and misses
-  another. Vision Direct needs four booleans, three watch channels, and five
+  another. Vision Direct needs four booleans, two watch channels, and five
   buffers to agree; an XUDP session is table membership plus `closed` +
   `failed` + `stop` + permit ownership.
 - **Best decision:** one explicit lifecycle phase per long-lived object, owned
@@ -88,7 +88,7 @@ independent variables.
 |9|Vision TLS detector|implicit|`vision/state.rs`|`filter_budget`, `is_tls`, `is_tls12_or_above`, `enable_xtls`, `pending_server_hello`|
 |10|Vision writer|implicit|`vision/state.rs`|`first_block`, `padding_enabled`, `VisionWritePlan` flags|
 |11|Vision reader|**explicit**|`vision/state.rs`|`VisionReaderMode::{Framed,Ended,Direct}`|
-|12|Vision Direct handoff **P1**|implicit|`vision/stream.rs`|4 booleans + 3 watch channels + 5 buffers|
+|12|Vision Direct handoff **P1**|implicit|`vision/stream.rs`|4 booleans + 2 watch channels + 5 buffers|
 |13|Relay direction / activity **P1**|implicit|`relay/splice_copy.rs`|`Direction` flags + `RelayActivity`|
 |14|XUDP mux lifecycle **P1**|implicit|`xudp/server.rs`|`empty_since`, task handles, select arms|
 |15|XUDP session lifecycle **P1**|implicit|`xudp/session.rs`, `xudp/server.rs`|table membership + `closed`/`failed`/`stop` + permit + reply task|
@@ -269,7 +269,8 @@ sees one `warn` instead of a silent loss of burst tolerance.
 
 **States.** Unheld → per-IP checked then global+per-IP held → released at
 classification; separately unheld → authenticated permit held for the whole
-session. Cover has its own `IpLimiter` (32 global / 8 per source) held through
+session. Cover has its own `IpLimiter` (32 global; the per-source cap equals
+the global cap) held through
 the relay.
 
 - `preauth.try_acquire(peer.ip())`; rejection records `preauth_rejected`
@@ -575,16 +576,20 @@ combined watch were removed because the relay did not use them.
 **States per direction.** Open → Filling → Draining → ReadDone →
 ShutdownSent → Done, where `is_done() = read_done && in_pipe == 0 &&
 shutdown_sent` (`relay/splice_copy.rs`); `maybe_shutdown` sends
-`shutdown(SHUT_WR)` exactly once (`826-832`). `read_ready`, `batch_enabled`,
+`shutdown(SHUT_WR)` exactly once (`835-842`). `read_ready`, `batch_enabled`,
 `rate_at`, `rate_bytes` drive the poll mask and adaptive batching.
-`RelayActivity` is Running → Stopped; `stop_fd` wakes blocked pollers, and
-every poll of a shared clock is capped at 250 ms, so a wakeup that the bounded
-eventfd retries gave up on still ends a blocked worker within that bound
-(`440-560`). The cap costs four wakeups per second while a direction is
-blocked; a hosted benchmark comparison of this relay path is pending. A
+`RelayActivity` is Running → Stopped (`316-378`): `stop()` sets the stopped flag
+and calls `stop_notify.notify_waiters()`, waking every relay awaiting
+`wait_clock_stopped` (`641-646`), which the poll and batch-sleep `select!` arms
+await with no periodic cap. A blocked direction therefore wakes only on stop, on
+activity, or at its inactivity deadline; there is no periodic wakeup cost while
+blocked. A
 direction that ends at its shutdown deadline returns an error, so
 `try_join!` drops the sibling: an upload that stalls at the deadline
-truncates a download that was still working for that connection.
+truncates a download that was still working for that connection. The async
+(non-splice) copy caps its final writer shutdown at
+`min(idle_timeout, 30 s)`, so a half-open sink cannot hold it for the full
+idle timeout after the source has finished.
 
 **Why implicit.** Flags plus one derived predicate; the idle/shutdown timeout
 decision depends on `shutdown_started` and `direction.read_done` together.
@@ -597,10 +602,19 @@ The comment now states that, instead of describing only the success path.
 
 **Tests.** `one_way_relays_over_tcp_loopback`, `one_way_copies_and_half_closes`,
 `bidirectional_relay_keeps_a_one_way_transfer_alive`,
-`an_idle_relay_polls_within_the_stop_bound`,
-`a_failed_wakeup_still_bounds_a_blocked_relay`, `idle_timeout_returns_timed_out`,
+`stop_wakes_a_blocked_one_way_relay`, `idle_relay_does_not_wake_periodically`,
+`shared_activity_keeps_one_way_alive`, `idle_timeout_returns_timed_out`,
 `one_way_drains_after_a_slow_sink`,
-`a_stalled_sink_reports_the_shutdown_deadline`.
+`a_stalled_sink_reports_the_shutdown_deadline`,
+`relay_shutdown_timeout_caps_at_thirty_seconds`,
+`copy_direction_pending_shutdown_times_out_and_counts_once`,
+`copy_direction_broken_pipe_shutdown_is_tolerated`,
+`copy_direction_self_reported_timed_out_is_a_shutdown_timeout`,
+`copy_direction_other_shutdown_error_stays_io`,
+`copy_direction_pending_shutdown_bounds_without_metrics`,
+`chained_vision_phases_count_shutdown_timeout_once`,
+`splice_relay_shutdown_timeout_counts_with_metrics`,
+`splice_idle_timeout_does_not_count_relay_shutdown_timeout`.
 
 ### 14. XUDP mux lifecycle (P1)
 
@@ -1121,7 +1135,7 @@ D8 sub-items, all verified, with the status of each fix:
    [STRESS-FINDINGS.md](STRESS-FINDINGS.md).
 2. **State is duplicated across sources of truth.** XUDP session = table
    membership + `closed` + `failed` + `stop` + permit; Vision Direct = four
-   booleans + three watches + five buffers; admission = permit ownership. This
+   booleans + two watches + five buffers; admission = permit ownership. This
    duplication is the DX/AX cost: a reader must hold all of it in mind.
 3. **Results are explicit, phases are not.** `ConnectionOutcome`, `MuxError`,
    `UdpError`, `CloseReason`, `VisionReaderMode` name outcomes; the path to them

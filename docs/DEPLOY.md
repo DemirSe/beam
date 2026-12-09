@@ -48,8 +48,12 @@ its `.sha256` pin into one directory, or build one from a clean checkout with
      bash beam-install.sh install
    ```
 
-   `beam-install.sh` verifies both the outer archive SHA-256 and the inner
-   `SHA256SUMS` binary hash, validates the staged binary as the `beam` user
+   `beam-install.sh` verifies both the outer archive SHA-256 and every
+   staged member's inner `SHA256SUMS` pin (the binary, the unit, the
+   example config, and the liveness set, each pinned when present in the
+   bundle; a missing entry, a
+   duplicate or malformed manifest line, or a mismatch fails closed),
+   validates the staged binary as the `beam` user
    before replacing live files, creates `/etc/beam/config.toml` as
    `root:beam 0640`, runs `restorecon` when SELinux tools are present, enables
    and starts `beam.service` (and `beam-liveness.timer` when Python 3.11+ is
@@ -57,6 +61,21 @@ its `.sha256` pin into one directory, or build one from a clean checkout with
 
 4. Remove any temporary secret-bearing files (`config.toml`, `identity.txt`)
    from the staging directory once the service is running.
+
+The installer refuses a config that still contains the published sample
+identity from `config.example.toml` (the nil `user.id`, the sample
+`reality.private_key`, or the sample `reality.short_ids[0]`, in any of
+their equivalent spellings) unless `--allow-sample-identity` is passed with
+`install` or `update`. The scan is whole-file and fail-closed: a sample
+value appearing anywhere in the file — including in a comment — rejects
+the config, even when the identity fields themselves hold generated
+values. Generated identities are unaffected. Pass the flag only when you
+deliberately intend to install a config carrying the published sample
+values.
+
+Archives built before every staged member was pinned (only `beam` in
+`SHA256SUMS`) are now refused: the installer requires an entry for every
+staged member it installs.
 
 ## Update an existing host
 
