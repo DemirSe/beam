@@ -1,7 +1,7 @@
 # Hardening pass, 2026-11-11
 
 > **Historical record.** This audit documents the 2026-11-11 hardening pass.
-> I1 and I2 below were later diagnosed and fixed. See [ISSUES.md](ISSUES.md).
+> I1 and I2 below were later diagnosed and fixed in-tree.
 > Run IDs from retired experiment workflows no longer resolve. Retained as
 > evidence.
 
@@ -93,8 +93,8 @@ and pinned by four tests.
 
 ## Historical: a stall seen in the soak (later diagnosed)
 
-Later diagnosed as replay-cache capacity saturation at 65,536 handshakes; see
-`ISSUES.md` for the fix and proof.
+Later diagnosed as replay-cache capacity saturation at 65,536 handshakes and
+fixed in-tree (bounded deadline heap with expanded capacity).
 
 Soak runs that last long enough lose their transfer integrity after roughly seven
 thousand rounds, and the first explanation (a fixed connection or round count)
@@ -122,8 +122,8 @@ before and after the transition. That is the next step, not a conclusion.
 
 ## Historical: replay rejections after a client restart (later resolved)
 
-Later diagnosed as the same replay-cache saturation, not client ClientHello
-reuse; see `ISSUES.md`.
+Later diagnosed as the same replay-cache saturation (fixed in-tree), not client
+ClientHello reuse.
 
 The soak, which restarted the client every five minutes, logged
 `authenticated ClientHello replay` at each restart and lost transfers in the one

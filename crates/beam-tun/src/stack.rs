@@ -24,6 +24,9 @@ const RELAY_BUF_POOL_MAX: usize = 64;
 /// Upper capacity bound for buffers retained in [`RelayBufPool`], preventing an
 /// oversized caller buffer from pinning memory in the pool.
 const RELAY_BUF_MAX_RETAIN_CAP: usize = 64 * 1024;
+/// Lower capacity bound for buffers retained in [`RelayBufPool`]. A smaller
+/// buffer would only occupy a slot a large-buffer `take_at_least` needs.
+const RELAY_BUF_MIN_RETAIN_CAP: usize = 4096;
 
 /// Bounded, passive pool of relay read buffers shared by the TCP relay task and
 /// the stack's server-to-client drain path.
@@ -54,9 +57,22 @@ impl RelayBufPool {
         Some(free.swap_remove(idx))
     }
 
-    /// Returns `buf` to the pool unless it is empty, oversized, or the pool is full.
+    /// Takes a pooled buffer whose capacity is in `[min_cap, max_cap]`, leaving
+    /// oversized buffers pooled for large callers instead of pinning them as
+    /// small replacements (C-12). Returns `None` when no pooled buffer fits.
+    pub(crate) fn take_at_least_bounded(&self, min_cap: usize, max_cap: usize) -> Option<Vec<u8>> {
+        let mut free = self.free.lock().ok()?;
+        let idx = free
+            .iter()
+            .rposition(|b| b.capacity() >= min_cap && b.capacity() <= max_cap)?;
+        Some(free.swap_remove(idx))
+    }
+
+    /// Returns `buf` to the pool unless it is tiny, oversized, or the pool is
+    /// full. Tiny buffers are dropped so they cannot fill the slots that a
+    /// large-buffer lookup needs.
     pub fn put(&self, mut buf: Vec<u8>) {
-        if buf.capacity() == 0 || buf.capacity() > RELAY_BUF_MAX_RETAIN_CAP {
+        if !(RELAY_BUF_MIN_RETAIN_CAP..=RELAY_BUF_MAX_RETAIN_CAP).contains(&buf.capacity()) {
             return;
         }
         let Ok(mut free) = self.free.lock() else {
@@ -85,7 +101,7 @@ mod pool_tests {
         assert_eq!(pool.len(), 0);
         assert!(pool.take().is_none());
 
-        for size in 1..=(RELAY_BUF_POOL_MAX + 4) {
+        for size in RELAY_BUF_MIN_RETAIN_CAP..(RELAY_BUF_MIN_RETAIN_CAP + RELAY_BUF_POOL_MAX + 4) {
             pool.put(vec![0u8; size]);
         }
         assert_eq!(pool.len(), RELAY_BUF_POOL_MAX, "pool must stay bounded");
@@ -112,29 +128,30 @@ mod pool_tests {
         );
         let (_reader, writer) = stream.into_split();
 
-        let small = Vec::with_capacity(64);
+        let small = Vec::with_capacity(RELAY_BUF_MIN_RETAIN_CAP);
         writer.return_buf(small);
         assert_eq!(pool.len(), 1);
 
         // Requesting a larger buffer keeps the undersized one in the pool.
-        let large = writer.take_buf(4096);
-        assert!(large.capacity() >= 4096);
+        let large = writer.take_buf(RELAY_BUF_MAX_RETAIN_CAP);
+        assert!(large.capacity() >= RELAY_BUF_MAX_RETAIN_CAP);
         assert_eq!(pool.len(), 1);
 
         // Returning the large buffer then a small buffer must still let
-        // `take_buf(4096)` find the large buffer (no LIFO head-of-line poisoning).
+        // `take_buf` find the large buffer (no LIFO head-of-line poisoning).
         let large_ptr = large.as_ptr();
         writer.return_buf(large);
-        writer.return_buf(Vec::with_capacity(64));
+        writer.return_buf(Vec::with_capacity(RELAY_BUF_MIN_RETAIN_CAP));
         assert_eq!(pool.len(), 3);
 
-        let reused = writer.take_buf(4096);
+        let reused = writer.take_buf(RELAY_BUF_MAX_RETAIN_CAP);
         assert_eq!(reused.as_ptr(), large_ptr);
         assert!(reused.is_empty());
 
-        // Oversized and zero-capacity buffers must not be retained.
+        // Zero-capacity, tiny, and oversized buffers must not be retained.
         let before = pool.len();
         writer.return_buf(Vec::new());
+        writer.return_buf(Vec::with_capacity(RELAY_BUF_MIN_RETAIN_CAP - 1));
         writer.return_buf(Vec::with_capacity(RELAY_BUF_MAX_RETAIN_CAP + 1));
         assert_eq!(pool.len(), before);
     }

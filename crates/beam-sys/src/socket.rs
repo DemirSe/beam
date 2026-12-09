@@ -179,6 +179,42 @@ pub fn set_udp_recv_buffer(fd: RawFd, bytes: usize) -> io::Result<()> {
     setsockopt_int(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, size)
 }
 
+/// Sets the send buffer for a socket.
+///
+/// The kernel may clamp the request to `net.core.wmem_max` and doubles the
+/// stored value. The caller should treat a success as a best-effort tuning
+/// hint, not as a guaranteed buffer size.
+pub fn set_udp_send_buffer(fd: RawFd, bytes: usize) -> io::Result<()> {
+    let size = libc::c_int::try_from(bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "UDP send buffer size does not fit in c_int",
+        )
+    })?;
+    if size <= 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "UDP send buffer size must be positive",
+        ));
+    }
+    setsockopt_int(fd, libc::SOL_SOCKET, libc::SO_SNDBUF, size)
+}
+
+/// Returns the current `SO_SNDBUF` value for `fd`.
+///
+/// The kernel reports twice the value passed to [`set_udp_send_buffer`],
+/// clamped to its minimum and maximum, so a small effective value proves
+/// the cap was applied.
+pub fn get_udp_send_buffer(fd: RawFd) -> io::Result<usize> {
+    let value = getsockopt_int(fd, libc::SOL_SOCKET, libc::SO_SNDBUF)?;
+    usize::try_from(value).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "kernel returned a negative send buffer size",
+        )
+    })
+}
+
 fn duration_millis(value: Duration, name: &str) -> io::Result<libc::c_int> {
     let millis = value.as_millis();
     if millis == 0 {

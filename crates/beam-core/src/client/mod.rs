@@ -6,6 +6,7 @@
 //! - [`XudpClient`]: multiplexed UDP sessions over VLESS `Command::Mux`.
 
 pub mod link;
+pub mod pool;
 pub mod xudp;
 
 use std::fmt;
@@ -34,6 +35,7 @@ use crate::vision::VisionStream;
 use crate::vless::{Addons, Command, RequestHeader, ResponseHeader, VLESS_VERSION, VlessError};
 
 pub use link::{ClientLinkError, ParsedClientLink, parse_client_link};
+pub use pool::{RealityPool, WarmGuard, connect_tcp_vision_pooled};
 pub use xudp::{XudpClient, XudpClientConfig, XudpClientError, XudpReply, XudpSession};
 
 /// Binds a socket descriptor to the VPN transport before it connects.
@@ -50,14 +52,14 @@ pub type SocketProtector =
     Arc<dyn Fn(std::os::windows::io::RawSocket) -> io::Result<()> + Send + Sync>;
 
 /// Returns the platform handle of `socket` for the protector and the socket
-/// tuning calls in [`dial_vless`].
+/// tuning calls in [`dial_reality_tls`].
 #[cfg(unix)]
 fn raw_socket<S: AsRawFd>(socket: &S) -> RawFd {
     socket.as_raw_fd()
 }
 
 /// Returns the platform handle of `socket` for the protector and the socket
-/// tuning calls in [`dial_vless`].
+/// tuning calls in [`dial_reality_tls`].
 #[cfg(windows)]
 fn raw_socket<S: AsRawSocket>(socket: &S) -> RawSocket {
     socket.as_raw_socket()
@@ -65,7 +67,11 @@ fn raw_socket<S: AsRawSocket>(socket: &S) -> RawSocket {
 
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
-#[cfg(target_os = "android")]
+/// Upstream TCP maximum segment size on Android, clamped before connect so
+/// carrier/mobile PMTU blackholes do not stall the tunnel (matches server
+/// `TARGET_MSS`). Desktop Linux keeps kernel PMTU discovery to avoid a
+/// permanent ~4% packet-count tax on standard 1500-MTU links.
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
 const UPSTREAM_TCP_MSS: u16 = 1400;
 const DEFAULT_KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
 const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
@@ -198,20 +204,50 @@ pub async fn dial_tcp(
     config: &BeamClientConfig,
     destination: NetLocation,
 ) -> Result<BeamTcpStream, ClientError> {
-    let vless = dial_vless(config, Command::Tcp, Addons::vision(), Some(destination)).await?;
+    dial_tcp_at(
+        config,
+        destination,
+        Instant::now() + config.handshake_timeout,
+    )
+    .await
+}
+
+/// Like [`dial_tcp`] but under a caller-supplied shared deadline, so a pooled
+/// fallback cannot reset the timeout budget and each stage reports its own
+/// timeout instead of an outer wrapper mislabeling it as TCP connect.
+pub(crate) async fn dial_tcp_at(
+    config: &BeamClientConfig,
+    destination: NetLocation,
+    deadline: Instant,
+) -> Result<BeamTcpStream, ClientError> {
+    let vless = dial_vless_at(
+        config,
+        Command::Tcp,
+        Addons::vision(),
+        Some(destination),
+        deadline,
+    )
+    .await?;
     let rng = SmallRng::seed_from_u64(vision_seed());
     Ok(VisionStream::new(vless, config.user_id, Vec::new(), rng))
 }
 
-/// Connects to the `beam` server, completes the REALITY TLS 1.3 handshake, and
-/// sends a VLESS request header.
-pub(crate) async fn dial_vless(
+/// Performs TCP connect, socket tuning, and the REALITY TLS 1.3 handshake.
+///
+/// This is the pre-warm half of [`dial_vless`]: TCP connect (with
+/// `TCP_NODELAY`, Android `UPSTREAM_TCP_MSS`, keepalive, `TCP_USER_TIMEOUT`,
+/// and `socket_protector`) plus the REALITY TLS 1.3 handshake with the cover
+/// SNI unchanged. The returned [`TlsStream`] has sent no VLESS bytes yet, so
+/// it can be parked in a [`pool::RealityPool`] and finished later with
+/// [`open_vless_on_tls`].
+pub async fn dial_reality_tls(config: &BeamClientConfig) -> Result<TlsStream, ClientError> {
+    dial_reality_tls_at(config, Instant::now() + config.handshake_timeout).await
+}
+
+async fn dial_reality_tls_at(
     config: &BeamClientConfig,
-    command: Command,
-    addons: Addons<'_>,
-    destination: Option<NetLocation>,
-) -> Result<VlessClientStream<TlsStream>, ClientError> {
-    let deadline = Instant::now() + config.handshake_timeout;
+    deadline: Instant,
+) -> Result<TlsStream, ClientError> {
     let server_addr = config.resolved_server_addr();
 
     let tcp_socket = match server_addr {
@@ -222,7 +258,7 @@ pub(crate) async fn dial_vless(
         stage: STAGE_TCP_CONNECT,
         source: err,
     })?;
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
     if let Err(err) = beam_sys::set_tcp_maxseg(raw_socket(&tcp_socket), UPSTREAM_TCP_MSS) {
         tracing::debug!(error = %err, mss = UPSTREAM_TCP_MSS, "failed to set upstream TCP_MAXSEG");
     }
@@ -270,12 +306,47 @@ pub(crate) async fn dial_vless(
     }
 
     let client_conn = build_client_connection(&config.reality)?;
-    let mut tls = timeout_at(deadline, TlsStream::connect(socket, client_conn))
+    let tls = timeout_at(deadline, TlsStream::connect(socket, client_conn))
         .await
         .map_err(|_| ClientError::Timeout {
             stage: STAGE_REALITY_HANDSHAKE,
         })??;
+    Ok(tls)
+}
 
+/// Encodes, writes, and flushes the VLESS request header on an
+/// already-established [`TlsStream`].
+///
+/// This is the use half of [`dial_vless`]: it finishes a stream produced by
+/// [`dial_reality_tls`] (fresh or pooled) under `config.handshake_timeout`. A
+/// pooled stream the server already closed fails here, so the caller can
+/// transparently fall back to a fresh dial.
+pub async fn open_vless_on_tls(
+    tls: TlsStream,
+    config: &BeamClientConfig,
+    command: Command,
+    addons: Addons<'_>,
+    destination: Option<NetLocation>,
+) -> Result<VlessClientStream<TlsStream>, ClientError> {
+    open_vless_on_tls_at(
+        tls,
+        config,
+        command,
+        addons,
+        destination,
+        Instant::now() + config.handshake_timeout,
+    )
+    .await
+}
+
+async fn open_vless_on_tls_at(
+    mut tls: TlsStream,
+    config: &BeamClientConfig,
+    command: Command,
+    addons: Addons<'_>,
+    destination: Option<NetLocation>,
+    deadline: Instant,
+) -> Result<VlessClientStream<TlsStream>, ClientError> {
     let header = RequestHeader {
         version: VLESS_VERSION,
         user_id: config.user_id,
@@ -306,6 +377,32 @@ pub(crate) async fn dial_vless(
         })?;
 
     Ok(VlessClientStream::new(tls))
+}
+
+/// Connects to the `beam` server, completes the REALITY TLS 1.3 handshake, and
+/// sends a VLESS request header.
+pub(crate) async fn dial_vless(
+    config: &BeamClientConfig,
+    command: Command,
+    addons: Addons<'_>,
+    destination: Option<NetLocation>,
+) -> Result<VlessClientStream<TlsStream>, ClientError> {
+    // One shared deadline covers both halves, preserving the combined dial's
+    // timeout behavior exactly.
+    let deadline = Instant::now() + config.handshake_timeout;
+    dial_vless_at(config, command, addons, destination, deadline).await
+}
+
+/// Like [`dial_vless`] but under a caller-supplied shared deadline.
+pub(crate) async fn dial_vless_at(
+    config: &BeamClientConfig,
+    command: Command,
+    addons: Addons<'_>,
+    destination: Option<NetLocation>,
+    deadline: Instant,
+) -> Result<VlessClientStream<TlsStream>, ClientError> {
+    let tls = dial_reality_tls_at(config, deadline).await?;
+    open_vless_on_tls_at(tls, config, command, addons, destination, deadline).await
 }
 
 /// Strips the VLESS response header (`version(1)=0 | addons_len(1) | addons`)
@@ -461,7 +558,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VlessClientStream<S> {
 /// Returns a fresh Vision padding RNG seed from the system CSPRNG, so the
 /// padding of one connection does not predict the next. A failed RNG read
 /// falls back to the system clock and counter instead of panicking.
-fn vision_seed() -> u64 {
+pub(crate) fn vision_seed() -> u64 {
     static RNG: std::sync::OnceLock<&'static dyn rustls::crypto::SecureRandom> =
         std::sync::OnceLock::new();
     let rng = *RNG.get_or_init(|| rustls::crypto::aws_lc_rs::default_provider().secure_random);
@@ -480,10 +577,14 @@ fn vision_seed() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    use super::UPSTREAM_TCP_MSS;
     use super::{
         Addons, BeamClientConfig, Command, DEFAULT_KEEPALIVE_COUNT, DEFAULT_KEEPALIVE_IDLE,
         DEFAULT_KEEPALIVE_INTERVAL, dial_vless, vision_seed,
     };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    use crate::tls::server::TARGET_MSS;
     use std::io;
     use std::net::{Ipv4Addr, SocketAddr};
     #[cfg(unix)]
@@ -606,6 +707,53 @@ mod tests {
         assert!(
             rendered.contains("socket_protector: Some(\"<socket_protector>\")"),
             "{rendered}"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn upstream_mss_matches_the_server_target() {
+        // The dial path clamps this pre-connect; keep it at the server TARGET_MSS.
+        assert_eq!(UPSTREAM_TCP_MSS, TARGET_MSS);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn upstream_mss_clamp_is_observed_after_connect() {
+        // Exercise the real dial path (`dial_vless` -> `dial_reality_tls_at`),
+        // whose pre-connect clamp is gated on for Linux test builds (see
+        // `UPSTREAM_TCP_MSS` / the clamp in `dial_reality_tls_at`), so
+        // deleting that production clamp fails this test. The listener's
+        // accepted socket reports the MSS negotiated from the client's SYN:
+        // the `TARGET_MSS` clamp, or `TARGET_MSS - 12` when the kernel
+        // reserves 12 bytes for the timestamp SYN option (the ~1388 in
+        // COMPATIBILITY.md). An unclamped loopback socket negotiates a far
+        // larger MSS, so neither accepted value is a no-op pass.
+        let listener = loopback_listener().await;
+        let server_addr = listener.local_addr().expect("listener address");
+        let observed_mss = Arc::new(Mutex::new(None::<u16>));
+        let accept_mss = Arc::clone(&observed_mss);
+        let accept_task = tokio::spawn(async move {
+            if let Ok(Ok((socket, _))) = timeout(Duration::from_secs(2), listener.accept()).await
+                && let Ok(mss) = beam_sys::get_tcp_maxseg(socket.as_raw_fd())
+            {
+                *accept_mss.lock().expect("observed MSS lock") = Some(mss);
+            }
+            // Dropping the accepted socket closes it, so the REALITY
+            // handshake fails fast instead of waiting out the timeout.
+        });
+        let client = config(server_addr);
+        let _ = dial_vless(&client, Command::Tcp, Addons::vision(), None).await;
+        accept_task.await.expect("accept task join");
+        let observed = observed_mss
+            .lock()
+            .expect("observed MSS lock")
+            .expect("accepted socket must report its negotiated MSS");
+        assert!(
+            observed == TARGET_MSS || observed == TARGET_MSS - 12,
+            "a dial-path socket clamped pre-connect must negotiate the clamp \
+             ({TARGET_MSS}, or {} with TCP timestamps), got {observed}",
+            TARGET_MSS - 12
         );
     }
 

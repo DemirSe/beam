@@ -113,7 +113,6 @@ gate: `suite=preprod`, `profile=standard`, `baseline_ref=<prod-sha>`).
 - **Wire protocol & TUN contract:** [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) (single source of truth for REALITY, VLESS, Vision, XUDP, DNS, MTU, and `beam-client` semantics)
 - **Server deployment & tuning:** [`docs/DEPLOY.md`](docs/DEPLOY.md)
 - **Client setup & diagnostics:** [`docs/CLIENT.md`](docs/CLIENT.md)
-- **Known issues & test gaps:** [`docs/ISSUES.md`](docs/ISSUES.md)
 - **Lifecycle & historical lab evidence:** [`docs/STATE-MACHINES.md`](docs/STATE-MACHINES.md), [`docs/STRESS-FINDINGS.md`](docs/STRESS-FINDINGS.md)
 - **Security & contributing:** [`SECURITY.md`](SECURITY.md), [`CONTRIBUTING.md`](CONTRIBUTING.md), [`AGENTS.md`](AGENTS.md)
 

@@ -98,7 +98,7 @@ log the UUID, the SNI or the private key.
 ## Battery, Doze and Samsung One UI
 
 The app holds no WakeLock and runs no background timer. The dashboard polls
-telemetry every 2 seconds only while it is visible and connected.
+telemetry every 4 seconds only while it is visible and connected.
 
 Android can still pause a background app. Do these steps on the device:
 

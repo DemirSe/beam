@@ -2,7 +2,7 @@ name: soak
 
 # Sustained mixed traffic with bounded descriptors, RSS, and threads. Run on
 # demand before a release. The historical 65,500-connection stall was replay
-# cache saturation (see docs/ISSUES.md); keep this under about five minutes as a
+# cache saturation (fixed in-tree); keep this under about five minutes as a
 # budget, not because of an undiagnosed fault.
 on:
   workflow_dispatch:

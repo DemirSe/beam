@@ -216,6 +216,10 @@ impl AndroidEngineConfig {
         }
 
         let tcp_stack = self.tcp_stack_config();
+        // A 64-flow low-RAM phone must not carry the full 128-session UDP
+        // budget; the high-RAM tier keeps it, and it never grows past it.
+        let mut udp = UdpBridgeConfig::mobile();
+        udp.max_sessions = tcp_stack.max_connections.clamp(64, 128);
         Ok(TunEngineConfig {
             client,
             route: RoutePolicy {
@@ -228,7 +232,7 @@ impl AndroidEngineConfig {
             },
             max_tcp_connections: tcp_stack.max_connections,
             tcp_relay_idle_timeout: None,
-            udp: UdpBridgeConfig::mobile(),
+            udp,
             dns,
             network_reset,
         })
@@ -242,7 +246,7 @@ impl AndroidEngineConfig {
             return Ok(None);
         }
         let upstream = DnsUpstream::parse(&self.doh_url).map_err(|_| ConfigError::Dns)?;
-        let mut dns = DnsConfig::new(upstream, None);
+        let mut dns = DnsConfig::mobile(upstream, None);
         // No pre-VPN local resolver is available here. Keep dotless names on
         // the tunneled resolver instead of failing them closed.
         dns.single_label_local = false;
@@ -601,6 +605,33 @@ mod tests {
         assert_eq!(value["ok"], false);
         assert!(value["error"].as_str().is_some_and(|text| !text.is_empty()));
         assert!(!json.contains("b831381d-6324-4d53-ad4f-8cda48b30811"));
+    }
+
+    #[test]
+    fn udp_sessions_scale_with_the_tcp_flow_cap() {
+        // The low-RAM 64-flow tier must not allocate the full UDP budget.
+        let low_ram = AndroidEngineConfig {
+            vless_uri: TEST_VLESS_URI.to_owned(),
+            max_tcp_connections: Some(64),
+            ..AndroidEngineConfig::default()
+        };
+        let engine = low_ram
+            .build_engine_config(None, None)
+            .expect("engine config");
+        assert_eq!(engine.max_tcp_connections, 64);
+        assert_eq!(engine.udp.max_sessions, 64);
+
+        // The high-RAM tier keeps the mobile budget without growing past it.
+        let high_ram = AndroidEngineConfig {
+            vless_uri: TEST_VLESS_URI.to_owned(),
+            max_tcp_connections: Some(256),
+            ..AndroidEngineConfig::default()
+        };
+        let engine = high_ram
+            .build_engine_config(None, None)
+            .expect("engine config");
+        assert_eq!(engine.max_tcp_connections, 256);
+        assert_eq!(engine.udp.max_sessions, 128);
     }
 
     #[test]

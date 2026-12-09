@@ -67,6 +67,12 @@ pub const MIN_RING_CAPACITY: u32 = 0x2_0000;
 pub const MAX_RING_CAPACITY: u32 = 0x400_0000;
 
 /// Default ring capacity, in bytes (4 MiB).
+///
+/// A 2 MiB ring ran out of headroom during bursty gigabit uploads: the ring
+/// drained slower than the relay queued, `WintunAllocateSendPacket` returned
+/// null, and `send_tun_batch` dropped the packets. The 4 MiB default keeps
+/// that burst absorbed; it costs some resident RAM per session ring, which is
+/// the accepted trade for not dropping traffic.
 pub const DEFAULT_RING_CAPACITY: u32 = 0x40_0000;
 
 /// Largest DLL size the SHA-256 check reads, in bytes (16 MiB).

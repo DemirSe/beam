@@ -37,8 +37,8 @@ from vless_client import (  # noqa: E402
 FAILURES = 0
 DURATION = float(os.environ.get("SOAK_SECONDS", "1200"))
 # Client restarts are off by default: they exercise the client, not the server.
-# The historical replay-rejection lines were replay-cache saturation, not client
-# handshake reuse; see docs/ISSUES.md.
+# The historical replay-rejection lines were replay-cache saturation (fixed),
+# not client handshake reuse.
 RESTART_EVERY = float(os.environ.get("SOAK_RESTART_EVERY", "0"))
 
 

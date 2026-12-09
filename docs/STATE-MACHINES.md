@@ -1,7 +1,9 @@
 # Implicit state machines — audit and hardening plan
 
 > **Historical evidence.** This audit records the 2026-11-11 state-machine
-> review. Current issue status is in `ISSUES.md`. Bare line ranges refer to the
+> review. All confirmed defects below are fixed in-tree; the test and
+> observability gaps that remain open are listed in
+> [STRESS-FINDINGS.md](STRESS-FINDINGS.md). Bare line ranges refer to the
 > tree at the audit date; use the symbol or section name to find it today.
 
 Read-only audit, 2026-11-11. No production code was changed by this audit; this
@@ -55,8 +57,8 @@ policy or an admission bound, it is marked **policy**.
   [docs/COMPATIBILITY.md](COMPATIBILITY.md). This file adds
   the implicit state and the lifecycle risks; it does not restate the wire
   rules.
-- Issue status is tracked in `ISSUES.md`. The defect register below holds the
-  state-machine evidence only.
+- The defect register below holds the state-machine evidence (all entries are
+  fixed in-tree).
 - [STRESS-FINDINGS.md](STRESS-FINDINGS.md) is the historical lab record:
   finding 10 is fixed, and finding 12 is tracked in
   [`clients/TODO.md`](../clients/TODO.md).
@@ -924,8 +926,8 @@ the admission budget is a dependency neither one states. The protocol lab
 measured the consequence on 2026-11-11: a `packetaddr` DNS burst answered
 142/200 queries and recorded 120 `legacy VLESS UDP stream limit reached`
 rejections (`legacy_udp_limited`), while the same case over XUDP answered
-200/200. Both halves were design decisions, not transition bugs; `ISSUES.md`
-P1 records the fix. The pool now derives from `limits.max_xudp_sessions`
+200/200. Both halves were design decisions, not transition bugs; the fix
+derives the pool from `limits.max_xudp_sessions`
 (`legacy_udp_stream_limit`) instead of a literal 64, and `Idle` is bounded by
 `udp_idle_clock` at 60 s — the same value the XUDP session clock already used —
 so the coupling survives but costs at most 60 s of retention instead of 300 s.
@@ -1065,8 +1067,6 @@ platform smoke test.
 
 ## Confirmed defect register
 
-Current status of each defect is in `ISSUES.md`.
-
 Ordered by impact. All are code-reading findings; none was reproduced on a live
 tunnel during this audit. Every one now has a regression test and a fix in this
 tree; the status column names the test or symbol that enforces it.
@@ -1117,7 +1117,8 @@ D8 sub-items, all verified, with the status of each fix:
    atomics, generation checks, and targeted race tests keep most implicit states
    consistent. The lifecycle bounds this audit found broken (D1–D4) are fixed
    and pinned by the tests in the register. The remaining risk is future change
-   and the untested panic path noted in the `ISSUES.md` test gaps.
+   and the untested paths noted under the test and observability gaps in
+   [STRESS-FINDINGS.md](STRESS-FINDINGS.md).
 2. **State is duplicated across sources of truth.** XUDP session = table
    membership + `closed` + `failed` + `stop` + permit; Vision Direct = four
    booleans + three watches + five buffers; admission = permit ownership. This
@@ -1146,7 +1147,7 @@ D8 sub-items, all verified, with the status of each fix:
    packetaddr UDP permit is released by entry 19's `Idle` exit, so an admission
    bound depends on a timeout in a different subsystem. Both machines are
    correct alone; the coupling is where a burst becomes a refusal
-   (`ISSUES.md` P1, fixed). The pool size and that exit's bound are set in one
+   (fixed in-tree). The pool size and that exit's bound are set in one
    place but read different config keys (`max_xudp_sessions` and
    `idle_timeout_ms`), so they are co-located, not coupled: a change to either
    moves the effective admission budget.
@@ -1183,9 +1184,8 @@ Vision read-ahead and raw byte ordering, and a three-budget teardown bound.
 
 *Done.* Each item above is implemented and pinned; the register names the test
 that covers it. The teardown bound was fixed to a single deadline, and the
-abort/panic path under D8e is closed by the `MuxTeardown` guard; that panic path
-uses the same `Drop` mechanism but is not separately tested (see `ISSUES.md`
-test gaps).
+abort/panic path under D8e is closed by the `MuxTeardown` guard and covered by
+both abort and panic regression tests.
 
 1. **Document the transition tables.** This file is the inventory; keep it
    current when a machine changes. Optionally move it under `docs/` if the

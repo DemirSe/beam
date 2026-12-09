@@ -7,7 +7,7 @@
 //! - Zero panics / zero `unwrap` on network input.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(unix)]
@@ -55,12 +55,23 @@ const MAX_CACHE_TTL_SECS: u32 = 3600;
 const NEGATIVE_CACHE_TTL_SECS: u32 = 15;
 const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(4);
 /// Shared cap and idle TTL for the DoH and DNS-over-TCP keep-alive pools
-/// ([`KeepAlivePool`]): both carry at most 4 idle streams and expire entries
-/// passively after 30 s, so one constant pair keeps the budgets identical.
+/// ([`KeepAlivePool`]): both carry at most 4 idle streams, allow 4 concurrent
+/// queries, and expire entries passively after 30 s, so one constant pair keeps
+/// the budgets identical.
 const MAX_DNS_POOL_SIZE: usize = 4;
 const DNS_POOL_IDLE_TTL: Duration = Duration::from_secs(30);
-const MAX_LOCAL_UDP_POOL_SIZE: usize = 4;
-const LOCAL_UDP_POOL_IDLE_TTL: Duration = Duration::from_secs(30);
+/// Concurrent pooled queries allowed on every profile. Idle sockets are the
+/// RAM cost that shrinks on mobile, but limiting concurrency too would queue a
+/// page-load DNS burst behind four handshakes on Android as well.
+const MAX_DNS_POOL_CONCURRENT: usize = 4;
+/// Upper clamp for embedder-supplied pool budgets, so `usize::MAX` can never
+/// reach `Semaphore::new` (which panics above its permit ceiling) or pin an
+/// unbounded idle pool (C-14).
+const DNS_POOL_BUDGET_UPPER_LIMIT: usize = 64;
+/// Android `VpnService` profile: two pooled connections with a 20 s idle TTL,
+/// so an idle phone keeps no warm TLS handshakes in a bounded RAM budget.
+const MOBILE_DNS_POOL_SIZE: usize = 2;
+const MOBILE_DNS_POOL_IDLE_TTL: Duration = Duration::from_secs(20);
 /// Stale replies discarded while waiting for the reply to the current query.
 const MAX_LOCAL_UDP_STALE_REPLIES: usize = 8;
 /// Bound on the cache-miss bypass route install await: a hung `ip` command
@@ -295,6 +306,12 @@ pub struct DnsConfig {
     pub bypass_domains: Vec<String>,
     /// Maximum cached DNS responses (`0` disables caching).
     pub cache_size: usize,
+    /// Maximum idle DoH / DNS-over-TCP / local-UDP pool entries.
+    pub pool_max_size: usize,
+    /// Concurrent pooled DoH / DNS-over-TCP queries (one permit per query).
+    pub pool_max_concurrent: usize,
+    /// Idle lifetime after which a pooled connection is discarded passively.
+    pub pool_idle_ttl: Duration,
     /// Per-query upstream timeout.
     pub query_timeout: Duration,
     /// When `true`, immediately answer tunneled `AAAA` (IPv6) queries with an
@@ -317,6 +334,9 @@ impl std::fmt::Debug for DnsConfig {
             .field("local_suffixes", &self.local_suffixes)
             .field("bypass_domains", &self.bypass_domains)
             .field("cache_size", &self.cache_size)
+            .field("pool_max_size", &self.pool_max_size)
+            .field("pool_max_concurrent", &self.pool_max_concurrent)
+            .field("pool_idle_ttl", &self.pool_idle_ttl)
             .field("query_timeout", &self.query_timeout)
             .field("ipv4_only", &self.ipv4_only)
             .field("custom_root_certs_len", &self.custom_root_certs.len())
@@ -347,10 +367,26 @@ impl DnsConfig {
             local_suffixes: Self::default_local_suffixes(),
             bypass_domains: Vec::new(),
             cache_size: DEFAULT_CACHE_SIZE,
+            pool_max_size: MAX_DNS_POOL_SIZE,
+            pool_max_concurrent: MAX_DNS_POOL_CONCURRENT,
+            pool_idle_ttl: DNS_POOL_IDLE_TTL,
             query_timeout: DEFAULT_QUERY_TIMEOUT,
             ipv4_only: false,
             custom_root_certs: Vec::new(),
             on_bypass_ips: None,
+        }
+    }
+
+    /// Low-RAM always-on profile for Android `VpnService`: two idle DoH/TCP
+    /// connections with a 20 s idle TTL (concurrency stays at the desktop
+    /// value), dotless names kept on the tunneled resolver (no local resolver
+    /// exists before the VPN), and the desktop cache and timeout defaults.
+    pub fn mobile(upstream: DnsUpstream, local_upstream: Option<SocketAddr>) -> Self {
+        Self {
+            single_label_local: false,
+            pool_max_size: MOBILE_DNS_POOL_SIZE,
+            pool_idle_ttl: MOBILE_DNS_POOL_IDLE_TTL,
+            ..Self::new(upstream, local_upstream)
         }
     }
 }
@@ -1130,6 +1166,67 @@ pub fn matches_domain_suffix(qname: &str, suffix: &str) -> bool {
     q.as_bytes()[split - 1] == b'.' && q[split..].eq_ignore_ascii_case(s)
 }
 
+/// Precomputed domain-suffix matcher for `local_suffixes` / `bypass_domains`.
+///
+/// [`matches_domain_suffix`] scans every configured suffix per query, which is
+/// O(suffixes) on the cache-hit fast path. This set normalizes the suffixes
+/// once and matches with one hash lookup per QNAME label boundary, so a query
+/// costs O(labels) whatever the configuration size.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct SuffixSet {
+    suffixes: HashSet<String>,
+}
+
+impl SuffixSet {
+    /// Builds the matcher from configured suffixes (case and dots normalized).
+    pub(crate) fn new<I, S>(suffixes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut set = HashSet::new();
+        for suffix in suffixes {
+            let normalized = suffix.as_ref().trim_matches('.').to_ascii_lowercase();
+            if !normalized.is_empty() {
+                set.insert(normalized);
+            }
+        }
+        Self { suffixes: set }
+    }
+
+    /// Returns `true` when `qname` equals a suffix or is a subdomain of one
+    /// (ASCII case-insensitive; zero-allocation fast path when already lowercase).
+    pub(crate) fn matches(&self, qname: &str) -> bool {
+        if self.suffixes.is_empty() {
+            return false;
+        }
+        let lowered: std::borrow::Cow<'_, str> = if qname.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(qname.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(qname)
+        };
+        let mut rest = lowered.trim_matches('.');
+        if rest.is_empty() {
+            return false;
+        }
+        // The whole name, then every parent suffix: one lookup per label.
+        loop {
+            if self.suffixes.contains(rest) {
+                return true;
+            }
+            let Some((_, parent)) = rest.split_once('.') else {
+                return false;
+            };
+            rest = parent;
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.suffixes.len()
+    }
+}
+
 /// Non-name part of a [`DnsCache`] key: the `qname` lives in the outer
 /// `HashMap<String, _>` so lookups borrow it as `&str` with zero allocation,
 /// while this `Copy` remainder keys the small inner map by value.
@@ -1391,15 +1488,19 @@ struct PooledConn<S> {
 /// connections dialed before a network transition from being returned to the
 /// pool after `clear()`.
 ///
-/// Concurrency is bounded by `slots` (`MAX_DNS_POOL_SIZE` permits): each
-/// query holds one slot across `take -> (dial if empty) -> request I/O ->
-/// put`, so a cold burst performs at most `MAX_DNS_POOL_SIZE` concurrent
-/// REALITY handshakes, up to that many queries run I/O in parallel, and a
-/// waiter that acquires a freed slot immediately reuses the warm connection
-/// the previous holder `put()` before releasing its permit.
+/// Concurrency is bounded by `slots` ([`DnsConfig::pool_max_concurrent`]
+/// permits): each query holds one slot across `take -> (dial if empty) ->
+/// request I/O -> put`, so a cold burst performs at most `max_concurrent`
+/// concurrent REALITY handshakes, up to that many queries run I/O in parallel,
+/// and a waiter that acquires a freed slot immediately reuses the warm
+/// connection the previous holder `put()` before releasing its permit.
 struct KeepAlivePool<S = DohTlsStream> {
     state: Mutex<KeepAlivePoolState<S>>,
     slots: Semaphore,
+    /// Idle entries kept by this pool ([`DnsConfig::pool_max_size`]).
+    max_idle: usize,
+    /// Idle lifetime of a pooled connection.
+    idle_ttl: Duration,
     pool_name: &'static str,
 }
 
@@ -1409,13 +1510,26 @@ struct KeepAlivePoolState<S> {
 }
 
 impl<S> KeepAlivePool<S> {
-    fn new(pool_name: &'static str) -> Self {
+    /// Creates a pool with the final idle and concurrency budgets already
+    /// clamped to `1..=64`, so `Semaphore::new` can never panic on an
+    /// embedder-supplied `usize::MAX` (C-14). Concurrency is set directly
+    /// here instead of via a post-construction builder.
+    fn new(
+        pool_name: &'static str,
+        max_idle: usize,
+        max_concurrent: usize,
+        idle_ttl: Duration,
+    ) -> Self {
+        let max_idle = max_idle.clamp(1, DNS_POOL_BUDGET_UPPER_LIMIT);
+        let max_concurrent = max_concurrent.clamp(1, DNS_POOL_BUDGET_UPPER_LIMIT);
         Self {
             state: Mutex::new(KeepAlivePoolState {
                 idle: Vec::new(),
                 generation: 0,
             }),
-            slots: Semaphore::new(MAX_DNS_POOL_SIZE),
+            slots: Semaphore::new(max_concurrent),
+            max_idle,
+            idle_ttl,
             pool_name,
         }
     }
@@ -1437,7 +1551,7 @@ impl<S> KeepAlivePool<S> {
         };
         let generation = state.generation;
         while let Some(entry) = state.idle.pop() {
-            if now.saturating_duration_since(entry.last_used) < DNS_POOL_IDLE_TTL {
+            if now.saturating_duration_since(entry.last_used) < self.idle_ttl {
                 return (Some(entry.stream), generation);
             }
         }
@@ -1454,8 +1568,8 @@ impl<S> KeepAlivePool<S> {
         }
         state
             .idle
-            .retain(|entry| now.saturating_duration_since(entry.last_used) < DNS_POOL_IDLE_TTL);
-        if state.idle.len() < MAX_DNS_POOL_SIZE {
+            .retain(|entry| now.saturating_duration_since(entry.last_used) < self.idle_ttl);
+        if state.idle.len() < self.max_idle {
             state.idle.push(PooledConn {
                 stream,
                 last_used: now,
@@ -1476,6 +1590,11 @@ impl<S> KeepAlivePool<S> {
     #[cfg(test)]
     fn len(&self) -> usize {
         self.state.lock().map(|s| s.idle.len()).unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    fn available_permits(&self) -> usize {
+        self.slots.available_permits()
     }
 }
 
@@ -1515,21 +1634,36 @@ struct LocalUdpPoolState {
 /// [`Self::clear`] on network transitions rejects sockets dialed before the
 /// change. A socket is only returned to the pool after a fully successful
 /// exchange, so a late reply can never poison a pooled socket.
-#[derive(Default)]
 struct LocalUdpPool {
     state: Mutex<LocalUdpPoolState>,
+    max_idle: usize,
+    idle_ttl: Duration,
+}
+
+impl Default for LocalUdpPool {
+    fn default() -> Self {
+        Self::new(MAX_DNS_POOL_SIZE, DNS_POOL_IDLE_TTL)
+    }
 }
 
 impl LocalUdpPool {
+    fn new(max_idle: usize, idle_ttl: Duration) -> Self {
+        Self {
+            state: Mutex::new(LocalUdpPoolState::default()),
+            max_idle: max_idle.clamp(1, DNS_POOL_BUDGET_UPPER_LIMIT),
+            idle_ttl,
+        }
+    }
+
     fn take(&self, key: SocketAddr, now: Instant) -> (Option<UdpSocket>, u64) {
         let Ok(mut state) = self.state.lock() else {
             log_pool_poisoned("local_udp_pool");
             return (None, 0);
         };
         let generation = state.generation;
-        state.idle.retain(|entry| {
-            now.saturating_duration_since(entry.last_used) < LOCAL_UDP_POOL_IDLE_TTL
-        });
+        state
+            .idle
+            .retain(|entry| now.saturating_duration_since(entry.last_used) < self.idle_ttl);
         let found = state
             .idle
             .iter()
@@ -1546,10 +1680,10 @@ impl LocalUdpPool {
         if state.generation != expected_generation {
             return;
         }
-        state.idle.retain(|entry| {
-            now.saturating_duration_since(entry.last_used) < LOCAL_UDP_POOL_IDLE_TTL
-        });
-        if state.idle.len() < MAX_LOCAL_UDP_POOL_SIZE {
+        state
+            .idle
+            .retain(|entry| now.saturating_duration_since(entry.last_used) < self.idle_ttl);
+        if state.idle.len() < self.max_idle {
             state.idle.push(PooledLocalUdp {
                 sock,
                 key,
@@ -1795,6 +1929,10 @@ pub struct DnsInterceptor {
     /// Pre-formatted static DoH request prefix (`None` for non-DoH upstreams).
     /// Embeds the secret DoH path, so [`DohPrefix`] cannot be printed.
     doh_prefix: Option<DohPrefix>,
+    /// `local_suffixes` as an O(labels) matcher (see [`SuffixSet`]).
+    local_suffixes: SuffixSet,
+    /// `bypass_domains` as an O(labels) matcher (see [`SuffixSet`]).
+    bypass_domains: SuffixSet,
     local_upstream: Arc<Mutex<Option<SocketAddr>>>,
     tls_config: Arc<ClientConfig>,
     doh_pool: Arc<KeepAlivePool<DohTlsStream>>,
@@ -1889,14 +2027,38 @@ impl DnsInterceptor {
         };
         let cache = Arc::new(Mutex::new(DnsCache::new(dns_config.cache_size)));
         let local_upstream = Arc::new(Mutex::new(dns_config.local_upstream));
+        // Copied before `dns_config` moves into the `Arc` below, and
+        // upper-clamped so an embedder-supplied `usize::MAX` budget can
+        // neither panic `Semaphore::new` nor pin unbounded idle sockets.
+        let (pool_max_concurrent, pool_max_size, pool_idle_ttl) = (
+            dns_config
+                .pool_max_concurrent
+                .clamp(1, DNS_POOL_BUDGET_UPPER_LIMIT),
+            dns_config
+                .pool_max_size
+                .clamp(1, DNS_POOL_BUDGET_UPPER_LIMIT),
+            dns_config.pool_idle_ttl,
+        );
         Self {
+            local_suffixes: SuffixSet::new(dns_config.local_suffixes.iter()),
+            bypass_domains: SuffixSet::new(dns_config.bypass_domains.iter()),
             client_config: Arc::new(client_config),
             dns_config: Arc::new(dns_config),
             doh_prefix,
             local_upstream,
             tls_config,
-            doh_pool: Arc::new(KeepAlivePool::new("doh_pool")),
-            tcp_pool: Arc::new(KeepAlivePool::new("tcp_dns_pool")),
+            doh_pool: Arc::new(KeepAlivePool::new(
+                "doh_pool",
+                pool_max_size,
+                pool_max_concurrent,
+                pool_idle_ttl,
+            )),
+            tcp_pool: Arc::new(KeepAlivePool::new(
+                "tcp_dns_pool",
+                pool_max_size,
+                pool_max_concurrent,
+                pool_idle_ttl,
+            )),
             udp_mux_pool: Arc::new(UdpDnsMuxPool::new()),
             cache,
             in_flight: Arc::new(Mutex::new(HashMap::new())),
@@ -1907,7 +2069,7 @@ impl DnsInterceptor {
                 BYPASS_REFIRE_WINDOW,
             )),
             tun_tx,
-            local_udp_pool: Arc::new(LocalUdpPool::default()),
+            local_udp_pool: Arc::new(LocalUdpPool::new(pool_max_size, pool_idle_ttl)),
             counters,
             net_gen: watch::channel(0u64).0,
         }
@@ -2053,16 +2215,8 @@ impl DnsInterceptor {
                 None
             }
         };
-        let is_local = self
-            .dns_config
-            .local_suffixes
-            .iter()
-            .any(|s| matches_domain_suffix(fast.qname(), s));
-        let is_bypass_domain = self
-            .dns_config
-            .bypass_domains
-            .iter()
-            .any(|s| matches_domain_suffix(fast.qname(), s));
+        let is_local = self.local_suffixes.matches(fast.qname());
+        let is_bypass_domain = self.bypass_domains.matches(fast.qname());
         let is_single_label = self.dns_config.single_label_local
             && !fast.qname().is_empty()
             && !fast.qname().contains('.');
@@ -2934,7 +3088,7 @@ async fn resolve_tcp_over_beam(
     query: &[u8],
 ) -> io::Result<Vec<u8>> {
     // Bounded slot held across `take -> (dial if empty) -> request I/O ->
-    // put`: at most `MAX_DNS_POOL_SIZE` concurrent REALITY handshakes,
+    // put`: at most `pool_max_concurrent` concurrent REALITY handshakes,
     // up to that many queries run I/O in parallel, and `put()` happens
     // before the permit is released so waiters reuse warm connections.
     let _slot = tcp_pool
@@ -3212,7 +3366,7 @@ async fn resolve_doh_over_beam(
     };
 
     // Bounded slot held across `take -> (dial if empty) -> request I/O ->
-    // put`: at most `MAX_DNS_POOL_SIZE` concurrent REALITY+TLS handshakes,
+    // put`: at most `pool_max_concurrent` concurrent REALITY+TLS handshakes,
     // up to that many queries run I/O in parallel, and `put()` happens
     // before the permit is released so waiters reuse warm connections.
     let _slot = doh_pool
@@ -3523,3 +3677,43 @@ pub fn try_decode_chunked_body(raw: &[u8]) -> io::Result<Option<Vec<u8>>> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod pool_concurrency_tests {
+    use super::*;
+
+    fn mobile_pool() -> KeepAlivePool<()> {
+        let cfg = DnsConfig::mobile(
+            DnsUpstream::PlainUdp(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53)),
+            None,
+        );
+        // Mirrors how `DnsInterceptor::new` wires the pool from the config.
+        KeepAlivePool::new(
+            "concurrency_test_pool",
+            cfg.pool_max_size,
+            cfg.pool_max_concurrent,
+            cfg.pool_idle_ttl,
+        )
+    }
+
+    #[test]
+    fn mobile_dns_pool_runs_four_concurrent_queries_but_keeps_two_idle() {
+        let pool = mobile_pool();
+        assert_eq!(
+            pool.available_permits(),
+            MAX_DNS_POOL_CONCURRENT,
+            "the mobile profile must keep desktop query concurrency"
+        );
+
+        let now = Instant::now();
+        let generation = pool.generation();
+        for _ in 0..MAX_DNS_POOL_CONCURRENT {
+            pool.put((), generation, now);
+        }
+        assert_eq!(
+            pool.len(),
+            MOBILE_DNS_POOL_SIZE,
+            "only the low-RAM idle budget may stay parked on mobile"
+        );
+    }
+}

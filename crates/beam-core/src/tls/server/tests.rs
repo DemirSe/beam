@@ -623,10 +623,11 @@ fn test_config() -> TlsServerConfig {
 #[test]
 fn replay_cache_rejects_duplicates_and_stays_bounded() {
     let window = Some(Duration::from_secs(60));
-    let mut cache = ReplayCache::new(window);
+    let cache = ReplayCache::new(window);
     let now = Instant::now();
     let wall = 1_000_000;
-    let id = [7u8; 32];
+    // Shard 15 takes 255 loop entries below, so the 256th slot stays free here.
+    let id = [0xF7u8; 32];
     assert_eq!(cache.phase(id, now), ReplayPhase::Unseen);
     assert!(cache.try_reserve_at(id, now));
     assert_eq!(
@@ -648,7 +649,10 @@ fn replay_cache_rejects_duplicates_and_stays_bounded() {
     let mut oldest = [0u8; 32];
     for index in 0..REPLAY_CACHE_CAPACITY - 1 {
         let mut next = [0u8; 32];
-        next[..8].copy_from_slice(&(index as u64).to_be_bytes());
+        // Spread entries round-robin across shards so no shard exceeds its
+        // share of the total bound; the low bytes keep every id distinct.
+        next[0] = ((index % REPLAY_SHARDS) as u8) << 4;
+        next[8..16].copy_from_slice(&(index as u64).to_be_bytes());
         assert_eq!(
             cache.insert_at(next, wall, now, Some(u64::from(wall))),
             ReplayInsert::Inserted,
@@ -668,7 +672,7 @@ fn replay_cache_rejects_duplicates_and_stays_bounded() {
     let stats = cache.stats(now);
     assert_eq!(stats.entries, REPLAY_CACHE_CAPACITY);
     assert_eq!(stats.in_flight, 0);
-    assert_eq!(cache.deadlines.len(), REPLAY_CACHE_CAPACITY);
+    assert_eq!(cache.heap_len(), REPLAY_CACHE_CAPACITY);
     assert!(
         !cache.try_reserve_at(oldest, now),
         "the oldest live id must not be evicted"
@@ -677,46 +681,47 @@ fn replay_cache_rejects_duplicates_and_stays_bounded() {
 
 #[test]
 fn replay_cache_uses_the_configured_capacity() {
-    let mut cache = ReplayCache::with_capacity(Some(Duration::from_secs(60)), 2);
+    let cache = ReplayCache::with_capacity(Some(Duration::from_secs(60)), 2);
     let now = Instant::now();
     let wall = 1_000_000;
+    // Capacity 2 splits into one slot in shard 0 and one in shard 1.
     assert_eq!(
-        cache.insert_at([1; 32], wall, now, Some(u64::from(wall))),
+        cache.insert_at([0x00; 32], wall, now, Some(u64::from(wall))),
         ReplayInsert::Inserted
     );
     assert_eq!(
-        cache.insert_at([2; 32], wall, now, Some(u64::from(wall))),
+        cache.insert_at([0x10; 32], wall, now, Some(u64::from(wall))),
         ReplayInsert::Inserted
     );
     assert_eq!(
-        cache.insert_at([3; 32], wall, now, Some(u64::from(wall))),
+        cache.insert_at([0x20; 32], wall, now, Some(u64::from(wall))),
         ReplayInsert::Full
     );
     assert_eq!(cache.stats(now).entries, 2);
-    assert_eq!(cache.deadlines.len(), 2);
+    assert_eq!(cache.heap_len(), 2);
 }
 
 #[test]
 fn replay_entry_expires_at_timestamp_plus_window() {
     let window = Duration::from_secs(300);
-    let mut cache = ReplayCache::with_capacity(Some(window), 2);
+    let cache = ReplayCache::with_capacity(Some(window), 2);
     let now = Instant::now();
     let base: u32 = 1_000_000;
     let wall = u64::from(base);
     assert_eq!(
-        cache.insert_at([4; 32], base, now, Some(wall)),
+        cache.insert_at([0x04; 32], base, now, Some(wall)),
         ReplayInsert::Inserted
     );
     // difference == window is still accepted by check_timestamp.
     cache.expire(now + window);
     assert_ne!(
-        cache.phase([4; 32], now + window),
+        cache.phase([0x04; 32], now + window),
         ReplayPhase::Unseen,
         "the boundary second must stay cached"
     );
     cache.expire(now + window + REPLAY_RETENTION_SLACK);
     assert_eq!(
-        cache.phase([4; 32], now + window + REPLAY_RETENTION_SLACK),
+        cache.phase([0x04; 32], now + window + REPLAY_RETENTION_SLACK),
         ReplayPhase::Unseen
     );
     let next_timestamp = base + u32::try_from(window.as_secs()).expect("test window fits u32") + 1;
@@ -770,7 +775,7 @@ fn replay_deadline_handles_an_unrepresentable_window() {
 
 #[test]
 fn replay_cache_limits_in_flight_duplicates() {
-    let mut cache = ReplayCache::new(Some(Duration::from_secs(60)));
+    let cache = ReplayCache::new(Some(Duration::from_secs(60)));
     let now = Instant::now();
     let id = [9u8; 32];
     for _ in 0..REPLAY_MAX_IN_FLIGHT_PER_ID {
@@ -798,11 +803,11 @@ fn replay_cache_limits_in_flight_duplicates() {
 
 #[test]
 fn failed_replay_insert_keeps_the_in_flight_bound() {
-    let mut cache = ReplayCache::with_capacity(Some(Duration::from_secs(60)), 1);
+    let cache = ReplayCache::with_capacity(Some(Duration::from_secs(60)), 1);
     let now = Instant::now();
     let wall = 1_000_000;
     assert_eq!(
-        cache.insert_at([1; 32], wall, now, Some(u64::from(wall))),
+        cache.insert_at([0x01; 32], wall, now, Some(u64::from(wall))),
         ReplayInsert::Inserted
     );
     assert!(cache.try_reserve_at([9; 32], now));
@@ -824,7 +829,7 @@ fn failed_replay_insert_keeps_the_in_flight_bound() {
         "the fifth copy must be rejected"
     );
     assert_eq!(
-        cache.insert_at([1; 32], wall, now, Some(u64::from(wall))),
+        cache.insert_at([0x01; 32], wall, now, Some(u64::from(wall))),
         ReplayInsert::Duplicate,
         "a settled id must still reject"
     );
@@ -839,7 +844,7 @@ fn failed_replay_insert_keeps_the_in_flight_bound() {
 #[test]
 fn replay_phase_transitions_are_explicit() {
     let window = Some(Duration::from_secs(60));
-    let mut cache = ReplayCache::new(window);
+    let cache = ReplayCache::new(window);
     let now = Instant::now();
     let wall = 1_000_000;
     let id = [5u8; 32];
@@ -886,11 +891,11 @@ fn replay_phase_transitions_are_explicit() {
 #[test]
 fn replay_first_wins_survives_timestamp_deadline_expiry() {
     let window = Some(Duration::from_secs(300));
-    let mut cache = ReplayCache::with_capacity(window, 2);
+    let cache = ReplayCache::with_capacity(window, 2);
     let now = Instant::now();
     let base: u32 = 1_000_000;
     let wall = u64::from(base);
-    let id = [6u8; 32];
+    let id = [0x06u8; 32];
     // Two copies of a ClientHello aged to the last accepted second.
     assert!(cache.try_reserve_at(id, now));
     assert!(cache.try_reserve_at(id, now));
@@ -916,7 +921,7 @@ fn replay_first_wins_survives_timestamp_deadline_expiry() {
 
 #[test]
 fn replay_stats_track_settled_and_in_flight() {
-    let mut cache = ReplayCache::with_capacity(Some(Duration::from_secs(60)), 2);
+    let cache = ReplayCache::with_capacity(Some(Duration::from_secs(60)), 2);
     let now = Instant::now();
     let wall = 1_000_000;
     assert!(cache.try_reserve_at([1; 32], now));
@@ -935,7 +940,7 @@ fn replay_stats_track_settled_and_in_flight() {
 
 #[test]
 fn replay_counters_match_states() {
-    let mut cache = ReplayCache::with_capacity(Some(Duration::from_secs(60)), 4);
+    let cache = ReplayCache::with_capacity(Some(Duration::from_secs(60)), 4);
     let now = Instant::now();
     let wall = 1_000_000;
     assert!(cache.try_reserve_at([1; 32], now));
@@ -947,44 +952,265 @@ fn replay_counters_match_states() {
     assert!(cache.try_reserve_at([2; 32], now));
     assert!(cache.try_reserve_at([3; 32], now));
     let stats = cache.stats(now);
-    let in_flight_states = cache
-        .states
-        .values()
-        .filter(|phase| matches!(phase, ReplayPhase::InFlight { .. }))
-        .count();
-    assert_eq!(stats.in_flight, in_flight_states);
-    assert_eq!(stats.entries, cache.deadlines.len());
+    assert_eq!(stats.in_flight, cache.in_flight_states());
+    assert_eq!(stats.entries, cache.heap_len());
     cache.release([2; 32]);
     cache.release([2; 32]);
     cache.release([3; 32]);
     let after = now + Duration::from_secs(61);
     let stats = cache.stats(after);
     assert_eq!(stats.entries, 0);
-    assert_eq!(cache.deadlines.len(), 0);
+    assert_eq!(cache.heap_len(), 0);
     assert_eq!(stats.in_flight, 0);
 }
 
 #[test]
 fn replay_insert_full_does_not_drop_a_reservation() {
-    let mut cache = ReplayCache::with_capacity(Some(Duration::from_secs(60)), 1);
+    let cache = ReplayCache::with_capacity(Some(Duration::from_secs(60)), 1);
     let now = Instant::now();
     let wall = 1_000_000;
     assert_eq!(
-        cache.insert_at([1; 32], wall, now, Some(u64::from(wall))),
+        cache.insert_at([0x01; 32], wall, now, Some(u64::from(wall))),
         ReplayInsert::Inserted
     );
-    assert!(cache.try_reserve_at([2; 32], now));
+    assert!(cache.try_reserve_at([0x02; 32], now));
     assert_eq!(
-        cache.insert_at([2; 32], wall, now, Some(u64::from(wall))),
+        cache.insert_at([0x02; 32], wall, now, Some(u64::from(wall))),
         ReplayInsert::Full
     );
     assert_eq!(
-        cache.phase([2; 32], now),
+        cache.phase([0x02; 32], now),
         ReplayPhase::InFlight { reservations: 1 }
     );
     assert_eq!(cache.stats(now).in_flight, 1);
-    cache.release([2; 32]);
-    assert_eq!(cache.phase([2; 32], now), ReplayPhase::Unseen);
+    cache.release([0x02; 32]);
+    assert_eq!(cache.phase([0x02; 32], now), ReplayPhase::Unseen);
+}
+
+#[test]
+fn replay_cache_shards_share_one_capacity_bound() {
+    // 32 inserts round-robin across all 16 shards: two per shard.
+    let cache = ReplayCache::with_capacity(Some(Duration::from_secs(60)), 32);
+    let now = Instant::now();
+    let wall = 1_000_000;
+    let mut first = [0u8; 32];
+    for shard in 0..16_u8 {
+        for copy in [0x00_u8, 0x01] {
+            let mut id = [0u8; 32];
+            id[0] = (shard << 4) | copy;
+            if shard == 0 && copy == 0x00 {
+                first = id;
+            }
+            assert_eq!(
+                cache.insert_at(id, wall, now, Some(u64::from(wall))),
+                ReplayInsert::Inserted,
+                "shard {shard} copy {copy} must fit"
+            );
+        }
+    }
+    let stats = cache.stats(now);
+    assert_eq!(stats.entries, 32);
+    assert_eq!(stats.capacity, 32);
+    assert_eq!(cache.heap_len(), 32);
+    // Every shard is full, so any further id is rejected without eviction.
+    let mut extra = [0xF0u8; 32];
+    assert_eq!(
+        cache.insert_at(extra, wall, now, Some(u64::from(wall))),
+        ReplayInsert::Full
+    );
+    extra[0] = 0x00;
+    assert_eq!(
+        cache.insert_at(extra, wall, now, Some(u64::from(wall))),
+        ReplayInsert::Full
+    );
+    // A settled id in another shard is still a duplicate, not a capacity event.
+    assert_eq!(
+        cache.insert_at(first, wall, now, Some(u64::from(wall))),
+        ReplayInsert::Duplicate
+    );
+    assert!(!cache.try_reserve_at(first, now));
+    assert_eq!(cache.stats(now).entries, 32);
+}
+
+#[test]
+fn replay_cache_shards_reserve_concurrently() {
+    use std::sync::Arc;
+
+    let cache = Arc::new(ReplayCache::with_capacity(
+        Some(Duration::from_secs(60)),
+        64,
+    ));
+    let now = Instant::now();
+    std::thread::scope(|scope| {
+        for shard in 0..16_u8 {
+            let cache = Arc::clone(&cache);
+            scope.spawn(move || {
+                let mut id = [0u8; 32];
+                id[0] = shard << 4;
+                assert!(cache.try_reserve_at(id, now));
+                assert_eq!(
+                    cache.insert_at(id, 1_000_000, now, Some(1_000_000)),
+                    ReplayInsert::Inserted
+                );
+            });
+        }
+    });
+    let stats = cache.stats(now);
+    assert_eq!(stats.entries, 16);
+    assert_eq!(stats.in_flight, 0);
+}
+
+#[test]
+fn replay_cache_small_capacity_and_skewed_ids_honor_exact_global_bound() {
+    // Capacity < REPLAY_SHARDS must still admit any id regardless of shard.
+    let small = ReplayCache::with_capacity(Some(Duration::from_secs(60)), 2);
+    let now = Instant::now();
+    let wall = 1_000_000;
+    let id_a = [0xF0; 32];
+    let id_b = [0xE0; 32];
+    let id_c = [0xD0; 32];
+    assert_eq!(
+        small.insert_at(id_a, wall, now, Some(u64::from(wall))),
+        ReplayInsert::Inserted
+    );
+    assert_eq!(
+        small.insert_at(id_b, wall, now, Some(u64::from(wall))),
+        ReplayInsert::Inserted
+    );
+    assert_eq!(
+        small.insert_at(id_c, wall, now, Some(u64::from(wall))),
+        ReplayInsert::Full
+    );
+    // After expiry across shards, a new insert succeeds without manual expire().
+    let later = now + Duration::from_secs(62);
+    assert_eq!(
+        small.insert_at(id_c, wall + 62, later, Some(u64::from(wall + 62))),
+        ReplayInsert::Inserted
+    );
+
+    // Skewed ids sharing the same prefix byte must still fill exact capacity.
+    let skewed = ReplayCache::with_capacity(Some(Duration::from_secs(60)), 64);
+    for i in 0..64_u8 {
+        let mut id = [0xAA; 32];
+        id[31] = i;
+        assert_eq!(
+            skewed.insert_at(id, wall, now, Some(u64::from(wall))),
+            ReplayInsert::Inserted
+        );
+    }
+    let mut overflow = [0xAA; 32];
+    overflow[31] = 64;
+    assert_eq!(
+        skewed.insert_at(overflow, wall, now, Some(u64::from(wall))),
+        ReplayInsert::Full
+    );
+}
+
+#[test]
+fn replay_full_path_expires_all_shards_before_returning_full() {
+    // Two entries expire 20 ms apart (synthetic clock), and the second
+    // probe lands 20 ms after the first probe's cold `Full` -- inside the
+    // removed 50 ms full-sweep cooldown. This fails against the old
+    // throttled path: the first probe took the full-sweep branch (stamping
+    // `last_full_sweep_ms`, never advancing `expire_cursor`), so the
+    // second probe was throttled to expiring only the rotating shard
+    // `cursor.fetch_add(1) & 15 == 0`, plus its own shard via the first
+    // attempt. The second victim is placed in neither shard, so the old
+    // code kept `total_settled == capacity` and returned `Full` despite
+    // the expiry. The current cold path expires every shard before
+    // deciding, so it admits the second probe.
+    //
+    // A zero window makes retention `window + slack == 1s`, so inserting
+    // the victims 20 ms apart puts their deadlines 20 ms apart.
+    let cache = ReplayCache::with_capacity(Some(Duration::ZERO), 2);
+    let wall: u64 = 1_000_000;
+
+    // Shard assignment is keyed by a per-instance random hasher, so search
+    // candidate ids for the shard placement this scenario needs instead
+    // of assuming any id lands in a particular shard.
+    fn pick_id(
+        cache: &ReplayCache,
+        used: &mut Vec<[u8; 32]>,
+        want: impl Fn(usize) -> bool,
+    ) -> [u8; 32] {
+        for n in 0..8192_u32 {
+            let mut id = [0xA5u8; 32];
+            id[..4].copy_from_slice(&n.to_be_bytes());
+            if !used.contains(&id) && want(cache.shard_index(&id)) {
+                used.push(id);
+                return id;
+            }
+        }
+        panic!("no candidate id in a suitable shard within the search bound");
+    }
+
+    let mut used: Vec<[u8; 32]> = Vec::new();
+    let first_victim = pick_id(&cache, &mut used, |_| true);
+    // Not shard 0: the old rotating cursor's first throttled stop.
+    let second_victim = pick_id(&cache, &mut used, |shard| shard != 0);
+    let first_probe = pick_id(&cache, &mut used, |shard| {
+        shard != cache.shard_index(&first_victim)
+    });
+    let second_probe = pick_id(&cache, &mut used, |shard| {
+        shard != 0 && shard != cache.shard_index(&second_victim)
+    });
+    assert_ne!(cache.shard_index(&second_victim), 0);
+    assert_ne!(
+        cache.shard_index(&second_probe),
+        cache.shard_index(&second_victim)
+    );
+    assert_ne!(
+        cache.shard_index(&first_probe),
+        cache.shard_index(&first_victim)
+    );
+
+    let t0 = Instant::now();
+    let first_deadline = t0 + Duration::from_secs(1);
+    let second_deadline = first_deadline + Duration::from_millis(20);
+    let stamp = u32::try_from(wall).expect("wall fits u32");
+    assert_eq!(
+        cache.insert_at(first_victim, stamp, t0, Some(wall)),
+        ReplayInsert::Inserted
+    );
+    assert_eq!(
+        cache.insert_at(
+            second_victim,
+            stamp,
+            t0 + Duration::from_millis(20),
+            Some(wall)
+        ),
+        ReplayInsert::Inserted
+    );
+
+    // First expiry: 5 ms past the first victim's deadline, 15 ms before
+    // the second's. The cache is full and the freed slot is only in a
+    // sibling shard, so admission depends on the cold all-shard sweep.
+    // (No stats/expire call at or after the second deadline before the
+    // second probe: that itself would expire every shard and mask the
+    // throttle regression this test pins.)
+    let first_probe_at = first_deadline + Duration::from_millis(5);
+    assert!(first_probe_at < second_deadline);
+    assert_eq!(
+        cache.insert_at(first_probe, stamp + 1, first_probe_at, Some(wall + 1)),
+        ReplayInsert::Inserted,
+        "first post-expiry probe must be admitted via the all-shard sweep"
+    );
+    assert_eq!(cache.stats(first_probe_at).entries, 2);
+
+    // Second expiry, 20 ms after the first probe (inside the old 50 ms
+    // cooldown) and 5 ms past the second victim's deadline. The freed
+    // slot is only in that victim's sibling shard, so throttled
+    // single-shard (rotating or own-shard) expiry would miss it and
+    // wrongly return `Full`.
+    let second_probe_at = first_probe_at + Duration::from_millis(20);
+    assert!(second_probe_at > second_deadline);
+    assert_eq!(
+        cache.insert_at(second_probe, stamp + 1, second_probe_at, Some(wall + 1)),
+        ReplayInsert::Inserted,
+        "second expiry within 20 ms must be found by expiring all shards \
+         before returning Full"
+    );
+    assert_eq!(cache.stats(second_probe_at).entries, 2);
 }
 
 #[tokio::test]
@@ -2976,7 +3202,7 @@ impl AsyncRead for BufferSizingReader {
 #[tokio::test]
 async fn small_exchanges_keep_the_small_relay_buffer() {
     let mut reader = BufferSizingReader {
-        remaining: 3 * RELAY_BUFFER_START + 100,
+        remaining: RELAY_BUFFER_START - 100,
         chunk: 512,
         peak: 0,
     };
@@ -2984,14 +3210,35 @@ async fn small_exchanges_keep_the_small_relay_buffer() {
     let copied = copy_direction(&mut reader, &mut writer, Duration::from_secs(5), None)
         .await
         .expect("small relay must finish cleanly");
-    assert_eq!(copied, (3 * RELAY_BUFFER_START + 100) as u64);
+    assert_eq!(copied, (RELAY_BUFFER_START - 100) as u64);
     // Pin the per-direction budget in bytes: both sizes are a memory promise,
     // not just an internal alias.
     assert_eq!(RELAY_BUFFER_START, 4_096);
     assert_eq!(RELAY_BUFFER_LEN, 16_645);
     assert_eq!(
         reader.peak, 4_096,
-        "a direction that never fills the buffer must not allocate a full record"
+        "a direction that relays less than the starting size in total must not allocate a full record"
+    );
+}
+
+#[tokio::test]
+async fn segment_paced_bulk_directions_grow_to_a_full_record_buffer() {
+    // Reads capped far below the starting buffer: no single read ever fills
+    // it, but the cumulative relayed bytes pass one full record, so the
+    // direction must still grow (the pre-fix rule pinned it at 4 KiB).
+    let mut reader = BufferSizingReader {
+        remaining: 4 * RELAY_BUFFER_LEN,
+        chunk: 512,
+        peak: 0,
+    };
+    let mut writer = tokio::io::sink();
+    let copied = copy_direction(&mut reader, &mut writer, Duration::from_secs(5), None)
+        .await
+        .expect("segment-paced bulk relay must finish cleanly");
+    assert_eq!(copied, (4 * RELAY_BUFFER_LEN) as u64);
+    assert_eq!(
+        reader.peak, 16_645,
+        "a segment-paced bulk direction must grow to one TLS record"
     );
 }
 

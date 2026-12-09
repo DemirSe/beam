@@ -60,6 +60,7 @@ extern unsigned long g_signal_connect_data(gpointer instance, const gchar *signa
                                            gpointer destroy, int flags);
 extern guint g_timeout_add_seconds(guint interval, GSourceFunc function,
                                    gpointer data);
+extern gboolean g_source_remove(guint tag);
 extern guint g_child_watch_add(pid_t pid, GChildWatchFunc function,
                                gpointer data);
 extern gboolean g_spawn_async(const gchar *working_directory, gchar **argv,
@@ -133,13 +134,17 @@ static GtkWidget *g_action_item;
 static int g_busy;
 static int g_failed_intent;
 static time_t g_cooldown_until;
+/* Source id of the armed cooldown one-shot, or 0 when none is armed. Tracked
+ * so arming a new cooldown removes the previous source instead of piling up
+ * one-shots, and so an expired/re-armed source is never removed twice. */
+static guint g_cooldown_source;
 
 /*
- * Last values pushed to GTK/AppIndicator. The poll runs every second, so
- * repeating an unchanged label or icon would wake the toolkit and the
- * compositor for no visible change. Every comparison uses the same truncated
- * copy that is cached, so two long strings that differ only past the truncation
- * point are treated as equal instead of redrawing the menu every second.
+ * Last values pushed to GTK/AppIndicator. The poll runs every three seconds
+ * when steady, so repeating an unchanged label or icon would wake the toolkit
+ * and the compositor for no visible change. Every comparison uses the same
+ * truncated copy that is cached, so two long strings that differ only past
+ * the truncation point are treated as equal instead of redrawing the menu.
  */
 static char g_last_status_label[96];
 static char g_last_action_label[24];
@@ -363,6 +368,60 @@ static gboolean poll_state(gpointer data)
     return 1;
 }
 
+static gboolean cooldown_expired_cb(gpointer data);
+
+/* Removes the armed cooldown source, if any, and zeroes its tracked id. */
+static void remove_cooldown_timer(void)
+{
+    if (g_cooldown_source != 0) {
+        g_source_remove(g_cooldown_source);
+        g_cooldown_source = 0;
+    }
+}
+
+/*
+ * Arms the one-shot cooldown timer, removing any previously armed source
+ * first so cooldown timers can never pile up. A failed arm reports id 0,
+ * which is stored as "none armed".
+ */
+static void arm_cooldown_timer(guint interval_seconds)
+{
+    remove_cooldown_timer();
+    if (interval_seconds == 0)
+        interval_seconds = 1;
+    g_cooldown_source =
+        g_timeout_add_seconds(interval_seconds, cooldown_expired_cb, NULL);
+}
+
+/*
+ * Re-enables the menu action the moment the helper cooldown ends. Without it
+ * the action stays insensitive until the next 3 s poll, i.e. almost 6 s.
+ */
+static gboolean cooldown_expired_cb(gpointer data)
+{
+    time_t now;
+    guint remaining;
+
+    (void)data;
+    now = time(NULL);
+    /* Second-granularity timers coalesce and may fire up to 1 s early. An
+     * early fire must not return G_SOURCE_CONTINUE: that would wait another
+     * full interval (the armed 3 s) instead of the time actually remaining.
+     * Zero the tracked id for this firing source, re-arm a replacement for
+     * the remaining seconds, and remove this source by returning
+     * G_SOURCE_REMOVE. */
+    if (now < g_cooldown_until) {
+        remaining = (guint)(g_cooldown_until - now);
+        g_cooldown_source = 0;
+        arm_cooldown_timer(remaining);
+        return 0; /* G_SOURCE_REMOVE */
+    }
+    /* This source is finishing; GLib removes it on return, so untrack it. */
+    g_cooldown_source = 0;
+    update_ui();
+    return 0; /* G_SOURCE_REMOVE */
+}
+
 static void helper_done(pid_t pid, gint status, gpointer data)
 {
     const char *intent = data;
@@ -372,6 +431,13 @@ static void helper_done(pid_t pid, gint status, gpointer data)
     g_failed_intent = exit_ok ? TRAY_INTENT_NONE : tray_intent_for_command(intent);
     g_cooldown_until = time(NULL) + 3;
     update_ui();
+    /*
+     * One-shot and self-removing. Its id is tracked in g_cooldown_source and
+     * any previous cooldown source is removed before this one is armed, so
+     * sources cannot pile up even if helper_done runs again before the prior
+     * timer fired.
+     */
+    arm_cooldown_timer(3);
 }
 
 static void on_toggle(GtkWidget *item, gpointer data)
@@ -469,7 +535,9 @@ int main(int argc, char **argv)
     app_indicator_set_menu(g_indicator, menu);
 
     update_ui();
-    g_timeout_add_seconds(1, poll_state, NULL);
+    /* Steady-state poll only; connect/disconnect/config actions refresh
+     * immediately through on_toggle/helper_done. */
+    g_timeout_add_seconds(3, poll_state, NULL);
     gtk_main();
     close(lock_fd);
 

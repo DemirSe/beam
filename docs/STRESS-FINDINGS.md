@@ -1,8 +1,10 @@
 # Stress findings — historical evidence
 
 > **Historical evidence.** This file holds the lab evidence from the 2026-11-11
-> stress pass. Current status of each finding is in [ISSUES.md](ISSUES.md). Do
-> not add new findings here. Add them to [ISSUES.md](ISSUES.md) instead. Bare
+> stress pass. All findings below have been resolved in-tree or moved (#12,
+> [`clients/TODO.md`](../clients/TODO.md)); the test and observability gaps
+> listed under [Test and observability gaps](#test-and-observability-gaps)
+> remain open evidence limits, not defects. Bare
 > line ranges refer to the tree at the audit date; use the symbol or section
 > name to find it today.
 >
@@ -21,7 +23,7 @@ Vision raw-handoff fd clones; the rootless-Android limitation is tracked in
 reply-budget, replay-cache, resolver-task, legacy-send, installer, and harness
 issues listed below.
 Stable-promotion validation (privileged syscall/wakeup/splice measurements and
-cgroup OOM sampling) is tracked in `ISSUES.md` test gaps; the five-hour soak is
+cgroup OOM sampling) remains a release-lab check; the five-hour soak is
 the default release gate and passed on 2026-11-10, and the short fuzz campaign
 was clean. The Vision fd-clone cost (#10) is fixed, and no server finding
 remains open; the rootless-Android limitation is tracked in `../clients/TODO.md`.
@@ -30,6 +32,24 @@ The initial binary under test was built from the final audited source.
 This note records the results of three read-only code audits plus the QEMU lab
 run. It distinguishes **lab-reproduced** findings from code-confirmed risks.
 Do not treat the latter as fixed or as measured incidents on a live service.
+
+## Test and observability gaps
+
+Not defects; these are the places where the current evidence stops. This list
+is the home for the gaps formerly tracked in the deleted `ISSUES.md` register.
+
+- `xudp_send_dropped` was observed in the log only with the value `0`. The
+  field is wired end to end; a non-zero increment is covered by a unit test
+  only.
+- A client-initiated FIN cannot be exercised through sing-box, which resets
+  the stream instead of propagating it. Server-side half-close is covered
+  with a target-initiated FIN.
+- Stable-promotion validation remains open: privileged syscall/wakeup/splice
+  measurements and cgroup OOM sampling. The five-hour soak passed on
+  2026-11-10 and the short fuzz campaign is clean; exhaustive fuzzing is not
+  claimed.
+- No throughput or latency benchmark was run for the last delta (the teardown
+  guard and the replay counter). No performance claim is made for it.
 
 ## Findings status
 
@@ -319,9 +339,8 @@ shutdown. `empty_mux_keepalive_does_not_extend_idle` and
   panics (`crates/beam-core/src/xudp/server.rs`); no in-process abort
   path was found, so this is a shutdown/panic concern.~~ Fixed by the
   `MuxTeardown` lifetime guard and pinned by
-  `aborting_the_mux_handler_releases_sessions_and_permits`. The panic path uses
-  the same `Drop` mechanism but is not separately tested (see `ISSUES.md` test
-  gaps).
+  `aborting_the_mux_handler_releases_sessions_and_permits` and
+  `panicking_in_the_mux_stream_releases_sessions_and_permits`.
 - ~~Vision padding-only input still uses `wake_by_ref` after the empty-block
   budget (`crates/beam-core/src/vision/stream.rs`), so an authenticated
   hostile client can burn CPU while staying connected.~~ Fixed in `abdc033`:
