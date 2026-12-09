@@ -595,7 +595,7 @@ async fn dial_fails_over_to_the_next_address() {
 async fn bare_fin_is_a_half_close_not_a_fatal_relay_error() {
     let mut reader = UnexpectedEofReader;
     let mut writer = tokio::io::sink();
-    let copied = copy_direction(&mut reader, &mut writer, Duration::from_secs(1), None)
+    let copied = copy_direction(&mut reader, &mut writer, Duration::from_secs(1), None, None)
         .await
         .expect("bare FIN must be a clean half-close");
     assert_eq!(copied, 0);
@@ -1251,6 +1251,7 @@ async fn an_idle_cover_relay_closes_normally() {
         cover,
         Duration::from_millis(50),
         Duration::from_secs(5),
+        None,
     )
     .await
     .expect("an idle cover relay is not a failure");
@@ -1322,7 +1323,12 @@ fn idle_udp_close_is_a_normal_outcome() {
 async fn bidirectional_relay_keeps_a_one_way_transfer_alive() {
     let (left, mut left_peer) = tokio::io::duplex(1024);
     let (right, mut right_peer) = tokio::io::duplex(1024);
-    let task = tokio::spawn(relay_bidirectional(left, right, Duration::from_millis(100)));
+    let task = tokio::spawn(relay_bidirectional(
+        left,
+        right,
+        Duration::from_millis(100),
+        None,
+    ));
 
     for _ in 0..5 {
         left_peer.write_all(b"x").await.expect("left write");
@@ -1355,6 +1361,7 @@ async fn a_stalled_write_is_cut_when_the_connection_is_idle() {
             &mut writer,
             Duration::from_millis(50),
             Some(&clock),
+            None,
         )
         .await
     });
@@ -1383,7 +1390,14 @@ async fn a_stalled_write_without_a_shared_clock_is_cut() {
     // The sink peer never reads, so the writer stops accepting bytes.
     let (mut writer, _sink) = tokio::io::duplex(64);
     let task = tokio::spawn(async move {
-        copy_direction(&mut reader, &mut writer, Duration::from_millis(50), None).await
+        copy_direction(
+            &mut reader,
+            &mut writer,
+            Duration::from_millis(50),
+            None,
+            None,
+        )
+        .await
     });
 
     feed.write_all(&[0x7a; 128]).await.expect("feed");
@@ -1410,7 +1424,7 @@ async fn a_stalled_write_survives_an_active_opposite_direction() {
     // The upload sink is never read, so its buffer fills.
     let (_right_peer_read, mut right_peer_write) = tokio::io::split(right_peer);
     let idle = Duration::from_millis(50);
-    let task = tokio::spawn(relay_bidirectional(left, right, idle));
+    let task = tokio::spawn(relay_bidirectional(left, right, idle, None));
 
     let upload = tokio::spawn(async move {
         loop {
@@ -1459,7 +1473,7 @@ async fn an_idle_relay_read_times_out() {
     let mut writer = SpyWriter::default();
     let idle = Duration::from_millis(50);
     let started = Instant::now();
-    let result = copy_direction(&mut reader, &mut writer, idle, None).await;
+    let result = copy_direction(&mut reader, &mut writer, idle, None, None).await;
     assert!(
         matches!(
             result,
@@ -1489,10 +1503,9 @@ async fn an_idle_read_survives_while_the_sibling_direction_is_active() {
     let mut reader = StalledReader;
     let mut writer = SpyWriter::default();
     let clock = std::sync::Arc::clone(&activity);
-    let task =
-        tokio::spawn(
-            async move { copy_direction(&mut reader, &mut writer, idle, Some(&clock)).await },
-        );
+    let task = tokio::spawn(async move {
+        copy_direction(&mut reader, &mut writer, idle, Some(&clock), None).await
+    });
 
     for _ in 0..6 {
         activity.touch();
@@ -1555,7 +1568,8 @@ async fn a_stalled_splice_write_survives_a_recent_shared_clock() {
     beam_sys::set_nonblocking(sink_fd.as_raw_fd()).expect("nonblocking sink");
     let relay_activity = Arc::clone(&activity);
     let relay = tokio::spawn(async move {
-        copy_one_way_async(source_fd, sink_fd, &config, Some(&relay_activity)).await
+        copy_one_way_async_with_metrics(source_fd, sink_fd, &config, Some(&relay_activity), None)
+            .await
     });
     let result = timeout(Duration::from_secs(5), relay)
         .await
@@ -1615,6 +1629,7 @@ async fn handoff_waits_for_the_completed_read_to_be_written() {
         &mut writer,
         Duration::from_millis(50),
         &mut handoff_rx,
+        None,
         None,
     )
     .await
@@ -1716,6 +1731,7 @@ async fn a_published_handoff_skips_the_shutdown() {
             Duration::from_secs(30),
             &mut handoff_rx,
             None,
+            None,
         ),
     )
     .await
@@ -1748,6 +1764,7 @@ async fn a_handoff_published_while_a_read_blocks_skips_the_shutdown() {
             Duration::from_secs(30),
             &mut handoff_rx,
             None,
+            None,
         ),
     )
     .await
@@ -1771,6 +1788,7 @@ async fn a_closed_reader_before_the_handoff_shuts_the_writer_down() {
         &mut writer,
         Duration::from_millis(50),
         &mut handoff_rx,
+        None,
         None,
     )
     .await
@@ -1797,6 +1815,7 @@ async fn a_promoted_copy_hands_over_without_shutting_the_writer_down() {
             Duration::from_secs(30),
             None,
             Some(4),
+            None,
         ),
     )
     .await
@@ -1827,6 +1846,7 @@ async fn a_stopped_relay_ends_the_copy_and_shuts_the_writer_down() {
             Duration::from_secs(30),
             Some(&activity),
             None,
+            None,
         ),
     )
     .await
@@ -1842,9 +1862,15 @@ async fn the_plain_copy_shuts_the_writer_down_at_eof() {
     let mut reader = ClosedReader;
     let mut writer = SpyWriter::default();
 
-    let copied = copy_direction(&mut reader, &mut writer, Duration::from_millis(50), None)
-        .await
-        .expect("plain copy");
+    let copied = copy_direction(
+        &mut reader,
+        &mut writer,
+        Duration::from_millis(50),
+        None,
+        None,
+    )
+    .await
+    .expect("plain copy");
 
     assert_eq!(copied, 0);
     assert_eq!(writer.shutdowns, 1);
@@ -1906,7 +1932,9 @@ async fn cover_relay_is_cut_at_its_maximum_lifetime() {
     let (cover, mut cover_peer) = tokio::io::duplex(1024);
     let idle = Duration::from_secs(30);
     let lifetime = Duration::from_millis(100);
-    let relay = tokio::spawn(relay_cover_bidirectional(probe, cover, idle, lifetime));
+    let relay = tokio::spawn(relay_cover_bidirectional(
+        probe, cover, idle, lifetime, None,
+    ));
 
     // Keep both directions active: the idle timeout alone would let this
     // relay hold its cover permit for `idle`.
@@ -3207,7 +3235,7 @@ async fn small_exchanges_keep_the_small_relay_buffer() {
         peak: 0,
     };
     let mut writer = tokio::io::sink();
-    let copied = copy_direction(&mut reader, &mut writer, Duration::from_secs(5), None)
+    let copied = copy_direction(&mut reader, &mut writer, Duration::from_secs(5), None, None)
         .await
         .expect("small relay must finish cleanly");
     assert_eq!(copied, (RELAY_BUFFER_START - 100) as u64);
@@ -3232,7 +3260,7 @@ async fn segment_paced_bulk_directions_grow_to_a_full_record_buffer() {
         peak: 0,
     };
     let mut writer = tokio::io::sink();
-    let copied = copy_direction(&mut reader, &mut writer, Duration::from_secs(5), None)
+    let copied = copy_direction(&mut reader, &mut writer, Duration::from_secs(5), None, None)
         .await
         .expect("segment-paced bulk relay must finish cleanly");
     assert_eq!(copied, (4 * RELAY_BUFFER_LEN) as u64);
@@ -3250,7 +3278,7 @@ async fn bulk_directions_grow_to_a_full_record_buffer() {
         peak: 0,
     };
     let mut writer = tokio::io::sink();
-    let copied = copy_direction(&mut reader, &mut writer, Duration::from_secs(5), None)
+    let copied = copy_direction(&mut reader, &mut writer, Duration::from_secs(5), None, None)
         .await
         .expect("bulk relay must finish cleanly");
     assert_eq!(copied, (4 * RELAY_BUFFER_LEN) as u64);

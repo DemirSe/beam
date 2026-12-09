@@ -28,6 +28,7 @@ pub struct Metrics {
     legacy_udp_limited: AtomicU64,
     splice_permit_exhausted: AtomicU64,
     splice_fd_error: AtomicU64,
+    relay_shutdown_timeout: AtomicU64,
     xudp_new_frames: AtomicU64,
     xudp_new_global_id: AtomicU64,
     xudp_new_failed: AtomicU64,
@@ -100,6 +101,17 @@ pub struct MetricsSnapshot {
     /// be duplicated. This is a per-connection descriptor error, not capacity
     /// pressure.
     pub splice_fd_error: u64,
+    /// Relay directions whose final shutdown did not complete within the
+    /// capped shutdown timeout, on either path: the async-copy writer
+    /// shutdown (including a writer that itself reports `TimedOut`) and the
+    /// splice shutdown phase (source closed, buffered bytes still draining).
+    /// Only attempted shutdowns count, once per direction: a direction
+    /// dropped as a sibling (`select!`/`try_join!`) before it reaches its
+    /// final shutdown is not counted, and neither is a splice idle timeout
+    /// while the source is still open. Info-line only: this counter is
+    /// deliberately absent from the periodic pressure warning, which
+    /// reserves `warn` for capacity pressure.
+    pub relay_shutdown_timeout: u64,
     /// XUDP `New` frames that reached an outcome, either in the session layer
     /// or as a queued frame whose destination lookup failed.
     pub xudp_new_frames: u64,
@@ -240,6 +252,14 @@ impl Metrics {
         self.splice_fd_error.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Counts one relay final shutdown that exceeded its capped timeout (or
+    /// reported `TimedOut` itself), on the async-copy or splice path.
+    /// Only attempted shutdowns count, once per direction; see
+    /// [`MetricsSnapshot::relay_shutdown_timeout`].
+    pub fn record_relay_shutdown_timeout(&self) {
+        self.relay_shutdown_timeout.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Counts one XUDP `New` frame and whether it carried a GlobalID.
     pub fn record_xudp_new(&self, global_id: bool) {
         self.xudp_new_frames.fetch_add(1, Ordering::Relaxed);
@@ -365,6 +385,7 @@ impl Metrics {
             splice_fallback: splice_permit_exhausted.saturating_add(splice_fd_error),
             splice_permit_exhausted,
             splice_fd_error,
+            relay_shutdown_timeout: self.relay_shutdown_timeout.load(Ordering::Relaxed),
             xudp_new_frames: self.xudp_new_frames.load(Ordering::Relaxed),
             xudp_new_global_id: self.xudp_new_global_id.load(Ordering::Relaxed),
             xudp_new_failed: self.xudp_new_failed.load(Ordering::Relaxed),
@@ -412,6 +433,7 @@ mod tests {
         metrics.record_replay_cache_full();
         metrics.record_splice_permit_exhausted();
         metrics.record_splice_fd_error();
+        metrics.record_relay_shutdown_timeout();
         metrics.record_xudp_new(true);
         metrics.record_xudp_new_failed();
         metrics.record_xudp_resolution_rejected();
@@ -450,6 +472,7 @@ mod tests {
         assert_eq!(snapshot.splice_fallback, 2);
         assert_eq!(snapshot.splice_permit_exhausted, 1);
         assert_eq!(snapshot.splice_fd_error, 1);
+        assert_eq!(snapshot.relay_shutdown_timeout, 1);
         assert_eq!(snapshot.xudp_new_frames, 1);
         assert_eq!(snapshot.xudp_new_global_id, 1);
         assert_eq!(snapshot.xudp_new_failed, 1);

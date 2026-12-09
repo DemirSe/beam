@@ -24,5 +24,5 @@ mod splice_copy;
 
 pub use splice_copy::{
     DEFAULT_PIPE_SIZE, MAX_PIPE_SIZE, MIN_PIPE_SIZE, RelayActivity, RelayConfig, RelayStats,
-    copy_one_way_async, pipe_size_for_budget,
+    copy_one_way_async, copy_one_way_async_with_metrics, pipe_size_for_budget,
 };

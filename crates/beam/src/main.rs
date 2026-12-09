@@ -602,6 +602,7 @@ async fn async_main(
                     splice_fallback = current.splice_fallback,
                     splice_permit_exhausted = current.splice_permit_exhausted,
                     splice_fd_error = current.splice_fd_error,
+                    relay_shutdown_timeout = current.relay_shutdown_timeout,
                     xudp_new_frames = current.xudp_new_frames,
                     xudp_new_global_id = current.xudp_new_global_id,
                     xudp_new_failed = current.xudp_new_failed,
