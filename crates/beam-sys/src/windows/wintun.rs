@@ -18,8 +18,10 @@ use std::ffi::{CStr, c_void};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, BufReader, Read};
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -482,6 +484,142 @@ unsafe impl Send for WinTunAdapter {}
 // and WinTun documents concurrent session creation on one adapter.
 unsafe impl Sync for WinTunAdapter {}
 
+/// Sole owner of one packet returned by `WintunReceivePacket`.
+///
+/// Dropping the guard releases the packet exactly once. Callers in this
+/// module must never release the same packet themselves, copy the raw
+/// pointer out, or `mem::forget` the guard: the guard is the single release
+/// mechanism, so the ring slot is returned on every path, including a panic
+/// in a receive callback unwinding through the caller.
+///
+/// Type-enforced invariants: the `'session` lifetime ties the guard to the
+/// `WinTunSession` borrow it was created under (the session handle and the
+/// loaded library that supplied `release`, held through the adapter `Arc`,
+/// outlive the guard), and the `Rc` marker makes the guard `!Send`/`!Sync`
+/// (raw pointers alone would auto-implement both), so ownership can never
+/// migrate to another thread.
+struct ReceivedPacketGuard<'session> {
+    release: ReleaseReceivePacketFn,
+    session: *mut c_void,
+    packet: *const u8,
+    /// Validated upper bound for `as_slice`: the size
+    /// `WintunReceivePacket` reported for this packet, clamped to
+    /// `MAX_PACKET_LEN` at construction. Stored in the guard so the
+    /// safe `as_slice` can clamp any caller-supplied length to it.
+    packet_len: usize,
+    _borrow: PhantomData<(&'session WinTunSession, Rc<()>)>,
+}
+
+impl<'session> ReceivedPacketGuard<'session> {
+    /// Takes sole ownership of `packet` for release on `session`.
+    ///
+    /// The `release` function and session handle are derived from
+    /// `session` itself, and the `'session` lifetime ties the guard to
+    /// that borrow, so the compiler enforces that the session (which
+    /// holds the adapter `Arc` and thus the loaded library) outlives
+    /// the guard.
+    ///
+    /// # Safety
+    ///
+    /// The caller must uphold every invariant the `Drop` implementation
+    /// relies on:
+    ///
+    /// - `packet` is non-null, was returned by `WintunReceivePacket` on
+    ///   `session` with reported size `packet_size`, and is not released
+    ///   anywhere else;
+    /// - the guard is dropped exactly once on the thread that created it:
+    ///   never `mem::forget`-ed, cloned, or sent (`!Send` enforces the last
+    ///   two at the type level).
+    unsafe fn new(session: &'session WinTunSession, packet: *const u8, packet_size: usize) -> Self {
+        // SAFETY: the caller guarantees `packet` came from
+        // `WintunReceivePacket` on `session` (see above) and is not
+        // released elsewhere; `release`/`session` are taken from that
+        // same session, so they match the packet.
+        unsafe {
+            Self::from_parts(
+                session.adapter.lib.exports.release_receive_packet,
+                session.session.as_ptr(),
+                packet,
+                packet_size,
+            )
+        }
+    }
+
+    /// Raw construction shared by `new` and the test-only mock constructor.
+    /// Production callers must go through `new`, which ties the guard to
+    /// a `&WinTunSession` borrow; this stays private to the module.
+    ///
+    /// # Safety
+    ///
+    /// Same contract as `new`, with `release`/`session` supplied directly.
+    unsafe fn from_parts(
+        release: ReleaseReceivePacketFn,
+        session: *mut c_void,
+        packet: *const u8,
+        packet_size: usize,
+    ) -> Self {
+        Self {
+            release,
+            session,
+            packet,
+            packet_len: packet_size.min(MAX_PACKET_LEN),
+            _borrow: PhantomData,
+        }
+    }
+
+    /// Test-only constructor with a mock releaser (there is no real
+    /// `WinTunSession` to borrow in the drop-behaviour test, and the
+    /// mock never touches the dummy pointers beyond recording them).
+    ///
+    /// # Safety
+    ///
+    /// `release` must accept `(session, packet)` without dereferencing
+    /// them beyond what the test intends, and `packet` must not be
+    /// released elsewhere.
+    #[cfg(test)]
+    unsafe fn new_for_test(
+        release: ReleaseReceivePacketFn,
+        session: *mut c_void,
+        packet: *const u8,
+    ) -> Self {
+        // SAFETY: forwarded from this constructor's caller contract.
+        unsafe { Self::from_parts(release, session, packet, 0) }
+    }
+
+    /// The packet bytes as a slice valid until this guard drops.
+    ///
+    /// `len` is clamped to the validated packet bound stored at
+    /// construction (the reported size, at most `MAX_PACKET_LEN`), so
+    /// this safe fn stays sound regardless of the length passed in.
+    fn as_slice(&self, len: usize) -> &[u8] {
+        if self.packet.is_null() {
+            return &[];
+        }
+        let len = len.min(self.packet_len);
+        // SAFETY: `new`'s preconditions guarantee a non-null packet with
+        // at least `packet_len` valid bytes in the ring until the guard
+        // releases it; `len` is clamped to that bound above, and the
+        // returned slice is tied to `&self`, so it cannot outlive the
+        // guard.
+        unsafe { std::slice::from_raw_parts(self.packet, len) }
+    }
+}
+
+impl Drop for ReceivedPacketGuard<'_> {
+    fn drop(&mut self) {
+        if self.packet.is_null() {
+            return;
+        }
+        // SAFETY: the guard is the sole owner of `packet`, which
+        // `WintunReceivePacket` returned non-null on `session`; it has not
+        // been released elsewhere, so this releases it exactly once. The
+        // guard is only created inside `WinTunSession` methods borrowing
+        // `&self`, so the session handle and the loaded library that
+        // supplied `release` (held through the adapter `Arc`) outlive it.
+        unsafe { (self.release)(self.session, self.packet) };
+    }
+}
+
 /// An active WinTun ring-buffer session.
 pub struct WinTunSession {
     adapter: Arc<WinTunAdapter>,
@@ -538,30 +676,28 @@ impl WinTunSession {
             return Err(err);
         }
         let packet_size = packet_size as usize;
+        // SAFETY: `packet` is non-null here and was returned by
+        // `WintunReceivePacket` on this live session; ownership transfers to
+        // the guard, the sole release mechanism, and the session outlives
+        // the guard because this method borrows `&self`.
+        let packet_guard =
+            unsafe { ReceivedPacketGuard::new(self, packet as *const u8, packet_size) };
         if packet_size > MAX_PACKET_LEN {
-            // SAFETY: `packet` was returned by `WintunReceivePacket` on this
-            // session and must be released even when its reported length is
-            // out of bounds.
-            unsafe {
-                (self.adapter.lib.exports.release_receive_packet)(self.session.as_ptr(), packet);
-            }
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("WinTun packet of {packet_size} bytes exceeds MAX_PACKET_LEN"),
             ));
         }
-        // SAFETY: a non-null return means WinTun handed over a packet of
-        // `packet_size` valid bytes inside the ring, which stays readable until
-        // `WintunReleaseReceivePacket`.
-        let received = unsafe { std::slice::from_raw_parts(packet, packet_size) };
+        // The non-null packet of `packet_size` valid bytes stays readable
+        // until the guard releases it on drop; `as_slice` ties the borrow
+        // to the guard.
+        let received = packet_guard.as_slice(packet_size);
         let fits = packet_size <= buf.len();
         if fits {
             buf[..packet_size].copy_from_slice(received);
         }
-        // SAFETY: `packet` was returned by `WintunReceivePacket` on this
-        // session and is released exactly once here, before the ring slot can
-        // be reused.
-        unsafe { (self.adapter.lib.exports.release_receive_packet)(self.session.as_ptr(), packet) };
+        // The guard releases the packet exactly once when it drops at
+        // return, including if the copy above panics; no manual release.
         if fits {
             Ok(Some(packet_size))
         } else {
@@ -577,7 +713,9 @@ impl WinTunSession {
 
     /// Drains up to `max_packets` already-queued packets under a single
     /// `rx_lock` acquisition, passing each ring slice directly to `on_packet`
-    /// with zero intermediate copy.
+    /// with zero intermediate copy. The bound counts every examined packet,
+    /// including oversize ones skipped without delivery, so the lock is
+    /// never held past `max_packets` ring slots.
     ///
     /// Stops early if the ring empties (`ERROR_NO_MORE_ITEMS`), if `on_packet`
     /// returns `false` (for example, because the caller's batch buffer is full
@@ -601,7 +739,12 @@ impl WinTunSession {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let mut drained = 0;
-        while drained < max_packets {
+        // Every examined ring packet counts toward the bound, including
+        // oversize ones skipped below: otherwise a stream of oversize
+        // packets could spin here holding `rx_lock` indefinitely without
+        // ever reaching `max_packets` delivered packets.
+        let mut examined = 0usize;
+        while examined < max_packets {
             if self.shutdown.is_signaled() {
                 if drained > 0 {
                     return Ok(drained);
@@ -628,28 +771,25 @@ impl WinTunSession {
                 return Err(err);
             }
             let packet_size = packet_size as usize;
+            // SAFETY: `packet` is non-null here and was returned by
+            // `WintunReceivePacket` on this live session; ownership transfers
+            // to the guard, the sole release mechanism, and the session
+            // outlives the guard because this method borrows `&self`.
+            let packet_guard =
+                unsafe { ReceivedPacketGuard::new(self, packet as *const u8, packet_size) };
+            examined += 1;
             if packet_size > MAX_PACKET_LEN {
-                // SAFETY: `packet` was returned by `WintunReceivePacket` on
-                // this session and is released exactly once here.
-                unsafe {
-                    (self.adapter.lib.exports.release_receive_packet)(
-                        self.session.as_ptr(),
-                        packet,
-                    );
-                }
                 continue;
             }
-            // SAFETY: a non-null return means WinTun handed over a packet of
-            // `packet_size` valid bytes inside the ring, which stays readable
-            // until `WintunReleaseReceivePacket`.
-            let received = unsafe { std::slice::from_raw_parts(packet, packet_size) };
+            // The non-null packet of `packet_size` valid bytes stays readable
+            // until the guard releases it on drop; `as_slice` ties the borrow
+            // to the guard.
+            let received = packet_guard.as_slice(packet_size);
             let keep_going = on_packet(received);
-            // SAFETY: `packet` was returned by `WintunReceivePacket` on this
-            // session and is released exactly once here, before the ring slot
-            // can be reused.
-            unsafe {
-                (self.adapter.lib.exports.release_receive_packet)(self.session.as_ptr(), packet);
-            }
+            // The guard releases the packet exactly once when it drops at
+            // the end of this iteration, including if `on_packet` panics:
+            // unwinding drops the guard (still under `rx_lock`) before the
+            // lock guard. No manual release here, so no double release.
             drained += 1;
             if !keep_going {
                 break;
@@ -1080,13 +1220,14 @@ fn constant_time_eq(left: &[u8; 32], right: &[u8; 32]) -> bool {
 mod tests {
     use super::{
         DEFAULT_RING_CAPACITY, MAX_PACKET_LEN, MAX_RING_CAPACITY, MIN_RING_CAPACITY,
-        WINTUN_0_14_1_AMD64_SHA256, adapter_guid, decode_sha256_hex, sha256_file,
-        validate_ring_capacity, validate_tunnel_type, verify_dll_sha256,
+        ReceivedPacketGuard, WINTUN_0_14_1_AMD64_SHA256, adapter_guid, decode_sha256_hex,
+        sha256_file, validate_ring_capacity, validate_tunnel_type, verify_dll_sha256,
     };
     use sha2::{Digest, Sha256};
+    use std::ffi::c_void;
     use std::fs;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
     #[test]
     fn adapter_guid_is_deterministic_and_version_five() {
@@ -1193,6 +1334,49 @@ mod tests {
     #[test]
     fn packet_size_bound_matches_the_u16_frame_limit() {
         assert_eq!(MAX_PACKET_LEN, u16::MAX as usize);
+    }
+
+    #[test]
+    fn received_packet_guard_releases_once_on_drop_and_on_panic() {
+        static RELEASES: AtomicUsize = AtomicUsize::new(0);
+        static LAST_SESSION: AtomicUsize = AtomicUsize::new(0);
+        static LAST_PACKET: AtomicUsize = AtomicUsize::new(0);
+
+        // SAFETY: `mock_release` body never dereferences `session`/`packet`;
+        // it only records them as integers. Call sites pass the dummy
+        // pointers below, which is sound precisely because no deref occurs
+        // and no real Wintun session/packet ownership is involved in tests.
+        unsafe extern "system" fn mock_release(session: *mut c_void, packet: *const u8) {
+            RELEASES.fetch_add(1, Ordering::SeqCst);
+            LAST_SESSION.store(session as usize, Ordering::SeqCst);
+            LAST_PACKET.store(packet as usize, Ordering::SeqCst);
+        }
+
+        let session = 0x1111_usize as *mut c_void;
+        let packet = 0x2222_usize as *const u8;
+
+        // Normal drop releases exactly once, with the owned pointers.
+        {
+            // SAFETY: the mock releaser only records its arguments, so the
+            // dummy pointers need not name a real session or packet.
+            let _guard =
+                unsafe { ReceivedPacketGuard::new_for_test(mock_release, session, packet) };
+            assert_eq!(RELEASES.load(Ordering::SeqCst), 0);
+        }
+        assert_eq!(RELEASES.load(Ordering::SeqCst), 1);
+        assert_eq!(LAST_SESSION.load(Ordering::SeqCst), session as usize);
+        assert_eq!(LAST_PACKET.load(Ordering::SeqCst), packet as usize);
+
+        // A panic while the guard lives (the `on_packet` case) still
+        // releases exactly once during unwinding.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: same mock-releaser invariant as above.
+            let _guard =
+                unsafe { ReceivedPacketGuard::new_for_test(mock_release, session, packet) };
+            panic!("simulated on_packet panic");
+        }));
+        assert!(outcome.is_err());
+        assert_eq!(RELEASES.load(Ordering::SeqCst), 2);
     }
 
     fn temp_file(name: &str) -> PathBuf {
