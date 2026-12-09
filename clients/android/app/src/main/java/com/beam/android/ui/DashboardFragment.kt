@@ -5,7 +5,9 @@ import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.util.Log
 import android.widget.TextView
+import android.widget.Toast
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.ColorUtils
 import androidx.core.view.isVisible
@@ -46,6 +48,10 @@ class DashboardFragment : Fragment() {
     private var lastTelemetryJson: String? = null
     private var lastRenderedTelemetry: TelemetryDto? = null
     private var hasRenderedTelemetry: Boolean = false
+    /** True while the shown counters are frozen because binder polling failed. */
+    private var telemetryStale: Boolean = false
+    /** Last state seen via [renderStatus]; drives the degraded hint between polls. */
+    private var lastStatusState: Int = VpnState.DISCONNECTED
     private var profileLoadJob: Job? = null
     private var connectLookupJob: Job? = null
     private var connectPending = false
@@ -97,6 +103,8 @@ class DashboardFragment : Fragment() {
         lastTelemetryJson = null
         lastRenderedTelemetry = null
         hasRenderedTelemetry = false
+        telemetryStale = false
+        lastStatusState = VpnState.DISCONNECTED
         profileLoadJob?.cancel()
         profileLoadJob = null
         connectLookupJob?.cancel()
@@ -161,15 +169,26 @@ class DashboardFragment : Fragment() {
         renderStatus(main.status.value)
         val context = requireContext()
         connectLookupJob = viewLifecycleOwner.lifecycleScope.launch {
-            val profile = withContext(Dispatchers.IO) {
+            val lookup = withContext(Dispatchers.IO) {
                 try {
-                    EncryptedProfileStore(context).getActiveProfile()
+                    Result.success(EncryptedProfileStore(context).getActiveProfile())
                 } catch (e: CancellationException) {
                     throw e
-                } catch (_: Exception) {
-                    null
+                } catch (e: Exception) {
+                    Result.failure(e)
                 }
             }
+            // An unreadable store is not "no profile": never navigate away or
+            // dial on a failed read, only surface the retryable error.
+            if (lookup.isFailure) {
+                val error = lookup.exceptionOrNull()!!
+                Log.w(TAG, "active profile load failed (${error::class.simpleName})")
+                connectPending = false
+                renderStatus(main.status.value)
+                toast(R.string.profiles_load_failed)
+                return@launch
+            }
+            val profile = lookup.getOrNull()
             if (profile == null) {
                 connectPending = false
                 renderStatus(main.status.value)
@@ -189,23 +208,85 @@ class DashboardFragment : Fragment() {
 
     private suspend fun refreshTelemetry() {
         val main = requireActivity() as MainActivity
-        val service = main.beam ?: return
+        val service = main.beam ?: run {
+            renderTelemetryStale()
+            return
+        }
         val previousJson = lastTelemetryJson
-        val skipIfUnchanged = hasRenderedTelemetry
+        val skipIfUnchanged = hasRenderedTelemetry && !telemetryStale
+        var fetchFailed = false
         val result = withContext(Dispatchers.IO) {
             val rawJson = runCatching { service.getTelemetryJson() }.getOrNull()
-                ?: return@withContext null
+            if (rawJson == null) {
+                fetchFailed = true
+                return@withContext null
+            }
             if (skipIfUnchanged && rawJson == previousJson) return@withContext null
             rawJson to TelemetryDto.fromJson(rawJson)
-        } ?: return
-        lastTelemetryJson = result.first
-        renderTelemetry(result.second)
+        }
+        if (fetchFailed) {
+            // Binder polling returned null (or threw): keep the last numbers
+            // on screen but say they are stale instead of freezing silently.
+            renderTelemetryStale()
+            return
+        }
+        // Null without failure is the unchanged-payload dedupe hit: no-op.
+        val fresh = result ?: return
+        lastTelemetryJson = fresh.first
+        renderTelemetry(fresh.second)
+    }
+
+    /** Keeps the frozen counters visible and flags them as stale. */
+    private fun renderTelemetryStale() {
+        telemetryStale = true
+        refreshTelemetryHint()
+    }
+
+    private fun degradedHintText(): String? {
+        val degraded = lastStatusState == VpnState.DEGRADED ||
+            lastRenderedTelemetry?.state == VpnState.DEGRADED
+        if (!degraded) return null
+        val streak = lastRenderedTelemetry?.consecutiveDialFailures ?: 0L
+        return if (streak > 0L) {
+            getString(R.string.telemetry_degraded_streak, streak)
+        } else {
+            getString(R.string.telemetry_degraded_hint)
+        }
+    }
+
+    /**
+     * Single hint line under the counters, by priority: stale values first
+     * (the streak would be stale data too), then the degraded streak, then
+     * the idle note while disconnected.
+     */
+    private fun refreshTelemetryHint() {
+        val binding = _binding ?: return
+        when {
+            telemetryStale -> {
+                binding.telemetryHint.isVisible = true
+                setTextIfChanged(binding.telemetryHint, getString(R.string.telemetry_stale_hint))
+            }
+            else -> {
+                val degraded = degradedHintText()
+                if (degraded != null) {
+                    binding.telemetryHint.isVisible = true
+                    setTextIfChanged(binding.telemetryHint, degraded)
+                } else if (lastRenderedTelemetry == null) {
+                    binding.telemetryHint.isVisible = true
+                    setTextIfChanged(binding.telemetryHint, getString(R.string.telemetry_idle_hint))
+                } else {
+                    binding.telemetryHint.isVisible = false
+                }
+            }
+        }
     }
 
     private fun renderTelemetry(telemetry: TelemetryDto?) {
         val binding = _binding ?: return
+        val wasStale = telemetryStale
+        telemetryStale = false
         if (telemetry == null) lastTelemetryJson = null
-        if (hasRenderedTelemetry && telemetry == lastRenderedTelemetry) return
+        if (hasRenderedTelemetry && telemetry == lastRenderedTelemetry && !wasStale) return
         hasRenderedTelemetry = true
         lastRenderedTelemetry = telemetry
         val dash = getString(R.string.telemetry_none)
@@ -213,23 +294,23 @@ class DashboardFragment : Fragment() {
             binding.rttValue,
             telemetry?.lastRttMs?.let { String.format(Locale.US, "%d ms", it) } ?: dash,
         )
-        val showFlows = telemetry != null && (telemetry.activeTcpFlows > 0L || telemetry.activeUdpSessions > 0L)
-        binding.flowsColumn.isVisible = showFlows
-        if (showFlows) {
+        // Keep the flows/TX/RX rows mounted for the whole connected session:
+        // hiding them at zero made the card jump between polls.
+        binding.flowsColumn.isVisible = telemetry != null
+        if (telemetry != null) {
             setTextIfChanged(
                 binding.flowsValue,
-                "${telemetry!!.activeTcpFlows} / ${telemetry.activeUdpSessions}",
+                "${telemetry.activeTcpFlows} / ${telemetry.activeUdpSessions}",
             )
         }
-        val showBytes = telemetry?.bytesTx != null || telemetry?.bytesRx != null
-        binding.txRxRow.isVisible = showBytes
-        if (showBytes) {
-            setTextIfChanged(binding.txValue, telemetry?.bytesTx?.let(::formatBytes) ?: dash)
-            setTextIfChanged(binding.rxValue, telemetry?.bytesRx?.let(::formatBytes) ?: dash)
+        binding.txRxRow.isVisible = telemetry != null
+        if (telemetry != null) {
+            setTextIfChanged(binding.txValue, telemetry.bytesTx?.let(::formatBytes) ?: dash)
+            setTextIfChanged(binding.rxValue, telemetry.bytesRx?.let(::formatBytes) ?: dash)
         }
         setTextIfChanged(binding.dialFailuresValue, telemetry?.dialFailures?.toString() ?: dash)
         setTextIfChanged(binding.dropsValue, telemetry?.drops?.toString() ?: dash)
-        binding.telemetryHint.isVisible = telemetry == null
+        refreshTelemetryHint()
     }
 
     private fun setTextIfChanged(view: TextView, value: CharSequence) {
@@ -240,6 +321,7 @@ class DashboardFragment : Fragment() {
 
     private fun renderStatus(status: BeamStatus) {
         val binding = _binding ?: return
+        lastStatusState = status.state
         val accent = ContextCompat.getColor(requireContext(), statusColor(status.state))
         setTextIfChanged(binding.statusBadge, getString(VpnStateLabels.statusLabel(status.state)))
         binding.statusBadge.setTextColor(accent)
@@ -254,6 +336,10 @@ class DashboardFragment : Fragment() {
             binding.statusDetail.backgroundTintList =
                 ColorStateList.valueOf(ColorUtils.setAlphaComponent(accent, BANNER_ALPHA))
         }
+
+        // A DEGRADED transition must surface its streak hint immediately,
+        // not wait for the next telemetry poll.
+        refreshTelemetryHint()
 
         if (connectPending) {
             // A tap is being served: instant feedback, and renderStatus re-enables later.
@@ -279,16 +365,28 @@ class DashboardFragment : Fragment() {
         val context = requireContext()
         profileLoadJob?.cancel()
         profileLoadJob = viewLifecycleOwner.lifecycleScope.launch {
-            val profile = withContext(Dispatchers.IO) {
+            val lookup = withContext(Dispatchers.IO) {
                 try {
-                    EncryptedProfileStore(context).getActiveProfile()
+                    Result.success(EncryptedProfileStore(context).getActiveProfile())
                 } catch (e: CancellationException) {
                     throw e
-                } catch (_: Exception) {
-                    null
+                } catch (e: Exception) {
+                    Result.failure(e)
                 }
             }
             val binding = _binding ?: return@launch
+            if (lookup.isFailure) {
+                // Unreadable/corrupt store: error + retry, never "no profile".
+                val error = lookup.exceptionOrNull()!!
+                Log.w(TAG, "active profile load failed (${error::class.simpleName})")
+                binding.activeProfileName.text = getString(R.string.profiles_load_failed)
+                binding.activeProfileServer.isVisible = false
+                binding.addProfileButton.text = getString(R.string.action_retry)
+                binding.addProfileButton.isVisible = true
+                binding.addProfileButton.setOnClickListener { renderActiveProfile() }
+                return@launch
+            }
+            val profile = lookup.getOrNull()
             binding.activeProfileName.text =
                 profile?.name ?: getString(R.string.dashboard_no_profile)
             binding.activeProfileServer.isVisible = profile != null
@@ -297,8 +395,18 @@ class DashboardFragment : Fragment() {
                     R.string.profiles_server_format, profile.serverHost, profile.serverPort,
                 )
             }
+            if (profile == null) {
+                binding.addProfileButton.text = getString(R.string.dashboard_add_profile)
+                binding.addProfileButton.setOnClickListener {
+                    (requireActivity() as MainActivity).openProfiles()
+                }
+            }
             binding.addProfileButton.isVisible = profile == null
         }
+    }
+
+    private fun toast(resId: Int) {
+        context?.let { Toast.makeText(it, resId, Toast.LENGTH_SHORT).show() }
     }
 
     private fun statusColor(state: Int): Int = when (state) {
@@ -319,6 +427,7 @@ class DashboardFragment : Fragment() {
     }
 
     private companion object {
+        const val TAG = "DashboardFragment"
         // Steady-state poll only: the Rust side caches unchanged renders, and state
         // changes still arrive instantly through the state callback path.
         const val POLL_INTERVAL_MS = 4_000L

@@ -10,6 +10,7 @@ import android.text.InputType
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.util.Log
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
@@ -49,6 +50,8 @@ class ProfilesFragment : Fragment() {
     private var activeDialog: AlertDialog? = null
     private var reloadJob: Job? = null
     private var activeProfileId: String? = null
+    /** Profile count from the last successful load; a failed reload keeps the list. */
+    private var loadedProfileCount: Int = 0
 
     private enum class SaveOutcome { SAVED, INVALID_LINK, STORAGE_ERROR }
 
@@ -87,6 +90,9 @@ class ProfilesFragment : Fragment() {
         )
         binding.profilesList.layoutManager = LinearLayoutManager(requireContext())
         binding.profilesList.adapter = adapter
+        // Tapping the empty/error placeholder retries the load (a no-op
+        // refresh when the store really is empty).
+        binding.profilesEmpty.setOnClickListener { reload() }
         binding.fabAdd.setOnClickListener { showAddDialog() }
         binding.fabScanQr.setOnClickListener {
             scanLauncher.launch(Intent(requireContext(), QrScannerActivity::class.java))
@@ -115,18 +121,36 @@ class ProfilesFragment : Fragment() {
     private fun reload() {
         reloadJob?.cancel()
         reloadJob = viewLifecycleOwner.lifecycleScope.launch {
-            val (profiles, activeId) = withContext(Dispatchers.IO) {
+            val lookup = withContext(Dispatchers.IO) {
                 try {
-                    store.listProfilesWithActiveId()
+                    Result.success(store.listProfilesWithActiveId())
                 } catch (e: CancellationException) {
                     throw e
-                } catch (_: Exception) {
-                    emptyList<VlessProfile>() to null
+                } catch (e: Exception) {
+                    Result.failure(e)
                 }
             }
             val binding = _binding ?: return@launch
+            if (lookup.isFailure) {
+                // Unreadable/corrupt store: error + tap-to-retry, never the
+                // "no profiles" empty state, and never overwrite a readable
+                // list with an empty one (same rule as Settings' load path).
+                val error = lookup.exceptionOrNull()!!
+                Log.w(TAG, "profile list load failed (${error::class.simpleName})")
+                if (loadedProfileCount == 0) {
+                    binding.profilesEmpty.text = getString(R.string.profiles_load_failed)
+                    binding.profilesEmpty.isVisible = true
+                    binding.profilesList.isVisible = false
+                } else {
+                    toast(R.string.profiles_load_failed)
+                }
+                return@launch
+            }
+            val (profiles, activeId) = lookup.getOrNull()!!
+            loadedProfileCount = profiles.size
             activeProfileId = activeId
             adapter.submit(profiles, activeId)
+            binding.profilesEmpty.text = getString(R.string.profiles_empty)
             binding.profilesEmpty.isVisible = profiles.isEmpty()
             binding.profilesList.isVisible = profiles.isNotEmpty()
         }
@@ -413,6 +437,7 @@ class ProfilesFragment : Fragment() {
     }
 
     private companion object {
+        const val TAG = "ProfilesFragment"
         const val MAX_LINK_LENGTH = 2048
         const val MAX_NAME_LENGTH = 64
         const val DEFAULT_PORT = 443

@@ -212,6 +212,109 @@ class VpnServiceDecisionsTest {
     }
 
     @Test
+    fun `a validation flap forces a reset on the same handle and fingerprint`() {
+        val base = fp()
+        // validated -> unvalidated -> validated on one handle: identical
+        // handle/fingerprint, but the path was interrupted mid-window.
+        assertTrue(
+            VpnServiceDecisions.networkResetNeeded(7L, base, 7L, base, pathInterrupted = true),
+        )
+        // Even a transiently null fingerprint lookup cannot suppress it.
+        assertTrue(
+            VpnServiceDecisions.networkResetNeeded(7L, base, 7L, null, pathInterrupted = true),
+        )
+        // Without the flap the identical baseline keeps flows.
+        assertFalse(VpnServiceDecisions.networkResetNeeded(7L, base, 7L, base))
+    }
+
+    @Test
+    fun `a pending reset forces redelivery on switch and doze exit`() {
+        val base = fp()
+        // An earlier lost/switch/doze notify failed or was superseded: the
+        // next callback must redeliver even on an identical baseline.
+        assertTrue(
+            VpnServiceDecisions.networkResetNeeded(7L, base, 7L, base, pendingReset = true),
+        )
+        assertTrue(
+            VpnServiceDecisions.networkResetNeeded(7L, base, 7L, null, pendingReset = true),
+        )
+        assertFalse(VpnServiceDecisions.networkResetNeeded(7L, base, 7L, base, pendingReset = false))
+        // Doze exit with a pending reset redelivers even after a short sleep,
+        // on the provably unchanged network.
+        assertTrue(
+            VpnServiceDecisions.dozeExitResetNeeded(
+                isDegraded = false,
+                sleepMs = 0L,
+                minSleepMs = 120_000L,
+                lastHandle = 7L,
+                lastFingerprint = base,
+                handle = 7L,
+                fingerprint = base,
+                pendingReset = true,
+            ),
+        )
+        assertTrue(
+            VpnServiceDecisions.dozeExitResetNeeded(
+                isDegraded = false,
+                sleepMs = 120_000L,
+                minSleepMs = 120_000L,
+                lastHandle = 7L,
+                lastFingerprint = base,
+                handle = 7L,
+                fingerprint = base,
+                pendingReset = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `a degraded same-handle switch re-resolves the server`() {
+        // Same handle was already resolved, but degradation (captured before
+        // the reset) forces a fresh hostname resolution through the bounded
+        // backoff loop instead of trusting the stale address.
+        assertTrue(VpnServiceDecisions.needsServerResolve(7L, 7L, isDegraded = true))
+        assertFalse(VpnServiceDecisions.needsServerResolve(7L, 7L, isDegraded = false))
+        assertFalse(VpnServiceDecisions.needsServerResolve(7L, 7L))
+        // Handle change still resolves without degradation.
+        assertTrue(VpnServiceDecisions.needsServerResolve(6L, 7L))
+        assertTrue(VpnServiceDecisions.needsServerResolve(null, 7L, isDegraded = true))
+    }
+
+    @Test
+    fun `initial seeding records a real fingerprint and skips empty ones`() {
+        val base = fp()
+        val seeded = VpnServiceDecisions.initialResetBaseline(7L, base)
+        assertEquals(7L, seeded?.handle)
+        assertEquals(base, seeded?.fingerprint)
+        assertFalse(seeded!!.fingerprintUnknown)
+        // The seeded baseline suppresses the spurious post-connect reset on
+        // the identical network, but a later real change still resets.
+        assertFalse(
+            VpnServiceDecisions.networkResetNeeded(seeded.handle, seeded.fingerprint, 7L, base),
+        )
+        assertTrue(
+            VpnServiceDecisions.networkResetNeeded(
+                seeded.handle,
+                seeded.fingerprint,
+                7L,
+                fp(InetAddress.getByName("8.8.8.8")),
+            ),
+        )
+        // Empty-address and missing fingerprints seed nothing: the first real
+        // callback stays a first observation and resets conservatively.
+        val empty = VpnServiceDecisions.NetworkFingerprint(
+            "wlan0",
+            emptyList(),
+            listOf(InetAddress.getByName("1.1.1.1")),
+            listOf("0.0.0.0/0 -> 192.0.2.1"),
+            1500,
+        )
+        assertNull(VpnServiceDecisions.initialResetBaseline(7L, empty))
+        assertNull(VpnServiceDecisions.initialResetBaseline(7L, null))
+        assertTrue(VpnServiceDecisions.networkResetNeeded(null, null, 7L, base))
+    }
+
+    @Test
     fun `a doze exit resets only degraded or changed networks after a long sleep`() {
         val v4A = InetAddress.getByName("192.0.2.10")
         val dns1 = InetAddress.getByName("1.1.1.1")

@@ -25,8 +25,9 @@ pub const STATE_DISCONNECTED: u8 = 0;
 pub const STATE_CONNECTING: u8 = 1;
 /// The engine is running and has not hit a recent dial-failure streak.
 pub const STATE_CONNECTED: u8 = 2;
-/// At least three consecutive upstream dials failed; cleared by dial recovery
-/// or a network reset.
+/// At least three consecutive upstream dials failed; cleared only by a fresh
+/// dial success. A network reset preserves the streak, so a tunnel that was
+/// degraded before the reset stays degraded until a fresh dial succeeds.
 pub const STATE_DEGRADED: u8 = 3;
 /// Shutdown is in progress.
 pub const STATE_DISCONNECTING: u8 = 4;
@@ -116,6 +117,13 @@ struct TelemetryFingerprint {
     drops: u64,
     last_rtt_ms: Option<u64>,
     state: u8,
+    consecutive_dial_failures: u64,
+    tcp_limit_drops: u64,
+    dial_throttled_drops: u64,
+    tun_tx_full_drops: u64,
+    udp_drops: u64,
+    pool_hits: u64,
+    pool_misses: u64,
 }
 
 /// Synchronized lifecycle state of an [`AndroidEngine`].
@@ -293,10 +301,13 @@ impl AndroidEngine {
                 }
             }
         }
-        // A handover is not the old network's fault: clearing the streak lets
-        // the freshly dialed path report a clean state instead of staying put
-        // in `STATE_DEGRADED` until the first successful dial.
-        self.telemetry.activity.reset_failure_streak();
+        // Deliberately do NOT clear the consecutive dial-failure streak here
+        // (or in the engine's network-reset handler): that handler clears
+        // only the DialGate outage backoff and invalidates the REALITY pool,
+        // so a fresh dial proceeds immediately as a probe while a tunnel
+        // that was `STATE_DEGRADED` before the handover stays degraded until
+        // that first fresh dial succeeds. Pooled successes do not clear the
+        // streak, and the reset invalidates the pool first anyway.
         self.network_reset_tx.send_modify(|generation| {
             *generation = generation.wrapping_add(1);
         });
@@ -308,7 +319,8 @@ impl AndroidEngine {
     /// A running engine is [`STATE_CONNECTED`] until a consecutive dial-failure
     /// streak marks it [`STATE_DEGRADED`], or the engine task exits and marks
     /// it [`STATE_DISCONNECTED`]. Once degraded, the engine stays degraded
-    /// until an upstream dial succeeds or a network reset clears the streak.
+    /// until a fresh upstream dial succeeds; a network reset preserves the
+    /// streak (it clears only the dial-gate backoff and the pool).
     pub fn refresh_state(&self) -> u8 {
         let mut guard = self
             .lifecycle
@@ -338,17 +350,28 @@ impl AndroidEngine {
     /// A value the engine cannot measure yet is JSON `null`, never a fake `0`.
     pub fn telemetry_json(&self) -> String {
         let drops = self.telemetry.drops.snapshot();
-        let total_drops = drops.tun_tx_full
-            + drops.ip_parse
-            + drops.fragment
-            + drops.route
-            + drops.tcp_limit
-            + drops.tcp_rx_overflow
-            + drops.udp_mux_q
-            + drops.udp_session_queue_full
-            + drops.udp_pending_full
-            + drops.udp_payload_invalid
-            + drops.udp_session_table_full;
+        // Every drop counter in `DropSnapshot` counts toward `drops` except
+        // `reassembled`, which is a success count. Saturating adds keep a
+        // (practically unreachable) overflow from panicking on this path.
+        let udp_drops = drops
+            .udp_mux_q
+            .saturating_add(drops.udp_session_queue_full)
+            .saturating_add(drops.udp_pending_full)
+            .saturating_add(drops.udp_payload_invalid)
+            .saturating_add(drops.udp_session_table_full)
+            .saturating_add(drops.udp_dropped);
+        let total_drops = drops
+            .tun_tx_full
+            .saturating_add(drops.ip_parse)
+            .saturating_add(drops.fragment)
+            .saturating_add(drops.reassembly_dropped)
+            .saturating_add(drops.reassembly_timeout)
+            .saturating_add(drops.reassembly_table_full)
+            .saturating_add(drops.route)
+            .saturating_add(drops.tcp_limit)
+            .saturating_add(drops.dial_throttled)
+            .saturating_add(drops.tcp_rx_overflow)
+            .saturating_add(udp_drops);
         let activity = &self.telemetry.activity;
         let last_rtt_ms = activity.recent_rtt(RTT_MAX_AGE);
         let state = self.refresh_state();
@@ -361,6 +384,13 @@ impl AndroidEngine {
             drops: total_drops,
             last_rtt_ms,
             state,
+            consecutive_dial_failures: activity.consecutive_failure_count(),
+            tcp_limit_drops: drops.tcp_limit,
+            dial_throttled_drops: drops.dial_throttled,
+            tun_tx_full_drops: drops.tun_tx_full,
+            udp_drops,
+            pool_hits: activity.pool_hits(),
+            pool_misses: activity.pool_misses(),
         };
         let mut cache = self
             .telemetry_cache
@@ -369,7 +399,7 @@ impl AndroidEngine {
         if cache.0 == Some(fingerprint) {
             return cache.1.clone();
         }
-        let mut out = String::with_capacity(224);
+        let mut out = String::with_capacity(384);
         let _ = write!(
             out,
             "{{\"active_tcp_flows\":{},\"active_udp_sessions\":{},\"bytes_tx\":{},\"bytes_rx\":{},\"dial_failures\":{},\"drops\":{},\"last_rtt_ms\":",
@@ -386,7 +416,17 @@ impl AndroidEngine {
             }
             None => out.push_str("null"),
         }
-        let _ = write!(out, ",\"state\":{state}}}");
+        let _ = write!(
+            out,
+            ",\"state\":{state},\"consecutive_dial_failures\":{},\"tcp_limit_drops\":{},\"dial_throttled_drops\":{},\"tun_tx_full_drops\":{},\"udp_drops\":{},\"pool_hits\":{},\"pool_misses\":{}}}",
+            fingerprint.consecutive_dial_failures,
+            fingerprint.tcp_limit_drops,
+            fingerprint.dial_throttled_drops,
+            fingerprint.tun_tx_full_drops,
+            fingerprint.udp_drops,
+            fingerprint.pool_hits,
+            fingerprint.pool_misses,
+        );
         cache.0 = Some(fingerprint);
         cache.1 = out.clone();
         out
@@ -530,7 +570,9 @@ mod tests {
         engine.telemetry.activity.record_dial_success(42);
         assert_eq!(engine.refresh_state(), STATE_CONNECTED);
 
-        // Network reset also clears a degraded failure streak.
+        // An explicit `reset_failure_streak` call still clears a degraded
+        // streak; a network reset deliberately does not (covered by
+        // `network_change_keeps_degraded_until_a_fresh_dial_succeeds`).
         for _ in 0..DEGRADED_FAILURE_STREAK {
             engine.telemetry.activity.record_dial_failure(failure);
         }
@@ -545,7 +587,7 @@ mod tests {
     }
 
     #[test]
-    fn network_change_clears_the_degraded_failure_streak() {
+    fn network_change_keeps_degraded_until_a_fresh_dial_succeeds() {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let recorder = Arc::clone(&seen);
         let callback: StateCallback = Arc::new(move |state, _label| {
@@ -565,13 +607,33 @@ mod tests {
 
         engine.notify_network_change();
 
-        assert_eq!(engine.current_state(), STATE_CONNECTED);
+        // The reset must not pre-clear the streak: no flash to CONNECTED.
+        assert_eq!(engine.current_state(), STATE_DEGRADED);
+        assert_eq!(
+            engine.telemetry.activity.consecutive_failure_count(),
+            DEGRADED_FAILURE_STREAK
+        );
+        let states = seen.lock().expect("state log").clone();
+        assert!(
+            !states
+                .windows(2)
+                .any(|w| w == [STATE_DEGRADED, STATE_CONNECTED]),
+            "network reset must not flash CONNECTED in {states:?}"
+        );
+
+        // A pooled success also must not clear the streak.
+        engine.telemetry.activity.record_pooled_dial_success();
+        assert_eq!(engine.refresh_state(), STATE_DEGRADED);
+
+        // Only a fresh dial success clears it.
+        engine.telemetry.activity.record_dial_success(11);
+        assert_eq!(engine.refresh_state(), STATE_CONNECTED);
         let states = seen.lock().expect("state log").clone();
         assert!(
             states
                 .windows(2)
                 .any(|w| w == [STATE_DEGRADED, STATE_CONNECTED]),
-            "expected DEGRADED -> CONNECTED transition in {states:?}"
+            "expected DEGRADED -> CONNECTED after a fresh dial in {states:?}"
         );
         engine.stop();
     }
@@ -603,8 +665,26 @@ mod tests {
             "dial_failures",
             "drops",
             "state",
+            "consecutive_dial_failures",
+            "tcp_limit_drops",
+            "dial_throttled_drops",
+            "tun_tx_full_drops",
+            "udp_drops",
+            "pool_hits",
+            "pool_misses",
         ] {
             assert!(value.get(key).is_some_and(|field| field.is_u64()), "{key}");
+        }
+        for key in [
+            "consecutive_dial_failures",
+            "tcp_limit_drops",
+            "dial_throttled_drops",
+            "tun_tx_full_drops",
+            "udp_drops",
+            "pool_hits",
+            "pool_misses",
+        ] {
+            assert_eq!(value[key], 0, "{key}");
         }
         assert!(
             value
@@ -633,6 +713,67 @@ mod tests {
         let third = engine.telemetry_json();
         assert_ne!(second, third);
         assert!(third.contains("\"last_rtt_ms\":7"));
+        // Pool counters are part of the fingerprint too.
+        engine.telemetry.activity.record_pool_hit();
+        let fourth = engine.telemetry_json();
+        assert_ne!(third, fourth);
+        assert!(fourth.contains("\"pool_hits\":1"));
+        engine.stop();
+    }
+
+    #[test]
+    fn telemetry_json_splits_drops_pool_and_streak_and_invalidates_cache() {
+        let (engine, _peer) = test_engine(None);
+        let baseline = engine.telemetry_json();
+
+        // A pool-counter-only change must not serve the cached render.
+        engine.telemetry.activity.record_pool_hit();
+        engine.telemetry.activity.record_pool_miss();
+        engine.telemetry.activity.record_pool_miss();
+        let pooled = engine.telemetry_json();
+        assert_ne!(pooled, baseline);
+        let value: serde_json::Value = serde_json::from_str(&pooled).expect("telemetry JSON");
+        assert_eq!(value["pool_hits"], 1);
+        assert_eq!(value["pool_misses"], 2);
+        assert_eq!(value["consecutive_dial_failures"], 0);
+        assert_eq!(value["drops"], 0);
+
+        // Split drop counters, plus the reassembly / dial-throttled / UDP
+        // categories that must fold into the total `drops` count.
+        engine.telemetry.drops.tcp_limit.incr();
+        engine.telemetry.drops.dial_throttled.add(2);
+        engine.telemetry.drops.tun_tx_full.add(3);
+        engine.telemetry.drops.udp_mux_q.add(4);
+        engine.telemetry.drops.udp_dropped.add(5);
+        engine.telemetry.drops.reassembly_dropped.add(6);
+        engine.telemetry.drops.reassembly_timeout.add(7);
+        engine.telemetry.drops.reassembly_table_full.add(8);
+        // Successful reassemblies are not drops and must not be counted.
+        engine.telemetry.drops.reassembled.add(100);
+        let dropped = engine.telemetry_json();
+        assert_ne!(dropped, pooled);
+        let value: serde_json::Value = serde_json::from_str(&dropped).expect("telemetry JSON");
+        assert_eq!(value["tcp_limit_drops"], 1);
+        assert_eq!(value["dial_throttled_drops"], 2);
+        assert_eq!(value["tun_tx_full_drops"], 3);
+        assert_eq!(value["udp_drops"], 9);
+        assert_eq!(value["drops"], 1 + 2 + 3 + 4 + 5 + 6 + 7 + 8);
+
+        // The consecutive streak is reported and marks the state degraded.
+        let failure = DialFailure {
+            stage: DialFailureStage::TcpConnect,
+            kind: DialFailureKind::Timeout,
+        };
+        for _ in 0..DEGRADED_FAILURE_STREAK {
+            engine.telemetry.activity.record_dial_failure(failure);
+        }
+        let streaked = engine.telemetry_json();
+        assert_ne!(streaked, dropped);
+        let value: serde_json::Value = serde_json::from_str(&streaked).expect("telemetry JSON");
+        assert_eq!(value["consecutive_dial_failures"], DEGRADED_FAILURE_STREAK);
+        assert_eq!(value["dial_failures"], DEGRADED_FAILURE_STREAK);
+        assert_eq!(value["state"], u64::from(STATE_DEGRADED));
+        assert_eq!(streaked, engine.telemetry_json());
         engine.stop();
     }
 

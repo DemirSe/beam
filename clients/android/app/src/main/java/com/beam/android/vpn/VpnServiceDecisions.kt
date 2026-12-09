@@ -74,10 +74,16 @@ object VpnServiceDecisions {
         fingerprint: NetworkFingerprint?,
         isDegraded: Boolean = false,
         lastFingerprintUnknown: Boolean = false,
+        pathInterrupted: Boolean = false,
+        pendingReset: Boolean = false,
     ): Boolean {
         // A degraded tunnel may sit on a silently broken path on the same AP:
         // force the reset so it heals promptly instead of waiting for a move.
-        if (isDegraded) return true
+        // A validation flap ([pathInterrupted]) means the path went away and
+        // came back on the same handle/fingerprint, and a [pendingReset] is a
+        // reset an earlier callback failed or was superseded before delivering;
+        // both force a (re)delivery even when handle and fingerprint match.
+        if (isDegraded || pathInterrupted || pendingReset) return true
         if (lastHandle == null || lastHandle != handle) return true
         if (fingerprint == null) return false
         // No baseline fingerprint: only reset when no reset was already applied
@@ -110,8 +116,11 @@ object VpnServiceDecisions {
         fingerprint: NetworkFingerprint?,
         lastFingerprintUnknown: Boolean = false,
         isVpnNetwork: Boolean = false,
+        pendingReset: Boolean = false,
     ): Boolean {
-        if (isDegraded) return true
+        // A pending (failed/superseded) reset must be redelivered on Doze exit
+        // even after a short sleep, like the degraded fast path below.
+        if (isDegraded || pendingReset) return true
         if (sleepMs < minSleepMs) return false
         // A VPN active network is unverifiable as an underlying network:
         // reset conservatively, and the caller must not store its
@@ -159,12 +168,33 @@ object VpnServiceDecisions {
     }
 
     /**
+     * The reset baseline to seed from the initial network observation at
+     * connect time, or null when seeding must be skipped: a missing
+     * fingerprint (transient lookup failure) or one without any link address
+     * proves nothing about the path, so the first real callback stays the
+     * first observation and resets conservatively. The caller keeps the
+     * `TRANSPORT_VPN` guard (the tunnel's own network is never seeded) and
+     * deliberately does not seed the resolved-handle marker from this: the
+     * pre-connect server resolve is not bound to this [Network], so the next
+     * switch callback still resolves once against it.
+     */
+    fun initialResetBaseline(handle: Long, fingerprint: NetworkFingerprint?): ResetBaseline? =
+        if (fingerprint == null || fingerprint.linkAddresses.isEmpty()) {
+            null
+        } else {
+            ResetBaseline(handle, fingerprint, fingerprintUnknown = false)
+        }
+
+    /**
      * True when the server IP must be (re)resolved for [handle]. Tracked
      * separately from the reset baseline: even a callback that needs no flow
      * reset still resolves when this handle was never successfully resolved.
+     * A degraded tunnel ([isDegraded], captured before its reset) re-resolves
+     * even on the same handle: the address that resolved before the break may
+     * be the stale one, and the caller runs the bounded hostname backoff loop.
      */
-    fun needsServerResolve(lastResolvedHandle: Long?, handle: Long): Boolean =
-        lastResolvedHandle != handle
+    fun needsServerResolve(lastResolvedHandle: Long?, handle: Long, isDegraded: Boolean = false): Boolean =
+        isDegraded || lastResolvedHandle != handle
 
     /**
      * The resolved-handle marker after a resolve attempt: advances only on
