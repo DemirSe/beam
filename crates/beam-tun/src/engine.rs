@@ -343,6 +343,10 @@ pub struct TunnelActivity {
     bytes_tx: AtomicU64,
     /// Total proxied TCP payload bytes read from upstream (server -> client).
     bytes_rx: AtomicU64,
+    /// TCP dials served from the REALITY pool (pre-handshaked stream reused).
+    pool_hits: AtomicU64,
+    /// TCP dials that needed a fresh TCP+REALITY handshake (pool miss).
+    pool_misses: AtomicU64,
     /// Proxied TCP flows whose best-effort upstream half-close hit
     /// [`SHUTDOWN_TIMEOUT`] instead of finishing, so the final FIN may be lost.
     upstream_shutdown_timeouts: AtomicU64,
@@ -429,6 +433,8 @@ impl TunnelActivity {
             active_udp_sessions: Arc::new(AtomicU64::new(0)),
             bytes_tx: AtomicU64::new(0),
             bytes_rx: AtomicU64::new(0),
+            pool_hits: AtomicU64::new(0),
+            pool_misses: AtomicU64::new(0),
             upstream_shutdown_timeouts: AtomicU64::new(0),
             drops: OnceLock::new(),
             activity_notify: Notify::new(),
@@ -579,10 +585,45 @@ impl TunnelActivity {
         self.consecutive_failures.load(Ordering::Relaxed)
     }
 
-    /// Clears the consecutive failure streak (e.g. after a network handoff so
-    /// a dead previous network does not throttle dials on the new network).
+    /// Clears the consecutive failure streak explicitly.
+    ///
+    /// A network reset deliberately does NOT call this: the reset handler
+    /// clears only the [`DialGate`] outage backoff and invalidates the
+    /// REALITY pool, so the first fresh dial proceeds immediately as a probe
+    /// while a pre-reset degraded streak stays visible until that fresh dial
+    /// succeeds ([`Self::record_dial_success`]).
     pub fn reset_failure_streak(&self) {
         self.consecutive_failures.store(0, Ordering::Relaxed);
+    }
+
+    /// TCP dials served from the REALITY pool since process start.
+    pub fn pool_hits(&self) -> u64 {
+        self.pool_hits.load(Ordering::Relaxed)
+    }
+
+    /// TCP dials that needed a fresh handshake since process start.
+    pub fn pool_misses(&self) -> u64 {
+        self.pool_misses.load(Ordering::Relaxed)
+    }
+
+    /// Same value as [`Self::pool_hits`].
+    pub fn pool_hit_count(&self) -> u64 {
+        self.pool_hits()
+    }
+
+    /// Same value as [`Self::pool_misses`].
+    pub fn pool_miss_count(&self) -> u64 {
+        self.pool_misses()
+    }
+
+    /// Records one TCP dial served from the REALITY pool.
+    pub fn record_pool_hit(&self) {
+        self.pool_hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one TCP dial that needed a fresh TCP+REALITY handshake.
+    pub fn record_pool_miss(&self) {
+        self.pool_misses.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Number of currently active proxied TCP relay flows.
@@ -1064,9 +1105,14 @@ where
                 udp_bridge.reset();
                 reality_pool.invalidate();
                 dial_gate.record_success();
-                if let Some(tracker) = activity.as_ref() {
-                    tracker.reset_failure_streak();
-                }
+                // Deliberately do NOT reset the consecutive dial-failure
+                // streak here: clearing the outage backoff above (and
+                // invalidating the pool) lets the first fresh dial proceed
+                // immediately as a probe, but a tunnel that was degraded
+                // before the reset must stay degraded until that fresh
+                // dial succeeds. Pooled successes cannot clear it (the
+                // pool was just invalidated anyway); only
+                // `record_dial_success` on a fresh handshake does.
                 if let Some(dns) = dns_interceptor.as_ref() {
                     dns.on_network_change();
                 }
@@ -2287,8 +2333,10 @@ fn spawn_tcp_relay(
                         }
                         if let Some(tracker) = activity.as_ref() {
                             if used_pool {
+                                tracker.record_pool_hit();
                                 tracker.record_pooled_dial_success();
                             } else {
+                                tracker.record_pool_miss();
                                 let rtt_ms = u64::try_from(dial_start.elapsed().as_millis())
                                     .unwrap_or(u64::MAX);
                                 tracker.record_dial_success(rtt_ms);
@@ -3312,6 +3360,57 @@ mod tests {
         assert_eq!(activity.consecutive_failure_count(), 0);
     }
 
+    #[tokio::test]
+    async fn reset_keeps_failure_streak_until_fresh_dial_succeeds() {
+        // Mirrors the engine-loop network-reset handler after Wave 1: it
+        // calls `dial_gate.record_success()` (clearing only the outage
+        // backoff timer) and invalidates the pool, but must not call
+        // `reset_failure_streak`.
+        let activity = TunnelActivity::new();
+        let gate = DialGate::new(2, Instant::now());
+        for _ in 0..OUTAGE_BACKOFF_STREAK {
+            activity.record_dial_failure(test_failure());
+        }
+        assert_eq!(activity.consecutive_failure_count(), OUTAGE_BACKOFF_STREAK);
+
+        gate.record_success();
+
+        assert_eq!(
+            activity.consecutive_failure_count(),
+            OUTAGE_BACKOFF_STREAK,
+            "reset-while-degraded stays degraded until a fresh dial succeeds"
+        );
+        let probe = gate
+            .acquire(Some(&activity), Duration::from_millis(200))
+            .await
+            .expect("first fresh dial after a reset proceeds immediately");
+        drop(probe);
+
+        activity.record_pooled_dial_success();
+        assert_eq!(
+            activity.consecutive_failure_count(),
+            OUTAGE_BACKOFF_STREAK,
+            "a pooled success after a reset must not clear the streak"
+        );
+
+        activity.record_dial_success(9);
+        assert_eq!(activity.consecutive_failure_count(), 0);
+    }
+
+    #[test]
+    fn pool_counters_track_hits_and_misses() {
+        let activity = TunnelActivity::new();
+        assert_eq!(activity.pool_hits(), 0);
+        assert_eq!(activity.pool_misses(), 0);
+        activity.record_pool_hit();
+        activity.record_pool_hit();
+        activity.record_pool_miss();
+        assert_eq!(activity.pool_hits(), 2);
+        assert_eq!(activity.pool_hit_count(), 2);
+        assert_eq!(activity.pool_misses(), 1);
+        assert_eq!(activity.pool_miss_count(), 1);
+    }
+
     /// Loopback REALITY server counting accepted TCP connections, for the
     /// screen-off pool and speculative-warm tests below. Mirrors the harness
     /// in `beam_core::client::pool` server tests.
@@ -4131,8 +4230,11 @@ mod tests {
                 .is_some()
         );
 
-        // Network reset clears outage backoff and consecutive failure streak
-        // without waiting for an old outage probe window to expire.
+        // A network reset clears only the outage backoff (and invalidates
+        // the pool in the engine loop) without waiting for an old outage
+        // probe window to expire. It must NOT clear the consecutive
+        // failure streak: a pre-reset degraded tunnel stays degraded
+        // until a fresh post-reset dial succeeds.
         for _ in 0..OUTAGE_BACKOFF_STREAK {
             activity.record_dial_failure(test_failure());
         }
@@ -4147,14 +4249,36 @@ mod tests {
         );
         drop(probe2);
 
-        activity.reset_failure_streak();
         gate.record_success();
-        assert_eq!(activity.consecutive_failure_count(), 0);
+        assert_eq!(
+            activity.consecutive_failure_count(),
+            OUTAGE_BACKOFF_STREAK,
+            "network reset must preserve the consecutive failure streak"
+        );
+        let fresh_probe = gate
+            .acquire(Some(&activity), Duration::from_millis(200))
+            .await
+            .expect("network reset must immediately allow a fresh probe dial");
+        // That probe consumes the reset backoff window; a pooled success
+        // must not clear the streak either.
+        activity.record_pooled_dial_success();
+        assert_eq!(
+            activity.consecutive_failure_count(),
+            OUTAGE_BACKOFF_STREAK,
+            "pooled success after a reset must not clear the streak"
+        );
         assert!(
             gate.acquire(Some(&activity), Duration::from_millis(200))
                 .await
-                .is_some(),
-            "network reset must immediately allow dials on the new network"
+                .is_none(),
+            "only the first post-reset probe is immediate"
+        );
+        drop(fresh_probe);
+        activity.record_dial_success(15);
+        assert_eq!(
+            activity.consecutive_failure_count(),
+            0,
+            "a fresh post-reset dial success clears the streak"
         );
     }
 

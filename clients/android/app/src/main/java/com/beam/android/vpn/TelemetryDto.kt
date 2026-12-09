@@ -11,6 +11,15 @@ data class TelemetryDto(
     val lastRttMs: Long? = null,
     val dialFailures: Long = 0,
     val drops: Long = 0,
+    // Additive counters (Wave 2 engine telemetry): absent in older payloads,
+    // where they default to 0, so an old engine and a new UI stay compatible.
+    val consecutiveDialFailures: Long = 0,
+    val tcpLimitDrops: Long = 0,
+    val dialThrottledDrops: Long = 0,
+    val tunTxFullDrops: Long = 0,
+    val udpDrops: Long = 0,
+    val poolHits: Long = 0,
+    val poolMisses: Long = 0,
     val state: Int = VpnState.DISCONNECTED,
 ) {
     companion object {
@@ -26,6 +35,13 @@ data class TelemetryDto(
                     lastRttMs = o.optLongOrNull("last_rtt_ms"),
                     dialFailures = o.optLong("dial_failures"),
                     drops = o.optLong("drops"),
+                    consecutiveDialFailures = o.optLong("consecutive_dial_failures"),
+                    tcpLimitDrops = o.optLong("tcp_limit_drops"),
+                    dialThrottledDrops = o.optLong("dial_throttled_drops"),
+                    tunTxFullDrops = o.optLong("tun_tx_full_drops"),
+                    udpDrops = o.optLong("udp_drops"),
+                    poolHits = o.optLong("pool_hits"),
+                    poolMisses = o.optLong("pool_misses"),
                     state = o.optInt("state", VpnState.DISCONNECTED),
                 )
             } catch (_: Exception) {

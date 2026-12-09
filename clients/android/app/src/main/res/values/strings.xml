@@ -36,6 +36,9 @@
     <string name="telemetry_drops">Dropped packets</string>
     <string name="telemetry_none">—</string>
     <string name="telemetry_idle_hint">Live counters appear only while connected.</string>
+    <string name="telemetry_stale_hint">Telemetry stale — showing the last values; they may be outdated.</string>
+    <string name="telemetry_degraded_hint">Connection degraded — beam is retrying with fresh flows.</string>
+    <string name="telemetry_degraded_streak">Connection degraded — %1$d consecutive dial failures; beam is retrying with fresh flows.</string>
 
     <!-- Profiles -->
     <string name="profiles_empty">No profiles yet.\nPaste a vless:// link or scan a QR code.</string>
@@ -56,6 +59,7 @@
     <string name="profiles_rename_invalid">Enter a profile name.</string>
     <string name="profiles_renamed">Profile renamed.</string>
     <string name="profiles_server_format">%1$s:%2$d</string>
+    <string name="profiles_load_failed">Could not load profiles. Tap to retry.</string>
 
     <!-- QR scanner -->
     <string name="qr_title">Scan QR code</string>
@@ -91,6 +95,7 @@
     <string name="settings_startup_title">Startup</string>
     <string name="settings_boot_title">Start on boot</string>
     <string name="settings_boot_summary">Reconnect after a reboot when a profile is active.</string>
+    <string name="settings_boot_caveat">On Android 12 and newer, background start restrictions can block BOOT_COMPLETED starts on some devices. Always-on VPN (with the kill-switch) is the reliable path.</string>
     <string name="settings_system_title">System</string>
     <string name="settings_alwayson_title">Always-on VPN and kill-switch</string>
     <string name="settings_alwayson_summary">Android settings: enable Always-on VPN and Block connections without VPN.</string>

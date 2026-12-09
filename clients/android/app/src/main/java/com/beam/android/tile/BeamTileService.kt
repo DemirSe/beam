@@ -14,6 +14,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
+import android.util.Log
 import com.beam.android.R
 import com.beam.android.ipc.IBeamStateCallback
 import com.beam.android.ipc.IBeamVpnService
@@ -47,7 +48,11 @@ class BeamTileService : TileService() {
 
     /** Last state known to the UI; only [updateTile] writes it, worker reads as fallback. */
     @Volatile private var lastState: Int = VpnState.DISCONNECTED
-    private var pendingToggle: Boolean = false
+    /**
+     * A tap taken while unbound, executed by the next successful bind.
+     * Volatile: written on the main thread, consumed/restored on [worker].
+     */
+    @Volatile private var pendingToggle: Boolean = false
     private var lastRenderedTileState: Int? = null
     private var lastRenderedDescription: String? = null
     private val tileIcon: Icon by lazy { Icon.createWithResource(this, R.drawable.ic_tile) }
@@ -69,8 +74,18 @@ class BeamTileService : TileService() {
             val shouldToggle = pendingToggle
             pendingToggle = false
             runOnWorker {
-                if (!isListening) return@runOnWorker
-                if (runCatching { bound.registerCallback(stateCallback) }.isSuccess) {
+                if (!isListening) {
+                    // Panel closed before the queued tap could run: it is
+                    // still unconsumed, so hand it back for the next bind
+                    // instead of dropping the user's click.
+                    if (shouldToggle) pendingToggle = true
+                    return@runOnWorker
+                }
+                if (runCatching { bound.registerCallback(stateCallback) }
+                    .onFailure { error ->
+                        Log.w(TAG, "tile registerCallback failed (${error::class.simpleName}): ${error.message}")
+                    }.isSuccess
+                ) {
                     lastRegisteredService = bound
                 }
                 if (shouldToggle) {
@@ -124,8 +139,13 @@ class BeamTileService : TileService() {
         // Avoid spawning the isolated :vpn process when no profile exists.
         runOnWorker {
             val lookup = runCatching { EncryptedProfileStore(this).getActiveProfileId() }
+                .onFailure { error ->
+                    Log.w(TAG, "tile profile lookup failed (${error::class.simpleName})")
+                }
             if (lookup.isSuccess && lookup.getOrNull() == null) {
                 cachedHasProfile = false
+                // No profile to toggle with: a preserved tap can never run.
+                pendingToggle = false
                 mainHandler.post {
                     if (isListening) updateTile(VpnState.DISCONNECTED, hasProfile = false)
                 }
@@ -151,7 +171,10 @@ class BeamTileService : TileService() {
 
     override fun onStopListening() {
         isListening = false
-        pendingToggle = false
+        // Deliberately keep an unconsumed pendingToggle: the panel closing
+        // before the bind completed must not drop the tap. It executes on
+        // the next successful bind (and is cleared by onBindingDied /
+        // onDestroy paths that can no longer deliver it).
         mainHandler.removeCallbacksAndMessages(null)
         val bound = service
         service = null
@@ -200,7 +223,16 @@ class BeamTileService : TileService() {
         if (current == null && !connected && !cachedHasProfile && !isBound) {
             // Fast path when no profile exists: avoid spawning :vpn just to open the app.
             runOnWorker {
-                val profileId = activeProfileId()
+                val lookup = activeProfileIdResult()
+                if (lookup.isFailure) {
+                    // Unreadable store is not "no profile": keep the known
+                    // state instead of opening the app as if none existed.
+                    mainHandler.post {
+                        if (isListening) updateTile(snapshotState, hasProfile = cachedHasProfile)
+                    }
+                    return@runOnWorker
+                }
+                val profileId = lookup.getOrNull()
                 cachedHasProfile = profileId != null
                 mainHandler.post {
                     if (profileId == null) {
@@ -252,13 +284,26 @@ class BeamTileService : TileService() {
     }
 
     private fun performToggle(bound: IBeamVpnService) {
-        val state = runCatching { bound.getState() }.getOrDefault(lastState)
+        val state = runCatching { bound.getState() }
+            .onFailure { error ->
+                Log.w(TAG, "tile getState failed (${error::class.simpleName}): ${error.message}")
+            }
+            .getOrDefault(lastState)
         if (!tileCanToggle(state)) {
             mainHandler.post { if (isListening) updateTile(state, hasProfile = cachedHasProfile) }
             return
         }
         val connected = isActive(state)
-        val profileId = activeProfileId()
+        val lookup = activeProfileIdResult()
+        if (lookup.isFailure) {
+            // Unreadable store: revert the optimistic tile instead of
+            // treating the failure as "no profile" and opening the app.
+            mainHandler.post {
+                if (isListening) updateTile(state, hasProfile = cachedHasProfile)
+            }
+            return
+        }
+        val profileId = lookup.getOrNull()
         cachedHasProfile = profileId != null
         val consent = runCatching { VpnService.prepare(this) }.getOrNull()
         if (profileId == null || (!connected && consent != null)) {
@@ -268,26 +313,51 @@ class BeamTileService : TileService() {
             }
             return
         }
-        if (connected) {
+        val result = if (connected) {
             runCatching { bound.disconnect() }
         } else {
             runCatching { bound.connect(profileId) }
+        }
+        if (result.isFailure) {
+            // Binder toggle failed: log it, revert the optimistic tile to the
+            // pre-click state, then re-read the service's real state.
+            val error = result.exceptionOrNull()!!
+            Log.w(TAG, "tile toggle failed (${error::class.simpleName}): ${error.message}")
+            mainHandler.post {
+                if (isListening) updateTile(state, hasProfile = cachedHasProfile)
+            }
+            runOnWorker { refreshTile(bound) }
         }
     }
 
     /** Reads the service state and the profile store; worker thread only. */
     private fun refreshTile(bound: IBeamVpnService?) {
-        val snapshot = bound?.let { runCatching { it.getStateSnapshot() }.getOrNull() }
+        val snapshot = bound?.let {
+            runCatching { it.getStateSnapshot() }
+                .onFailure { error ->
+                    Log.w(TAG, "tile getStateSnapshot failed (${error::class.simpleName}): ${error.message}")
+                }
+                .getOrNull()
+        }
         val state = snapshot?.state ?: VpnState.DISCONNECTED
         val detail = snapshot?.detail.orEmpty()
-        val hasProfile = (snapshot?.activeProfileId != null) || (activeProfileId() != null)
+        val lookup = activeProfileIdResult()
+        val hasProfile = (snapshot?.activeProfileId != null) ||
+            (lookup.isSuccess && lookup.getOrNull() != null) ||
+            (lookup.isFailure && cachedHasProfile)
         cachedHasProfile = hasProfile
         mainHandler.post { if (isListening) updateTile(state, hasProfile, detail) }
     }
 
-    private fun activeProfileId(): String? = runCatching {
+    /**
+     * Active profile id, distinguishing "none stored" (success with null)
+     * from an unreadable/corrupt store (failure, logged without secrets).
+     */
+    private fun activeProfileIdResult(): Result<String?> = runCatching {
         EncryptedProfileStore(this).getActiveProfileId()
-    }.getOrNull()
+    }.onFailure { error ->
+        Log.w(TAG, "tile profile lookup failed (${error::class.simpleName})")
+    }
 
     private fun isActive(state: Int): Boolean = VpnStateLabels.isActive(state)
 
@@ -316,6 +386,10 @@ class BeamTileService : TileService() {
         tile.stateDescription = newDescription
         tile.icon = tileIcon
         tile.updateTile()
+    }
+
+    private companion object {
+        const val TAG = "BeamTileService"
     }
 
     // The Intent overload is the only one below API 34; lint's
