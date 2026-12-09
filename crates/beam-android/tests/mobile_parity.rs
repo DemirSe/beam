@@ -31,6 +31,10 @@ const BRIDGE_KT: &str = include_str!(
 );
 /// The Rust half of the JNI contract.
 const JNI_BRIDGE_RS: &str = include_str!("../src/jni_bridge.rs");
+/// The Kotlin VPN builder that declares `TUN_DNS_IPV4`.
+const VPN_CONFIG_BUILDER_KT: &str = include_str!(
+    "../../../clients/android/app/src/main/java/com/beam/android/vpn/VpnConfigBuilder.kt"
+);
 
 #[derive(Deserialize)]
 struct Corpus {
@@ -396,4 +400,44 @@ fn validate_accepts_the_limits_and_rejects_one_step_past_them() {
     ] {
         assert!(cfg.validate().is_err(), "{cfg:?} must be rejected");
     }
+}
+
+#[test]
+fn tun_dns_peer_matches_kotlin_vpn_config_builder() {
+    // Kotlin advertises `VpnConfigBuilder.TUN_DNS_IPV4` as the VPN DNS server.
+    // Rust must propagate that exact address into `DnsConfig.tun_dns_peer` so
+    // TCP/53 fallback queries (large/DNSSEC responses) are intercepted instead
+    // of dropped as non-global traffic.
+    let kotlin_dns = VPN_CONFIG_BUILDER_KT
+        .lines()
+        .find_map(|line| {
+            let trimmed = line.trim();
+            let value = trimmed.strip_prefix("const val TUN_DNS_IPV4 = ")?;
+            Some(value.trim().trim_matches('"'))
+        })
+        .expect("VpnConfigBuilder.kt must declare TUN_DNS_IPV4");
+    let expected: Ipv4Addr = kotlin_dns
+        .parse()
+        .expect("VpnConfigBuilder.TUN_DNS_IPV4 must be a valid IPv4 address");
+
+    let cfg = AndroidEngineConfig {
+        vless_uri: "vless://11111111-2222-3333-4444-555555555555@198.51.100.1:443?security=reality&pbk=AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE&sni=example.com&sid=01020304&flow=xtls-rprx-vision".to_owned(),
+        server_ip: Some("198.51.100.1".to_owned()),
+        doh_url: "https://1.1.1.1/dns-query".to_owned(),
+        tun_dns_ipv4: kotlin_dns.to_owned(),
+        ..AndroidEngineConfig::default()
+    };
+    let engine = cfg
+        .build_engine_config(None, None)
+        .expect("Android build_engine_config");
+    assert!(
+        engine.route.intercept_dns,
+        "Android engine must enable DNS interception"
+    );
+    let dns = engine.dns.expect("Android engine must carry DnsConfig");
+    assert_eq!(
+        dns.tun_dns_peer,
+        Some(expected),
+        "Android dns_config must set tun_dns_peer to Kotlin TUN_DNS_IPV4"
+    );
 }

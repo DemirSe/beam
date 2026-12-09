@@ -494,5 +494,31 @@ class LinuxClientDocsTest(unittest.TestCase):
             self.assertNotIn(legacy, section, f"legacy token left in CLIENT.md: {legacy}")
 
 
+class ServerInstallerContractTest(unittest.TestCase):
+    """Installer security gates and Makefile test-script wiring must not regress."""
+
+    def test_makefile_runs_installer_and_bundle_integrity_suites(self):
+        makefile = (ROOT / "Makefile").read_text()
+        self.assertIn("tests/deploy/test_beam_install.sh", makefile)
+        self.assertIn("tests/deploy/test_bundle_integrity.sh", makefile)
+
+    def test_installer_keeps_sample_identity_bundle_and_mawk_guards(self):
+        installer = (DEPLOY / "beam-install.sh").read_text()
+        for token in (
+            "reject_sample_identity",
+            "--allow-sample-identity",
+            "verify_staged_sums",
+            "STAGED_MEMBERS",
+            r"\\x[0-9A-Fa-f]{2}",
+            "chmod u+x",
+        ):
+            self.assertIn(token, installer, f"missing installer guard: {token}")
+        # mawk (default on Debian/Ubuntu) rejects `{N}` interval quantifiers in awk regexes.
+        awk_blocks = re.findall(r"\bawk\b[^\n]*'([^']*)'", installer, re.DOTALL)
+        self.assertTrue(awk_blocks, "expected awk manifest checks in beam-install.sh")
+        for block in awk_blocks:
+            self.assertNotRegex(block, r"\{[0-9]+,?[0-9]*\}", "mawk-incompatible awk interval")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

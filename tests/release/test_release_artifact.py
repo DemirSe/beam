@@ -437,6 +437,30 @@ class ReleaseArtifactTest(unittest.TestCase):
         self.assertIn("BEAM_RELEASE_COMMIT", result.stderr)
         self.assertEqual(list(self.tmp.rglob("*.tar.gz")), [])
 
+    def test_dangling_symlink_binary_refused(self):
+        dangling = self.tmp / "dangling-beam"
+        dangling.symlink_to(self.tmp / "does-not-exist")
+        result = self.run_script(BEAM_RELEASE_BIN=str(dangling))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("release:", result.stderr)
+        self.assertEqual(list(self.tmp.rglob("*.tar.gz")), [])
+
+    def test_invalid_source_date_epoch_refused(self):
+        for bad in ("abc", "-1", "1234567890123", "1000\n2000"):
+            with self.subTest(epoch=bad):
+                result = self.run_script(SOURCE_DATE_EPOCH=bad)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("SOURCE_DATE_EPOCH", result.stderr)
+                self.assertEqual(list(self.tmp.rglob("*.tar.gz")), [])
+
+    def test_archive_and_pin_modes_are_0644(self):
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        archive = self.out / f"{NAME}.tar.gz"
+        pin = self.out / f"{NAME}.tar.gz.sha256"
+        self.assertEqual(archive.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(pin.stat().st_mode & 0o777, 0o644)
+
 
 class LinuxClientReleaseArtifactTest(unittest.TestCase):
     def setUp(self):
