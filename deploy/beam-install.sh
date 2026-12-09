@@ -16,18 +16,25 @@
 #                       enabled as a timer. All three liveness members are
 #                       optional, but a release carries all or none: an older
 #                       archive without them installs no liveness check.
-#   SHA256SUMS          manifest that pins beam
+#   SHA256SUMS          manifest that pins every staged member: beam,
+#                       beam.service, config.example.toml, and the
+#                       liveness set when present (beam-install.sh itself
+#                       is not staged, so the archive pin covers it)
 #
 # With BEAM_ARTIFACT set, the archive is checked against its pin
 # (<artifact>.sha256 or BEAM_SHA256), then the extracted members against
-# SHA256SUMS. Without it, the release next to this script is used, and beam
-# must match SHA256SUMS. Verify the download with
+# SHA256SUMS. Without it, the release next to this script is used. Either
+# way, every staged member present in the bundle must match its SHA256SUMS
+# entry; a missing entry or a mismatch fails closed before anything is
+# installed. Verify the download with
 # `sha256sum -c <name>.tar.gz.sha256` before extraction. A release member that
-# is missing is ignored, except beam and SHA256SUMS: those are required, so the
-# inner binary pin is checked in both forms. No member may be a symlink.
+# is missing is ignored, except beam and SHA256SUMS: those are required, so
+# the inner pins are checked in both forms. No member may be a symlink.
 #
-# The unit comes from the release, else from BEAM_UNIT, else from
-# beam.service next to this script. The example config is a reference only and
+# The unit comes from the staged release, else from BEAM_UNIT; it never
+# falls back to re-reading an unverified unit next to the script (bundle
+# mode stages and verifies that file into the private staging directory
+# first). The example config is a reference only and
 # never becomes the live config. This path installs the binary, the unit, the
 # example, the account, the config, and the liveness probe when the release
 # carries it. It never changes SSH, the firewall, sysctls, IPv6, or the clock;
@@ -57,6 +64,9 @@ INSTALL_LIVENESS_TIMER=/etc/systemd/system/beam-liveness.timer
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 # The probe, its unit, and its timer are installed together or not at all.
 LIVENESS_MEMBERS=(liveness-check.py beam-liveness.service beam-liveness.timer)
+# Every member the installer stages from the bundle and installs. Each one
+# present in the staged release must carry a SHA256SUMS entry below.
+STAGED_MEMBERS=(beam beam.service config.example.toml "${LIVENESS_MEMBERS[@]}")
 
 BIN=""
 UNIT=""
@@ -68,6 +78,7 @@ WORK=""
 KEEP_CONFIG=""
 CHECK_CONFIG=""
 CONFIG_SRC=""
+ALLOW_SAMPLE_IDENTITY=0
 MANAGED=()
 declare -A INSTALLED=()
 WAS_ACTIVE=""
@@ -84,7 +95,7 @@ die() { say "$*"; exit 1; }
 
 usage() {
   cat <<'EOF'
-usage: beam-install.sh install|update|uninstall|help
+usage: beam-install.sh install|update|uninstall|help [--allow-sample-identity]
 
   install    install the binary, unit, liveness probe, service account, and
              config
@@ -92,6 +103,13 @@ usage: beam-install.sh install|update|uninstall|help
              live config
   uninstall  remove the binary and unit, keep the config unless BEAM_PURGE=1
   help       print this text
+
+Options (install and update only):
+  --allow-sample-identity  allow a config that still contains the published
+                           sample identity from config.example.toml (the nil
+                           user.id and/or the sample reality.private_key).
+                           Without it such a config is rejected; generated
+                           identities are unaffected. Default: off.
 
 Environment:
   BEAM_ARTIFACT      release tar.gz (install, update). Default: read the
@@ -102,7 +120,7 @@ Environment:
   BEAM_SHA256        expected archive SHA-256, overrides <artifact>.sha256.
                      Needs BEAM_ARTIFACT
   BEAM_UNIT          unit file to install when the release has no beam.service.
-                     Default: beam.service next to this script
+                     An install requires the staged unit or BEAM_UNIT
   BEAM_PURGE         uninstall: 1 also removes the config, the example, the
                      .bak-* copies of the binary, unit, config, and example,
                      and the beam account
@@ -110,7 +128,9 @@ Environment:
 The release is a tar.gz from scripts/release-artifact.sh with `beam` and
 `SHA256SUMS` at the root and, usually, `beam.service`, `config.example.toml`,
 and the liveness set `liveness-check.py`, `beam-liveness.service`, and
-`beam-liveness.timer`. Liveness is installed and its timer enabled only when
+`beam-liveness.timer`. Every staged member present must match its
+`SHA256SUMS` entry, or the install fails before anything is installed.
+Liveness is installed and its timer enabled only when
 the release carries all three. An existing config is kept unless
 BEAM_KEEP_CONFIG=0 is set explicitly. The example config is installed for
 reference; it is never the live config.
@@ -135,28 +155,63 @@ require_commands() {
 
 # ---- artifact ----------------------------------------------------------
 
-# Check the staged binary against the release manifest.
-verify_beam_sum() {
-  local expected actual
-  expected="$(awk '$2 == "beam" || $2 == "./beam" { print $1; exit }' "$WORK/SHA256SUMS")"
-  [ -n "$expected" ] || die "SHA256SUMS has no beam entry"
-  expected="$(printf '%s' "$expected" | tr 'A-F' 'a-f')"
-  [[ "$expected" =~ ^[0-9a-f]{64}$ ]] ||
-    die "SHA256SUMS beam entry is not a SHA-256, got '$expected'"
-  actual="$(sha256sum -- "$WORK/beam" | cut -d ' ' -f 1)"
-  [ "$actual" = "$expected" ] ||
-    die "beam SHA-256 mismatch: expected $expected, got $actual"
+# Check every staged member against the release manifest. A member present
+# in the staged release without a SHA256SUMS entry, or with a mismatched
+# hash, fails closed: the archive pin covers a tar.gz, but an extracted
+# bundle has no outer pin left by install time, so a tampered unit or
+# liveness script must not slip through on the binary check alone.
+verify_staged_sums() {
+  local member expected actual
+  [ -f "$WORK/SHA256SUMS" ] ||
+    die "no SHA256SUMS in the staged release; cannot verify staged members"
+  # Validate the whole manifest first: every non-empty line must be a
+  # '<64-hex>  <name>' pair (uppercase hex and ./ or * name prefixes are
+  # accepted, as sha256sum emits them). A malformed line -- including a
+  # second, invalid-hash entry for a member that also has a valid entry --
+  # makes the manifest ambiguous, so it is refused here rather than
+  # silently ignored by the per-member count below.
+  awk 'NF == 0 { next }
+       NF != 2 || length($1) != 64 || $1 !~ /^[0-9a-fA-F]+$/ { bad = 1 }
+       END { exit bad }' "$WORK/SHA256SUMS" ||
+    die "SHA256SUMS has a malformed line (want '<64-hex>  <name>')"
+  for member in "${STAGED_MEMBERS[@]}"; do
+    if [ ! -e "$WORK/$member" ] && [ ! -L "$WORK/$member" ]; then
+      continue
+    fi
+    [ -f "$WORK/$member" ] && [ ! -L "$WORK/$member" ] ||
+      die "$member is not a regular file in the staged release"
+    # Exactly one anchored full-line entry per member: a second matching
+    # line or trailing junk fields make the manifest ambiguous, so the
+    # missing-entry check below (or the duplicate die) fails closed.
+    expected="$(awk -v m="$member" '
+      NF == 2 && length($1) == 64 && $1 ~ /^[0-9a-fA-F]+$/ {
+        n = $2; sub(/^\.\//, "", n); sub(/^\*/, "", n)
+        if (n == m) { count++; hash = $1 }
+      }
+      END { if (count > 1) exit 2; if (count == 1) print hash }' "$WORK/SHA256SUMS")" ||
+      die "SHA256SUMS has multiple $member entries"
+    [ -n "$expected" ] || die "SHA256SUMS has no $member entry"
+    expected="$(printf '%s' "$expected" | tr 'A-F' 'a-f')"
+    [[ "$expected" =~ ^[0-9a-f]{64}$ ]] ||
+      die "SHA256SUMS $member entry is not a SHA-256, got '$expected'"
+    actual="$(sha256sum -- "$WORK/$member" | cut -d ' ' -f 1)"
+    [ "$actual" = "$expected" ] ||
+      die "$member SHA-256 mismatch: expected $expected, got $actual"
+  done
 }
 
 pick_unit() { # release directory
+  # Both modes stage (bundle mode copies next-to-script members into the
+  # private staging directory and verifies them against SHA256SUMS before
+  # this runs), so the unit comes from the staged release or the explicit
+  # BEAM_UNIT override only. There is no fallback to re-reading an
+  # unverified beam.service next to this script: absence dies here.
   if [ -f "$1/beam.service" ] && [ ! -L "$1/beam.service" ]; then
     UNIT="$1/beam.service"
   elif [ -n "${BEAM_UNIT:-}" ]; then
     UNIT="$BEAM_UNIT"
-  elif [ -f "$HERE/beam.service" ] && [ ! -L "$HERE/beam.service" ]; then
-    UNIT="$HERE/beam.service"
   else
-    die "no beam.service: add it to the release, place it next to $0, or set BEAM_UNIT"
+    die "no beam.service: add it to the release or set BEAM_UNIT"
   fi
   [ -f "$UNIT" ] && [ ! -L "$UNIT" ] ||
     die "unit is not a regular file: $UNIT"
@@ -204,8 +259,8 @@ stage_archive() {
 
   listing="$(tar -tzf "$BEAM_ARTIFACT")" ||
     die "cannot read artifact $BEAM_ARTIFACT"
-  # The outer pin covers the archive; the inner manifest covers the binary
-  # this run installs, so both are required.
+  # The outer pin covers the archive; the inner manifest covers every
+  # staged member this run installs, so both are required.
   for member in beam SHA256SUMS; do
     grep -qx "$member" <<<"$listing" ||
       die "artifact $BEAM_ARTIFACT has no $member at the root"
@@ -228,7 +283,7 @@ stage_archive() {
   done
   BIN="$WORK/beam"
   [ -f "$BIN" ] || die "artifact member beam is not a regular file"
-  verify_beam_sum
+  verify_staged_sums
   pick_unit "$WORK"
   pick_liveness "$WORK"
   if [ -f "$WORK/config.example.toml" ]; then
@@ -250,12 +305,20 @@ stage_bundle() {
   # bytes between the hash check and the install.
   for member in beam SHA256SUMS beam.service config.example.toml \
     "${LIVENESS_MEMBERS[@]}"; do
-    [ -e "$HERE/$member" ] || continue
-    [ -L "$HERE/$member" ] && die "release member $member is a symlink"
+    if [ ! -e "$HERE/$member" ] && [ ! -L "$HERE/$member" ]; then
+      continue
+    fi
+    if [ -L "$HERE/$member" ]; then
+      die "release member $member is a symlink"
+    fi
+    # A dangling symlink is caught above; a FIFO or directory here must die
+    # before cp, which could block on it or copy something unexpected.
+    [ -f "$HERE/$member" ] ||
+      die "release member $member is not a regular file"
     cp -- "$HERE/$member" "$WORK/$member"
   done
   [ -f "$WORK/beam" ] || die "release has no beam binary"
-  verify_beam_sum
+  verify_staged_sums
   BIN="$WORK/beam"
   pick_unit "$WORK"
   pick_liveness "$WORK"
@@ -275,6 +338,85 @@ stage_artifact() {
 }
 
 # ---- config policy -----------------------------------------------------
+
+# The published sample identity in config.example.toml (nil user.id, sample
+# reality.private_key, and sample reality.short_ids[0]; all already public)
+# must never become the live config: beam --check only warns about it, so the
+# installer fails closed here unless --allow-sample-identity was given. The
+# error names fields only, never config values.
+#
+# A raw grep for the literal sample strings is not enough: TOML dashed and
+# undashed UUIDs, every X25519-clamp-equivalent base64url spelling of the
+# sample key, a case-variant sample short id, and \u/\U escapes or a
+# backslash-newline continuation inside a basic/multiline string all decode
+# to the same published values. So the scan matches every one of those forms,
+# rejects the escape forms outright (a generated identity never needs them in
+# these fields), and also gates on the staged binary's own parsed warning
+# (`beam --check` reports sample_identity_fields) when the binary is
+# executable, which covers any other spelling beam's TOML parser accepts.
+# A grep error (rc>1) is a failure to scan, never a match miss.
+
+# sample_pattern_found mode pattern path -> 0 found, 1 absent; dies on rc>1.
+sample_pattern_found() {
+  local mode="$1" pattern="$2" path="$3" rc=0
+  case "$mode" in
+    F) grep -Fq -- "$pattern" "$path" || rc=$? ;;
+    Fi) grep -Fiq -- "$pattern" "$path" || rc=$? ;;
+    E) grep -Eq -- "$pattern" "$path" || rc=$? ;;
+    *) die "internal sample-identity check mode '$mode'" ;;
+  esac
+  [ "$rc" -le 1 ] ||
+    die "cannot read $path while checking for the published sample identity"
+  return "$rc"
+}
+
+reject_sample_identity() { # path
+  local path="$1" found=0 check_out=""
+  # Nil UUID, dashed or simple 32-zero form (braced/URN spellings contain
+  # the dashed form).
+  if sample_pattern_found E '00000000-0000-0000-0000-000000000000|0{32}' "$path"; then
+    found=1
+  fi
+  # Every clamp-equivalent spelling of the all-0x5a sample key: the first
+  # base64url char varies with the byte-0 bits clamping discards, the char
+  # before the last two varies with the byte-31 bits clamping fixes, and an
+  # optional pad is tolerated. The cross product is exactly the 32 variants.
+  if sample_pattern_found E '[WX][1FVl]pa(Wlpa){9}W[hplt]o=?' "$path"; then
+    found=1
+  fi
+  # Sample reality.short_ids[0], case-insensitively (the validator accepts
+  # uppercase short ids, and beam's own sample check ignores case too).
+  if sample_pattern_found Fi '0123456789abcdef' "$path"; then
+    found=1
+  fi
+  # TOML \uXXXX /\UXXXXXXXX escapes and backslash-newline continuations in a
+  # basic/multiline string can encode the sample values above without the
+  # literal text appearing; generated identities never use them here.
+  if sample_pattern_found E '\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8}' "$path"; then
+    found=1
+  fi
+  if sample_pattern_found E '\\$' "$path"; then
+    found=1
+  fi
+  # Parsed-value gate: the staged binary's --check names the sample fields
+  # it decoded, however they were spelled in the file. Its exit status is
+  # ignored here (a config that fails --check for another reason is refused
+  # later by run_check); only its sample-identity warning counts.
+  if [ -n "${BIN:-}" ] && [ -x "$BIN" ]; then
+    check_out="$("$BIN" --check -c "$path" 2>&1)" || true
+    case "$check_out" in
+      *"sample identity values are unchanged"*) found=1 ;;
+    esac
+  fi
+  if [ "$found" = 0 ]; then
+    return 0
+  fi
+  if [ "$ALLOW_SAMPLE_IDENTITY" = 1 ]; then
+    say "warning: $path contains the published sample identity (user.id and/or reality.private_key and/or reality.short_ids from config.example.toml, possibly in an encoded form); installing it anyway because --allow-sample-identity was given"
+    return 0
+  fi
+  die "config $path contains the published sample identity (user.id and/or reality.private_key and/or reality.short_ids from config.example.toml, possibly in an encoded form); replace it with a generated identity, or pass --allow-sample-identity to install it anyway"
+}
 
 # An existing live config is kept by default. Replacing it needs an explicit
 # BEAM_KEEP_CONFIG=0, so a plain update cannot swap the identity or limits.
@@ -302,7 +444,24 @@ resolve_config() {
       *0) ;;
       *) say "warning: the kept $INSTALL_CONFIG is readable by other users; chmod 640 it" ;;
     esac
-    CHECK_CONFIG="$INSTALL_CONFIG"
+    # Stage a private copy exactly like the replace path below, and scan,
+    # --check, and promote that copy: the bytes checked are the bytes
+    # installed, so a swapped live file cannot change between this check
+    # and the promotion. Adding the config to MANAGED makes the backup and
+    # rollback cover it. Residual window: the service re-reads the live
+    # file at restart, so a root writer that modifies $INSTALL_CONFIG
+    # after promotion but before the restart is still seen by the service;
+    # no installer step short of stopping the service earlier closes that.
+    [ -n "${WORK:-}" ] && [ -d "$WORK" ] ||
+      die "no staging directory to copy the config into"
+    cp -- "$INSTALL_CONFIG" "$WORK/config.toml" ||
+      die "cannot stage config $INSTALL_CONFIG"
+    chmod 0600 "$WORK/config.toml" ||
+      die "cannot secure the staged config copy"
+    reject_sample_identity "$WORK/config.toml"
+    CONFIG_SRC="$WORK/config.toml"
+    CHECK_CONFIG="$INSTALL_CONFIG.new"
+    MANAGED+=("$INSTALL_CONFIG")
     return 0
   fi
   [ -n "$src" ] ||
@@ -313,7 +472,17 @@ resolve_config() {
     *0) ;;
     *) die "$src is readable by other users; chmod 600 it before installing" ;;
   esac
-  CONFIG_SRC="$src"
+  # Stage a private copy first: the sample check, the --check runs, and the
+  # install all read the copy, so a swapped source cannot change the bytes
+  # between the check at this point and the install further below.
+  [ -n "${WORK:-}" ] && [ -d "$WORK" ] ||
+    die "no staging directory to copy the config into"
+  cp -- "$src" "$WORK/config.toml" ||
+    die "cannot stage config $src"
+  chmod 0600 "$WORK/config.toml" ||
+    die "cannot secure the staged config copy"
+  reject_sample_identity "$WORK/config.toml"
+  CONFIG_SRC="$WORK/config.toml"
   CHECK_CONFIG="$INSTALL_CONFIG.new"
   MANAGED+=("$INSTALL_CONFIG")
 }
@@ -479,9 +648,10 @@ install_or_update() {
   # Validate the exact binary and config before any live file changes. The
   # service user must be able to validate the config it will run with.
   install -m 0755 -o root -g root -- "$BIN" "$INSTALL_BIN.new"
-  if [ "$KEEP_CONFIG" = 0 ]; then
-    install -m 0640 -o root -g beam -- "$CONFIG_SRC" "$INSTALL_CONFIG.new"
-  fi
+  # Both paths promote the staged config copy (the kept live config via its
+  # private staging copy, or the replacement from BEAM_CONFIG), so the
+  # --check below validates the exact bytes that become live, at 0640.
+  install -m 0640 -o root -g beam -- "$CONFIG_SRC" "$INSTALL_CONFIG.new"
   if [ -n "$EXAMPLE_CONFIG" ]; then
     install -m 0640 -o root -g beam -- "$EXAMPLE_CONFIG" "$INSTALL_EXAMPLE.new"
   fi
@@ -509,9 +679,7 @@ install_or_update() {
     place "$LIVENESS_UNIT" "$INSTALL_LIVENESS_UNIT" 0644 root:root
     place "$LIVENESS_TIMER" "$INSTALL_LIVENESS_TIMER" 0644 root:root
   fi
-  if [ "$KEEP_CONFIG" = 0 ]; then
-    promote "$INSTALL_CONFIG.new" "$INSTALL_CONFIG"
-  fi
+  promote "$INSTALL_CONFIG.new" "$INSTALL_CONFIG"
   if [ -n "$EXAMPLE_CONFIG" ]; then
     promote "$INSTALL_EXAMPLE.new" "$INSTALL_EXAMPLE"
     say "installed the reference config as $INSTALL_EXAMPLE"
@@ -631,6 +799,22 @@ uninstall() {
 }
 
 VERB="${1:-}"
+# An explicit empty second argument is not the same as no argument, so gate
+# on $# rather than ${2:-}: `install ""` is an unknown flag, not a bare install.
+if [ "$#" -ge 2 ]; then
+  case "$2" in
+    --allow-sample-identity)
+      case "$VERB" in
+        install|update) ALLOW_SAMPLE_IDENTITY=1 ;;
+        *) usage; die "--allow-sample-identity is only valid with install or update" ;;
+      esac
+      ;;
+    *)
+      usage; die "unknown flag '$2'"
+      ;;
+  esac
+fi
+if [ "$#" -gt 2 ]; then usage; die "unexpected argument '${3:-}'"; fi
 case "$VERB" in
   install|update)
     install_or_update

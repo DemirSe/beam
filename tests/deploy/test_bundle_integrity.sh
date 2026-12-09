@@ -352,6 +352,19 @@ check "bundle symlink member: names it" \
 check "bundle symlink member: nothing installed" \
   "$(nothing_installed && echo 0 || echo 1)"
 
+# ---- mawk compatibility: no interval quantifiers in awk regexes --------
+# mawk lacks {n} interval quantifiers, so an awk regex like /[0-9a-f]{64}/
+# silently never matches there and every install fails closed; the awk
+# programs must use length($1) checks with [0-9a-fA-F]+ instead. Bash
+# [[ =~ {64} ]] and grep -E usages are fine and intentionally not matched
+# here (the pattern requires an awk-style "~ /").
+if grep -qE '~ /[^/]*\{[0-9]' "$REPO/deploy/beam-install.sh" \
+  "$REPO/scripts/release-artifact.sh"; then
+  check "no awk interval quantifiers (mawk compat)" 1
+else
+  check "no awk interval quantifiers (mawk compat)" 0
+fi
+
 echo "----"
 echo "passed=$PASS failed=$FAIL"
 [ "$FAIL" = 0 ]

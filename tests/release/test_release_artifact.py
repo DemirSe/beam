@@ -298,12 +298,23 @@ class ReleaseArtifactTest(unittest.TestCase):
             (DEPLOY / "beam-liveness.timer").read_bytes(),
         )
 
-        # SHA256SUMS pins only the binary, so an edited example config still
-        # verifies. The pin file names the archive by basename, so
-        # `sha256sum -c <name>.sha256` works in the download directory.
-        self.assertEqual(
-            (extract / "SHA256SUMS").read_text(), f"{sha256(self.bin)}  beam\n"
+        # SHA256SUMS pins every staged member the installer installs (the
+        # binary, the unit, the example config, and the liveness set), in
+        # scripts/release-artifact.sh order. The pin file names the archive
+        # by basename, so `sha256sum -c <name>.sha256` works in the
+        # download directory.
+        expected_sums = "".join(
+            f"{sha256(extract / name)}  {name}\n"
+            for name in (
+                "beam",
+                "beam.service",
+                "config.example.toml",
+                "liveness-check.py",
+                "beam-liveness.service",
+                "beam-liveness.timer",
+            )
         )
+        self.assertEqual((extract / "SHA256SUMS").read_text(), expected_sums)
         self.assertEqual(pin.read_text(), f"{sha256(archive)}  {NAME}.tar.gz\n")
 
         extract_check = subprocess.run(
