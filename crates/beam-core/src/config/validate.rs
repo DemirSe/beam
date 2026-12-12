@@ -263,8 +263,15 @@ fn read_config_bounded(path: &Path) -> std::io::Result<String> {
             "config file is larger than the 256 KiB bound",
         ));
     }
-    String::from_utf8(bytes)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+    // Static message only: wrapping FromUtf8Error would embed every file
+    // byte in the io error's Debug rendering, leaking config contents
+    // (incl. the private key) to stderr/journal via anyhow's Debug chain.
+    String::from_utf8(bytes).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )
+    })
 }
 
 /// Formats a filesystem path for diagnostics with an injective escape so that
@@ -1360,6 +1367,29 @@ idle_timeout_ms = 300000
         assert!(
             !error.to_string().contains("xxxx"),
             "oversized-config error must not contain file content: {error}"
+        );
+    }
+
+    #[test]
+    fn from_path_invalid_utf8_error_debug_must_not_contain_file_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("beam.toml");
+        let mut bytes = b"SECRETKEY".to_vec();
+        bytes.push(0xff);
+        std::fs::write(&path, &bytes).unwrap();
+        let error = Config::from_path(&path).unwrap_err();
+        match &error {
+            ConfigError::Read { source, .. } => {
+                assert_eq!(source.kind(), std::io::ErrorKind::InvalidData);
+            }
+            other => panic!("invalid utf8 config must fail as Read, got {other:?}"),
+        }
+        let debug = format!("{error:?}");
+        assert!(!debug.contains("SECRETKEY"), "{debug}");
+        assert!(!debug.contains("83, 69, 67"), "{debug}");
+        assert!(
+            debug.contains("stream did not contain valid UTF-8"),
+            "{debug}"
         );
     }
 

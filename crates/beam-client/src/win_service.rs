@@ -842,7 +842,12 @@ fn queue(commands: &mpsc::Sender<Command>, command: Command, state: &str) -> Str
 /// `CONNECT` or `RESTART`, so a mistyped link cannot drop a working session.
 fn import_link(shared: &Shared, link: &str) -> String {
     const MAX_CONFIG_BYTES: usize = 256 * 1024;
-    let existing = match read_config_bounded(&shared.config_path, MAX_CONFIG_BYTES) {
+    let oversize_label = format!("config exceeds {MAX_CONFIG_BYTES} bytes");
+    let existing = match crate::bounded_read::read_bounded_text(
+        &shared.config_path,
+        MAX_CONFIG_BYTES as u64,
+        &oversize_label,
+    ) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(err) => {
@@ -871,23 +876,6 @@ fn import_link(shared: &Shared, link: &str) -> String {
     });
     info!(%server, "imported a vless link into the client config");
     format_ok_reply(&[("server", &server.to_string())])
-}
-
-/// Reads a UTF-8 config file up to `max_bytes`, rejecting oversized files.
-fn read_config_bounded(path: &Path, max_bytes: usize) -> std::io::Result<String> {
-    use std::io::Read as _;
-    let file = std::fs::File::open(path)?;
-    let mut bytes = Vec::new();
-    let limit = (max_bytes as u64).saturating_add(1);
-    file.take(limit).read_to_end(&mut bytes)?;
-    if bytes.len() > max_bytes {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("config exceeds {max_bytes} bytes"),
-        ));
-    }
-    String::from_utf8(bytes)
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "config is not UTF-8"))
 }
 
 /// Publishes a state that has no live tunnel and keeps the configured server.

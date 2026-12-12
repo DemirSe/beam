@@ -3158,6 +3158,22 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
     }
 
     #[test]
+    fn cleanup_persisted_routes_oversized_file_is_rejected_and_kept() {
+        let dir = test_dir("cap-cleanup");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("routes.state");
+        std::fs::write(&path, "x".repeat(MAX_ROUTES_STATE_BYTES as usize + 1))
+            .expect("write oversized state");
+        let error = cleanup_persisted_routes(&path).expect_err("oversized state must fail");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            path.exists(),
+            "oversized state file must be kept for inspection"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn cleanup_child_is_capped_below_the_total_deadline() {
         let dir = test_dir("cleanup-child-cap");
         let fake = FakeIp::new_in(dir, "#!/bin/sh\nexec sleep 30\n");

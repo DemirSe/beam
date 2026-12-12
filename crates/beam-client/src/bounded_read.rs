@@ -13,16 +13,23 @@ use std::path::Path;
 pub(crate) fn read_bounded_text(
     path: &Path,
     max_bytes: u64,
-    too_large: &'static str,
+    too_large: &str,
 ) -> io::Result<String> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)?
-        .take(max_bytes + 1)
+        .take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max_bytes {
         return Err(io::Error::new(io::ErrorKind::InvalidData, too_large));
     }
-    String::from_utf8(bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    // Static message only: wrapping FromUtf8Error would embed every file
+    // byte in the io error's Debug rendering, leaking config contents.
+    String::from_utf8(bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )
+    })
 }
 
 #[cfg(test)]
@@ -68,10 +75,32 @@ mod tests {
         let error = read_bounded_text(&path, CAP, "too large").expect_err("missing must fail");
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
 
-        std::fs::write(&path, [0xff, 0xfe]).expect("write invalid utf8");
-        let error = read_bounded_text(&path, CAP, "too large").expect_err("invalid utf8 must fail");
+        let mut secret = b"SECRETKEY".to_vec();
+        secret.push(0xff);
+        std::fs::write(&path, &secret).expect("write invalid utf8");
+        let error =
+            read_bounded_text(&path, CAP + 16, "too large").expect_err("invalid utf8 must fail");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert_ne!(error.to_string(), "too large", "{error}");
+        assert_eq!(error.to_string(), "stream did not contain valid UTF-8");
+        let debug = format!("{error:?}");
+        assert!(!debug.contains("SECRETKEY"), "{debug}");
+        assert!(!debug.contains("83, 69, 67"), "{debug}");
+        assert!(
+            debug.contains("stream did not contain valid UTF-8"),
+            "{debug}"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn over_cap_invalid_utf8_reports_the_oversize_label() {
+        let path = temp_path("over-cap-invalid");
+        std::fs::write(&path, vec![0xff; CAP as usize + 1]).expect("write over-cap invalid");
+        let error = read_bounded_text(&path, CAP, "too large").expect_err("over-cap must fail");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "too large");
+        assert!(!format!("{error:?}").contains("255"), "{error:?}");
 
         let _ = std::fs::remove_file(&path);
     }
