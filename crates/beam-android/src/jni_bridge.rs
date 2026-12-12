@@ -555,16 +555,22 @@ mod tests {
         let _guard = REGISTRY_TEST_LOCK
             .lock()
             .unwrap_or_else(|err| err.into_inner());
+        // Create every engine before registering any: a test_engine panic
+        // then drops the Vec (each engine's Drop stops it) with the registry
+        // still untouched, so no failure can leak registered engines.
+        let mut engines = Vec::new();
         let mut peers = Vec::new();
-        let mut handles = Vec::new();
-        for _ in 0..MAX_LIVE_ENGINES {
+        for _ in 0..=MAX_LIVE_ENGINES {
             let (engine, peer) = test_engine();
+            engines.push(engine);
             peers.push(peer);
-            let handle = register(engine);
-            handles.push(handle);
+        }
+        let extra = engines.pop().expect("created extra engine");
+        let mut handles = Vec::new();
+        for engine in engines {
+            handles.push(register(engine));
         }
         let live_at_cap = registry().len();
-        let (extra, _extra_peer) = test_engine();
         let extra_handle = register(extra);
 
         // Clean up before asserting (no panicking calls in this loop) so a
