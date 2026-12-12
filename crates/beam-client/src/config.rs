@@ -319,13 +319,17 @@ fn check_sample_placeholders(cfg: &ClientFileConfig) -> Option<String> {
 impl ClientFileConfig {
     /// Loads and validates a TOML configuration file from disk.
     pub fn load(path: &Path) -> Result<ValidatedConfig, ConfigError> {
+        // Both warnings below: eprintln! covers the pre-subscriber foreground
+        // path; tracing::warn! reaches the service log once installed.
         if let Some(warning) = check_config_permissions(path) {
             eprintln!("{warning}");
-            // Reached the pre-subscriber foreground path too; the line drops
-            // there, but the service path (subscriber already installed) logs it.
             tracing::warn!("{warning}");
         }
-        let raw = read_config_bounded(path)?;
+        let raw = crate::bounded_read::read_bounded_text(
+            path,
+            MAX_CONFIG_BYTES,
+            "config file is larger than the 256 KiB bound",
+        )?;
         let cfg: Self = toml::from_str(&raw)?;
         if let Some(warning) = check_sample_placeholders(&cfg) {
             eprintln!("{warning}");
@@ -621,25 +625,6 @@ fn parse_resolv_conf_nameserver(
         return Some(SocketAddr::new(ip, 53));
     }
     None
-}
-
-/// Reads at most `MAX_CONFIG_BYTES + 1` bytes so an oversized file cannot
-/// exhaust memory, and rejects anything larger with `InvalidData` and no file
-/// content in the error.
-fn read_config_bounded(path: &Path) -> std::io::Result<String> {
-    use std::io::Read as _;
-
-    let mut text = String::new();
-    std::fs::File::open(path)?
-        .take(MAX_CONFIG_BYTES + 1)
-        .read_to_string(&mut text)?;
-    if text.len() as u64 > MAX_CONFIG_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "config file is larger than the 256 KiB bound",
-        ));
-    }
-    Ok(text)
 }
 
 fn derive_tun_peer_ipv4(cidr: &str) -> Option<Ipv4Addr> {

@@ -251,17 +251,20 @@ impl Config {
 fn read_config_bounded(path: &Path) -> std::io::Result<String> {
     use std::io::Read as _;
 
-    let mut text = String::new();
+    // Size is judged before UTF-8 validation so an oversized file reports
+    // the bound even when a multibyte sequence straddles the cap.
+    let mut bytes = Vec::new();
     std::fs::File::open(path)?
         .take(MAX_CONFIG_BYTES + 1)
-        .read_to_string(&mut text)?;
-    if text.len() as u64 > MAX_CONFIG_BYTES {
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "config file is larger than the 256 KiB bound",
         ));
     }
-    Ok(text)
+    String::from_utf8(bytes)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
 }
 
 /// Formats a filesystem path for diagnostics with an injective escape so that

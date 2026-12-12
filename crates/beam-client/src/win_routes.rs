@@ -20,26 +20,6 @@ pub const MAX_PERSISTED_ROUTES: usize = 1024;
 /// capped-read precedent in `main.rs`. Real state files are far below it.
 pub const MAX_ROUTES_STATE_BYTES: u64 = 256 * 1024;
 
-/// Reads at most `MAX_ROUTES_STATE_BYTES + 1` bytes so an oversized state
-/// file cannot exhaust memory, and rejects anything larger with
-/// `InvalidData` and no file content in the error. `NotFound` from opening
-/// the file propagates unchanged.
-pub fn read_routes_state_bounded(path: &std::path::Path) -> std::io::Result<String> {
-    use std::io::Read as _;
-
-    let mut text = String::new();
-    std::fs::File::open(path)?
-        .take(MAX_ROUTES_STATE_BYTES + 1)
-        .read_to_string(&mut text)?;
-    if text.len() as u64 > MAX_ROUTES_STATE_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "routes state file is larger than the 256 KiB bound",
-        ));
-    }
-    Ok(text)
-}
-
 /// One route persisted to `routes.state` for crash-recovery cleanup.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PersistedWinRoute {
@@ -160,8 +140,12 @@ mod imp {
 
     use super::{
         MAX_PERSISTED_ROUTES, PersistedWinRoute, format_routes_state, parse_routes_state,
-        read_routes_state_bounded, split_cidr,
+        split_cidr,
     };
+
+    use crate::bounded_read::read_bounded_text;
+
+    use super::MAX_ROUTES_STATE_BYTES;
 
     /// IPv4 and IPv6 address assigned to the tunnel interface
     /// (`fd00:be:a::1/126`, inside [`beam_tun::TUN_V6_NET`]).
@@ -988,7 +972,11 @@ mod imp {
     /// to `path` so a later `--cleanup-routes` run does not lose track of them,
     /// and the first error is returned. A missing file is not an error.
     pub fn cleanup_persisted_routes(path: &Path) -> io::Result<usize> {
-        let content = match read_routes_state_bounded(path) {
+        let content = match read_bounded_text(
+            path,
+            MAX_ROUTES_STATE_BYTES,
+            "routes state file is larger than the 256 KiB bound",
+        ) {
             Ok(text) => text,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
             Err(err) => return Err(err),
@@ -1037,8 +1025,8 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     use super::{
-        MAX_PERSISTED_ROUTES, MAX_ROUTES_STATE_BYTES, PersistedWinRoute, format_routes_state,
-        parse_routes_state, read_routes_state_bounded, split_cidr,
+        MAX_PERSISTED_ROUTES, PersistedWinRoute, format_routes_state, parse_routes_state,
+        split_cidr,
     };
 
     fn samples() -> Vec<PersistedWinRoute> {
@@ -1094,40 +1082,6 @@ mod tests {
 
         let text = line.repeat(MAX_PERSISTED_ROUTES + 10);
         assert_eq!(parse_routes_state(&text).len(), MAX_PERSISTED_ROUTES);
-    }
-
-    #[test]
-    fn routes_state_read_is_capped_and_preserves_not_found() {
-        let dir = std::env::temp_dir().join(format!(
-            "beam-win-routes-cap-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock after epoch")
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        let path = dir.join("routes.state");
-
-        let missing = read_routes_state_bounded(&path).expect_err("missing file must fail");
-        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
-
-        std::fs::write(&path, "x".repeat(MAX_ROUTES_STATE_BYTES as usize))
-            .expect("write temp state");
-        assert_eq!(
-            read_routes_state_bounded(&path)
-                .expect("at-cap state")
-                .len(),
-            MAX_ROUTES_STATE_BYTES as usize
-        );
-
-        std::fs::write(&path, "x".repeat(MAX_ROUTES_STATE_BYTES as usize + 1))
-            .expect("write temp state");
-        let error = read_routes_state_bounded(&path).expect_err("oversized state must fail");
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-        assert!(!error.to_string().contains("xxxx"), "{error}");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
