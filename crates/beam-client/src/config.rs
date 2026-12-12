@@ -255,9 +255,26 @@ pub enum ConfigError {
     #[error("failed to read config file: {0}")]
     Io(#[from] std::io::Error),
     #[error("failed to parse TOML config: {0}")]
-    Toml(#[from] toml::de::Error),
+    Toml(String),
     #[error("invalid configuration: {0}")]
     Invalid(String),
+}
+
+/// Builds a `Toml` error carrying position only. The parser's `Display`
+/// quotes the offending source line and its `Debug` embeds the whole input,
+/// which can carry credentials (`user_id`, `public_key`); both are printed
+/// to stderr on the foreground/`--check` paths, so neither may propagate.
+fn toml_parse_error(err: toml::de::Error, input: &str) -> ConfigError {
+    let location = err
+        .span()
+        .and_then(|span| {
+            let before = input.get(..span.start)?;
+            let line = before.matches('\n').count() + 1;
+            let column = before.chars().rev().take_while(|c| *c != '\n').count() + 1;
+            Some(format!("at line {line}, column {column}"))
+        })
+        .unwrap_or_else(|| "at unknown position".to_string());
+    ConfigError::Toml(location)
 }
 
 /// Validated runtime configuration ready for `beam-tun`.
@@ -330,7 +347,7 @@ impl ClientFileConfig {
             MAX_CONFIG_BYTES,
             "config file is larger than the 256 KiB bound",
         )?;
-        let cfg: Self = toml::from_str(&raw)?;
+        let cfg: Self = toml::from_str(&raw).map_err(|err| toml_parse_error(err, &raw))?;
         if let Some(warning) = check_sample_placeholders(&cfg) {
             eprintln!("{warning}");
             tracing::warn!("{warning}");
@@ -340,7 +357,7 @@ impl ClientFileConfig {
 
     /// Parses and validates TOML configuration text.
     pub fn parse_and_validate(raw: &str) -> Result<ValidatedConfig, ConfigError> {
-        let cfg: Self = toml::from_str(raw)?;
+        let cfg: Self = toml::from_str(raw).map_err(|err| toml_parse_error(err, raw))?;
         cfg.validate()
     }
 
@@ -1007,6 +1024,28 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn toml_error_display_and_debug_do_not_contain_source_text() {
+        let raw =
+            "[server]\naddress = \"x\"\nuser_id = \"11111111-2222-3333-4444-555555555555\" [\n";
+        let error = ClientFileConfig::parse_and_validate(raw).expect_err("must fail to parse");
+        assert!(matches!(error, ConfigError::Toml(_)), "{error:?}");
+        let display = error.to_string();
+        let debug = format!("{error:?}");
+        assert!(!display.contains("11111111"), "{display}");
+        assert!(!debug.contains("11111111"), "{debug}");
+        assert!(display.contains("at line"), "{display}");
+    }
+
+    #[test]
+    fn shipped_example_config_is_under_the_cap() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.client.example.toml");
+        let len = std::fs::metadata(&path)
+            .expect("example config exists")
+            .len();
+        assert!(len <= MAX_CONFIG_BYTES, "example is {len} bytes");
     }
 
     #[test]

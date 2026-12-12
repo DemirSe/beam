@@ -14,7 +14,8 @@ VLESS with `xtls-rprx-vision` is expected to work.
 ## REALITY
 
 - REALITY uses the TLS 1.3 ClientHello `legacy_session_id` as a 32-byte
-  envelope: client ciphertext then server tag.
+  envelope: client ciphertext then server tag. The server config file is
+  capped at 256 KiB at load; larger files are rejected before parsing.
 - The plaintext carries client version, timestamp, and 8-byte short ID. The
   key is X25519 + HKDF-SHA256 with info `REALITY`; the payload is AES-256-GCM
   with the ClientHello as associated data. No HMAC is in the envelope; the
@@ -521,7 +522,9 @@ platform-independent core shared with the Android `VpnService` backend.
   without touching pre-existing host routes.
 - **Service & config:** start from [`config.client.example.toml`](../config.client.example.toml)
   and [`deploy/beam-client.service`](../deploy/beam-client.service); validate with
-  `beam-client --check -c /etc/beam/client.toml`. With `auto_route = true`,
+  `beam-client --check -c /etc/beam/client.toml`. Client config and
+  `routes.state` files are capped at 256 KiB; larger files are rejected at
+  load/cleanup. With `auto_route = true`,
   `iproute2` (`ip`) must be installed in a fixed system path (`/usr/sbin`,
   `/sbin`, `/usr/bin`, or `/bin`; `PATH` is never searched). Install the native
   service and optional GTK tray together using [`clients/linux-tray/install.sh`](../clients/linux-tray/README.md).

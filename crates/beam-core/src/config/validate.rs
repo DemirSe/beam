@@ -1393,6 +1393,15 @@ idle_timeout_ms = 300000
         );
     }
 
+    #[test]
+    fn shipped_example_config_is_under_the_cap() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.example.toml");
+        let len = std::fs::metadata(&path)
+            .expect("example config exists")
+            .len();
+        assert!(len <= MAX_CONFIG_BYTES, "example is {len} bytes");
+    }
+
     #[cfg(unix)]
     #[test]
     fn from_path_read_error_escapes_non_utf8_and_control_bytes() {
