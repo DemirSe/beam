@@ -24,6 +24,9 @@ pub const DEFAULT_ROUTES_STATE_PATH: &str = "/run/beam-client/routes.state";
 const MAX_DYNAMIC_BYPASS_IPS: usize = 256;
 const DYNAMIC_BYPASS_TTL: Duration = Duration::from_secs(3600);
 const MAX_PERSISTED_ROUTES: usize = 1024;
+/// Maximum `routes.state` size read during cleanup: 256 KiB, matching the
+/// capped-read precedent in `main.rs`. Real state files are far below it.
+const MAX_ROUTES_STATE_BYTES: u64 = 256 * 1024;
 const IP_CHILD_DEADLINE: Duration = Duration::from_millis(500);
 const IP_CHILD_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const MAX_IP_OUTPUT_BYTES: u64 = 64 * 1024;
@@ -1197,11 +1200,29 @@ pub fn write_routes_state_atomic(path: &Path, routes: &[PersistedRoute]) {
     }
 }
 
+/// Reads at most `MAX_ROUTES_STATE_BYTES + 1` bytes so an oversized state
+/// file cannot exhaust memory, and rejects anything larger with
+/// `InvalidData` and no file content in the error. `NotFound` from opening
+/// the file propagates unchanged.
+fn read_routes_state_bounded(path: &Path) -> io::Result<String> {
+    let mut text = String::new();
+    std::fs::File::open(path)?
+        .take(MAX_ROUTES_STATE_BYTES + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_ROUTES_STATE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "routes state file is larger than the 256 KiB bound",
+        ));
+    }
+    Ok(text)
+}
+
 /// Reads `path` (if present), removes any persisted bypass routes best-effort,
 /// and keeps a bounded state file for routes that still need removal. Used by
 /// `beam-client --cleanup-routes` in `ExecStopPost` after a `SIGKILL`/OOM crash.
 pub fn cleanup_persisted_routes(path: &Path) -> io::Result<usize> {
-    let content = match std::fs::read_to_string(path) {
+    let content = match read_routes_state_bounded(path) {
         Ok(text) => text,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
         Err(err) => return Err(err),
@@ -2237,6 +2258,34 @@ mod tests {
             extra_bypass_v4: Vec::new(),
             extra_bypass_v6: Vec::new(),
         }
+    }
+
+    #[test]
+    fn routes_state_read_is_capped_and_preserves_not_found() {
+        let dir = test_dir("cap");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("routes.state");
+
+        let missing = read_routes_state_bounded(&path).expect_err("missing file must fail");
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        assert_eq!(cleanup_persisted_routes(&path).expect("missing is ok"), 0);
+
+        std::fs::write(&path, "x".repeat(MAX_ROUTES_STATE_BYTES as usize))
+            .expect("write temp state");
+        assert_eq!(
+            read_routes_state_bounded(&path)
+                .expect("at-cap state")
+                .len(),
+            MAX_ROUTES_STATE_BYTES as usize
+        );
+
+        std::fs::write(&path, "x".repeat(MAX_ROUTES_STATE_BYTES as usize + 1))
+            .expect("write temp state");
+        let error = read_routes_state_bounded(&path).expect_err("oversized state must fail");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(!error.to_string().contains("xxxx"), "{error}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

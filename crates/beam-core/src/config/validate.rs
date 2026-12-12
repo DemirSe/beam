@@ -20,6 +20,10 @@ use super::types::{
     ServerConfig, UserConfig,
 };
 
+/// Maximum config file size read by [`Config::from_path`]: 256 KiB, matching
+/// the capped-read precedent in `beam-client`. Real configs are far below it.
+const MAX_CONFIG_BYTES: u64 = 256 * 1024;
+
 const MAX_DNS_NAME_LEN: usize = 253;
 const MAX_DNS_LABEL_LEN: usize = 63;
 
@@ -232,13 +236,32 @@ impl Config {
     /// Read, parse, and validate a configuration file synchronously.
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let path = path.as_ref();
-        let contents = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        let contents = read_config_bounded(path).map_err(|source| ConfigError::Read {
             path: format_path(path),
             source,
         })?;
         let contents = Zeroizing::new(contents);
         Self::from_toml_str(contents.as_str())
     }
+}
+
+/// Reads at most `MAX_CONFIG_BYTES + 1` bytes so an oversized file cannot
+/// exhaust memory, and rejects anything larger with `InvalidData` and no file
+/// content in the error.
+fn read_config_bounded(path: &Path) -> std::io::Result<String> {
+    use std::io::Read as _;
+
+    let mut text = String::new();
+    std::fs::File::open(path)?
+        .take(MAX_CONFIG_BYTES + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "config file is larger than the 256 KiB bound",
+        ));
+    }
+    Ok(text)
 }
 
 /// Formats a filesystem path for diagnostics with an injective escape so that
@@ -1304,6 +1327,37 @@ idle_timeout_ms = 300000
         );
         assert!(!debug.contains("0123456789abcdef"), "{debug}");
         assert!(debug.contains("redacted"), "{debug}");
+    }
+
+    #[test]
+    fn from_path_accepts_file_at_cap_and_rejects_above_it() {
+        fn padded_to(target_len: usize) -> String {
+            let base = config_toml(&private_key());
+            let pad_len = target_len - base.len() - 2;
+            format!("{base}\n#{}", "x".repeat(pad_len))
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("beam.toml");
+
+        let at_cap = padded_to(MAX_CONFIG_BYTES as usize);
+        assert_eq!(at_cap.len(), MAX_CONFIG_BYTES as usize);
+        std::fs::write(&path, &at_cap).unwrap();
+        assert_eq!(Config::from_path(&path).unwrap(), valid_config());
+
+        let over_cap = padded_to(MAX_CONFIG_BYTES as usize + 1);
+        std::fs::write(&path, &over_cap).unwrap();
+        let error = Config::from_path(&path).unwrap_err();
+        match &error {
+            ConfigError::Read { source, .. } => {
+                assert_eq!(source.kind(), std::io::ErrorKind::InvalidData);
+            }
+            other => panic!("oversized config must fail as Read, got {other:?}"),
+        }
+        assert!(
+            !error.to_string().contains("xxxx"),
+            "oversized-config error must not contain file content: {error}"
+        );
     }
 
     #[cfg(unix)]
