@@ -561,21 +561,22 @@ mod tests {
             let (engine, peer) = test_engine();
             peers.push(peer);
             let handle = register(engine);
-            assert!(handle > 0, "register below the cap must succeed");
             handles.push(handle);
         }
         let live_at_cap = registry().len();
         let (extra, _extra_peer) = test_engine();
         let extra_handle = register(extra);
 
-        // Clean up before asserting so a failure cannot leak engines into
-        // the rest of the test process.
+        // Clean up before asserting (no panicking calls in this loop) so a
+        // failure cannot leak engines into the rest of the test process.
         for handle in &handles {
-            let engine = take(*handle).expect("registered handle");
-            engine.stop();
+            if let Some(engine) = take(*handle) {
+                engine.stop();
+            }
         }
         drop(peers);
 
+        assert!(handles.iter().all(|handle| *handle > 0));
         assert_eq!(handles.len(), MAX_LIVE_ENGINES);
         assert_eq!(live_at_cap, MAX_LIVE_ENGINES);
         assert_eq!(extra_handle, 0);
