@@ -260,20 +260,23 @@ pub enum ConfigError {
     Invalid(String),
 }
 
-/// Builds a `Toml` error carrying position only. The parser's `Display`
-/// quotes the offending source line and its `Debug` embeds the whole input,
-/// which can carry credentials (`user_id`, `public_key`); both are printed
-/// to stderr on the foreground/`--check` paths, so neither may propagate.
+/// Builds a `Toml` error carrying the parser message and position only.
+/// The parser's `Display` quotes the offending source line and its `Debug`
+/// embeds the whole input, which can carry credentials (`user_id`,
+/// `public_key`); both are printed to stderr on the foreground/`--check`
+/// paths, so neither may propagate. The message itself names fields and
+/// expectations (e.g. an unknown field), never source values.
 fn toml_parse_error(err: toml::de::Error, input: &str) -> ConfigError {
+    let message = err.message();
     let location = err
         .span()
         .and_then(|span| {
             let before = input.get(..span.start)?;
             let line = before.matches('\n').count() + 1;
             let column = before.chars().rev().take_while(|c| *c != '\n').count() + 1;
-            Some(format!("at line {line}, column {column}"))
+            Some(format!("{message} at line {line}, column {column}"))
         })
-        .unwrap_or_else(|| "at unknown position".to_string());
+        .unwrap_or_else(|| format!("{message} at unknown position"));
     ConfigError::Toml(location)
 }
 
