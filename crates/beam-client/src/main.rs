@@ -7,6 +7,7 @@
 //! `BeamClient` service (`--service`) or a foreground console, and imports a
 //! `vless://` link from stdin so the link never appears in a process listing.
 
+mod bounded_read;
 mod config;
 #[cfg(target_os = "linux")]
 mod health;

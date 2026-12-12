@@ -24,6 +24,9 @@ pub const DEFAULT_ROUTES_STATE_PATH: &str = "/run/beam-client/routes.state";
 const MAX_DYNAMIC_BYPASS_IPS: usize = 256;
 const DYNAMIC_BYPASS_TTL: Duration = Duration::from_secs(3600);
 const MAX_PERSISTED_ROUTES: usize = 1024;
+/// Maximum `routes.state` size read during cleanup: 256 KiB, matching the
+/// capped-read precedent in `main.rs`. Real state files are far below it.
+const MAX_ROUTES_STATE_BYTES: u64 = 256 * 1024;
 const IP_CHILD_DEADLINE: Duration = Duration::from_millis(500);
 const IP_CHILD_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const MAX_IP_OUTPUT_BYTES: u64 = 64 * 1024;
@@ -1201,7 +1204,11 @@ pub fn write_routes_state_atomic(path: &Path, routes: &[PersistedRoute]) {
 /// and keeps a bounded state file for routes that still need removal. Used by
 /// `beam-client --cleanup-routes` in `ExecStopPost` after a `SIGKILL`/OOM crash.
 pub fn cleanup_persisted_routes(path: &Path) -> io::Result<usize> {
-    let content = match std::fs::read_to_string(path) {
+    let content = match crate::bounded_read::read_bounded_text(
+        path,
+        MAX_ROUTES_STATE_BYTES,
+        "routes state file is larger than the 256 KiB bound",
+    ) {
         Ok(text) => text,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
         Err(err) => return Err(err),
@@ -3148,6 +3155,22 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
         ));
         let _ = std::fs::remove_file(&path);
         assert_eq!(cleanup_persisted_routes(&path).expect("noop"), 0);
+    }
+
+    #[test]
+    fn cleanup_persisted_routes_oversized_file_is_rejected_and_kept() {
+        let dir = test_dir("cap-cleanup");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("routes.state");
+        std::fs::write(&path, "x".repeat(MAX_ROUTES_STATE_BYTES as usize + 1))
+            .expect("write oversized state");
+        let error = cleanup_persisted_routes(&path).expect_err("oversized state must fail");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            path.exists(),
+            "oversized state file must be kept for inspection"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

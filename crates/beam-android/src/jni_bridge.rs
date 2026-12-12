@@ -1,4 +1,4 @@
-//! The five JNI entrypoints of `com.beam.android.vpn.BeamNativeBridge`.
+//! The eight JNI entrypoints of `com.beam.android.vpn.BeamNativeBridge`.
 //!
 //! Every exported function is a thin, panic-guarded wrapper: it converts JNI
 //! arguments, calls safe crate code, and maps failures to a Java
@@ -25,6 +25,9 @@ use crate::engine::{AndroidEngine, AndroidEngineStart, STATE_DISCONNECTED, State
 static ENGINES: Mutex<BTreeMap<i64, Arc<AndroidEngine>>> = Mutex::new(BTreeMap::new());
 /// Next positive handle. `0` is reserved for "start failed".
 static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
+/// Maximum live engines. Legitimate live count reaches 9 (8 pending releases
+/// plus 1 active), so 16 leaves bounded headroom above that maximum.
+const MAX_LIVE_ENGINES: usize = 16;
 
 /// Label of the descriptor that `VpnService.Builder` already attached. The
 /// kernel name is fixed before `detachFd()`, so it cannot be set here.
@@ -42,15 +45,25 @@ fn registry() -> std::sync::MutexGuard<'static, BTreeMap<i64, Arc<AndroidEngine>
 }
 
 /// Registers a started engine and returns its positive handle, or `0` when the
-/// handle space is exhausted (the engine is dropped, which closes its TUN fd).
+/// handle space is exhausted or the registry is at `MAX_LIVE_ENGINES` (the
+/// rejected engine is dropped, which closes its TUN fd).
 pub(crate) fn register(engine: AndroidEngine) -> i64 {
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
     if handle <= 0 {
         drop(engine);
         return 0;
     }
-    registry().insert(handle, Arc::new(engine));
-    handle
+    {
+        let mut engines = registry();
+        if engines.len() < MAX_LIVE_ENGINES {
+            engines.insert(handle, Arc::new(engine));
+            return handle;
+        }
+    }
+    // The registry lock is released here: `Drop` calls `stop()`, which must
+    // never run under the lock.
+    drop(engine);
+    0
 }
 
 /// Removes an engine handle so its caller can stop it outside the lock.
@@ -221,7 +234,7 @@ fn start_engine(
 
     let handle = register(engine);
     if handle <= 0 {
-        return Err("engine handle space exhausted".to_owned());
+        return Err("engine registry full or handle space exhausted".to_owned());
     }
     tracing::info!(handle, "android engine started");
     Ok(handle)
@@ -238,6 +251,8 @@ fn start_engine(
 /// arguments that match `BeamNativeBridge.nativeStart`. `tunFd` came from
 /// `ParcelFileDescriptor.detachFd()`, so this function becomes its only owner
 /// and closes it on every error path.
+// SAFETY: The JVM passes a valid `JNIEnv`/class and valid refs for the args;
+// after `detachFd()`, `tunFd` is solely owned by this call on every path.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_beam_android_vpn_BeamNativeBridge_nativeStart<'local>(
     mut env: JNIEnv<'local>,
@@ -270,6 +285,8 @@ pub extern "system" fn Java_com_beam_android_vpn_BeamNativeBridge_nativeStart<'l
 /// # Safety
 ///
 /// The JVM calls this with a valid `JNIEnv`. `handle` need not be known.
+// SAFETY: The JVM passes a valid `JNIEnv`; `handle` may be unknown or stale
+// and is used only for a registry lookup.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_beam_android_vpn_BeamNativeBridge_nativeStop<'local>(
     mut env: JNIEnv<'local>,
@@ -317,6 +334,8 @@ pub extern "system" fn Java_com_beam_android_vpn_BeamNativeBridge_nativeSetInter
 /// # Safety
 ///
 /// The JVM calls this with a valid `JNIEnv`. `handle` need not be known.
+// SAFETY: The JVM passes a valid `JNIEnv`; `handle` may be unknown or stale
+// and is used only for a registry lookup.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_beam_android_vpn_BeamNativeBridge_nativeNotifyNetworkChange<
     'local,
@@ -342,6 +361,8 @@ pub extern "system" fn Java_com_beam_android_vpn_BeamNativeBridge_nativeNotifyNe
 ///
 /// The JVM calls this with a valid `JNIEnv`. `handle` need not be known and
 /// `server_ip` may be `null`.
+// SAFETY: The JVM passes a valid `JNIEnv` and valid refs; `handle` may be
+// unknown or stale (registry lookup only), and `server_ip` may be null.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_beam_android_vpn_BeamNativeBridge_nativeNotifyNetworkChangeWithServerIp<
     'local,
@@ -379,6 +400,8 @@ pub extern "system" fn Java_com_beam_android_vpn_BeamNativeBridge_nativeNotifyNe
 /// # Safety
 ///
 /// The JVM calls this with a valid `JNIEnv`. `handle` need not be known.
+// SAFETY: The JVM passes a valid `JNIEnv`; `handle` may be unknown or stale
+// and is used only for a registry lookup.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_beam_android_vpn_BeamNativeBridge_nativeRefreshState<'local>(
     _env: JNIEnv<'local>,
@@ -398,6 +421,8 @@ pub extern "system" fn Java_com_beam_android_vpn_BeamNativeBridge_nativeRefreshS
 ///
 /// The JVM calls this with a valid `JNIEnv`. The returned string is a new local
 /// reference and can be `null` when string allocation fails.
+// SAFETY: The JVM passes a valid `JNIEnv`; the returned `jstring` is a new
+// local reference or null.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_beam_android_vpn_BeamNativeBridge_nativePollTelemetry<'local>(
     env: JNIEnv<'local>,
@@ -430,6 +455,8 @@ pub extern "system" fn Java_com_beam_android_vpn_BeamNativeBridge_nativePollTele
 ///
 /// The JVM calls this with a valid `JNIEnv`. The returned string is a new local
 /// reference and can be `null` when string allocation fails.
+// SAFETY: The JVM passes a valid `JNIEnv` and a valid `uri` ref; the returned
+// `jstring` is a new local reference or null.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_beam_android_vpn_BeamNativeBridge_nativeParseVlessLink<'local>(
     mut env: JNIEnv<'local>,
@@ -500,8 +527,14 @@ mod tests {
         assert!(message.contains("negative"), "{message}");
     }
 
+    /// Serializes tests that share the global `ENGINES` registry.
+    static REGISTRY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn handles_are_positive_and_unique() {
+        let _guard = REGISTRY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (first, _first_peer) = test_engine();
         let (second, _second_peer) = test_engine();
         let first_handle = register(first);
@@ -515,6 +548,38 @@ mod tests {
         }
         assert!(take(first_handle).is_none());
         assert!(take(second_handle).is_none());
+    }
+
+    #[test]
+    fn register_refuses_engines_beyond_the_live_cap() {
+        let _guard = REGISTRY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let mut peers = Vec::new();
+        let mut handles = Vec::new();
+        for _ in 0..MAX_LIVE_ENGINES {
+            let (engine, peer) = test_engine();
+            peers.push(peer);
+            let handle = register(engine);
+            handles.push(handle);
+        }
+        let live_at_cap = registry().len();
+        let (extra, _extra_peer) = test_engine();
+        let extra_handle = register(extra);
+
+        // Clean up before asserting (no panicking calls in this loop) so a
+        // failure cannot leak engines into the rest of the test process.
+        for handle in &handles {
+            if let Some(engine) = take(*handle) {
+                engine.stop();
+            }
+        }
+        drop(peers);
+
+        assert!(handles.iter().all(|handle| *handle > 0));
+        assert_eq!(handles.len(), MAX_LIVE_ENGINES);
+        assert_eq!(live_at_cap, MAX_LIVE_ENGINES);
+        assert_eq!(extra_handle, 0);
     }
 
     #[test]

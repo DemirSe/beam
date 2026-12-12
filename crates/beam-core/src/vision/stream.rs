@@ -15,6 +15,7 @@ use std::task::{Context, Poll};
 
 use rand::Rng;
 use rand::rngs::SmallRng;
+use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::watch;
 
@@ -547,7 +548,9 @@ where
                 Ok(Some((block, used))) => {
                     let command = block.command;
                     let uuid = block.uuid;
-                    if this.first_read_block && uuid != Some(this.user_id) {
+                    if this.first_read_block
+                        && !uuid.is_some_and(|u| bool::from(u.ct_eq(&this.user_id)))
+                    {
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "Vision first block does not carry the request UUID",

@@ -50,6 +50,7 @@ verify: check
 
 fmt:
 	cargo fmt --all --check
+	rustfmt --edition 2024 --check crates/build_shared.rs
 
 clippy:
 	cargo clippy --workspace --all-targets -- -D warnings

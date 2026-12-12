@@ -16,6 +16,10 @@ use std::net::IpAddr;
 /// file cannot turn cleanup into an unbounded run.
 pub const MAX_PERSISTED_ROUTES: usize = 1024;
 
+/// Maximum `routes.state` size read during cleanup: 256 KiB, matching the
+/// capped-read precedent in `main.rs`. Real state files are far below it.
+pub const MAX_ROUTES_STATE_BYTES: u64 = 256 * 1024;
+
 /// One route persisted to `routes.state` for crash-recovery cleanup.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PersistedWinRoute {
@@ -138,6 +142,10 @@ mod imp {
         MAX_PERSISTED_ROUTES, PersistedWinRoute, format_routes_state, parse_routes_state,
         split_cidr,
     };
+
+    use crate::bounded_read::read_bounded_text;
+
+    use super::MAX_ROUTES_STATE_BYTES;
 
     /// IPv4 and IPv6 address assigned to the tunnel interface
     /// (`fd00:be:a::1/126`, inside [`beam_tun::TUN_V6_NET`]).
@@ -964,7 +972,11 @@ mod imp {
     /// to `path` so a later `--cleanup-routes` run does not lose track of them,
     /// and the first error is returned. A missing file is not an error.
     pub fn cleanup_persisted_routes(path: &Path) -> io::Result<usize> {
-        let content = match std::fs::read_to_string(path) {
+        let content = match read_bounded_text(
+            path,
+            MAX_ROUTES_STATE_BYTES,
+            "routes state file is larger than the 256 KiB bound",
+        ) {
             Ok(text) => text,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
             Err(err) => return Err(err),
