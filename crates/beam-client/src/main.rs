@@ -353,7 +353,13 @@ fn init_file_logging() {
         .create(true)
         .append(true)
         .open(&log_path);
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let mut filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    // Floor this crate at warn in the service log: config-load warnings are
+    // security-relevant (sample credentials) and SCM has no console for the
+    // eprintln! copies, so RUST_LOG=error must not filter them out.
+    if let Ok(directive) = "beam_client=warn".parse() {
+        filter = filter.add_directive(directive);
+    }
     match opened {
         Ok(file) => {
             tracing_subscriber::fmt()
