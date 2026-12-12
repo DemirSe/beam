@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-/// Repository paths that affect the compiled `beam` binary.
+/// Repository paths that affect the compiled binaries.
 ///
 /// Both Cargo's `rerun-if-changed` directives and the dirty-tree check use this
 /// exact list so out-of-scope edits (such as documentation or lab scripts)
