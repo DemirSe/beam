@@ -527,8 +527,14 @@ mod tests {
         assert!(message.contains("negative"), "{message}");
     }
 
+    /// Serializes tests that share the global `ENGINES` registry.
+    static REGISTRY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn handles_are_positive_and_unique() {
+        let _guard = REGISTRY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (first, _first_peer) = test_engine();
         let (second, _second_peer) = test_engine();
         let first_handle = register(first);
@@ -546,31 +552,33 @@ mod tests {
 
     #[test]
     fn register_refuses_engines_beyond_the_live_cap() {
+        let _guard = REGISTRY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let mut peers = Vec::new();
         let mut handles = Vec::new();
-        // Bounded retries: the parallel handle test may briefly hold slots in
-        // the same global registry, so a rejection below the cap is retried.
-        for _ in 0..MAX_LIVE_ENGINES + 4 {
-            if handles.len() == MAX_LIVE_ENGINES {
-                break;
-            }
+        for _ in 0..MAX_LIVE_ENGINES {
             let (engine, peer) = test_engine();
             peers.push(peer);
             let handle = register(engine);
-            if handle > 0 {
-                handles.push(handle);
-            }
+            assert!(handle > 0, "register below the cap must succeed");
+            handles.push(handle);
         }
-        assert_eq!(handles.len(), MAX_LIVE_ENGINES);
-        assert_eq!(registry().len(), MAX_LIVE_ENGINES);
-
+        let live_at_cap = registry().len();
         let (extra, _extra_peer) = test_engine();
-        assert_eq!(register(extra), 0);
+        let extra_handle = register(extra);
 
-        for handle in handles {
-            let engine = take(handle).expect("registered handle");
+        // Clean up before asserting so a failure cannot leak engines into
+        // the rest of the test process.
+        for handle in &handles {
+            let engine = take(*handle).expect("registered handle");
             engine.stop();
         }
+        drop(peers);
+
+        assert_eq!(handles.len(), MAX_LIVE_ENGINES);
+        assert_eq!(live_at_cap, MAX_LIVE_ENGINES);
+        assert_eq!(extra_handle, 0);
     }
 
     #[test]
