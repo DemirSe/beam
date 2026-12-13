@@ -3,6 +3,7 @@ use super::{
     SEND_QUEUE_CAPACITY, handle_mux_stream,
 };
 use crate::address::{Address, NetLocation};
+use crate::tls::test_support::PendingWriter;
 use crate::xudp::frame::{
     FrameOption, FrameSpec, GLOBAL_ID_LEN, MAX_PAYLOAD_LEN, SessionStatus, TargetNetwork,
     XudpError, encode_frame, parse_frame,
@@ -190,14 +191,15 @@ async fn stale_send_failure_does_not_close_the_replacement() {
 #[test]
 fn send_error_classification_matches_the_legacy_policy() {
     // A signal interruption, a full buffer, and the bounded send deadline
-    // affect one datagram. They must never close the session.
+    // affect one datagram. They must never close the session. The classifier
+    // is shared with the session reply loop, so this pins that one copy.
     for kind in [
         std::io::ErrorKind::Interrupted,
         std::io::ErrorKind::WouldBlock,
         std::io::ErrorKind::TimedOut,
     ] {
         assert!(
-            super::is_transient_send_error(&std::io::Error::from(kind)),
+            crate::xudp::session::is_transient_reply_recv_error(&std::io::Error::from(kind)),
             "{kind:?} must be transient"
         );
     }
@@ -206,7 +208,7 @@ fn send_error_classification_matches_the_legacy_policy() {
         std::io::ErrorKind::PermissionDenied,
     ] {
         assert!(
-            !super::is_transient_send_error(&std::io::Error::from(kind)),
+            !crate::xudp::session::is_transient_reply_recv_error(&std::io::Error::from(kind)),
             "{kind:?} must be fatal"
         );
     }
@@ -601,14 +603,41 @@ async fn end_enqueue_is_bounded_when_the_queue_is_full() {
 
     let started = Instant::now();
     state
-        .send_end(7, true)
-        .await
+        .enqueue_end(7, true)
         .expect("a full queue must drop End without failing the mux");
     assert!(
         started.elapsed() < Duration::from_secs(1),
         "End waited for the full io_timeout"
     );
     assert_eq!(limiter.metrics().snapshot().xudp_end_dropped, 1);
+}
+
+#[tokio::test]
+async fn write_frame_times_out_on_a_slow_reader() {
+    let mut writer = PendingWriter;
+    let error = super::write_frame(&mut writer, b"frame", Duration::from_millis(10))
+        .await
+        .expect_err("a stalled writer must hit the write timeout");
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+}
+
+#[tokio::test]
+async fn write_loop_times_out_on_a_slow_reader_and_marks_the_writer_failed() {
+    let (outbound, inbound) = mpsc::channel(1);
+    outbound
+        .send(QueuedFrame::new(vec![1, 2, 3], None, None))
+        .await
+        .expect("queue one frame");
+    let (failed_tx, failed_rx) = tokio::sync::watch::channel(false);
+
+    let error = super::write_loop(PendingWriter, inbound, Duration::from_millis(10), failed_tx)
+        .await
+        .expect_err("a stalled writer must hit the write timeout");
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    assert!(
+        *failed_rx.borrow(),
+        "the read loop must learn that the writer failed"
+    );
 }
 
 #[tokio::test]
@@ -2812,6 +2841,109 @@ async fn rejected_replacement_new_does_not_supersede_a_pending_new() {
     let end = read_frame(&mut client, &mut buffer)
         .await
         .expect("End must be acknowledged");
+    assert_eq!(end.status, SessionStatus::End);
+    assert!(!end.option.has_error(), "the session ended cleanly");
+    finish(client, task).await;
+}
+
+#[tokio::test]
+async fn port_zero_replacement_new_does_not_supersede_a_pending_new() {
+    let echo = spawn_ipv4_echo().await;
+    let slow = NetLocation {
+        address: Address::Domain("slow-ok.test".to_owned()),
+        port: echo.address.port(),
+    };
+    let zero_port = NetLocation {
+        address: Address::Ipv4(Ipv4Addr::LOCALHOST),
+        port: 0,
+    };
+    let (mut client, task) = start_mux(test_config());
+    let mut buffer = Vec::new();
+
+    write_frame(&mut client, new_spec(1, &slow, b"owner", None)).await;
+    // Port 0 is never an acceptable XUDP destination, so this New must not
+    // supersede the pending owner (same rule as the TCP-network variant).
+    write_frame(&mut client, new_spec(1, &zero_port, b"reject", None)).await;
+    write_frame(&mut client, keep_spec(1, None, b"after")).await;
+
+    let mut echoes = Vec::new();
+    for _ in 0..2 {
+        let frame = read_frame(&mut client, &mut buffer)
+            .await
+            .expect("owner and suffix replies");
+        assert_eq!(frame.session_id, 1);
+        assert_eq!(
+            frame.status,
+            SessionStatus::Keep,
+            "a port-0 replacement must not end the live owner"
+        );
+        echoes.push(frame.payload);
+    }
+    assert_eq!(
+        echoes,
+        vec![b"owner".to_vec(), b"after".to_vec()],
+        "the accepted UDP New and its queued suffix must run"
+    );
+
+    write_frame(&mut client, FrameSpec::new(1, SessionStatus::End)).await;
+    let end = read_frame(&mut client, &mut buffer)
+        .await
+        .expect("End must be acknowledged");
+    assert_eq!(end.status, SessionStatus::End);
+    assert!(!end.option.has_error(), "the session ended cleanly");
+    finish(client, task).await;
+}
+
+#[tokio::test]
+async fn port_zero_new_with_same_global_id_does_not_cancel_a_pending_new() {
+    let echo = spawn_ipv4_echo().await;
+    let slow = NetLocation {
+        address: Address::Domain("slow-ok.test".to_owned()),
+        port: echo.address.port(),
+    };
+    let zero_port = NetLocation {
+        address: Address::Ipv4(Ipv4Addr::LOCALHOST),
+        port: 0,
+    };
+    let global_id = [21_u8; GLOBAL_ID_LEN];
+    let (mut client, task) = start_mux(test_config());
+    let mut buffer = Vec::new();
+
+    write_frame(&mut client, new_spec(1, &slow, b"owner", Some(global_id))).await;
+    // Same GlobalID, but port 0 can never be accepted, so it must not cancel
+    // the pending owner lookup.
+    write_frame(
+        &mut client,
+        new_spec(2, &zero_port, b"reject", Some(global_id)),
+    )
+    .await;
+    write_frame(&mut client, keep_spec(1, None, b"after")).await;
+
+    // The port-0 New for id 2 is rejected at once, so its error End can
+    // arrive before the pending owner's echoes. Collect by session id.
+    let mut echoes = Vec::new();
+    for _ in 0..6 {
+        if echoes.len() == 2 {
+            break;
+        }
+        let frame = read_frame(&mut client, &mut buffer)
+            .await
+            .expect("owner and suffix replies");
+        if frame.session_id == 1 && frame.status == SessionStatus::Keep {
+            echoes.push(frame.payload);
+        }
+    }
+    assert_eq!(
+        echoes,
+        vec![b"owner".to_vec(), b"after".to_vec()],
+        "the accepted UDP New and its queued suffix must run"
+    );
+
+    write_frame(&mut client, FrameSpec::new(1, SessionStatus::End)).await;
+    let end = read_frame(&mut client, &mut buffer)
+        .await
+        .expect("End must be acknowledged");
+    assert_eq!(end.session_id, 1);
     assert_eq!(end.status, SessionStatus::End);
     assert!(!end.option.has_error(), "the session ended cleanly");
     finish(client, task).await;

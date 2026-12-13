@@ -115,8 +115,16 @@ fn cleanup_routes_file(path: &Path) -> std::io::Result<usize> {
 }
 
 fn parse_args() -> Result<CliArgs, String> {
-    let mut args = std::env::args().skip(1);
-    let mut config_path = default_config_path();
+    parse_args_from(std::env::args_os().skip(1), &default_config_path())
+}
+
+fn parse_args_from(
+    args: impl Iterator<Item = std::ffi::OsString>,
+    default_path: &Path,
+) -> Result<CliArgs, String> {
+    let mut args = args;
+    let mut config_path = default_path.to_path_buf();
+    let mut config_explicit = false;
     let mut check_only = false;
     let mut cleanup_routes = false;
     let mut show_version = false;
@@ -125,13 +133,22 @@ fn parse_args() -> Result<CliArgs, String> {
     #[cfg(windows)]
     let mut import_link = false;
 
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
+    while let Some(raw) = args.next() {
+        // `args_os` never panics on non-UTF-8 argv; surface it as the usual
+        // exit-2 usage error instead.
+        let arg = raw
+            .to_str()
+            .ok_or_else(|| format!("invalid non-UTF-8 argument: {}", raw.to_string_lossy()))?;
+        match arg {
             "-c" | "--config" => {
                 let value = args
                     .next()
                     .ok_or_else(|| format!("missing path argument after {arg}"))?;
+                let value = value.to_str().ok_or_else(|| {
+                    format!("invalid non-UTF-8 argument: {}", value.to_string_lossy())
+                })?;
                 config_path = PathBuf::from(value);
+                config_explicit = true;
             }
             "--check" => check_only = true,
             "--cleanup-routes" => cleanup_routes = true,
@@ -146,6 +163,28 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             other => return Err(format!("unknown argument: {other}")),
         }
+    }
+    // Cleanup always targets the fixed default `routes.state` and never
+    // loads the config, so combining it with `--check`, `--version`, a
+    // custom `-c`, `--service`, or `--import-link` would silently
+    // precedence-skip the cleanup (dispatch checks those first) or delete
+    // live routes instead of validating.
+    if cleanup_routes && check_only {
+        return Err("--cleanup-routes cannot be combined with --check".into());
+    }
+    if cleanup_routes && show_version {
+        return Err("--cleanup-routes cannot be combined with --version".into());
+    }
+    if cleanup_routes && config_explicit && config_path != default_path {
+        return Err("--cleanup-routes cannot be combined with a non-default -c".into());
+    }
+    #[cfg(windows)]
+    if cleanup_routes && service {
+        return Err("--cleanup-routes cannot be combined with --service".into());
+    }
+    #[cfg(windows)]
+    if cleanup_routes && import_link {
+        return Err("--cleanup-routes cannot be combined with --import-link".into());
     }
 
     Ok(CliArgs {
@@ -299,7 +338,12 @@ fn run_foreground(_cli: &CliArgs, validated: ValidatedConfig) -> ExitCode {
         }
     };
 
-    match runtime.block_on(run_client(validated)) {
+    let result = runtime.block_on(run_client(validated));
+    // Dropping the runtime waits unbounded for blocking tasks (route
+    // reconciles); bound it so shutdown stays inside the systemd stop window
+    // even when a reconcile is stuck in `ip` calls.
+    runtime.shutdown_timeout(Duration::from_secs(5));
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             error!(error = %err, "beam-client exited with error");
@@ -489,10 +533,12 @@ async fn run_client(mut cfg: ValidatedConfig) -> Result<(), Box<dyn std::error::
         dns_cfg.on_bypass_ips = Some(Arc::new(move |ips: Vec<IpAddr>| {
             let routes_bg = Arc::clone(&routes_cb);
             tokio::task::spawn_blocking(move || {
-                if let Ok(mut guard) = routes_bg.lock() {
-                    for ip in ips {
-                        guard.install_dynamic_bypass_ip(ip);
-                    }
+                let mut guard = routes_bg.lock().unwrap_or_else(|poisoned| {
+                    warn!("recovering poisoned routes lock; route state may be half-migrated");
+                    poisoned.into_inner()
+                });
+                for ip in ips {
+                    guard.install_dynamic_bypass_ip(ip);
                 }
             })
         }));
@@ -550,4 +596,57 @@ async fn run_client(mut cfg: ValidatedConfig) -> Result<(), Box<dyn std::error::
     }
     res?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    fn parse(args: &[&str]) -> Result<CliArgs, String> {
+        parse_args_from(
+            args.iter().map(OsString::from),
+            &PathBuf::from("/etc/beam/client.toml"),
+        )
+    }
+
+    #[test]
+    fn cleanup_routes_rejects_check_and_custom_config() {
+        assert!(parse(&["--cleanup-routes"]).is_ok());
+        assert!(parse(&["--cleanup-routes", "--check"]).is_err());
+        assert!(parse(&["--check", "--cleanup-routes"]).is_err());
+        assert!(parse(&["--cleanup-routes", "-c", "/tmp/test.toml"]).is_err());
+        assert!(parse(&["-c", "/tmp/test.toml", "--cleanup-routes"]).is_err());
+        assert!(parse(&["--cleanup-routes", "-c", "/etc/beam/client.toml"]).is_ok());
+        assert!(parse(&["--cleanup-routes", "--version"]).is_err());
+        assert!(parse(&["--version", "--cleanup-routes"]).is_err());
+        assert!(parse(&["--cleanup-routes", "-V"]).is_err());
+        assert!(parse(&["-V", "--cleanup-routes"]).is_err());
+        assert!(parse(&["--version"]).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cleanup_routes_rejects_service_and_import_link() {
+        assert!(parse(&["--service"]).is_ok());
+        assert!(parse(&["--import-link"]).is_ok());
+        assert!(parse(&["--cleanup-routes", "--service"]).is_err());
+        assert!(parse(&["--service", "--cleanup-routes"]).is_err());
+        assert!(parse(&["--cleanup-routes", "--import-link"]).is_err());
+        assert!(parse(&["--import-link", "--cleanup-routes"]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_argument_is_an_error_not_a_panic() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let bad = OsString::from_vec(vec![0xff]);
+        assert!(
+            parse_args_from(
+                std::iter::once(bad),
+                &PathBuf::from("/etc/beam/client.toml"),
+            )
+            .is_err()
+        );
+    }
 }

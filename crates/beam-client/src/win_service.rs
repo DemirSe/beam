@@ -663,9 +663,11 @@ async fn start_tunnel(
         dns.on_bypass_ips = Some(Arc::new(move |ips: Vec<IpAddr>| {
             let routes_background = Arc::clone(&routes_callback);
             tokio::task::spawn_blocking(move || {
-                if let Ok(mut slot) = routes_background.lock()
-                    && let Some(guard) = slot.as_mut()
-                {
+                let mut slot = routes_background.lock().unwrap_or_else(|poisoned| {
+                    warn!("recovering poisoned routes lock; route state may be half-migrated");
+                    poisoned.into_inner()
+                });
+                if let Some(guard) = slot.as_mut() {
                     for ip in ips {
                         guard.install_dynamic_bypass_ip(ip);
                     }
@@ -735,8 +737,14 @@ async fn start_tunnel(
 async fn stop_tunnel(mut tunnel: Running, engine_exited: bool, monitor_exited: bool) {
     let ifname = tunnel.ifname;
     let _ = tunnel.shutdown.send(true);
+    // One shared deadline for all three stages: each stage keeps the 15 s
+    // per-stage cap, but the stages together never exceed the 40 s
+    // supervisor bound even when every stage hangs.
+    let deadline = tokio::time::Instant::now() + AGENT_STOP_TIMEOUT;
     if !engine_exited {
-        match tokio::time::timeout(TUNNEL_STOP_TIMEOUT, &mut tunnel.engine).await {
+        let stage_deadline =
+            std::cmp::min(deadline, tokio::time::Instant::now() + TUNNEL_STOP_TIMEOUT);
+        match tokio::time::timeout_at(stage_deadline, &mut tunnel.engine).await {
             Ok(Ok(Ok(()))) => info!(%ifname, "tunnel engine stopped"),
             Ok(Ok(Err(message))) => warn!(%message, %ifname, "tunnel engine failed"),
             Ok(Err(err)) => warn!(error = %err, %ifname, "tunnel engine task failed"),
@@ -747,7 +755,9 @@ async fn stop_tunnel(mut tunnel: Running, engine_exited: bool, monitor_exited: b
         }
     }
     if !monitor_exited {
-        match tokio::time::timeout(TUNNEL_STOP_TIMEOUT, &mut tunnel.monitor).await {
+        let stage_deadline =
+            std::cmp::min(deadline, tokio::time::Instant::now() + TUNNEL_STOP_TIMEOUT);
+        match tokio::time::timeout_at(stage_deadline, &mut tunnel.monitor).await {
             Ok(Ok(())) => info!(%ifname, "network monitor stopped"),
             Ok(Err(err)) => warn!(error = %err, %ifname, "network monitor task failed"),
             Err(_) => {
@@ -760,11 +770,15 @@ async fn stop_tunnel(mut tunnel: Running, engine_exited: bool, monitor_exited: b
     let teardown = tokio::task::spawn_blocking(move || {
         let guard = routes
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(|poisoned| {
+                warn!("recovering poisoned routes lock; route state may be half-migrated");
+                poisoned.into_inner()
+            })
             .take();
         drop(guard);
     });
-    match tokio::time::timeout(TUNNEL_STOP_TIMEOUT, teardown).await {
+    let stage_deadline = std::cmp::min(deadline, tokio::time::Instant::now() + TUNNEL_STOP_TIMEOUT);
+    match tokio::time::timeout_at(stage_deadline, teardown).await {
         Ok(Ok(())) => {}
         Ok(Err(err)) => warn!(error = %err, %ifname, "route guard teardown task failed"),
         Err(_) => warn!(%ifname, "route guard teardown did not finish in time"),

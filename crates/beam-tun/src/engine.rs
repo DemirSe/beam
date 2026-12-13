@@ -28,7 +28,7 @@ use crate::packet::{
 use crate::ratelimit::RateLimiter;
 use crate::reassembly::{Reassembled, Reassembler};
 use crate::router::{RouteDecision, RoutePolicy, TUN_V6_ADDR};
-use crate::stack::{AcceptedTcpStream, NetStack, TrySendChunkError, TunTcpReader};
+use crate::stack::{AcceptedTcpStream, NetStack, TrySendChunkError, TunTcpReader, TunTcpWriter};
 use crate::stats::{DnsCounters, DnsSnapshot, DropCounters, DropSnapshot};
 use crate::udp::{UdpBridgeConfig, UdpNatBridge};
 
@@ -612,16 +612,6 @@ impl TunnelActivity {
     /// TCP dials that needed a fresh handshake since process start.
     pub fn pool_misses(&self) -> u64 {
         self.pool_misses.load(Ordering::Relaxed)
-    }
-
-    /// Same value as [`Self::pool_hits`].
-    pub fn pool_hit_count(&self) -> u64 {
-        self.pool_hits()
-    }
-
-    /// Same value as [`Self::pool_misses`].
-    pub fn pool_miss_count(&self) -> u64 {
-        self.pool_misses()
     }
 
     /// Records one TCP dial served from the REALITY pool.
@@ -1208,6 +1198,8 @@ where
                                         let src = SocketAddr::new(ip.src_ip, udp.src_port);
                                         let dst = SocketAddr::new(ip.dst_ip, udp.dst_port);
                                         udp_bridge.handle_datagram(src, dst, udp.payload);
+                                    } else {
+                                        drops.ip_parse.incr();
                                     }
                                 }
                                 RouteDecision::InterceptDns => {
@@ -1219,6 +1211,8 @@ where
                                         } else {
                                             udp_bridge.handle_datagram(src, dst, udp.payload);
                                         }
+                                    } else {
+                                        drops.ip_parse.incr();
                                     }
                                 }
                                 RouteDecision::RejectTcpRst => match tun_tx.try_reserve() {
@@ -1847,6 +1841,113 @@ async fn relay_c2s<W: AsyncWriteExt + Unpin>(
     }
 }
 
+/// Drains upstream bytes into the TUN socket until EOF or a failure.
+/// A clean upstream EOF ends the write half with FIN; every failure exit
+/// (read error/timeout, send error/timeout, aborted upload direction) ends
+/// it with RST via [`TunTcpWriter::abort`], so truncation never looks like
+/// a clean EOF to the local application.
+#[allow(clippy::too_many_arguments)]
+async fn relay_s2c<R: AsyncReadExt + Unpin>(
+    mut tun_w: TunTcpWriter,
+    mut up_r: R,
+    dst: SocketAddr,
+    relay_idle: Option<Duration>,
+    relay_activity: Option<&RelayIdle>,
+    tracker: Option<Arc<TunnelActivity>>,
+    write_idle: Duration,
+    c2s_aborted: &Notify,
+) {
+    let mut failed = false;
+    let mut idle_sleep = std::pin::pin!(tokio::time::sleep_until(tokio::time::Instant::now()));
+    let mut idle_armed = false;
+    loop {
+        // Read directly into a pooled buffer's uninitialized spare
+        // capacity (`read_buf`) and move it into the stack channel so
+        // high-throughput downloads avoid both an extra memcpy and a
+        // per-read zero-fill memset.
+        let mut buf = tun_w.take_buf(S2C_READ_BUF_BYTES);
+        let read_res = tokio::select! {
+            biased;
+            () = tun_w.closed() => {
+                tun_w.return_buf(buf);
+                break;
+            }
+            // The upload direction failed for good: no reply can reach
+            // the peer any more, so stop waiting for one.
+            () = c2s_aborted.notified() => {
+                tun_w.return_buf(buf);
+                failed = true;
+                break;
+            }
+            res = relay_read_with_sleep(
+                relay_activity,
+                &mut idle_sleep,
+                &mut idle_armed,
+                up_r.read_buf(&mut buf),
+            ) => res,
+        };
+        let n = match read_res {
+            Ok(Ok(0)) => {
+                tun_w.return_buf(buf);
+                break;
+            }
+            Ok(Ok(n)) => {
+                touch_relay(relay_activity);
+                n
+            }
+            Ok(Err(err)) => {
+                tun_w.return_buf(buf);
+                warn_relay_io(dst, "read", &err);
+                failed = true;
+                break;
+            }
+            Err(_) => {
+                tun_w.return_buf(buf);
+                if let Some(budget) = relay_idle {
+                    warn_relay_timeout(dst, "read", budget);
+                }
+                failed = true;
+                break;
+            }
+        };
+        // Non-blocking fast path skips `tokio::time::timeout` timer
+        // registration whenever the bounded reply channel has room.
+        let send_res = match tun_w.try_send_chunk(buf) {
+            Ok(()) => Ok(Ok(())),
+            Err(TrySendChunkError::Closed) => Ok(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "TUN TCP socket closed",
+            ))),
+            Err(TrySendChunkError::Full(buf)) => {
+                with_relay_idle(Some(write_idle), tun_w.send_chunk(buf)).await
+            }
+        };
+        match send_res {
+            Ok(Ok(())) => {
+                if let Some(tracker) = tracker.as_ref() {
+                    tracker.record_bytes_rx(n as u64);
+                }
+                touch_relay(relay_activity);
+            }
+            Ok(Err(err)) => {
+                warn_relay_io(dst, "send_chunk", &err);
+                failed = true;
+                break;
+            }
+            Err(_) => {
+                warn_relay_timeout(dst, "send_chunk", write_idle);
+                failed = true;
+                break;
+            }
+        }
+    }
+    if failed {
+        tun_w.abort();
+    } else {
+        tun_w.shutdown();
+    }
+}
+
 /// Sends one bounded upstream half-close, even when several relay exits race.
 #[derive(Default)]
 struct UpstreamShutdown {
@@ -2203,6 +2304,10 @@ fn is_tun_dns_tcp_target(dst: SocketAddr, peer: Option<Ipv4Addr>) -> bool {
 /// Returns `true` only for TCP packets addressed to the derived DNS peer on
 /// port 53, so the local TCP stack can complete the stub's handshake.
 fn is_tun_dns_tcp_packet(ip: &IpPacketView<'_>, peer: Option<Ipv4Addr>) -> bool {
+    // No DNS peer configured: skip the TCP parse entirely (runs per packet).
+    if peer.is_none() {
+        return false;
+    }
     ip.protocol == IP_PROTO_TCP
         && parse_tcp(ip.payload).is_some_and(|tcp| {
             is_tun_dns_tcp_target(SocketAddr::new(ip.dst_ip, tcp.dst_port), peer)
@@ -2650,8 +2755,8 @@ fn spawn_tcp_relay(
                 _ => None,
             };
         let write_idle = relay_write_idle(relay_idle, client_config.idle_timeout);
-        let (tun_r, mut tun_w) = conn.stream.into_split();
-        let (mut up_r, mut up_w) = tokio::io::split(upstream);
+        let (tun_r, tun_w) = conn.stream.into_split();
+        let (up_r, mut up_w) = tokio::io::split(upstream);
 
         // Fires only on an abnormal client-to-server exit (write/flush error or
         // write timeout), so a normal client EOF still drains the download
@@ -2671,88 +2776,16 @@ fn spawn_tcp_relay(
             &mut upstream_shutdown,
         );
 
-        let s2c = async {
-            let mut idle_sleep =
-                std::pin::pin!(tokio::time::sleep_until(tokio::time::Instant::now()));
-            let mut idle_armed = false;
-            loop {
-                // Read directly into a pooled buffer's uninitialized spare
-                // capacity (`read_buf`) and move it into the stack channel so
-                // high-throughput downloads avoid both an extra memcpy and a
-                // per-read zero-fill memset.
-                let mut buf = tun_w.take_buf(S2C_READ_BUF_BYTES);
-                let read_res = tokio::select! {
-                    biased;
-                    () = tun_w.closed() => {
-                        tun_w.return_buf(buf);
-                        break;
-                    }
-                    // The upload direction failed for good: no reply can reach
-                    // the peer any more, so stop waiting for one.
-                    () = c2s_aborted.notified() => {
-                        tun_w.return_buf(buf);
-                        break;
-                    }
-                    res = relay_read_with_sleep(
-                        relay_activity.as_ref(),
-                        &mut idle_sleep,
-                        &mut idle_armed,
-                        up_r.read_buf(&mut buf),
-                    ) => res,
-                };
-                let n = match read_res {
-                    Ok(Ok(0)) => {
-                        tun_w.return_buf(buf);
-                        break;
-                    }
-                    Ok(Ok(n)) => {
-                        touch_relay(relay_activity.as_ref());
-                        n
-                    }
-                    Ok(Err(err)) => {
-                        tun_w.return_buf(buf);
-                        warn_relay_io(conn.dst, "read", &err);
-                        break;
-                    }
-                    Err(_) => {
-                        tun_w.return_buf(buf);
-                        if let Some(budget) = relay_idle {
-                            warn_relay_timeout(conn.dst, "read", budget);
-                        }
-                        break;
-                    }
-                };
-                // Non-blocking fast path skips `tokio::time::timeout` timer
-                // registration whenever the bounded reply channel has room.
-                let send_res = match tun_w.try_send_chunk(buf) {
-                    Ok(()) => Ok(Ok(())),
-                    Err(TrySendChunkError::Closed) => Ok(Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "TUN TCP socket closed",
-                    ))),
-                    Err(TrySendChunkError::Full(buf)) => {
-                        with_relay_idle(Some(write_idle), tun_w.send_chunk(buf)).await
-                    }
-                };
-                match send_res {
-                    Ok(Ok(())) => {
-                        if let Some(tracker) = s2c_tracker.as_ref() {
-                            tracker.record_bytes_rx(n as u64);
-                        }
-                        touch_relay(relay_activity.as_ref());
-                    }
-                    Ok(Err(err)) => {
-                        warn_relay_io(conn.dst, "send_chunk", &err);
-                        break;
-                    }
-                    Err(_) => {
-                        warn_relay_timeout(conn.dst, "send_chunk", write_idle);
-                        break;
-                    }
-                }
-            }
-            tun_w.shutdown();
-        };
+        let s2c = relay_s2c(
+            tun_w,
+            up_r,
+            conn.dst,
+            relay_idle,
+            relay_activity.as_ref(),
+            s2c_tracker,
+            write_idle,
+            &c2s_aborted,
+        );
 
         let exit = tokio::select! {
             biased;
@@ -4031,9 +4064,7 @@ mod tests {
         activity.record_pool_hit();
         activity.record_pool_miss();
         assert_eq!(activity.pool_hits(), 2);
-        assert_eq!(activity.pool_hit_count(), 2);
         assert_eq!(activity.pool_misses(), 1);
-        assert_eq!(activity.pool_miss_count(), 1);
     }
 
     /// Loopback REALITY server counting accepted TCP connections, for the
@@ -5115,6 +5146,164 @@ mod tests {
             calls.load(Ordering::Relaxed),
             1,
             "the final path must close upstream once"
+        );
+    }
+
+    /// Upstream reader whose first read always fails, like a REALITY reset
+    /// mid-download.
+    struct FailingUpstreamReader;
+
+    impl tokio::io::AsyncRead for FailingUpstreamReader {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "upstream reset",
+            )))
+        }
+    }
+
+    fn s2c_test_writer(aborted: Arc<AtomicBool>) -> (TunTcpWriter, mpsc::Receiver<Vec<u8>>) {
+        let (_tx_in, rx_in) = mpsc::channel(4);
+        let (tx_out, rx_out) = mpsc::channel(4);
+        let stream = TunTcpStream::new_with_accounting(
+            rx_in,
+            tx_out,
+            Arc::new(Notify::new()),
+            None,
+            None,
+            Some(aborted),
+            RelayBufPool::new(),
+        );
+        (stream.into_split().1, rx_out)
+    }
+
+    #[tokio::test]
+    async fn s2c_upstream_read_error_aborts_with_rst_not_fin() {
+        let aborted = Arc::new(AtomicBool::new(false));
+        let (tun_w, _rx_out) = s2c_test_writer(Arc::clone(&aborted));
+        let c2s_aborted = Notify::new();
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
+        relay_s2c(
+            tun_w,
+            FailingUpstreamReader,
+            dst,
+            None,
+            None,
+            None,
+            Duration::from_secs(30),
+            &c2s_aborted,
+        )
+        .await;
+        assert!(
+            aborted.load(Ordering::Acquire),
+            "an upstream read error must abort (RST), not clean-FIN"
+        );
+    }
+
+    #[tokio::test]
+    async fn s2c_clean_upstream_eof_still_ends_with_fin() {
+        let aborted = Arc::new(AtomicBool::new(false));
+        let (tun_w, _rx_out) = s2c_test_writer(Arc::clone(&aborted));
+        let c2s_aborted = Notify::new();
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
+        relay_s2c(
+            tun_w,
+            tokio::io::empty(),
+            dst,
+            None,
+            None,
+            None,
+            Duration::from_secs(30),
+            &c2s_aborted,
+        )
+        .await;
+        assert!(
+            !aborted.load(Ordering::Acquire),
+            "a clean upstream EOF must keep the FIN ending"
+        );
+    }
+
+    /// Reader that drops the TUN receiver during its first read, then
+    /// returns data. The relay's `try_send_chunk` then reports `Closed`,
+    /// which must end the flow with RST (`failed`), not a clean FIN. The
+    /// drop must happen mid-read: dropping the receiver before the relay
+    /// starts would instead trip the `tun_w.closed()` select branch.
+    struct DropReceiverReader {
+        rx: Option<mpsc::Receiver<Vec<u8>>>,
+        payload: &'static [u8],
+        sent: bool,
+    }
+
+    impl tokio::io::AsyncRead for DropReceiverReader {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            let this = self.get_mut();
+            drop(this.rx.take());
+            if this.sent {
+                return std::task::Poll::Ready(Ok(()));
+            }
+            this.sent = true;
+            buf.put_slice(this.payload);
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn s2c_closed_send_aborts_with_rst_not_fin() {
+        let aborted = Arc::new(AtomicBool::new(false));
+        let (tun_w, rx_out) = s2c_test_writer(Arc::clone(&aborted));
+        let c2s_aborted = Notify::new();
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
+        let reader = DropReceiverReader {
+            rx: Some(rx_out),
+            payload: b"hello",
+            sent: false,
+        };
+        relay_s2c(
+            tun_w,
+            reader,
+            dst,
+            None,
+            None,
+            None,
+            Duration::from_secs(30),
+            &c2s_aborted,
+        )
+        .await;
+        assert!(
+            aborted.load(Ordering::Acquire),
+            "a closed send must abort (RST), not clean-FIN"
+        );
+    }
+
+    #[tokio::test]
+    async fn s2c_aborted_upload_direction_aborts_with_rst() {
+        let aborted = Arc::new(AtomicBool::new(false));
+        let (tun_w, _rx_out) = s2c_test_writer(Arc::clone(&aborted));
+        let c2s_aborted = Notify::new();
+        c2s_aborted.notify_one();
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
+        relay_s2c(
+            tun_w,
+            tokio::io::empty(),
+            dst,
+            None,
+            None,
+            None,
+            Duration::from_secs(30),
+            &c2s_aborted,
+        )
+        .await;
+        assert!(
+            aborted.load(Ordering::Acquire),
+            "a failed upload direction must abort (RST), not clean-FIN"
         );
     }
 

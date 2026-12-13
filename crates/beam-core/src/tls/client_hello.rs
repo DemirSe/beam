@@ -408,56 +408,6 @@ impl<'a> KeyShares<'a> {
     }
 }
 
-/// Key share groups advertised by a ClientHello.
-///
-/// Entry order is preserved. The group identifiers live in a fixed-capacity
-/// inline array, so parsing never allocates. This is derived from
-/// [`KeyShares`] and kept for callers that only need group identifiers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct KeyShareGroups {
-    groups: [u16; MAX_KEY_SHARE_ENTRIES],
-    len: usize,
-}
-
-impl KeyShareGroups {
-    fn from_shares(shares: &KeyShares<'_>) -> Self {
-        let entries = shares.entries();
-        let mut groups = [0u16; MAX_KEY_SHARE_ENTRIES];
-        for (slot, entry) in groups.iter_mut().zip(entries) {
-            *slot = entry.group;
-        }
-        Self {
-            groups,
-            len: entries.len(),
-        }
-    }
-
-    /// Returns the groups in wire order.
-    pub fn as_slice(&self) -> &[u16] {
-        self.groups.get(..self.len).unwrap_or(&[])
-    }
-
-    /// Returns the number of key share entries.
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    /// Returns `true` if the client sent no key shares.
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// Returns `true` if the client sent a share for `group`.
-    pub fn contains(&self, group: u16) -> bool {
-        self.as_slice().contains(&group)
-    }
-
-    /// Iterates over the groups in wire order.
-    pub fn iter(&self) -> impl Iterator<Item = u16> + '_ {
-        self.as_slice().iter().copied()
-    }
-}
-
 /// One parsed TLS extension.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Extension<'a> {
@@ -523,11 +473,6 @@ pub struct ClientHello<'a> {
     /// The key share entries, including key-exchange bytes, if the extension
     /// was sent.
     pub key_shares: Option<KeyShares<'a>>,
-    /// The key share groups, if the extension was sent.
-    ///
-    /// Derived from [`Self::key_shares`] and kept for callers that only need
-    /// group identifiers.
-    pub key_share_groups: Option<KeyShareGroups>,
     /// The `signature_algorithms` list, if the extension was sent.
     pub signature_algorithms: Option<U16List<'a>>,
     /// The advertised ALPN protocols, if the extension was sent.
@@ -655,9 +600,9 @@ impl<'a> ClientHello<'a> {
 
     /// Returns `true` if the client sent a key share for `group`.
     pub fn has_key_share_group(&self, group: u16) -> bool {
-        self.key_share_groups
+        self.key_shares
             .as_ref()
-            .is_some_and(|groups| groups.contains(group))
+            .is_some_and(|shares| shares.contains(group))
     }
 
     /// Returns the number of extensions in the ClientHello.
@@ -693,7 +638,6 @@ struct ParsedExtensions<'a> {
     server_name: Option<&'a str>,
     supported_versions: Option<U16List<'a>>,
     key_shares: Option<KeyShares<'a>>,
-    key_share_groups: Option<KeyShareGroups>,
     signature_algorithms: Option<U16List<'a>>,
     alpn: Option<Alpn<'a>>,
     count: usize,
@@ -773,7 +717,6 @@ fn parse_client_hello_body<'a>(
         server_name: parsed.server_name,
         supported_versions: parsed.supported_versions,
         key_shares: parsed.key_shares,
-        key_share_groups: parsed.key_share_groups,
         signature_algorithms: parsed.signature_algorithms,
         alpn: parsed.alpn,
         raw_record,
@@ -791,7 +734,6 @@ fn parse_extensions<'a>(block: &'a [u8]) -> Result<ParsedExtensions<'a>, ClientH
         server_name: None,
         supported_versions: None,
         key_shares: None,
-        key_share_groups: None,
         signature_algorithms: None,
         alpn: None,
         count: 0,
@@ -828,9 +770,7 @@ fn parse_extensions<'a>(block: &'a [u8]) -> Result<ParsedExtensions<'a>, ClientH
                 parsed.supported_versions = Some(parse_supported_versions(data)?);
             }
             EXT_KEY_SHARE => {
-                let (shares, groups) = parse_key_share(data)?;
-                parsed.key_shares = Some(shares);
-                parsed.key_share_groups = Some(groups);
+                parsed.key_shares = Some(parse_key_share(data)?);
             }
             EXT_SIGNATURE_ALGORITHMS => {
                 parsed.signature_algorithms = Some(parse_u16_list(data, "signature_algorithms")?);
@@ -906,9 +846,7 @@ fn parse_supported_versions<'a>(data: &'a [u8]) -> Result<U16List<'a>, ClientHel
     Ok(U16List::new(reader.take(list_len)?))
 }
 
-fn parse_key_share<'a>(
-    data: &'a [u8],
-) -> Result<(KeyShares<'a>, KeyShareGroups), ClientHelloError> {
+fn parse_key_share<'a>(data: &'a [u8]) -> Result<KeyShares<'a>, ClientHelloError> {
     let mut reader = Reader::new(data);
     let shares_len = usize::from(reader.u16()?);
     let available = reader.remaining_len();
@@ -956,8 +894,7 @@ fn parse_key_share<'a>(
         }
     }
 
-    let groups = KeyShareGroups::from_shares(&shares);
-    Ok((shares, groups))
+    Ok(shares)
 }
 
 fn parse_u16_list<'a>(
@@ -1257,10 +1194,14 @@ mod tests {
         );
         assert_eq!(
             hello
-                .key_share_groups
+                .key_shares
                 .as_ref()
-                .map(KeyShareGroups::as_slice),
-            Some(&[0x001d][..])
+                .expect("key share extension")
+                .entries()
+                .iter()
+                .map(|entry| entry.group)
+                .collect::<Vec<_>>(),
+            vec![0x001d]
         );
         let shares = hello.key_shares.as_ref().expect("key share extension");
         assert_eq!(shares.len(), 1);
@@ -1432,10 +1373,14 @@ mod tests {
         );
         assert_eq!(
             hello
-                .key_share_groups
+                .key_shares
                 .as_ref()
-                .map(KeyShareGroups::as_slice),
-            Some(&[0x0a0a, 0x001d][..])
+                .expect("key share extension")
+                .entries()
+                .iter()
+                .map(|entry| entry.group)
+                .collect::<Vec<_>>(),
+            vec![0x0a0a, 0x001d]
         );
         let shares = hello.key_shares.as_ref().expect("key share extension");
         assert_eq!(shares.get(0x0a0a), Some(&[0x00][..]));
@@ -1476,11 +1421,12 @@ mod tests {
             vec![0x11ec, 0x001d]
         );
         assert_eq!(
-            hello
-                .key_share_groups
-                .as_ref()
-                .map(KeyShareGroups::as_slice),
-            Some(&[0x11ec, 0x001d][..])
+            shares
+                .entries()
+                .iter()
+                .map(|entry| entry.group)
+                .collect::<Vec<_>>(),
+            vec![0x11ec, 0x001d]
         );
     }
 

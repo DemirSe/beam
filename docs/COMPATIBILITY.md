@@ -285,6 +285,23 @@ bytes. A cache hit serves every answer, authority, and additional record with
 its remaining TTL, `original - elapsed`; the OPT TTL word is never changed, and
 a TTL of 0 tells the stub not to cache.
 
+The stub resolver binds a response to its query before it trusts flags or
+records. `QDCOUNT` must be 1. The question name (case-insensitive), qtype, and
+qclass (`IN`) must equal the query. A mismatch is rejected before `TC` or rcode
+handling; it does not become a truncated or error answer. `ANCOUNT` above 64
+is clamped to the first 64 answer records (records past the bound are ignored;
+a malformed record within the bound still fails the response).
+
+The TUN DNS cache rejects a response with more than 128 records in any
+section. It does not clamp the response to 128 records. A `TC=1` response is
+never cached. Its addresses are not trusted for bypass routes. Only `IN`
+`A`/`AAAA` records owned by the qname, or by an `IN` CNAME chain from the
+qname, give bypass addresses. A non-`IN` CNAME does not extend the chain. The
+cache key includes the `CD` bit. A `CD=1` answer does not serve a `CD=0`
+stub, and the reverse also holds. The cache is bounded by entry count and by
+bytes (entry cap times 4096). Eviction by bytes can remove an entry before
+the entry cap is reached.
+
 ## TLS stack, cover, and MTU
 
 - TLS is rustls 0.23 + aws-lc-rs with the `prefer-post-quantum` feature.
@@ -395,6 +412,29 @@ a TTL of 0 tells the stub not to cache.
   genuine IPv6 destinations keep their own policy. The dial target is
   unchanged: a proxied destination is still sent as the address from the
   packet.
+- Inbound RST handling follows RFC 5961. Only an RST with `seq = rcv_nxt` is
+  accepted and closes the flow. An in-window RST at any other sequence gets
+  one challenge ACK (`seq = snd_nxt`, `ack = rcv_nxt`) and the flow stays
+  open. An RST outside the receive window is dropped silently, with no ACK.
+  A rejected RST does not refresh the flow activity clock. A burst of blind
+  RSTs therefore cannot keep an idle flow alive. Challenge ACKs are emitted
+  through the ACK-coalescing flag, so a burst in one poll gets at most one
+  ACK per flow.
+- A retransmitted peer FIN in `Closing` (or `LastAck`) state is ACKed again,
+  including when the same segment also ACKs the local FIN and closes the
+  flow locally. On RTO, unacknowledged data is retransmitted first; the
+  local FIN is retransmitted once the data before it is acknowledged, while
+  the FIN remains outstanding. Retransmission is bounded by `MAX_RETRIES`
+  (20) and by the 5 s `Closing` state deadline, whichever comes first.
+- A segment that straddles the receive-window edge keeps its beyond-window
+  tail in the out-of-order queue only while in-order plus out-of-order bytes
+  stay within `max_rcv_buf`. Otherwise the tail is dropped and the peer
+  retransmits it.
+- A clean server-to-client EOF ends the local write side with FIN. Every
+  failure exit ends it with RST instead: upstream read error or timeout,
+  send error or timeout, and an aborted client-to-server direction. RST
+  discards unsent buffered bytes. Truncation is therefore not presented as a
+  clean FIN. The client-to-server direction keeps its existing ending.
 
 ## Client (`beam-client`)
 
@@ -407,7 +447,10 @@ platform-independent core shared with the Android `VpnService` backend.
 
 - **Protocol & cover:** pure-Rust REALITY TLS 1.3 (`rustls` + `aws-lc-rs`,
   default cover SNI `whatsapp.net`), VLESS + Vision Direct handoff, and
-  non-blocking full-cone XUDP.
+  non-blocking full-cone XUDP. A client-link (`vless://`) host rejects legacy
+  numeric IPv4 forms (for example `2130706433`, `0x7f000001`, `0177.0.0.1`)
+  unless the form is a canonical IPv4 address. Hostnames with numeric labels
+  (`node.123`, `123.example.com`) stay valid.
 - **Custom proxy TCP/IP stack (`ProxyTcpStack`):** zero external TCP stack
   dependencies, IPv4 + IPv6, RFC 7323 Window Scaling (socket buffers derived
   from a 256 MiB aggregate budget — 512 KiB/direction at the default 256
@@ -470,14 +513,24 @@ platform-independent core shared with the Android `VpnService` backend.
   suppressed lines, so a flood cannot fill the journal. On Android the UDP
   session table is sized `clamp(max_tcp_connections, 64, 128)`, so a 64-flow
   low-RAM profile does not carry the full 128-session UDP budget and the
-  table never grows past it.
+  table never grows past it. The `udp_dropped` counter is approximate on
+  abort, reset, and bridge-teardown paths. Its snapshot is taken before
+  `abort()` on each of those paths. The error
+  is bounded by the 32-datagram per-session queue. Task-end counting drains
+  the queue, so the same datagrams are not counted twice there.
 - **Destination policy:** unless `drop_private_destinations = false`, the stack
   drops destinations outside global unicast: `0.0.0.0/8`, RFC 1918, CGNAT
   (`100.64.0.0/10`), IETF protocol assignments (`192.0.0.0/24`, excluding
   globally reachable `192.0.0.9/32` and `192.0.0.10/32`), deprecated 6to4 relay
   anycast (`192.88.99.0/24`), benchmarking (`198.18.0.0/15`), documentation
   (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`), reserved
-  (`240.0.0.0/4`), ULA, link-local, multicast, and loopback. To reach
+  (`240.0.0.0/4`), ULA, link-local, multicast, and loopback. IPv6
+  documentation (`2001:db8::/32`, `3fff::/20`), discard-only (`100::/64`), and
+  benchmarking (`2001:2::/48`) are also non-global. With `reject_ipv6`, a
+  non-bypass IPv6 destination gets a TCP RST (TCP) or an ICMP/ICMPv6 Port
+  Unreachable (UDP) instead of a silent drop. Other protocols stay silent.
+  Bypass CIDR destinations stay silent, except UDP/53 DNS interception,
+  which runs first by design. To reach
   Tailscale/CGNAT or private endpoints directly over the LAN, add them to
   `bypass.cidrs`; to send them through the tunnel, set
   `drop_private_destinations = false`.
@@ -520,6 +573,19 @@ platform-independent core shared with the Android `VpnService` backend.
   service), while `ExecStopPost=/usr/local/bin/beam-client --cleanup-routes`
   removes any orphaned bypass routes recorded in `/run/beam-client/routes.state`
   without touching pre-existing host routes.
+- **Log level grammar:** `[log] level` accepts a bare level name
+  (`off`/`error`/`warn`/`info`/`debug`/`trace`, case-insensitive, or `1`–`5`)
+  or a comma-separated list of `target=level` directives whose targets are
+  module-path-like (`::`-joined alphanumeric, `_`, or `-` segments, as in
+  `warn,beam_core::dns=debug`). A bare target alone (`beam_client`) and
+  span or regex `EnvFilter` forms are rejected at config load, including
+  under `--check`.
+- **Route cleanup:** `--cleanup-routes` cannot be combined with `--check`,
+  `--version`, a non-default `-c`, `--service`, or `--import-link`; such a
+  combination is a usage error (exit 2) and deletes nothing. A cleanup that
+  fails to delete every recorded route exits 1; a complete cleanup exits 0.
+  A repeated `-c` keeps the last value. A non-UTF-8 argument (including a
+  `-c` value) is rejected as a usage error (exit 2) instead of panicking.
 - **Service & config:** start from [`config.client.example.toml`](../config.client.example.toml)
   and [`deploy/beam-client.service`](../deploy/beam-client.service); validate with
   `beam-client --check -c /etc/beam/client.toml`. Client config and

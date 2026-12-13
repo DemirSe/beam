@@ -151,8 +151,7 @@ impl ServiceStatusHandle {
     /// start from a hung service. `wait_hint_ms` is the caller's estimate of how
     /// long the pending state lasts; it is ignored for other states.
     pub fn set_state(&self, state: ServiceState, wait_hint_ms: u32) -> io::Result<()> {
-        let status = self.build_status(state, wait_hint_ms);
-        self.report(&status)
+        self.report(state, wait_hint_ms)
     }
 
     /// Builds a `SERVICE_STATUS` for `state`.
@@ -170,16 +169,27 @@ impl ServiceStatusHandle {
         }
     }
 
-    /// Sends a status to the SCM and remembers it for the next interrogate.
-    fn report(&self, status: &SERVICE_STATUS) -> io::Result<()> {
+    /// Builds a status, sends it to the SCM, and remembers it for the next
+    /// interrogate.
+    ///
+    /// The `last` lock is held across build, post, and store, so two
+    /// concurrent `set_state` calls cannot build out of order and then post
+    /// in the opposite order (which would make the checkpoint appear to
+    /// regress), and a concurrent [`repost`](Self::repost) can never replay
+    /// an older status after this one reached the SCM. Building under the
+    /// lock is safe: it only touches the atomic checkpoint counter, and
+    /// `post` never takes the `last` lock.
+    fn report(&self, state: ServiceState, wait_hint_ms: u32) -> io::Result<()> {
         if self.state.raw == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "service status handle is not registered",
             ));
         }
-        self.post(status)?;
-        *lock(&self.state.last) = Some(*status);
+        let mut last = lock(&self.state.last);
+        let status = self.build_status(state, wait_hint_ms);
+        self.post(&status)?;
+        *last = Some(status);
         Ok(())
     }
 
@@ -199,9 +209,13 @@ impl ServiceStatusHandle {
 
     /// Replays the most recently accepted status, as `SERVICE_CONTROL_INTERROGATE`
     /// requires.
+    ///
+    /// The `last` lock is held across copy-and-post, mirroring
+    /// [`report`](Self::report), so the replay cannot land before a newer
+    /// status that is already being posted.
     fn repost(&self) -> io::Result<()> {
-        let last = *lock(&self.state.last);
-        match last {
+        let last = lock(&self.state.last);
+        match *last {
             Some(status) => self.post(&status),
             None => Ok(()),
         }

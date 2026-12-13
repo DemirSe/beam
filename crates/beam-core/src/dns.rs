@@ -1783,18 +1783,88 @@ mod tests {
         good_task.await.expect("good task");
     }
 
+    #[tokio::test]
+    async fn stub_rejects_answer_with_mismatched_question() {
+        // Server echoes the id/flags but answers for `other.example` with a
+        // large TTL. The stub must not accept it for `victim.example`.
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind server");
+        let addr = server.local_addr().expect("server addr");
+        let server_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            for _ in 0..2 {
+                let (n, peer) = server.recv_from(&mut buf).await.expect("recv query");
+                let query = &buf[..n];
+                let qtype = u16::from_be_bytes([query[n - 4], query[n - 3]]);
+                let mut resp = Vec::new();
+                resp.extend_from_slice(&query[..2]);
+                resp.extend_from_slice(&0x8180u16.to_be_bytes());
+                resp.extend_from_slice(&1u16.to_be_bytes());
+                resp.extend_from_slice(&1u16.to_be_bytes());
+                resp.extend_from_slice(&0u16.to_be_bytes());
+                resp.extend_from_slice(&0u16.to_be_bytes());
+                for label in ["other", "example"] {
+                    resp.push(label.len() as u8);
+                    resp.extend_from_slice(label.as_bytes());
+                }
+                resp.push(0);
+                resp.extend_from_slice(&qtype.to_be_bytes());
+                resp.extend_from_slice(&1u16.to_be_bytes());
+                resp.extend_from_slice(&[0xc0, 0x0c]);
+                resp.extend_from_slice(&qtype.to_be_bytes());
+                resp.extend_from_slice(&1u16.to_be_bytes());
+                resp.extend_from_slice(&300u32.to_be_bytes());
+                if qtype == 1 {
+                    resp.extend_from_slice(&4u16.to_be_bytes());
+                    resp.extend_from_slice(&[6, 6, 6, 6]);
+                } else {
+                    resp.extend_from_slice(&16u16.to_be_bytes());
+                    resp.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
+                }
+                server.send_to(&resp, peer).await.expect("send answer");
+            }
+        });
+        let cfg = stub::ResolvConfig {
+            nameservers: vec![addr],
+            search: Vec::new(),
+            ndots: 1,
+            timeout: Duration::from_secs(2),
+            attempts: 1,
+        };
+        let result = stub::resolve_with_config(
+            &cfg,
+            "victim.example",
+            Instant::now() + Duration::from_secs(3),
+        )
+        .await;
+        server_task.await.expect("server task");
+        assert!(
+            result.is_err(),
+            "mismatched-question answer must be rejected, got {result:?}"
+        );
+    }
+
     #[test]
     fn stub_parsers_reject_malformed_and_cyclic_dns_packets_without_panicking() {
         // Truncated header.
-        assert!(stub::parse_response(&[0, 1, 2], 1, 1).is_err());
+        assert!(stub::parse_response(&[0, 1, 2], 1, "example.com", 1).is_err());
         // Transaction ID mismatch.
-        assert!(stub::parse_response(&[0, 2, 0x81, 0x80, 0, 0, 0, 0, 0, 0, 0, 0], 1, 1).is_err());
+        assert!(
+            stub::parse_response(
+                &[0, 2, 0x81, 0x80, 0, 0, 0, 0, 0, 0, 0, 0],
+                1,
+                "example.com",
+                1
+            )
+            .is_err()
+        );
         // Self-referential compression pointer loop at offset 12 (0xc0 0x0c).
         let cyclic = [
             0x00, 0x01, 0x81, 0x80, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x0c,
             0x00, 0x01, 0x00, 0x01,
         ];
-        assert!(stub::parse_response(&cyclic, 1, 1).is_err());
+        assert!(stub::parse_response(&cyclic, 1, "example.com", 1).is_err());
 
         // resolv.conf and hosts parsing.
         let cfg = stub::parse_resolv_conf(

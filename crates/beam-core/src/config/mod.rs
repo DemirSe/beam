@@ -4,7 +4,7 @@
 //! every value is validated before a [`Config`] is returned.
 
 mod types;
-mod validate;
+pub(crate) mod validate;
 
 pub use types::{
     Config, Flow, HostPort, LimitsConfig, LogConfig, LogLevel, RealityConfig, ServerConfig,

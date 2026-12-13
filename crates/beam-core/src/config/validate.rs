@@ -472,7 +472,7 @@ pub fn is_plausible_dns_name(name: &str) -> bool {
 /// `getaddrinfo`/`inet_aton` can interpret shorthand or hexadecimal forms as
 /// numeric IPv4 literals. Rejecting them here keeps `reality.dest` aligned
 /// with canonical IPv4 syntax and avoids accepting mistyped numeric addresses.
-fn looks_like_legacy_numeric_ipv4(name: &str) -> bool {
+pub(crate) fn looks_like_legacy_numeric_ipv4(name: &str) -> bool {
     !name.is_empty()
         && name.split('.').all(|label| {
             if let Some(hex) = label

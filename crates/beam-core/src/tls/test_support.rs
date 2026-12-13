@@ -3,7 +3,32 @@
 //! The certificate is generated per call and never leaves the process, so no
 //! key material is stored in the repository.
 
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use tokio::io::AsyncWrite;
+
+/// A live peer that never reads: every write stays pending.
+pub(crate) struct PendingWriter;
+
+impl AsyncWrite for PendingWriter {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Pending
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
 
 /// A self-signed TLS 1.3 server configuration for a test connection.
 pub(crate) fn test_server_config() -> Arc<rustls::ServerConfig> {

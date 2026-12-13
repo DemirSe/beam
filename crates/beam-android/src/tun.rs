@@ -16,6 +16,31 @@ pub struct AndroidTun {
     tx_writable_timeout: Duration,
 }
 
+/// Bounded `Interrupted` retries for one packet read or write. The inner
+/// `LinuxTun::read_packet` already retries 32 times; this bound stops a
+/// signal flood from spinning the loops forever after that is exhausted.
+const MAX_INTERRUPTED: u32 = 16;
+
+/// Calls `read` until it reports something other than `Interrupted`, counting
+/// interruptions into `interrupted` (shared across the `recv` phases) and
+/// returning the `Interrupted` error once the bound is exceeded.
+fn read_packet_bounded<F>(interrupted: &mut u32, buf: &mut [u8], mut read: F) -> io::Result<usize>
+where
+    F: FnMut(&mut [u8]) -> io::Result<usize>,
+{
+    loop {
+        match read(buf) {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                *interrupted += 1;
+                if *interrupted > MAX_INTERRUPTED {
+                    return Err(err);
+                }
+            }
+            other => return other,
+        }
+    }
+}
+
 impl AndroidTun {
     /// Registers `tun` with the current Tokio runtime, which must already be
     /// running.
@@ -56,7 +81,6 @@ impl AndroidTun {
     ) -> io::Result<()> {
         // Bounded `Interrupted` retries: a signal flood must surface an
         // error instead of spinning on this packet forever.
-        const MAX_INTERRUPTED_WRITES: u32 = 16;
         let mut interrupted = 0u32;
         let mut attempted = false;
         loop {
@@ -89,7 +113,7 @@ impl AndroidTun {
                 }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {
                     interrupted += 1;
-                    if interrupted > MAX_INTERRUPTED_WRITES {
+                    if interrupted > MAX_INTERRUPTED {
                         return Err(err);
                     }
                     continue;
@@ -131,7 +155,7 @@ impl AndroidTun {
                     Ok(Err(err)) if err.kind() == io::ErrorKind::WouldBlock => break,
                     Ok(Err(err)) if err.kind() == io::ErrorKind::Interrupted => {
                         interrupted += 1;
-                        if interrupted > MAX_INTERRUPTED_WRITES {
+                        if interrupted > MAX_INTERRUPTED {
                             return Err(err);
                         }
                         break;
@@ -150,21 +174,25 @@ impl TunDevice for AndroidTun {
     }
 
     async fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        loop {
-            match self.inner.get_ref().read_packet(buf) {
-                Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
-                Ok(n) => return Ok(n),
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(err) => return Err(err),
-            }
+        let mut interrupted = 0_u32;
+        match read_packet_bounded(&mut interrupted, buf, |b| {
+            self.inner.get_ref().read_packet(b)
+        }) {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+            Ok(n) => return Ok(n),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+            Err(err) => return Err(err),
         }
         loop {
             let mut guard = self.inner.readable().await?;
-            match guard.try_io(|inner| inner.get_ref().read_packet(buf)) {
+            // Readiness succeeded: progress was made, so the direct-read
+            // phase's interruptions must not carry into this phase.
+            interrupted = 0;
+            match guard.try_io(|inner| {
+                read_packet_bounded(&mut interrupted, buf, |b| inner.get_ref().read_packet(b))
+            }) {
                 Ok(Ok(0)) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
                 Ok(Ok(n)) => return Ok(n),
-                Ok(Err(err)) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Ok(Err(err)) => return Err(err),
                 Err(_would_block) => continue,
             }
@@ -172,14 +200,14 @@ impl TunDevice for AndroidTun {
     }
 
     fn try_recv_into(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
-        loop {
-            match self.inner.get_ref().read_packet(buf) {
-                Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
-                Ok(n) => return Ok(Some(n)),
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(None),
-                Err(err) => return Err(err),
-            }
+        let mut interrupted = 0_u32;
+        match read_packet_bounded(&mut interrupted, buf, |b| {
+            self.inner.get_ref().read_packet(b)
+        }) {
+            Ok(0) => Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+            Ok(n) => Ok(Some(n)),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(err) => Err(err),
         }
     }
 
@@ -443,6 +471,31 @@ mod tests {
             elapsed < Duration::from_millis(300),
             "stalled batch took {elapsed:?}; expected ~one shared 50 ms \
              budget, not one budget per packet"
+        );
+    }
+
+    #[test]
+    fn persistent_interrupted_reads_stop_at_the_bound() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let stub_calls = Arc::clone(&calls);
+        let mut interrupted = 0_u32;
+        let err = read_packet_bounded(&mut interrupted, &mut [0_u8; 64], |buf| {
+            let attempt = stub_calls.fetch_add(1, Ordering::Relaxed) + 1;
+            if attempt <= 100 {
+                Err(io::Error::from(io::ErrorKind::Interrupted))
+            } else {
+                buf[0] = 7;
+                Ok(1)
+            }
+        })
+        .expect_err("persistent Interrupted must surface instead of spinning");
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            usize::try_from(MAX_INTERRUPTED).expect("bound fits usize") + 1
         );
     }
 

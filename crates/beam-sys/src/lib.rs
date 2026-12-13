@@ -97,19 +97,6 @@ pub fn set_pipe_size(fd: RawFd, size: usize) -> io::Result<usize> {
     }
 }
 
-/// Returns the current kernel buffer capacity of a pipe in bytes.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub fn get_pipe_size(fd: RawFd) -> io::Result<usize> {
-    // SAFETY: `F_GETPIPE_SZ` takes no pointer arguments and queries the
-    // kernel's current capacity for `fd`, returning -1 on error.
-    let result = unsafe { libc::fcntl(fd, libc::F_GETPIPE_SZ) };
-    if result == -1 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(result as usize)
-    }
-}
-
 /// Queries the kernel page size via `sysconf(_SC_PAGESIZE)`, returning `None`
 /// if the query fails or returns a non-positive value.
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -386,11 +373,6 @@ mod tests {
                 assert!(
                     actual >= requested,
                     "granted pipe size {actual} must be at least requested {requested}"
-                );
-                assert_eq!(
-                    get_pipe_size(fd).unwrap(),
-                    actual,
-                    "F_GETPIPE_SZ must match the capacity returned by set_pipe_size"
                 );
             }
             Err(error)

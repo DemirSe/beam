@@ -24,6 +24,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::client::BeamClientConfig;
+use crate::config::validate::looks_like_legacy_numeric_ipv4;
 use crate::reality::{RealityClientConfig, RealityClientError};
 use crate::vless::VISION_FLOW;
 
@@ -358,22 +359,16 @@ fn parse_port(text: &str) -> Result<u16, ClientLinkError> {
 
 /// Accepts an IPv4 address or a hostname.
 ///
-/// A dotted string made only of digits must parse as an [`Ipv4Addr`].
-/// Decimal dotted-numeric forms that are not IPv4 addresses (e.g.
-/// `999.999.999.999` or `1.2.3`) are therefore rejected, so a mistyped numeric
-/// address cannot route as a DNS name.
+/// A legacy numeric IPv4 form (decimal, octal, or hexadecimal, with or
+/// without dots: `2130706433`, `0x7f000001`, `0x7f.0.0.1`, `0177.0.0.1`)
+/// that is not a canonical [`Ipv4Addr`] is rejected, so a mistyped numeric
+/// address cannot silently resolve as an IP literal instead of failing.
 fn validate_host(host: &str) -> Result<(), ClientLinkError> {
     if host.is_empty() {
         return Err(ClientLinkError::Host);
     }
-    if host.contains('.')
-        && host
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || byte == b'.')
-    {
-        return Ipv4Addr::from_str(host)
-            .map(|_| ())
-            .map_err(|_| ClientLinkError::Host);
+    if looks_like_legacy_numeric_ipv4(host) && Ipv4Addr::from_str(host).is_err() {
+        return Err(ClientLinkError::Host);
     }
     if is_hostname(host) || Ipv4Addr::from_str(host).is_ok() {
         Ok(())
@@ -857,6 +852,24 @@ mod tests {
                 Some(ClientLinkError::Host),
                 "host: {host}"
             );
+        }
+    }
+
+    #[test]
+    fn rejects_legacy_numeric_hosts_and_accepts_numeric_labels() {
+        let good = good_query();
+        for host in ["2130706433", "0x7f000001", "0x7f.0.0.1", "0177.0.0.1"] {
+            let uri = format!("vless://{USER_ID}@{host}:443?{good}");
+            assert_eq!(
+                parse_client_link(&uri).err(),
+                Some(ClientLinkError::Host),
+                "host: {host}"
+            );
+        }
+        for host in ["node.123", "123.example.com", "203.0.113.10"] {
+            let uri = format!("vless://{USER_ID}@{host}:443?{good}");
+            let parsed = parse_client_link(&uri).unwrap_or_else(|e| panic!("{host}: {e}"));
+            assert_eq!(parsed.host, host);
         }
     }
 

@@ -331,20 +331,23 @@ impl RoutePolicy {
         {
             return RouteDecision::InterceptDns;
         }
-        // `exclude_ips` was already checked above; only the bypass list and
-        // the private-destination policy can still drop here. `dst_ip` is
-        // already normalized, so this skips a second normalization and scan.
-        if (!self.bypass_cidrs.is_empty() && self.bypass_cidrs.contains(dst_ip))
-            || (self.drop_private_destinations && is_non_global_ip_normalized(dst_ip))
-        {
+        // Bypass CIDRs drop silently. `dst_ip` is already normalized, so
+        // this skips a second normalization and scan.
+        if !self.bypass_cidrs.is_empty() && self.bypass_cidrs.contains(dst_ip) {
             return RouteDecision::Drop;
         }
-        if self.reject_ipv6 && pkt.dst_ip.is_ipv6() {
+        // Fast-reject IPv6 (on the normalized destination, so mapped and
+        // compatible IPv4 forms keep IPv4 semantics) before the private-drop
+        // check, so a private IPv6 destination does not stall to timeout.
+        if self.reject_ipv6 && dst_ip.is_ipv6() {
             return match pkt.protocol {
                 IP_PROTO_TCP => RouteDecision::RejectTcpRst,
                 IP_PROTO_UDP => RouteDecision::RejectIcmpUnreachable,
                 _ => RouteDecision::Drop,
             };
+        }
+        if self.drop_private_destinations && is_non_global_ip_normalized(dst_ip) {
+            return RouteDecision::Drop;
         }
 
         match pkt.protocol {
@@ -434,13 +437,23 @@ pub fn is_non_global_ipv4(ip: Ipv4Addr) -> bool {
         || (a == 203 && b == 0 && c == 113)
 }
 
-/// Returns `true` for non-global IPv6 addresses.
+/// Returns `true` for non-global IPv6 addresses (IANA special-purpose
+/// ranges included).
 pub fn is_non_global_ipv6(ip: Ipv6Addr) -> bool {
+    let seg = ip.segments();
     ip.is_loopback()
         || ip.is_multicast()
         || ip.is_unspecified()
         || ip.is_unique_local()
         || ip.is_unicast_link_local()
+        // 2001:db8::/32 documentation (RFC 3849)
+        || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+        // 100::/64 discard-only (RFC 6666)
+        || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0)
+        // 2001:2::/48 benchmarking (RFC 5180)
+        || (seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0)
+        // 3fff::/20 documentation (RFC 9637)
+        || (seg[0] == 0x3fff && seg[1] >> 12 == 0)
 }
 
 #[cfg(test)]
@@ -773,6 +786,89 @@ mod tests {
             let ip: Ipv4Addr = raw.parse().expect("ipv4");
             assert!(!is_non_global_ipv4(ip), "{raw} must stay global");
         }
+    }
+
+    #[test]
+    fn non_global_ipv6_covers_iana_special_purpose_ranges() {
+        for raw in [
+            "2001:db8::1",
+            "2001:db8:ffff::1",
+            "100::1",
+            "100::ffff",
+            "2001:2::1",
+            "2001:2:0:ffff::1",
+            "3fff::1",
+            "3fff:0fff:ffff::1",
+            "::1",
+            "fe80::1",
+            "fd00::42",
+        ] {
+            let ip: Ipv6Addr = raw.parse().expect("ipv6");
+            assert!(is_non_global_ipv6(ip), "{raw} must be non-global");
+        }
+        for raw in [
+            "2001:db9::1",
+            "100:0:0:1::1",
+            "2001:2:1::1",
+            "3fff:1000::1",
+            "3ffe::1",
+            "2606:4700:4700::1111",
+        ] {
+            let ip: Ipv6Addr = raw.parse().expect("ipv6");
+            assert!(!is_non_global_ipv6(ip), "{raw} must stay global");
+        }
+    }
+
+    #[test]
+    fn reject_ipv6_fires_for_private_ipv6_but_bypass_stays_silent() {
+        let src6: IpAddr = "fd00:be:a::1".parse().expect("v6");
+        let ula: IpAddr = "fd00::42".parse().expect("ula");
+        let policy = RoutePolicy {
+            reject_ipv6: true,
+            ..RoutePolicy::default()
+        };
+        let udp = crate::packet::build_ip_udp_packet(src6, 40000, ula, 5353, b"x").expect("udp6");
+        assert_eq!(
+            policy.classify(&parse_ip(&udp).expect("ip")),
+            RouteDecision::RejectIcmpUnreachable
+        );
+        let syn = crate::packet::build_ip_tcp_packet_slices(
+            src6,
+            40001,
+            ula,
+            443,
+            100,
+            0,
+            crate::packet::TCP_SYN,
+            65535,
+            &[],
+            &[],
+            &[],
+        )
+        .expect("tcp v6");
+        assert_eq!(
+            policy.classify(&parse_ip(&syn).expect("ip")),
+            RouteDecision::RejectTcpRst
+        );
+        // Bypass CIDRs keep dropping silently even with reject_ipv6 on.
+        let bypass_net = IpNet::parse_cidr("fd00::/8").expect("bypass cidr");
+        let bypass_policy = RoutePolicy {
+            reject_ipv6: true,
+            bypass_cidrs: BypassCidrs::from(vec![bypass_net]),
+            ..RoutePolicy::default()
+        };
+        assert_eq!(
+            bypass_policy.classify(&parse_ip(&udp).expect("ip")),
+            RouteDecision::Drop
+        );
+        // Mapped IPv4 keeps IPv4 semantics: no IPv6 rejection.
+        let mapped: IpAddr = "::ffff:8.8.8.8".parse().expect("mapped");
+        let mapped_pkt =
+            crate::packet::build_ip_udp_packet(src6, 40002, mapped, 5353, b"x").expect("udp6");
+        assert_eq!(
+            policy.classify(&parse_ip(&mapped_pkt).expect("ip")),
+            RouteDecision::ProxyUdp
+        );
     }
 
     #[test]

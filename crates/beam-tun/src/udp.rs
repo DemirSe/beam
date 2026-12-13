@@ -310,15 +310,10 @@ impl UdpNatBridge {
                 .add(self.pending_initial.len() as u64);
             self.pending_initial.clear();
         }
-        // The bridge never reserves sender permits, so the capacity gap is
-        // exactly the number of datagrams still queued for each session.
-        let queued: u64 = self
-            .sessions
-            .values()
-            .map(|entry| entry.tx.max_capacity().saturating_sub(entry.tx.capacity()) as u64)
-            .sum();
-        if queued > 0 {
-            self.drops.udp_dropped.add(queued);
+        // Snapshot queued datagrams per session before aborting, via the
+        // shared helper so reset and sweep/drop accounting stay in sync.
+        for entry in self.sessions.values() {
+            count_session_abort_drops(&entry.tx, &self.drops);
         }
         for (_, entry) in self.sessions.drain() {
             entry.task.abort();
@@ -408,13 +403,16 @@ impl UdpNatBridge {
                 && !entry.task.is_finished()
                 && !entry.finished.load(Ordering::Acquire)
             {
-                entry.last_active_ms.store(now_ms, Ordering::Release);
-                if entry.tx.try_send((dst, queued_payload(payload))).is_err() {
-                    self.drops.udp_session_queue_full.incr();
+                // Stamp activity only on a successful send: an undelivered
+                // datagram must not refresh the idle clock.
+                match entry.tx.try_send((dst, queued_payload(payload))) {
+                    Ok(()) => entry.last_active_ms.store(now_ms, Ordering::Release),
+                    Err(_) => self.drops.udp_session_queue_full.incr(),
                 }
                 return;
             }
             if let Some(dead) = self.remove_session(src) {
+                count_session_abort_drops(&dead.tx, &self.drops);
                 dead.task.abort();
             }
         }
@@ -493,7 +491,7 @@ impl UdpNatBridge {
                 tokio::select! {
                     maybe_out = rx.recv() => {
                         let Some((target, data)) = maybe_out else {
-                            count_session_end_drops(&rx, task_drops.as_ref());
+                            count_session_end_drops(&mut rx, task_drops.as_ref());
                             break;
                         };
                         if data.is_empty() || data.len() > MAX_PAYLOAD_LEN {
@@ -510,6 +508,9 @@ impl UdpNatBridge {
                                 task_drops
                                     .udp_dropped
                                     .add(1u64.saturating_add(rx.len() as u64));
+                                // Drain so a later abort during `close()`
+                                // cannot recount the same datagrams.
+                                while rx.try_recv().is_ok() {}
                                 debug!(%target, "xudp session ended; dropping datagrams");
                                 break;
                             }
@@ -517,6 +518,7 @@ impl UdpNatBridge {
                                 task_drops
                                     .udp_dropped
                                     .add(1u64.saturating_add(rx.len() as u64));
+                                while rx.try_recv().is_ok() {}
                                 warn!(%target, error = %err, "xudp session send_to failed");
                                 break;
                             }
@@ -524,7 +526,7 @@ impl UdpNatBridge {
                     }
                     maybe_reply = session.recv() => {
                         let Some(reply) = maybe_reply else {
-                            count_session_end_drops(&rx, task_drops.as_ref());
+                            count_session_end_drops(&mut rx, task_drops.as_ref());
                             break;
                         };
                         task_active.store(start.elapsed().as_millis() as u64, Ordering::Release);
@@ -553,6 +555,8 @@ impl UdpNatBridge {
                                     }
                                 }
                             }
+                        } else {
+                            task_drops.udp_dropped.incr();
                         }
                         sync_mux_drops(&session, &task_mux, &task_drops);
                     }
@@ -589,12 +593,14 @@ impl UdpNatBridge {
     pub fn sweep_idle(&mut self) {
         let now_ms = self.now_ms();
         let idle_ms = self.bridge_config.idle_timeout.as_millis() as u64;
+        let drops = Arc::clone(&self.drops);
         self.sessions.retain(|_, entry| {
             let last = entry.last_active_ms.load(Ordering::Acquire);
             let alive = !entry.finished.load(Ordering::Acquire)
                 && !entry.task.is_finished()
                 && now_ms.saturating_sub(last) < idle_ms;
             if !alive {
+                count_session_abort_drops(&entry.tx, &drops);
                 entry.task.abort();
             }
             alive
@@ -746,6 +752,9 @@ impl Drop for UdpNatBridge {
             handle.abort();
         }
         for (_, entry) in self.sessions.drain() {
+            // Same snapshot-before-abort accounting as reset/sweep, so
+            // teardown does not silently undercount queued datagrams.
+            count_session_abort_drops(&entry.tx, &self.drops);
             entry.task.abort();
         }
     }
@@ -908,8 +917,29 @@ fn sync_mux_drops(session: &XudpSession, mux: &XudpClient, drops: &DropCounters)
     }
 }
 
-fn count_session_end_drops(rx: &mpsc::Receiver<(SocketAddr, Vec<u8>)>, drops: &DropCounters) {
-    drops.udp_dropped.add(rx.len() as u64);
+/// Counts datagrams still queued for a session whose task is about to be
+/// aborted (the graceful end-of-session path never runs for an abort).
+///
+/// Approximate on this path: the count is a snapshot taken before `abort()`
+/// runs, so a task that receives a datagram in between can be counted for a
+/// datagram it then sends. The error is bounded by the 32-datagram queue and
+/// touches only the `udp_dropped` counter. Task-end counting drains the
+/// queue, so the same datagrams are not counted twice there.
+fn count_session_abort_drops(tx: &mpsc::Sender<(SocketAddr, Vec<u8>)>, drops: &DropCounters) {
+    let queued = tx.max_capacity().saturating_sub(tx.capacity()) as u64;
+    if queued > 0 {
+        drops.udp_dropped.add(queued);
+    }
+}
+
+fn count_session_end_drops(rx: &mut mpsc::Receiver<(SocketAddr, Vec<u8>)>, drops: &DropCounters) {
+    // Drain while counting: this task will never send these datagrams, and
+    // draining keeps a later abort-during-close from recounting them.
+    let mut queued = 0u64;
+    while rx.try_recv().is_ok() {
+        queued += 1;
+    }
+    drops.udp_dropped.add(queued);
 }
 
 fn socket_to_netloc(addr: SocketAddr) -> NetLocation {
@@ -1606,17 +1636,25 @@ mod tests {
 
     #[test]
     fn session_end_counts_datagrams_left_in_the_queue() {
-        let (tx, rx) = mpsc::channel(4);
+        let (tx, mut rx) = mpsc::channel(4);
         let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53);
         for _ in 0..3 {
             tx.try_send((dst, vec![1u8])).expect("queued");
         }
         let drops = dummy_drops();
-        count_session_end_drops(&rx, &drops);
+        count_session_end_drops(&mut rx, &drops);
         assert_eq!(
             drops.snapshot().udp_dropped,
             3,
             "session end must count every unsent queued datagram"
+        );
+        // Drained while counting, so a later abort during close() cannot
+        // recount the same datagrams.
+        count_session_end_drops(&mut rx, &drops);
+        assert_eq!(
+            drops.snapshot().udp_dropped,
+            3,
+            "second count must add nothing"
         );
     }
 
@@ -1648,6 +1686,87 @@ mod tests {
         assert_eq!(
             bridge.pending_initial[MAX_PENDING_CONNECT_DATAGRAMS - 1].2,
             format!("pkt-{}", MAX_PENDING_CONNECT_DATAGRAMS - 1).as_bytes()
+        );
+    }
+
+    #[tokio::test]
+    async fn queue_full_datagram_does_not_refresh_idle_stamp() {
+        let (tun_tx, _tun_rx) = mpsc::channel(8);
+        let mut bridge = UdpNatBridge::new(
+            dummy_client_config(),
+            UdpBridgeConfig::default(),
+            tun_tx,
+            Arc::new(Notify::new()),
+            dummy_drops(),
+        );
+        let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 62_000);
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53);
+        let mut rx = insert_fake_entry(&mut bridge, src, 12345);
+        {
+            let entry = bridge.sessions.get_mut(&src).expect("session");
+            for _ in 0..PER_SESSION_SEND_QUEUE {
+                entry.tx.try_send((dst, vec![1u8])).expect("fill queue");
+            }
+        }
+        bridge.handle_datagram(src, dst, b"dropped");
+        let stamp = bridge.sessions[&src].last_active_ms.load(Ordering::Acquire);
+        assert_eq!(
+            stamp, 12345,
+            "undelivered datagram must not refresh idle stamp"
+        );
+        let _ = rx.try_recv().expect("queued datagram");
+        bridge.handle_datagram(src, dst, b"delivered");
+        let stamp = bridge.sessions[&src].last_active_ms.load(Ordering::Acquire);
+        assert_ne!(stamp, 12345, "delivered datagram must refresh idle stamp");
+        assert!(stamp <= bridge.now_ms());
+    }
+
+    #[tokio::test]
+    async fn sweep_and_dead_entry_aborts_count_queued_drops() {
+        let (tun_tx, _tun_rx) = mpsc::channel(8);
+        let drops = dummy_drops();
+        let mut bridge = UdpNatBridge::new(
+            dummy_client_config(),
+            UdpBridgeConfig {
+                max_sessions: 8,
+                idle_timeout: Duration::from_millis(1),
+            },
+            tun_tx,
+            Arc::new(Notify::new()),
+            Arc::clone(&drops),
+        );
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53);
+        // Expired session with two queued datagrams: sweep counts them.
+        let src_expired = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 62_100);
+        let _rx = insert_fake_entry(&mut bridge, src_expired, 0);
+        {
+            let entry = bridge.sessions.get_mut(&src_expired).expect("session");
+            entry.tx.try_send((dst, vec![1u8])).expect("queued");
+            entry.tx.try_send((dst, vec![2u8])).expect("queued");
+        }
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::time::sleep(Duration::from_millis(10)),
+        )
+        .await
+        .expect("sleep bounded");
+        bridge.sweep_idle();
+        assert!(!bridge.sessions.contains_key(&src_expired));
+        assert_eq!(drops.snapshot().udp_dropped, 2, "sweep abort counts queued");
+        // Dead entry (finished flag set) replaced via handle_datagram counts.
+        let src_dead = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 62_101);
+        let now_ms = bridge.now_ms();
+        let _rx2 = insert_fake_entry(&mut bridge, src_dead, now_ms);
+        {
+            let entry = bridge.sessions.get_mut(&src_dead).expect("session");
+            entry.tx.try_send((dst, vec![3u8])).expect("queued");
+            entry.finished.store(true, Ordering::Release);
+        }
+        bridge.handle_datagram(src_dead, dst, b"replacement");
+        assert_eq!(
+            drops.snapshot().udp_dropped,
+            3,
+            "dead-entry abort counts queued"
         );
     }
 }

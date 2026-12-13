@@ -89,7 +89,7 @@ fn frame_count(batch: &[u8]) -> usize {
 /// The Windows adapter owns one of these: its reader thread pushes whole
 /// batches (`push_batch`) and the async side pops one packet at a time
 /// (`next_packet`). A fully consumed batch releases its buffer
-/// (`release_if_drained`), so steady state holds at most one batch (~64 KiB)
+/// (`take_if_drained`), so steady state holds at most one batch (~64 KiB)
 /// outside the bounded queue.
 #[derive(Debug, Default)]
 pub struct BatchDecoder {
@@ -121,14 +121,6 @@ impl BatchDecoder {
     /// exhausted or ends in a truncated/corrupt tail.
     pub fn next_packet(&mut self) -> Option<&[u8]> {
         pop_frame(&self.batch, &mut self.off)
-    }
-
-    /// Frees the batch buffer once it holds no complete frame.
-    ///
-    /// A corrupt tail can never become a frame, so it is released here too
-    /// instead of pinning up to [`RX_BATCH_MAX_BYTES`] until the next batch.
-    pub fn release_if_drained(&mut self) {
-        let _ = self.take_if_drained();
     }
 
     /// Takes the underlying batch buffer (cleared, capacity preserved) once no
@@ -247,10 +239,10 @@ mod tests {
         assert_eq!(dec.next_packet(), Some(first[0].as_slice()));
         assert_eq!(dec.next_packet(), Some(first[1].as_slice()));
         assert_eq!(dec.next_packet(), None);
-        dec.release_if_drained();
+        let _ = dec.take_if_drained();
         dec.push_batch(second);
         assert_eq!(dec.next_packet(), Some([9, 9, 9, 9].as_slice()));
-        dec.release_if_drained();
+        let _ = dec.take_if_drained();
         assert_eq!(dec.next_packet(), None);
     }
 
@@ -265,7 +257,7 @@ mod tests {
         dec.push_batch(enc);
         assert_eq!(dec.next_packet(), Some([1u8, 2, 3].as_slice()));
         assert_eq!(dec.next_packet(), None);
-        dec.release_if_drained();
+        let _ = dec.take_if_drained();
         // `push_batch` debug-asserts that no half-consumed batch is replaced,
         // so reaching the next line proves the release reset the offset.
         let mut next = Vec::new();

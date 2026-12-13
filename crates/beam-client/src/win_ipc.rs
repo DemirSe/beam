@@ -29,7 +29,6 @@
 //! or the imported link.
 
 use std::net::{IpAddr, SocketAddr};
-#[cfg(windows)]
 use std::path::Path;
 
 use base64::Engine as _;
@@ -505,11 +504,9 @@ pub fn read_allowed_user_sid(path: &Path) -> Result<String, SidFileError> {
 }
 
 /// Number of unique temporary names tried before an atomic write gives up.
-#[cfg(windows)]
 const MAX_TEMP_FILE_ATTEMPTS: u32 = 8;
 
 /// Per-process counter that makes every temporary file name unique.
-#[cfg(windows)]
 static TEMP_FILE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Creates an empty sibling temporary file for `path` and returns its name
@@ -519,7 +516,9 @@ static TEMP_FILE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// opened with `create_new`, so a file or symlink another account planted under
 /// a predictable name is neither opened nor truncated. The handle is still
 /// empty, so the caller can restrict its DACL before it writes anything.
-#[cfg(windows)]
+///
+/// Shared cross-platform on purpose: the Linux TUN/status writers use the
+/// same helper, so there is only one temp-name implementation.
 pub(crate) fn create_temp_sibling(
     path: &Path,
 ) -> std::io::Result<(std::path::PathBuf, std::fs::File)> {
@@ -1009,5 +1008,44 @@ level = "debug"
         let ipv6 = "[2001:0db8:85a3:0000:0000:8a2e:0370:7334]:443";
         let reply = format_ok_reply(&[("server", ipv6)]);
         assert_eq!(reply, format!("OK server={ipv6}"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_temp_sibling_does_not_follow_planted_symlink() {
+        use std::sync::atomic::Ordering;
+
+        let start = TEMP_FILE_COUNTER.load(Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "beam-temp-sibling-test-{}-{start}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        let victim = dir.join("victim");
+        std::fs::write(&victim, "victim").expect("write victim");
+        // Plant symlinks at the next predictable temp names. Parallel tests
+        // may consume counter values and race past them, so either outcome
+        // (exhausted Err or a fresh Ok file) is fine; following a symlink
+        // and truncating the victim is not.
+        for counter in start..start + 32 {
+            let link = dir.join(format!("routes.state.tmp.{}.{counter}", std::process::id()));
+            let _ = std::os::unix::fs::symlink(&victim, &link);
+        }
+        if let Ok((tmp, _file)) = create_temp_sibling(&dir.join("routes.state")) {
+            assert!(
+                !tmp.symlink_metadata()
+                    .expect("temp metadata")
+                    .file_type()
+                    .is_symlink(),
+                "temp path must not be a planted symlink"
+            );
+            let _ = std::fs::remove_file(&tmp);
+        }
+        assert_eq!(
+            std::fs::read_to_string(&victim).expect("read victim"),
+            "victim"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

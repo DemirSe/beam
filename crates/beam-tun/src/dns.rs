@@ -401,6 +401,9 @@ pub struct DnsQuery {
     /// EDNS0 `DO` (DNSSEC OK) bit, part of the cache key because an upstream
     /// answer differs with and without DNSSEC records.
     pub dnssec_ok: bool,
+    /// `CD` (checking disabled) bit, also part of the cache key: a CD=1
+    /// answer was returned without validation and must not serve CD=0 stubs.
+    pub checking_disabled: bool,
 }
 
 /// Zero-panic RFC 1035 DNS query parser.
@@ -422,6 +425,14 @@ fn parse_dns_query_bounded(wire: &[u8], max_len: usize) -> Option<DnsQuery> {
     if qdcount != 1 {
         return None;
     }
+    // Oversized sections cannot be scanned for EDNS0 without clamping, which
+    // could mis-locate the OPT record; reject them as malformed instead.
+    if [6usize, 8, 10]
+        .iter()
+        .any(|&at| usize::from(u16::from_be_bytes([wire[at], wire[at + 1]])) > MAX_RR_COUNT)
+    {
+        return None;
+    }
     let (qname, next_offset) = parse_dns_name(wire, 12)?;
     if next_offset.checked_add(4)? > wire.len() {
         return None;
@@ -434,6 +445,7 @@ fn parse_dns_query_bounded(wire: &[u8], max_len: usize) -> Option<DnsQuery> {
         qtype,
         qclass,
         dnssec_ok: query_edns0_bounded(wire, max_len).is_some_and(|(_, dnssec_ok)| dnssec_ok),
+        checking_disabled: (flags & 0x0010) != 0,
     })
 }
 
@@ -457,6 +469,8 @@ pub struct BorrowedDnsQuery {
     pub qclass: u16,
     /// EDNS0 `DO` bit, part of the cache key.
     pub dnssec_ok: bool,
+    /// `CD` bit (`flags & 0x0010`), part of the cache key.
+    pub checking_disabled: bool,
     /// Safe UDP reply size for this query (see [`udp_dns_response_limit`]),
     /// computed from the same single EDNS0 scan that yields `dnssec_ok` so
     /// the reply path never walks the question section twice.
@@ -500,11 +514,18 @@ fn parse_dns_query_borrowed_bounded(wire: &[u8], max_len: usize) -> Option<Borro
     if qdcount != 1 {
         return None;
     }
+    if [6usize, 8, 10]
+        .iter()
+        .any(|&at| usize::from(u16::from_be_bytes([wire[at], wire[at + 1]])) > MAX_RR_COUNT)
+    {
+        return None;
+    }
     let mut query = BorrowedDnsQuery {
         tx_id,
         qtype: 0,
         qclass: 0,
         dnssec_ok: false,
+        checking_disabled: (flags & 0x0010) != 0,
         udp_limit: CLASSIC_UDP_DNS_RESPONSE_BYTES,
         buf: [0u8; MAX_DNS_NAME_LEN + 64],
         len: 0,
@@ -699,7 +720,12 @@ fn parse_dns_name(wire: &[u8], start: usize) -> Option<(String, usize)> {
         if !name.is_empty() {
             name.push('.');
         }
-        if name.len().saturating_add(len) > MAX_DNS_NAME_LEN {
+        // Match `skip_dns_name`: bytes >= 0x80 expand to a 2-byte UTF-8
+        // char, so the expanded length is what the bound measures.
+        let expanded = label.iter().fold(0usize, |acc, &ch| {
+            acc.saturating_add(if ch >= 0x80 { 2 } else { 1 })
+        });
+        if name.len().saturating_add(expanded) > MAX_DNS_NAME_LEN {
             return None;
         }
         for &ch in label {
@@ -757,14 +783,19 @@ fn skip_dns_name(wire: &[u8], start: usize) -> Option<usize> {
         }
         let label_start = pos + 1;
         let label_end = label_start.checked_add(len)?;
-        wire.get(label_start..label_end)?;
+        let label = wire.get(label_start..label_end)?;
         if name_len > 0 {
             name_len += 1;
         }
-        if name_len.saturating_add(len) > MAX_DNS_NAME_LEN {
+        // Match `parse_dns_name`: bytes >= 0x80 expand to a 2-byte UTF-8
+        // char, so the expanded length is what the bound measures.
+        let expanded = label.iter().fold(0usize, |acc, &ch| {
+            acc.saturating_add(if ch >= 0x80 { 2 } else { 1 })
+        });
+        if name_len.saturating_add(expanded) > MAX_DNS_NAME_LEN {
             return None;
         }
-        name_len += len;
+        name_len = name_len.saturating_add(expanded);
         pos = label_end;
     }
 }
@@ -788,14 +819,23 @@ pub fn parse_dns_response_meta(wire: &[u8]) -> (Option<u32>, Vec<IpAddr>) {
     // Never cache truncated (`TC=1`) responses.
     let truncated = is_truncated_response(wire);
     let rcode = flags & 0x000f;
-    let qdcount = usize::from(u16::from_be_bytes([wire[4], wire[5]])).min(MAX_RR_COUNT);
-    let ancount = usize::from(u16::from_be_bytes([wire[6], wire[7]])).min(MAX_RR_COUNT);
+    let count_at = |at: usize| usize::from(u16::from_be_bytes([wire[at], wire[at + 1]]));
+    let (qdcount, ancount, nscount, arcount) =
+        (count_at(4), count_at(6), count_at(8), count_at(10));
+    if [qdcount, ancount, nscount, arcount]
+        .iter()
+        .any(|&c| c > MAX_RR_COUNT)
+    {
+        return (None, Vec::new());
+    }
 
     let mut pos = 12usize;
+    let mut qnames: Vec<String> = Vec::with_capacity(qdcount);
     for _ in 0..qdcount {
-        let Some((_, next)) = parse_dns_name(wire, pos) else {
+        let Some((qname, next)) = parse_dns_name(wire, pos) else {
             return (None, Vec::new());
         };
+        qnames.push(qname);
         let Some(after_q) = next.checked_add(4) else {
             return (None, Vec::new());
         };
@@ -806,9 +846,10 @@ pub fn parse_dns_response_meta(wire: &[u8]) -> (Option<u32>, Vec<IpAddr>) {
     }
 
     let mut min_ttl: Option<u32> = None;
-    let mut ips = Vec::new();
+    // (owner, type, class, rdata_start, rdata_end) per answer record.
+    let mut records: Vec<(String, u16, u16, usize, usize)> = Vec::with_capacity(ancount);
     for _ in 0..ancount {
-        let Some((_, next)) = parse_dns_name(wire, pos) else {
+        let Some((owner, next)) = parse_dns_name(wire, pos) else {
             return (None, Vec::new());
         };
         let Some(rd_header_end) = next.checked_add(10) else {
@@ -832,24 +873,55 @@ pub fn parse_dns_response_meta(wire: &[u8]) -> (Option<u32>, Vec<IpAddr>) {
         if rdata_end > wire.len() {
             return (None, Vec::new());
         }
-        let rdata = &wire[rd_header_end..rdata_end];
         min_ttl = Some(min_ttl.map_or(ttl, |cur| cur.min(ttl)));
-        if rcode == 0 && rclass == 1 {
-            if rtype == 1 && rdata.len() == 4 {
+        records.push((owner, rtype, rclass, rd_header_end, rdata_end));
+        pos = rdata_end;
+    }
+
+    // A truncated answer is partial: never cache it and never trust its IPs
+    // for bypass routes.
+    if truncated {
+        return (None, Vec::new());
+    }
+
+    // Collect IPs only from records owned by the qname or by a CNAME-chain
+    // target reachable from it, so a wrong-owner record cannot poison the
+    // bypass route or the cache entry.
+    let mut allowed: HashSet<String> = qnames.into_iter().collect();
+    loop {
+        let mut changed = false;
+        for (owner, rtype, rclass, rdata_start, rdata_end) in &records {
+            if *rtype == 5
+                && *rclass == 1
+                && allowed.contains(owner)
+                && let Some((target, next)) = parse_dns_name(wire, *rdata_start)
+                && next <= *rdata_end
+                && allowed.insert(target)
+            {
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut ips = Vec::new();
+    if rcode == 0 {
+        for (owner, rtype, rclass, rdata_start, rdata_end) in &records {
+            if *rclass != 1 || !allowed.contains(owner) {
+                continue;
+            }
+            let rdata = &wire[*rdata_start..*rdata_end];
+            if *rtype == 1 && rdata.len() == 4 {
                 ips.push(IpAddr::V4(Ipv4Addr::new(
                     rdata[0], rdata[1], rdata[2], rdata[3],
                 )));
-            } else if rtype == 28 && rdata.len() == 16 {
+            } else if *rtype == 28 && rdata.len() == 16 {
                 let mut octets = [0u8; 16];
                 octets.copy_from_slice(rdata);
                 ips.push(IpAddr::V6(Ipv6Addr::from(octets)));
             }
         }
-        pos = rdata_end;
-    }
-
-    if truncated {
-        return (None, ips);
     }
 
     let ttl = match rcode {
@@ -875,10 +947,15 @@ pub fn response_ttl_fields(wire: &[u8]) -> Option<Arc<[(u32, u32)]>> {
     if wire.len() < 12 || wire.len() > MAX_DOH_RESPONSE_BYTES {
         return None;
     }
-    let qdcount = usize::from(u16::from_be_bytes([wire[4], wire[5]])).min(MAX_RR_COUNT);
-    let ancount = usize::from(u16::from_be_bytes([wire[6], wire[7]])).min(MAX_RR_COUNT);
-    let nscount = usize::from(u16::from_be_bytes([wire[8], wire[9]])).min(MAX_RR_COUNT);
-    let arcount = usize::from(u16::from_be_bytes([wire[10], wire[11]])).min(MAX_RR_COUNT);
+    let count_at = |at: usize| usize::from(u16::from_be_bytes([wire[at], wire[at + 1]]));
+    let (qdcount, ancount, nscount, arcount) =
+        (count_at(4), count_at(6), count_at(8), count_at(10));
+    if [qdcount, ancount, nscount, arcount]
+        .iter()
+        .any(|&c| c > MAX_RR_COUNT)
+    {
+        return None;
+    }
 
     let mut pos = 12usize;
     for _ in 0..qdcount {
@@ -1010,11 +1087,16 @@ fn edns0_opt_offset(query_wire: &[u8], max_len: usize) -> Option<usize> {
     if query_wire.len() < 12 || query_wire.len() > max_len {
         return None;
     }
-    let qdcount = usize::from(u16::from_be_bytes([query_wire[4], query_wire[5]])).min(MAX_RR_COUNT);
-    let ancount = usize::from(u16::from_be_bytes([query_wire[6], query_wire[7]])).min(MAX_RR_COUNT);
-    let nscount = usize::from(u16::from_be_bytes([query_wire[8], query_wire[9]])).min(MAX_RR_COUNT);
-    let arcount =
-        usize::from(u16::from_be_bytes([query_wire[10], query_wire[11]])).min(MAX_RR_COUNT);
+    let count_at =
+        |at: usize| usize::from(u16::from_be_bytes([query_wire[at], query_wire[at + 1]]));
+    let (qdcount, ancount, nscount, arcount) =
+        (count_at(4), count_at(6), count_at(8), count_at(10));
+    if [qdcount, ancount, nscount, arcount]
+        .iter()
+        .any(|&c| c > MAX_RR_COUNT)
+    {
+        return None;
+    }
     if arcount == 0 {
         return None;
     }
@@ -1148,28 +1230,10 @@ fn build_synthetic_dns_response(
     Some(resp)
 }
 
-/// Returns `true` if `qname` equals `suffix` or is a subdomain of `suffix`
-/// (case-insensitive, leading/trailing dots normalized).
-pub fn matches_domain_suffix(qname: &str, suffix: &str) -> bool {
-    let q = qname.trim_matches('.');
-    let s = suffix.trim_matches('.');
-    if q.is_empty() || s.is_empty() {
-        return false;
-    }
-    if q.len() == s.len() {
-        return q.eq_ignore_ascii_case(s);
-    }
-    if q.len() <= s.len() {
-        return false;
-    }
-    let split = q.len() - s.len();
-    q.as_bytes()[split - 1] == b'.' && q[split..].eq_ignore_ascii_case(s)
-}
-
 /// Precomputed domain-suffix matcher for `local_suffixes` / `bypass_domains`.
 ///
-/// [`matches_domain_suffix`] scans every configured suffix per query, which is
-/// O(suffixes) on the cache-hit fast path. This set normalizes the suffixes
+/// A linear suffix scan is O(suffixes) per query on the cache-hit fast path.
+/// This set normalizes the suffixes
 /// once and matches with one hash lookup per QNAME label boundary, so a query
 /// costs O(labels) whatever the configuration size.
 #[derive(Debug, Default, Clone)]
@@ -1235,6 +1299,7 @@ struct CacheRest {
     qtype: u16,
     qclass: u16,
     dnssec_ok: bool,
+    checking_disabled: bool,
 }
 
 impl CacheRest {
@@ -1243,6 +1308,7 @@ impl CacheRest {
             qtype: query.qtype,
             qclass: query.qclass,
             dnssec_ok: query.dnssec_ok,
+            checking_disabled: query.checking_disabled,
         }
     }
 }
@@ -1278,8 +1344,10 @@ pub struct CacheHit {
 /// only [`DnsCache::insert`] (the miss path) clones the name it must store.
 pub struct DnsCache {
     max_entries: usize,
+    max_bytes: usize,
     seq: u64,
     len: usize,
+    bytes: usize,
     entries: HashMap<String, HashMap<CacheRest, CacheEntry>>,
 }
 
@@ -1289,8 +1357,10 @@ impl DnsCache {
         let cap = max_entries.min(MAX_CACHE_SIZE);
         Self {
             max_entries: cap,
+            max_bytes: cap.saturating_mul(4096),
             seq: 0,
             len: 0,
+            bytes: 0,
             entries: HashMap::with_capacity(cap.min(256)),
         }
     }
@@ -1302,6 +1372,15 @@ impl DnsCache {
             self.len,
             self.entries.values().map(HashMap::len).sum::<usize>(),
             "DnsCache.len must mirror its inner entries"
+        );
+        debug_assert_eq!(
+            self.bytes,
+            self.entries
+                .values()
+                .flat_map(HashMap::values)
+                .map(|e| e.wire.len())
+                .sum::<usize>(),
+            "DnsCache.bytes must mirror its entry wires"
         );
     }
 
@@ -1316,24 +1395,39 @@ impl DnsCache {
     /// Looks up a cached response together with its age, so the caller can serve
     /// the remaining TTLs without mutating the shared buffer.
     pub fn get_hit(&mut self, query: &DnsQuery, now: Instant) -> Option<CacheHit> {
-        self.get_hit_borrowed(
+        self.get_hit_borrowed_cd(
             query.qname.as_str(),
             query.qtype,
             query.qclass,
             query.dnssec_ok,
+            query.checking_disabled,
             now,
         )
     }
 
     /// Borrows the QNAME (`&str`) instead of taking the owned [`DnsQuery`], so
     /// the [`BorrowedDnsQuery`] fast path probes the cache with zero
-    /// allocation. Identical semantics to [`DnsCache::get_hit`].
+    /// allocation. Identical semantics to [`DnsCache::get_hit`], with the
+    /// `CD` bit treated as unset.
     pub fn get_hit_borrowed(
         &mut self,
         qname: &str,
         qtype: u16,
         qclass: u16,
         dnssec_ok: bool,
+        now: Instant,
+    ) -> Option<CacheHit> {
+        self.get_hit_borrowed_cd(qname, qtype, qclass, dnssec_ok, false, now)
+    }
+
+    /// [`DnsCache::get_hit_borrowed`] with an explicit `CD` bit.
+    pub fn get_hit_borrowed_cd(
+        &mut self,
+        qname: &str,
+        qtype: u16,
+        qclass: u16,
+        dnssec_ok: bool,
+        checking_disabled: bool,
         now: Instant,
     ) -> Option<CacheHit> {
         if self.max_entries == 0 {
@@ -1345,12 +1439,16 @@ impl DnsCache {
             qtype,
             qclass,
             dnssec_ok,
+            checking_disabled,
         };
         // Single outer+inner lookup: one `qname` hash on every path.
         let inner = self.entries.get_mut(qname)?;
         let entry = inner.get_mut(&rest)?;
         if now >= entry.expires_at {
-            inner.remove(&rest);
+            let expired = inner.remove(&rest);
+            self.bytes = self
+                .bytes
+                .saturating_sub(expired.map_or(0, |e| e.wire.len()));
             self.len = self.len.saturating_sub(1);
             let became_empty = inner.is_empty();
             if became_empty {
@@ -1379,42 +1477,72 @@ impl DnsCache {
         is_local: bool,
         now: Instant,
     ) {
-        if self.max_entries == 0 || wire.len() < 12 || wire.len() > MAX_DOH_RESPONSE_BYTES {
+        if self.max_entries == 0
+            || wire.len() < 12
+            || wire.len() > MAX_DOH_RESPONSE_BYTES
+            || wire.len() > self.max_bytes
+        {
             return;
         }
+        let wire_len = wire.len();
         let rest = CacheRest::of(query);
-        let exists = self
-            .entries
-            .get(query.qname.as_str())
-            .is_some_and(|inner| inner.contains_key(&rest));
-        if !exists && self.len >= self.max_entries {
+        // Remove any existing entry for this key first so replacement and
+        // eviction share one accounting path.
+        let mut became_empty = false;
+        if let Some(inner) = self.entries.get_mut(query.qname.as_str()) {
+            if let Some(old) = inner.remove(&rest) {
+                self.len = self.len.saturating_sub(1);
+                self.bytes = self.bytes.saturating_sub(old.wire.len());
+            }
+            became_empty = inner.is_empty();
+        }
+        if became_empty {
+            self.entries.remove(query.qname.as_str());
+        }
+        if self.len >= self.max_entries || self.bytes.saturating_add(wire_len) > self.max_bytes {
+            // Count survivors inside the retain instead of a second O(n) pass.
+            let (mut survivors, mut survivor_bytes) = (0usize, 0usize);
             self.entries.retain(|_, inner| {
-                inner.retain(|_, v| now < v.expires_at);
+                inner.retain(|_, v| {
+                    if now < v.expires_at {
+                        survivors += 1;
+                        survivor_bytes = survivor_bytes.saturating_add(v.wire.len());
+                        true
+                    } else {
+                        false
+                    }
+                });
                 !inner.is_empty()
             });
-            self.len = self.entries.values().map(HashMap::len).sum();
-            if self.len >= self.max_entries {
-                let mut oldest: Option<(&String, CacheRest)> = None;
-                let mut oldest_used = u64::MAX;
-                for (name, inner) in &self.entries {
-                    for (r, entry) in inner {
-                        if entry.last_used < oldest_used {
-                            oldest_used = entry.last_used;
-                            oldest = Some((name, *r));
-                        }
+            self.len = survivors;
+            self.bytes = survivor_bytes;
+        }
+        while self.len >= self.max_entries || self.bytes.saturating_add(wire_len) > self.max_bytes {
+            let mut oldest: Option<(&String, CacheRest)> = None;
+            let mut oldest_used = u64::MAX;
+            for (name, inner) in &self.entries {
+                for (r, entry) in inner {
+                    if entry.last_used < oldest_used {
+                        oldest_used = entry.last_used;
+                        oldest = Some((name, *r));
                     }
                 }
-                if let Some((name, rest)) = oldest {
-                    // One clone of the winning name, after the scan.
-                    let name = name.to_owned();
-                    if let Some(inner) = self.entries.get_mut(name.as_str()) {
-                        inner.remove(&rest);
-                        self.len = self.len.saturating_sub(1);
-                        if inner.is_empty() {
-                            self.entries.remove(name.as_str());
-                        }
-                    }
+            }
+            let Some((name, evict_rest)) = oldest else {
+                break;
+            };
+            // One clone of the winning name, after the scan.
+            let name = name.to_owned();
+            let mut empty = false;
+            if let Some(inner) = self.entries.get_mut(name.as_str()) {
+                if let Some(old) = inner.remove(&evict_rest) {
+                    self.len = self.len.saturating_sub(1);
+                    self.bytes = self.bytes.saturating_sub(old.wire.len());
                 }
+                empty = inner.is_empty();
+            }
+            if empty {
+                self.entries.remove(name.as_str());
             }
         }
         self.seq = self.seq.wrapping_add(1);
@@ -1430,24 +1558,33 @@ impl DnsCache {
         // allocates an owned key, and a new qtype under a known name allocates
         // nothing at all.
         if let Some(inner) = self.entries.get_mut(query.qname.as_str()) {
-            if inner.insert(rest, entry).is_none() {
-                self.len += 1;
-            }
+            inner.insert(rest, entry);
         } else {
             self.entries
                 .insert(query.qname.clone(), HashMap::from([(rest, entry)]));
-            self.len += 1;
         }
+        self.len += 1;
+        self.bytes = self.bytes.saturating_add(wire_len);
         self.debug_check_len();
     }
 
     /// Evicts local-network DNS entries (called on network/gateway switches).
     pub fn clear_local(&mut self) {
+        let (mut survivors, mut survivor_bytes) = (0usize, 0usize);
         self.entries.retain(|_, inner| {
-            inner.retain(|_, v| !v.is_local);
+            inner.retain(|_, v| {
+                if !v.is_local {
+                    survivors += 1;
+                    survivor_bytes = survivor_bytes.saturating_add(v.wire.len());
+                    true
+                } else {
+                    false
+                }
+            });
             !inner.is_empty()
         });
-        self.len = self.entries.values().map(HashMap::len).sum();
+        self.len = survivors;
+        self.bytes = survivor_bytes;
         self.debug_check_len();
     }
 
@@ -1455,6 +1592,7 @@ impl DnsCache {
     pub fn clear_all(&mut self) {
         self.entries.clear();
         self.len = 0;
+        self.bytes = 0;
         self.debug_check_len();
     }
 }
@@ -1860,6 +1998,7 @@ struct InFlightKey {
     qtype: u16,
     qclass: u16,
     dnssec_ok: bool,
+    checking_disabled: bool,
     use_local: bool,
     is_tcp: bool,
     /// Effective UDP response ceiling (`0` for TCP), so a 512 B no-EDNS0
@@ -1941,6 +2080,10 @@ pub struct DnsInterceptor {
     cache: Arc<Mutex<DnsCache>>,
     in_flight: Arc<Mutex<InFlightMap>>,
     inflight: Arc<Semaphore>,
+    /// Followers ride an existing leader without a leader permit, bounded by
+    /// this separate semaphore so identical bursts coalesce instead of
+    /// burning leader permits.
+    inflight_followers: Arc<Semaphore>,
     /// Bounds concurrent `on_bypass_ips` route installs shared by the
     /// cache-miss path and cache-hit re-fires (each may fork `ip`).
     bypass_permits: Arc<Semaphore>,
@@ -2063,6 +2206,7 @@ impl DnsInterceptor {
             cache,
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             inflight: Arc::new(Semaphore::new(MAX_INFLIGHT_DNS_QUERIES)),
+            inflight_followers: Arc::new(Semaphore::new(MAX_INFLIGHT_DNS_QUERIES)),
             bypass_permits: Arc::new(Semaphore::new(MAX_BYPASS_REFIRE_INFLIGHT)),
             bypass_refire_limit: Arc::new(RateLimiter::new(
                 MAX_BYPASS_REFIRE_PER_WINDOW,
@@ -2275,11 +2419,12 @@ impl DnsInterceptor {
         // cached wire buffer and patches only the `tx_id` and the RR TTLs
         // (#168), so a stale answer never keeps its original lifetime.
         let cached = match self.cache.lock() {
-            Ok(mut cache) => cache.get_hit_borrowed(
+            Ok(mut cache) => cache.get_hit_borrowed_cd(
                 fast.qname(),
                 fast.qtype,
                 fast.qclass,
                 fast.dnssec_ok,
+                fast.checking_disabled,
                 Instant::now(),
             ),
             Err(_) => {
@@ -2369,9 +2514,47 @@ impl DnsInterceptor {
             qtype: fast.qtype,
             qclass: fast.qclass,
             dnssec_ok: fast.dnssec_ok,
+            checking_disabled: fast.checking_disabled,
         };
 
-        let Ok(permit) = Arc::clone(&self.inflight).try_acquire_owned() else {
+        let wire_owned = wire.to_vec();
+        let is_tcp = matches!(&target, DnsReplySink::Tcp(_));
+        // Same single-scan cap the hit path uses; TCP replies are
+        // length-prefixed, so they carry no UDP ceiling in the key.
+        let udp_payload_limit = if is_tcp {
+            0
+        } else {
+            u16::try_from(fast.udp_limit).unwrap_or(u16::MAX)
+        };
+        let in_flight_key = InFlightKey {
+            qname: query.qname.clone(),
+            qtype: query.qtype,
+            qclass: query.qclass,
+            dnssec_ok: query.dnssec_ok,
+            checking_disabled: query.checking_disabled,
+            use_local,
+            is_tcp,
+            udp_payload_limit,
+            net_gen: start_gen,
+        };
+        // TCP-sized queries skip coalescing (existing carve-out). Otherwise
+        // check the in-flight map BEFORE taking a leader permit, so an
+        // identical burst coalesces onto one leader instead of burning a
+        // leader permit per query; followers are bounded separately.
+        let coalescible = wire.len() <= MAX_DNS_QUERY_BYTES;
+        let mut follower_rx: Option<watch::Receiver<Option<CoalescedReply>>> = None;
+        if coalescible {
+            match self.in_flight.lock() {
+                Ok(map) => follower_rx = map.get(&in_flight_key).cloned(),
+                Err(_) => log_pool_poisoned("dns_in_flight"),
+            }
+        }
+        let permit_result = if follower_rx.is_some() {
+            Arc::clone(&self.inflight_followers).try_acquire_owned()
+        } else {
+            Arc::clone(&self.inflight).try_acquire_owned()
+        };
+        let Ok(mut permit) = permit_result else {
             self.counters.servfail_concurrency.incr();
             debug!(qname = %query.qname, "DNS concurrency limit reached; replying with SERVFAIL");
             if let Some(suppressed) = DNS_BUSY_LOG.allow() {
@@ -2391,92 +2574,101 @@ impl DnsInterceptor {
         };
         self.counters.misses.incr();
 
-        let wire_owned = wire.to_vec();
-        let is_tcp = matches!(&target, DnsReplySink::Tcp(_));
-        // Same single-scan cap the hit path uses; TCP replies are
-        // length-prefixed, so they carry no UDP ceiling in the key.
-        let udp_payload_limit = if is_tcp {
-            0
-        } else {
-            u16::try_from(fast.udp_limit).unwrap_or(u16::MAX)
-        };
-        let in_flight_key = InFlightKey {
-            qname: query.qname.clone(),
-            qtype: query.qtype,
-            qclass: query.qclass,
-            dnssec_ok: query.dnssec_ok,
-            use_local,
-            is_tcp,
-            udp_payload_limit,
-            net_gen: start_gen,
-        };
-        let leader_notify = if wire.len() > MAX_DNS_QUERY_BYTES {
-            None
-        } else {
+        let mut leader_notify = None;
+        let mut race_loser = false;
+        if coalescible && follower_rx.is_none() {
             match self.in_flight.lock() {
                 Ok(mut map) => {
-                    if let Some(mut follower_rx) = map.get(&in_flight_key).cloned() {
-                        drop(map);
-                        let counters = Arc::clone(&self.counters);
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            let outcome = tokio::select! {
-                                biased;
-                                _ = net_gen_rx.changed() => return,
-                                outcome = wait_coalesced_reply(&mut follower_rx) => outcome,
-                            };
-                            if *net_gen_rx.borrow() != start_gen {
-                                return;
-                            }
-                            match outcome {
-                                Some(CoalescedReply::Answer(shared_wire)) => {
-                                    let fits_udp = shared_wire.len() <= fast.udp_limit;
-                                    target.send(
-                                        &wire_owned,
-                                        &shared_wire,
-                                        PayloadPatch {
-                                            tx_id: Some(query.tx_id),
-                                            ttl_fields: &[],
-                                            elapsed_secs: 0,
-                                        },
-                                        !fits_udp,
-                                        &counters,
-                                    );
-                                }
-                                Some(CoalescedReply::Servfail) | None => {
-                                    if let Some(sf) = build_servfail_response_bounded(
-                                        &wire_owned,
-                                        max_query_bytes,
-                                    ) {
-                                        target.send(
-                                            &wire_owned,
-                                            &sf,
-                                            PayloadPatch::default(),
-                                            false,
-                                            &counters,
-                                        );
-                                    }
-                                }
-                            }
-                        });
-                        return;
+                    // A leader may have registered since the peek above.
+                    if let Some(rx) = map.get(&in_flight_key).cloned() {
+                        follower_rx = Some(rx);
+                        race_loser = true;
+                    } else {
+                        let (tx, rx) = watch::channel(None);
+                        map.insert(in_flight_key.clone(), rx);
+                        leader_notify = Some((
+                            tx,
+                            InFlightGuard {
+                                map: Arc::clone(&self.in_flight),
+                                key: Some(in_flight_key),
+                            },
+                        ));
                     }
-                    let (tx, rx) = watch::channel(None);
-                    map.insert(in_flight_key.clone(), rx);
-                    Some((
-                        tx,
-                        InFlightGuard {
-                            map: Arc::clone(&self.in_flight),
-                            key: Some(in_flight_key),
-                        },
-                    ))
                 }
+                Err(_) => log_pool_poisoned("dns_in_flight"),
+            }
+        }
+        if race_loser {
+            // This task took a leader permit at the peek but a leader
+            // registered in between, so it is a follower: release the leader
+            // permit and take a follower permit instead of holding a leader
+            // slot until the leader answers (or the timeout expires).
+            drop(permit);
+            match Arc::clone(&self.inflight_followers).try_acquire_owned() {
+                Ok(follower_permit) => permit = follower_permit,
                 Err(_) => {
-                    log_pool_poisoned("dns_in_flight");
-                    None
+                    self.counters.servfail_concurrency.incr();
+                    if let Some(suppressed) = DNS_BUSY_LOG.allow() {
+                        warn!(
+                            qtype = query.qtype,
+                            local = use_local,
+                            inflight_limit = MAX_INFLIGHT_DNS_QUERIES,
+                            stage = "concurrency_limit",
+                            suppressed,
+                            "DNS concurrency limit reached; replying with SERVFAIL"
+                        );
+                    }
+                    if let Some(sf) = build_servfail_response_bounded(wire, max_query_bytes) {
+                        target.send(wire, &sf, PayloadPatch::default(), false, &self.counters);
+                    }
+                    return;
                 }
             }
-        };
+        }
+        if let Some(mut follower_rx) = follower_rx {
+            let counters = Arc::clone(&self.counters);
+            tokio::spawn(async move {
+                let _permit = permit;
+                let outcome = tokio::select! {
+                    biased;
+                    _ = net_gen_rx.changed() => return,
+                    outcome = wait_coalesced_reply(&mut follower_rx) => outcome,
+                };
+                if *net_gen_rx.borrow() != start_gen {
+                    return;
+                }
+                match outcome {
+                    Some(CoalescedReply::Answer(shared_wire)) => {
+                        let fits_udp = shared_wire.len() <= fast.udp_limit;
+                        target.send(
+                            &wire_owned,
+                            &shared_wire,
+                            PayloadPatch {
+                                tx_id: Some(query.tx_id),
+                                ttl_fields: &[],
+                                elapsed_secs: 0,
+                            },
+                            !fits_udp,
+                            &counters,
+                        );
+                    }
+                    Some(CoalescedReply::Servfail) | None => {
+                        if let Some(sf) =
+                            build_servfail_response_bounded(&wire_owned, max_query_bytes)
+                        {
+                            target.send(
+                                &wire_owned,
+                                &sf,
+                                PayloadPatch::default(),
+                                false,
+                                &counters,
+                            );
+                        }
+                    }
+                }
+            });
+            return;
+        }
 
         // Two `Arc` clones: no `String` or `BeamClientConfig` copies per miss.
         let client_cfg = Arc::clone(&self.client_config);
@@ -2639,13 +2831,20 @@ impl DnsInterceptor {
                     let shared_wire: Arc<[u8]> = Arc::from(resp.as_slice());
                     if let Some(ttl) = maybe_ttl {
                         match cache.lock() {
-                            Ok(mut guard) => guard.insert(
-                                &query,
-                                Arc::clone(&shared_wire),
-                                ttl,
-                                use_local,
-                                Instant::now(),
-                            ),
+                            // Re-check inside the lock: a network change that
+                            // cleared the cache first must not be undone by an
+                            // insert that was waiting on this same lock.
+                            Ok(mut guard) => {
+                                if *net_gen_rx.borrow() == start_gen {
+                                    guard.insert(
+                                        &query,
+                                        Arc::clone(&shared_wire),
+                                        ttl,
+                                        use_local,
+                                        Instant::now(),
+                                    );
+                                }
+                            }
                             Err(_) => log_pool_poisoned("dns_cache"),
                         }
                     }
