@@ -4,6 +4,7 @@
 
 pub mod address;
 pub mod admission;
+pub mod bounded_read;
 pub mod client;
 pub mod config;
 pub mod dns;

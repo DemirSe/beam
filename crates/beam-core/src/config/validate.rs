@@ -20,8 +20,8 @@ use super::types::{
     ServerConfig, UserConfig,
 };
 
-/// Maximum config file size read by [`Config::from_path`]: 256 KiB, matching
-/// the capped-read precedent in `beam-client`. Real configs are far below it.
+/// Maximum config file size read by [`Config::from_path`]: 256 KiB, matching `crate::bounded_read`.
+/// Real configs are far below it.
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 
 const MAX_DNS_NAME_LEN: usize = 253;
@@ -236,42 +236,18 @@ impl Config {
     /// Read, parse, and validate a configuration file synchronously.
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let path = path.as_ref();
-        let contents = read_config_bounded(path).map_err(|source| ConfigError::Read {
+        let contents = crate::bounded_read::read_bounded_text(
+            path,
+            MAX_CONFIG_BYTES,
+            "config file is larger than the 256 KiB bound",
+        )
+        .map_err(|source| ConfigError::Read {
             path: format_path(path),
             source,
         })?;
         let contents = Zeroizing::new(contents);
         Self::from_toml_str(contents.as_str())
     }
-}
-
-/// Reads at most `MAX_CONFIG_BYTES + 1` bytes so an oversized file cannot
-/// exhaust memory, and rejects anything larger with `InvalidData` and no file
-/// content in the error.
-fn read_config_bounded(path: &Path) -> std::io::Result<String> {
-    use std::io::Read as _;
-
-    // Size is judged before UTF-8 validation so an oversized file reports
-    // the bound even when a multibyte sequence straddles the cap.
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(MAX_CONFIG_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_CONFIG_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "config file is larger than the 256 KiB bound",
-        ));
-    }
-    // Static message only: wrapping FromUtf8Error would embed every file
-    // byte in the io error's Debug rendering, leaking config contents
-    // (incl. the private key) to stderr/journal via anyhow's Debug chain.
-    String::from_utf8(bytes).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "stream did not contain valid UTF-8",
-        )
-    })
 }
 
 /// Formats a filesystem path for diagnostics with an injective escape so that

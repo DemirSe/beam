@@ -843,7 +843,7 @@ fn queue(commands: &mpsc::Sender<Command>, command: Command, state: &str) -> Str
 fn import_link(shared: &Shared, link: &str) -> String {
     const MAX_CONFIG_BYTES: usize = 256 * 1024;
     let oversize_label = format!("config exceeds {MAX_CONFIG_BYTES} bytes");
-    let existing = match crate::bounded_read::read_bounded_text(
+    let existing = match beam_core::bounded_read::read_bounded_text(
         &shared.config_path,
         MAX_CONFIG_BYTES as u64,
         &oversize_label,

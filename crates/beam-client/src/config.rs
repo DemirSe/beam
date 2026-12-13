@@ -18,7 +18,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 /// Maximum config file size read by [`ClientFileConfig::load`]: 256 KiB,
-/// matching the capped-read precedent in `main.rs`. Real configs are far below it.
+/// matching `beam_core::bounded_read`. Real configs are far below it.
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 
 const TCP_STACK_BUFFER_BUDGET_BYTES: usize = 256 * 1024 * 1024;
@@ -345,7 +345,7 @@ impl ClientFileConfig {
             eprintln!("{warning}");
             tracing::warn!("{warning}");
         }
-        let raw = crate::bounded_read::read_bounded_text(
+        let raw = beam_core::bounded_read::read_bounded_text(
             path,
             MAX_CONFIG_BYTES,
             "config file is larger than the 256 KiB bound",
