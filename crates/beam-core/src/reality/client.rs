@@ -307,17 +307,29 @@ impl ServerCertVerifier for DryRunVerifier {
     }
 }
 
-fn dry_run_client_config() -> Arc<ClientConfig> {
-    static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
-    Arc::clone(CONFIG.get_or_init(|| {
-        let config = ClientConfig::builder_with_provider(reality_crypto_provider())
+fn dry_run_client_config() -> Result<Arc<ClientConfig>, RealityClientError> {
+    // `OnceLock::get_or_try_init` is still unstable, so cache the `Result`
+    // itself (error as text) and rebuild a `rustls::Error` per call. The
+    // failure is deterministic (fixed provider), so caching it is safe.
+    static CONFIG: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
+    match CONFIG.get_or_init(|| {
+        ClientConfig::builder_with_provider(reality_crypto_provider())
             .with_protocol_versions(&[&rustls::version::TLS13])
-            .expect("TLS 1.3 supported by aws-lc-rs")
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(DryRunVerifier))
-            .with_no_client_auth();
-        Arc::new(config)
-    }))
+            .map(|builder| {
+                Arc::new(
+                    builder
+                        .dangerous()
+                        .with_custom_certificate_verifier(Arc::new(DryRunVerifier))
+                        .with_no_client_auth(),
+                )
+            })
+            .map_err(|error| error.to_string())
+    }) {
+        Ok(config) => Ok(Arc::clone(config)),
+        Err(message) => Err(RealityClientError::Rustls(rustls::Error::General(
+            message.clone(),
+        ))),
+    }
 }
 
 struct RealityCertVerifier {
@@ -432,7 +444,7 @@ pub fn build_client_connection_at(
             secret: Zeroizing::new(*secret),
             fills_32: 0,
         });
-        let mut dry = ClientConnection::new(dry_run_client_config(), server_name.clone())?;
+        let mut dry = ClientConnection::new(dry_run_client_config()?, server_name.clone())?;
         while dry.wants_write() {
             dry.write_tls(&mut record)
                 .map_err(|_| RealityClientError::ClientHelloLayout)?;

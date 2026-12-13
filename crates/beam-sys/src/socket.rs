@@ -215,6 +215,21 @@ pub fn get_udp_send_buffer(fd: RawFd) -> io::Result<usize> {
     })
 }
 
+/// Returns the current `SO_RCVBUF` value for `fd`.
+///
+/// The kernel reports twice the value passed to [`set_udp_recv_buffer`],
+/// clamped to its minimum and maximum, so the result is an effective size
+/// rather than the exact value that was requested.
+pub fn get_udp_recv_buffer(fd: RawFd) -> io::Result<usize> {
+    let value = getsockopt_int(fd, libc::SOL_SOCKET, libc::SO_RCVBUF)?;
+    usize::try_from(value).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "kernel returned a negative receive buffer size",
+        )
+    })
+}
+
 fn duration_millis(value: Duration, name: &str) -> io::Result<libc::c_int> {
     let millis = value.as_millis();
     if millis == 0 {
@@ -305,8 +320,8 @@ fn setsockopt_int(
 mod tests {
     use super::{
         AcceptError, get_ipv6_v6only, get_tcp_keepcnt, get_tcp_maxseg, get_tcp_user_timeout,
-        getsockopt_int, set_reuse_addr, set_tcp_keepalive, set_tcp_keepcnt, set_tcp_maxseg,
-        set_tcp_nodelay, set_tcp_user_timeout, set_udp_recv_buffer,
+        get_udp_recv_buffer, getsockopt_int, set_reuse_addr, set_tcp_keepalive, set_tcp_keepcnt,
+        set_tcp_maxseg, set_tcp_nodelay, set_tcp_user_timeout, set_udp_recv_buffer,
     };
     use std::io;
     use std::net::{TcpListener, TcpStream, UdpSocket};
@@ -414,6 +429,9 @@ mod tests {
 
         let effective =
             getsockopt_int(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF).unwrap();
+        let reported = get_udp_recv_buffer(socket.as_raw_fd()).unwrap();
+        assert!(reported > 0, "the receive buffer reports a positive size");
+        assert_eq!(reported, usize::try_from(effective).unwrap());
         let doubled = libc::c_int::try_from(requested * 2).unwrap();
         assert!(
             effective <= doubled,

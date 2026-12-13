@@ -45,6 +45,10 @@ use std::future;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::ops::Range;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use std::os::fd::AsRawFd;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -70,6 +74,10 @@ const LENGTH_PREFIX_LEN: usize = 2;
 
 /// One stream read.
 const READ_CHUNK_LEN: usize = 8192;
+
+/// Symmetric UDP socket buffer requested for legacy relay sockets, in
+/// bytes. Matches the XUDP default receive-buffer request.
+const UDP_SOCKET_BUFFER_LEN: usize = 128 * 1024;
 
 /// Packetaddr inner address header sizes: `ATYP | address | port`.
 const PACKETADDR_V4_HEADER_LEN: usize = 1 + 4 + 2;
@@ -128,6 +136,87 @@ fn is_transient_recv_error(error: &io::Error) -> bool {
 async fn backoff_after_transient_recv(error: &io::Error) {
     tracing::trace!(%error, "transient UDP receive error; retrying");
     sleep(RECV_RETRY_BACKOFF).await;
+}
+
+/// Warns once per process per direction that a UDP socket buffer request
+/// failed or was clamped by the kernel. Buffer tuning must never fail the
+/// socket, and per-socket warnings would flood the log.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+static UDP_RECV_BUFFER_WARNED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(target_os = "linux", target_os = "android"))]
+static UDP_SEND_BUFFER_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// Applies a symmetric `SO_RCVBUF`/`SO_SNDBUF` request to one UDP socket,
+/// best-effort. A failure or kernel clamp warns once per process per
+/// direction; the socket is used as-is. The `beam-sys` socket helpers
+/// exist only on Linux and Android, so other targets keep the kernel
+/// default buffer.
+fn apply_udp_socket_buffers(socket: &UdpSocket, requested: usize) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        apply_udp_buffer(
+            socket,
+            requested,
+            &UDP_RECV_BUFFER_WARNED,
+            "receive",
+            beam_sys::set_udp_recv_buffer,
+            beam_sys::get_udp_recv_buffer,
+        );
+        apply_udp_buffer(
+            socket,
+            requested,
+            &UDP_SEND_BUFFER_WARNED,
+            "send",
+            beam_sys::set_udp_send_buffer,
+            beam_sys::get_udp_send_buffer,
+        );
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = (socket, requested);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[allow(clippy::too_many_arguments)]
+fn apply_udp_buffer(
+    socket: &UdpSocket,
+    requested: usize,
+    warned: &'static AtomicBool,
+    kind: &'static str,
+    set: fn(std::os::fd::RawFd, usize) -> io::Result<()>,
+    get: fn(std::os::fd::RawFd) -> io::Result<usize>,
+) {
+    let fd = socket.as_raw_fd();
+    if let Err(error) = set(fd, requested) {
+        if warned.swap(true, Ordering::Relaxed) {
+            tracing::debug!(kind, %error, requested, "could not apply the requested UDP buffer");
+        } else {
+            tracing::warn!(kind, %error, requested, "could not apply the requested UDP buffer; UDP burst tolerance is degraded");
+        }
+        return;
+    }
+    // The kernel reports twice the requested value, clamped to its own
+    // limits. A report below twice the request means the kernel clamped it.
+    if let Ok(effective) = get(fd)
+        && effective < requested.saturating_mul(2)
+    {
+        if warned.swap(true, Ordering::Relaxed) {
+            tracing::debug!(
+                kind,
+                requested,
+                effective,
+                "kernel clamped the requested UDP buffer"
+            );
+        } else {
+            tracing::warn!(
+                kind,
+                requested,
+                effective,
+                "kernel clamped the requested UDP buffer; UDP burst tolerance is degraded"
+            );
+        }
+    }
 }
 
 /// Outcome of one datagram send.
@@ -395,6 +484,7 @@ where
             stage: "socket bind",
         })?
         .map_err(|error| UdpError::io("socket bind", error))?;
+    apply_udp_socket_buffers(&socket, UDP_SOCKET_BUFFER_LEN);
 
     let (mut reader, mut writer) = tokio::io::split(stream);
     let payload_limit = framed_payload_limit(config.max_datagram_size);
@@ -768,7 +858,10 @@ async fn resolve_fixed(
 /// Binds a family socket, returning `None` when that family is unavailable.
 async fn bind_optional(family: Family, io_timeout: Duration) -> Option<UdpSocket> {
     match timeout(io_timeout, UdpSocket::bind(family.bind_address())).await {
-        Ok(Ok(socket)) => Some(socket),
+        Ok(Ok(socket)) => {
+            apply_udp_socket_buffers(&socket, UDP_SOCKET_BUFFER_LEN);
+            Some(socket)
+        }
         Ok(Err(error)) => {
             tracing::debug!(
                 family = ?family,

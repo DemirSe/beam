@@ -639,10 +639,13 @@ fn validate_limits(raw: RawLimits) -> Result<LimitsConfig, ValidationError> {
             name: "shutdown_drain_ms",
         });
     }
-    if raw.shutdown_drain_ms > 3_000 {
+    // Cap at 10 s so a drain still leaves margin under the unit's
+    // `TimeoutStopSec=20s` (`deploy/beam.service`) after the ~3 s runtime
+    // shutdown backstop. Default stays 2000 ms (`default_shutdown_drain_ms`).
+    if raw.shutdown_drain_ms > 10_000 {
         return Err(ValidationError::LimitTooLarge {
             name: "shutdown_drain_ms",
-            max: 3_000,
+            max: 10_000,
         });
     }
     // A timeout above one day can only be an operator typo. Reject it here so
@@ -781,6 +784,29 @@ idle_timeout_ms = 300000
             .validate_fd_budget(1_000)
             .expect_err("low descriptor limit must fail");
         assert!(matches!(error, ValidationError::FdBudget { .. }));
+    }
+
+    #[test]
+    fn shutdown_drain_ms_accepts_10000_and_rejects_10001() {
+        let key = private_key();
+        let at_cap =
+            config_toml(&key).replace("shutdown_drain_ms = 2000", "shutdown_drain_ms = 10000");
+        let config = Config::from_toml_str(&at_cap).expect("10000 ms drain must be accepted");
+        assert_eq!(config.limits.shutdown_drain_ms, 10_000);
+
+        let over_cap =
+            config_toml(&key).replace("shutdown_drain_ms = 2000", "shutdown_drain_ms = 10001");
+        let error = Config::from_toml_str(&over_cap).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ConfigError::Validation(ValidationError::LimitTooLarge {
+                    name: "shutdown_drain_ms",
+                    max: 10_000,
+                })
+            ),
+            "{error}"
+        );
     }
 
     #[test]

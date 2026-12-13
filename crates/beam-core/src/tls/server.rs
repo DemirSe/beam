@@ -45,10 +45,10 @@ use zeroize::Zeroizing;
 
 use crate::address::{Address, NetLocation};
 use crate::admission::{IpLimiter, IpPermit};
-use crate::metrics::Metrics;
+use crate::metrics::{AuthFailureReason, Metrics};
 use crate::prepend_stream::PrependStream;
 use crate::reality::auth::decode_short_id;
-use crate::reality::{Auth, RealityAuthConfig, authenticate};
+use crate::reality::{Auth, AuthError, RealityAuthConfig, authenticate};
 use crate::relay::{
     DEFAULT_PIPE_SIZE, RelayActivity, RelayConfig, copy_one_way_async_with_metrics,
 };
@@ -1327,11 +1327,15 @@ pub async fn handle_connection_admitted(
                 }
             },
             Err(error) => {
+                record_auth_error(&config.metrics, &error);
                 tracing::debug!(%error, "REALITY authentication failed; forwarding to cover");
                 None
             }
         },
         Err(error) => {
+            config
+                .metrics
+                .record_auth_failure(AuthFailureReason::ParseFailed);
             tracing::debug!(%error, "ClientHello parse failed; forwarding to cover");
             None
         }
@@ -1363,6 +1367,33 @@ pub async fn handle_connection_admitted(
             forward_to_cover(stream, &wire, true, preauth, &config).await
         }
     }
+}
+
+/// Maps an `AuthError` to its low-cardinality counter reason. Internal
+/// crypto/config errors land in `Other`; nothing peer-controlled is logged.
+fn auth_failure_reason(error: &AuthError) -> AuthFailureReason {
+    match error {
+        AuthError::Tls13Required => AuthFailureReason::Tls13Required,
+        AuthError::ServerNameMismatch => AuthFailureReason::ServerNameMismatch,
+        AuthError::InvalidSessionId => AuthFailureReason::InvalidSessionId,
+        AuthError::MissingKeyShare | AuthError::InvalidKeyShareLength { .. } => {
+            AuthFailureReason::KeyShareInvalid
+        }
+        AuthError::KeyAgreement => AuthFailureReason::KeyAgreementFailed,
+        AuthError::DecryptFailed | AuthError::InvalidPlaintext => AuthFailureReason::DecryptFailed,
+        AuthError::UnsupportedClientVersion => AuthFailureReason::UnsupportedClientVersion,
+        AuthError::Clock | AuthError::TimestampOutOfRange => AuthFailureReason::TimestampOutOfRange,
+        AuthError::UnknownShortId => AuthFailureReason::UnknownShortId,
+        AuthError::InvalidClientHello => AuthFailureReason::ParseFailed,
+        AuthError::KeyDerivation
+        | AuthError::CipherInit
+        | AuthError::Allocation
+        | AuthError::InvalidConfig => AuthFailureReason::Other,
+    }
+}
+
+fn record_auth_error(metrics: &Metrics, error: &AuthError) {
+    metrics.record_auth_failure(auth_failure_reason(error));
 }
 
 /// Owns the ClientHello bytes until authentication decides between the TLS
@@ -3319,6 +3350,85 @@ where
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod auth_failure_tests {
+    use super::*;
+
+    fn all_auth_errors() -> [(AuthError, AuthFailureReason); 16] {
+        use AuthFailureReason as R;
+        [
+            (AuthError::Tls13Required, R::Tls13Required),
+            (AuthError::ServerNameMismatch, R::ServerNameMismatch),
+            (AuthError::MissingKeyShare, R::KeyShareInvalid),
+            (
+                AuthError::InvalidKeyShareLength {
+                    group: 0x001d,
+                    length: 3,
+                },
+                R::KeyShareInvalid,
+            ),
+            (AuthError::KeyAgreement, R::KeyAgreementFailed),
+            (AuthError::KeyDerivation, R::Other),
+            (AuthError::CipherInit, R::Other),
+            (AuthError::InvalidSessionId, R::InvalidSessionId),
+            (AuthError::InvalidClientHello, R::ParseFailed),
+            (AuthError::Allocation, R::Other),
+            (AuthError::DecryptFailed, R::DecryptFailed),
+            (AuthError::InvalidPlaintext, R::DecryptFailed),
+            (
+                AuthError::UnsupportedClientVersion,
+                R::UnsupportedClientVersion,
+            ),
+            (AuthError::Clock, R::TimestampOutOfRange),
+            (AuthError::TimestampOutOfRange, R::TimestampOutOfRange),
+            (AuthError::UnknownShortId, R::UnknownShortId),
+        ]
+    }
+
+    #[test]
+    fn every_auth_error_maps_to_a_counter_reason() {
+        for (error, reason) in all_auth_errors() {
+            assert_eq!(auth_failure_reason(&error), reason, "{error:?}");
+        }
+        // The one variant left in Other's group: config errors never reach
+        // this path per-connection, but must still map somewhere.
+        assert_eq!(
+            auth_failure_reason(&AuthError::InvalidConfig),
+            AuthFailureReason::Other
+        );
+    }
+
+    #[test]
+    fn record_auth_error_increments_the_mapped_counter() {
+        let metrics = Metrics::default();
+        for (error, _) in all_auth_errors() {
+            record_auth_error(&metrics, &error);
+        }
+        record_auth_error(&metrics, &AuthError::InvalidConfig);
+        let s = metrics.snapshot();
+        assert_eq!(s.auth_failures, 17);
+        assert_eq!(s.auth_parse_failed, 1);
+        assert_eq!(s.auth_tls13_required, 1);
+        assert_eq!(s.auth_server_name_mismatch, 1);
+        assert_eq!(s.auth_invalid_session_id, 1);
+        assert_eq!(s.auth_key_share_invalid, 2);
+        assert_eq!(s.auth_key_agreement_failed, 1);
+        assert_eq!(s.auth_decrypt_failed, 2);
+        assert_eq!(s.auth_unsupported_client_version, 1);
+        assert_eq!(s.auth_timestamp_out_of_range, 2);
+        assert_eq!(s.auth_unknown_short_id, 1);
+        assert_eq!(s.auth_other_failed, 4);
+    }
+
+    #[test]
+    fn parse_failure_increments_the_parse_counter() {
+        let metrics = Metrics::default();
+        metrics.record_auth_failure(AuthFailureReason::ParseFailed);
+        assert_eq!(metrics.snapshot().auth_parse_failed, 1);
+        assert_eq!(metrics.snapshot().auth_failures, 1);
+    }
+}
 
 #[cfg(test)]
 mod relay_shutdown_tests {

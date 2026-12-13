@@ -24,6 +24,17 @@ pub struct Metrics {
     xudp_send_dropped: AtomicU64,
     replay_rejected: AtomicU64,
     replay_cache_full: AtomicU64,
+    auth_parse_failed: AtomicU64,
+    auth_tls13_required: AtomicU64,
+    auth_server_name_mismatch: AtomicU64,
+    auth_invalid_session_id: AtomicU64,
+    auth_key_share_invalid: AtomicU64,
+    auth_key_agreement_failed: AtomicU64,
+    auth_decrypt_failed: AtomicU64,
+    auth_unsupported_client_version: AtomicU64,
+    auth_timestamp_out_of_range: AtomicU64,
+    auth_unknown_short_id: AtomicU64,
+    auth_other_failed: AtomicU64,
     xudp_end_dropped: AtomicU64,
     legacy_udp_limited: AtomicU64,
     splice_permit_exhausted: AtomicU64,
@@ -47,6 +58,39 @@ pub struct Metrics {
     xudp_retained_cleared_mux: AtomicU64,
     xudp_retained_replaced: AtomicU64,
     xudp_retained_discarded: AtomicU64,
+}
+
+/// Low-cardinality reason a REALITY ClientHello was not authenticated.
+///
+/// Counters only: no address, SNI, short id, or other peer data is ever
+/// attached, so an operator can tell clock skew from a wrong-short-id fleet
+/// without the log line becoming an oracle or leaking peer input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthFailureReason {
+    /// The ClientHello record did not parse (or was structurally unusable).
+    ParseFailed,
+    /// The ClientHello did not advertise TLS 1.3.
+    Tls13Required,
+    /// The SNI was absent or not configured.
+    ServerNameMismatch,
+    /// The `legacy_session_id` was not the required 32-byte envelope.
+    InvalidSessionId,
+    /// No usable X25519/X25519MLKEM768 key share.
+    KeyShareInvalid,
+    /// X25519 produced a non-contributory shared secret.
+    KeyAgreementFailed,
+    /// AES-256-GCM opening of the envelope failed.
+    DecryptFailed,
+    /// The client version was outside the configured range.
+    UnsupportedClientVersion,
+    /// The client timestamp was outside the configured window (or the
+    /// server clock was unavailable while checking it).
+    TimestampOutOfRange,
+    /// The decrypted short id is not configured.
+    UnknownShortId,
+    /// Any other authentication failure (internal crypto/config errors that
+    /// are not peer-controlled).
+    Other,
 }
 
 /// A point-in-time copy of the counters.
@@ -87,6 +131,30 @@ pub struct MetricsSnapshot {
     /// Authenticated handshakes rejected because the replay cache was full;
     /// distinct from a duplicate ClientHello.
     pub replay_cache_full: u64,
+    /// Total unauthenticated ClientHellos (parse + auth reasons below).
+    pub auth_failures: u64,
+    /// ClientHellos that failed to parse as a TLS ClientHello.
+    pub auth_parse_failed: u64,
+    /// ClientHellos that did not advertise TLS 1.3.
+    pub auth_tls13_required: u64,
+    /// ClientHellos whose SNI was absent or not configured.
+    pub auth_server_name_mismatch: u64,
+    /// ClientHellos whose session id was not the 32-byte REALITY envelope.
+    pub auth_invalid_session_id: u64,
+    /// ClientHellos with a missing or malformed key share.
+    pub auth_key_share_invalid: u64,
+    /// ClientHellos whose key agreement was non-contributory.
+    pub auth_key_agreement_failed: u64,
+    /// ClientHellos whose envelope failed AES-256-GCM authentication.
+    pub auth_decrypt_failed: u64,
+    /// Authenticated envelopes with a client version out of range.
+    pub auth_unsupported_client_version: u64,
+    /// Authenticated envelopes whose timestamp was out of window.
+    pub auth_timestamp_out_of_range: u64,
+    /// Authenticated envelopes whose short id is not configured.
+    pub auth_unknown_short_id: u64,
+    /// Other authentication failures (internal crypto/config errors).
+    pub auth_other_failed: u64,
     /// XUDP `End` frames that could not be queued before their deadline.
     pub xudp_end_dropped: u64,
     /// Legacy UDP / packetaddr streams rejected by their separate cap.
@@ -230,6 +298,24 @@ impl Metrics {
         self.replay_cache_full.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Counts one unauthenticated ClientHello by its failure reason.
+    pub fn record_auth_failure(&self, reason: AuthFailureReason) {
+        let counter = match reason {
+            AuthFailureReason::ParseFailed => &self.auth_parse_failed,
+            AuthFailureReason::Tls13Required => &self.auth_tls13_required,
+            AuthFailureReason::ServerNameMismatch => &self.auth_server_name_mismatch,
+            AuthFailureReason::InvalidSessionId => &self.auth_invalid_session_id,
+            AuthFailureReason::KeyShareInvalid => &self.auth_key_share_invalid,
+            AuthFailureReason::KeyAgreementFailed => &self.auth_key_agreement_failed,
+            AuthFailureReason::DecryptFailed => &self.auth_decrypt_failed,
+            AuthFailureReason::UnsupportedClientVersion => &self.auth_unsupported_client_version,
+            AuthFailureReason::TimestampOutOfRange => &self.auth_timestamp_out_of_range,
+            AuthFailureReason::UnknownShortId => &self.auth_unknown_short_id,
+            AuthFailureReason::Other => &self.auth_other_failed,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Counts one XUDP request datagram dropped by the send path.
     pub fn record_xudp_send_dropped(&self) {
         self.xudp_send_dropped.fetch_add(1, Ordering::Relaxed);
@@ -363,6 +449,33 @@ impl Metrics {
         let cover_limited_per_ip = self.cover_limited_per_ip.load(Ordering::Relaxed);
         let splice_permit_exhausted = self.splice_permit_exhausted.load(Ordering::Relaxed);
         let splice_fd_error = self.splice_fd_error.load(Ordering::Relaxed);
+        let auth_parse_failed = self.auth_parse_failed.load(Ordering::Relaxed);
+        let auth_tls13_required = self.auth_tls13_required.load(Ordering::Relaxed);
+        let auth_server_name_mismatch = self.auth_server_name_mismatch.load(Ordering::Relaxed);
+        let auth_invalid_session_id = self.auth_invalid_session_id.load(Ordering::Relaxed);
+        let auth_key_share_invalid = self.auth_key_share_invalid.load(Ordering::Relaxed);
+        let auth_key_agreement_failed = self.auth_key_agreement_failed.load(Ordering::Relaxed);
+        let auth_decrypt_failed = self.auth_decrypt_failed.load(Ordering::Relaxed);
+        let auth_unsupported_client_version =
+            self.auth_unsupported_client_version.load(Ordering::Relaxed);
+        let auth_timestamp_out_of_range = self.auth_timestamp_out_of_range.load(Ordering::Relaxed);
+        let auth_unknown_short_id = self.auth_unknown_short_id.load(Ordering::Relaxed);
+        let auth_other_failed = self.auth_other_failed.load(Ordering::Relaxed);
+        let auth_failures = [
+            auth_parse_failed,
+            auth_tls13_required,
+            auth_server_name_mismatch,
+            auth_invalid_session_id,
+            auth_key_share_invalid,
+            auth_key_agreement_failed,
+            auth_decrypt_failed,
+            auth_unsupported_client_version,
+            auth_timestamp_out_of_range,
+            auth_unknown_short_id,
+            auth_other_failed,
+        ]
+        .into_iter()
+        .fold(0u64, u64::saturating_add);
         MetricsSnapshot {
             preauth_rejected: preauth_rejected_global.saturating_add(preauth_rejected_per_ip),
             preauth_rejected_global,
@@ -380,6 +493,18 @@ impl Metrics {
             xudp_send_dropped: self.xudp_send_dropped.load(Ordering::Relaxed),
             replay_rejected: self.replay_rejected.load(Ordering::Relaxed),
             replay_cache_full: self.replay_cache_full.load(Ordering::Relaxed),
+            auth_failures,
+            auth_parse_failed,
+            auth_tls13_required,
+            auth_server_name_mismatch,
+            auth_invalid_session_id,
+            auth_key_share_invalid,
+            auth_key_agreement_failed,
+            auth_decrypt_failed,
+            auth_unsupported_client_version,
+            auth_timestamp_out_of_range,
+            auth_unknown_short_id,
+            auth_other_failed,
             xudp_end_dropped: self.xudp_end_dropped.load(Ordering::Relaxed),
             legacy_udp_limited: self.legacy_udp_limited.load(Ordering::Relaxed),
             splice_fallback: splice_permit_exhausted.saturating_add(splice_fd_error),
@@ -493,5 +618,40 @@ mod tests {
         assert_eq!(snapshot.xudp_retained_cleared_mux, 3);
         assert_eq!(snapshot.xudp_retained_replaced, 1);
         assert_eq!(snapshot.xudp_retained_discarded, 1);
+    }
+
+    #[test]
+    fn auth_failure_reasons_accumulate_separately() {
+        use AuthFailureReason::*;
+        let metrics = Metrics::default();
+        for reason in [
+            ParseFailed,
+            Tls13Required,
+            ServerNameMismatch,
+            InvalidSessionId,
+            KeyShareInvalid,
+            KeyAgreementFailed,
+            DecryptFailed,
+            UnsupportedClientVersion,
+            TimestampOutOfRange,
+            UnknownShortId,
+            Other,
+        ] {
+            metrics.record_auth_failure(reason);
+        }
+        metrics.record_auth_failure(DecryptFailed);
+        let s = metrics.snapshot();
+        assert_eq!(s.auth_failures, 12);
+        assert_eq!(s.auth_parse_failed, 1);
+        assert_eq!(s.auth_tls13_required, 1);
+        assert_eq!(s.auth_server_name_mismatch, 1);
+        assert_eq!(s.auth_invalid_session_id, 1);
+        assert_eq!(s.auth_key_share_invalid, 1);
+        assert_eq!(s.auth_key_agreement_failed, 1);
+        assert_eq!(s.auth_decrypt_failed, 2);
+        assert_eq!(s.auth_unsupported_client_version, 1);
+        assert_eq!(s.auth_timestamp_out_of_range, 1);
+        assert_eq!(s.auth_unknown_short_id, 1);
+        assert_eq!(s.auth_other_failed, 1);
     }
 }

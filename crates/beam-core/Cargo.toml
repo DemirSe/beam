@@ -49,6 +49,14 @@ harness = false
 name = "vision_read"
 harness = false
 
+[[bench]]
+name = "xudp_reply_burst"
+harness = false
+
+[[bench]]
+name = "legacy_udp_relay"
+harness = false
+
 [dev-dependencies]
 proptest = "1"
 tempfile = "3"
