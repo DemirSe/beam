@@ -138,14 +138,12 @@ mod imp {
     use beam_tun::{IpNet, RateLimiter, TUN_V6_NET};
     use tracing::{debug, info, warn};
 
-    use super::{
-        MAX_PERSISTED_ROUTES, PersistedWinRoute, format_routes_state, parse_routes_state,
-        split_cidr,
-    };
-
     use beam_core::bounded_read::read_bounded_text;
 
-    use super::MAX_ROUTES_STATE_BYTES;
+    use super::{
+        MAX_PERSISTED_ROUTES, MAX_ROUTES_STATE_BYTES, PersistedWinRoute, format_routes_state,
+        parse_routes_state, split_cidr,
+    };
 
     /// IPv4 and IPv6 address assigned to the tunnel interface
     /// (`fd00:be:a::1/126`, inside [`beam_tun::TUN_V6_NET`]).

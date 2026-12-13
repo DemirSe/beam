@@ -1,18 +1,23 @@
-//! Shared capped text reading for small local config/state files.
+//! Shared capped text reading for small local config/state inputs.
 
 use std::io::{self, Read};
 use std::path::Path;
 
-/// Reads at most `max_bytes + 1` bytes from `reader` so an oversized input
-/// cannot exhaust memory. Input over the cap fails with `InvalidData` and
-/// the caller-supplied `too_large` label exactly; input at or under the cap
-/// is then UTF-8-validated, with invalid UTF-8 also yielding `InvalidData`.
+/// Reads at most `max_bytes + 1` bytes from `reader` (the limit saturates
+/// at `u64::MAX` for absurd caps; in-tree callers pass 256 KiB) so an
+/// oversized input cannot exhaust memory. Input over the cap fails with
+/// `InvalidData` and the caller-supplied `too_large` label exactly; input
+/// at or under the cap is then UTF-8-validated, with invalid UTF-8 also
+/// yielding `InvalidData`.
 ///
 /// Size is judged before UTF-8 so oversize is never masked by a
-/// boundary-split multibyte sequence. Errors never contain input content:
-/// the oversize error carries only `too_large`, and the UTF-8 error carries
-/// only the static message below (wrapping `FromUtf8Error` would embed every
-/// input byte in the error's `Debug` rendering).
+/// boundary-split multibyte sequence. Errors created here never contain
+/// input content: the oversize error carries only `too_large` (reproduced
+/// verbatim in `Display`/`Debug` — pass only static or numeric labels,
+/// never content-derived text), and the UTF-8 error carries only the
+/// static message below (wrapping `FromUtf8Error` would embed every input
+/// byte in the error's `Debug` rendering). Errors returned by `reader`
+/// itself propagate unchanged; their content is the caller's responsibility.
 pub fn read_bounded_text_from<R: Read>(
     reader: R,
     max_bytes: u64,
@@ -35,14 +40,8 @@ pub fn read_bounded_text_from<R: Read>(
     })
 }
 
-/// Reads at most `max_bytes + 1` bytes from `path` so an oversized file
-/// cannot exhaust memory. A file over the cap fails with `InvalidData` and
-/// the caller-supplied `too_large` label exactly; a file at or under the cap
-/// is then UTF-8-validated, with invalid UTF-8 also yielding `InvalidData`.
-///
-/// Size is judged before UTF-8 so oversize is never masked by a
-/// boundary-split multibyte sequence. Errors never contain file content.
-/// `NotFound` from opening the file propagates unchanged.
+/// File-opening wrapper; see [`read_bounded_text_from`]. `NotFound` from
+/// opening the file propagates unchanged.
 pub fn read_bounded_text(path: &Path, max_bytes: u64, too_large: &str) -> io::Result<String> {
     read_bounded_text_from(std::fs::File::open(path)?, max_bytes, too_large)
 }
@@ -127,5 +126,76 @@ mod tests {
                 .expect_err("over-cap must fail");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert_eq!(error.to_string(), "too large");
+    }
+
+    #[test]
+    fn cursor_invalid_utf8_is_static_invalid_data() {
+        let error = read_bounded_text_from(Cursor::new(vec![0xff; CAP as usize]), CAP, "too large")
+            .expect_err("invalid utf8 must fail");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "stream did not contain valid UTF-8");
+    }
+
+    #[test]
+    fn zero_cap_accepts_empty_and_rejects_one_byte() {
+        assert_eq!(
+            read_bounded_text_from(Cursor::new(Vec::new()), 0, "too large").expect("empty at 0"),
+            ""
+        );
+        let error = read_bounded_text_from(Cursor::new(vec![b'x']), 0, "too large")
+            .expect_err("one byte over zero cap");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "too large");
+    }
+
+    /// Reader that never reaches EOF and counts the bytes handed out, to
+    /// prove the bound holds without `.take` being a no-op.
+    struct InfiniteReader {
+        produced: u64,
+    }
+
+    impl io::Read for InfiniteReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            for byte in buf.iter_mut() {
+                *byte = b'x';
+            }
+            self.produced += buf.len() as u64;
+            Ok(buf.len())
+        }
+    }
+
+    #[test]
+    fn infinite_reader_stops_at_cap_plus_one() {
+        let mut reader = InfiniteReader { produced: 0 };
+        let error = read_bounded_text_from(&mut reader, CAP, "too large")
+            .expect_err("infinite reader must hit the cap");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "too large");
+        assert_eq!(reader.produced, CAP + 1);
+    }
+
+    /// Reader that yields three bytes once, then fails mid-stream.
+    struct FailAfter {
+        sent: bool,
+    }
+
+    impl io::Read for FailAfter {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.sent {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "boom"));
+            }
+            self.sent = true;
+            let n = buf.len().min(3);
+            buf[..n].fill(b'x');
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn mid_read_error_propagates_unchanged() {
+        let error = read_bounded_text_from(FailAfter { sent: false }, CAP, "too large")
+            .expect_err("mid-read failure must propagate");
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(error.to_string(), "boom");
     }
 }

@@ -455,8 +455,6 @@ fn import_link_from_stdin(config_path: &Path) -> ExitCode {
 /// cannot exhaust memory, and rejects an over-long or non-UTF-8 payload.
 #[cfg(windows)]
 fn read_bounded(reader: &mut impl std::io::Read) -> std::io::Result<String> {
-    use std::io::Read as _;
-
     beam_core::bounded_read::read_bounded_text_from(
         reader.by_ref(),
         MAX_IMPORT_BYTES,
