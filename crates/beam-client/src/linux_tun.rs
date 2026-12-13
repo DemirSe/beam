@@ -1204,7 +1204,7 @@ pub fn write_routes_state_atomic(path: &Path, routes: &[PersistedRoute]) {
 /// and keeps a bounded state file for routes that still need removal. Used by
 /// `beam-client --cleanup-routes` in `ExecStopPost` after a `SIGKILL`/OOM crash.
 pub fn cleanup_persisted_routes(path: &Path) -> io::Result<usize> {
-    let content = match crate::bounded_read::read_bounded_text(
+    let content = match beam_core::bounded_read::read_bounded_text(
         path,
         MAX_ROUTES_STATE_BYTES,
         "routes state file is larger than the 256 KiB bound",

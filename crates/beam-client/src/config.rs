@@ -345,7 +345,7 @@ impl ClientFileConfig {
             eprintln!("{warning}");
             tracing::warn!("{warning}");
         }
-        let raw = crate::bounded_read::read_bounded_text(
+        let raw = beam_core::bounded_read::read_bounded_text(
             path,
             MAX_CONFIG_BYTES,
             "config file is larger than the 256 KiB bound",

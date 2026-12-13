@@ -7,7 +7,6 @@
 //! `BeamClient` service (`--service`) or a foreground console, and imports a
 //! `vless://` link from stdin so the link never appears in a process listing.
 
-mod bounded_read;
 mod config;
 #[cfg(target_os = "linux")]
 mod health;
@@ -458,17 +457,11 @@ fn import_link_from_stdin(config_path: &Path) -> ExitCode {
 fn read_bounded(reader: &mut impl std::io::Read) -> std::io::Result<String> {
     use std::io::Read as _;
 
-    let mut text = String::new();
-    reader
-        .take(MAX_IMPORT_BYTES + 1)
-        .read_to_string(&mut text)?;
-    if text.len() as u64 > MAX_IMPORT_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "payload is larger than the 256 KiB bound",
-        ));
-    }
-    Ok(text)
+    beam_core::bounded_read::read_bounded_text_from(
+        reader.by_ref(),
+        MAX_IMPORT_BYTES,
+        "payload is larger than the 256 KiB bound",
+    )
 }
 
 /// Runs the Linux TUN engine in the foreground.

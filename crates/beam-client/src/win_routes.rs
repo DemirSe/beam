@@ -143,7 +143,7 @@ mod imp {
         split_cidr,
     };
 
-    use crate::bounded_read::read_bounded_text;
+    use beam_core::bounded_read::read_bounded_text;
 
     use super::MAX_ROUTES_STATE_BYTES;
 
