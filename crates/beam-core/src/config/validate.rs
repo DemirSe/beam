@@ -20,8 +20,8 @@ use super::types::{
     ServerConfig, UserConfig,
 };
 
-/// Maximum config file size read by [`Config::from_path`]: 256 KiB, matching
-/// the capped-read precedent in `beam-client`. Real configs are far below it.
+/// Maximum config file size read by [`Config::from_path`]: 256 KiB, matching `crate::bounded_read`.
+/// Real configs are far below it.
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 
 const MAX_DNS_NAME_LEN: usize = 253;

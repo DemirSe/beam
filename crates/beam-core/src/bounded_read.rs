@@ -14,7 +14,7 @@ use std::path::Path;
 /// Size is judged before UTF-8 so oversize is never masked by a
 /// boundary-split multibyte sequence. Errors created here never contain
 /// input content: the oversize error carries only `too_large` (reproduced
-/// verbatim in `Display`/`Debug` — pass only static or numeric labels,
+/// in `Display` and Debug-escaped in `Debug` — pass only static or numeric labels,
 /// never content-derived text), and the UTF-8 error carries only the
 /// static message below (wrapping `FromUtf8Error` would embed every input
 /// byte in the error's `Debug` rendering). Errors returned by `reader`
@@ -191,6 +191,58 @@ mod tests {
             buf[..n].fill(b'x');
             Ok(n)
         }
+    }
+
+    #[test]
+    fn max_cap_saturates_without_overflow() {
+        assert_eq!(
+            read_bounded_text_from(Cursor::new(Vec::new()), u64::MAX, "too large")
+                .expect("empty at max cap"),
+            ""
+        );
+        assert_eq!(
+            read_bounded_text_from(Cursor::new(vec![b'x']), u64::MAX, "too large")
+                .expect("one byte at max cap"),
+            "x"
+        );
+    }
+
+    /// Reader that fails with `Interrupted` twice, then serves "hello".
+    struct FlakyReader {
+        attempts: u8,
+        served: bool,
+    }
+
+    impl io::Read for FlakyReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.attempts < 2 {
+                self.attempts += 1;
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            if self.served || buf.is_empty() {
+                return Ok(0);
+            }
+            self.served = true;
+            let n = buf.len().min(5);
+            buf[..n].copy_from_slice(&b"hello"[..n]);
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn interrupted_reads_are_retried_by_read_to_end() {
+        assert_eq!(
+            read_bounded_text_from(
+                FlakyReader {
+                    attempts: 0,
+                    served: false
+                },
+                CAP,
+                "too large"
+            )
+            .expect("interrupted retries then succeeds"),
+            "hello"
+        );
     }
 
     #[test]

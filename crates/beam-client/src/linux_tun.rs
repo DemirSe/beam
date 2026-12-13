@@ -24,8 +24,8 @@ pub const DEFAULT_ROUTES_STATE_PATH: &str = "/run/beam-client/routes.state";
 const MAX_DYNAMIC_BYPASS_IPS: usize = 256;
 const DYNAMIC_BYPASS_TTL: Duration = Duration::from_secs(3600);
 const MAX_PERSISTED_ROUTES: usize = 1024;
-/// Maximum `routes.state` size read during cleanup: 256 KiB, matching the
-/// capped-read precedent in `main.rs`. Real state files are far below it.
+/// Maximum `routes.state` size read during cleanup: 256 KiB, matching
+/// `beam_core::bounded_read`. Real state files are far below it.
 const MAX_ROUTES_STATE_BYTES: u64 = 256 * 1024;
 const IP_CHILD_DEADLINE: Duration = Duration::from_millis(500);
 const IP_CHILD_POLL_INTERVAL: Duration = Duration::from_millis(10);

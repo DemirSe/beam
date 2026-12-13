@@ -16,8 +16,8 @@ use std::net::IpAddr;
 /// file cannot turn cleanup into an unbounded run.
 pub const MAX_PERSISTED_ROUTES: usize = 1024;
 
-/// Maximum `routes.state` size read during cleanup: 256 KiB, matching the
-/// capped-read precedent in `main.rs`. Real state files are far below it.
+/// Maximum `routes.state` size read during cleanup: 256 KiB, matching
+/// `beam_core::bounded_read`. Real state files are far below it.
 pub const MAX_ROUTES_STATE_BYTES: u64 = 256 * 1024;
 
 /// One route persisted to `routes.state` for crash-recovery cleanup.
@@ -138,12 +138,11 @@ mod imp {
     use beam_tun::{IpNet, RateLimiter, TUN_V6_NET};
     use tracing::{debug, info, warn};
 
-    use beam_core::bounded_read::read_bounded_text;
-
     use super::{
         MAX_PERSISTED_ROUTES, MAX_ROUTES_STATE_BYTES, PersistedWinRoute, format_routes_state,
         parse_routes_state, split_cidr,
     };
+    use beam_core::bounded_read::read_bounded_text;
 
     /// IPv4 and IPv6 address assigned to the tunnel interface
     /// (`fd00:be:a::1/126`, inside [`beam_tun::TUN_V6_NET`]).
