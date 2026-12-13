@@ -20,6 +20,10 @@ use super::types::{
     ServerConfig, UserConfig,
 };
 
+/// Maximum config file size read by [`Config::from_path`]: 256 KiB, matching `crate::bounded_read`.
+/// Real configs are far below it.
+const MAX_CONFIG_BYTES: u64 = 256 * 1024;
+
 const MAX_DNS_NAME_LEN: usize = 253;
 const MAX_DNS_LABEL_LEN: usize = 63;
 
@@ -232,7 +236,12 @@ impl Config {
     /// Read, parse, and validate a configuration file synchronously.
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let path = path.as_ref();
-        let contents = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        let contents = crate::bounded_read::read_bounded_text(
+            path,
+            MAX_CONFIG_BYTES,
+            "config file is larger than the 256 KiB bound",
+        )
+        .map_err(|source| ConfigError::Read {
             path: format_path(path),
             source,
         })?;
@@ -1304,6 +1313,69 @@ idle_timeout_ms = 300000
         );
         assert!(!debug.contains("0123456789abcdef"), "{debug}");
         assert!(debug.contains("redacted"), "{debug}");
+    }
+
+    #[test]
+    fn from_path_accepts_file_at_cap_and_rejects_above_it() {
+        fn padded_to(target_len: usize) -> String {
+            let base = config_toml(&private_key());
+            let pad_len = target_len - base.len() - 2;
+            format!("{base}\n#{}", "x".repeat(pad_len))
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("beam.toml");
+
+        let at_cap = padded_to(MAX_CONFIG_BYTES as usize);
+        assert_eq!(at_cap.len(), MAX_CONFIG_BYTES as usize);
+        std::fs::write(&path, &at_cap).unwrap();
+        assert_eq!(Config::from_path(&path).unwrap(), valid_config());
+
+        let over_cap = padded_to(MAX_CONFIG_BYTES as usize + 1);
+        std::fs::write(&path, &over_cap).unwrap();
+        let error = Config::from_path(&path).unwrap_err();
+        match &error {
+            ConfigError::Read { source, .. } => {
+                assert_eq!(source.kind(), std::io::ErrorKind::InvalidData);
+            }
+            other => panic!("oversized config must fail as Read, got {other:?}"),
+        }
+        assert!(
+            !error.to_string().contains("xxxx"),
+            "oversized-config error must not contain file content: {error}"
+        );
+    }
+
+    #[test]
+    fn from_path_invalid_utf8_error_debug_must_not_contain_file_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("beam.toml");
+        let mut bytes = b"SECRETKEY".to_vec();
+        bytes.push(0xff);
+        std::fs::write(&path, &bytes).unwrap();
+        let error = Config::from_path(&path).unwrap_err();
+        match &error {
+            ConfigError::Read { source, .. } => {
+                assert_eq!(source.kind(), std::io::ErrorKind::InvalidData);
+            }
+            other => panic!("invalid utf8 config must fail as Read, got {other:?}"),
+        }
+        let debug = format!("{error:?}");
+        assert!(!debug.contains("SECRETKEY"), "{debug}");
+        assert!(!debug.contains("83, 69, 67"), "{debug}");
+        assert!(
+            debug.contains("stream did not contain valid UTF-8"),
+            "{debug}"
+        );
+    }
+
+    #[test]
+    fn shipped_example_config_is_under_the_cap() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.example.toml");
+        let len = std::fs::metadata(&path)
+            .expect("example config exists")
+            .len();
+        assert!(len <= MAX_CONFIG_BYTES, "example is {len} bytes");
     }
 
     #[cfg(unix)]

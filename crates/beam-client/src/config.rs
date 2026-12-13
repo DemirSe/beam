@@ -17,6 +17,10 @@ use beam_tun::{
 use serde::Deserialize;
 use uuid::Uuid;
 
+/// Maximum config file size read by [`ClientFileConfig::load`]: 256 KiB,
+/// matching `beam_core::bounded_read`. Real configs are far below it.
+const MAX_CONFIG_BYTES: u64 = 256 * 1024;
+
 const TCP_STACK_BUFFER_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 const MIN_TCP_SOCKET_BUFFER_BYTES: usize = 64 * 1024;
 const MAX_TCP_SOCKET_BUFFER_BYTES: usize = 4 * 1024 * 1024;
@@ -251,9 +255,29 @@ pub enum ConfigError {
     #[error("failed to read config file: {0}")]
     Io(#[from] std::io::Error),
     #[error("failed to parse TOML config: {0}")]
-    Toml(#[from] toml::de::Error),
+    Toml(String),
     #[error("invalid configuration: {0}")]
     Invalid(String),
+}
+
+/// Builds a `Toml` error carrying the parser message and position only.
+/// The parser's `Display` quotes the offending source line and its `Debug`
+/// embeds the whole input, which can carry credentials (`user_id`,
+/// `public_key`); both are printed to stderr on the foreground/`--check`
+/// paths, so neither may propagate. The message itself names fields and
+/// expectations (e.g. an unknown field), never source values.
+fn toml_parse_error(err: toml::de::Error, input: &str) -> ConfigError {
+    let message = err.message();
+    let location = err
+        .span()
+        .and_then(|span| {
+            let before = input.get(..span.start)?;
+            let line = before.matches('\n').count() + 1;
+            let column = before.chars().rev().take_while(|c| *c != '\n').count() + 1;
+            Some(format!("{message} at line {line}, column {column}"))
+        })
+        .unwrap_or_else(|| format!("{message} at unknown position"));
+    ConfigError::Toml(location)
 }
 
 /// Validated runtime configuration ready for `beam-tun`.
@@ -315,20 +339,28 @@ fn check_sample_placeholders(cfg: &ClientFileConfig) -> Option<String> {
 impl ClientFileConfig {
     /// Loads and validates a TOML configuration file from disk.
     pub fn load(path: &Path) -> Result<ValidatedConfig, ConfigError> {
+        // Both warnings below: eprintln! covers the pre-subscriber foreground
+        // path; tracing::warn! reaches the service log once installed.
         if let Some(warning) = check_config_permissions(path) {
             eprintln!("{warning}");
+            tracing::warn!("{warning}");
         }
-        let raw = std::fs::read_to_string(path)?;
-        let cfg: Self = toml::from_str(&raw)?;
+        let raw = beam_core::bounded_read::read_bounded_text(
+            path,
+            MAX_CONFIG_BYTES,
+            "config file is larger than the 256 KiB bound",
+        )?;
+        let cfg: Self = toml::from_str(&raw).map_err(|err| toml_parse_error(err, &raw))?;
         if let Some(warning) = check_sample_placeholders(&cfg) {
             eprintln!("{warning}");
+            tracing::warn!("{warning}");
         }
         cfg.validate()
     }
 
     /// Parses and validates TOML configuration text.
     pub fn parse_and_validate(raw: &str) -> Result<ValidatedConfig, ConfigError> {
-        let cfg: Self = toml::from_str(raw)?;
+        let cfg: Self = toml::from_str(raw).map_err(|err| toml_parse_error(err, raw))?;
         cfg.validate()
     }
 
@@ -955,6 +987,79 @@ mod tests {
                 "leaked {secret} in {server_only}"
             );
         }
+    }
+
+    #[test]
+    fn load_accepts_file_at_cap_and_rejects_above_it() {
+        fn padded_to(target_len: usize) -> String {
+            let pad_len = target_len - EXAMPLE.len() - 2;
+            format!("{EXAMPLE}\n#{}", "x".repeat(pad_len))
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "beam-client-cap-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("client.toml");
+
+        let at_cap = padded_to(MAX_CONFIG_BYTES as usize);
+        assert_eq!(at_cap.len(), MAX_CONFIG_BYTES as usize);
+        std::fs::write(&path, &at_cap).expect("write temp config");
+        assert!(ClientFileConfig::load(&path).is_ok());
+
+        let over_cap = padded_to(MAX_CONFIG_BYTES as usize + 1);
+        std::fs::write(&path, &over_cap).expect("write temp config");
+        let error = ClientFileConfig::load(&path).expect_err("oversized config must fail");
+        match &error {
+            ConfigError::Io(source) => {
+                assert_eq!(source.kind(), std::io::ErrorKind::InvalidData);
+            }
+            other => panic!("oversized config must fail as Io, got {other:?}"),
+        }
+        assert!(
+            !error.to_string().contains("xxxx"),
+            "oversized-config error must not contain file content: {error}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn toml_error_display_and_debug_do_not_contain_source_text() {
+        let raw =
+            "[server]\naddress = \"x\"\nuser_id = \"11111111-2222-3333-4444-555555555555\" [\n";
+        let error = ClientFileConfig::parse_and_validate(raw).expect_err("must fail to parse");
+        assert!(matches!(error, ConfigError::Toml(_)), "{error:?}");
+        let display = error.to_string();
+        let debug = format!("{error:?}");
+        assert!(!display.contains("11111111"), "{display}");
+        assert!(!debug.contains("11111111"), "{debug}");
+        assert!(display.contains("at line"), "{display}");
+    }
+
+    #[test]
+    fn shipped_example_config_is_under_the_cap() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.client.example.toml");
+        let len = std::fs::metadata(&path)
+            .expect("example config exists")
+            .len();
+        assert!(len <= MAX_CONFIG_BYTES, "example is {len} bytes");
+    }
+
+    #[test]
+    fn sample_placeholder_detection_fires_for_example_config() {
+        // #294 warning path: load() emits this string via eprintln! and
+        // tracing::warn!; detection itself is what is covered here (there is
+        // no tracing capture harness in-tree).
+        let cfg: ClientFileConfig = toml::from_str(EXAMPLE).expect("example parses");
+        let warning = check_sample_placeholders(&cfg).expect("example holds sample values");
+        assert!(warning.contains("server.address"), "{warning}");
+        assert!(warning.contains("server.user_id"), "{warning}");
     }
 
     #[test]

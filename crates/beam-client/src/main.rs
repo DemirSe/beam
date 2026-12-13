@@ -352,7 +352,13 @@ fn init_file_logging() {
         .create(true)
         .append(true)
         .open(&log_path);
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let mut filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    // Floor this crate at warn in the service log: config-load warnings are
+    // security-relevant (sample credentials) and SCM has no console for the
+    // eprintln! copies, so RUST_LOG=error must not filter them out.
+    if let Ok(directive) = "beam_client=warn".parse() {
+        filter = filter.add_directive(directive);
+    }
     match opened {
         Ok(file) => {
             tracing_subscriber::fmt()
@@ -449,19 +455,11 @@ fn import_link_from_stdin(config_path: &Path) -> ExitCode {
 /// cannot exhaust memory, and rejects an over-long or non-UTF-8 payload.
 #[cfg(windows)]
 fn read_bounded(reader: &mut impl std::io::Read) -> std::io::Result<String> {
-    use std::io::Read as _;
-
-    let mut text = String::new();
-    reader
-        .take(MAX_IMPORT_BYTES + 1)
-        .read_to_string(&mut text)?;
-    if text.len() as u64 > MAX_IMPORT_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "payload is larger than the 256 KiB bound",
-        ));
-    }
-    Ok(text)
+    beam_core::bounded_read::read_bounded_text_from(
+        reader.by_ref(),
+        MAX_IMPORT_BYTES,
+        "payload is larger than the 256 KiB bound",
+    )
 }
 
 /// Runs the Linux TUN engine in the foreground.

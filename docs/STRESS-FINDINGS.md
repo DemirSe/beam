@@ -295,7 +295,7 @@ failure (lab: 905/1024 pre-fix, 12 post-fix). Completion is first-wins: a
 duplicate that also reaches TLS Finished is rejected rather than served as a
 second authenticated session. The replay cache retains entries for twice the
 REALITY timestamp window plus one second (601 s by default) and scales with
-`max_connections` (64x, clamped to 4096..65536, wired in `build_tls_config`).
+`max_connections` (128x, clamped to 4096..131072, wired in `build_tls_config`).
 A full cache rejects a new handshake instead of evicting a live id, so a
 captured ClientHello cannot become reusable because its entry was evicted.
 Stock Xray has no cache, so this remains a deliberate security tradeoff rather
