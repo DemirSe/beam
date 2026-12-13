@@ -1,10 +1,11 @@
-//! Shared capped text reading for small local config/state inputs.
+//! Shared capped text reading for small local config/state/payload inputs.
 
 use std::io::{self, Read};
 use std::path::Path;
 
 /// Reads at most `max_bytes + 1` bytes from `reader` (the limit saturates
-/// at `u64::MAX` for absurd caps; in-tree callers pass 256 KiB) so an
+/// at `u64::MAX` for absurd caps, where the over-cap branch is unreachable;
+/// in-tree callers pass 256 KiB) so an
 /// oversized input cannot exhaust memory. Input over the cap fails with
 /// `InvalidData` and the caller-supplied `too_large` label exactly; input
 /// at or under the cap is then UTF-8-validated, with invalid UTF-8 also
@@ -17,7 +18,8 @@ use std::path::Path;
 /// never content-derived text), and the UTF-8 error carries only the
 /// static message below (wrapping `FromUtf8Error` would embed every input
 /// byte in the error's `Debug` rendering). Errors returned by `reader`
-/// itself propagate unchanged; their content is the caller's responsibility.
+/// itself propagate unchanged (`Interrupted` excepted: `read_to_end`
+/// retries it); their content is the caller's responsibility.
 pub fn read_bounded_text_from<R: Read>(
     reader: R,
     max_bytes: u64,
