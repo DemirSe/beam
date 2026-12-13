@@ -20,6 +20,39 @@ fn build_query(tx_id: u16, name: &str, qtype: u16) -> Vec<u8> {
     out
 }
 
+/// Polls until `followers` coalesced followers hold follower permits.
+/// Replaces fixed sleeps: on a loaded runner a spawned task may register
+/// after any fixed window, and a late arrival would become a second leader
+/// and flake the upstream-hit assertion.
+async fn wait_for_followers(interceptor: &DnsInterceptor, followers: usize) {
+    let expected = MAX_INFLIGHT_DNS_QUERIES - followers;
+    timeout(Duration::from_secs(5), async {
+        while interceptor.inflight_followers.available_permits() != expected {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("followers must all register within 5 s");
+}
+
+/// Returns `true` if `qname` equals `suffix` or is a subdomain of `suffix`
+/// (test oracle for [`SuffixSet`]; production matching lives there only).
+fn matches_domain_suffix(qname: &str, suffix: &str) -> bool {
+    let q = qname.trim_matches('.');
+    let s = suffix.trim_matches('.');
+    if q.is_empty() || s.is_empty() {
+        return false;
+    }
+    if q.len() == s.len() {
+        return q.eq_ignore_ascii_case(s);
+    }
+    if q.len() <= s.len() {
+        return false;
+    }
+    let split = q.len() - s.len();
+    q.as_bytes()[split - 1] == b'.' && q[split..].eq_ignore_ascii_case(s)
+}
+
 #[test]
 fn suffix_set_matches_along_label_boundaries() {
     let set = SuffixSet::new(["Lan", ".local.", "", "corp.example"]);
@@ -890,6 +923,32 @@ fn skip_dns_name_matches_parse_dns_name_offsets_and_errors() {
     too_long.push(0);
     assert!(skip_dns_name(&too_long, 0).is_none());
     assert!(parse_dns_name(&too_long, 0).is_none());
+
+    // Bytes >= 0x80 expand to 2-byte UTF-8 in `parse_dns_name`, so
+    // 63+63+61 bytes of 0xFF exceed the bound by expanded length even
+    // though the wire length (189) fits.
+    let mut non_ascii = Vec::new();
+    for label_len in [63usize, 63, 61] {
+        non_ascii.push(label_len as u8);
+        non_ascii.extend_from_slice(&[0xffu8; 63][..label_len]);
+    }
+    non_ascii.push(0);
+    assert!(skip_dns_name(&non_ascii, 0).is_none());
+    assert!(parse_dns_name(&non_ascii, 0).is_none());
+
+    // Parity edge: 63+63+2 bytes of 0xFF fit by raw length (130 incl. dots)
+    // but expand to 258 bytes, over the 255 bound. Both parsers must reject.
+    let mut edge = Vec::new();
+    for label_len in [63usize, 63, 2] {
+        edge.push(label_len as u8);
+        edge.extend_from_slice(&[0xffu8; 63][..label_len]);
+    }
+    edge.push(0);
+    assert!(skip_dns_name(&edge, 0).is_none());
+    assert!(
+        parse_dns_name(&edge, 0).is_none(),
+        "expanded length must be checked"
+    );
 }
 
 #[tokio::test]
@@ -3646,8 +3705,11 @@ async fn concurrent_identical_queries_coalesce_to_single_upstream_lookup() {
             .expect("send first");
 
         // Drain any duplicate queries that should NOT have been sent.
+        // All followers registered before release (see
+        // `wait_for_followers`), so any duplicate is already queued in
+        // this socket and a short bounded check suffices.
         while let Ok(Ok((len, peer))) =
-            timeout(Duration::from_millis(50), local_dns.recv_from(&mut buf)).await
+            timeout(Duration::from_millis(10), local_dns.recv_from(&mut buf)).await
         {
             upstream_hits_srv.fetch_add(1, Ordering::SeqCst);
             let resp = build_a_response(&buf[..len], Ipv4Addr::new(192, 168, 1, 42), 60);
@@ -3677,8 +3739,9 @@ async fn concurrent_identical_queries_coalesce_to_single_upstream_lookup() {
         interceptor.handle_query(src, dst, &wire);
     }
 
-    // Give spawned tasks a moment to send any uncoalesced queries before releasing.
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    // Wait until every non-leader task has registered as a follower, so
+    // no late arrival can become a second leader after release.
+    wait_for_followers(&interceptor, (BURST - 1) as usize).await;
     release.notify_one();
 
     let mut seen_tx_ids = HashSet::with_capacity(usize::from(BURST));
@@ -4050,11 +4113,12 @@ fn borrowed_cache_lookup_serves_the_same_hit_as_owned() {
     let borrowed = parse_dns_query_borrowed(&wire).expect("borrowed");
     let via_owned = cache.get_hit(&owned, now).expect("owned hit");
     let via_borrowed = cache
-        .get_hit_borrowed(
+        .get_hit_borrowed_cd(
             borrowed.qname(),
             borrowed.qtype,
             borrowed.qclass,
             borrowed.dnssec_ok,
+            borrowed.checking_disabled,
             now,
         )
         .expect("borrowed hit");
@@ -4067,7 +4131,7 @@ fn borrowed_cache_lookup_serves_the_same_hit_as_owned() {
     // Unknown names still miss without allocating.
     assert!(
         cache
-            .get_hit_borrowed("absent.example", 1, 1, false, now)
+            .get_hit_borrowed_cd("absent.example", 1, 1, false, false, now)
             .is_none()
     );
 }
@@ -4100,4 +4164,330 @@ fn suffix_set_matches_ascii_case_insensitively() {
     assert!(set.matches("APP.Corp.Example."));
     assert!(set.matches("LAN"));
     assert!(!set.matches("NOTLAN"));
+}
+
+fn encode_dns_name(out: &mut Vec<u8>, name: &str) {
+    for label in name.split('.') {
+        out.push(label.len() as u8);
+        out.extend_from_slice(label.as_bytes());
+    }
+    out.push(0);
+}
+
+fn build_many_a_response(query: &[u8], ttls: &[u32]) -> Vec<u8> {
+    let mut out = query.to_vec();
+    out[2] = 0x81;
+    out[3] = 0x80;
+    out[6..8].copy_from_slice(&u16::try_from(ttls.len()).expect("count fits").to_be_bytes());
+    for &ttl in ttls {
+        out.extend_from_slice(&[0xc0, 0x0c]);
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&ttl.to_be_bytes());
+        out.extend_from_slice(&4u16.to_be_bytes());
+        out.extend_from_slice(&Ipv4Addr::new(203, 0, 113, 7).octets());
+    }
+    out
+}
+
+#[test]
+fn oversized_129_record_response_is_rejected_not_clamped() {
+    let q = build_query(0x1290, "many.example", 1);
+    let mut ttls = vec![300u32; 128];
+    ttls.push(0);
+    let resp = build_many_a_response(&q, &ttls);
+    assert_eq!(parse_dns_response_meta(&resp), (None, Vec::new()));
+    assert!(response_ttl_fields(&resp).is_none());
+    // Oversized section counts are malformed at the query-parser level too.
+    let mut big_ar = build_query(0x1291, "many.example", 1);
+    big_ar[10..12].copy_from_slice(&129u16.to_be_bytes());
+    assert!(parse_dns_query(&big_ar).is_none());
+    assert!(parse_dns_query_borrowed(&big_ar).is_none());
+}
+
+fn build_owned_a_response(query: &[u8], owner: &str, ip: Ipv4Addr) -> Vec<u8> {
+    let mut out = query.to_vec();
+    out[2] = 0x81;
+    out[3] = 0x80;
+    out[6..8].copy_from_slice(&1u16.to_be_bytes());
+    encode_dns_name(&mut out, owner);
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&60u32.to_be_bytes());
+    out.extend_from_slice(&4u16.to_be_bytes());
+    out.extend_from_slice(&ip.octets());
+    out
+}
+
+#[test]
+fn truncated_and_wrong_owner_answers_yield_no_ips_but_cname_chain_does() {
+    let q = build_query(0x7777, "alias.example", 1);
+    let mut truncated = build_a_response(&q, Ipv4Addr::new(198, 51, 100, 9), 60);
+    truncated[2] |= 0x02;
+    assert_eq!(parse_dns_response_meta(&truncated), (None, Vec::new()));
+    let wrong = build_owned_a_response(&q, "evil.example", Ipv4Addr::new(198, 51, 100, 10));
+    assert!(parse_dns_response_meta(&wrong).1.is_empty());
+    // CNAME chain: alias.example -> target.example -> A
+    let mut chain = q.clone();
+    chain[2] = 0x81;
+    chain[3] = 0x80;
+    chain[6..8].copy_from_slice(&2u16.to_be_bytes());
+    chain.extend_from_slice(&[0xc0, 0x0c]);
+    chain.extend_from_slice(&5u16.to_be_bytes());
+    chain.extend_from_slice(&1u16.to_be_bytes());
+    chain.extend_from_slice(&60u32.to_be_bytes());
+    let mut rdata = Vec::new();
+    encode_dns_name(&mut rdata, "target.example");
+    chain.extend_from_slice(&u16::try_from(rdata.len()).expect("fits").to_be_bytes());
+    chain.extend_from_slice(&rdata);
+    encode_dns_name(&mut chain, "target.example");
+    chain.extend_from_slice(&1u16.to_be_bytes());
+    chain.extend_from_slice(&1u16.to_be_bytes());
+    chain.extend_from_slice(&60u32.to_be_bytes());
+    chain.extend_from_slice(&4u16.to_be_bytes());
+    chain.extend_from_slice(&Ipv4Addr::new(203, 0, 113, 55).octets());
+    assert_eq!(
+        parse_dns_response_meta(&chain).1,
+        vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 55))]
+    );
+    // A non-IN (CH) CNAME must not extend the chain for an IN query, even
+    // when the target's A record is IN.
+    let mut chain_ch = q.clone();
+    chain_ch[2] = 0x81;
+    chain_ch[3] = 0x80;
+    chain_ch[6..8].copy_from_slice(&2u16.to_be_bytes());
+    chain_ch.extend_from_slice(&[0xc0, 0x0c]);
+    chain_ch.extend_from_slice(&5u16.to_be_bytes());
+    chain_ch.extend_from_slice(&3u16.to_be_bytes()); // CH class
+    chain_ch.extend_from_slice(&60u32.to_be_bytes());
+    let mut rdata = Vec::new();
+    encode_dns_name(&mut rdata, "target.example");
+    chain_ch.extend_from_slice(&u16::try_from(rdata.len()).expect("fits").to_be_bytes());
+    chain_ch.extend_from_slice(&rdata);
+    encode_dns_name(&mut chain_ch, "target.example");
+    chain_ch.extend_from_slice(&1u16.to_be_bytes());
+    chain_ch.extend_from_slice(&1u16.to_be_bytes());
+    chain_ch.extend_from_slice(&60u32.to_be_bytes());
+    chain_ch.extend_from_slice(&4u16.to_be_bytes());
+    chain_ch.extend_from_slice(&Ipv4Addr::new(203, 0, 113, 56).octets());
+    assert!(
+        parse_dns_response_meta(&chain_ch).1.is_empty(),
+        "CH-class CNAME must not resolve an IN query"
+    );
+}
+
+#[test]
+fn cache_evicts_by_bytes_not_only_entry_count() {
+    let mut cache = DnsCache::new(2);
+    let now = Instant::now();
+    let padded = |name: &str| {
+        let wire = build_query(0x1234, name, 1);
+        let mut resp = build_a_response(&wire, Ipv4Addr::new(1, 2, 3, 4), 60);
+        resp.extend(vec![0u8; 5000]);
+        resp
+    };
+    let q1 = parse_dns_query(&build_query(0x1111, "one.example", 1)).expect("q1");
+    let q2 = parse_dns_query(&build_query(0x2222, "two.example", 1)).expect("q2");
+    cache.insert(&q1, Arc::from(padded("one.example")), 60, false, now);
+    cache.insert(&q2, Arc::from(padded("two.example")), 60, false, now);
+    assert!(cache.get(&q1, now).is_none(), "byte cap must evict LRU");
+    assert!(cache.get(&q2, now).is_some());
+}
+
+#[test]
+fn cd_bit_enters_both_parsers_and_the_cache_key() {
+    let mut cd_wire = build_query(0x1234, "cd.example", 1);
+    cd_wire[3] |= 0x10;
+    let plain_wire = build_query(0x1234, "cd.example", 1);
+    let owned_cd = parse_dns_query(&cd_wire).expect("cd query");
+    let owned_plain = parse_dns_query(&plain_wire).expect("plain query");
+    assert!(owned_cd.checking_disabled);
+    assert!(!owned_plain.checking_disabled);
+    let borrowed_cd = parse_dns_query_borrowed(&cd_wire).expect("borrowed cd");
+    assert!(borrowed_cd.checking_disabled);
+    assert!(
+        !parse_dns_query_borrowed(&plain_wire)
+            .expect("borrowed plain")
+            .checking_disabled
+    );
+    let mut cache = DnsCache::new(4);
+    let now = Instant::now();
+    cache.insert(
+        &owned_plain,
+        Arc::from(build_a_response(&plain_wire, Ipv4Addr::new(1, 1, 1, 1), 60)),
+        60,
+        false,
+        now,
+    );
+    cache.insert(
+        &owned_cd,
+        Arc::from(build_a_response(&cd_wire, Ipv4Addr::new(2, 2, 2, 2), 60)),
+        60,
+        false,
+        now,
+    );
+    assert_eq!(
+        parse_dns_response_meta(&cache.get(&owned_plain, now).expect("plain hit")).1,
+        vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))]
+    );
+    assert_eq!(
+        parse_dns_response_meta(&cache.get(&owned_cd, now).expect("cd hit")).1,
+        vec![IpAddr::V4(Ipv4Addr::new(2, 2, 2, 2))]
+    );
+}
+
+#[tokio::test]
+async fn identical_burst_of_129_coalesces_without_burning_leader_permits() {
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const BURST: u16 = 129;
+    let local_dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind");
+    let local_addr = local_dns.local_addr().expect("addr");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let release = Arc::new(tokio::sync::Notify::new());
+    let release_srv = Arc::clone(&release);
+    let server = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        let (len, peer) = local_dns.recv_from(&mut buf).await.expect("recv first");
+        hits_srv.fetch_add(1, Ordering::SeqCst);
+        let first = buf[..len].to_vec();
+        release_srv.notified().await;
+        let resp = build_a_response(&first, Ipv4Addr::new(192, 168, 1, 42), 60);
+        local_dns.send_to(&resp, peer).await.expect("send");
+        // Duplicates, if any, were queued before release; a short bounded
+        // check suffices (all followers registered beforehand).
+        while let Ok(Ok((len, peer))) =
+            timeout(Duration::from_millis(10), local_dns.recv_from(&mut buf)).await
+        {
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let resp = build_a_response(&buf[..len], Ipv4Addr::new(192, 168, 1, 42), 60);
+            let _ = local_dns.send_to(&resp, peer).await;
+        }
+    });
+    let (tun_tx, mut tun_rx) = mpsc::channel(256);
+    let dummy_reality =
+        beam_core::reality::RealityClientConfig::new([1u8; 32], "aabb", "example.com")
+            .expect("reality");
+    let client_cfg = BeamClientConfig::new(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 1),
+        dummy_reality,
+        [2u8; 16],
+    );
+    let dns_cfg = DnsConfig::new(
+        DnsUpstream::PlainTcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53)),
+        Some(local_addr),
+    );
+    let interceptor = DnsInterceptor::new(client_cfg, dns_cfg, tun_tx);
+    let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_300);
+    let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
+    for i in 0..BURST {
+        interceptor.handle_query(src, dst, &build_query(0x3000 + i, "burst129.lan", 1));
+    }
+    wait_for_followers(&interceptor, (BURST - 1) as usize).await;
+    release.notify_one();
+    let mut seen = HashSet::new();
+    for _ in 0..BURST {
+        let pkt = timeout(Duration::from_secs(5), tun_rx.recv())
+            .await
+            .expect("reply timeout")
+            .expect("pkt");
+        let ip = crate::packet::parse_ip(&pkt).expect("ip");
+        let udp = crate::packet::parse_udp(ip.payload).expect("udp");
+        assert_eq!(
+            udp.payload[3] & 0x0f,
+            0,
+            "every burst query must be answered"
+        );
+        let (_, ips) = parse_dns_response_meta(udp.payload);
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42))]);
+        seen.insert(u16::from_be_bytes([udp.payload[0], udp.payload[1]]));
+    }
+    assert_eq!(seen.len(), usize::from(BURST));
+    timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timeout")
+        .expect("server");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_answer_blocked_on_cache_lock_after_network_change_is_not_cached() {
+    let local_dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind");
+    let local_addr = local_dns.local_addr().expect("addr");
+    let release = Arc::new(tokio::sync::Notify::new());
+    let release_srv = Arc::clone(&release);
+    let server = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        let (len, peer) = local_dns.recv_from(&mut buf).await.expect("recv");
+        let req = buf[..len].to_vec();
+        release_srv.notified().await;
+        let resp = build_a_response(&req, Ipv4Addr::new(192, 168, 1, 88), 60);
+        local_dns.send_to(&resp, peer).await.expect("send");
+    });
+    let (interceptor, mut tun_rx) = test_interceptor(Some(local_addr));
+    let wire = build_query(0x6464, "race.lan", 1);
+    let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_301);
+    let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
+    interceptor.handle_query(src, dst, &wire);
+    // A holder thread owns the cache lock (leader is still awaiting the
+    // server) and clears local entries under it only after release, exactly
+    // like on_network_change after its generation bump.
+    let (acq_tx, acq_rx) = std::sync::mpsc::channel::<()>();
+    let (rel_tx, rel_rx) = std::sync::mpsc::channel::<()>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let cache_arc = Arc::clone(&interceptor.cache);
+    std::thread::spawn(move || {
+        let mut guard = cache_arc.lock().expect("cache lock");
+        let _ = acq_tx.send(());
+        let _ = rel_rx.recv();
+        guard.clear_local();
+        drop(guard);
+        let _ = done_tx.send(());
+    });
+    timeout(Duration::from_secs(5), async {
+        while acq_rx.try_recv().is_err() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("holder acquires cache lock");
+    release.notify_one();
+    timeout(
+        Duration::from_secs(5),
+        tokio::time::sleep(Duration::from_millis(500)),
+    )
+    .await
+    .expect("sleep bounded");
+    interceptor.net_gen.send_modify(|g| *g = g.wrapping_add(1));
+    let _ = rel_tx.send(());
+    let _pkt = timeout(Duration::from_secs(5), tun_rx.recv())
+        .await
+        .expect("reply timeout")
+        .expect("reply pkt");
+    timeout(Duration::from_secs(5), async {
+        while done_rx.try_recv().is_err() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("holder releases cache lock");
+    timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timeout")
+        .expect("server");
+    let query = parse_dns_query(&wire).expect("query");
+    let cached = interceptor
+        .cache
+        .lock()
+        .expect("cache")
+        .get(&query, Instant::now());
+    assert!(
+        cached.is_none(),
+        "stale local answer must not re-enter cache"
+    );
 }

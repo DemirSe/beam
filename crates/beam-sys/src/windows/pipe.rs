@@ -1,4 +1,4 @@
-//! Windows Named Pipe IPC server/client wrappers with SDDL DACL enforcement.
+//! Windows Named Pipe IPC server wrapper with SDDL DACL enforcement.
 //!
 //! The pipe is the only channel between the unelevated tray and the
 //! `LocalSystem` service, so the DACL is built here from an explicit SDDL
@@ -20,22 +20,20 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY,
-    ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, ERROR_SEM_TIMEOUT, GENERIC_READ, GENERIC_WRITE,
-    HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_CONNECTED,
+    ERROR_PIPE_NOT_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
-    PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
@@ -529,115 +527,6 @@ impl NamedPipeServer {
     }
 }
 
-/// Client end of the IPC pipe, used by the CLI and the integration tests.
-pub struct NamedPipeClient;
-
-impl NamedPipeClient {
-    /// Sends one request line and returns the response line.
-    ///
-    /// `line` must not contain a line terminator; one is appended. Both the
-    /// write and the read are bounded by `timeout_ms` and by
-    /// [`MAX_IPC_MESSAGE_BYTES`].
-    pub fn request(pipe_name: &str, line: &[u8], timeout_ms: u32) -> io::Result<Vec<u8>> {
-        validate_pipe_name(pipe_name)?;
-        validate_request(line)?;
-        let timeout = checked_timeout(timeout_ms)?;
-        let started = Instant::now();
-        let name = wide_str(pipe_name)?;
-        let handle = open_pipe_client(&name, timeout, started)?;
-        let event = create_event()?;
-        let mut overlapped = OVERLAPPED {
-            hEvent: event.raw(),
-            ..OVERLAPPED::default()
-        };
-
-        let mut request = Vec::with_capacity(line.len() + 1);
-        request.extend_from_slice(line);
-        request.push(b'\n');
-        let write_budget = remaining_duration(timeout, started)?;
-        write_all(handle.raw(), &mut overlapped, &request, write_budget)?;
-
-        let raw = handle.raw();
-        let read_budget_ms = remaining_millis_nonzero(timeout, started)?;
-        read_line(
-            MAX_IPC_MESSAGE_BYTES,
-            read_budget_ms,
-            |buffer, budget_ms| read_some(raw, &mut overlapped, buffer, budget_ms),
-        )
-    }
-}
-
-/// Returns the remaining timeout duration, or `TimedOut` once `timeout` has
-/// elapsed.
-fn remaining_duration(timeout: Duration, started: Instant) -> io::Result<Duration> {
-    let elapsed = started.elapsed();
-    if elapsed >= timeout {
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "named pipe request timed out",
-        ));
-    }
-    Ok(timeout
-        .saturating_sub(elapsed)
-        .max(Duration::from_millis(1)))
-}
-
-/// Returns the remaining timeout in whole milliseconds (`>= 1`), or `TimedOut`
-/// once `timeout` has elapsed. Never returns `0`, which `WaitNamedPipeW`
-/// interprets as `NMPWAIT_USE_DEFAULT_WAIT` and `checked_timeout` rejects.
-fn remaining_millis_nonzero(timeout: Duration, started: Instant) -> io::Result<u32> {
-    let rem = remaining_duration(timeout, started)?;
-    let ms = u32::try_from(rem.as_millis()).unwrap_or(u32::MAX - 1);
-    Ok(ms.max(1))
-}
-
-/// Opens the named pipe client handle, retrying with `WaitNamedPipeW` on
-/// `ERROR_PIPE_BUSY` within the shared request timeout budget.
-fn open_pipe_client(name: &[u16], timeout: Duration, started: Instant) -> io::Result<OwnedHandle> {
-    loop {
-        // SAFETY: `name` is NUL-terminated UTF-16 and outlives the call; there is
-        // no template handle and no security attributes, so both pointers are
-        // null. `FILE_FLAG_OVERLAPPED` makes every later operation cancellable.
-        let handle = unsafe {
-            CreateFileW(
-                name.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                0,
-                ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_OVERLAPPED,
-                ptr::null_mut(),
-            )
-        };
-        match OwnedHandle::from_create(handle) {
-            Ok(owned) => return Ok(owned),
-            Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
-                let wait_ms = remaining_millis_nonzero(timeout, started)?;
-                // SAFETY: `name` is NUL-terminated UTF-16 and outlives the call.
-                let ready = unsafe { WaitNamedPipeW(name.as_ptr(), wait_ms) };
-                if ready == 0 {
-                    let wait_err = io::Error::last_os_error();
-                    let raw = wait_err.raw_os_error();
-                    return Err(
-                        if raw == Some(ERROR_SEM_TIMEOUT as i32)
-                            || raw == Some(WAIT_TIMEOUT as i32)
-                            || started.elapsed() >= timeout
-                        {
-                            io::Error::new(
-                                io::ErrorKind::TimedOut,
-                                "timed out waiting for busy named pipe",
-                            )
-                        } else {
-                            wait_err
-                        },
-                    );
-                }
-            }
-            Err(err) => return Err(err),
-        }
-    }
-}
-
 /// Clears the completion fields of a reusable `OVERLAPPED` and resets its event.
 ///
 /// The caller must have no operation pending on `overlapped`; every path in this
@@ -708,14 +597,18 @@ fn wait_io(handle: HANDLE, overlapped: &mut OVERLAPPED, timeout_ms: u32) -> io::
     if wait == WAIT_OBJECT_0 {
         return finish_io(handle, overlapped);
     }
-    cancel_and_drain(handle, overlapped);
     if wait == WAIT_TIMEOUT {
+        cancel_and_drain(handle, overlapped);
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
             "named pipe I/O timed out",
         ));
     }
-    Err(io::Error::last_os_error())
+    // Save the wait error before the drain: its blocking `GetOverlappedResult`
+    // overwrites the thread error with the cancellation result.
+    let error = io::Error::last_os_error();
+    cancel_and_drain(handle, overlapped);
+    Err(error)
 }
 
 /// Reads one chunk from the pipe, returning `0` when the peer closed.
@@ -910,21 +803,6 @@ fn reply_line_body(line: &[u8]) -> io::Result<&[u8]> {
     Ok(body)
 }
 
-/// Verifies a request line: non-empty, bounded (leaving room for `\n`), and
-/// free of terminators.
-fn validate_request(line: &[u8]) -> io::Result<()> {
-    if line.is_empty() || line.len() >= MAX_IPC_MESSAGE_BYTES {
-        return Err(invalid_input(format!(
-            "IPC request must be 1..={} bytes, excluding terminator",
-            MAX_IPC_MESSAGE_BYTES - 1
-        )));
-    }
-    if line.iter().any(|&byte| byte == b'\n' || byte == b'\r') {
-        return Err(invalid_input("IPC request must be a single line"));
-    }
-    Ok(())
-}
-
 /// Verifies a caller-supplied message bound.
 fn validate_message_bound(max_bytes: usize) -> io::Result<()> {
     if max_bytes == 0 || max_bytes > MAX_IPC_MESSAGE_BYTES {
@@ -972,10 +850,13 @@ fn not_connected() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_IPC_MESSAGE_BYTES, MAX_SID_SUBAUTHORITIES, build_pipe_sddl, read_line, reply_line_body,
-        validate_pipe_name, validate_windows_sid,
+        CancelEvent, MAX_IPC_MESSAGE_BYTES, MAX_SID_SUBAUTHORITIES, NamedPipeServer, OwnedHandle,
+        build_pipe_sddl, read_line, reply_line_body, validate_pipe_name, validate_windows_sid,
     };
     use std::io;
+    use std::ptr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     #[test]
     fn sid_validation_accepts_canonical_user_and_well_known_sids() {
@@ -1204,5 +1085,185 @@ mod tests {
                 .kind(),
             io::ErrorKind::InvalidInput
         );
+    }
+
+    /// A pipe name no other test uses, so parallel tests cannot squat or
+    /// cross-connect each other's instances.
+    fn unique_pipe_name(tag: &str) -> String {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        format!(
+            r"\\.\pipe\beam-test-{tag}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    /// Minimal synchronous pipe client for the lifecycle tests. The handle
+    /// is not overlapped, so each read and write completes before returning
+    /// and there is no `OVERLAPPED` to drain.
+    struct TestClient(OwnedHandle);
+
+    impl TestClient {
+        fn connect(pipe_name: &str) -> io::Result<Self> {
+            use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+            use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING};
+
+            let name = crate::windows::wide_str(pipe_name)?;
+            // The server thread may not have created its instance yet; a
+            // missing or busy instance is transient here, not a failure.
+            let mut last_err = None;
+            for _ in 0..100 {
+                // SAFETY: `name` is NUL-terminated UTF-16 and outlives the
+                // call; no template handle and no security attributes. The
+                // synchronous handle blocks per call below.
+                let handle = unsafe {
+                    CreateFileW(
+                        name.as_ptr(),
+                        GENERIC_READ | GENERIC_WRITE,
+                        0,
+                        ptr::null(),
+                        OPEN_EXISTING,
+                        0,
+                        ptr::null_mut(),
+                    )
+                };
+                match OwnedHandle::from_create(handle) {
+                    Ok(owned) => return Ok(Self(owned)),
+                    Err(err) => last_err = Some(err),
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(last_err.expect("connect loop runs at least once"))
+        }
+
+        fn write_all(&self, data: &[u8]) -> io::Result<()> {
+            use windows_sys::Win32::Storage::FileSystem::WriteFile;
+
+            let len = u32::try_from(data.len()).expect("test payload fits u32");
+            let mut written = 0_u32;
+            // SAFETY: the handle is live and owned by `self`, and `data` /
+            // `len` describe the same live region for the duration of the
+            // synchronous call.
+            let ok = unsafe {
+                WriteFile(
+                    self.0.raw(),
+                    data.as_ptr(),
+                    len,
+                    &raw mut written,
+                    ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            assert_eq!(written, len, "synchronous pipe write must be complete");
+            Ok(())
+        }
+
+        fn read_line(&self) -> io::Result<Vec<u8>> {
+            use windows_sys::Win32::Storage::FileSystem::ReadFile;
+
+            let mut line = Vec::new();
+            loop {
+                let mut byte = [0_u8; 1];
+                let mut read = 0_u32;
+                // SAFETY: the handle is live and owned by `self`, and `byte`
+                // is a live one-byte writable buffer for the synchronous call.
+                let ok = unsafe {
+                    ReadFile(
+                        self.0.raw(),
+                        byte.as_mut_ptr(),
+                        1,
+                        &raw mut read,
+                        ptr::null_mut(),
+                    )
+                };
+                if ok == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if read == 0 || byte[0] == b'\n' {
+                    return Ok(line);
+                }
+                line.push(byte[0]);
+            }
+        }
+    }
+
+    #[test]
+    fn accept_or_cancel_with_pre_set_event_connects_no_client_and_stays_usable() {
+        let pipe_name = unique_pipe_name("cancel");
+        let mut server = NamedPipeServer::create(&pipe_name, None).expect("create pipe server");
+        let cancel = CancelEvent::new().expect("cancel event");
+        cancel.set().expect("pre-set cancel event");
+        assert!(
+            !server
+                .accept_or_cancel(&cancel)
+                .expect("pre-set accept cancels"),
+            "a pre-set cancel event must not connect a client"
+        );
+
+        // The cancelled accept drained its overlapped operation, so the same
+        // instance accepts a real client once the event is reset. The server
+        // is not `Send`, so the client connects from a helper thread while
+        // this thread accepts.
+        cancel.reset().expect("reset cancel event");
+        let client_name = pipe_name.clone();
+        let connect_thread = std::thread::spawn(move || TestClient::connect(&client_name));
+        assert!(
+            server.accept_or_cancel(&cancel).expect("second accept"),
+            "the reused instance must accept a real client"
+        );
+        let _client = connect_thread
+            .join()
+            .expect("connect thread")
+            .expect("client connects after cancel");
+    }
+
+    #[test]
+    fn mid_line_read_timeout_leaves_the_server_usable() {
+        let pipe_name = unique_pipe_name("timeout");
+        let client_name = pipe_name.clone();
+        let (read_started_tx, read_started_rx) = std::sync::mpsc::channel::<()>();
+        let server_thread = std::thread::spawn(move || -> io::Result<Vec<u8>> {
+            let mut server = NamedPipeServer::create(&pipe_name, None)?;
+            let cancel = CancelEvent::new()?;
+            assert!(server.accept_or_cancel(&cancel)?);
+            // Signal just before the bounded read starts so the client's
+            // sleep is measured from the read budget, not from thread
+            // startup: a late-scheduled server thread cannot eat the margin.
+            let _ = read_started_tx.send(());
+            // The client sends a partial line and then waits: the bounded
+            // read must time out instead of hanging, having cancelled and
+            // drained its overlapped read.
+            let err = server
+                .read_line_bounded(64, 200)
+                .expect_err("mid-line read must time out");
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+            // The drained server still serves the rest of the conversation.
+            let line = server.read_line_bounded(64, 2_000)?;
+            server.write_line_bounded(b"reply", 2_000)?;
+            server.wait_client_close(2_000)?;
+            server.disconnect()?;
+            Ok(line)
+        });
+
+        let client = TestClient::connect(&client_name).expect("client connects");
+        client.write_all(b"partial").expect("partial write");
+        read_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server bounded read starts");
+        // Outlast the server's 200 ms read budget so its timeout fires
+        // before the remainder of the line arrives.
+        std::thread::sleep(Duration::from_millis(1_000));
+        client.write_all(b"rest\n").expect("remainder write");
+        let reply = client.read_line().expect("reply line");
+        assert_eq!(reply, b"reply");
+        drop(client);
+
+        let line = server_thread
+            .join()
+            .expect("server thread")
+            .expect("server flow");
+        assert_eq!(line, b"rest");
     }
 }

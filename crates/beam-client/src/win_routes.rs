@@ -167,6 +167,9 @@ mod imp {
     /// At most 3 dynamic-bypass cap warnings per 600 s window.
     static DYNAMIC_BYPASS_CAP_LOG: LazyLock<RateLimiter> =
         LazyLock::new(|| RateLimiter::new(3, Duration::from_secs(600)));
+    /// At most 1 routes-state write warning per 30 s window.
+    static ROUTES_STATE_WRITE_LOG: LazyLock<RateLimiter> =
+        LazyLock::new(|| RateLimiter::new(1, Duration::from_secs(30)));
 
     /// Interface indexes of the physical default gateways, shared with the
     /// socket protectors that bind upstream sockets to them.
@@ -235,9 +238,10 @@ mod imp {
     ///
     /// Every route this guard installs is tracked, so both a partial [`setup`]
     /// failure and a normal shutdown roll back exactly those routes. [`Drop`]
-    /// removes the WFP session, the bypass and split routes, the tunnel DNS
-    /// server, and `routes.state`; closing the WinTun adapter removes the
-    /// interface addresses.
+    /// removes the WFP session, the bypass and split routes, and the tunnel DNS
+    /// server; it removes `routes.state` only once every bypass delete
+    /// succeeded, otherwise it rewrites the failed routes for a later cleanup.
+    /// Closing the WinTun adapter removes the interface addresses.
     ///
     /// [`setup`]: WindowsRouteGuard::setup
     pub struct WindowsRouteGuard {
@@ -545,16 +549,31 @@ mod imp {
 
         /// Removes every bypass route this guard installed, keeping the split
         /// routes in place so the tunnel stays fail-closed.
-        fn clear_bypass_routes(&mut self) {
-            if let Some(route) = self.server_route.take() {
-                remove_route(&route);
+        ///
+        /// Returns `false` when a delete failed; the failed routes stay in
+        /// their tracked fields so `Drop` can write them back to
+        /// `routes.state` for a later cleanup instead of losing them.
+        fn clear_bypass_routes(&mut self) -> bool {
+            let mut all_removed = true;
+            if let Some(route) = self.server_route.take()
+                && !remove_route(&route)
+            {
+                all_removed = false;
+                self.server_route = Some(route);
             }
-            if let Some(route) = self.dns_route.take() {
-                remove_route(&route);
+            if let Some(route) = self.dns_route.take()
+                && !remove_route(&route)
+            {
+                all_removed = false;
+                self.dns_route = Some(route);
             }
-            for route in self.extra_routes.drain(..) {
-                remove_route(&route);
+            for route in std::mem::take(&mut self.extra_routes) {
+                if !remove_route(&route) {
+                    all_removed = false;
+                    self.extra_routes.push(route);
+                }
             }
+            all_removed
         }
 
         /// Reconciles the bypass routes for the current gateways.
@@ -582,14 +601,26 @@ mod imp {
             } else {
                 false
             };
-            if !keep_server && let Some(route) = self.server_route.take() {
-                remove_route(&route);
+            // A failed delete means the route probably still exists
+            // (`delete_route` already treats an already-gone row as success):
+            // park it back in a tracked list below so the next
+            // `persist_routes_state` keeps it in `routes.state`.
+            let mut failed: Vec<InterfaceRoute> = Vec::new();
+            if !keep_server
+                && let Some(route) = self.server_route.take()
+                && !remove_route(&route)
+            {
+                failed.push(route);
             }
-            if let Some(route) = self.dns_route.take() {
-                remove_route(&route);
+            if let Some(route) = self.dns_route.take()
+                && !remove_route(&route)
+            {
+                failed.push(route);
             }
-            for route in self.extra_routes.drain(..) {
-                remove_route(&route);
+            for route in std::mem::take(&mut self.extra_routes) {
+                if !remove_route(&route) {
+                    failed.push(route);
+                }
             }
             if !keep_server && !self.server_ip.is_loopback() {
                 self.server_route = self.install_bypass(self.server_ip);
@@ -614,6 +645,16 @@ mod imp {
             for ip in dynamic {
                 if let Some(route) = self.install_bypass(ip) {
                     info!(ip = %ip, "installed dynamic bypass.domains route");
+                    self.extra_routes.push(route);
+                }
+            }
+            // Park each failed removal that the reinstall did not already
+            // track under the exact same tuple, so it stays persisted.
+            for route in failed {
+                let tracked = self.server_route.as_ref() == Some(&route)
+                    || self.dns_route.as_ref() == Some(&route)
+                    || self.extra_routes.contains(&route);
+                if !tracked {
                     self.extra_routes.push(route);
                 }
             }
@@ -724,8 +765,12 @@ mod imp {
                     route.destination == oldest && route.prefix_len == prefix_len
                 });
                 if let Some(position) = position {
-                    let route = self.extra_routes.remove(position);
-                    remove_route(&route);
+                    let route = self.extra_routes[position].clone();
+                    // Keep the entry tracked when the delete fails so
+                    // `persist_routes_state` and `Drop` retry it.
+                    if remove_route(&route) {
+                        let _ = self.extra_routes.remove(position);
+                    }
                     changed = true;
                 }
             }
@@ -881,7 +926,7 @@ mod imp {
             // Drop the dynamic WFP session first, so no filter can outlive the
             // routes it permits.
             self.wfp = None;
-            self.clear_bypass_routes();
+            let bypass_removed = self.clear_bypass_routes();
             for route in self.split_routes.drain(..) {
                 remove_route(&route);
             }
@@ -891,7 +936,15 @@ mod imp {
             if let Err(err) = flush_dns_cache() {
                 debug!(error = %err, "failed to flush the DNS cache on shutdown");
             }
-            let _ = std::fs::remove_file(&self.routes_state_path);
+            if bypass_removed {
+                let _ = std::fs::remove_file(&self.routes_state_path);
+            } else {
+                // A failed delete leaves the route in the table; write the
+                // still-tracked routes back so the next start (or
+                // `--cleanup-routes`) can retry instead of losing them.
+                let failed = self.collect_persisted_routes();
+                write_routes_state_atomic(&self.routes_state_path, &failed);
+            }
         }
     }
 
@@ -933,14 +986,21 @@ mod imp {
 
     /// Deletes one installed route, logging a failure instead of propagating
     /// it: a stale row must not stop the rest of the rollback.
-    fn remove_route(route: &InterfaceRoute) {
-        if let Err(err) = delete_route(route) {
-            warn!(
-                destination = %route.destination,
-                prefix_len = route.prefix_len,
-                error = %err,
-                "failed to remove route"
-            );
+    ///
+    /// Returns `false` when the delete failed, so the caller keeps the route
+    /// tracked (`delete_route` already counts an already-gone row as success).
+    fn remove_route(route: &InterfaceRoute) -> bool {
+        match delete_route(route) {
+            Ok(()) => true,
+            Err(err) => {
+                warn!(
+                    destination = %route.destination,
+                    prefix_len = route.prefix_len,
+                    error = %err,
+                    "failed to remove route"
+                );
+                false
+            }
         }
     }
 
@@ -949,15 +1009,30 @@ mod imp {
         use std::io::Write as _;
 
         let body = format_routes_state(routes);
-        let Ok((tmp, mut file)) = crate::win_ipc::create_temp_sibling(path) else {
-            return;
+        let (tmp, mut file) = match crate::win_ipc::create_temp_sibling(path) {
+            Ok(pair) => pair,
+            Err(err) => {
+                if let Some(suppressed) = ROUTES_STATE_WRITE_LOG.allow() {
+                    warn!(path = %path.display(), stage = "create", error = %err, suppressed, "failed to persist routes.state");
+                }
+                return;
+            }
         };
         let written = file
             .write_all(body.as_bytes())
             .and_then(|()| file.sync_all());
         drop(file);
-        if let Err(err) = written.and_then(|()| std::fs::rename(&tmp, path)) {
-            warn!(path = %path.display(), error = %err, "failed to persist routes.state");
+        if let Err(err) = written {
+            if let Some(suppressed) = ROUTES_STATE_WRITE_LOG.allow() {
+                warn!(path = %path.display(), stage = "write", error = %err, suppressed, "failed to persist routes.state");
+            }
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
+        if let Err(err) = std::fs::rename(&tmp, path) {
+            if let Some(suppressed) = ROUTES_STATE_WRITE_LOG.allow() {
+                warn!(path = %path.display(), stage = "rename", error = %err, suppressed, "failed to persist routes.state");
+            }
             let _ = std::fs::remove_file(&tmp);
         }
     }

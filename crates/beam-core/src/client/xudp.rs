@@ -238,17 +238,30 @@ pub async fn run_writer<W: AsyncWriteExt + Unpin>(
 ) -> usize {
     let mut batch: Vec<u8> = Vec::with_capacity(WRITE_COALESCE_CAP);
     let mut carry: Option<Vec<u8>> = None;
+    let mut closing = false;
 
     loop {
         let first = match carry.take() {
             Some(frame) => frame,
+            // Once the close signal was observed, `changed()` will not fire
+            // again for the same value, so drain by polling the queue until
+            // it is empty instead of waiting for another notification.
+            None if closing => match outbound_rx.try_recv() {
+                Ok(frame) => frame,
+                Err(_) => break,
+            },
             None => tokio::select! {
                 biased;
                 _ = writer_closed_rx.changed() => {
                     if *writer_closed_rx.borrow() {
-                        break;
+                        closing = true;
+                        match outbound_rx.try_recv() {
+                            Ok(frame) => frame,
+                            Err(_) => break,
+                        }
+                    } else {
+                        continue;
                     }
-                    continue;
                 }
                 maybe = outbound_rx.recv() => {
                     let Some(frame) = maybe else {
@@ -517,6 +530,7 @@ async fn run_mux_writer<W: AsyncWriteExt + Unpin>(
 
 /// Multiplexed XUDP client running over one VLESS `Command::Mux` stream.
 pub struct XudpClient {
+    writer_closed_tx: Option<watch::Sender<bool>>,
     table: Arc<Mutex<SessionTable>>,
     /// Set by [`SessionTable::close_all`], the single close path, so `is_open`
     /// never waits for the session-table mutex.
@@ -568,6 +582,7 @@ impl XudpClient {
         ));
 
         Ok(Self {
+            writer_closed_tx: Some(closed_tx.clone()),
             table,
             closed,
             outbound_tx: Some(outbound_tx),
@@ -590,9 +605,11 @@ impl XudpClient {
             Arc::clone(&closed),
         )));
         let (outbound_tx, outbound_rx) = mpsc::channel(outbound_queue.max(1));
+        let (writer_closed_tx, _writer_closed_rx) = watch::channel(false);
         let reader_task = tokio::spawn(std::future::pending::<()>());
         (
             Self {
+                writer_closed_tx: Some(writer_closed_tx),
                 table,
                 closed,
                 outbound_tx: Some(outbound_tx),
@@ -651,6 +668,19 @@ impl XudpClient {
 
     async fn close_with_timeout(mut self, flush_timeout: Duration) {
         self.outbound_tx.take();
+        // Mark sessions closed before signalling the writer: a session that
+        // sends during the drain then fails `is_live()` instead of enqueueing
+        // after the writer's final drain check and vanishing uncounted.
+        // Queued frames are untouched and still drain below.
+        if let Ok(mut t) = self.table.lock() {
+            t.close_all();
+        }
+        // Live sessions hold outbound sender clones, so dropping ours never
+        // closes the queue. Signal the writer explicitly; it drains the
+        // queued frames and its shutdown path runs before the flush bound.
+        if let Some(tx) = self.writer_closed_tx.as_ref() {
+            let _ = tx.send(true);
+        }
         if let Some(writer) = self.writer_task.as_mut() {
             tokio::select! {
                 _ = &mut *writer => {
@@ -662,9 +692,6 @@ impl XudpClient {
                     self.writer_task = None;
                 }
             }
-        }
-        if let Ok(mut t) = self.table.lock() {
-            t.close_all();
         }
         self.reader_task.abort();
     }
@@ -731,10 +758,11 @@ impl XudpSession {
         payload: Vec<u8>,
     ) -> Result<(), XudpClientError> {
         let frame = self.encode_owned(destination, payload)?;
-        self.outbound_tx
-            .send(frame)
-            .await
-            .map_err(|_| XudpClientError::Closed)?;
+        match timeout(WRITE_TIMEOUT, self.outbound_tx.send(frame)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return Err(XudpClientError::Closed),
+            Err(_) => return Err(XudpClientError::OutboundQueueFull),
+        }
         self.sent_new = true;
         Ok(())
     }
@@ -856,7 +884,7 @@ impl XudpSession {
     /// Allocates a datagram buffer with [`FRAME_HEADER_RESERVE`] bytes of
     /// headroom so [`Self::send_owned`] can prepend the header without growing.
     pub fn alloc_payload(size: usize) -> Vec<u8> {
-        Vec::with_capacity(FRAME_HEADER_RESERVE.saturating_add(size))
+        Vec::with_capacity(FRAME_HEADER_RESERVE.saturating_add(size.min(MAX_PAYLOAD_LEN)))
     }
 
     /// Returns `true` while this session is still registered on a live mux.
@@ -891,10 +919,11 @@ impl XudpSession {
         };
         let mut encoded = Vec::with_capacity(64 + payload.len());
         encode_frame(&mut encoded, spec)?;
-        self.outbound_tx
-            .send(encoded)
-            .await
-            .map_err(|_| XudpClientError::Closed)?;
+        match timeout(WRITE_TIMEOUT, self.outbound_tx.send(encoded)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return Err(XudpClientError::Closed),
+            Err(_) => return Err(XudpClientError::OutboundQueueFull),
+        }
         self.sent_new = true;
         Ok(())
     }
@@ -1137,6 +1166,84 @@ mod tests {
                 assert_eq!(decoded[0].1, keep_payload);
             }
         }
+    }
+
+    /// Fills the session outbound queue until it refuses another frame and
+    /// returns how many filler frames were queued.
+    fn fill_outbound_queue(session: &XudpSession) -> usize {
+        let mut filled = 0;
+        while session.outbound_tx.try_send(vec![0]).is_ok() {
+            filled += 1;
+        }
+        assert!(filled > 0, "outbound queue must accept filler frames");
+        filled
+    }
+
+    fn drain_outbound_queue(rx: &mut mpsc::Receiver<Vec<u8>>, filled: usize) {
+        for _ in 0..filled {
+            rx.try_recv().expect("filler frame");
+        }
+    }
+
+    fn assert_next_frame_is_new(rx: &mut mpsc::Receiver<Vec<u8>>, payload: &[u8]) {
+        let bytes = rx.try_recv().expect("queued frame");
+        let (frame, consumed) = parse_frame(&bytes)
+            .expect("parse frame")
+            .expect("complete frame");
+        assert_eq!(consumed, bytes.len());
+        assert_eq!(frame.status, SessionStatus::New);
+        assert_eq!(frame.payload, payload);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queue_send_timeout_leaves_sent_new_clear_for_retry() {
+        // Paused time makes the 10 s bound fire instantly (virtual clock),
+        // so this proves the timeout mapping without a real 10 s wait.
+        let dest = test_dest(false);
+
+        // `send_inner` path (send/send_to).
+        let (mut session, mut rx, _table) = new_test_session();
+        let filled = fill_outbound_queue(&session);
+        let started = tokio::time::Instant::now();
+        let err = session
+            .send_to(dest.clone(), b"ping")
+            .await
+            .expect_err("full outbound queue must time out");
+        assert!(matches!(err, XudpClientError::OutboundQueueFull));
+        assert_eq!(started.elapsed(), WRITE_TIMEOUT);
+        assert!(
+            !session.sent_new,
+            "a timed-out send must not mark the New frame as sent"
+        );
+        drain_outbound_queue(&mut rx, filled);
+        session
+            .send_to(dest.clone(), b"ping")
+            .await
+            .expect("retry after draining must succeed");
+        assert!(session.sent_new);
+        assert_next_frame_is_new(&mut rx, b"ping");
+
+        // `send_owned` path: same mapping and retry semantics.
+        let (mut owned, mut owned_rx, _owned_table) = new_test_session();
+        let filled = fill_outbound_queue(&owned);
+        let started = tokio::time::Instant::now();
+        let err = owned
+            .send_owned(dest.clone(), alloc_owned(b"pong"))
+            .await
+            .expect_err("full outbound queue must time out");
+        assert!(matches!(err, XudpClientError::OutboundQueueFull));
+        assert_eq!(started.elapsed(), WRITE_TIMEOUT);
+        assert!(
+            !owned.sent_new,
+            "a timed-out owned send must not mark the New frame as sent"
+        );
+        drain_outbound_queue(&mut owned_rx, filled);
+        owned
+            .send_owned(dest.clone(), alloc_owned(b"pong"))
+            .await
+            .expect("retry after draining must succeed");
+        assert!(owned.sent_new);
+        assert_next_frame_is_new(&mut owned_rx, b"pong");
     }
 
     /// Copies `payload` into a buffer with [`FRAME_HEADER_RESERVE`] headroom, the
@@ -1458,6 +1565,7 @@ mod tests {
         // A real reader task is not needed: exit is signalled through `closed`.
         let reader_task = tokio::spawn(std::future::pending::<()>());
         let mut client = XudpClient {
+            writer_closed_tx: None,
             table: Arc::clone(&table),
             closed: Arc::clone(&closed),
             outbound_tx: Some(outbound_tx),
@@ -1600,7 +1708,9 @@ mod tests {
         });
         let reader_task = tokio::spawn(std::future::pending::<()>());
 
+        let (writer_closed_tx, _writer_closed_rx) = watch::channel(false);
         let client = XudpClient {
+            writer_closed_tx: Some(writer_closed_tx),
             table,
             closed,
             outbound_tx: Some(outbound_tx),
@@ -1701,7 +1811,79 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn closing_writer_counts_frames_left_in_the_queue() {
+    async fn client_close_with_live_session_flushes_and_shuts_down_writer() {
+        let closed = Arc::new(AtomicBool::new(false));
+        let table = Arc::new(Mutex::new(SessionTable::new(4, Arc::clone(&closed))));
+        let (outbound_tx, outbound_rx) = mpsc::channel::<Vec<u8>>(16);
+        let (closed_tx, writer_closed_rx) = watch::channel(false);
+        let (mut server_io, client_io) = tokio::io::duplex(4096);
+        let dropped_frames = Arc::new(AtomicU64::new(0));
+        let writer_task = tokio::spawn(run_mux_writer(
+            client_io,
+            outbound_rx,
+            writer_closed_rx,
+            closed_tx.clone(),
+            Arc::clone(&table),
+            Arc::clone(&dropped_frames),
+        ));
+        let reader_task = tokio::spawn(std::future::pending::<()>());
+        let client = XudpClient {
+            writer_closed_tx: Some(closed_tx.clone()),
+            table: Arc::clone(&table),
+            closed: Arc::clone(&closed),
+            outbound_tx: Some(outbound_tx),
+            reply_queue: 4,
+            reader_task,
+            writer_task: Some(writer_task),
+            dropped_frames: Arc::clone(&dropped_frames),
+        };
+        let mut session = client.open_session(test_dest(false)).expect("open session");
+        session.send(b"hello").await.expect("queue frame");
+        // The session stays alive and holds an outbound sender clone, so
+        // dropping only the client's sender can never end the writer.
+        let start = tokio::time::Instant::now();
+        client.close().await;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "close with a live session must signal the writer, took {elapsed:?}"
+        );
+        let mut received = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let n = timeout(Duration::from_secs(5), server_io.read(&mut chunk))
+                .await
+                .expect("server read within 5s")
+                .expect("server read");
+            if n == 0 {
+                break;
+            }
+            received.extend_from_slice(&chunk[..n]);
+        }
+        let frames = decode_all_frames(&received);
+        assert_eq!(frames, vec![(session.session_id, b"hello".to_vec())]);
+        assert_eq!(dropped_frames.load(Ordering::Relaxed), 0);
+        drop(session);
+    }
+
+    #[test]
+    fn alloc_payload_caps_huge_size() {
+        let buf = XudpSession::alloc_payload(usize::MAX);
+        assert!(buf.is_empty());
+        assert!(
+            buf.capacity() >= FRAME_HEADER_RESERVE + MAX_PAYLOAD_LEN,
+            "capacity {} must cover the capped request",
+            buf.capacity()
+        );
+        assert!(
+            buf.capacity() < FRAME_HEADER_RESERVE + MAX_PAYLOAD_LEN * 2,
+            "huge size must be capped, capacity {}",
+            buf.capacity()
+        );
+    }
+
+    #[tokio::test]
+    async fn closing_writer_drains_queued_frames_then_exits() {
         let (tx, mut rx) = mpsc::channel(4);
         for id in 1..=3u16 {
             tx.send(encode_test_frame(id, SessionStatus::New, b"lost"))
@@ -1714,7 +1896,10 @@ mod tests {
         let mut sink = CountingSink::default();
 
         let lost = run_writer(&mut sink, &mut rx, &mut closed_rx).await;
-        assert_eq!(lost, 3, "a closed writer must count every queued frame");
+        assert_eq!(lost, 0, "a closing writer drains queued frames first");
+        let frames = decode_all_frames(&sink.bytes);
+        assert_eq!(frames.len(), 3);
+        assert!(frames.iter().all(|(_, payload)| payload == b"lost"));
     }
 
     #[test]

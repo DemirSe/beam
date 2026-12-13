@@ -201,6 +201,67 @@ struct CachedFile<T> {
     last_checked: StdInstant,
 }
 
+/// Reloads `slot` from `path` when its stamp changed.
+///
+/// A failed read keeps the previous value (or `default_value` on first load)
+/// with `mtime: None`, so the next reload interval retries instead of
+/// treating the empty fallback as the file's current contents. An oversize
+/// file stores `default_value` with its real stamp: the file is unchanged
+/// and still oversize, so the fast path stays correct.
+#[cfg(unix)]
+fn refresh_cached_file<T, F>(
+    slot: &mut Option<CachedFile<T>>,
+    path: &std::path::Path,
+    max_bytes: u64,
+    now: StdInstant,
+    default_value: T,
+    load: F,
+) where
+    T: Clone,
+    F: FnOnce(&std::path::Path) -> io::Result<T>,
+{
+    let meta = std::fs::metadata(path).ok();
+    let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+    let len = meta.as_ref().map_or(0, std::fs::Metadata::len);
+    if let Some(cached) = slot.as_mut()
+        && cached.mtime == mtime
+        && cached.len == len
+    {
+        cached.last_checked = now;
+        return;
+    }
+    if len > max_bytes {
+        *slot = Some(CachedFile {
+            value: default_value,
+            mtime,
+            len,
+            last_checked: now,
+        });
+        return;
+    }
+    match load(path) {
+        Ok(value) => {
+            *slot = Some(CachedFile {
+                value,
+                mtime,
+                len,
+                last_checked: now,
+            });
+        }
+        Err(_) => {
+            let value = slot
+                .as_ref()
+                .map_or(default_value, |cached| cached.value.clone());
+            *slot = Some(CachedFile {
+                value,
+                mtime: None,
+                len,
+                last_checked: now,
+            });
+        }
+    }
+}
+
 fn load_resolv_config() -> Arc<ResolvConfig> {
     #[cfg(not(unix))]
     {
@@ -233,32 +294,18 @@ fn load_resolv_config() -> Arc<ResolvConfig> {
         {
             return Arc::clone(&cached.value);
         }
-        let path = "/etc/resolv.conf";
-        let meta = std::fs::metadata(path).ok();
-        let mtime = meta.as_ref().and_then(|m| m.modified().ok());
-        let len = meta.as_ref().map_or(0, std::fs::Metadata::len);
-        if let Some(cached) = guard.as_mut()
-            && cached.mtime == mtime
-            && cached.len == len
-        {
-            cached.last_checked = now;
-            return Arc::clone(&cached.value);
-        }
-        let parsed = if len <= MAX_RESOLV_CONF_BYTES as u64 {
-            std::fs::read_to_string(path)
-                .map(|text| parse_resolv_conf(&text))
-                .unwrap_or_default()
-        } else {
-            ResolvConfig::default()
-        };
-        let parsed = Arc::new(parsed);
-        *guard = Some(CachedFile {
-            value: Arc::clone(&parsed),
-            mtime,
-            len,
-            last_checked: now,
-        });
-        parsed
+        refresh_cached_file(
+            &mut guard,
+            std::path::Path::new("/etc/resolv.conf"),
+            MAX_RESOLV_CONF_BYTES as u64,
+            now,
+            Arc::new(ResolvConfig::default()),
+            |path| std::fs::read_to_string(path).map(|text| Arc::new(parse_resolv_conf(&text))),
+        );
+        guard.as_ref().map_or_else(
+            || Arc::new(ResolvConfig::default()),
+            |cached| Arc::clone(&cached.value),
+        )
     }
 }
 
@@ -324,32 +371,14 @@ fn lookup_cached_hosts(key: &str) -> Option<Vec<IpAddr>> {
     {
         return cached.value.get(key).filter(|ips| !ips.is_empty()).cloned();
     }
-    let path = "/etc/hosts";
-    let meta = std::fs::metadata(path).ok();
-    let mtime = meta.as_ref().and_then(|m| m.modified().ok());
-    let len = meta.as_ref().map_or(0, std::fs::Metadata::len);
-    let unchanged = guard
-        .as_ref()
-        .is_some_and(|cached| cached.mtime == mtime && cached.len == len);
-    if unchanged {
-        if let Some(cached) = guard.as_mut() {
-            cached.last_checked = now;
-        }
-    } else {
-        let parsed = if len <= MAX_ETC_HOSTS_BYTES as u64 {
-            std::fs::read_to_string(path)
-                .map(|text| parse_etc_hosts(&text))
-                .unwrap_or_default()
-        } else {
-            HashMap::new()
-        };
-        *guard = Some(CachedFile {
-            value: Arc::new(parsed),
-            mtime,
-            len,
-            last_checked: now,
-        });
-    }
+    refresh_cached_file(
+        &mut guard,
+        std::path::Path::new("/etc/hosts"),
+        MAX_ETC_HOSTS_BYTES as u64,
+        now,
+        Arc::new(HashMap::new()),
+        |path| std::fs::read_to_string(path).map(|text| Arc::new(parse_etc_hosts(&text))),
+    );
     guard
         .as_ref()
         .and_then(|cached| cached.value.get(key))
@@ -410,18 +439,25 @@ pub(crate) enum ParsedResponse {
     ServerError(u16),
 }
 
-/// Skips a DNS wire name (handling compression pointers safely with a jump cap)
-/// and returns the next offset after the name in `packet`.
-fn skip_dns_name(packet: &[u8], start: usize) -> Option<usize> {
+/// Walks a DNS wire name (handling compression pointers safely with a jump
+/// cap). When `collect_labels` is set, returns the lowercased labels;
+/// otherwise it only skips. Returns the labels (if collected) plus the next
+/// offset after the name in `packet`.
+fn walk_dns_name(
+    packet: &[u8],
+    start: usize,
+    collect_labels: bool,
+) -> Option<(Option<Vec<String>>, usize)> {
     let mut offset = start;
     let mut end_offset: Option<usize> = None;
     let mut jumps = 0usize;
     let mut seen_bytes = 0usize;
+    let mut labels = collect_labels.then(Vec::new);
 
     loop {
         let len = usize::from(*packet.get(offset)?);
         if len == 0 {
-            return Some(end_offset.unwrap_or(offset + 1));
+            return Some((labels, end_offset.unwrap_or(offset + 1)));
         }
         match len & 0xc0 {
             0xc0 => {
@@ -448,6 +484,11 @@ fn skip_dns_name(packet: &[u8], start: usize) -> Option<usize> {
                 if seen_bytes > MAX_NAME_LEN {
                     return None;
                 }
+                if let Some(labels) = labels.as_mut() {
+                    let label_bytes = packet.get(offset + 1..offset + 1 + len)?;
+                    let label = std::str::from_utf8(label_bytes).ok()?.to_ascii_lowercase();
+                    labels.push(label);
+                }
                 offset = offset.checked_add(1 + len)?;
                 if offset > packet.len() {
                     return None;
@@ -458,11 +499,26 @@ fn skip_dns_name(packet: &[u8], start: usize) -> Option<usize> {
     }
 }
 
-/// Parses a DNS response packet, validating `expected_id` and extracting
-/// matching `A` or `AAAA` records and their minimum TTL.
+/// Skips a DNS wire name and returns the next offset after the name.
+fn skip_dns_name(packet: &[u8], start: usize) -> Option<usize> {
+    walk_dns_name(packet, start, false).map(|(_, end)| end)
+}
+
+/// Decodes a DNS wire name into its lowercased labels plus the offset just
+/// past the name at `start`. Labels stay separate so a dot inside one label
+/// can never masquerade as a label boundary.
+fn decode_dns_name(packet: &[u8], start: usize) -> Option<(Vec<String>, usize)> {
+    let (labels, end) = walk_dns_name(packet, start, true)?;
+    Some((labels?, end))
+}
+
+/// Parses a DNS response packet, validating the transaction id and that the
+/// single question matches `expected_name`/`expected_qtype` before trusting
+/// `TC`, the rcode, or any answer record.
 pub(crate) fn parse_response(
     packet: &[u8],
     expected_id: u16,
+    expected_name: &str,
     expected_qtype: u16,
 ) -> io::Result<ParsedResponse> {
     if packet.len() < DNS_HEADER_LEN {
@@ -485,6 +541,45 @@ pub(crate) fn parse_response(
             "DNS packet is not a standard response",
         ));
     }
+    let qdcount = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+    if qdcount != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "DNS response question count is not 1",
+        ));
+    }
+    // Clamp rather than reject above the bound: the question binding below
+    // is the security check, and a resolver returning more than 64 answers
+    // previously yielded the first 64 usable answers. The loop below parses
+    // at most MAX_PARSED_RECORDS records, so the work stays bounded.
+    let ancount = usize::from(u16::from_be_bytes([packet[6], packet[7]]));
+
+    // Bind the response to the query before trusting flags or records: a
+    // missing or mismatched question is a rejection, never a TC/rcode answer.
+    let (question_name, after_name) = decode_dns_name(packet, DNS_HEADER_LEN)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed DNS question name"))?;
+    let question_header = packet
+        .get(after_name..after_name + 4)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "truncated DNS question"))?;
+    let question_qtype = u16::from_be_bytes([question_header[0], question_header[1]]);
+    let question_qclass = u16::from_be_bytes([question_header[2], question_header[3]]);
+    let expected_name = expected_name.trim_end_matches('.').to_ascii_lowercase();
+    let expected_labels: Vec<String> = if expected_name.is_empty() {
+        Vec::new()
+    } else {
+        expected_name.split('.').map(str::to_owned).collect()
+    };
+    if question_name != expected_labels
+        || question_qtype != expected_qtype
+        || question_qclass != QCLASS_IN
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "DNS response question does not match query",
+        ));
+    }
+    let mut offset = after_name + 4;
+
     if (flags & FLAG_TC) != 0 {
         return Ok(ParsedResponse::Truncated);
     }
@@ -494,32 +589,6 @@ pub(crate) fn parse_response(
     }
     if rcode != RCODE_NOERROR {
         return Ok(ParsedResponse::ServerError(rcode));
-    }
-
-    let qdcount = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
-    if qdcount > MAX_PARSED_RECORDS {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "DNS response question count exceeds bound",
-        ));
-    }
-    let ancount = usize::from(u16::from_be_bytes([packet[6], packet[7]]));
-
-    let mut offset = DNS_HEADER_LEN;
-    for _ in 0..qdcount {
-        offset = skip_dns_name(packet, offset).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "malformed DNS question name")
-        })?;
-        // QTYPE (2) + QCLASS (2)
-        offset = offset
-            .checked_add(4)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "DNS question overflow"))?;
-        if offset > packet.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "truncated DNS question",
-            ));
-        }
     }
 
     let mut ips = Vec::new();
@@ -568,6 +637,7 @@ async fn query_tcp(
     nameserver: SocketAddr,
     query: &[u8],
     id: u16,
+    domain: &str,
     qtype: u16,
     deadline: Instant,
 ) -> io::Result<ParsedResponse> {
@@ -599,7 +669,7 @@ async fn query_tcp(
     timeout_at(deadline, stream.read_exact(&mut resp))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS TCP body timed out"))??;
-    parse_response(&resp, id, qtype)
+    parse_response(&resp, id, domain, qtype)
 }
 
 async fn query_single_ns(
@@ -631,8 +701,10 @@ async fn query_single_ns(
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS UDP recv timed out"))??;
 
-    match parse_response(&buf[..n], id, qtype)? {
-        ParsedResponse::Truncated => query_tcp(nameserver, &query, id, qtype, deadline).await,
+    match parse_response(&buf[..n], id, domain, qtype)? {
+        ParsedResponse::Truncated => {
+            query_tcp(nameserver, &query, id, domain, qtype, deadline).await
+        }
         other => Ok(other),
     }
 }
@@ -838,6 +910,245 @@ mod tests {
         assert!(lower.is_some());
         assert_eq!(lookup_etc_hosts("LOCALHOST"), lower);
         assert_eq!(lookup_etc_hosts("LocalHost."), lower);
+    }
+
+    fn wire_name(name: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        if !name.is_empty() {
+            for label in name.trim_end_matches('.').split('.') {
+                out.push(label.len() as u8);
+                out.extend_from_slice(label.as_bytes());
+            }
+        }
+        out.push(0);
+        out
+    }
+
+    fn a_answer(ip: [u8; 4]) -> Vec<u8> {
+        let mut ans = vec![0xc0, 0x0c];
+        ans.extend_from_slice(&QTYPE_A.to_be_bytes());
+        ans.extend_from_slice(&QCLASS_IN.to_be_bytes());
+        ans.extend_from_slice(&300u32.to_be_bytes());
+        ans.extend_from_slice(&4u16.to_be_bytes());
+        ans.extend_from_slice(&ip);
+        ans
+    }
+
+    fn response_with_question(
+        flags: u16,
+        qdcount: u16,
+        qname: &str,
+        qtype: u16,
+        qclass: u16,
+        ancount: u16,
+        answers: &[u8],
+    ) -> Vec<u8> {
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&7u16.to_be_bytes());
+        pkt.extend_from_slice(&flags.to_be_bytes());
+        pkt.extend_from_slice(&qdcount.to_be_bytes());
+        pkt.extend_from_slice(&ancount.to_be_bytes());
+        pkt.extend_from_slice(&0u16.to_be_bytes());
+        pkt.extend_from_slice(&0u16.to_be_bytes());
+        if qdcount > 0 {
+            pkt.extend_from_slice(&wire_name(qname));
+            pkt.extend_from_slice(&qtype.to_be_bytes());
+            pkt.extend_from_slice(&qclass.to_be_bytes());
+        }
+        pkt.extend_from_slice(answers);
+        pkt
+    }
+
+    #[test]
+    fn parse_response_requires_question_matching_the_query() {
+        let answer = a_answer([203, 0, 113, 7]);
+        let exact = response_with_question(0x8180, 1, "Example.COM", 1, 1, 1, &answer);
+        assert_eq!(
+            parse_response(&exact, 7, "example.com.", QTYPE_A).expect("exact match"),
+            ParsedResponse::Answers {
+                ips: vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))],
+                min_ttl: Some(300),
+            }
+        );
+        let upper_expected = response_with_question(0x8180, 1, "example.com", 1, 1, 1, &answer);
+        assert!(parse_response(&upper_expected, 7, "Example.COM.", QTYPE_A).is_ok());
+
+        // Mismatched name, qtype, and qclass are rejected.
+        let wrong_name = response_with_question(0x8180, 1, "other.example", 1, 1, 1, &answer);
+        assert!(parse_response(&wrong_name, 7, "example.com", QTYPE_A).is_err());
+        // One 11-byte label containing a dot is not the two-label name.
+        let mut dotted_label = Vec::new();
+        dotted_label.extend_from_slice(&7u16.to_be_bytes());
+        dotted_label.extend_from_slice(&0x8180u16.to_be_bytes());
+        dotted_label.extend_from_slice(&1u16.to_be_bytes());
+        dotted_label.extend_from_slice(&1u16.to_be_bytes());
+        dotted_label.extend_from_slice(&0u16.to_be_bytes());
+        dotted_label.extend_from_slice(&0u16.to_be_bytes());
+        dotted_label.push(11);
+        dotted_label.extend_from_slice(b"example.com");
+        dotted_label.push(0);
+        dotted_label.extend_from_slice(&QTYPE_A.to_be_bytes());
+        dotted_label.extend_from_slice(&QCLASS_IN.to_be_bytes());
+        dotted_label.extend_from_slice(&answer);
+        assert!(
+            parse_response(&dotted_label, 7, "example.com", QTYPE_A).is_err(),
+            "a dot inside one label must not match the two-label query"
+        );
+        let wrong_qtype =
+            response_with_question(0x8180, 1, "example.com", QTYPE_AAAA, 1, 1, &answer);
+        assert!(parse_response(&wrong_qtype, 7, "example.com", QTYPE_A).is_err());
+        let wrong_qclass = response_with_question(0x8180, 1, "example.com", 1, 3, 1, &answer);
+        assert!(parse_response(&wrong_qclass, 7, "example.com", QTYPE_A).is_err());
+
+        // QDCOUNT=0 is rejected even with a well-formed answer section.
+        let mut ans0 = wire_name("example.com");
+        ans0.extend_from_slice(&QTYPE_A.to_be_bytes());
+        ans0.extend_from_slice(&QCLASS_IN.to_be_bytes());
+        ans0.extend_from_slice(&300u32.to_be_bytes());
+        ans0.extend_from_slice(&4u16.to_be_bytes());
+        ans0.extend_from_slice(&[203, 0, 113, 7]);
+        let no_question = response_with_question(0x8180, 0, "", 1, 1, 1, &ans0);
+        assert!(parse_response(&no_question, 7, "example.com", QTYPE_A).is_err());
+
+        // Validation runs before TC/rcode handling...
+        let tc_mismatch = response_with_question(0x8380, 1, "other.example", 1, 1, 0, &[]);
+        assert!(parse_response(&tc_mismatch, 7, "example.com", QTYPE_A).is_err());
+        let nx_mismatch = response_with_question(0x8183, 1, "other.example", 1, 1, 0, &[]);
+        assert!(parse_response(&nx_mismatch, 7, "example.com", QTYPE_A).is_err());
+        // ...but matched TC/NXDOMAIN answers still classify normally.
+        let tc_ok = response_with_question(0x8380, 1, "example.com", 1, 1, 0, &[]);
+        assert_eq!(
+            parse_response(&tc_ok, 7, "example.com", QTYPE_A).expect("matched TC"),
+            ParsedResponse::Truncated
+        );
+        let nx_ok = response_with_question(0x8183, 1, "example.com", 1, 1, 0, &[]);
+        assert_eq!(
+            parse_response(&nx_ok, 7, "example.com", QTYPE_A).expect("matched NXDOMAIN"),
+            ParsedResponse::NxDomain
+        );
+    }
+
+    #[test]
+    fn parse_response_clamps_answer_count_to_the_bound() {
+        // 65 answers where the 65th carries TTL 1: clamping to the bound
+        // parses only the first 64 (TTL 300) and stays usable, instead of
+        // failing the whole resolution.
+        let mut answers = Vec::new();
+        for _ in 0..MAX_PARSED_RECORDS {
+            answers.extend_from_slice(&a_answer([203, 0, 113, 7]));
+        }
+        let mut last = vec![0xc0, 0x0c];
+        last.extend_from_slice(&QTYPE_A.to_be_bytes());
+        last.extend_from_slice(&QCLASS_IN.to_be_bytes());
+        last.extend_from_slice(&1u32.to_be_bytes());
+        last.extend_from_slice(&4u16.to_be_bytes());
+        last.extend_from_slice(&[203, 0, 113, 9]);
+        answers.extend_from_slice(&last);
+        let pkt = response_with_question(
+            0x8180,
+            1,
+            "example.com",
+            1,
+            1,
+            (MAX_PARSED_RECORDS + 1) as u16,
+            &answers,
+        );
+        assert_eq!(
+            parse_response(&pkt, 7, "example.com", QTYPE_A).expect("clamped answers parse"),
+            ParsedResponse::Answers {
+                ips: vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))],
+                min_ttl: Some(300),
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transient_file_read_error_keeps_previous_cached_value_for_retry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = StdInstant::now();
+
+        // /etc/hosts flavor: invalid UTF-8 fails `read_to_string`.
+        let hosts_path = dir.path().join("hosts");
+        std::fs::write(&hosts_path, "10.0.0.1 example.test\n").expect("write hosts");
+        type HostsSlot = Option<CachedFile<Arc<HashMap<String, Vec<IpAddr>>>>>;
+        let mut slot: HostsSlot = None;
+        refresh_cached_file(
+            &mut slot,
+            &hosts_path,
+            1024,
+            now,
+            Arc::new(HashMap::new()),
+            |path| std::fs::read_to_string(path).map(|text| Arc::new(parse_etc_hosts(&text))),
+        );
+        let cached = slot.as_ref().expect("hosts cached");
+        assert_eq!(
+            cached.value.get("example.test"),
+            Some(&vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))])
+        );
+        assert!(cached.mtime.is_some());
+
+        std::fs::write(&hosts_path, [0xff, 0xfe]).expect("corrupt hosts");
+        refresh_cached_file(
+            &mut slot,
+            &hosts_path,
+            1024,
+            now + Duration::from_secs(5),
+            Arc::new(HashMap::new()),
+            |path| std::fs::read_to_string(path).map(|text| Arc::new(parse_etc_hosts(&text))),
+        );
+        let cached = slot.as_ref().expect("hosts still cached");
+        assert_eq!(
+            cached.value.get("example.test"),
+            Some(&vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))]),
+            "a transient read error must keep the previous value"
+        );
+        assert_eq!(
+            cached.mtime, None,
+            "mtime: None forces a retry next interval"
+        );
+
+        std::fs::write(&hosts_path, "10.0.0.2 example.test\n").expect("repair hosts");
+        refresh_cached_file(
+            &mut slot,
+            &hosts_path,
+            1024,
+            now + Duration::from_secs(10),
+            Arc::new(HashMap::new()),
+            |path| std::fs::read_to_string(path).map(|text| Arc::new(parse_etc_hosts(&text))),
+        );
+        assert_eq!(
+            slot.as_ref()
+                .expect("hosts reloaded")
+                .value
+                .get("example.test"),
+            Some(&vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))])
+        );
+
+        // /etc/resolv.conf flavor shares the same helper.
+        let resolv_path = dir.path().join("resolv.conf");
+        std::fs::write(&resolv_path, "nameserver 1.1.1.1\n").expect("write resolv");
+        let mut slot: Option<CachedFile<Arc<ResolvConfig>>> = None;
+        refresh_cached_file(
+            &mut slot,
+            &resolv_path,
+            1024,
+            now,
+            Arc::new(ResolvConfig::default()),
+            |path| std::fs::read_to_string(path).map(|text| Arc::new(parse_resolv_conf(&text))),
+        );
+        std::fs::write(&resolv_path, [0xff]).expect("corrupt resolv");
+        refresh_cached_file(
+            &mut slot,
+            &resolv_path,
+            1024,
+            now + Duration::from_secs(5),
+            Arc::new(ResolvConfig::default()),
+            |path| std::fs::read_to_string(path).map(|text| Arc::new(parse_resolv_conf(&text))),
+        );
+        let cached = slot.as_ref().expect("resolv still cached");
+        assert_eq!(cached.value.nameservers.len(), 1);
+        assert_eq!(cached.mtime, None);
     }
 
     #[test]

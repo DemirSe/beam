@@ -1285,12 +1285,13 @@ const MIN_REPLY_SLAB_RESERVE: usize = 32 * 1024;
 /// error must not spin either; the session stop signal still bounds the retry.
 const REPLY_RECV_RETRY_BACKOFF: Duration = Duration::from_millis(1);
 
-/// Receive failures that affect one read, not the session.
+/// Transient UDP failures that affect one operation, not the session.
 ///
 /// `recv_buf_from` can surface a signal interruption or a spurious readiness
 /// wakeup on a live socket. Those retry after a short backoff; every other
-/// error means the socket state is unknown and the session must fail.
-fn is_transient_reply_recv_error(error: &io::Error) -> bool {
+/// error means the socket state is unknown and the session must fail. The mux
+/// send path in `server` shares this classifier for the same transient set.
+pub(crate) fn is_transient_reply_recv_error(error: &io::Error) -> bool {
     matches!(
         error.kind(),
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
@@ -1557,8 +1558,7 @@ async fn reply_loop(
                         break 'outer;
                     }
                 },
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => break,
+                Err(error) if is_transient_reply_recv_error(&error) => break,
                 Err(error) => {
                     slab.clear();
                     tracing::debug!(
@@ -1691,7 +1691,7 @@ pub(crate) fn socket_addr_to_location(address: SocketAddr) -> NetLocation {
 ///
 /// A poisoned lock means another task panicked; continuing to release sockets
 /// is safer than panicking a second time on a network path.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     match mutex.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),

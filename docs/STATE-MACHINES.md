@@ -686,7 +686,7 @@ phase gauge or empty-timer gauge.
 Closed. `closed` (first-close claim), `failed` (relay error), `stop` (task
 stop), table membership, and permit ownership all participate.
 
-**Transitions.** `New` create/reattach (`handle_new`, `1158`); a `New` for an
+**Transitions.** `New` create/reattach (`handle_new`); a `New` for an
 id whose live session carries a different GlobalID is dropped without an
 `End`, so the live session keeps the id until its own close path ends it.
 `Keep` may append a non-empty Data datagram and update its destination after
@@ -694,11 +694,13 @@ address/family validation. Empty and non-Data Keeps do not retarget the session 
 session activity; address-less Keeps reuse the last destination accepted from
 `New` or a non-empty Data Keep. Domain destinations may still undergo resolution
 before this guard. `End` remove; sweep removes idle
-sessions (`1638-1683`); reply errors queue an error End. `close_active` is the shared
+sessions; reply errors queue an error End. `close_active` is the shared
 close helper — claim → stop → fence enqueue → join ≤100 ms → End → maybe retain
-(`1496-1570`) — but it is not the only close path: reply errors go through
-`queue_failed_session_end`, and mux teardown closes sessions directly
-(`651-680`).
+— but it is not the only close path: reply errors go through
+`queue_failed_session_end`, and mux teardown closes sessions directly.
+For the client close-drain and queue-timeout bounds, and for the ProxyTcp
+`Closing` FIN-retransmit/ACK rules, see `docs/COMPATIBILITY.md`; this
+section does not restate them.
 
 **Effective active cap.** `min(config.max_sessions,
 max(global_limit / 2, 1))` (`xudp/session.rs`,
@@ -707,7 +709,7 @@ Retained sockets are separate capacity that still counts toward `total` and the
 global permit; read `max_sessions` as a per-mux total bound.
 
 **D2 — idle clock could wrap (fixed).** `sweep` captures `now = Instant::now()`
-before taking the table lock (`1639`); `Session::idle_for` used to compute
+before taking the table lock; `Session::idle_for` used to compute
 `now_ms.wrapping_sub(last_activity_ms)`, so a reply task that called `touch()`
 after the snapshot made `last > now_ms` and the subtraction wrapped to an
 enormous duration, letting `take_idle` select a session that was active
@@ -737,12 +739,12 @@ table lock. The closed flag and enqueue gate stop reply work during teardown.
 (`metrics.rs`); `XudpStats` active/retained/live tables/handlers; a
 pressure log with the full snapshot. No per-phase gauge.
 
-**Tests.** `new_keep_end_round_trip` (2682),
+**Tests.** `new_keep_end_round_trip`,
 `dropped_replies_do_not_refresh_idle_clock` (`xudp/session.rs`),
 `failed_reply_end_is_not_queued_after_id_reuse` (`xudp/session.rs`),
-`keepalive_does_not_extend_session_idle` (3833),
-`idle_session_expires_with_a_clean_end` (3873),
-`global_id_reattaches_within_close_expiry` (4326),
+`keepalive_does_not_extend_session_idle`,
+`idle_session_expires_with_a_clean_end`,
+`global_id_reattaches_within_close_expiry`,
 `idle_clock_never_wraps_after_a_concurrent_touch` (D2),
 `stale_send_failure_does_not_close_the_replacement` (D3),
 `retained_socket_is_not_reattached_after_expiry` (D4),

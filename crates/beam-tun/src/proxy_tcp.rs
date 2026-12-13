@@ -532,17 +532,35 @@ impl TcpConn {
         tx_out: &mut Vec<Vec<u8>>,
         tx_pool: &mut Vec<Vec<u8>>,
     ) {
-        self.last_activity_ms = now_ms;
-
         if (seg.flags & TCP_RST) != 0 {
-            self.state = TcpState::Closed;
-            self.to_relay.take();
-            self.from_relay.take();
-            self.relay_pending = None;
-            self.pending_to_relay.clear();
-            self.pending_to_relay_bytes = 0;
+            // RFC 5961: only an RST exactly at rcv_nxt is accepted. An
+            // in-window RST at any other sequence gets a challenge ACK and
+            // the flow stays open, so a blind spoofed RST cannot kill a live
+            // connection. An out-of-window RST is dropped silently. The
+            // challenge ACK goes through `need_ack`, so a burst of RSTs in
+            // one poll coalesces to a single ACK.
+            if seg.seq == self.rcv_nxt {
+                self.state = TcpState::Closed;
+                self.to_relay.take();
+                self.from_relay.take();
+                self.relay_pending = None;
+                self.pending_to_relay.clear();
+                self.pending_to_relay_bytes = 0;
+            } else {
+                let rel = seg.seq.wrapping_sub(self.rcv_nxt) as i32;
+                let wnd = i32::try_from(self.rcv_wnd_bytes()).unwrap_or(i32::MAX);
+                if rel > 0 && rel < wnd {
+                    self.need_ack = true;
+                }
+            }
             return;
         }
+
+        // Stamp activity only after the RST branch: a rejected (blind) RST
+        // must not refresh the idle clock, or a burst of injected RSTs would
+        // keep an idle flow alive past its timeout. An accepted RST closes
+        // the flow, so it needs no stamp.
+        self.last_activity_ms = now_ms;
 
         if (seg.flags & TCP_SYN) != 0 && (seg.flags & TCP_ACK) == 0 {
             // A pure SYN repeating the flow's ISN is a duplicate of the
@@ -563,7 +581,26 @@ impl TcpConn {
         }
 
         if (seg.flags & TCP_ACK) != 0 {
+            // A retransmitted peer FIN that also ACKs our FIN closes the
+            // flow in `process_ack` (Closing|LastAck -> Closed) before the
+            // FIN branch below can ACK it, and `poll` drops Closed flows
+            // without emitting `need_ack`. Capture that case here and ACK
+            // the FIN directly (as FinWait2's consume path does) before
+            // returning.
+            let ack_closes_peer_fin_retransmit = (seg.flags & TCP_FIN) != 0
+                && matches!(self.state, TcpState::Closing | TcpState::LastAck)
+                && self.peer_fin_received
+                && self.fin_sent
+                && seg.ack == self.fin_seq.wrapping_add(1)
+                && seg.seq.wrapping_add(seg.payload.len() as u32) == self.rcv_nxt.wrapping_sub(1);
             self.process_ack(seg.seq, seg.ack, seg.window, now_ms, tx_out, tx_pool);
+            if ack_closes_peer_fin_retransmit && self.state == TcpState::Closed {
+                if let Some(pkt) = self.build_packet_slices(TCP_ACK, &[], &[], &[], self.snd_nxt) {
+                    tx_out.push(pkt);
+                }
+                self.need_ack = false;
+                return;
+            }
         }
 
         if self.state == TcpState::Closed {
@@ -614,7 +651,12 @@ impl TcpConn {
                     self.peer_fin_seq = Some(fin_seq);
                     emit_dup_ack = true;
                 }
-            } else if matches!(self.state, TcpState::CloseWait | TcpState::LastAck) {
+            } else if matches!(
+                self.state,
+                TcpState::CloseWait | TcpState::LastAck | TcpState::Closing
+            ) {
+                // A retransmitted peer FIN in Closing still needs its ACK;
+                // our own FIN retransmit (RTO arm) covers the lost-FIN case.
                 self.need_ack = true;
             }
         }
@@ -671,11 +713,16 @@ impl TcpConn {
         tx_out: &mut Vec<Vec<u8>>,
         tx_pool: &mut Vec<Vec<u8>>,
     ) {
+        // An ACK beyond snd_nxt acknowledges data never sent: skip the window
+        // update entirely so it cannot poison SND.WL2 and wedge the flow at
+        // window 0 (the advance guard below already rejects it for data).
+        let ack_beyond_snd_nxt = (ack.wrapping_sub(self.snd_nxt) as i32) > 0;
         // RFC 793 §3.9 SND.WL1 / SND.WL2: only a segment newer than the one that
         // last updated the window may change `snd_wnd`, so a reordered stale ACK
         // cannot rewind the send window or re-arm the persist timer.
-        if seq_after(seg_seq, self.snd_wl1)
-            || (seg_seq == self.snd_wl1 && !seq_after(self.snd_wl2, ack))
+        if !ack_beyond_snd_nxt
+            && (seq_after(seg_seq, self.snd_wl1)
+                || (seg_seq == self.snd_wl1 && !seq_after(self.snd_wl2, ack)))
         {
             self.snd_wnd = u32::from(raw_window) << self.peer_wscale;
             self.snd_wl1 = seg_seq;
@@ -770,6 +817,33 @@ impl TcpConn {
             self.rcv_nxt = self.rcv_nxt.wrapping_add(accept as u32);
             if self.rcv_coalesce.len() >= RELAY_COALESCE_BYTES {
                 self.queue_coalesce_chunk();
+            }
+            if accept < fresh.len() {
+                // Beyond-window tail: re-queue at the new rcv_nxt (parity with
+                // drain_ooo) instead of discarding fresh bytes, but only
+                // while the strict bound still holds. Unlike drain_ooo's
+                // re-queue, these bytes were not counted yet, so the tail
+                // may grow `ooo_bytes` past the window edge (accept filled
+                // it). When the advertised window was capped by scaling
+                // rather than by the buffer, true headroom remains and the
+                // tail fits; otherwise drop it and let the peer retransmit.
+                // A full map with no entry at this key also drops the tail.
+                let rest = &fresh[accept..];
+                let existing = self.ooo.get(&self.rcv_nxt).map_or(0, Vec::len);
+                let delta = rest.len().saturating_sub(existing);
+                let total_after = self
+                    .in_order_rcv_bytes()
+                    .saturating_add(self.ooo_bytes)
+                    .saturating_add(delta);
+                if total_after <= self.max_rcv_buf
+                    && (self.ooo.len() < MAX_OOO_SEGMENTS || self.ooo.contains_key(&self.rcv_nxt))
+                {
+                    let entry = self.ooo.entry(self.rcv_nxt).or_default();
+                    if rest.len() > entry.len() {
+                        self.ooo_bytes = self.ooo_bytes.saturating_add(delta);
+                        *entry = rest.to_vec();
+                    }
+                }
             }
             self.drain_ooo();
             false
@@ -1164,6 +1238,7 @@ impl TcpConn {
                 TcpState::Established
                 | TcpState::CloseWait
                 | TcpState::FinWait1
+                | TcpState::Closing
                 | TcpState::LastAck => {
                     if !self.tx_buf.is_empty() {
                         let len = self.tx_buf.len().min(self.mss);

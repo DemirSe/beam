@@ -19,7 +19,7 @@ use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, BufReader, Read};
 use std::marker::PhantomData;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::ptr::{self, NonNull};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -98,7 +98,6 @@ type CreateAdapterFn = unsafe extern "system" fn(
     tunnel_type: PCWSTR,
     requested_guid: *const GUID,
 ) -> *mut c_void;
-type OpenAdapterFn = unsafe extern "system" fn(name: PCWSTR) -> *mut c_void;
 type CloseAdapterFn = unsafe extern "system" fn(adapter: *mut c_void);
 type GetAdapterLuidFn = unsafe extern "system" fn(adapter: *mut c_void, luid: *mut u64);
 type StartSessionFn = unsafe extern "system" fn(adapter: *mut c_void, capacity: u32) -> *mut c_void;
@@ -110,7 +109,6 @@ type ReleaseReceivePacketFn = unsafe extern "system" fn(session: *mut c_void, pa
 type AllocateSendPacketFn =
     unsafe extern "system" fn(session: *mut c_void, packet_size: u32) -> *mut u8;
 type SendPacketFn = unsafe extern "system" fn(session: *mut c_void, packet: *const u8);
-type RunningDriverVersionFn = unsafe extern "system" fn() -> u32;
 type DeleteDriverFn = unsafe extern "system" fn() -> i32;
 
 /// Resolves every WinTun export into a struct field.
@@ -143,7 +141,6 @@ macro_rules! resolve_exports {
 /// Resolved WinTun exports.
 struct Exports {
     create_adapter: CreateAdapterFn,
-    open_adapter: OpenAdapterFn,
     close_adapter: CloseAdapterFn,
     get_adapter_luid: GetAdapterLuidFn,
     start_session: StartSessionFn,
@@ -153,7 +150,6 @@ struct Exports {
     release_receive_packet: ReleaseReceivePacketFn,
     allocate_send_packet: AllocateSendPacketFn,
     send_packet: SendPacketFn,
-    running_driver_version: RunningDriverVersionFn,
     delete_driver: DeleteDriverFn,
 }
 
@@ -164,7 +160,6 @@ impl Exports {
             path,
             {
                 create_adapter: CreateAdapterFn = c"WintunCreateAdapter",
-                open_adapter: OpenAdapterFn = c"WintunOpenAdapter",
                 close_adapter: CloseAdapterFn = c"WintunCloseAdapter",
                 get_adapter_luid: GetAdapterLuidFn = c"WintunGetAdapterLUID",
                 start_session: StartSessionFn = c"WintunStartSession",
@@ -174,7 +169,6 @@ impl Exports {
                 release_receive_packet: ReleaseReceivePacketFn = c"WintunReleaseReceivePacket",
                 allocate_send_packet: AllocateSendPacketFn = c"WintunAllocateSendPacket",
                 send_packet: SendPacketFn = c"WintunSendPacket",
-                running_driver_version: RunningDriverVersionFn = c"WintunGetRunningDriverVersion",
                 delete_driver: DeleteDriverFn = c"WintunDeleteDriver",
             }
         ))
@@ -187,7 +181,6 @@ impl Exports {
 /// sessions hold one so their entry points outlive every use.
 pub struct WinTunLib {
     module: HMODULE,
-    path: PathBuf,
     exports: Exports,
 }
 
@@ -260,22 +253,7 @@ impl WinTunLib {
                 return Err(err);
             }
         };
-        Ok(Self {
-            module,
-            path: path.to_path_buf(),
-            exports,
-        })
-    }
-
-    /// Path this module was loaded from.
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// Version of the running WinTun driver, as `major << 16 | minor`.
-    pub fn running_driver_version(&self) -> u32 {
-        // SAFETY: the export takes no arguments and touches no caller memory.
-        unsafe { (self.exports.running_driver_version)() }
+        Ok(Self { module, exports })
     }
 }
 
@@ -293,13 +271,13 @@ impl Drop for WinTunLib {
 // so no thread can resolve or call an entry point afterwards.
 unsafe impl Send for WinTunLib {}
 
-// SAFETY: reading `path`, `module`, and the immutable function pointers
+// SAFETY: reading `module` and the immutable function pointers
 // through a shared reference touches no interior mutable state; entry points
 // resolved from the same module are safe to call concurrently, which is what
 // WinTun documents for an adapter or session handle.
 unsafe impl Sync for WinTunLib {}
 
-/// A WinTun adapter, created or opened by name.
+/// A WinTun adapter, created by name.
 pub struct WinTunAdapter {
     lib: Arc<WinTunLib>,
     handle: NonNull<c_void>,
@@ -370,16 +348,6 @@ impl WinTunAdapter {
             (lib.exports.create_adapter)(name_wide.as_ptr(), tunnel_type_wide.as_ptr(), ptr::null())
         };
         Self::from_handle(lib, handle, name, "WintunCreateAdapter")
-    }
-
-    /// Opens an existing adapter by name.
-    pub fn open(lib: Arc<WinTunLib>, name: &str) -> io::Result<Self> {
-        super::validate_ifname(name)?;
-        let name_wide = wide_str(name)?;
-        // SAFETY: `name_wide` is NUL-terminated and lives for the call, and the
-        // export has the documented signature.
-        let handle = unsafe { (lib.exports.open_adapter)(name_wide.as_ptr()) };
-        Self::from_handle(lib, handle, name, "WintunOpenAdapter")
     }
 
     fn from_handle(

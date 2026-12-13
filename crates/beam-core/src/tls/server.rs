@@ -21,6 +21,7 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(any(test, feature = "fuzz"))]
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -33,7 +34,9 @@ use rustls::sign::{CertifiedKey, Signer, SigningKey, SingleCertAndKey};
 use rustls::{SignatureAlgorithm, SignatureScheme};
 use sha2::Sha512;
 use subtle::ConstantTimeEq;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+#[cfg(any(test, feature = "fuzz"))]
+use tokio::io::ReadBuf;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
@@ -132,6 +135,13 @@ const COVER_LIMIT_ALERT: [u8; 7] = [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x50];
 /// unauthenticated peer should not be able to pin admission capacity for the
 /// deployment's 10 s handshake budget.
 const PREAUTH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Upper bound on the handshake timeout.
+///
+/// Matches the config-layer bound (`handshake_timeout_ms` max 86_400_000).
+/// An unbounded value would overflow `Instant::now() + handshake_timeout`
+/// on the first authenticated connection.
+const MAX_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(86_400);
 
 /// Upper bound on a destination TCP dial. The server is normally a datacenter
 /// hop away from the target; a blackholed address should not hold a permit for
@@ -915,6 +925,28 @@ impl TlsServerConfig {
                 reason: "handshake timeout must be non-zero",
             });
         }
+        if handshake_timeout > MAX_HANDSHAKE_TIMEOUT {
+            return Err(TlsServerError::InvalidConfig {
+                reason: "handshake timeout exceeds the supported bound",
+            });
+        }
+        if server_names.is_empty() {
+            return Err(TlsServerError::InvalidConfig {
+                reason: "server_names must be non-empty",
+            });
+        }
+        if short_ids.is_empty() {
+            return Err(TlsServerError::InvalidConfig {
+                reason: "short_ids must be non-empty",
+            });
+        }
+        // Array order is lexicographic, matching the big-endian numeric
+        // order `version_value` uses during authentication.
+        if min_client_version > max_client_version {
+            return Err(TlsServerError::InvalidConfig {
+                reason: "minimum client version exceeds the maximum",
+            });
+        }
         if max_time_diff.is_some_and(|window| window > MAX_TIMESTAMP_WINDOW) {
             return Err(TlsServerError::InvalidConfig {
                 reason: "timestamp window exceeds the supported bound",
@@ -1235,70 +1267,7 @@ fn hmac_signature(auth_key: &[u8], public_key: &[u8; 32]) -> Result<[u8; 64], Tl
 
 /// A stream that serves a prefix buffer before reading from the underlying
 /// socket. Used to replay the already-consumed ClientHello record to rustls.
-pub struct ReplayStream {
-    prefix: Vec<u8>,
-    offset: usize,
-    stream: TcpStream,
-}
-
-impl ReplayStream {
-    /// Wraps `stream` and serves `prefix` before any bytes read from the socket.
-    pub fn new(stream: TcpStream, prefix: Vec<u8>) -> Self {
-        Self {
-            prefix,
-            offset: 0,
-            stream,
-        }
-    }
-}
-
-impl AsyncRead for ReplayStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self.as_mut().get_mut();
-        if this.offset < this.prefix.len() {
-            let remaining = &this.prefix[this.offset..];
-            let count = remaining.len().min(buf.remaining());
-            buf.put_slice(&remaining[..count]);
-            this.offset += count;
-            return Poll::Ready(Ok(()));
-        }
-        Pin::new(&mut this.stream).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for ReplayStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.as_mut().get_mut().stream).poll_write(cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.as_mut().get_mut().stream).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.as_mut().get_mut().stream).poll_shutdown(cx)
-    }
-
-    fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.as_mut().get_mut().stream).poll_write_vectored(cx, bufs)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.stream.is_write_vectored()
-    }
-}
+pub type ReplayStream = PrependStream<TcpStream>;
 
 /// Handles one accepted TCP connection without a pre-auth permit.
 ///
@@ -1331,12 +1300,15 @@ pub async fn handle_connection_admitted(
         ClientHelloRead::Complete { record, wire } => {
             ClientHelloPayload::Assembled { record, wire }
         }
-        ClientHelloRead::Forward(prefix) => {
+        ClientHelloRead::Forward {
+            prefix,
+            complete_hello,
+        } => {
             if prefix.is_empty() {
                 drop(preauth);
                 return Ok(ConnectionOutcome::ClosedBeforeHello);
             }
-            return forward_to_cover(stream, &prefix, false, preauth, &config).await;
+            return forward_to_cover(stream, &prefix, complete_hello, preauth, &config).await;
         }
     };
     let auth = match ClientHello::parse(payload.record()) {
@@ -1441,7 +1413,31 @@ enum ClientHelloRead {
     /// The prefix may be empty, which means the peer closed or sent nothing
     /// before a plausible ClientHello; the caller then returns
     /// [`ConnectionOutcome::ClosedBeforeHello`] without dialing the cover.
-    Forward(Vec<u8>),
+    ///
+    /// `complete_hello` is set only when the assembled handshake message is
+    /// complete but carries trailing bytes. The caller passes it as the
+    /// cover-limit alert gate, so a fragmented complete ClientHello answers
+    /// exactly like the single-record form.
+    Forward {
+        prefix: Vec<u8>,
+        complete_hello: bool,
+    },
+}
+
+impl ClientHelloRead {
+    fn forward_incomplete(prefix: Vec<u8>) -> Self {
+        Self::Forward {
+            prefix,
+            complete_hello: false,
+        }
+    }
+
+    fn forward_complete(prefix: Vec<u8>) -> Self {
+        Self::Forward {
+            prefix,
+            complete_hello: true,
+        }
+    }
 }
 
 fn is_plausible_tls_record_header(header: &[u8; TLS_RECORD_HEADER_LEN]) -> bool {
@@ -1558,14 +1554,24 @@ where
     while filled < header.len() {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Ok(ClientHelloRead::Forward(header[..filled].to_vec()));
+            return Ok(ClientHelloRead::forward_incomplete(
+                header[..filled].to_vec(),
+            ));
         }
         let read = match timeout(remaining, stream.read(&mut header[filled..])).await {
-            Err(_) => return Ok(ClientHelloRead::Forward(header[..filled].to_vec())),
+            Err(_) => {
+                return Ok(ClientHelloRead::forward_incomplete(
+                    header[..filled].to_vec(),
+                ));
+            }
             Ok(read) => read,
         };
         match read {
-            Ok(0) => return Ok(ClientHelloRead::Forward(header[..filled].to_vec())),
+            Ok(0) => {
+                return Ok(ClientHelloRead::forward_incomplete(
+                    header[..filled].to_vec(),
+                ));
+            }
             Ok(count) => filled += count,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(TlsServerError::Io(error)),
@@ -1578,7 +1584,7 @@ where
     let record_len = usize::from(u16::from_be_bytes([header[3], header[4]]));
     let total = TLS_RECORD_HEADER_LEN.saturating_add(record_len);
     if !is_plausible_tls_record_header(&header) || total > max_client_hello_bytes {
-        return Ok(ClientHelloRead::Forward(header.to_vec()));
+        return Ok(ClientHelloRead::forward_incomplete(header.to_vec()));
     }
 
     let mut record = Vec::new();
@@ -1593,19 +1599,19 @@ where
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             record.truncate(filled);
-            return Ok(ClientHelloRead::Forward(record));
+            return Ok(ClientHelloRead::forward_incomplete(record));
         }
         let read = match timeout(remaining, stream.read(&mut record[filled..])).await {
             Err(_) => {
                 record.truncate(filled);
-                return Ok(ClientHelloRead::Forward(record));
+                return Ok(ClientHelloRead::forward_incomplete(record));
             }
             Ok(read) => read,
         };
         match read {
             Ok(0) => {
                 record.truncate(filled);
-                return Ok(ClientHelloRead::Forward(record));
+                return Ok(ClientHelloRead::forward_incomplete(record));
             }
             Ok(count) => filled += count,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -1635,7 +1641,7 @@ where
     loop {
         while handshake.len() < target_len {
             if records_seen >= MAX_CLIENT_HELLO_RECORDS {
-                return Ok(ClientHelloRead::Forward(wire));
+                return Ok(ClientHelloRead::forward_incomplete(wire));
             }
             let max_total = wire_limit.saturating_sub(wire.len());
             match read_next_record(stream, deadline, max_total).await? {
@@ -1646,25 +1652,27 @@ where
                 }
                 NextRecordRead::Partial(partial) => {
                     wire.extend_from_slice(&partial);
-                    return Ok(ClientHelloRead::Forward(wire));
+                    return Ok(ClientHelloRead::forward_incomplete(wire));
                 }
             }
         }
 
         if target_len == TLS_HANDSHAKE_HEADER_LEN {
             let Ok(message_len) = client_hello_message_len(&handshake) else {
-                return Ok(ClientHelloRead::Forward(wire));
+                return Ok(ClientHelloRead::forward_incomplete(wire));
             };
             // The normalized record must fit the configured logical bound.
             if TLS_RECORD_HEADER_LEN.saturating_add(message_len) > max_client_hello_bytes {
-                return Ok(ClientHelloRead::Forward(wire));
+                return Ok(ClientHelloRead::forward_incomplete(wire));
             }
             target_len = message_len;
         }
 
         if handshake.len() > target_len {
             // Extra bytes after the ClientHello are not silently discarded.
-            return Ok(ClientHelloRead::Forward(wire));
+            // The handshake message itself is complete, so this counts as a
+            // complete ClientHello for the cover-limit alert gate.
+            return Ok(ClientHelloRead::forward_complete(wire));
         }
         if handshake.len() == target_len {
             break;
@@ -1790,7 +1798,7 @@ pub fn fuzz_client_hello_assembler(data: &[u8]) {
                         "complete wire must be an input prefix"
                     );
                 }
-                Ok(ClientHelloRead::Forward(prefix)) => {
+                Ok(ClientHelloRead::Forward { prefix, .. }) => {
                     assert!(
                         data.starts_with(&prefix),
                         "forward prefix must be an input prefix"
@@ -1873,14 +1881,11 @@ async fn handle_authenticated(
         }
     }
 
-    let request = timeout_at(
-        deadline,
-        read_vless_request(&mut tls, config.handshake_timeout),
-    )
-    .await
-    .map_err(|_| TlsServerError::Timeout {
-        stage: "VLESS request read",
-    })??;
+    let request = timeout_at(deadline, read_vless_request(&mut tls))
+        .await
+        .map_err(|_| TlsServerError::Timeout {
+            stage: "VLESS request read",
+        })??;
     if !bool::from(account_id(&request.user_id).ct_eq(&account_id(&config.user_id))) {
         return Err(TlsServerError::UnauthorizedUser);
     }
@@ -2126,22 +2131,18 @@ struct OwnedRequest {
     body: Vec<u8>,
 }
 
-async fn read_vless_request<R>(
-    stream: &mut R,
-    read_timeout: Duration,
-) -> Result<OwnedRequest, TlsServerError>
+async fn read_vless_request<R>(stream: &mut R) -> Result<OwnedRequest, TlsServerError>
 where
     R: AsyncRead + Unpin,
 {
     let mut buffer = [0u8; MAX_REQUEST_HEADER_LEN];
     let mut filled = 0usize;
 
+    // The caller wraps this read in its absolute handshake deadline. A
+    // per-chunk timer here would always expire after that deadline, so the
+    // read runs directly under the caller's bound.
     loop {
-        let count = timeout(read_timeout, stream.read(&mut buffer[filled..]))
-            .await
-            .map_err(|_| TlsServerError::Timeout {
-                stage: "VLESS request read",
-            })??;
+        let count = stream.read(&mut buffer[filled..]).await?;
         if count == 0 {
             return Err(VlessError::Truncated {
                 offset: filled,

@@ -22,6 +22,9 @@ use tracing::{debug, info, warn};
 pub const DEFAULT_ROUTES_STATE_PATH: &str = "/run/beam-client/routes.state";
 
 const MAX_DYNAMIC_BYPASS_IPS: usize = 256;
+/// Bounded `EINTR` retries for TUN reads/writes: the 17th interrupted
+/// attempt surfaces an error instead of spinning on one packet forever.
+const MAX_INTERRUPTED: u32 = 16;
 const DYNAMIC_BYPASS_TTL: Duration = Duration::from_secs(3600);
 const MAX_PERSISTED_ROUTES: usize = 1024;
 /// Maximum `routes.state` size read during cleanup: 256 KiB, matching
@@ -44,6 +47,9 @@ static DYNAMIC_BYPASS_CAP_WARNED_V6_AT: std::sync::Mutex<Option<Instant>> =
 /// At most 3 exact-route lookup warnings per 60 s window.
 static ROUTE_CHECK_LOG: LazyLock<RateLimiter> =
     LazyLock::new(|| RateLimiter::new(3, Duration::from_secs(60)));
+/// At most 1 routes-state write warning per 30 s window.
+static ROUTES_STATE_WRITE_LOG: LazyLock<RateLimiter> =
+    LazyLock::new(|| RateLimiter::new(1, Duration::from_secs(30)));
 /// Resolved `ip` (iproute2) path, cached only on success so a package installed
 /// after startup is still picked up on the next call.
 static IP_BINARY: OnceLock<&'static str> = OnceLock::new();
@@ -150,7 +156,6 @@ impl AsyncLinuxTun {
         // Bounded `Interrupted` retries (mirrors the Android TUN write):
         // a signal flood surfaces an error so the caller drops this packet
         // instead of spinning on it forever.
-        const MAX_INTERRUPTED_WRITES: u32 = 16;
         let mut interrupted = 0u32;
         let mut attempted = false;
         loop {
@@ -183,7 +188,7 @@ impl AsyncLinuxTun {
                 }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {
                     interrupted += 1;
-                    if interrupted > MAX_INTERRUPTED_WRITES {
+                    if interrupted > MAX_INTERRUPTED {
                         return Err(err);
                     }
                     continue;
@@ -225,7 +230,7 @@ impl AsyncLinuxTun {
                     Ok(Err(err)) if err.kind() == io::ErrorKind::WouldBlock => break,
                     Ok(Err(err)) if err.kind() == io::ErrorKind::Interrupted => {
                         interrupted += 1;
-                        if interrupted > MAX_INTERRUPTED_WRITES {
+                        if interrupted > MAX_INTERRUPTED {
                             return Err(err);
                         }
                         break;
@@ -244,6 +249,9 @@ impl TunDevice for AsyncLinuxTun {
     }
 
     async fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // Bounded `Interrupted` retries (mirrors the TUN write): a signal
+        // flood surfaces an error instead of spinning on this packet forever.
+        let mut interrupted = 0u32;
         loop {
             match self.inner.get_ref().read_packet(buf) {
                 Ok(0) => {
@@ -253,11 +261,22 @@ impl TunDevice for AsyncLinuxTun {
                     ));
                 }
                 Ok(n) => return Ok(n),
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                    interrupted += 1;
+                    if interrupted > MAX_INTERRUPTED {
+                        return Err(err);
+                    }
+                    continue;
+                }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                 Err(err) => return Err(err),
             }
         }
+        // Transition from direct non-blocking read to readiness wait: start
+        // the wait phase with a fresh EINTR budget, but do NOT reset inside
+        // the loop (an unconsumed packet keeps the fd readable, so resetting
+        // per iteration would defeat the bound under a signal flood).
+        interrupted = 0;
         loop {
             let mut guard = self.inner.readable().await?;
             match guard.try_io(|inner| inner.get_ref().read_packet(buf)) {
@@ -268,7 +287,13 @@ impl TunDevice for AsyncLinuxTun {
                     ));
                 }
                 Ok(Ok(n)) => return Ok(n),
-                Ok(Err(err)) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Ok(Err(err)) if err.kind() == io::ErrorKind::Interrupted => {
+                    interrupted += 1;
+                    if interrupted > MAX_INTERRUPTED {
+                        return Err(err);
+                    }
+                    continue;
+                }
                 Ok(Err(err)) => return Err(err),
                 Err(_would_block) => continue,
             }
@@ -276,6 +301,7 @@ impl TunDevice for AsyncLinuxTun {
     }
 
     fn try_recv_into(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+        let mut interrupted = 0u32;
         loop {
             match self.inner.get_ref().read_packet(buf) {
                 Ok(0) => {
@@ -285,7 +311,13 @@ impl TunDevice for AsyncLinuxTun {
                     ));
                 }
                 Ok(n) => return Ok(Some(n)),
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                    interrupted += 1;
+                    if interrupted > MAX_INTERRUPTED {
+                        return Err(err);
+                    }
+                    continue;
+                }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(None),
                 Err(err) => return Err(err),
             }
@@ -621,17 +653,33 @@ impl LinuxRouteGuard {
             return false;
         }
 
-        for (prefix, maybe_gw, dev) in self.extra_bypass_v4.drain(..) {
-            let _ = remove_v4_bypass(&prefix, maybe_gw.as_deref(), &dev);
+        // A failed removal means the route probably still exists (`run_ip`
+        // already treats an already-gone route as success): keep the entry
+        // tracked so `persist_routes_state` and `Drop` retry it instead of
+        // orphaning it behind a stale `routes.state`.
+        let mut failed_v4 = Vec::new();
+        for entry in self.extra_bypass_v4.drain(..) {
+            if remove_v4_bypass(&entry.0, entry.1.as_deref(), &entry.2).is_err() {
+                failed_v4.push(entry);
+            }
         }
-        for (prefix, maybe_gw, dev) in self.extra_bypass_v6.drain(..) {
-            let _ = remove_v6_bypass(&prefix, maybe_gw.as_deref(), &dev);
+        let mut failed_v6 = Vec::new();
+        for entry in self.extra_bypass_v6.drain(..) {
+            if remove_v6_bypass(&entry.0, entry.1.as_deref(), &entry.2).is_err() {
+                failed_v6.push(entry);
+            }
         }
-        if let Some((ip, maybe_gw, dev)) = self.local_dns_bypass_route.take() {
-            let _ = remove_host_bypass(ip, maybe_gw.as_deref(), &dev);
+        self.extra_bypass_v4 = failed_v4;
+        self.extra_bypass_v6 = failed_v6;
+        if let Some(route) = self.local_dns_bypass_route.take()
+            && remove_host_bypass(route.0, route.1.as_deref(), &route.2).is_err()
+        {
+            self.local_dns_bypass_route = Some(route);
         }
-        if let Some((ip, maybe_gw, dev)) = self.server_bypass_route.take() {
-            let _ = remove_host_bypass(ip, maybe_gw.as_deref(), &dev);
+        if let Some(route) = self.server_bypass_route.take()
+            && remove_host_bypass(route.0, route.1.as_deref(), &route.2).is_err()
+        {
+            self.server_bypass_route = Some(route);
         }
         self.server_bypass_preexisting = false;
         self.local_dns_bypass_preexisting = false;
@@ -656,7 +704,11 @@ impl LinuxRouteGuard {
             match recheck.check(flag, &prefix) {
                 RouteCheck::Present => {
                     info!(ip = %self.server_ip, "preserving pre-existing exact route for beam server");
-                    self.server_bypass_preexisting = true;
+                    // A still-tracked route whose removal just failed is ours,
+                    // not pre-existing; keep it tracked for the next retry.
+                    if self.server_bypass_route.is_none() {
+                        self.server_bypass_preexisting = true;
+                    }
                 }
                 RouteCheck::Absent => {
                     match install_host_bypass(self.server_ip, maybe_gw.as_deref(), dev) {
@@ -686,7 +738,9 @@ impl LinuxRouteGuard {
             match recheck.check(flag, &prefix) {
                 RouteCheck::Present => {
                     debug!(ip = %dns_ip, "preserving pre-existing exact route for local DNS");
-                    self.local_dns_bypass_preexisting = true;
+                    if self.local_dns_bypass_route.is_none() {
+                        self.local_dns_bypass_preexisting = true;
+                    }
                 }
                 RouteCheck::Absent => match install_host_bypass(dns_ip, maybe_gw.as_deref(), dev) {
                     Ok(()) => {
@@ -719,6 +773,9 @@ impl LinuxRouteGuard {
                 if let Err(err) = install_v4_bypass(cidr_entry, maybe_gw.as_deref(), dev) {
                     warn!(cidr = %cidr_entry, error = %err, "failed to install IPv4 bypass CIDR route");
                 } else {
+                    // Replace a kept failed-removal entry so its stale tuple
+                    // cannot shadow the freshly installed route.
+                    self.extra_bypass_v4.retain(|(p, _, _)| p != cidr_entry);
                     self.extra_bypass_v4
                         .push((cidr_entry.clone(), maybe_gw.clone(), dev.clone()));
                 }
@@ -738,6 +795,7 @@ impl LinuxRouteGuard {
                 }
                 if install_v4_bypass(&host, maybe_gw.as_deref(), dev).is_ok() {
                     info!(prefix = %host, via = ?maybe_gw, dev = %dev, "installed dynamic bypass.domains route");
+                    self.extra_bypass_v4.retain(|(p, _, _)| p != &host);
                     self.extra_bypass_v4
                         .push((host, maybe_gw.clone(), dev.clone()));
                 }
@@ -760,6 +818,7 @@ impl LinuxRouteGuard {
                 if let Err(err) = install_v6_bypass(cidr_entry, maybe_gw.as_deref(), dev) {
                     warn!(cidr = %cidr_entry, error = %err, "failed to install IPv6 bypass CIDR route");
                 } else {
+                    self.extra_bypass_v6.retain(|(p, _, _)| p != cidr_entry);
                     self.extra_bypass_v6
                         .push((cidr_entry.clone(), maybe_gw.clone(), dev.clone()));
                 }
@@ -779,6 +838,7 @@ impl LinuxRouteGuard {
                 }
                 if install_v6_bypass(&host, maybe_gw.as_deref(), dev).is_ok() {
                     info!(prefix = %host, via = ?maybe_gw, dev = %dev, "installed dynamic bypass.domains route");
+                    self.extra_bypass_v6.retain(|(p, _, _)| p != &host);
                     self.extra_bypass_v6
                         .push((host, maybe_gw.clone(), dev.clone()));
                 }
@@ -853,6 +913,9 @@ impl LinuxRouteGuard {
                         if !was_tracked {
                             self.dynamic_bypass_v4.push_back((v4, now));
                         }
+                        // A kept failed-eviction entry for this prefix must
+                        // not duplicate or shadow the fresh install.
+                        self.extra_bypass_v4.retain(|(p, _, _)| p != &host);
                         self.extra_bypass_v4.push((host, maybe_gw, dev));
                         self.persist_routes_state();
                     }
@@ -906,6 +969,7 @@ impl LinuxRouteGuard {
                         if !was_tracked {
                             self.dynamic_bypass_v6.push_back((v6, now));
                         }
+                        self.extra_bypass_v6.retain(|(p, _, _)| p != &host);
                         self.extra_bypass_v6.push((host, maybe_gw, dev));
                         self.persist_routes_state();
                     }
@@ -918,6 +982,26 @@ impl LinuxRouteGuard {
     }
 
     fn evict_v4(&mut self, now: Instant, enforce_cap: bool) {
+        // Retry retained extras whose dynamic entry was already popped by
+        // an earlier eviction whose delete failed. Without this they would
+        // only be retried by a full gateway drain or `Drop`.
+        let dynamic_prefixes: Vec<String> = self
+            .dynamic_bypass_v4
+            .iter()
+            .map(|(ip, _)| format!("{ip}/32"))
+            .collect();
+        let configured = &self.configured_bypass_v4;
+        let mut retried_orphan = false;
+        self.extra_bypass_v4.retain(|(prefix, maybe_gw, dev)| {
+            if configured.contains(prefix) || dynamic_prefixes.contains(prefix) {
+                return true;
+            }
+            retried_orphan = true;
+            remove_v4_bypass(prefix, maybe_gw.as_deref(), dev).is_err()
+        });
+        if retried_orphan {
+            self.persist_routes_state();
+        }
         let mut evicted_prefixes = Vec::new();
         while let Some(&(ip, ts)) = self.dynamic_bypass_v4.front() {
             let evict_at_cap =
@@ -936,8 +1020,9 @@ impl LinuxRouteGuard {
             let configured = &self.configured_bypass_v4;
             self.extra_bypass_v4.retain(|(prefix, maybe_gw, dev)| {
                 if evicted_prefixes.contains(prefix) && !configured.contains(prefix) {
-                    let _ = remove_v4_bypass(prefix, maybe_gw.as_deref(), dev);
-                    false
+                    // Keep the entry tracked when the delete fails, so
+                    // `persist_routes_state` and `Drop` retry it.
+                    remove_v4_bypass(prefix, maybe_gw.as_deref(), dev).is_err()
                 } else {
                     true
                 }
@@ -947,6 +1032,25 @@ impl LinuxRouteGuard {
     }
 
     fn evict_v6(&mut self, now: Instant, enforce_cap: bool) {
+        // Retry retained extras whose dynamic entry was already popped by
+        // an earlier eviction whose delete failed (see `evict_v4`).
+        let dynamic_prefixes: Vec<String> = self
+            .dynamic_bypass_v6
+            .iter()
+            .map(|(ip, _)| format!("{ip}/128"))
+            .collect();
+        let configured = &self.configured_bypass_v6;
+        let mut retried_orphan = false;
+        self.extra_bypass_v6.retain(|(prefix, maybe_gw, dev)| {
+            if configured.contains(prefix) || dynamic_prefixes.contains(prefix) {
+                return true;
+            }
+            retried_orphan = true;
+            remove_v6_bypass(prefix, maybe_gw.as_deref(), dev).is_err()
+        });
+        if retried_orphan {
+            self.persist_routes_state();
+        }
         let mut evicted_prefixes = Vec::new();
         while let Some(&(ip, ts)) = self.dynamic_bypass_v6.front() {
             let evict_at_cap =
@@ -965,8 +1069,7 @@ impl LinuxRouteGuard {
             let configured = &self.configured_bypass_v6;
             self.extra_bypass_v6.retain(|(prefix, maybe_gw, dev)| {
                 if evicted_prefixes.contains(prefix) && !configured.contains(prefix) {
-                    let _ = remove_v6_bypass(prefix, maybe_gw.as_deref(), dev);
-                    false
+                    remove_v6_bypass(prefix, maybe_gw.as_deref(), dev).is_err()
                 } else {
                     true
                 }
@@ -1183,20 +1286,39 @@ pub fn parse_routes_state(text: &str) -> Vec<PersistedRoute> {
 }
 
 /// Atomically writes `routes` to `path` when its parent directory exists.
+///
+/// Every failure step is reported at rate-limited `warn` level instead of
+/// being dropped silently: a lost write breaks crash recovery for the newest
+/// routes.
 pub fn write_routes_state_atomic(path: &Path, routes: &[PersistedRoute]) {
-    let Some(parent) = path.parent() else {
-        return;
+    use std::io::Write as _;
+
+    let body = format_routes_state(routes);
+    let (tmp, mut file) = match crate::win_ipc::create_temp_sibling(path) {
+        Ok(pair) => pair,
+        Err(err) => {
+            if let Some(suppressed) = ROUTES_STATE_WRITE_LOG.allow() {
+                warn!(path = %path.display(), stage = "create", error = %err, suppressed, "failed to persist routes.state");
+            }
+            return;
+        }
     };
-    if !parent.is_dir() {
+    let written = file
+        .write_all(body.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = written {
+        if let Some(suppressed) = ROUTES_STATE_WRITE_LOG.allow() {
+            warn!(path = %path.display(), stage = "write", error = %err, suppressed, "failed to persist routes.state");
+        }
+        let _ = std::fs::remove_file(&tmp);
         return;
     }
-    let tmp = path.with_extension("state.tmp");
-    let body = format_routes_state(routes);
-    if let Ok(mut file) = std::fs::File::create(&tmp) {
-        use std::io::Write as _;
-        if file.write_all(body.as_bytes()).is_ok() && file.sync_all().is_ok() {
-            let _ = std::fs::rename(&tmp, path);
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        if let Some(suppressed) = ROUTES_STATE_WRITE_LOG.allow() {
+            warn!(path = %path.display(), stage = "rename", error = %err, suppressed, "failed to persist routes.state");
         }
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -1217,6 +1339,7 @@ pub fn cleanup_persisted_routes(path: &Path) -> io::Result<usize> {
     let deadline = Instant::now() + SHUTDOWN_IP_BUDGET;
     let mut removed = 0usize;
     let mut remaining = Vec::new();
+    let mut first_err: Option<io::Error> = None;
     for route in &routes {
         let res = if route.family == 4 {
             remove_v4_bypass_with_deadline(
@@ -1233,10 +1356,14 @@ pub fn cleanup_persisted_routes(path: &Path) -> io::Result<usize> {
                 deadline,
             )
         };
-        if res.is_ok() {
-            removed += 1;
-        } else {
-            remaining.push(route.clone());
+        match res {
+            Ok(()) => removed += 1,
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+                remaining.push(route.clone());
+            }
         }
     }
     if remaining.is_empty() {
@@ -1248,7 +1375,12 @@ pub fn cleanup_persisted_routes(path: &Path) -> io::Result<usize> {
         );
         write_routes_state_atomic(path, &remaining);
     }
-    Ok(removed)
+    // Mirror the Windows cleanup: a kept state file is a failed cleanup, so
+    // `ExecStopPost` must not record a clean stop.
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(removed),
+    }
 }
 
 fn gateway_for_ip(gw: &PhysicalGateways, ip: IpAddr) -> Option<&(Option<String>, String)> {
@@ -3144,6 +3276,266 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
             !Path::new("/proc").join(pid.to_string()).exists(),
             "timed-out child must be reaped"
         );
+        drop(fake);
+    }
+
+    #[test]
+    fn failed_del_in_reconcile_keeps_tracked_bypass_route() {
+        let dir = test_dir("failed-del-reconcile");
+        let log = dir.join("ip.log");
+        let fake = FakeIp::new_in(
+            dir.clone(),
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> \"{}\"\n\
+                 case \"$*\" in\n\
+                   *\"route show\"*) printf '%s\\n' '198.51.100.0/24 via 192.168.1.1 dev eth0' ;;\n\
+                   *\"route del\"*) echo 'RTNETLINK answers: Operation not permitted' >&2; exit 2 ;;\n\
+                 esac\n\
+                 exit 0\n",
+                log.display(),
+            ),
+        );
+        let cidr = "198.51.100.0/24";
+        let mut guard = route_guard_for_tests();
+        guard.routes_state_path = dir.join("routes.state");
+        guard.configured_bypass_v4.push(cidr.to_owned());
+        guard.extra_bypass_v4.push((
+            cidr.to_owned(),
+            Some("192.168.1.1".to_owned()),
+            "eth0".to_owned(),
+        ));
+        let gw = guard.current_gw.clone();
+        assert!(guard.update_bypass_gateway(&gw, None));
+        assert_eq!(
+            guard.extra_bypass_v4.len(),
+            1,
+            "a failed route del must keep the route tracked for persist and Drop"
+        );
+        let state = std::fs::read_to_string(&guard.routes_state_path)
+            .expect("routes.state after failed del");
+        assert!(state.contains(cidr), "routes.state lost the route: {state}");
+        drop(fake);
+    }
+
+    #[test]
+    fn failed_del_in_evict_keeps_tracked_bypass_route() {
+        let dir = test_dir("failed-del-evict");
+        let log = dir.join("ip.log");
+        let fake = FakeIp::new_in(
+            dir.clone(),
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> \"{}\"\n\
+                 case \"$*\" in\n\
+                   *\"route del\"*) echo 'RTNETLINK answers: Operation not permitted' >&2; exit 2 ;;\n\
+                 esac\n\
+                 exit 0\n",
+                log.display(),
+            ),
+        );
+        let mut guard = route_guard_for_tests();
+        guard.routes_state_path = dir.join("routes.state");
+        let now = Instant::now();
+        let old = now
+            .checked_sub(DYNAMIC_BYPASS_TTL + Duration::from_secs(10))
+            .unwrap_or(now);
+        guard
+            .dynamic_bypass_v4
+            .push_back((Ipv4Addr::new(198, 51, 100, 9), old));
+        guard.extra_bypass_v4.push((
+            "198.51.100.9/32".to_owned(),
+            Some("192.168.1.1".to_owned()),
+            "eth0".to_owned(),
+        ));
+        guard.sweep_expired_dynamic_bypass();
+        assert_eq!(
+            guard.extra_bypass_v4.len(),
+            1,
+            "a failed eviction del must keep the route tracked"
+        );
+        drop(fake);
+    }
+
+    #[test]
+    fn failed_del_in_evict_is_retried_on_next_sweep() {
+        let dir = test_dir("failed-del-evict-retry");
+        let log = dir.join("ip.log");
+        let fail = dir.join("fail-del");
+        let fake = FakeIp::new_in(
+            dir.clone(),
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> \"{}\"\n\
+                 case \"$*\" in\n\
+                   *\"route del\"*) [ -f \"{}\" ] && {{ echo 'RTNETLINK answers: Operation not permitted' >&2; exit 2; }} ;;\n\
+                 esac\n\
+                 exit 0\n",
+                log.display(),
+                fail.display(),
+            ),
+        );
+        std::fs::write(&fail, b"1").expect("mark del failures");
+        let mut guard = route_guard_for_tests();
+        guard.routes_state_path = dir.join("routes.state");
+        let now = Instant::now();
+        let old = now
+            .checked_sub(DYNAMIC_BYPASS_TTL + Duration::from_secs(10))
+            .unwrap_or(now);
+        guard
+            .dynamic_bypass_v4
+            .push_back((Ipv4Addr::new(198, 51, 100, 9), old));
+        guard.extra_bypass_v4.push((
+            "198.51.100.9/32".to_owned(),
+            Some("192.168.1.1".to_owned()),
+            "eth0".to_owned(),
+        ));
+        guard.sweep_expired_dynamic_bypass();
+        assert_eq!(
+            guard.extra_bypass_v4.len(),
+            1,
+            "failed del keeps the route tracked"
+        );
+        assert!(
+            guard.dynamic_bypass_v4.is_empty(),
+            "dynamic entry is popped"
+        );
+
+        std::fs::remove_file(&fail).expect("clear del failures");
+        guard.sweep_expired_dynamic_bypass();
+        assert!(
+            guard.extra_bypass_v4.is_empty(),
+            "the next sweep must retry the retained orphaned route"
+        );
+        let log = read_fake_ip_log(&fake.log_path());
+        assert!(
+            log.matches("route del 198.51.100.9/32").count() >= 2,
+            "both sweeps must attempt the delete: {log}"
+        );
+        drop(fake);
+    }
+
+    #[test]
+    fn reinstall_after_failed_evict_dedupes_extra_entry() {
+        let dir = test_dir("failed-del-evict-reinstall");
+        let log = dir.join("ip.log");
+        let fail = dir.join("fail-del");
+        let fake = FakeIp::new_in(
+            dir.clone(),
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> \"{}\"\n\
+                 case \"$*\" in\n\
+                   *\"route del\"*) [ -f \"{}\" ] && {{ echo 'RTNETLINK answers: Operation not permitted' >&2; exit 2; }} ;;\n\
+                 esac\n\
+                 exit 0\n",
+                log.display(),
+                fail.display(),
+            ),
+        );
+        std::fs::write(&fail, b"1").expect("mark del failures");
+        let mut guard = route_guard_for_tests();
+        guard.routes_state_path = dir.join("routes.state");
+        let now = Instant::now();
+        let old = now
+            .checked_sub(DYNAMIC_BYPASS_TTL + Duration::from_secs(10))
+            .unwrap_or(now);
+        guard
+            .dynamic_bypass_v4
+            .push_back((Ipv4Addr::new(198, 51, 100, 9), old));
+        guard.extra_bypass_v4.push((
+            "198.51.100.9/32".to_owned(),
+            Some("192.168.1.1".to_owned()),
+            "eth0".to_owned(),
+        ));
+        guard.sweep_expired_dynamic_bypass();
+        assert_eq!(guard.extra_bypass_v4.len(), 1);
+        assert!(guard.dynamic_bypass_v4.is_empty());
+
+        // The delete still fails, but the route check reports the route
+        // absent (externally removed), so the reinstall must replace the
+        // kept tuple instead of duplicating it.
+        guard.install_dynamic_bypass_ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)));
+        assert_eq!(
+            guard
+                .extra_bypass_v4
+                .iter()
+                .filter(|(p, _, _)| p == "198.51.100.9/32")
+                .count(),
+            1,
+            "reinstall must not duplicate the extra entry"
+        );
+        assert_eq!(guard.extra_bypass_v4.len(), 1);
+        assert_eq!(
+            guard
+                .dynamic_bypass_v4
+                .iter()
+                .filter(|(a, _)| *a == Ipv4Addr::new(198, 51, 100, 9))
+                .count(),
+            1,
+            "the reinstalled IP must be tracked once"
+        );
+        drop(fake);
+    }
+
+    #[test]
+    fn write_routes_state_atomic_rename_failure_removes_temp() {
+        let dir = test_dir("routes-state-rename-fails");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        // The target is an existing directory, so the final rename of the
+        // synced temp file onto it must fail and leave no temp behind.
+        let target = dir.join("routes.state");
+        std::fs::create_dir_all(&target).expect("create target dir");
+        write_routes_state_atomic(
+            &target,
+            &[PersistedRoute {
+                family: 4,
+                prefix: "203.0.113.5/32".to_owned(),
+                gateway: Some("192.168.1.1".to_owned()),
+                dev: "eth0".to_owned(),
+            }],
+        );
+        assert!(target.is_dir(), "failed rename must not replace the target");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp file must be removed: {leftovers:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_persisted_routes_failing_ip_returns_error_and_keeps_state() {
+        let dir = test_dir("cleanup-failing-ip");
+        let fake = FakeIp::new_in(
+            dir.clone(),
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+               *\"route del\"*) echo 'RTNETLINK answers: Operation not permitted' >&2; exit 2 ;;\n\
+             esac\n\
+             exit 0\n",
+        );
+        let state = dir.join("routes.state");
+        write_routes_state_atomic(
+            &state,
+            &[PersistedRoute {
+                family: 4,
+                prefix: "203.0.113.5/32".to_owned(),
+                gateway: Some("192.168.1.1".to_owned()),
+                dev: "eth0".to_owned(),
+            }],
+        );
+        let err =
+            cleanup_persisted_routes(&state).expect_err("cleanup must fail while routes remain");
+        assert!(!err.to_string().is_empty());
+        assert!(state.exists(), "routes.state must be kept for retry");
+        let kept = parse_routes_state(&std::fs::read_to_string(&state).expect("read state"));
+        assert_eq!(kept.len(), 1);
         drop(fake);
     }
 

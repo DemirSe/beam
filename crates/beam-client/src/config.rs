@@ -365,6 +365,15 @@ impl ClientFileConfig {
     }
 
     fn validate(self) -> Result<ValidatedConfig, ConfigError> {
+        // The lossy `EnvFilter::new` in the foreground runners silently falls
+        // back to error-only for a bad directive; reject it here so `--check`
+        // catches the typo.
+        if !log_level_is_valid(&self.log.level) {
+            return Err(ConfigError::Invalid(
+                "log.level must be a tracing level or filter directive (e.g. \"info\" or \"beam_client=info\")"
+                    .into(),
+            ));
+        }
         beam_sys::validate_ifname(&self.tun.name)
             .map_err(|e| ConfigError::Invalid(e.to_string()))?;
 
@@ -558,6 +567,53 @@ impl ClientFileConfig {
             tcp_stack,
         })
     }
+}
+
+/// Returns `true` when `spec` is a plain tracing level or a comma-separated
+/// list of `target=level` directives that `EnvFilter` accepts.
+///
+/// `EnvFilter::try_new` alone is not enough: it accepts a bare target such as
+/// `verbose!!` as a target directive at TRACE level, which the lossy
+/// `EnvFilter::new` in the runners then applies as an error-only global
+/// filter. A bare directive must therefore be a level name, and a target
+/// must be a plain module-path-like name.
+fn log_level_is_valid(spec: &str) -> bool {
+    fn is_level_name(value: &str) -> bool {
+        let value = value.trim();
+        [
+            "off", "error", "warn", "info", "debug", "trace", "1", "2", "3", "4", "5",
+        ]
+        .iter()
+        .any(|level| value.eq_ignore_ascii_case(level))
+    }
+    fn is_valid_target(target: &str) -> bool {
+        let target = target.trim();
+        !target.is_empty()
+            && target.split("::").all(|segment| {
+                !segment.is_empty()
+                    && segment
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            })
+    }
+
+    let spec = spec.trim();
+    if spec.is_empty() || tracing_subscriber::EnvFilter::try_new(spec).is_err() {
+        return false;
+    }
+    spec.split(',').all(|directive| {
+        let directive = directive.trim();
+        if directive.is_empty() {
+            return false;
+        }
+        if is_level_name(directive) {
+            return true;
+        }
+        match directive.split_once('=') {
+            Some((target, level)) => is_valid_target(target) && is_level_name(level),
+            None => false,
+        }
+    })
 }
 
 fn parse_dns_socket_addr(raw: &str) -> Result<SocketAddr, ConfigError> {
@@ -805,6 +861,36 @@ mod tests {
             "ipv4_only = false\nsingle_label_local = \"false\"",
         );
         assert!(ClientFileConfig::parse_and_validate(&bad).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_log_level() {
+        for level in ["verbose!!", "", "   "] {
+            let raw = EXAMPLE.replace("level = \"info\"", &format!("level = \"{level}\""));
+            assert_ne!(raw, EXAMPLE);
+            assert!(
+                ClientFileConfig::parse_and_validate(&raw).is_err(),
+                "log level {level:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_valid_log_level() {
+        for level in [
+            "INFO",
+            "beam_client=info",
+            "warn,beam_core::dns=debug",
+            "off",
+            "beam_client::tun=trace",
+        ] {
+            let raw = EXAMPLE.replace("level = \"info\"", &format!("level = \"{level}\""));
+            assert_ne!(raw, EXAMPLE);
+            assert!(
+                ClientFileConfig::parse_and_validate(&raw).is_ok(),
+                "log level {level:?} must stay valid"
+            );
+        }
     }
 
     #[test]

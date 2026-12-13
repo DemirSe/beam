@@ -98,16 +98,22 @@ const MAX_SEND_TIMEOUT: Duration = Duration::from_millis(100);
 /// Backoff after a transient receive error; the idle deadline still bounds retries.
 const RECV_RETRY_BACKOFF: Duration = Duration::from_millis(1);
 
-/// Send failures that affect one datagram, not the association.
-///
-/// A full socket buffer (`WouldBlock`), the local send deadline, or a signal
-/// interruption must not tear down a fixed-destination legacy session; the
-/// next datagram can still succeed.
-fn is_transient_send_error(error: &io::Error) -> bool {
+/// The shared transient set: a full socket buffer (`WouldBlock`), a local
+/// deadline (`TimedOut`), or a signal interruption (`Interrupted`). One body
+/// backs both the send and receive classifiers so the sets cannot drift.
+fn is_transient_io_error(error: &io::Error) -> bool {
     matches!(
         error.kind(),
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
     )
+}
+
+/// Send failures that affect one datagram, not the association.
+///
+/// A transient send error must not tear down a fixed-destination legacy
+/// session; the next datagram can still succeed.
+fn is_transient_send_error(error: &io::Error) -> bool {
+    is_transient_io_error(error)
 }
 
 /// Receive failures that affect one read, not the association.
@@ -115,10 +121,7 @@ fn is_transient_send_error(error: &io::Error) -> bool {
 /// A transient read error must not close an otherwise healthy session. Other
 /// errors mean the stream or socket state is no longer trustworthy.
 fn is_transient_recv_error(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
-    )
+    is_transient_io_error(error)
 }
 
 /// Pause briefly before retrying so repeated transient errors cannot spin.
@@ -406,9 +409,12 @@ where
     tokio::pin!(idle);
 
     let outcome = 'session: loop {
+        let batch_started = Instant::now();
         let mut batch = 0;
         while let Some(frame) = decoder.next_frame()? {
-            if batch >= MAX_FRAMES_PER_BATCH {
+            if batch >= MAX_FRAMES_PER_BATCH
+                || (batch > 0 && batch_budget_exceeded(batch_started, config.io_timeout))
+            {
                 break;
             }
             batch += 1;
@@ -548,9 +554,12 @@ where
     tokio::pin!(idle);
 
     let outcome = loop {
+        let batch_started = Instant::now();
         let mut batch = 0;
         while let Some(frame) = decoder.next_frame()? {
-            if batch >= MAX_FRAMES_PER_BATCH {
+            if batch >= MAX_FRAMES_PER_BATCH
+                || (batch > 0 && batch_budget_exceeded(batch_started, config.io_timeout))
+            {
                 break;
             }
             batch += 1;
@@ -865,7 +874,7 @@ where
 ///
 /// This is the reference encoding the coalesced batch must reproduce; it is
 /// test-only because the relay always appends into one reusable buffer.
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzz"))]
 fn encode_fixed_reply(payload: &[u8], out: &mut Vec<u8>) -> bool {
     out.clear();
     append_fixed_reply(payload, out)
@@ -957,7 +966,7 @@ where
 ///
 /// This is the reference encoding the coalesced batch must reproduce; it is
 /// test-only because the relay always appends into one reusable buffer.
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzz"))]
 fn encode_packetaddr_reply(source: SocketAddr, payload: &[u8], out: &mut Vec<u8>) -> bool {
     out.clear();
     append_packetaddr_reply(source, payload, out)
@@ -1074,6 +1083,18 @@ fn packetaddr_reply_limit(configured: usize, source: SocketAddr) -> usize {
 
 fn send_timeout(io_timeout: Duration) -> Duration {
     io_timeout.min(MAX_SEND_TIMEOUT)
+}
+
+/// Whether a send batch has used its time budget (one send wait).
+///
+/// A batch of already-buffered frames must return to the outer select after
+/// at most one send wait, so a congested destination cannot stall reply and
+/// idle polling for a whole batch of timed-out sends. Callers apply this only
+/// after the first frame (`batch > 0`): with a sub-microsecond `io_timeout`
+/// the elapsed check fires before frame one, and breaking there would loop
+/// break-then-resume without ever consuming a frame.
+fn batch_budget_exceeded(started: Instant, io_timeout: Duration) -> bool {
+    started.elapsed() >= send_timeout(io_timeout)
 }
 
 fn write_timeout(io_timeout: Duration) -> Duration {
@@ -1341,7 +1362,7 @@ mod tests {
     };
     use crate::address::{Address, NetLocation};
     use crate::tls::stream::TlsStream;
-    use crate::tls::test_support::{test_client_config, test_server_config};
+    use crate::tls::test_support::{PendingWriter, test_client_config, test_server_config};
     use proptest::prelude::*;
     use std::io::{self, ErrorKind};
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -1642,6 +1663,105 @@ mod tests {
             "packetaddr datagrams past MAX_FRAMES_PER_BATCH must not be dropped"
         );
         assert_eq!(writer.writes, 2, "34 queued frames must take two batches");
+    }
+
+    #[test]
+    fn send_batch_budget_is_one_send_wait() {
+        // Loopback UDP sends never surface `WouldBlock`, so a filled-buffer
+        // timing test cannot reproduce the stall here. The budget predicate
+        // both loops share is therefore pinned directly: one send wait.
+        let io_timeout = Duration::from_millis(10);
+        assert!(!super::batch_budget_exceeded(
+            tokio::time::Instant::now(),
+            io_timeout
+        ));
+        let started = tokio::time::Instant::now() - Duration::from_millis(20);
+        assert!(super::batch_budget_exceeded(started, io_timeout));
+
+        // The budget is capped at MAX_SEND_TIMEOUT even for large timeouts.
+        let started = tokio::time::Instant::now() - Duration::from_millis(50);
+        assert!(!super::batch_budget_exceeded(
+            started,
+            Duration::from_secs(30)
+        ));
+        let started = tokio::time::Instant::now() - Duration::from_millis(150);
+        assert!(super::batch_budget_exceeded(
+            started,
+            Duration::from_secs(30)
+        ));
+    }
+
+    #[tokio::test]
+    async fn tiny_io_timeout_still_sends_queued_fixed_frames() {
+        // Regression (loop level): with a 1 ns io_timeout the budget check
+        // fired before frame one of every batch, so the handler looped
+        // break -> resume -> break without consuming a frame and spun until
+        // idle expiry. Each batch must admit at least one frame.
+        let echo = spawn_ipv4_echo().await;
+        let mut config = test_config(MAX_DATAGRAM_SIZE);
+        config.io_timeout = Duration::from_nanos(1);
+        assert!(config.validate().is_ok(), "1 ns is a valid io_timeout");
+        let (mut client, task) = start(net_location(echo.address), config);
+
+        let payloads: [&[u8]; 3] = [b"one", b"two", b"three"];
+        let mut coalesced = Vec::new();
+        for payload in payloads {
+            let length = u16::try_from(payload.len()).expect("test payload fits");
+            coalesced.extend_from_slice(&length.to_be_bytes());
+            coalesced.extend_from_slice(payload);
+        }
+        timeout(TEST_TIMEOUT, client.write_all(&coalesced))
+            .await
+            .expect("queued frames must be writable")
+            .expect("stream write failed");
+        for payload in payloads {
+            assert_eq!(read_frame(&mut client).await, payload);
+        }
+        finish_clean(client, task).await;
+    }
+
+    #[tokio::test]
+    async fn tiny_io_timeout_still_sends_queued_packetaddr_frames() {
+        let echo = spawn_ipv4_echo().await;
+        let mut config = test_config(MAX_DATAGRAM_SIZE);
+        config.io_timeout = Duration::from_nanos(1);
+        assert!(config.validate().is_ok(), "1 ns is a valid io_timeout");
+        let (mut client, task) = start(packetaddr_destination(), config);
+
+        let payloads: [&[u8]; 3] = [b"one", b"two", b"three"];
+        let mut coalesced = Vec::new();
+        for payload in payloads {
+            let frame = packetaddr_datagram(echo.address, payload);
+            let length = u16::try_from(frame.len()).expect("test payload fits");
+            coalesced.extend_from_slice(&length.to_be_bytes());
+            coalesced.extend_from_slice(&frame);
+        }
+        timeout(TEST_TIMEOUT, client.write_all(&coalesced))
+            .await
+            .expect("queued frames must be writable")
+            .expect("stream write failed");
+        for payload in payloads {
+            let reply = read_frame(&mut client).await;
+            let (source, echoed) = parse_packetaddr_reply(&reply);
+            assert_eq!(source, echo.address);
+            assert_eq!(echoed, payload);
+        }
+        finish_clean(client, task).await;
+    }
+
+    #[tokio::test]
+    async fn write_batch_times_out_on_a_slow_reader() {
+        let mut writer = PendingWriter;
+        let result = super::write_batch(&mut writer, b"reply", Duration::from_millis(10)).await;
+        assert!(
+            matches!(
+                &result,
+                Err(UdpError::Timeout {
+                    stage: "stream write"
+                })
+            ),
+            "a stalled writer must hit the stream-write timeout: {result:?}"
+        );
     }
 
     struct InjectedReadError<S> {

@@ -4,7 +4,9 @@
 //! the life of a `VpnService` session. State is derived from lock-free
 //! telemetry on demand, so an idle tunnel holds no timer and no wakeup.
 
+use std::cell::Cell;
 use std::fmt::Write as _;
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, RwLock};
@@ -60,9 +62,10 @@ fn android_worker_threads() -> usize {
 
 /// Callback invoked on every state change with a code and a short label.
 ///
-/// Invoked while holding the engine's lifecycle lock so transitions and
-/// callback delivery stay strictly ordered; callbacks must not synchronously
-/// re-enter [`AndroidEngine`].
+/// Invoked after the lifecycle lock is released but while holding the
+/// callback-dispatch lock, so transitions and callback delivery stay
+/// strictly ordered without blocking lifecycle polls behind a slow callback;
+/// callbacks must not synchronously re-enter [`AndroidEngine`].
 pub type StateCallback = Arc<dyn Fn(u8, &str) + Send + Sync>;
 
 /// Short label for a state code, safe to show in a notification.
@@ -131,7 +134,8 @@ struct TelemetryFingerprint {
 /// Serializing state transitions together with callback dispatch guarantees
 /// that `stop()` or an unexpected task exit can never race with
 /// [`AndroidEngine::refresh_state`] to clobber `STATE_DISCONNECTED` or deliver
-/// callbacks out of order. Never held across `runtime.shutdown_timeout()`.
+/// callbacks out of order. Never held across a callback or across
+/// `runtime.shutdown_timeout()`.
 struct LifecycleState {
     state: u8,
     stopped: bool,
@@ -147,22 +151,102 @@ pub struct AndroidEngine {
     telemetry: Arc<EngineTelemetry>,
     telemetry_cache: Mutex<(Option<TelemetryFingerprint>, String)>,
     lifecycle: Arc<Mutex<LifecycleState>>,
+    /// Serializes callback delivery. Always taken before `lifecycle`, and
+    /// held across the (lock-free) callback invocation, so publishes stay
+    /// ordered while `refresh_state` polls can skip it when unchanged.
+    callback_dispatch: Arc<Mutex<()>>,
     on_state: Option<StateCallback>,
 }
 
-fn publish_locked(
-    lifecycle: &mut LifecycleState,
-    on_state: Option<&StateCallback>,
+/// Locks a mutex, recovering the guard if a panic poisoned it.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// A state transition ready to deliver to the callback.
+struct PendingCallback {
     state: u8,
-    detail: &str,
-) {
+    detail: &'static str,
+}
+
+/// Records `state` in the lifecycle state, returning the callback to fire
+/// unless the state is unchanged. Caller holds the lifecycle lock.
+fn take_transition(
+    lifecycle: &mut LifecycleState,
+    state: u8,
+    detail: &'static str,
+) -> Option<PendingCallback> {
     if lifecycle.state == state {
-        return;
+        return None;
     }
     lifecycle.state = state;
-    if let Some(callback) = on_state {
-        callback(state, detail);
+    Some(PendingCallback { state, detail })
+}
+
+/// Runs `transition` under the dispatch and lifecycle locks, then invokes the
+/// callback after dropping the lifecycle lock.
+///
+/// The dispatch lock is taken first and held across the callback, so
+/// concurrent publishers can neither overtake an in-flight callback nor
+/// deliver theirs out of order, while readers that only need the current
+/// state never wait on it. Returns the resulting state.
+fn dispatch_publish(
+    dispatch: &Mutex<()>,
+    lifecycle: &Mutex<LifecycleState>,
+    on_state: Option<&StateCallback>,
+    transition: impl FnOnce(&mut LifecycleState) -> Option<PendingCallback>,
+) -> u8 {
+    let _dispatch_guard = lock(dispatch);
+    let mut guard = lock(lifecycle);
+    let pending = transition(&mut guard);
+    let state = guard.state;
+    drop(guard);
+    if let Some(pending) = pending
+        && let Some(callback) = on_state
+    {
+        callback(pending.state, pending.detail);
     }
+    state
+}
+
+/// Spawns the engine task and publishes `STATE_DISCONNECTED` when it ends.
+///
+/// `task` resolves to the detail string for the disconnect callback. The
+/// watcher task awaits the engine task's `JoinHandle`, so a panicked engine
+/// task also marks the engine exited instead of reporting CONNECTED forever.
+fn spawn_engine_task<Fut>(
+    runtime: &Runtime,
+    lifecycle: Arc<Mutex<LifecycleState>>,
+    callback_dispatch: Arc<Mutex<()>>,
+    on_state: Option<StateCallback>,
+    task: Fut,
+) where
+    Fut: Future<Output = &'static str> + Send + 'static,
+{
+    let handle = runtime.spawn(task);
+    runtime.spawn(async move {
+        let detail = match handle.await {
+            Ok(detail) => detail,
+            Err(err) if err.is_panic() => {
+                tracing::error!("beam-tun engine task panicked");
+                "engine panic"
+            }
+            // Cancelled (runtime teardown); `stop()` publishes the final
+            // state itself, so this detail is only a fallback.
+            Err(_) => "engine error",
+        };
+        dispatch_publish(&callback_dispatch, &lifecycle, on_state.as_ref(), |guard| {
+            guard.exited = true;
+            if guard.stopped {
+                None
+            } else {
+                take_transition(guard, STATE_DISCONNECTED, detail)
+            }
+        });
+    });
 }
 
 impl AndroidEngine {
@@ -211,51 +295,41 @@ impl AndroidEngine {
             stopped: false,
             exited: false,
         }));
+        let callback_dispatch = Arc::new(Mutex::new(()));
 
         // Publish CONNECTED before spawning so an immediate task exit cannot
         // race ahead and then get overwritten by startup notification.
-        {
-            let mut guard = lifecycle
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            publish_locked(&mut guard, on_state.as_ref(), STATE_CONNECTED, "");
-        }
+        dispatch_publish(&callback_dispatch, &lifecycle, on_state.as_ref(), |guard| {
+            take_transition(guard, STATE_CONNECTED, "")
+        });
 
         let task_telemetry = (*telemetry).clone();
-        let task_lifecycle = Arc::clone(&lifecycle);
-        let task_on_state = on_state.clone();
-        runtime.spawn(async move {
-            let detail = match run_tun_engine_with_telemetry(
-                tun,
-                stack,
-                engine_config,
-                shutdown_rx,
-                task_telemetry,
-            )
-            .await
-            {
-                Ok(()) => {
-                    tracing::info!("beam-tun engine stopped");
-                    "engine stopped"
+        spawn_engine_task(
+            &runtime,
+            Arc::clone(&lifecycle),
+            Arc::clone(&callback_dispatch),
+            on_state.clone(),
+            async move {
+                match run_tun_engine_with_telemetry(
+                    tun,
+                    stack,
+                    engine_config,
+                    shutdown_rx,
+                    task_telemetry,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        tracing::info!("beam-tun engine stopped");
+                        "engine stopped"
+                    }
+                    Err(error) => {
+                        tracing::warn!(error = %error, "beam-tun engine stopped with an error");
+                        "engine error"
+                    }
                 }
-                Err(error) => {
-                    tracing::warn!(error = %error, "beam-tun engine stopped with an error");
-                    "engine error"
-                }
-            };
-            let mut guard = task_lifecycle
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.exited = true;
-            if !guard.stopped {
-                publish_locked(
-                    &mut guard,
-                    task_on_state.as_ref(),
-                    STATE_DISCONNECTED,
-                    detail,
-                );
-            }
-        });
+            },
+        );
 
         Ok(Self {
             runtime: Mutex::new(Some(runtime)),
@@ -265,6 +339,7 @@ impl AndroidEngine {
             telemetry,
             telemetry_cache: Mutex::new((None, String::new())),
             lifecycle,
+            callback_dispatch,
             on_state,
         })
     }
@@ -314,6 +389,15 @@ impl AndroidEngine {
         self.refresh_state();
     }
 
+    /// Derives CONNECTED/DEGRADED from the consecutive dial-failure streak.
+    fn derived_state(&self) -> u8 {
+        if self.telemetry.activity.consecutive_failure_count() >= DEGRADED_FAILURE_STREAK {
+            STATE_DEGRADED
+        } else {
+            STATE_CONNECTED
+        }
+    }
+
     /// Returns the current state code after re-deriving it from telemetry.
     ///
     /// A running engine is [`STATE_CONNECTED`] until a consecutive dial-failure
@@ -322,26 +406,30 @@ impl AndroidEngine {
     /// until a fresh upstream dial succeeds; a network reset preserves the
     /// streak (it clears only the dial-gate backoff and the pool).
     pub fn refresh_state(&self) -> u8 {
-        let mut guard = self
-            .lifecycle
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.stopped || guard.exited {
-            return guard.state;
+        // Fast path under the lifecycle lock only: a poll that finds the
+        // derived state unchanged must not queue behind a slow callback
+        // still in flight on another thread.
+        {
+            let guard = lock(&self.lifecycle);
+            if guard.stopped || guard.exited {
+                return guard.state;
+            }
+            if guard.state == self.derived_state() {
+                return guard.state;
+            }
         }
-        let failures = self.telemetry.activity.consecutive_failure_count();
-        let state = if failures >= DEGRADED_FAILURE_STREAK {
-            STATE_DEGRADED
-        } else {
-            STATE_CONNECTED
-        };
-        publish_locked(
-            &mut guard,
+        dispatch_publish(
+            &self.callback_dispatch,
+            &self.lifecycle,
             self.on_state.as_ref(),
-            state,
-            state_label(state),
-        );
-        guard.state
+            |guard| {
+                if guard.stopped || guard.exited {
+                    return None;
+                }
+                let state = self.derived_state();
+                take_transition(guard, state, state_label(state))
+            },
+        )
     }
 
     /// Serializes one telemetry snapshot for the UI.
@@ -434,23 +522,26 @@ impl AndroidEngine {
 
     /// Stops the engine and waits at most [`SHUTDOWN_DEADLINE`] for teardown.
     pub fn stop(&self) {
-        {
-            let mut guard = self
-                .lifecycle
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if guard.stopped {
-                return;
-            }
-            guard.stopped = true;
-            if !guard.exited || guard.state != STATE_DISCONNECTED {
-                publish_locked(
-                    &mut guard,
-                    self.on_state.as_ref(),
-                    STATE_DISCONNECTING,
-                    state_label(STATE_DISCONNECTING),
-                );
-            }
+        let already_stopped = Cell::new(false);
+        dispatch_publish(
+            &self.callback_dispatch,
+            &self.lifecycle,
+            self.on_state.as_ref(),
+            |guard| {
+                if guard.stopped {
+                    already_stopped.set(true);
+                    return None;
+                }
+                guard.stopped = true;
+                if !guard.exited || guard.state != STATE_DISCONNECTED {
+                    take_transition(guard, STATE_DISCONNECTING, state_label(STATE_DISCONNECTING))
+                } else {
+                    None
+                }
+            },
+        );
+        if already_stopped.get() {
+            return;
         }
         let _ = self.shutdown_tx.send(true);
         let runtime = match self.runtime.lock() {
@@ -463,15 +554,11 @@ impl AndroidEngine {
         // The spawned task's own stop line is lost when the deadline drops it,
         // so the stop is logged here where the caller always reaches it.
         tracing::info!("android engine stopped");
-        let mut guard = self
-            .lifecycle
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        publish_locked(
-            &mut guard,
+        dispatch_publish(
+            &self.callback_dispatch,
+            &self.lifecycle,
             self.on_state.as_ref(),
-            STATE_DISCONNECTED,
-            state_label(STATE_DISCONNECTED),
+            |guard| take_transition(guard, STATE_DISCONNECTED, state_label(STATE_DISCONNECTED)),
         );
     }
 
@@ -1021,5 +1108,160 @@ mod tests {
                 "non-terminal state appeared after shutdown: {states:?}"
             );
         }
+    }
+
+    #[test]
+    fn panicked_engine_task_publishes_disconnected() {
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let lifecycle = Arc::new(Mutex::new(LifecycleState {
+            state: STATE_CONNECTED,
+            stopped: false,
+            exited: false,
+        }));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&seen);
+        let callback: StateCallback = Arc::new(move |state, label| {
+            if let Ok(mut states) = recorder.lock() {
+                states.push((state, label.to_owned()));
+            }
+        });
+        spawn_engine_task(
+            &runtime,
+            Arc::clone(&lifecycle),
+            Arc::new(Mutex::new(())),
+            Some(callback),
+            async { panic!("stub engine panic") },
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let guard = lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.exited && guard.state == STATE_DISCONNECTED {
+                break;
+            }
+            drop(guard);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let guard = lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(guard.exited, "panicked task must mark the engine exited");
+        assert_eq!(guard.state, STATE_DISCONNECTED);
+        drop(guard);
+        let states = seen.lock().expect("state log").clone();
+        assert_eq!(
+            states.last(),
+            Some(&(STATE_DISCONNECTED, "engine panic".to_owned()))
+        );
+    }
+
+    #[test]
+    fn completed_engine_task_publishes_its_detail() {
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let lifecycle = Arc::new(Mutex::new(LifecycleState {
+            state: STATE_CONNECTED,
+            stopped: false,
+            exited: false,
+        }));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&seen);
+        let callback: StateCallback = Arc::new(move |state, label| {
+            if let Ok(mut states) = recorder.lock() {
+                states.push((state, label.to_owned()));
+            }
+        });
+        spawn_engine_task(
+            &runtime,
+            Arc::clone(&lifecycle),
+            Arc::new(Mutex::new(())),
+            Some(callback),
+            async { "engine stopped" },
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let guard = lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.exited && guard.state == STATE_DISCONNECTED {
+                break;
+            }
+            drop(guard);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let states = seen.lock().expect("state log").clone();
+        assert_eq!(
+            states.last(),
+            Some(&(STATE_DISCONNECTED, "engine stopped".to_owned()))
+        );
+    }
+
+    #[test]
+    fn refresh_state_unchanged_does_not_wait_for_in_flight_callback() {
+        use std::sync::mpsc;
+
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let callback_release = Arc::clone(&release_rx);
+        let callback: StateCallback = Arc::new(move |state, _label| {
+            if state == STATE_DEGRADED {
+                let _ = entered_tx.send(());
+                // Hold the in-flight callback open until the test releases it.
+                let receiver = callback_release
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let _ = receiver.recv();
+            }
+        });
+
+        let (engine, _peer) = test_engine(Some(callback));
+        let engine = Arc::new(engine);
+        let failure = DialFailure {
+            stage: DialFailureStage::TcpConnect,
+            kind: DialFailureKind::Timeout,
+        };
+        for _ in 0..DEGRADED_FAILURE_STREAK {
+            engine.telemetry.activity.record_dial_failure(failure);
+        }
+
+        let refresher = Arc::clone(&engine);
+        let refresher_handle = std::thread::spawn(move || refresher.refresh_state());
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("refresh_state must enter the DEGRADED callback");
+
+        // The state is already DEGRADED and telemetry has not changed, so a
+        // poll must return it at once instead of queueing behind the slow
+        // callback still holding the publication path.
+        let (poll_tx, poll_rx) = mpsc::channel();
+        let poller = Arc::clone(&engine);
+        let poll_handle = std::thread::spawn(move || {
+            let _ = poll_tx.send(poller.refresh_state());
+        });
+        let poll_result = poll_rx.recv_timeout(Duration::from_secs(1));
+
+        let _ = release_tx.send(());
+        let refresher_state = refresher_handle.join().expect("refresher thread");
+        poll_handle.join().expect("poll thread");
+        engine.stop();
+
+        assert_eq!(refresher_state, STATE_DEGRADED);
+        assert_eq!(
+            poll_result.expect("unchanged refresh_state must not wait for the callback"),
+            STATE_DEGRADED
+        );
     }
 }

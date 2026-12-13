@@ -123,11 +123,14 @@ impl JavaBridge {
 
     /// `VpnService.protect(fd)`, called from Tokio worker threads.
     ///
-    /// The attach is scoped: it happens once per upstream socket dial, not per
-    /// packet, and `AttachGuard` detaches again when the call ends, so repeated
-    /// connect/disconnect cycles leak no JNI thread peers.
+    /// The attach is permanent: it happens once per upstream socket dial, not
+    /// per packet, and the JVM auto-detaches the thread when it exits. Tokio
+    /// workers exit with the runtime at `stop()`, so no attachment leaks.
     fn protect(&self, fd: jint) -> io::Result<()> {
-        let mut env = self.vm.attach_current_thread().map_err(jni_to_io)?;
+        let mut env = self
+            .vm
+            .attach_current_thread_permanently()
+            .map_err(jni_to_io)?;
         let protected = self.protect_method.call(&mut env, fd).unwrap_or(false);
         if protected {
             Ok(())

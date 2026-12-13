@@ -176,11 +176,13 @@ pub fn authenticate(
     }
 
     let server_name = hello.server_name.ok_or(AuthError::ServerNameMismatch)?;
-    if !config
-        .server_names
-        .iter()
-        .any(|configured| configured == server_name)
-    {
+    // Fold over every configured name without an early exit, mirroring the
+    // short-id membership check below.
+    let mut name_matched = Choice::from(0u8);
+    for configured in config.server_names {
+        name_matched |= configured.as_bytes().ct_eq(server_name.as_bytes());
+    }
+    if !bool::from(name_matched) {
         return Err(AuthError::ServerNameMismatch);
     }
 
@@ -728,6 +730,55 @@ mod tests {
         assert_eq!(auth.timestamp, timestamp);
         assert_eq!(auth.short_id, TEST_SHORT_ID);
         assert_eq!(&auth.auth_key[..], &expected_key[..]);
+    }
+
+    #[test]
+    fn rejects_hybrid_share_with_a_near_exact_length() {
+        let short_hybrid = vec![0xaau8; X25519_MLKEM768_SHARE_LEN - 1];
+        let record = build_client_hello(
+            &test_random(),
+            &[0u8; SESSION_ID_LEN],
+            &[(X25519_MLKEM768_GROUP, short_hybrid.as_slice())],
+            true,
+        );
+        let hello = ClientHello::parse(&record).expect("synthetic hello must parse");
+        let config = TestConfig::new();
+
+        assert!(
+            matches!(
+                authenticate(&hello, &config.auth_config()),
+                Err(AuthError::InvalidKeyShareLength { group, length })
+                    if group == X25519_MLKEM768_GROUP
+                        && length == X25519_MLKEM768_SHARE_LEN - 1
+            ),
+            "a 1215-byte hybrid share must be rejected with its group and length"
+        );
+    }
+
+    #[test]
+    fn rejects_short_x25519_share_without_falling_back_to_the_hybrid_share() {
+        let short_x25519 = [0x09u8; X25519_SHARE_LEN - 1];
+        let hybrid = vec![0xaau8; X25519_MLKEM768_SHARE_LEN];
+        let record = build_client_hello(
+            &test_random(),
+            &[0u8; SESSION_ID_LEN],
+            &[
+                (X25519_GROUP, short_x25519.as_slice()),
+                (X25519_MLKEM768_GROUP, hybrid.as_slice()),
+            ],
+            true,
+        );
+        let hello = ClientHello::parse(&record).expect("synthetic hello must parse");
+        let config = TestConfig::new();
+
+        assert!(
+            matches!(
+                authenticate(&hello, &config.auth_config()),
+                Err(AuthError::InvalidKeyShareLength { group, length })
+                    if group == X25519_GROUP && length == X25519_SHARE_LEN - 1
+            ),
+            "a short X25519 share must be rejected, with no hybrid fallback"
+        );
     }
 
     #[test]

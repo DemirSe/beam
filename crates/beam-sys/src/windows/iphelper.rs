@@ -746,6 +746,9 @@ fn socket_address_to_ip(address: &SOCKET_ADDRESS) -> Option<IpAddr> {
         return None;
     }
     let length = usize::try_from(address.iSockaddrLength).ok()?;
+    if length < size_of::<u16>() {
+        return None;
+    }
     // SAFETY: the pointer is non-null and addresses an initialized `SOCKADDR`
     // header inside the adapter buffer that is alive for this call.
     let family = unsafe { (*address.lpSockaddr).sa_family };
@@ -1062,10 +1065,14 @@ impl Drop for DnsApiLibrary {
 #[cfg(test)]
 mod tests {
     use super::{
-        PhysicalGateway, cidr_contains_v4, format_dns_nameserver_list, ip_to_sockaddr,
-        is_windows_site_local_dns, select_best_gateway, sockaddr_inet_family, sockaddr_inet_to_ip,
+        ChangeContext, NetworkChangeWatcher, PhysicalGateway, cidr_contains_v4, dispatch_change,
+        format_dns_nameserver_list, ip_to_sockaddr, is_windows_site_local_dns, select_best_gateway,
+        sockaddr_inet_family, sockaddr_inet_to_ip,
     };
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::ptr;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     fn gateway(luid: u64, next_hop: &str, metric: u32) -> PhysicalGateway {
         PhysicalGateway {
@@ -1153,6 +1160,72 @@ mod tests {
 
         let invalid = (Ipv4Addr::new(10, 0, 0, 0), 33);
         assert!(!cidr_contains_v4(invalid, Ipv4Addr::new(10, 0, 0, 1)));
+    }
+
+    #[test]
+    fn watcher_drop_does_not_fire_spontaneously() {
+        // What this proves: dispatching through the live watcher's context
+        // fires the callback (positive control), and dropping the watcher
+        // does not crash. A real OS notification during the test would raise
+        // the count, so exact counts are not asserted.
+        // What it cannot prove: that a post-drop OS notification is
+        // suppressed — drop frees the context after cancelling, so
+        // dispatching through it afterwards would be a use-after-free.
+        // Cancellation itself rests on `CancelMibChangeNotify2` plus the
+        // `windows-build.yml` runtime run.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let watcher = NetworkChangeWatcher::start(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }))
+        .expect("watcher starts");
+        // SAFETY: `watcher.context` is the live boxed context the watcher
+        // owns; dispatch retains nothing after returning.
+        unsafe { dispatch_change(watcher.context.cast()) };
+        assert!(
+            calls.load(Ordering::SeqCst) >= 1,
+            "dispatch through the live watcher context must fire"
+        );
+        drop(watcher);
+    }
+
+    #[test]
+    fn dispatch_change_fires_only_for_active_contexts() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let inactive = Box::new(ChangeContext {
+            callback: Arc::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }),
+            active: AtomicBool::new(false),
+        });
+        let active_counter = Arc::clone(&calls);
+        let active = Box::new(ChangeContext {
+            callback: Arc::new(move || {
+                active_counter.fetch_add(1, Ordering::SeqCst);
+            }),
+            active: AtomicBool::new(true),
+        });
+        // SAFETY: null is the documented no-op input, and the other pointers
+        // address the boxed contexts, which outlive the calls; dispatch
+        // retains nothing after returning.
+        unsafe {
+            dispatch_change(ptr::null());
+            dispatch_change(ptr::addr_of!(*inactive).cast());
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "null and inactive contexts never fire"
+        );
+        // Positive control: without it, a no-op dispatch would pass above.
+        // SAFETY: `active` outlives the call and dispatch retains nothing.
+        unsafe { dispatch_change(ptr::addr_of!(*active).cast()) };
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "active context must fire exactly once"
+        );
     }
 
     #[test]

@@ -396,6 +396,10 @@ pub struct TunTcpStream {
 /// Owned read half of a [`TunTcpStream`].
 pub struct TunTcpReader {
     from_stack: mpsc::Receiver<Vec<u8>>,
+    /// Remainder of a chunk `poll_read` already credited to
+    /// `in_flight_relay` but only partly copied into the caller's buffer
+    /// before `into_split`. Delivered first, with no second credit.
+    pending: Vec<u8>,
     waker: Arc<Notify>,
     flow_waker: Option<Arc<dyn FlowWaker>>,
     in_flight_relay: Option<Arc<AtomicUsize>>,
@@ -410,6 +414,11 @@ impl TunTcpReader {
     }
     /// Receives the next chunk from the TUN TCP socket, or `None` on EOF.
     pub async fn recv_chunk(&mut self) -> Option<Vec<u8>> {
+        if !self.pending.is_empty() {
+            // Already credited by `poll_read` before the split: deliver the
+            // carried remainder without subtracting `in_flight_relay` again.
+            return Some(std::mem::take(&mut self.pending));
+        }
         let chunk = self.from_stack.recv().await?;
         if let Some(counter) = self.in_flight_relay.as_ref() {
             counter.fetch_sub(chunk.len(), Ordering::AcqRel);
@@ -420,6 +429,9 @@ impl TunTcpReader {
 
     /// Non-blocking receive of an already-queued chunk from the TUN TCP socket.
     pub fn try_recv_chunk(&mut self) -> Option<Vec<u8>> {
+        if !self.pending.is_empty() {
+            return Some(std::mem::take(&mut self.pending));
+        }
         let chunk = self.from_stack.try_recv().ok()?;
         if let Some(counter) = self.in_flight_relay.as_ref() {
             counter.fetch_sub(chunk.len(), Ordering::AcqRel);
@@ -428,9 +440,10 @@ impl TunTcpReader {
         Some(chunk)
     }
 
-    /// Returns `true` if another chunk is already buffered in the channel.
+    /// Returns `true` if another chunk is already buffered in the channel
+    /// or carried over from a partially read chunk before the split.
     pub fn has_queued(&self) -> bool {
-        !self.from_stack.is_empty()
+        !self.pending.is_empty() || !self.from_stack.is_empty()
     }
 }
 
@@ -535,15 +548,6 @@ impl TunTcpWriter {
         self.pool.put(buf);
     }
 
-    /// Copies `data` into a pooled buffer and sends it to the TUN TCP socket.
-    /// Callers that can read directly into a `Vec<u8>` should prefer
-    /// [`Self::take_buf`] + [`Self::send_chunk`] to avoid the copy.
-    pub async fn send_chunk_pooled(&mut self, data: &[u8]) -> io::Result<()> {
-        let mut buf = self.take_buf(data.len());
-        buf.extend_from_slice(data);
-        self.send_chunk(buf).await
-    }
-
     /// Waits until the TUN TCP socket closes the write channel (e.g. peer RST
     /// or `NetStack::reset_all`).
     pub async fn closed(&self) {
@@ -621,9 +625,18 @@ impl TunTcpStream {
         let in_flight_relay = self.in_flight_relay.take();
         let aborted = self.aborted.take();
         let pool = Arc::clone(&self.pool);
+        // Carry any partially read remainder into the reader instead of
+        // dropping it: poll_read already credited those bytes, so losing
+        // them would vanish stream data with no window signal left.
+        let pending = if self.read_offset < self.read_buf.len() {
+            self.read_buf[self.read_offset..].to_vec()
+        } else {
+            Vec::new()
+        };
         (
             TunTcpReader {
                 from_stack,
+                pending,
                 waker: Arc::clone(&waker),
                 flow_waker: flow_waker.clone(),
                 in_flight_relay,
@@ -703,8 +716,12 @@ impl AsyncWrite for TunTcpStream {
         };
 
         let chunk_len = buf.len().min(64 * 1024);
-        if this.write_reserve.is_none() {
-            match tx.try_reserve() {
+        // Build the reserve future here, in the Full arm, so the poll below
+        // always has one: no absent-future fallback (a wake-and-Pending
+        // fallback would spin instead of parking on the reserve).
+        let fut = match this.write_reserve.as_mut() {
+            Some(fut) => fut,
+            None => match tx.try_reserve() {
                 Ok(permit) => {
                     permit.send(buf[..chunk_len].to_vec());
                     wake_stack(&this.waker, this.flow_waker.as_ref());
@@ -718,15 +735,11 @@ impl AsyncWrite for TunTcpStream {
                 }
                 Err(mpsc::error::TrySendError::Full(())) => {
                     wake_stack(&this.waker, this.flow_waker.as_ref());
-                    this.write_reserve = Some(Box::pin(tx.clone().reserve_owned()));
+                    this.write_reserve
+                        .insert(Box::pin(tx.clone().reserve_owned()))
                 }
-            }
-        }
-
-        let fut = this
-            .write_reserve
-            .as_mut()
-            .expect("write_reserve initialized above");
+            },
+        };
         match fut.as_mut().poll(cx) {
             Poll::Ready(Ok(permit)) => {
                 this.write_reserve = None;
@@ -820,6 +833,51 @@ mod accounting_tests {
                 "round {round}: queued bytes must be fully released"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn into_split_carries_partially_read_buffer_without_double_credit() {
+        use tokio::io::AsyncReadExt as _;
+        let (tx_in, rx_in) = mpsc::channel::<Vec<u8>>(4);
+        let (tx_out, _rx_out) = mpsc::channel::<Vec<u8>>(4);
+        let counter = Arc::new(AtomicUsize::new(0));
+        counter.fetch_add(100, Ordering::AcqRel);
+        tx_in
+            .try_send(vec![7u8; 100])
+            .expect("one test chunk fits the channel");
+        let mut stream = TunTcpStream::new_with_accounting(
+            rx_in,
+            tx_out,
+            Arc::new(Notify::new()),
+            None,
+            Some(Arc::clone(&counter)),
+            None,
+            RelayBufPool::new(),
+        );
+
+        // Read only part of the buffered chunk; poll_read credits all 100
+        // bytes back to in_flight_relay and stashes the remaining 90.
+        let mut buf = [0u8; 10];
+        let n = stream.read(&mut buf).await.expect("partial read");
+        assert_eq!(n, 10);
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+
+        let (mut reader, _writer) = stream.into_split();
+        assert!(
+            reader.has_queued(),
+            "split must keep the buffered remainder"
+        );
+        let rest = reader
+            .try_recv_chunk()
+            .expect("buffered remainder must survive into_split");
+        assert_eq!(rest.len(), 90);
+        assert!(rest.iter().all(|&b| b == 7));
+        assert_eq!(
+            counter.load(Ordering::Acquire),
+            0,
+            "the carried remainder must not be credited a second time"
+        );
+        assert!(reader.try_recv_chunk().is_none());
     }
 
     #[test]

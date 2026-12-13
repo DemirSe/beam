@@ -120,15 +120,6 @@ impl NetlinkRouteWatcher {
             exhausted,
         })
     }
-
-    /// Drains all currently queued netlink notifications without blocking.
-    ///
-    /// Returns `Ok(true)` if at least one notification was received (or if the
-    /// kernel reported `ENOBUFS`, meaning events occurred and the caller should
-    /// reconcile), or `Ok(false)` if no events were pending.
-    pub fn drain_events(&self) -> io::Result<bool> {
-        Ok(self.drain_events_status()?.saw_event)
-    }
 }
 
 impl AsRawFd for NetlinkRouteWatcher {
@@ -153,8 +144,8 @@ mod tests {
         assert!(watcher.as_raw_fd() >= 0);
         assert_eq!(watcher.as_fd().as_raw_fd(), watcher.as_raw_fd());
         // Immediately after open with no route changes, drain should succeed
-        // without blocking (returning false or true if a concurrent event fired).
-        let _ = watcher.drain_events().expect("drain netlink events");
+        // without blocking (reporting an event or not if a concurrent event fired).
+        let _ = watcher.drain_events_status().expect("drain netlink events");
     }
 
     #[test]

@@ -40,8 +40,8 @@ static UDP_RECV_BUFFER_WARNED: AtomicBool = AtomicBool::new(false);
 use super::session::{
     ActiveSession, DEFAULT_STREAM_REPLY_BUDGET, ExpiringSession, QueuedFrame, ReplyQueueBudget,
     ResolveError, RetainedLookup, Session, SessionTable, SlotGuard, SocketFamily, XudpConfig,
-    XudpConfigError, XudpSessionLimiter, encode_end_frame, resolve_cached_destination,
-    resolve_destination, socket_addr_to_location, spawn_reply_task,
+    XudpConfigError, XudpSessionLimiter, encode_end_frame, is_transient_reply_recv_error, lock,
+    resolve_cached_destination, resolve_destination, socket_addr_to_location, spawn_reply_task,
 };
 use crate::address::{Address, NetLocation};
 use crate::metrics::Metrics;
@@ -1287,26 +1287,13 @@ async fn read_bounded<R: AsyncRead + Unpin>(
     reader.read_buf(&mut limited).await
 }
 
-/// Send failures that affect one datagram, not the session.
-///
-/// A full socket buffer, the bounded send deadline, and a signal interruption
-/// are transient: the next datagram can still succeed, so they drop the
-/// datagram instead of tearing down the session. This matches the legacy UDP
-/// classifier; `Interrupted` must never be fatal.
-fn is_transient_send_error(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
-    )
-}
-
 /// Sends one UDP datagram without waiting on the shared mux read loop.
 fn try_send_now(socket: &UdpSocket, payload: &[u8], destination: SocketAddr) -> io::Result<bool> {
     match socket.try_send_to(payload, destination) {
         Ok(_) => Ok(true),
         // Retry a transient failure once through the bounded send queue rather
         // than failing the session.
-        Err(error) if is_transient_send_error(&error) => Ok(false),
+        Err(error) if is_transient_reply_recv_error(&error) => Ok(false),
         Err(error) => Err(error),
     }
 }
@@ -1343,7 +1330,7 @@ async fn send_loop(
         let fatal = match &result {
             Ok(()) => false,
             // A transient send failure drops only this datagram.
-            Err(error) => !is_transient_send_error(error),
+            Err(error) => !is_transient_reply_recv_error(error),
         };
         if result.is_err() {
             metrics.record_xudp_send_dropped();
@@ -1362,7 +1349,10 @@ impl MuxState {
     fn acceptable_new(&self, frame: &Frame<'_>) -> bool {
         frame.status == SessionStatus::New
             && frame.network == Some(TargetNetwork::Udp)
-            && frame.destination.is_some()
+            && frame
+                .destination
+                .as_ref()
+                .is_some_and(|destination| destination.port != 0)
             && frame.payload.len() <= self.config.max_datagram_size
     }
 
@@ -1578,7 +1568,7 @@ impl MuxState {
                 session_id = id,
                 "XUDP per-stream active limit reached; rejecting New"
             );
-            return self.send_end(id, true).await;
+            return self.enqueue_end(id, true);
         }
 
         // A clean close with a nonzero GlobalID retains its socket. Reattach
@@ -1615,7 +1605,7 @@ impl MuxState {
                 if !self.reserve_session_slot() {
                     self.limiter.metrics().record_xudp_rejected_per_stream();
                     tracing::debug!(session_id = id, "XUDP session limit reached; rejecting New");
-                    return self.send_end(id, true).await;
+                    return self.enqueue_end(id, true);
                 }
                 let Some(permit) = self.limiter.try_acquire_or_evict() else {
                     self.limiter.metrics().record_xudp_rejected_global();
@@ -1646,7 +1636,7 @@ impl MuxState {
                         global_limit = self.limiter.max(),
                         "global XUDP session limit reached; rejecting New"
                     );
-                    return self.send_end(id, true).await;
+                    return self.enqueue_end(id, true);
                 };
                 let socket = match timeout(
                     self.config.io_timeout,
@@ -1682,12 +1672,12 @@ impl MuxState {
                             %error,
                             "XUDP session socket bind failed"
                         );
-                        return self.send_end(id, true).await;
+                        return self.enqueue_end(id, true);
                     }
                     Err(_) => {
                         self.limiter.metrics().record_xudp_new_failed();
                         tracing::debug!(session_id = id, "XUDP session socket bind timed out");
-                        return self.send_end(id, true).await;
+                        return self.enqueue_end(id, true);
                     }
                 };
                 (socket, Some(permit), None)
@@ -1752,7 +1742,7 @@ impl MuxState {
         let id = parsed.session_id;
         let Some(session) = self.session(id) else {
             // Stock replies with a clean End for an unknown session.
-            return self.send_end(id, false).await;
+            return self.enqueue_end(id, false);
         };
         if !parsed.option.has_data() || parsed.payload.is_empty() {
             return Ok(());
@@ -1915,7 +1905,7 @@ impl MuxState {
             // its next Keep, while a full queue already signals pressure.
             self.try_send_end(session.id, error);
         } else {
-            self.send_end(session.id, error).await?;
+            self.enqueue_end(session.id, error)?;
         }
 
         // The permit moves with the socket. A clean close with a GlobalID and
@@ -1957,7 +1947,7 @@ impl MuxState {
         if let Some(active) = taken {
             self.close_active(active, CloseReason::RelayError).await
         } else {
-            self.send_end(id, true).await
+            self.enqueue_end(id, true)
         }
     }
 
@@ -1994,10 +1984,6 @@ impl MuxState {
     /// is control information for one flow; dropping it under queue pressure
     /// is preferable to blocking unrelated DNS and QUIC sessions on the same
     /// mux.
-    async fn send_end(&self, id: u16, error: bool) -> Result<(), MuxError> {
-        self.enqueue_end(id, error)
-    }
-
     fn enqueue_end(&self, id: u16, error: bool) -> Result<(), MuxError> {
         let frame = encode_end_frame(id, error);
         if frame.is_empty() {
@@ -2150,10 +2136,7 @@ fn abort_sessions(remaining: impl Iterator<Item = ActiveSession>) {
 
 /// Locks the session table, recovering from a poisoned mutex.
 fn lock_table(table: &Mutex<SessionTable>) -> MutexGuard<'_, SessionTable> {
-    match table.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
+    lock(table)
 }
 
 #[cfg(test)]

@@ -626,15 +626,16 @@ async fn reconcile_routes(
                 .flatten()
                 .map(|server| server.ip())
         });
-        match routes.lock() {
-            Ok(mut slot) => match slot.as_mut() {
-                Some(guard) => {
-                    let reconciled = guard.update_bypass_gateway(&gateways, local_dns);
-                    !auto_route || (reconciled && guard.bypass_routes_installed())
-                }
-                None => !auto_route,
-            },
-            Err(_) => !auto_route,
+        let mut slot = routes.lock().unwrap_or_else(|poisoned| {
+            warn!("recovering poisoned routes lock; route state may be half-migrated");
+            poisoned.into_inner()
+        });
+        match slot.as_mut() {
+            Some(guard) => {
+                let reconciled = guard.update_bypass_gateway(&gateways, local_dns);
+                !auto_route || (reconciled && guard.bypass_routes_installed())
+            }
+            None => !auto_route,
         }
     })
     .await

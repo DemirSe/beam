@@ -427,6 +427,7 @@ mod tests {
         metrics.record_xudp_rejected_global();
         metrics.record_xudp_retained_evicted();
         metrics.record_xudp_reply_dropped();
+        metrics.record_xudp_send_dropped();
         metrics.record_xudp_end_dropped();
         metrics.record_legacy_udp_limit();
         metrics.record_replay_rejected();
@@ -465,6 +466,7 @@ mod tests {
         assert_eq!(snapshot.xudp_rejected_global, 1);
         assert_eq!(snapshot.xudp_retained_evicted, 1);
         assert_eq!(snapshot.xudp_replies_dropped, 1);
+        assert_eq!(snapshot.xudp_send_dropped, 1);
         assert_eq!(snapshot.xudp_end_dropped, 1);
         assert_eq!(snapshot.legacy_udp_limited, 1);
         assert_eq!(snapshot.replay_rejected, 1);

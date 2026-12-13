@@ -1,5 +1,7 @@
 use super::*;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::task::{Context, Poll};
+use tokio::io::ReadBuf;
 
 struct UnexpectedEofReader;
 
@@ -141,7 +143,13 @@ async fn client_hello_read_times_out_on_a_stalled_header() {
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_secs(2)).await;
     let read = task.await.expect("task").expect("read");
-    assert!(matches!(read, ClientHelloRead::Forward(prefix) if prefix.is_empty()));
+    assert!(matches!(
+        read,
+        ClientHelloRead::Forward {
+            prefix,
+            complete_hello: false
+        } if prefix.is_empty()
+    ));
 }
 
 #[tokio::test(start_paused = true)]
@@ -182,8 +190,10 @@ async fn client_hello_read_times_out_on_a_stalled_body() {
     let read = task.await.expect("task").expect("read");
     assert!(matches!(
         read,
-        ClientHelloRead::Forward(prefix)
-            if prefix == [0x16, 0x03, 0x01, 0x00, 0x01]
+        ClientHelloRead::Forward {
+            prefix,
+            complete_hello: false
+        } if prefix == [0x16, 0x03, 0x01, 0x00, 0x01]
     ));
 }
 
@@ -2387,6 +2397,119 @@ async fn unauthenticated_client_hello_gets_the_alert_only_when_the_pool_is_full(
 }
 
 #[tokio::test]
+async fn fragmented_complete_client_hello_with_trailing_byte_gets_the_cover_limit_alert() {
+    // A complete ClientHello split across records, with one trailing byte
+    // after the handshake message in the later record, is still a complete
+    // ClientHello. Under a full cover pool it must get the same alert as
+    // the single-record form; a truncated hello must still get silence.
+    const HELLO: &[u8] = include_bytes!("../../../tests/fixtures/stock-client-hello.bin");
+    let body = &HELLO[TLS_RECORD_HEADER_LEN..];
+    let split = 100;
+    let mut first = Vec::new();
+    first.extend_from_slice(&HELLO[..3]);
+    first.extend_from_slice(&(split as u16).to_be_bytes());
+    first.extend_from_slice(&body[..split]);
+    let rest = &body[split..];
+    let mut wire = first.clone();
+    wire.extend_from_slice(&HELLO[..3]);
+    wire.extend_from_slice(&((rest.len() + 1) as u16).to_be_bytes());
+    wire.extend_from_slice(rest);
+    wire.push(0x00);
+
+    let mut config = test_config();
+    let closed_cover = TcpSocket::new_v4().expect("cover socket");
+    closed_cover
+        .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .expect("cover bind");
+    config.cover = NetLocation {
+        address: Address::Ipv4(Ipv4Addr::LOCALHOST),
+        port: closed_cover.local_addr().expect("cover address").port(),
+    };
+    let config = Arc::new(config);
+    let mut permits = Vec::new();
+    for index in 0..COVER_MAX_CONCURRENCY {
+        let other = IpAddr::V4(Ipv4Addr::new(10, 0, 0, index as u8));
+        permits.push(
+            config
+                .cover_limiter
+                .try_acquire(other)
+                .expect("cover permit"),
+        );
+    }
+    let front_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("front listener");
+    let front_port = front_listener.local_addr().expect("front address").port();
+
+    // Complete (fragmented, trailing byte) ClientHello: alert, then close.
+    let connect = tokio::spawn(async move {
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, front_port))
+            .await
+            .expect("complete client connect");
+        client
+            .write_all(&wire)
+            .await
+            .expect("send fragmented ClientHello");
+        client
+    });
+    let (server, _) = front_listener.accept().await.expect("front accept");
+    let outcome = timeout(
+        Duration::from_secs(2),
+        handle_connection_admitted(server, Arc::clone(&config), None),
+    )
+    .await
+    .expect("the limited probe must return")
+    .expect("a limited probe is not an error");
+    assert_eq!(outcome, ConnectionOutcome::CoverLimited);
+    let mut complete_client = connect.await.expect("complete connect task");
+    let mut buffer = [0u8; 32];
+    let read = timeout(Duration::from_secs(2), complete_client.read(&mut buffer))
+        .await
+        .expect("alert read")
+        .expect("alert read result");
+    assert_eq!(
+        &buffer[..read],
+        &COVER_LIMIT_ALERT,
+        "a fragmented complete ClientHello must get the cover-limit alert"
+    );
+    drop(complete_client);
+
+    // Truncated ClientHello (first fragment only, then EOF): silence.
+    let connect = tokio::spawn(async move {
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, front_port))
+            .await
+            .expect("truncated client connect");
+        client
+            .write_all(&first)
+            .await
+            .expect("send truncated ClientHello");
+        client.shutdown().await.expect("client shutdown");
+        client
+    });
+    let (server, _) = front_listener.accept().await.expect("front accept");
+    let outcome = timeout(
+        Duration::from_secs(2),
+        handle_connection_admitted(server, Arc::clone(&config), None),
+    )
+    .await
+    .expect("the limited truncated probe must return")
+    .expect("a limited probe is not an error");
+    assert_eq!(outcome, ConnectionOutcome::CoverLimited);
+    let mut truncated_client = connect.await.expect("truncated connect task");
+    let read = timeout(Duration::from_secs(2), truncated_client.read(&mut buffer))
+        .await
+        .expect("closing read")
+        .expect("closing read result");
+    assert_eq!(
+        read, 0,
+        "a truncated ClientHello must be closed without bytes"
+    );
+    assert_eq!(config.metrics().snapshot().cover_limited, 2);
+    drop(permits);
+    drop(closed_cover);
+}
+
+#[tokio::test]
 async fn cover_slot_is_reusable_immediately_after_a_rejected_burst() {
     let cover_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
@@ -2759,6 +2882,87 @@ fn rejects_invalid_record_bounds() {
         [0x22; 16],
     );
     assert!(matches!(result, Err(TlsServerError::InvalidConfig { .. })));
+}
+
+#[test]
+fn rejects_dead_server_configs_at_construction() {
+    fn build(
+        short_ids: Vec<String>,
+        server_names: Vec<String>,
+        min_client_version: [u8; 3],
+        max_client_version: [u8; 3],
+        handshake_timeout: Duration,
+    ) -> Result<TlsServerConfig, TlsServerError> {
+        TlsServerConfig::new(
+            [0x11; 32],
+            short_ids,
+            server_names,
+            min_client_version,
+            max_client_version,
+            None,
+            NetLocation {
+                address: Address::Ipv4(Ipv4Addr::LOCALHOST),
+                port: 9,
+            },
+            handshake_timeout,
+            TLS_RECORD_HEADER_LEN + MAX_RECORD_LEN,
+            [0x22; 16],
+        )
+    }
+
+    let short_ids = || vec!["0123".to_string()];
+    let server_names = || vec!["whatsapp.net".to_string()];
+    let timeout = Duration::from_secs(5);
+
+    assert!(matches!(
+        build(short_ids(), vec![], [0, 0, 0], [255, 255, 255], timeout),
+        Err(TlsServerError::InvalidConfig {
+            reason: "server_names must be non-empty"
+        })
+    ));
+    assert!(matches!(
+        build(vec![], server_names(), [0, 0, 0], [255, 255, 255], timeout),
+        Err(TlsServerError::InvalidConfig {
+            reason: "short_ids must be non-empty"
+        })
+    ));
+    assert!(matches!(
+        build(
+            short_ids(),
+            server_names(),
+            [1, 0, 0],
+            [0, 255, 255],
+            timeout
+        ),
+        Err(TlsServerError::InvalidConfig {
+            reason: "minimum client version exceeds the maximum"
+        })
+    ));
+    for excessive in [Duration::from_secs(86_401), Duration::MAX] {
+        assert!(
+            matches!(
+                build(
+                    short_ids(),
+                    server_names(),
+                    [0, 0, 0],
+                    [255, 255, 255],
+                    excessive
+                ),
+                Err(TlsServerError::InvalidConfig {
+                    reason: "handshake timeout exceeds the supported bound"
+                })
+            ),
+            "timeout {excessive:?} must be rejected at config time"
+        );
+    }
+    build(
+        short_ids(),
+        server_names(),
+        [0, 0, 0],
+        [255, 255, 255],
+        Duration::from_secs(86_400),
+    )
+    .expect("the config-layer timeout bound must be accepted");
 }
 
 #[test]

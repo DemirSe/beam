@@ -502,6 +502,265 @@ fn drain_ooo_keeps_queued_data_until_the_window_opens() {
 }
 
 #[test]
+fn closing_retransmits_fin_on_rto_and_acks_retransmitted_peer_fin() {
+    let mut stack = ProxyTcpStack::new(TcpStackConfig::default());
+    let (srv_nxt, _acc) = handshake(&mut stack, 7000);
+    let conn = stack.conns.values_mut().next().expect("conn");
+    // Enter Closing as `consume_peer_fin` leaves a FinWait1 flow: peer FIN
+    // consumed (rcv_nxt = isn + 2), our FIN sent but unacked.
+    let fin_seq = srv_nxt.wrapping_sub(1);
+    conn.state = TcpState::Closing;
+    conn.fin_sent = true;
+    conn.fin_seq = fin_seq;
+    conn.snd_una = fin_seq;
+    conn.rcv_nxt = 7002;
+    conn.peer_fin_received = true;
+    conn.tx_buf.clear();
+    conn.rto_deadline_ms = Some(100);
+    conn.dirty_handle.as_ref().expect("dirty handle").wake();
+
+    let mut tx = Vec::new();
+    let mut accepted = Vec::new();
+    stack.poll(200, &mut tx, &mut accepted);
+    let fin = tx
+        .iter()
+        .find_map(|pkt| parse_tcp(parse_ip(pkt).expect("ip").payload))
+        .expect("RTO in Closing must retransmit our FIN");
+    assert_eq!(fin.flags & TCP_FIN, TCP_FIN, "retransmitted FIN flag");
+    assert_eq!(fin.seq, fin_seq, "retransmitted FIN seq");
+
+    // A retransmitted peer FIN (seq = rcv_nxt - 1) must get an ACK.
+    tx.clear();
+    let _ = stack.push_ip_tcp(&make_seg(7001, fin_seq, TCP_FIN | TCP_ACK, 1024, &[], &[])); // must_use result intentionally ignored (setup side effect only)
+    stack.poll(210, &mut tx, &mut accepted);
+    let ack = tx
+        .iter()
+        .find_map(|pkt| parse_tcp(parse_ip(pkt).expect("ip").payload))
+        .expect("retransmitted peer FIN in Closing must be ACKed");
+    assert_eq!(
+        ack.flags & TCP_ACK,
+        TCP_ACK,
+        "challenge/cumulative ACK flag"
+    );
+    assert_eq!(ack.ack, 7002, "ACK must cover the consumed peer FIN");
+
+    // Variant: the retransmitted peer FIN also ACKs our FIN
+    // (ack = fin_seq + 1). `process_ack` moves Closing -> Closed before
+    // the FIN branch runs, so the ACK must still be emitted directly.
+    tx.clear();
+    let _ = stack.push_ip_tcp(&make_seg(
+        7001,
+        fin_seq.wrapping_add(1),
+        TCP_FIN | TCP_ACK,
+        1024,
+        &[],
+        &[],
+    )); // must_use result intentionally ignored (setup side effect only)
+    stack.poll(220, &mut tx, &mut accepted);
+    let closing_ack = tx
+        .iter()
+        .find_map(|pkt| parse_tcp(parse_ip(pkt).expect("ip").payload))
+        .expect("peer FIN retransmit that ACKs our FIN must still be ACKed");
+    assert_eq!(closing_ack.flags & TCP_ACK, TCP_ACK, "ACK flag");
+    assert_eq!(
+        closing_ack.ack, 7002,
+        "ACK must cover the consumed peer FIN"
+    );
+    assert_eq!(
+        closing_ack.seq,
+        fin_seq.wrapping_add(1),
+        "ACK must use snd_nxt (our FIN consumed)"
+    );
+    assert!(
+        stack.conns.is_empty(),
+        "flow must close once both FINs are ACKed"
+    );
+}
+
+#[test]
+fn in_order_tail_at_window_edge_is_requeued_not_dropped() {
+    // Scaled-window case: the advertised window is capped at 65535 by
+    // `our_wscale == 0`, not by the buffer, so a straddling segment's tail
+    // still fits `max_rcv_buf` and must be re-queued (then drained), not
+    // dropped.
+    let cfg = TcpStackConfig {
+        socket_buffer_bytes: MIN_TCP_BUF,
+        ..TcpStackConfig::default()
+    };
+    let mut stack = ProxyTcpStack::new(cfg);
+    let (_srv_nxt, _acc) = handshake(&mut stack, 1000);
+    let conn = stack.conns.values_mut().next().expect("conn");
+    conn.rcv_nxt = 5001;
+    conn.our_wscale = 0;
+    conn.max_rcv_buf = 2 * MIN_TCP_BUF;
+    conn.rcv_coalesce = vec![0xab; 65530];
+    conn.ooo.clear();
+    conn.ooo.insert(5007, b"gh".to_vec());
+    conn.ooo_bytes = 2;
+    // Advertised window is the 65535 scaling cap, although 65540 buffer
+    // bytes are free.
+    assert_eq!(conn.rcv_wnd_bytes(), 65535);
+
+    let mut payload = vec![b'x'; 65535];
+    payload.extend_from_slice(b"ef");
+    assert!(!conn.process_data(5001, &payload), "in-order segment");
+    // The 2-byte tail fits the buffer: it is re-queued at the new rcv_nxt
+    // and drained in order instead of being discarded.
+    assert_eq!(conn.rcv_nxt, 5001 + 65537, "tail bytes must be delivered");
+    assert_eq!(conn.rcv_coalesce, b"ef", "delivered tail ends the stream");
+    assert!(
+        conn.in_order_rcv_bytes() + conn.ooo_bytes <= conn.max_rcv_buf,
+        "strict max_rcv_buf bound must hold"
+    );
+    assert_eq!(
+        conn.ooo_bytes,
+        conn.ooo.values().map(Vec::len).sum::<usize>(),
+        "ooo_bytes must match the queued map footprint"
+    );
+}
+
+#[test]
+fn in_order_tail_at_buffer_full_window_edge_is_dropped() {
+    // Buffer-full case: the segment straddles the window edge only because
+    // the buffer itself is full, so re-queueing its tail would break the
+    // `max_rcv_buf` bound. The tail is dropped for the peer to retransmit.
+    let cfg = TcpStackConfig {
+        socket_buffer_bytes: MIN_TCP_BUF,
+        ..TcpStackConfig::default()
+    };
+    let mut stack = ProxyTcpStack::new(cfg);
+    let (_srv_nxt, _acc) = handshake(&mut stack, 1000);
+    let conn = stack.conns.values_mut().next().expect("conn");
+    conn.rcv_nxt = 5001;
+    conn.rcv_coalesce = vec![0xab; MIN_TCP_BUF - 6];
+    conn.ooo.clear();
+    conn.ooo.insert(5007, b"gh".to_vec());
+    conn.ooo_bytes = 2;
+    assert_eq!(conn.rcv_wnd_bytes(), 4);
+
+    assert!(!conn.process_data(5001, b"abcdef"), "in-order segment");
+    assert_eq!(conn.rcv_nxt, 5005, "only accepted bytes advance rcv_nxt");
+    assert!(conn.rcv_coalesce.ends_with(b"abcd"));
+    assert_eq!(
+        conn.ooo.get(&5005),
+        None,
+        "tail would exceed max_rcv_buf and must be dropped"
+    );
+    assert_eq!(conn.ooo.get(&5007).map(Vec::as_slice), Some(&b"gh"[..]));
+    assert_eq!(conn.ooo_bytes, 2);
+    assert!(
+        conn.in_order_rcv_bytes() + conn.ooo_bytes <= conn.max_rcv_buf,
+        "strict max_rcv_buf bound must hold"
+    );
+    assert_eq!(
+        conn.ooo_bytes,
+        conn.ooo.values().map(Vec::len).sum::<usize>(),
+        "ooo_bytes must match the queued map footprint"
+    );
+}
+
+#[test]
+fn in_window_rst_gets_challenge_ack_out_of_window_rst_is_silent() {
+    let mut stack = ProxyTcpStack::new(TcpStackConfig::default());
+    let (srv_nxt, _acc) = handshake(&mut stack, 3000);
+    let mut tx = Vec::new();
+    let mut accepted = Vec::new();
+
+    // Blind RST with seq 0 is outside the receive window (rcv_nxt = 3001):
+    // RFC 5961 drops it silently, with no challenge ACK (RFC 5961 §4.2).
+    let _ = stack.push_ip_tcp(&make_seg(0, 0, TCP_RST, 0, &[], &[])); // must_use result intentionally ignored (setup side effect only)
+    stack.poll(30, &mut tx, &mut accepted);
+    let conn = stack
+        .conns
+        .values()
+        .next()
+        .expect("flow must survive a blind RST");
+    assert_eq!(conn.state, TcpState::Established);
+    assert_eq!(
+        conn.last_activity_ms, 20,
+        "rejected RST must not refresh the idle clock (handshake ACK was at 20)"
+    );
+    assert!(
+        tx.is_empty(),
+        "out-of-window RST must be dropped silently, got {} packets",
+        tx.len()
+    );
+
+    // An in-window RST at a sequence other than rcv_nxt gets one challenge
+    // ACK and the flow stays open.
+    tx.clear();
+    let _ = stack.push_ip_tcp(&make_seg(3010, 0, TCP_RST, 0, &[], &[])); // must_use result intentionally ignored (setup side effect only)
+    stack.poll(40, &mut tx, &mut accepted);
+    let conn = stack.conns.values().next().expect("flow must survive");
+    assert_eq!(conn.state, TcpState::Established);
+    assert_eq!(
+        conn.last_activity_ms, 20,
+        "challenge ACK must not stamp activity"
+    );
+    assert_eq!(tx.len(), 1, "in-window RST must get a challenge ACK");
+    let challenge = parse_tcp(parse_ip(&tx[0]).expect("ip").payload).expect("tcp");
+    assert_eq!(challenge.flags & TCP_ACK, TCP_ACK);
+    assert_eq!(challenge.ack, 3001, "challenge ACK must name rcv_nxt");
+    assert_eq!(challenge.seq, srv_nxt, "challenge ACK must use snd_nxt");
+
+    // A burst of in-window RSTs before one poll coalesces to one ACK.
+    tx.clear();
+    let _ = stack.push_ip_tcp(&make_seg(3011, 0, TCP_RST, 0, &[], &[])); // must_use result intentionally ignored (setup side effect only)
+    let _ = stack.push_ip_tcp(&make_seg(3012, 0, TCP_RST, 0, &[], &[])); // must_use result intentionally ignored (setup side effect only)
+    stack.poll(50, &mut tx, &mut accepted);
+    assert_eq!(tx.len(), 1, "RST burst must coalesce to one challenge ACK");
+    assert!(stack.conns.values().next().is_some(), "flow must survive");
+
+    // An RST exactly at rcv_nxt is still accepted.
+    tx.clear();
+    let _ = stack.push_ip_tcp(&make_seg(3001, 0, TCP_RST, 0, &[], &[])); // must_use result intentionally ignored (setup side effect only)
+    stack.poll(60, &mut tx, &mut accepted);
+    assert!(
+        stack.conns.is_empty(),
+        "in-sequence RST must close the flow"
+    );
+}
+
+#[test]
+fn ack_beyond_snd_nxt_does_not_poison_window_state() {
+    let mut stack = ProxyTcpStack::new(TcpStackConfig::default());
+    let (srv_nxt, _acc) = handshake(&mut stack, 4000);
+    let mut tx = Vec::new();
+    let mut accepted = Vec::new();
+    let (wnd_before, wl2_before) = {
+        let conn = stack.conns.values().next().expect("conn");
+        (conn.snd_wnd, conn.snd_wl2)
+    };
+
+    // ACK far beyond anything sent, with window 0, at the current seg seq.
+    let _ = stack.push_ip_tcp(&make_seg(
+        4001,
+        srv_nxt.wrapping_add(50_000),
+        TCP_ACK,
+        0,
+        &[],
+        &[],
+    )); // must_use result intentionally ignored (setup side effect only)
+    stack.poll(30, &mut tx, &mut accepted);
+    let conn = stack.conns.values().next().expect("conn");
+    assert_eq!(
+        conn.snd_wnd, wnd_before,
+        "future ACK must not shrink the window"
+    );
+    assert_eq!(
+        conn.snd_wl2, wl2_before,
+        "future ACK must not poison SND.WL2"
+    );
+
+    // The later legitimate window update at the same seg seq still applies.
+    tx.clear();
+    let _ = stack.push_ip_tcp(&make_seg(4001, srv_nxt, TCP_ACK, 512, &[], &[])); // must_use result intentionally ignored (setup side effect only)
+    stack.poll(40, &mut tx, &mut accepted);
+    let conn = stack.conns.values().next().expect("conn");
+    assert_eq!(conn.snd_wnd, 512u32 << conn.peer_wscale);
+}
+
+#[test]
 fn receive_buffer_is_strictly_bounded_by_max_rcv_buf() {
     let cfg = TcpStackConfig {
         socket_buffer_bytes: MIN_TCP_BUF, // 64 KiB
@@ -528,6 +787,15 @@ fn receive_buffer_is_strictly_bounded_by_max_rcv_buf() {
         "stack must never accept/ACK bytes past max_rcv_buf"
     );
     assert_eq!(conn.rcv_wnd_bytes(), 0);
+    assert!(
+        conn.in_order_rcv_bytes() + conn.ooo_bytes <= conn.max_rcv_buf,
+        "in-order plus OOO bytes must stay within max_rcv_buf"
+    );
+    assert_eq!(
+        conn.ooo_bytes,
+        conn.ooo.values().map(Vec::len).sum::<usize>(),
+        "ooo_bytes must match the queued map footprint"
+    );
 }
 
 #[test]

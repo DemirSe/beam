@@ -22,6 +22,7 @@ use crate::health_shared::{
     STATE_RECONNECTING, STATE_WAITING_NETWORK,
 };
 use crate::linux_tun::{LinuxRouteGuard, PhysicalGateways, detect_physical_gateways_excluding};
+use crate::win_ipc::create_temp_sibling;
 
 /// Default runtime status file path (owned by `RuntimeDirectory=beam-client`).
 pub const DEFAULT_STATUS_PATH: &str = "/run/beam-client/status";
@@ -192,9 +193,13 @@ pub fn spawn_network_monitor(
                         .unwrap_or_default();
                 let routes_chk = Arc::clone(&routes);
                 let missing = tokio::task::spawn_blocking(move || {
-                    let Ok(mut guard) = routes_chk.lock() else {
-                        return false;
-                    };
+                    // Recover from poison instead of reading as healthy for
+                    // the rest of the run: a panic while holding the lock
+                    // must not blind route repair.
+                    let mut guard = routes_chk.lock().unwrap_or_else(|poisoned| {
+                        warn!("recovering poisoned routes lock; route state may be half-migrated");
+                        poisoned.into_inner()
+                    });
                     if route_periodic_due {
                         guard.sweep_expired_dynamic_bypass();
                     }
@@ -231,12 +236,14 @@ pub fn spawn_network_monitor(
                         let local_dns = fixed_local_dns.or_else(|| {
                             detect_system_local_dns_excluding(Some(tun_net)).map(|s| s.ip())
                         });
-                        if let Ok(mut guard) = routes_upd.lock() {
-                            let reconciled = guard.update_bypass_gateway(&gw_clone, local_dns);
-                            reconciled && guard.bypass_routes_installed()
-                        } else {
-                            false
-                        }
+                        let mut guard = routes_upd.lock().unwrap_or_else(|poisoned| {
+                            warn!(
+                                "recovering poisoned routes lock; route state may be half-migrated"
+                            );
+                            poisoned.into_inner()
+                        });
+                        let reconciled = guard.update_bypass_gateway(&gw_clone, local_dns);
+                        reconciled && guard.bypass_routes_installed()
                     })
                     .await
                     .unwrap_or(false);
@@ -717,13 +724,25 @@ fn write_status_file(path: &Path, info: &StatusInfo<'_>) -> Result<(), (&'static
             ),
         ));
     }
-    let tmp = path.with_extension("tmp");
+    // Unique `create_new` temp name: a predictable `status.tmp` could be a
+    // planted symlink that `File::create` would follow and truncate.
+    let (tmp, mut file) = create_temp_sibling(path).map_err(|err| ("create", err))?;
     let body = format_status(info);
-    let mut file = std::fs::File::create(&tmp).map_err(|err| ("create", err))?;
-    file.write_all(body.as_bytes())
-        .map_err(|err| ("write_all", err))?;
-    file.sync_all().map_err(|err| ("sync_all", err))?;
-    std::fs::rename(&tmp, path).map_err(|err| ("rename", err))?;
+    if let Err(err) = file.write_all(body.as_bytes()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(("write_all", err));
+    }
+    if let Err(err) = file.sync_all() {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(("sync_all", err));
+    }
+    drop(file);
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(("rename", err));
+    }
     Ok(())
 }
 

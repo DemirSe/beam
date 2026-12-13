@@ -66,6 +66,8 @@ pub struct DropCounters {
     /// UDP NAT session table full after the lazy idle sweep.
     pub udp_session_table_full: Counter,
     /// UDP datagrams lost on reset, mux writer timeout, or a dead session.
+    /// Approximate on abort/reset paths (snapshot before `abort()`), bounded
+    /// by the per-session queue capacity per aborted session.
     pub udp_dropped: Counter,
 }
 
@@ -201,25 +203,6 @@ impl DnsCounters {
     }
 }
 
-impl DnsSnapshot {
-    /// Compact `key:value` API helper for diagnostics. DNS outcome counters
-    /// stay internal/API-level and are not currently written to the status file.
-    pub fn as_status_value(&self) -> String {
-        format!(
-            "hits:{},misses:{},sf_busy:{},sf_upstream:{},sf_mismatch:{},timeout:{},loop:{},tun_tx_dropped:{},malformed:{}",
-            self.hits,
-            self.misses,
-            self.servfail_concurrency,
-            self.servfail_upstream,
-            self.servfail_mismatch,
-            self.timeout,
-            self.loop_guard,
-            self.tun_tx_dropped,
-            self.dropped_malformed
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,7 +254,5 @@ mod tests {
         assert_eq!(dns.snapshot().hits, 1);
         assert_eq!(dns.snapshot().timeout, 3);
         assert_eq!(dns.snapshot().dropped_malformed, 1);
-        assert!(dns.snapshot().as_status_value().contains("timeout:3"));
-        assert!(dns.snapshot().as_status_value().contains("malformed:1"));
     }
 }
