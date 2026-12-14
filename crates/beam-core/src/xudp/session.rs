@@ -39,6 +39,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 use std::time::Duration;
@@ -1296,6 +1297,79 @@ pub(crate) fn is_transient_reply_recv_error(error: &io::Error) -> bool {
         error.kind(),
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
     )
+}
+
+/// Warns once per process per direction that a UDP socket buffer request
+/// failed or was clamped by the kernel. The buffer is tuning, not
+/// correctness, so the socket is still used; later failures drop to debug
+/// instead of flooding the log per socket.
+static UDP_RECV_BUFFER_WARNED: AtomicBool = AtomicBool::new(false);
+static UDP_SEND_BUFFER_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// Applies a symmetric `SO_RCVBUF`/`SO_SNDBUF` request to one UDP socket.
+///
+/// Both directions use the same requested size so the reply and request
+/// paths have the same burst tolerance. Failures and kernel clamps are
+/// best-effort: they warn once per process per direction and never fail the
+/// socket.
+pub(crate) fn apply_udp_socket_buffers(socket: &UdpSocket, requested: usize) {
+    apply_udp_buffer(
+        socket,
+        requested,
+        &UDP_RECV_BUFFER_WARNED,
+        "receive",
+        beam_sys::set_udp_recv_buffer,
+        beam_sys::get_udp_recv_buffer,
+    );
+    apply_udp_buffer(
+        socket,
+        requested,
+        &UDP_SEND_BUFFER_WARNED,
+        "send",
+        beam_sys::set_udp_send_buffer,
+        beam_sys::get_udp_send_buffer,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_udp_buffer(
+    socket: &UdpSocket,
+    requested: usize,
+    warned: &'static AtomicBool,
+    kind: &'static str,
+    set: fn(std::os::fd::RawFd, usize) -> io::Result<()>,
+    get: fn(std::os::fd::RawFd) -> io::Result<usize>,
+) {
+    let fd = socket.as_raw_fd();
+    if let Err(error) = set(fd, requested) {
+        if warned.swap(true, Ordering::Relaxed) {
+            tracing::debug!(kind, %error, requested, "could not apply the requested UDP buffer");
+        } else {
+            tracing::warn!(kind, %error, requested, "could not apply the requested UDP buffer; UDP burst tolerance is degraded");
+        }
+        return;
+    }
+    // The kernel reports twice the requested value, clamped to its own
+    // limits. A report below twice the request means the kernel clamped it.
+    if let Ok(effective) = get(fd)
+        && effective < requested.saturating_mul(2)
+    {
+        if warned.swap(true, Ordering::Relaxed) {
+            tracing::debug!(
+                kind,
+                requested,
+                effective,
+                "kernel clamped the requested UDP buffer"
+            );
+        } else {
+            tracing::warn!(
+                kind,
+                requested,
+                effective,
+                "kernel clamped the requested UDP buffer; UDP burst tolerance is degraded"
+            );
+        }
+    }
 }
 
 enum AdmitOutcome {

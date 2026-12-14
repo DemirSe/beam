@@ -260,8 +260,12 @@ VLESS with `xtls-rprx-vision` is expected to work.
   flow releases its permit five times sooner than the TCP relay would; a send
   or an admitted reply resets the clock. The effective clock is
   `min(idle_timeout_ms, 60 s)`, so a smaller configured value shortens UDP
-  flows too. Legacy relay sockets keep the kernel's default receive buffer;
-  only XUDP requests `xudp_recv_buffer_bytes`. A stub resolver opens one UDP
+  flows too. Legacy relay sockets request 128 KiB for both `SO_RCVBUF`
+  and `SO_SNDBUF`; XUDP requests `xudp_recv_buffer_bytes` for both. If
+  a `setsockopt` call fails or the kernel clamps a request below the
+  requested size, one warning is logged once per subsystem per direction
+  and the socket is still used. A stub
+  resolver opens one UDP
   socket per query, so a DNS burst is a burst of streams: it is admitted from
   this pool and, at the cap, refused as `TlsServerError::LegacyUdpLimited` and
   counted in `legacy_udp_limited`. `max_xudp_sessions` also sizes the XUDP
