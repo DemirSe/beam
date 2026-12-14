@@ -66,12 +66,12 @@ The installer refuses a config that still contains the published sample
 identity from `config.example.toml` (the nil `user.id`, the sample
 `reality.private_key`, or the sample `reality.short_ids[0]`, in any of
 their equivalent spellings) unless `--allow-sample-identity` is passed with
-`install` or `update`. The scan is whole-file and fail-closed: a sample
-value appearing anywhere in the file — including in a comment — rejects
-the config, even when the identity fields themselves hold generated
-values. Generated identities are unaffected. Pass the flag only when you
-deliberately intend to install a config carrying the published sample
-values.
+`install`, `update`, or `apply-config`. The scan is whole-file and
+fail-closed: a sample value appearing anywhere in the file — including in
+a comment — rejects the config, even when the identity fields themselves
+hold generated values. Generated identities are unaffected. Pass the flag
+only when you deliberately intend to install a config carrying the
+published sample values.
 
 Archives built before every staged member was pinned (only `beam` in
 `SHA256SUMS`) are now refused: the installer requires an entry for every
@@ -93,7 +93,114 @@ Set `BEAM_KEEP_CONFIG=0` and `BEAM_CONFIG=<path>` explicitly only when you
 intend to replace the live configuration. Up to five timestamped `.bak-<stamp>`
 backups are kept beside each managed file (`/usr/local/bin/beam`,
 `/etc/systemd/system/beam.service`, `/etc/beam/config.toml`, and the liveness
-files).
+files). For a configuration-only change, use `apply-config` below instead.
+
+## Change the configuration without a release
+
+`apply-config` installs a staged configuration without a release archive.
+It changes only the `/etc/beam/config.toml` file. It does not change the binary, the
+unit, the example config, or the liveness files. It does restart the
+service and pause the timer around the swap.
+
+WARNING: A restart drops live sessions. Apply the change at low traffic.
+
+Copy the live config to a staged file first. Edit the staged file:
+
+```bash
+sudo cp /etc/beam/config.toml /root/beam-config-next.toml
+sudo chmod 600 /root/beam-config-next.toml
+# Edit /root/beam-config-next.toml now.
+```
+
+WARNING: Do not edit `/etc/beam/config.toml` directly when you want rollback.
+An in-place edit destroys the old config before the backup runs.
+`apply-config` rejects the live path and any hard link to it.
+
+Apply the staged config:
+
+```bash
+sudo bash beam-install.sh apply-config /root/beam-config-next.toml
+```
+
+The staged file must be a regular file that is not a symlink. It must not
+be readable by other users or writable by the group. Use mode `0600` or
+`0640`. It must be at most 1048576 bytes (1 MiB). A host without an
+installed `beam` binary, without a live config, with a symlinked binary or
+live config, or without the `beam` account fails; run `install` first.
+`BEAM_CONFIG` is ignored with a warning. The path argument is the source.
+
+Guarantees, in order:
+
+1. The script copies the staged file into a private staging directory. It
+   rejects the published sample identity on that private copy, unless you
+   pass `--allow-sample-identity` after the path.
+2. It installs the copy as `config.toml.new` beside the live config, with
+   mode `0640` and owner `root:beam`.
+3. It validates `config.toml.new` with `--check`, as root and as user
+   `beam`.
+4. It stops `beam-liveness.timer` when that timer was active. A failed
+   stop is ignored, so the timer can still fire during the rollout.
+5. It backs up the live config to `config.toml.bak-<stamp>`. It refuses a
+   symlink at that backup path.
+6. It atomically renames `config.toml.new` over the live config. When
+   `restorecon` exists, a failure to relabel is a warning only.
+7. It restarts `beam.service` only when that service was active. It then
+   proves five seconds of active state with `NRestarts=0`.
+8. It starts `beam-liveness.timer` again when step 4 stopped it.
+9. Only after a successful apply does it prune the config backups. It
+   keeps the newest five.
+
+Up to five `.bak-<stamp>` backups stay beside the live config.
+`apply-config` prunes only those config backups, and only on success.
+After a rollback, a sixth backup can stay until the next successful apply.
+
+The liveness timer pauses during apply when it was active. It resumes
+after a successful apply or after rollback. A timer that was inactive
+stays inactive, enabled or not.
+
+If `beam.service` was not exactly `active` (inactive, failed, or any
+other state), apply leaves it stopped and warns. It names this command to
+start and prove the new config:
+
+```bash
+systemctl start beam.service
+```
+
+Step 8 still resumes an active timer in this case. The probe restarts a
+stopped service after three failed probes (about 15 minutes). Stop the
+timer too when a stopped service must stay stopped.
+
+Rollback runs when the restart fails, the readiness check fails, the
+timer does not restart, or a rollout step after validation fails (for
+example the backup or the rename). It restores the backed-up bytes and
+mode. It restarts the service only when apply restarted it. It restores
+the timer state captured before apply.
+
+The readiness check proves only five seconds of active state with
+`NRestarts=0`. It does not prove client authentication or cover reachability.
+A fault that appears later gets no automatic rollback. Apply a backup file
+by hand to return to the previous config:
+
+```bash
+sudo bash beam-install.sh apply-config /etc/beam/config.toml.bak-<stamp>
+```
+
+A backup keeps the mode of the live config it replaces. If that mode was
+`0644`, the backup is other-readable and apply rejects it. Run
+`chmod 600` on the backup file first:
+
+```bash
+sudo chmod 600 /etc/beam/config.toml.bak-<stamp>
+```
+
+Run one rollout at a time. Serialize `apply-config` with `install` and
+`update`. The script takes no lock, so serialization is operator duty
+only. Two concurrent applies can race on `config.toml.new` and on the
+one-second backup stamp. A kill during apply gets no automatic rollback.
+Before promotion, a kill can leave `config.toml.new` behind and the timer
+stopped. After promotion, the new config is live while the old process
+still runs. Restart `beam.service` and, when it was active,
+`beam-liveness.timer`, or apply the backup file by hand in that case.
 
 ## Uninstall
 
@@ -248,6 +355,9 @@ To roll back to a previous release:
 sudo env BEAM_ARTIFACT=<previous.tar.gz> bash beam-install.sh update
 ```
 
+`apply-config` keeps `.bak-<stamp>` backups beside `/etc/beam/config.toml`.
+Apply such a backup file with `apply-config` to restore the old config.
+
 ## Troubleshooting
 
 | Symptom | First check |
@@ -258,6 +368,7 @@ sudo env BEAM_ARTIFACT=<previous.tar.gz> bash beam-install.sh update
 | Stopped service comes back after 15 min | Stop `beam-liveness.timer` before a planned stop of `beam.service`. |
 | Disk filling | `journalctl --disk-usage` then `journalctl --vacuum-size=256M`. |
 | Config rejected after an upgrade | `diff -u /etc/beam/config.example.toml /etc/beam/config.toml`, then update with `BEAM_KEEP_CONFIG=0`. |
+| Config change rolled back | `journalctl -u beam -n 100` and the `.bak-<stamp>` file beside `/etc/beam/config.toml`. |
 
 ## Client setup
 

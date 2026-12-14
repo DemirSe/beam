@@ -43,10 +43,12 @@
 # The liveness timer restarts beam after three failed probes, so this script
 # stops it around a rollout and a planned stop must stop it first; see
 # docs/DEPLOY.md.
+# apply-config needs no release archive and touches only the live config.
 #
 # Usage:
 #   sudo env BEAM_ARTIFACT=<tar.gz> BEAM_CONFIG=<toml> bash beam-install.sh install
 #   sudo env BEAM_ARTIFACT=<tar.gz> bash beam-install.sh update
+#   sudo bash beam-install.sh apply-config <staged-config>
 #   sudo bash beam-install.sh uninstall
 #   bash beam-install.sh help
 set -euo pipefail
@@ -95,16 +97,25 @@ die() { say "$*"; exit 1; }
 
 usage() {
   cat <<'EOF'
-usage: beam-install.sh install|update|uninstall|help [--allow-sample-identity]
+usage: beam-install.sh install|update [--allow-sample-identity] | apply-config <config> [--allow-sample-identity]
+       beam-install.sh uninstall|help
 
   install    install the binary, unit, liveness probe, service account, and
              config
   update     replace the binary, unit, liveness probe, and example, keep the
              live config
+  apply-config
+             validate a staged config, back up the live config, install
+             the staged copy as /etc/beam/config.toml, restart beam.service
+             when it was active, and roll back if the rollout, restart,
+             readiness check, or timer resume fails. No release archive is
+             needed. The binary, unit, example, and liveness files stay
+             unchanged. A stopped service stays stopped (an active liveness
+             timer may still restart it after failed probes).
   uninstall  remove the binary and unit, keep the config unless BEAM_PURGE=1
   help       print this text
 
-Options (install and update only):
+Options (install, update, and apply-config only):
   --allow-sample-identity  allow a config that still contains the published
                            sample identity from config.example.toml (the nil
                            user.id and/or the sample reality.private_key).
@@ -115,6 +126,7 @@ Environment:
   BEAM_ARTIFACT      release tar.gz (install, update). Default: read the
                      extracted release next to this script
   BEAM_CONFIG        config to install when the live config is not kept
+                     (install and update only; apply-config takes a path)
   BEAM_KEEP_CONFIG   1 keeps /etc/beam/config.toml, 0 replaces it from
                      BEAM_CONFIG. Default: keep an existing config.
   BEAM_SHA256        expected archive SHA-256, overrides <artifact>.sha256.
@@ -498,7 +510,13 @@ backup() {
   local path
   for path in "${MANAGED[@]}"; do
     if [ -e "$path" ] || [ -L "$path" ]; then
-      cp -a -- "$path" "$path.bak-$STAMP"
+      # Return, not die: both callers arm the ERR trap before backup(), so
+      # rollback removes .new files and restores the timer state.
+      if [ -L "$path.bak-$STAMP" ]; then
+        say "refusing symlink backup destination: $path.bak-$STAMP"
+        return 1
+      fi
+      cp -a --remove-destination -- "$path" "$path.bak-$STAMP" || return 1
     fi
   done
 }
@@ -608,13 +626,13 @@ fail_preflight() {
 }
 
 place() { # source, destination, mode, owner
-  install -m "$3" -o "${4%%:*}" -g "${4##*:}" -- "$1" "$2.new"
-  mv -f -- "$2.new" "$2"
+  install -m "$3" -o "${4%%:*}" -g "${4##*:}" -- "$1" "$2.new" || return 1
+  mv -f -- "$2.new" "$2" || return 1
   INSTALLED["$2"]=1
 }
 
 promote() { # take the validated staged file as the live file
-  mv -f -- "$1" "$2"
+  mv -f -- "$1" "$2" || return 1
   INSTALLED["$2"]=1
 }
 
@@ -757,6 +775,95 @@ install_or_update() {
   fi
 }
 
+# ---- apply-config ------------------------------------------------------
+
+# Change only the live config, without a release archive. Every check runs
+# on a private staged copy before the live config changes, so the bytes
+# checked are the bytes installed. MANAGED holds only the live config, so
+# backup, prune, and rollback never touch the binary, unit, example, or
+# liveness files. A service that was not active stays stopped.
+apply_config() { # staged config path
+  local src="$1" smode="" src_bytes=""
+  require_root
+  require_commands systemctl runuser install stat cp mv grep awk
+  [ -f "$INSTALL_BIN" ] && [ ! -L "$INSTALL_BIN" ] && [ -x "$INSTALL_BIN" ] ||
+    die "apply-config needs an installed $INSTALL_BIN; run install for a fresh host"
+  BIN="$INSTALL_BIN"
+  [ -f "$INSTALL_CONFIG" ] && [ ! -L "$INSTALL_CONFIG" ] ||
+    die "apply-config needs the live $INSTALL_CONFIG; run install for a fresh host"
+  id beam >/dev/null 2>&1 ||
+    die "apply-config needs the beam service account; run install for a fresh host"
+  [ -n "${BEAM_CONFIG:-}" ] &&
+    say "ignoring BEAM_CONFIG because apply-config takes a path argument"
+  if [ ! -e "$src" ] && [ ! -L "$src" ]; then
+    die "config not found: $src"
+  fi
+  [ -f "$src" ] && [ ! -L "$src" ] ||
+    die "config is not a regular file: $src"
+  [ -r "$src" ] || die "config is not readable: $src"
+  smode="$(stat -c %a -- "$src")"
+  if [ $((8#$smode & 8#007)) -ne 0 ]; then
+    die "$src is readable by other users; chmod 600 it before applying"
+  fi
+  if [ $((8#$smode & 8#020)) -ne 0 ]; then
+    die "$src is writable by the group; chmod 600 it before applying"
+  fi
+  [ "$(stat -c '%d:%i' -- "$src")" != "$(stat -c '%d:%i' -- "$INSTALL_CONFIG")" ] ||
+    die "$src is the live config; edit a copy outside $INSTALL_CONFIG_DIR and apply the copy"
+  src_bytes="$(stat -c %s -- "$src")"
+  [ "$src_bytes" -le 1048576 ] ||
+    die "config is larger than the 1 MiB limit (1048576 bytes): $src"
+  WORK="$(mktemp -d /tmp/beam-install.XXXXXXXX)"
+  chmod 0700 "$WORK"
+  cp -- "$src" "$WORK/config.toml" || die "cannot stage config $src"
+  chmod 0600 "$WORK/config.toml" || die "cannot secure the staged config copy"
+  CONFIG_SRC="$WORK/config.toml"
+  CHECK_CONFIG="$INSTALL_CONFIG.new"
+  MANAGED=("$INSTALL_CONFIG")
+  reject_sample_identity "$WORK/config.toml"
+  install -m 0640 -o root -g beam -- "$CONFIG_SRC" "$CHECK_CONFIG" ||
+    fail_preflight "cannot stage $CHECK_CONFIG"
+  run_check "$BIN" "$CHECK_CONFIG" ||
+    fail_preflight "the installed binary failed --check with $CHECK_CONFIG"
+  runuser -u beam -- bash -c 'ulimit -n 65536 2>/dev/null || true; exec "$0" --check -c "$1"' \
+    "$BIN" "$CHECK_CONFIG" ||
+    fail_preflight "the beam user cannot validate $CHECK_CONFIG"
+  WAS_ACTIVE="$(systemctl is-active beam.service 2>/dev/null || true)"
+  WAS_TIMER_ACTIVE="$(systemctl is-active beam-liveness.timer 2>/dev/null || true)"
+  WAS_TIMER_ENABLED="$(systemctl is-enabled beam-liveness.timer 2>/dev/null || true)"
+  trap on_error ERR
+  say "backups use the suffix .bak-$STAMP"
+  if [ "$WAS_TIMER_ACTIVE" = active ]; then
+    TIMER_TOUCHED=1
+    systemctl stop beam-liveness.timer >/dev/null 2>&1 || true
+    systemctl stop beam-liveness.service >/dev/null 2>&1 || true
+  fi
+  backup
+  promote "$CHECK_CONFIG" "$INSTALL_CONFIG"
+  if command -v restorecon >/dev/null 2>&1; then
+    restorecon "$INSTALL_CONFIG" >/dev/null 2>&1 ||
+      say "warning: restorecon failed; check the SELinux labels"
+  fi
+  if [ "$WAS_ACTIVE" = active ]; then
+    SERVICE_TOUCHED=1
+    systemctl reset-failed beam.service >/dev/null 2>&1 || true
+    systemctl restart beam.service
+    wait_ready ||
+      fail_rollback "beam.service did not stay active with NRestarts=0 after apply-config"
+  else
+    say "warning: beam.service was ${WAS_ACTIVE:-unknown} before apply-config; the new config is installed but the service was not started"
+    say "start the service to prove the new config: systemctl start beam.service"
+  fi
+  if [ "$TIMER_TOUCHED" = 1 ]; then
+    systemctl start beam-liveness.timer ||
+      fail_rollback "beam-liveness.timer did not restart after apply-config"
+  fi
+  trap - ERR
+  prune_backups
+  say "applied the staged config as $INSTALL_CONFIG (backup $INSTALL_CONFIG.bak-$STAMP)"
+  say "beam.service is $(systemctl is-active beam.service 2>/dev/null || true)"
+}
+
 # ---- uninstall ---------------------------------------------------------
 
 uninstall() {
@@ -804,6 +911,26 @@ uninstall() {
 }
 
 VERB="${1:-}"
+# apply-config takes the config path in $2, so it branches before the flag
+# logic below. The flag is only valid after the path.
+if [ "$VERB" = apply-config ]; then
+  if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
+    usage; die "apply-config needs a config file path"
+  fi
+  case "$2" in
+    -*) usage; die "apply-config needs a config file path" ;;
+  esac
+  if [ "$#" -ge 3 ]; then
+    case "$3" in
+      --allow-sample-identity) ALLOW_SAMPLE_IDENTITY=1 ;;
+      -*) usage; die "unknown flag '$3'" ;;
+      *) usage; die "unexpected argument '$3'" ;;
+    esac
+  fi
+  if [ "$#" -gt 3 ]; then usage; die "unexpected argument '${4:-}'"; fi
+  apply_config "$2"
+  exit 0
+fi
 # An explicit empty second argument is not the same as no argument, so gate
 # on $# rather than ${2:-}: `install ""` is an unknown flag, not a bare install.
 if [ "$#" -ge 2 ]; then
@@ -811,7 +938,7 @@ if [ "$#" -ge 2 ]; then
     --allow-sample-identity)
       case "$VERB" in
         install|update) ALLOW_SAMPLE_IDENTITY=1 ;;
-        *) usage; die "--allow-sample-identity is only valid with install or update" ;;
+        *) usage; die "--allow-sample-identity is only valid with install, update, or apply-config" ;;
       esac
       ;;
     *)
