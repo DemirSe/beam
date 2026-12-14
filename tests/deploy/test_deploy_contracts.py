@@ -519,6 +519,109 @@ class ServerInstallerContractTest(unittest.TestCase):
         for block in awk_blocks:
             self.assertNotRegex(block, r"\{[0-9]+,?[0-9]*\}", "mawk-incompatible awk interval")
 
+    def test_apply_config_is_a_documented_installer_verb(self):
+        installer = (DEPLOY / "beam-install.sh").read_text()
+        self.assertIn("apply-config", installer)
+        match = re.search(
+            r"^usage\(\) \{(.*?)^\}", installer, re.MULTILINE | re.DOTALL
+        )
+        self.assertIsNotNone(match, "usage() block not found in beam-install.sh")
+        self.assertIn("apply-config", match.group(1))
+        self.assertIn("apply-config <config>", match.group(1))
+        self.assertIn("--allow-sample-identity", match.group(1))
+        deploy = (ROOT / "docs" / "DEPLOY.md").read_text()
+        self.assertIn("Change the configuration without a release", deploy)
+        section = deploy.split(
+            "## Change the configuration without a release", 1
+        )[1].split("\n## ", 1)[0]
+        # Whitespace-normalized: the guide wraps prose at a fixed width.
+        section = " ".join(section.split())
+        for phrase in (
+            "private staging directory",
+            "rejects the published sample identity on that private copy",
+            "`config.toml.new` beside the live config, with mode `0640` and owner `root:beam`",
+            "as root and as user `beam`",
+            "atomically renames `config.toml.new` over the live config",
+            "proves five seconds of active state with `NRestarts=0`",
+            "Only after a successful apply does it prune the config backups",
+            "Rollback runs when the restart fails, the readiness check fails, the timer does not restart",
+        ):
+            self.assertIn(phrase, section, phrase)
+
+    def test_apply_config_manages_only_the_live_config(self):
+        installer = (DEPLOY / "beam-install.sh").read_text()
+        match = re.search(
+            r"^apply_config\(\) \{(.*?)^\}", installer, re.MULTILINE | re.DOTALL
+        )
+        self.assertIsNotNone(match, "apply_config() not found in beam-install.sh")
+        body = match.group(1)
+        for token in (
+            'MANAGED=("$INSTALL_CONFIG")',
+            "BIN=\"$INSTALL_BIN\"",
+            "reject_sample_identity",
+            "run_check",
+            "runuser -u beam",
+            "backup",
+            "promote",
+            "wait_ready",
+            "fail_rollback",
+            "prune_backups",
+            "WAS_TIMER_ENABLED",
+        ):
+            self.assertIn(token, body, f"missing apply_config contract: {token}")
+        # apply-config must never chmod the installed binary it validates
+        # with, or anything outside its private staging copy. The only
+        # chmods allowed are the staging directory and the staged copy;
+        # any other chmod — including inline `; chmod` / `&& chmod` / `|| chmod`
+        # — fails here. Comments and quoted strings (e.g. "chmod 600" in die
+        # messages) are stripped before scanning command positions.
+        allowed_chmods = {
+            'chmod 0700 "$WORK"',
+            'chmod 0600 "$WORK/config.toml"',
+        }
+        found_chmods = []
+        for raw_line in body.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            # Strip quoted string literals so error messages like "chmod 600"
+            # do not trigger false positives, while keeping shell separators.
+            unquoted = re.sub(r'"[^"]*"|\'[^\']*\'', '""', stripped)
+            # Drop trailing comments outside quotes.
+            unquoted = unquoted.split("#", 1)[0]
+            matches = re.findall(r"(?:^|[;&|()]\s*)chmod\b", unquoted)
+            if matches:
+                self.assertEqual(
+                    len(matches),
+                    1,
+                    f"multiple chmod commands on one line in apply_config: {stripped}",
+                )
+                first_cmd = re.split(
+                    r"\s*(?:&&|\|\||[;|])\s*", stripped, maxsplit=1
+                )[0]
+                self.assertIn(
+                    first_cmd,
+                    allowed_chmods,
+                    f"chmod outside private staging in apply_config: {stripped}",
+                )
+                found_chmods.append(first_cmd)
+        self.assertEqual(
+            set(found_chmods),
+            allowed_chmods,
+            f"unexpected chmod set in apply_config: {found_chmods}",
+        )
+
+    def test_apply_config_removes_stale_sample_flag_message(self):
+        installer = (DEPLOY / "beam-install.sh").read_text()
+        self.assertIn(
+            "--allow-sample-identity is only valid with install, update, or apply-config",
+            installer,
+        )
+        self.assertNotIn(
+            "--allow-sample-identity is only valid with install or update",
+            installer,
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

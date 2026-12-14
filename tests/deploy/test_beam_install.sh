@@ -16,6 +16,7 @@ STUBS="$T/stubs"
 mkdir -p "$STUBS"
 PASS=0
 FAIL=0
+SKIP=0
 
 check() { # description, 0 for pass
   if [ "$2" = "0" ]; then
@@ -35,7 +36,11 @@ case "${2:-}" in --quiet|--now) unit="${3:-}" ;; *) unit="${2:-}" ;; esac
 case "${1:-}" in
   is-active)
     if [ "$unit" = beam.service ] && [ -e "$STATE/active-broken" ]; then
-      rm -f "$STATE/active-broken"
+      [ -e "$STATE/fail-active-always" ] || rm -f "$STATE/active-broken"
+      exit 3
+    fi
+    if [ "$unit" = beam.service ] && [ -e "$STATE/failed.beam.service" ]; then
+      [ "${2:-}" = "--quiet" ] || echo failed
       exit 3
     fi
     if [ -e "$STATE/active.$unit" ]; then
@@ -50,7 +55,9 @@ case "${1:-}" in
     echo disabled
     exit 1
     ;;
-  show) echo 0 ;;
+  show)
+    if [ -e "$STATE/nrestarts" ]; then cat "$STATE/nrestarts"; else echo 0; fi
+    ;;
   enable)
     if [ "$unit" = beam-liveness.timer ] && [ -e "$STATE/fail-timer-enable" ]; then
       exit 1
@@ -68,9 +75,25 @@ case "${1:-}" in
     exit 0
     ;;
   restart|start)
+    if [ "$unit" = beam-liveness.timer ] && [ -e "$STATE/fail-timer-start" ]; then
+      rm -f "$STATE/fail-timer-start"
+      exit 1
+    fi
+    if [ "$unit" = beam.service ] && [ -e "$STATE/fail-restart-always" ]; then
+      rm -f "$STATE/active.$unit"
+      exit 1
+    fi
+    if [ "$unit" = beam.service ] && [ -e "$STATE/fail-restart-once" ]; then
+      rm -f "$STATE/fail-restart-once" "$STATE/active.$unit"
+      exit 1
+    fi
     : >"$STATE/active.$unit"
+    rm -f "$STATE/failed.$unit"
     if [ "$unit" = beam.service ] && [ -e "$STATE/fail-active-after-restart" ]; then
       rm -f "$STATE/fail-active-after-restart"
+      : >"$STATE/active-broken"
+    fi
+    if [ "$unit" = beam.service ] && [ -e "$STATE/fail-active-always" ]; then
       : >"$STATE/active-broken"
     fi
     exit 0
@@ -94,6 +117,9 @@ printf '#!/bin/sh\nexit 0\n' >"$STUBS/sleep"
 printf '#!/bin/sh\nexit 0\n' >"$STUBS/journalctl"
 cat >"$STUBS/runuser" <<'EOF'
 #!/bin/sh
+if [ -e "$STATE/fail-runuser-check" ]; then
+  case " $* " in *" --check "*) exit 1 ;; esac
+fi
 while [ "$#" -gt 0 ]; do
   if [ "$1" = "--" ]; then
     shift
@@ -209,18 +235,164 @@ seed_liveness() {
   : >"$STATE/active.beam-liveness.timer"
 }
 
+# ---- apply-config helpers ----------------------------------------------
+# The installed beam at $ROOT/usr/local/bin/beam is the validator for
+# apply-config, so seed_live's text file is not enough: this fake honours
+# --check, logs every invocation, and can report the sample gate or mutate
+# the source file on each check (the swap-race case sets SWAP_SOURCE).
+seed_installed_beam() { # [check-rc] [sample_gate|swap]
+  local check_rc="${1:-0}" mode="${2:-}" swap_src="${SWAP_SOURCE:-}"
+  mkdir -p "$ROOT/usr/local/bin"
+  {
+    printf '#!/bin/sh\n'
+    printf 'echo "beam $*" >>"%s/beam-check"\n' "$LOGS"
+    case "$mode" in
+      sample_gate)
+        printf '%s\n' 'case "${1:-}" in' \
+          '  --check) echo "sample identity values are unchanged" >&2; exit 0 ;;' \
+          '  --version) echo "beam 0.1.0-test" ;;' \
+          'esac' 'exit 0'
+        ;;
+      swap)
+        printf 'case "${1:-}" in\n'
+        printf '  --check) printf "SWAPPED\\n" >>"%s"; exit 0 ;;\n' "$swap_src"
+        printf '%s\n' '  --version) echo "beam 0.1.0-test" ;;' 'esac' 'exit 0'
+        ;;
+      *)
+        printf 'case "${1:-}" in\n'
+        printf '  --check) exit %s ;;\n' "$check_rc"
+        printf '%s\n' '  --version) echo "beam 0.1.0-test" ;;' 'esac' 'exit 0'
+        ;;
+    esac
+  } >"$ROOT/usr/local/bin/beam"
+  chmod 0755 "$ROOT/usr/local/bin/beam"
+}
+
+snapshot_nonconfig() { # file: mode + sha256 of every non-config managed file
+  local f
+  : >"$1"
+  for f in "$ROOT/usr/local/bin/beam" "$ROOT/etc/systemd/system/beam.service" \
+    "$ROOT/etc/beam/config.example.toml" "$ROOT/usr/local/lib/beam/liveness-check.py" \
+    "$ROOT/etc/systemd/system/beam-liveness.service" \
+    "$ROOT/etc/systemd/system/beam-liveness.timer"; do
+    if [ -e "$f" ] || [ -L "$f" ]; then
+      printf 'mode=%s path=%s\n' "$(stat -c %a -- "$f")" "$f" >>"$1"
+      sha256sum -- "$f" >>"$1" 2>/dev/null || printf 'unreadable path=%s\n' "$f" >>"$1"
+    else
+      printf 'missing path=%s\n' "$f" >>"$1"
+    fi
+  done
+}
+
+seed_apply_host() { # [liveness] [check-rc] [beam-mode]
+  seed_live
+  seed_installed_beam "${2:-0}" "${3:-}"
+  printf 'OLD-EXAMPLE\n' >"$ROOT/etc/beam/config.example.toml"
+  chmod 0640 "$ROOT/etc/beam/config.example.toml"
+  if [ "${1:-}" = liveness ]; then seed_liveness; fi
+  snapshot_nonconfig "$CASE/nonconfig.before"
+}
+
+check_nonconfig_unchanged() { # description
+  snapshot_nonconfig "$CASE/nonconfig.after"
+  check "$1" "$(cmp -s "$CASE/nonconfig.before" "$CASE/nonconfig.after" && echo 0 || echo 1)"
+}
+
+assert_no_new() { # description
+  local found="" rc=0
+  # No error suppression: an unreadable directory fails this check instead
+  # of false-passing on empty output.
+  found="$(find "$ROOT" -name '*.new' -print)" || rc=$?
+  check "$1" "$([ "$rc" = 0 ] && [ -z "$found" ] && echo 0 || echo 1)"
+}
+
+assert_no_backup_except_config() { # description
+  local found="" rc=0
+  # No error suppression or -type f filter: unreadable dirs or symlink/dir
+  # *.bak-* entries must fail this check instead of false-passing.
+  found="$(find "$ROOT" -name '*.bak-*' ! -name 'config.toml.bak-*' -print)" || rc=$?
+  check "$1" "$([ "$rc" = 0 ] && [ -z "$found" ] && echo 0 || echo 1)"
+}
+
+capture_live() {
+  cp -- "$ROOT/etc/beam/config.toml" "$CASE/live.before"
+  LIVE_MODE_BEFORE="$(stat -c %a -- "$ROOT/etc/beam/config.toml")"
+}
+
+# Common bundle for every pre-flight rejection: nothing live changes, the
+# service and timer are untouched, and no backup is created.
+check_apply_rejected() { # description, stderr regex
+  check "$1: exit nonzero" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+  check "$1: names the problem" "$(grep -Eq -- "$2" "$LOGS/err" && echo 0 || echo 1)"
+  check "$1: live config unchanged" "$(cmp -s "$CASE/live.before" "$ROOT/etc/beam/config.toml" && echo 0 || echo 1)"
+  check "$1: live mode unchanged" "$([ "$(stat -c %a -- "$ROOT/etc/beam/config.toml")" = "$LIVE_MODE_BEFORE" ] && echo 0 || echo 1)"
+  check "$1: no service restart" "$(! grep -q '^systemctl restart beam.service$' "$LOGS/systemctl" && echo 0 || echo 1)"
+  check "$1: timer not stopped" "$(! grep -q '^systemctl stop beam-liveness.timer$' "$LOGS/systemctl" && echo 0 || echo 1)"
+  check "$1: no new config backup" "$([ -z "$(find "$ROOT/etc/beam" -maxdepth 1 -name 'config.toml.bak-*' -print 2>/dev/null)" ] && echo 0 || echo 1)"
+  assert_no_backup_except_config "$1: no non-config backup"
+  check_nonconfig_unchanged "$1: non-config files unchanged"
+  assert_no_new "$1: no .new left"
+}
+
+# Common bundle for a rolled-back apply: the old config and mode return,
+# and exactly one rollout restart plus one rollback restart are logged.
+check_apply_rollback() { # description
+  check "$1: exit nonzero" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+  check "$1: did not time out" "$([ "$rc" != 124 ] && echo 0 || echo 1)"
+  check "$1: rollback reported" "$(grep -q 'rolling back' "$LOGS/err" && echo 0 || echo 1)"
+  check "$1: live config restored" "$(cmp -s "$CASE/live.before" "$ROOT/etc/beam/config.toml" && echo 0 || echo 1)"
+  check "$1: live mode restored" "$([ "$(stat -c %a -- "$ROOT/etc/beam/config.toml")" = "$LIVE_MODE_BEFORE" ] && echo 0 || echo 1)"
+  check "$1: exactly two restarts" "$([ "$(grep -c '^systemctl restart beam.service$' "$LOGS/systemctl")" = 2 ] && echo 0 || echo 1)"
+  assert_no_backup_except_config "$1: no non-config backup"
+  check_nonconfig_unchanged "$1: non-config files unchanged"
+  assert_no_new "$1: no .new left"
+}
+
+make_generated_config() { # path
+  sed -E -e "s/^id = .*/id = \"$GENID\"/" -e "s/^private_key = .*/private_key = \"$GENKEY\"/" \
+    -e 's/^short_ids = .*/short_ids = ["deadbeef"]/' \
+    "$REPO/config.example.toml" >"$1"
+  chmod 0600 "$1"
+}
+
+make_identity_config() { # path, id, key, short-id
+  sed -E -e "s/^id = .*/id = \"$2\"/" -e "s/^private_key = .*/private_key = \"$3\"/" \
+    -e "s/^short_ids = .*/short_ids = [\"$4\"]/" \
+    "$REPO/config.example.toml" >"$1"
+  chmod 0600 "$1"
+}
+
 run_at() { # script, args...
   local script="$1"
   shift
   : >"$LOGS/systemctl"
-  SYSTEMCTL_LOG="$LOGS/systemctl" STATE="$STATE" PATH="$STUBS:$PATH" \
-    BEAM_ARTIFACT="${BEAM_ARTIFACT:-}" BEAM_CONFIG="${BEAM_CONFIG:-}" \
-    BEAM_KEEP_CONFIG="${BEAM_KEEP_CONFIG:-}" BEAM_SHA256="${BEAM_SHA256:-}" \
-    BEAM_UNIT="${BEAM_UNIT:-}" BEAM_PURGE="${BEAM_PURGE:-}" \
-    bash "$script" "$@" >"$LOGS/out" 2>"$LOGS/err"
+  if [ -n "${RUN_TIMEOUT:-}" ]; then
+    SYSTEMCTL_LOG="$LOGS/systemctl" STATE="$STATE" PATH="$STUBS:$PATH" \
+      BEAM_ARTIFACT="${BEAM_ARTIFACT:-}" BEAM_CONFIG="${BEAM_CONFIG:-}" \
+      BEAM_KEEP_CONFIG="${BEAM_KEEP_CONFIG:-}" BEAM_SHA256="${BEAM_SHA256:-}" \
+      BEAM_UNIT="${BEAM_UNIT:-}" BEAM_PURGE="${BEAM_PURGE:-}" \
+      timeout "$RUN_TIMEOUT" bash "$script" "$@" >"$LOGS/out" 2>"$LOGS/err"
+  else
+    SYSTEMCTL_LOG="$LOGS/systemctl" STATE="$STATE" PATH="$STUBS:$PATH" \
+      BEAM_ARTIFACT="${BEAM_ARTIFACT:-}" BEAM_CONFIG="${BEAM_CONFIG:-}" \
+      BEAM_KEEP_CONFIG="${BEAM_KEEP_CONFIG:-}" BEAM_SHA256="${BEAM_SHA256:-}" \
+      BEAM_UNIT="${BEAM_UNIT:-}" BEAM_PURGE="${BEAM_PURGE:-}" \
+      bash "$script" "$@" >"$LOGS/out" 2>"$LOGS/err"
+  fi
 }
 
 run_script() { run_at "$CASE/beam-install.sh" "$@"; }
+
+# apply-config always runs under a timeout so a hanging source or a crash
+# loop fails the case instead of hanging the suite.
+run_apply() {
+  local old_timeout="${RUN_TIMEOUT:-}" apply_rc=0
+  RUN_TIMEOUT=10
+  run_at "$CASE/beam-install.sh" "$@"
+  apply_rc=$?
+  RUN_TIMEOUT="$old_timeout"
+  return "$apply_rc"
+}
 
 # ---- case 1: usage -----------------------------------------------------
 setup_case usage
@@ -1287,7 +1459,837 @@ check "scope: no ssh, firewall, sysctl, or ipv6 command" \
 check "scope: declares the excluded host state" \
   "$(grep -q 'never changes SSH, the firewall, sysctls, IPv6' "$SCOPE" && echo 0 || echo 1)"
 
+# ---- case 14: apply-config ----------------------------------------------
+SAMPLE_KEY="$(sed -n 's/^private_key = "\([^"]*\)"/\1/p' "$REPO/config.example.toml")"
+SAMPLE_ID="00000000-0000-0000-0000-000000000000"
+
+# U1: help documents the verb, its path argument, and the flag.
+setup_case apply_help
+run_script help
+rc=$?
+check "apply U1 help: exit 0" "$([ "$rc" = 0 ] && echo 0 || echo 1)"
+check "apply U1 help: usage names apply-config" "$(grep -q '^usage: beam-install.sh.*apply-config' "$LOGS/out" && echo 0 || echo 1)"
+check "apply U1 help: usage shows the path argument" "$(grep -q 'apply-config <config>' "$LOGS/out" && echo 0 || echo 1)"
+check "apply U1 help: options cover apply-config" "$(grep -q 'Options (install, update, and apply-config only)' "$LOGS/out" && echo 0 || echo 1)"
+
+# U2: no path is a usage error and changes nothing.
+setup_case apply_no_path
+seed_apply_host liveness
+capture_live
+run_apply apply-config
+rc=$?
+check_apply_rejected "apply U2 no path" "apply-config needs a config file path"
+check "apply U2 no path: usage printed" "$(grep -q '^usage: beam-install.sh' "$LOGS/out" && echo 0 || echo 1)"
+
+# U3: a bare third token is an unexpected argument.
+setup_case apply_junk_third
+seed_apply_host liveness
+capture_live
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"; cp -- "$SRC" "$CASE/source.before"
+run_apply apply-config "$SRC" junk
+rc=$?
+check_apply_rejected "apply U3 junk third token" "unexpected argument 'junk'"
+check "apply U3 junk third token: source unchanged" "$(cmp -s "$SRC" "$CASE/source.before" && echo 0 || echo 1)"
+
+# U4a: the flag in the path slot is a missing path, not a valid call.
+setup_case apply_flag_no_path
+seed_apply_host liveness
+capture_live
+run_apply apply-config --allow-sample-identity
+rc=$?
+check_apply_rejected "apply U4a flag without path" "apply-config needs a config file path"
+
+# U4b: an unknown flag after the path is named.
+setup_case apply_bogus_flag
+seed_apply_host liveness
+capture_live
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"
+run_apply apply-config "$SRC" --bogus
+rc=$?
+check_apply_rejected "apply U4b bogus flag" "unknown flag '--bogus'"
+
+# U4c: repeating the flag names the fourth argument.
+setup_case apply_dup_flag
+seed_apply_host liveness
+capture_live
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"
+run_apply apply-config "$SRC" --allow-sample-identity --allow-sample-identity
+rc=$?
+check_apply_rejected "apply U4c duplicate flag" "unexpected argument '--allow-sample-identity'"
+
+# U5: the existing verbs keep their parser contracts.
+setup_case apply_parser_regressions
+run_script help --allow-sample-identity
+rc=$?
+check "apply U5 help with flag: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+run_script uninstall --allow-sample-identity
+rc=$?
+check "apply U5 uninstall with flag: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+run_script install ""
+rc=$?
+check "apply U5 install empty flag: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "apply U5 install empty flag: named" "$(grep -q "unknown flag ''" "$LOGS/err" && echo 0 || echo 1)"
+run_script install --allow-sample-identity ""
+rc=$?
+check "apply U5 install flag empty third: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "apply U5 install flag empty third: named" "$(grep -q "unexpected argument ''" "$LOGS/err" && echo 0 || echo 1)"
+run_script install --allow-sample-identity x
+rc=$?
+check "apply U5 install flag third: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "apply U5 install flag third: named" "$(grep -q "unexpected argument 'x'" "$LOGS/err" && echo 0 || echo 1)"
+
+# U6: a non-root caller dies before any file or service effect.
+setup_case apply_nonroot
+seed_apply_host liveness
+capture_live
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"
+cp "$STUBS/id" "$CASE/id.stub.bak"
+cat >"$STUBS/id" <<'EOF'
+#!/bin/sh
+case "${1:-}" in -u) echo 1000 ;; esac
+exit 0
+EOF
+chmod 0755 "$STUBS/id"
+run_apply apply-config "$SRC"
+rc=$?
+cp "$CASE/id.stub.bak" "$STUBS/id"
+check_apply_rejected "apply U6 non-root" "must run as root"
+
+# P1: a missing source is named.
+setup_case apply_missing_source
+seed_apply_host liveness
+capture_live
+SRC="$CASE/does-not-exist.toml"
+run_apply apply-config "$SRC"
+rc=$?
+check_apply_rejected "apply P1 missing source" "config not found: .*does-not-exist"
+
+# P2: a directory is not a regular file.
+setup_case apply_dir_source
+seed_apply_host liveness
+capture_live
+mkdir -p "$CASE/srcdir"
+run_apply apply-config "$CASE/srcdir"
+rc=$?
+check_apply_rejected "apply P2 directory source" "config is not a regular file"
+
+# P3: an unreadable source is rejected (unreliable as euid 0; see plan).
+setup_case apply_unreadable
+seed_apply_host liveness
+capture_live
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"; chmod 0000 "$SRC"
+if [ "$(id -u)" = 0 ]; then
+  echo "HOST-BLOCKED: apply P3 unreadable source as euid 0 (not tested)"
+  echo "SKIP: apply P3 unreadable source as euid 0 (not tested)"
+  SKIP=$((SKIP + 1))
+else
+  run_apply apply-config "$SRC"
+  rc=$?
+  check_apply_rejected "apply P3 unreadable source" "config is not readable"
+fi
+chmod 0600 "$SRC"
+
+# P4: a symlink source is rejected even when its target is valid.
+setup_case apply_symlink_source
+seed_apply_host liveness
+capture_live
+make_generated_config "$CASE/target.toml"
+ln -s "$CASE/target.toml" "$CASE/link.toml"
+run_apply apply-config "$CASE/link.toml"
+rc=$?
+check_apply_rejected "apply P4 symlink source" "config is not a regular file"
+
+# P5: the live path itself is rejected.
+setup_case apply_live_path
+seed_apply_host liveness
+capture_live
+run_apply apply-config "$ROOT/etc/beam/config.toml"
+rc=$?
+check_apply_rejected "apply P5 live path" "is the live config"
+
+# P6: a symlink to the live config is rejected.
+setup_case apply_live_symlink_source
+seed_apply_host liveness
+capture_live
+ln -s "$ROOT/etc/beam/config.toml" "$CASE/live-link.toml"
+run_apply apply-config "$CASE/live-link.toml"
+rc=$?
+check_apply_rejected "apply P6 symlink to live" "config is not a regular file"
+
+# P7: a hard link to the live inode is rejected (path compare would pass).
+setup_case apply_hardlink
+seed_apply_host liveness
+capture_live
+ln "$ROOT/etc/beam/config.toml" "$CASE/hardlink.toml"
+run_apply apply-config "$CASE/hardlink.toml"
+rc=$?
+check_apply_rejected "apply P7 hard link to live" "is the live config"
+
+# P8: a FIFO is rejected before any copy, under timeout (no hang).
+setup_case apply_fifo
+seed_apply_host liveness
+capture_live
+mkfifo "$CASE/fifo.toml"
+run_apply apply-config "$CASE/fifo.toml"
+rc=$?
+check_apply_rejected "apply P8 fifo source" "config is not a regular file"
+check "apply P8 fifo source: did not time out" "$([ "$rc" != 124 ] && echo 0 || echo 1)"
+
+# P9: a world-readable source asks for chmod 600.
+setup_case apply_public_source
+seed_apply_host liveness
+capture_live
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"; chmod 0644 "$SRC"
+run_apply apply-config "$SRC"
+rc=$?
+check_apply_rejected "apply P9 world-readable source" "chmod 600"
+check "apply P9 world-readable source: source mode unchanged" "$([ "$(stat -c %a -- "$SRC")" = 644 ] && echo 0 || echo 1)"
+
+# P9b: a group-writable source is also rejected.
+setup_case apply_group_writable
+seed_apply_host liveness
+capture_live
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"; chmod 0660 "$SRC"
+run_apply apply-config "$SRC"
+rc=$?
+check_apply_rejected "apply P9b group-writable source" "chmod 600"
+
+# P10: a missing installed binary names the install path.
+setup_case apply_no_binary
+seed_apply_host liveness
+rm -f "$ROOT/usr/local/bin/beam"
+snapshot_nonconfig "$CASE/nonconfig.before"
+capture_live
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"
+run_apply apply-config "$SRC"
+rc=$?
+check_apply_rejected "apply P10 missing binary" "run install for a fresh host"
+check "apply P10 missing binary: names the binary path" "$(grep -Fq -- "$ROOT/usr/local/bin/beam" "$LOGS/err" && echo 0 || echo 1)"
+
+# P11: a non-executable installed binary is rejected and never chmodded.
+setup_case apply_binary_not_executable
+seed_apply_host liveness
+chmod 0644 "$ROOT/usr/local/bin/beam"
+snapshot_nonconfig "$CASE/nonconfig.before"
+capture_live
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"
+run_apply apply-config "$SRC"
+rc=$?
+check_apply_rejected "apply P11 binary not executable" "run install for a fresh host"
+check "apply P11 binary not executable: mode still 644" "$([ "$(stat -c %a -- "$ROOT/usr/local/bin/beam")" = 644 ] && echo 0 || echo 1)"
+
+# P12: without a live config, apply-config is not a first install.
+setup_case apply_no_live
+seed_apply_host liveness
+rm -f "$ROOT/etc/beam/config.toml"
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"
+run_apply apply-config "$SRC"
+rc=$?
+check "apply P12 no live config: exit nonzero" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "apply P12 no live config: run install first" "$(grep -q 'run install for a fresh host' "$LOGS/err" && echo 0 || echo 1)"
+check "apply P12 no live config: still absent" "$([ ! -e "$ROOT/etc/beam/config.toml" ] && echo 0 || echo 1)"
+check "apply P12 no live config: no restart" "$(! grep -q '^systemctl restart beam.service$' "$LOGS/systemctl" && echo 0 || echo 1)"
+check "apply P12 no live config: no backup" "$([ -z "$(find "$ROOT/etc/beam" -name 'config.toml.bak-*' -print 2>/dev/null)" ] && echo 0 || echo 1)"
+check_nonconfig_unchanged "apply P12 no live config: non-config files unchanged"
+assert_no_new "apply P12 no live config: no .new left"
+
+# P13: a symlinked live config is rejected (stricter than the kept path).
+setup_case apply_live_symlink
+seed_apply_host liveness
+mv "$ROOT/etc/beam/config.toml" "$CASE/real-config.toml"
+ln -s "$CASE/real-config.toml" "$ROOT/etc/beam/config.toml"
+capture_live
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"
+run_apply apply-config "$SRC"
+rc=$?
+check_apply_rejected "apply P13 symlinked live config" "run install for a fresh host"
+check "apply P13 symlinked live config: still a symlink" "$([ -L "$ROOT/etc/beam/config.toml" ] && echo 0 || echo 1)"
+
+# P14: a missing beam account fails before the beam-user check.
+setup_case apply_no_account
+seed_apply_host liveness
+capture_live
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"
+cp "$STUBS/id" "$CASE/id.stub.bak"
+cat >"$STUBS/id" <<'EOF'
+#!/bin/sh
+case "${1:-}" in
+  -u) echo 0 ;;
+  beam) exit 1 ;;
+esac
+exit 0
+EOF
+chmod 0755 "$STUBS/id"
+run_apply apply-config "$SRC"
+rc=$?
+cp "$CASE/id.stub.bak" "$STUBS/id"
+check_apply_rejected "apply P14 missing beam account" "beam service account"
+
+# P15: a symlinked backup destination is refused before it is followed.
+# The one-second stamp is pinned through a temporary date stub.
+setup_case apply_symlink_backup_dest
+seed_apply_host
+capture_live
+printf 'VICTIM\n' >"$CASE/victim"
+chmod 0600 "$CASE/victim"
+ln -s "$CASE/victim" "$ROOT/etc/beam/config.toml.bak-20990101T000000Z"
+real_date="$(command -v date)"
+printf '#!/bin/sh\nif [ -n "${STATE:-}" ] && [ -f "$STATE/fixed-stamp" ]; then cat "$STATE/fixed-stamp"; exit 0; fi\nexec %s "$@"\n' "$real_date" >"$STUBS/date"
+chmod 0755 "$STUBS/date"
+printf '%s\n' "20990101T000000Z" >"$STATE/fixed-stamp"
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"
+run_apply apply-config "$SRC"
+rc=$?
+rm -f "$STUBS/date"
+check "apply P15 symlink backup destination: exit nonzero" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "apply P15 symlink backup destination: named" "$(grep -q 'refusing symlink backup destination' "$LOGS/err" && echo 0 || echo 1)"
+check "apply P15 symlink backup destination: rollback reported" "$(grep -q 'rolling back' "$LOGS/err" && echo 0 || echo 1)"
+check "apply P15 symlink backup destination: live config unchanged" "$(cmp -s "$CASE/live.before" "$ROOT/etc/beam/config.toml" && echo 0 || echo 1)"
+check "apply P15 symlink backup destination: live mode unchanged" "$([ "$(stat -c %a -- "$ROOT/etc/beam/config.toml")" = "$LIVE_MODE_BEFORE" ] && echo 0 || echo 1)"
+check "apply P15 symlink backup destination: victim unchanged" "$([ "$(cat "$CASE/victim")" = "VICTIM" ] && [ "$(stat -c %a -- "$CASE/victim")" = 600 ] && echo 0 || echo 1)"
+check "apply P15 symlink backup destination: destination still a symlink" "$([ -L "$ROOT/etc/beam/config.toml.bak-20990101T000000Z" ] && echo 0 || echo 1)"
+check "apply P15 symlink backup destination: no restart" "$(! grep -q '^systemctl restart beam.service$' "$LOGS/systemctl" && echo 0 || echo 1)"
+check_nonconfig_unchanged "apply P15 symlink backup destination: non-config files unchanged"
+assert_no_new "apply P15 symlink backup destination: no .new left"
+
+# P16: a symlinked installed binary is rejected like a missing one.
+setup_case apply_binary_symlink
+seed_apply_host liveness
+cp -- "$ROOT/usr/local/bin/beam" "$CASE/real-beam"
+chmod 0755 "$CASE/real-beam"
+rm -f "$ROOT/usr/local/bin/beam"
+ln -s "$CASE/real-beam" "$ROOT/usr/local/bin/beam"
+snapshot_nonconfig "$CASE/nonconfig.before"
+capture_live
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"
+run_apply apply-config "$SRC"
+rc=$?
+check_apply_rejected "apply P16 symlinked binary" "run install for a fresh host"
+check "apply P16 symlinked binary: still a symlink" "$([ -L "$ROOT/usr/local/bin/beam" ] && echo 0 || echo 1)"
+
+# P17: a device source is not a regular file and is rejected pre-copy.
+setup_case apply_device_source
+seed_apply_host liveness
+capture_live
+run_apply apply-config /dev/null
+rc=$?
+check_apply_rejected "apply P17 device source" "config is not a regular file"
+check "apply P17 device source: did not time out" "$([ "$rc" != 124 ] && echo 0 || echo 1)"
+
+# P18: a source over the 1 MiB staging cap is rejected before the copy.
+setup_case apply_oversize_source
+seed_apply_host liveness
+capture_live
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"
+head -c 1050000 /dev/zero | tr '\0' 'x' >>"$SRC"
+run_apply apply-config "$SRC"
+rc=$?
+check_apply_rejected "apply P18 oversize source" "1 MiB limit"
+check "apply P18 oversize source: source mode unchanged" "$([ "$(stat -c %a -- "$SRC")" = 600 ] && echo 0 || echo 1)"
+
+# V1: a failing root --check rejects before backup or restart, and the
+# validated path is the staged .new copy, never the live path.
+setup_case apply_check_fails
+seed_apply_host liveness 1
+capture_live
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"
+run_apply apply-config "$SRC"
+rc=$?
+check_apply_rejected "apply V1 check fails" "failed --check"
+check "apply V1 check fails: staged .new was validated" "$(grep -q 'config.toml.new' "$LOGS/beam-check" && echo 0 || echo 1)"
+check "apply V1 check fails: live path never validated" "$(! grep -Eq -- "-c $ROOT/etc/beam/config\\.toml\$" "$LOGS/beam-check" && echo 0 || echo 1)"
+
+# V2: the full sample config is rejected without leaking its values.
+setup_case apply_sample_full
+seed_apply_host liveness
+capture_live
+cp "$REPO/config.example.toml" "$CASE/sample.toml"; chmod 0600 "$CASE/sample.toml"
+run_apply apply-config "$CASE/sample.toml"
+rc=$?
+check_apply_rejected "apply V2 sample config" "--allow-sample-identity"
+check "apply V2 sample config: no sample key in errors" "$(! grep -Fq -- "$SAMPLE_KEY" "$LOGS/err" && echo 0 || echo 1)"
+check "apply V2 sample config: no sample id in errors" "$(! grep -Fq -- "$SAMPLE_ID" "$LOGS/err" && echo 0 || echo 1)"
+
+# V3: the sample user.id alone is rejected.
+setup_case apply_sample_id
+seed_apply_host liveness
+capture_live
+SRC="$CASE/staged.toml"; make_identity_config "$SRC" "$SAMPLE_ID" "$GENKEY" "deadbeef"
+run_apply apply-config "$SRC"
+rc=$?
+check_apply_rejected "apply V3 sample user.id only" "--allow-sample-identity"
+
+# V4: the sample private_key alone is rejected.
+setup_case apply_sample_key
+seed_apply_host liveness
+capture_live
+SRC="$CASE/staged.toml"; make_identity_config "$SRC" "$GENID" "$SAMPLE_KEY" "deadbeef"
+run_apply apply-config "$SRC"
+rc=$?
+check_apply_rejected "apply V4 sample private_key only" "--allow-sample-identity"
+
+# V5: a clamp-variant spelling of the sample key is rejected.
+setup_case apply_sample_clamp
+seed_apply_host liveness
+capture_live
+SRC="$CASE/staged.toml"
+make_identity_config "$SRC" "$GENID" "XVpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWho" "deadbeef"
+run_apply apply-config "$SRC"
+rc=$?
+check_apply_rejected "apply V5 sample clamp variant" "--allow-sample-identity"
+
+# V6: the installed binary's parsed sample warning gates even clean text
+# (proves BIN is the installed binary).
+setup_case apply_sample_binary_gate
+seed_apply_host liveness 0 sample_gate
+capture_live
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"
+run_apply apply-config "$SRC"
+rc=$?
+check_apply_rejected "apply V6 binary sample gate" "--allow-sample-identity"
+check "apply V6 binary sample gate: binary check ran" "$([ -s "$LOGS/beam-check" ] && echo 0 || echo 1)"
+
+# V7: the sample config applies only with the override flag.
+setup_case apply_sample_allowed
+seed_apply_host liveness
+capture_live
+SRC="$CASE/sample.toml"; cp "$REPO/config.example.toml" "$SRC"; chmod 0600 "$SRC"
+run_apply apply-config "$SRC" --allow-sample-identity
+rc=$?
+check "apply V7 sample allowed: exit 0" "$([ "$rc" = 0 ] && echo 0 || echo 1)"
+check "apply V7 sample allowed: warns it installs anyway" "$(grep -q 'installing it anyway because --allow-sample-identity' "$LOGS/err" && echo 0 || echo 1)"
+check "apply V7 sample allowed: live is the sample bytes" "$(cmp -s "$SRC" "$ROOT/etc/beam/config.toml" && echo 0 || echo 1)"
+check "apply V7 sample allowed: live mode 640" "$([ "$(stat -c %a -- "$ROOT/etc/beam/config.toml")" = 640 ] && echo 0 || echo 1)"
+check "apply V7 sample allowed: one backup made" "$([ "$(ls "$ROOT/etc/beam"/config.toml.bak-* 2>/dev/null | wc -l)" = 1 ] && echo 0 || echo 1)"
+check "apply V7 sample allowed: exactly one restart" "$([ "$(grep -c '^systemctl restart beam.service$' "$LOGS/systemctl")" = 1 ] && echo 0 || echo 1)"
+check_nonconfig_unchanged "apply V7 sample allowed: non-config files unchanged"
+assert_no_new "apply V7 sample allowed: no .new left"
+
+# V8: the beam-user --check gates before any mutation.
+setup_case apply_beam_user_check_fails
+seed_apply_host liveness
+: >"$STATE/fail-runuser-check"
+capture_live
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"
+run_apply apply-config "$SRC"
+rc=$?
+check_apply_rejected "apply V8 beam-user check fails" "beam user cannot validate"
+check "apply V8 beam-user check fails: root check ran first" "$(grep -q 'config.toml.new' "$LOGS/beam-check" && echo 0 || echo 1)"
+
+# V9: swapping the source during --check cannot change the applied bytes,
+# because every check reads the private staged copy.
+setup_case apply_swap_race
+SWAP_SOURCE="$CASE/staged.toml"
+seed_apply_host liveness 0 swap
+SWAP_SOURCE=""
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"; cp -- "$SRC" "$CASE/staged.expected"
+capture_live
+run_apply apply-config "$SRC"
+rc=$?
+check "apply V9 swap race: exit 0" "$([ "$rc" = 0 ] && echo 0 || echo 1)"
+check "apply V9 swap race: live is the pre-swap bytes" "$(cmp -s "$CASE/staged.expected" "$ROOT/etc/beam/config.toml" && echo 0 || echo 1)"
+check "apply V9 swap race: source really was mutated" "$(grep -q '^SWAPPED$' "$SRC" && echo 0 || echo 1)"
+check "apply V9 swap race: live has no swapped bytes" "$(! grep -q '^SWAPPED$' "$ROOT/etc/beam/config.toml" && echo 0 || echo 1)"
+check "apply V9 swap race: live mode 640" "$([ "$(stat -c %a -- "$ROOT/etc/beam/config.toml")" = 640 ] && echo 0 || echo 1)"
+check_nonconfig_unchanged "apply V9 swap race: non-config files unchanged"
+assert_no_new "apply V9 swap race: no .new left"
+
+# H1: happy path on an active service with an active timer; five backups
+# are kept and only the config backup family is pruned.
+setup_case apply_happy
+seed_apply_host liveness
+for s in 20200101T000000Z 20200102T000000Z 20200103T000000Z 20200104T000000Z 20200105T000000Z; do
+  printf 'OLD-BACKUP-%s\n' "$s" >"$ROOT/etc/beam/config.toml.bak-$s"
+  chmod 0640 "$ROOT/etc/beam/config.toml.bak-$s"
+done
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"; cp -- "$SRC" "$CASE/source.before"
+capture_live
+run_apply apply-config "$SRC"
+rc=$?
+check "apply H1 happy: exit 0" "$([ "$rc" = 0 ] && echo 0 || echo 1)"
+check "apply H1 happy: live is the staged bytes" "$(cmp -s "$SRC" "$ROOT/etc/beam/config.toml" && echo 0 || echo 1)"
+check "apply H1 happy: live mode 640" "$([ "$(stat -c %a -- "$ROOT/etc/beam/config.toml")" = 640 ] && echo 0 || echo 1)"
+check "apply H1 happy: five backups kept" "$([ "$(ls "$ROOT/etc/beam"/config.toml.bak-* 2>/dev/null | wc -l)" = 5 ] && echo 0 || echo 1)"
+check "apply H1 happy: oldest backup pruned" "$([ ! -e "$ROOT/etc/beam/config.toml.bak-20200101T000000Z" ] && echo 0 || echo 1)"
+BAK_WITH_OLD=""
+for f in "$ROOT/etc/beam"/config.toml.bak-*; do
+  grep -q '^LIVE-CONFIG$' "$f" 2>/dev/null && BAK_WITH_OLD="$f"
+done
+check "apply H1 happy: backup holds the old live bytes" "$([ -n "$BAK_WITH_OLD" ] && echo 0 || echo 1)"
+check "apply H1 happy: backup preserves the old mode" "$([ -n "$BAK_WITH_OLD" ] && [ "$(stat -c %a -- "$BAK_WITH_OLD")" = 640 ] && echo 0 || echo 1)"
+check "apply H1 happy: timer stop before restart before timer start" "$(awk '/^systemctl stop beam-liveness.timer$/{if(!s)s=NR} /^systemctl restart beam.service$/{if(!r)r=NR} /^systemctl start beam-liveness.timer$/{t=NR} END{exit !(s && r && t && s < r && r < t)}' "$LOGS/systemctl" && echo 0 || echo 1)"
+check "apply H1 happy: reset-failed before restart" "$(awk '/^systemctl reset-failed beam.service$/{r=NR} /^systemctl restart beam.service$/{s=NR} END{exit !(r && s && r < s)}' "$LOGS/systemctl" && echo 0 || echo 1)"
+check "apply H1 happy: exactly one restart" "$([ "$(grep -c '^systemctl restart beam.service$' "$LOGS/systemctl")" = 1 ] && echo 0 || echo 1)"
+check "apply H1 happy: no daemon-reload" "$(! grep -q '^systemctl daemon-reload$' "$LOGS/systemctl" && echo 0 || echo 1)"
+check "apply H1 happy: service enablement untouched" "$(! grep -Eq '^systemctl (enable|disable)( --now)? beam\\.service$' "$LOGS/systemctl" && echo 0 || echo 1)"
+check "apply H1 happy: root and beam-user checks ran on .new" "$([ "$(grep -c 'config.toml.new' "$LOGS/beam-check")" -ge 2 ] && echo 0 || echo 1)"
+check "apply H1 happy: service active at end" "$([ -e "$STATE/active.beam.service" ] && echo 0 || echo 1)"
+check "apply H1 happy: timer active and enabled at end" "$([ -e "$STATE/active.beam-liveness.timer" ] && [ -e "$STATE/enabled.beam-liveness.timer" ] && echo 0 || echo 1)"
+check "apply H1 happy: source bytes unchanged" "$(cmp -s "$SRC" "$CASE/source.before" && echo 0 || echo 1)"
+check "apply H1 happy: source mode unchanged" "$([ "$(stat -c %a -- "$SRC")" = 600 ] && echo 0 || echo 1)"
+check_nonconfig_unchanged "apply H1 happy: non-config files unchanged"
+assert_no_new "apply H1 happy: no .new left"
+assert_no_backup_except_config "apply H1 happy: only config backups exist"
+
+# H2: an inactive, disabled timer stays inactive and disabled.
+setup_case apply_timer_inactive
+seed_apply_host liveness
+rm -f "$STATE/active.beam-liveness.timer" "$STATE/enabled.beam-liveness.timer"
+snapshot_nonconfig "$CASE/nonconfig.before"
+capture_live
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"
+run_apply apply-config "$SRC"
+rc=$?
+check "apply H2 timer inactive: exit 0" "$([ "$rc" = 0 ] && echo 0 || echo 1)"
+check "apply H2 timer inactive: exactly one restart" "$([ "$(grep -c '^systemctl restart beam.service$' "$LOGS/systemctl")" = 1 ] && echo 0 || echo 1)"
+check "apply H2 timer inactive: timer never touched" "$(! grep -Eq '^systemctl (stop|start|enable|disable) beam-liveness\\.timer$' "$LOGS/systemctl" && echo 0 || echo 1)"
+check "apply H2 timer inactive: timer still inactive and disabled" "$([ ! -e "$STATE/active.beam-liveness.timer" ] && [ ! -e "$STATE/enabled.beam-liveness.timer" ] && echo 0 || echo 1)"
+check "apply H2 timer inactive: live replaced" "$(cmp -s "$SRC" "$ROOT/etc/beam/config.toml" && echo 0 || echo 1)"
+check_nonconfig_unchanged "apply H2 timer inactive: non-config files unchanged"
+assert_no_new "apply H2 timer inactive: no .new left"
+
+# H2b: an enabled-but-inactive timer stays enabled and inactive. Apply keys
+# only on the timer being active, never on it being enabled.
+setup_case apply_timer_enabled_inactive
+seed_apply_host liveness
+rm -f "$STATE/active.beam-liveness.timer"
+capture_live
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"
+run_apply apply-config "$SRC"
+rc=$?
+check "apply H2b timer enabled-inactive: exit 0" "$([ "$rc" = 0 ] && echo 0 || echo 1)"
+check "apply H2b timer enabled-inactive: exactly one restart" "$([ "$(grep -c '^systemctl restart beam.service$' "$LOGS/systemctl")" = 1 ] && echo 0 || echo 1)"
+check "apply H2b timer enabled-inactive: timer never touched" "$(! grep -Eq '^systemctl (stop|start|enable|disable) beam-liveness\.timer$' "$LOGS/systemctl" && echo 0 || echo 1)"
+check "apply H2b timer enabled-inactive: timer still enabled and inactive" "$([ -e "$STATE/enabled.beam-liveness.timer" ] && [ ! -e "$STATE/active.beam-liveness.timer" ] && echo 0 || echo 1)"
+check "apply H2b timer enabled-inactive: live replaced" "$(cmp -s "$SRC" "$ROOT/etc/beam/config.toml" && echo 0 || echo 1)"
+check_nonconfig_unchanged "apply H2b timer enabled-inactive: non-config files unchanged"
+assert_no_new "apply H2b timer enabled-inactive: no .new left"
+
+# H3: no liveness files installed at all; apply still works.
+setup_case apply_no_liveness
+seed_apply_host
+capture_live
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"
+run_apply apply-config "$SRC"
+rc=$?
+check "apply H3 no liveness: exit 0" "$([ "$rc" = 0 ] && echo 0 || echo 1)"
+check "apply H3 no liveness: live replaced" "$(cmp -s "$SRC" "$ROOT/etc/beam/config.toml" && echo 0 || echo 1)"
+check "apply H3 no liveness: timer not touched" "$(! grep -Eq '^systemctl (enable|disable|start|stop) .*beam-liveness' "$LOGS/systemctl" && echo 0 || echo 1)"
+check "apply H3 no liveness: backup made" "$([ "$(ls "$ROOT/etc/beam"/config.toml.bak-* 2>/dev/null | wc -l)" = 1 ] && echo 0 || echo 1)"
+check_nonconfig_unchanged "apply H3 no liveness: non-config files unchanged"
+assert_no_new "apply H3 no liveness: no .new left"
+
+# H4: a public live config is promoted at 0640; its backup keeps 0644.
+setup_case apply_public_live
+seed_apply_host liveness
+chmod 0644 "$ROOT/etc/beam/config.toml"
+capture_live
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"
+run_apply apply-config "$SRC"
+rc=$?
+check "apply H4 public live: exit 0" "$([ "$rc" = 0 ] && echo 0 || echo 1)"
+check "apply H4 public live: promoted mode 640" "$([ "$(stat -c %a -- "$ROOT/etc/beam/config.toml")" = 640 ] && echo 0 || echo 1)"
+BAK_WITH_OLD=""
+for f in "$ROOT/etc/beam"/config.toml.bak-*; do
+  grep -q '^LIVE-CONFIG$' "$f" 2>/dev/null && BAK_WITH_OLD="$f"
+done
+check "apply H4 public live: backup keeps mode 644" "$([ -n "$BAK_WITH_OLD" ] && [ "$(stat -c %a -- "$BAK_WITH_OLD")" = 644 ] && echo 0 || echo 1)"
+check_nonconfig_unchanged "apply H4 public live: non-config files unchanged"
+assert_no_new "apply H4 public live: no .new left"
+
+# H5: a .bak-<stamp> file is a permitted source (manual rollback path).
+setup_case apply_backup_source
+seed_apply_host
+capture_live
+SRC="$CASE/next.toml"; make_generated_config "$SRC"; cp -- "$SRC" "$CASE/next.expected"
+run_apply apply-config "$SRC"
+rc=$?
+check "apply H5 backup source setup: exit 0" "$([ "$rc" = 0 ] && echo 0 || echo 1)"
+check "apply H5 backup source setup: live is new config" "$(cmp -s "$CASE/next.expected" "$ROOT/etc/beam/config.toml" && echo 0 || echo 1)"
+BAK_FILE="$(ls "$ROOT/etc/beam"/config.toml.bak-* | head -n 1)"
+# Backup stamps have one-second resolution; keep the two applies apart.
+sleep 1.1
+run_apply apply-config "$BAK_FILE"
+rc=$?
+check "apply H5 backup source: exit 0" "$([ "$rc" = 0 ] && echo 0 || echo 1)"
+check "apply H5 backup source: old bytes live again" "$(cmp -s "$CASE/live.before" "$ROOT/etc/beam/config.toml" && echo 0 || echo 1)"
+check "apply H5 backup source: two backups kept" "$([ "$(ls "$ROOT/etc/beam"/config.toml.bak-* 2>/dev/null | wc -l)" = 2 ] && echo 0 || echo 1)"
+check "apply H5 backup source: source backup unchanged" "$(cmp -s "$CASE/live.before" "$BAK_FILE" && echo 0 || echo 1)"
+check_nonconfig_unchanged "apply H5 backup source: non-config files unchanged"
+assert_no_new "apply H5 backup source: no .new left"
+
+# H6: a stopped service stays stopped, with the manual start named.
+setup_case apply_inactive
+seed_apply_host liveness
+rm -f "$STATE/active.beam.service"
+capture_live
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"
+run_apply apply-config "$SRC"
+rc=$?
+check "apply H6 inactive: exit 0" "$([ "$rc" = 0 ] && echo 0 || echo 1)"
+check "apply H6 inactive: live replaced" "$(cmp -s "$SRC" "$ROOT/etc/beam/config.toml" && echo 0 || echo 1)"
+check "apply H6 inactive: no restart" "$(! grep -q '^systemctl restart beam.service$' "$LOGS/systemctl" && echo 0 || echo 1)"
+check "apply H6 inactive: warning names prior state" "$(grep -q 'was inactive before apply-config' "$LOGS/err" && echo 0 || echo 1)"
+check "apply H6 inactive: warning names manual start" "$(grep -q 'systemctl start beam.service' "$LOGS/err" && echo 0 || echo 1)"
+check "apply H6 inactive: service still inactive" "$([ ! -e "$STATE/active.beam.service" ] && echo 0 || echo 1)"
+check "apply H6 inactive: timer restored active" "$([ -e "$STATE/active.beam-liveness.timer" ] && [ -e "$STATE/enabled.beam-liveness.timer" ] && echo 0 || echo 1)"
+check_nonconfig_unchanged "apply H6 inactive: non-config files unchanged"
+assert_no_new "apply H6 inactive: no .new left"
+
+# H7: a failed service keeps its failed state; apply does not start it.
+setup_case apply_failed
+seed_apply_host liveness
+rm -f "$STATE/active.beam.service"
+: >"$STATE/failed.beam.service"
+capture_live
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"
+run_apply apply-config "$SRC"
+rc=$?
+check "apply H7 failed: exit 0" "$([ "$rc" = 0 ] && echo 0 || echo 1)"
+check "apply H7 failed: live replaced" "$(cmp -s "$SRC" "$ROOT/etc/beam/config.toml" && echo 0 || echo 1)"
+check "apply H7 failed: no restart" "$(! grep -q '^systemctl restart beam.service$' "$LOGS/systemctl" && echo 0 || echo 1)"
+check "apply H7 failed: warning names prior state" "$(grep -q 'was failed before apply-config' "$LOGS/err" && echo 0 || echo 1)"
+check "apply H7 failed: still not active" "$([ ! -e "$STATE/active.beam.service" ] && [ -e "$STATE/failed.beam.service" ] && echo 0 || echo 1)"
+check_nonconfig_unchanged "apply H7 failed: non-config files unchanged"
+assert_no_new "apply H7 failed: no .new left"
+
+# H8: BEAM_CONFIG is ignored with a warning; the path argument is the source.
+setup_case apply_beam_config_ignored
+seed_apply_host liveness
+capture_live
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"
+printf 'ENV-CONFIG\n' >"$CASE/env.toml"; chmod 0600 "$CASE/env.toml"
+BEAM_CONFIG="$CASE/env.toml" run_apply apply-config "$SRC"
+rc=$?
+check "apply H8 BEAM_CONFIG ignored: exit 0" "$([ "$rc" = 0 ] && echo 0 || echo 1)"
+check "apply H8 BEAM_CONFIG ignored: warning printed" "$(grep -q 'ignoring BEAM_CONFIG because apply-config takes a path argument' "$LOGS/err" && echo 0 || echo 1)"
+check "apply H8 BEAM_CONFIG ignored: path argument applied" "$(cmp -s "$SRC" "$ROOT/etc/beam/config.toml" && echo 0 || echo 1)"
+check "apply H8 BEAM_CONFIG ignored: exactly one restart" "$([ "$(grep -c '^systemctl restart beam.service$' "$LOGS/systemctl")" = 1 ] && echo 0 || echo 1)"
+check_nonconfig_unchanged "apply H8 BEAM_CONFIG ignored: non-config files unchanged"
+assert_no_new "apply H8 BEAM_CONFIG ignored: no .new left"
+
+# R1: a failing rollout restart rolls back; the rollback restart succeeds.
+setup_case apply_restart_fails_once
+seed_apply_host liveness
+: >"$STATE/fail-restart-once"
+capture_live
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"
+run_apply apply-config "$SRC"
+rc=$?
+check_apply_rollback "apply R1 restart fails once"
+check "apply R1 restart fails once: timer stop, restart, restart, timer start" "$(awk '/^systemctl stop beam-liveness.timer$/{if(!s)s=NR} /^systemctl restart beam.service$/{c++; if(c==1)r1=NR; if(c==2)r2=NR} /^systemctl start beam-liveness.timer$/{t=NR} END{exit !(s && r1 && r2 && t && s < r1 && r1 < r2 && r2 < t)}' "$LOGS/systemctl" && echo 0 || echo 1)"
+check "apply R1 restart fails once: timer active at end" "$([ -e "$STATE/active.beam-liveness.timer" ] && [ -e "$STATE/enabled.beam-liveness.timer" ] && echo 0 || echo 1)"
+check "apply R1 restart fails once: service active at end" "$([ -e "$STATE/active.beam.service" ] && echo 0 || echo 1)"
+
+# R2: a crash right after the rollout restart rolls back and recovers.
+setup_case apply_crash_after_restart
+seed_apply_host
+: >"$STATE/fail-active-after-restart"
+capture_live
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"
+run_apply apply-config "$SRC"
+rc=$?
+check_apply_rollback "apply R2 crash after restart"
+check "apply R2 crash after restart: diagnostic printed" "$(grep -q 'did not stay active with NRestarts=0' "$LOGS/err" && echo 0 || echo 1)"
+
+# R3: NRestarts above zero fails readiness on both rollout and rollback;
+# the old bytes still come back and the loop stays bounded at two restarts.
+setup_case apply_restarts_loop
+seed_apply_host liveness
+printf '1\n' >"$STATE/nrestarts"
+capture_live
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"
+run_apply apply-config "$SRC"
+rc=$?
+check_apply_rollback "apply R3 restarts above zero"
+check "apply R3 restarts above zero: rollback not ready reported" "$(grep -q 'restored beam did not become ready' "$LOGS/err" && echo 0 || echo 1)"
+check "apply R3 restarts above zero: rollback incomplete reported" "$(grep -q 'rollback incomplete' "$LOGS/err" && echo 0 || echo 1)"
+check "apply R3 restarts above zero: timer restored active and enabled" "$([ -e "$STATE/active.beam-liveness.timer" ] && [ -e "$STATE/enabled.beam-liveness.timer" ] && echo 0 || echo 1)"
+
+# R4: a persistent crash fails within the timeout after exactly two
+# restart attempts; the old bytes still come back.
+setup_case apply_persistent_crash
+seed_apply_host liveness
+: >"$STATE/fail-active-always"
+capture_live
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"
+run_apply apply-config "$SRC"
+rc=$?
+check_apply_rollback "apply R4 persistent crash"
+check "apply R4 persistent crash: rollback incomplete reported" "$(grep -q 'rollback incomplete' "$LOGS/err" && echo 0 || echo 1)"
+
+# R4b: a restart command that always fails is bounded the same way.
+setup_case apply_restart_always_fails
+seed_apply_host liveness
+: >"$STATE/fail-restart-always"
+capture_live
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"
+run_apply apply-config "$SRC"
+rc=$?
+check_apply_rollback "apply R4b restart always fails"
+
+# R5: rollback on a liveness host restores the timer state and bytes.
+setup_case apply_rollback_liveness
+seed_apply_host liveness
+: >"$STATE/fail-active-after-restart"
+capture_live
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"
+run_apply apply-config "$SRC"
+rc=$?
+check_apply_rollback "apply R5 rollback liveness"
+check "apply R5 rollback liveness: timer enabled and active" "$([ -e "$STATE/enabled.beam-liveness.timer" ] && [ -e "$STATE/active.beam-liveness.timer" ] && echo 0 || echo 1)"
+check "apply R5 rollback liveness: liveness bytes restored" "$([ "$(cat "$ROOT/usr/local/lib/beam/liveness-check.py")" = "OLD-PROBE" ] && [ "$(cat "$ROOT/etc/systemd/system/beam-liveness.timer")" = "OLD-LIVENESS-TIMER" ] && echo 0 || echo 1)"
+
+# R6: with the service stopped, a timer-start failure rolls the config
+# back and preserves the stopped state (no service restart at all).
+setup_case apply_inactive_rollback
+seed_apply_host liveness
+rm -f "$STATE/active.beam.service"
+: >"$STATE/fail-timer-start"
+capture_live
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"
+run_apply apply-config "$SRC"
+rc=$?
+check "apply R6 inactive rollback: exit nonzero" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "apply R6 inactive rollback: did not time out" "$([ "$rc" != 124 ] && echo 0 || echo 1)"
+check "apply R6 inactive rollback: names the timer" "$(grep -q 'beam-liveness.timer did not restart after apply-config' "$LOGS/err" && echo 0 || echo 1)"
+check "apply R6 inactive rollback: rollback reported" "$(grep -q 'rolling back' "$LOGS/err" && echo 0 || echo 1)"
+check "apply R6 inactive rollback: live config restored" "$(cmp -s "$CASE/live.before" "$ROOT/etc/beam/config.toml" && echo 0 || echo 1)"
+check "apply R6 inactive rollback: live mode restored" "$([ "$(stat -c %a -- "$ROOT/etc/beam/config.toml")" = "$LIVE_MODE_BEFORE" ] && echo 0 || echo 1)"
+check "apply R6 inactive rollback: no service restart" "$(! grep -q '^systemctl restart beam.service$' "$LOGS/systemctl" && echo 0 || echo 1)"
+check "apply R6 inactive rollback: service still inactive" "$([ ! -e "$STATE/active.beam.service" ] && echo 0 || echo 1)"
+check "apply R6 inactive rollback: timer restored active" "$([ -e "$STATE/active.beam-liveness.timer" ] && [ -e "$STATE/enabled.beam-liveness.timer" ] && echo 0 || echo 1)"
+check_nonconfig_unchanged "apply R6 inactive rollback: non-config files unchanged"
+assert_no_new "apply R6 inactive rollback: no .new left"
+
+# R7: an unwritable config directory fails before any restart and leaves
+# the live config unchanged (unwritable injection is unreliable as euid 0).
+setup_case apply_unwritable_dir
+seed_apply_host liveness
+capture_live
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"
+chmod 0500 "$ROOT/etc/beam"
+if [ "$(id -u)" = 0 ]; then
+  chmod 0755 "$ROOT/etc/beam"
+  echo "HOST-BLOCKED: apply R7 unwritable config dir as euid 0 (not tested)"
+  echo "SKIP: apply R7 unwritable config dir as euid 0 (not tested)"
+  SKIP=$((SKIP + 1))
+else
+  run_apply apply-config "$SRC"
+  rc=$?
+  chmod 0755 "$ROOT/etc/beam"
+  check "apply R7 unwritable dir: exit nonzero" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+  check "apply R7 unwritable dir: live config unchanged" "$(cmp -s "$CASE/live.before" "$ROOT/etc/beam/config.toml" && echo 0 || echo 1)"
+  check "apply R7 unwritable dir: live mode unchanged" "$([ "$(stat -c %a -- "$ROOT/etc/beam/config.toml")" = "$LIVE_MODE_BEFORE" ] && echo 0 || echo 1)"
+  check "apply R7 unwritable dir: no restart" "$(! grep -q '^systemctl restart beam.service$' "$LOGS/systemctl" && echo 0 || echo 1)"
+  check "apply R7 unwritable dir: timer not stopped" "$(! grep -q '^systemctl stop beam-liveness.timer$' "$LOGS/systemctl" && echo 0 || echo 1)"
+  check "apply R7 unwritable dir: preflight message" "$(grep -q 'live files and the running service are unchanged' "$LOGS/err" && echo 0 || echo 1)"
+  assert_no_backup_except_config "apply R7 unwritable dir: no non-config backup"
+  check_nonconfig_unchanged "apply R7 unwritable dir: non-config files unchanged"
+  assert_no_new "apply R7 unwritable dir: no .new left"
+fi
+
+# R8: backup cp failure triggers ERR rollback (cleans .new, restores timer,
+# leaves live config and service untouched).
+setup_case apply_backup_cp_fail
+seed_apply_host liveness
+capture_live
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"
+REAL_CP="$(command -v cp)"
+cat >"$STUBS/cp" <<EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do
+  case "\$arg" in
+    *.bak-*) echo "cp: simulated disk full" >&2; exit 1 ;;
+  esac
+done
+exec "$REAL_CP" "\$@"
+EOF
+chmod 0755 "$STUBS/cp"
+run_apply apply-config "$SRC"
+rc=$?
+rm -f "$STUBS/cp"
+check "apply R8 backup cp fail: exit nonzero" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "apply R8 backup cp fail: rollback ran" "$(grep -q 'rolling back' "$LOGS/err" && echo 0 || echo 1)"
+check "apply R8 backup cp fail: live config unchanged" "$(cmp -s "$CASE/live.before" "$ROOT/etc/beam/config.toml" && echo 0 || echo 1)"
+check "apply R8 backup cp fail: timer restored active" "$([ -e "$STATE/active.beam-liveness.timer" ] && echo 0 || echo 1)"
+check "apply R8 backup cp fail: timer still enabled" "$([ -e "$STATE/enabled.beam-liveness.timer" ] && echo 0 || echo 1)"
+check "apply R8 backup cp fail: no service restart" "$(! grep -q '^systemctl restart beam.service$' "$LOGS/systemctl" && echo 0 || echo 1)"
+assert_no_new "apply R8 backup cp fail: no .new left"
+assert_no_backup_except_config "apply R8 backup cp fail: no non-config backup"
+check_nonconfig_unchanged "apply R8 backup cp fail: non-config files unchanged"
+
+# R9: promote mv failure triggers ERR rollback (cleans .new, restores timer,
+# leaves live config and service untouched).
+setup_case apply_promote_mv_fail
+seed_apply_host liveness
+capture_live
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"
+cat >"$STUBS/mv" <<'EOF'
+#!/usr/bin/env bash
+echo "mv: simulated rename failure" >&2
+exit 1
+EOF
+chmod 0755 "$STUBS/mv"
+run_apply apply-config "$SRC"
+rc=$?
+rm -f "$STUBS/mv"
+check "apply R9 promote mv fail: exit nonzero" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "apply R9 promote mv fail: rollback ran" "$(grep -q 'rolling back' "$LOGS/err" && echo 0 || echo 1)"
+check "apply R9 promote mv fail: live config unchanged" "$(cmp -s "$CASE/live.before" "$ROOT/etc/beam/config.toml" && echo 0 || echo 1)"
+check "apply R9 promote mv fail: timer restored active" "$([ -e "$STATE/active.beam-liveness.timer" ] && echo 0 || echo 1)"
+check "apply R9 promote mv fail: timer still enabled" "$([ -e "$STATE/enabled.beam-liveness.timer" ] && echo 0 || echo 1)"
+check "apply R9 promote mv fail: no service restart" "$(! grep -q '^systemctl restart beam.service$' "$LOGS/systemctl" && echo 0 || echo 1)"
+assert_no_new "apply R9 promote mv fail: no .new left"
+assert_no_backup_except_config "apply R9 promote mv fail: no non-config backup"
+check_nonconfig_unchanged "apply R9 promote mv fail: non-config files unchanged"
+
+# N1: immutability asserted through the snapshot helpers only.
+setup_case apply_immutability
+seed_apply_host liveness
+capture_live
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"
+run_apply apply-config "$SRC"
+rc=$?
+check "apply N1 immutability: exit 0" "$([ "$rc" = 0 ] && echo 0 || echo 1)"
+check "apply N1 immutability: live replaced" "$(cmp -s "$SRC" "$ROOT/etc/beam/config.toml" && echo 0 || echo 1)"
+check "apply N1 immutability: no daemon-reload" "$(! grep -q '^systemctl daemon-reload$' "$LOGS/systemctl" && echo 0 || echo 1)"
+check "apply N1 immutability: service enablement untouched" "$(! grep -Eq '^systemctl (enable|disable)( --now)? beam\\.service$' "$LOGS/systemctl" && echo 0 || echo 1)"
+check_nonconfig_unchanged "apply N1 immutability: non-config files unchanged"
+assert_no_new "apply N1 immutability: no .new left"
+assert_no_backup_except_config "apply N1 immutability: only config backups exist"
+
+# N2: prune follows MANAGED; binary backups are never pruned by apply.
+setup_case apply_prune_scope
+seed_apply_host liveness
+for s in 20200101T000000Z 20200102T000000Z 20200103T000000Z 20200104T000000Z 20200105T000000Z 20200106T000000Z; do
+  printf 'BIN-BAK-%s\n' "$s" >"$ROOT/usr/local/bin/beam.bak-$s"
+done
+for s in 20200101T000000Z 20200102T000000Z 20200103T000000Z 20200104T000000Z 20200105T000000Z; do
+  printf 'OLD-BACKUP-%s\n' "$s" >"$ROOT/etc/beam/config.toml.bak-$s"
+  chmod 0640 "$ROOT/etc/beam/config.toml.bak-$s"
+done
+capture_live
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"
+run_apply apply-config "$SRC"
+rc=$?
+check "apply N2 prune scope: exit 0" "$([ "$rc" = 0 ] && echo 0 || echo 1)"
+check "apply N2 prune scope: config backups pruned to five" "$([ "$(ls "$ROOT/etc/beam"/config.toml.bak-* 2>/dev/null | wc -l)" = 5 ] && echo 0 || echo 1)"
+check "apply N2 prune scope: oldest config backup gone" "$([ ! -e "$ROOT/etc/beam/config.toml.bak-20200101T000000Z" ] && echo 0 || echo 1)"
+check "apply N2 prune scope: all six binary backups kept" "$([ "$(ls "$ROOT/usr/local/bin"/beam.bak-* 2>/dev/null | wc -l)" = 6 ] && echo 0 || echo 1)"
+BIN_BAKS_OK=1
+for s in 20200101T000000Z 20200102T000000Z 20200103T000000Z 20200104T000000Z 20200105T000000Z 20200106T000000Z; do
+  [ -f "$ROOT/usr/local/bin/beam.bak-$s" ] || BIN_BAKS_OK=0
+done
+check "apply N2 prune scope: every binary backup present" "$([ "$BIN_BAKS_OK" = 1 ] && echo 0 || echo 1)"
+check_nonconfig_unchanged "apply N2 prune scope: non-config files unchanged"
+assert_no_new "apply N2 prune scope: no .new left"
+
 echo "----"
-echo "passed=$PASS failed=$FAIL"
+if [ "$SKIP" -gt 0 ]; then
+  echo "passed=$PASS failed=$FAIL skipped=$SKIP"
+else
+  echo "passed=$PASS failed=$FAIL"
+fi
 echo "logs=$T"
 [ "$FAIL" = 0 ]
