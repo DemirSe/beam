@@ -592,11 +592,152 @@ mod linux_bench {
         );
     }
 
+    /// Paced-writer regression arm (async only): 8 KiB every 1 ms. The removed
+    /// adaptive batching added about 1 ms to half of these chunks while saving
+    /// no measurable CPU, so per-chunk latency and splice calls are the signal.
+    fn bench_paced_writer() {
+        const CHUNKS: usize = 400;
+        const CHUNK: usize = 8 * 1024;
+        let cfg = RelayConfig::new().with_pipe_size(PIPE_SIZE);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+
+        let (stats, latencies) = rt.block_on(async {
+            let (mut client, relay_a) = UnixStream::pair().expect("pair");
+            let (relay_b, target) = UnixStream::pair().expect("pair");
+            let src = into_nonblocking_fd(relay_a);
+            let dst = into_nonblocking_fd(relay_b);
+            let relay = tokio::spawn(async move { copy_one_way_async(src, dst, &cfg, None).await });
+            let writer = thread::spawn(move || {
+                let mut sent_at = Vec::with_capacity(CHUNKS);
+                let buf = vec![0x5au8; CHUNK];
+                for _ in 0..CHUNKS {
+                    client.write_all(&buf).expect("write");
+                    sent_at.push(Instant::now());
+                    thread::sleep(Duration::from_millis(1));
+                }
+                client.shutdown(Shutdown::Write).expect("shutdown");
+                sent_at
+            });
+            let reader = thread::spawn(move || {
+                let mut target = target;
+                let mut received_at = Vec::with_capacity(CHUNKS);
+                let mut received = 0_usize;
+                let mut buf = [0_u8; CHUNK];
+                loop {
+                    let n = target.read(&mut buf).expect("read");
+                    if n == 0 {
+                        break;
+                    }
+                    received += n;
+                    while received >= (received_at.len() + 1) * CHUNK {
+                        received_at.push(Instant::now());
+                    }
+                }
+                assert_eq!(received, CHUNKS * CHUNK);
+                received_at
+            });
+            let stats = relay.await.expect("join").expect("async relay");
+            let sent_at = writer.join().expect("writer");
+            let received_at = reader.join().expect("reader");
+            let mut latencies: Vec<Duration> = sent_at
+                .iter()
+                .zip(&received_at)
+                .map(|(sent, got)| got.saturating_duration_since(*sent))
+                .collect();
+            latencies.sort();
+            (stats, latencies)
+        });
+
+        println!(
+            "\n=== 5. Paced Writer ({CHUNKS} x {} KiB every 1 ms, async) ===",
+            CHUNK / 1024
+        );
+        println!(
+            "  async (AsyncFd): splice_calls={}  polls={}  latency p50={:.0} us  p95={:.0} us  mean={:.0} us",
+            stats.splice_calls,
+            stats.polls,
+            latencies[latencies.len() / 2].as_micros(),
+            latencies[(latencies.len() * 95) / 100].as_micros(),
+            latencies.iter().map(Duration::as_micros).sum::<u128>() / latencies.len() as u128
+        );
+    }
+
+    /// Pipe-full regression arm (async only): a slow reader keeps the sink and
+    /// the 128 KiB pipe full. The granted-size shortcut removes the wasted
+    /// failed splice and readiness poll on each arithmetically full fill.
+    fn bench_pipe_full() {
+        const TOTAL_BYTES: usize = 16 * 1024 * 1024;
+        const CHUNK: usize = 64 * 1024;
+        let cfg = RelayConfig::new().with_pipe_size(PIPE_SIZE);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+
+        let (elapsed, stats) = rt.block_on(async {
+            let (mut client, relay_a) = UnixStream::pair().expect("pair");
+            let (relay_b, target) = UnixStream::pair().expect("pair");
+            let src = into_nonblocking_fd(relay_a);
+            let dst = into_nonblocking_fd(relay_b);
+            let started = Instant::now();
+            let relay = tokio::spawn(async move { copy_one_way_async(src, dst, &cfg, None).await });
+            let writer = thread::spawn(move || {
+                let buf = vec![0x5au8; CHUNK];
+                let mut left = TOTAL_BYTES;
+                while left > 0 {
+                    let n = left.min(buf.len());
+                    client.write_all(&buf[..n]).expect("write");
+                    left -= n;
+                }
+                client.shutdown(Shutdown::Write).expect("shutdown");
+            });
+            let reader = thread::spawn(move || {
+                let mut target = target;
+                thread::sleep(Duration::from_millis(200));
+                let mut buf = [0_u8; 16 * 1024];
+                let mut total = 0_usize;
+                loop {
+                    let n = target.read(&mut buf).expect("read");
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                    thread::sleep(Duration::from_micros(150));
+                }
+                total
+            });
+            let stats = relay.await.expect("join").expect("async relay");
+            writer.join().expect("writer");
+            let rx = reader.join().expect("reader");
+            assert_eq!(rx, TOTAL_BYTES);
+            (started.elapsed(), stats)
+        });
+
+        println!(
+            "\n=== 6. Pipe-Full Slow Reader ({} MiB, 128 KiB pipe, async) ===",
+            TOTAL_BYTES / (1024 * 1024)
+        );
+        println!(
+            "  async (AsyncFd): {:6.2} ms  splice_calls={:6}  polls={:6}  splices_per_mib={:.1}",
+            elapsed.as_secs_f64() * 1000.0,
+            stats.splice_calls,
+            stats.polls,
+            stats.splice_calls as f64 / (TOTAL_BYTES as f64 / (1024.0 * 1024.0))
+        );
+    }
+
     pub fn run() {
         bench_single_stream_tcp();
         bench_concurrent_bulk();
         bench_idle_wakeups();
         bench_blocking_pool_isolation();
+        bench_paced_writer();
+        bench_pipe_full();
     }
 }
 

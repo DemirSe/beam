@@ -72,32 +72,6 @@ const WORK_PER_ROUND: usize = 1024 * 1024;
 /// Tokio executor, bounding repeated `EINTR` or small-chunk bursts.
 const MAX_ROUNDS_WITHOUT_YIELD: usize = 16;
 
-/// Bytes after which a slow bulk direction starts batching reads.
-const BATCH_THRESHOLD: u64 = 256 * 1024;
-
-/// Directions below this measured rate start batching.
-const BATCH_RATE_LIMIT: f64 = 500.0 * 1024.0 * 1024.0;
-
-/// Paced streams below this rate must not pay the batching sleep.
-///
-/// Video calls and games send small datagrams every few milliseconds. Waiting
-/// 500 µs to coalesce them adds latency without creating a useful burst.
-const BATCH_MIN_RATE: f64 = 2.0 * 1024.0 * 1024.0;
-
-/// A batching direction above this rate stops batching again.
-const BATCH_DISABLE_RATE: f64 = 800.0 * 1024.0 * 1024.0;
-
-/// Grace period used to accumulate source data before one splice.
-const BATCH_SLEEP: Duration = Duration::from_micros(500);
-
-/// Disable batching after this much idle time so later small responses keep
-/// their normal latency.
-const BATCH_RESET: Duration = Duration::from_millis(100);
-
-/// Rate-check window used to decide whether a bulk direction is still slow.
-const BATCH_RATE_WINDOW_BYTES: u64 = 2 * 1024 * 1024;
-const BATCH_RATE_WINDOW_TIME: Duration = Duration::from_millis(50);
-
 /// Relay tuning and limits.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RelayConfig {
@@ -261,12 +235,9 @@ struct Direction {
     source_would_block: bool,
     /// The last `drain` call observed `WouldBlock` on a full sink.
     sink_would_block: bool,
-    /// Start of the current rate-check window.
-    rate_at: Option<Instant>,
-    /// Bytes delivered at the start of the current rate-check window.
-    rate_bytes: u64,
-    /// Slow bulk direction: wait briefly so one splice moves a larger chunk.
-    batch_enabled: bool,
+    /// Actual pipe capacity granted by `set_pipe_size`; zero means unknown
+    /// (the resize was refused), so fill must probe with `source_has_data`.
+    pipe_capacity: usize,
 }
 
 impl Direction {
@@ -275,6 +246,7 @@ impl Direction {
         sink: AsyncFd<OwnedFd>,
         pipe_read: OwnedFd,
         pipe_write: OwnedFd,
+        pipe_capacity: usize,
     ) -> Self {
         Self {
             source,
@@ -288,9 +260,7 @@ impl Direction {
             bytes: 0,
             source_would_block: false,
             sink_would_block: false,
-            rate_at: None,
-            rate_bytes: 0,
-            batch_enabled: false,
+            pipe_capacity,
         }
     }
 
@@ -396,8 +366,7 @@ impl Default for RelayActivity {
 /// deregisters both descriptors from epoll and closes the descriptors and pipe.
 ///
 /// `activity_clock` is shared with the opposite direction so the idle timeout
-/// measures activity in either direction. Slow bulk transfers batch source
-/// reads; fast and small transfers keep the low-latency path.
+/// measures activity in either direction.
 pub async fn copy_one_way_async(
     source: OwnedFd,
     sink: OwnedFd,
@@ -432,16 +401,25 @@ pub async fn copy_one_way_async_with_metrics(
     let sink = AsyncFd::with_interest(sink, Interest::WRITABLE)?;
 
     let (pipe_read, pipe_write) = pipe()?;
-    match beam_sys::set_pipe_size(pipe_write.as_raw_fd(), config.pipe_size) {
-        Ok(actual) => tracing::debug!(requested = config.pipe_size, actual, "one-way pipe sized"),
-        Err(error) => warn_pipe_size_once(
-            &error,
-            config.pipe_size,
-            "could not resize one-way relay pipe; using the kernel default",
-        ),
-    }
+    // Trust only the capacity the kernel actually granted. Zero means the
+    // resize was refused and the granted size is unknown; fill then keeps
+    // the `source_has_data` poll fallback instead of guessing a size.
+    let pipe_capacity = match beam_sys::set_pipe_size(pipe_write.as_raw_fd(), config.pipe_size) {
+        Ok(actual) => {
+            tracing::debug!(requested = config.pipe_size, actual, "one-way pipe sized");
+            actual
+        }
+        Err(error) => {
+            warn_pipe_size_once(
+                &error,
+                config.pipe_size,
+                "could not resize one-way relay pipe; using the kernel default",
+            );
+            0
+        }
+    };
 
-    let mut direction = Direction::new(source, sink, pipe_read, pipe_write);
+    let mut direction = Direction::new(source, sink, pipe_read, pipe_write, pipe_capacity);
     let mut stats = RelayStats::default();
     let result =
         run_one_way_async(&mut direction, &mut stats, config, activity_clock, metrics).await;
@@ -457,7 +435,7 @@ pub async fn copy_one_way_async_with_metrics(
         splice_calls = stats.splice_calls,
         polls = stats.polls,
         bytes_per_splice,
-        batch_enabled = direction.batch_enabled,
+        pipe_capacity = direction.pipe_capacity,
         error = ?result.as_ref().err(),
         "one-way async relay finished"
     );
@@ -478,9 +456,6 @@ async fn run_one_way_async(
     let mut shutdown_started: Option<Instant> = None;
     let mut bytes_since_yield = 0_usize;
     let mut rounds_since_yield = 0_usize;
-    // Only coalesce once right after `source.readable()` wakes up, never on
-    // the follow-up `EPOLLET` drain-to-`WouldBlock` iteration of the same burst.
-    let mut batch_sleep_pending = false;
     let timer = tokio::time::sleep(Duration::ZERO);
     tokio::pin!(timer);
 
@@ -488,7 +463,7 @@ async fn run_one_way_async(
         if activity_clock.is_some_and(RelayActivity::is_stopped) {
             return Ok(());
         }
-        let mut now = Instant::now();
+        let now = Instant::now();
         let local_elapsed = now.saturating_duration_since(last_activity);
         let idle_elapsed = activity_clock
             .and_then(|clock| clock.elapsed_at(now))
@@ -512,35 +487,6 @@ async fn run_one_way_async(
                     "one-way relay idle timeout"
                 },
             ));
-        }
-
-        if batch_sleep_pending {
-            batch_sleep_pending = false;
-            if direction.batch_enabled
-                && direction.in_pipe == 0
-                && !direction.read_done
-                && !direction.source_would_block
-            {
-                if now.saturating_duration_since(last_activity) > BATCH_RESET {
-                    direction.batch_enabled = false;
-                    direction.rate_at = None;
-                    direction.rate_bytes = direction.bytes;
-                } else {
-                    timer
-                        .as_mut()
-                        .reset(tokio::time::Instant::now() + BATCH_SLEEP);
-                    tokio::select! {
-                        biased;
-                        () = wait_clock_stopped(activity_clock), if activity_clock.is_some() => {
-                            return Ok(());
-                        }
-                        () = &mut timer => {}
-                    }
-                    // The batch sleep consumed part of this round, so the rate
-                    // window must not end at a pre-sleep timestamp.
-                    now = Instant::now();
-                }
-            }
         }
 
         let mut activity = false;
@@ -570,7 +516,6 @@ async fn run_one_way_async(
             }
         }
 
-        maybe_update_batch(direction, now);
         maybe_shutdown(direction, stats)?;
 
         let now = Instant::now();
@@ -625,7 +570,6 @@ async fn run_one_way_async(
             result = direction.source.readable(), if wait_read => {
                 let _guard = result?;
                 direction.source_would_block = false;
-                batch_sleep_pending = true;
             }
             result = direction.sink.writable(), if wait_write => {
                 let _guard = result?;
@@ -645,33 +589,16 @@ async fn wait_clock_stopped(activity_clock: Option<&RelayActivity>) {
     }
 }
 
-fn maybe_update_batch(direction: &mut Direction, now: Instant) {
-    if direction.bytes < BATCH_THRESHOLD {
-        return;
+/// Bytes of room left in the pipe, or `None` when the granted capacity is
+/// unknown (zero). `Some(0)` is a known-full pipe: no splice or poll is needed.
+/// A partial pipe below capacity still needs the `source_has_data` poll,
+/// because slot fragmentation can fill a pipe below its byte capacity.
+fn pipe_room(capacity: usize, in_pipe: usize) -> Option<usize> {
+    if capacity == 0 {
+        None
+    } else {
+        Some(capacity.saturating_sub(in_pipe))
     }
-    let Some(start) = direction.rate_at else {
-        direction.rate_at = Some(now);
-        direction.rate_bytes = direction.bytes;
-        return;
-    };
-    let elapsed = now.saturating_duration_since(start);
-    let bytes = direction.bytes.saturating_sub(direction.rate_bytes);
-    if bytes < BATCH_RATE_WINDOW_BYTES && elapsed < BATCH_RATE_WINDOW_TIME {
-        return;
-    }
-    let seconds = elapsed.as_secs_f64();
-    if seconds > 0.0 {
-        let rate = bytes as f64 / seconds;
-        if direction.batch_enabled {
-            if rate > BATCH_DISABLE_RATE || rate < BATCH_MIN_RATE {
-                direction.batch_enabled = false;
-            }
-        } else if (BATCH_MIN_RATE..BATCH_RATE_LIMIT).contains(&rate) {
-            direction.batch_enabled = true;
-        }
-    }
-    direction.rate_at = Some(now);
-    direction.rate_bytes = direction.bytes;
 }
 
 enum FillOutcome {
@@ -701,7 +628,17 @@ fn fill_async(
         return Ok(0);
     }
 
-    let len = budget.min(usize::try_from(allowance).unwrap_or(usize::MAX));
+    let mut len = budget.min(usize::try_from(allowance).unwrap_or(usize::MAX));
+    // Cap the fill to the room the kernel actually granted. A known-full
+    // pipe returns at once: a zero-length splice would read as EOF, and
+    // skipping `try_io` keeps source readiness for the retry after a drain.
+    if let Some(room) = pipe_room(direction.pipe_capacity, direction.in_pipe) {
+        if room == 0 {
+            direction.pipe_full = true;
+            return Ok(0);
+        }
+        len = len.min(room);
+    }
     if len == 0 {
         return Ok(0);
     }
@@ -720,10 +657,11 @@ fn fill_async(
             Ok(0) => Ok(FillOutcome::Eof),
             Ok(moved) => Ok(FillOutcome::Moved(moved)),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                // `EAGAIN` can mean the source is empty or the pipe is full.
-                // If the source still has data, the pipe must be full; return
-                // `Ok(PipeFull)` so `AsyncFd` retains `READABLE` readiness and
-                // does not miss an edge once `drain` frees pipe space.
+                // `EAGAIN` can mean the source is empty or the pipe is full
+                // (e.g. unknown pipe capacity or slot fragmentation below the
+                // byte cap). If the source still has data, the pipe must be
+                // full; return `Ok(PipeFull)` so `AsyncFd` retains `READABLE`
+                // readiness and does not miss an edge once `drain` frees space.
                 if in_pipe > 0 && source_has_data(source_fd.as_raw_fd(), stats)? {
                     Ok(FillOutcome::PipeFull)
                 } else {
@@ -852,8 +790,9 @@ fn inactivity_limit(config: &RelayConfig, shutting_down: bool) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_PIPE_SIZE, MAX_PIPE_SIZE, MIN_PIPE_SIZE, RelayActivity, RelayConfig, RelayStats,
-        copy_one_way_async, copy_one_way_async_with_metrics, pipe_size_for_budget,
+        DEFAULT_PIPE_SIZE, Direction, MAX_PIPE_SIZE, MIN_PIPE_SIZE, RelayActivity, RelayConfig,
+        RelayStats, WORK_PER_ROUND, copy_one_way_async, copy_one_way_async_with_metrics,
+        fill_async, pipe_room, pipe_size_for_budget,
     };
     use crate::metrics::Metrics;
     use std::io::{self, Read, Write};
@@ -1695,5 +1634,224 @@ mod tests {
         assert_eq!(stats.bytes_a_to_b, expected.len() as u64);
         assert_eq!(stats.eofs, 1);
         assert_eq!(stats.half_closes, 1);
+    }
+
+    #[allow(deprecated)]
+    fn async_fd(
+        stream: UnixStream,
+        interest: tokio::io::Interest,
+    ) -> tokio::io::unix::AsyncFd<OwnedFd> {
+        tokio::io::unix::AsyncFd::with_interest(into_nonblocking_fd(stream), interest).unwrap()
+    }
+
+    fn test_direction(source: UnixStream, sink: UnixStream, pipe_capacity: usize) -> Direction {
+        let (pipe_read, pipe_write) = beam_sys::pipe().unwrap();
+        Direction::new(
+            async_fd(source, tokio::io::Interest::READABLE),
+            async_fd(sink, tokio::io::Interest::WRITABLE),
+            pipe_read,
+            pipe_write,
+            pipe_capacity,
+        )
+    }
+
+    #[test]
+    fn pipe_room_covers_granted_and_unknown_capacity() {
+        // Zero is the unknown sentinel: no cap applies.
+        assert_eq!(pipe_room(0, 0), None);
+        assert_eq!(pipe_room(0, 4096), None);
+        assert_eq!(pipe_room(4096, 0), Some(4096));
+        assert_eq!(pipe_room(4096, 100), Some(3996));
+        assert_eq!(pipe_room(4096, 4096), Some(0));
+        assert_eq!(pipe_room(4096, 8192), Some(0));
+    }
+
+    #[tokio::test]
+    async fn granted_pipe_size_is_stored_capped_and_short_circuits_when_full() {
+        let (mut client, relay_a, relay_b, _target) = relay_pair();
+        let (pipe_read, pipe_write) = beam_sys::pipe().unwrap();
+        let granted = beam_sys::set_pipe_size(pipe_write.as_raw_fd(), MIN_PIPE_SIZE).unwrap();
+        assert!(granted >= MIN_PIPE_SIZE);
+        // Write before registering the `AsyncFd` so its first readiness poll
+        // already sees the data (no reactor runs during synchronous test code).
+        client.write_all(&[0x5a; 8192]).unwrap();
+        let mut direction = Direction::new(
+            async_fd(relay_a, tokio::io::Interest::READABLE),
+            async_fd(relay_b, tokio::io::Interest::WRITABLE),
+            pipe_read,
+            pipe_write,
+            granted,
+        );
+        assert_eq!(direction.pipe_capacity, granted);
+        // Let the reactor record readiness before the synchronous fill.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+
+        // Fill is capped to the granted room left in the pipe.
+        direction.in_pipe = granted - 100;
+        let mut committed = 0_u64;
+        let mut stats = RelayStats::default();
+        let moved = fill_async(
+            &mut direction,
+            WORK_PER_ROUND,
+            None,
+            &mut committed,
+            &mut stats,
+        )
+        .unwrap();
+        assert_eq!(moved, 100);
+        assert_eq!(direction.in_pipe, granted);
+
+        // A known-full pipe needs no splice call and no readiness poll.
+        let mut stats = RelayStats::default();
+        let moved = fill_async(
+            &mut direction,
+            WORK_PER_ROUND,
+            None,
+            &mut committed,
+            &mut stats,
+        )
+        .unwrap();
+        assert_eq!(moved, 0);
+        assert!(direction.pipe_full);
+        assert_eq!(stats.splice_calls, 0);
+        assert_eq!(stats.polls, 0);
+    }
+
+    #[tokio::test]
+    async fn unknown_pipe_capacity_keeps_poll_fallback_and_never_blocks_as_full() {
+        // Simulate a refused resize: the pipe is really full at 4 KiB but the
+        // direction stores capacity zero. The `EAGAIN` branch must still probe
+        // with `source_has_data` to learn the pipe is full.
+        let (mut client, relay_a, relay_b, _target) = relay_pair();
+        let (pipe_read, pipe_write) = beam_sys::pipe().unwrap();
+        beam_sys::set_pipe_size(pipe_write.as_raw_fd(), MIN_PIPE_SIZE).unwrap();
+        client.write_all(&[0x44; 8192]).unwrap();
+        let mut filled = 0_usize;
+        loop {
+            match beam_sys::splice(
+                relay_a.as_raw_fd(),
+                pipe_write.as_raw_fd(),
+                MIN_PIPE_SIZE,
+                beam_sys::SpliceFlags::MOVE | beam_sys::SpliceFlags::NONBLOCK,
+            ) {
+                Ok(n) => filled += n,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("manual pipe fill failed: {error}"),
+            }
+        }
+        assert!(filled > 0);
+        let mut direction = Direction::new(
+            async_fd(relay_a, tokio::io::Interest::READABLE),
+            async_fd(relay_b, tokio::io::Interest::WRITABLE),
+            pipe_read,
+            pipe_write,
+            0,
+        );
+        direction.in_pipe = filled;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let mut committed = 0_u64;
+        let mut stats = RelayStats::default();
+        let moved = fill_async(
+            &mut direction,
+            WORK_PER_ROUND,
+            None,
+            &mut committed,
+            &mut stats,
+        )
+        .unwrap();
+        assert_eq!(moved, 0);
+        assert!(direction.pipe_full);
+        assert!(!direction.source_would_block);
+        assert_eq!(stats.splice_calls, 1);
+        assert_eq!(stats.polls, 1);
+
+        // Unknown capacity must not cap or block a fill that has data.
+        let (mut client, relay_a, relay_b, _target) = relay_pair();
+        client.write_all(&[0x33; 8192]).unwrap();
+        let mut direction = test_direction(relay_a, relay_b, 0);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let mut committed = 0_u64;
+        let mut stats = RelayStats::default();
+        let moved = fill_async(
+            &mut direction,
+            WORK_PER_ROUND,
+            None,
+            &mut committed,
+            &mut stats,
+        )
+        .unwrap();
+        assert_eq!(moved, 8192);
+        assert_eq!(direction.in_pipe, 8192);
+    }
+
+    #[tokio::test]
+    async fn paced_stream_delivers_each_chunk_without_coalescing_sleep() {
+        const CHUNKS: usize = 100;
+        const CHUNK: usize = 8 * 1024;
+        let (mut client, relay_a, relay_b, target) = relay_pair();
+        let cfg = RelayConfig {
+            pipe_size: 128 * 1024,
+            ..config()
+        };
+        let handle = spawn_relay(relay_a, relay_b, cfg, None);
+        let writer = thread::spawn(move || {
+            let mut sent_at = Vec::with_capacity(CHUNKS);
+            for i in 0..CHUNKS {
+                let buf = [(i % 251) as u8; CHUNK];
+                client.write_all(&buf).unwrap();
+                sent_at.push(Instant::now());
+                thread::sleep(Duration::from_millis(1));
+            }
+            client.shutdown(Shutdown::Write).unwrap();
+            sent_at
+        });
+        let reader = thread::spawn(move || {
+            let mut target = target;
+            let mut received = Vec::with_capacity(CHUNKS * CHUNK);
+            let mut received_at = Vec::with_capacity(CHUNKS);
+            let mut buf = [0_u8; CHUNK];
+            loop {
+                match target.read(&mut buf).unwrap() {
+                    0 => break,
+                    n => {
+                        received.extend_from_slice(&buf[..n]);
+                        while received.len() >= (received_at.len() + 1) * CHUNK {
+                            received_at.push(Instant::now());
+                        }
+                    }
+                }
+            }
+            (received, received_at)
+        });
+
+        let stats = wait_handle(handle).await.unwrap();
+        let sent_at = writer.join().unwrap();
+        let (received, received_at) = reader.join().unwrap();
+        assert_eq!(received.len(), CHUNKS * CHUNK);
+        for (i, chunk) in received.as_chunks::<CHUNK>().0.iter().enumerate() {
+            assert!(
+                chunk.iter().all(|&b| b == (i % 251) as u8),
+                "chunk {i} corrupted"
+            );
+        }
+        assert_eq!(received_at.len(), CHUNKS);
+        let mut latencies: Vec<Duration> = sent_at
+            .iter()
+            .zip(&received_at)
+            .map(|(sent, got)| got.saturating_duration_since(*sent))
+            .collect();
+        latencies.sort();
+        let median = latencies[latencies.len() / 2];
+        assert!(
+            median < Duration::from_millis(2),
+            "paced median latency {median:?}"
+        );
+        // No coalescing sleep: each paced wake costs about three splice calls
+        // (fill, drain, empty fill), not the ~1.8 per chunk batching produced.
+        assert!(
+            stats.splice_calls >= 2 * CHUNKS as u64,
+            "paced splice calls {} look coalesced",
+            stats.splice_calls
+        );
     }
 }
