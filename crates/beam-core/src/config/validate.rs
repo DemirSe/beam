@@ -958,6 +958,25 @@ idle_timeout_ms = 300000
     }
 
     #[test]
+    fn rejects_padded_empty_and_long_private_keys() {
+        // P2/P5/P6: padded encoding, 33 decoded bytes, and empty input all
+        // fail as PrivateKey with no key material in the error.
+        let padded = format!("{}=", URL_SAFE_NO_PAD.encode([0x11_u8; 32]));
+        let long = URL_SAFE_NO_PAD.encode([0x11_u8; 33]);
+        for key in [padded.as_str(), long.as_str(), ""] {
+            let error = Config::from_toml_str(&config_toml(key)).unwrap_err();
+            assert!(
+                matches!(error, ConfigError::Validation(ValidationError::PrivateKey)),
+                "key {key:?} must be rejected as PrivateKey: {error}"
+            );
+            assert!(
+                key.is_empty() || !error.to_string().contains(key),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn rejects_empty_short_ids() {
         let input = config_toml(&private_key())
             .replace("short_ids = [\"0123456789abcdef\"]", "short_ids = []");

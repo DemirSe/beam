@@ -707,6 +707,13 @@ mod tests {
                 ClientLinkError::PublicKey,
             ),
             (
+                link_with(&good.replace(
+                    &format!("pbk={}", public_key()),
+                    &format!("pbk={}", URL_SAFE_NO_PAD.encode([0x22u8; 33])),
+                )),
+                ClientLinkError::PublicKey,
+            ),
+            (
                 link_with(&good.replace(SHORT_ID_HEX, "012")),
                 ClientLinkError::ShortId,
             ),

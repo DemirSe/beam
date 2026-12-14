@@ -14,8 +14,9 @@ use std::fmt::Write as _;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use uuid::Uuid;
-use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
+
+use crate::reality::auth::x25519_public_key;
 
 /// Length of an X25519 private or public key.
 pub const X25519_KEY_LEN: usize = 32;
@@ -42,7 +43,9 @@ impl RealityKeyPair {
     pub fn generate() -> Result<Self, IdentityError> {
         let mut private = Zeroizing::new([0u8; X25519_KEY_LEN]);
         fill_random(&mut private[..])?;
-        let public = PublicKey::from(&StaticSecret::from(*private)).to_bytes();
+        // A 32-byte secret always parses; mapping a library failure to
+        // Entropy keeps the public error enum unchanged.
+        let public = x25519_public_key(&private).map_err(|_| IdentityError::Entropy)?;
         Ok(Self { private, public })
     }
 
@@ -214,7 +217,7 @@ idle_timeout_ms = 300000
             .expect("private key is base64url");
         assert_eq!(decoded.len(), X25519_KEY_LEN);
         let raw: [u8; X25519_KEY_LEN] = decoded.as_slice().try_into().expect("32-byte key");
-        let derived = PublicKey::from(&StaticSecret::from(raw)).to_bytes();
+        let derived = x25519_public_key(&raw).expect("public derivation");
 
         assert_eq!(
             URL_SAFE_NO_PAD

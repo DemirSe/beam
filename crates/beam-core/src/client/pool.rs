@@ -414,7 +414,6 @@ mod server_tests {
     use tokio::net::TcpListener;
     use tokio::task::JoinHandle;
     use tokio::time::{sleep, timeout};
-    use x25519_dalek::{PublicKey, StaticSecret};
 
     use crate::address::Address;
     use crate::client::dial_reality_tls;
@@ -429,7 +428,7 @@ mod server_tests {
     const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
     fn server_public_key() -> [u8; 32] {
-        PublicKey::from(&StaticSecret::from(SERVER_SECRET)).to_bytes()
+        crate::reality::auth::x25519_public_key(&SERVER_SECRET).expect("test public key")
     }
 
     fn test_server_config() -> Arc<TlsServerConfig> {

@@ -3,6 +3,7 @@
 use std::sync::LazyLock;
 use std::time::Duration;
 
+use aws_lc_rs::agreement;
 use beam_core::reality::{RealityAuthConfig, authenticate};
 use beam_core::tls::ClientHello;
 use libfuzzer_sys::fuzz_target;
@@ -16,8 +17,15 @@ const TIME_WINDOW: Duration = Duration::from_secs(300);
 
 static SERVER_NAMES: LazyLock<Vec<String>> = LazyLock::new(|| vec!["whatsapp.net".to_string()]);
 
+// Parsed once for all three configurations. The key is a fixed test
+// constant, so a parse failure here is a broken test, not input handling.
+static STATIC_KEY: LazyLock<agreement::PrivateKey> = LazyLock::new(|| {
+    agreement::PrivateKey::from_private_key(&agreement::X25519, &PRIVATE_KEY)
+        .expect("fixed fuzz key parses")
+});
+
 static WIDE_CONFIG: LazyLock<RealityAuthConfig<'static>> = LazyLock::new(|| RealityAuthConfig {
-    private_key: &PRIVATE_KEY,
+    static_key: &STATIC_KEY,
     short_ids: &SHORT_IDS,
     server_names: SERVER_NAMES.as_slice(),
     min_client_version: [0, 0, 0],
@@ -27,7 +35,7 @@ static WIDE_CONFIG: LazyLock<RealityAuthConfig<'static>> = LazyLock::new(|| Real
 
 static TIME_CHECKED_CONFIG: LazyLock<RealityAuthConfig<'static>> =
     LazyLock::new(|| RealityAuthConfig {
-        private_key: &PRIVATE_KEY,
+        static_key: &STATIC_KEY,
         short_ids: &SHORT_IDS,
         server_names: SERVER_NAMES.as_slice(),
         min_client_version: [0, 0, 0],
@@ -37,7 +45,7 @@ static TIME_CHECKED_CONFIG: LazyLock<RealityAuthConfig<'static>> =
 
 static VERSION_BOUNDED_CONFIG: LazyLock<RealityAuthConfig<'static>> =
     LazyLock::new(|| RealityAuthConfig {
-        private_key: &PRIVATE_KEY,
+        static_key: &STATIC_KEY,
         short_ids: &SHORT_IDS,
         server_names: SERVER_NAMES.as_slice(),
         min_client_version: [1, 8, 0],

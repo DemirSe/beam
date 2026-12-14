@@ -25,7 +25,6 @@ use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{Notify, Semaphore};
 use tokio::time::timeout;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
-use x25519_dalek::{PublicKey, StaticSecret};
 
 const SERVER_SECRET: [u8; 32] = [0x42; 32];
 const USER_ID: [u8; 16] = [0xbb; 16];
@@ -34,7 +33,16 @@ const COVER_SNI: &str = "whatsapp.net";
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn server_public_key() -> [u8; 32] {
-    PublicKey::from(&StaticSecret::from(SERVER_SECRET)).to_bytes()
+    let key = aws_lc_rs::agreement::PrivateKey::from_private_key(
+        &aws_lc_rs::agreement::X25519,
+        &SERVER_SECRET,
+    )
+    .expect("test server key");
+    key.compute_public_key()
+        .expect("test server public")
+        .as_ref()
+        .try_into()
+        .expect("32-byte public key")
 }
 
 fn client_config(server_addr: SocketAddr) -> BeamClientConfig {
