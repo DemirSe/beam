@@ -104,6 +104,33 @@ your host are public. This restores forwarding for dotless names. The default
 value is `true`. The client rejects a value that is not a boolean. This key
 does not create a rule for one name.
 
+## Desktop server address
+
+`[server] address` accepts `ip:port` or `hostname:port`. A hostname
+resolves once, at config load and before the TUN exists. The client
+races every resolved candidate (deduplicated, capped at 16) and
+excludes every candidate IP from the tunnel. The candidate set stays
+pinned for the life of the process. A desktop network change does not
+re-resolve the host. Restart the client to refresh the candidates.
+Android differs. Its initial connect resolves every candidate, and a
+network change re-resolves and swaps the whole set.
+
+The hostname must pass the link hostname rules. Legacy numeric forms
+(such as `2130706433` or `0x7f000001`) are rejected. A trailing dot is
+rejected. An underscore is rejected.
+
+The operating system resolver has no caller deadline. The bounded load
+paths therefore abandon the wait after 10 seconds. The blocked thread
+is not killed. It finishes the resolver call and drops the result.
+`beam-client --check` on a hostname config performs this resolution
+under the same bound. It fails when resolution times out or fails.
+
+Set `stale_grace_secs` in `[dns]` to control serve-stale for tunneled
+answers. The default is 300 s. An expired answer can serve with TTL 0 inside
+the grace while one background refresh runs. Set the value to 0 to disable
+serve-stale. The client accepts values up to 86400. Negative, local, and
+bypass answers never serve stale.
+
 ## beam-client diagnostics
 
 `beam-client --check` prints the validated TUN and server policy, then one DNS

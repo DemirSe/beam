@@ -18,14 +18,14 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::windows::io::{AsRawSocket, RawSocket};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use rand::SeedableRng;
 use rand::rngs::SmallRng;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::TcpSocket;
+use tokio::net::{TcpSocket, TcpStream};
 use tokio::time::{Instant, timeout_at};
 
 use crate::address::NetLocation;
@@ -73,7 +73,7 @@ const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// permanent ~4% packet-count tax on standard 1500-MTU links.
 #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
 const UPSTREAM_TCP_MSS: u16 = 1400;
-const DEFAULT_KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
+pub(crate) const DEFAULT_KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
 const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const DEFAULT_KEEPALIVE_COUNT: u32 = 4;
 const UPSTREAM_TCP_USER_TIMEOUT: Duration = Duration::from_secs(30);
@@ -94,9 +94,16 @@ pub const STAGE_VLESS_FLUSH: &str = "VLESS request flush";
 pub struct BeamClientConfig {
     /// Server TCP address (`ip:port`).
     pub server_addr: SocketAddr,
-    /// Optional dynamically updated server address shared across tasks (e.g.
-    /// Android Wi-Fi IPv4 <-> 5G IPv6/NAT64 transitions for hostname profiles).
-    pub server_addr_override: Option<Arc<RwLock<SocketAddr>>>,
+    /// Additional server candidates beyond [`Self::server_addr`], raced with
+    /// RFC 8305 Happy Eyeballs. Empty (the default) keeps the single-address
+    /// fast path. Duplicates of `server_addr` are deduplicated at dial time.
+    pub server_addrs: Vec<SocketAddr>,
+    /// Optional dynamically updated whole candidate list (primary first),
+    /// shared across tasks (e.g. Android Wi-Fi IPv4 <-> 5G IPv6/NAT64
+    /// transitions for hostname profiles). One lock holds the entire
+    /// snapshot, so readers never observe a torn primary/extras pair;
+    /// when set and non-empty it replaces `server_addr` + `server_addrs`.
+    pub server_candidates_override: Option<Arc<RwLock<Vec<SocketAddr>>>>,
     /// REALITY client parameters (public key, short id, cover SNI).
     pub reality: RealityClientConfig,
     /// Raw 16-byte VLESS user UUID.
@@ -107,6 +114,11 @@ pub struct BeamClientConfig {
     pub idle_timeout: Duration,
     /// Hook that protects the socket before it connects. `None` dials directly.
     pub socket_protector: Option<SocketProtector>,
+    /// IPv6 variant of [`Self::socket_protector`]: on Windows the bind hook
+    /// is family-specific (`IP_UNICAST_IF` vs `IPV6_UNICAST_IF`), so the
+    /// IPv6 hook wins for IPv6 candidates when set. Family-agnostic hooks
+    /// (Android `VpnService.protect`) leave this `None` and serve both.
+    pub socket_protector_v6: Option<SocketProtector>,
     /// TCP keepalive idle time, or `None` to leave keepalive disabled.
     pub keepalive_idle: Option<Duration>,
     /// TCP keepalive probe interval, or `None` to leave keepalive disabled.
@@ -121,25 +133,47 @@ impl BeamClientConfig {
     pub fn new(server_addr: SocketAddr, reality: RealityClientConfig, user_id: [u8; 16]) -> Self {
         Self {
             server_addr,
-            server_addr_override: None,
+            server_addrs: Vec::new(),
+            server_candidates_override: None,
             reality,
             user_id,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             socket_protector: None,
+            socket_protector_v6: None,
             keepalive_idle: Some(DEFAULT_KEEPALIVE_IDLE),
             keepalive_interval: Some(DEFAULT_KEEPALIVE_INTERVAL),
             keepalive_count: Some(DEFAULT_KEEPALIVE_COUNT),
         }
     }
 
-    /// Returns the active server address, preferring `server_addr_override` when
-    /// set (e.g. after a mobile network handoff re-resolves a hostname).
+    /// Returns the active (primary) server address: element 0 of
+    /// [`Self::resolved_server_addrs`].
     pub fn resolved_server_addr(&self) -> SocketAddr {
-        match &self.server_addr_override {
-            Some(slot) => *slot.read().unwrap_or_else(|poisoned| poisoned.into_inner()),
-            None => self.server_addr,
+        self.resolved_server_addrs()
+            .first()
+            .copied()
+            .unwrap_or(self.server_addr)
+    }
+
+    /// Returns every server candidate to race, capped at
+    /// [`crate::happy_eyeballs::MAX_DIAL_CANDIDATES`] entries (1 primary +
+    /// extras) so a `pub`-field caller cannot hand the dial path (or the
+    /// TUN engine's exclude-set builder) an unbounded list. Deduplication
+    /// and family interleaving happen in
+    /// [`crate::happy_eyeballs::dial_addresses_with`].
+    pub fn resolved_server_addrs(&self) -> Vec<SocketAddr> {
+        const MAX: usize = crate::happy_eyeballs::MAX_DIAL_CANDIDATES;
+        if let Some(slot) = &self.server_candidates_override {
+            let list = slot.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !list.is_empty() {
+                return list.iter().take(MAX).copied().collect();
+            }
         }
+        let mut candidates = Vec::with_capacity(1 + self.server_addrs.len().min(MAX - 1));
+        candidates.push(self.server_addr);
+        candidates.extend(self.server_addrs.iter().take(MAX - 1).copied());
+        candidates
     }
 }
 
@@ -147,6 +181,7 @@ impl fmt::Debug for BeamClientConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BeamClientConfig")
             .field("server_addr", &self.resolved_server_addr())
+            .field("server_addrs", &self.resolved_server_addrs())
             .field("reality", &self.reality)
             .field("user_id", &"<redacted>")
             .field("handshake_timeout", &self.handshake_timeout)
@@ -154,6 +189,13 @@ impl fmt::Debug for BeamClientConfig {
             .field(
                 "socket_protector",
                 &self.socket_protector.as_ref().map(|_| "<socket_protector>"),
+            )
+            .field(
+                "socket_protector_v6",
+                &self
+                    .socket_protector_v6
+                    .as_ref()
+                    .map(|_| "<socket_protector>"),
             )
             .field("keepalive_idle", &self.keepalive_idle)
             .field("keepalive_interval", &self.keepalive_interval)
@@ -244,59 +286,42 @@ pub async fn dial_reality_tls(config: &BeamClientConfig) -> Result<TlsStream, Cl
     dial_reality_tls_at(config, Instant::now() + config.handshake_timeout).await
 }
 
-async fn dial_reality_tls_at(
-    config: &BeamClientConfig,
-    deadline: Instant,
-) -> Result<TlsStream, ClientError> {
-    let server_addr = config.resolved_server_addr();
-
-    let tcp_socket = match server_addr {
+/// Connects one candidate socket with the full per-socket setup: the
+/// pre-connect MSS clamp and `socket_protector` hook, then post-connect
+/// `TCP_NODELAY`, keepalive, and `TCP_USER_TIMEOUT`. Every Happy Eyeballs
+/// attempt runs this, so racing never skips protection or tuning.
+async fn connect_candidate(
+    addr: SocketAddr,
+    protector: Option<SocketProtector>,
+    keepalive_idle: Option<Duration>,
+    keepalive_interval: Option<Duration>,
+    keepalive_count: Option<u32>,
+) -> io::Result<TcpStream> {
+    let tcp_socket = match addr {
         SocketAddr::V4(_) => TcpSocket::new_v4(),
         SocketAddr::V6(_) => TcpSocket::new_v6(),
-    }
-    .map_err(|err| ClientError::Io {
-        stage: STAGE_TCP_CONNECT,
-        source: err,
-    })?;
+    }?;
     #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
     if let Err(err) = beam_sys::set_tcp_maxseg(raw_socket(&tcp_socket), UPSTREAM_TCP_MSS) {
         tracing::debug!(error = %err, mss = UPSTREAM_TCP_MSS, "failed to set upstream TCP_MAXSEG");
     }
     // The protector must run before `connect`, or the connect leaves the VPN
     // through the tunnel it is meant to serve.
-    if let Some(protector) = &config.socket_protector {
-        protector(raw_socket(&tcp_socket)).map_err(|err| ClientError::Io {
-            stage: STAGE_TCP_CONNECT,
-            source: err,
-        })?;
+    if let Some(protector) = &protector {
+        protector(raw_socket(&tcp_socket))?;
     }
 
-    let socket = timeout_at(deadline, tcp_socket.connect(server_addr))
-        .await
-        .map_err(|_| ClientError::Timeout {
-            stage: STAGE_TCP_CONNECT,
-        })?
-        .map_err(|err| ClientError::Io {
-            stage: STAGE_TCP_CONNECT,
-            source: err,
-        })?;
+    let socket = tcp_socket.connect(addr).await?;
     if let Err(err) = socket.set_nodelay(true) {
         tracing::debug!(error = %err, "failed to set upstream TCP_NODELAY");
     }
     let fd = raw_socket(&socket);
-    if let Some(count) = config.keepalive_count
+    if let Some(count) = keepalive_count
         && let Err(err) = beam_sys::set_tcp_keepcnt(fd, count)
     {
         tracing::debug!(error = %err, count, "failed to set upstream TCP_KEEPCNT");
     }
-    if config.keepalive_idle.is_some() != config.keepalive_interval.is_some() {
-        tracing::debug!(
-            idle = ?config.keepalive_idle,
-            interval = ?config.keepalive_interval,
-            "partial TCP keepalive config; keepalive stays disabled unless idle and interval are both set",
-        );
-    }
-    if let (Some(idle), Some(interval)) = (config.keepalive_idle, config.keepalive_interval)
+    if let (Some(idle), Some(interval)) = (keepalive_idle, keepalive_interval)
         && let Err(err) = beam_sys::set_tcp_keepalive(fd, idle, interval)
     {
         tracing::debug!(error = %err, "failed to set upstream TCP keepalive");
@@ -304,14 +329,140 @@ async fn dial_reality_tls_at(
     if let Err(err) = beam_sys::set_tcp_user_timeout(fd, UPSTREAM_TCP_USER_TIMEOUT) {
         tracing::debug!(error = %err, "failed to set upstream TCP_USER_TIMEOUT");
     }
+    Ok(socket)
+}
 
-    let client_conn = build_client_connection(&config.reality)?;
-    let tls = timeout_at(deadline, TlsStream::connect(socket, client_conn))
-        .await
-        .map_err(|_| ClientError::Timeout {
-            stage: STAGE_REALITY_HANDSHAKE,
-        })??;
-    Ok(tls)
+/// Picks the socket protector for one candidate: the IPv6 hook for IPv6
+/// candidates when set, else the family-agnostic/main hook. Windows binds
+/// are family-specific, so a cross-family candidate must never receive the
+/// other family's hook (its `setsockopt` would fail before connect).
+fn protector_for_addr(config: &BeamClientConfig, addr: SocketAddr) -> Option<SocketProtector> {
+    if addr.is_ipv6() && config.socket_protector_v6.is_some() {
+        config.socket_protector_v6.clone()
+    } else {
+        config.socket_protector.clone()
+    }
+}
+
+async fn dial_reality_tls_at(
+    config: &BeamClientConfig,
+    deadline: Instant,
+) -> Result<TlsStream, ClientError> {
+    if config.keepalive_idle.is_some() != config.keepalive_interval.is_some() {
+        tracing::debug!(
+            idle = ?config.keepalive_idle,
+            interval = ?config.keepalive_interval,
+            "partial TCP keepalive config; keepalive stays disabled unless idle and interval are both set",
+        );
+    }
+    // One candidate (the IP-literal default) takes the helper's inline fast
+    // path; several race with a 250 ms stagger under this same deadline.
+    // The REALITY handshake below runs only on the winning stream, so the
+    // server sees exactly one ClientHello.
+    let candidates = config.resolved_server_addrs();
+    let keepalive_idle = config.keepalive_idle;
+    let keepalive_interval = config.keepalive_interval;
+    let keepalive_count = config.keepalive_count;
+    // Every candidate the race actually launched, so a handshake failure
+    // can fall back to candidates that never got a TCP attempt.
+    let attempted: Arc<Mutex<Vec<SocketAddr>>> = Arc::new(Mutex::new(Vec::new()));
+    let socket = crate::happy_eyeballs::dial_addresses_with(
+        &candidates,
+        deadline,
+        crate::happy_eyeballs::HAPPY_EYEBALLS_DELAY,
+        |addr| {
+            let protector = protector_for_addr(config, addr);
+            let attempted = Arc::clone(&attempted);
+            async move {
+                attempted
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(addr);
+                connect_candidate(
+                    addr,
+                    protector,
+                    keepalive_idle,
+                    keepalive_interval,
+                    keepalive_count,
+                )
+                .await
+                .map(|stream| (addr, stream))
+            }
+        },
+    )
+    .await
+    .map_err(|err| match err {
+        crate::happy_eyeballs::HappyEyeballsError::Timeout => ClientError::Timeout {
+            stage: STAGE_TCP_CONNECT,
+        },
+        crate::happy_eyeballs::HappyEyeballsError::Io(source) => ClientError::Io {
+            stage: STAGE_TCP_CONNECT,
+            source,
+        },
+        crate::happy_eyeballs::HappyEyeballsError::Empty => ClientError::Io {
+            stage: STAGE_TCP_CONNECT,
+            source: io::Error::new(io::ErrorKind::AddrNotAvailable, "no server address"),
+        },
+    })?;
+
+    // REALITY handshake on the TCP winner. If that endpoint accepts TCP
+    // but fails the handshake (wrong/stale endpoint), fall back to
+    // candidates the race never launched, still under this deadline.
+    // Candidates already connect-attempted (and aborted) are not retried.
+    let ordered = crate::happy_eyeballs::interleave_address_families(&candidates);
+    let mut stream = socket.1;
+    loop {
+        let client_conn = build_client_connection(&config.reality)?;
+        match timeout_at(deadline, TlsStream::connect(stream, client_conn)).await {
+            Ok(Ok(tls)) => return Ok(tls),
+            Ok(Err(error)) => {
+                let handshake_error = ClientError::Tls(error);
+                // Next never-launched candidate, if any and time remains.
+                let attempted_snapshot: Vec<SocketAddr> = attempted
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                let mut fallback: Option<TcpStream> = None;
+                for addr in ordered
+                    .iter()
+                    .filter(|addr| !attempted_snapshot.contains(addr))
+                {
+                    attempted
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(*addr);
+                    match timeout_at(
+                        deadline,
+                        connect_candidate(
+                            *addr,
+                            protector_for_addr(config, *addr),
+                            keepalive_idle,
+                            keepalive_interval,
+                            keepalive_count,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok(s)) => {
+                            fallback = Some(s);
+                            break;
+                        }
+                        Ok(Err(_)) => continue,
+                        Err(_) => return Err(handshake_error),
+                    }
+                }
+                match fallback {
+                    Some(s) => stream = s,
+                    None => return Err(handshake_error),
+                }
+            }
+            Err(_) => {
+                return Err(ClientError::Timeout {
+                    stage: STAGE_REALITY_HANDSHAKE,
+                });
+            }
+        }
+    }
 }
 
 /// Encodes, writes, and flushes the VLESS request header on an
@@ -581,7 +732,7 @@ mod tests {
     use super::UPSTREAM_TCP_MSS;
     use super::{
         Addons, BeamClientConfig, Command, DEFAULT_KEEPALIVE_COUNT, DEFAULT_KEEPALIVE_IDLE,
-        DEFAULT_KEEPALIVE_INTERVAL, dial_vless, vision_seed,
+        DEFAULT_KEEPALIVE_INTERVAL, dial_vless, protector_for_addr, vision_seed,
     };
     #[cfg(any(target_os = "linux", target_os = "android"))]
     use crate::tls::server::TARGET_MSS;
@@ -592,6 +743,7 @@ mod tests {
     use std::sync::Arc;
     #[cfg(unix)]
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tokio::net::TcpListener;
     use tokio::time::timeout;
@@ -754,6 +906,185 @@ mod tests {
             "a dial-path socket clamped pre-connect must negotiate the clamp \
              ({TARGET_MSS}, or {} with TCP timestamps), got {observed}",
             TARGET_MSS - 12
+        );
+    }
+
+    #[test]
+    fn single_address_config_keeps_the_fast_path_shape() {
+        let addr = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 10), 443));
+        let client = config(addr);
+        assert!(client.server_addrs.is_empty());
+        assert!(client.server_candidates_override.is_none());
+        assert!(client.socket_protector_v6.is_none());
+        assert_eq!(client.resolved_server_addrs(), vec![addr]);
+        assert_eq!(
+            crate::happy_eyeballs::interleave_address_families(&client.resolved_server_addrs()),
+            vec![addr],
+            "a lone candidate must stay a single inline dial"
+        );
+    }
+
+    #[test]
+    fn candidates_override_replaces_static_candidates_as_one_snapshot() {
+        let primary = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 10), 443));
+        let static_extra = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 11), 443));
+        let fresh = SocketAddr::from((Ipv4Addr::new(198, 51, 100, 7), 8443));
+        let secondary = SocketAddr::from((Ipv4Addr::new(198, 51, 100, 8), 8443));
+        let mut client = config(primary);
+        client.server_addrs = vec![static_extra];
+        // One lock holds the whole list: primary element 0, extras after.
+        client.server_candidates_override =
+            Some(Arc::new(std::sync::RwLock::new(vec![fresh, secondary])));
+        assert_eq!(client.resolved_server_addrs(), vec![fresh, secondary]);
+        assert_eq!(client.resolved_server_addr(), fresh);
+    }
+
+    #[test]
+    fn resolved_candidates_are_capped_at_sixteen() {
+        let primary = SocketAddr::from((Ipv4Addr::LOCALHOST, 443));
+        let mut client = config(primary);
+        client.server_addrs = (0..100u16)
+            .map(|port| SocketAddr::from((Ipv4Addr::LOCALHOST, 10_000 + port)))
+            .collect();
+        assert_eq!(
+            client.resolved_server_addrs().len(),
+            crate::happy_eyeballs::MAX_DIAL_CANDIDATES
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn v6_candidate_gets_the_v6_protector_when_set() {
+        let mut client = config(SocketAddr::from((Ipv4Addr::LOCALHOST, 443)));
+        client.socket_protector = Some(Arc::new(|_fd| Err(io::Error::other("v4-hook"))));
+        client.socket_protector_v6 = Some(Arc::new(|_fd| Err(io::Error::other("v6-hook"))));
+        let v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, 443));
+        let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 443));
+        let v4_err = protector_for_addr(&client, v4).expect("v4 hook")(-1);
+        let v6_err = protector_for_addr(&client, v6).expect("v6 hook")(-1);
+        assert_eq!(v4_err.expect_err("v4 hook errors").to_string(), "v4-hook");
+        assert_eq!(v6_err.expect_err("v6 hook errors").to_string(), "v6-hook");
+        // Without a v6 hook, IPv6 falls back to the main hook.
+        client.socket_protector_v6 = None;
+        let fallback = protector_for_addr(&client, v6).expect("fallback hook")(-1);
+        assert_eq!(
+            fallback.expect_err("fallback errors").to_string(),
+            "v4-hook"
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_extra_candidate_dedups_to_one_protected_attempt() {
+        let listener = loopback_listener().await;
+        let server_addr = listener.local_addr().expect("listener address");
+        let accept_task = tokio::spawn(async move {
+            let _ = timeout(Duration::from_secs(2), listener.accept()).await;
+        });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut client = config(server_addr);
+        // The same address again must not spawn a second racing attempt.
+        client.server_addrs = vec![server_addr, server_addr];
+        let protect_calls = Arc::clone(&calls);
+        client.socket_protector = Some(Arc::new(move |_fd| {
+            protect_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }));
+        // The listener accepts then drops, so the REALITY handshake fails
+        // fast; only the protector count is asserted here.
+        let _ = dial_vless(&client, Command::Tcp, Addons::vision(), None).await;
+        accept_task.await.expect("accept task join");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "duplicate candidates must collapse to the single-address fast path"
+        );
+    }
+
+    #[tokio::test]
+    async fn blackholed_first_candidate_races_to_the_live_second() {
+        let listener = loopback_listener().await;
+        let live = listener.local_addr().expect("listener address");
+        let accepted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let accept_flag = Arc::clone(&accepted);
+        let accept_task = tokio::spawn(async move {
+            if let Ok(Ok((socket, _))) = timeout(Duration::from_secs(5), listener.accept()).await {
+                accept_flag.store(true, Ordering::SeqCst);
+                drop(socket);
+            }
+        });
+        // TEST-NET-1: documentation range, no responder; the SYN stalls or
+        // fails unreachable, never completes. The live loopback must win
+        // near the 250 ms stagger, far below the 5 s handshake budget.
+        let blackholed = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 443));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let protect_calls = Arc::clone(&calls);
+        let mut client = config(blackholed);
+        client.handshake_timeout = Duration::from_secs(5);
+        client.server_addrs = vec![live];
+        client.socket_protector = Some(Arc::new(move |_fd| {
+            protect_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }));
+
+        let start = tokio::time::Instant::now();
+        // The listener drops the accepted socket, so the REALITY handshake
+        // on the winning stream fails; reaching it proves the race won.
+        let result = dial_vless(&client, Command::Tcp, Addons::vision(), None).await;
+        let elapsed = start.elapsed();
+        accept_task.await.expect("accept task join");
+
+        assert!(result.is_err(), "dropped winner must fail the handshake");
+        assert!(
+            accepted.load(Ordering::SeqCst),
+            "the live second candidate must receive the winning connection"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "every racing attempt must run the socket protector before connect"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "race must beat the 5 s budget, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn handshake_failure_falls_back_to_a_never_launched_candidate() {
+        // Both listeners accept TCP then drop it, so the REALITY handshake
+        // fails fast on each. The first candidate wins the race instantly;
+        // the second is never launched by the race, so only the handshake
+        // fallback can reach its listener.
+        let first_listener = loopback_listener().await;
+        let first_addr = first_listener.local_addr().expect("first address");
+        let second_listener = loopback_listener().await;
+        let second_addr = second_listener.local_addr().expect("second address");
+        let second_accepted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&second_accepted);
+        let second_task = tokio::spawn(async move {
+            if let Ok(Ok((socket, _))) =
+                timeout(Duration::from_secs(2), second_listener.accept()).await
+            {
+                flag.store(true, Ordering::SeqCst);
+                drop(socket);
+            }
+        });
+        let first_task = tokio::spawn(async move {
+            if let Ok(Ok((socket, _))) =
+                timeout(Duration::from_secs(2), first_listener.accept()).await
+            {
+                drop(socket);
+            }
+        });
+        let mut client = config(first_addr);
+        client.server_addrs = vec![second_addr];
+        let result = dial_vless(&client, Command::Tcp, Addons::vision(), None).await;
+        first_task.await.expect("first accept task");
+        second_task.await.expect("second accept task");
+        assert!(result.is_err(), "both endpoints drop the handshake");
+        assert!(
+            second_accepted.load(Ordering::SeqCst),
+            "handshake fallback must dial the never-launched second candidate"
         );
     }
 

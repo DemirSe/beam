@@ -355,7 +355,10 @@ pub struct LinuxRouteGuard {
     auto_route: bool,
     routes_state_path: PathBuf,
     tun_v4_net: Option<IpNet>,
-    server_ip: IpAddr,
+    /// Every server candidate IP; one host bypass route is tracked per
+    /// entry in the parallel `server_bypass_routes` /
+    /// `server_bypass_preexisting` vecs.
+    server_ips: Vec<IpAddr>,
     local_dns_ip: Option<IpAddr>,
     configured_bypass_v4: Vec<String>,
     configured_bypass_v6: Vec<String>,
@@ -366,8 +369,8 @@ pub struct LinuxRouteGuard {
     installed_v4_high: bool,
     installed_v6_low: bool,
     installed_v6_high: bool,
-    server_bypass_route: Option<(IpAddr, Option<String>, String)>,
-    server_bypass_preexisting: bool,
+    server_bypass_routes: Vec<Option<(IpAddr, Option<String>, String)>>,
+    server_bypass_preexisting: Vec<bool>,
     local_dns_bypass_route: Option<(IpAddr, Option<String>, String)>,
     local_dns_bypass_preexisting: bool,
     extra_bypass_v4: Vec<(String, Option<String>, String)>,
@@ -401,7 +404,7 @@ impl LinuxRouteGuard {
         cidr: &str,
         mtu: usize,
         auto_route: bool,
-        server_ip: IpAddr,
+        server_ips: Vec<IpAddr>,
         local_dns_ip: Option<IpAddr>,
         tun_dns_peer: Option<Ipv4Addr>,
         bypass_cidrs: &[String],
@@ -411,7 +414,7 @@ impl LinuxRouteGuard {
             cidr,
             mtu,
             auto_route,
-            server_ip,
+            server_ips,
             local_dns_ip,
             tun_dns_peer,
             bypass_cidrs,
@@ -427,7 +430,7 @@ impl LinuxRouteGuard {
         cidr: &str,
         mtu: usize,
         auto_route: bool,
-        server_ip: IpAddr,
+        server_ips: Vec<IpAddr>,
         local_dns_ip: Option<IpAddr>,
         tun_dns_peer: Option<Ipv4Addr>,
         bypass_cidrs: &[String],
@@ -452,7 +455,9 @@ impl LinuxRouteGuard {
             auto_route,
             routes_state_path,
             tun_v4_net: IpNet::parse_cidr(cidr),
-            server_ip,
+            server_bypass_routes: vec![None; server_ips.len()],
+            server_bypass_preexisting: vec![false; server_ips.len()],
+            server_ips,
             local_dns_ip,
             configured_bypass_v4,
             configured_bypass_v6,
@@ -463,8 +468,6 @@ impl LinuxRouteGuard {
             installed_v4_high: false,
             installed_v6_low: false,
             installed_v6_high: false,
-            server_bypass_route: None,
-            server_bypass_preexisting: false,
             local_dns_bypass_route: None,
             local_dns_bypass_preexisting: false,
             extra_bypass_v4: Vec::new(),
@@ -574,17 +577,28 @@ impl LinuxRouteGuard {
             }
             result
         };
-        if !self.server_ip.is_loopback() && gateway_for_ip(gw, self.server_ip).is_some() {
-            if self.server_bypass_route.is_none() && !self.server_bypass_preexisting {
-                state = state.merge(BypassRouteState::Absent);
-            } else {
-                let (flag, prefix) = host_route_args(self.server_ip);
-                state = state.merge(checked(flag, &prefix).into());
+        for (idx, ip) in self.server_ips.iter().enumerate() {
+            if !ip.is_loopback() && gateway_for_ip(gw, *ip).is_some() {
+                let tracked = self
+                    .server_bypass_routes
+                    .get(idx)
+                    .is_some_and(|route| route.is_some());
+                let preexisting = self
+                    .server_bypass_preexisting
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(false);
+                if !tracked && !preexisting {
+                    state = state.merge(BypassRouteState::Absent);
+                } else {
+                    let (flag, prefix) = host_route_args(*ip);
+                    state = state.merge(checked(flag, &prefix).into());
+                }
             }
         }
         if let Some(dns_ip) = local_dns
             && !dns_ip.is_loopback()
-            && dns_ip != self.server_ip
+            && !self.server_ips.contains(&dns_ip)
             && !self.is_in_tun_subnet(dns_ip)
             && gateway_for_ip(gw, dns_ip).is_some()
         {
@@ -676,12 +690,14 @@ impl LinuxRouteGuard {
         {
             self.local_dns_bypass_route = Some(route);
         }
-        if let Some(route) = self.server_bypass_route.take()
-            && remove_host_bypass(route.0, route.1.as_deref(), &route.2).is_err()
-        {
-            self.server_bypass_route = Some(route);
+        for slot in &mut self.server_bypass_routes {
+            if let Some(route) = slot.take()
+                && remove_host_bypass(route.0, route.1.as_deref(), &route.2).is_err()
+            {
+                *slot = Some(route);
+            }
         }
-        self.server_bypass_preexisting = false;
+        self.server_bypass_preexisting.fill(false);
         self.local_dns_bypass_preexisting = false;
 
         let now = Instant::now();
@@ -695,33 +711,42 @@ impl LinuxRouteGuard {
         let recheck = RouteSnapshot::load(new_gw);
         let mut recheck_failed = false;
 
-        if !self.server_ip.is_loopback()
-            && let Some((maybe_gw, dev)) = gateway_for_ip(new_gw, self.server_ip)
+        // Zip the candidate with its parallel slots: a desynced vector
+        // truncates instead of panicking a route-monitor tick.
+        for ((ip, slot), preexisting) in self
+            .server_ips
+            .clone()
+            .into_iter()
+            .zip(self.server_bypass_routes.iter_mut())
+            .zip(self.server_bypass_preexisting.iter_mut())
         {
+            if ip.is_loopback() {
+                continue;
+            }
+            let Some((maybe_gw, dev)) = gateway_for_ip(new_gw, ip) else {
+                continue;
+            };
             // Re-check after removing our own route: only a route that is still
             // present here was pre-existing and must be preserved.
-            let (flag, prefix) = host_route_args(self.server_ip);
+            let (flag, prefix) = host_route_args(ip);
             match recheck.check(flag, &prefix) {
                 RouteCheck::Present => {
-                    info!(ip = %self.server_ip, "preserving pre-existing exact route for beam server");
+                    info!(ip = %ip, "preserving pre-existing exact route for beam server");
                     // A still-tracked route whose removal just failed is ours,
                     // not pre-existing; keep it tracked for the next retry.
-                    if self.server_bypass_route.is_none() {
-                        self.server_bypass_preexisting = true;
+                    if slot.is_none() {
+                        *preexisting = true;
                     }
                 }
-                RouteCheck::Absent => {
-                    match install_host_bypass(self.server_ip, maybe_gw.as_deref(), dev) {
-                        Ok(()) => {
-                            info!(ip = %self.server_ip, via = ?maybe_gw, dev = %dev, "installed server bypass route");
-                            self.server_bypass_route =
-                                Some((self.server_ip, maybe_gw.clone(), dev.clone()));
-                        }
-                        Err(err) => {
-                            warn!(ip = %self.server_ip, dev = %dev, error = %err, "failed to install server bypass route");
-                        }
+                RouteCheck::Absent => match install_host_bypass(ip, maybe_gw.as_deref(), dev) {
+                    Ok(()) => {
+                        info!(ip = %ip, via = ?maybe_gw, dev = %dev, "installed server bypass route");
+                        *slot = Some((ip, maybe_gw.clone(), dev.clone()));
                     }
-                }
+                    Err(err) => {
+                        warn!(ip = %ip, dev = %dev, error = %err, "failed to install server bypass route");
+                    }
+                },
                 // The lookup is unresolved or the route is linkdown: keep the
                 // last-known route state and ask the caller to retry.
                 RouteCheck::Unusable | RouteCheck::Error(_) => recheck_failed = true,
@@ -730,7 +755,7 @@ impl LinuxRouteGuard {
 
         if let Some(dns_ip) = self.local_dns_ip
             && !dns_ip.is_loopback()
-            && dns_ip != self.server_ip
+            && !self.server_ips.contains(&dns_ip)
             && !self.is_in_tun_subnet(dns_ip)
             && let Some((maybe_gw, dev)) = gateway_for_ip(new_gw, dns_ip)
         {
@@ -858,7 +883,7 @@ impl LinuxRouteGuard {
             || ip.is_loopback()
             || ip.is_unspecified()
             || ip.is_multicast()
-            || ip == self.server_ip
+            || self.server_ips.contains(&ip)
             || self.is_in_tun_subnet(ip)
         {
             return;
@@ -1080,7 +1105,8 @@ impl LinuxRouteGuard {
 
     fn collect_persisted_routes(&self) -> Vec<PersistedRoute> {
         let mut out = Vec::new();
-        if let Some((ip, maybe_gw, dev)) = self.server_bypass_route.as_ref() {
+        for route in self.server_bypass_routes.iter().flatten() {
+            let (ip, maybe_gw, dev) = route;
             out.push(host_persisted_route(*ip, maybe_gw.clone(), dev.clone()));
         }
         if let Some((ip, maybe_gw, dev)) = self.local_dns_bypass_route.as_ref() {
@@ -1177,12 +1203,14 @@ impl Drop for LinuxRouteGuard {
         {
             complete = false;
         }
-        if let Some((ip, maybe_gw, dev)) = self.server_bypass_route.as_ref()
-            && let Err(err) =
+        for route in self.server_bypass_routes.iter().flatten() {
+            let (ip, maybe_gw, dev) = route;
+            if let Err(err) =
                 remove_host_bypass_with_deadline(*ip, maybe_gw.as_deref(), dev, deadline)
-        {
-            warn!(%ip, error = %err, "failed to remove server bypass route on shutdown");
-            complete = false;
+            {
+                warn!(%ip, error = %err, "failed to remove server bypass route on shutdown");
+                complete = false;
+            }
         }
         if complete {
             let _ = std::fs::remove_file(&self.routes_state_path);
@@ -2355,7 +2383,7 @@ mod tests {
             auto_route: true,
             routes_state_path: PathBuf::from("/nonexistent/routes.state"),
             tun_v4_net: IpNet::parse_cidr("172.19.0.1/30"),
-            server_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            server_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
             local_dns_ip: None,
             configured_bypass_v4: Vec::new(),
             configured_bypass_v6: Vec::new(),
@@ -2369,8 +2397,8 @@ mod tests {
             installed_v4_high: false,
             installed_v6_low: false,
             installed_v6_high: false,
-            server_bypass_route: None,
-            server_bypass_preexisting: false,
+            server_bypass_routes: vec![None],
+            server_bypass_preexisting: vec![false],
             local_dns_bypass_route: None,
             local_dns_bypass_preexisting: false,
             extra_bypass_v4: Vec::new(),
@@ -2506,7 +2534,7 @@ default via 192.168.88.1 dev wlan0 proto dhcp metric 600
             auto_route: true,
             routes_state_path: PathBuf::from("/nonexistent/routes.state"),
             tun_v4_net: IpNet::parse_cidr("172.19.0.1/30"),
-            server_ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)),
+            server_ips: vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))],
             local_dns_ip: None,
             configured_bypass_v4: Vec::new(),
             configured_bypass_v6: Vec::new(),
@@ -2521,8 +2549,8 @@ default via 192.168.88.1 dev wlan0 proto dhcp metric 600
             installed_v4_high: false,
             installed_v6_low: false,
             installed_v6_high: false,
-            server_bypass_route: None,
-            server_bypass_preexisting: false,
+            server_bypass_routes: vec![None],
+            server_bypass_preexisting: vec![false],
             local_dns_bypass_route: None,
             local_dns_bypass_preexisting: false,
             extra_bypass_v4: Vec::new(),
@@ -2538,7 +2566,7 @@ default via 192.168.88.1 dev wlan0 proto dhcp metric 600
             auto_route: true,
             routes_state_path: PathBuf::from("/nonexistent/routes.state"),
             tun_v4_net: IpNet::parse_cidr("172.19.0.1/30"),
-            server_ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)),
+            server_ips: vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))],
             local_dns_ip: None,
             configured_bypass_v4: vec!["198.51.100.1/32".to_owned()],
             configured_bypass_v6: Vec::new(),
@@ -2549,8 +2577,8 @@ default via 192.168.88.1 dev wlan0 proto dhcp metric 600
             installed_v4_high: false,
             installed_v6_low: false,
             installed_v6_high: false,
-            server_bypass_route: None,
-            server_bypass_preexisting: false,
+            server_bypass_routes: vec![None],
+            server_bypass_preexisting: vec![false],
             local_dns_bypass_route: None,
             local_dns_bypass_preexisting: false,
             extra_bypass_v4: vec![(
@@ -2704,11 +2732,11 @@ default via 192.168.88.1 dev wlan0 proto dhcp metric 600
             Some("192.168.1.1".to_owned()),
             "eth0".to_owned(),
         ));
-        guard.server_bypass_route = Some((
+        guard.server_bypass_routes = vec![Some((
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             Some("192.168.1.1".to_owned()),
             "eth0".to_owned(),
-        ));
+        ))];
         let gw = guard.current_gw.clone();
 
         assert!(!guard.bypass_routes_installed(), "error is not a real miss");
@@ -2726,7 +2754,7 @@ default via 192.168.88.1 dev wlan0 proto dhcp metric 600
             "all-error tick reinstalled: {first}"
         );
         assert_eq!(guard.extra_bypass_v4.len(), 1);
-        assert!(guard.server_bypass_route.is_some());
+        assert!(guard.server_bypass_routes.iter().any(Option::is_some));
 
         std::fs::remove_file(&error).expect("clear lookup error");
         assert!(
@@ -3210,11 +3238,11 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
                 "eth0".to_owned(),
             ),
         ];
-        guard.server_bypass_route = Some((
+        guard.server_bypass_routes = vec![Some((
             IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)),
             Some("192.168.1.1".to_owned()),
             "eth0".to_owned(),
-        ));
+        ))];
         assert!(
             ip_binary().expect("fake ip").contains("beam-fake-ip"),
             "test must use the fake ip binary"
@@ -3909,7 +3937,10 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
             "172.19.0.1/30",
             1500,
             true,
-            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)),
+            vec![
+                IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)),
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
+            ],
             None,
             None,
             &["198.18.0.0/15".to_owned()],
@@ -3924,7 +3955,15 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
         );
         assert!(
             log.contains("route del 203.0.113.10/32"),
-            "server bypass route survived: {log}"
+            "first server bypass route survived: {log}"
+        );
+        assert!(
+            log.contains("route del 198.51.100.20/32"),
+            "second server bypass route survived: {log}"
+        );
+        assert!(
+            log.contains("route replace 198.51.100.20/32"),
+            "second candidate never got its own host bypass: {log}"
         );
         assert!(
             log.contains("route del 198.18.0.0/15"),

@@ -31,6 +31,9 @@ local_suffixes = ["lan", "local", "internal"]
 single_label_local = true
 cache_size = 1024
 query_timeout_ms = 4000
+# Serve an expired tunneled answer (TTL 0) for this long past its TTL while
+# one background refresh runs (RFC 8767). 0 disables serve-stale.
+stale_grace_secs = 300
 ipv4_only = false
 
 [bypass]

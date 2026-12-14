@@ -661,6 +661,13 @@ impl XudpClient {
         self.dropped_frames.swap(0, Ordering::Relaxed)
     }
 
+    /// Frames currently queued for the mux writer, not yet written.
+    pub fn outbound_queue_len(&self) -> usize {
+        self.outbound_tx
+            .as_ref()
+            .map_or(0, |tx| tx.max_capacity().saturating_sub(tx.capacity()))
+    }
+
     /// Gracefully flushes queued frames and sends TLS `close_notify` before closing.
     pub async fn close(self) {
         self.close_with_timeout(CLOSE_FLUSH_TIMEOUT).await;

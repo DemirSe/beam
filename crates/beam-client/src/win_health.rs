@@ -75,6 +75,7 @@ use crate::health_shared::{
 #[cfg(windows)]
 use crate::health_shared::{
     INITIAL_OFFLINE_BACKOFF_SECS, PROBE_TIMEOUT, ROUTE_HEALTH_CHECK_INTERVAL, log_probe_failure,
+    server_has_any_gateway,
 };
 /// State tokens and the tick decision shared with the Linux monitor; used by
 /// the platform-independent [`activity_tick_decision`] below.
@@ -247,7 +248,7 @@ pub fn spawn_windows_network_monitor(
     ifname: String,
     tun_luid: u64,
     tun_net: IpNet,
-    server_addr: SocketAddr,
+    server_candidates: Vec<SocketAddr>,
     auto_route: bool,
     fixed_local_dns: Option<IpAddr>,
     routes: Arc<Mutex<Option<WindowsRouteGuard>>>,
@@ -259,6 +260,18 @@ pub fn spawn_windows_network_monitor(
     mut shutdown: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        // Gateway and probe decisions key to the whole candidate set, not
+        // only the primary (see the Linux monitor).
+        let server_addr = server_candidates
+            .first()
+            .copied()
+            .unwrap_or_else(|| SocketAddr::from((Ipv4Addr::LOCALHOST, 443)));
+        let mut server_ips: Vec<IpAddr> = Vec::with_capacity(server_candidates.len());
+        for addr in &server_candidates {
+            if !server_ips.contains(&addr.ip()) {
+                server_ips.push(addr.ip());
+            }
+        }
         let (change_tx, mut change_rx) = watch::channel(0_u64);
         let change_seq = Arc::new(AtomicU64::new(0));
         // The watcher cancels its registrations on drop, so it must outlive the
@@ -312,10 +325,8 @@ pub fn spawn_windows_network_monitor(
                 check_routes_now = true;
             }
 
-            let server_currently_has_gw = match server_addr.ip() {
-                IpAddr::V4(_) => last_gw.v4.is_some(),
-                IpAddr::V6(_) => last_gw.v6.is_some(),
-            };
+            let server_currently_has_gw =
+                server_has_any_gateway(&server_ips, last_gw.v4.is_some(), last_gw.v6.is_some());
             let route_retry_due = next_route_retry_at.is_some_and(|due| now_mono >= due);
             let route_periodic_due = now_mono >= next_route_check_at;
             let should_check_routes = check_routes_now
@@ -363,10 +374,11 @@ pub fn spawn_windows_network_monitor(
             };
 
             let gw_changed = current_gw != last_gw;
-            let server_has_gw = match server_addr.ip() {
-                IpAddr::V4(_) => current_gw.v4.is_some(),
-                IpAddr::V6(_) => current_gw.v6.is_some(),
-            };
+            let server_has_gw = server_has_any_gateway(
+                &server_ips,
+                current_gw.v4.is_some(),
+                current_gw.v6.is_some(),
+            );
             let any_gw = current_gw.v4.is_some() || current_gw.v6.is_some();
 
             if gw_changed
@@ -430,18 +442,19 @@ pub fn spawn_windows_network_monitor(
                 } else {
                     activity.recent_failure_streak(degraded_window)
                 };
-                let no_gateway = auto_route && !server_has_gw && !server_addr.ip().is_loopback();
+                // Loopback counts as has-gateway in the helper, keeping
+                // the old `!is_loopback` guard.
+                let no_gateway = auto_route && !server_has_gw;
                 let (state, reason, rtt_ms) = if let Some(decision) =
                     activity_tick_decision(no_gateway, failure_streak, recent_window, &activity)
                 {
                     decision
                 } else {
-                    match probe_server_rtt(server_addr, active_if.clone(), auto_route).await {
+                    match probe_any_candidate_rtt(&server_candidates, active_if.clone(), auto_route)
+                        .await
+                    {
                         Ok(rtt_ms) => bare_probe_tick_decision(rtt_ms),
-                        Err(err) => {
-                            log_probe_failure(server_addr, &err);
-                            (STATE_RECONNECTING, "probe_failed", None)
-                        }
+                        Err(_err) => (STATE_RECONNECTING, "probe_failed", None),
                     }
                 };
                 let probe_ok = state == STATE_CONNECTED || state == STATE_IDLE;
@@ -723,6 +736,32 @@ async fn probe_server_rtt(
             "server reachability probe timed out",
         )),
     }
+}
+
+/// Probes every candidate in order (each attempt bounded by
+/// [`PROBE_TIMEOUT`] and bound to its family's physical interface) until
+/// one connects, so a dead primary cannot keep the idle probe red while a
+/// secondary candidate answers.
+#[cfg(windows)]
+async fn probe_any_candidate_rtt(
+    candidates: &[SocketAddr],
+    active_if: ActivePhysicalInterface,
+    auto_route: bool,
+) -> io::Result<u64> {
+    let mut last_err = io::Error::new(
+        io::ErrorKind::AddrNotAvailable,
+        "no server candidates to probe",
+    );
+    for addr in candidates {
+        match probe_server_rtt(*addr, active_if.clone(), auto_route).await {
+            Ok(rtt) => return Ok(rtt),
+            Err(err) => {
+                log_probe_failure(*addr, &err);
+                last_err = err;
+            }
+        }
+    }
+    Err(last_err)
 }
 
 #[cfg(test)]

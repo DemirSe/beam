@@ -1,4 +1,8 @@
 use super::*;
+use crate::happy_eyeballs::{
+    HAPPY_EYEBALLS_DELAY, HappyEyeballsError, MAX_CONCURRENT_DIAL_ATTEMPTS, MAX_DIAL_CANDIDATES,
+    dial_addresses_with, interleave_address_families,
+};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::task::{Context, Poll};
 use tokio::io::ReadBuf;
@@ -541,12 +545,10 @@ async fn happy_eyeballs_bounds_concurrent_in_flight_attempts_and_times_out() {
     .await
     .expect_err("all stalled addresses must time out");
 
-    assert!(matches!(
-        err,
-        TlsServerError::Timeout {
-            stage: "destination dial"
-        }
-    ));
+    assert!(
+        matches!(err, HappyEyeballsError::Timeout),
+        "destination dial must map the shared timeout: {err:?}"
+    );
     assert_eq!(
         peak.load(Ordering::SeqCst),
         MAX_CONCURRENT_DIAL_ATTEMPTS,
@@ -571,7 +573,7 @@ async fn happy_eyeballs_returns_io_error_when_all_candidates_fail() {
     .expect_err("all failing candidates must return an error");
 
     assert!(
-        matches!(err, TlsServerError::Io(ref e) if e.kind() == io::ErrorKind::ConnectionRefused),
+        matches!(err, HappyEyeballsError::Io(ref e) if e.kind() == io::ErrorKind::ConnectionRefused),
         "expected ConnectionRefused IO error, got {err:?}"
     );
 }

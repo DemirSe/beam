@@ -267,7 +267,10 @@ fn main() -> ExitCode {
         };
     }
 
-    let validated = match ClientFileConfig::load(&cli.config_path) {
+    // Bounded: a hostname `server.address` resolves through the OS
+    // resolver with no deadline of its own, so `--check` and startup
+    // abandon the wait at `HOSTNAME_RESOLUTION_DEADLINE`.
+    let validated = match ClientFileConfig::load_bounded(&cli.config_path) {
         Ok(cfg) => cfg,
         Err(err) => {
             eprintln!("config error ({}): {err}", cli.config_path.display());
@@ -477,7 +480,7 @@ fn import_link_from_stdin(config_path: &Path) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let server = match ClientFileConfig::parse_and_validate(&updated) {
+    let server = match ClientFileConfig::parse_and_validate_bounded(&updated) {
         Ok(cfg) => cfg.engine.client.server_addr,
         Err(err) => {
             eprintln!("import error: imported config does not validate: {err}");
@@ -518,7 +521,7 @@ async fn run_client(mut cfg: ValidatedConfig) -> Result<(), Box<dyn std::error::
         &cfg.tun_cidr,
         cfg.mtu,
         cfg.auto_route,
-        cfg.server_ip,
+        cfg.server_ips.clone(),
         cfg.initial_local_dns,
         cfg.tun_dns_peer,
         &cfg.bypass_cidrs,
@@ -553,7 +556,7 @@ async fn run_client(mut cfg: ValidatedConfig) -> Result<(), Box<dyn std::error::
     let mut monitor_handle = spawn_network_monitor(
         actual_name.clone(),
         cfg.tun_net,
-        cfg.engine.client.server_addr,
+        cfg.engine.client.resolved_server_addrs(),
         cfg.auto_route,
         cfg.fixed_local_dns,
         Arc::clone(&routes),

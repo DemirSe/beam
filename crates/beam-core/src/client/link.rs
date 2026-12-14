@@ -15,6 +15,7 @@
 //! bounded input length and never panics.
 
 use std::fmt;
+use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 
@@ -166,10 +167,39 @@ impl ParsedClientLink {
         self,
         server_addr: SocketAddr,
     ) -> Result<BeamClientConfig, RealityClientError> {
+        self.into_beam_client_config_with_candidates(server_addr, Vec::new())
+    }
+
+    /// Builds a [`BeamClientConfig`] with extra Happy Eyeballs candidates
+    /// beyond the primary `server_addr`. An empty `server_addrs` keeps the
+    /// single-address fast path.
+    pub fn into_beam_client_config_with_candidates(
+        self,
+        server_addr: SocketAddr,
+        server_addrs: Vec<SocketAddr>,
+    ) -> Result<BeamClientConfig, RealityClientError> {
         let short_id_hex = hex::encode(&self.short_id);
         let reality = RealityClientConfig::new(self.public_key, &short_id_hex, self.server_name)?;
-        Ok(BeamClientConfig::new(server_addr, reality, self.user_id))
+        let mut config = BeamClientConfig::new(server_addr, reality, self.user_id);
+        config.server_addrs = server_addrs;
+        Ok(config)
     }
+
+    /// Resolves [`Self::host`] on [`Self::port`] to every usable candidate:
+    /// deduplicated, IPv4/IPv6 interleaved, capped at 16. An IP-literal host
+    /// returns exactly one candidate without touching the resolver.
+    ///
+    /// This blocks in the platform resolver; call it before a TUN owns the
+    /// default route, or supply a literal address instead.
+    pub fn resolve_candidates(&self) -> io::Result<Vec<SocketAddr>> {
+        crate::happy_eyeballs::resolve_candidates_blocking(&self.host, self.port)
+    }
+
+    // No `into_beam_client_config_resolved` convenience: it had no
+    // production caller (desktop rejects hostname links; Android resolves
+    // through its own path). Call `resolve_candidates` (blocking; call
+    // before a TUN owns the default route) and
+    // `into_beam_client_config_with_candidates` until a caller exists.
 }
 
 impl fmt::Debug for ParsedClientLink {
@@ -363,7 +393,7 @@ fn parse_port(text: &str) -> Result<u16, ClientLinkError> {
 /// without dots: `2130706433`, `0x7f000001`, `0x7f.0.0.1`, `0177.0.0.1`)
 /// that is not a canonical [`Ipv4Addr`] is rejected, so a mistyped numeric
 /// address cannot silently resolve as an IP literal instead of failing.
-fn validate_host(host: &str) -> Result<(), ClientLinkError> {
+pub fn validate_host(host: &str) -> Result<(), ClientLinkError> {
     if host.is_empty() {
         return Err(ClientLinkError::Host);
     }
@@ -589,6 +619,47 @@ mod tests {
             &hex::decode(SHORT_ID_HEX).unwrap()[..]
         );
         assert!(!format!("{config:?}").contains(USER_ID));
+    }
+
+    #[test]
+    fn ip_literal_link_resolves_to_the_single_fast_path_candidate() {
+        let parsed = parse_client_link(&generated_link("203.0.113.10", 443, "beam")).expect("link");
+        assert_eq!(
+            parsed.resolve_candidates().expect("literal candidates"),
+            vec![SocketAddr::from((Ipv4Addr::new(203, 0, 113, 10), 443))]
+        );
+        let config = parsed
+            .into_beam_client_config_with_candidates(
+                SocketAddr::from((Ipv4Addr::new(203, 0, 113, 10), 443)),
+                Vec::new(),
+            )
+            .expect("config from literal candidates");
+        assert_eq!(config.resolved_server_addrs().len(), 1);
+        assert!(config.server_addrs.is_empty());
+    }
+
+    #[test]
+    fn hostname_link_resolves_all_candidates_into_the_config() {
+        let parsed = parse_client_link(&generated_link("localhost", 8443, "beam")).expect("link");
+        let candidates = parsed.resolve_candidates().expect("localhost candidates");
+        assert!(!candidates.is_empty());
+        assert!(candidates.len() <= crate::happy_eyeballs::MAX_DIAL_CANDIDATES);
+        assert!(candidates.iter().all(|addr| addr.port() == 8443));
+        assert!(candidates.iter().any(|addr| addr.ip().is_loopback()));
+
+        // Round-trip through the [0] / [1..] split: the dial path
+        // re-interleaves idempotently, so getaddrinfo's preferred family
+        // stays first.
+        let config = parsed
+            .into_beam_client_config_with_candidates(candidates[0], candidates[1..].to_vec())
+            .expect("resolved config");
+        assert_eq!(config.resolved_server_addrs(), candidates);
+        assert_eq!(config.server_addr, candidates[0]);
+        assert_eq!(config.server_addrs, candidates[1..]);
+        assert_eq!(
+            crate::happy_eyeballs::interleave_address_families(&config.resolved_server_addrs()),
+            candidates
+        );
     }
 
     #[test]

@@ -152,6 +152,7 @@ fn main() {
                 tx_id: Some(round as u16),
                 ttl_fields: &hit.ttl_fields,
                 elapsed_secs: hit.elapsed_secs,
+                zero_ttl: hit.is_stale,
             },
         )
         .expect("reply packet");
@@ -245,7 +246,14 @@ fn main() {
         let hit = fast_cache
             .lock()
             .expect("cache lock")
-            .get_hit_borrowed(q.qname(), q.qtype, q.qclass, q.dnssec_ok, Instant::now())
+            .get_hit_borrowed_cd(
+                q.qname(),
+                q.qtype,
+                q.qclass,
+                q.dnssec_ok,
+                q.checking_disabled,
+                Instant::now(),
+            )
             .expect("cache hit");
         let pkt = build_ip_udp_packet_patched(
             dst.ip(),

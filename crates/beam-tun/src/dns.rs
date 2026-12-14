@@ -55,15 +55,39 @@ const MAX_CACHE_TTL_SECS: u32 = 3600;
 const NEGATIVE_CACHE_TTL_SECS: u32 = 15;
 const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(4);
 /// Shared cap and idle TTL for the DoH and DNS-over-TCP keep-alive pools
-/// ([`KeepAlivePool`]): both carry at most 4 idle streams, allow 4 concurrent
-/// queries, and expire entries passively after 30 s, so one constant pair keeps
-/// the budgets identical.
+/// ([`KeepAlivePool`]): both carry at most 4 idle streams on desktop and
+/// expire entries passively after 30 s. Idle size and query concurrency are
+/// separate budgets: idle sockets are the standing RAM/radio cost, while
+/// concurrency only exists transiently during a burst.
 const MAX_DNS_POOL_SIZE: usize = 4;
 const DNS_POOL_IDLE_TTL: Duration = Duration::from_secs(30);
-/// Concurrent pooled queries allowed on every profile. Idle sockets are the
-/// RAM cost that shrinks on mobile, but limiting concurrency too would queue a
-/// page-load DNS burst behind four handshakes on Android as well.
-const MAX_DNS_POOL_CONCURRENT: usize = 4;
+/// Concurrent pooled queries on desktop. A 64-name burst (A+AAAA) queues
+/// behind four handshakes at concurrency 4; 16 cuts the queue to one wave
+/// while `put` still parks at most [`MAX_DNS_POOL_SIZE`] idle streams.
+const MAX_DNS_POOL_CONCURRENT: usize = 16;
+/// Concurrent pooled queries on the mobile profile: above the old shared
+/// value of 4 so a page-load burst still parallelizes, below desktop so a
+/// burst of REALITY handshakes stays bounded on a low-end phone.
+const MOBILE_DNS_POOL_CONCURRENT: usize = 8;
+/// Default serve-stale grace after `expires_at` for positive tunneled
+/// answers (RFC 8767): an expired entry inside the grace is served at once
+/// with TTL 0 while one coalesced background refresh revalidates it, and an
+/// upstream error inside the grace serves stale instead of SERVFAIL.
+/// `Duration::ZERO` disables serve-stale. Mirrors the proven server-side
+/// pattern in `beam-core/src/dns.rs` (shorter than sing-box optimistic DNS).
+const DEFAULT_STALE_GRACE: Duration = Duration::from_secs(300);
+/// Cooldown before a new background refresh after a failed one, mirroring
+/// `beam-core/src/dns.rs`, so a persistent upstream outage cannot turn
+/// stale hits into a refresh storm (one attempt per key per cooldown).
+const STALE_REFRESH_FAILURE_COOLDOWN: Duration = Duration::from_secs(5);
+/// UDP-payload-limit half of the transport-neutral in-flight key used for
+/// background stale refreshes, so a miss on either transport can join one
+/// refresh instead of spawning a duplicate leader per transport switch.
+const STALE_REFRESH_KEY_UDP_LIMIT: u16 = u16::MAX;
+/// Pool-slot wait budget for a background stale refresh: its caller already
+/// has an answer, so it must not queue FIFO ahead of foreground queries
+/// for the whole `query_timeout`. Expiry fails the refresh (and snoozes).
+const BG_REFRESH_SLOT_WAIT: Duration = Duration::from_millis(200);
 /// Upper clamp for embedder-supplied pool budgets, so `usize::MAX` can never
 /// reach `Semaphore::new` (which panics above its permit ceiling) or pin an
 /// unbounded idle pool (C-14).
@@ -314,6 +338,13 @@ pub struct DnsConfig {
     pub pool_idle_ttl: Duration,
     /// Per-query upstream timeout.
     pub query_timeout: Duration,
+    /// Serve-stale grace after a positive tunneled answer expires
+    /// (RFC 8767 stale-while-revalidate). Inside the grace the cached
+    /// answer is served immediately with TTL 0 and refreshed in the
+    /// background; on upstream error it is served instead of SERVFAIL.
+    /// `Duration::ZERO` disables serve-stale. Never applies to negative
+    /// (NXDOMAIN/NODATA) or local/bypass answers.
+    pub stale_grace: Duration,
     /// When `true`, immediately answer tunneled `AAAA` (IPv6) queries with an
     /// empty `NOERROR` response so IPv4-only upstream servers never cause
     /// dual-stack clients to stall or close on unreachable IPv6 destinations.
@@ -338,6 +369,7 @@ impl std::fmt::Debug for DnsConfig {
             .field("pool_max_concurrent", &self.pool_max_concurrent)
             .field("pool_idle_ttl", &self.pool_idle_ttl)
             .field("query_timeout", &self.query_timeout)
+            .field("stale_grace", &self.stale_grace)
             .field("ipv4_only", &self.ipv4_only)
             .field("custom_root_certs_len", &self.custom_root_certs.len())
             .finish()
@@ -371,6 +403,7 @@ impl DnsConfig {
             pool_max_concurrent: MAX_DNS_POOL_CONCURRENT,
             pool_idle_ttl: DNS_POOL_IDLE_TTL,
             query_timeout: DEFAULT_QUERY_TIMEOUT,
+            stale_grace: DEFAULT_STALE_GRACE,
             ipv4_only: false,
             custom_root_certs: Vec::new(),
             on_bypass_ips: None,
@@ -378,16 +411,27 @@ impl DnsConfig {
     }
 
     /// Low-RAM always-on profile for Android `VpnService`: two idle DoH/TCP
-    /// connections with a 20 s idle TTL (concurrency stays at the desktop
-    /// value), dotless names kept on the tunneled resolver (no local resolver
-    /// exists before the VPN), and the desktop cache and timeout defaults.
+    /// connections with a 20 s idle TTL and 8 concurrent pooled queries
+    /// (idle sockets are the standing cost; concurrency is transient),
+    /// dotless names kept on the tunneled resolver (no local resolver
+    /// exists before the VPN), and the desktop cache, timeout, and
+    /// serve-stale defaults.
     pub fn mobile(upstream: DnsUpstream, local_upstream: Option<SocketAddr>) -> Self {
         Self {
             single_label_local: false,
             pool_max_size: MOBILE_DNS_POOL_SIZE,
+            pool_max_concurrent: MOBILE_DNS_POOL_CONCURRENT,
             pool_idle_ttl: MOBILE_DNS_POOL_IDLE_TTL,
             ..Self::new(upstream, local_upstream)
         }
+    }
+
+    /// Builder-style setter for [`Self::stale_grace`] so embedders can
+    /// adjust serve-stale without a struct update; `Duration::ZERO`
+    /// disables it. Existing constructors keep their defaults.
+    pub fn with_stale_grace(mut self, stale_grace: Duration) -> Self {
+        self.stale_grace = stale_grace;
+        self
     }
 }
 
@@ -1322,6 +1366,15 @@ struct CacheEntry {
     /// When the answer was stored, so a hit serves `original - elapsed`.
     inserted_at: Instant,
     expires_at: Instant,
+    /// Serve-stale deadline (RFC 8767): `expires_at + stale_grace` for
+    /// positive tunneled answers, otherwise equal to `expires_at` so the
+    /// entry is never served stale. Retained (and counted against the
+    /// entry/byte caps) until this instant, with no background timer.
+    stale_until: Instant,
+    /// Earliest time a background stale refresh may start: `expires_at`
+    /// initially, pushed out by [`STALE_REFRESH_FAILURE_COOLDOWN`] after a
+    /// failed refresh.
+    next_refresh_at: Instant,
     last_used: u64,
     is_local: bool,
 }
@@ -1335,6 +1388,84 @@ pub struct CacheHit {
     pub ttl_fields: Arc<[(u32, u32)]>,
     /// Whole seconds since the answer was stored.
     pub elapsed_secs: u32,
+    /// `true` when the answer is past `expires_at` but inside its
+    /// serve-stale grace; its RR TTLs patch to 0.
+    pub is_stale: bool,
+}
+
+/// `true` when `wire` may be served stale: a positive (NOERROR, at least
+/// one answer record) answer stored for a non-local (tunneled) query.
+/// NXDOMAIN, NODATA, error rcodes, truncated or malformed wires are never
+/// stale-eligible, so they keep expiring synchronously as before.
+fn stale_eligible(wire: &[u8], is_local: bool) -> bool {
+    if is_local || wire.len() < 12 {
+        return false;
+    }
+    let flags = u16::from_be_bytes([wire[2], wire[3]]);
+    if flags & 0x8000 == 0 || flags & 0x000f != 0 || flags & 0x0200 != 0 {
+        return false;
+    }
+    u16::from_be_bytes([wire[6], wire[7]]) > 0
+}
+
+/// Bytes charged against the cache byte cap for one entry: the shared wire
+/// plus its TTL-field table (8 B per field), so the cap bounds both.
+fn entry_bytes(entry: &CacheEntry) -> usize {
+    entry
+        .wire
+        .len()
+        .saturating_add(entry.ttl_fields.len().saturating_mul(8))
+}
+
+/// `true` when the answer section holds at least one non-OPT RR owned by
+/// `qname`. Header-only eligibility would admit OPT-only answers and
+/// records owned by unrelated names; neither may be served stale.
+fn stale_answer_present(wire: &[u8], qname: &str) -> bool {
+    if wire.len() < 12 {
+        return false;
+    }
+    let count_at = |at: usize| usize::from(u16::from_be_bytes([wire[at], wire[at + 1]]));
+    let (qdcount, ancount) = (count_at(4), count_at(6));
+    if ancount == 0 || qdcount > MAX_RR_COUNT || ancount > MAX_RR_COUNT {
+        return false;
+    }
+    let mut pos = 12usize;
+    for _ in 0..qdcount {
+        let Some(next) = skip_dns_name(wire, pos) else {
+            return false;
+        };
+        let Some(after_q) = next.checked_add(4) else {
+            return false;
+        };
+        if after_q > wire.len() {
+            return false;
+        }
+        pos = after_q;
+    }
+    for _ in 0..ancount {
+        let Some((owner, next)) = parse_dns_name(wire, pos) else {
+            return false;
+        };
+        let Some(rd_header_end) = next.checked_add(10) else {
+            return false;
+        };
+        if rd_header_end > wire.len() {
+            return false;
+        }
+        let rtype = u16::from_be_bytes([wire[next], wire[next + 1]]);
+        let rdlength = usize::from(u16::from_be_bytes([wire[next + 8], wire[next + 9]]));
+        let Some(rdata_end) = rd_header_end.checked_add(rdlength) else {
+            return false;
+        };
+        if rdata_end > wire.len() {
+            return false;
+        }
+        if rtype != 41 && owner.eq_ignore_ascii_case(qname) {
+            return true;
+        }
+        pos = rdata_end;
+    }
+    false
 }
 
 /// Bounded LRU + TTL DNS response cache.
@@ -1345,6 +1476,7 @@ pub struct CacheHit {
 pub struct DnsCache {
     max_entries: usize,
     max_bytes: usize,
+    stale_grace: Duration,
     seq: u64,
     len: usize,
     bytes: usize,
@@ -1354,9 +1486,16 @@ pub struct DnsCache {
 impl DnsCache {
     /// Creates a new bounded cache (`max_entries == 0` disables caching).
     pub fn new(max_entries: usize) -> Self {
+        Self::with_stale_grace(max_entries, Duration::ZERO)
+    }
+
+    /// Cache whose positive tunneled answers stay serve-stale-capable for
+    /// `stale_grace` past expiry. `Duration::ZERO` matches [`Self::new`].
+    pub fn with_stale_grace(max_entries: usize, stale_grace: Duration) -> Self {
         let cap = max_entries.min(MAX_CACHE_SIZE);
         Self {
             max_entries: cap,
+            stale_grace,
             max_bytes: cap.saturating_mul(4096),
             seq: 0,
             len: 0,
@@ -1378,9 +1517,9 @@ impl DnsCache {
             self.entries
                 .values()
                 .flat_map(HashMap::values)
-                .map(|e| e.wire.len())
+                .map(entry_bytes)
                 .sum::<usize>(),
-            "DnsCache.bytes must mirror its entry wires"
+            "DnsCache.bytes must mirror its entry wires plus TTL fields"
         );
     }
 
@@ -1405,22 +1544,14 @@ impl DnsCache {
         )
     }
 
-    /// Borrows the QNAME (`&str`) instead of taking the owned [`DnsQuery`], so
-    /// the [`BorrowedDnsQuery`] fast path probes the cache with zero
-    /// allocation. Identical semantics to [`DnsCache::get_hit`], with the
-    /// `CD` bit treated as unset.
-    pub fn get_hit_borrowed(
-        &mut self,
-        qname: &str,
-        qtype: u16,
-        qclass: u16,
-        dnssec_ok: bool,
-        now: Instant,
-    ) -> Option<CacheHit> {
-        self.get_hit_borrowed_cd(qname, qtype, qclass, dnssec_ok, false, now)
-    }
-
-    /// [`DnsCache::get_hit_borrowed`] with an explicit `CD` bit.
+    /// Borrows the QNAME (`&str`) (so the [`BorrowedDnsQuery`] fast path
+    /// probes the cache with zero allocation) with an explicit `CD` bit.
+    /// There is deliberately no CD-less wrapper: a caller that does not
+    /// pass its query's real CD bit must not silently receive CD=0 entries.
+    /// Serves
+    /// fresh hits and, for stale-eligible entries, hits inside the
+    /// serve-stale grace (`CacheHit::is_stale`, TTLs patch to 0); entries
+    /// past `stale_until` are evicted and reported as misses.
     pub fn get_hit_borrowed_cd(
         &mut self,
         qname: &str,
@@ -1429,6 +1560,52 @@ impl DnsCache {
         dnssec_ok: bool,
         checking_disabled: bool,
         now: Instant,
+    ) -> Option<CacheHit> {
+        self.get_hit_inner(
+            qname,
+            qtype,
+            qclass,
+            dnssec_ok,
+            checking_disabled,
+            now,
+            false,
+        )
+    }
+
+    /// Stale-only peek for serve-stale-on-error: returns the hit only when
+    /// the entry is past `expires_at` but still inside its grace. Fresh
+    /// entries return `None` (the caller already has a usable answer);
+    /// entries past `stale_until` are evicted as on a normal miss.
+    pub(crate) fn get_stale_hit_borrowed_cd(
+        &mut self,
+        qname: &str,
+        qtype: u16,
+        qclass: u16,
+        dnssec_ok: bool,
+        checking_disabled: bool,
+        now: Instant,
+    ) -> Option<CacheHit> {
+        self.get_hit_inner(
+            qname,
+            qtype,
+            qclass,
+            dnssec_ok,
+            checking_disabled,
+            now,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn get_hit_inner(
+        &mut self,
+        qname: &str,
+        qtype: u16,
+        qclass: u16,
+        dnssec_ok: bool,
+        checking_disabled: bool,
+        now: Instant,
+        stale_only: bool,
     ) -> Option<CacheHit> {
         if self.max_entries == 0 {
             return None;
@@ -1444,17 +1621,21 @@ impl DnsCache {
         // Single outer+inner lookup: one `qname` hash on every path.
         let inner = self.entries.get_mut(qname)?;
         let entry = inner.get_mut(&rest)?;
-        if now >= entry.expires_at {
+        if now >= entry.stale_until {
             let expired = inner.remove(&rest);
             self.bytes = self
                 .bytes
-                .saturating_sub(expired.map_or(0, |e| e.wire.len()));
+                .saturating_sub(expired.map_or(0, |e| entry_bytes(&e)));
             self.len = self.len.saturating_sub(1);
             let became_empty = inner.is_empty();
             if became_empty {
                 self.entries.remove(qname);
             }
             self.debug_check_len();
+            return None;
+        }
+        let is_stale = now >= entry.expires_at;
+        if stale_only && !is_stale {
             return None;
         }
         self.seq = self.seq.wrapping_add(1);
@@ -1464,7 +1645,59 @@ impl DnsCache {
             ttl_fields: Arc::clone(&entry.ttl_fields),
             elapsed_secs: u32::try_from(now.saturating_duration_since(entry.inserted_at).as_secs())
                 .unwrap_or(u32::MAX),
+            is_stale,
         })
+    }
+
+    /// `true` when the entry exists, is stale for serving, and its
+    /// failure-cooldown has elapsed, so a background refresh may start.
+    /// Coalescing through the in-flight map still applies on top of this.
+    pub(crate) fn stale_refresh_due(
+        &self,
+        qname: &str,
+        qtype: u16,
+        qclass: u16,
+        dnssec_ok: bool,
+        checking_disabled: bool,
+        now: Instant,
+    ) -> bool {
+        let Some(entry) = self.entries.get(qname).and_then(|inner| {
+            inner.get(&CacheRest {
+                qtype,
+                qclass,
+                dnssec_ok,
+                checking_disabled,
+            })
+        }) else {
+            return false;
+        };
+        now >= entry.expires_at && now < entry.stale_until && now >= entry.next_refresh_at
+    }
+
+    /// Snoozes the next background refresh after a failure so repeated
+    /// stale hits during an outage spawn at most one retry per cooldown.
+    pub(crate) fn snooze_stale_refresh(
+        &mut self,
+        qname: &str,
+        qtype: u16,
+        qclass: u16,
+        dnssec_ok: bool,
+        checking_disabled: bool,
+        now: Instant,
+    ) {
+        let Some(entry) = self.entries.get_mut(qname).and_then(|inner| {
+            inner.get_mut(&CacheRest {
+                qtype,
+                qclass,
+                dnssec_ok,
+                checking_disabled,
+            })
+        }) else {
+            return;
+        };
+        entry.next_refresh_at = now
+            .checked_add(STALE_REFRESH_FAILURE_COOLDOWN)
+            .unwrap_or(now);
     }
 
     /// Inserts a DNS response with `ttl_secs`, evicting expired or LRU entries
@@ -1485,6 +1718,13 @@ impl DnsCache {
             return;
         }
         let wire_len = wire.len();
+        // Computed before eviction accounting and the stale gate below: an
+        // unparseable wire stores no TTL fields (fresh serving is unchanged)
+        // but must never become stale-eligible, or its original TTLs would
+        // be served unpatched inside the grace.
+        let ttl_fields = response_ttl_fields(&wire);
+        let entry_len =
+            wire_len.saturating_add(ttl_fields.as_ref().map_or(0, |f| f.len().saturating_mul(8)));
         let rest = CacheRest::of(query);
         // Remove any existing entry for this key first so replacement and
         // eviction share one accounting path.
@@ -1492,21 +1732,23 @@ impl DnsCache {
         if let Some(inner) = self.entries.get_mut(query.qname.as_str()) {
             if let Some(old) = inner.remove(&rest) {
                 self.len = self.len.saturating_sub(1);
-                self.bytes = self.bytes.saturating_sub(old.wire.len());
+                self.bytes = self.bytes.saturating_sub(entry_bytes(&old));
             }
             became_empty = inner.is_empty();
         }
         if became_empty {
             self.entries.remove(query.qname.as_str());
         }
-        if self.len >= self.max_entries || self.bytes.saturating_add(wire_len) > self.max_bytes {
+        if self.len >= self.max_entries || self.bytes.saturating_add(entry_len) > self.max_bytes {
             // Count survivors inside the retain instead of a second O(n) pass.
             let (mut survivors, mut survivor_bytes) = (0usize, 0usize);
             self.entries.retain(|_, inner| {
                 inner.retain(|_, v| {
-                    if now < v.expires_at {
+                    // Stale-but-serveable entries survive eviction sweeps;
+                    // they still count against both caps below.
+                    if now < v.stale_until {
                         survivors += 1;
-                        survivor_bytes = survivor_bytes.saturating_add(v.wire.len());
+                        survivor_bytes = survivor_bytes.saturating_add(entry_bytes(v));
                         true
                     } else {
                         false
@@ -1517,7 +1759,8 @@ impl DnsCache {
             self.len = survivors;
             self.bytes = survivor_bytes;
         }
-        while self.len >= self.max_entries || self.bytes.saturating_add(wire_len) > self.max_bytes {
+        while self.len >= self.max_entries || self.bytes.saturating_add(entry_len) > self.max_bytes
+        {
             let mut oldest: Option<(&String, CacheRest)> = None;
             let mut oldest_used = u64::MAX;
             for (name, inner) in &self.entries {
@@ -1537,7 +1780,7 @@ impl DnsCache {
             if let Some(inner) = self.entries.get_mut(name.as_str()) {
                 if let Some(old) = inner.remove(&evict_rest) {
                     self.len = self.len.saturating_sub(1);
-                    self.bytes = self.bytes.saturating_sub(old.wire.len());
+                    self.bytes = self.bytes.saturating_sub(entry_bytes(&old));
                 }
                 empty = inner.is_empty();
             }
@@ -1546,11 +1789,32 @@ impl DnsCache {
             }
         }
         self.seq = self.seq.wrapping_add(1);
+        let expires_at = now + Duration::from_secs(u64::from(ttl_secs));
+        // Only positive, non-local tunneled answers may be served stale:
+        // local/bypass answers keep `stale_until == expires_at`, and the
+        // wire check excludes NXDOMAIN (rcode 3) and NODATA/NXDOMAIN-shaped
+        // NOERROR answers with no answer records. Stale additionally needs
+        // patchable TTL fields (a truncated NS/AR tail yields none) and a
+        // real answer RR: one owned by the qname, or a CNAME-chain address
+        // answer (`parse_dns_response_meta` IPs are owner-filtered).
+        let stale_until = if stale_eligible(&wire, is_local)
+            && ttl_fields.as_ref().is_some_and(|f| !f.is_empty())
+            && (stale_answer_present(&wire, &query.qname)
+                || !parse_dns_response_meta(&wire).1.is_empty())
+        {
+            expires_at
+                .checked_add(self.stale_grace)
+                .unwrap_or(expires_at)
+        } else {
+            expires_at
+        };
         let entry = CacheEntry {
-            ttl_fields: response_ttl_fields(&wire).unwrap_or_else(|| Arc::from(Vec::new())),
+            ttl_fields: ttl_fields.unwrap_or_default(),
             wire,
             inserted_at: now,
-            expires_at: now + Duration::from_secs(u64::from(ttl_secs)),
+            expires_at,
+            stale_until,
+            next_refresh_at: expires_at,
             last_used: self.seq,
             is_local,
         };
@@ -1564,7 +1828,7 @@ impl DnsCache {
                 .insert(query.qname.clone(), HashMap::from([(rest, entry)]));
         }
         self.len += 1;
-        self.bytes = self.bytes.saturating_add(wire_len);
+        self.bytes = self.bytes.saturating_add(entry_len);
         self.debug_check_len();
     }
 
@@ -1575,7 +1839,7 @@ impl DnsCache {
             inner.retain(|_, v| {
                 if !v.is_local {
                     survivors += 1;
-                    survivor_bytes = survivor_bytes.saturating_add(v.wire.len());
+                    survivor_bytes = survivor_bytes.saturating_add(entry_bytes(v));
                     true
                 } else {
                     false
@@ -1680,6 +1944,22 @@ impl<S> KeepAlivePool<S> {
                 0
             }
         }
+    }
+
+    /// Acquires one concurrency slot, optionally bounded by `wait` so a
+    /// background refresh gives up instead of queueing behind foreground
+    /// queries. `None` waits (inside the caller's outer query timeout).
+    async fn acquire_slot(
+        &self,
+        wait: Option<Duration>,
+    ) -> io::Result<tokio::sync::SemaphorePermit<'_>> {
+        let acquired = match wait {
+            Some(wait) => timeout(wait, self.slots.acquire()).await.map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "DNS pool slot wait timed out")
+            })?,
+            None => self.slots.acquire().await,
+        };
+        acquired.map_err(|_| io::Error::other("DNS pool closed"))
     }
 
     fn take(&self, now: Instant) -> (Option<S>, u64) {
@@ -2168,7 +2448,10 @@ impl DnsInterceptor {
             }
             _ => None,
         };
-        let cache = Arc::new(Mutex::new(DnsCache::new(dns_config.cache_size)));
+        let cache = Arc::new(Mutex::new(DnsCache::with_stale_grace(
+            dns_config.cache_size,
+            dns_config.stale_grace,
+        )));
         let local_upstream = Arc::new(Mutex::new(dns_config.local_upstream));
         // Copied before `dns_config` moves into the `Arc` below, and
         // upper-clamped so an embedder-supplied `usize::MAX` budget can
@@ -2227,6 +2510,17 @@ impl DnsInterceptor {
     /// Returns a snapshot of the DNS outcome counters for diagnostics.
     pub fn stats(&self) -> DnsSnapshot {
         self.counters.snapshot()
+    }
+
+    /// Serve-stale hits served so far (TTL patched to 0).
+    pub fn stale_hits(&self) -> u64 {
+        self.counters.stale_hits.get()
+    }
+
+    /// Background stale-refresh leaders spawned so far (one per coalesced
+    /// refresh, after the failure cooldown).
+    pub fn stale_refresh_spawned(&self) -> u64 {
+        self.counters.stale_refresh_spawned.get()
     }
 
     /// Clears local-only cache entries, drops pooled DoH/TCP/UDP connections,
@@ -2332,6 +2626,198 @@ impl DnsInterceptor {
         }
     }
 
+    /// Spawns the single coalesced background refresh for a stale hit, if
+    /// one is due: the entry must be inside its grace, past the failure
+    /// cooldown, and absent from the in-flight map. The caller already
+    /// received the stale answer, so this task only revalidates the cache
+    /// entry and wakes any followers that joined after the grace expired.
+    /// The in-flight key is transport-neutral (`is_tcp` false, limit
+    /// [`STALE_REFRESH_KEY_UDP_LIMIT`]) so misses on either transport can
+    /// join this refresh; the hit's own transport never enters the key.
+    fn maybe_spawn_stale_refresh(&self, wire: &[u8], fast: &BorrowedDnsQuery, start_gen: u64) {
+        if wire.len() > MAX_DNS_QUERY_BYTES {
+            return;
+        }
+        {
+            let Ok(cache) = self.cache.lock() else {
+                log_pool_poisoned("dns_cache");
+                return;
+            };
+            if !cache.stale_refresh_due(
+                fast.qname(),
+                fast.qtype,
+                fast.qclass,
+                fast.dnssec_ok,
+                fast.checking_disabled,
+                Instant::now(),
+            ) {
+                return;
+            }
+        }
+        let Ok(permit) = Arc::clone(&self.inflight).try_acquire_owned() else {
+            return;
+        };
+        let query = DnsQuery {
+            tx_id: fast.tx_id,
+            qname: fast.qname().to_owned(),
+            qtype: fast.qtype,
+            qclass: fast.qclass,
+            dnssec_ok: fast.dnssec_ok,
+            checking_disabled: fast.checking_disabled,
+        };
+        let key = InFlightKey {
+            qname: query.qname.clone(),
+            qtype: query.qtype,
+            qclass: query.qclass,
+            dnssec_ok: query.dnssec_ok,
+            checking_disabled: query.checking_disabled,
+            use_local: false,
+            is_tcp: false,
+            udp_payload_limit: STALE_REFRESH_KEY_UDP_LIMIT,
+            net_gen: start_gen,
+        };
+        let (tx, rx) = watch::channel(None);
+        {
+            let Ok(mut map) = self.in_flight.lock() else {
+                log_pool_poisoned("dns_in_flight");
+                return;
+            };
+            if map.contains_key(&key) {
+                return;
+            }
+            map.insert(key.clone(), rx);
+        }
+        self.counters.stale_refresh_spawned.incr();
+        let mut guard = InFlightGuard {
+            map: Arc::clone(&self.in_flight),
+            key: Some(key),
+        };
+        let client_cfg = Arc::clone(&self.client_config);
+        let dns_cfg = Arc::clone(&self.dns_config);
+        let doh_prefix = self.doh_prefix.clone();
+        let tls_cfg = Arc::clone(&self.tls_config);
+        let doh_pool = Arc::clone(&self.doh_pool);
+        let tcp_pool = Arc::clone(&self.tcp_pool);
+        let udp_mux_pool = Arc::clone(&self.udp_mux_pool);
+        let cache = Arc::clone(&self.cache);
+        let counters = Arc::clone(&self.counters);
+        let expected_tx_id = expected_response_tx_id(&dns_cfg.upstream, false, query.tx_id);
+        let wire_owned = wire.to_vec();
+        let mut net_gen_rx = self.net_gen.subscribe();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let result = tokio::select! {
+                biased;
+                _ = net_gen_rx.changed() => return,
+                res = resolve_tunneled(
+                    &client_cfg,
+                    &dns_cfg.upstream,
+                    &tls_cfg,
+                    &doh_pool,
+                    &tcp_pool,
+                    &udp_mux_pool,
+                    counters.as_ref(),
+                    &wire_owned,
+                    dns_cfg.query_timeout,
+                    doh_prefix.as_deref(),
+                    Some(BG_REFRESH_SLOT_WAIT),
+                ) => res,
+            };
+            if *net_gen_rx.borrow() != start_gen {
+                return;
+            }
+            let snooze = |cache: &Arc<Mutex<DnsCache>>| match cache.lock() {
+                Ok(mut guard) => guard.snooze_stale_refresh(
+                    &query.qname,
+                    query.qtype,
+                    query.qclass,
+                    query.dnssec_ok,
+                    query.checking_disabled,
+                    Instant::now(),
+                ),
+                Err(_) => log_pool_poisoned("dns_cache"),
+            };
+            let notify = |guard: &mut InFlightGuard,
+                          tx: &watch::Sender<Option<CoalescedReply>>,
+                          reply: CoalescedReply| {
+                guard.remove_now();
+                let _ = tx.send(Some(reply));
+            };
+            match result {
+                Ok(mut resp) if resp.len() >= 12 && resp.len() <= MAX_DOH_RESPONSE_BYTES => {
+                    let Some((maybe_ttl, _ips)) =
+                        validated_response_meta(&query, &resp, expected_tx_id)
+                    else {
+                        counters.servfail_mismatch.incr();
+                        debug!(
+                            qname = %query.qname,
+                            stage = "stale_refresh_mismatch",
+                            "background stale refresh rejected; keeping the stale entry"
+                        );
+                        snooze(&cache);
+                        notify(&mut guard, &tx, CoalescedReply::Servfail);
+                        return;
+                    };
+                    let id = query.tx_id.to_be_bytes();
+                    resp[0] = id[0];
+                    resp[1] = id[1];
+                    let shared_wire: Arc<[u8]> = Arc::from(resp.as_slice());
+                    match maybe_ttl {
+                        Some(ttl) => match cache.lock() {
+                            Ok(mut locked) => {
+                                if *net_gen_rx.borrow() == start_gen {
+                                    locked.insert(
+                                        &query,
+                                        Arc::clone(&shared_wire),
+                                        ttl,
+                                        false,
+                                        Instant::now(),
+                                    );
+                                }
+                            }
+                            Err(_) => log_pool_poisoned("dns_cache"),
+                        },
+                        // Validated but uncacheable (error rcode, TTL-0
+                        // record, truncated answer): snooze like every
+                        // other failure, or the next stale hit respawns a
+                        // refresh at once and defeats the cooldown. A
+                        // net-gen skip above needs no snooze: the network
+                        // change itself re-arms refresh.
+                        None => snooze_stale_entry(&cache, &query),
+                    }
+                    notify(&mut guard, &tx, CoalescedReply::Answer(shared_wire));
+                }
+                Ok(_) => {
+                    counters.servfail_upstream.incr();
+                    snooze(&cache);
+                    notify(&mut guard, &tx, CoalescedReply::Servfail);
+                }
+                Err(err)
+                    if err
+                        .get_ref()
+                        .is_some_and(|source| source.is::<CountedMismatch>()) =>
+                {
+                    snooze(&cache);
+                    notify(&mut guard, &tx, CoalescedReply::Servfail);
+                }
+                Err(err) => {
+                    counters.servfail_upstream.incr();
+                    if err.kind() == io::ErrorKind::TimedOut {
+                        counters.timeout.incr();
+                    }
+                    debug!(
+                        qname = %query.qname,
+                        stage = "stale_refresh_failed",
+                        error = %err,
+                        "background stale refresh failed; keeping the stale entry"
+                    );
+                    snooze(&cache);
+                    notify(&mut guard, &tx, CoalescedReply::Servfail);
+                }
+            }
+        });
+    }
+
     fn answer_query(
         &self,
         dst: SocketAddr,
@@ -2433,31 +2919,44 @@ impl DnsInterceptor {
             }
         };
         if let Some(cached) = cached {
-            self.counters.hits.incr();
-            // Reply first: everything below (answer parse, limiter, task
-            // spawn) is best-effort bypass bookkeeping that must not delay
-            // the already-cached answer. It reads only `cached`, so running
-            // it after the send is semantically identical.
-            // On UDP (wires <= 1232 B), `fast.udp_limit` matches
-            // `udp_dns_response_limit`; TCP ignores `fit_for_udp`.
-            let fits_udp = cached.wire.len() <= fast.udp_limit;
-            target.send(
-                wire,
-                &cached.wire,
-                PayloadPatch {
-                    tx_id: Some(fast.tx_id),
-                    ttl_fields: &cached.ttl_fields,
-                    elapsed_secs: cached.elapsed_secs,
-                },
-                !fits_udp,
-                &self.counters,
-            );
-            // Re-fire `on_bypass_ips` on bypass-domain cache hits so a
-            // previously failed route install (e.g. no gateway at first
-            // lookup) recovers without waiting for TTL expiry. The spawn
-            // keeps the TUN loop non-blocking; the reply above is already
-            // queued from the cached answer.
-            if is_bypass_domain
+            // Serve-stale (RFC 8767) applies only to tunneled positive
+            // answers: a stale hit for a local/bypass name falls through
+            // to the synchronous miss path below instead of being served,
+            // so stale data can never keep a bypass route alive.
+            if !cached.is_stale || (!use_local && !is_bypass_domain) {
+                self.counters.hits.incr();
+                // Reply first: everything below (answer parse, limiter, task
+                // spawn) is best-effort bypass bookkeeping that must not delay
+                // the already-cached answer. It reads only `cached`, so running
+                // it after the send is semantically identical.
+                // On UDP (wires <= 1232 B), `fast.udp_limit` matches
+                // `udp_dns_response_limit`; TCP ignores `fit_for_udp`.
+                let fits_udp = cached.wire.len() <= fast.udp_limit;
+                target.send(
+                    wire,
+                    &cached.wire,
+                    PayloadPatch {
+                        tx_id: Some(fast.tx_id),
+                        ttl_fields: &cached.ttl_fields,
+                        elapsed_secs: cached.elapsed_secs,
+                        zero_ttl: cached.is_stale,
+                    },
+                    !fits_udp,
+                    &self.counters,
+                );
+                if cached.is_stale {
+                    // Stale-while-revalidate: the caller already has the
+                    // answer (TTL patched to 0 above); refresh in the
+                    // background, coalesced to one leader per key.
+                    self.counters.stale_hits.incr();
+                    self.maybe_spawn_stale_refresh(wire, &fast, start_gen);
+                }
+                // Re-fire `on_bypass_ips` on bypass-domain cache hits so a
+                // previously failed route install (e.g. no gateway at first
+                // lookup) recovers without waiting for TTL expiry. The spawn
+                // keeps the TUN loop non-blocking; the reply above is already
+                // queued from the cached answer.
+                if is_bypass_domain
                 && self.dns_config.on_bypass_ips.is_some()
                 && let Ok(permit) = self.bypass_permits.clone().try_acquire_owned()
                 // Best-effort re-fire: the shared `bypass_permits` semaphore
@@ -2470,40 +2969,42 @@ impl DnsInterceptor {
                 // keeps its permit until it finishes.
                 && self.bypass_refire_limit.allow().is_some()
                 && let Some(cb) = self.dns_config.on_bypass_ips.clone()
-            {
-                // Parse the cached reply only once a re-fire can actually run.
-                let (_, refire_ips) = parse_dns_response_meta(&cached.wire);
-                if !refire_ips.is_empty() {
-                    // Only the rare re-fire allocates: every plain hit stays
-                    // allocation-free.
-                    let qname = fast.qname().to_owned();
-                    tokio::spawn(async move {
-                        let mut handle = cb(refire_ips);
-                        let outcome = timeout(BYPASS_ROUTE_TIMEOUT, &mut handle).await;
-                        let still_running = outcome.is_err();
-                        if !matches!(&outcome, Ok(Ok(())))
-                            && let Some(suppressed) = DNS_BYPASS_LOG.allow()
-                        {
-                            warn!(
-                                qname = %qname,
-                                stage = "bypass_refire_timeout",
-                                suppressed,
-                                "cache-hit bypass route install did not finish cleanly"
-                            );
-                        }
-                        if still_running {
-                            // `abort()` cannot stop a running `spawn_blocking`
-                            // task, so the new owner waits and releases the
-                            // permit only when the install actually ends.
-                            tokio::spawn(async move {
-                                let _permit = permit;
-                                let _ = handle.await;
-                            });
-                        }
-                    });
+                {
+                    // Parse the cached reply only once a re-fire can actually run.
+                    let (_, refire_ips) = parse_dns_response_meta(&cached.wire);
+                    if !refire_ips.is_empty() {
+                        // Only the rare re-fire allocates: every plain hit stays
+                        // allocation-free.
+                        let qname = fast.qname().to_owned();
+                        tokio::spawn(async move {
+                            let mut handle = cb(refire_ips);
+                            let outcome = timeout(BYPASS_ROUTE_TIMEOUT, &mut handle).await;
+                            let still_running = outcome.is_err();
+                            if !matches!(&outcome, Ok(Ok(())))
+                                && let Some(suppressed) = DNS_BYPASS_LOG.allow()
+                            {
+                                warn!(
+                                    qname = %qname,
+                                    stage = "bypass_refire_timeout",
+                                    suppressed,
+                                    "cache-hit bypass route install did not finish cleanly"
+                                );
+                            }
+                            if still_running {
+                                // `abort()` cannot stop a running `spawn_blocking`
+                                // task, so the new owner waits and releases the
+                                // permit only when the install actually ends.
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    let _ = handle.await;
+                                });
+                            }
+                        });
+                    }
                 }
+                return;
             }
-            return;
+            // Stale local/bypass hit: fall through to the miss path.
         }
 
         // Cache miss: build the owned query once for the slow path (in-flight
@@ -2546,6 +3047,26 @@ impl DnsInterceptor {
         if coalescible {
             match self.in_flight.lock() {
                 Ok(map) => follower_rx = map.get(&in_flight_key).cloned(),
+                Err(_) => log_pool_poisoned("dns_in_flight"),
+            }
+        }
+        // A background stale refresh runs under the transport-neutral key,
+        // so a miss on the other transport joins it instead of dialing a
+        // duplicate leader. Local misses never join: refreshes are tunneled.
+        if coalescible && follower_rx.is_none() && !use_local {
+            let neutral_key = InFlightKey {
+                qname: query.qname.clone(),
+                qtype: query.qtype,
+                qclass: query.qclass,
+                dnssec_ok: query.dnssec_ok,
+                checking_disabled: query.checking_disabled,
+                use_local: false,
+                is_tcp: false,
+                udp_payload_limit: STALE_REFRESH_KEY_UDP_LIMIT,
+                net_gen: start_gen,
+            };
+            match self.in_flight.lock() {
+                Ok(map) => follower_rx = map.get(&neutral_key).cloned(),
                 Err(_) => log_pool_poisoned("dns_in_flight"),
             }
         }
@@ -2627,6 +3148,7 @@ impl DnsInterceptor {
         }
         if let Some(mut follower_rx) = follower_rx {
             let counters = Arc::clone(&self.counters);
+            let cache = Arc::clone(&self.cache);
             tokio::spawn(async move {
                 let _permit = permit;
                 let outcome = tokio::select! {
@@ -2647,13 +3169,36 @@ impl DnsInterceptor {
                                 tx_id: Some(query.tx_id),
                                 ttl_fields: &[],
                                 elapsed_secs: 0,
+                                zero_ttl: false,
                             },
                             !fits_udp,
                             &counters,
                         );
                     }
                     Some(CoalescedReply::Servfail) | None => {
-                        if let Some(sf) =
+                        // Serve-stale-on-error: a follower that joined a
+                        // failing leader still gets the stale answer when
+                        // one is inside its grace (never for local/bypass).
+                        if let Some(hit) =
+                            stale_fallback_hit(&cache, &query, use_local, is_bypass_domain)
+                        {
+                            counters.stale_hits.incr();
+                            let fits_udp = hit.wire.len() <= fast.udp_limit;
+                            target.send(
+                                &wire_owned,
+                                &hit.wire,
+                                PayloadPatch {
+                                    tx_id: Some(query.tx_id),
+                                    ttl_fields: &hit.ttl_fields,
+                                    elapsed_secs: hit.elapsed_secs,
+                                    // Stale-fallback hits are past expiry by
+                                    // construction; force every TTL to 0.
+                                    zero_ttl: true,
+                                },
+                                !fits_udp,
+                                &counters,
+                            );
+                        } else if let Some(sf) =
                             build_servfail_response_bounded(&wire_owned, max_query_bytes)
                         {
                             target.send(
@@ -2681,6 +3226,7 @@ impl DnsInterceptor {
         let local_udp_pool = Arc::clone(&self.local_udp_pool);
         let cache = Arc::clone(&self.cache);
         let counters = Arc::clone(&self.counters);
+        let stale_udp_limit = fast.udp_limit;
         let bypass_permits = Arc::clone(&self.bypass_permits);
         let upstream_kind = if use_local {
             "local_udp"
@@ -2726,6 +3272,7 @@ impl DnsInterceptor {
                             &wire_owned,
                             dns_cfg.query_timeout,
                             doh_prefix.as_deref(),
+                            None,
                         )
                         .await
                     }
@@ -2736,6 +3283,7 @@ impl DnsInterceptor {
                 return;
             }
 
+            let mut stale_fallback: Option<CacheHit> = None;
             let reply_wire = match result {
                 Ok(mut resp) if resp.len() >= 12 && resp.len() <= MAX_DOH_RESPONSE_BYTES => {
                     let Some((maybe_ttl, ips)) =
@@ -2855,8 +3403,24 @@ impl DnsInterceptor {
                     Some(resp)
                 }
                 Ok(_) => {
-                    counters.servfail_upstream.incr();
-                    build_servfail_response_bounded(&wire_owned, max_query_bytes)
+                    // Serve-stale-on-error for an entry that expired while
+                    // this leader was in flight (RFC 8767).
+                    if let Some(hit) =
+                        stale_fallback_hit(&cache, &query, use_local, is_bypass_domain)
+                    {
+                        counters.stale_hits.incr();
+                        debug!(
+                            qname = %query.qname,
+                            stage = "stale_on_error",
+                            "upstream answer unusable; serving stale answer instead of SERVFAIL"
+                        );
+                        snooze_stale_entry(&cache, &query);
+                        stale_fallback = Some(hit);
+                        None
+                    } else {
+                        counters.servfail_upstream.incr();
+                        build_servfail_response_bounded(&wire_owned, max_query_bytes)
+                    }
                 }
                 Err(err)
                     if err
@@ -2866,36 +3430,58 @@ impl DnsInterceptor {
                     build_servfail_response_bounded(&wire_owned, max_query_bytes)
                 }
                 Err(err) => {
-                    counters.servfail_upstream.incr();
-                    let stage = if err.kind() == io::ErrorKind::TimedOut {
-                        counters.timeout.incr();
-                        "timeout"
-                    } else if use_local {
-                        "local_upstream"
+                    // Serve-stale-on-error: timeout or transport failure
+                    // while a stale entry is still inside its grace serves
+                    // that entry (TTL patched to 0 at send) not SERVFAIL.
+                    if let Some(hit) =
+                        stale_fallback_hit(&cache, &query, use_local, is_bypass_domain)
+                    {
+                        if err.kind() == io::ErrorKind::TimedOut {
+                            counters.timeout.incr();
+                        }
+                        counters.stale_hits.incr();
+                        debug!(
+                            qname = %query.qname,
+                            local = use_local,
+                            stage = "stale_on_error",
+                            error = %err,
+                            "DNS resolution failed; serving stale answer instead of SERVFAIL"
+                        );
+                        snooze_stale_entry(&cache, &query);
+                        stale_fallback = Some(hit);
+                        None
                     } else {
-                        upstream_kind
-                    };
-                    debug!(
-                        qname = %query.qname,
-                        local = use_local,
-                        stage,
-                        error = %err,
-                        kind = ?err.kind(),
-                        "DNS resolution failed"
-                    );
-                    if let Some(suppressed) = DNS_UPSTREAM_LOG.allow() {
-                        warn!(
-                            qtype = query.qtype,
-                            upstream_kind,
+                        counters.servfail_upstream.incr();
+                        let stage = if err.kind() == io::ErrorKind::TimedOut {
+                            counters.timeout.incr();
+                            "timeout"
+                        } else if use_local {
+                            "local_upstream"
+                        } else {
+                            upstream_kind
+                        };
+                        debug!(
+                            qname = %query.qname,
                             local = use_local,
                             stage,
                             error = %err,
                             kind = ?err.kind(),
-                            suppressed,
-                            "DNS resolution failed; replying with SERVFAIL"
+                            "DNS resolution failed"
                         );
+                        if let Some(suppressed) = DNS_UPSTREAM_LOG.allow() {
+                            warn!(
+                                qtype = query.qtype,
+                                upstream_kind,
+                                local = use_local,
+                                stage,
+                                error = %err,
+                                kind = ?err.kind(),
+                                suppressed,
+                                "DNS resolution failed; replying with SERVFAIL"
+                            );
+                        }
+                        build_servfail_response_bounded(&wire_owned, max_query_bytes)
                     }
-                    build_servfail_response_bounded(&wire_owned, max_query_bytes)
                 }
             };
 
@@ -2903,10 +3489,71 @@ impl DnsInterceptor {
                 guard.remove_now();
                 let _ = tx.send(Some(CoalescedReply::Servfail));
             }
-            if let Some(resp) = reply_wire {
+            if let Some(hit) = &stale_fallback {
+                let fits_udp = hit.wire.len() <= stale_udp_limit;
+                target.send(
+                    &wire_owned,
+                    &hit.wire,
+                    PayloadPatch {
+                        tx_id: Some(query.tx_id),
+                        ttl_fields: &hit.ttl_fields,
+                        elapsed_secs: hit.elapsed_secs,
+                        // Stale-fallback hits are past expiry by
+                        // construction; force every TTL to 0.
+                        zero_ttl: true,
+                    },
+                    !fits_udp,
+                    &counters,
+                );
+            } else if let Some(resp) = reply_wire {
                 target.send(&wire_owned, &resp, PayloadPatch::default(), true, &counters);
             }
         });
+    }
+}
+
+/// Pushes the entry's next background refresh out by the failure cooldown
+/// after a failed foreground or background attempt, so repeated stale
+/// hits during an outage retry at most once per cooldown.
+fn snooze_stale_entry(cache: &Arc<Mutex<DnsCache>>, query: &DnsQuery) {
+    match cache.lock() {
+        Ok(mut locked) => locked.snooze_stale_refresh(
+            &query.qname,
+            query.qtype,
+            query.qclass,
+            query.dnssec_ok,
+            query.checking_disabled,
+            Instant::now(),
+        ),
+        Err(_) => log_pool_poisoned("dns_cache"),
+    }
+}
+
+/// Stale entry available to serve after an upstream failure (RFC 8767
+/// serve-stale-on-error), or `None` when no entry is inside its grace.
+/// Local and bypass answers are never served stale from here either.
+fn stale_fallback_hit(
+    cache: &Arc<Mutex<DnsCache>>,
+    query: &DnsQuery,
+    use_local: bool,
+    is_bypass_domain: bool,
+) -> Option<CacheHit> {
+    if use_local || is_bypass_domain {
+        return None;
+    }
+    match cache.lock() {
+        Ok(mut locked) => locked.get_stale_hit_borrowed_cd(
+            &query.qname,
+            query.qtype,
+            query.qclass,
+            query.dnssec_ok,
+            query.checking_disabled,
+            Instant::now(),
+        ),
+        Err(_) => {
+            log_pool_poisoned("dns_cache");
+            None
+        }
     }
 }
 
@@ -2929,7 +3576,13 @@ fn patch_reply(wire: &[u8], patch: PayloadPatch<'_>) -> Vec<u8> {
         let Some(slot) = out.get_mut(offset..end) else {
             continue;
         };
-        let remaining = original.saturating_sub(patch.elapsed_secs);
+        // Stale replies zero every TTL; aging alone is not enough because
+        // expiry tracks only the minimum answer TTL (see PayloadPatch).
+        let remaining = if patch.zero_ttl {
+            0
+        } else {
+            original.saturating_sub(patch.elapsed_secs)
+        };
         slot.copy_from_slice(&remaining.to_be_bytes());
     }
     out
@@ -3185,6 +3838,7 @@ async fn resolve_tunneled(
     query: &[u8],
     query_timeout: Duration,
     doh_prefix: Option<&[u8]>,
+    slot_wait: Option<Duration>,
 ) -> io::Result<Vec<u8>> {
     if matches!(upstream, DnsUpstream::PlainUdp(_)) && query.len() > MAX_DNS_QUERY_BYTES {
         return Err(io::Error::new(
@@ -3196,12 +3850,12 @@ async fn resolve_tunneled(
         match upstream {
             DnsUpstream::Doh { host, port, path } => {
                 resolve_doh_over_beam(
-                    client_cfg, tls_cfg, doh_pool, host, *port, path, doh_prefix, query,
+                    client_cfg, tls_cfg, doh_pool, host, *port, path, doh_prefix, query, slot_wait,
                 )
                 .await
             }
             DnsUpstream::PlainTcp(addr) => {
-                resolve_tcp_over_beam(client_cfg, tcp_pool, *addr, counters, query).await
+                resolve_tcp_over_beam(client_cfg, tcp_pool, *addr, counters, query, slot_wait).await
             }
             DnsUpstream::PlainUdp(addr) => {
                 resolve_udp_over_beam(client_cfg, udp_mux_pool, *addr, query).await
@@ -3285,16 +3939,13 @@ async fn resolve_tcp_over_beam(
     addr: SocketAddr,
     counters: &DnsCounters,
     query: &[u8],
+    slot_wait: Option<Duration>,
 ) -> io::Result<Vec<u8>> {
     // Bounded slot held across `take -> (dial if empty) -> request I/O ->
     // put`: at most `pool_max_concurrent` concurrent REALITY handshakes,
     // up to that many queries run I/O in parallel, and `put()` happens
     // before the permit is released so waiters reuse warm connections.
-    let _slot = tcp_pool
-        .slots
-        .acquire()
-        .await
-        .map_err(|_| io::Error::other("DNS TCP pool closed"))?;
+    let _slot = tcp_pool.acquire_slot(slot_wait).await?;
     let dest = tcp_dns_dest(addr);
     let (pooled, pool_gen) = tcp_pool.take(Instant::now());
     let (mut stream, stream_gen, from_pool) = match pooled {
@@ -3551,6 +4202,7 @@ async fn resolve_doh_over_beam(
     path: &str,
     prefix: Option<&[u8]>,
     query: &[u8],
+    slot_wait: Option<Duration>,
 ) -> io::Result<Vec<u8>> {
     // Fast path: reuse the interceptor-wide pre-formatted header prefix, so a
     // cache miss performs zero header allocations. The fallback rebuilds the
@@ -3568,11 +4220,7 @@ async fn resolve_doh_over_beam(
     // put`: at most `pool_max_concurrent` concurrent REALITY+TLS handshakes,
     // up to that many queries run I/O in parallel, and `put()` happens
     // before the permit is released so waiters reuse warm connections.
-    let _slot = doh_pool
-        .slots
-        .acquire()
-        .await
-        .map_err(|_| io::Error::other("DNS DoH pool closed"))?;
+    let _slot = doh_pool.acquire_slot(slot_wait).await?;
     let (pooled, pooled_gen) = doh_pool.take(Instant::now());
     let (mut tls, dial_gen, from_pool) = match pooled {
         Some(tls) => (tls, pooled_gen, true),
@@ -3896,17 +4544,18 @@ mod pool_concurrency_tests {
     }
 
     #[test]
-    fn mobile_dns_pool_runs_four_concurrent_queries_but_keeps_two_idle() {
+    fn mobile_dns_pool_runs_eight_concurrent_queries_but_keeps_two_idle() {
         let pool = mobile_pool();
         assert_eq!(
             pool.available_permits(),
-            MAX_DNS_POOL_CONCURRENT,
-            "the mobile profile must keep desktop query concurrency"
+            MOBILE_DNS_POOL_CONCURRENT,
+            "mobile raises concurrency above the old shared 4 without raising idle"
         );
+        assert_eq!(pool.max_idle, MOBILE_DNS_POOL_SIZE);
 
         let now = Instant::now();
         let generation = pool.generation();
-        for _ in 0..MAX_DNS_POOL_CONCURRENT {
+        for _ in 0..MOBILE_DNS_POOL_CONCURRENT {
             pool.put((), generation, now);
         }
         assert_eq!(

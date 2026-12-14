@@ -20,6 +20,12 @@ data class TelemetryDto(
     val udpDrops: Long = 0,
     val poolHits: Long = 0,
     val poolMisses: Long = 0,
+    // Warm-pool counters (additive): absent in older payloads, default 0.
+    val warmAttempted: Long = 0,
+    val warmSpawned: Long = 0,
+    val warmConsumed: Long = 0,
+    val warmWasted: Long = 0,
+    val poolLateFailures: Long = 0,
     val state: Int = VpnState.DISCONNECTED,
 ) {
     companion object {
@@ -42,6 +48,11 @@ data class TelemetryDto(
                     udpDrops = o.optLong("udp_drops"),
                     poolHits = o.optLong("pool_hits"),
                     poolMisses = o.optLong("pool_misses"),
+                    warmAttempted = o.optLong("warm_attempted"),
+                    warmSpawned = o.optLong("warm_spawned"),
+                    warmConsumed = o.optLong("warm_consumed"),
+                    warmWasted = o.optLong("warm_wasted"),
+                    poolLateFailures = o.optLong("pool_late_failures"),
                     state = o.optInt("state", VpnState.DISCONNECTED),
                 )
             } catch (_: Exception) {

@@ -355,7 +355,7 @@ fn truncate_bytes(value: &mut String, max_bytes: usize) {
 /// `existing_toml` is the current config text; it is preserved except for the
 /// `[server]` table, and an empty string means "no config yet" and selects
 /// [`DEFAULT_WINDOWS_CONFIG`]. The rendered text is validated with
-/// [`ClientFileConfig::parse_and_validate`] before it is returned, so a
+/// [`ClientFileConfig::parse_and_validate_bounded`] before it is returned, so a
 /// successful call always yields a config the service can load.
 ///
 /// The returned error never contains the link, the UUID, the public key, or the
@@ -404,7 +404,9 @@ pub fn import_vless_link_to_toml(link: &str, existing_toml: &str) -> Result<Stri
 
     let rendered =
         toml::to_string(&table).map_err(|_| "cannot render config as TOML".to_owned())?;
-    ClientFileConfig::parse_and_validate(&rendered).map_err(|err| match err {
+    // Bounded: validates on a detached thread under the resolution
+    // deadline, so an IPC thread can never stall on the OS resolver.
+    ClientFileConfig::parse_and_validate_bounded(&rendered).map_err(|err| match err {
         // Validation text is ours and names only fields, never key material.
         ConfigError::Invalid(message) => message,
         ConfigError::Toml(_) => "imported config is not valid TOML".to_owned(),

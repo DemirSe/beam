@@ -8,6 +8,7 @@ pub mod bounded_read;
 pub mod client;
 pub mod config;
 pub mod dns;
+pub mod happy_eyeballs;
 pub mod identity;
 pub mod metrics;
 pub mod prepend_stream;

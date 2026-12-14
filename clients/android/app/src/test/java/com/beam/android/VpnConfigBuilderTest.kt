@@ -37,6 +37,59 @@ class VpnConfigBuilderTest {
         assertEquals("10.0.0.0/8", cidrs.getString(0))
         assertEquals("203.0.113.10", o.getString("server_ip"))
         assertEquals("info", o.getString("log_level"))
+        assertEquals(300, o.getInt("dns_stale_grace_secs"))
+    }
+
+    @Test
+    fun `joined multi-ip serverIp is emitted verbatim`() {
+        // The initial-connect candidate list rides the same comma format as
+        // the network-change notify; the Rust parser splits and validates it.
+        val joined = "203.0.113.10,2001:db8::1"
+        val o = JSONObject(
+            VpnConfigBuilder.buildConfigJson(
+                vlessUri = "vless://x",
+                dohUrl = "https://dns.nextdns.io",
+                ipv4Only = false,
+                rejectQuic = false,
+                bypassCidrs = emptyList(),
+                serverIp = joined,
+            ),
+        )
+        assertEquals(joined, o.getString("server_ip"))
+    }
+
+    @Test
+    fun `dns stale grace bounds are enforced before native start`() {
+        fun build(grace: Int) = VpnConfigBuilder.buildConfigJson(
+            vlessUri = "vless://x",
+            dohUrl = "https://dns.nextdns.io",
+            ipv4Only = true,
+            rejectQuic = false,
+            bypassCidrs = emptyList(),
+            dnsStaleGraceSecs = grace,
+        )
+        // Both boundaries are accepted by the Rust validator.
+        assertEquals(0, JSONObject(build(0)).getInt("dns_stale_grace_secs"))
+        assertEquals(86_400, JSONObject(build(86_400)).getInt("dns_stale_grace_secs"))
+        // Out-of-range values fail here instead of rejecting the whole
+        // engine config inside `nativeStart`.
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) { build(-1) }
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) { build(86_401) }
+    }
+
+    @Test
+    fun `dns stale grace zero disables serve-stale`() {
+        val o = JSONObject(
+            VpnConfigBuilder.buildConfigJson(
+                vlessUri = "vless://x",
+                dohUrl = "https://dns.nextdns.io",
+                ipv4Only = true,
+                rejectQuic = false,
+                bypassCidrs = emptyList(),
+                dnsStaleGraceSecs = 0,
+            ),
+        )
+        assertEquals(0, o.getInt("dns_stale_grace_secs"))
     }
 
     @Test
@@ -160,6 +213,27 @@ class TelemetryDtoTest {
         assertEquals(1, dto.dialFailures)
         assertEquals(2, dto.drops)
         assertEquals(VpnState.CONNECTED, dto.state)
+    }
+
+    @Test
+    fun `fromJson parses warm pool counters and defaults them when absent`() {
+        val dto = TelemetryDto.fromJson(
+            """{"warm_attempted":31,"warm_spawned":32,"warm_consumed":33,"warm_wasted":34,"pool_late_failures":35,"state":2}""",
+        )
+        assertEquals(31L, dto.warmAttempted)
+        assertEquals(32L, dto.warmSpawned)
+        assertEquals(33L, dto.warmConsumed)
+        assertEquals(34L, dto.warmWasted)
+        assertEquals(35L, dto.poolLateFailures)
+        assertEquals(VpnState.CONNECTED, dto.state)
+
+        // Older payloads without the warm counters default them to zero.
+        val older = TelemetryDto.fromJson("""{"state":2}""")
+        assertEquals(0L, older.warmAttempted)
+        assertEquals(0L, older.warmSpawned)
+        assertEquals(0L, older.warmConsumed)
+        assertEquals(0L, older.warmWasted)
+        assertEquals(0L, older.poolLateFailures)
     }
 
     @Test

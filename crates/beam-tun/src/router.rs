@@ -231,6 +231,27 @@ impl ExcludeIps {
         *self = Self::new(&list);
     }
 
+    /// Replaces a whole previously installed set (`old`) with a new one
+    /// (`new_entries`), preserving unrelated exclusions. Used when a
+    /// Happy Eyeballs re-resolution changes every server candidate at
+    /// once: entries only in `old` are dropped, entries only in `new_entries`
+    /// are added, and duplicates collapse.
+    pub fn replace_set(&mut self, old: &[IpAddr], new_entries: &[IpAddr]) {
+        let olds: Vec<IpAddr> = old.iter().copied().map(normalize_destination).collect();
+        let mut list: Vec<IpAddr> = self
+            .list
+            .iter()
+            .copied()
+            .filter(|ip| !olds.contains(ip))
+            .collect();
+        for ip in new_entries.iter().copied().map(normalize_destination) {
+            if !list.contains(&ip) {
+                list.push(ip);
+            }
+        }
+        *self = Self::new(&list);
+    }
+
     /// Returns `true` when nothing is excluded.
     pub fn is_empty(&self) -> bool {
         self.list.is_empty()
@@ -1106,6 +1127,23 @@ mod tests {
         }
         assert!(!hashed.contains(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 10))));
         assert_eq!(hashed.len(), 9);
+    }
+
+    #[test]
+    fn exclude_ips_replace_set_swaps_candidates_and_preserves_unrelated() {
+        let a = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1));
+        let b = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 2));
+        let c = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+        let unrelated = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9));
+        let mut exclusions = ExcludeIps::new(&[a, b, unrelated]);
+
+        // `b` survives the swap, `a` is dropped, `c` is added once.
+        exclusions.replace_set(&[a, b], &[b, c, c]);
+        assert!(!exclusions.contains(a));
+        assert!(exclusions.contains(b));
+        assert!(exclusions.contains(c));
+        assert!(exclusions.contains(unrelated));
+        assert_eq!(exclusions.len(), 3);
     }
 
     #[test]

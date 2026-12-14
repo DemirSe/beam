@@ -1,4 +1,4 @@
-//! The eight JNI entrypoints of `com.beam.android.vpn.BeamNativeBridge`.
+//! The nine JNI entrypoints of `com.beam.android.vpn.BeamNativeBridge`.
 //!
 //! Every exported function is a thin, panic-guarded wrapper: it converts JNI
 //! arguments, calls safe crate code, and maps failures to a Java
@@ -33,10 +33,16 @@ const MAX_LIVE_ENGINES: usize = 16;
 /// kernel name is fixed before `detachFd()`, so it cannot be set here.
 const DETACHED_TUN_NAME: &str = "tun0";
 
-/// Telemetry that a stale or unknown handle reports: disconnected, all zero.
-/// Byte counts and RTT stay `null` because nothing was measured.
+/// Telemetry that a stale or unknown handle reports: disconnected, key set
+/// identical to the live `telemetry_json()` (every additive field at 0, so
+/// the idle and live payloads stay shape-compatible). Byte counts and RTT
+/// stay `null` because nothing was measured.
 const IDLE_TELEMETRY_JSON: &str = "{\"active_tcp_flows\":0,\"active_udp_sessions\":0,\
-\"bytes_tx\":null,\"bytes_rx\":null,\"last_rtt_ms\":null,\"dial_failures\":0,\"drops\":0,\"state\":0}";
+\"bytes_tx\":null,\"bytes_rx\":null,\"dial_failures\":0,\"drops\":0,\"last_rtt_ms\":null,\
+\"state\":0,\"consecutive_dial_failures\":0,\"tcp_limit_drops\":0,\
+\"dial_throttled_drops\":0,\"tun_tx_full_drops\":0,\"udp_drops\":0,\"pool_hits\":0,\
+\"pool_misses\":0,\"warm_attempted\":0,\"warm_spawned\":0,\"warm_consumed\":0,\
+\"warm_wasted\":0,\"pool_late_failures\":0}";
 
 fn registry() -> std::sync::MutexGuard<'static, BTreeMap<i64, Arc<AndroidEngine>>> {
     ENGINES
@@ -396,6 +402,46 @@ pub extern "system" fn Java_com_beam_android_vpn_BeamNativeBridge_nativeNotifyNe
     }
 }
 
+/// Signals a network switch with a comma-separated list of freshly
+/// resolved server IPs (`2001:db8::1,203.0.113.7`), for hostname profiles
+/// whose re-resolution returns more than the single primary address.
+///
+/// # Safety
+///
+/// The JVM passes a valid `JNIEnv` and valid refs; `handle` may be unknown or
+/// stale (registry lookup only), and `server_ips` may be null.
+// SAFETY: The JVM passes a valid `JNIEnv` and valid refs; `handle` may be
+// unknown or stale (registry lookup only), and `server_ips` may be null.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_beam_android_vpn_BeamNativeBridge_nativeNotifyNetworkChangeWithServerIps<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JObject<'local>,
+    handle: jlong,
+    server_ips: JString<'local>,
+) {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let updated_ips: Option<String> = if server_ips.as_raw().is_null() {
+            None
+        } else {
+            match env.get_string(&server_ips) {
+                Ok(text) => Some(text.into()),
+                Err(_) => {
+                    let _ = env.exception_clear();
+                    None
+                }
+            }
+        };
+        if let Some(engine) = find(handle) {
+            engine.notify_network_change_with_server_ips(updated_ips.as_deref());
+        }
+    }));
+    if outcome.is_err() {
+        throw_illegal_state(&mut env, "beam engine panicked on network change");
+    }
+}
+
 /// Returns the current engine state code without serializing telemetry JSON.
 ///
 /// An unknown handle returns `STATE_DISCONNECTED` (`0`).
@@ -595,6 +641,49 @@ mod tests {
     fn unknown_handles_are_ignored() {
         assert!(find(0).is_none());
         assert!(take(i64::MAX).is_none());
+    }
+
+    #[test]
+    fn idle_telemetry_key_set_equals_the_live_key_set() {
+        let (engine, _peer) = test_engine();
+        let live: serde_json::Value =
+            serde_json::from_str(&engine.telemetry_json()).expect("live telemetry JSON");
+        let idle: serde_json::Value =
+            serde_json::from_str(IDLE_TELEMETRY_JSON).expect("idle telemetry JSON");
+        let live_keys: std::collections::BTreeSet<&str> = live
+            .as_object()
+            .expect("live telemetry object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let idle_keys: std::collections::BTreeSet<&str> = idle
+            .as_object()
+            .expect("idle telemetry object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            idle_keys, live_keys,
+            "idle and live telemetry key sets drifted"
+        );
+        // Every additive counter is 0 in the idle payload.
+        for key in [
+            "consecutive_dial_failures",
+            "tcp_limit_drops",
+            "dial_throttled_drops",
+            "tun_tx_full_drops",
+            "udp_drops",
+            "pool_hits",
+            "pool_misses",
+            "warm_attempted",
+            "warm_spawned",
+            "warm_consumed",
+            "warm_wasted",
+            "pool_late_failures",
+        ] {
+            assert_eq!(idle[key], 0, "{key}");
+        }
+        engine.stop();
     }
 
     #[test]
