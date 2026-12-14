@@ -36,7 +36,6 @@ mod linux_example {
     use tokio::net::{TcpListener, UdpSocket};
     use tokio::sync::watch;
     use tokio::time::timeout;
-    use x25519_dalek::{PublicKey, StaticSecret};
 
     const SERVER_SECRET: [u8; 32] = [0x55; 32];
     const USER_ID: [u8; 16] = [0xbb; 16];
@@ -125,8 +124,21 @@ mod linux_example {
         )
     }
 
+    fn server_public_key() -> [u8; 32] {
+        let key = aws_lc_rs::agreement::PrivateKey::from_private_key(
+            &aws_lc_rs::agreement::X25519,
+            &SERVER_SECRET,
+        )
+        .expect("test server key");
+        key.compute_public_key()
+            .expect("test server public")
+            .as_ref()
+            .try_into()
+            .expect("32-byte public key")
+    }
+
     fn make_client_config(beam_addr: SocketAddr) -> BeamClientConfig {
-        let pub_key = PublicKey::from(&StaticSecret::from(SERVER_SECRET)).to_bytes();
+        let pub_key = server_public_key();
         let reality =
             RealityClientConfig::new(pub_key, SHORT_ID_HEX, COVER_SNI).expect("reality cfg");
         BeamClientConfig::new(beam_addr, reality, USER_ID)

@@ -11,28 +11,51 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Nonce};
+use aws_lc_rs::{aead, agreement, hkdf};
 use beam_core::address::{Address, NetLocation};
 use beam_core::tls::server::{
     ConnectionOutcome, ReplayStream, TlsServerConfig, TlsServerError, handle_connection,
 };
 use beam_core::tls::{ClientHello, MAX_RECORD_LEN, TLS_RECORD_HEADER_LEN};
 use beam_core::vless::Command;
-use hkdf::Hkdf;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::{
     ClientConnection, DigitallySignedStruct, NamedGroup, SignatureScheme,
     crypto::{ActiveKeyExchange, SecureRandom, SharedSecret, SupportedKxGroup},
 };
-use sha2::Sha256;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
-use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
+
+fn x25519_public(secret: &[u8; 32]) -> [u8; 32] {
+    agreement::PrivateKey::from_private_key(&agreement::X25519, secret)
+        .expect("test X25519 key")
+        .compute_public_key()
+        .expect("test X25519 public")
+        .as_ref()
+        .try_into()
+        .expect("32-byte public key")
+}
+
+fn x25519_shared(secret: &[u8; 32], peer: &[u8; 32]) -> [u8; 32] {
+    let key = agreement::PrivateKey::from_private_key(&agreement::X25519, secret)
+        .expect("test X25519 key");
+    let mut shared = [0u8; 32];
+    agreement::agree(
+        &key,
+        agreement::UnparsedPublicKey::new(&agreement::X25519, peer),
+        rustls::Error::General("test agreement failed".into()),
+        |secret| {
+            shared.copy_from_slice(secret);
+            Ok(())
+        },
+    )
+    .expect("test agreement");
+    shared
+}
 
 #[derive(Debug)]
 struct NoVerifier;
@@ -421,8 +444,14 @@ struct FixedGroup {
 
 impl SupportedKxGroup for FixedGroup {
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, rustls::Error> {
-        let secret = StaticSecret::from(self.secret);
-        let public = X25519PublicKey::from(&secret).to_bytes();
+        let secret = agreement::PrivateKey::from_private_key(&agreement::X25519, &self.secret)
+            .map_err(|_| rustls::Error::General("test X25519 key rejected".into()))?;
+        let public: [u8; 32] = secret
+            .compute_public_key()
+            .map_err(|_| rustls::Error::General("test X25519 public failed".into()))?
+            .as_ref()
+            .try_into()
+            .map_err(|_| rustls::Error::General("test X25519 public failed".into()))?;
         Ok(Box::new(FixedKeyExchange { secret, public }))
     }
 
@@ -432,7 +461,7 @@ impl SupportedKxGroup for FixedGroup {
 }
 
 struct FixedKeyExchange {
-    secret: StaticSecret,
+    secret: agreement::PrivateKey,
     public: [u8; 32],
 }
 
@@ -441,8 +470,17 @@ impl ActiveKeyExchange for FixedKeyExchange {
         let peer: [u8; 32] = peer_pub_key
             .try_into()
             .map_err(|_| rustls::Error::General("invalid X25519 peer share".into()))?;
-        let shared = self.secret.diffie_hellman(&X25519PublicKey::from(peer));
-        Ok(SharedSecret::from(shared.as_bytes().as_slice()))
+        let mut shared = [0u8; 32];
+        agreement::agree(
+            &self.secret,
+            agreement::UnparsedPublicKey::new(&agreement::X25519, &peer),
+            rustls::Error::General("test agreement failed".into()),
+            |secret| {
+                shared.copy_from_slice(secret);
+                Ok(())
+            },
+        )?;
+        Ok(SharedSecret::from(shared.as_slice()))
     }
 
     fn pub_key(&self) -> &[u8] {
@@ -616,27 +654,28 @@ impl RealityProbe {
         let mut aad = body.to_vec();
         aad[REALITY_SESSION_ID_START..REALITY_SESSION_ID_START + REALITY_SESSION_ID_LEN].fill(0);
 
-        let server = X25519PublicKey::from(&StaticSecret::from(REALITY_SERVER_KEY));
-        let shared = StaticSecret::from(self.secret).diffie_hellman(&server);
+        let server_public = x25519_public(&REALITY_SERVER_KEY);
+        let shared = x25519_shared(&self.secret, &server_public);
         let mut key = [0u8; 32];
-        Hkdf::<Sha256>::new(Some(&random[..20]), shared.as_bytes())
-            .expand(b"REALITY", &mut key)
-            .expect("REALITY key");
-        let cipher = Aes256Gcm::new_from_slice(&key).expect("REALITY cipher");
+        hkdf::Salt::new(hkdf::HKDF_SHA256, &random[..20])
+            .extract(&shared)
+            .expand(&[b"REALITY"], hkdf::HKDF_SHA256.hmac_algorithm())
+            .expect("REALITY key")
+            .fill(&mut key)
+            .expect("REALITY key fill");
+        let cipher = aead::LessSafeKey::new(
+            aead::UnboundKey::new(&aead::AES_256_GCM, &key).expect("REALITY cipher"),
+        );
 
         let mut plaintext = [0u8; 16];
         plaintext[..3].copy_from_slice(&REALITY_CLIENT_VERSION);
         plaintext[4..8].copy_from_slice(&timestamp.to_be_bytes());
         plaintext[8..16].copy_from_slice(&REALITY_SHORT_ID);
 
-        let sealed = cipher
-            .encrypt(
-                Nonce::from_slice(&random[20..32]),
-                Payload {
-                    msg: &plaintext,
-                    aad: &aad,
-                },
-            )
+        let nonce = aead::Nonce::try_assume_unique_for_key(&random[20..32]).expect("REALITY nonce");
+        let mut sealed = plaintext.to_vec();
+        cipher
+            .seal_in_place_append_tag(nonce, aead::Aad::from(&aad), &mut sealed)
             .expect("REALITY envelope");
         sealed.try_into().expect("32-byte envelope")
     }

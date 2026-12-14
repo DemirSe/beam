@@ -7,12 +7,9 @@
 use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Nonce};
-use hkdf::Hkdf;
-use sha2::Sha256;
+use aws_lc_rs::error::Unspecified;
+use aws_lc_rs::{aead, agreement, hkdf};
 use subtle::{Choice, ConstantTimeEq};
-use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
 use crate::tls::{ClientHello, MAX_RECORD_LEN};
@@ -27,10 +24,33 @@ const SESSION_ID_START: usize = 39;
 const SESSION_ID_END: usize = SESSION_ID_START + SESSION_ID_LEN;
 const HKDF_INFO: &[u8] = b"REALITY";
 
+/// Small-order peer shares frozen against the pre-migration dalek code:
+/// each produced an all-zero shared secret (`was_contributory() == false`).
+/// The list is the seven libsodium blocklist encodings (0, 1, the two
+/// order-8 points, p-1, p, p+1) plus the top-bit-set variant of each,
+/// which both implementations mask.
+#[cfg(test)]
+pub(crate) const SMALL_ORDER_SHARES: [&str; 14] = [
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0000000000000000000000000000000000000000000000000000000000000080",
+    "0100000000000000000000000000000000000000000000000000000000000000",
+    "0100000000000000000000000000000000000000000000000000000000000080",
+    "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+    "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b880",
+    "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+    "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f11d7",
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+];
+
 /// Configuration needed to authenticate a REALITY ClientHello.
 pub struct RealityAuthConfig<'a> {
-    /// The server's static X25519 private key.
-    pub private_key: &'a [u8; 32],
+    /// The server's static X25519 private key, parsed once at startup.
+    pub static_key: &'a agreement::PrivateKey,
     /// Configured short ids, decoded and zero-padded to 8 bytes.
     pub short_ids: &'a [[u8; 8]],
     /// Accepted TLS server names.
@@ -166,6 +186,69 @@ pub enum AuthError {
     InvalidConfig,
 }
 
+/// Parses raw X25519 secret bytes into an aws-lc-rs private key.
+///
+/// The bytes are the same 32-byte seed the configuration stores. Parsing a
+/// slice keeps the length check in the crypto library, so callers that hold
+/// an array and callers that hold a slice share this one path.
+pub(crate) fn parse_x25519_secret(secret: &[u8]) -> Result<agreement::PrivateKey, Unspecified> {
+    agreement::PrivateKey::from_private_key(&agreement::X25519, secret).map_err(Unspecified::from)
+}
+
+/// Derives the X25519 public key for a raw secret.
+pub(crate) fn x25519_public_key(secret: &[u8; 32]) -> Result<[u8; 32], Unspecified> {
+    let public = parse_x25519_secret(secret)?.compute_public_key()?;
+    public.as_ref().try_into().map_err(|_| Unspecified)
+}
+
+/// Runs X25519 agreement and copies the shared secret out of the closure.
+///
+/// A peer share that yields an all-zero secret is non-contributory. The
+/// explicit constant-time zero check mirrors the removed dalek
+/// `was_contributory()` check, so an aws-lc-rs build that returned a zero
+/// buffer successfully could not silently accept a small-order share.
+pub(crate) fn x25519_agree(
+    private: &agreement::PrivateKey,
+    peer: &[u8; 32],
+) -> Result<Zeroizing<[u8; 32]>, ()> {
+    agreement::agree(
+        private,
+        agreement::UnparsedPublicKey::new(&agreement::X25519, peer),
+        (),
+        |shared| {
+            let mut out = Zeroizing::new([0u8; 32]);
+            if shared.len() != 32 {
+                return Err(());
+            }
+            out.copy_from_slice(shared);
+            if bool::from(out[..].ct_eq(&[0u8; 32][..])) {
+                Err(())
+            } else {
+                Ok(out)
+            }
+        },
+    )
+}
+
+/// Derives a 32-byte key with HKDF-SHA256, salt and IKM from the caller.
+pub(crate) fn hkdf_sha256(
+    salt: &[u8],
+    ikm: &[u8],
+    info: &[u8],
+    out: &mut [u8; 32],
+) -> Result<(), Unspecified> {
+    hkdf::Salt::new(hkdf::HKDF_SHA256, salt)
+        .extract(ikm)
+        .expand(&[info], hkdf::HKDF_SHA256.hmac_algorithm())?
+        .fill(&mut out[..])
+}
+
+/// Builds an AES-256-GCM opening key from a derived 32-byte key.
+pub(crate) fn aes256gcm_opening_key(key: &[u8; 32]) -> Result<aead::LessSafeKey, Unspecified> {
+    let unbound = aead::UnboundKey::new(&aead::AES_256_GCM, key)?;
+    Ok(aead::LessSafeKey::new(unbound))
+}
+
 /// Authenticates the REALITY envelope in `hello`.
 pub fn authenticate(
     hello: &ClientHello<'_>,
@@ -192,39 +275,36 @@ pub fn authenticate(
 
     let client_share = select_client_share(hello)?;
 
-    let server_secret = StaticSecret::from(*config.private_key);
-    let client_public = PublicKey::from(client_share);
-    let shared_secret = server_secret.diffie_hellman(&client_public);
-    if !shared_secret.was_contributory() {
-        return Err(AuthError::KeyAgreement);
-    }
+    let shared_secret =
+        x25519_agree(config.static_key, &client_share).map_err(|()| AuthError::KeyAgreement)?;
 
     let mut auth_key = Zeroizing::new([0u8; 32]);
-    Hkdf::<Sha256>::new(Some(&hello.random[..20]), shared_secret.as_bytes())
-        .expand(HKDF_INFO, &mut auth_key[..])
-        .map_err(|_| AuthError::KeyDerivation)?;
+    hkdf_sha256(
+        &hello.random[..20],
+        &shared_secret[..],
+        HKDF_INFO,
+        &mut auth_key,
+    )
+    .map_err(|_| AuthError::KeyDerivation)?;
 
     let aad = build_aad(hello.raw_client_hello)?;
-    let cipher = Aes256Gcm::new_from_slice(&auth_key[..]).map_err(|_| AuthError::CipherInit)?;
-    let nonce = Nonce::from_slice(&hello.random[20..32]);
+    let cipher = aes256gcm_opening_key(&auth_key).map_err(|_| AuthError::CipherInit)?;
+    let nonce = aead::Nonce::try_assume_unique_for_key(&hello.random[20..32])
+        .map_err(|_| AuthError::CipherInit)?;
+    let mut session_id = [0u8; 32];
+    session_id.copy_from_slice(hello.session_id);
+    let mut envelope = Zeroizing::new(session_id);
     let plaintext = cipher
-        .decrypt(
-            nonce,
-            Payload {
-                msg: hello.session_id,
-                aad: &aad,
-            },
-        )
+        .open_in_place(nonce, aead::Aad::from(&aad), &mut envelope[..])
         .map_err(|_| AuthError::DecryptFailed)?;
-    let plaintext = Zeroizing::new(plaintext);
 
     if plaintext.len() != AUTH_PLAINTEXT_LEN {
         return Err(AuthError::InvalidPlaintext);
     }
 
-    let client_version = copy_array::<3>(&plaintext, 0)?;
-    let timestamp = u32::from_be_bytes(copy_array::<4>(&plaintext, 4)?);
-    let short_id = copy_array::<8>(&plaintext, 8)?;
+    let client_version = copy_array::<3>(plaintext, 0)?;
+    let timestamp = u32::from_be_bytes(copy_array::<4>(plaintext, 4)?);
+    let short_id = copy_array::<8>(plaintext, 8)?;
 
     if version_value(client_version) < version_value(config.min_client_version)
         || version_value(client_version) > version_value(config.max_client_version)
@@ -241,9 +321,6 @@ pub fn authenticate(
     if !bool::from(matched) {
         return Err(AuthError::UnknownShortId);
     }
-
-    let mut session_id = [0u8; 32];
-    session_id.copy_from_slice(hello.session_id);
 
     Ok(Auth {
         auth_key,
@@ -395,7 +472,7 @@ mod tests {
     const TEST_CLIENT_VERSION: [u8; 3] = [26, 3, 27];
 
     struct TestConfig {
-        private_key: [u8; 32],
+        static_key: agreement::PrivateKey,
         short_ids: Vec<[u8; 8]>,
         server_names: Vec<String>,
         min_client_version: [u8; 3],
@@ -406,7 +483,8 @@ mod tests {
     impl TestConfig {
         fn new() -> Self {
             Self {
-                private_key: test_private_key(),
+                static_key: parse_x25519_secret(&test_private_key())
+                    .expect("test private key parses"),
                 short_ids: vec![TEST_SHORT_ID],
                 server_names: vec![TEST_SERVER_NAME.to_string()],
                 min_client_version: [0, 0, 0],
@@ -415,9 +493,13 @@ mod tests {
             }
         }
 
+        fn set_private_key(&mut self, private_key: [u8; 32]) {
+            self.static_key = parse_x25519_secret(&private_key).expect("test private key parses");
+        }
+
         fn auth_config(&self) -> RealityAuthConfig<'_> {
             RealityAuthConfig {
-                private_key: &self.private_key,
+                static_key: &self.static_key,
                 short_ids: &self.short_ids,
                 server_names: &self.server_names,
                 min_client_version: self.min_client_version,
@@ -443,7 +525,14 @@ mod tests {
     }
 
     fn client_public(client_private: [u8; 32]) -> [u8; 32] {
-        PublicKey::from(&StaticSecret::from(client_private)).to_bytes()
+        x25519_public_key(&client_private).expect("test public key derivation")
+    }
+
+    fn hex32(value: &str) -> [u8; 32] {
+        hex::decode(value)
+            .expect("test hex")
+            .try_into()
+            .expect("32-byte test value")
     }
 
     #[test]
@@ -506,9 +595,13 @@ mod tests {
 
         assert_eq!(auth.client_version, TEST_CLIENT_VERSION);
         assert_eq!(auth.short_id, TEST_SHORT_ID);
-        assert!(
-            auth.timestamp > 1_700_000_000,
-            "captured timestamp should be in the modern era"
+        // Frozen at the pre-migration HEAD with the old crates. The stock
+        // Xray hello is the external oracle: any byte change in DH, HKDF,
+        // or AES-GCM open breaks this value.
+        assert_eq!(auth.timestamp, 1_792_623_868);
+        assert_eq!(
+            hex::encode(&auth.auth_key[..]),
+            "36bc8db6ad7ede6b565c43625710fb861b183a9fe4bc29057ce3d76d01565b01"
         );
         assert_ne!(&auth.auth_key[..], &[0u8; 32][..]);
     }
@@ -517,7 +610,7 @@ mod tests {
     fn rejects_wrong_private_key() {
         let hello = ClientHello::parse(STOCK_CLIENT_HELLO).expect("fixture must parse");
         let mut config = TestConfig::new();
-        config.private_key = [0x42; 32];
+        config.set_private_key([0x42; 32]);
 
         assert!(matches!(
             authenticate(&hello, &config.auth_config()),
@@ -637,7 +730,7 @@ mod tests {
 
         let hello = ClientHello::parse(&record).expect("signed hello must parse");
         let mut config = TestConfig::new();
-        config.private_key = server_private;
+        config.set_private_key(server_private);
         config.short_ids = vec![[0xff; 8], short_id];
         config.min_client_version = TEST_CLIENT_VERSION;
         config.max_client_version = TEST_CLIENT_VERSION;
@@ -718,7 +811,7 @@ mod tests {
 
         let hello = ClientHello::parse(&record).expect("hybrid hello must parse");
         let mut config = TestConfig::new();
-        config.private_key = server_private;
+        config.set_private_key(server_private);
         config.min_client_version = TEST_CLIENT_VERSION;
         config.max_client_version = TEST_CLIENT_VERSION;
         config.max_time_diff = Some(Duration::from_secs(60));
@@ -730,6 +823,13 @@ mod tests {
         assert_eq!(auth.timestamp, timestamp);
         assert_eq!(auth.short_id, TEST_SHORT_ID);
         assert_eq!(&auth.auth_key[..], &expected_key[..]);
+        // Frozen pre-migration value for client [0x22;32] against the test
+        // server key with random 0..31. Independent of the wall-clock
+        // timestamp this test seals with.
+        assert_eq!(
+            hex::encode(&expected_key[..]),
+            "385030cb79c30963dfea099f6f8dbb4ab816faeb807a4626e9eb95c285c8da34"
+        );
     }
 
     #[test]
@@ -806,7 +906,7 @@ mod tests {
 
         let hello = ClientHello::parse(&record).expect("signed hello must parse");
         let mut config = TestConfig::new();
-        config.private_key = server_private;
+        config.set_private_key(server_private);
         config.max_time_diff = Some(Duration::from_secs(60));
 
         assert!(matches!(
@@ -830,6 +930,234 @@ mod tests {
             authenticate(&hello, &config.auth_config()),
             Err(AuthError::KeyAgreement)
         ));
+    }
+
+    #[test]
+    fn rejects_every_small_order_key_share() {
+        let config = TestConfig::new();
+        for share in SMALL_ORDER_SHARES {
+            let peer = hex32(share);
+            let record = build_client_hello(
+                &test_random(),
+                &[0u8; SESSION_ID_LEN],
+                &[(X25519_GROUP, &peer)],
+                true,
+            );
+            let hello = ClientHello::parse(&record).expect("synthetic hello must parse");
+            assert!(
+                matches!(
+                    authenticate(&hello, &config.auth_config()),
+                    Err(AuthError::KeyAgreement)
+                ),
+                "small-order share {share} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn rfc7748_x25519_vectors() {
+        // X1/X2: RFC 7748 section 5.2 arbitrary scalar/u-coordinate pairs.
+        let vectors = [
+            (
+                "a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4",
+                "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c",
+                "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552",
+            ),
+            (
+                "4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d",
+                "e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493",
+                "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957",
+            ),
+        ];
+        for (scalar, u, expected) in vectors {
+            let key = parse_x25519_secret(&hex32(scalar)).expect("RFC scalar parses");
+            let shared = x25519_agree(&key, &hex32(u)).expect("RFC pair agrees");
+            assert_eq!(hex::encode(&shared[..]), expected);
+        }
+
+        // X3-X6: RFC 7748 section 6.1 Alice/Bob through public derivation
+        // and both agreement directions.
+        let alice = hex32("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+        let bob = hex32("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
+        let alice_public =
+            hex32("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
+        let bob_public = hex32("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
+        assert_eq!(
+            x25519_public_key(&alice).expect("Alice public"),
+            alice_public
+        );
+        assert_eq!(x25519_public_key(&bob).expect("Bob public"), bob_public);
+        let shared = hex32("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
+        let alice_key = parse_x25519_secret(&alice).expect("Alice parses");
+        let bob_key = parse_x25519_secret(&bob).expect("Bob parses");
+        assert_eq!(
+            &x25519_agree(&alice_key, &bob_public).expect("Alice agrees")[..],
+            &shared[..]
+        );
+        assert_eq!(
+            &x25519_agree(&bob_key, &alice_public).expect("Bob agrees")[..],
+            &shared[..]
+        );
+
+        // X7: scalars differing only in clamped bits give the same public
+        // key. Clamp bits: low three of byte 0, top two of byte 31.
+        let mut clamped_variant = [0x44u8; 32];
+        clamped_variant[0] |= 0x07;
+        clamped_variant[31] |= 0xc0;
+        assert_eq!(
+            x25519_public_key(&clamped_variant).expect("variant public"),
+            x25519_public_key(&[0x44u8; 32]).expect("base public")
+        );
+
+        // X8/P10: the all-zero scalar is accepted (clamping makes it valid)
+        // and parses through the new path. Value frozen pre-migration.
+        assert_eq!(
+            hex::encode(x25519_public_key(&[0u8; 32]).expect("zero scalar public")),
+            "2fe57da347cd62431528daac5fbb290730fff684afc4cfc2ed90995f58cb3b74"
+        );
+    }
+
+    #[test]
+    fn rfc5869_hkdf_sha256_vectors() {
+        struct OkmLen(usize);
+        impl hkdf::KeyType for OkmLen {
+            fn len(&self) -> usize {
+                self.0
+            }
+        }
+        fn expand(salt: &[u8], ikm: &[u8], info: &[u8], out: &mut [u8]) {
+            let salt = if salt.is_empty() {
+                hkdf::Salt::none(hkdf::HKDF_SHA256)
+            } else {
+                hkdf::Salt::new(hkdf::HKDF_SHA256, salt)
+            };
+            salt.extract(ikm)
+                .expand(&[info], OkmLen(out.len()))
+                .expect("HKDF expand")
+                .fill(out)
+                .expect("HKDF fill");
+        }
+        fn seq(start: u8, len: usize) -> Vec<u8> {
+            (0..len).map(|i| start.wrapping_add(i as u8)).collect()
+        }
+
+        // K1: RFC 5869 test case 1 (SHA-256).
+        let mut okm = [0u8; 42];
+        expand(&seq(0x00, 13), &[0x0bu8; 22], &seq(0xf0, 10), &mut okm);
+        assert_eq!(
+            hex::encode(okm),
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+        );
+        // K2: RFC 5869 test case 2 (80-byte inputs, L=82).
+        let mut okm82 = [0u8; 82];
+        expand(&seq(0x60, 80), &seq(0x00, 80), &seq(0xb0, 80), &mut okm82);
+        assert_eq!(
+            hex::encode(okm82),
+            "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71cc30c58179ec3e87c14c01d5c1f3434f1d87"
+        );
+        // K3: RFC 5869 test case 3 (no salt, no info).
+        let mut okm3 = [0u8; 42];
+        expand(&[], &[0x0bu8; 22], &[], &mut okm3);
+        assert_eq!(
+            hex::encode(okm3),
+            "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"
+        );
+        // K4: wire shape (20-byte salt, info REALITY, 32-byte out) equals
+        // the frozen R3 auth_key.
+        let random = test_random();
+        let shared = hex32("8f975355c92d70f0f094ca9689eac6d42474da7266b8c94693b6a3a4b7a45b5a");
+        let mut auth_key = [0u8; 32];
+        hkdf_sha256(&random[..20], &shared, HKDF_INFO, &mut auth_key).expect("wire HKDF");
+        assert_eq!(
+            hex::encode(auth_key),
+            "7dd7a4f39f0779b3b9e10ac670931c8ce4cde045f8599e7bc51ea9b2e204666a"
+        );
+    }
+
+    #[test]
+    fn aes_gcm_zero_vectors_and_tag_failure() {
+        // G1/G3 zero vectors, frozen with the pre-migration crates. The
+        // sealed form is ciphertext||tag. (The brief swapped the 128/256
+        // expectations; these are the measured values.)
+        let nonce = || aead::Nonce::try_assume_unique_for_key(&[0u8; 12]).expect("zero nonce");
+        let key128 = aead::LessSafeKey::new(
+            aead::UnboundKey::new(&aead::AES_128_GCM, &[0u8; 16]).expect("128 key"),
+        );
+        let mut sealed128 = [0u8; 16].to_vec();
+        key128
+            .seal_in_place_append_tag(nonce(), aead::Aad::empty(), &mut sealed128)
+            .expect("128 seal");
+        assert_eq!(
+            hex::encode(&sealed128),
+            "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf"
+        );
+        let key256 = aead::LessSafeKey::new(
+            aead::UnboundKey::new(&aead::AES_256_GCM, &[0u8; 32]).expect("256 key"),
+        );
+        let mut sealed256 = [0u8; 16].to_vec();
+        key256
+            .seal_in_place_append_tag(nonce(), aead::Aad::empty(), &mut sealed256)
+            .expect("256 seal");
+        assert_eq!(
+            hex::encode(&sealed256),
+            "cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919"
+        );
+        // G2: a flipped tag byte fails to open.
+        let mut tampered = sealed256.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        assert!(
+            key256
+                .open_in_place(nonce(), aead::Aad::empty(), &mut tampered)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn golden_synthetic_envelope_r3() {
+        let server_private = test_private_key();
+        let client_private = [0x44u8; 32];
+        let client_public = client_public(client_private);
+        assert_eq!(
+            hex::encode(client_public),
+            "ff2ee45601ec1b67310c7790404585ae697331eee1c1f8cf2419731c1fff3e6b"
+        );
+        let random = test_random();
+        let short_id = decode_short_id("0123").expect("padded short id");
+        let mut record = build_client_hello(
+            &random,
+            &[0u8; SESSION_ID_LEN],
+            &[(X25519_GROUP, &client_public)],
+            true,
+        );
+        let auth_key = seal_envelope(
+            &mut record,
+            &random,
+            client_private,
+            &server_private,
+            TEST_CLIENT_VERSION,
+            1_700_000_000,
+            short_id,
+        );
+        assert_eq!(
+            hex::encode(auth_key),
+            "7dd7a4f39f0779b3b9e10ac670931c8ce4cde045f8599e7bc51ea9b2e204666a"
+        );
+        assert_eq!(
+            hex::encode(&record[5 + SESSION_ID_START..5 + SESSION_ID_END]),
+            "d986aec308d92038fe0a457886f66547479a04baa099f05ba1bbbc78af52590f"
+        );
+    }
+
+    #[test]
+    fn x25519_secret_parse_rejects_wrong_lengths() {
+        for len in [0usize, 31, 33] {
+            assert!(
+                parse_x25519_secret(&vec![0x11u8; len]).is_err(),
+                "{len}-byte secret must be rejected by the parse helper"
+            );
+        }
+        assert!(parse_x25519_secret(&[0x11u8; 32]).is_ok());
     }
 
     #[test]
@@ -898,17 +1226,13 @@ mod tests {
         timestamp: u32,
         short_id: [u8; 8],
     ) -> [u8; 32] {
-        let client_secret = StaticSecret::from(client_private);
-        let server_public = PublicKey::from(&StaticSecret::from(*server_private));
-        let shared_secret = client_secret.diffie_hellman(&server_public);
-        assert!(
-            shared_secret.was_contributory(),
-            "test key exchange must be contributory"
-        );
+        let client_secret = parse_x25519_secret(&client_private).expect("test client key parses");
+        let server_public = x25519_public_key(server_private).expect("test server public");
+        let shared_secret = x25519_agree(&client_secret, &server_public)
+            .expect("test key exchange must be contributory");
 
         let mut auth_key = [0u8; 32];
-        Hkdf::<Sha256>::new(Some(&random[..20]), shared_secret.as_bytes())
-            .expand(HKDF_INFO, &mut auth_key)
+        hkdf_sha256(&random[..20], &shared_secret[..], HKDF_INFO, &mut auth_key)
             .expect("test HKDF expansion");
 
         let mut plaintext = [0u8; AUTH_PLAINTEXT_LEN];
@@ -917,16 +1241,11 @@ mod tests {
         plaintext[4..8].copy_from_slice(&timestamp.to_be_bytes());
         plaintext[8..].copy_from_slice(&short_id);
 
-        let cipher = Aes256Gcm::new_from_slice(&auth_key).expect("test AES key");
-        let nonce = Nonce::from_slice(&random[20..32]);
-        let sealed = cipher
-            .encrypt(
-                nonce,
-                Payload {
-                    msg: &plaintext,
-                    aad: &record[5..],
-                },
-            )
+        let cipher = aes256gcm_opening_key(&auth_key).expect("test AES key");
+        let nonce = aead::Nonce::try_assume_unique_for_key(&random[20..32]).expect("test nonce");
+        let mut sealed = plaintext.to_vec();
+        cipher
+            .seal_in_place_append_tag(nonce, aead::Aad::from(&record[5..]), &mut sealed)
             .expect("test AES-GCM seal");
         assert_eq!(sealed.len(), SESSION_ID_LEN);
         record[5 + SESSION_ID_START..5 + SESSION_ID_END].copy_from_slice(&sealed);

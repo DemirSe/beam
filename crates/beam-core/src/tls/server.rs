@@ -25,14 +25,13 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use hmac::{Hmac, Mac};
+use aws_lc_rs::{agreement, hmac};
 use rand::SeedableRng;
 use rand::rngs::SmallRng;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, SubjectPublicKeyInfoDer};
 use rustls::sign::{CertifiedKey, Signer, SigningKey, SingleCertAndKey};
 use rustls::{SignatureAlgorithm, SignatureScheme};
-use sha2::Sha512;
 use subtle::ConstantTimeEq;
 #[cfg(any(test, feature = "fuzz"))]
 use tokio::io::ReadBuf;
@@ -849,8 +848,9 @@ pub enum TlsServerError {
 
 /// Process-lifetime REALITY TLS server configuration.
 pub struct TlsServerConfig {
-    /// REALITY static X25519 private key.
-    pub private_key: Zeroizing<[u8; 32]>,
+    /// REALITY static X25519 private key, parsed once at startup. The raw
+    /// seed is not retained: one representation cannot drift out of sync.
+    static_key: agreement::PrivateKey,
     /// Configured REALITY short ids, decoded and zero-padded to 8 bytes.
     pub short_ids: Vec<[u8; 8]>,
     /// Accepted REALITY server names.
@@ -920,6 +920,9 @@ impl TlsServerConfig {
         max_client_hello_bytes: usize,
         user_id: [u8; 16],
     ) -> Result<Self, TlsServerError> {
+        // N1: wipe this stack copy on every exit path (incl. the validation
+        // returns below); only the parsed `static_key` copy is retained.
+        let private_key = Zeroizing::new(private_key);
         if handshake_timeout.is_zero() {
             return Err(TlsServerError::InvalidConfig {
                 reason: "handshake timeout must be non-zero",
@@ -980,8 +983,15 @@ impl TlsServerConfig {
                 reason: "short ids must be 2 to 16 hexadecimal characters",
             })?;
 
+        let static_key =
+            crate::reality::auth::parse_x25519_secret(&private_key[..]).map_err(|_| {
+                TlsServerError::InvalidConfig {
+                    reason: "REALITY private key is invalid",
+                }
+            })?;
+
         Ok(Self {
-            private_key: Zeroizing::new(private_key),
+            static_key,
             short_ids,
             server_names,
             min_client_version,
@@ -1101,7 +1111,7 @@ impl TlsServerConfig {
 
     fn reality_config(&self) -> RealityAuthConfig<'_> {
         RealityAuthConfig {
-            private_key: &self.private_key,
+            static_key: &self.static_key,
             short_ids: &self.short_ids,
             server_names: &self.server_names,
             min_client_version: self.min_client_version,
@@ -1138,7 +1148,7 @@ impl TlsServerConfig {
         self.replay_cache.stats(Instant::now())
     }
 
-    fn signed_certificate(&self, auth_key: &[u8]) -> Result<Vec<u8>, TlsServerError> {
+    fn signed_certificate(&self, auth_key: &[u8; 32]) -> Result<Vec<u8>, TlsServerError> {
         let mut certificate = self.certificate.certificate_der.clone();
         let signature_offset = certificate
             .len()
@@ -1149,7 +1159,10 @@ impl TlsServerConfig {
         Ok(certificate)
     }
 
-    fn build_server_config(&self, auth_key: &[u8]) -> Result<rustls::ServerConfig, TlsServerError> {
+    fn build_server_config(
+        &self,
+        auth_key: &[u8; 32],
+    ) -> Result<rustls::ServerConfig, TlsServerError> {
         let certificate = self.signed_certificate(auth_key)?;
         let chain = vec![CertificateDer::from(certificate)];
         // The Ed25519 key and certificate are generated together once at
@@ -1259,10 +1272,25 @@ impl TemporaryCertificate {
     }
 }
 
-fn hmac_signature(auth_key: &[u8], public_key: &[u8; 32]) -> Result<[u8; 64], TlsServerError> {
-    let mut mac = Hmac::<Sha512>::new_from_slice(auth_key).map_err(|_| TlsServerError::Hmac)?;
-    mac.update(public_key);
-    Ok(mac.finalize().into_bytes().into())
+// Accepted residual (review B1; AGENTS.md golden-rule deviation recorded):
+// aws-lc-rs 1.18's safe HMAC API has no fallible path -- `Key::try_new` and
+// `Context::try_sign` are private, and `sign_to_buffer` still requires a
+// `Key` built by the panicking `Key::new` plus the panicking
+// `Context::update`. So `Key::new`/`sign` panic if HMAC_Init_ex/Update/Final
+// fails, where the removed `hmac` crate returned `Err`. Input cannot trigger
+// that here: the algorithm is the constant HMAC_SHA512, `auth_key` is typed
+// `[u8; 32]` (the HKDF output from `authenticate`), and the message is the
+// fixed 32-byte temporary-certificate public key. Only a local aws-lc
+// failure (e.g. allocation/init) panics, unwinding one handshake task; the
+// workspace sets no `panic = "abort"`. `TlsServerError::Hmac` below now only
+// covers the tag conversion, unreachable for a 64-byte SHA-512 tag. The
+// client verify site (`reality/client.rs`) carries the mirror note.
+fn hmac_signature(auth_key: &[u8; 32], public_key: &[u8; 32]) -> Result<[u8; 64], TlsServerError> {
+    let key = hmac::Key::new(hmac::HMAC_SHA512, auth_key);
+    hmac::sign(&key, public_key)
+        .as_ref()
+        .try_into()
+        .map_err(|_| TlsServerError::Hmac)
 }
 
 /// A stream that serves a prefix buffer before reading from the underlying
@@ -1874,7 +1902,7 @@ async fn handle_authenticated(
     // timeouts let a slow client hold a connection permit for several times
     // the configured handshake budget.
     let deadline = tokio::time::Instant::now() + config.handshake_timeout;
-    let server_config = Arc::new(config.build_server_config(&auth.auth_key[..])?);
+    let server_config = Arc::new(config.build_server_config(&auth.auth_key)?);
     let connection =
         rustls::ServerConnection::new(server_config).map_err(TlsServerError::Rustls)?;
     let mut tls = timeout_at(deadline, TlsStream::accept(stream, connection, record))

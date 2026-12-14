@@ -9,6 +9,7 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
+aws-lc-rs = "1.18"
 beam-core = { path = "../crates/beam-core", features = ["fuzz"] }
 beam-tun = { path = "../crates/beam-tun" }
 libfuzzer-sys = "0.4"

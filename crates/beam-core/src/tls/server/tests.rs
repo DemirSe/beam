@@ -236,8 +236,9 @@ async fn fragmented_client_hello_authenticates_like_a_single_record() {
     let key: [u8; 32] = key.try_into().expect("32-byte test key");
     let short_ids = [[0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]];
     let server_names = vec!["whatsapp.net".to_owned()];
+    let static_key = crate::reality::auth::parse_x25519_secret(&key).expect("test key parses");
     let config = RealityAuthConfig {
-        private_key: &key,
+        static_key: &static_key,
         short_ids: &short_ids,
         server_names: &server_names,
         min_client_version: [0, 0, 0],
@@ -2808,6 +2809,12 @@ fn temporary_certificate_is_ed25519_and_hmac_signed() {
     assert_eq!(
         &signed[signature_offset..],
         &hmac_signature(&auth_key, &config.certificate.public_key).expect("expected HMAC")
+    );
+    // NB-2: pin key/message order against the frozen pre-migration golden
+    // (M4 in `reality/client.rs`), not only against this same function.
+    assert_eq!(
+        hex::encode(hmac_signature(&[0x77u8; 32], &[0x5au8; 32]).expect("expected HMAC")),
+        "e2e6708a3f1ede8c7cfe6e4e766886aa185bb027f71d86d18d0fd6cec343b6fc118d4b9b4ed61f1ca1a18998dd86ca984cec3294af298b69542b06e5478b0aa9"
     );
 
     config

@@ -12,8 +12,7 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Nonce};
+use aws_lc_rs::{aead, agreement, hkdf};
 use beam_core::address::{Address, NetLocation};
 use beam_core::config::Config;
 use beam_core::reality::{AuthError, RealityAuthConfig, authenticate};
@@ -24,9 +23,31 @@ use beam_core::vless::{Command, RequestHeader, VISION_ADDONS};
 use beam_core::xudp::{
     FrameOption, FrameSpec, GLOBAL_ID_LEN, SessionStatus, TargetNetwork, encode_frame, parse_frame,
 };
-use hkdf::Hkdf;
-use sha2::Sha256;
-use x25519_dalek::{PublicKey, StaticSecret};
+
+fn x25519_public(secret: &[u8; 32]) -> [u8; 32] {
+    agreement::PrivateKey::from_private_key(&agreement::X25519, secret)
+        .expect("test X25519 key")
+        .compute_public_key()
+        .expect("test X25519 public")
+        .as_ref()
+        .try_into()
+        .expect("32-byte public key")
+}
+
+fn x25519_shared(secret: &agreement::PrivateKey, peer: &[u8; 32]) -> [u8; 32] {
+    let mut shared = [0u8; 32];
+    agreement::agree(
+        secret,
+        agreement::UnparsedPublicKey::new(&agreement::X25519, peer),
+        (),
+        |value| {
+            shared.copy_from_slice(value);
+            Ok(())
+        },
+    )
+    .expect("test agreement");
+    shared
+}
 
 /// Synthetic server private key matching `fuzz/fuzz_targets/reality_auth.rs`.
 /// Pattern data only — never a real credential.
@@ -288,8 +309,10 @@ fn build_synthetic_reality_client_hello(
     client_version: [u8; 3],
     timestamp: u32,
 ) -> Vec<u8> {
-    let client_secret = StaticSecret::from(client_private);
-    let client_public = PublicKey::from(&client_secret).to_bytes();
+    let client_secret =
+        agreement::PrivateKey::from_private_key(&agreement::X25519, &client_private)
+            .expect("test client key");
+    let client_public = x25519_public(&client_private);
 
     let mut extensions = Vec::new();
     // SNI extension (0x0000)
@@ -345,30 +368,29 @@ fn build_synthetic_reality_client_hello(
     record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
     record.extend_from_slice(&handshake);
 
-    let server_public = PublicKey::from(&StaticSecret::from(FUZZ_REALITY_PRIVATE_KEY));
-    let shared_secret = client_secret.diffie_hellman(&server_public);
-    assert!(shared_secret.was_contributory());
+    let server_public = x25519_public(&FUZZ_REALITY_PRIVATE_KEY);
+    let shared_secret = x25519_shared(&client_secret, &server_public);
 
     let mut auth_key = [0u8; 32];
-    Hkdf::<Sha256>::new(Some(&random[..20]), shared_secret.as_bytes())
-        .expand(b"REALITY", &mut auth_key)
-        .expect("HKDF expansion");
+    hkdf::Salt::new(hkdf::HKDF_SHA256, &random[..20])
+        .extract(&shared_secret)
+        .expand(&[b"REALITY"], hkdf::HKDF_SHA256.hmac_algorithm())
+        .expect("HKDF expansion")
+        .fill(&mut auth_key)
+        .expect("HKDF fill");
 
     let mut plaintext = [0u8; 16];
     plaintext[..3].copy_from_slice(&client_version);
     plaintext[4..8].copy_from_slice(&timestamp.to_be_bytes());
     plaintext[8..].copy_from_slice(&FUZZ_REALITY_SHORT_ID);
 
-    let cipher = Aes256Gcm::new_from_slice(&auth_key).expect("AES key");
-    let nonce = Nonce::from_slice(&random[20..32]);
-    let sealed = cipher
-        .encrypt(
-            nonce,
-            Payload {
-                msg: &plaintext,
-                aad: &record[5..],
-            },
-        )
+    let cipher = aead::LessSafeKey::new(
+        aead::UnboundKey::new(&aead::AES_256_GCM, &auth_key).expect("AES key"),
+    );
+    let nonce = aead::Nonce::try_assume_unique_for_key(&random[20..32]).expect("AES nonce");
+    let mut sealed = plaintext.to_vec();
+    cipher
+        .seal_in_place_append_tag(nonce, aead::Aad::from(&record[5..]), &mut sealed)
         .expect("AES-GCM seal");
     assert_eq!(sealed.len(), 32);
     // TLS record header (5) + handshake header (4) + legacy_version (2) +
@@ -406,8 +428,11 @@ fn reality_auth_seeds() -> Vec<(&'static str, Vec<u8>)> {
 fn reality_auth_seeds_reach_post_authentication_and_bounds_checks() {
     let server_names = [FUZZ_REALITY_SNI.to_owned()];
     let short_ids = [FUZZ_REALITY_SHORT_ID];
+    let server_key =
+        agreement::PrivateKey::from_private_key(&agreement::X25519, &FUZZ_REALITY_PRIVATE_KEY)
+            .expect("fuzz server key parses");
     let wide = RealityAuthConfig {
-        private_key: &FUZZ_REALITY_PRIVATE_KEY,
+        static_key: &server_key,
         short_ids: &short_ids,
         server_names: &server_names,
         min_client_version: [0, 0, 0],

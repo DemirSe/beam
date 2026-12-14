@@ -4086,8 +4086,17 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn warm_test_client_config(server_addr: SocketAddr) -> BeamClientConfig {
-        use x25519_dalek::{PublicKey, StaticSecret};
-        let public = PublicKey::from(&StaticSecret::from(WARM_SECRET)).to_bytes();
+        let warm_key = aws_lc_rs::agreement::PrivateKey::from_private_key(
+            &aws_lc_rs::agreement::X25519,
+            &WARM_SECRET,
+        )
+        .expect("warm test key");
+        let public: [u8; 32] = warm_key
+            .compute_public_key()
+            .expect("warm test public")
+            .as_ref()
+            .try_into()
+            .expect("32-byte public key");
         let reality = beam_core::reality::RealityClientConfig::new(
             public,
             "0123456789abcdef",

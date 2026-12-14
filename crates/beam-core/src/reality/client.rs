@@ -9,10 +9,7 @@ use std::fmt;
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Nonce};
-use hkdf::Hkdf;
-use hmac::{Hmac, Mac};
+use aws_lc_rs::{aead, agreement, hmac};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{
     ActiveKeyExchange, CryptoProvider, GetRandomFailed, SecureRandom, SharedSecret,
@@ -23,12 +20,11 @@ use rustls::{
     CertificateError, ClientConfig, ClientConnection, DigitallySignedStruct, NamedGroup,
     SignatureScheme,
 };
-use sha2::{Sha256, Sha512};
-use subtle::ConstantTimeEq;
-use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
-use crate::reality::auth::decode_short_id;
+use crate::reality::auth::{
+    aes256gcm_opening_key, decode_short_id, hkdf_sha256, parse_x25519_secret, x25519_agree,
+};
 use crate::tls::{ClientHello, MAX_RECORD_LEN, TLS_RECORD_HEADER_LEN};
 
 const SESSION_ID_START: usize = 39;
@@ -124,7 +120,7 @@ struct PendingMaterial {
     session_id: [u8; 32],
     hello_random: [u8; 32],
     ext_seed: [u8; 2],
-    secret: Zeroizing<[u8; 32]>,
+    secret: Arc<agreement::PrivateKey>,
     fills_32: usize,
 }
 
@@ -196,24 +192,29 @@ struct ThreadLocalX25519;
 
 impl SupportedKxGroup for ThreadLocalX25519 {
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, rustls::Error> {
-        let secret_bytes = PENDING.with(|slot| {
-            slot.borrow()
-                .as_ref()
-                .map(|mat| Zeroizing::new(*mat.secret))
-        });
-        let secret_bytes = match secret_bytes {
-            Some(bytes) => bytes,
+        let pending =
+            PENDING.with(|slot| slot.borrow().as_ref().map(|mat| Arc::clone(&mat.secret)));
+        let secret = match pending {
+            Some(key) => key,
             None => {
                 let mut fresh = Zeroizing::new([0u8; 32]);
                 default_aws_lc_provider()
                     .secure_random
                     .fill(&mut fresh[..])
                     .map_err(|_| rustls::Error::General("random failed".into()))?;
-                fresh
+                Arc::new(
+                    parse_x25519_secret(&fresh[..])
+                        .map_err(|_| rustls::Error::General("X25519 key rejected".into()))?,
+                )
             }
         };
-        let secret = StaticSecret::from(*secret_bytes);
-        let public = PublicKey::from(&secret).to_bytes();
+        let computed = secret
+            .compute_public_key()
+            .map_err(|_| rustls::Error::General("X25519 public key failed".into()))?;
+        let public: [u8; 32] = computed
+            .as_ref()
+            .try_into()
+            .map_err(|_| rustls::Error::General("X25519 public key failed".into()))?;
         Ok(Box::new(EphemeralX25519 { secret, public }))
     }
 
@@ -223,7 +224,7 @@ impl SupportedKxGroup for ThreadLocalX25519 {
 }
 
 struct EphemeralX25519 {
-    secret: StaticSecret,
+    secret: Arc<agreement::PrivateKey>,
     public: [u8; 32],
 }
 
@@ -232,13 +233,9 @@ impl ActiveKeyExchange for EphemeralX25519 {
         let peer: [u8; 32] = peer_pub_key
             .try_into()
             .map_err(|_| rustls::Error::General("invalid X25519 peer share".into()))?;
-        let shared = self.secret.diffie_hellman(&PublicKey::from(peer));
-        if !shared.was_contributory() {
-            return Err(rustls::Error::General(
-                "non-contributory X25519 peer share".into(),
-            ));
-        }
-        Ok(SharedSecret::from(shared.as_bytes().as_slice()))
+        let shared = x25519_agree(&self.secret, &peer)
+            .map_err(|()| rustls::Error::General("non-contributory X25519 peer share".into()))?;
+        Ok(SharedSecret::from(&shared[..]))
     }
 
     fn pub_key(&self) -> &[u8] {
@@ -363,18 +360,20 @@ impl ServerCertVerifier for RealityCertVerifier {
             rustls::Error::InvalidCertificate(CertificateError::BadEncoding),
         )?;
 
-        let mut mac = <Hmac<Sha512> as Mac>::new_from_slice(&self.auth_key[..])
-            .map_err(|_| rustls::Error::General("HMAC init failed".into()))?;
-        mac.update(&pubkey);
-        let expected: [u8; 64] = mac.finalize().into_bytes().into();
-
-        if bool::from(expected.ct_eq(&sig)) {
-            Ok(ServerCertVerified::assertion())
-        } else {
-            Err(rustls::Error::InvalidCertificate(
-                CertificateError::BadSignature,
-            ))
-        }
+        // Accepted residual (review B1; mirror of `tls/server.rs`):
+        // aws-lc-rs 1.18's safe HMAC API has no fallible path --
+        // `Key::try_new`/`Context::try_sign` are private, and `Key::new`,
+        // `sign` (used by `verify`), and `Context::update` panic on a
+        // library HMAC_Init_ex/Update/Final failure instead of returning
+        // `Err`. Input cannot trigger that here: the algorithm is the
+        // constant HMAC_SHA512, `auth_key` is typed `Zeroizing<[u8; 32]>`
+        // (the HKDF output), and `extract_ed25519_cert_fields` returns a
+        // parser-fixed 32-byte pubkey and 64-byte signature. Only a local
+        // aws-lc failure panics, unwinding one handshake task.
+        let key = hmac::Key::new(hmac::HMAC_SHA512, &self.auth_key[..]);
+        hmac::verify(&key, &pubkey, &sig)
+            .map_err(|_| rustls::Error::InvalidCertificate(CertificateError::BadSignature))?;
+        Ok(ServerCertVerified::assertion())
     }
 
     fn verify_tls12_signature(
@@ -429,6 +428,10 @@ pub fn build_client_connection_at(
         .map_err(|_| RealityClientError::Random)?;
     rng.fill(&mut ext_seed)
         .map_err(|_| RealityClientError::Random)?;
+    // Parse the ephemeral secret once; both passes and the seal DH reuse
+    // this one key instead of re-parsing the raw bytes.
+    let ephemeral_secret =
+        Arc::new(parse_x25519_secret(&secret[..]).map_err(|_| RealityClientError::KeyAgreement)?);
 
     let server_name = ServerName::try_from(config.server_name.clone())
         .map_err(|_| RealityClientError::InvalidServerName)?;
@@ -441,7 +444,7 @@ pub fn build_client_connection_at(
             session_id: [0u8; 32],
             hello_random,
             ext_seed,
-            secret: Zeroizing::new(*secret),
+            secret: Arc::clone(&ephemeral_secret),
             fills_32: 0,
         });
         let mut dry = ClientConnection::new(dry_run_client_config()?, server_name.clone())?;
@@ -468,34 +471,27 @@ pub fn build_client_connection_at(
     }
 
     // Derive REALITY auth_key and seal the 16-byte envelope into 32 bytes.
-    let server_pub = PublicKey::from(config.server_public_key);
-    let shared = StaticSecret::from(*secret).diffie_hellman(&server_pub);
-    if !shared.was_contributory() {
-        return Err(RealityClientError::KeyAgreement);
-    }
+    let shared = x25519_agree(&ephemeral_secret, &config.server_public_key)
+        .map_err(|()| RealityClientError::KeyAgreement)?;
 
     let mut auth_key = Zeroizing::new([0u8; 32]);
-    Hkdf::<Sha256>::new(Some(&hello_random[..20]), shared.as_bytes())
-        .expand(HKDF_INFO, &mut auth_key[..])
+    hkdf_sha256(&hello_random[..20], &shared[..], HKDF_INFO, &mut auth_key)
         .map_err(|_| RealityClientError::Crypto)?;
 
-    let cipher =
-        Aes256Gcm::new_from_slice(&auth_key[..]).map_err(|_| RealityClientError::Crypto)?;
+    let cipher = aes256gcm_opening_key(&auth_key).map_err(|_| RealityClientError::Crypto)?;
     let mut plaintext = [0u8; 16];
     plaintext[..3].copy_from_slice(&config.client_version);
     plaintext[4..8].copy_from_slice(&timestamp.to_be_bytes());
     plaintext[8..16].copy_from_slice(&config.short_id);
 
-    let sealed = cipher
-        .encrypt(
-            Nonce::from_slice(&hello_random[20..32]),
-            Payload {
-                msg: &plaintext,
-                aad: body,
-            },
-        )
+    let nonce = aead::Nonce::try_assume_unique_for_key(&hello_random[20..32])
         .map_err(|_| RealityClientError::Crypto)?;
-    let envelope: [u8; 32] = sealed.try_into().map_err(|_| RealityClientError::Crypto)?;
+    let mut envelope = [0u8; 32];
+    envelope[..16].copy_from_slice(&plaintext);
+    let (ciphertext, tag) = envelope.split_at_mut(16);
+    cipher
+        .seal_in_place_scatter(nonce, aead::Aad::from(body), ciphertext, &[], tag)
+        .map_err(|_| RealityClientError::Crypto)?;
 
     // Pass 2: construct the live ClientConnection with the sealed envelope and
     // per-connection HMAC-SHA512 certificate verifier.
@@ -515,7 +511,7 @@ pub fn build_client_connection_at(
         session_id: envelope,
         hello_random,
         ext_seed,
-        secret,
+        secret: ephemeral_secret,
         fills_32: 0,
     });
     let conn = ClientConnection::new(client_config, server_name)?;
@@ -623,12 +619,12 @@ fn read_der_tlv(input: &[u8], expected_tag: u8) -> Option<(&[u8], &[u8])> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reality::auth::{RealityAuthConfig, authenticate};
+    use crate::reality::auth::{RealityAuthConfig, authenticate, x25519_public_key};
 
     #[test]
     fn client_hello_authenticates_against_server_auth() {
         let server_secret = [0x42u8; 32];
-        let server_public = PublicKey::from(&StaticSecret::from(server_secret)).to_bytes();
+        let server_public = x25519_public_key(&server_secret).expect("server public");
         let short_id_hex = "0123456789abcdef";
         let short_id = decode_short_id(short_id_hex).expect("short id");
 
@@ -644,8 +640,9 @@ mod tests {
         let hello = ClientHello::parse(&wire).expect("parse ClientHello");
         let server_names = vec!["whatsapp.net".to_string()];
         let short_ids = vec![short_id];
+        let server_key = parse_x25519_secret(&server_secret).expect("server key parses");
         let server_cfg = RealityAuthConfig {
-            private_key: &server_secret,
+            static_key: &server_key,
             short_ids: &short_ids,
             server_names: &server_names,
             min_client_version: [0, 0, 0],
@@ -671,9 +668,10 @@ mod tests {
             .expect("32-byte pubkey");
 
         let auth_key = Zeroizing::new([0x77u8; 32]);
-        let mut mac = <Hmac<Sha512> as Mac>::new_from_slice(&auth_key[..]).expect("hmac");
-        mac.update(&pubkey);
-        let sig: [u8; 64] = mac.finalize().into_bytes().into();
+        let sig: [u8; 64] = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA512, &auth_key[..]), &pubkey)
+            .as_ref()
+            .try_into()
+            .expect("64-byte HMAC-SHA512 tag");
         let sig_offset = der.len() - 64;
         der[sig_offset..].copy_from_slice(&sig);
 
@@ -698,8 +696,128 @@ mod tests {
         der[sig_offset] ^= 0x01;
         assert!(
             verifier
+                .verify_server_cert(
+                    &CertificateDer::from(der.clone()),
+                    &[],
+                    &sni,
+                    &[],
+                    UnixTime::now()
+                )
+                .is_err()
+        );
+
+        // NB-5: flipping one message (cert pubkey) byte must also fail.
+        der[sig_offset] ^= 0x01;
+        let pubkey_offset = der
+            .windows(pubkey.len())
+            .position(|window| window == pubkey)
+            .expect("pubkey present in SPKI");
+        der[pubkey_offset] ^= 0x01;
+        assert!(
+            verifier
+                .verify_server_cert(
+                    &CertificateDer::from(der.clone()),
+                    &[],
+                    &sni,
+                    &[],
+                    UnixTime::now()
+                )
+                .is_err()
+        );
+        der[pubkey_offset] ^= 0x01;
+
+        // M5: flipping one key byte must also fail verification on the valid cert.
+        let wrong_key_verifier = RealityCertVerifier {
+            auth_key: Zeroizing::new([0x78u8; 32]),
+            supported_algs: default_aws_lc_provider().signature_verification_algorithms,
+        };
+        assert!(
+            wrong_key_verifier
                 .verify_server_cert(&CertificateDer::from(der), &[], &sni, &[], UnixTime::now())
                 .is_err()
         );
+    }
+
+    #[test]
+    fn rfc4231_hmac_vectors_and_wire_golden() {
+        // M1: RFC 4231 TC1, HMAC-SHA-256.
+        let tag = hmac::sign(
+            &hmac::Key::new(hmac::HMAC_SHA256, &[0x0bu8; 20]),
+            b"Hi There",
+        );
+        assert_eq!(
+            hex::encode(tag.as_ref()),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        // M2: RFC 4231 TC2, HMAC-SHA-256.
+        let tag = hmac::sign(
+            &hmac::Key::new(hmac::HMAC_SHA256, b"Jefe"),
+            b"what do ya want for nothing?",
+        );
+        assert_eq!(
+            hex::encode(tag.as_ref()),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        // M3: RFC 4231 TC1 form with HMAC-SHA-512 (the wire digest).
+        let tag = hmac::sign(
+            &hmac::Key::new(hmac::HMAC_SHA512, &[0x0bu8; 20]),
+            b"Hi There",
+        );
+        assert_eq!(
+            hex::encode(tag.as_ref()),
+            "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cde\
+             daa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854"
+        );
+        // M4: wire shape frozen pre-migration (key [0x77;32], msg [0x5a;32]).
+        let tag = hmac::sign(
+            &hmac::Key::new(hmac::HMAC_SHA512, &[0x77u8; 32]),
+            &[0x5au8; 32],
+        );
+        assert_eq!(
+            hex::encode(tag.as_ref()),
+            "e2e6708a3f1ede8c7cfe6e4e766886aa185bb027f71d86d18d0fd6cec343b6fc118d4b9b4ed61f1ca1a18998dd86ca984cec3294af298b69542b06e5478b0aa9"
+        );
+    }
+
+    #[test]
+    fn complete_rejects_every_small_order_peer_share() {
+        let secret = Arc::new(parse_x25519_secret(&[0x42u8; 32]).expect("test ephemeral parses"));
+        for share in crate::reality::auth::SMALL_ORDER_SHARES {
+            let peer: [u8; 32] = hex::decode(share)
+                .expect("small-order hex")
+                .try_into()
+                .expect("32-byte share");
+            let exchange = Box::new(EphemeralX25519 {
+                secret: Arc::clone(&secret),
+                public: [0u8; 32],
+            });
+            match exchange.complete(&peer) {
+                Ok(_) => panic!("small-order peer {share} must be rejected"),
+                Err(error) => assert!(
+                    error.to_string().contains("non-contributory"),
+                    "share {share}: unexpected error {error}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn seal_rejects_small_order_server_public_key() {
+        for share in crate::reality::auth::SMALL_ORDER_SHARES {
+            let server_public: [u8; 32] = hex::decode(share)
+                .expect("small-order hex")
+                .try_into()
+                .expect("32-byte share");
+            let config =
+                RealityClientConfig::new(server_public, "0123456789abcdef", "whatsapp.net")
+                    .expect("client config");
+            assert!(
+                matches!(
+                    build_client_connection_at(&config, 1_700_000_000),
+                    Err(RealityClientError::KeyAgreement)
+                ),
+                "small-order server key {share} must fail the seal DH"
+            );
+        }
     }
 }
