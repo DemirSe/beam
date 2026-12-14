@@ -8,7 +8,8 @@ import org.json.JSONObject
 /**
  * Builds the JSON config consumed by the Rust AndroidEngineConfig.
  * Schema: vless_uri, mtu, tun_ipv4, tun_dns_ipv4, doh_url, ipv4_only,
- * reject_ipv6, reject_quic, bypass_cidrs, server_ip, log_level.
+ * reject_ipv6, reject_quic, bypass_cidrs, server_ip, log_level,
+ * dns_stale_grace_secs (serve-stale grace in seconds; 0 disables it).
  *
  * The interface name is not sent: `VpnService.Builder` fixes the kernel name
  * before `detachFd()`.
@@ -22,6 +23,11 @@ object VpnConfigBuilder {
     const val TUN_PREFIX = 30
     const val TUN_NETWORK_CIDR = "198.19.0.0/30"
     const val HIGH_RAM_THRESHOLD_BYTES = 6L * 1024 * 1024 * 1024
+    const val DEFAULT_DNS_STALE_GRACE_SECS = 300
+    // Rust `AndroidEngineConfig::validate` rejects values above this and
+    // serde rejects negatives, so the builder fails fast with `require`
+    // instead of letting `nativeStart` throw on a rejected config.
+    const val MAX_DNS_STALE_GRACE_SECS = 86_400
     const val DEFAULT_MAX_TCP_CONNECTIONS = 128
     const val HIGH_RAM_MAX_TCP_CONNECTIONS = 256
 
@@ -79,7 +85,11 @@ object VpnConfigBuilder {
         serverIp: String? = null,
         logLevel: String = "info",
         maxTcpConnections: Int? = null,
+        dnsStaleGraceSecs: Int = DEFAULT_DNS_STALE_GRACE_SECS,
     ): String {
+        require(dnsStaleGraceSecs in 0..MAX_DNS_STALE_GRACE_SECS) {
+            "dnsStaleGraceSecs must be in 0..$MAX_DNS_STALE_GRACE_SECS"
+        }
         val json = JSONObject()
             .put("vless_uri", vlessUri)
             .put("mtu", MTU)
@@ -90,6 +100,7 @@ object VpnConfigBuilder {
             .put("reject_ipv6", ipv4Only)
             .put("reject_quic", rejectQuic)
             .put("bypass_cidrs", JSONArray(bypassCidrs))
+            .put("dns_stale_grace_secs", dnsStaleGraceSecs)
             .put("log_level", logLevel)
         // Pre-resolved before the TUN exists; omitted when resolution failed.
         if (serverIp != null) json.put("server_ip", serverIp)

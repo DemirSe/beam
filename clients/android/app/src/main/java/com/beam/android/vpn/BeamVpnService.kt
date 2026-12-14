@@ -497,12 +497,19 @@ class BeamVpnService : VpnService() {
             // Resolve before establish(): once the TUN is up, a platform lookup
             // could stall behind the new route. ServerResolver uses Android's
             // async DnsResolver + CancellationSignal so timeout cancels cleanly.
+            // Every candidate rides along comma-joined (the same wire format
+            // as the network-change notify): the initial `exclude_ips` and
+            // Happy Eyeballs race cover the whole set from the first
+            // connect, and `activeServerIp` below stores the joined string
+            // so a same-set first network switch compares already-applied.
             val serverIp = if (SettingsValidator.isIpLiteral(profile.serverHost)) {
                 profile.serverHost.trim().removePrefix("[").removeSuffix("]")
             } else {
                 withTimeoutOrNull(RESOLVE_TIMEOUT_MS) {
-                    ServerResolver.resolve(profile.serverHost, settings.ipv4Only)
-                } ?: throw DnsResolutionException("server host could not be resolved")
+                    ServerResolver.resolveAll(profile.serverHost, settings.ipv4Only)
+                        ?.joinToString(",")
+                }?.takeIf { it.isNotEmpty() }
+                    ?: throw DnsResolutionException("server host could not be resolved")
             }
             if (connectGeneration.get() != myGen) return
             // A profile deleted mid-resolve is caught by setActiveProfileIdIfExists
@@ -1163,9 +1170,12 @@ class BeamVpnService : VpnService() {
             markServerResolved(expectedGen, expectedSwitchGen, network.networkHandle)
             return
         }
+        // The marker string carries the whole comma-separated candidate
+        // list: applyResolvedServerIp compares it opaquely and the native
+        // side parses every entry into its Happy Eyeballs candidate set.
         val firstIp = withTimeoutOrNull(RESOLVE_TIMEOUT_MS) {
-            ServerResolver.resolve(host, activeIpv4Only, network)
-        }
+            ServerResolver.resolveAll(host, activeIpv4Only, network)?.joinToString(",")
+        }?.takeIf { it.isNotEmpty() }
         if (connectGeneration.get() != expectedGen || networkSwitchGeneration.get() != expectedSwitchGen) {
             return
         }
@@ -1185,8 +1195,8 @@ class BeamVpnService : VpnService() {
                 return
             }
             val retriedIp = withTimeoutOrNull(RESOLVE_TIMEOUT_MS) {
-                ServerResolver.resolve(host, activeIpv4Only, network)
-            }
+                ServerResolver.resolveAll(host, activeIpv4Only, network)?.joinToString(",")
+            }?.takeIf { it.isNotEmpty() }
             if (connectGeneration.get() != expectedGen ||
                 networkSwitchGeneration.get() != expectedSwitchGen
             ) {
@@ -1272,7 +1282,9 @@ class BeamVpnService : VpnService() {
             if (!entryDecision.deliver) return entryDecision.markResolved
             val engineHandle = handle ?: return false
             val delivered = try {
-                BeamNativeBridge.nativeNotifyNetworkChangeWithServerIp(engineHandle, serverIp)
+                // serverIp may be a comma-separated candidate list; the
+                // native parser accepts a single IP in the same field.
+                BeamNativeBridge.nativeNotifyNetworkChangeWithServerIps(engineHandle, serverIp)
                 true
             } catch (t: Throwable) {
                 Log.w(TAG, "nativeNotifyNetworkChange failed", t)

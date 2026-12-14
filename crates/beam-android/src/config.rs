@@ -39,11 +39,14 @@ pub const MAX_MOBILE_TCP_CONNECTIONS: usize = 256;
 pub struct AndroidEngineConfig {
     /// `vless://` REALITY share link of the server.
     pub vless_uri: String,
-    /// Literal server IP used instead of resolving the link host.
+    /// Literal server IPs used instead of resolving the link host.
     ///
     /// A `vless://` link with a hostname would resolve through the platform
     /// resolver after the TUN owns the default route, so that profile must
-    /// pass this field.
+    /// pass this field. A comma-separated list (`2001:db8::1,203.0.113.7`,
+    /// the wire format of the JNI network-change notify) carries every
+    /// pre-resolved Happy Eyeballs candidate; duplicates collapse and the
+    /// list is capped at 16.
     #[serde(default)]
     pub server_ip: Option<String>,
     /// TUN interface MTU.
@@ -70,6 +73,9 @@ pub struct AndroidEngineConfig {
     pub doh_url: String,
     /// Answer tunneled `AAAA` queries empty and prefer IPv4 upstream addresses.
     pub ipv4_only: bool,
+    /// Seconds past TTL a cached tunneled answer may be served stale
+    /// (RFC 8767) while one background refresh runs; `0` disables it.
+    pub dns_stale_grace_secs: u64,
     /// Reject tunneled IPv6 immediately instead of leaking it in clear.
     pub reject_ipv6: bool,
     /// Reject UDP/443 with ICMP Port Unreachable so QUIC falls back to TCP.
@@ -95,6 +101,7 @@ impl Default for AndroidEngineConfig {
             tun_dns_ipv4: "198.19.0.2".to_owned(),
             doh_url: String::new(),
             ipv4_only: true,
+            dns_stale_grace_secs: 300,
             reject_ipv6: true,
             reject_quic: true,
             bypass_cidrs: Vec::new(),
@@ -144,6 +151,11 @@ impl AndroidEngineConfig {
                 "bypass_cidrs accepts at most {MAX_BYPASS_CIDRS} entries"
             )));
         }
+        if self.dns_stale_grace_secs > 86_400 {
+            return Err(ConfigError::Invalid(
+                "dns_stale_grace_secs must be <= 86400 (0 disables serve-stale)".to_owned(),
+            ));
+        }
         if let Some(max_tcp) = self.max_tcp_connections
             && !(MIN_MOBILE_TCP_CONNECTIONS..=MAX_MOBILE_TCP_CONNECTIONS).contains(&max_tcp)
         {
@@ -189,17 +201,15 @@ impl AndroidEngineConfig {
         let parsed = parse_client_link(&self.vless_uri)?;
         // A literal override skips `to_socket_addrs`, which would deadlock once
         // the TUN interface owns the default route.
-        let server_addr = match self.server_ip.as_deref().map(str::trim) {
-            Some(ip) if !ip.is_empty() => {
-                let ip = ip.parse::<IpAddr>().map_err(|_| {
-                    ConfigError::Invalid("server_ip must be an IPv4 or IPv6 address".to_owned())
-                })?;
-                SocketAddr::new(ip, parsed.port)
-            }
-            _ => resolve_server(&parsed.host, parsed.port, self.ipv4_only)?,
+        let server_candidates = match self.server_ip.as_deref().map(str::trim) {
+            Some(raw) if !raw.is_empty() => parse_server_ip_candidates(raw, parsed.port)?,
+            _ => resolve_servers(&parsed.host, parsed.port, self.ipv4_only)?,
+        };
+        let Some((&server_addr, extra_candidates)) = server_candidates.split_first() else {
+            return Err(ConfigError::Unresolved);
         };
         let mut client = parsed
-            .into_beam_client_config(server_addr)
+            .into_beam_client_config_with_candidates(server_addr, extra_candidates.to_vec())
             .map_err(|_| ConfigError::Invalid("REALITY parameters rejected".to_owned()))?;
         client.socket_protector = socket_protector.clone();
         // Disable kernel TCP keepalive on mobile: periodic 30 s probes across
@@ -234,7 +244,13 @@ impl AndroidEngineConfig {
                 reject_quic: self.reject_quic,
                 reject_ipv6: self.reject_ipv6,
                 drop_private_destinations: true,
-                exclude_ips: vec![server_addr.ip()].into(),
+                // Every candidate is excluded, not just the primary: the
+                // Happy Eyeballs winner must never route back into the TUN.
+                exclude_ips: server_candidates
+                    .iter()
+                    .map(|addr| addr.ip())
+                    .collect::<Vec<_>>()
+                    .into(),
                 bypass_cidrs: BypassCidrs::new(&bypass_nets),
                 intercept_dns: dns.is_some(),
             },
@@ -259,6 +275,7 @@ impl AndroidEngineConfig {
         // the tunneled resolver instead of failing them closed.
         dns.single_label_local = false;
         dns.cache_size = MOBILE_DNS_CACHE_SIZE;
+        dns.stale_grace = Duration::from_secs(self.dns_stale_grace_secs);
         dns.ipv4_only = self.ipv4_only;
         // `validate()` already rejects a malformed peer on the public path,
         // but a bad value here must fail loudly instead of silently running
@@ -271,24 +288,75 @@ impl AndroidEngineConfig {
     }
 }
 
-/// Resolves the server host, preferring IPv4 when the profile is IPv4-only.
-fn resolve_server(host: &str, port: u16, prefer_ipv4: bool) -> Result<SocketAddr, ConfigError> {
+/// Parses the pre-resolved `server_ip` override: one IP or a comma-separated
+/// candidate list (the JNI notify wire format).
+///
+/// Every component must parse; a malformed or empty component rejects the
+/// whole config with a fixed message that echoes nothing. Duplicates
+/// collapse preserving order, and the result is capped at
+/// [`MAX_DIAL_CANDIDATES`](beam_core::happy_eyeballs::MAX_DIAL_CANDIDATES)
+/// unique candidates after dedup; components past the cap are still
+/// validated before being dropped.
+fn parse_server_ip_candidates(raw: &str, port: u16) -> Result<Vec<SocketAddr>, ConfigError> {
+    let invalid = || ConfigError::Invalid("server_ip must be an IPv4 or IPv6 address".to_owned());
+    let mut ips: Vec<IpAddr> = Vec::new();
+    for part in raw.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return Err(invalid());
+        }
+        let ip = part.parse::<IpAddr>().map_err(|_| invalid())?;
+        if !ips.contains(&ip) && ips.len() < beam_core::happy_eyeballs::MAX_DIAL_CANDIDATES {
+            ips.push(ip);
+        }
+    }
+    if ips.is_empty() {
+        return Err(invalid());
+    }
+    Ok(ips
+        .into_iter()
+        .map(|ip| SocketAddr::new(ip, port))
+        .collect())
+}
+
+/// Resolves the server host to every usable candidate, for Happy Eyeballs.
+///
+/// An IP-literal host returns one candidate without touching the resolver.
+/// With `prefer_ipv4`, IPv4 answers win and IPv6 is used only when no IPv4
+/// answer exists (the previous single-address behavior, kept per family).
+/// The result is deduplicated, family-interleaved, and capped at 16.
+fn resolve_servers(
+    host: &str,
+    port: u16,
+    prefer_ipv4: bool,
+) -> Result<Vec<SocketAddr>, ConfigError> {
     if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, port));
+        return Ok(vec![SocketAddr::new(ip, port)]);
     }
     // shortcut: a hostname resolves through the platform resolver while the TUN
     // interface is already up; a vless:// link with a literal IP avoids it.
-    let mut fallback = None;
-    for addr in (host, port)
+    // Bound the materialization (the interleave below caps at 16 anyway):
+    // 64 resolver rows are far more than any usable candidate list.
+    let resolved: Vec<SocketAddr> = (host, port)
         .to_socket_addrs()
         .map_err(|_| ConfigError::Unresolved)?
-    {
-        if !prefer_ipv4 || addr.is_ipv4() {
-            return Ok(addr);
-        }
-        fallback.get_or_insert(addr);
+        .take(64)
+        .collect();
+    let usable: Vec<SocketAddr> = if prefer_ipv4 {
+        let v4: Vec<SocketAddr> = resolved
+            .iter()
+            .copied()
+            .filter(|addr| addr.is_ipv4())
+            .collect();
+        if v4.is_empty() { resolved } else { v4 }
+    } else {
+        resolved
+    };
+    let ordered = beam_core::happy_eyeballs::interleave_address_families(&usable);
+    if ordered.is_empty() {
+        return Err(ConfigError::Unresolved);
     }
-    fallback.ok_or(ConfigError::Unresolved)
+    Ok(ordered)
 }
 
 /// Serializes the non-secret fields of a `vless://` link for the profile UI.
@@ -338,6 +406,7 @@ fn shared_protector(config: &TunEngineConfig, protector: &SocketProtector) -> bo
 mod tests {
     use super::*;
     use crate::TEST_VLESS_URI;
+    use std::net::Ipv6Addr;
     use std::sync::Arc;
 
     fn mobile_config() -> AndroidEngineConfig {
@@ -357,6 +426,7 @@ mod tests {
         assert_eq!(cfg.tun_dns_ipv4, "198.19.0.2");
         assert!(cfg.server_ip.is_none());
         assert_eq!(cfg.log_level, "info");
+        assert_eq!(cfg.dns_stale_grace_secs, 300);
         assert!(cfg.ipv4_only && cfg.reject_ipv6 && cfg.reject_quic);
         assert!(cfg.doh_url.is_empty() && cfg.bypass_cidrs.is_empty());
         cfg.validate().expect("defaults must validate");
@@ -394,6 +464,7 @@ mod tests {
         assert_eq!(engine.max_tcp_connections, 128);
         assert!(engine.tcp_relay_idle_timeout.is_none());
         assert_eq!(engine.udp.max_sessions, 128);
+        assert_eq!(engine.udp.max_shards, beam_tun::MOBILE_XUDP_SHARDS);
         assert!(engine.route.reject_quic && engine.route.reject_ipv6);
         assert!(engine.route.intercept_dns);
         assert!(
@@ -405,6 +476,7 @@ mod tests {
         assert!(engine.network_reset.is_some());
 
         let dns = engine.dns.as_ref().expect("dns interceptor");
+        assert_eq!(dns.stale_grace, Duration::from_secs(300));
         assert!(dns.ipv4_only);
         assert_eq!(dns.cache_size, MOBILE_DNS_CACHE_SIZE);
         assert!(matches!(dns.upstream, DnsUpstream::Doh { .. }));
@@ -551,6 +623,50 @@ mod tests {
     }
 
     #[test]
+    fn resolve_servers_keeps_ip_literals_single_and_returns_all_hostname_candidates() {
+        assert_eq!(
+            resolve_servers("203.0.113.10", 443, true).expect("v4 literal"),
+            vec![SocketAddr::from((Ipv4Addr::new(203, 0, 113, 10), 443))]
+        );
+        let hostname = resolve_servers("localhost", 8443, false).expect("localhost");
+        assert!(!hostname.is_empty());
+        assert!(
+            hostname.len() <= beam_core::happy_eyeballs::MAX_DIAL_CANDIDATES,
+            "candidates capped: {}",
+            hostname.len()
+        );
+        assert!(hostname.iter().all(|addr| addr.port() == 8443));
+        assert!(hostname.iter().any(|addr| addr.ip().is_loopback()));
+        // IPv4-only profiles keep only IPv4 when any IPv4 answer exists.
+        let v4_only = resolve_servers("localhost", 8443, true).expect("localhost v4");
+        assert!(!v4_only.is_empty());
+        if hostname.iter().any(|addr| addr.is_ipv4()) {
+            assert!(v4_only.iter().all(|addr| addr.is_ipv4()), "{v4_only:?}");
+        }
+    }
+
+    #[test]
+    fn hostname_profile_excludes_every_candidate_ip_from_the_tun() {
+        let cfg = AndroidEngineConfig {
+            vless_uri: TEST_VLESS_URI.replace("203.0.113.10", "localhost"),
+            ipv4_only: false,
+            ..AndroidEngineConfig::default()
+        };
+        let engine = cfg.build_engine_config(None, None).expect("engine config");
+        let candidates = engine.client.resolved_server_addrs();
+        assert!(!candidates.is_empty(), "localhost must resolve");
+        assert_eq!(engine.client.server_addr, candidates[0]);
+        assert_eq!(engine.client.server_addrs, candidates[1..]);
+        for addr in &candidates {
+            assert!(
+                engine.route.exclude_ips.contains(addr.ip()),
+                "exclude_ips must cover every candidate IP, missing {}",
+                addr.ip()
+            );
+        }
+    }
+
+    #[test]
     fn server_ip_is_trimmed_before_parsing() {
         let cfg = AndroidEngineConfig {
             vless_uri: TEST_VLESS_URI.replace("203.0.113.10", "server.invalid"),
@@ -562,6 +678,102 @@ mod tests {
             engine.client.server_addr,
             "203.0.113.10:443".parse().unwrap()
         );
+    }
+
+    #[test]
+    fn server_ip_list_yields_every_candidate_and_excludes_them_all() {
+        let cfg = AndroidEngineConfig {
+            vless_uri: TEST_VLESS_URI.replace("203.0.113.10", "server.invalid"),
+            server_ip: Some("203.0.113.10, 2001:db8::1".to_owned()),
+            ..AndroidEngineConfig::default()
+        };
+        let engine = cfg.build_engine_config(None, None).expect("engine config");
+        let candidates = engine.client.resolved_server_addrs();
+        assert_eq!(
+            candidates,
+            vec![
+                SocketAddr::from((Ipv4Addr::new(203, 0, 113, 10), 443)),
+                SocketAddr::from((Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1), 443)),
+            ]
+        );
+        // The first candidate is the primary; the rest ride in `server_addrs`.
+        assert_eq!(engine.client.server_addr, candidates[0]);
+        assert_eq!(engine.client.server_addrs, candidates[1..]);
+        assert!(
+            engine
+                .route
+                .exclude_ips
+                .contains("203.0.113.10".parse().unwrap())
+        );
+        assert!(
+            engine
+                .route
+                .exclude_ips
+                .contains("2001:db8::1".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn server_ip_list_dedups_and_caps_after_dedup() {
+        // Duplicates collapse before the cap, so a repeated first entry
+        // cannot starve later distinct candidates.
+        let mut parts: Vec<String> = vec!["203.0.113.10".to_owned(); 16];
+        parts.push("198.51.100.20".to_owned());
+        let cfg = AndroidEngineConfig {
+            vless_uri: TEST_VLESS_URI.replace("203.0.113.10", "server.invalid"),
+            server_ip: Some(parts.join(",")),
+            ..AndroidEngineConfig::default()
+        };
+        let engine = cfg.build_engine_config(None, None).expect("engine config");
+        assert_eq!(
+            engine.client.resolved_server_addrs(),
+            vec![
+                SocketAddr::from((Ipv4Addr::new(203, 0, 113, 10), 443)),
+                SocketAddr::from((Ipv4Addr::new(198, 51, 100, 20), 443)),
+            ]
+        );
+
+        // More than 16 unique inputs truncate to 16 unique candidates.
+        let many: Vec<String> = (1..=20).map(|n| format!("203.0.113.{n}")).collect();
+        let cfg = AndroidEngineConfig {
+            vless_uri: TEST_VLESS_URI.replace("203.0.113.10", "server.invalid"),
+            server_ip: Some(many.join(",")),
+            ..AndroidEngineConfig::default()
+        };
+        let engine = cfg.build_engine_config(None, None).expect("engine config");
+        let candidates = engine.client.resolved_server_addrs();
+        assert_eq!(candidates.len(), 16);
+        assert_eq!(
+            candidates[0].ip(),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1))
+        );
+        assert_eq!(
+            candidates[15].ip(),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 16))
+        );
+    }
+
+    #[test]
+    fn server_ip_list_rejects_a_malformed_component_without_echoing_it() {
+        for bad in [
+            "203.0.113.10,bogus",
+            "203.0.113.10,",
+            ",203.0.113.10",
+            "203.0.113.10,,2001:db8::1",
+        ] {
+            let cfg = AndroidEngineConfig {
+                vless_uri: TEST_VLESS_URI.replace("203.0.113.10", "server.invalid"),
+                server_ip: Some(bad.to_owned()),
+                ..AndroidEngineConfig::default()
+            };
+            match cfg.build_engine_config(None, None) {
+                Err(error @ ConfigError::Invalid(_)) => {
+                    assert!(!error.to_string().contains("bogus"), "{error}");
+                    assert!(!error.to_string().contains(bad), "{error}");
+                }
+                other => panic!("malformed server_ip list {bad:?} must be rejected: {other:?}"),
+            }
+        }
     }
 
     #[test]

@@ -127,6 +127,11 @@ struct TelemetryFingerprint {
     udp_drops: u64,
     pool_hits: u64,
     pool_misses: u64,
+    warm_attempted: u64,
+    warm_spawned: u64,
+    warm_consumed: u64,
+    warm_wasted: u64,
+    pool_late_failures: u64,
 }
 
 /// Synchronized lifecycle state of an [`AndroidEngine`].
@@ -147,7 +152,10 @@ pub struct AndroidEngine {
     runtime: Mutex<Option<Runtime>>,
     shutdown_tx: watch::Sender<bool>,
     network_reset_tx: watch::Sender<u64>,
-    server_addr_override: Arc<RwLock<SocketAddr>>,
+    /// Whole Happy Eyeballs candidate snapshot (primary first), replaced
+    /// wholesale under one lock on every network-change re-resolution, so
+    /// readers never see a torn primary/extras pair.
+    server_candidates_override: Arc<RwLock<Vec<SocketAddr>>>,
     telemetry: Arc<EngineTelemetry>,
     telemetry_cache: Mutex<(Option<TelemetryFingerprint>, String)>,
     lifecycle: Arc<Mutex<LifecycleState>>,
@@ -265,8 +273,10 @@ impl AndroidEngine {
         let (network_reset_tx, network_reset_rx) = watch::channel(0_u64);
         let mut engine_config =
             config.build_engine_config(socket_protector, Some(network_reset_rx))?;
-        let server_addr_override = Arc::new(RwLock::new(engine_config.client.server_addr));
-        engine_config.client.server_addr_override = Some(Arc::clone(&server_addr_override));
+        let server_candidates_override =
+            Arc::new(RwLock::new(engine_config.client.resolved_server_addrs()));
+        engine_config.client.server_candidates_override =
+            Some(Arc::clone(&server_candidates_override));
         let telemetry = Arc::new(if engine_config.dns.is_some() {
             EngineTelemetry::with_dns()
         } else {
@@ -335,7 +345,7 @@ impl AndroidEngine {
             runtime: Mutex::new(Some(runtime)),
             shutdown_tx,
             network_reset_tx,
-            server_addr_override,
+            server_candidates_override,
             telemetry,
             telemetry_cache: Mutex::new((None, String::new())),
             lifecycle,
@@ -357,24 +367,65 @@ impl AndroidEngine {
         self.notify_network_change_with_server_ip(None);
     }
 
+    /// Port of the current primary candidate (443 before any is stored).
+    fn current_server_port(&self) -> u16 {
+        self.server_candidates_override
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .first()
+            .map_or(443, |addr| addr.port())
+    }
+
     /// Updates the upstream server IP (preserving the configured port) when a
     /// freshly resolved address is provided, then bumps the network-reset
-    /// generation so active flows re-dial over the new network.
+    /// generation so active flows re-dial over the new network. Single-IP
+    /// form of [`Self::notify_network_change_with_server_addrs`]; the new
+    /// address becomes the first candidate and clears the extra candidates.
     pub fn notify_network_change_with_server_ip(&self, new_server_ip: Option<&str>) {
-        if let Some(raw) = new_server_ip.map(str::trim).filter(|s| !s.is_empty()) {
-            match raw.parse::<IpAddr>() {
+        let candidates = match new_server_ip.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => match raw.parse::<IpAddr>() {
                 Ok(ip) => {
-                    let mut slot = self
-                        .server_addr_override
-                        .write()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let port = slot.port();
-                    *slot = SocketAddr::new(ip, port);
+                    let port = self.current_server_port();
+                    vec![SocketAddr::new(ip, port)]
                 }
                 Err(_) => {
                     tracing::warn!("ignoring invalid server_ip update on network change");
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        };
+        self.notify_network_change_with_server_addrs(candidates);
+    }
+
+    /// Updates the server candidates when a freshly resolved list is
+    /// provided, then bumps the network-reset generation. An empty list
+    /// only bumps the generation.
+    /// The engine swaps the whole candidate set into `exclude_ips` and
+    /// races every candidate with Happy Eyeballs.
+    pub fn notify_network_change_with_server_addrs(&self, candidates: Vec<SocketAddr>) {
+        if !candidates.is_empty() {
+            // Deduplicate by `SocketAddr` preserving order *before* the
+            // cap, so duplicates cannot consume cap slots and starve a
+            // later distinct candidate (and the stored list stays bounded
+            // at the cap regardless of the caller's input size).
+            let mut deduped: Vec<SocketAddr> = Vec::with_capacity(
+                candidates
+                    .len()
+                    .min(beam_core::happy_eyeballs::MAX_DIAL_CANDIDATES),
+            );
+            for addr in candidates {
+                if deduped.len() >= beam_core::happy_eyeballs::MAX_DIAL_CANDIDATES {
+                    break;
+                }
+                if !deduped.contains(&addr) {
+                    deduped.push(addr);
                 }
             }
+            *self
+                .server_candidates_override
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = deduped;
         }
         // Deliberately do NOT clear the consecutive dial-failure streak here
         // (or in the engine's network-reset handler): that handler clears
@@ -387,6 +438,41 @@ impl AndroidEngine {
             *generation = generation.wrapping_add(1);
         });
         self.refresh_state();
+    }
+
+    /// Comma-separated-IP form of
+    /// [`Self::notify_network_change_with_server_addrs`] for the JNI bridge:
+    /// `2001:db8::1,203.0.113.7`. Every address keeps the configured port;
+    /// unparseable entries are skipped, and a list with no usable entry
+    /// only bumps the network-reset generation.
+    pub fn notify_network_change_with_server_ips(&self, server_ips: Option<&str>) {
+        let candidates = match server_ips.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                let port = self.current_server_port();
+                // Stop after the cap of *unique* candidates: scanning a
+                // hostile or buggy list must stay bounded, and duplicates
+                // must not consume cap slots (the `_with_server_addrs`
+                // dedup is the second line of defence).
+                let mut parsed: Vec<SocketAddr> = Vec::new();
+                for part in raw.split(',') {
+                    if parsed.len() >= beam_core::happy_eyeballs::MAX_DIAL_CANDIDATES {
+                        break;
+                    }
+                    if let Ok(ip) = part.trim().parse::<IpAddr>() {
+                        let addr = SocketAddr::new(ip, port);
+                        if !parsed.contains(&addr) {
+                            parsed.push(addr);
+                        }
+                    }
+                }
+                if parsed.is_empty() {
+                    tracing::warn!("ignoring invalid server_ip list on network change");
+                }
+                parsed
+            }
+            None => Vec::new(),
+        };
+        self.notify_network_change_with_server_addrs(candidates);
     }
 
     /// Derives CONNECTED/DEGRADED from the consecutive dial-failure streak.
@@ -461,6 +547,12 @@ impl AndroidEngine {
             .saturating_add(drops.tcp_rx_overflow)
             .saturating_add(udp_drops);
         let activity = &self.telemetry.activity;
+        // Warm-pool counters (all-zero when no pool is attached): consumed
+        // counts only successful pooled VLESS opens; wasted is every spawned
+        // stream that was parked but never consumed (TTL, peer-gone,
+        // invalidated, or failed open), so `warm_wasted / warm_spawned` is
+        // the true wasted-warm ratio.
+        let warm = activity.warm_pool_stats().unwrap_or_default();
         let last_rtt_ms = activity.recent_rtt(RTT_MAX_AGE);
         let state = self.refresh_state();
         let fingerprint = TelemetryFingerprint {
@@ -479,6 +571,11 @@ impl AndroidEngine {
             udp_drops,
             pool_hits: activity.pool_hits(),
             pool_misses: activity.pool_misses(),
+            warm_attempted: warm.warm_attempted,
+            warm_spawned: warm.warm_spawned,
+            warm_consumed: warm.warm_consumed,
+            warm_wasted: warm.warm_wasted(),
+            pool_late_failures: activity.pool_late_failures(),
         };
         let mut cache = self
             .telemetry_cache
@@ -506,7 +603,7 @@ impl AndroidEngine {
         }
         let _ = write!(
             out,
-            ",\"state\":{state},\"consecutive_dial_failures\":{},\"tcp_limit_drops\":{},\"dial_throttled_drops\":{},\"tun_tx_full_drops\":{},\"udp_drops\":{},\"pool_hits\":{},\"pool_misses\":{}}}",
+            ",\"state\":{state},\"consecutive_dial_failures\":{},\"tcp_limit_drops\":{},\"dial_throttled_drops\":{},\"tun_tx_full_drops\":{},\"udp_drops\":{},\"pool_hits\":{},\"pool_misses\":{},\"warm_attempted\":{},\"warm_spawned\":{},\"warm_consumed\":{},\"warm_wasted\":{},\"pool_late_failures\":{}}}",
             fingerprint.consecutive_dial_failures,
             fingerprint.tcp_limit_drops,
             fingerprint.dial_throttled_drops,
@@ -514,6 +611,11 @@ impl AndroidEngine {
             fingerprint.udp_drops,
             fingerprint.pool_hits,
             fingerprint.pool_misses,
+            fingerprint.warm_attempted,
+            fingerprint.warm_spawned,
+            fingerprint.warm_consumed,
+            fingerprint.warm_wasted,
+            fingerprint.pool_late_failures,
         );
         cache.0 = Some(fingerprint);
         cache.1 = out.clone();
@@ -759,6 +861,11 @@ mod tests {
             "udp_drops",
             "pool_hits",
             "pool_misses",
+            "warm_attempted",
+            "warm_spawned",
+            "warm_consumed",
+            "warm_wasted",
+            "pool_late_failures",
         ] {
             assert!(value.get(key).is_some_and(|field| field.is_u64()), "{key}");
         }
@@ -770,6 +877,11 @@ mod tests {
             "udp_drops",
             "pool_hits",
             "pool_misses",
+            "warm_attempted",
+            "warm_spawned",
+            "warm_consumed",
+            "warm_wasted",
+            "pool_late_failures",
         ] {
             assert_eq!(value[key], 0, "{key}");
         }
@@ -965,31 +1077,101 @@ mod tests {
     #[test]
     fn network_change_updates_server_ip_override_and_ignores_invalid() {
         let (engine, _peer) = test_engine(None);
-        let original = *engine
-            .server_addr_override
-            .read()
-            .expect("server_addr_override read");
+        let snapshot = || {
+            engine
+                .server_candidates_override
+                .read()
+                .expect("candidates override read")
+                .clone()
+        };
+        let original = snapshot()[0];
         assert_eq!(original.port(), 443);
 
         engine.notify_network_change_with_server_ip(Some("2001:db8::42"));
-        let updated = *engine
-            .server_addr_override
-            .read()
-            .expect("server_addr_override read");
+        let updated = snapshot()[0];
         assert_eq!(
             updated,
             SocketAddr::new("2001:db8::42".parse().expect("v6"), original.port())
         );
 
+        // The single-IP form clears extra candidates (one-candidate list).
+        assert_eq!(
+            snapshot().len(),
+            1,
+            "single-IP form replaces the whole list"
+        );
+
         // Invalid IP strings must be ignored without corrupting the stored address.
         engine.notify_network_change_with_server_ip(Some("not-an-ip"));
-        assert_eq!(
-            *engine
-                .server_addr_override
+        assert_eq!(snapshot(), vec![updated]);
+        engine.stop();
+    }
+
+    #[test]
+    fn network_change_updates_all_server_candidates() {
+        let (engine, _peer) = test_engine(None);
+        let snapshot = |engine: &AndroidEngine| {
+            engine
+                .server_candidates_override
                 .read()
-                .expect("server_addr_override read"),
-            updated
-        );
+                .expect("candidates override read")
+                .clone()
+        };
+        let port = snapshot(&engine)[0].port();
+        let first_ip: IpAddr = "2001:db8::42".parse().expect("v6");
+        let first = SocketAddr::new(first_ip, port);
+        let extras: Vec<SocketAddr> = ["203.0.113.7", "198.51.100.9"]
+            .iter()
+            .map(|ip| SocketAddr::new(ip.parse().expect("v4"), port))
+            .collect();
+        let mut candidates = vec![first];
+        candidates.extend(extras.iter().copied());
+        let expected_all: Vec<SocketAddr> = std::iter::once(first)
+            .chain(extras.iter().copied())
+            .collect();
+        engine.notify_network_change_with_server_addrs(candidates);
+        assert_eq!(snapshot(&engine), expected_all);
+
+        // Comma-separated JNI form keeps the configured port on every entry.
+        engine.notify_network_change_with_server_ips(Some("203.0.113.5, 2001:db8::7"));
+        let now = snapshot(&engine);
+        assert_eq!(now[0].ip(), "203.0.113.5".parse::<IpAddr>().expect("v4"));
+        assert_eq!(now.len(), 2);
+        assert_eq!(now[1].port(), port);
+        assert!(now[1].is_ipv6());
+
+        // A list with no usable entry leaves the candidates untouched.
+        engine.notify_network_change_with_server_ips(Some("bogus"));
+        assert_eq!(snapshot(&engine), now);
+        engine.stop();
+    }
+
+    #[test]
+    fn network_change_dedups_before_the_candidate_cap() {
+        let (engine, _peer) = test_engine(None);
+        let snapshot = |engine: &AndroidEngine| {
+            engine
+                .server_candidates_override
+                .read()
+                .expect("candidates override read")
+                .clone()
+        };
+        let port = snapshot(&engine)[0].port();
+        // 16 copies of one IP must not starve the second distinct IP, via
+        // either the `SocketAddr` form or the comma-string JNI form.
+        let repeated = SocketAddr::new("203.0.113.7".parse().expect("v4"), port);
+        let second = SocketAddr::new("198.51.100.9".parse().expect("v4"), port);
+        let mut candidates = vec![repeated; 16];
+        candidates.push(second);
+        engine.notify_network_change_with_server_addrs(candidates);
+        assert_eq!(snapshot(&engine), vec![repeated, second]);
+
+        let list = std::iter::repeat_n(repeated.ip().to_string(), 16)
+            .chain(std::iter::once(second.ip().to_string()))
+            .collect::<Vec<_>>()
+            .join(",");
+        engine.notify_network_change_with_server_ips(Some(&list));
+        assert_eq!(snapshot(&engine), vec![repeated, second]);
         engine.stop();
     }
 

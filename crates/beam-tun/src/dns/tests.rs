@@ -94,10 +94,37 @@ fn mobile_profile_uses_a_smaller_pool_and_shorter_ttl() {
     let desktop = DnsConfig::new(upstream.clone(), None);
     assert_eq!(desktop.pool_max_size, MAX_DNS_POOL_SIZE);
     assert_eq!(desktop.pool_idle_ttl, DNS_POOL_IDLE_TTL);
+    assert_eq!(
+        desktop.pool_max_concurrent, 16,
+        "desktop raises concurrent queries to 16 while idle stays at 4"
+    );
+    assert_eq!(desktop.pool_max_concurrent, MAX_DNS_POOL_CONCURRENT);
+    assert_eq!(desktop.stale_grace, Duration::from_secs(300));
 
     let mobile = DnsConfig::mobile(upstream, None);
     assert_eq!(mobile.pool_max_size, MOBILE_DNS_POOL_SIZE);
     assert_eq!(mobile.pool_idle_ttl, MOBILE_DNS_POOL_IDLE_TTL);
+    assert_eq!(mobile.pool_max_concurrent, MOBILE_DNS_POOL_CONCURRENT);
+    assert_eq!(mobile.pool_max_concurrent, 8, "mobile concurrency is 8");
+    assert!(
+        mobile.pool_max_concurrent < desktop.pool_max_concurrent,
+        "mobile must bound concurrent handshakes harder than desktop"
+    );
+    assert_eq!(
+        mobile.stale_grace,
+        Duration::from_secs(300),
+        "mobile keeps the desktop serve-stale grace"
+    );
+    assert_eq!(
+        DnsConfig::new(
+            DnsUpstream::PlainUdp(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53)),
+            None,
+        )
+        .with_stale_grace(Duration::ZERO)
+        .stale_grace,
+        Duration::ZERO,
+        "with_stale_grace builder overrides the default; zero disables"
+    );
     assert!(
         mobile.pool_max_size < desktop.pool_max_size,
         "mobile must bound warm connections harder"
@@ -138,8 +165,8 @@ async fn mobile_interceptor_pools_enforce_idle_concurrent_and_ttl_limits() {
     assert_eq!(interceptor.doh_pool.max_idle, 2, "doh idle budget");
     assert_eq!(
         interceptor.doh_pool.available_permits(),
-        4,
-        "doh concurrency stays at the desktop value on mobile"
+        MOBILE_DNS_POOL_CONCURRENT,
+        "doh concurrency is raised to the mobile value of 8"
     );
     assert_eq!(
         interceptor.doh_pool.idle_ttl,
@@ -149,8 +176,8 @@ async fn mobile_interceptor_pools_enforce_idle_concurrent_and_ttl_limits() {
     assert_eq!(interceptor.tcp_pool.max_idle, 2, "tcp idle budget");
     assert_eq!(
         interceptor.tcp_pool.available_permits(),
-        4,
-        "tcp concurrency stays at the desktop value on mobile"
+        MOBILE_DNS_POOL_CONCURRENT,
+        "tcp concurrency is raised to the mobile value of 8"
     );
     assert_eq!(
         interceptor.tcp_pool.idle_ttl,
@@ -758,6 +785,7 @@ async fn oversized_query_is_rejected_before_a_udp_only_upstream_dial() {
         interceptor.counters.as_ref(),
         &oversized,
         Duration::from_millis(200),
+        None,
         None,
     )
     .await
@@ -4490,4 +4518,951 @@ async fn local_answer_blocked_on_cache_lock_after_network_change_is_not_cached()
         cached.is_none(),
         "stale local answer must not re-enter cache"
     );
+}
+
+#[test]
+fn dns_stale_cache_hit_serves_ttl_zero_inside_grace_and_misses_after_it() {
+    let mut cache = DnsCache::with_stale_grace(8, Duration::from_secs(300));
+    let t0 = Instant::now();
+    let query_wire = build_query(0x1111, "stale.example", 1);
+    let query = parse_dns_query(&query_wire).expect("query");
+    let wire = build_a_response(&query_wire, Ipv4Addr::new(203, 0, 113, 9), 2);
+    let fields = response_ttl_fields(&wire).expect("ttl fields");
+    assert!(!fields.is_empty());
+    cache.insert(&query, Arc::from(wire.as_slice()), 2, false, t0);
+
+    // Fresh hit before expiry; the stale-only peek refuses fresh entries.
+    let fresh = cache
+        .get_hit_borrowed_cd(
+            "stale.example",
+            1,
+            1,
+            false,
+            false,
+            t0 + Duration::from_secs(1),
+        )
+        .expect("fresh hit");
+    assert!(!fresh.is_stale);
+    assert_eq!(fresh.elapsed_secs, 1);
+    assert!(
+        cache
+            .get_stale_hit_borrowed_cd(
+                "stale.example",
+                1,
+                1,
+                false,
+                false,
+                t0 + Duration::from_secs(1),
+            )
+            .is_none(),
+        "stale-only peek must not return fresh entries"
+    );
+
+    // Inside grace (expired 1 s ago): served stale, RR TTLs patch to 0.
+    let stale = cache
+        .get_hit_borrowed_cd(
+            "stale.example",
+            1,
+            1,
+            false,
+            false,
+            t0 + Duration::from_secs(3),
+        )
+        .expect("stale hit inside grace");
+    assert!(stale.is_stale);
+    assert_eq!(stale.elapsed_secs, 3);
+    let patched = patch_reply(
+        &stale.wire,
+        PayloadPatch {
+            tx_id: None,
+            ttl_fields: &stale.ttl_fields,
+            elapsed_secs: stale.elapsed_secs,
+            zero_ttl: stale.is_stale,
+        },
+    );
+    for &(offset, original) in fields.iter() {
+        assert_eq!(original, 2);
+        let at = offset as usize;
+        assert_eq!(
+            u32::from_be_bytes(patched[at..at + 4].try_into().expect("ttl word")),
+            0,
+            "stale answer must carry TTL 0 so stubs do not re-cache it"
+        );
+    }
+    assert!(
+        cache
+            .get_stale_hit_borrowed_cd(
+                "stale.example",
+                1,
+                1,
+                false,
+                false,
+                t0 + Duration::from_secs(3),
+            )
+            .is_some(),
+        "stale-only peek returns the entry for serve-stale-on-error"
+    );
+
+    // Refresh gating: due at expiry, snoozed for the failure cooldown.
+    assert!(cache.stale_refresh_due(
+        "stale.example",
+        1,
+        1,
+        false,
+        false,
+        t0 + Duration::from_secs(3),
+    ));
+    cache.snooze_stale_refresh(
+        "stale.example",
+        1,
+        1,
+        false,
+        false,
+        t0 + Duration::from_secs(3),
+    );
+    assert!(
+        !cache.stale_refresh_due(
+            "stale.example",
+            1,
+            1,
+            false,
+            false,
+            t0 + Duration::from_secs(7),
+        ),
+        "failure cooldown must suppress refresh retries"
+    );
+    assert!(cache.stale_refresh_due(
+        "stale.example",
+        1,
+        1,
+        false,
+        false,
+        t0 + Duration::from_secs(9),
+    ));
+
+    // Past stale_until (t0 + 2 s TTL + 300 s grace) it is a plain miss.
+    assert!(
+        cache
+            .get_hit_borrowed_cd(
+                "stale.example",
+                1,
+                1,
+                false,
+                false,
+                t0 + Duration::from_secs(303),
+            )
+            .is_none(),
+        "entry past stale_until must miss, not serve"
+    );
+    assert!(
+        cache
+            .get_stale_hit_borrowed_cd(
+                "stale.example",
+                1,
+                1,
+                false,
+                false,
+                t0 + Duration::from_secs(303),
+            )
+            .is_none()
+    );
+}
+
+#[test]
+fn dns_negative_and_local_answers_never_serve_stale() {
+    let t0 = Instant::now();
+    let mut cache = DnsCache::with_stale_grace(8, Duration::from_secs(300));
+
+    // NXDOMAIN (rcode 3): cached fresh, never served stale.
+    let nx_query_wire = build_query(0x2222, "nx.example", 1);
+    let nx_query = parse_dns_query(&nx_query_wire).expect("nx query");
+    let mut nx_wire = nx_query_wire.clone();
+    nx_wire[2] = 0x81;
+    nx_wire[3] = 0x83; // QR + RA + NXDOMAIN, no answers
+    cache.insert(&nx_query, Arc::from(nx_wire.as_slice()), 15, false, t0);
+    assert!(
+        cache
+            .get_hit_borrowed_cd(
+                "nx.example",
+                1,
+                1,
+                false,
+                false,
+                t0 + Duration::from_secs(14)
+            )
+            .is_some(),
+        "negative answer still serves while fresh"
+    );
+    assert!(
+        cache
+            .get_hit_borrowed_cd(
+                "nx.example",
+                1,
+                1,
+                false,
+                false,
+                t0 + Duration::from_secs(16)
+            )
+            .is_none(),
+        "NXDOMAIN must never be served stale"
+    );
+
+    // NODATA (NOERROR, zero answers): cached fresh, never served stale.
+    let nd_query_wire = build_query(0x2223, "nodata.example", 1);
+    let nd_query = parse_dns_query(&nd_query_wire).expect("nodata query");
+    let mut nd_wire = nd_query_wire.clone();
+    nd_wire[2] = 0x81;
+    nd_wire[3] = 0x80; // QR + RA + NOERROR, ANCOUNT stays 0
+    cache.insert(&nd_query, Arc::from(nd_wire.as_slice()), 15, false, t0);
+    assert!(
+        cache
+            .get_hit_borrowed_cd(
+                "nodata.example",
+                1,
+                1,
+                false,
+                false,
+                t0 + Duration::from_secs(14),
+            )
+            .is_some()
+    );
+    assert!(
+        cache
+            .get_hit_borrowed_cd(
+                "nodata.example",
+                1,
+                1,
+                false,
+                false,
+                t0 + Duration::from_secs(16),
+            )
+            .is_none(),
+        "NODATA must never be served stale"
+    );
+
+    // Local positive answer: fresh hit only, expires synchronously.
+    let local_query_wire = build_query(0x2224, "host.lan", 1);
+    let local_query = parse_dns_query(&local_query_wire).expect("local query");
+    let local_wire = build_a_response(&local_query_wire, Ipv4Addr::new(192, 168, 1, 50), 2);
+    cache.insert(&local_query, Arc::from(local_wire.as_slice()), 2, true, t0);
+    assert!(
+        cache
+            .get_hit_borrowed_cd("host.lan", 1, 1, false, false, t0 + Duration::from_secs(1))
+            .is_some(),
+        "local answer serves while fresh"
+    );
+    assert!(
+        cache
+            .get_hit_borrowed_cd("host.lan", 1, 1, false, false, t0 + Duration::from_secs(3))
+            .is_none(),
+        "local answers must never be served stale"
+    );
+    assert!(
+        cache
+            .get_stale_hit_borrowed_cd("host.lan", 1, 1, false, false, t0 + Duration::from_secs(3))
+            .is_none(),
+        "serve-stale-on-error must never return local answers"
+    );
+
+    // Grace disabled (zero): positive tunneled answers expire as before.
+    let mut no_grace = DnsCache::new(8);
+    let q_wire = build_query(0x2225, "plain.example", 1);
+    let q = parse_dns_query(&q_wire).expect("query");
+    let w = build_a_response(&q_wire, Ipv4Addr::new(203, 0, 113, 10), 2);
+    no_grace.insert(&q, Arc::from(w.as_slice()), 2, false, t0);
+    assert!(
+        no_grace
+            .get_hit_borrowed_cd(
+                "plain.example",
+                1,
+                1,
+                false,
+                false,
+                t0 + Duration::from_secs(3)
+            )
+            .is_none(),
+        "zero grace disables serve-stale"
+    );
+}
+
+#[tokio::test]
+async fn dns_stale_hit_returns_immediately_spawns_one_refresh_and_cooldown_bounds_retries() {
+    let (tun_tx, mut tun_rx) = mpsc::channel(64);
+    let dummy_reality =
+        beam_core::reality::RealityClientConfig::new([1u8; 32], "0123456789abcdef", "whatsapp.net")
+            .expect("reality");
+    // Tunneled upstream points at a dead loopback port: the background
+    // refresh fails at once (the serve-stale-on-error case), while the
+    // caller must still get the stale answer without waiting on it.
+    let client_cfg = BeamClientConfig::new(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1),
+        dummy_reality,
+        [2u8; 16],
+    );
+    let mut dns_cfg = DnsConfig::new(
+        DnsUpstream::PlainTcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53)),
+        None,
+    );
+    dns_cfg.query_timeout = Duration::from_millis(300);
+    let interceptor = DnsInterceptor::new(client_cfg, dns_cfg, tun_tx);
+    assert_eq!(interceptor.dns_config.stale_grace, Duration::from_secs(300));
+
+    // Seed an entry stored 3 s ago with a 2 s TTL: expired 1 s ago,
+    // deep inside the 300 s serve-stale grace.
+    let seed_wire = build_query(0x1111, "stale.example", 1);
+    let seed_query = parse_dns_query(&seed_wire).expect("seed query");
+    let seed_resp = build_a_response(&seed_wire, Ipv4Addr::new(203, 0, 113, 9), 2);
+    interceptor.cache.lock().expect("cache").insert(
+        &seed_query,
+        Arc::from(seed_resp.as_slice()),
+        2,
+        false,
+        Instant::now() - Duration::from_secs(3),
+    );
+
+    let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 55_100);
+    let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
+    let started = Instant::now();
+    for i in 0..16u16 {
+        interceptor.handle_query(src, dst, &build_query(0x2000 + i, "stale.example", 1));
+    }
+    assert!(
+        started.elapsed() < Duration::from_millis(5),
+        "16 stale hits must be served synchronously, not behind the upstream: {:?}",
+        started.elapsed()
+    );
+    for i in 0..16u16 {
+        let pkt = tun_rx.try_recv().expect("stale reply queued synchronously");
+        let payload = crate::packet::parse_udp(crate::packet::parse_ip(&pkt).expect("ip").payload)
+            .expect("udp")
+            .payload;
+        assert_eq!(u16::from_be_bytes([payload[0], payload[1]]), 0x2000 + i);
+        assert_eq!(payload[3] & 0x0f, 0, "stale hit must not be SERVFAIL");
+        let (_, ips) = parse_dns_response_meta(payload);
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9))]);
+        for &(offset, _) in response_ttl_fields(payload).expect("ttl fields").iter() {
+            let at = offset as usize;
+            assert_eq!(
+                u32::from_be_bytes(payload[at..at + 4].try_into().expect("ttl word")),
+                0,
+                "stale reply must carry TTL 0"
+            );
+        }
+    }
+    assert_eq!(interceptor.stale_hits(), 16);
+    assert_eq!(
+        interceptor.stale_refresh_spawned(),
+        1,
+        "a burst of stale hits must spawn exactly one background refresh"
+    );
+
+    // The refresh to the dead upstream fails and snoozes: poll until the
+    // failure cooldown is visible, then prove a further stale hit is
+    // still served stale (not SERVFAIL) with no new refresh during it.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let due = interceptor.cache.lock().expect("cache").stale_refresh_due(
+            "stale.example",
+            1,
+            1,
+            false,
+            false,
+            Instant::now(),
+        );
+        if !due {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        !interceptor.cache.lock().expect("cache").stale_refresh_due(
+            "stale.example",
+            1,
+            1,
+            false,
+            false,
+            Instant::now()
+        ),
+        "failed background refresh must enter the 5 s cooldown"
+    );
+    interceptor.handle_query(src, dst, &build_query(0x2100, "stale.example", 1));
+    let pkt = tun_rx.try_recv().expect("stale reply during cooldown");
+    let payload = crate::packet::parse_udp(crate::packet::parse_ip(&pkt).expect("ip").payload)
+        .expect("udp")
+        .payload;
+    assert_eq!(
+        payload[3] & 0x0f,
+        0,
+        "outage must serve stale, not SERVFAIL"
+    );
+    assert_eq!(interceptor.stale_hits(), 17);
+    assert_eq!(
+        interceptor.stale_refresh_spawned(),
+        1,
+        "cooldown must prevent a refresh storm on persistent outage"
+    );
+
+    // After the cooldown instant passes, the next stale hit may refresh
+    // again (registration is synchronous, so the count moves at once).
+    {
+        let mut cache = interceptor.cache.lock().expect("cache");
+        let inner = cache.entries.get_mut("stale.example").expect("entry");
+        let entry = inner.values_mut().next().expect("entry value");
+        entry.next_refresh_at = Instant::now() - Duration::from_secs(1);
+    }
+    interceptor.handle_query(src, dst, &build_query(0x2101, "stale.example", 1));
+    let _ = tun_rx.try_recv().expect("stale reply after cooldown");
+    assert_eq!(
+        interceptor.stale_refresh_spawned(),
+        2,
+        "a stale hit after the cooldown must spawn a new refresh"
+    );
+}
+
+#[tokio::test]
+async fn dns_past_stale_grace_blocks_on_upstream_and_servfails() {
+    let (interceptor, mut tun_rx) =
+        test_interceptor_with_server(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1), None);
+    // Stored 400 s ago with a 2 s TTL: past expiry + 300 s grace.
+    let seed_wire = build_query(0x3111, "old.example", 1);
+    let seed_query = parse_dns_query(&seed_wire).expect("seed query");
+    let seed_resp = build_a_response(&seed_wire, Ipv4Addr::new(203, 0, 113, 11), 2);
+    interceptor.cache.lock().expect("cache").insert(
+        &seed_query,
+        Arc::from(seed_resp.as_slice()),
+        2,
+        false,
+        Instant::now() - Duration::from_secs(400),
+    );
+
+    let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 55_101);
+    let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
+    interceptor.handle_query(src, dst, &build_query(0x3101, "old.example", 1));
+    assert!(
+        tun_rx.try_recv().is_err(),
+        "past-grace query must block on the upstream, not answer instantly"
+    );
+    let pkt = timeout(Duration::from_secs(2), tun_rx.recv())
+        .await
+        .expect("reply timeout")
+        .expect("reply packet");
+    let payload = crate::packet::parse_udp(crate::packet::parse_ip(&pkt).expect("ip").payload)
+        .expect("udp")
+        .payload;
+    assert_eq!(
+        payload[3] & 0x0f,
+        2,
+        "dead upstream past grace must SERVFAIL"
+    );
+    assert_eq!(interceptor.stale_hits(), 0);
+    assert_eq!(interceptor.stale_refresh_spawned(), 0);
+    assert_eq!(interceptor.stats().hits, 0);
+    assert_eq!(interceptor.stats().misses, 1);
+}
+
+#[tokio::test]
+async fn dns_local_answer_never_served_stale_on_upstream_failure() {
+    // Local upstream socket exists but never answers (binding only).
+    let local_dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind local dns");
+    let local_addr = local_dns.local_addr().expect("local addr");
+    let (interceptor, mut tun_rx) = test_interceptor_with_server(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1),
+        Some(local_addr),
+    );
+    // Expired local positive entry, seeded as a local miss would store it.
+    let seed_wire = build_query(0x4111, "host.lan", 1);
+    let seed_query = parse_dns_query(&seed_wire).expect("seed query");
+    let seed_resp = build_a_response(&seed_wire, Ipv4Addr::new(192, 168, 1, 60), 2);
+    interceptor.cache.lock().expect("cache").insert(
+        &seed_query,
+        Arc::from(seed_resp.as_slice()),
+        2,
+        true,
+        Instant::now() - Duration::from_secs(3),
+    );
+
+    let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 55_102);
+    let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
+    interceptor.handle_query(src, dst, &build_query(0x4101, "host.lan", 1));
+    assert!(
+        tun_rx.try_recv().is_err(),
+        "expired local answer must wait on the local upstream"
+    );
+    let pkt = timeout(Duration::from_secs(2), tun_rx.recv())
+        .await
+        .expect("reply timeout")
+        .expect("reply packet");
+    let payload = crate::packet::parse_udp(crate::packet::parse_ip(&pkt).expect("ip").payload)
+        .expect("udp")
+        .payload;
+    assert_eq!(
+        payload[3] & 0x0f,
+        2,
+        "local upstream failure must SERVFAIL, never serve the expired local answer"
+    );
+    assert_eq!(interceptor.stale_hits(), 0);
+    assert_eq!(interceptor.stale_refresh_spawned(), 0);
+}
+
+#[tokio::test]
+async fn dns_pool_concurrency_16_burst_about_4x_faster_than_4_with_idle_caps() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Each task mirrors a pooled query: hold one slot across simulated
+    // upstream service time, then `put` (which enforces the idle cap)
+    // before releasing the permit, exactly like `resolve_*_over_beam`.
+    async fn run_burst(concurrency: usize, idle_cap: usize) -> (Duration, usize, usize) {
+        let pool = Arc::new(KeepAlivePool::new(
+            "burst_test_pool",
+            idle_cap,
+            concurrency,
+            Duration::from_secs(30),
+        ));
+        let current = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let started = Instant::now();
+        let mut handles = Vec::with_capacity(64);
+        for _ in 0..64 {
+            let pool = Arc::clone(&pool);
+            let current = Arc::clone(&current);
+            let peak = Arc::clone(&peak);
+            handles.push(tokio::spawn(async move {
+                let permit = pool.slots.acquire().await.expect("pool slot");
+                let in_flight = current.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(in_flight, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                current.fetch_sub(1, Ordering::SeqCst);
+                let (_, generation) = pool.take(Instant::now());
+                pool.put((), generation, Instant::now());
+                drop(permit);
+            }));
+        }
+        for handle in handles {
+            handle.await.expect("burst task");
+        }
+        (started.elapsed(), peak.load(Ordering::SeqCst), pool.len())
+    }
+
+    let (t4, peak4, idle4) = run_burst(4, MAX_DNS_POOL_SIZE).await;
+    let (t16, peak16, idle16) = run_burst(MAX_DNS_POOL_CONCURRENT, MAX_DNS_POOL_SIZE).await;
+    let (t_mobile, peak_mobile, idle_mobile) =
+        run_burst(MOBILE_DNS_POOL_CONCURRENT, MOBILE_DNS_POOL_SIZE).await;
+
+    assert!((2..=4).contains(&peak4), "concurrency 4 peak: {peak4}");
+    assert!((8..=16).contains(&peak16), "concurrency 16 peak: {peak16}");
+    assert!(
+        (4..=MOBILE_DNS_POOL_CONCURRENT).contains(&peak_mobile),
+        "mobile peak: {peak_mobile}"
+    );
+    // Tasks take pooled units back out, so the ending length is at most
+    // the cap; equality-on-put is covered by the pool unit tests.
+    assert!(
+        idle4 <= MAX_DNS_POOL_SIZE,
+        "desktop idle pool stays capped at 4: {idle4}"
+    );
+    assert!(
+        idle16 <= MAX_DNS_POOL_SIZE,
+        "desktop idle pool stays capped at 4: {idle16}"
+    );
+    assert!(
+        idle_mobile <= MOBILE_DNS_POOL_SIZE,
+        "mobile idle pool stays capped at 2: {idle_mobile}"
+    );
+    assert!(
+        t4 >= Duration::from_millis(600),
+        "64 queries at concurrency 4 must queue into 16 waves: {t4:?}"
+    );
+    assert!(
+        t16 * 2 < t4,
+        "concurrency 16 must complete the burst about 4x faster than 4: t16={t16:?} t4={t4:?}"
+    );
+    // Ideal mobile time is exactly t4/2, so a strict 2x comparison flakes
+    // on scheduler noise. Require < 2/3 of t4 instead: concurrency 4
+    // (~t4) still fails this, concurrency 8 (~t4/2) passes with margin.
+    assert!(
+        t_mobile * 3 < t4 * 2,
+        "mobile concurrency 8 must still beat the old shared 4 queue: t_mobile={t_mobile:?} t4={t4:?}"
+    );
+}
+
+#[tokio::test]
+async fn dns_stale_hit_zeroes_every_ttl_with_heterogeneous_rr_ttls() {
+    // B1 regression: expiry tracks the minimum TTL (60 s), so aging alone
+    // would serve the 3600 s RR at 3539 s. A stale reply must zero both.
+    let (interceptor, mut tun_rx) =
+        test_interceptor_with_server(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1), None);
+    let seed_wire = build_query(0x5151, "multi.example", 1);
+    let seed_query = parse_dns_query(&seed_wire).expect("seed query");
+    let seed_resp = build_many_a_response(&seed_wire, &[60, 3600]);
+    interceptor.cache.lock().expect("cache").insert(
+        &seed_query,
+        Arc::from(seed_resp.as_slice()),
+        60,
+        false,
+        Instant::now() - Duration::from_secs(61),
+    );
+    let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 55_110);
+    let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
+    interceptor.handle_query(src, dst, &build_query(0x5152, "multi.example", 1));
+    let pkt = tun_rx.try_recv().expect("stale reply queued synchronously");
+    let payload = crate::packet::parse_udp(crate::packet::parse_ip(&pkt).expect("ip").payload)
+        .expect("udp")
+        .payload;
+    let fields = response_ttl_fields(payload).expect("ttl fields");
+    assert_eq!(fields.len(), 2);
+    for &(offset, _) in fields.iter() {
+        let at = offset as usize;
+        assert_eq!(
+            u32::from_be_bytes(payload[at..at + 4].try_into().expect("ttl word")),
+            0,
+            "every RR TTL in a stale reply must be 0, including long-lived ones"
+        );
+    }
+}
+
+#[test]
+fn dns_stale_eligibility_requires_patchable_owned_answer() {
+    // B2 + NB1 regression: wires that cannot be TTL-patched, hold only an
+    // OPT pseudo-RR, or hold only wrong-owner answers must never serve stale.
+    let t0 = Instant::now();
+    let mut cache = DnsCache::with_stale_grace(8, Duration::from_secs(300));
+
+    // B2: valid A answer, truncated AR tail (OPT rdlength past end).
+    let q_wire = build_query(0x6161, "trunc.example", 1);
+    let query = parse_dns_query(&q_wire).expect("query");
+    let mut wire = build_a_response(&q_wire, Ipv4Addr::new(203, 0, 113, 21), 2);
+    wire[10..12].copy_from_slice(&1u16.to_be_bytes()); // ARCOUNT=1
+    wire.extend_from_slice(&[0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 100]); // OPT, rdlen 100, no rdata
+    assert!(response_ttl_fields(&wire).is_none(), "tail must not parse");
+    assert!(
+        parse_dns_response_meta(&wire).0.is_some(),
+        "meta ignores AR, so this wire reaches the cache"
+    );
+    cache.insert(&query, Arc::from(wire.as_slice()), 2, false, t0);
+    assert!(
+        cache
+            .get_hit_borrowed_cd(
+                "trunc.example",
+                1,
+                1,
+                false,
+                false,
+                t0 + Duration::from_secs(1)
+            )
+            .is_some(),
+        "fresh serving is unchanged"
+    );
+    assert!(
+        cache
+            .get_hit_borrowed_cd(
+                "trunc.example",
+                1,
+                1,
+                false,
+                false,
+                t0 + Duration::from_secs(3)
+            )
+            .is_none(),
+        "unpatchable wire must miss past expiry, not serve stale"
+    );
+    assert!(
+        cache
+            .get_stale_hit_borrowed_cd(
+                "trunc.example",
+                1,
+                1,
+                false,
+                false,
+                t0 + Duration::from_secs(3)
+            )
+            .is_none()
+    );
+
+    // NB1: answer section with only an OPT pseudo-RR.
+    let opt_q = build_query(0x6162, "opt.example", 1);
+    let opt_query = parse_dns_query(&opt_q).expect("opt query");
+    let mut opt_wire = opt_q.clone();
+    opt_wire[2] = 0x81;
+    opt_wire[3] = 0x80;
+    opt_wire[6..8].copy_from_slice(&1u16.to_be_bytes()); // ANCOUNT=1
+    opt_wire.extend_from_slice(&[0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 0]);
+    cache.insert(&opt_query, Arc::from(opt_wire.as_slice()), 60, false, t0);
+    assert!(
+        cache
+            .get_hit_borrowed_cd(
+                "opt.example",
+                1,
+                1,
+                false,
+                false,
+                t0 + Duration::from_secs(61)
+            )
+            .is_none(),
+        "OPT-only answers must never serve stale"
+    );
+
+    // NB1: wrong-owner A answer (meta IPs are owner-filtered to empty).
+    let mine_q = build_query(0x6163, "mine.example", 1);
+    let mine_query = parse_dns_query(&mine_q).expect("mine query");
+    let wrong = build_owned_a_response(&mine_q, "evil.example", Ipv4Addr::new(203, 0, 113, 22));
+    assert!(parse_dns_response_meta(&wrong).1.is_empty());
+    cache.insert(&mine_query, Arc::from(wrong.as_slice()), 60, false, t0);
+    assert!(
+        cache
+            .get_hit_borrowed_cd(
+                "mine.example",
+                1,
+                1,
+                false,
+                false,
+                t0 + Duration::from_secs(1)
+            )
+            .is_some(),
+        "fresh serving is unchanged"
+    );
+    assert!(
+        cache
+            .get_hit_borrowed_cd(
+                "mine.example",
+                1,
+                1,
+                false,
+                false,
+                t0 + Duration::from_secs(61)
+            )
+            .is_none(),
+        "wrong-owner answers must never serve stale"
+    );
+    assert!(
+        cache
+            .get_stale_hit_borrowed_cd(
+                "mine.example",
+                1,
+                1,
+                false,
+                false,
+                t0 + Duration::from_secs(61)
+            )
+            .is_none()
+    );
+}
+
+#[test]
+fn dns_cache_byte_cap_counts_ttl_fields() {
+    // NB5 regression: charged bytes are wire bytes plus 8 per TTL field,
+    // on insert, replacement eviction, and the debug mirror alike.
+    let t0 = Instant::now();
+    let mut cache = DnsCache::with_stale_grace(1, Duration::from_secs(300));
+    let q_wire = build_query(0x7171, "bytes.example", 1);
+    let query = parse_dns_query(&q_wire).expect("query");
+    let wire = build_large_response(&q_wire, 18); // 1 A + 18 TXT
+    let wire_len = wire.len();
+    let fields = response_ttl_fields(&wire).expect("ttl fields").len();
+    assert_eq!(fields, 19);
+    cache.insert(&query, Arc::from(wire.as_slice()), 120, false, t0);
+    assert_eq!(cache.bytes, wire_len + fields * 8);
+
+    // Evicting it for a one-entry replacement must subtract the same total.
+    let small_q = build_query(0x7172, "small.example", 1);
+    let small_query = parse_dns_query(&small_q).expect("small query");
+    let small = build_a_response(&small_q, Ipv4Addr::new(203, 0, 113, 31), 60);
+    let small_len = small.len();
+    cache.insert(&small_query, Arc::from(small.as_slice()), 60, false, t0);
+    assert_eq!(cache.len, 1);
+    assert_eq!(cache.bytes, small_len + 8);
+}
+
+#[tokio::test]
+async fn dns_pool_slot_wait_budget_times_out_for_background_refresh() {
+    // NB4 regression: a bounded slot wait expires instead of queueing for
+    // the whole outer query timeout; the unbounded wait still succeeds.
+    let pool = Arc::new(KeepAlivePool::<()>::new(
+        "slot_wait_test",
+        1,
+        1,
+        Duration::from_secs(30),
+    ));
+    let held = pool.slots.acquire().await.expect("slot");
+    let err = timeout(
+        Duration::from_secs(2),
+        pool.acquire_slot(Some(Duration::from_millis(20))),
+    )
+    .await
+    .expect("bounded wait must return")
+    .expect_err("budget must expire while the only slot is held");
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    drop(held);
+    let _permit = timeout(
+        Duration::from_secs(2),
+        pool.acquire_slot(Some(Duration::from_secs(1))),
+    )
+    .await
+    .expect("wait after release must return")
+    .expect("slot after release");
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[tokio::test]
+async fn dns_stale_refresh_uncacheable_servfail_enters_failure_cooldown() {
+    // B3 regression: a validated SERVFAIL refresh inserts nothing; it must
+    // still snooze, or every later stale hit respawns a refresh at once.
+    // Loopback REALITY server + loopback TCP DNS server answering SERVFAIL.
+    use beam_core::address::{Address, NetLocation};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dns_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind dns server");
+    let dns_addr = dns_listener.local_addr().expect("dns addr");
+    let dns_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = dns_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                loop {
+                    let mut len_buf = [0u8; 2];
+                    if stream.read_exact(&mut len_buf).await.is_err() {
+                        break;
+                    }
+                    let len = usize::from(u16::from_be_bytes(len_buf));
+                    let mut query = vec![0u8; len];
+                    if stream.read_exact(&mut query).await.is_err() {
+                        break;
+                    }
+                    let Some(resp) = build_servfail_response(&query) else {
+                        break;
+                    };
+                    if stream.write_all(&tcp_frame(&resp)).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    const SECRET: [u8; 32] = [0x37; 32];
+    const USER_ID: [u8; 16] = [0xaa; 16];
+    let warm_key =
+        aws_lc_rs::agreement::PrivateKey::from_private_key(&aws_lc_rs::agreement::X25519, &SECRET)
+            .expect("warm test key");
+    let public: [u8; 32] = warm_key
+        .compute_public_key()
+        .expect("warm test public")
+        .as_ref()
+        .try_into()
+        .expect("32-byte public key");
+    let server_config = Arc::new(
+        beam_core::tls::TlsServerConfig::new(
+            SECRET,
+            vec!["0123456789abcdef".to_string()],
+            vec!["whatsapp.net".to_string()],
+            [0, 0, 0],
+            [255, 255, 255],
+            Some(Duration::from_secs(300)),
+            NetLocation {
+                address: Address::Ipv4(Ipv4Addr::LOCALHOST),
+                port: 1,
+            },
+            Duration::from_secs(5),
+            beam_core::tls::TLS_RECORD_HEADER_LEN + beam_core::tls::MAX_RECORD_LEN,
+            USER_ID,
+        )
+        .expect("server config"),
+    );
+    let reality_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind reality server");
+    let server_addr = reality_listener.local_addr().expect("reality addr");
+    let reality_server = tokio::spawn(async move {
+        loop {
+            let Ok((sock, _peer)) = reality_listener.accept().await else {
+                break;
+            };
+            let config = Arc::clone(&server_config);
+            tokio::spawn(async move {
+                let _ = beam_core::tls::handle_connection(sock, config).await;
+            });
+        }
+    });
+
+    let (tun_tx, mut tun_rx) = mpsc::channel(64);
+    let reality =
+        beam_core::reality::RealityClientConfig::new(public, "0123456789abcdef", "whatsapp.net")
+            .expect("reality");
+    let mut client_cfg = BeamClientConfig::new(server_addr, reality, USER_ID);
+    client_cfg.handshake_timeout = Duration::from_secs(5);
+    let mut dns_cfg = DnsConfig::new(DnsUpstream::PlainTcp(dns_addr), None);
+    dns_cfg.query_timeout = Duration::from_secs(3);
+    let interceptor = DnsInterceptor::new(client_cfg, dns_cfg, tun_tx);
+
+    let seed_wire = build_query(0x8181, "servfail.example", 1);
+    let seed_query = parse_dns_query(&seed_wire).expect("seed query");
+    let seed_resp = build_a_response(&seed_wire, Ipv4Addr::new(203, 0, 113, 41), 2);
+    interceptor.cache.lock().expect("cache").insert(
+        &seed_query,
+        Arc::from(seed_resp.as_slice()),
+        2,
+        false,
+        Instant::now() - Duration::from_secs(3),
+    );
+    let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 55_111);
+    let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
+    interceptor.handle_query(src, dst, &build_query(0x8182, "servfail.example", 1));
+    let _ = tun_rx.try_recv().expect("stale reply");
+    assert_eq!(interceptor.stale_refresh_spawned(), 1);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let due = interceptor.cache.lock().expect("cache").stale_refresh_due(
+            "servfail.example",
+            1,
+            1,
+            false,
+            false,
+            Instant::now(),
+        );
+        if !due {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        !interceptor.cache.lock().expect("cache").stale_refresh_due(
+            "servfail.example",
+            1,
+            1,
+            false,
+            false,
+            Instant::now()
+        ),
+        "validated SERVFAIL refresh must enter the 5 s cooldown"
+    );
+    for i in 0..8u16 {
+        interceptor.handle_query(src, dst, &build_query(0x8190 + i, "servfail.example", 1));
+        let _ = tun_rx.try_recv().expect("stale reply during cooldown");
+    }
+    assert_eq!(
+        interceptor.stale_refresh_spawned(),
+        1,
+        "cooldown must hold after an uncacheable validated refresh"
+    );
+
+    {
+        let mut cache = interceptor.cache.lock().expect("cache");
+        let inner = cache.entries.get_mut("servfail.example").expect("entry");
+        let entry = inner.values_mut().next().expect("entry value");
+        entry.next_refresh_at = Instant::now() - Duration::from_secs(1);
+    }
+    interceptor.handle_query(src, dst, &build_query(0x81a0, "servfail.example", 1));
+    let _ = tun_rx.try_recv().expect("stale reply after cooldown");
+    assert_eq!(
+        interceptor.stale_refresh_spawned(),
+        2,
+        "a stale hit after the cooldown must spawn a new refresh"
+    );
+    reality_server.abort();
+    dns_server.abort();
 }

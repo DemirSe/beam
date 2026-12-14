@@ -10,10 +10,16 @@
 //! and no refill loop. A pooled stream is only created when activity explicitly
 //! claims a [`WarmGuard`], and at most `max_idle` sockets may rest parked until
 //! next use, [`RealityPool::invalidate`], or shutdown. Entries expire by `ttl`
-//! (default 3 s, below `beam generate`'s 5 s server `handshake_timeout_ms`),
-//! are pruned under lock on every pool access, and are also probed with
-//! [`TlsStream::is_peer_gone_at_rest`] before reuse so a server-side FIN or RST
-//! triggers a transparent fresh dial instead of a broken write.
+//! (default 12 s, below the desktop 30 s TCP keepalive idle so parked sockets
+//! emit no keepalive probes), are pruned under lock on every pool access, and
+//! are also probed with [`TlsStream::is_peer_gone_at_rest`] before reuse so a
+//! server-side FIN or RST (including a server `handshake_timeout_ms` shorter
+//! than the TTL) triggers a fresh dial instead of a broken write. The
+//! fallback is transparent for correctness, but not free: the warm handshake
+//! was already spent, and [`WarmPoolStats`] counts it (see
+//! [`WarmPoolStats::warm_wasted`]). The wasted-warm ratio
+//! (`warm_wasted / warm_spawned`) is observable via
+//! `beam_tun::EngineTelemetry::snapshot` and Android `telemetry_json`.
 
 use std::collections::VecDeque;
 use std::sync::{
@@ -33,11 +39,22 @@ use crate::tls::stream::TlsStream;
 use crate::vision::VisionStream;
 use crate::vless::{Addons, Command};
 
-/// Default pooled-stream time to live: 3 s, below `beam generate`'s 5 s server
-/// `handshake_timeout_ms` even with typical RTT. Combined with
-/// [`TlsStream::is_peer_gone_at_rest`], even shorter server timeouts fall back
-/// cleanly on FIN/RST.
-pub const DEFAULT_POOL_TTL: Duration = Duration::from_secs(3);
+/// Default pooled-stream time to live: 12 s, below the desktop 30 s TCP
+/// keepalive idle so parked sockets emit no keepalive probes and cause no
+/// radio wakeups. A server may still close a parked stream earlier (its
+/// `handshake_timeout_ms` can be shorter than this TTL); combined with
+/// [`TlsStream::is_peer_gone_at_rest`] at `take()` and the VLESS-open fallback
+/// in [`connect_tcp_vision_pooled`], that falls back cleanly on FIN/RST.
+/// Callers may pass any other `ttl` to [`RealityPool::new`].
+///
+/// Precondition: the client keepalive idle must exceed this TTL (or be
+/// disabled with `None`, as Android does). An embedder that sets
+/// `keepalive_idle` at or below the TTL silently reintroduces parked-socket
+/// keepalive probes. The binding server-side budget is the server's
+/// VLESS-wait deadline (`limits.handshake_timeout_ms`), which must exceed
+/// the TTL plus a handshake RTT for a parked stream to stay usable; the
+/// generated server guidance sets 20 s.
+pub const DEFAULT_POOL_TTL: Duration = Duration::from_secs(12);
 
 /// Default cap on concurrent in-flight warms.
 pub const DEFAULT_MAX_IN_FLIGHT_WARMS: usize = 2;
@@ -47,6 +64,57 @@ struct PooledTls {
     stream: TlsStream,
     created_at: Instant,
     generation: u64,
+}
+
+/// Warm-pool efficiency counters since pool creation.
+///
+/// `warm_attempted` counts successful [`RealityPool::try_claim_warm`] calls
+/// (the only pool-level attempt signal; engine tasks that abort before a
+/// claim never reach it). `warm_spawned` counts streams actually parked by
+/// [`WarmGuard::finish`]. `warm_consumed` counts parked streams whose VLESS
+/// open succeeded (incremented by [`connect_tcp_vision_pooled`] via
+/// [`RealityPool::record_consumed`], not at `take()` handout). Every spawned
+/// stream ends as exactly one of: consumed, `warm_expired` (TTL elapsed),
+/// `warm_peer_gone` (peer FIN/RST seen at `take()`), `warm_invalidated`
+/// (cleared by [`RealityPool::invalidate`]), `warm_open_failed` (handed out
+/// but the VLESS open failed), or still parked. The wasted-warm ratio is
+/// [`WarmPoolStats::warm_wasted`] / `warm_spawned`.
+/// `warm_finish_dropped` counts dialed streams [`WarmGuard::finish`] refused
+/// to park (stale generation or full pool); those were never spawned and are
+/// excluded from the ratio numerator.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WarmPoolStats {
+    /// Warm claims admitted since creation.
+    pub warm_attempted: u64,
+    /// Warmed streams actually parked in the pool.
+    pub warm_spawned: u64,
+    /// Parked streams whose VLESS open succeeded.
+    pub warm_consumed: u64,
+    /// Parked streams dropped because their TTL elapsed unused.
+    pub warm_expired: u64,
+    /// Parked streams dropped at `take()` because the peer had closed
+    /// (FIN/RST), e.g. a server `handshake_timeout_ms` shorter than the TTL.
+    pub warm_peer_gone: u64,
+    /// Parked streams cleared by [`RealityPool::invalidate`].
+    pub warm_invalidated: u64,
+    /// Dialed streams `finish` dropped instead of parking (stale generation
+    /// or full pool). Never spawned, so excluded from [`Self::warm_wasted`].
+    pub warm_finish_dropped: u64,
+    /// Parked streams handed out at `take()` whose VLESS open then failed.
+    pub warm_open_failed: u64,
+}
+
+impl WarmPoolStats {
+    /// Spawned streams that were parked but never consumed: TTL expiry,
+    /// peer-gone at `take()`, invalidation, or a failed VLESS open after
+    /// handout. The wasted-warm ratio is `warm_wasted() / warm_spawned`
+    /// (for `warm_spawned > 0`).
+    pub fn warm_wasted(&self) -> u64 {
+        self.warm_expired
+            .saturating_add(self.warm_peer_gone)
+            .saturating_add(self.warm_invalidated)
+            .saturating_add(self.warm_open_failed)
+    }
 }
 
 /// Pre-warmed REALITY TLS connection pool with zero idle wakeups.
@@ -60,11 +128,42 @@ pub struct RealityPool {
     max_in_flight_warms: usize,
     generation: AtomicU64,
     in_flight_warms: AtomicUsize,
+    warm_attempted: AtomicU64,
+    warm_spawned: AtomicU64,
+    warm_consumed: AtomicU64,
+    warm_expired: AtomicU64,
+    warm_peer_gone: AtomicU64,
+    warm_invalidated: AtomicU64,
+    warm_finish_dropped: AtomicU64,
+    warm_open_failed: AtomicU64,
     entries: Mutex<VecDeque<PooledTls>>,
 }
 
-fn prune_expired(entries: &mut VecDeque<PooledTls>, generation: u64, ttl: Duration) -> usize {
-    entries.retain(|p| p.generation == generation && p.created_at.elapsed() < ttl);
+fn prune_expired(
+    entries: &mut VecDeque<PooledTls>,
+    generation: u64,
+    ttl: Duration,
+    expired: &AtomicU64,
+) -> usize {
+    // Single pass: `retain` visits each entry exactly once, so an entry
+    // crossing the TTL boundary mid-prune is still counted exactly once
+    // (a separate count-then-retain pass could lose it). Count only
+    // current-generation TTL expirations: stale-generation entries were
+    // already counted by the invalidation that retired them, not by ageing.
+    let mut expired_now = 0u64;
+    entries.retain(|p| {
+        if p.generation != generation {
+            return false;
+        }
+        if p.created_at.elapsed() >= ttl {
+            expired_now = expired_now.saturating_add(1);
+            return false;
+        }
+        true
+    });
+    if expired_now > 0 {
+        expired.fetch_add(expired_now, Ordering::Relaxed);
+    }
     entries.len()
 }
 
@@ -79,30 +178,65 @@ impl RealityPool {
             max_in_flight_warms: max_idle.min(DEFAULT_MAX_IN_FLIGHT_WARMS),
             generation: AtomicU64::new(0),
             in_flight_warms: AtomicUsize::new(0),
+            warm_attempted: AtomicU64::new(0),
+            warm_spawned: AtomicU64::new(0),
+            warm_consumed: AtomicU64::new(0),
+            warm_expired: AtomicU64::new(0),
+            warm_peer_gone: AtomicU64::new(0),
+            warm_invalidated: AtomicU64::new(0),
+            warm_finish_dropped: AtomicU64::new(0),
+            warm_open_failed: AtomicU64::new(0),
             entries: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    /// Locks the entries, recovering the guard if a panic poisoned the
+    /// mutex (matching the rest of the codebase): a poisoned pool must not
+    /// silently disable pooling forever.
+    fn lock_entries(&self) -> std::sync::MutexGuard<'_, VecDeque<PooledTls>> {
+        match self.entries.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
         }
     }
 
     /// Pops the freshest (LIFO) live, non-expired entry of the current
     /// generation. Expired, stale-generation, or peer-closed (FIN/RST) entries
-    /// are dropped immediately. Returns `None` when no healthy stream is
-    /// parked, so the caller dials fresh.
+    /// are dropped immediately (TTL and peer-gone drops are counted).
+    /// Returns `None` when no healthy stream is parked, so the caller dials
+    /// fresh. Handout alone does not count as consumed: see
+    /// [`Self::record_consumed`].
     pub fn take(&self) -> Option<TlsStream> {
-        let mut entries = self.entries.lock().ok()?;
+        let mut entries = self.lock_entries();
         let generation = self.generation.load(Ordering::Acquire);
         while let Some(pooled) = entries.pop_back() {
             if pooled.generation != generation {
                 continue;
             }
             if pooled.created_at.elapsed() >= self.ttl {
+                self.warm_expired.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             if pooled.stream.is_peer_gone_at_rest() {
+                self.warm_peer_gone.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             return Some(pooled.stream);
         }
         None
+    }
+
+    /// Records one parked stream whose VLESS open succeeded after `take()`.
+    /// Called by [`connect_tcp_vision_pooled`] only, so `warm_consumed`
+    /// measures successful reuse, not handout. A failed open calls
+    /// [`Self::record_open_failed`] instead and counts as wasted.
+    pub(crate) fn record_consumed(&self) {
+        self.warm_consumed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one handed-out parked stream whose VLESS open failed.
+    pub(crate) fn record_open_failed(&self) {
+        self.warm_open_failed.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Claims permission to warm one stream: succeeds only when pooling is
@@ -124,17 +258,15 @@ impl RealityPool {
             })
             .ok()?
             + 1;
-        let Ok(mut entries) = self.entries.lock() else {
-            self.in_flight_warms.fetch_sub(1, Ordering::AcqRel);
-            return None;
-        };
+        let mut entries = self.lock_entries();
         let generation = self.generation.load(Ordering::Acquire);
-        let live_idle = prune_expired(&mut entries, generation, self.ttl);
+        let live_idle = prune_expired(&mut entries, generation, self.ttl, &self.warm_expired);
         if live_idle.saturating_add(new_in_flight) > self.max_idle {
             drop(entries);
             self.in_flight_warms.fetch_sub(1, Ordering::AcqRel);
             return None;
         }
+        self.warm_attempted.fetch_add(1, Ordering::Relaxed);
         Some(WarmGuard {
             pool: self,
             generation,
@@ -144,11 +276,13 @@ impl RealityPool {
     /// Drops every idle entry and rejects `finish` calls from guards claimed
     /// before this call. Use on network reset or shutdown.
     pub fn invalidate(&self) {
-        if let Ok(mut entries) = self.entries.lock() {
-            self.generation.fetch_add(1, Ordering::AcqRel);
-            entries.clear();
-        } else {
-            self.generation.fetch_add(1, Ordering::AcqRel);
+        let mut entries = self.lock_entries();
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        let cleared = entries.len() as u64;
+        entries.clear();
+        drop(entries);
+        if cleared > 0 {
+            self.warm_invalidated.fetch_add(cleared, Ordering::Relaxed);
         }
     }
 
@@ -163,21 +297,79 @@ impl RealityPool {
         if in_flight >= self.max_in_flight_warms {
             return false;
         }
-        let Ok(mut entries) = self.entries.lock() else {
-            return false;
-        };
+        let mut entries = self.lock_entries();
         let generation = self.generation.load(Ordering::Acquire);
-        let live_idle = prune_expired(&mut entries, generation, self.ttl);
+        let live_idle = prune_expired(&mut entries, generation, self.ttl, &self.warm_expired);
         live_idle.saturating_add(in_flight) < self.max_idle
     }
 
     /// Returns the number of live (unexpired) parked idle streams.
     pub fn idle_len(&self) -> usize {
-        let Ok(mut entries) = self.entries.lock() else {
-            return 0;
-        };
+        let mut entries = self.lock_entries();
         let generation = self.generation.load(Ordering::Acquire);
-        prune_expired(&mut entries, generation, self.ttl)
+        prune_expired(&mut entries, generation, self.ttl, &self.warm_expired)
+    }
+
+    /// Point-in-time warm-pool efficiency counters; see [`WarmPoolStats`].
+    ///
+    /// The counters are independent atomics, so the snapshot is not atomic:
+    /// it is loaded spawned-first and each spawned-derived counter is
+    /// clamped to `warm_spawned`, so a snapshot never transiently shows
+    /// more consumed/wasted streams than were ever spawned. Consumers must
+    /// still tolerate small tearing between snapshots.
+    pub fn warm_stats(&self) -> WarmPoolStats {
+        let spawned = self.warm_spawned.load(Ordering::Relaxed);
+        let clamp = |value: u64| value.min(spawned);
+        WarmPoolStats {
+            warm_attempted: self.warm_attempted.load(Ordering::Relaxed),
+            warm_spawned: spawned,
+            warm_consumed: clamp(self.warm_consumed.load(Ordering::Relaxed)),
+            warm_expired: clamp(self.warm_expired.load(Ordering::Relaxed)),
+            warm_peer_gone: clamp(self.warm_peer_gone.load(Ordering::Relaxed)),
+            warm_invalidated: clamp(self.warm_invalidated.load(Ordering::Relaxed)),
+            warm_finish_dropped: self.warm_finish_dropped.load(Ordering::Relaxed),
+            warm_open_failed: clamp(self.warm_open_failed.load(Ordering::Relaxed)),
+        }
+    }
+
+    /// Warm claims admitted since pool creation.
+    pub fn warm_attempted(&self) -> u64 {
+        self.warm_attempted.load(Ordering::Relaxed)
+    }
+
+    /// Warmed streams actually parked since pool creation.
+    pub fn warm_spawned(&self) -> u64 {
+        self.warm_spawned.load(Ordering::Relaxed)
+    }
+
+    /// Parked streams whose VLESS open succeeded since pool creation.
+    pub fn warm_consumed(&self) -> u64 {
+        self.warm_consumed.load(Ordering::Relaxed)
+    }
+
+    /// Parked streams dropped for exceeding the pool TTL since creation.
+    pub fn warm_expired(&self) -> u64 {
+        self.warm_expired.load(Ordering::Relaxed)
+    }
+
+    /// Parked streams dropped at `take()` because the peer had closed.
+    pub fn warm_peer_gone(&self) -> u64 {
+        self.warm_peer_gone.load(Ordering::Relaxed)
+    }
+
+    /// Parked streams cleared by `invalidate()` since creation.
+    pub fn warm_invalidated(&self) -> u64 {
+        self.warm_invalidated.load(Ordering::Relaxed)
+    }
+
+    /// Dialed streams `finish` dropped instead of parking since creation.
+    pub fn warm_finish_dropped(&self) -> u64 {
+        self.warm_finish_dropped.load(Ordering::Relaxed)
+    }
+
+    /// Handed-out parked streams whose VLESS open failed since creation.
+    pub fn warm_open_failed(&self) -> u64 {
+        self.warm_open_failed.load(Ordering::Relaxed)
     }
 }
 
@@ -194,18 +386,36 @@ impl WarmGuard<'_> {
     /// and the pool has room; otherwise drops `stream`. Either way the
     /// in-flight slot is released when `self` drops at the end of this call.
     pub fn finish(self, stream: TlsStream) {
-        if let Ok(mut entries) = self.pool.entries.lock() {
-            let current_gen = self.pool.generation.load(Ordering::Acquire);
-            if self.generation == current_gen {
-                let live = prune_expired(&mut entries, current_gen, self.pool.ttl);
-                if live < self.pool.max_idle {
-                    entries.push_back(PooledTls {
-                        stream,
-                        created_at: Instant::now(),
-                        generation: self.generation,
-                    });
-                }
+        let mut entries = self.pool.lock_entries();
+        let current_gen = self.pool.generation.load(Ordering::Acquire);
+        let parked = if self.generation == current_gen {
+            let live = prune_expired(
+                &mut entries,
+                current_gen,
+                self.pool.ttl,
+                &self.pool.warm_expired,
+            );
+            if live < self.pool.max_idle {
+                entries.push_back(PooledTls {
+                    stream,
+                    created_at: Instant::now(),
+                    generation: self.generation,
+                });
+                self.pool.warm_spawned.fetch_add(1, Ordering::Relaxed);
+                true
+            } else {
+                false
             }
+        } else {
+            false
+        };
+        drop(entries);
+        if !parked {
+            // Stale generation or full pool: the dialed stream is dropped
+            // unused. It was attempted but never spawned.
+            self.pool
+                .warm_finish_dropped
+                .fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -241,11 +451,15 @@ pub async fn connect_tcp_vision_pooled(
         .await
         {
             Ok(vless) => {
+                // Only a successful VLESS open counts as consumed; a stream
+                // that dies here is counted as wasted below, not consumed.
+                pool.record_consumed();
                 let rng = SmallRng::seed_from_u64(vision_seed());
                 let stream = VisionStream::new(vless, config.user_id, Vec::new(), rng);
                 return Ok((stream, true));
             }
             Err(err) => {
+                pool.record_open_failed();
                 tracing::debug!(
                     error = %err,
                     "pooled REALITY stream failed VLESS open; falling back to fresh dial"
@@ -268,6 +482,19 @@ mod tests {
         assert_eq!(pool.idle_len(), 0);
         assert!(pool.take().is_none());
         assert!(pool.try_claim_warm().is_none());
+        assert_eq!(pool.warm_stats(), WarmPoolStats::default());
+    }
+
+    #[test]
+    fn default_ttl_is_12s_below_desktop_keepalive_idle() {
+        assert_eq!(DEFAULT_POOL_TTL, Duration::from_secs(12));
+        assert!(
+            DEFAULT_POOL_TTL < super::super::DEFAULT_KEEPALIVE_IDLE,
+            "parked sockets must emit no keepalive probes"
+        );
+        // The TTL stays caller-configurable via `RealityPool::new`.
+        let custom = RealityPool::new(1, Duration::from_secs(5));
+        assert_eq!(custom.ttl, Duration::from_secs(5));
     }
 
     #[test]
@@ -630,6 +857,11 @@ mod server_tests {
                 .await
                 .expect("pooled connect");
             assert!(used, "a warmed stream must be reused");
+            assert_eq!(
+                pool.warm_consumed(),
+                1,
+                "a successful VLESS open on a pooled stream counts as consumed"
+            );
             assert_eq!(pool.idle_len(), 1, "one warmed stream must remain");
 
             let payload: Vec<u8> = (0..32 * 1024).map(|i| (i % 251) as u8).collect();
@@ -698,11 +930,131 @@ mod server_tests {
                 "entries past ttl must be dropped, not reused"
             );
             assert_eq!(pool.idle_len(), 0);
+            assert_eq!(
+                pool.warm_stats(),
+                WarmPoolStats {
+                    warm_attempted: 1,
+                    warm_spawned: 1,
+                    warm_expired: 1,
+                    ..WarmPoolStats::default()
+                },
+                "pruning the expired entry must count exactly one expiry"
+            );
+            assert_eq!(pool.warm_stats().warm_wasted(), 1);
 
             harness.shutdown();
         })
         .await
         .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn warm_counters_track_spawned_consumed_and_take_expired() {
+        timeout(TEST_TIMEOUT, async {
+            let harness = BeamHarness::start().await;
+
+            // Park two streams under the default TTL, then hand both out.
+            // Raw `take()` handout alone must NOT count as consumed: only a
+            // successful VLESS open does (see the pooled-connect tests).
+            let pool = RealityPool::new(2, DEFAULT_POOL_TTL);
+            for _ in 0..2 {
+                let tls = harness.warm().await;
+                pool.try_claim_warm().expect("claim").finish(tls);
+            }
+            assert_eq!(
+                pool.warm_stats(),
+                WarmPoolStats {
+                    warm_attempted: 2,
+                    warm_spawned: 2,
+                    ..WarmPoolStats::default()
+                }
+            );
+            assert!(pool.take().is_some());
+            assert!(pool.take().is_some());
+            assert_eq!(pool.warm_consumed(), 0, "handout is not consumption");
+            assert_eq!(pool.warm_spawned(), 2);
+            assert_eq!(pool.warm_expired(), 0);
+
+            // An entry that expires before `take` (no intervening prune) is
+            // dropped by `take` itself and counted once as expired.
+            let short = RealityPool::new(1, Duration::from_millis(50));
+            let tls = harness.warm().await;
+            short.try_claim_warm().expect("claim").finish(tls);
+            assert_eq!(short.warm_spawned(), 1);
+            sleep(Duration::from_millis(80)).await;
+            assert!(
+                short.take().is_none(),
+                "an expired entry must not be reused"
+            );
+            assert_eq!(
+                short.warm_stats(),
+                WarmPoolStats {
+                    warm_attempted: 1,
+                    warm_spawned: 1,
+                    warm_expired: 1,
+                    ..WarmPoolStats::default()
+                }
+            );
+            // A second `take` on the drained pool must not double-count.
+            assert!(short.take().is_none());
+            assert_eq!(short.warm_expired(), 1);
+
+            harness.shutdown();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn invalidate_and_stale_finish_count_as_wasted() {
+        timeout(TEST_TIMEOUT, async {
+            let harness = BeamHarness::start().await;
+            let pool = RealityPool::new(2, DEFAULT_POOL_TTL);
+
+            let tls = harness.warm().await;
+            pool.try_claim_warm().expect("claim").finish(tls);
+            assert_eq!(pool.warm_spawned(), 1);
+            let stale = pool.try_claim_warm().expect("pre-invalidate claim");
+
+            pool.invalidate();
+            assert_eq!(
+                pool.warm_invalidated(),
+                1,
+                "the parked stream cleared by invalidate must count as wasted"
+            );
+            assert_eq!(pool.warm_stats().warm_wasted(), 1);
+
+            // A guard claimed before the invalidation finishes into a stale
+            // generation: dropped, counted as finish-dropped, never spawned.
+            let late = harness.warm().await;
+            stale.finish(late);
+            assert_eq!(pool.warm_finish_dropped(), 1);
+            assert_eq!(
+                pool.warm_spawned(),
+                1,
+                "a stale finish must not count as spawned"
+            );
+
+            harness.shutdown();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[test]
+    fn poisoned_entries_mutex_is_recovered() {
+        let pool = RealityPool::new(1, DEFAULT_POOL_TTL);
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = pool.entries.lock().expect("lock before panic");
+            panic!("poison the pool mutex");
+        }));
+        assert!(poisoned.is_err());
+        // Recovery via into_inner: the pool keeps working instead of
+        // silently disabling itself forever.
+        assert_eq!(pool.idle_len(), 0);
+        assert!(pool.can_warm(), "a poisoned pool must recover, not disable");
+        assert!(pool.try_claim_warm().is_some());
+        pool.invalidate();
     }
 
     #[tokio::test]
@@ -763,6 +1115,11 @@ mod server_tests {
                 .expect("pooled connect");
             assert!(used, "the warmed TlsStream must be reused");
             assert_eq!(pool.idle_len(), 0, "reuse must drain the pool");
+            assert_eq!(
+                pool.warm_consumed(),
+                1,
+                "successful pooled reuse counts exactly one consumption"
+            );
 
             let payload: Vec<u8> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
             stream.write_all(&payload).await.expect("write");
@@ -835,6 +1192,16 @@ mod server_tests {
                 .take()
                 .expect("take must return the healthy second entry");
             assert_eq!(pool.idle_len(), 0, "dead entry dropped, healthy taken");
+            assert_eq!(
+                pool.warm_peer_gone(),
+                1,
+                "the RST-dead entry must count as peer-gone waste, not vanish"
+            );
+            assert_eq!(
+                pool.warm_consumed(),
+                0,
+                "raw handout must not count as consumed"
+            );
             let vless = open_vless_on_tls_at(
                 taken,
                 &client_config,
@@ -972,6 +1339,12 @@ mod server_tests {
                 "a peer-FIN stream must be rejected directly by take()"
             );
             assert_eq!(pool.idle_len(), 0);
+            assert_eq!(
+                pool.warm_peer_gone(),
+                1,
+                "the FIN-closed entry must count as peer-gone waste"
+            );
+            assert_eq!(pool.warm_stats().warm_wasted(), 1);
 
             // Fallback phase: a fresh FIN-doomed entry alone in the pool.
             let dial = tokio::spawn({

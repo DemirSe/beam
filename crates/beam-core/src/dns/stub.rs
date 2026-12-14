@@ -19,7 +19,8 @@ use std::time::{Instant as StdInstant, SystemTime};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::time::{Instant, timeout_at};
+use tokio::task::JoinSet;
+use tokio::time::{Instant, sleep_until, timeout_at};
 
 /// Minimum cached TTL clamp for positive DNS answers.
 pub(crate) const MIN_RECORD_TTL: Duration = Duration::from_secs(5);
@@ -52,11 +53,9 @@ const MAX_NAME_LEN: usize = 255;
 const MAX_LABEL_LEN: usize = 63;
 const MAX_NAME_JUMPS: usize = 16;
 const MAX_PARSED_RECORDS: usize = 64;
-#[cfg(any(unix, test))]
 const MAX_NAMESERVERS: usize = 4;
 #[cfg(any(unix, test))]
 const MAX_SEARCH_DOMAINS: usize = 6;
-#[cfg(any(unix, test))]
 const MAX_ATTEMPTS: usize = 3;
 #[cfg(unix)]
 const MAX_ETC_HOSTS_BYTES: usize = 256 * 1024;
@@ -65,6 +64,20 @@ const MAX_RESOLV_CONF_BYTES: usize = 64 * 1024;
 #[cfg(unix)]
 const CONFIG_RELOAD_INTERVAL: Duration = Duration::from_secs(5);
 const DEFAULT_PER_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Grace for the slower address family after the first family returns a
+/// non-empty answer: long enough for a healthy resolver (both families
+/// answer within one RTT) to merge both families for Happy Eyeballs, short
+/// enough that a blackholed second family cannot stall the lookup to the
+/// per-attempt timeout.
+const FAMILY_RACE_GRACE: Duration = Duration::from_millis(75);
+
+/// Grace for the other nameserver lanes after a negative answer (NXDOMAIN
+/// or empty NODATA) arrives: only a non-empty answer may win immediately,
+/// so a fast stale negative from one server cannot abort a slower valid
+/// answer from another. The grace bounds the wait when the remaining
+/// lanes are blackholed; on expiry the recorded negative is returned.
+const NEGATIVE_ANSWER_GRACE: Duration = Duration::from_millis(75);
 
 /// Outcome of a resolved domain lookup, including the clamped positive TTL.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -709,26 +722,49 @@ async fn query_single_ns(
     }
 }
 
+/// Outcome of one family query: `(ips, min_ttl_secs, is_nxdomain)`.
+type FamilyQueryResult = io::Result<(Vec<IpAddr>, Option<u32>, bool)>;
+
+/// Queries one qtype across the configured nameservers.
+///
+/// Within each attempt all nameservers (bounded to [`MAX_NAMESERVERS`]) are
+/// raced in parallel against a shared attempt deadline: the first validated
+/// non-empty answer wins and the losing sockets are aborted. A negative
+/// answer (NXDOMAIN or empty NODATA) never wins immediately; it is recorded
+/// as the fallback and returned only when every lane finished or the
+/// [`NEGATIVE_ANSWER_GRACE`] expired, so a fast stale negative cannot abort
+/// a slower valid answer. Lane failures (transport errors, malformed or
+/// forged packets rejected by [`parse_response`], `SERVFAIL`-class rcodes,
+/// still-truncated TCP answers) never win the race; they only take effect
+/// when every lane of the attempt failed and no negative was recorded.
 async fn query_qtype(
     config: &ResolvConfig,
     domain: &str,
     qtype: u16,
     deadline: Instant,
-) -> io::Result<(Vec<IpAddr>, Option<u32>, bool)> {
+) -> FamilyQueryResult {
     let mut last_err: Option<io::Error> = None;
-    let attempts = config.attempts.max(1);
+    let attempts = config.attempts.clamp(1, MAX_ATTEMPTS);
+    let nameservers = &config.nameservers[..config.nameservers.len().min(MAX_NAMESERVERS)];
 
     for _ in 0..attempts {
-        for &ns in &config.nameservers {
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "DNS lookup deadline elapsed",
-                ));
-            }
-            let attempt_deadline = (now + config.timeout).min(deadline);
-            match query_single_ns(ns, domain, qtype, attempt_deadline).await {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "DNS lookup deadline elapsed",
+            ));
+        }
+        // One attempt deadline shared by all raced nameservers: a resolver
+        // answering slightly beyond `timeout` on every attempt now fails
+        // the lookup instead of succeeding in a later server's own window
+        // (the previous sequential semantics). This matches the
+        // `resolv.conf` per-attempt reading and bounds total work.
+        let attempt_deadline = (now + config.timeout).min(deadline);
+
+        // Single-nameserver fast path: nothing to race, avoid spawning a task.
+        if nameservers.len() == 1 {
+            match query_single_ns(nameservers[0], domain, qtype, attempt_deadline).await {
                 Ok(ParsedResponse::Answers { ips, min_ttl }) => {
                     return Ok((ips, min_ttl, false));
                 }
@@ -748,15 +784,96 @@ async fn query_qtype(
                     last_err = Some(error);
                 }
             }
+            continue;
         }
+
+        let mut in_flight: JoinSet<io::Result<ParsedResponse>> = JoinSet::new();
+        for &ns in nameservers {
+            let domain = domain.to_owned();
+            in_flight
+                .spawn(async move { query_single_ns(ns, &domain, qtype, attempt_deadline).await });
+        }
+        // First negative outcome of this attempt (empty answers or
+        // NXDOMAIN), kept as fallback while the other lanes may still
+        // produce a non-empty answer. `negative_until` bounds that wait.
+        let mut negative: Option<(Vec<IpAddr>, Option<u32>, bool)> = None;
+        let mut negative_until: Option<Instant> = None;
+        while !in_flight.is_empty() {
+            tokio::select! {
+                biased;
+                joined = in_flight.join_next() => {
+                    let Some(joined) = joined else { break };
+                    match joined {
+                        Ok(Ok(ParsedResponse::Answers { ips, min_ttl })) if !ips.is_empty() => {
+                            in_flight.abort_all();
+                            return Ok((ips, min_ttl, false));
+                        }
+                        Ok(Ok(ParsedResponse::Answers { ips, min_ttl })) => {
+                            if negative.is_none() {
+                                negative = Some((ips, min_ttl, false));
+                                negative_until = Some(
+                                    (Instant::now() + NEGATIVE_ANSWER_GRACE).min(attempt_deadline),
+                                );
+                            }
+                        }
+                        Ok(Ok(ParsedResponse::NxDomain)) => {
+                            if negative.is_none() {
+                                negative = Some((Vec::new(), None, true));
+                                negative_until = Some(
+                                    (Instant::now() + NEGATIVE_ANSWER_GRACE).min(attempt_deadline),
+                                );
+                            }
+                        }
+                        Ok(Ok(ParsedResponse::Truncated)) => {
+                            last_err = Some(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "DNS TCP response remained truncated",
+                            ));
+                        }
+                        Ok(Ok(ParsedResponse::ServerError(rcode))) => {
+                            last_err =
+                                Some(io::Error::other(format!("DNS server error rcode={rcode}")));
+                        }
+                        Ok(Err(error)) => {
+                            last_err = Some(error);
+                        }
+                        Err(error) => {
+                            last_err = Some(io::Error::other(error.to_string()));
+                        }
+                    }
+                }
+                () = sleep_until(negative_until.unwrap_or(attempt_deadline)),
+                    if negative_until.is_some() => {
+                    in_flight.abort_all();
+                    // `negative` is set whenever `negative_until` is.
+                    return Ok(negative.unwrap_or_default());
+                }
+            }
+        }
+        if let Some(negative) = negative {
+            return Ok(negative);
+        }
+        // Every lane of this attempt failed; retry all nameservers.
     }
 
     Err(last_err.unwrap_or_else(|| io::Error::other("no DNS nameservers configured")))
 }
 
+/// Whether a finished family query produced at least one address.
+fn family_result_has_ips(res: &FamilyQueryResult) -> bool {
+    matches!(res, Ok((ips, _, _)) if !ips.is_empty())
+}
+
 /// Resolves `host` against an explicit [`ResolvConfig`] using native async
-/// UDP/TCP queries (`A` + `AAAA` in parallel), returning combined IPs and the
+/// UDP/TCP queries (`A` + `AAAA` raced), returning combined IPs and the
 /// clamped minimum record TTL.
+///
+/// The first family to return a non-empty answer starts a bounded
+/// [`FAMILY_RACE_GRACE`] window for the other family to merge its addresses;
+/// a slower family is then dropped instead of stalling the lookup to its
+/// own timeout. Empty, NXDOMAIN, and error results never start the grace
+/// window: the other family still decides the outcome, and an empty
+/// candidate falls through to the next search suffix exactly as before.
 pub(crate) async fn resolve_with_config(
     config: &ResolvConfig,
     host: &str,
@@ -798,18 +915,59 @@ pub(crate) async fn resolve_with_config(
                 "DNS lookup deadline elapsed",
             ));
         }
-        let (a_res, aaaa_res) = tokio::join!(
-            query_qtype(config, &candidate, QTYPE_A, deadline),
-            query_qtype(config, &candidate, QTYPE_AAAA, deadline),
-        );
+        // Race the families. `None` below means the grace window expired
+        // while that family was still pending; its future (and sockets) are
+        // dropped, which can only happen when the other family already
+        // produced addresses.
+        let mut a_fut = Box::pin(query_qtype(config, &candidate, QTYPE_A, deadline));
+        let mut aaaa_fut = Box::pin(query_qtype(config, &candidate, QTYPE_AAAA, deadline));
+        let mut a_res: Option<FamilyQueryResult> = None;
+        let mut aaaa_res: Option<FamilyQueryResult> = None;
+        let mut grace_until: Option<Instant> = None;
+        while a_res.is_none() || aaaa_res.is_none() {
+            if let Some(grace) = grace_until
+                && Instant::now() >= grace
+            {
+                break;
+            }
+            tokio::select! {
+                biased;
+                res = &mut a_fut, if a_res.is_none() => {
+                    let has_ips = family_result_has_ips(&res);
+                    a_res = Some(res);
+                    if has_ips && aaaa_res.is_none() && grace_until.is_none() {
+                        grace_until = Some((Instant::now() + FAMILY_RACE_GRACE).min(deadline));
+                    }
+                }
+                res = &mut aaaa_fut, if aaaa_res.is_none() => {
+                    let has_ips = family_result_has_ips(&res);
+                    aaaa_res = Some(res);
+                    if has_ips && a_res.is_none() && grace_until.is_none() {
+                        grace_until = Some((Instant::now() + FAMILY_RACE_GRACE).min(deadline));
+                    }
+                }
+                () = sleep_until(grace_until.unwrap_or(deadline)), if grace_until.is_some() => {
+                    break;
+                }
+            }
+        }
+        drop(a_fut);
+        drop(aaaa_fut);
 
         let mut ips = Vec::new();
         let mut min_ttl: Option<u32> = None;
         let mut any_ok = false;
         let mut both_nxdomain = true;
+        // A family still pending at grace expiry is dropped (`None` below).
+        // The surviving single-family answer must not be cached for its
+        // full record TTL, or a consistently slower family disappears for
+        // minutes; clamp such results to [`DEFAULT_RECORD_TTL`] so the
+        // next refresh re-merges. (The merge also always concatenates A
+        // before AAAA, so stub-resolved names prefer IPv4 downstream.)
+        let dropped_pending = a_res.is_none() || aaaa_res.is_none();
 
         match a_res {
-            Ok((a_ips, a_ttl, nx)) => {
+            Some(Ok((a_ips, a_ttl, nx))) => {
                 any_ok = true;
                 both_nxdomain &= nx;
                 ips.extend(a_ips);
@@ -817,13 +975,16 @@ pub(crate) async fn resolve_with_config(
                     min_ttl = Some(min_ttl.map_or(ttl, |c| c.min(ttl)));
                 }
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 both_nxdomain = false;
                 last_err = Some(e);
             }
+            None => {
+                both_nxdomain = false;
+            }
         }
         match aaaa_res {
-            Ok((aaaa_ips, aaaa_ttl, nx)) => {
+            Some(Ok((aaaa_ips, aaaa_ttl, nx))) => {
                 any_ok = true;
                 both_nxdomain &= nx;
                 ips.extend(aaaa_ips);
@@ -831,11 +992,14 @@ pub(crate) async fn resolve_with_config(
                     min_ttl = Some(min_ttl.map_or(ttl, |c| c.min(ttl)));
                 }
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 both_nxdomain = false;
                 if last_err.is_none() {
                     last_err = Some(e);
                 }
+            }
+            None => {
+                both_nxdomain = false;
             }
         }
 
@@ -845,6 +1009,11 @@ pub(crate) async fn resolve_with_config(
                     Duration::from_secs(u64::from(secs)).clamp(MIN_RECORD_TTL, MAX_RECORD_TTL)
                 })
                 .unwrap_or(DEFAULT_RECORD_TTL);
+            let ttl = if dropped_pending {
+                ttl.min(DEFAULT_RECORD_TTL)
+            } else {
+                ttl
+            };
             return Ok(ResolvedIps { ips, ttl });
         }
         if any_ok && both_nxdomain {
@@ -1159,5 +1328,490 @@ mod tests {
         // neither reparses the file nor clones the configuration.
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(*first, *second);
+    }
+
+    // --- Loopback fake-nameserver fixtures for the race tests. ---
+
+    type FakePlan = (Duration, Vec<u8>);
+
+    fn fake_query_qtype(query: &[u8]) -> Option<u16> {
+        let mut offset = DNS_HEADER_LEN;
+        loop {
+            let len = usize::from(*query.get(offset)?);
+            offset += 1;
+            if len == 0 {
+                break;
+            }
+            offset += len;
+        }
+        Some(u16::from_be_bytes([
+            *query.get(offset)?,
+            *query.get(offset + 1)?,
+        ]))
+    }
+
+    fn fake_answer_rr(qtype: u16, rdata: &[u8]) -> Vec<u8> {
+        let mut rr = vec![0xc0, 0x0c];
+        rr.extend_from_slice(&qtype.to_be_bytes());
+        rr.extend_from_slice(&QCLASS_IN.to_be_bytes());
+        rr.extend_from_slice(&300u32.to_be_bytes());
+        rr.extend_from_slice(
+            &u16::try_from(rdata.len())
+                .expect("fixture rdata fits")
+                .to_be_bytes(),
+        );
+        rr.extend_from_slice(rdata);
+        rr
+    }
+
+    fn fake_response(query: &[u8], flags: u16, answers: &[u8], ancount: u16) -> Vec<u8> {
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&query[0..2]);
+        pkt.extend_from_slice(&flags.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&ancount.to_be_bytes());
+        pkt.extend_from_slice(&0u16.to_be_bytes());
+        pkt.extend_from_slice(&0u16.to_be_bytes());
+        pkt.extend_from_slice(&query[DNS_HEADER_LEN..]);
+        pkt.extend_from_slice(answers);
+        pkt
+    }
+
+    fn fake_answer_for(
+        query: &[u8],
+        delay: Duration,
+        v4: [u8; 4],
+        v6: [u8; 16],
+    ) -> Option<FakePlan> {
+        let qtype = fake_query_qtype(query)?;
+        let rdata: &[u8] = match qtype {
+            QTYPE_A => &v4,
+            QTYPE_AAAA => &v6,
+            _ => return None,
+        };
+        let answers = fake_answer_rr(qtype, rdata);
+        Some((delay, fake_response(query, 0x8180, &answers, 1)))
+    }
+
+    async fn spawn_fake_nameserver<F>(plan: F) -> (SocketAddr, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(&[u8]) -> Option<FakePlan> + Send + 'static,
+    {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind fake nameserver");
+        let addr = socket.local_addr().expect("fake nameserver addr");
+        let handle = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                let Ok((n, peer)) = socket.recv_from(&mut buf).await else {
+                    break;
+                };
+                if let Some((delay, resp)) = plan(&buf[..n]) {
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let _ = socket.send_to(&resp, peer).await;
+                }
+            }
+        });
+        (addr, handle)
+    }
+
+    fn race_test_config(nameservers: Vec<SocketAddr>) -> ResolvConfig {
+        ResolvConfig {
+            nameservers,
+            search: Vec::new(),
+            ndots: 1,
+            timeout: Duration::from_secs(2),
+            attempts: 1,
+        }
+    }
+
+    const TEST_V4: [u8; 4] = [192, 0, 2, 1];
+    const TEST_V6: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+
+    fn test_v4_ip() -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))
+    }
+
+    fn test_v6_ip() -> IpAddr {
+        IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1))
+    }
+
+    #[tokio::test]
+    async fn blackholed_first_nameserver_does_not_stall_the_race() {
+        let (blackhole, blackhole_task) = spawn_fake_nameserver(|_| None).await;
+        let (good, good_task) = spawn_fake_nameserver(|q| {
+            fake_answer_for(q, Duration::from_millis(5), TEST_V4, TEST_V6)
+        })
+        .await;
+        let config = race_test_config(vec![blackhole, good]);
+        let start = Instant::now();
+        let resolved = resolve_with_config(
+            &config,
+            "host.example.test",
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("second nameserver answers");
+        let elapsed = start.elapsed();
+        blackhole_task.abort();
+        good_task.abort();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "blackholed NS1 must not stall the race to the 2 s attempt timeout, took {elapsed:?}"
+        );
+        assert!(resolved.ips.contains(&test_v4_ip()));
+        assert!(resolved.ips.contains(&test_v6_ip()));
+    }
+
+    #[tokio::test]
+    async fn fast_a_answers_within_grace_when_aaaa_is_blackholed() {
+        let (only, task) = spawn_fake_nameserver(|q| match fake_query_qtype(q) {
+            Some(QTYPE_A) => fake_answer_for(q, Duration::from_millis(5), TEST_V4, TEST_V6),
+            _ => None, // AAAA blackholed
+        })
+        .await;
+        let config = race_test_config(vec![only]);
+        let start = Instant::now();
+        let resolved = resolve_with_config(
+            &config,
+            "host.example.test",
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("A answer resolves the lookup");
+        let elapsed = start.elapsed();
+        task.abort();
+        assert_eq!(resolved.ips, vec![test_v4_ip()]);
+        assert!(
+            elapsed >= Duration::from_millis(60),
+            "the grace window must be waited out, took only {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "blackholed AAAA must not stall past the grace window, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn both_fast_families_are_merged_within_the_grace_window() {
+        let (only, task) = spawn_fake_nameserver(|q| match fake_query_qtype(q) {
+            Some(QTYPE_A) => fake_answer_for(q, Duration::from_millis(5), TEST_V4, TEST_V6),
+            Some(QTYPE_AAAA) => fake_answer_for(q, Duration::from_millis(30), TEST_V4, TEST_V6),
+            _ => None,
+        })
+        .await;
+        let config = race_test_config(vec![only]);
+        let start = Instant::now();
+        let resolved = resolve_with_config(
+            &config,
+            "host.example.test",
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("both families answer");
+        let elapsed = start.elapsed();
+        task.abort();
+        assert_eq!(resolved.ips, vec![test_v4_ip(), test_v6_ip()]);
+        assert!(elapsed < Duration::from_millis(500), "took {elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn nxdomain_on_a_falls_back_to_valid_aaaa() {
+        let (only, task) = spawn_fake_nameserver(|q| match fake_query_qtype(q) {
+            Some(QTYPE_A) => Some((Duration::from_millis(5), fake_response(q, 0x8183, &[], 0))),
+            Some(QTYPE_AAAA) => fake_answer_for(q, Duration::from_millis(5), TEST_V4, TEST_V6),
+            _ => None,
+        })
+        .await;
+        let config = race_test_config(vec![only]);
+        let resolved = resolve_with_config(
+            &config,
+            "host.example.test",
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("AAAA answer survives an A NXDOMAIN");
+        task.abort();
+        assert_eq!(resolved.ips, vec![test_v6_ip()]);
+    }
+
+    #[tokio::test]
+    async fn nxdomain_on_both_families_is_not_found() {
+        let (only, task) = spawn_fake_nameserver(|q| {
+            fake_query_qtype(q)?;
+            Some((Duration::from_millis(5), fake_response(q, 0x8183, &[], 0)))
+        })
+        .await;
+        let config = race_test_config(vec![only]);
+        let error = resolve_with_config(
+            &config,
+            "host.example.test",
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect_err("double NXDOMAIN must fail");
+        task.abort();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[tokio::test]
+    async fn forged_txid_from_racing_nameserver_is_rejected() {
+        let (forged, forged_task) = spawn_fake_nameserver(|q| {
+            let mut plan = fake_answer_for(
+                q,
+                Duration::ZERO,
+                [192, 0, 2, 99],
+                [0x20, 0x01, 0x0d, 0xb4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 99],
+            )?;
+            plan.1[0] ^= 0xff;
+            plan.1[1] ^= 0xff;
+            Some(plan)
+        })
+        .await;
+        let (good, good_task) = spawn_fake_nameserver(|q| {
+            fake_answer_for(q, Duration::from_millis(20), TEST_V4, TEST_V6)
+        })
+        .await;
+        let config = race_test_config(vec![forged, good]);
+        let start = Instant::now();
+        let resolved = resolve_with_config(
+            &config,
+            "host.example.test",
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("the valid nameserver wins over the forged answer");
+        let elapsed = start.elapsed();
+        forged_task.abort();
+        good_task.abort();
+        assert_eq!(resolved.ips, vec![test_v4_ip(), test_v6_ip()]);
+        assert!(elapsed < Duration::from_secs(1), "took {elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn fast_server_error_does_not_beat_a_valid_answer() {
+        let (failing, failing_task) = spawn_fake_nameserver(|q| {
+            fake_query_qtype(q)?;
+            // SERVFAIL (rcode 2), answered immediately.
+            Some((Duration::ZERO, fake_response(q, 0x8182, &[], 0)))
+        })
+        .await;
+        let (good, good_task) = spawn_fake_nameserver(|q| {
+            fake_answer_for(q, Duration::from_millis(20), TEST_V4, TEST_V6)
+        })
+        .await;
+        let config = race_test_config(vec![failing, good]);
+        let resolved = resolve_with_config(
+            &config,
+            "host.example.test",
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("the valid nameserver wins over a fast SERVFAIL");
+        failing_task.abort();
+        good_task.abort();
+        assert_eq!(resolved.ips, vec![test_v4_ip(), test_v6_ip()]);
+    }
+
+    fn fake_qname(query: &[u8]) -> String {
+        let mut offset = DNS_HEADER_LEN;
+        let mut name = String::new();
+        loop {
+            let len = usize::from(query.get(offset).copied().unwrap_or(0));
+            offset += 1;
+            if len == 0 {
+                break;
+            }
+            if !name.is_empty() {
+                name.push('.');
+            }
+            let end = (offset + len).min(query.len());
+            name.push_str(&String::from_utf8_lossy(&query[offset..end]));
+            offset += len;
+        }
+        name.to_ascii_lowercase()
+    }
+
+    #[tokio::test]
+    async fn fast_nxdomain_does_not_beat_a_slower_valid_answer() {
+        let (nx, nx_task) = spawn_fake_nameserver(|q| {
+            fake_query_qtype(q)?;
+            Some((Duration::from_millis(5), fake_response(q, 0x8183, &[], 0)))
+        })
+        .await;
+        // The fake server answers sequentially, so delay A by 50 ms and
+        // AAAA by 5 ms: both valid replies land inside the negative grace.
+        let (good, good_task) = spawn_fake_nameserver(|q| {
+            let delay = if fake_query_qtype(q) == Some(QTYPE_A) {
+                Duration::from_millis(50)
+            } else {
+                Duration::from_millis(5)
+            };
+            fake_answer_for(q, delay, TEST_V4, TEST_V6)
+        })
+        .await;
+        let config = race_test_config(vec![nx, good]);
+        let resolved = resolve_with_config(
+            &config,
+            "host.example.test",
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("slower valid answer must beat a fast NXDOMAIN");
+        nx_task.abort();
+        good_task.abort();
+        assert_eq!(resolved.ips, vec![test_v4_ip(), test_v6_ip()]);
+    }
+
+    #[tokio::test]
+    async fn fast_empty_nodata_does_not_beat_a_slower_valid_answer() {
+        let (empty, empty_task) = spawn_fake_nameserver(|q| {
+            fake_query_qtype(q)?;
+            Some((Duration::from_millis(5), fake_response(q, 0x8180, &[], 0)))
+        })
+        .await;
+        let (good, good_task) = spawn_fake_nameserver(|q| {
+            let delay = if fake_query_qtype(q) == Some(QTYPE_A) {
+                Duration::from_millis(50)
+            } else {
+                Duration::from_millis(5)
+            };
+            fake_answer_for(q, delay, TEST_V4, TEST_V6)
+        })
+        .await;
+        let config = race_test_config(vec![empty, good]);
+        let resolved = resolve_with_config(
+            &config,
+            "host.example.test",
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("slower valid answer must beat a fast empty NOERROR");
+        empty_task.abort();
+        good_task.abort();
+        assert_eq!(resolved.ips, vec![test_v4_ip(), test_v6_ip()]);
+    }
+
+    #[tokio::test]
+    async fn fast_nxdomain_vs_blackholed_lane_returns_within_grace() {
+        let (nx, nx_task) = spawn_fake_nameserver(|q| {
+            fake_query_qtype(q)?;
+            Some((Duration::from_millis(5), fake_response(q, 0x8183, &[], 0)))
+        })
+        .await;
+        let (blackhole, blackhole_task) = spawn_fake_nameserver(|_| None).await;
+        let config = race_test_config(vec![nx, blackhole]);
+        let start = Instant::now();
+        let error = resolve_with_config(
+            &config,
+            "host.example.test",
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect_err("all lanes negative or blackholed must fail");
+        let elapsed = start.elapsed();
+        nx_task.abort();
+        blackhole_task.abort();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "negative grace must bound the wait, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn all_nxdomain_falls_through_to_next_search_candidate() {
+        let (only, task) = spawn_fake_nameserver(|q| {
+            let qtype = fake_query_qtype(q)?;
+            let _ = qtype;
+            if fake_qname(q).starts_with("host.a.test") {
+                Some((Duration::from_millis(2), fake_response(q, 0x8183, &[], 0)))
+            } else {
+                fake_answer_for(q, Duration::from_millis(5), TEST_V4, TEST_V6)
+            }
+        })
+        .await;
+        let mut config = race_test_config(vec![only]);
+        config.search = vec!["a.test".into(), "b.test".into()];
+        let resolved =
+            resolve_with_config(&config, "host", Instant::now() + Duration::from_secs(5))
+                .await
+                .expect("second search candidate must resolve");
+        task.abort();
+        assert_eq!(resolved.ips, vec![test_v4_ip(), test_v6_ip()]);
+    }
+
+    #[tokio::test]
+    async fn empty_a_does_not_start_grace_and_slow_aaaa_wins() {
+        let (only, task) = spawn_fake_nameserver(|q| match fake_query_qtype(q) {
+            Some(QTYPE_A) => Some((Duration::from_millis(5), fake_response(q, 0x8180, &[], 0))),
+            Some(QTYPE_AAAA) => fake_answer_for(q, Duration::from_millis(150), TEST_V4, TEST_V6),
+            _ => None,
+        })
+        .await;
+        let config = race_test_config(vec![only]);
+        let start = Instant::now();
+        let resolved = resolve_with_config(
+            &config,
+            "host.example.test",
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("slow valid AAAA must win over empty A");
+        let elapsed = start.elapsed();
+        task.abort();
+        assert_eq!(resolved.ips, vec![test_v6_ip()]);
+        assert!(
+            elapsed >= Duration::from_millis(140),
+            "empty A must not start the grace window, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn slow_aaaa_past_grace_is_dropped_and_ttl_clamped() {
+        let (only, task) = spawn_fake_nameserver(|q| match fake_query_qtype(q) {
+            Some(QTYPE_A) => fake_answer_for(q, Duration::from_millis(5), TEST_V4, TEST_V6),
+            Some(QTYPE_AAAA) => fake_answer_for(q, Duration::from_millis(150), TEST_V4, TEST_V6),
+            _ => None,
+        })
+        .await;
+        let config = race_test_config(vec![only]);
+        let resolved = resolve_with_config(
+            &config,
+            "host.example.test",
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("fast A resolves the lookup");
+        task.abort();
+        assert_eq!(resolved.ips, vec![test_v4_ip()], "AAAA past grace drops");
+        assert!(
+            resolved.ttl <= DEFAULT_RECORD_TTL,
+            "dropped-family result must not cache for the full TTL: {:?}",
+            resolved.ttl
+        );
+    }
+
+    #[tokio::test]
+    async fn nxdomain_aaaa_inside_grace_does_not_poison_valid_a() {
+        let (only, task) = spawn_fake_nameserver(|q| match fake_query_qtype(q) {
+            Some(QTYPE_A) => fake_answer_for(q, Duration::from_millis(5), TEST_V4, TEST_V6),
+            Some(QTYPE_AAAA) => Some((Duration::from_millis(30), fake_response(q, 0x8183, &[], 0))),
+            _ => None,
+        })
+        .await;
+        let config = race_test_config(vec![only]);
+        let resolved = resolve_with_config(
+            &config,
+            "host.example.test",
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("valid A survives an in-grace AAAA NXDOMAIN");
+        task.abort();
+        assert_eq!(resolved.ips, vec![test_v4_ip()]);
     }
 }

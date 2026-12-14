@@ -20,7 +20,7 @@
 //! ActivePhysicalInterface::make_socket_protector(&self, family_v6: bool) -> SocketProtector
 //!
 //! WindowsRouteGuard::setup(tun_luid, tun_cidr, mtu, auto_route, strict_kill_switch,
-//!                          server_ip, initial_local_dns, tun_dns_peer, bypass_cidrs,
+//!                          server_ips, initial_local_dns, tun_dns_peer, bypass_cidrs,
 //!                          active_if, state_path) -> io::Result<Self>
 //! WindowsRouteGuard::install_dynamic_bypass_ip(&mut self, ip: IpAddr)
 //! WindowsRouteGuard::update_bypass_gateway(&mut self, gw: &PhysicalGateways,
@@ -551,7 +551,7 @@ async fn supervise(
                 auto_retry_attempt = 0;
                 // Validate first: a broken edit must not tear down a tunnel that
                 // still works.
-                match load_config(&shared.config_path) {
+                match load_config_async(&shared.config_path).await {
                     Err(message) => {
                         warn!(%message, "RESTART rejected; keeping the current tunnel");
                         shared.status.update(|status| {
@@ -592,7 +592,7 @@ async fn start_tunnel(
     shared: &Shared,
     power_resume_rx: watch::Receiver<u64>,
 ) -> Result<Running, String> {
-    let mut config = load_config(&shared.config_path)?;
+    let mut config = load_config_async(&shared.config_path).await?;
     let server_addr = config.engine.client.server_addr;
     let tun_net = config.tun_net;
     let auto_route = config.auto_route;
@@ -601,7 +601,7 @@ async fn start_tunnel(
     let strict_kill_switch = config.strict_kill_switch;
     let tun_dns_peer = config.tun_dns_peer;
     let initial_local_dns = config.initial_local_dns;
-    let server_ip = config.server_ip;
+    let server_ips = config.server_ips.clone();
     let tun_cidr = config.tun_cidr.clone();
     let bypass_cidrs = config.bypass_cidrs.clone();
     let routes_path = shared.routes_path.clone();
@@ -636,7 +636,7 @@ async fn start_tunnel(
                 mtu,
                 auto_route,
                 strict_kill_switch,
-                server_ip,
+                server_ips,
                 initial_local_dns,
                 tun_dns_peer,
                 &bypass_cidrs,
@@ -655,8 +655,11 @@ async fn start_tunnel(
     // `tun.auto_route = false` the host keeps its own default route, so nothing
     // needs protecting and a loopback or gateway-less setup still works.
     if auto_route {
-        config.engine.client.socket_protector =
-            Some(active_if.make_socket_protector(server_ip.is_ipv6()));
+        // Per-family protectors: Happy Eyeballs may race a candidate of
+        // either family, and each family's bind option only accepts its
+        // own sockets (`connect_candidate` selects by candidate family).
+        config.engine.client.socket_protector = Some(active_if.make_socket_protector(false));
+        config.engine.client.socket_protector_v6 = Some(active_if.make_socket_protector(true));
     }
     if let Some(dns) = config.engine.dns.as_mut() {
         let routes_callback = Arc::clone(&routes);
@@ -698,7 +701,7 @@ async fn start_tunnel(
         ifname.clone(),
         tun_luid,
         tun_net,
-        server_addr,
+        config.engine.client.resolved_server_addrs(),
         auto_route,
         fixed_local_dns,
         Arc::clone(&routes),
@@ -874,7 +877,7 @@ fn import_link(shared: &Shared, link: &str) -> String {
     };
     // The imported text is already validated; re-parsing reads the address the
     // reply reports and keeps the two checks in one place.
-    let server = match ClientFileConfig::parse_and_validate(&text) {
+    let server = match ClientFileConfig::parse_and_validate_bounded(&text) {
         Ok(config) => config.engine.client.server_addr,
         Err(_) => return format_err_reply("import_failed", "imported config does not validate"),
     };
@@ -905,13 +908,30 @@ fn publish_idle(shared: &Shared, state: &str, reason: &str) {
 }
 
 /// Loads and validates the client config, keeping key material out of the text.
+///
+/// Bounded by the hostname-resolution deadline (see
+/// [`ClientFileConfig::load_bounded`]): sync callers (service startup, IPC
+/// threads) abandon a stalled OS resolver wait instead of blocking on it.
 fn load_config(path: &Path) -> Result<ValidatedConfig, String> {
-    ClientFileConfig::load(path).map_err(|err| match err {
-        // A TOML parse error quotes the offending source line, which can carry
-        // the UUID or the REALITY key, so it is replaced by a fixed message.
+    ClientFileConfig::load_bounded(path).map_err(redact_config_error)
+}
+
+/// Async form of [`load_config`] for Tokio contexts (`start_tunnel`, the
+/// supervisor loop): the load runs on `spawn_blocking` under the same
+/// deadline, so a worker never blocks on the OS resolver.
+async fn load_config_async(path: &Path) -> Result<ValidatedConfig, String> {
+    ClientFileConfig::load_bounded_async(path)
+        .await
+        .map_err(redact_config_error)
+}
+
+/// Replaces a TOML parse error, which quotes the offending source line and
+/// can carry the UUID or the REALITY key, with a fixed message.
+fn redact_config_error(err: ConfigError) -> String {
+    match err {
         ConfigError::Toml(_) => "config is not valid TOML".to_owned(),
         other => other.to_string(),
-    })
+    }
 }
 
 /// Loads the config, reporting a missing file as `Ok(None)`.

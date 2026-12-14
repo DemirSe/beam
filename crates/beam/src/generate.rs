@@ -210,7 +210,13 @@ fn render_server_toml(
          short_ids = [\"{short_id}\"]\n\
          server_names = [\"{server_name}\"]\n\
          # Cover: set reality.dest to a host:port whose certificate is valid for\n\
-         # {server_name} (for example \"{server_name}:443\"), not an unrelated sample dest.\n"
+         # {server_name} (for example \"{server_name}:443\"), not an unrelated sample dest.\n\
+         # Client warm pool: keep limits.handshake_timeout_ms at 20000 or more.\n\
+         # The native client parks one pre-warmed stream for up to its 12 s pool\n\
+         # TTL; a shorter server VLESS-wait deadline closes the parked stream\n\
+         # before use and every warm is wasted (counted client-side; a fresh\n\
+         # dial still works). At 20000 ms an authenticated parked socket holds\n\
+         # one connection permit for up to that long.\n"
     ))
 }
 
@@ -586,7 +592,7 @@ mod tests {
              xudp_recv_buffer_bytes = 65536\n\
              listen_backlog = 128\n\
              shutdown_drain_ms = 1000\n\
-             handshake_timeout_ms = 5000\n\
+             handshake_timeout_ms = 20000\n\
              idle_timeout_ms = 10000\n",
             server = server_only.as_str()
         );
@@ -594,6 +600,19 @@ mod tests {
             .expect("server-toml fragment must form a valid config");
         assert_eq!(parsed.user.id.to_string(), user_id);
         assert_eq!(parsed.reality.server_names, vec!["example.com"]);
+        // The generated guidance budget must comfortably exceed the client
+        // pool TTL (12 s) plus a handshake RTT, or every parked warm dies
+        // server-side before it can be consumed.
+        assert!(
+            std::time::Duration::from_millis(parsed.limits.handshake_timeout_ms)
+                > beam_core::client::pool::DEFAULT_POOL_TTL + std::time::Duration::from_secs(1),
+            "generated handshake_timeout_ms must exceed DEFAULT_POOL_TTL plus an RTT"
+        );
+        assert!(
+            server_only.contains("handshake_timeout_ms at 20000 or more"),
+            "generated fragment must carry the warm-pool timeout guidance: {}",
+            server_only.as_str()
+        );
 
         let link_only = render_with_format(
             GenerateFormat::ClientLink,

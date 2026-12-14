@@ -663,6 +663,10 @@ pub struct PayloadPatch<'a> {
     pub ttl_fields: &'a [(u32, u32)],
     /// Whole seconds since the answer was stored, subtracted from each TTL.
     pub elapsed_secs: u32,
+    /// Serve-stale replies patch every TTL to 0, not `original - elapsed`:
+    /// cache expiry tracks only the minimum answer TTL, so aging alone
+    /// would leave longer-lived RRs with a positive TTL past their grace.
+    pub zero_ttl: bool,
 }
 
 /// Fills the 8-byte UDP header and payload of `udp` (exactly the UDP slice of
@@ -1074,7 +1078,11 @@ fn apply_payload_patch(udp: &mut [u8], patch: PayloadPatch<'_>) -> Option<()> {
     for &(offset, original) in patch.ttl_fields {
         let start = UDP_HEADER_LEN.checked_add(usize::try_from(offset).ok()?)?;
         let slot = udp.get_mut(start..start.checked_add(4)?)?;
-        let remaining = original.saturating_sub(patch.elapsed_secs);
+        let remaining = if patch.zero_ttl {
+            0
+        } else {
+            original.saturating_sub(patch.elapsed_secs)
+        };
         slot.copy_from_slice(&remaining.to_be_bytes());
     }
     Some(())

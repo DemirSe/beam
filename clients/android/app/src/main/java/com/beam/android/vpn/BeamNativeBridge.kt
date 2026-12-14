@@ -33,6 +33,9 @@ object BeamNativeBridge {
 
     @JvmStatic external fun nativeNotifyNetworkChangeWithServerIp(handle: Long, serverIp: String?)
 
+    /** [serverIps] is a comma-separated candidate list, e.g. `2001:db8::1,203.0.113.7`. */
+    @JvmStatic external fun nativeNotifyNetworkChangeWithServerIps(handle: Long, serverIps: String?)
+
     @JvmStatic external fun nativeSetInteractive(handle: Long, interactive: Boolean)
 
     @JvmStatic external fun nativeRefreshState(handle: Long): Int

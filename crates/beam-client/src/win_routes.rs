@@ -113,6 +113,42 @@ fn split_cidr(raw: &str) -> Option<(IpAddr, u8)> {
     (prefix_len <= limit).then_some((address, prefix_len))
 }
 
+/// Whether IPv6 setup is mandatory for `server_ips`.
+///
+/// Mandatory only when every candidate is IPv6, i.e. there is no usable
+/// IPv4 fallback: a mixed candidate set must not refuse the whole tunnel
+/// (or report bypass incomplete forever) just because the host cannot
+/// bring IPv6 up, when the IPv4 candidate is dialable. That is the case
+/// Happy Eyeballs exists for.
+pub fn ipv6_is_mandatory(server_ips: &[IpAddr]) -> bool {
+    !server_ips.is_empty() && server_ips.iter().all(|ip| ip.is_ipv6())
+}
+
+/// Whether at least one non-loopback candidate can carry a bypass route
+/// under the given gateway presence, or there is nothing to route.
+///
+/// A candidate whose family has no gateway does not make the set
+/// unsatisfiable when another non-loopback candidate has one (mirrors the
+/// Linux guard, which skips gateway-less families); the set is
+/// unsatisfiable only when every non-loopback candidate lacks a gateway.
+pub fn candidate_bypass_satisfiable(
+    server_ips: &[IpAddr],
+    has_v4_gateway: bool,
+    has_v6_gateway: bool,
+) -> bool {
+    let mut any_non_loopback = false;
+    for ip in server_ips {
+        if ip.is_loopback() {
+            continue;
+        }
+        any_non_loopback = true;
+        if (ip.is_ipv4() && has_v4_gateway) || (ip.is_ipv6() && has_v6_gateway) {
+            return true;
+        }
+    }
+    !any_non_loopback
+}
+
 #[cfg(windows)]
 pub use imp::*;
 
@@ -139,8 +175,9 @@ mod imp {
     use tracing::{debug, info, warn};
 
     use super::{
-        MAX_PERSISTED_ROUTES, MAX_ROUTES_STATE_BYTES, PersistedWinRoute, format_routes_state,
-        parse_routes_state, split_cidr,
+        MAX_PERSISTED_ROUTES, MAX_ROUTES_STATE_BYTES, PersistedWinRoute,
+        candidate_bypass_satisfiable, format_routes_state, ipv6_is_mandatory, parse_routes_state,
+        split_cidr,
     };
     use beam_core::bounded_read::read_bounded_text;
 
@@ -250,7 +287,9 @@ mod imp {
         auto_route: bool,
         routes_state_path: PathBuf,
         tun_net: Option<IpNet>,
-        server_ip: IpAddr,
+        /// Every server candidate IP; routed in parallel with the
+        /// `server_routes` slots.
+        server_ips: Vec<IpAddr>,
         local_dns_ip: Option<IpAddr>,
         active_if: ActivePhysicalInterface,
         current_gw: PhysicalGateways,
@@ -258,7 +297,7 @@ mod imp {
         dynamic_bypass_v4: VecDeque<(IpAddr, Instant)>,
         dynamic_bypass_v6: VecDeque<(IpAddr, Instant)>,
         split_routes: Vec<InterfaceRoute>,
-        server_route: Option<InterfaceRoute>,
+        server_routes: Vec<Option<InterfaceRoute>>,
         dns_route: Option<InterfaceRoute>,
         extra_routes: Vec<InterfaceRoute>,
         wfp: Option<WfpGuard>,
@@ -279,7 +318,7 @@ mod imp {
             mtu: usize,
             auto_route: bool,
             strict_kill_switch: bool,
-            server_ip: IpAddr,
+            server_ips: Vec<IpAddr>,
             initial_local_dns: Option<IpAddr>,
             tun_dns_peer: Option<Ipv4Addr>,
             bypass_cidrs: &[String],
@@ -310,7 +349,8 @@ mod imp {
                 auto_route,
                 routes_state_path: state_path,
                 tun_net: IpNet::parse_cidr(tun_cidr),
-                server_ip,
+                server_routes: vec![None; server_ips.len()],
+                server_ips,
                 local_dns_ip: initial_local_dns,
                 active_if,
                 current_gw: PhysicalGateways::default(),
@@ -318,7 +358,6 @@ mod imp {
                 dynamic_bypass_v4: VecDeque::new(),
                 dynamic_bypass_v6: VecDeque::new(),
                 split_routes: Vec::new(),
-                server_route: None,
                 dns_route: None,
                 extra_routes: Vec::new(),
                 wfp: None,
@@ -358,7 +397,7 @@ mod imp {
             if let Err(err) =
                 set_interface_unicast_ip(self.tun_luid, IpAddr::V6(TUN_V6_ADDR), TUN_V6_PREFIX_LEN)
             {
-                if self.server_ip.is_ipv6() {
+                if self.wants_ipv6() {
                     return Err(err);
                 }
                 warn!(
@@ -368,7 +407,7 @@ mod imp {
             }
             set_interface_mtu_and_metric(self.tun_luid, false, mtu, ROUTE_METRIC)?;
             if let Err(err) = set_interface_mtu_and_metric(self.tun_luid, true, mtu, ROUTE_METRIC) {
-                if self.server_ip.is_ipv6() {
+                if self.wants_ipv6() {
                     return Err(err);
                 }
                 warn!(
@@ -449,7 +488,7 @@ mod imp {
             for route in v6_splits {
                 match add_route(&route) {
                     Ok(()) => self.split_routes.push(route),
-                    Err(err) if self.server_ip.is_ipv4() => {
+                    Err(err) if !self.wants_ipv6() => {
                         warn!(
                             destination = %route.destination,
                             error = %err,
@@ -495,8 +534,10 @@ mod imp {
                     + self.dynamic_bypass_v6.len()
                     + 2,
             );
-            if !self.server_ip.is_loopback() {
-                out.push((self.server_ip, host_prefix(self.server_ip)));
+            for ip in &self.server_ips {
+                if !ip.is_loopback() {
+                    out.push((*ip, host_prefix(*ip)));
+                }
             }
             // The physical resolver stays permitted machine-wide under
             // strict_kill_switch (the default): Windows DNS Client
@@ -542,6 +583,12 @@ mod imp {
             }
         }
 
+        /// `true` when IPv6 TUN setup is mandatory: every candidate is
+        /// IPv6, so there is no IPv4 fallback (see [`ipv6_is_mandatory`]).
+        fn wants_ipv6(&self) -> bool {
+            ipv6_is_mandatory(&self.server_ips)
+        }
+
         /// Returns `true` when `ip` lies inside the tunnel IPv4 or IPv6 subnet.
         fn is_in_tun_subnet(&self, ip: IpAddr) -> bool {
             self.tun_net.is_some_and(|net| net.contains(ip)) || TUN_V6_NET.contains(ip)
@@ -555,11 +602,13 @@ mod imp {
         /// `routes.state` for a later cleanup instead of losing them.
         fn clear_bypass_routes(&mut self) -> bool {
             let mut all_removed = true;
-            if let Some(route) = self.server_route.take()
-                && !remove_route(&route)
-            {
-                all_removed = false;
-                self.server_route = Some(route);
+            for slot in &mut self.server_routes {
+                if let Some(route) = slot.take()
+                    && !remove_route(&route)
+                {
+                    all_removed = false;
+                    *slot = Some(route);
+                }
             }
             if let Some(route) = self.dns_route.take()
                 && !remove_route(&route)
@@ -578,39 +627,44 @@ mod imp {
 
         /// Reconciles the bypass routes for the current gateways.
         ///
-        /// Keeps `server_route` in place when it already targets the current
-        /// gateway and is still present in the routing table, avoiding a live
-        /// traffic drop window during dynamic-bypass or local-DNS updates.
+        /// Keeps each server route in place when it already targets the
+        /// current gateway and is still present in the routing table,
+        /// avoiding a live traffic drop window during dynamic-bypass or
+        /// local-DNS updates.
         fn apply_bypass_routes(&mut self) {
-            let keep_server = if self.server_ip.is_loopback() {
-                false
-            } else if let (Some(existing), Some(gw)) = (
-                self.server_route.as_ref(),
-                gateway_for_ip(&self.current_gw, self.server_ip),
-            ) {
-                existing.destination == self.server_ip
-                    && existing.prefix_len == host_prefix(self.server_ip)
-                    && existing.next_hop == gw.next_hop
-                    && existing.interface_luid == gw.interface_luid
-                    && route_exists(
-                        existing.destination,
-                        existing.prefix_len,
-                        existing.interface_luid,
-                    )
-                    .unwrap_or(false)
-            } else {
-                false
-            };
+            // Per-candidate keep flags aligned with `server_ips` /
+            // `server_routes`.
+            let mut keep_server: Vec<bool> = Vec::with_capacity(self.server_ips.len());
+            for (ip, existing) in self.server_ips.iter().zip(self.server_routes.iter()) {
+                let keep = !ip.is_loopback()
+                    && matches!(
+                        (existing.as_ref(), gateway_for_ip(&self.current_gw, *ip)),
+                        (Some(existing), Some(gw))
+                            if existing.destination == *ip
+                                && existing.prefix_len == host_prefix(*ip)
+                                && existing.next_hop == gw.next_hop
+                                && existing.interface_luid == gw.interface_luid
+                                && route_exists(
+                                    existing.destination,
+                                    existing.prefix_len,
+                                    existing.interface_luid,
+                                )
+                                .unwrap_or(false)
+                    );
+                keep_server.push(keep);
+            }
             // A failed delete means the route probably still exists
             // (`delete_route` already treats an already-gone row as success):
             // park it back in a tracked list below so the next
             // `persist_routes_state` keeps it in `routes.state`.
             let mut failed: Vec<InterfaceRoute> = Vec::new();
-            if !keep_server
-                && let Some(route) = self.server_route.take()
-                && !remove_route(&route)
-            {
-                failed.push(route);
+            for (slot, keep) in self.server_routes.iter_mut().zip(keep_server.iter()) {
+                if !*keep
+                    && let Some(route) = slot.take()
+                    && !remove_route(&route)
+                {
+                    failed.push(route);
+                }
             }
             if let Some(route) = self.dns_route.take()
                 && !remove_route(&route)
@@ -622,11 +676,34 @@ mod imp {
                     failed.push(route);
                 }
             }
-            if !keep_server && !self.server_ip.is_loopback() {
-                self.server_route = self.install_bypass(self.server_ip);
+            // Install first (needs `&mut self`), then zip the results into
+            // their slots: `zip` truncates a desynced vector instead of
+            // indexing into it, so a length mismatch can never panic a
+            // route-monitor tick.
+            let server_ips = self.server_ips.clone();
+            let reinstall: Vec<Option<InterfaceRoute>> = server_ips
+                .iter()
+                .zip(keep_server.iter())
+                .map(|(ip, keep)| {
+                    if !*keep && !ip.is_loopback() {
+                        self.install_bypass(*ip)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for ((slot, keep), route) in self
+                .server_routes
+                .iter_mut()
+                .zip(keep_server.iter())
+                .zip(reinstall)
+            {
+                if !*keep {
+                    *slot = route;
+                }
             }
             let dns_ip = self.local_dns_ip.filter(|ip| {
-                !ip.is_loopback() && *ip != self.server_ip && !self.is_in_tun_subnet(*ip)
+                !ip.is_loopback() && !self.server_ips.contains(ip) && !self.is_in_tun_subnet(*ip)
             });
             if let Some(dns_ip) = dns_ip {
                 self.dns_route = self.install_bypass(dns_ip);
@@ -651,7 +728,7 @@ mod imp {
             // Park each failed removal that the reinstall did not already
             // track under the exact same tuple, so it stays persisted.
             for route in failed {
-                let tracked = self.server_route.as_ref() == Some(&route)
+                let tracked = self.server_routes.iter().flatten().any(|r| r == &route)
                     || self.dns_route.as_ref() == Some(&route)
                     || self.extra_routes.contains(&route);
                 if !tracked {
@@ -712,7 +789,7 @@ mod imp {
                 || ip.is_loopback()
                 || ip.is_unspecified()
                 || ip.is_multicast()
-                || ip == self.server_ip
+                || self.server_ips.contains(&ip)
                 || self.is_in_tun_subnet(ip)
             {
                 return;
@@ -846,21 +923,31 @@ mod imp {
             if !self.auto_route {
                 return true;
             }
+            // Fail-closed only when *no* non-loopback candidate has a
+            // gateway: a gateway-less family alongside a routed candidate
+            // must not report bypass incomplete forever, because Happy
+            // Eyeballs can still win on the routed family.
+            if !candidate_bypass_satisfiable(
+                &self.server_ips,
+                self.current_gw.v4.is_some(),
+                self.current_gw.v6.is_some(),
+            ) {
+                return false;
+            }
             let mut queries: Vec<(IpAddr, u8, u64)> = Vec::new();
-            if !self.server_ip.is_loopback() {
-                let Some(gateway) = gateway_for_ip(&self.current_gw, self.server_ip) else {
-                    // Fail-closed: without a gateway of the server's family no
-                    // bypass route can be installed.
-                    return false;
+            for ip in &self.server_ips {
+                if ip.is_loopback() {
+                    continue;
+                }
+                let Some(gateway) = gateway_for_ip(&self.current_gw, *ip) else {
+                    // No gateway for this family: skip it; a sibling
+                    // candidate carries the bypass (checked above).
+                    continue;
                 };
-                queries.push((
-                    self.server_ip,
-                    host_prefix(self.server_ip),
-                    gateway.interface_luid,
-                ));
+                queries.push((*ip, host_prefix(*ip), gateway.interface_luid));
             }
             if let Some(dns_ip) = self.local_dns_ip.filter(|ip| {
-                !ip.is_loopback() && *ip != self.server_ip && !self.is_in_tun_subnet(*ip)
+                !ip.is_loopback() && !self.server_ips.contains(ip) && !self.is_in_tun_subnet(*ip)
             }) && let Some(gateway) = gateway_for_ip(&self.current_gw, dns_ip)
             {
                 queries.push((dns_ip, host_prefix(dns_ip), gateway.interface_luid));
@@ -896,8 +983,9 @@ mod imp {
         fn collect_persisted_routes(&self) -> Vec<PersistedWinRoute> {
             let mut out = Vec::new();
             for route in self
-                .server_route
+                .server_routes
                 .iter()
+                .flatten()
                 .chain(self.dns_route.iter())
                 .chain(self.extra_routes.iter())
             {
@@ -1090,6 +1178,69 @@ mod imp {
         let _ = std::fs::remove_file(path);
         Ok(removed)
     }
+
+    #[cfg(test)]
+    mod multi_candidate_tests {
+        use super::*;
+
+        fn route(destination: IpAddr, prefix_len: u8) -> InterfaceRoute {
+            InterfaceRoute {
+                destination,
+                prefix_len,
+                next_hop: destination,
+                interface_luid: 7,
+                interface_index: 3,
+                metric: ROUTE_METRIC,
+            }
+        }
+
+        #[test]
+        fn permits_and_persists_one_bypass_per_candidate() {
+            let v4: IpAddr = Ipv4Addr::new(203, 0, 113, 10).into();
+            let v6: IpAddr = Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1).into();
+            let guard = WindowsRouteGuard {
+                tun_luid: 0,
+                tun_index: 0,
+                auto_route: true,
+                routes_state_path: PathBuf::new(),
+                tun_net: None,
+                server_ips: vec![v4, v6],
+                local_dns_ip: None,
+                active_if: ActivePhysicalInterface::new(),
+                current_gw: PhysicalGateways::default(),
+                static_bypass: Vec::new(),
+                dynamic_bypass_v4: VecDeque::new(),
+                dynamic_bypass_v6: VecDeque::new(),
+                split_routes: Vec::new(),
+                server_routes: vec![Some(route(v4, 32)), Some(route(v6, 128))],
+                dns_route: None,
+                extra_routes: Vec::new(),
+                wfp: None,
+            };
+            let permits = guard.permit_cidrs();
+            assert!(
+                permits.contains(&(v4, 32)),
+                "v4 permit missing: {permits:?}"
+            );
+            assert!(
+                permits.contains(&(v6, 128)),
+                "v6 permit missing: {permits:?}"
+            );
+            let persisted: Vec<String> = guard
+                .collect_persisted_routes()
+                .iter()
+                .map(|r| r.prefix.clone())
+                .collect();
+            assert!(
+                persisted.contains(&"203.0.113.10/32".to_owned()),
+                "{persisted:?}"
+            );
+            assert!(
+                persisted.contains(&"2001:db8::1/128".to_owned()),
+                "{persisted:?}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1097,8 +1248,8 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     use super::{
-        MAX_PERSISTED_ROUTES, PersistedWinRoute, format_routes_state, parse_routes_state,
-        split_cidr,
+        MAX_PERSISTED_ROUTES, PersistedWinRoute, candidate_bypass_satisfiable, format_routes_state,
+        ipv6_is_mandatory, parse_routes_state, split_cidr,
     };
 
     fn samples() -> Vec<PersistedWinRoute> {
@@ -1154,6 +1305,53 @@ mod tests {
 
         let text = line.repeat(MAX_PERSISTED_ROUTES + 10);
         assert_eq!(parse_routes_state(&text).len(), MAX_PERSISTED_ROUTES);
+    }
+
+    #[test]
+    fn ipv6_is_mandatory_only_without_an_ipv4_fallback() {
+        let v4: IpAddr = Ipv4Addr::new(203, 0, 113, 10).into();
+        let v6: IpAddr = Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1).into();
+        let loop4: IpAddr = Ipv4Addr::LOCALHOST.into();
+        let loop6: IpAddr = Ipv6Addr::LOCALHOST.into();
+        assert!(!ipv6_is_mandatory(&[]), "empty set has nothing mandatory");
+        assert!(!ipv6_is_mandatory(&[v4]), "v4-only needs no IPv6");
+        assert!(
+            !ipv6_is_mandatory(&[loop4]),
+            "loopback v4-only needs no IPv6"
+        );
+        assert!(ipv6_is_mandatory(&[v6]), "v6-only has no fallback");
+        assert!(
+            ipv6_is_mandatory(&[loop6]),
+            "loopback v6-only has no fallback"
+        );
+        assert!(
+            !ipv6_is_mandatory(&[v4, v6]),
+            "a mixed set keeps its IPv4 fallback"
+        );
+        assert!(
+            !ipv6_is_mandatory(&[loop4, v6]),
+            "a loopback v4 still counts as the fallback family"
+        );
+        assert!(!ipv6_is_mandatory(&[v6, v4]));
+    }
+
+    #[test]
+    fn candidate_bypass_satisfiable_requires_one_routed_non_loopback() {
+        let v4: IpAddr = Ipv4Addr::new(203, 0, 113, 10).into();
+        let v6: IpAddr = Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1).into();
+        let loop4: IpAddr = Ipv4Addr::LOCALHOST.into();
+        // Nothing to route is vacuously satisfiable.
+        assert!(candidate_bypass_satisfiable(&[], false, false));
+        assert!(candidate_bypass_satisfiable(&[loop4], false, false));
+        // Single candidate without its family gateway: fail closed.
+        assert!(!candidate_bypass_satisfiable(&[v4], false, true));
+        assert!(!candidate_bypass_satisfiable(&[v6], true, false));
+        assert!(!candidate_bypass_satisfiable(&[v4, v6], false, false));
+        // One routed sibling carries a gateway-less family.
+        assert!(candidate_bypass_satisfiable(&[v4, v6], true, false));
+        assert!(candidate_bypass_satisfiable(&[v4, v6], false, true));
+        assert!(candidate_bypass_satisfiable(&[loop4, v6], false, true));
+        assert!(!candidate_bypass_satisfiable(&[loop4, v6], true, false));
     }
 
     #[test]

@@ -581,6 +581,31 @@ class VpnServiceDecisionsTest {
     }
 
     @Test
+    fun `initial marker is the joined candidate list so a same-set first switch is already applied`() {
+        // runConnect stores the comma-joined candidate list as the initial
+        // marker; a first network switch resolving the same set produces
+        // the identical joined string and must short-circuit as applied.
+        val joined = listOf("203.0.113.10", "2001:db8::1").joinToString(",")
+        assertEquals("203.0.113.10,2001:db8::1", joined)
+        assertTrue(VpnServiceDecisions.serverIpAlreadyApplied(joined, joined))
+        val decision = VpnServiceDecisions.serverIpApplyDecision(
+            alreadyApplied = VpnServiceDecisions.serverIpAlreadyApplied(joined, joined),
+            genCurrent = true,
+            nativeDelivered = false,
+            supersededDuring = false,
+            resolvedIp = joined,
+            currentMarkerIp = joined,
+        )
+        assertFalse(decision.deliver)
+        assertEquals(joined, decision.markerIp)
+        assertTrue(decision.markResolved)
+        // A different candidate set still delivers.
+        assertFalse(
+            VpnServiceDecisions.serverIpAlreadyApplied(joined, "2001:db8::1,203.0.113.10"),
+        )
+    }
+
+    @Test
     fun `delivered ip enters the marker even when superseded during apply`() {
         // Native received the IP, but a newer switch superseded this attempt
         // during the call: the marker tracks native, resolved-marking is withheld.

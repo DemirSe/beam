@@ -26,6 +26,20 @@ use crate::packet::{
 use crate::ratelimit::RateLimiter;
 use crate::stats::DropCounters;
 
+/// Default number of lazy XUDP mux shards on desktop. Each shard is one
+/// underlying TCP mux connection, so a loss stall on one mux cannot
+/// head-of-line block UDP sessions pinned to another shard. Shards open
+/// only as concurrent NAT sessions arrive; zero muxes exist at idle.
+pub const DEFAULT_XUDP_SHARDS: usize = 4;
+/// Shard count for the low-RAM mobile profile (`UdpBridgeConfig::mobile`).
+pub const MOBILE_XUDP_SHARDS: usize = 2;
+/// Hard upper bound for [`UdpNatBridge::with_max_shards`].
+pub const MAX_XUDP_SHARDS: usize = 8;
+
+fn clamp_shards(max_shards: usize) -> usize {
+    max_shards.clamp(1, MAX_XUDP_SHARDS)
+}
+
 const DEFAULT_MAX_UDP_SESSIONS: usize = 256;
 const DEFAULT_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const PER_SESSION_SEND_QUEUE: usize = 32;
@@ -71,6 +85,9 @@ pub struct UdpBridgeConfig {
     pub max_sessions: usize,
     /// Idle expiry for a NAT session with no outbound or inbound traffic.
     pub idle_timeout: Duration,
+    /// Maximum number of lazy XUDP mux shards (clamped to `1..=8` when the
+    /// bridge is built). Desktop default 4, mobile default 2.
+    pub max_shards: usize,
 }
 
 impl Default for UdpBridgeConfig {
@@ -78,6 +95,7 @@ impl Default for UdpBridgeConfig {
         Self {
             max_sessions: DEFAULT_MAX_UDP_SESSIONS,
             idle_timeout: DEFAULT_UDP_IDLE_TIMEOUT,
+            max_shards: DEFAULT_XUDP_SHARDS,
         }
     }
 }
@@ -89,6 +107,7 @@ impl UdpBridgeConfig {
         Self {
             max_sessions: 128,
             idle_timeout: Duration::from_secs(60),
+            max_shards: MOBILE_XUDP_SHARDS,
         }
     }
 }
@@ -102,6 +121,8 @@ mod mobile_tests {
         let cfg = UdpBridgeConfig::mobile();
         assert_eq!(cfg.max_sessions, 128);
         assert_eq!(cfg.idle_timeout, Duration::from_secs(60));
+        assert_eq!(cfg.max_shards, MOBILE_XUDP_SHARDS);
+        assert_eq!(UdpBridgeConfig::default().max_shards, DEFAULT_XUDP_SHARDS);
     }
 
     #[test]
@@ -125,6 +146,47 @@ struct NatEntry {
     last_active_ms: Arc<AtomicU64>,
     finished: Arc<AtomicBool>,
     task: JoinHandle<()>,
+    /// Shard this session is pinned to for its whole lifetime.
+    shard_idx: usize,
+}
+
+/// One lazy underlying XUDP mux connection plus its connect state.
+/// A shard owns no connection until a NAT session is assigned to it.
+struct XudpShard {
+    mux: Option<Arc<XudpClient>>,
+    connecting: Option<oneshot::Receiver<Option<Arc<XudpClient>>>>,
+    connect_task: Option<JoinHandle<()>>,
+    connect_backoff_ms: u64,
+    next_connect_allowed_ms: u64,
+    /// Initial datagrams queued while this shard's mux connects.
+    /// Bounded per shard by [`MAX_PENDING_CONNECT_DATAGRAMS`].
+    pending_initial: VecDeque<(SocketAddr, SocketAddr, Vec<u8>)>,
+}
+
+impl Default for XudpShard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl XudpShard {
+    fn new() -> Self {
+        Self {
+            mux: None,
+            connecting: None,
+            connect_task: None,
+            connect_backoff_ms: 0,
+            next_connect_allowed_ms: 0,
+            pending_initial: VecDeque::with_capacity(MAX_PENDING_CONNECT_DATAGRAMS),
+        }
+    }
+
+    #[cfg(test)]
+    fn is_active(&self) -> bool {
+        self.mux.as_ref().is_some_and(|m| m.is_open())
+            || self.connecting.is_some()
+            || !self.pending_initial.is_empty()
+    }
 }
 
 /// Cached absolute idle-sweep deadline, so the engine's per-iteration delay
@@ -214,20 +276,30 @@ impl Drop for ActiveUdpSessionGuard {
     }
 }
 
-/// Bridges TUN UDP packets (IPv4 and IPv6) over a shared [`XudpClient`] mux,
-/// reconnecting the mux asynchronously in the background if it closes.
+/// Bridges TUN UDP packets (IPv4 and IPv6) over 1..=8 lazy
+/// [`XudpClient`] mux shards, reconnecting each shard asynchronously in
+/// the background if it closes. A NAT session is pinned to its shard for
+/// its lifetime, and a new session goes to the least-loaded shard
+/// (preferring an unused shard), so loss on one TCP mux stalls only the
+/// sessions on that shard. No wire change: the server already accepts
+/// concurrent mux streams from the single user.
 pub struct UdpNatBridge {
     start: Instant,
     client_config: BeamClientConfig,
     bridge_config: UdpBridgeConfig,
     tun_tx: mpsc::Sender<Vec<u8>>,
     waker: Arc<Notify>,
-    mux: Option<Arc<XudpClient>>,
-    connecting: Option<oneshot::Receiver<Option<Arc<XudpClient>>>>,
-    connect_task: Option<JoinHandle<()>>,
-    connect_backoff_ms: u64,
-    next_connect_allowed_ms: u64,
-    pending_initial: VecDeque<(SocketAddr, SocketAddr, Vec<u8>)>,
+    /// Fixed shard slots; index is a session's pin. Slots hold no
+    /// connection until assigned a session. Length is the shard cap
+    /// (always within `1..=MAX_XUDP_SHARDS`).
+    shards: Vec<XudpShard>,
+    /// Reentrancy guard for [`UdpNatBridge::poll_connect`]: the flush path
+    /// re-enters via `handle_datagram_inner`, and nested passes must not
+    /// flush later shards mid-flush of an earlier one.
+    polling: bool,
+    /// Shard currently flushing its queued datagrams, excluded from the
+    /// empty-shard close in a capacity sweep during that flush (B1).
+    flushing_shard: Option<usize>,
     sessions: HashMap<SocketAddr, NatEntry>,
     drops: Arc<DropCounters>,
     active_sessions: Option<Arc<AtomicU64>>,
@@ -265,18 +337,16 @@ impl UdpNatBridge {
         drops: Arc<DropCounters>,
         active_sessions: Option<Arc<AtomicU64>>,
     ) -> Self {
+        let shard_count = clamp_shards(bridge_config.max_shards);
         Self {
             start: Instant::now(),
             client_config,
             bridge_config,
             tun_tx,
             waker,
-            mux: None,
-            connecting: None,
-            connect_task: None,
-            connect_backoff_ms: 0,
-            next_connect_allowed_ms: 0,
-            pending_initial: VecDeque::with_capacity(MAX_PENDING_CONNECT_DATAGRAMS),
+            shards: (0..shard_count).map(|_| XudpShard::new()).collect(),
+            polling: false,
+            flushing_shard: None,
             sessions: HashMap::new(),
             drops,
             active_sessions,
@@ -288,6 +358,50 @@ impl UdpNatBridge {
         }
     }
 
+    /// Builder: caps the number of lazy XUDP mux shards at `max_shards`,
+    /// clamped to `1..=MAX_XUDP_SHARDS`. Opens no connections; call before
+    /// the first datagram (later calls only affect future assignments).
+    /// The count is initialized from `UdpBridgeConfig::max_shards`; this
+    /// builder remains an override.
+    pub fn with_max_shards(mut self, max_shards: usize) -> Self {
+        self.set_max_shards(max_shards);
+        self
+    }
+
+    /// Statement-style form of [`UdpNatBridge::with_max_shards`]. Shrinking
+    /// aborts removed shards' connect tasks, counts their queued pending
+    /// datagrams as dropped, and gracefully closes their muxes. Sessions
+    /// already pinned to a removed index keep running on the mux their
+    /// task owns until they idle out; they are no longer load-counted.
+    pub fn set_max_shards(&mut self, max_shards: usize) {
+        let n = clamp_shards(max_shards);
+        if n < self.shards.len() {
+            // Abort removed shards' connect tasks instead of detaching
+            // them by dropping their handles. Sessions already pinned to a
+            // removed index keep running on the mux their task owns.
+            for mut shard in self.shards.drain(n..) {
+                if let Some(handle) = shard.connect_task.take() {
+                    handle.abort();
+                }
+                if !shard.pending_initial.is_empty() {
+                    self.drops
+                        .udp_pending_full
+                        .add(shard.pending_initial.len() as u64);
+                    shard.pending_initial.clear();
+                }
+                if let Some(mux) = shard.mux.take() {
+                    spawn_graceful_close(mux);
+                }
+            }
+        }
+        self.shards.resize_with(n, XudpShard::new);
+    }
+
+    /// Current shard cap (`1..=MAX_XUDP_SHARDS`).
+    pub fn max_shards(&self) -> usize {
+        self.shards.len()
+    }
+
     /// Returns a TUN reply packet buffer (UDP reply or DNS answer) to the
     /// bridge's bounded spare-buffer pool after the engine wrote it out.
     pub fn recycle_reply_buf(&self, buf: Vec<u8>) {
@@ -296,19 +410,27 @@ impl UdpNatBridge {
 
     /// Aborts active XUDP mux & NAT sessions and clears reconnect backoff
     /// (called on network/gateway transitions or wake-from-sleep).
+    ///
+    /// Counter note: per-session queued datagrams are counted below, but
+    /// frames already accepted into a shard mux's outbound queue are
+    /// discarded uncounted when the mux drops abort its writer. Exact
+    /// drain counting would need a drain-count API on `XudpClient`; the
+    /// undercount is bounded by the scaled outbound queue per shard.
     pub fn reset(&mut self) {
-        if let Some(handle) = self.connect_task.take() {
-            handle.abort();
-        }
-        self.connecting = None;
-        self.mux = None;
-        self.connect_backoff_ms = 0;
-        self.next_connect_allowed_ms = 0;
-        if !self.pending_initial.is_empty() {
-            self.drops
-                .udp_pending_full
-                .add(self.pending_initial.len() as u64);
-            self.pending_initial.clear();
+        for shard in &mut self.shards {
+            if let Some(handle) = shard.connect_task.take() {
+                handle.abort();
+            }
+            shard.connecting = None;
+            shard.mux = None;
+            shard.connect_backoff_ms = 0;
+            shard.next_connect_allowed_ms = 0;
+            if !shard.pending_initial.is_empty() {
+                self.drops
+                    .udp_pending_full
+                    .add(shard.pending_initial.len() as u64);
+                shard.pending_initial.clear();
+            }
         }
         // Snapshot queued datagrams per session before aborting, via the
         // shared helper so reset and sweep/drop accounting stay in sync.
@@ -340,57 +462,185 @@ impl UdpNatBridge {
         self.start.elapsed().as_millis() as u64
     }
 
-    /// Polls any in-flight background XUDP mux connection, triggers a new
-    /// connect attempt once reconnect backoff elapses while datagrams are
-    /// queued, and flushes queued initial datagrams once connected.
+    /// Polls every shard's in-flight background XUDP mux connection,
+    /// triggers a new connect attempt once that shard's reconnect backoff
+    /// elapses while datagrams are queued, and flushes each connected
+    /// shard's queued initial datagrams onto that same shard. Per-shard:
+    /// one shard's failure neither clears nor delays another's queue.
     /// Non-blocking.
     pub fn poll_connect(&mut self) {
-        if self.connecting.is_none() {
-            if !self.pending_initial.is_empty() && self.mux.as_ref().is_none_or(|m| !m.is_open()) {
-                self.mux = None;
-                self.start_background_connect();
-            }
+        // The flush path re-enters via `handle_datagram_inner`; a nested
+        // pass would flush later shards mid-flush of an earlier one and
+        // made the B1 reconnect loop reachable from several interleavings.
+        // The outer pass reaches those shards on its own iterations.
+        if self.polling {
             return;
         }
-        let Some(rx) = self.connecting.as_mut() else {
-            return;
-        };
-        match rx.try_recv() {
-            Ok(Some(client)) => {
-                self.mux = Some(client);
-                self.connecting = None;
-                self.connect_task = None;
-                self.connect_backoff_ms = 0;
-                self.next_connect_allowed_ms = 0;
-                let queued = std::mem::take(&mut self.pending_initial);
-                for (src, dst, payload) in queued {
-                    self.handle_datagram(src, dst, &payload);
+        self.polling = true;
+        self.poll_connect_inner();
+        self.polling = false;
+    }
+
+    fn poll_connect_inner(&mut self) {
+        let mut idx = 0;
+        while idx < self.shards.len() {
+            if self.shards[idx].connecting.is_none() {
+                if !self.shards[idx].pending_initial.is_empty()
+                    && self.shards[idx].mux.as_ref().is_none_or(|m| !m.is_open())
+                {
+                    self.shards[idx].mux = None;
+                    self.start_background_connect(idx);
                 }
+                idx += 1;
+                continue;
             }
-            Ok(None) | Err(oneshot::error::TryRecvError::Closed) => {
-                self.connecting = None;
-                self.connect_task = None;
-                if !self.pending_initial.is_empty() {
-                    self.drops
-                        .udp_pending_full
-                        .add(self.pending_initial.len() as u64);
-                    self.pending_initial.clear();
+            let result = match self.shards[idx].connecting.as_mut() {
+                Some(rx) => rx.try_recv(),
+                None => Err(oneshot::error::TryRecvError::Empty),
+            };
+            match result {
+                Ok(Some(client)) => {
+                    self.shards[idx].mux = Some(client);
+                    self.shards[idx].connecting = None;
+                    self.shards[idx].connect_task = None;
+                    self.shards[idx].connect_backoff_ms = 0;
+                    self.shards[idx].next_connect_allowed_ms = 0;
+                    let queued = std::mem::take(&mut self.shards[idx].pending_initial);
+                    // Exclude this shard from empty-close during any
+                    // flush-driven capacity sweep: its pending now lives
+                    // only in `queued`, so it looks empty and the sweep
+                    // would close the mux connected microseconds ago (B1).
+                    self.flushing_shard = Some(idx);
+                    for (src, dst, payload) in queued {
+                        self.handle_datagram_on_shard(idx, src, dst, &payload);
+                    }
+                    self.flushing_shard = None;
+                    // A flush that inserted no session (all datagrams
+                    // dropped at capacity) must not leave an orphaned mux
+                    // open until the mux reader idle timeout reaps it.
+                    self.close_shard_if_idle(idx);
                 }
-                let next_backoff = if self.connect_backoff_ms == 0 {
-                    INITIAL_CONNECT_BACKOFF_MS
-                } else {
-                    (self.connect_backoff_ms * 2).min(MAX_CONNECT_BACKOFF_MS)
-                };
-                self.connect_backoff_ms = next_backoff;
-                self.next_connect_allowed_ms = self.now_ms().saturating_add(next_backoff);
+                Ok(None) | Err(oneshot::error::TryRecvError::Closed) => {
+                    self.shards[idx].connecting = None;
+                    self.shards[idx].connect_task = None;
+                    if !self.shards[idx].pending_initial.is_empty() {
+                        let cleared = self.shards[idx].pending_initial.len() as u64;
+                        self.drops.udp_pending_full.add(cleared);
+                        self.shards[idx].pending_initial.clear();
+                    }
+                    let next_backoff = if self.shards[idx].connect_backoff_ms == 0 {
+                        INITIAL_CONNECT_BACKOFF_MS
+                    } else {
+                        (self.shards[idx].connect_backoff_ms * 2).min(MAX_CONNECT_BACKOFF_MS)
+                    };
+                    self.shards[idx].connect_backoff_ms = next_backoff;
+                    self.shards[idx].next_connect_allowed_ms =
+                        self.now_ms().saturating_add(next_backoff);
+                }
+                Err(oneshot::error::TryRecvError::Empty) => {}
             }
-            Err(oneshot::error::TryRecvError::Empty) => {}
+            idx += 1;
         }
     }
 
+    /// Gracefully closes shard `idx`'s mux when nothing is pinned to it,
+    /// nothing is queued, and no connect is in flight.
+    fn close_shard_if_idle(&mut self, idx: usize) {
+        let Some(shard) = self.shards.get(idx) else {
+            return;
+        };
+        if shard.connecting.is_some() || !shard.pending_initial.is_empty() {
+            return;
+        }
+        if self.sessions.values().any(|e| e.shard_idx == idx) {
+            return;
+        }
+        if let Some(mux) = self.shards[idx].mux.take() {
+            spawn_graceful_close(mux);
+        }
+    }
+
+    /// Load of one shard: live pinned sessions plus distinct queued
+    /// initial sources. Scans the bounded session table; only runs when a
+    /// new session is created, never on the per-datagram fast path.
+    fn shard_load(&self, idx: usize) -> usize {
+        let live = self
+            .sessions
+            .values()
+            .filter(|entry| entry.shard_idx == idx)
+            .count();
+        let mut pending_sources: Vec<SocketAddr> = Vec::new();
+        for (src, _, _) in &self.shards[idx].pending_initial {
+            if !pending_sources.contains(src) {
+                pending_sources.push(*src);
+            }
+        }
+        live + pending_sources.len()
+    }
+
+    fn shard_in_backoff(&self, idx: usize, now_ms: u64) -> bool {
+        let shard = &self.shards[idx];
+        shard.connecting.is_none()
+            && shard.mux.as_ref().is_none_or(|m| !m.is_open())
+            && now_ms < shard.next_connect_allowed_ms
+    }
+
+    /// Picks the shard for a new NAT session: least-loaded first, which
+    /// prefers an unused shard (load 0) while one exists. Shards in
+    /// reconnect backoff are skipped unless every shard is in backoff.
+    /// Ties go to the lowest index, so the first empty-but-open shard is
+    /// reused before paying for a new handshake.
+    fn pick_shard(&self) -> usize {
+        let now_ms = self.now_ms();
+        let mut best_idx = 0;
+        let mut best_load = usize::MAX;
+        for pass in 0..2 {
+            for idx in 0..self.shards.len() {
+                if pass == 0 && self.shard_in_backoff(idx, now_ms) {
+                    continue;
+                }
+                let load = self.shard_load(idx);
+                if load < best_load {
+                    best_load = load;
+                    best_idx = idx;
+                    if load == 0 {
+                        return best_idx;
+                    }
+                }
+            }
+            if best_load != usize::MAX {
+                break;
+            }
+        }
+        best_idx
+    }
+
     /// Handles one outbound UDP datagram from `src` to `dst` without blocking
-    /// the TUN event loop.
+    /// the TUN event loop. Existing sessions stay pinned to their shard;
+    /// a new session is assigned to the least-loaded shard.
     pub fn handle_datagram(&mut self, src: SocketAddr, dst: SocketAddr, payload: &[u8]) {
+        self.handle_datagram_inner(src, dst, payload, None);
+    }
+
+    /// [`UdpNatBridge::handle_datagram`] for a datagram flushed from a
+    /// shard's pending queue: a new session must land on that same shard.
+    fn handle_datagram_on_shard(
+        &mut self,
+        shard_idx: usize,
+        src: SocketAddr,
+        dst: SocketAddr,
+        payload: &[u8],
+    ) {
+        self.handle_datagram_inner(src, dst, payload, Some(shard_idx));
+    }
+
+    fn handle_datagram_inner(
+        &mut self,
+        src: SocketAddr,
+        dst: SocketAddr,
+        payload: &[u8],
+        forced_shard: Option<usize>,
+    ) {
         if payload.is_empty() || payload.len() > MAX_PAYLOAD_LEN {
             self.drops.udp_payload_invalid.incr();
             return;
@@ -429,12 +679,18 @@ impl UdpNatBridge {
             }
         }
 
-        let mux = match self.mux.as_ref() {
+        let shard_idx = match forced_shard {
+            Some(idx) if idx < self.shards.len() => idx,
+            _ => self.pick_shard(),
+        };
+        let mux = match self.shards.get(shard_idx).and_then(|s| s.mux.as_ref()) {
             Some(existing) if existing.is_open() => Arc::clone(existing),
             _ => {
-                self.mux = None;
-                self.start_background_connect();
-                self.queue_pending(src, dst, payload);
+                if let Some(shard) = self.shards.get_mut(shard_idx) {
+                    shard.mux = None;
+                }
+                self.start_background_connect(shard_idx);
+                self.queue_pending(shard_idx, src, dst, payload);
                 return;
             }
         };
@@ -446,9 +702,14 @@ impl UdpNatBridge {
             Err(err) => {
                 debug!(%src, error = %err, "failed to open XUDP session");
                 if !mux.is_open() {
-                    self.mux = None;
-                    self.start_background_connect();
-                    self.queue_pending(src, dst, payload);
+                    // Only clear the slot if it still holds this dead mux.
+                    if let Some(shard) = self.shards.get_mut(shard_idx)
+                        && shard.mux.as_ref().is_some_and(|m| Arc::ptr_eq(m, &mux))
+                    {
+                        shard.mux = None;
+                    }
+                    self.start_background_connect(shard_idx);
+                    self.queue_pending(shard_idx, src, dst, payload);
                 } else if matches!(err, XudpClientError::OutboundQueueFull) {
                     self.drops.udp_mux_q.incr();
                 } else {
@@ -573,15 +834,36 @@ impl UdpNatBridge {
                 last_active_ms,
                 finished,
                 task,
+                shard_idx,
             },
         );
     }
 
-    /// Queues one datagram for the next mux connect, dropping it (and counting
-    /// the drop) when the bounded queue is full.
-    fn queue_pending(&mut self, src: SocketAddr, dst: SocketAddr, payload: &[u8]) {
-        if self.pending_initial.len() < MAX_PENDING_CONNECT_DATAGRAMS {
-            self.pending_initial
+    /// Queues one datagram for the next mux connect on `shard_idx`,
+    /// dropping it (and counting the drop) when that shard's bounded
+    /// queue is full or the index is stale. Repeats from one source
+    /// coalesce onto its existing queued entry (NAT state is per-source,
+    /// so only the latest datagram matters) instead of burning FIFO
+    /// slots that would starve other sources on the shard.
+    fn queue_pending(
+        &mut self,
+        shard_idx: usize,
+        src: SocketAddr,
+        dst: SocketAddr,
+        payload: &[u8],
+    ) {
+        let Some(shard) = self.shards.get_mut(shard_idx) else {
+            self.drops.udp_pending_full.incr();
+            return;
+        };
+        if let Some(entry) = shard.pending_initial.iter_mut().find(|e| e.0 == src) {
+            entry.1 = dst;
+            entry.2 = queued_payload(payload);
+            return;
+        }
+        if shard.pending_initial.len() < MAX_PENDING_CONNECT_DATAGRAMS {
+            shard
+                .pending_initial
                 .push_back((src, dst, queued_payload(payload)));
         } else {
             self.drops.udp_pending_full.incr();
@@ -591,6 +873,12 @@ impl UdpNatBridge {
     /// Removes expired or finished NAT entries (checking both outbound and
     /// inbound activity timestamps).
     pub fn sweep_idle(&mut self) {
+        self.sweep_idle_excluding(self.flushing_shard);
+    }
+
+    /// [`UdpNatBridge::sweep_idle`] with one shard excluded from the
+    /// empty-shard close (the shard currently flushing, see B1).
+    fn sweep_idle_excluding(&mut self, exclude: Option<usize>) {
         let now_ms = self.now_ms();
         let idle_ms = self.bridge_config.idle_timeout.as_millis() as u64;
         let drops = Arc::clone(&self.drops);
@@ -608,21 +896,28 @@ impl UdpNatBridge {
         // A sweep reads every activity clock, so the next delay query must
         // recompute instead of reusing a deadline this sweep just proved stale.
         self.invalidate_sweep_cache();
-        // Drop the shared XUDP mux as soon as all NAT sessions have expired
-        // and nothing is queued so its reader/writer tasks and upstream socket
-        // close at the NAT idle boundary instead of holding an idle timer.
-        // A graceful close flushes queued frames and sends `close_notify` with
-        // its own timeout; if another task still holds the Arc or no Tokio
-        // runtime is active, dropping our ref falls back cleanly.
-        if self.sessions.is_empty()
-            && self.pending_initial.is_empty()
-            && let Some(mux) = self.mux.take()
-            && let Ok(client) = Arc::try_unwrap(mux)
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
-        {
-            handle.spawn(async move {
-                client.close().await;
-            });
+        // Drop each shard's XUDP mux as soon as that shard has no live NAT
+        // sessions and nothing queued, so its reader/writer tasks and
+        // upstream socket close at the NAT idle boundary instead of holding
+        // an idle timer. Other shards stay open. The graceful close runs
+        // in a bounded waiter (see `spawn_graceful_close`): session tasks
+        // aborted in this same pass still hold their mux Arc until the
+        // runtime next polls them, so an immediate `try_unwrap` here would
+        // almost always skip the flush and lose the queued frames.
+        for idx in 0..self.shards.len() {
+            if Some(idx) == exclude {
+                continue;
+            }
+            let has_live = self.sessions.values().any(|e| e.shard_idx == idx);
+            if has_live
+                || !self.shards[idx].pending_initial.is_empty()
+                || self.shards[idx].connecting.is_some()
+            {
+                continue;
+            }
+            if let Some(mux) = self.shards[idx].mux.take() {
+                spawn_graceful_close(mux);
+            }
         }
     }
 
@@ -679,14 +974,16 @@ impl UdpNatBridge {
             self.refresh_sweep_cache(now_ms);
             self.sweep_cache.delay_ms(now_ms)
         };
-        let backoff_delay = if !self.pending_initial.is_empty()
-            && self.connecting.is_none()
-            && self.mux.as_ref().is_none_or(|m| !m.is_open())
-        {
-            Some(self.next_connect_allowed_ms.saturating_sub(now_ms))
-        } else {
-            None
-        };
+        let mut backoff_delay: Option<u64> = None;
+        for shard in &self.shards {
+            if !shard.pending_initial.is_empty()
+                && shard.connecting.is_none()
+                && shard.mux.as_ref().is_none_or(|m| !m.is_open())
+            {
+                let delay = shard.next_connect_allowed_ms.saturating_sub(now_ms);
+                backoff_delay = Some(backoff_delay.map_or(delay, |min| min.min(delay)));
+            }
+        }
         match (session_delay, backoff_delay) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) | (None, Some(a)) => Some(a),
@@ -716,17 +1013,27 @@ impl UdpNatBridge {
         deadline_ms
     }
 
-    fn start_background_connect(&mut self) {
-        if self.connecting.is_some() {
+    fn start_background_connect(&mut self, shard_idx: usize) {
+        let Some(shard) = self.shards.get(shard_idx) else {
+            return;
+        };
+        if shard.connecting.is_some() {
             return;
         }
-        if self.now_ms() < self.next_connect_allowed_ms {
+        if self.now_ms() < shard.next_connect_allowed_ms {
+            return;
+        }
+        // No Tokio runtime (sync-context caller of the pub API): leave
+        // `connecting` unset so the datagram stays queued and a later
+        // async `poll_connect` retries, instead of panicking in `spawn`.
+        if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
         let (tx, rx) = oneshot::channel();
         let client_cfg = self.client_config.clone();
         let xudp_cfg = XudpClientConfig {
             max_sessions: self.bridge_config.max_sessions,
+            outbound_queue: scaled_outbound_queue(self.shards.len()),
             ..XudpClientConfig::default()
         };
         let waker = Arc::clone(&self.waker);
@@ -741,15 +1048,17 @@ impl UdpNatBridge {
             let _ = tx.send(result);
             waker.notify_one();
         });
-        self.connecting = Some(rx);
-        self.connect_task = Some(handle);
+        self.shards[shard_idx].connecting = Some(rx);
+        self.shards[shard_idx].connect_task = Some(handle);
     }
 }
 
 impl Drop for UdpNatBridge {
     fn drop(&mut self) {
-        if let Some(handle) = self.connect_task.take() {
-            handle.abort();
+        for shard in &mut self.shards {
+            if let Some(handle) = shard.connect_task.take() {
+                handle.abort();
+            }
         }
         for (_, entry) in self.sessions.drain() {
             // Same snapshot-before-abort accounting as reset/sweep, so
@@ -758,6 +1067,50 @@ impl Drop for UdpNatBridge {
             entry.task.abort();
         }
     }
+}
+
+/// Bounded wait for a closing mux's last other Arc holder (a session task
+/// aborted in the same sweep) to release it, mirroring the 2 s flush bound
+/// inside `XudpClient::close`.
+const CLOSE_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Gracefully closes `mux` once it is the only Arc holder left: flushes
+/// queued frames and sends `close_notify`. Session tasks aborted in the
+/// sweep that took the slot still hold an Arc until the runtime polls
+/// them, so an immediate `try_unwrap` would skip the flush; this waiter
+/// polls the strong count for at most [`CLOSE_WAIT_TIMEOUT`] and then
+/// drops its ref (the client then drops abruptly when the last holder
+/// releases, discarding any still-queued frames uncounted). With no Tokio
+/// runtime the ref is dropped immediately as the same fallback.
+fn spawn_graceful_close(mux: Arc<XudpClient>) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    handle.spawn(async move {
+        let deadline = tokio::time::Instant::now() + CLOSE_WAIT_TIMEOUT;
+        loop {
+            if Arc::strong_count(&mux) == 1 {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // No await since the count check, so no new Arc can have appeared.
+        if let Ok(client) = Arc::try_unwrap(mux) {
+            client.close().await;
+        }
+    });
+}
+
+/// Per-shard outbound queue scaled so total mux buffering is invariant
+/// under sharding (256 frames across all shards, at least 16 per shard).
+fn scaled_outbound_queue(shards: usize) -> usize {
+    XudpClientConfig::default()
+        .outbound_queue
+        .div_ceil(shards.max(1))
+        .max(16)
 }
 
 /// Copies one datagram into a queue buffer with XUDP frame-header headroom so
@@ -976,10 +1329,95 @@ mod tests {
         )
     }
 
+    fn nat_src(port: u16) -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), port)
+    }
+
+    fn nat_dst() -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53)
+    }
+
+    fn pending_total(bridge: &UdpNatBridge) -> usize {
+        bridge.shards.iter().map(|s| s.pending_initial.len()).sum()
+    }
+
+    fn active_shard_count(bridge: &UdpNatBridge) -> usize {
+        bridge.shards.iter().filter(|s| s.is_active()).count()
+    }
+
+    fn shard_of(bridge: &UdpNatBridge, src: SocketAddr) -> Option<usize> {
+        bridge.sessions.get(&src).map(|e| e.shard_idx)
+    }
+
+    fn test_bridge(
+        max_shards: usize,
+        max_sessions: usize,
+        idle_timeout: Duration,
+    ) -> (UdpNatBridge, mpsc::Receiver<Vec<u8>>) {
+        let (tun_tx, tun_rx) = mpsc::channel(64);
+        let bridge = UdpNatBridge::new(
+            dummy_client_config(),
+            UdpBridgeConfig {
+                max_shards,
+                max_sessions,
+                idle_timeout,
+            },
+            tun_tx,
+            Arc::new(Notify::new()),
+            dummy_drops(),
+        );
+        (bridge, tun_rx)
+    }
+
+    fn install_test_mux(
+        bridge: &mut UdpNatBridge,
+        idx: usize,
+        max_sessions: usize,
+        reply_queue: usize,
+        outbound_queue: usize,
+    ) -> mpsc::Receiver<Vec<u8>> {
+        let (client, outbound_rx) =
+            XudpClient::new_for_test(max_sessions, reply_queue, outbound_queue);
+        bridge.shards[idx].mux = Some(Arc::new(client));
+        outbound_rx
+    }
+
+    /// Aborts a shard's spawned connect task and completes its connect
+    /// with `client` through the real `poll_connect` flush path.
+    fn complete_shard_connect(bridge: &mut UdpNatBridge, idx: usize, client: XudpClient) {
+        if let Some(handle) = bridge.shards[idx].connect_task.take() {
+            handle.abort();
+        }
+        let (tx, rx) = oneshot::channel();
+        bridge.shards[idx].connecting = Some(rx);
+        let _ = tx.send(Some(Arc::new(client)));
+        bridge.poll_connect();
+    }
+
+    async fn recv_frame(rx: &mut mpsc::Receiver<Vec<u8>>, what: &str) -> Vec<u8> {
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("{what}: timed out waiting for a mux frame"))
+            .unwrap_or_else(|| panic!("{what}: mux outbound queue closed"))
+    }
+
+    fn frame_has(frame: &[u8], marker: &[u8]) -> bool {
+        frame.windows(marker.len()).any(|window| window == marker)
+    }
+
     fn insert_fake_entry(
         bridge: &mut UdpNatBridge,
         src: SocketAddr,
         last_active_ms: u64,
+    ) -> mpsc::Receiver<(SocketAddr, Vec<u8>)> {
+        insert_fake_entry_on_shard(bridge, src, last_active_ms, 0)
+    }
+
+    fn insert_fake_entry_on_shard(
+        bridge: &mut UdpNatBridge,
+        src: SocketAddr,
+        last_active_ms: u64,
+        shard_idx: usize,
     ) -> mpsc::Receiver<(SocketAddr, Vec<u8>)> {
         let (tx, rx) = mpsc::channel(PER_SESSION_SEND_QUEUE);
         let finished = Arc::new(AtomicBool::new(false));
@@ -1000,6 +1438,7 @@ mod tests {
                 last_active_ms: Arc::new(AtomicU64::new(last_active_ms)),
                 finished,
                 task,
+                shard_idx,
             },
         );
         rx
@@ -1083,6 +1522,7 @@ mod tests {
         let mut bridge = UdpNatBridge::new(
             dummy_client_config(),
             UdpBridgeConfig {
+                max_shards: DEFAULT_XUDP_SHARDS,
                 max_sessions: 4,
                 idle_timeout: Duration::from_secs(60),
             },
@@ -1112,6 +1552,7 @@ mod tests {
                 last_active_ms: Arc::new(AtomicU64::new(bridge.now_ms())),
                 finished: Arc::new(AtomicBool::new(false)),
                 task,
+                shard_idx: 0,
             },
         );
         assert_eq!(
@@ -1130,6 +1571,7 @@ mod tests {
         let mut bridge = UdpNatBridge::new(
             dummy_client_config(),
             UdpBridgeConfig {
+                max_shards: DEFAULT_XUDP_SHARDS,
                 max_sessions: 4,
                 idle_timeout: Duration::from_secs(300),
             },
@@ -1196,6 +1638,7 @@ mod tests {
                 last_active_ms: Arc::new(AtomicU64::new(bridge.now_ms())),
                 finished: Arc::new(AtomicBool::new(false)),
                 task,
+                shard_idx: 0,
             },
         );
         assert_eq!(bridge.next_sweep_delay_ms(), Some(0));
@@ -1225,6 +1668,7 @@ mod tests {
         let mut bridge = UdpNatBridge::new(
             dummy_client_config(),
             UdpBridgeConfig {
+                max_shards: DEFAULT_XUDP_SHARDS,
                 max_sessions: 4,
                 idle_timeout: Duration::from_secs(60),
             },
@@ -1277,6 +1721,7 @@ mod tests {
         let mut bridge = UdpNatBridge::new(
             dummy_client_config(),
             UdpBridgeConfig {
+                max_shards: DEFAULT_XUDP_SHARDS,
                 max_sessions: 8,
                 idle_timeout: Duration::from_secs(60),
             },
@@ -1360,6 +1805,7 @@ mod tests {
         let mut bridge = UdpNatBridge::new(
             dummy_client_config(),
             UdpBridgeConfig {
+                max_shards: DEFAULT_XUDP_SHARDS,
                 max_sessions: 2,
                 idle_timeout: Duration::from_millis(20),
             },
@@ -1402,7 +1848,7 @@ mod tests {
         assert!(bridge.sessions.contains_key(&src_active));
         assert!(!bridge.sessions.contains_key(&src_expired));
         assert_eq!(
-            bridge.pending_initial.len(),
+            pending_total(&bridge),
             1,
             "new datagram should be queued after reclaiming expired slot"
         );
@@ -1412,11 +1858,13 @@ mod tests {
         let src_dropped = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 50_005);
         let active2_ms = bridge.now_ms();
         let _rx_active2 = insert_fake_entry(&mut bridge, src_active2, active2_ms);
-        bridge.pending_initial.clear();
+        for shard in &mut bridge.shards {
+            shard.pending_initial.clear();
+        }
         bridge.handle_datagram(src_dropped, dst, b"overflow");
         assert_eq!(bridge.sessions.len(), 2);
         assert!(
-            bridge.pending_initial.is_empty(),
+            pending_total(&bridge) == 0,
             "datagram must be dropped when table remains full after lazy sweep"
         );
     }
@@ -1425,24 +1873,30 @@ mod tests {
     async fn backoff_queues_datagrams_reports_remaining_delay_and_retries_after_expiry() {
         let (tun_tx, _tun_rx) = mpsc::channel(8);
         let waker = Arc::new(Notify::new());
+        // Single-shard bridge: backoff timing below is shard 0's alone.
         let mut bridge = UdpNatBridge::new(
             dummy_client_config(),
             UdpBridgeConfig {
+                max_shards: DEFAULT_XUDP_SHARDS,
                 max_sessions: 4,
                 idle_timeout: Duration::from_secs(5),
             },
             tun_tx,
             waker,
             dummy_drops(),
-        );
+        )
+        .with_max_shards(1);
 
         // Simulate a failed initial XUDP connect to enter reconnect backoff.
         let (tx, rx) = oneshot::channel();
         let _ = tx.send(None);
-        bridge.connecting = Some(rx);
+        bridge.shards[0].connecting = Some(rx);
         bridge.poll_connect();
-        assert_eq!(bridge.connect_backoff_ms, INITIAL_CONNECT_BACKOFF_MS);
-        assert!(bridge.next_connect_allowed_ms > bridge.now_ms());
+        assert_eq!(
+            bridge.shards[0].connect_backoff_ms,
+            INITIAL_CONNECT_BACKOFF_MS
+        );
+        assert!(bridge.shards[0].next_connect_allowed_ms > bridge.now_ms());
         assert_eq!(
             bridge.next_sweep_delay_ms(),
             None,
@@ -1453,8 +1907,8 @@ mod tests {
         let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 51_001);
         let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53);
         bridge.handle_datagram(src, dst, b"queued-during-backoff");
-        assert!(bridge.connecting.is_none());
-        assert_eq!(bridge.pending_initial.len(), 1);
+        assert!(bridge.shards[0].connecting.is_none());
+        assert_eq!(bridge.shards[0].pending_initial.len(), 1);
         let delay = bridge
             .next_sweep_delay_ms()
             .expect("queued datagram during backoff must schedule retry wakeup");
@@ -1478,13 +1932,14 @@ mod tests {
 
         // Once backoff elapses, `poll_connect()` must automatically start a
         // background reconnect while keeping the queued datagram for flushing.
-        bridge.next_connect_allowed_ms = bridge.now_ms();
+        bridge.shards[0].next_connect_allowed_ms = bridge.now_ms();
         bridge.poll_connect();
         assert!(
-            bridge.connecting.is_some(),
+            bridge.shards[0].connecting.is_some(),
             "poll_connect must trigger background connect after backoff expires"
         );
-        assert_eq!(bridge.pending_initial.len(), 1);
+        assert_eq!(bridge.shards[0].pending_initial.len(), 1);
+        bridge.reset();
     }
 
     #[tokio::test]
@@ -1495,6 +1950,7 @@ mod tests {
         let mut bridge = UdpNatBridge::new(
             dummy_client_config(),
             UdpBridgeConfig {
+                max_shards: DEFAULT_XUDP_SHARDS,
                 max_sessions: 1,
                 idle_timeout: Duration::from_secs(60),
             },
@@ -1524,6 +1980,7 @@ mod tests {
                 last_active_ms: Arc::new(AtomicU64::new(bridge.now_ms())),
                 finished: Arc::new(AtomicBool::new(false)),
                 task,
+                shard_idx: 0,
             },
         );
         bridge.handle_datagram(src, dst, b"queue-full");
@@ -1538,17 +1995,18 @@ mod tests {
         // Clearing the pending queue during a failed reconnect is counted.
         bridge.sessions.clear();
         bridge.handle_datagram(other, dst, b"pending");
-        let queued = bridge.pending_initial.len();
+        let queued = pending_total(&bridge);
         assert_eq!(queued, 1, "a datagram queued while offline stays pending");
         let pending_drops_before = drops.snapshot().udp_pending_full;
         let (tx, rx) = oneshot::channel();
         let _ = tx.send(None);
-        bridge.connecting = Some(rx);
+        bridge.shards[0].connecting = Some(rx);
         bridge.poll_connect();
         assert!(
-            bridge.pending_initial.is_empty(),
+            pending_total(&bridge) == 0,
             "a failed connect must clear the pending queue"
         );
+        bridge.reset();
         assert!(
             drops.snapshot().udp_pending_full >= pending_drops_before + queued as u64,
             "every cleared pending datagram must be counted"
@@ -1581,6 +2039,7 @@ mod tests {
                     last_active_ms: Arc::new(AtomicU64::new(bridge.now_ms())),
                     finished: Arc::new(AtomicBool::new(false)),
                     task,
+                    shard_idx: 0,
                 },
             );
         }
@@ -1608,7 +2067,7 @@ mod tests {
             Arc::clone(&drops),
         );
         let (client, mut outbound_rx) = XudpClient::new_for_test(4, 4, 8);
-        bridge.mux = Some(Arc::new(client));
+        bridge.shards[0].mux = Some(Arc::new(client));
         let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 61_000);
         let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53);
         bridge.handle_datagram(src, dst, b"first");
@@ -1662,17 +2121,19 @@ mod tests {
     async fn backoff_queue_is_bounded_by_max_pending_connect_datagrams() {
         let (tun_tx, _tun_rx) = mpsc::channel(8);
         let waker = Arc::new(Notify::new());
+        // Single shard, so the bound below is the per-shard queue bound.
         let mut bridge = UdpNatBridge::new(
             dummy_client_config(),
             UdpBridgeConfig::default(),
             tun_tx,
             waker,
             dummy_drops(),
-        );
+        )
+        .with_max_shards(1);
 
         // Hold bridge in backoff so no background connect spawns.
-        bridge.connect_backoff_ms = MAX_CONNECT_BACKOFF_MS;
-        bridge.next_connect_allowed_ms = bridge.now_ms().saturating_add(60_000);
+        bridge.shards[0].connect_backoff_ms = MAX_CONNECT_BACKOFF_MS;
+        bridge.shards[0].next_connect_allowed_ms = bridge.now_ms().saturating_add(60_000);
 
         let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53);
         for i in 0..(MAX_PENDING_CONNECT_DATAGRAMS + 25) {
@@ -1680,11 +2141,14 @@ mod tests {
             bridge.handle_datagram(src, dst, format!("pkt-{i}").as_bytes());
         }
 
-        assert!(bridge.connecting.is_none());
-        assert_eq!(bridge.pending_initial.len(), MAX_PENDING_CONNECT_DATAGRAMS);
-        assert_eq!(bridge.pending_initial[0].2, b"pkt-0");
+        assert!(bridge.shards[0].connecting.is_none());
         assert_eq!(
-            bridge.pending_initial[MAX_PENDING_CONNECT_DATAGRAMS - 1].2,
+            bridge.shards[0].pending_initial.len(),
+            MAX_PENDING_CONNECT_DATAGRAMS
+        );
+        assert_eq!(bridge.shards[0].pending_initial[0].2, b"pkt-0");
+        assert_eq!(
+            bridge.shards[0].pending_initial[MAX_PENDING_CONNECT_DATAGRAMS - 1].2,
             format!("pkt-{}", MAX_PENDING_CONNECT_DATAGRAMS - 1).as_bytes()
         );
     }
@@ -1728,6 +2192,7 @@ mod tests {
         let mut bridge = UdpNatBridge::new(
             dummy_client_config(),
             UdpBridgeConfig {
+                max_shards: DEFAULT_XUDP_SHARDS,
                 max_sessions: 8,
                 idle_timeout: Duration::from_millis(1),
             },
@@ -1768,5 +2233,606 @@ mod tests {
             3,
             "dead-entry abort counts queued"
         );
+    }
+
+    #[test]
+    fn shard_constants_clamp_and_default() {
+        assert_eq!(DEFAULT_XUDP_SHARDS, 4);
+        assert_eq!(MOBILE_XUDP_SHARDS, 2);
+        assert_eq!(MAX_XUDP_SHARDS, 8);
+        // `new` defaults to 4 shards and opens none of them.
+        let (tun_tx, _tun_rx) = mpsc::channel(8);
+        let bridge = UdpNatBridge::new(
+            dummy_client_config(),
+            UdpBridgeConfig::default(),
+            tun_tx,
+            Arc::new(Notify::new()),
+            dummy_drops(),
+        );
+        assert_eq!(bridge.max_shards(), DEFAULT_XUDP_SHARDS);
+        assert_eq!(active_shard_count(&bridge), 0, "no mux at idle");
+        // Clamped to 1..=8.
+        let (bridge, _rx) = test_bridge(0, 8, Duration::from_secs(60));
+        assert_eq!(bridge.max_shards(), 1);
+        let (bridge, _rx) = test_bridge(99, 8, Duration::from_secs(60));
+        assert_eq!(bridge.max_shards(), MAX_XUDP_SHARDS);
+        let (bridge, _rx) = test_bridge(MOBILE_XUDP_SHARDS, 8, Duration::from_secs(60));
+        assert_eq!(bridge.max_shards(), 2);
+    }
+
+    #[tokio::test]
+    async fn shards_are_lazy_and_open_only_for_concurrent_sessions() {
+        let (mut bridge, _tun_rx) = test_bridge(4, 64, Duration::from_secs(60));
+        assert_eq!(active_shard_count(&bridge), 0);
+        for shard in &bridge.shards {
+            assert!(shard.mux.is_none() && shard.connecting.is_none());
+            assert!(shard.pending_initial.is_empty());
+        }
+        // No await between datagrams, so spawned connects cannot run yet:
+        // each new concurrent source must claim the next unused shard.
+        for i in 0..4u16 {
+            bridge.handle_datagram(nat_src(53_000 + i), nat_dst(), b"first");
+            assert_eq!(
+                active_shard_count(&bridge),
+                usize::from(i) + 1,
+                "session {} must open shard {}",
+                i + 1,
+                i + 1
+            );
+            assert_eq!(bridge.shards[i as usize].pending_initial.len(), 1);
+        }
+        assert!(bridge.sessions.is_empty(), "pending is not a session yet");
+        // A fifth concurrent source reuses the least-loaded shard (all at
+        // load 1, tie to shard 0) instead of opening a fifth mux.
+        bridge.handle_datagram(nat_src(53_004), nat_dst(), b"fifth");
+        assert_eq!(active_shard_count(&bridge), 4);
+        assert_eq!(pending_total(&bridge), 5);
+        assert_eq!(bridge.shards[0].pending_initial.len(), 2);
+        bridge.reset();
+        assert_eq!(active_shard_count(&bridge), 0);
+        assert_eq!(pending_total(&bridge), 0);
+    }
+
+    #[tokio::test]
+    async fn new_sessions_spread_least_loaded_and_stay_pinned() {
+        let (mut bridge, _tun_rx) = test_bridge(2, 64, Duration::from_secs(60));
+        let mut out0 = install_test_mux(&mut bridge, 0, 16, 16, 16);
+        let mut out1 = install_test_mux(&mut bridge, 1, 16, 16, 16);
+        let srcs = [
+            nat_src(60_000),
+            nat_src(60_001),
+            nat_src(60_002),
+            nat_src(60_003),
+        ];
+        let markers = [b"alpha-0".as_slice(), b"bravo-0", b"carol-0", b"delta-0"];
+        for (src, marker) in srcs.iter().zip(markers) {
+            bridge.handle_datagram(*src, nat_dst(), marker);
+        }
+        assert_eq!(
+            srcs.iter()
+                .map(|s| shard_of(&bridge, *s))
+                .collect::<Vec<_>>(),
+            vec![Some(0), Some(1), Some(0), Some(1)],
+            "least-loaded spread with unused-shard preference"
+        );
+        for marker in [b"alpha-0".as_slice(), b"carol-0"] {
+            let frame = recv_frame(&mut out0, "shard 0 first wave").await;
+            assert!(
+                frame_has(&frame, marker),
+                "shard 0 frame must carry {marker:?}"
+            );
+        }
+        for marker in [b"bravo-0".as_slice(), b"delta-0"] {
+            let frame = recv_frame(&mut out1, "shard 1 first wave").await;
+            assert!(
+                frame_has(&frame, marker),
+                "shard 1 frame must carry {marker:?}"
+            );
+        }
+        // Repeated packets (including a new destination) stay on the pin.
+        let dst2 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53);
+        for round in 0..3 {
+            for (src, name) in srcs.iter().zip(["alpha", "bravo", "carol", "delta"]) {
+                bridge.handle_datagram(*src, dst2, format!("{name}-r{round}").as_bytes());
+            }
+        }
+        assert_eq!(
+            srcs.iter()
+                .map(|s| shard_of(&bridge, *s))
+                .collect::<Vec<_>>(),
+            vec![Some(0), Some(1), Some(0), Some(1)],
+            "pins must not move"
+        );
+        for _ in 0..6 {
+            let frame0 = recv_frame(&mut out0, "shard 0 repeats").await;
+            assert!(
+                frame_has(&frame0, b"alpha-") || frame_has(&frame0, b"carol-"),
+                "shard 0 must never carry another shard's session"
+            );
+            let frame1 = recv_frame(&mut out1, "shard 1 repeats").await;
+            assert!(
+                frame_has(&frame1, b"bravo-") || frame_has(&frame1, b"delta-"),
+                "shard 1 must never carry another shard's session"
+            );
+        }
+        assert!(out0.try_recv().is_err() && out1.try_recv().is_err());
+        bridge.reset();
+    }
+
+    #[tokio::test]
+    async fn pending_flush_lands_on_its_assigned_shard() {
+        let (mut bridge, _tun_rx) = test_bridge(2, 64, Duration::from_secs(60));
+        let src_a = nat_src(62_000);
+        let src_b = nat_src(62_001);
+        bridge.handle_datagram(src_a, nat_dst(), b"alpha-first");
+        bridge.handle_datagram(src_b, nat_dst(), b"bravo-first");
+        assert_eq!(bridge.shards[0].pending_initial.len(), 1);
+        assert_eq!(bridge.shards[1].pending_initial.len(), 1);
+        assert!(bridge.sessions.is_empty());
+        // Shard 1 connects first: only its queued datagram flushes, onto 1.
+        let (client1, mut out1) = XudpClient::new_for_test(16, 16, 16);
+        complete_shard_connect(&mut bridge, 1, client1);
+        assert_eq!(shard_of(&bridge, src_b), Some(1));
+        assert_eq!(shard_of(&bridge, src_a), None);
+        assert_eq!(bridge.shards[0].pending_initial.len(), 1);
+        let frame = recv_frame(&mut out1, "shard 1 flush").await;
+        assert!(frame_has(&frame, b"bravo-first"));
+        // Shard 0 connects next: its datagram flushes onto 0, not onto 1.
+        let (client0, mut out0) = XudpClient::new_for_test(16, 16, 16);
+        complete_shard_connect(&mut bridge, 0, client0);
+        assert_eq!(shard_of(&bridge, src_a), Some(0));
+        let frame = recv_frame(&mut out0, "shard 0 flush").await;
+        assert!(frame_has(&frame, b"alpha-first"));
+        bridge.reset();
+    }
+
+    #[tokio::test]
+    async fn shard_in_backoff_is_skipped_for_new_sessions() {
+        let (mut bridge, _tun_rx) = test_bridge(2, 64, Duration::from_secs(60));
+        bridge.handle_datagram(nat_src(63_000), nat_dst(), b"first");
+        assert!(bridge.shards[0].connecting.is_some());
+        // Fail shard 0's connect deterministically and enter its backoff.
+        if let Some(handle) = bridge.shards[0].connect_task.take() {
+            handle.abort();
+        }
+        let (tx, rx) = oneshot::channel();
+        bridge.shards[0].connecting = Some(rx);
+        let _ = tx.send(None);
+        bridge.poll_connect();
+        assert_eq!(
+            bridge.shards[0].connect_backoff_ms,
+            INITIAL_CONNECT_BACKOFF_MS
+        );
+        assert_eq!(pending_total(&bridge), 0, "failure clears shard 0 queue");
+        // A new session starts shard 1 instead of queueing behind backoff.
+        bridge.handle_datagram(nat_src(63_001), nat_dst(), b"second");
+        assert!(bridge.shards[1].connecting.is_some());
+        assert_eq!(bridge.shards[1].pending_initial.len(), 1);
+        assert!(bridge.shards[0].pending_initial.is_empty());
+        bridge.reset();
+    }
+
+    #[tokio::test]
+    async fn empty_shard_closes_while_other_shard_stays_alive() {
+        let (mut bridge, _tun_rx) = test_bridge(2, 64, Duration::from_secs(60));
+        let mut out0 = install_test_mux(&mut bridge, 0, 16, 16, 16);
+        let mut out1 = install_test_mux(&mut bridge, 1, 16, 16, 16);
+        let src_a = nat_src(61_000);
+        let src_b = nat_src(61_001);
+        bridge.handle_datagram(src_a, nat_dst(), b"alpha-first");
+        bridge.handle_datagram(src_b, nat_dst(), b"bravo-first");
+        assert_eq!(shard_of(&bridge, src_a), Some(0));
+        assert_eq!(shard_of(&bridge, src_b), Some(1));
+        let _ = recv_frame(&mut out0, "shard 0 first").await;
+        let _ = recv_frame(&mut out1, "shard 1 first").await;
+        // Expire only shard 0's session, then sweep.
+        bridge.start = Instant::now() - Duration::from_secs(70);
+        bridge.sessions[&src_a]
+            .last_active_ms
+            .store(0, Ordering::Release);
+        let now_ms = bridge.now_ms();
+        bridge.sessions[&src_b]
+            .last_active_ms
+            .store(now_ms, Ordering::Release);
+        bridge.sweep_idle();
+        assert!(!bridge.sessions.contains_key(&src_a));
+        assert!(bridge.sessions.contains_key(&src_b));
+        assert!(
+            bridge.shards[0].mux.is_none(),
+            "empty shard 0 mux must close"
+        );
+        assert!(
+            bridge.shards[1].mux.is_some(),
+            "live shard 1 mux must stay open"
+        );
+        // The surviving session still forwards over shard 1.
+        bridge.handle_datagram(src_b, nat_dst(), b"bravo-alive");
+        let frame = recv_frame(&mut out1, "shard 1 after sweep").await;
+        assert!(frame_has(&frame, b"bravo-alive"));
+        // The freed shard is least-loaded, so a new session reopens it.
+        let src_c = nat_src(61_002);
+        bridge.handle_datagram(src_c, nat_dst(), b"carol-reopen");
+        assert!(bridge.shards[0].connecting.is_some());
+        assert_eq!(bridge.shards[0].pending_initial.len(), 1);
+        assert_eq!(shard_of(&bridge, src_c), None, "pending, not yet a session");
+        bridge.reset();
+    }
+
+    #[tokio::test]
+    async fn reset_closes_every_shard() {
+        let (mut bridge, _tun_rx) = test_bridge(3, 64, Duration::from_secs(60));
+        let mut out0 = install_test_mux(&mut bridge, 0, 16, 16, 16);
+        let mut out1 = install_test_mux(&mut bridge, 1, 16, 16, 16);
+        bridge.handle_datagram(nat_src(64_000), nat_dst(), b"alpha-first");
+        bridge.handle_datagram(nat_src(64_001), nat_dst(), b"bravo-first");
+        // Third concurrent source claims shard 2 and queues pending.
+        bridge.handle_datagram(nat_src(64_002), nat_dst(), b"carol-pending");
+        assert_eq!(active_shard_count(&bridge), 3);
+        let _ = recv_frame(&mut out0, "shard 0 first").await;
+        let _ = recv_frame(&mut out1, "shard 1 first").await;
+        bridge.reset();
+        assert!(bridge.sessions.is_empty());
+        assert_eq!(pending_total(&bridge), 0);
+        for shard in &bridge.shards {
+            assert!(shard.mux.is_none() && shard.connecting.is_none());
+            assert!(shard.connect_task.is_none());
+            assert_eq!(shard.connect_backoff_ms, 0);
+            assert_eq!(shard.next_connect_allowed_ms, 0);
+        }
+        assert_eq!(
+            bridge.drops.snapshot().udp_pending_full,
+            1,
+            "the one pending datagram is counted on reset"
+        );
+        // Idempotent: a second reset changes nothing and cannot panic.
+        bridge.reset();
+        assert_eq!(bridge.drops.snapshot().udp_pending_full, 1);
+    }
+
+    #[tokio::test]
+    async fn global_session_cap_is_enforced_across_shards() {
+        let (mut bridge, _tun_rx) = test_bridge(4, 3, Duration::from_secs(60));
+        let mut outs: Vec<mpsc::Receiver<Vec<u8>>> = (0..4)
+            .map(|idx| install_test_mux(&mut bridge, idx, 16, 16, 16))
+            .collect();
+        let srcs = [nat_src(65_000), nat_src(65_001), nat_src(65_002)];
+        for src in srcs {
+            bridge.handle_datagram(src, nat_dst(), b"first");
+        }
+        assert_eq!(bridge.sessions.len(), 3);
+        assert_eq!(
+            srcs.iter()
+                .map(|s| shard_of(&bridge, *s))
+                .collect::<Vec<_>>(),
+            vec![Some(0), Some(1), Some(2)],
+            "three sessions spread over three shards"
+        );
+        for (idx, out) in outs.iter_mut().take(3).enumerate() {
+            let _ = recv_frame(out, "first wave").await;
+            let _ = idx;
+        }
+        // Fourth distinct source exceeds the global cap even though shard 3
+        // mux is idle: the cap is bridge-wide, not per shard.
+        let late = nat_src(65_003);
+        bridge.handle_datagram(late, nat_dst(), b"overflow");
+        assert_eq!(bridge.sessions.len(), 3);
+        assert_eq!(shard_of(&bridge, late), None);
+        assert_eq!(pending_total(&bridge), 0);
+        assert_eq!(bridge.drops.snapshot().udp_session_table_full, 1);
+        bridge.reset();
+    }
+
+    #[tokio::test]
+    async fn stalled_shard_does_not_block_other_shard() {
+        let (mut bridge, _tun_rx) = test_bridge(2, 64, Duration::from_secs(60));
+        // Shard 0 outbound queue holds only 2 frames; we never drain it.
+        let mut out0 = install_test_mux(&mut bridge, 0, 16, 16, 2);
+        let mut out1 = install_test_mux(&mut bridge, 1, 16, 16, 16);
+        let src_a = nat_src(56_000);
+        let src_b = nat_src(56_001);
+        bridge.handle_datagram(src_a, nat_dst(), b"alpha-first");
+        bridge.handle_datagram(src_b, nat_dst(), b"bravo-first");
+        let _ = recv_frame(&mut out0, "shard 0 first").await;
+        let _ = recv_frame(&mut out1, "shard 1 first").await;
+        for i in 0..8 {
+            bridge.handle_datagram(src_a, nat_dst(), format!("stall-{i}").as_bytes());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(shard_of(&bridge, src_a), Some(0));
+        assert!(
+            bridge.drops.snapshot().udp_mux_q > 0,
+            "shard 0 must actually be stalled (outbound queue full)"
+        );
+        bridge.handle_datagram(src_b, nat_dst(), b"bravo-independent");
+        let frame = tokio::time::timeout(Duration::from_millis(500), out1.recv())
+            .await
+            .expect("shard 1 packet must not wait on stalled shard 0")
+            .expect("shard 1 queue stays open");
+        assert!(frame_has(&frame, b"bravo-independent"));
+        bridge.reset();
+    }
+
+    #[tokio::test]
+    async fn flush_at_capacity_with_live_session_counts_drop_without_reconnect() {
+        // B1 regression: flushing shard 1 at global capacity must count
+        // the drop once and must not respawn a connect or requeue.
+        let (mut bridge, _tun_rx) = test_bridge(2, 1, Duration::from_secs(60));
+        let src_a = nat_src(47_000);
+        let src_b = nat_src(47_001);
+        bridge.handle_datagram(src_a, nat_dst(), b"alpha-first");
+        bridge.handle_datagram(src_b, nat_dst(), b"bravo-first");
+        assert_eq!(bridge.shards[0].pending_initial.len(), 1);
+        assert_eq!(bridge.shards[1].pending_initial.len(), 1);
+        let (client0, mut out0) = XudpClient::new_for_test(16, 16, 16);
+        complete_shard_connect(&mut bridge, 0, client0);
+        assert_eq!(shard_of(&bridge, src_a), Some(0));
+        let _ = recv_frame(&mut out0, "shard 0 flush").await;
+        // Table is now full (1/1) with a live session on shard 0.
+        let (client1, _out1) = XudpClient::new_for_test(16, 16, 16);
+        complete_shard_connect(&mut bridge, 1, client1);
+        assert_eq!(
+            bridge.drops.snapshot().udp_session_table_full,
+            1,
+            "flushed datagram at capacity is counted once"
+        );
+        assert!(
+            bridge.shards[1].pending_initial.is_empty(),
+            "datagram must not be requeued"
+        );
+        assert!(
+            bridge.shards[1].connecting.is_none(),
+            "no reconnect may be spawned (B1 loop)"
+        );
+        assert_eq!(bridge.sessions.len(), 1);
+        assert!(bridge.sessions.contains_key(&src_a));
+        bridge.reset();
+    }
+
+    #[tokio::test]
+    async fn flush_at_capacity_reuses_freed_slot_without_closing_flushing_shard() {
+        // B1 core: the capacity sweep frees a slot by expiring shard 0's
+        // session, but must not empty-close the flushing shard 1 whose
+        // pending datagrams now live only in the flush loop's local deque.
+        let (mut bridge, _tun_rx) = test_bridge(2, 1, Duration::from_secs(60));
+        let src_a = nat_src(47_100);
+        let src_b = nat_src(47_101);
+        bridge.handle_datagram(src_a, nat_dst(), b"alpha-first");
+        bridge.handle_datagram(src_b, nat_dst(), b"bravo-first");
+        let (client0, _out0) = XudpClient::new_for_test(16, 16, 16);
+        complete_shard_connect(&mut bridge, 0, client0);
+        assert_eq!(shard_of(&bridge, src_a), Some(0));
+        // Expire shard 0's session so the flush sweep frees the only slot.
+        bridge.start = Instant::now() - Duration::from_secs(70);
+        bridge.sessions[&src_a]
+            .last_active_ms
+            .store(0, Ordering::Release);
+        let (client1, mut out1) = XudpClient::new_for_test(16, 16, 16);
+        complete_shard_connect(&mut bridge, 1, client1);
+        assert_eq!(
+            shard_of(&bridge, src_b),
+            Some(1),
+            "datagram lands on the flushing shard whose mux survived the sweep"
+        );
+        let frame = recv_frame(&mut out1, "shard 1 flush after sweep").await;
+        assert!(frame_has(&frame, b"bravo-first"));
+        assert!(bridge.shards[1].connecting.is_none());
+        assert_eq!(pending_total(&bridge), 0);
+        assert!(bridge.shards[1].mux.is_some(), "flushing mux stays open");
+        assert_eq!(bridge.drops.snapshot().udp_session_table_full, 0);
+        bridge.reset();
+    }
+
+    #[tokio::test]
+    async fn set_max_shards_shrink_counts_pending_drops() {
+        let (mut bridge, _tun_rx) = test_bridge(2, 64, Duration::from_secs(60));
+        bridge.handle_datagram(nat_src(47_200), nat_dst(), b"alpha-first");
+        bridge.handle_datagram(nat_src(47_201), nat_dst(), b"bravo-first");
+        assert_eq!(bridge.shards[1].pending_initial.len(), 1);
+        bridge.set_max_shards(1);
+        assert_eq!(bridge.max_shards(), 1);
+        assert_eq!(
+            bridge.drops.snapshot().udp_pending_full,
+            1,
+            "pending datagrams on drained shards are counted, not lost"
+        );
+        bridge.reset();
+    }
+
+    #[test]
+    fn mobile_config_passed_directly_yields_two_shards() {
+        let (tun_tx, _tun_rx) = mpsc::channel(8);
+        let bridge = UdpNatBridge::new(
+            dummy_client_config(),
+            UdpBridgeConfig::mobile(),
+            tun_tx,
+            Arc::new(Notify::new()),
+            dummy_drops(),
+        );
+        assert_eq!(
+            bridge.max_shards(),
+            MOBILE_XUDP_SHARDS,
+            "constructor must honor UdpBridgeConfig.max_shards"
+        );
+    }
+
+    #[test]
+    fn scaled_outbound_queue_is_invariant_under_sharding() {
+        assert_eq!(scaled_outbound_queue(1), 256);
+        assert_eq!(scaled_outbound_queue(2), 128);
+        assert_eq!(scaled_outbound_queue(4), 64);
+        assert_eq!(scaled_outbound_queue(8), 32);
+        assert_eq!(scaled_outbound_queue(0), 256);
+        for shards in [1usize, 2, 4, 8] {
+            assert_eq!(scaled_outbound_queue(shards) * shards, 256);
+        }
+        assert_eq!(scaled_outbound_queue(99), 16, "per-shard floor is 16");
+    }
+
+    #[test]
+    fn start_connect_without_runtime_queues_without_panicking() {
+        // Plain #[test]: no Tokio runtime is installed on this thread.
+        let (tun_tx, _tun_rx) = mpsc::channel(8);
+        let mut bridge = UdpNatBridge::new(
+            dummy_client_config(),
+            UdpBridgeConfig::default(),
+            tun_tx,
+            Arc::new(Notify::new()),
+            dummy_drops(),
+        )
+        .with_max_shards(1);
+        bridge.handle_datagram(nat_src(47_300), nat_dst(), b"sync-caller");
+        assert!(
+            bridge.shards[0].connecting.is_none(),
+            "no connect may spawn outside a runtime"
+        );
+        assert_eq!(
+            bridge.shards[0].pending_initial.len(),
+            1,
+            "datagram stays queued for a later async poll"
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_repeats_from_one_source_coalesce() {
+        let (mut bridge, _tun_rx) = test_bridge(1, 64, Duration::from_secs(60));
+        bridge.shards[0].connect_backoff_ms = MAX_CONNECT_BACKOFF_MS;
+        bridge.shards[0].next_connect_allowed_ms = bridge.now_ms().saturating_add(60_000);
+        let src_x = nat_src(47_400);
+        let src_y = nat_src(47_401);
+        bridge.handle_datagram(src_x, nat_dst(), b"v1");
+        bridge.handle_datagram(src_x, nat_dst(), b"v2");
+        bridge.handle_datagram(src_y, nat_dst(), b"other");
+        bridge.handle_datagram(src_x, nat_dst(), b"v3");
+        assert_eq!(
+            bridge.shards[0].pending_initial.len(),
+            2,
+            "repeats from one source share one queued entry"
+        );
+        let entry = bridge.shards[0]
+            .pending_initial
+            .iter()
+            .find(|e| e.0 == src_x)
+            .expect("src_x entry");
+        assert_eq!(entry.2, b"v3", "latest datagram wins");
+        assert_eq!(bridge.shard_load(0), 2, "load counts distinct sources");
+        bridge.reset();
+    }
+
+    #[tokio::test]
+    async fn pending_flood_is_bounded_and_counted_at_flush() {
+        let (mut bridge, _tun_rx) = test_bridge(1, 8, Duration::from_secs(60));
+        bridge.shards[0].connect_backoff_ms = MAX_CONNECT_BACKOFF_MS;
+        bridge.shards[0].next_connect_allowed_ms = bridge.now_ms().saturating_add(60_000);
+        let total = MAX_PENDING_CONNECT_DATAGRAMS + 25;
+        for i in 0..total {
+            let src = nat_src(52_000 + i as u16);
+            bridge.handle_datagram(src, nat_dst(), format!("pkt-{i}").as_bytes());
+        }
+        assert_eq!(
+            bridge.shards[0].pending_initial.len(),
+            MAX_PENDING_CONNECT_DATAGRAMS
+        );
+        assert_eq!(
+            bridge.drops.snapshot().udp_pending_full,
+            25,
+            "overflow beyond the per-shard bound is counted"
+        );
+        let (client, _out) = XudpClient::new_for_test(16, 16, 16);
+        complete_shard_connect(&mut bridge, 0, client);
+        assert_eq!(bridge.sessions.len(), 8, "global cap binds at flush");
+        assert_eq!(
+            bridge.drops.snapshot().udp_session_table_full,
+            (MAX_PENDING_CONNECT_DATAGRAMS - 8) as u64,
+            "every flushed datagram past the cap is counted once"
+        );
+        assert_eq!(pending_total(&bridge), 0);
+        assert!(bridge.shards[0].connecting.is_none());
+        bridge.reset();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn graceful_close_after_sweep_completes_on_real_server() {
+        use beam_core::tls::server::ConnectionOutcome;
+        const SECRET: [u8; 32] = [0x37; 32];
+        const USER_ID: [u8; 16] = [0xaa; 16];
+        let beam_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind beam");
+        let beam_addr = beam_listener.local_addr().expect("beam addr");
+        let server_config = Arc::new(
+            beam_core::tls::TlsServerConfig::new(
+                SECRET,
+                vec!["0123456789abcdef".to_string()],
+                vec!["whatsapp.net".to_string()],
+                [0, 0, 0],
+                [255, 255, 255],
+                Some(Duration::from_secs(300)),
+                NetLocation {
+                    address: Address::Ipv4(Ipv4Addr::LOCALHOST),
+                    port: 1,
+                },
+                Duration::from_secs(5),
+                beam_core::tls::TLS_RECORD_HEADER_LEN + beam_core::tls::MAX_RECORD_LEN,
+                USER_ID,
+            )
+            .expect("server config"),
+        );
+        let server_task = tokio::spawn(async move {
+            let (sock, _) = beam_listener.accept().await.expect("accept beam");
+            beam_core::tls::handle_connection(sock, server_config).await
+        });
+        let key = aws_lc_rs::agreement::PrivateKey::from_private_key(
+            &aws_lc_rs::agreement::X25519,
+            &SECRET,
+        )
+        .expect("test server key");
+        let public: [u8; 32] = key
+            .compute_public_key()
+            .expect("test server public")
+            .as_ref()
+            .try_into()
+            .expect("32-byte public key");
+        let reality = beam_core::reality::RealityClientConfig::new(
+            public,
+            "0123456789abcdef",
+            "whatsapp.net",
+        )
+        .expect("reality");
+        let mut client_cfg = BeamClientConfig::new(beam_addr, reality, USER_ID);
+        client_cfg.handshake_timeout = Duration::from_secs(5);
+        let client = XudpClient::connect(&client_cfg, XudpClientConfig::default())
+            .await
+            .expect("real mux connect");
+        let (mut bridge, _tun_rx) = test_bridge(1, 4, Duration::from_secs(60));
+        bridge.client_config = client_cfg;
+        bridge.shards[0].mux = Some(Arc::new(client));
+        let src = nat_src(47_500);
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53);
+        bridge.handle_datagram(src, dst, b"graceful-first");
+        assert_eq!(shard_of(&bridge, src), Some(0));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Expire the session and sweep synchronously: the aborted session
+        // task still holds its mux Arc at this instant, so the graceful
+        // close must wait for it instead of being skipped.
+        bridge.start = Instant::now() - Duration::from_secs(70);
+        bridge.sessions[&src]
+            .last_active_ms
+            .store(0, Ordering::Release);
+        bridge.sweep_idle();
+        assert!(bridge.shards[0].mux.is_none(), "slot taken at sweep");
+        assert!(!bridge.sessions.contains_key(&src));
+        let outcome = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("server must observe the mux close")
+            .expect("server task join")
+            .expect("server must end cleanly after graceful close");
+        assert_eq!(
+            outcome,
+            ConnectionOutcome::Authenticated {
+                command: beam_core::vless::Command::Mux
+            }
+        );
+        bridge.reset();
     }
 }

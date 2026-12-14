@@ -11,8 +11,8 @@ use base64::Engine as _;
 use beam_core::client::BeamClientConfig;
 use beam_core::reality::RealityClientConfig;
 use beam_tun::{
-    DnsConfig, DnsUpstream, IpNet, RoutePolicy, TUN_V6_NET, TcpStackConfig, TunEngineConfig,
-    UdpBridgeConfig,
+    DEFAULT_XUDP_SHARDS, DnsConfig, DnsUpstream, IpNet, RoutePolicy, TUN_V6_NET, TcpStackConfig,
+    TunEngineConfig, UdpBridgeConfig,
 };
 use serde::Deserialize;
 use uuid::Uuid;
@@ -20,6 +20,12 @@ use uuid::Uuid;
 /// Maximum config file size read by [`ClientFileConfig::load`]: 256 KiB,
 /// matching `beam_core::bounded_read`. Real configs are far below it.
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
+
+/// Caller deadline for a config load whose `server.address` is a hostname:
+/// the OS resolver has no deadline of its own, so the bounded entry points
+/// abandon the wait after this long (the blocked thread keeps running to
+/// the end of its resolver call and its result is dropped).
+pub const HOSTNAME_RESOLUTION_DEADLINE: Duration = Duration::from_secs(10);
 
 const TCP_STACK_BUFFER_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 const MIN_TCP_SOCKET_BUFFER_BYTES: usize = 64 * 1024;
@@ -54,8 +60,10 @@ pub struct ClientFileConfig {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerSection {
-    /// Server socket address (`ip:port`).
-    pub address: SocketAddr,
+    /// Server address (`ip:port` or `hostname:port`). A hostname resolves
+    /// once here, before the TUN exists, and every resolved candidate is
+    /// raced with Happy Eyeballs and excluded from the tunnel.
+    pub address: String,
     /// Cover SNI hostname (e.g. `whatsapp.net`).
     pub sni: String,
     /// Server X25519 public key in base64url (no padding).
@@ -136,6 +144,10 @@ pub struct DnsSection {
     pub cache_size: usize,
     #[serde(default = "default_dns_timeout_ms")]
     pub query_timeout_ms: u64,
+    /// Seconds past TTL a cached answer may still be served stale
+    /// (RFC 8767) while one background refresh runs; `0` disables it.
+    #[serde(default = "default_dns_stale_grace_secs")]
+    pub stale_grace_secs: u64,
     #[serde(default)]
     pub ipv4_only: bool,
 }
@@ -150,6 +162,7 @@ impl Default for DnsSection {
             local_suffixes: default_local_suffixes(),
             cache_size: default_dns_cache_size(),
             query_timeout_ms: default_dns_timeout_ms(),
+            stale_grace_secs: default_dns_stale_grace_secs(),
             ipv4_only: false,
         }
     }
@@ -164,6 +177,9 @@ pub struct BypassSection {
     pub domains: Vec<String>,
 }
 
+/// User-tunable limits. The XUDP shard count is intentionally not a
+/// user knob here: it is fixed by profile (4 on desktop, 2 on mobile,
+/// clamped to `1..=8` in `beam-tun`), see `docs/COMPATIBILITY.md`.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LimitsSection {
@@ -248,6 +264,9 @@ fn default_dns_cache_size() -> usize {
 fn default_dns_timeout_ms() -> u64 {
     4_000
 }
+fn default_dns_stale_grace_secs() -> u64 {
+    300
+}
 
 /// Errors returned while loading or validating `beam-client` configuration.
 #[derive(Debug, thiserror::Error)]
@@ -280,6 +299,61 @@ fn toml_parse_error(err: toml::de::Error, input: &str) -> ConfigError {
     ConfigError::Toml(location)
 }
 
+/// Fixed timeout error for a config load abandoned at the deadline.
+fn resolution_timed_out() -> ConfigError {
+    ConfigError::Invalid(
+        "server.address hostname resolution timed out; check DNS or use an IP literal".to_owned(),
+    )
+}
+
+/// Runs `work` on a detached thread and waits at most `deadline` for it.
+///
+/// On expiry the thread is abandoned, not killed: a blocked OS resolver
+/// call cannot be cancelled, so it runs to its own end and its result is
+/// dropped when the channel receiver is gone.
+fn run_bounded<T, F>(deadline: Duration, work: F) -> Result<T, ConfigError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, ConfigError> + Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(work());
+    });
+    match rx.recv_timeout(deadline) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(resolution_timed_out()),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(ConfigError::Invalid(
+            "config load thread ended without a result".to_owned(),
+        )),
+    }
+}
+
+/// Async form of [`run_bounded`]: `spawn_blocking` raced against
+/// [`HOSTNAME_RESOLUTION_DEADLINE`]; the blocking thread is abandoned on
+/// expiry, not killed.
+// The Windows service is the production caller; on other targets only the
+// tests exercise it.
+#[cfg_attr(not(windows), allow(dead_code))]
+async fn run_blocking_bounded<T, F>(work: F) -> Result<T, ConfigError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, ConfigError> + Send + 'static,
+{
+    match tokio::time::timeout(
+        HOSTNAME_RESOLUTION_DEADLINE,
+        tokio::task::spawn_blocking(work),
+    )
+    .await
+    {
+        Ok(Ok(result)) => result,
+        Ok(Err(join_err)) => Err(ConfigError::Invalid(format!(
+            "config load task failed: {join_err}"
+        ))),
+        Err(_) => Err(resolution_timed_out()),
+    }
+}
+
 /// Validated runtime configuration ready for `beam-tun`.
 #[derive(Clone, Debug)]
 pub struct ValidatedConfig {
@@ -294,7 +368,11 @@ pub struct ValidatedConfig {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub auto_connect: bool,
     pub log_level: String,
-    pub server_ip: IpAddr,
+    /// Every dial candidate IP (deduped, capped at
+    /// `MAX_DIAL_CANDIDATES`); element 0 is the primary. The route guards
+    /// install one OS host bypass per entry so no candidate's SYN can
+    /// enter the TUN and be dropped as excluded.
+    pub server_ips: Vec<IpAddr>,
     pub fixed_local_dns: Option<IpAddr>,
     pub initial_local_dns: Option<IpAddr>,
     pub bypass_cidrs: Vec<String>,
@@ -309,7 +387,7 @@ const SAMPLE_SHORT_ID: &str = "0123456789abcdef";
 
 fn check_sample_placeholders(cfg: &ClientFileConfig) -> Option<String> {
     let mut fields = Vec::new();
-    if cfg.server.address.to_string() == SAMPLE_SERVER_ADDRESS {
+    if cfg.server.address.trim() == SAMPLE_SERVER_ADDRESS {
         fields.push("server.address");
     }
     if cfg.server.public_key.trim() == SAMPLE_PUBLIC_KEY {
@@ -362,6 +440,40 @@ impl ClientFileConfig {
     pub fn parse_and_validate(raw: &str) -> Result<ValidatedConfig, ConfigError> {
         let cfg: Self = toml::from_str(raw).map_err(|err| toml_parse_error(err, raw))?;
         cfg.validate()
+    }
+
+    /// Loads a config file under the caller deadline
+    /// [`HOSTNAME_RESOLUTION_DEADLINE`].
+    ///
+    /// A hostname `server.address` resolves through the blocking OS
+    /// resolver, which has no caller-controlled deadline (resolv.conf
+    /// timeout x attempts x search-domain expansion can be minutes on a
+    /// broken resolver). The load runs on a detached thread and the wait
+    /// is bounded: on expiry the thread is abandoned, not killed, and
+    /// this returns a fixed timeout error. Its resolver call ends on its
+    /// own and the value it computes is dropped.
+    pub fn load_bounded(path: &Path) -> Result<ValidatedConfig, ConfigError> {
+        let owned = path.to_path_buf();
+        run_bounded(HOSTNAME_RESOLUTION_DEADLINE, move || Self::load(&owned))
+    }
+
+    /// Parses and validates config text under [`HOSTNAME_RESOLUTION_DEADLINE`];
+    /// see [`Self::load_bounded`] for the abandon-on-timeout semantics.
+    pub fn parse_and_validate_bounded(raw: &str) -> Result<ValidatedConfig, ConfigError> {
+        let owned = raw.to_owned();
+        run_bounded(HOSTNAME_RESOLUTION_DEADLINE, move || {
+            Self::parse_and_validate(&owned)
+        })
+    }
+
+    /// Async form of [`Self::load_bounded`]: the load runs on
+    /// `spawn_blocking` raced against [`HOSTNAME_RESOLUTION_DEADLINE`], so a
+    /// Tokio worker never blocks on the OS resolver. On expiry the blocking
+    /// thread is abandoned (not killed); see [`Self::load_bounded`].
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub async fn load_bounded_async(path: &Path) -> Result<ValidatedConfig, ConfigError> {
+        let owned = path.to_path_buf();
+        run_blocking_bounded(move || Self::load(&owned)).await
     }
 
     fn validate(self) -> Result<ValidatedConfig, ConfigError> {
@@ -422,14 +534,6 @@ impl ClientFileConfig {
         let reality = RealityClientConfig::new(public_key, &self.server.short_id, &self.server.sni)
             .map_err(|e| ConfigError::Invalid(e.to_string()))?;
 
-        let mut client = BeamClientConfig::new(
-            self.server.address,
-            reality,
-            *self.server.user_id.as_bytes(),
-        );
-        client.handshake_timeout = Duration::from_millis(self.limits.handshake_timeout_ms);
-        client.idle_timeout = Duration::from_millis(self.limits.idle_timeout_ms);
-
         if self.bypass.cidrs.len() > 256 {
             return Err(ConfigError::Invalid(
                 "bypass.cidrs must contain at most 256 entries".into(),
@@ -480,6 +584,11 @@ impl ClientFileConfig {
                     "dns.cache_size must be <= 16384".into(),
                 ));
             }
+            if self.dns.stale_grace_secs > 86_400 {
+                return Err(ConfigError::Invalid(
+                    "dns.stale_grace_secs must be <= 86400 (0 disables serve-stale)".into(),
+                ));
+            }
             if !(200..=30_000).contains(&self.dns.query_timeout_ms) {
                 return Err(ConfigError::Invalid(
                     "dns.query_timeout_ms must be in 200..=30000".into(),
@@ -507,6 +616,7 @@ impl ClientFileConfig {
             cfg.bypass_domains = self.bypass.domains;
             cfg.cache_size = self.dns.cache_size;
             cfg.query_timeout = Duration::from_millis(self.dns.query_timeout_ms);
+            cfg.stale_grace = Duration::from_secs(self.dns.stale_grace_secs);
             cfg.ipv4_only = self.dns.ipv4_only;
             cfg.tun_dns_peer = tun_dns_peer;
             Some(cfg)
@@ -514,8 +624,43 @@ impl ClientFileConfig {
             None
         };
 
-        let server_ip = self.server.address.ip();
-        let exclude_ips = vec![server_ip];
+        // Resolve last, after every cheap synchronous validation above,
+        // and before the TUN exists: after `auto_route` installs the
+        // default route the platform resolver would loop through our own
+        // tunnel and DNS interceptor. The blocking resolver itself has no
+        // caller-controlled deadline (glibc bounds it by resolv.conf
+        // timeout x attempts x search expansion), so production callers
+        // use the bounded entry points (`load_bounded`,
+        // `parse_and_validate_bounded`, and their async forms), which
+        // abandon the wait after `HOSTNAME_RESOLUTION_DEADLINE` instead
+        // of stalling startup, `--check`, or IPC threads on a broken
+        // resolver. The abandoned thread is not killed; it finishes its
+        // resolver call and drops the result.
+        let server_candidates = resolve_server_candidates(&self.server.address)?;
+        let Some(&server_addr) = server_candidates.first() else {
+            return Err(ConfigError::Invalid(
+                "server.address resolved to no usable address".into(),
+            ));
+        };
+        let mut client =
+            BeamClientConfig::new(server_addr, reality, *self.server.user_id.as_bytes());
+        client.server_addrs = server_candidates[1..].to_vec();
+        client.handshake_timeout = Duration::from_millis(self.limits.handshake_timeout_ms);
+        client.idle_timeout = Duration::from_millis(self.limits.idle_timeout_ms);
+
+        let server_ips: Vec<IpAddr> = {
+            let mut ips = Vec::with_capacity(server_candidates.len());
+            for addr in &server_candidates {
+                if !ips.contains(&addr.ip()) {
+                    ips.push(addr.ip());
+                }
+            }
+            ips
+        };
+        // Every candidate is excluded, not just the primary: whichever
+        // address wins the Happy Eyeballs race must never route back into
+        // the TUN it serves.
+        let exclude_ips: Vec<IpAddr> = server_candidates.iter().map(|addr| addr.ip()).collect();
 
         let route = RoutePolicy {
             reject_quic: self.tun.reject_quic,
@@ -536,6 +681,7 @@ impl ClientFileConfig {
             udp: UdpBridgeConfig {
                 max_sessions: self.limits.max_udp_sessions,
                 idle_timeout: Duration::from_millis(self.limits.idle_timeout_ms.min(60_000)),
+                max_shards: DEFAULT_XUDP_SHARDS,
             },
             dns: dns_cfg,
             network_reset: None,
@@ -559,7 +705,7 @@ impl ClientFileConfig {
             strict_kill_switch: self.tun.strict_kill_switch,
             auto_connect: self.tun.auto_connect,
             log_level: self.log.level,
-            server_ip,
+            server_ips,
             fixed_local_dns,
             initial_local_dns,
             bypass_cidrs: bypass_cidrs_raw,
@@ -613,6 +759,53 @@ fn log_level_is_valid(spec: &str) -> bool {
             Some((target, level)) => is_valid_target(target) && is_level_name(level),
             None => false,
         }
+    })
+}
+
+/// Resolves a configured `server.address` to its dial candidates.
+///
+/// An `ip:port` literal returns exactly one candidate (the unchanged fast
+/// path). A `hostname:port` resolves through the platform resolver to all
+/// usable addresses, deduplicated, family-interleaved, and capped at 16.
+fn resolve_server_candidates(address: &str) -> Result<Vec<SocketAddr>, ConfigError> {
+    let trimmed = address.trim();
+    if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+        // `1.2.3.4:0` parses fine but can never dial; reject it here like
+        // the hostname path and the link parser do.
+        if addr.port() == 0 {
+            return Err(ConfigError::Invalid(
+                "server.address port must be in 1..=65535".into(),
+            ));
+        }
+        return Ok(vec![addr]);
+    }
+    let (host, port_text) = trimmed.rsplit_once(':').ok_or_else(|| {
+        ConfigError::Invalid("server.address must be ip:port or hostname:port".into())
+    })?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    let port: u16 = port_text
+        .parse()
+        .ok()
+        .filter(|&port| port != 0)
+        .ok_or_else(|| ConfigError::Invalid("server.address port must be in 1..=65535".into()))?;
+    if host.is_empty() || host.contains(':') {
+        return Err(ConfigError::Invalid(
+            "server.address must be ip:port or hostname:port".into(),
+        ));
+    }
+    // Reject legacy numeric forms (`2130706433`, `0x7f000001`) that glibc
+    // would silently read as 127.0.0.1, and non-LDH labels: same rules as
+    // the vless:// link parser.
+    if beam_core::client::link::validate_host(host).is_err() {
+        return Err(ConfigError::Invalid(
+            "server.address must be ip:port or hostname:port".into(),
+        ));
+    }
+    beam_core::happy_eyeballs::resolve_candidates_blocking(host, port).map_err(|_| {
+        ConfigError::Invalid("server.address hostname does not resolve to a usable address".into())
     })
 }
 
@@ -787,6 +980,151 @@ mod tests {
         assert_eq!(cfg.tun_name, "beamtun0");
         assert_eq!(cfg.mtu, 1500);
         assert!(cfg.engine.route.reject_quic);
+    }
+
+    #[test]
+    fn bounded_load_abandons_a_stalled_resolution_at_the_deadline() {
+        // A stalled unit of work must fail at the deadline, not when the
+        // work eventually finishes: the OS resolver has no deadline of
+        // its own, so this is the only bound a caller gets.
+        let started = std::time::Instant::now();
+        let err = run_bounded(Duration::from_millis(20), || {
+            std::thread::sleep(Duration::from_secs(5));
+            Ok::<(), ConfigError>(())
+        })
+        .expect_err("stalled work must time out");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "wait was abandoned at the deadline, took {:?}",
+            started.elapsed()
+        );
+        match err {
+            ConfigError::Invalid(message) => assert!(message.contains("timed out"), "{message}"),
+            other => panic!("unexpected error: {other:?}"),
+        }
+        // Fast work passes through untouched.
+        let value =
+            run_bounded(Duration::from_secs(5), || Ok::<u32, ConfigError>(7)).expect("fast work");
+        assert_eq!(value, 7);
+        // The bounded public entry point validates the example config.
+        assert!(ClientFileConfig::parse_and_validate_bounded(EXAMPLE).is_ok());
+    }
+
+    #[tokio::test]
+    async fn bounded_async_load_validates_the_example_config() {
+        let path = std::env::temp_dir().join(format!(
+            "beam-client-bounded-async-{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(&path, EXAMPLE).expect("write temp config");
+        let loaded = ClientFileConfig::load_bounded_async(&path).await;
+        let _ = std::fs::remove_file(&path);
+        assert!(loaded.is_ok(), "bounded async load must validate");
+        // The async race uses the same fixed deadline constant.
+        assert_eq!(HOSTNAME_RESOLUTION_DEADLINE, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn ip_literal_server_address_stays_single_candidate() {
+        let cfg = ClientFileConfig::parse_and_validate(EXAMPLE).expect("example config valid");
+        let candidates = cfg.engine.client.resolved_server_addrs();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(cfg.server_ips[0], candidates[0].ip());
+        assert!(cfg.engine.client.server_addrs.is_empty());
+        assert!(cfg.engine.route.exclude_ips.contains(cfg.server_ips[0]));
+    }
+
+    #[test]
+    fn hostname_server_address_resolves_all_candidates_and_excludes_them() {
+        let raw = EXAMPLE.replace("203.0.113.10:443", "localhost:8443");
+        let cfg = ClientFileConfig::parse_and_validate(&raw).expect("hostname config valid");
+        let candidates = cfg.engine.client.resolved_server_addrs();
+        assert!(!candidates.is_empty(), "localhost must resolve");
+        assert!(candidates.len() <= beam_core::happy_eyeballs::MAX_DIAL_CANDIDATES);
+        assert!(candidates.iter().all(|addr| addr.port() == 8443));
+        assert_eq!(cfg.engine.client.server_addr, candidates[0]);
+        assert_eq!(cfg.engine.client.server_addrs, candidates[1..]);
+        // The route guards consume `server_ips` (one OS host bypass each).
+        assert_eq!(cfg.server_ips[0], candidates[0].ip());
+        let expected_ips: Vec<IpAddr> = {
+            let mut ips = Vec::new();
+            for addr in &candidates {
+                if !ips.contains(&addr.ip()) {
+                    ips.push(addr.ip());
+                }
+            }
+            ips
+        };
+        assert_eq!(cfg.server_ips, expected_ips);
+        // No candidate may route back into the TUN.
+        for addr in &candidates {
+            assert!(
+                cfg.engine.route.exclude_ips.contains(addr.ip()),
+                "exclude_ips must cover {}",
+                addr.ip()
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_server_address_is_rejected_without_resolution() {
+        for bad in [
+            "not-a-socket",
+            "localhost:0",
+            "203.0.113.10:0",
+            "[2001:db8::1]:0",
+            "2130706433:443",
+            "0x7f000001:443",
+            "0177.0.0.1:443",
+            "localhost:99999",
+            ":443",
+        ] {
+            let raw = EXAMPLE.replace("203.0.113.10:443", bad);
+            assert!(
+                ClientFileConfig::parse_and_validate(&raw).is_err(),
+                "address {bad:?} must be rejected"
+            );
+        }
+        // The helper itself keeps literals single and caps hostnames.
+        assert_eq!(
+            resolve_server_candidates("[2001:db8::1]:8443").expect("v6 literal"),
+            vec![SocketAddr::from((
+                "2001:db8::1".parse::<std::net::Ipv6Addr>().expect("v6"),
+                8443
+            ))]
+        );
+    }
+
+    #[test]
+    fn dns_stale_grace_defaults_to_300_secs_accepts_zero_and_rejects_excess() {
+        let cfg = ClientFileConfig::parse_and_validate(EXAMPLE).expect("example config valid");
+        assert_eq!(
+            cfg.engine.dns.as_ref().expect("dns").stale_grace,
+            Duration::from_secs(300)
+        );
+        // Omitting the key keeps the 300 s default.
+        let stripped: String = EXAMPLE
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("stale_grace_secs"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let cfg = ClientFileConfig::parse_and_validate(&stripped).expect("stripped valid");
+        assert_eq!(
+            cfg.engine.dns.as_ref().expect("dns").stale_grace,
+            Duration::from_secs(300)
+        );
+        assert_eq!(DnsSection::default().stale_grace_secs, 300);
+        // 0 disables serve-stale.
+        let off = EXAMPLE.replace("stale_grace_secs = 300", "stale_grace_secs = 0");
+        let cfg = ClientFileConfig::parse_and_validate(&off).expect("zero grace valid");
+        assert_eq!(
+            cfg.engine.dns.as_ref().expect("dns").stale_grace,
+            Duration::ZERO
+        );
+        // Desktop profile keeps the 4-shard XUDP default.
+        assert_eq!(cfg.engine.udp.max_shards, DEFAULT_XUDP_SHARDS);
+        let excessive = EXAMPLE.replace("stale_grace_secs = 300", "stale_grace_secs = 86401");
+        assert!(ClientFileConfig::parse_and_validate(&excessive).is_err());
     }
 
     #[test]

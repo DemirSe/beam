@@ -38,8 +38,7 @@ use tokio::io::ReadBuf;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
-use tokio::task::JoinSet;
-use tokio::time::{Sleep, sleep_until, timeout, timeout_at};
+use tokio::time::{Sleep, timeout, timeout_at};
 use zeroize::Zeroizing;
 
 use crate::address::{Address, NetLocation};
@@ -2274,66 +2273,6 @@ async fn dial(
     }
 }
 
-/// Stagger delay between parallel destination connect attempts (RFC 8305 §5).
-///
-/// When a destination resolves to multiple addresses (for example IPv6 and
-/// IPv4) and the first address stalls, starting the next candidate after
-/// 250 ms avoids waiting seconds before trying the alternate address while
-/// still letting a healthy primary win with zero extra sockets.
-const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
-
-/// Maximum resolved candidate addresses considered for a single TCP dial.
-const MAX_DIAL_CANDIDATES: usize = 16;
-
-/// Maximum destination connect attempts allowed in flight simultaneously for
-/// one TCP dial, bounding per-connection socket usage when all candidates stall.
-const MAX_CONCURRENT_DIAL_ATTEMPTS: usize = 4;
-
-/// Reorders resolved addresses per RFC 8305 §4 so IPv6 and IPv4 alternate,
-/// preserving the resolver's preferred first family, deduplicating entries,
-/// and bounding the candidate list.
-fn interleave_address_families(addresses: &[SocketAddr]) -> Vec<SocketAddr> {
-    let Some(&first) = addresses.first() else {
-        return Vec::new();
-    };
-    let prefer_v6 = first.is_ipv6();
-    let mut primary = Vec::with_capacity(addresses.len().min(MAX_DIAL_CANDIDATES));
-    let mut secondary = Vec::with_capacity(addresses.len().min(MAX_DIAL_CANDIDATES));
-    for &addr in addresses {
-        let target = if addr.is_ipv6() == prefer_v6 {
-            &mut primary
-        } else {
-            &mut secondary
-        };
-        if target.len() < MAX_DIAL_CANDIDATES && !target.contains(&addr) {
-            target.push(addr);
-        }
-    }
-
-    let mut ordered =
-        Vec::with_capacity((primary.len() + secondary.len()).min(MAX_DIAL_CANDIDATES));
-    let mut p_iter = primary.into_iter();
-    let mut s_iter = secondary.into_iter();
-    while ordered.len() < MAX_DIAL_CANDIDATES {
-        let mut progressed = false;
-        if let Some(addr) = p_iter.next() {
-            ordered.push(addr);
-            progressed = true;
-            if ordered.len() == MAX_DIAL_CANDIDATES {
-                break;
-            }
-        }
-        if let Some(addr) = s_iter.next() {
-            ordered.push(addr);
-            progressed = true;
-        }
-        if !progressed {
-            break;
-        }
-    }
-    ordered
-}
-
 /// Outbound TCP keepalive idle delay before probing an idle destination.
 const TARGET_TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
 
@@ -2418,127 +2357,23 @@ async fn dial_addresses(
     addresses: &[SocketAddr],
     deadline: tokio::time::Instant,
 ) -> Result<TcpStream, TlsServerError> {
-    dial_addresses_with(
+    crate::happy_eyeballs::dial_addresses_with(
         addresses,
         deadline,
-        HAPPY_EYEBALLS_DELAY,
+        crate::happy_eyeballs::HAPPY_EYEBALLS_DELAY,
         connect_target_socket,
     )
     .await
-}
-
-async fn dial_addresses_with<T, F, Fut>(
-    addresses: &[SocketAddr],
-    deadline: tokio::time::Instant,
-    stagger: Duration,
-    mut connect: F,
-) -> Result<T, TlsServerError>
-where
-    T: Send + 'static,
-    F: FnMut(SocketAddr) -> Fut,
-    Fut: Future<Output = io::Result<T>> + Send + 'static,
-{
-    let ordered = interleave_address_families(addresses);
-    if ordered.is_empty() {
-        return Err(TlsServerError::Io(io::Error::new(
+    .map_err(|err| match err {
+        crate::happy_eyeballs::HappyEyeballsError::Timeout => TlsServerError::Timeout {
+            stage: "destination dial",
+        },
+        crate::happy_eyeballs::HappyEyeballsError::Io(error) => TlsServerError::Io(error),
+        crate::happy_eyeballs::HappyEyeballsError::Empty => TlsServerError::Io(io::Error::new(
             io::ErrorKind::AddrNotAvailable,
             "no destination address",
-        )));
-    }
-    if tokio::time::Instant::now() >= deadline {
-        return Err(TlsServerError::Timeout {
-            stage: "destination dial",
-        });
-    }
-
-    // Single-address fast path (IP literals and single-record domains): avoid
-    // spawning a JoinSet task when there is nothing to race.
-    if ordered.len() == 1 {
-        return match timeout_at(deadline, connect(ordered[0])).await {
-            Ok(Ok(stream)) => Ok(stream),
-            Ok(Err(error)) => Err(TlsServerError::Io(error)),
-            Err(_) => Err(TlsServerError::Timeout {
-                stage: "destination dial",
-            }),
-        };
-    }
-
-    let mut in_flight: JoinSet<io::Result<T>> = JoinSet::new();
-    let mut next_index = 0usize;
-    let mut last_error: Option<io::Error> = None;
-
-    // Launch the first candidate immediately.
-    let first = ordered[next_index];
-    next_index += 1;
-    in_flight.spawn(connect(first));
-    let mut next_attempt_at = tokio::time::Instant::now() + stagger;
-
-    loop {
-        if tokio::time::Instant::now() >= deadline {
-            return Err(TlsServerError::Timeout {
-                stage: "destination dial",
-            });
-        }
-
-        // If every prior attempt failed fast, immediately launch the next
-        // candidate without waiting for the stagger timer (RFC 8305 §5).
-        if in_flight.is_empty() {
-            if let Some(&addr) = ordered.get(next_index) {
-                next_index += 1;
-                in_flight.spawn(connect(addr));
-                next_attempt_at = tokio::time::Instant::now() + stagger;
-            } else {
-                return Err(TlsServerError::Io(last_error.unwrap_or_else(|| {
-                    io::Error::new(io::ErrorKind::AddrNotAvailable, "no destination address")
-                })));
-            }
-        }
-
-        let can_launch_more =
-            next_index < ordered.len() && in_flight.len() < MAX_CONCURRENT_DIAL_ATTEMPTS;
-
-        if can_launch_more {
-            let wake_at = next_attempt_at.min(deadline);
-            tokio::select! {
-                biased;
-                Some(joined) = in_flight.join_next() => {
-                    match joined {
-                        Ok(Ok(stream)) => return Ok(stream),
-                        Ok(Err(error)) => last_error = Some(error),
-                        Err(error) => last_error = Some(io::Error::other(error.to_string())),
-                    }
-                }
-                () = sleep_until(wake_at) => {
-                    if tokio::time::Instant::now() >= deadline {
-                        return Err(TlsServerError::Timeout {
-                            stage: "destination dial",
-                        });
-                    }
-                    if let Some(&addr) = ordered.get(next_index) {
-                        next_index += 1;
-                        in_flight.spawn(connect(addr));
-                        next_attempt_at = tokio::time::Instant::now() + stagger;
-                    }
-                }
-            }
-        } else {
-            tokio::select! {
-                biased;
-                Some(joined) = in_flight.join_next() => {
-                    match joined {
-                        Ok(Ok(stream)) => return Ok(stream),
-                        Ok(Err(error)) => last_error = Some(error),
-                        Err(error) => last_error = Some(io::Error::other(error.to_string())),
-                    }
-                }
-                () = sleep_until(deadline) => {
-                    return Err(TlsServerError::Timeout {
-                        stage: "destination dial",
-                    });
-                }
-            }
-        }
-    }
+        )),
+    })
 }
 
 async fn relay_bidirectional<A, B>(

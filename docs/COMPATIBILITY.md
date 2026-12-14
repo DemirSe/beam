@@ -296,6 +296,15 @@ handling; it does not become a truncated or error answer. `ANCOUNT` above 64
 is clamped to the first 64 answer records (records past the bound are ignored;
 a malformed record within the bound still fails the response).
 
+The stub resolver races the A and AAAA queries for one name. The first family
+with a non-empty answer starts a 75 ms grace window. If the other family
+answers inside the window, the stub merges both families in A-then-AAAA
+order. Otherwise the stub drops the pending family query. An empty,
+NXDOMAIN, or error result from the first family does not start the window.
+Each attempt also races all configured nameservers, at most 4, against one
+shared deadline. The first validated answer wins. A forged or mismatched
+packet fails only its own lane and never wins the race.
+
 The TUN DNS cache rejects a response with more than 128 records in any
 section. It does not clamp the response to 128 records. A `TC=1` response is
 never cached. Its addresses are not trusted for bypass routes. Only `IN`
@@ -305,6 +314,14 @@ cache key includes the `CD` bit. A `CD=1` answer does not serve a `CD=0`
 stub, and the reverse also holds. The cache is bounded by entry count and by
 bytes (entry cap times 4096). Eviction by bytes can remove an entry before
 the entry cap is reached.
+
+The TUN cache serves a stale answer for up to `dns.stale_grace_secs` past its
+TTL. The default grace is 300 s. The value 0 disables serve-stale. The cache
+patches the stale TTL to 0. Negative and local answers never serve stale. A
+bypass-domain name never serves stale either. One background refresh runs
+per stale key. A failed refresh sleeps for 5 s before the next attempt.
+Only a positive tunneled answer with records and without `TC` can serve
+stale.
 
 ## TLS stack, cover, and MTU
 
@@ -319,26 +336,50 @@ the entry cap is reached.
   1.3, AES-128-GCM, ALPN `h2`. Authenticated connections do not dial the cover.
 - Native `beam-tun` clients maintain a small activity-gated pre-warmed REALITY
   TLS pool (disabled at 0 flows; 2 slots at `<= 128` flows, 3 above 128 flows;
-  3 s TTL, no idle timers). A warm starts only when all of these conditions hold:
+  12 s TTL, no idle timers). The engine spawner parks at most one stream.
+  It refuses to warm while a socket is already parked. The other slots
+  serve the direct pool API only. A warm starts only when all of these
+  conditions hold:
   - The host is interactive. Screen off (Android `ACTION_SCREEN_OFF`) stops
-    warming and invalidates parked entries at once, so their sockets are
-    closed instead of holding FDs until the TTL.
-  - Consecutive TCP dials fall within a 3 s burst window, at least 3 s have
-    elapsed since the previous warm (`WARM_COOLDOWN_MS`), and the pool
-    currently has no parked idle socket (`idle_len() == 0`). Isolated
-    background syncs and push reconnects do not warm; regular polling can
-    start at most one warm per cooldown.
+    warming and invalidates parked entries at once. The client then closes
+    the parked sockets. The sockets do not hold FDs until the TTL. Desktop
+    has no screen signal. The interactive value stays true on desktop.
+    The screen-off gate is Android-only. Callers who pass no activity
+    tracker (`activity: None`) disable the interactive gate and the
+    failure-streak gate. Production callers pass a tracker.
+  - A successful TCP dial fell within the recent-activity window: 15 s on
+    desktop profiles (above 128 flows) and 8 s on mobile profiles (at or
+    below 128 flows). At least 3 s elapsed since the previous warm
+    (`WARM_COOLDOWN_MS`). The pool has no parked idle socket
+    (`idle_len() == 0`). Isolated background syncs and push reconnects do
+    not warm. Regular polling starts at most one warm per cooldown.
+    After a network change invalidates the pool, one refill warm may start
+    through the same gates. The refill warm does not need the activity
+    test. The host must be interactive for a refill warm. The dial-failure
+    streak must be healthy for a refill warm. A failed warm dial feeds the
+    failure streak. Five failures inside 30 s suppress refills. The
+    suppression ends when the streak ages out. A later flap then retries
+    from a fresh streak. The retry count stays bounded during an outage.
   - The dial that triggers the warm succeeded. A failed dial does not start
-    a warm, and backoff fast-fails excess dials before they reach the warm
-    path. (A warm already spawned when an outage begins may still complete
-    its bounded dial.)
-  - The pool has an empty slot and in-flight warms below the cap of 2, and at
-    least two dial permits are free at the decision: the warm acquires one
-    permit first and spawns only if at least one permit remains after that
-    acquisition (so a gate of 1 never warms). Warming never takes the last
+    a warm. Backoff fast-fails excess dials before the warm path.
+    A warm task re-checks the failure streak before it dials.
+    A warm already spawned when an outage begins may still complete
+    its bounded dial.
+  - The pool has an empty slot and in-flight warms below the cap of 2. At
+    least two dial permits are free at the decision. The warm acquires one
+    permit first. The warm spawns only if one permit remains after that
+    acquisition. A gate of 1 never warms. Warming never takes the last
     dial slot from a user flow.
-  - A parked connection that stays unused is closed by the server at its
-    `limits.handshake_timeout_ms` deadline.
+  - The server can close a parked connection before the TTL expires.
+    The server waits for the VLESS request only until its handshake
+    deadline. A short `limits.handshake_timeout_ms` closes the parked
+    stream early. The generated guidance sets 20000 ms. The example
+    config sets 60000 ms. Both values exceed the 12 s TTL plus one
+    handshake RTT. An authenticated parked socket holds one connection
+    permit until the server deadline. Operators who set a shorter server
+    timeout keep correct fallback behaviour. The client probes parked
+    streams at `take()` and falls back to a fresh dial. The fallback
+    wastes the warm handshake. The pool counters record the waste.
 - Client upstream dials are capped at 16 concurrent handshakes at `<= 128`
   flows and 32 above 128 flows, also clamped to `max_tcp_connections` itself
   (minimum 1, so `max_tcp_connections = 0` still allows one dial even though
@@ -346,14 +387,30 @@ the entry cap is reached.
   still). Excess dials queue within the dial wait budget instead of failing
   immediately.
 - `TlsStream::is_peer_gone_at_rest` treats any read that does not return
-  `WouldBlock` as a closed peer, except that `Interrupted` probes are
-  retried a bounded number of times and report not-gone when the bound is
-  exhausted (the pooled dial then fails its VLESS open and falls back to a
-  fresh dial). That is exact for the `beam` server, which
-  sets `send_tls13_tickets = 0` and sends no bytes before the VLESS request.
-  A server that emits `NewSessionTicket` at rest therefore retires the parked
-  stream and the client dials fresh, with no write to the stale socket and no
-  visible error to the flow.
+  `WouldBlock` as a closed peer. Interrupted probes retry a bounded number
+  of times. Exhausted probes report not-gone. The pooled dial then fails
+  its VLESS open and falls back to a fresh dial. That path counts as
+  `warm_open_failed`. The probe is exact for the `beam` server. The server
+  sets `send_tls13_tickets = 0`. The server sends no bytes before the
+  VLESS request. A server that emits `NewSessionTicket` at rest retires
+  the parked stream. The client then dials fresh. The client writes no
+  payload to that stale socket.
+  One narrow race remains. The probe can miss a FIN that is still in
+  flight. The VLESS header write then succeeds locally. The first payload
+  write or read meets the reset. The local flow sees a reset. The app
+  retries the flow. No payload reaches the wrong peer. TLS protects the
+  payload. The engine counts the first-bytes failure as a late pooled
+  failure (`pool_late_failures`). Operators can measure the race window
+  from that counter.
+- Pool counters classify every spawned stream. A stream ends consumed,
+  expired, peer-gone, invalidated, or failed-open. Consumed means that the
+  VLESS open succeeded. Handout at `take()` alone is not consumption.
+  The wasted-warm ratio is wasted divided by spawned. Wasted counts
+  expired, peer-gone, invalidated, and failed-open streams. Android
+  `telemetry_json` reports `warm_attempted`, `warm_spawned`,
+  `warm_consumed`, `warm_wasted`, and `pool_late_failures`.
+  `EngineTelemetry::snapshot` reports the same pool counters. The desktop
+  status file does not carry warm counters.
 - Set `TCP_MAXSEG=1400` before connecting every target and cover socket. This
   creates an effective advertised MSS around 1388 and avoids 1460-byte PMTU
   black holes on some paths. Host TCP traffic is not clamped.
@@ -455,6 +512,24 @@ platform-independent core shared with the Android `VpnService` backend.
   numeric IPv4 forms (for example `2130706433`, `0x7f000001`, `0177.0.0.1`)
   unless the form is a canonical IPv4 address. Hostnames with numeric labels
   (`node.123`, `123.example.com`) stay valid.
+- **Happy Eyeballs to the server:** the client resolves a hostname server
+  once before the TUN exists. It races at most 16 candidates under RFC 8305
+  rules with a 250 ms stagger and at most 4 attempts in flight. One shared
+  deadline bounds the race. The REALITY handshake runs on the winning
+  stream. If that handshake fails, the client tries candidates that the
+  race never launched, under the same deadline. It does not retry a
+  candidate whose TCP connect was already attempted and aborted. If the
+  first 4 attempts stall, later candidates stay unattempted in that dial;
+  a fresh dial repeats the race. Every candidate IP goes into
+  `exclude_ips`, and the desktop route guards install one OS host bypass
+  route per candidate IP, so no candidate SYN enters the TUN. On Windows,
+  the service installs one socket protector per address family and the
+  dial selects by candidate family. On Android, a network change
+  re-resolves the host and swaps the whole candidate set, and the initial
+  connect already passes every resolved candidate. On desktop the
+  candidate set is pinned at startup: a network change migrates gateways
+  but does not re-resolve the host, so a restart is required to refresh
+  the candidates. An IP literal keeps the single-candidate direct path.
 - **Custom proxy TCP/IP stack (`ProxyTcpStack`):** zero external TCP stack
   dependencies, IPv4 + IPv6, RFC 7323 Window Scaling (socket buffers derived
   from a 256 MiB aggregate budget — 512 KiB/direction at the default 256
@@ -511,6 +586,12 @@ platform-independent core shared with the Android `VpnService` backend.
   and quotes up to 1232 bytes of the fragment, so the whole reply stays within
   the IPv6 minimum MTU of 1280. A later fragment, or a fragmented ICMPv6
   message, stays silent. TCP needs no reply because its MSS is clamped.
+- **Client XUDP sharding:** the native TUN client spreads UDP sessions
+  over lazy XUDP mux shards: 4 on desktop and 2 on mobile, clamped to
+  `1..=8`. A session stays pinned to its shard for life. A shard opens only
+  under concurrent sessions. Zero muxes exist at idle. An empty shard
+  closes while the other shards stay open. Each shard queues at most 64
+  datagrams before its mux connects.
 - **Limit visibility:** a rejected SYN over `max_tcp_connections` logs a
   rate-limited `warn` (2 lines per 10 s), and a full UDP session table logs a
   rate-limited `info` (1 line per 30 s). Both lines carry the number of
@@ -550,9 +631,11 @@ platform-independent core shared with the Android `VpnService` backend.
   for queries up to 16 KiB. A tunneled UDP-only upstream accepts queries up
   to 1232 bytes and returns SERVFAIL for a larger one. Local-name truncation
   and TCP/53 handling are described in Compatibility § DNS. The mobile
-  (Android) profile shrinks the DoH/TCP keep-alive DNS pools to 2 idle
-  connections with a 20 s idle TTL, while concurrent pooled queries stay
-  capped at 4 on every profile. Android has no pre-VPN local DNS upstream
+  (Android) profile keeps 2 idle DoH/TCP connections with a 20 s idle TTL
+  and allows 8 concurrent pooled queries. The desktop profile keeps 4 idle
+  connections with a 30 s idle TTL and allows 16 concurrent pooled queries.
+  `dns.stale_grace_secs` sets the serve-stale grace (default 300 s, 0
+  disables it). Android takes the same setting as `dns_stale_grace_secs`. Android has no pre-VPN local DNS upstream
   for the interceptor, and sets the derived TUN DNS peer from its TUN DNS
   address (default `198.19.0.2`) whenever the interceptor is enabled, so
   TCP/53 to that peer is served by the local interceptor on Android too

@@ -19,7 +19,7 @@ use crate::config::detect_system_local_dns_excluding;
 use crate::health_shared::{
     DEGRADED_WINDOW, INITIAL_OFFLINE_BACKOFF_SECS, PROBE_TIMEOUT, RECENT_ACTIVITY_WINDOW,
     ROUTE_HEALTH_CHECK_INTERVAL, SLEEP_CHECK_INTERVAL, STATE_CONNECTED, STATE_IDLE,
-    STATE_RECONNECTING, STATE_WAITING_NETWORK,
+    STATE_RECONNECTING, STATE_WAITING_NETWORK, server_has_any_gateway,
 };
 use crate::linux_tun::{LinuxRouteGuard, PhysicalGateways, detect_physical_gateways_excluding};
 use crate::win_ipc::create_temp_sibling;
@@ -91,7 +91,7 @@ impl Drop for StatusFileGuard {
 pub fn spawn_network_monitor(
     ifname: String,
     tun_net: IpNet,
-    server_addr: SocketAddr,
+    server_candidates: Vec<SocketAddr>,
     auto_route: bool,
     fixed_local_dns: Option<IpAddr>,
     routes: Arc<Mutex<LinuxRouteGuard>>,
@@ -101,6 +101,19 @@ pub fn spawn_network_monitor(
     status_path: PathBuf,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        // Gateway and probe decisions key to the whole candidate set, not
+        // only the primary: the primary's family may be gateway-less while
+        // a secondary candidate carries every dial.
+        let server_addr = server_candidates
+            .first()
+            .copied()
+            .unwrap_or_else(|| SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 443)));
+        let mut server_ips: Vec<IpAddr> = Vec::with_capacity(server_candidates.len());
+        for addr in &server_candidates {
+            if !server_ips.contains(&addr.ip()) {
+                server_ips.push(addr.ip());
+            }
+        }
         let _guard = StatusFileGuard::new(status_path.clone());
         let mut netlink = if auto_route {
             match NetlinkRouteWatcher::open() {
@@ -167,10 +180,8 @@ pub fn spawn_network_monitor(
             // - the host woke from suspend,
             // - we are currently missing a gateway for the server, or
             // - netlink is unavailable (fallback polling mode).
-            let server_currently_has_gw = match server_addr.ip() {
-                IpAddr::V4(_) => last_gw.v4.is_some(),
-                IpAddr::V6(_) => last_gw.v6.is_some(),
-            };
+            let server_currently_has_gw =
+                server_has_any_gateway(&server_ips, last_gw.v4.is_some(), last_gw.v6.is_some());
             let route_retry_due = next_route_retry_at.is_some_and(|t| now_mono >= t);
             let route_periodic_due = now_mono >= next_route_check_at;
             let should_check_routes = auto_route
@@ -213,10 +224,11 @@ pub fn spawn_network_monitor(
             };
 
             let gw_changed = auto_route && current_gw != last_gw;
-            let server_has_gw = match server_addr.ip() {
-                IpAddr::V4(_) => current_gw.v4.is_some(),
-                IpAddr::V6(_) => current_gw.v6.is_some(),
-            };
+            let server_has_gw = server_has_any_gateway(
+                &server_ips,
+                current_gw.v4.is_some(),
+                current_gw.v6.is_some(),
+            );
             let any_gw = current_gw.v4.is_some() || current_gw.v6.is_some();
 
             if gw_changed || slept_from_suspend || (any_gw && (bypass_missing || route_retry_due)) {
@@ -301,7 +313,9 @@ pub fn spawn_network_monitor(
                 } else {
                     activity.recent_failure_streak(degraded_window)
                 };
-                let no_gateway = auto_route && !server_has_gw && !server_addr.ip().is_loopback();
+                // `server_has_any_gateway` counts a loopback candidate as
+                // has-gateway, so this keeps the old `!is_loopback` guard.
+                let no_gateway = auto_route && !server_has_gw;
                 if let Some((state, reason, rtt_ms)) =
                     activity_tick_decision(no_gateway, failure_streak, recent_window, &activity)
                 {
@@ -334,8 +348,9 @@ pub fn spawn_network_monitor(
                         ),
                     );
                 } else {
-                    // No live dial signal: fall back to a bounded reachability probe.
-                    match probe_server_rtt(server_addr).await {
+                    // No live dial signal: fall back to a bounded reachability
+                    // probe, trying each candidate in order until one answers.
+                    match probe_any_candidate_rtt(&server_candidates).await {
                         Ok(rtt_ms) => {
                             let (state, reason, rtt) = bare_probe_tick_decision(rtt_ms);
                             // A TCP handshake is not an authenticated tunnel dial.
@@ -349,9 +364,8 @@ pub fn spawn_network_monitor(
                             probe_seq = probe_seq.wrapping_add(1);
                             next_probe_at = Instant::now() + next_healthy_probe_interval(probe_seq);
                         }
-                        Err(err) => {
+                        Err(_err) => {
                             probe_failed = true;
-                            log_probe_failure(server_addr, &err);
                             debug!(%server_addr, backoff_secs = offline_backoff_secs, "retrying after probe failure");
                             write_status_atomic(
                                 &status_path,
@@ -577,6 +591,27 @@ async fn probe_server_rtt(server_addr: SocketAddr) -> io::Result<u64> {
             "server reachability probe timed out",
         )),
     }
+}
+
+/// Probes every candidate in order (each attempt bounded by
+/// [`PROBE_TIMEOUT`]) until one connects, so a dead primary on a
+/// gateway-less family cannot keep the idle probe red while a secondary
+/// candidate answers. Failures are logged per candidate.
+async fn probe_any_candidate_rtt(candidates: &[SocketAddr]) -> io::Result<u64> {
+    let mut last_err = io::Error::new(
+        io::ErrorKind::AddrNotAvailable,
+        "no server candidates to probe",
+    );
+    for addr in candidates {
+        match probe_server_rtt(*addr).await {
+            Ok(rtt) => return Ok(rtt),
+            Err(err) => {
+                log_probe_failure(*addr, &err);
+                last_err = err;
+            }
+        }
+    }
+    Err(last_err)
 }
 
 /// Logs one probe failure, rate-limited, including `error.kind()`.
@@ -1130,6 +1165,33 @@ mod tests {
             last_kind = Some(err.kind());
         }
         assert_eq!(last_kind, Some(io::ErrorKind::ConnectionRefused));
+    }
+
+    #[tokio::test]
+    async fn probe_any_candidate_skips_a_dead_primary() {
+        // Listening second candidate answers after the dead first refuses.
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind probe target");
+        let live = listener.local_addr().expect("probe addr");
+        let accept = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+        // A just-released loopback port as the dead primary (same retry
+        // shape as `probe_reports_the_underlying_error_kind`).
+        let dead = {
+            let probe_listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .expect("bind dead port");
+            probe_listener.local_addr().expect("dead addr")
+        };
+        let rtt = probe_any_candidate_rtt(&[dead, live])
+            .await
+            .expect("second candidate answers");
+        let _ = rtt;
+        let _ = accept.await;
+        // All candidates dead: the last error surfaces.
+        assert!(probe_any_candidate_rtt(&[dead]).await.is_err());
+        assert!(probe_any_candidate_rtt(&[]).await.is_err());
     }
 
     #[test]

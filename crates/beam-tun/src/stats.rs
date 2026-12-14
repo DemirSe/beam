@@ -166,6 +166,10 @@ pub struct DnsCounters {
     pub timeout: Counter,
     /// Queries refused by the local-upstream loop guard.
     pub loop_guard: Counter,
+    /// Queries answered from serve-stale grace (TTL patched to 0).
+    pub stale_hits: Counter,
+    /// Background stale-refresh leaders spawned (one per coalesced refresh).
+    pub stale_refresh_spawned: Counter,
     /// Replies dropped because the `tun_tx` channel was full.
     pub tun_tx_dropped: Counter,
     /// Queries rejected because `parse_dns_query` returned `None`.
@@ -182,6 +186,8 @@ pub struct DnsSnapshot {
     pub servfail_mismatch: u64,
     pub timeout: u64,
     pub loop_guard: u64,
+    pub stale_hits: u64,
+    pub stale_refresh_spawned: u64,
     pub tun_tx_dropped: u64,
     pub dropped_malformed: u64,
 }
@@ -197,6 +203,8 @@ impl DnsCounters {
             servfail_mismatch: self.servfail_mismatch.get(),
             timeout: self.timeout.get(),
             loop_guard: self.loop_guard.get(),
+            stale_hits: self.stale_hits.get(),
+            stale_refresh_spawned: self.stale_refresh_spawned.get(),
             tun_tx_dropped: self.tun_tx_dropped.get(),
             dropped_malformed: self.dropped_malformed.get(),
         }
@@ -251,8 +259,12 @@ mod tests {
         dns.hits.incr();
         dns.timeout.add(3);
         dns.dropped_malformed.incr();
+        dns.stale_hits.add(2);
+        dns.stale_refresh_spawned.incr();
         assert_eq!(dns.snapshot().hits, 1);
         assert_eq!(dns.snapshot().timeout, 3);
         assert_eq!(dns.snapshot().dropped_malformed, 1);
+        assert_eq!(dns.snapshot().stale_hits, 2);
+        assert_eq!(dns.snapshot().stale_refresh_spawned, 1);
     }
 }

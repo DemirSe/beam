@@ -72,6 +72,11 @@ class TelemetryDtoTest {
               "udp_drops": 10,
               "pool_hits": 11,
               "pool_misses": 12,
+              "warm_attempted": 13,
+              "warm_spawned": 14,
+              "warm_consumed": 15,
+              "warm_wasted": 16,
+              "pool_late_failures": 17,
               "state": 3
             }
         """.trimIndent()
@@ -83,6 +88,11 @@ class TelemetryDtoTest {
         assertEquals(10L, dto.udpDrops)
         assertEquals(11L, dto.poolHits)
         assertEquals(12L, dto.poolMisses)
+        assertEquals(13L, dto.warmAttempted)
+        assertEquals(14L, dto.warmSpawned)
+        assertEquals(15L, dto.warmConsumed)
+        assertEquals(16L, dto.warmWasted)
+        assertEquals(17L, dto.poolLateFailures)
         assertEquals(VpnState.DEGRADED, dto.state)
     }
 
@@ -108,6 +118,11 @@ class TelemetryDtoTest {
         assertEquals(0L, dto.udpDrops)
         assertEquals(0L, dto.poolHits)
         assertEquals(0L, dto.poolMisses)
+        assertEquals(0L, dto.warmAttempted)
+        assertEquals(0L, dto.warmSpawned)
+        assertEquals(0L, dto.warmConsumed)
+        assertEquals(0L, dto.warmWasted)
+        assertEquals(0L, dto.poolLateFailures)
         // Pre-existing fields are unaffected by the additive ones.
         assertEquals(7L, dto.activeTcpFlows)
         assertEquals(1048576L, dto.bytesTx)
@@ -125,6 +140,11 @@ class TelemetryDtoTest {
               "udp_drops": null,
               "pool_hits": null,
               "pool_misses": null,
+              "warm_attempted": null,
+              "warm_spawned": null,
+              "warm_consumed": null,
+              "warm_wasted": null,
+              "pool_late_failures": null,
               "state": 0
             }
         """.trimIndent()

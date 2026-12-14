@@ -10,7 +10,7 @@
 //! host and cover both monitors.
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -53,6 +53,23 @@ pub const MAX_OFFLINE_BACKOFF_SECS: u64 = 10;
 /// At most 3 probe-failure warnings per 30 s window.
 static PROBE_LOG: LazyLock<RateLimiter> =
     LazyLock::new(|| RateLimiter::new(3, Duration::from_secs(30)));
+
+/// Whether any server candidate is reachable through a physical gateway.
+///
+/// Multi-candidate configs key the gateway decision to the whole set, not
+/// the primary: `true` when some candidate's family has a gateway. A
+/// loopback candidate counts as has-gateway (it needs no physical route),
+/// preserving the `!is_loopback` guard in the monitors' `no_gateway`
+/// expression. An empty candidate list has no gateway.
+pub fn server_has_any_gateway(
+    candidates: &[IpAddr],
+    has_v4_gateway: bool,
+    has_v6_gateway: bool,
+) -> bool {
+    candidates.iter().any(|ip| {
+        ip.is_loopback() || (ip.is_ipv4() && has_v4_gateway) || (ip.is_ipv6() && has_v6_gateway)
+    })
+}
 
 /// Decides the link state for one probe tick without doing any I/O.
 ///
@@ -162,6 +179,24 @@ mod tests {
             Some((STATE_CONNECTED, "dial_activity", Some(10)))
         );
         assert_eq!(probe_tick_decision(false, 0, None), None);
+    }
+
+    #[test]
+    fn server_has_any_gateway_keys_to_any_candidate_not_the_primary() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        let v4: IpAddr = Ipv4Addr::new(203, 0, 113, 10).into();
+        let v6: IpAddr = Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1).into();
+        let loop4: IpAddr = Ipv4Addr::LOCALHOST.into();
+        // Primary IPv6 dead, secondary IPv4 routed: has gateway.
+        assert!(server_has_any_gateway(&[v6, v4], true, false));
+        assert!(server_has_any_gateway(&[v4, v6], true, false));
+        // No routed family at all.
+        assert!(!server_has_any_gateway(&[v6, v4], false, false));
+        assert!(!server_has_any_gateway(&[v6], true, false));
+        assert!(server_has_any_gateway(&[v6], false, true));
+        // Loopback counts as has-gateway; empty does not.
+        assert!(server_has_any_gateway(&[loop4], false, false));
+        assert!(!server_has_any_gateway(&[], true, true));
     }
 
     #[test]
