@@ -730,9 +730,11 @@ pub(crate) fn vision_seed() -> u64 {
 mod tests {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     use super::UPSTREAM_TCP_MSS;
+    #[cfg(unix)]
+    use super::protector_for_addr;
     use super::{
         Addons, BeamClientConfig, Command, DEFAULT_KEEPALIVE_COUNT, DEFAULT_KEEPALIVE_IDLE,
-        DEFAULT_KEEPALIVE_INTERVAL, dial_vless, protector_for_addr, vision_seed,
+        DEFAULT_KEEPALIVE_INTERVAL, dial_vless, vision_seed,
     };
     #[cfg(any(target_os = "linux", target_os = "android"))]
     use crate::tls::server::TARGET_MSS;
