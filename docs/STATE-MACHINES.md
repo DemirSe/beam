@@ -576,12 +576,16 @@ combined watch were removed because the relay did not use them.
 **States per direction.** Open → Filling → Draining → ReadDone →
 ShutdownSent → Done, where `is_done() = read_done && in_pipe == 0 &&
 shutdown_sent` (`relay/splice_copy.rs`); `maybe_shutdown` sends
-`shutdown(SHUT_WR)` exactly once (`835-842`). `read_ready`, `batch_enabled`,
-`rate_at`, `rate_bytes` drive the poll mask and adaptive batching.
-`RelayActivity` is Running → Stopped (`316-378`): `stop()` sets the stopped flag
+`shutdown(SHUT_WR)` exactly once (`773-780`). `pipe_full`,
+`source_would_block`, and `sink_would_block` gate the next fill or drain
+attempt. `pipe_capacity` holds the actual granted pipe size (zero when the
+resize was refused and the size is unknown): a known-full pipe skips both
+the splice and the poll, while an unknown capacity keeps the
+`source_has_data` probe. There is no adaptive batching sleep.
+`RelayActivity` is Running → Stopped (`278-354`): `stop()` sets the stopped flag
 and calls `stop_notify.notify_waiters()`, waking every relay awaiting
-`wait_clock_stopped` (`641-646`), which the poll and batch-sleep `select!` arms
-await with no periodic cap. A blocked direction therefore wakes only on stop, on
+`wait_clock_stopped` (`585-591`), which the poll `select!` arm awaits with
+no periodic cap. A blocked direction therefore wakes only on stop, on
 activity, or at its inactivity deadline; there is no periodic wakeup cost while
 blocked. A
 direction that ends at its shutdown deadline returns an error, so

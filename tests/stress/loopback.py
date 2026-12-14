@@ -479,11 +479,11 @@ def probe_admission(beam: Path, out: Path, results: list[dict]) -> None:
         # The accept loop works through 320 queued connections; on a loaded
         # runner 0.5 s can leave one still queued, which reads as a shortfall.
         # Wait for the pool to fill instead of sampling once.
-        deadline = time.time() + 5.0
+        deadline = time.time() + 3.0
         while time.time() < deadline:
             if sum(1 for sock in holders if is_open(sock)) == MAX_CONNECTIONS:
                 break
-            time.sleep(0.1)
+            time.sleep(0.05)
         open_holders = [sock for sock in holders if is_open(sock)]
         full = len(open_holders) == MAX_CONNECTIONS
         rejected = False
@@ -620,7 +620,14 @@ def probe_shutdown(beam: Path, out: Path, results: list[dict]) -> None:
                     holders.append(connect(server.port, src))
                 except OSError:
                     pass
-        time.sleep(0.4)
+        # Wait for the accept loop to drain the 320 queued connections into
+        # MAX_CONNECTIONS held pre-auth slots before sending SIGTERM, leaving
+        # enough headroom before the 5 s pre-auth deadline for the 2 s drain.
+        deadline = time.time() + 2.5
+        while time.time() < deadline:
+            if sum(1 for sock in holders if is_open(sock)) == MAX_CONNECTIONS:
+                break
+            time.sleep(0.05)
         held = sum(1 for sock in holders if is_open(sock))
         t0 = time.monotonic()
         os.kill(server.pid, signal.SIGTERM)
