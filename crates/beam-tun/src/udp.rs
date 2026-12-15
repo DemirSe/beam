@@ -898,10 +898,10 @@ impl UdpNatBridge {
 
     /// Queues one datagram for the next mux connect on `shard_idx`,
     /// dropping it (and counting the drop) when that shard's bounded
-    /// queue is full or the index is stale. Repeats from one source
-    /// coalesce onto its existing queued entry (NAT state is per-source,
-    /// so only the latest datagram matters) instead of burning FIFO
-    /// slots that would starve other sources on the shard.
+    /// queue is full or the index is stale. Datagrams queue FIFO up to
+    /// [`MAX_PENDING_CONNECT_DATAGRAMS`] per shard, including repeats
+    /// from one source: overwriting a queued datagram would discard
+    /// distinct payloads sent in a burst before the connect completes.
     fn queue_pending(
         &mut self,
         shard_idx: usize,
@@ -913,11 +913,6 @@ impl UdpNatBridge {
             self.drops.udp_pending_full.incr();
             return;
         };
-        if let Some(entry) = shard.pending_initial.iter_mut().find(|e| e.0 == src) {
-            entry.1 = dst;
-            entry.2 = queued_payload(payload);
-            return;
-        }
         if shard.pending_initial.len() < MAX_PENDING_CONNECT_DATAGRAMS {
             shard
                 .pending_initial
@@ -2756,7 +2751,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pending_repeats_from_one_source_coalesce() {
+    async fn pending_repeats_from_one_source_preserve_fifo_order() {
         let (mut bridge, _tun_rx) = test_bridge(1, 64, Duration::from_secs(60));
         bridge.shards[0].connect_backoff_ms = MAX_CONNECT_BACKOFF_MS;
         bridge.shards[0].next_connect_allowed_ms = bridge.now_ms().saturating_add(60_000);
@@ -2766,18 +2761,78 @@ mod tests {
         bridge.handle_datagram(src_x, nat_dst(), b"v2");
         bridge.handle_datagram(src_y, nat_dst(), b"other");
         bridge.handle_datagram(src_x, nat_dst(), b"v3");
-        assert_eq!(
-            bridge.shards[0].pending_initial.len(),
-            2,
-            "repeats from one source share one queued entry"
-        );
-        let entry = bridge.shards[0]
+        let queued: Vec<&[u8]> = bridge.shards[0]
             .pending_initial
             .iter()
-            .find(|e| e.0 == src_x)
-            .expect("src_x entry");
-        assert_eq!(entry.2, b"v3", "latest datagram wins");
-        assert_eq!(bridge.shard_load(0), 2, "load counts distinct sources");
+            .map(|e| e.2.as_slice())
+            .collect();
+        assert_eq!(
+            queued,
+            vec![
+                b"v1".as_slice(),
+                b"v2".as_slice(),
+                b"other".as_slice(),
+                b"v3".as_slice()
+            ],
+            "repeats from one source queue FIFO instead of overwriting"
+        );
+        assert_eq!(
+            bridge.shard_load(0),
+            2,
+            "load still counts distinct sources"
+        );
+        // The per-shard cap still binds: filling the remaining slots and
+        // pushing one past it counts exactly one pending-full drop.
+        let drops_before = bridge.drops.snapshot().udp_pending_full;
+        let queued_count = bridge.shards[0].pending_initial.len();
+        for i in 0..(MAX_PENDING_CONNECT_DATAGRAMS - queued_count + 1) {
+            bridge.handle_datagram(src_x, nat_dst(), format!("fill-{i}").as_bytes());
+        }
+        assert_eq!(
+            bridge.shards[0].pending_initial.len(),
+            MAX_PENDING_CONNECT_DATAGRAMS
+        );
+        assert_eq!(
+            bridge.drops.snapshot().udp_pending_full,
+            drops_before + 1,
+            "only overflow past the cap is counted as pending-full"
+        );
+        bridge.reset();
+    }
+
+    #[tokio::test]
+    async fn single_source_burst_preserves_all_pending_datagrams_across_shards() {
+        let (mut bridge, _tun_rx) = test_bridge(4, 64, Duration::from_secs(60));
+        // Hold every shard in backoff so no connect spawns or flushes.
+        let retry_ms = bridge.now_ms().saturating_add(60_000);
+        for shard in &mut bridge.shards {
+            shard.connect_backoff_ms = MAX_CONNECT_BACKOFF_MS;
+            shard.next_connect_allowed_ms = retry_ms;
+        }
+        let src = nat_src(47_402);
+        let expected: Vec<Vec<u8>> = (0..32).map(|i| format!("burst-{i}").into_bytes()).collect();
+        for payload in &expected {
+            bridge.handle_datagram(src, nat_dst(), payload);
+        }
+        assert_eq!(
+            pending_total(&bridge),
+            32,
+            "single-source burst must queue every datagram, not overwrite"
+        );
+        let mut queued: Vec<Vec<u8>> = bridge
+            .shards
+            .iter()
+            .flat_map(|s| s.pending_initial.iter().map(|e| e.2.clone()))
+            .collect();
+        let mut expected_sorted = expected.clone();
+        queued.sort();
+        expected_sorted.sort();
+        assert_eq!(
+            queued, expected_sorted,
+            "all 32 distinct payloads preserved"
+        );
+        assert_eq!(bridge.drops.snapshot().udp_pending_full, 0);
+        assert!(bridge.shards.iter().all(|s| s.connecting.is_none()));
         bridge.reset();
     }
 
