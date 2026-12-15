@@ -30,9 +30,13 @@ use std::time::{Duration, Instant};
 
 use rand::SeedableRng;
 use rand::rngs::SmallRng;
+use tokio::io::AsyncWriteExt;
+use tokio::time::timeout_at;
 
 use super::{
-    BeamClientConfig, BeamTcpStream, ClientError, dial_tcp_at, open_vless_on_tls_at, vision_seed,
+    BeamClientConfig, BeamTcpStream, ClientError, STAGE_VLESS_FLUSH, STAGE_VLESS_WRITE,
+    VlessClientStream, dial_reality_tls_at, open_vless_deferred_at, open_vless_on_tls_at,
+    vision_seed,
 };
 use crate::address::NetLocation;
 use crate::tls::stream::TlsStream;
@@ -56,8 +60,10 @@ use crate::vless::{Addons, Command};
 /// generated server guidance sets 20 s.
 pub const DEFAULT_POOL_TTL: Duration = Duration::from_secs(12);
 
-/// Default cap on concurrent in-flight warms.
-pub const DEFAULT_MAX_IN_FLIGHT_WARMS: usize = 2;
+/// Default cap on concurrent in-flight warms. Bounded by `max_idle`; four
+/// lets a burst refill the small parked pool in one wave while staying
+/// bounded.
+pub const DEFAULT_MAX_IN_FLIGHT_WARMS: usize = 4;
 
 /// One parked, fully handshaked REALITY TLS stream awaiting its VLESS header.
 struct PooledTls {
@@ -72,7 +78,7 @@ struct PooledTls {
 /// (the only pool-level attempt signal; engine tasks that abort before a
 /// claim never reach it). `warm_spawned` counts streams actually parked by
 /// [`WarmGuard::finish`]. `warm_consumed` counts parked streams whose VLESS
-/// open succeeded (incremented by [`connect_tcp_vision_pooled`] via
+/// open succeeded (incremented by [`connect_vless_pooled`] via
 /// [`RealityPool::record_consumed`], not at `take()` handout). Every spawned
 /// stream ends as exactly one of: consumed, `warm_expired` (TTL elapsed),
 /// `warm_peer_gone` (peer FIN/RST seen at `take()`), `warm_invalidated`
@@ -170,7 +176,7 @@ fn prune_expired(
 impl RealityPool {
     /// Creates a pool holding at most `max_idle` streams, each living at most
     /// `ttl`. `max_idle == 0` disables pooling entirely. The in-flight warm
-    /// cap defaults to 2, capped to `max_idle`.
+    /// cap defaults to [`DEFAULT_MAX_IN_FLIGHT_WARMS`], capped to `max_idle`.
     pub fn new(max_idle: usize, ttl: Duration) -> Self {
         Self {
             max_idle,
@@ -227,7 +233,7 @@ impl RealityPool {
     }
 
     /// Records one parked stream whose VLESS open succeeded after `take()`.
-    /// Called by [`connect_tcp_vision_pooled`] only, so `warm_consumed`
+    /// Called by [`connect_vless_pooled`] only, so `warm_consumed`
     /// measures successful reuse, not handout. A failed open calls
     /// [`Self::record_open_failed`] instead and counts as wasted.
     pub(crate) fn record_consumed(&self) {
@@ -426,36 +432,95 @@ impl Drop for WarmGuard<'_> {
     }
 }
 
+/// Opens a VLESS stream over a warmed REALITY [`TlsStream`], falling back to
+/// a fresh dial under the same shared deadline on a pool miss or a failed
+/// pooled VLESS open. The returned flag is `true` when the pooled stream was
+/// reused, `false` after a fresh dial.
+///
+/// Used by both TCP Vision flows ([`connect_tcp_vision_pooled`]) and the
+/// XUDP Mux stream ([`super::XudpClient::connect_pooled`]).
+pub async fn connect_vless_pooled(
+    config: &BeamClientConfig,
+    pool: &RealityPool,
+    command: Command,
+    addons: Addons<'_>,
+    destination: Option<NetLocation>,
+) -> Result<(VlessClientStream<TlsStream>, bool), ClientError> {
+    let deadline = tokio::time::Instant::now() + config.handshake_timeout;
+    if let Some(tls) = pool.take() {
+        match open_vless_on_tls_at(tls, config, command, addons, destination.clone(), deadline)
+            .await
+        {
+            Ok(vless) => {
+                // Only a successful VLESS open counts as consumed; a stream
+                // that dies here is counted as wasted below, not consumed.
+                pool.record_consumed();
+                return Ok((vless, true));
+            }
+            Err(err) => {
+                pool.record_open_failed();
+                tracing::debug!(
+                    error = %err,
+                    "pooled REALITY stream failed VLESS open; falling back to fresh dial"
+                );
+            }
+        }
+    }
+    let tls = dial_reality_tls_at(config, deadline).await?;
+    let vless = open_vless_on_tls_at(tls, config, command, addons, destination, deadline).await?;
+    Ok((vless, false))
+}
+
 /// Opens a Vision TCP flow, reusing a warmed [`TlsStream`] when one is pooled.
 ///
 /// On a pooled stream the VLESS header is written directly; if that fails
 /// (e.g. the server closed the idle stream during a network blip) the stream
-/// is dropped and a fresh [`dial_tcp_at`] under the same shared deadline is
-/// used instead, so each handshake stage reports its own timeout. The returned flag is
+/// is dropped and a fresh dial under the same shared deadline is used instead,
+/// so each handshake stage reports its own timeout. The returned flag is
 /// `true` when the pooled stream was reused, `false` after a fresh dial.
 pub async fn connect_tcp_vision_pooled(
     config: &BeamClientConfig,
     destination: NetLocation,
     pool: &RealityPool,
 ) -> Result<(BeamTcpStream, bool), ClientError> {
+    let (vless, used) = connect_vless_pooled(
+        config,
+        pool,
+        Command::Tcp,
+        Addons::vision(),
+        Some(destination),
+    )
+    .await?;
+    let rng = SmallRng::seed_from_u64(vision_seed());
+    Ok((
+        VisionStream::new(vless, config.user_id, Vec::new(), rng),
+        used,
+    ))
+}
+
+/// Like [`connect_tcp_vision_pooled`], but with already-buffered first
+/// payload bytes that are coalesced with the VLESS request header.
+///
+/// `initial` is raw application payload: it is framed as the first Vision
+/// block and written together with the deferred VLESS header in one outer
+/// TLS record (one socket write) when it is non-empty. Empty `initial` takes
+/// the exact [`connect_tcp_vision_pooled`] path (the header is written and
+/// flushed immediately, never waiting for payload bytes).
+pub async fn connect_tcp_vision_pooled_with_initial(
+    config: &BeamClientConfig,
+    destination: NetLocation,
+    pool: &RealityPool,
+    initial: &[u8],
+) -> Result<(BeamTcpStream, bool), ClientError> {
+    if initial.is_empty() {
+        return connect_tcp_vision_pooled(config, destination, pool).await;
+    }
     let deadline = tokio::time::Instant::now() + config.handshake_timeout;
     if let Some(tls) = pool.take() {
-        match open_vless_on_tls_at(
-            tls,
-            config,
-            Command::Tcp,
-            Addons::vision(),
-            Some(destination.clone()),
-            deadline,
-        )
-        .await
+        match open_vision_with_initial_at(tls, config, destination.clone(), initial, deadline).await
         {
-            Ok(vless) => {
-                // Only a successful VLESS open counts as consumed; a stream
-                // that dies here is counted as wasted below, not consumed.
+            Ok(stream) => {
                 pool.record_consumed();
-                let rng = SmallRng::seed_from_u64(vision_seed());
-                let stream = VisionStream::new(vless, config.user_id, Vec::new(), rng);
                 return Ok((stream, true));
             }
             Err(err) => {
@@ -467,9 +532,49 @@ pub async fn connect_tcp_vision_pooled(
             }
         }
     }
-    dial_tcp_at(config, destination, deadline)
+    let tls = dial_reality_tls_at(config, deadline).await?;
+    let stream = open_vision_with_initial_at(tls, config, destination, initial, deadline).await?;
+    Ok((stream, false))
+}
+
+/// Defers the VLESS request header until the first Vision block write so the
+/// header and that block share one outer TLS record, then flushes it under
+/// the caller's shared deadline.
+async fn open_vision_with_initial_at(
+    tls: TlsStream,
+    config: &BeamClientConfig,
+    destination: NetLocation,
+    initial: &[u8],
+    deadline: tokio::time::Instant,
+) -> Result<BeamTcpStream, ClientError> {
+    let vless = open_vless_deferred_at(
+        tls,
+        config,
+        Command::Tcp,
+        Addons::vision(),
+        Some(destination),
+    )?;
+    let rng = SmallRng::seed_from_u64(vision_seed());
+    let mut stream = VisionStream::new(vless, config.user_id, Vec::new(), rng);
+    timeout_at(deadline, stream.write_all(initial))
         .await
-        .map(|stream| (stream, false))
+        .map_err(|_| ClientError::Timeout {
+            stage: STAGE_VLESS_WRITE,
+        })?
+        .map_err(|err| ClientError::Io {
+            stage: STAGE_VLESS_WRITE,
+            source: err,
+        })?;
+    timeout_at(deadline, stream.flush())
+        .await
+        .map_err(|_| ClientError::Timeout {
+            stage: STAGE_VLESS_FLUSH,
+        })?
+        .map_err(|err| ClientError::Io {
+            stage: STAGE_VLESS_FLUSH,
+            source: err,
+        })?;
+    Ok(stream)
 }
 
 #[cfg(test)]
@@ -516,19 +621,25 @@ mod tests {
 
     #[test]
     fn warm_claims_are_capped_below_idle_capacity() {
-        let pool = RealityPool::new(3, DEFAULT_POOL_TTL);
-        let first = pool.try_claim_warm().expect("first warm slot");
-        let _second = pool.try_claim_warm().expect("second warm slot");
+        assert_eq!(DEFAULT_MAX_IN_FLIGHT_WARMS, 4);
+        let pool = RealityPool::new(8, DEFAULT_POOL_TTL);
+        let mut guards = Vec::new();
+        for _ in 0..DEFAULT_MAX_IN_FLIGHT_WARMS {
+            guards.push(pool.try_claim_warm().expect("warm slot under cap"));
+        }
         assert!(
             pool.try_claim_warm().is_none(),
-            "in-flight warms must stay capped at 2 even with idle room left"
+            "in-flight warms must stay capped at {DEFAULT_MAX_IN_FLIGHT_WARMS} even with idle room left"
         );
-        drop(first);
+        guards.pop();
         assert!(
             pool.try_claim_warm().is_some(),
             "dropping a claim must free its slot"
         );
         assert_eq!(pool.idle_len(), 0);
+        // The in-flight cap is also bounded by `max_idle`.
+        let small = RealityPool::new(2, DEFAULT_POOL_TTL);
+        assert_eq!(small.max_in_flight_warms, 2);
     }
 
     // Portable (non-gated) coverage for `TlsStream::is_peer_gone_at_rest`:
@@ -643,7 +754,9 @@ mod server_tests {
     use tokio::time::{sleep, timeout};
 
     use crate::address::Address;
-    use crate::client::dial_reality_tls;
+    use crate::client::{
+        connect_tcp_vision_pooled_with_initial, dial_reality_tls, open_vless_on_tls_with_initial,
+    };
     use crate::reality::RealityClientConfig;
     use crate::tls::server::{ConnectionOutcome, TlsServerConfig, handle_connection};
     use crate::tls::{MAX_RECORD_LEN, TLS_RECORD_HEADER_LEN};
@@ -1457,6 +1570,119 @@ mod server_tests {
             assert!(pool.try_claim_warm().is_some());
 
             server_task.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn non_vision_initial_payload_coalesced_open_is_server_compatible() {
+        timeout(TEST_TIMEOUT, async {
+            let harness = BeamHarness::start().await;
+            let (echo_port, echo_task) = start_echo_target().await;
+            let config = harness.client_config();
+            let destination = NetLocation {
+                address: Address::Ipv4(Ipv4Addr::LOCALHOST),
+                port: echo_port,
+            };
+            let tls = dial_reality_tls(&config).await.expect("fresh REALITY TLS");
+            let initial = b"early-buffered-payload";
+            let mut stream = open_vless_on_tls_with_initial(
+                tls,
+                &config,
+                Command::Tcp,
+                Addons::empty(),
+                Some(destination),
+                initial,
+            )
+            .await
+            .expect("coalesced VLESS open");
+            let mut back = vec![0u8; initial.len()];
+            stream.read_exact(&mut back).await.expect("echo read");
+            assert_eq!(
+                back, initial,
+                "the server must forward the coalesced initial body byte-exact"
+            );
+            let follow_up = b"follow-up-write";
+            stream.write_all(follow_up).await.expect("follow-up write");
+            let mut follow_back = vec![0u8; follow_up.len()];
+            stream
+                .read_exact(&mut follow_back)
+                .await
+                .expect("follow-up echo");
+            assert_eq!(follow_back, follow_up);
+            stream.shutdown().await.expect("shutdown");
+            drop(stream);
+
+            wait_for_authenticated(&harness).await;
+            echo_task.abort();
+            harness.shutdown();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn vision_pooled_initial_payload_is_server_compatible() {
+        timeout(TEST_TIMEOUT, async {
+            let harness = BeamHarness::start().await;
+            let (echo_port, echo_task) = start_echo_target().await;
+            let pool = RealityPool::new(3, DEFAULT_POOL_TTL);
+            let config = harness.client_config();
+            let destination = NetLocation {
+                address: Address::Ipv4(Ipv4Addr::LOCALHOST),
+                port: echo_port,
+            };
+
+            // Pooled Vision flow with already-buffered initial payload.
+            let tls = harness.warm().await;
+            pool.try_claim_warm().expect("claim").finish(tls);
+            let initial = b"vision-first-buffered-bytes";
+            let (mut stream, used) = connect_tcp_vision_pooled_with_initial(
+                &config,
+                destination.clone(),
+                &pool,
+                initial,
+            )
+            .await
+            .expect("pooled vision connect with initial");
+            assert!(used, "the warmed stream must be reused");
+            assert_eq!(pool.warm_consumed(), 1);
+            let mut back = vec![0u8; initial.len()];
+            stream.read_exact(&mut back).await.expect("echo read");
+            assert_eq!(back, initial);
+            let more = b"vision-follow-up";
+            stream.write_all(more).await.expect("follow-up write");
+            let mut more_back = vec![0u8; more.len()];
+            stream
+                .read_exact(&mut more_back)
+                .await
+                .expect("follow-up read");
+            assert_eq!(more_back, more);
+            stream.shutdown().await.expect("shutdown");
+            drop(stream);
+
+            // Empty initial takes the eager header path (header written and
+            // flushed without waiting for payload) and still reuses the pool.
+            let tls = harness.warm().await;
+            pool.try_claim_warm().expect("claim").finish(tls);
+            let (mut stream, used) =
+                connect_tcp_vision_pooled_with_initial(&config, destination, &pool, &[])
+                    .await
+                    .expect("pooled vision connect with empty initial");
+            assert!(used);
+            assert_eq!(pool.warm_consumed(), 2);
+            let payload = b"empty-initial-flow";
+            stream.write_all(payload).await.expect("write");
+            let mut back = vec![0u8; payload.len()];
+            stream.read_exact(&mut back).await.expect("read");
+            assert_eq!(back, payload);
+            stream.shutdown().await.expect("shutdown");
+            drop(stream);
+
+            wait_for_authenticated(&harness).await;
+            echo_task.abort();
+            harness.shutdown();
         })
         .await
         .expect("test timed out");

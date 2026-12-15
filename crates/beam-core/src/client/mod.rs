@@ -33,10 +33,16 @@ use crate::address::NetLocation;
 use crate::reality::{RealityClientConfig, RealityClientError, build_client_connection};
 use crate::tls::stream::{RawTlsHandoff, TlsStream, TlsStreamError};
 use crate::vision::VisionStream;
-use crate::vless::{Addons, Command, RequestHeader, ResponseHeader, VLESS_VERSION, VlessError};
+use crate::vless::{
+    Addons, Command, MAX_REQUEST_HEADER_LEN, RequestHeader, ResponseHeader, VLESS_VERSION,
+    VlessError,
+};
 
 pub use link::{ClientLinkError, ParsedClientLink, parse_client_link};
-pub use pool::{RealityPool, WarmGuard, connect_tcp_vision_pooled};
+pub use pool::{
+    RealityPool, WarmGuard, connect_tcp_vision_pooled, connect_tcp_vision_pooled_with_initial,
+    connect_vless_pooled,
+};
 pub use xudp::{XudpClient, XudpClientConfig, XudpClientError, XudpReply, XudpSession};
 
 /// Binds a socket descriptor to the VPN transport before it connects.
@@ -88,6 +94,11 @@ pub const STAGE_REALITY_HANDSHAKE: &str = "REALITY TLS handshake";
 pub const STAGE_VLESS_WRITE: &str = "VLESS request write";
 /// VLESS request flush stage.
 pub const STAGE_VLESS_FLUSH: &str = "VLESS request flush";
+/// Maximum already-buffered first-payload bytes coalesced with the VLESS
+/// request header in one outer TLS plaintext record. The header bound
+/// ([`MAX_REQUEST_HEADER_LEN`]) is reserved so the combined write stays within
+/// a single 16 KiB TLS record; any remainder is written after it in order.
+pub const MAX_COALESCED_INITIAL_BYTES: usize = 16 * 1024 - MAX_REQUEST_HEADER_LEN;
 
 /// Configuration for connecting to a `beam` server.
 #[derive(Clone)]
@@ -507,24 +518,128 @@ pub async fn open_vless_on_tls(
     addons: Addons<'_>,
     destination: Option<NetLocation>,
 ) -> Result<VlessClientStream<TlsStream>, ClientError> {
-    open_vless_on_tls_at(
+    open_vless_on_tls_with_initial(tls, config, command, addons, destination, &[]).await
+}
+
+/// Like [`open_vless_on_tls`], but coalesces optional already-buffered first
+/// payload bytes with the VLESS request header into one
+/// `TlsStream::write_all` call (one outer TLS record and one socket write)
+/// when `initial` is non-empty. The wire order is exactly the request header
+/// followed by `initial` (at most [`MAX_COALESCED_INITIAL_BYTES`] per write,
+/// any remainder follows in order). Empty `initial` is byte-identical to
+/// [`open_vless_on_tls`] and never waits for payload bytes.
+pub async fn open_vless_on_tls_with_initial(
+    tls: TlsStream,
+    config: &BeamClientConfig,
+    command: Command,
+    addons: Addons<'_>,
+    destination: Option<NetLocation>,
+    initial: &[u8],
+) -> Result<VlessClientStream<TlsStream>, ClientError> {
+    open_vless_on_tls_with_initial_at(
         tls,
         config,
         command,
         addons,
         destination,
+        initial,
         Instant::now() + config.handshake_timeout,
     )
     .await
 }
 
 async fn open_vless_on_tls_at(
-    mut tls: TlsStream,
+    tls: TlsStream,
     config: &BeamClientConfig,
     command: Command,
     addons: Addons<'_>,
     destination: Option<NetLocation>,
     deadline: Instant,
+) -> Result<VlessClientStream<TlsStream>, ClientError> {
+    open_vless_on_tls_with_initial_at(tls, config, command, addons, destination, &[], deadline)
+        .await
+}
+
+/// Writes the VLESS request header plus optional initial payload onto `tls`
+/// under `deadline`, coalescing both into a single `write_all` when possible.
+async fn open_vless_on_tls_with_initial_at(
+    mut tls: TlsStream,
+    config: &BeamClientConfig,
+    command: Command,
+    addons: Addons<'_>,
+    destination: Option<NetLocation>,
+    initial: &[u8],
+    deadline: Instant,
+) -> Result<VlessClientStream<TlsStream>, ClientError> {
+    let header = RequestHeader {
+        version: VLESS_VERSION,
+        user_id: config.user_id,
+        addons,
+        command,
+        destination,
+    };
+    let coalesced_len = initial.len().min(MAX_COALESCED_INITIAL_BYTES);
+    let mut encoded = Vec::with_capacity(64 + coalesced_len);
+    header.encode(&mut encoded)?;
+    write_vless_request_with_initial(&mut tls, encoded, initial, deadline).await?;
+    Ok(VlessClientStream::new(tls))
+}
+
+/// Writes `encoded` (the VLESS request header) followed by optional initial
+/// payload bytes: one `write_all` over the coalesced prefix, any remainder
+/// after [`MAX_COALESCED_INITIAL_BYTES`], then one flush under `deadline`.
+async fn write_vless_request_with_initial<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    mut encoded: Vec<u8>,
+    initial: &[u8],
+    deadline: Instant,
+) -> Result<(), ClientError> {
+    let coalesced_len = initial.len().min(MAX_COALESCED_INITIAL_BYTES);
+    encoded.extend_from_slice(&initial[..coalesced_len]);
+    timeout_at(deadline, writer.write_all(&encoded))
+        .await
+        .map_err(|_| ClientError::Timeout {
+            stage: STAGE_VLESS_WRITE,
+        })?
+        .map_err(|err| ClientError::Io {
+            stage: STAGE_VLESS_WRITE,
+            source: err,
+        })?;
+    let remainder = &initial[coalesced_len..];
+    if !remainder.is_empty() {
+        timeout_at(deadline, writer.write_all(remainder))
+            .await
+            .map_err(|_| ClientError::Timeout {
+                stage: STAGE_VLESS_WRITE,
+            })?
+            .map_err(|err| ClientError::Io {
+                stage: STAGE_VLESS_WRITE,
+                source: err,
+            })?;
+    }
+    timeout_at(deadline, writer.flush())
+        .await
+        .map_err(|_| ClientError::Timeout {
+            stage: STAGE_VLESS_FLUSH,
+        })?
+        .map_err(|err| ClientError::Io {
+            stage: STAGE_VLESS_FLUSH,
+            source: err,
+        })?;
+    Ok(())
+}
+
+/// Encodes the VLESS request header for `config`/`command`/`addons`/
+/// `destination` and wraps `tls` so the header is emitted on the first write
+/// instead of immediately. The first payload write then carries both in one
+/// outer TLS record. Callers must write payload promptly (or flush), because
+/// the request header has not reached the peer yet.
+pub(crate) fn open_vless_deferred_at(
+    tls: TlsStream,
+    config: &BeamClientConfig,
+    command: Command,
+    addons: Addons<'_>,
+    destination: Option<NetLocation>,
 ) -> Result<VlessClientStream<TlsStream>, ClientError> {
     let header = RequestHeader {
         version: VLESS_VERSION,
@@ -535,27 +650,7 @@ async fn open_vless_on_tls_at(
     };
     let mut encoded = Vec::with_capacity(64);
     header.encode(&mut encoded)?;
-
-    timeout_at(deadline, tls.write_all(&encoded))
-        .await
-        .map_err(|_| ClientError::Timeout {
-            stage: STAGE_VLESS_WRITE,
-        })?
-        .map_err(|err| ClientError::Io {
-            stage: STAGE_VLESS_WRITE,
-            source: err,
-        })?;
-    timeout_at(deadline, tls.flush())
-        .await
-        .map_err(|_| ClientError::Timeout {
-            stage: STAGE_VLESS_FLUSH,
-        })?
-        .map_err(|err| ClientError::Io {
-            stage: STAGE_VLESS_FLUSH,
-            source: err,
-        })?;
-
-    Ok(VlessClientStream::new(tls))
+    Ok(VlessClientStream::with_pending_write_prefix(tls, encoded))
 }
 
 /// Connects to the `beam` server, completes the REALITY TLS 1.3 handshake, and
@@ -593,6 +688,12 @@ pub struct VlessClientStream<S> {
     header_buf: Vec<u8>,
     leftover: Vec<u8>,
     leftover_offset: usize,
+    /// Deferred VLESS request header bytes emitted before the first write so
+    /// the request header and first payload share one outer TLS record.
+    pending_write_prefix: Vec<u8>,
+    pending_write_offset: usize,
+    /// Reusable combined buffer for that coalesced first write.
+    coalesce_buf: Vec<u8>,
 }
 
 impl<S> VlessClientStream<S> {
@@ -605,6 +706,24 @@ impl<S> VlessClientStream<S> {
             header_buf: Vec::new(),
             leftover: Vec::new(),
             leftover_offset: 0,
+            pending_write_prefix: Vec::new(),
+            pending_write_offset: 0,
+            coalesce_buf: Vec::new(),
+        }
+    }
+
+    /// Wraps `inner` with `prefix` deferred until the first write, coalescing
+    /// the encoded VLESS request header with the first payload write.
+    pub(crate) fn with_pending_write_prefix(inner: S, prefix: Vec<u8>) -> Self {
+        Self {
+            inner,
+            response_parsed: false,
+            header_buf: Vec::new(),
+            leftover: Vec::new(),
+            leftover_offset: 0,
+            pending_write_prefix: prefix,
+            pending_write_offset: 0,
+            coalesce_buf: Vec::new(),
         }
     }
 
@@ -718,19 +837,117 @@ impl<S: AsyncRead + Unpin> AsyncRead for VlessClientStream<S> {
 
 impl<S: AsyncWrite + Unpin> AsyncWrite for VlessClientStream<S> {
     fn poll_write(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+        let this = self.as_mut().get_mut();
+        loop {
+            if this.pending_write_offset >= this.pending_write_prefix.len() {
+                if !this.pending_write_prefix.is_empty() {
+                    this.pending_write_prefix.clear();
+                    this.coalesce_buf.clear();
+                }
+                return Pin::new(&mut this.inner).poll_write(cx, buf);
+            }
+            if buf.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
+            let Self {
+                inner,
+                pending_write_prefix,
+                pending_write_offset,
+                coalesce_buf,
+                ..
+            } = this;
+            let prefix_remaining = pending_write_prefix.len() - *pending_write_offset;
+            coalesce_buf.clear();
+            coalesce_buf.extend_from_slice(&pending_write_prefix[*pending_write_offset..]);
+            coalesce_buf.extend_from_slice(buf);
+            match Pin::new(inner).poll_write(cx, coalesce_buf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "VLESS stream accepted zero bytes",
+                    )));
+                }
+                Poll::Ready(Ok(written)) => {
+                    let written = written.min(prefix_remaining.saturating_add(buf.len()));
+                    if written < prefix_remaining {
+                        *pending_write_offset = (*pending_write_offset).saturating_add(written);
+                        continue;
+                    }
+                    *pending_write_offset = pending_write_prefix.len();
+                    let accepted = written - prefix_remaining;
+                    if accepted == 0 {
+                        continue;
+                    }
+                    return Poll::Ready(Ok(accepted.min(buf.len())));
+                }
+            }
+        }
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        let Self {
+            inner,
+            pending_write_prefix,
+            pending_write_offset,
+            coalesce_buf,
+            ..
+        } = this;
+        while *pending_write_offset < pending_write_prefix.len() {
+            let remaining = &pending_write_prefix[*pending_write_offset..];
+            match Pin::new(&mut *inner).poll_write(cx, remaining) {
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "VLESS stream accepted zero header bytes",
+                    )));
+                }
+                Poll::Ready(Ok(count)) => {
+                    *pending_write_offset =
+                        (*pending_write_offset).saturating_add(count.min(remaining.len()));
+                }
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        pending_write_prefix.clear();
+        coalesce_buf.clear();
+        Pin::new(inner).poll_flush(cx)
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        let Self {
+            inner,
+            pending_write_prefix,
+            pending_write_offset,
+            ..
+        } = this;
+        while *pending_write_offset < pending_write_prefix.len() {
+            let remaining = &pending_write_prefix[*pending_write_offset..];
+            match Pin::new(&mut *inner).poll_write(cx, remaining) {
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "VLESS stream accepted zero header bytes",
+                    )));
+                }
+                Poll::Ready(Ok(count)) => {
+                    *pending_write_offset =
+                        (*pending_write_offset).saturating_add(count.min(remaining.len()));
+                }
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        pending_write_prefix.clear();
+        Pin::new(inner).poll_shutdown(cx)
     }
 }
 
@@ -762,23 +979,28 @@ mod tests {
     use super::protector_for_addr;
     use super::{
         Addons, BeamClientConfig, Command, DEFAULT_KEEPALIVE_COUNT, DEFAULT_KEEPALIVE_IDLE,
-        DEFAULT_KEEPALIVE_INTERVAL, dial_vless, vision_seed,
+        DEFAULT_KEEPALIVE_INTERVAL, MAX_COALESCED_INITIAL_BYTES, RequestHeader, VLESS_VERSION,
+        VlessClientStream, dial_vless, vision_seed, write_vless_request_with_initial,
     };
+    use crate::address::{Address, NetLocation};
     #[cfg(any(target_os = "linux", target_os = "android"))]
     use crate::tls::server::TARGET_MSS;
     use std::io;
     use std::net::{Ipv4Addr, SocketAddr};
     #[cfg(unix)]
     use std::os::fd::AsRawFd;
+    use std::pin::Pin;
     use std::sync::Arc;
-    #[cfg(unix)]
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
     use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::time::timeout;
 
     use crate::reality::RealityClientConfig;
+    use crate::tls::stream::RawTlsHandoff;
 
     const USER_ID: [u8; 16] = [0xaa; 16];
 
@@ -1152,5 +1374,148 @@ mod tests {
             distinct >= 32,
             "vision seed looks constant: {distinct}/64 differ"
         );
+    }
+
+    /// Async writer that records each `poll_write` call separately.
+    #[derive(Default)]
+    struct RecordingWriter {
+        writes: Vec<Vec<u8>>,
+        flushes: usize,
+    }
+
+    impl AsyncWrite for RecordingWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.writes.push(buf.to_vec());
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.flushes += 1;
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn encoded_test_header(config: &BeamClientConfig, destination: NetLocation) -> Vec<u8> {
+        let header = RequestHeader {
+            version: VLESS_VERSION,
+            user_id: config.user_id,
+            addons: Addons::empty(),
+            command: Command::Tcp,
+            destination: Some(destination),
+        };
+        let mut encoded = Vec::new();
+        header.encode(&mut encoded).expect("encode header");
+        encoded
+    }
+
+    #[tokio::test]
+    async fn vless_header_and_initial_payload_coalesce_into_one_write() {
+        let client = config(SocketAddr::from((Ipv4Addr::LOCALHOST, 443)));
+        let destination = NetLocation {
+            address: Address::Ipv4(Ipv4Addr::new(203, 0, 113, 5)),
+            port: 443,
+        };
+        let encoded = encoded_test_header(&client, destination);
+        let initial = b"already-buffered-first-bytes";
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+
+        let mut writer = RecordingWriter::default();
+        write_vless_request_with_initial(&mut writer, encoded.clone(), initial, deadline)
+            .await
+            .expect("coalesced write");
+        assert_eq!(
+            writer.writes.len(),
+            1,
+            "the VLESS header and initial payload must share one write call"
+        );
+        let mut expected = encoded.clone();
+        expected.extend_from_slice(initial);
+        assert_eq!(writer.writes[0], expected, "exact wire order must hold");
+        assert_eq!(writer.flushes, 1);
+
+        // Empty initial is the exact header-only wire shape, in one write.
+        let mut writer = RecordingWriter::default();
+        write_vless_request_with_initial(&mut writer, encoded.clone(), &[], deadline)
+            .await
+            .expect("header-only write");
+        assert_eq!(writer.writes.len(), 1);
+        assert_eq!(writer.writes[0], encoded);
+
+        // An oversized initial payload coalesces only up to the single-record
+        // bound, then writes the remainder in order.
+        let oversized = vec![0x5a_u8; MAX_COALESCED_INITIAL_BYTES + 37];
+        let mut writer = RecordingWriter::default();
+        write_vless_request_with_initial(&mut writer, encoded.clone(), &oversized, deadline)
+            .await
+            .expect("oversized write");
+        assert_eq!(
+            writer.writes.len(),
+            2,
+            "remainder follows the coalesced write"
+        );
+        let mut expected = encoded.clone();
+        expected.extend_from_slice(&oversized[..MAX_COALESCED_INITIAL_BYTES]);
+        assert_eq!(writer.writes[0], expected);
+        assert_eq!(writer.writes[1], &oversized[MAX_COALESCED_INITIAL_BYTES..]);
+    }
+
+    #[tokio::test]
+    async fn coalesced_vless_response_header_is_read_with_bulk_reads() {
+        use crate::tls::stream::TlsStream;
+        use crate::tls::test_support::{test_client_config, test_server_config};
+        use rustls::{ClientConnection, ServerConnection};
+        use tokio::net::TcpStream;
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("loopback addr");
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("accept pair");
+            let conn = ServerConnection::new(test_server_config()).expect("server connection");
+            let mut tls = TlsStream::accept(socket, conn, Vec::new())
+                .await
+                .expect("server handshake");
+            // Coalesce the 2-byte VLESS response header with a 4 KiB payload
+            // in one response write (one outer TLS record).
+            let mut response = vec![0x00, 0x00];
+            response.extend((0..4096usize).map(|i| (i % 251) as u8));
+            tls.write_all(&response).await.expect("write coalesced");
+            tls.flush().await.expect("flush coalesced");
+            let _ = release_rx.await;
+        });
+        let socket = TcpStream::connect(addr).await.expect("client connect");
+        let conn = ClientConnection::new(
+            test_client_config(),
+            "localhost".try_into().expect("server name"),
+        )
+        .expect("client connection");
+        let tls = TlsStream::connect(socket, conn)
+            .await
+            .expect("client handshake");
+        let mut stream = VlessClientStream::new(tls);
+        stream.enable_bulk_reads();
+        assert!(
+            stream.inner().bulk_reads_enabled(),
+            "bulk reads must reach the inner TLS stream"
+        );
+        let expected: Vec<u8> = (0..4096usize).map(|i| (i % 251) as u8).collect();
+        let mut received = vec![0u8; expected.len()];
+        timeout(Duration::from_secs(5), stream.read_exact(&mut received))
+            .await
+            .expect("read timeout")
+            .expect("read coalesced header + payload");
+        assert_eq!(received, expected);
+        let _ = release_tx.send(());
+        server.await.expect("server join");
     }
 }

@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 
 use beam_core::address::{Address, NetLocation};
 use beam_core::client::{
-    BeamClientConfig, BeamTcpStream, SocketProtector, XudpClient, XudpClientConfig, dial_tcp,
+    BeamClientConfig, BeamTcpStream, RealityPool, SocketProtector, XudpClient, XudpClientConfig,
+    connect_tcp_vision_pooled, dial_tcp,
 };
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
@@ -48,22 +49,22 @@ const CLASSIC_UDP_DNS_RESPONSE_BYTES: usize = 512;
 const MAX_LOCAL_UDP_RECV_BYTES: usize = 4096;
 const MAX_HTTP_HEADER_BYTES: usize = 8192;
 const MAX_INFLIGHT_DNS_QUERIES: usize = 128;
-const DEFAULT_CACHE_SIZE: usize = 1024;
+const DEFAULT_CACHE_SIZE: usize = 4096;
 const MAX_CACHE_SIZE: usize = 16_384;
 const MIN_CACHE_TTL_SECS: u32 = 5;
 const MAX_CACHE_TTL_SECS: u32 = 3600;
 const NEGATIVE_CACHE_TTL_SECS: u32 = 15;
 const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(4);
 /// Shared cap and idle TTL for the DoH and DNS-over-TCP keep-alive pools
-/// ([`KeepAlivePool`]): both carry at most 4 idle streams on desktop and
+/// ([`KeepAlivePool`]): both carry at most 8 idle streams on desktop and
 /// expire entries passively after 30 s. Idle size and query concurrency are
 /// separate budgets: idle sockets are the standing RAM/radio cost, while
 /// concurrency only exists transiently during a burst.
-const MAX_DNS_POOL_SIZE: usize = 4;
+const MAX_DNS_POOL_SIZE: usize = 8;
 const DNS_POOL_IDLE_TTL: Duration = Duration::from_secs(30);
 /// Concurrent pooled queries on desktop. A 64-name burst (A+AAAA) queues
-/// behind four handshakes at concurrency 4; 16 cuts the queue to one wave
-/// while `put` still parks at most [`MAX_DNS_POOL_SIZE`] idle streams.
+/// behind eight handshakes; 16 cuts the queue to one wave while `put` still
+/// parks at most [`MAX_DNS_POOL_SIZE`] idle streams.
 const MAX_DNS_POOL_CONCURRENT: usize = 16;
 /// Concurrent pooled queries on the mobile profile: above the old shared
 /// value of 4 so a page-load burst still parallelizes, below desktop so a
@@ -1372,8 +1373,8 @@ struct CacheEntry {
     /// entry/byte caps) until this instant, with no background timer.
     stale_until: Instant,
     /// Earliest time a background stale refresh may start: `expires_at`
-    /// initially, pushed out by [`STALE_REFRESH_FAILURE_COOLDOWN`] after a
-    /// failed refresh.
+    /// minus a quarter of the original TTL (the refresh-ahead window), pushed
+    /// out by [`STALE_REFRESH_FAILURE_COOLDOWN`] after a failed refresh.
     next_refresh_at: Instant,
     last_used: u64,
     is_local: bool,
@@ -1391,6 +1392,10 @@ pub struct CacheHit {
     /// `true` when the answer is past `expires_at` but inside its
     /// serve-stale grace; its RR TTLs patch to 0.
     pub is_stale: bool,
+    /// `true` when this fresh hit has at most 25% of its original TTL left,
+    /// so a proactive background refresh should start to keep a hot domain
+    /// fresh. Always `false` for stale hits.
+    pub refresh_ahead: bool,
 }
 
 /// `true` when `wire` may be served stale: a positive (NOERROR, at least
@@ -1638,6 +1643,14 @@ impl DnsCache {
         if stale_only && !is_stale {
             return None;
         }
+        let refresh_ahead = if is_stale {
+            false
+        } else {
+            let original = entry
+                .expires_at
+                .saturating_duration_since(entry.inserted_at);
+            !original.is_zero() && entry.expires_at.saturating_duration_since(now) <= original / 4
+        };
         self.seq = self.seq.wrapping_add(1);
         entry.last_used = self.seq;
         Some(CacheHit {
@@ -1646,12 +1659,14 @@ impl DnsCache {
             elapsed_secs: u32::try_from(now.saturating_duration_since(entry.inserted_at).as_secs())
                 .unwrap_or(u32::MAX),
             is_stale,
+            refresh_ahead,
         })
     }
 
     /// `true` when the entry exists, is stale for serving, and its
     /// failure-cooldown has elapsed, so a background refresh may start.
     /// Coalescing through the in-flight map still applies on top of this.
+    #[cfg(test)]
     pub(crate) fn stale_refresh_due(
         &self,
         qname: &str,
@@ -1672,6 +1687,42 @@ impl DnsCache {
             return false;
         };
         now >= entry.expires_at && now < entry.stale_until && now >= entry.next_refresh_at
+    }
+
+    /// `true` when a background refresh is due for a fresh entry inside its
+    /// refresh-ahead window (at most 25% of the original TTL remaining), or
+    /// for an entry that is stale inside its serve-stale grace, and the
+    /// failure cooldown has elapsed. Coalescing through the in-flight map
+    /// still applies on top of this, so at most one refresh runs per key.
+    pub(crate) fn background_refresh_due(
+        &self,
+        qname: &str,
+        qtype: u16,
+        qclass: u16,
+        dnssec_ok: bool,
+        checking_disabled: bool,
+        now: Instant,
+    ) -> bool {
+        let Some(entry) = self.entries.get(qname).and_then(|inner| {
+            inner.get(&CacheRest {
+                qtype,
+                qclass,
+                dnssec_ok,
+                checking_disabled,
+            })
+        }) else {
+            return false;
+        };
+        if now >= entry.stale_until || now < entry.next_refresh_at {
+            return false;
+        }
+        if now >= entry.expires_at {
+            return true;
+        }
+        let original = entry
+            .expires_at
+            .saturating_duration_since(entry.inserted_at);
+        !original.is_zero() && entry.expires_at.saturating_duration_since(now) <= original / 4
     }
 
     /// Snoozes the next background refresh after a failure so repeated
@@ -1789,7 +1840,11 @@ impl DnsCache {
             }
         }
         self.seq = self.seq.wrapping_add(1);
-        let expires_at = now + Duration::from_secs(u64::from(ttl_secs));
+        let ttl = Duration::from_secs(u64::from(ttl_secs));
+        let expires_at = now + ttl;
+        // Proactive refresh-ahead starts once only the last quarter of the
+        // original TTL remains, so hot domains are refreshed before expiry.
+        let refresh_ahead_at = expires_at.checked_sub(ttl / 4).unwrap_or(now);
         // Only positive, non-local tunneled answers may be served stale:
         // local/bypass answers keep `stale_until == expires_at`, and the
         // wire check excludes NXDOMAIN (rcode 3) and NODATA/NXDOMAIN-shaped
@@ -1814,7 +1869,7 @@ impl DnsCache {
             inserted_at: now,
             expires_at,
             stale_until,
-            next_refresh_at: expires_at,
+            next_refresh_at: refresh_ahead_at,
             last_used: self.seq,
             is_local,
         };
@@ -2357,6 +2412,9 @@ pub struct DnsInterceptor {
     doh_pool: Arc<KeepAlivePool<DohTlsStream>>,
     tcp_pool: Arc<KeepAlivePool<TcpDnsStream>>,
     udp_mux_pool: Arc<UdpDnsMuxPool>,
+    /// Optional shared REALITY warm pool used for DoH, DNS-over-TCP, and
+    /// XUDP DNS dials with cold fallback on pool miss/error.
+    reality_pool: Option<Arc<RealityPool>>,
     cache: Arc<Mutex<DnsCache>>,
     in_flight: Arc<Mutex<InFlightMap>>,
     inflight: Arc<Semaphore>,
@@ -2425,6 +2483,15 @@ impl DnsInterceptor {
         interceptor
     }
 
+    /// Builder: route tunneled DoH, DNS-over-TCP, and DNS-over-UDP (XUDP mux)
+    /// dials through `pool`, reusing warmed REALITY streams and falling back
+    /// to a fresh dial on a pool miss or failed pooled open. Existing behavior
+    /// is unchanged when this builder is not called.
+    pub fn with_reality_pool(mut self, pool: Arc<RealityPool>) -> Self {
+        self.reality_pool = Some(pool);
+        self
+    }
+
     fn with_pool(
         client_config: BeamClientConfig,
         dns_config: DnsConfig,
@@ -2486,6 +2553,7 @@ impl DnsInterceptor {
                 pool_idle_ttl,
             )),
             udp_mux_pool: Arc::new(UdpDnsMuxPool::new()),
+            reality_pool: None,
             cache,
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             inflight: Arc::new(Semaphore::new(MAX_INFLIGHT_DNS_QUERIES)),
@@ -2517,8 +2585,8 @@ impl DnsInterceptor {
         self.counters.stale_hits.get()
     }
 
-    /// Background stale-refresh leaders spawned so far (one per coalesced
-    /// refresh, after the failure cooldown).
+    /// Background refresh leaders spawned so far (stale or refresh-ahead,
+    /// one per coalesced refresh after the failure cooldown).
     pub fn stale_refresh_spawned(&self) -> u64 {
         self.counters.stale_refresh_spawned.get()
     }
@@ -2626,15 +2694,16 @@ impl DnsInterceptor {
         }
     }
 
-    /// Spawns the single coalesced background refresh for a stale hit, if
-    /// one is due: the entry must be inside its grace, past the failure
-    /// cooldown, and absent from the in-flight map. The caller already
-    /// received the stale answer, so this task only revalidates the cache
-    /// entry and wakes any followers that joined after the grace expired.
+    /// Spawns the single coalesced background refresh for a cache hit, if
+    /// one is due: either a refresh-ahead hit with at most 25% of the
+    /// original TTL left, or a stale hit inside its serve-stale grace, past
+    /// the failure cooldown, and absent from the in-flight map. The caller
+    /// already received the cached answer, so this task only revalidates the
+    /// cache entry and wakes any followers that joined a newer query.
     /// The in-flight key is transport-neutral (`is_tcp` false, limit
     /// [`STALE_REFRESH_KEY_UDP_LIMIT`]) so misses on either transport can
     /// join this refresh; the hit's own transport never enters the key.
-    fn maybe_spawn_stale_refresh(&self, wire: &[u8], fast: &BorrowedDnsQuery, start_gen: u64) {
+    fn maybe_spawn_background_refresh(&self, wire: &[u8], fast: &BorrowedDnsQuery, start_gen: u64) {
         if wire.len() > MAX_DNS_QUERY_BYTES {
             return;
         }
@@ -2643,7 +2712,7 @@ impl DnsInterceptor {
                 log_pool_poisoned("dns_cache");
                 return;
             };
-            if !cache.stale_refresh_due(
+            if !cache.background_refresh_due(
                 fast.qname(),
                 fast.qtype,
                 fast.qclass,
@@ -2699,6 +2768,7 @@ impl DnsInterceptor {
         let doh_pool = Arc::clone(&self.doh_pool);
         let tcp_pool = Arc::clone(&self.tcp_pool);
         let udp_mux_pool = Arc::clone(&self.udp_mux_pool);
+        let reality_pool = self.reality_pool.clone();
         let cache = Arc::clone(&self.cache);
         let counters = Arc::clone(&self.counters);
         let expected_tx_id = expected_response_tx_id(&dns_cfg.upstream, false, query.tx_id);
@@ -2716,6 +2786,7 @@ impl DnsInterceptor {
                     &doh_pool,
                     &tcp_pool,
                     &udp_mux_pool,
+                    reality_pool.as_deref(),
                     counters.as_ref(),
                     &wire_owned,
                     dns_cfg.query_timeout,
@@ -2949,7 +3020,14 @@ impl DnsInterceptor {
                     // answer (TTL patched to 0 above); refresh in the
                     // background, coalesced to one leader per key.
                     self.counters.stale_hits.incr();
-                    self.maybe_spawn_stale_refresh(wire, &fast, start_gen);
+                }
+                // Refresh-ahead keeps hot domains fresh before expiry; stale
+                // hits revalidate inside the serve-stale grace. Both share
+                // the same singleflight coalescing (at most one leader per
+                // key). Local/bypass answers are never refreshed through the
+                // tunneled upstream.
+                if !use_local && !is_bypass_domain && (cached.is_stale || cached.refresh_ahead) {
+                    self.maybe_spawn_background_refresh(wire, &fast, start_gen);
                 }
                 // Re-fire `on_bypass_ips` on bypass-domain cache hits so a
                 // previously failed route install (e.g. no gateway at first
@@ -3223,6 +3301,7 @@ impl DnsInterceptor {
         let doh_pool = Arc::clone(&self.doh_pool);
         let tcp_pool = Arc::clone(&self.tcp_pool);
         let udp_mux_pool = Arc::clone(&self.udp_mux_pool);
+        let reality_pool = self.reality_pool.clone();
         let local_udp_pool = Arc::clone(&self.local_udp_pool);
         let cache = Arc::clone(&self.cache);
         let counters = Arc::clone(&self.counters);
@@ -3268,6 +3347,7 @@ impl DnsInterceptor {
                             &doh_pool,
                             &tcp_pool,
                             &udp_mux_pool,
+                            reality_pool.as_deref(),
                             counters.as_ref(),
                             &wire_owned,
                             dns_cfg.query_timeout,
@@ -3834,6 +3914,7 @@ async fn resolve_tunneled(
     doh_pool: &Arc<KeepAlivePool<DohTlsStream>>,
     tcp_pool: &Arc<KeepAlivePool<TcpDnsStream>>,
     udp_mux_pool: &Arc<UdpDnsMuxPool>,
+    reality_pool: Option<&RealityPool>,
     counters: &DnsCounters,
     query: &[u8],
     query_timeout: Duration,
@@ -3850,15 +3931,33 @@ async fn resolve_tunneled(
         match upstream {
             DnsUpstream::Doh { host, port, path } => {
                 resolve_doh_over_beam(
-                    client_cfg, tls_cfg, doh_pool, host, *port, path, doh_prefix, query, slot_wait,
+                    client_cfg,
+                    tls_cfg,
+                    doh_pool,
+                    reality_pool,
+                    host,
+                    *port,
+                    path,
+                    doh_prefix,
+                    query,
+                    slot_wait,
                 )
                 .await
             }
             DnsUpstream::PlainTcp(addr) => {
-                resolve_tcp_over_beam(client_cfg, tcp_pool, *addr, counters, query, slot_wait).await
+                resolve_tcp_over_beam(
+                    client_cfg,
+                    tcp_pool,
+                    reality_pool,
+                    *addr,
+                    counters,
+                    query,
+                    slot_wait,
+                )
+                .await
             }
             DnsUpstream::PlainUdp(addr) => {
-                resolve_udp_over_beam(client_cfg, udp_mux_pool, *addr, query).await
+                resolve_udp_over_beam(client_cfg, udp_mux_pool, reality_pool, *addr, query).await
             }
         }
     })
@@ -3936,6 +4035,7 @@ fn tcp_dns_dest(addr: SocketAddr) -> NetLocation {
 async fn resolve_tcp_over_beam(
     client_cfg: &BeamClientConfig,
     tcp_pool: &Arc<KeepAlivePool<TcpDnsStream>>,
+    reality_pool: Option<&RealityPool>,
     addr: SocketAddr,
     counters: &DnsCounters,
     query: &[u8],
@@ -3952,10 +4052,7 @@ async fn resolve_tcp_over_beam(
         Some(stream) => (stream, pool_gen, true),
         None => {
             let fresh_gen = tcp_pool.generation();
-            let stream = dial_tcp(client_cfg, dest.clone())
-                .await
-                .map(|stream| Box::new(stream) as TcpDnsStream)
-                .map_err(|e| io::Error::other(e.to_string()))?;
+            let stream = dial_dns_tcp_stream(client_cfg, &dest, reality_pool).await?;
             (stream, fresh_gen, false)
         }
     };
@@ -3983,16 +4080,33 @@ async fn resolve_tcp_over_beam(
                 }
             }
             let fresh_gen = tcp_pool.generation();
-            let mut fresh = dial_tcp(client_cfg, dest)
-                .await
-                .map(|stream| Box::new(stream) as TcpDnsStream)
-                .map_err(|e| io::Error::other(e.to_string()))?;
+            let mut fresh = dial_dns_tcp_stream(client_cfg, &dest, reality_pool).await?;
             let resp = send_tcp_dns_request(&mut fresh, query).await?;
             validate_tcp_dns_response(query, &resp, counters)?;
             tcp_pool.put(fresh, fresh_gen, Instant::now());
             Ok(resp)
         }
         Err(err) => Err(err),
+    }
+}
+
+/// Dials one VLESS TCP relay stream for a DNS-over-TCP upstream, reusing a
+/// warmed REALITY stream from `reality_pool` when present (the helper falls
+/// back to a fresh dial on a pool miss or failed pooled open).
+async fn dial_dns_tcp_stream(
+    client_cfg: &BeamClientConfig,
+    dest: &NetLocation,
+    reality_pool: Option<&RealityPool>,
+) -> io::Result<TcpDnsStream> {
+    match reality_pool {
+        Some(pool) => connect_tcp_vision_pooled(client_cfg, dest.clone(), pool)
+            .await
+            .map(|(stream, _)| Box::new(stream) as TcpDnsStream)
+            .map_err(|e| io::Error::other(e.to_string())),
+        None => dial_tcp(client_cfg, dest.clone())
+            .await
+            .map(|stream| Box::new(stream) as TcpDnsStream)
+            .map_err(|e| io::Error::other(e.to_string())),
     }
 }
 
@@ -4025,6 +4139,7 @@ async fn run_udp_dns_query(
 async fn resolve_udp_over_beam(
     client_cfg: &BeamClientConfig,
     udp_mux_pool: &Arc<UdpDnsMuxPool>,
+    reality_pool: Option<&RealityPool>,
     addr: SocketAddr,
     query: &[u8],
 ) -> io::Result<Vec<u8>> {
@@ -4037,11 +4152,7 @@ async fn resolve_udp_over_beam(
     };
 
     let (mux, reused) = udp_mux_pool
-        .get_or_connect(|| async {
-            XudpClient::connect(client_cfg, dns_xudp_config())
-                .await
-                .map_err(|e| io::Error::other(e.to_string()))
-        })
+        .get_or_connect(|| connect_dns_xudp(client_cfg, reality_pool))
         .await?;
 
     match run_udp_dns_query(&mux, dest.clone(), query).await {
@@ -4050,11 +4161,7 @@ async fn resolve_udp_over_beam(
             debug!(error = %err, "shared DNS XUDP mux closed; retrying with fresh mux");
             udp_mux_pool.invalidate(&mux);
             let (fresh_mux, _) = udp_mux_pool
-                .get_or_connect(|| async {
-                    XudpClient::connect(client_cfg, dns_xudp_config())
-                        .await
-                        .map_err(|e| io::Error::other(e.to_string()))
-                })
+                .get_or_connect(|| connect_dns_xudp(client_cfg, reality_pool))
                 .await?;
             match run_udp_dns_query(&fresh_mux, dest, query).await {
                 Ok(payload) => Ok(payload),
@@ -4073,6 +4180,19 @@ async fn resolve_udp_over_beam(
             Err(err)
         }
     }
+}
+
+/// Connects the shared DNS XUDP mux over a warmed REALITY stream when
+/// `reality_pool` is present, falling back to a fresh dial on pool miss/error.
+async fn connect_dns_xudp(
+    client_cfg: &BeamClientConfig,
+    reality_pool: Option<&RealityPool>,
+) -> io::Result<XudpClient> {
+    let result = match reality_pool {
+        Some(pool) => XudpClient::connect_pooled(client_cfg, dns_xudp_config(), pool).await,
+        None => XudpClient::connect(client_cfg, dns_xudp_config()).await,
+    };
+    result.map_err(|e| io::Error::other(e.to_string()))
 }
 
 /// Trailing half of a DoH HTTP/1.1 request after the `Content-Length` value.
@@ -4170,6 +4290,7 @@ async fn send_doh_http_request<S: tokio::io::AsyncRead + tokio::io::AsyncWrite +
 async fn dial_doh_stream(
     client_cfg: &BeamClientConfig,
     tls_cfg: &Arc<ClientConfig>,
+    reality_pool: Option<&RealityPool>,
     host: &str,
     port: u16,
 ) -> io::Result<DohTlsStream> {
@@ -4182,9 +4303,15 @@ async fn dial_doh_stream(
         Address::Domain(host.to_owned())
     };
     let dest = NetLocation { address, port };
-    let beam_stream = dial_tcp(client_cfg, dest)
-        .await
-        .map_err(|e| io::Error::other(e.to_string()))?;
+    let beam_stream = match reality_pool {
+        Some(pool) => connect_tcp_vision_pooled(client_cfg, dest, pool)
+            .await
+            .map(|(stream, _)| stream)
+            .map_err(|e| io::Error::other(e.to_string()))?,
+        None => dial_tcp(client_cfg, dest)
+            .await
+            .map_err(|e| io::Error::other(e.to_string()))?,
+    };
 
     let server_name = ServerName::try_from(host.to_owned())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid DoH TLS server name"))?;
@@ -4197,6 +4324,7 @@ async fn resolve_doh_over_beam(
     client_cfg: &BeamClientConfig,
     tls_cfg: &Arc<ClientConfig>,
     doh_pool: &Arc<KeepAlivePool<DohTlsStream>>,
+    reality_pool: Option<&RealityPool>,
     host: &str,
     port: u16,
     path: &str,
@@ -4226,7 +4354,7 @@ async fn resolve_doh_over_beam(
         Some(tls) => (tls, pooled_gen, true),
         None => {
             let fresh_gen = doh_pool.generation();
-            let tls = dial_doh_stream(client_cfg, tls_cfg, host, port).await?;
+            let tls = dial_doh_stream(client_cfg, tls_cfg, reality_pool, host, port).await?;
             (tls, fresh_gen, false)
         }
     };
@@ -4256,7 +4384,7 @@ async fn resolve_doh_over_beam(
                 }
             }
             let fresh_gen = doh_pool.generation();
-            let mut fresh = dial_doh_stream(client_cfg, tls_cfg, host, port).await?;
+            let mut fresh = dial_doh_stream(client_cfg, tls_cfg, reality_pool, host, port).await?;
             let (body, reusable) = send_doh_http_request(&mut fresh, prefix, query).await?;
             if reusable {
                 doh_pool.put(fresh, fresh_gen, Instant::now());

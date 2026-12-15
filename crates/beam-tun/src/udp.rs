@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use beam_core::address::{Address, NetLocation};
 use beam_core::client::{
-    BeamClientConfig, XudpClient, XudpClientConfig, XudpClientError, XudpSession,
+    BeamClientConfig, RealityPool, XudpClient, XudpClientConfig, XudpClientError, XudpSession,
 };
 use beam_core::xudp::MAX_PAYLOAD_LEN;
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -300,6 +300,12 @@ pub struct UdpNatBridge {
     /// Shard currently flushing its queued datagrams, excluded from the
     /// empty-shard close in a capacity sweep during that flush (B1).
     flushing_shard: Option<usize>,
+    /// Optional shared REALITY warm pool; when set, new shard muxes dial via
+    /// [`XudpClient::connect_pooled`] with cold fallback.
+    reality_pool: Option<Arc<RealityPool>>,
+    /// Number of shards with an in-flight background XUDP connect. Lets the
+    /// per-datagram path skip scanning shards for completed connects.
+    connecting_shards: usize,
     sessions: HashMap<SocketAddr, NatEntry>,
     drops: Arc<DropCounters>,
     active_sessions: Option<Arc<AtomicU64>>,
@@ -311,6 +317,8 @@ pub struct UdpNatBridge {
     finished_sessions: Arc<AtomicBool>,
     #[cfg(test)]
     sweep_scans: std::cell::Cell<u64>,
+    #[cfg(test)]
+    poll_connect_scans: std::cell::Cell<u64>,
 }
 
 impl UdpNatBridge {
@@ -347,6 +355,8 @@ impl UdpNatBridge {
             shards: (0..shard_count).map(|_| XudpShard::new()).collect(),
             polling: false,
             flushing_shard: None,
+            reality_pool: None,
+            connecting_shards: 0,
             sessions: HashMap::new(),
             drops,
             active_sessions,
@@ -355,6 +365,8 @@ impl UdpNatBridge {
             finished_sessions: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             sweep_scans: std::cell::Cell::new(0),
+            #[cfg(test)]
+            poll_connect_scans: std::cell::Cell::new(0),
         }
     }
 
@@ -365,6 +377,14 @@ impl UdpNatBridge {
     /// builder remains an override.
     pub fn with_max_shards(mut self, max_shards: usize) -> Self {
         self.set_max_shards(max_shards);
+        self
+    }
+
+    /// Builder: route new shard XUDP mux connects through `pool`, reusing
+    /// warmed REALITY streams (cold fallback on pool miss or failed open) so a
+    /// shard's first UDP packet skips the outer TCP + REALITY handshake RTTs.
+    pub fn with_reality_pool(mut self, pool: Arc<RealityPool>) -> Self {
+        self.reality_pool = Some(pool);
         self
     }
 
@@ -395,6 +415,11 @@ impl UdpNatBridge {
             }
         }
         self.shards.resize_with(n, XudpShard::new);
+        self.connecting_shards = self
+            .shards
+            .iter()
+            .filter(|shard| shard.connecting.is_some())
+            .count();
     }
 
     /// Current shard cap (`1..=MAX_XUDP_SHARDS`).
@@ -432,6 +457,7 @@ impl UdpNatBridge {
                 shard.pending_initial.clear();
             }
         }
+        self.connecting_shards = 0;
         // Snapshot queued datagrams per session before aborting, via the
         // shared helper so reset and sweep/drop accounting stay in sync.
         for entry in self.sessions.values() {
@@ -482,6 +508,9 @@ impl UdpNatBridge {
     }
 
     fn poll_connect_inner(&mut self) {
+        #[cfg(test)]
+        self.poll_connect_scans
+            .set(self.poll_connect_scans.get() + 1);
         let mut idx = 0;
         while idx < self.shards.len() {
             if self.shards[idx].connecting.is_none() {
@@ -541,6 +570,11 @@ impl UdpNatBridge {
             }
             idx += 1;
         }
+        self.connecting_shards = self
+            .shards
+            .iter()
+            .filter(|shard| shard.connecting.is_some())
+            .count();
     }
 
     /// Gracefully closes shard `idx`'s mux when nothing is pinned to it,
@@ -645,7 +679,12 @@ impl UdpNatBridge {
             self.drops.udp_payload_invalid.incr();
             return;
         }
-        self.poll_connect();
+        // Complete/flush in-flight shard connects before routing this
+        // datagram, but skip the shard scan when no shard is connecting;
+        // the engine loop still calls `poll_connect` every tick.
+        if self.connecting_shards > 0 {
+            self.poll_connect();
+        }
 
         let now_ms = self.now_ms();
         if let Some(entry) = self.sessions.get_mut(&src) {
@@ -748,40 +787,58 @@ impl UdpNatBridge {
             let mut reply_buf = reply_pool.take();
             // No idle timer here: `sweep_idle` expires the session and aborts
             // this task, so per-datagram timer churn is not needed.
-            loop {
+            'session: loop {
                 tokio::select! {
                     maybe_out = rx.recv() => {
-                        let Some((target, data)) = maybe_out else {
+                        let Some((mut target, mut data)) = maybe_out else {
                             count_session_end_drops(&mut rx, task_drops.as_ref());
                             break;
                         };
-                        if data.is_empty() || data.len() > MAX_PAYLOAD_LEN {
-                            continue;
-                        }
-                        last_dst = target;
-                        task_active.store(start.elapsed().as_millis() as u64, Ordering::Release);
-                        // Never await the shared mux queue here: a full outbound
-                        // queue would stop this task from draining inbound replies.
-                        match session.try_send_owned(socket_to_netloc(target), data) {
-                            Ok(()) => {}
-                            Err(XudpClientError::OutboundQueueFull) => task_drops.udp_mux_q.incr(),
-                            Err(XudpClientError::Closed) => {
-                                task_drops
-                                    .udp_dropped
-                                    .add(1u64.saturating_add(rx.len() as u64));
-                                // Drain so a later abort during `close()`
-                                // cannot recount the same datagrams.
-                                while rx.try_recv().is_ok() {}
-                                debug!(%target, "xudp session ended; dropping datagrams");
-                                break;
+                        // Drain already-queued datagrams from this session's
+                        // bounded channel without waiting, so a burst is
+                        // encoded and queued back-to-back for the mux writer
+                        // to coalesce into one write batch.
+                        loop {
+                            if !data.is_empty() && data.len() <= MAX_PAYLOAD_LEN {
+                                last_dst = target;
+                                task_active.store(
+                                    start.elapsed().as_millis() as u64,
+                                    Ordering::Release,
+                                );
+                                // Never await the shared mux queue here: a full
+                                // outbound queue would stop this task from
+                                // draining inbound replies.
+                                match session.try_send_owned(socket_to_netloc(target), data) {
+                                    Ok(()) => {}
+                                    Err(XudpClientError::OutboundQueueFull) => {
+                                        task_drops.udp_mux_q.incr();
+                                    }
+                                    Err(XudpClientError::Closed) => {
+                                        task_drops
+                                            .udp_dropped
+                                            .add(1u64.saturating_add(rx.len() as u64));
+                                        // Drain so a later abort during `close()`
+                                        // cannot recount the same datagrams.
+                                        while rx.try_recv().is_ok() {}
+                                        debug!(%target, "xudp session ended; dropping datagrams");
+                                        break 'session;
+                                    }
+                                    Err(err) => {
+                                        task_drops
+                                            .udp_dropped
+                                            .add(1u64.saturating_add(rx.len() as u64));
+                                        while rx.try_recv().is_ok() {}
+                                        warn!(%target, error = %err, "xudp session send_to failed");
+                                        break 'session;
+                                    }
+                                }
                             }
-                            Err(err) => {
-                                task_drops
-                                    .udp_dropped
-                                    .add(1u64.saturating_add(rx.len() as u64));
-                                while rx.try_recv().is_ok() {}
-                                warn!(%target, error = %err, "xudp session send_to failed");
-                                break;
+                            match rx.try_recv() {
+                                Ok((next_target, next_data)) => {
+                                    target = next_target;
+                                    data = next_data;
+                                }
+                                Err(_) => break,
                             }
                         }
                     }
@@ -1036,9 +1093,14 @@ impl UdpNatBridge {
             outbound_queue: scaled_outbound_queue(self.shards.len()),
             ..XudpClientConfig::default()
         };
+        let reality_pool = self.reality_pool.clone();
         let waker = Arc::clone(&self.waker);
         let handle = tokio::spawn(async move {
-            let result = match XudpClient::connect(&client_cfg, xudp_cfg).await {
+            let result = match reality_pool {
+                Some(pool) => XudpClient::connect_pooled(&client_cfg, xudp_cfg, &pool).await,
+                None => XudpClient::connect(&client_cfg, xudp_cfg).await,
+            };
+            let result = match result {
                 Ok(client) => Some(Arc::new(client)),
                 Err(err) => {
                     warn!(error = %err, "failed to connect XUDP mux to beam server");
@@ -1050,6 +1112,7 @@ impl UdpNatBridge {
         });
         self.shards[shard_idx].connecting = Some(rx);
         self.shards[shard_idx].connect_task = Some(handle);
+        self.connecting_shards = self.connecting_shards.saturating_add(1);
     }
 }
 
@@ -2834,5 +2897,190 @@ mod tests {
             }
         );
         bridge.reset();
+    }
+
+    #[tokio::test]
+    async fn datagram_path_skips_connect_scan_when_no_shard_is_connecting() {
+        let (mut bridge, _tun_rx) = test_bridge(2, 16, Duration::from_secs(60));
+        let _out0 = install_test_mux(&mut bridge, 0, 16, 16, 16);
+
+        // A datagram routed to an already-connected shard must not scan all
+        // shards through `poll_connect`.
+        bridge.handle_datagram(nat_src(47_600), nat_dst(), b"on-mux");
+        assert_eq!(
+            bridge.poll_connect_scans.get(),
+            0,
+            "no shard is connecting, so the datagram path must skip poll_connect"
+        );
+
+        // A second source lands on the empty shard, which starts a background
+        // connect and raises the connecting-shard count.
+        bridge.handle_datagram(nat_src(47_601), nat_dst(), b"starts-connect");
+        assert_eq!(bridge.connecting_shards, 1);
+        assert_eq!(bridge.poll_connect_scans.get(), 0);
+
+        // The next datagram sees an in-flight connect and polls it to
+        // completion before routing.
+        bridge.handle_datagram(nat_src(47_602), nat_dst(), b"polls-connect");
+        assert!(
+            bridge.poll_connect_scans.get() >= 1,
+            "a datagram must poll in-flight shard connects"
+        );
+        bridge.reset();
+    }
+
+    #[tokio::test]
+    async fn session_send_drains_queued_burst_in_order() {
+        let (mut bridge, _tun_rx) = test_bridge(1, 8, Duration::from_secs(60));
+        let mut out = install_test_mux(&mut bridge, 0, 16, 16, 16);
+        let src = nat_src(47_700);
+        let dst = nat_dst();
+        bridge.handle_datagram(src, dst, b"burst-0");
+        let frame = recv_frame(&mut out, "burst-0").await;
+        assert!(frame_has(&frame, b"burst-0"));
+
+        // Queue a burst synchronously into the session channel, then verify
+        // every datagram reaches the mux in order.
+        for i in 1..5u8 {
+            bridge.handle_datagram(src, dst, format!("burst-{i}").as_bytes());
+        }
+        for i in 1..5u8 {
+            let frame = recv_frame(&mut out, "burst frame").await;
+            assert!(
+                frame_has(&frame, format!("burst-{i}").as_bytes()),
+                "burst frame {i} must arrive in order"
+            );
+        }
+        bridge.reset();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn pooled_shard_connect_consumes_warm_stream_and_falls_back_cold() {
+        use beam_core::client::dial_reality_tls;
+        use beam_core::client::pool::DEFAULT_POOL_TTL;
+        const SECRET: [u8; 32] = [0x37; 32];
+        const USER_ID: [u8; 16] = [0xaa; 16];
+        let beam_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind beam");
+        let beam_addr = beam_listener.local_addr().expect("beam addr");
+        let server_config = Arc::new(
+            beam_core::tls::TlsServerConfig::new(
+                SECRET,
+                vec!["0123456789abcdef".to_string()],
+                vec!["whatsapp.net".to_string()],
+                [0, 0, 0],
+                [255, 255, 255],
+                Some(Duration::from_secs(300)),
+                NetLocation {
+                    address: Address::Ipv4(Ipv4Addr::LOCALHOST),
+                    port: 1,
+                },
+                Duration::from_secs(5),
+                beam_core::tls::TLS_RECORD_HEADER_LEN + beam_core::tls::MAX_RECORD_LEN,
+                USER_ID,
+            )
+            .expect("server config"),
+        );
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = beam_listener.accept().await else {
+                    break;
+                };
+                let cfg = Arc::clone(&server_config);
+                tokio::spawn(async move {
+                    let _ = beam_core::tls::handle_connection(sock, cfg).await;
+                });
+            }
+        });
+        let key = aws_lc_rs::agreement::PrivateKey::from_private_key(
+            &aws_lc_rs::agreement::X25519,
+            &SECRET,
+        )
+        .expect("test server key");
+        let public: [u8; 32] = key
+            .compute_public_key()
+            .expect("test server public")
+            .as_ref()
+            .try_into()
+            .expect("32-byte public key");
+        let reality = beam_core::reality::RealityClientConfig::new(
+            public,
+            "0123456789abcdef",
+            "whatsapp.net",
+        )
+        .expect("reality");
+        let mut client_cfg = BeamClientConfig::new(beam_addr, reality, USER_ID);
+        client_cfg.handshake_timeout = Duration::from_secs(5);
+
+        let pool = Arc::new(RealityPool::new(4, DEFAULT_POOL_TTL));
+        let tls = dial_reality_tls(&client_cfg)
+            .await
+            .expect("warm REALITY TLS");
+        pool.try_claim_warm().expect("warm claim").finish(tls);
+
+        let (tun_tx, _tun_rx) = mpsc::channel(8);
+        let mut bridge = UdpNatBridge::new(
+            client_cfg.clone(),
+            UdpBridgeConfig {
+                max_shards: 1,
+                max_sessions: 8,
+                idle_timeout: Duration::from_secs(60),
+            },
+            tun_tx,
+            Arc::new(Notify::new()),
+            dummy_drops(),
+        )
+        .with_reality_pool(Arc::clone(&pool));
+        let src = nat_src(49_000);
+        bridge.handle_datagram(src, nat_dst(), b"pooled-first");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            bridge.poll_connect();
+            if bridge.shards[0].mux.is_some() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "pooled shard connect must complete"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            pool.warm_consumed(),
+            1,
+            "the first shard connect must reuse the warmed REALITY stream"
+        );
+        assert_eq!(pool.idle_len(), 0);
+        assert_eq!(shard_of(&bridge, src), Some(0));
+
+        // Reset with an empty pool: the next shard connect must cold-dial and
+        // still establish the mux.
+        bridge.reset();
+        assert_eq!(pool.warm_consumed(), 1);
+        let src2 = nat_src(49_001);
+        bridge.handle_datagram(src2, nat_dst(), b"cold-fallback");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            bridge.poll_connect();
+            if bridge.shards[0].mux.is_some() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "cold fallback shard connect must complete"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            pool.warm_consumed(),
+            1,
+            "a pool miss must cold-dial without consuming a warmed stream"
+        );
+        assert_eq!(pool.warm_open_failed(), 0);
+        assert_eq!(shard_of(&bridge, src2), Some(0));
+        bridge.reset();
+        server_task.abort();
     }
 }

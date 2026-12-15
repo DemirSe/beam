@@ -93,10 +93,12 @@ fn mobile_profile_uses_a_smaller_pool_and_shorter_ttl() {
         DnsUpstream::PlainUdp(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53));
     let desktop = DnsConfig::new(upstream.clone(), None);
     assert_eq!(desktop.pool_max_size, MAX_DNS_POOL_SIZE);
+    assert_eq!(desktop.pool_max_size, 8);
+    assert_eq!(desktop.cache_size, 4096);
     assert_eq!(desktop.pool_idle_ttl, DNS_POOL_IDLE_TTL);
     assert_eq!(
         desktop.pool_max_concurrent, 16,
-        "desktop raises concurrent queries to 16 while idle stays at 4"
+        "desktop raises concurrent queries to 16 while idle stays at 8"
     );
     assert_eq!(desktop.pool_max_concurrent, MAX_DNS_POOL_CONCURRENT);
     assert_eq!(desktop.stale_grace, Duration::from_secs(300));
@@ -782,6 +784,7 @@ async fn oversized_query_is_rejected_before_a_udp_only_upstream_dial() {
         &interceptor.doh_pool,
         &interceptor.tcp_pool,
         &interceptor.udp_mux_pool,
+        None,
         interceptor.counters.as_ref(),
         &oversized,
         Duration::from_millis(200),
@@ -5455,4 +5458,387 @@ async fn dns_stale_refresh_uncacheable_servfail_enters_failure_cooldown() {
     );
     reality_server.abort();
     dns_server.abort();
+}
+
+#[test]
+fn dns_refresh_ahead_flags_last_quarter_and_respects_cooldown() {
+    let mut cache = DnsCache::with_stale_grace(8, Duration::from_secs(300));
+    let t0 = Instant::now();
+    let wire = build_query(0x5151, "hot.example", 1);
+    let query = parse_dns_query(&wire).expect("query");
+    let resp = build_a_response(&wire, Ipv4Addr::new(203, 0, 113, 77), 60);
+    cache.insert(&query, Arc::from(resp.as_slice()), 60, false, t0);
+
+    let early = cache
+        .get_hit_borrowed_cd(
+            "hot.example",
+            1,
+            1,
+            false,
+            false,
+            t0 + Duration::from_secs(44),
+        )
+        .expect("fresh hit");
+    assert!(!early.is_stale);
+    assert!(
+        !early.refresh_ahead,
+        "44 s elapsed leaves more than 25% of a 60 s TTL"
+    );
+    assert!(!cache.background_refresh_due(
+        "hot.example",
+        1,
+        1,
+        false,
+        false,
+        t0 + Duration::from_secs(44),
+    ));
+
+    let due = cache
+        .get_hit_borrowed_cd(
+            "hot.example",
+            1,
+            1,
+            false,
+            false,
+            t0 + Duration::from_secs(45),
+        )
+        .expect("fresh hit");
+    assert!(due.refresh_ahead, "45 s elapsed leaves exactly 25% of 60 s");
+    assert!(cache.background_refresh_due(
+        "hot.example",
+        1,
+        1,
+        false,
+        false,
+        t0 + Duration::from_secs(45),
+    ));
+
+    cache.snooze_stale_refresh(
+        "hot.example",
+        1,
+        1,
+        false,
+        false,
+        t0 + Duration::from_secs(45),
+    );
+    assert!(
+        !cache.background_refresh_due(
+            "hot.example",
+            1,
+            1,
+            false,
+            false,
+            t0 + Duration::from_secs(49),
+        ),
+        "a failed refresh snoozes refresh-ahead for the failure cooldown"
+    );
+    assert!(cache.background_refresh_due(
+        "hot.example",
+        1,
+        1,
+        false,
+        false,
+        t0 + Duration::from_secs(50),
+    ));
+}
+
+#[tokio::test]
+async fn dns_refresh_ahead_serves_fresh_hit_and_spawns_one_refresh() {
+    let (interceptor, mut tun_rx) =
+        test_interceptor_with_server(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1), None);
+    let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 57_001);
+    let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
+    let reply_payload = |rx: &mut mpsc::Receiver<Vec<u8>>| {
+        let pkt = rx.try_recv().expect("reply queued synchronously");
+        crate::packet::parse_udp(crate::packet::parse_ip(&pkt).expect("ip").payload)
+            .expect("udp")
+            .payload
+            .to_vec()
+    };
+
+    // Fresh entry with plenty of TTL left: no refresh-ahead.
+    let cool_wire = build_query(0x5201, "cool.example", 1);
+    let cool_query = parse_dns_query(&cool_wire).expect("cool query");
+    let cool_resp = build_a_response(&cool_wire, Ipv4Addr::new(203, 0, 113, 61), 60);
+    interceptor.cache.lock().expect("cache").insert(
+        &cool_query,
+        Arc::from(cool_resp.as_slice()),
+        60,
+        false,
+        Instant::now(),
+    );
+    interceptor.handle_query(src, dst, &build_query(0x5210, "cool.example", 1));
+    let payload = reply_payload(&mut tun_rx);
+    let (_, ips) = parse_dns_response_meta(&payload);
+    assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 61))]);
+    assert_eq!(interceptor.stats().hits, 1);
+    assert_eq!(
+        interceptor.stale_refresh_spawned(),
+        0,
+        "a fresh hit with more than 25% TTL left must not refresh ahead"
+    );
+
+    // Hot entry stored 50 s ago with a 60 s TTL: 10 s (<= 25%) remains.
+    let hot_wire = build_query(0x5202, "hot.example", 1);
+    let hot_query = parse_dns_query(&hot_wire).expect("hot query");
+    let hot_resp = build_a_response(&hot_wire, Ipv4Addr::new(203, 0, 113, 62), 60);
+    interceptor.cache.lock().expect("cache").insert(
+        &hot_query,
+        Arc::from(hot_resp.as_slice()),
+        60,
+        false,
+        Instant::now() - Duration::from_secs(50),
+    );
+    for i in 0..8u16 {
+        interceptor.handle_query(src, dst, &build_query(0x5220 + i, "hot.example", 1));
+        let payload = reply_payload(&mut tun_rx);
+        assert_eq!(
+            payload[3] & 0x0f,
+            0,
+            "a refresh-ahead hit is a fresh NOERROR answer, not SERVFAIL"
+        );
+        let (_, ips) = parse_dns_response_meta(&payload);
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 62))]);
+        for &(offset, _) in response_ttl_fields(&payload).expect("ttl fields").iter() {
+            let at = offset as usize;
+            let ttl = u32::from_be_bytes(payload[at..at + 4].try_into().expect("ttl word"));
+            assert!(
+                ttl > 0,
+                "refresh-ahead hits serve the fresh TTL, not the stale TTL 0"
+            );
+        }
+    }
+    assert_eq!(interceptor.stats().hits, 9);
+    assert_eq!(
+        interceptor.stale_hits(),
+        0,
+        "refresh-ahead hits are fresh cache hits, not serve-stale hits"
+    );
+    assert_eq!(
+        interceptor.stale_refresh_spawned(),
+        1,
+        "a burst of refresh-ahead hits must coalesce into one background refresh"
+    );
+
+    // The failed background refresh (dead upstream) snoozes the key, so a
+    // later hit inside the cooldown must not spawn another one.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let due = interceptor
+            .cache
+            .lock()
+            .expect("cache")
+            .background_refresh_due("hot.example", 1, 1, false, false, Instant::now());
+        if !due {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        !interceptor
+            .cache
+            .lock()
+            .expect("cache")
+            .background_refresh_due("hot.example", 1, 1, false, false, Instant::now(),)
+    );
+    interceptor.handle_query(src, dst, &build_query(0x5230, "hot.example", 1));
+    let payload = reply_payload(&mut tun_rx);
+    assert_eq!(payload[3] & 0x0f, 0);
+    assert_eq!(
+        interceptor.stale_refresh_spawned(),
+        1,
+        "failure cooldown must suppress repeat refresh-ahead leaders"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[tokio::test]
+async fn dns_pooled_dials_use_reality_pool_and_fall_back_cold() {
+    use beam_core::address::{Address as BeamAddress, NetLocation as BeamLocation};
+    use beam_core::client::RealityPool;
+    use beam_core::client::pool::DEFAULT_POOL_TTL;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // TCP DNS server answering A 203.0.113.88 (TTL 60).
+    let tcp_dns_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind tcp dns");
+    let tcp_dns_addr = tcp_dns_listener.local_addr().expect("tcp dns addr");
+    let tcp_dns_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = tcp_dns_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                loop {
+                    let mut len_buf = [0u8; 2];
+                    if stream.read_exact(&mut len_buf).await.is_err() {
+                        break;
+                    }
+                    let len = usize::from(u16::from_be_bytes(len_buf));
+                    let mut query = vec![0u8; len];
+                    if stream.read_exact(&mut query).await.is_err() {
+                        break;
+                    }
+                    let resp = build_a_response(&query, Ipv4Addr::new(203, 0, 113, 88), 60);
+                    if stream.write_all(&tcp_frame(&resp)).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    // UDP DNS server answering A 203.0.113.89 (TTL 60).
+    let udp_dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind udp dns");
+    let udp_dns_addr = udp_dns.local_addr().expect("udp dns addr");
+    let udp_dns_server = tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        loop {
+            let Ok((n, peer)) = udp_dns.recv_from(&mut buf).await else {
+                break;
+            };
+            let resp = build_a_response(&buf[..n], Ipv4Addr::new(203, 0, 113, 89), 60);
+            let _ = udp_dns.send_to(&resp, peer).await;
+        }
+    });
+
+    // Loopback REALITY beam server accepting any number of mux/TCP streams.
+    const SECRET: [u8; 32] = [0x37; 32];
+    const USER_ID: [u8; 16] = [0xaa; 16];
+    let key =
+        aws_lc_rs::agreement::PrivateKey::from_private_key(&aws_lc_rs::agreement::X25519, &SECRET)
+            .expect("test server key");
+    let public: [u8; 32] = key
+        .compute_public_key()
+        .expect("test server public")
+        .as_ref()
+        .try_into()
+        .expect("32-byte public key");
+    let server_config = Arc::new(
+        beam_core::tls::TlsServerConfig::new(
+            SECRET,
+            vec!["0123456789abcdef".to_string()],
+            vec!["whatsapp.net".to_string()],
+            [0, 0, 0],
+            [255, 255, 255],
+            Some(Duration::from_secs(300)),
+            BeamLocation {
+                address: BeamAddress::Ipv4(Ipv4Addr::LOCALHOST),
+                port: 1,
+            },
+            Duration::from_secs(5),
+            beam_core::tls::TLS_RECORD_HEADER_LEN + beam_core::tls::MAX_RECORD_LEN,
+            USER_ID,
+        )
+        .expect("server config"),
+    );
+    let beam_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind beam");
+    let beam_addr = beam_listener.local_addr().expect("beam addr");
+    let beam_server = tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = beam_listener.accept().await else {
+                break;
+            };
+            let cfg = Arc::clone(&server_config);
+            tokio::spawn(async move {
+                let _ = beam_core::tls::handle_connection(sock, cfg).await;
+            });
+        }
+    });
+
+    let reality =
+        beam_core::reality::RealityClientConfig::new(public, "0123456789abcdef", "whatsapp.net")
+            .expect("reality");
+    let mut client_cfg = BeamClientConfig::new(beam_addr, reality, USER_ID);
+    client_cfg.handshake_timeout = Duration::from_secs(2);
+
+    let pool = Arc::new(RealityPool::new(4, DEFAULT_POOL_TTL));
+    async fn warm_pool(pool: &RealityPool, client_cfg: &BeamClientConfig) {
+        let tls = beam_core::client::dial_reality_tls(client_cfg)
+            .await
+            .expect("warm REALITY TLS");
+        pool.try_claim_warm().expect("warm claim").finish(tls);
+    }
+    let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 58_001);
+    let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
+
+    // Pooled DNS-over-TCP consumes the warmed stream.
+    warm_pool(&pool, &client_cfg).await;
+    let (tun_tx, mut tun_rx) = mpsc::channel(8);
+    let mut dns_cfg = DnsConfig::new(DnsUpstream::PlainTcp(tcp_dns_addr), None);
+    dns_cfg.query_timeout = Duration::from_secs(3);
+    let interceptor = DnsInterceptor::new(client_cfg.clone(), dns_cfg, tun_tx)
+        .with_reality_pool(Arc::clone(&pool));
+    interceptor.handle_query(src, dst, &build_query(0x7101, "pooled-tcp.example", 1));
+    let pkt = timeout(Duration::from_secs(5), tun_rx.recv())
+        .await
+        .expect("reply timeout")
+        .expect("reply packet");
+    let payload = crate::packet::parse_udp(crate::packet::parse_ip(&pkt).expect("ip").payload)
+        .expect("udp")
+        .payload;
+    let (_, ips) = parse_dns_response_meta(payload);
+    assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 88))]);
+    assert_eq!(
+        pool.warm_consumed(),
+        1,
+        "DNS-over-TCP must consume the warmed REALITY stream"
+    );
+    assert_eq!(pool.idle_len(), 0);
+
+    // Pooled DNS-over-UDP consumes a second warmed stream for its XUDP mux.
+    warm_pool(&pool, &client_cfg).await;
+    let (tun_tx, mut tun_rx) = mpsc::channel(8);
+    let mut dns_cfg = DnsConfig::new(DnsUpstream::PlainUdp(udp_dns_addr), None);
+    dns_cfg.query_timeout = Duration::from_secs(3);
+    let interceptor = DnsInterceptor::new(client_cfg.clone(), dns_cfg, tun_tx)
+        .with_reality_pool(Arc::clone(&pool));
+    interceptor.handle_query(src, dst, &build_query(0x7102, "pooled-udp.example", 1));
+    let pkt = timeout(Duration::from_secs(5), tun_rx.recv())
+        .await
+        .expect("reply timeout")
+        .expect("reply packet");
+    let payload = crate::packet::parse_udp(crate::packet::parse_ip(&pkt).expect("ip").payload)
+        .expect("udp")
+        .payload;
+    let (_, ips) = parse_dns_response_meta(payload);
+    assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 89))]);
+    assert_eq!(
+        pool.warm_consumed(),
+        2,
+        "DNS-over-UDP mux must consume the warmed REALITY stream"
+    );
+    assert_eq!(pool.idle_len(), 0);
+
+    // Pool miss / cold fallback: an empty pool still answers via a fresh dial.
+    let (tun_tx, mut tun_rx) = mpsc::channel(8);
+    let mut dns_cfg = DnsConfig::new(DnsUpstream::PlainTcp(tcp_dns_addr), None);
+    dns_cfg.query_timeout = Duration::from_secs(3);
+    let interceptor = DnsInterceptor::new(client_cfg.clone(), dns_cfg, tun_tx)
+        .with_reality_pool(Arc::clone(&pool));
+    interceptor.handle_query(src, dst, &build_query(0x7103, "cold-fallback.example", 1));
+    let pkt = timeout(Duration::from_secs(5), tun_rx.recv())
+        .await
+        .expect("reply timeout")
+        .expect("reply packet");
+    let payload = crate::packet::parse_udp(crate::packet::parse_ip(&pkt).expect("ip").payload)
+        .expect("udp")
+        .payload;
+    let (_, ips) = parse_dns_response_meta(payload);
+    assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 88))]);
+    assert_eq!(
+        pool.warm_consumed(),
+        2,
+        "a pool miss must cold-dial without consuming a warmed stream"
+    );
+    assert_eq!(pool.warm_open_failed(), 0);
+
+    beam_server.abort();
+    tcp_dns_server.abort();
+    udp_dns_server.abort();
 }

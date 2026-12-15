@@ -7,19 +7,21 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::BufMut;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use crate::address::NetLocation;
+use crate::tls::stream::RawTlsHandoff;
 use crate::vless::{Addons, Command};
 use crate::xudp::frame::{
     FrameOption, FrameSpec, MAX_PAYLOAD_LEN, SessionStatus, TargetNetwork, encode_frame,
     encode_frame_header, parse_frame,
 };
 
-use super::{BeamClientConfig, ClientError, dial_vless};
+use super::pool::connect_vless_pooled;
+use super::{BeamClientConfig, ClientError, RealityPool, VlessClientStream, dial_vless};
 
 const DEFAULT_MAX_SESSIONS: usize = 256;
 const DEFAULT_OUTBOUND_QUEUE: usize = 256;
@@ -48,23 +50,22 @@ fn effective_mux_idle_timeout(configured: Duration) -> Duration {
 ///
 /// The reader owns the idle deadline and refreshes it on every positive
 /// inbound read; the writer refreshes it on every positive outbound write
-/// step. Activity is monotonic milliseconds since `origin` in an `AtomicU64`,
-/// and a `watch` channel wakes the reader when outbound progress needs a new
-/// deadline without cancelling its in-progress read. Queueing a frame never
-/// touches this clock.
+/// step. Activity is monotonic milliseconds since `origin` in an `AtomicU64`.
+/// Outbound progress only stores the timestamp (no wakeup), so a busy
+/// upload does not wake the reader task on every write batch; when the
+/// reader's idle timer fires it re-reads this clock and re-arms the timer if
+/// outbound activity moved the deadline, closing only once the mux is truly
+/// idle. Queueing a frame never touches this clock.
 struct MuxLiveness {
     origin: tokio::time::Instant,
     last_activity_ms: AtomicU64,
-    progress_tx: watch::Sender<u64>,
 }
 
 impl MuxLiveness {
     fn new() -> Self {
-        let (progress_tx, _progress_rx) = watch::channel(0_u64);
         Self {
             origin: tokio::time::Instant::now(),
             last_activity_ms: AtomicU64::new(0),
-            progress_tx,
         }
     }
 
@@ -73,8 +74,6 @@ impl MuxLiveness {
         let elapsed_ms = u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.last_activity_ms
             .fetch_max(elapsed_ms, Ordering::AcqRel);
-        self.progress_tx
-            .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
     /// Returns the instant at which an idle mux must close.
@@ -87,10 +86,6 @@ impl MuxLiveness {
             return deadline;
         }
         tokio::time::Instant::now() + Duration::from_secs(86_400 * 365)
-    }
-
-    fn subscribe(&self) -> watch::Receiver<u64> {
-        self.progress_tx.subscribe()
     }
 }
 
@@ -394,6 +389,33 @@ async fn wait_writer_closed(writer_closed_rx: &mut watch::Receiver<bool>) {
     }
 }
 
+/// Flushes `write_half` with a non-blocking fast path: try `poll_flush` once
+/// and only register the [`WRITE_TIMEOUT`] timer when the sink reports
+/// `Pending`, matching the relay upload path.
+async fn flush_with_timeout<W: AsyncWriteExt + Unpin>(
+    write_half: &mut W,
+    budget: Duration,
+) -> io::Result<()> {
+    let immediate =
+        std::future::poll_fn(
+            |cx| match std::pin::Pin::new(&mut *write_half).poll_flush(cx) {
+                std::task::Poll::Ready(result) => std::task::Poll::Ready(Some(result)),
+                std::task::Poll::Pending => std::task::Poll::Ready(None),
+            },
+        )
+        .await;
+    match immediate {
+        Some(result) => result,
+        None => match timeout(budget, write_half.flush()).await {
+            Ok(result) => result,
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "XUDP flush timed out",
+            )),
+        },
+    }
+}
+
 async fn run_writer_with_liveness<W: AsyncWriteExt + Unpin>(
     write_half: &mut W,
     outbound_rx: &mut mpsc::Receiver<Vec<u8>>,
@@ -472,7 +494,7 @@ async fn run_writer_with_liveness<W: AsyncWriteExt + Unpin>(
         // look empty while bytes are still pending.
         if carry.is_none()
             && outbound_rx.is_empty()
-            && !matches!(timeout(WRITE_TIMEOUT, write_half.flush()).await, Ok(Ok(())))
+            && flush_with_timeout(write_half, WRITE_TIMEOUT).await.is_err()
         {
             return batch_frames.saturating_add(outbound_rx.len());
         }
@@ -573,7 +595,6 @@ async fn run_mux_reader<R: AsyncRead + Unpin>(
     let mut buf = Vec::with_capacity(READ_BUF_CAPACITY);
     let mut offset = 0usize;
     let mut reply_targets = ReplyTargetCache::default();
-    let mut progress_rx = liveness.subscribe();
 
     'read_loop: loop {
         // Keep one bounded read of spare room so each read lands directly in
@@ -604,8 +625,14 @@ async fn run_mux_reader<R: AsyncRead + Unpin>(
                         continue;
                     }
                     res = read_fut.as_mut() => break res,
-                    _ = progress_rx.changed() => continue,
-                    _ = tokio::time::sleep_until(deadline) => break 'read_loop,
+                    _ = tokio::time::sleep_until(deadline) => {
+                        // Outbound writes only updated the atomic clock; if
+                        // they moved the deadline, re-arm the timer.
+                        if liveness.deadline(idle_timeout) <= deadline {
+                            break 'read_loop;
+                        }
+                        continue;
+                    }
                 }
             }
         };
@@ -613,9 +640,6 @@ async fn run_mux_reader<R: AsyncRead + Unpin>(
             Ok(0) | Err(_) => break,
             Ok(_) => {
                 liveness.touch();
-                // Mark our own inbound progress event as seen; the next
-                // iteration recomputes the deadline from the shared clock.
-                let _ = progress_rx.borrow_and_update();
                 if buf.len() - offset > MAX_READ_BUF {
                     break;
                 }
@@ -732,6 +756,43 @@ impl XudpClient {
         xudp_config: XudpClientConfig,
     ) -> Result<Self, XudpClientError> {
         let stream = dial_vless(config, Command::Mux, Addons::empty(), None).await?;
+        Ok(Self::from_vless_stream(
+            stream,
+            config.idle_timeout,
+            xudp_config,
+        ))
+    }
+
+    /// Connects an XUDP mux stream over a warmed REALITY [`RealityPool`]
+    /// stream, with cold fallback to a fresh dial on a pool miss or a failed
+    /// pooled VLESS open.
+    pub async fn connect_pooled(
+        config: &BeamClientConfig,
+        xudp_config: XudpClientConfig,
+        pool: &RealityPool,
+    ) -> Result<Self, XudpClientError> {
+        let (stream, _used) =
+            connect_vless_pooled(config, pool, Command::Mux, Addons::empty(), None).await?;
+        Ok(Self::from_vless_stream(
+            stream,
+            config.idle_timeout,
+            xudp_config,
+        ))
+    }
+
+    /// Wraps an already-opened VLESS Mux stream: enables bulk reads on the
+    /// client Mux stream (matching the server's non-Vision Mux path, since
+    /// Mux never hands off to Vision Direct) and spawns the reader/writer
+    /// tasks.
+    fn from_vless_stream<S>(
+        mut stream: VlessClientStream<S>,
+        idle_timeout: Duration,
+        xudp_config: XudpClientConfig,
+    ) -> Self
+    where
+        S: RawTlsHandoff + AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        stream.enable_bulk_reads();
         let (read_half, write_half) = tokio::io::split(stream);
 
         let closed = Arc::new(AtomicBool::new(false));
@@ -757,7 +818,7 @@ impl XudpClient {
         ));
 
         let reader_table = Arc::clone(&table);
-        let idle_timeout = effective_mux_idle_timeout(config.idle_timeout);
+        let idle_timeout = effective_mux_idle_timeout(idle_timeout);
         let reader_task = tokio::spawn(run_mux_reader(
             read_half,
             reader_table,
@@ -767,7 +828,7 @@ impl XudpClient {
             liveness,
         ));
 
-        Ok(Self {
+        Self {
             writer_closed_tx: Some(closed_tx.clone()),
             table,
             closed,
@@ -776,7 +837,7 @@ impl XudpClient {
             reader_task,
             writer_task: Some(writer_task),
             dropped_frames: writer_drops,
-        })
+        }
     }
 
     #[doc(hidden)]
@@ -1167,7 +1228,7 @@ mod tests {
     use super::*;
     use std::future::Future;
     use std::pin::Pin;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::task::{Context, Poll};
 
     /// Async writer that records every `poll_write` call and keeps the bytes.
@@ -2653,5 +2714,137 @@ mod tests {
         );
         drop(server_io);
         reader.await.expect("reader join");
+    }
+
+    /// In-memory `RawTlsHandoff` stream for driving the client mux without a
+    /// real TLS socket.
+    struct MockMuxStream {
+        state: Arc<MockMuxState>,
+    }
+
+    #[derive(Default)]
+    struct MockMuxState {
+        incoming: Mutex<Vec<u8>>,
+        incoming_offset: AtomicUsize,
+        released: AtomicBool,
+        waker: Mutex<Option<std::task::Waker>>,
+        bulk_reads: AtomicBool,
+        read_calls: AtomicUsize,
+        written: Mutex<Vec<u8>>,
+    }
+
+    impl MockMuxState {
+        fn release(&self) {
+            self.released.store(true, Ordering::Release);
+            if let Some(waker) = self.waker.lock().expect("waker").take() {
+                waker.wake();
+            }
+        }
+    }
+
+    impl AsyncRead for MockMuxStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let state = &self.state;
+            let mut waker = state.waker.lock().expect("waker");
+            if !state.released.load(Ordering::Acquire) {
+                *waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            drop(waker);
+            let incoming = state.incoming.lock().expect("incoming");
+            let offset = state.incoming_offset.load(Ordering::Acquire);
+            if offset >= incoming.len() {
+                return Poll::Pending;
+            }
+            let count = (incoming.len() - offset).min(buf.remaining());
+            buf.put_slice(&incoming[offset..offset + count]);
+            state
+                .incoming_offset
+                .store(offset + count, Ordering::Release);
+            state.read_calls.fetch_add(1, Ordering::AcqRel);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for MockMuxStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.state
+                .written
+                .lock()
+                .expect("written")
+                .extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl RawTlsHandoff for MockMuxStream {
+        fn switch_read_to_raw(&mut self) {}
+
+        fn switch_write_to_raw(&mut self) {}
+
+        fn take_plaintext(&mut self) -> Result<Vec<u8>, crate::tls::stream::TlsStreamError> {
+            Ok(Vec::new())
+        }
+
+        fn enable_bulk_reads(&mut self) {
+            self.state.bulk_reads.store(true, Ordering::Release);
+        }
+    }
+
+    #[tokio::test]
+    async fn client_mux_enables_bulk_reads_and_reads_coalesced_response_header() {
+        let state = Arc::new(MockMuxState::default());
+        // One coalesced read carries the 2-byte VLESS response header followed
+        // by a complete XUDP Keep frame.
+        let mut incoming = vec![0x00, 0x00];
+        incoming.extend_from_slice(&encode_test_frame(
+            1,
+            SessionStatus::Keep,
+            b"coalesced-pong",
+        ));
+        *state.incoming.lock().expect("incoming") = incoming;
+
+        let stream = VlessClientStream::new(MockMuxStream {
+            state: Arc::clone(&state),
+        });
+        let client = XudpClient::from_vless_stream(
+            stream,
+            Duration::from_secs(30),
+            XudpClientConfig::default(),
+        );
+        assert!(
+            state.bulk_reads.load(Ordering::Acquire),
+            "client mux must enable bulk reads immediately after opening the stream"
+        );
+        let mut session = client.open_session(test_dest(false)).expect("open session");
+        state.release();
+        let reply = timeout(Duration::from_secs(2), session.recv())
+            .await
+            .expect("reply timeout")
+            .expect("session reply");
+        assert_eq!(reply.payload, b"coalesced-pong");
+        assert_eq!(
+            state.read_calls.load(Ordering::Acquire),
+            1,
+            "the response header and first frame must come from one coalesced read"
+        );
+        drop(session);
+        drop(client);
     }
 }
