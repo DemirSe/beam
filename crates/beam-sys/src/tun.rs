@@ -147,10 +147,10 @@ impl LinuxTun {
             if rc < 0 {
                 return Err(io::Error::last_os_error());
             }
-            // SAFETY: `fd` is a valid `/dev/net/tun` descriptor; `offload`
-            // is a valid `c_uint` passed by value and not retained.
-            let mut offload = TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6;
-            let rc = unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETOFFLOAD as _, &mut offload) };
+            // SAFETY: `fd` is a valid `/dev/net/tun` descriptor; `TUNSETOFFLOAD`
+            // takes the offload bitmask by value as an `unsigned long`.
+            let offload = (TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6) as libc::c_ulong;
+            let rc = unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETOFFLOAD as _, offload) };
             if rc < 0 {
                 return Err(io::Error::last_os_error());
             }
