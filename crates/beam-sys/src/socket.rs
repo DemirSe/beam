@@ -13,12 +13,18 @@ const TCP_INFO_V61_LEN: usize = 232;
 const TCP_CA_NAME_MAX: usize = 15;
 /// `SO_MAX_PACING_RATE` is not exported by libc 0.2.191 for Android.
 const SO_MAX_PACING_RATE: libc::c_int = 47;
+/// `TCP_FASTOPEN_CONNECT` is 30 on Linux since 4.11; keep the value local so
+/// every supported libc version agrees.
+const TCP_FASTOPEN_CONNECT: libc::c_int = 30;
 
 const _: () = {
     assert!(libc::TCP_INFO == 11);
+    assert!(libc::TCP_QUICKACK == 12);
     assert!(libc::TCP_CONGESTION == 13);
     assert!(libc::TCP_USER_TIMEOUT == 18);
+    assert!(libc::TCP_FASTOPEN == 23);
     assert!(libc::TCP_NOTSENT_LOWAT == 25);
+    assert!(TCP_FASTOPEN_CONNECT == 30);
     assert!(SO_MAX_PACING_RATE == 47);
 };
 
@@ -146,6 +152,67 @@ impl AcceptError {
 /// Enables `TCP_NODELAY` on `fd`.
 pub fn set_tcp_nodelay(fd: RawFd) -> io::Result<()> {
     setsockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1)
+}
+
+/// Enables `TCP_FASTOPEN` on a listening socket with a pending-SYN queue of at
+/// least one.
+///
+/// `qlen` is clamped to `>= 1` before the kernel sees it; the kernel may clamp
+/// it further. Best-effort: a kernel or sandbox without Fast Open returns an
+/// I/O error and the caller continues with normal accept behavior.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn set_tcp_fastopen(fd: RawFd, qlen: i32) -> io::Result<()> {
+    setsockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_FASTOPEN, qlen.max(1))
+}
+
+/// Enables asynchronous Fast Open (`TCP_FASTOPEN_CONNECT`) on an active TCP
+/// socket.
+///
+/// With a cached Fast Open cookie, `connect` returns immediately and the SYN
+/// is deferred until the first write; without a cookie or without kernel
+/// support, the connection behaves like normal TCP (or reports the unsupported
+/// option as an I/O error). Call before `connect`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn set_tcp_fastopen_connect(fd: RawFd, enable: bool) -> io::Result<()> {
+    let value = libc::c_int::from(u8::from(enable));
+    setsockopt_int(fd, libc::IPPROTO_TCP, TCP_FASTOPEN_CONNECT, value)
+}
+
+/// Enables or disables `TCP_QUICKACK` on `fd`.
+///
+/// Quick ACK is not a sticky option: setting it switches the next ACK to
+/// immediate, and the kernel can later return to delayed ACKs on its own.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn set_tcp_quickack(fd: RawFd, enable: bool) -> io::Result<()> {
+    let value = libc::c_int::from(u8::from(enable));
+    setsockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_QUICKACK, value)
+}
+
+/// Unsupported-platform stub: `TCP_FASTOPEN` is Linux/Android-only.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub fn set_tcp_fastopen(_fd: RawFd, _qlen: i32) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "TCP_FASTOPEN is only supported on Linux and Android",
+    ))
+}
+
+/// Unsupported-platform stub: `TCP_FASTOPEN_CONNECT` is Linux/Android-only.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub fn set_tcp_fastopen_connect(_fd: RawFd, _enable: bool) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "TCP_FASTOPEN_CONNECT is only supported on Linux and Android",
+    ))
+}
+
+/// Unsupported-platform stub: `TCP_QUICKACK` is Linux/Android-only.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub fn set_tcp_quickack(_fd: RawFd, _enable: bool) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "TCP_QUICKACK is only supported on Linux and Android",
+    ))
 }
 
 /// Enables TCP keepalive on `fd` with the given idle time and probe interval.
@@ -685,13 +752,13 @@ mod tests {
         AcceptError, decode_tcp_info, get_ipv6_v6only, get_tcp_congestion, get_tcp_info,
         get_tcp_keepcnt, get_tcp_max_pacing_rate, get_tcp_maxseg, get_tcp_notsent_lowat,
         get_tcp_user_timeout, get_udp_recv_buffer, getsockopt_int, set_reuse_addr,
-        set_tcp_congestion, set_tcp_keepalive, set_tcp_keepcnt, set_tcp_max_pacing_rate,
-        set_tcp_maxseg, set_tcp_nodelay, set_tcp_notsent_lowat, set_tcp_user_timeout,
-        set_udp_recv_buffer,
+        set_tcp_congestion, set_tcp_fastopen, set_tcp_fastopen_connect, set_tcp_keepalive,
+        set_tcp_keepcnt, set_tcp_max_pacing_rate, set_tcp_maxseg, set_tcp_nodelay,
+        set_tcp_notsent_lowat, set_tcp_quickack, set_tcp_user_timeout, set_udp_recv_buffer,
     };
     use std::io;
     use std::net::{TcpListener, TcpStream, UdpSocket};
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::time::Duration;
 
     /// `TCP_ESTABLISHED` from `<linux/tcp.h>` (not exported by libc).
@@ -710,6 +777,30 @@ mod tests {
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, _) = listener.accept().unwrap();
         (client, server)
+    }
+
+    fn tolerate_unsupported_option(result: io::Result<()>, option: &str) {
+        if let Err(error) = result {
+            assert!(
+                matches!(
+                    error.raw_os_error(),
+                    Some(libc::EOPNOTSUPP | libc::ENOPROTOOPT)
+                ),
+                "{option} failed unexpectedly: {error}"
+            );
+        }
+    }
+
+    fn unconnected_tcp_socket() -> OwnedFd {
+        // SAFETY: `socket` takes no pointers and returns a new descriptor or -1.
+        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        assert!(
+            fd >= 0,
+            "socket creation failed: {}",
+            io::Error::last_os_error()
+        );
+        // SAFETY: `fd` is a newly created descriptor uniquely owned here.
+        unsafe { OwnedFd::from_raw_fd(fd) }
     }
 
     fn put_u32(bytes: &mut [u8; super::TCP_INFO_V61_LEN], offset: usize, value: u32) {
@@ -910,6 +1001,39 @@ mod tests {
 
         set_tcp_nodelay(client.as_raw_fd()).unwrap();
         set_tcp_nodelay(server.as_raw_fd()).unwrap();
+    }
+
+    #[test]
+    fn tcp_fastopen_sets_listener_queue_and_clamps_to_one() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let fd = listener.as_raw_fd();
+        // Values below one are clamped to one instead of being rejected.
+        for qlen in [0, -7, 1, 256] {
+            tolerate_unsupported_option(set_tcp_fastopen(fd, qlen), "TCP_FASTOPEN");
+        }
+    }
+
+    #[test]
+    fn tcp_fastopen_connect_accepts_unconnected_stream_socket() {
+        let socket = unconnected_tcp_socket();
+        for enable in [true, false] {
+            tolerate_unsupported_option(
+                set_tcp_fastopen_connect(socket.as_raw_fd(), enable),
+                "TCP_FASTOPEN_CONNECT",
+            );
+        }
+    }
+
+    #[test]
+    fn tcp_quickack_accepts_connected_stream_socket() {
+        let (client, server) = loopback_pair();
+        for enable in [true, false, true] {
+            tolerate_unsupported_option(
+                set_tcp_quickack(client.as_raw_fd(), enable),
+                "TCP_QUICKACK",
+            );
+        }
+        tolerate_unsupported_option(set_tcp_quickack(server.as_raw_fd(), true), "TCP_QUICKACK");
     }
 
     #[test]

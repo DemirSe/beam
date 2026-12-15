@@ -18,6 +18,8 @@ use std::os::fd::{AsRawFd, RawFd};
 #[cfg(windows)]
 use std::os::windows::io::{AsRawSocket, RawSocket};
 use std::pin::Pin;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
@@ -83,6 +85,12 @@ const UPSTREAM_TCP_MSS: u16 = 1400;
 pub(crate) const DEFAULT_KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
 const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const DEFAULT_KEEPALIVE_COUNT: u32 = 4;
+
+/// Once-per-process diagnostics for best-effort upstream socket options.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+static UPSTREAM_TCP_FASTOPEN_CONNECT_LOGGED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(target_os = "linux", target_os = "android"))]
+static UPSTREAM_TCP_QUICKACK_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// Handshake stage names, shared by [`ClientError::Timeout`] and
 /// [`ClientError::Io`] so callers classify a failure by stage instead of by
@@ -323,10 +331,11 @@ pub async fn dial_reality_tls(config: &BeamClientConfig) -> Result<TlsStream, Cl
 }
 
 /// Connects one candidate socket with the full per-socket setup: the
-/// pre-connect MSS clamp and `socket_protector` hook, then post-connect
-/// `TCP_NODELAY`, keepalive, `TCP_USER_TIMEOUT`, and the optional upstream
-/// lowat/BBR/pacing tuning. Every Happy Eyeballs attempt runs this, so racing
-/// never skips protection or tuning.
+/// pre-connect MSS clamp, `socket_protector` hook, and best-effort
+/// `TCP_FASTOPEN_CONNECT`, then post-connect `TCP_NODELAY`, `TCP_QUICKACK`,
+/// keepalive, `TCP_USER_TIMEOUT`, and the optional upstream lowat/BBR/pacing
+/// tuning. Every Happy Eyeballs attempt runs this, so racing never skips
+/// protection or tuning.
 async fn connect_candidate(
     addr: SocketAddr,
     protector: Option<SocketProtector>,
@@ -348,12 +357,29 @@ async fn connect_candidate(
     if let Some(protector) = &protector {
         protector(raw_socket(&tcp_socket))?;
     }
+    // Best-effort Fast Open: with a cached kernel cookie, `connect` returns
+    // immediately and defers the SYN until the REALITY ClientHello write;
+    // without support the option is ignored and normal TCP connect applies.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Err(err) = beam_sys::socket::set_tcp_fastopen_connect(raw_socket(&tcp_socket), true) {
+        log_upstream_option_once(
+            &UPSTREAM_TCP_FASTOPEN_CONNECT_LOGGED,
+            &err,
+            "TCP_FASTOPEN_CONNECT",
+        );
+    }
 
     let socket = tcp_socket.connect(addr).await?;
     if let Err(err) = socket.set_nodelay(true) {
         tracing::debug!(error = %err, "failed to set upstream TCP_NODELAY");
     }
     let fd = raw_socket(&socket);
+    // ACK the server's ServerHello + Certificate + Finished flight immediately
+    // instead of waiting out the 40 ms delayed-ACK timer.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Err(err) = beam_sys::socket::set_tcp_quickack(fd, true) {
+        log_upstream_option_once(&UPSTREAM_TCP_QUICKACK_LOGGED, &err, "TCP_QUICKACK");
+    }
     if let Some(count) = keepalive_count
         && let Err(err) = beam_sys::set_tcp_keepcnt(fd, count)
     {
@@ -366,6 +392,14 @@ async fn connect_candidate(
     }
     upstream_tcp::apply_post_connect_tuning(fd, &upstream_tcp);
     Ok(socket)
+}
+
+/// Logs a best-effort upstream socket option failure once per process.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn log_upstream_option_once(logged: &AtomicBool, error: &io::Error, option: &'static str) {
+    if !logged.swap(true, Ordering::Relaxed) {
+        tracing::debug!(%error, option, "could not apply upstream socket option; continuing");
+    }
 }
 
 /// Picks the socket protector for one candidate: the IPv6 hook for IPv6
@@ -1517,5 +1551,165 @@ mod tests {
         assert_eq!(received, expected);
         let _ = release_tx.send(());
         server.await.expect("server join");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn tcp_fastopen_loopback_reality_vless_roundtrip_and_refused_port() {
+        use super::{dial_reality_tls, open_vless_on_tls};
+        use crate::tls::TlsStreamError;
+        use crate::tls::server::{TlsServerConfig, handle_connection};
+        use crate::tls::{MAX_RECORD_LEN, TLS_RECORD_HEADER_LEN};
+
+        const SERVER_SECRET: [u8; 32] = [0x37; 32];
+        const SHORT_ID_HEX: &str = "0123456789abcdef";
+        const COVER_SNI: &str = "whatsapp.net";
+
+        fn error_io_kind(error: &super::ClientError) -> Option<io::ErrorKind> {
+            match error {
+                super::ClientError::Io { source, .. } => Some(source.kind()),
+                super::ClientError::Tls(TlsStreamError::Io(source)) => Some(source.kind()),
+                _ => None,
+            }
+        }
+
+        // Echo destination for the VLESS TCP roundtrip.
+        let echo_listener = loopback_listener().await;
+        let echo_addr = echo_listener.local_addr().expect("echo address");
+        let echo_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = echo_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buffer = [0u8; 4096];
+                    loop {
+                        match socket.read(&mut buffer).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(count) => {
+                                if socket.write_all(&buffer[..count]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let public_key = crate::reality::auth::x25519_public_key(&SERVER_SECRET)
+            .expect("test server public key");
+        let server_config = Arc::new(
+            TlsServerConfig::new(
+                SERVER_SECRET,
+                vec![SHORT_ID_HEX.to_string()],
+                vec![COVER_SNI.to_string()],
+                [0, 0, 0],
+                [255, 255, 255],
+                Some(Duration::from_secs(300)),
+                NetLocation {
+                    address: Address::Ipv4(Ipv4Addr::LOCALHOST),
+                    port: 1,
+                },
+                Duration::from_secs(5),
+                TLS_RECORD_HEADER_LEN + MAX_RECORD_LEN,
+                USER_ID,
+            )
+            .expect("loopback REALITY server config"),
+        );
+        let reality_listener = loopback_listener().await;
+        let server_addr = reality_listener.local_addr().expect("listen address");
+        // Best-effort listener TFO: kernels without support still exercise the
+        // plain TCP fallback.
+        let _ = beam_sys::socket::set_tcp_fastopen(reality_listener.as_raw_fd(), 256);
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _peer)) = reality_listener.accept().await else {
+                    break;
+                };
+                let _ = beam_sys::socket::set_tcp_quickack(socket.as_raw_fd(), true);
+                let config = Arc::clone(&server_config);
+                tokio::spawn(async move {
+                    let _ = handle_connection(socket, config).await;
+                });
+            }
+        });
+
+        let reality = RealityClientConfig::new(public_key, SHORT_ID_HEX, COVER_SNI)
+            .expect("reality client config");
+        let mut client = BeamClientConfig::new(server_addr, reality.clone(), USER_ID);
+        client.handshake_timeout = Duration::from_secs(5);
+        let destination = NetLocation {
+            address: Address::Ipv4(Ipv4Addr::LOCALHOST),
+            port: echo_addr.port(),
+        };
+
+        // Several dials exercise both first contact (no TFO cookie) and later
+        // deferred-SYN connections once the kernel caches a cookie.
+        for attempt in 0..3 {
+            let start = tokio::time::Instant::now();
+            let tls = timeout(Duration::from_secs(2), dial_reality_tls(&client))
+                .await
+                .unwrap_or_else(|_| panic!("dial {attempt} timed out"))
+                .unwrap_or_else(|error| panic!("dial {attempt} failed: {error}"));
+            let mut stream = timeout(
+                Duration::from_secs(2),
+                open_vless_on_tls(
+                    tls,
+                    &client,
+                    Command::Tcp,
+                    Addons::empty(),
+                    Some(destination.clone()),
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("VLESS open {attempt} timed out"))
+            .unwrap_or_else(|error| panic!("VLESS open {attempt} failed: {error}"));
+            let payload = format!("tfo-loopback-{attempt}").into_bytes();
+            timeout(Duration::from_secs(2), stream.write_all(&payload))
+                .await
+                .unwrap_or_else(|_| panic!("roundtrip {attempt} write timed out"))
+                .unwrap_or_else(|error| panic!("roundtrip {attempt} write failed: {error}"));
+            let mut echoed = vec![0u8; payload.len()];
+            timeout(Duration::from_secs(2), stream.read_exact(&mut echoed))
+                .await
+                .unwrap_or_else(|_| panic!("roundtrip {attempt} read timed out"))
+                .unwrap_or_else(|error| panic!("roundtrip {attempt} read failed: {error}"));
+            assert_eq!(echoed, payload, "roundtrip {attempt} must be byte-exact");
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "TFO loopback roundtrip {attempt} took {elapsed:?}"
+            );
+            let _ = stream.shutdown().await;
+        }
+
+        // Closed loopback port: with a cached TFO cookie the SYN is deferred
+        // until the ClientHello write, so refusal surfaces during the
+        // handshake. It must fail promptly instead of hanging.
+        let closed_listener = loopback_listener().await;
+        let closed_addr = closed_listener.local_addr().expect("closed address");
+        drop(closed_listener);
+        let mut refused_client = BeamClientConfig::new(closed_addr, reality, USER_ID);
+        refused_client.handshake_timeout = Duration::from_secs(5);
+        let start = tokio::time::Instant::now();
+        let result = timeout(Duration::from_secs(2), dial_reality_tls(&refused_client)).await;
+        let elapsed = start.elapsed();
+        match result {
+            Err(_) => panic!("connection-refused TFO dial hung for {elapsed:?}"),
+            Ok(Ok(_)) => panic!("connection-refused TFO dial must not succeed"),
+            Ok(Err(error)) => assert_eq!(
+                error_io_kind(&error),
+                Some(io::ErrorKind::ConnectionRefused),
+                "unexpected connection-refused error: {error:?}"
+            ),
+        }
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "connection-refused TFO dial took {elapsed:?}"
+        );
+
+        server_task.abort();
+        echo_task.abort();
     }
 }

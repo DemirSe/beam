@@ -1015,6 +1015,9 @@ fn record_accept_failure(metrics: &beam_core::metrics::Metrics, failure: beam_sy
 /// or Linux's ~15-minute retransmission backoff.
 const CLIENT_TCP_USER_TIMEOUT: Duration = Duration::from_secs(45);
 
+/// Pending SYN queue length for listener `TCP_FASTOPEN`.
+const LISTENER_TCP_FASTOPEN_QLEN: i32 = 256;
+
 /// Warns once per process about a socket option that could not be applied.
 ///
 /// The option is tuning, not correctness, so the connection continues. Warning
@@ -1023,10 +1026,18 @@ const CLIENT_TCP_USER_TIMEOUT: Duration = Duration::from_secs(45);
 /// failing option does not demote a different option that fails later.
 static TCP_NODELAY_WARNED: AtomicBool = AtomicBool::new(false);
 static TCP_USER_TIMEOUT_WARNED: AtomicBool = AtomicBool::new(false);
+static TCP_QUICKACK_WARNED: AtomicBool = AtomicBool::new(false);
+static TCP_FASTOPEN_WARNED: AtomicBool = AtomicBool::new(false);
 
 fn configure_accepted_socket(stream: &tokio::net::TcpStream, peer: SocketAddr) {
     if let Err(error) = stream.set_nodelay(true) {
         warn_socket_option_once(&TCP_NODELAY_WARNED, &error, "TCP_NODELAY", peer);
+    }
+    // Send ACKs immediately during the REALITY ClientHello / VLESS handshake
+    // instead of waiting out Linux's 40 ms delayed-ACK timer. The option is
+    // best-effort tuning; a rejection logs once and the connection continues.
+    if let Err(error) = beam_sys::socket::set_tcp_quickack(stream.as_raw_fd(), true) {
+        note_socket_option_once(&TCP_QUICKACK_WARNED, &error, "TCP_QUICKACK", peer);
     }
     // Leave client-facing TCP keepalive to the client so mobile devices are
     // not woken every 60 s during Doze. Apply `TCP_USER_TIMEOUT` instead: it
@@ -1040,6 +1051,18 @@ fn configure_accepted_socket(stream: &tokio::net::TcpStream, peer: SocketAddr) {
     // at 128 KiB plus the shared once-per-process BBR probe. A rejected
     // option logs once and degrades tuning; the connection continues.
     apply_server_socket_tuning(stream.as_raw_fd());
+}
+
+/// Logs a best-effort socket option failure once per process at `debug`.
+fn note_socket_option_once(
+    logged: &AtomicBool,
+    error: &std::io::Error,
+    option: &'static str,
+    peer: SocketAddr,
+) {
+    if !logged.swap(true, Ordering::Relaxed) {
+        tracing::debug!(%peer, %error, option, "could not apply a socket option; continuing");
+    }
 }
 
 fn warn_socket_option_once(
@@ -1220,6 +1243,19 @@ fn bind_listener(address: SocketAddr, backlog: u32) -> anyhow::Result<TcpListene
     socket
         .bind(address)
         .with_context(|| format!("failed to bind `{address}`"))?;
+    // Best-effort Fast Open on the listener: a kernel, sandbox, or sysctl
+    // without TFO support leaves normal accept behavior in place.
+    if let Err(error) =
+        beam_sys::socket::set_tcp_fastopen(socket.as_raw_fd(), LISTENER_TCP_FASTOPEN_QLEN)
+        && !TCP_FASTOPEN_WARNED.swap(true, Ordering::Relaxed)
+    {
+        tracing::debug!(
+            %error,
+            option = "TCP_FASTOPEN",
+            qlen = LISTENER_TCP_FASTOPEN_QLEN,
+            "could not enable listener TCP Fast Open; continuing with normal accept"
+        );
+    }
     let listener = socket
         .listen(backlog)
         .with_context(|| format!("failed to listen on `{address}` with backlog {backlog}"))?;
