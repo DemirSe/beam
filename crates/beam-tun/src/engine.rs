@@ -13,6 +13,7 @@ use beam_core::client::pool::{DEFAULT_MAX_IN_FLIGHT_WARMS, DEFAULT_POOL_TTL, War
 use beam_core::client::{
     BeamClientConfig, ClientError, RealityPool, connect_tcp_vision_pooled, dial_reality_tls,
 };
+use beam_core::tls::TlsStreamError;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Notify, Semaphore, mpsc, watch};
 use tokio::time::timeout;
@@ -300,6 +301,25 @@ impl DialFailure {
                 stage: DialFailureStage::from_client_stage(stage),
                 kind: DialFailureKind::from_io_error(source),
             },
+            // A refused/unreachable result surfacing from the TLS connect
+            // path (e.g. TFO connect failure reported through the handshake
+            // future) is a TCP connect failure, not a REALITY failure.
+            // ConnectionReset stays RealityHandshake below: a reset can
+            // arrive mid-handshake after the connect succeeded.
+            ClientError::Tls(TlsStreamError::Io(source))
+                if matches!(
+                    source.kind(),
+                    io::ErrorKind::ConnectionRefused
+                        | io::ErrorKind::NetworkUnreachable
+                        | io::ErrorKind::HostUnreachable
+                        | io::ErrorKind::AddrNotAvailable
+                ) =>
+            {
+                Self {
+                    stage: DialFailureStage::TcpConnect,
+                    kind: DialFailureKind::from_io_error(source),
+                }
+            }
             ClientError::Reality(_) | ClientError::Tls(_) => Self {
                 stage: DialFailureStage::RealityHandshake,
                 kind: DialFailureKind::Other,
@@ -2646,6 +2666,16 @@ struct WarmBurstGate {
     /// Elapsed ms since `engine_start` + 1 of the previous successful TCP dial
     /// (`0` = none yet).
     last_dial_ms_plus_one: AtomicU64,
+    /// Successful dials in the current recent-activity episode: set to `1`
+    /// by a baseline dial (first dial, or first dial after the activity
+    /// window expired), incremented by every further dial landing inside
+    /// the window, and taken (reset to `0`) when a warm burst fires. Dials
+    /// landing while the warm cooldown is still running keep accumulating
+    /// here, so the next burst sizes itself to the activity actually seen
+    /// instead of always spawning the maximum. Approximate under
+    /// concurrent dials (a reset can lose a racing increment); the spawn
+    /// count is clamped, so a miscount never over-warms past the cap.
+    recent_dials: AtomicU64,
     /// Packed warm-window stamp: `(stamp_ms + 1) << 4 | burst_left`, where
     /// `stamp_ms` is the elapsed-ms time the current cooldown window opened
     /// and `burst_left` is how many further burst admissions that window
@@ -2679,6 +2709,7 @@ impl WarmBurstGate {
         Self {
             activity_window_ms,
             last_dial_ms_plus_one: AtomicU64::new(0),
+            recent_dials: AtomicU64::new(0),
             last_warm_window_packed: AtomicU64::new(0),
             #[cfg(test)]
             spawned_warms: AtomicU64::new(0),
@@ -2700,7 +2731,22 @@ impl WarmBurstGate {
     fn record_dial_and_is_recent_activity_at(&self, now_ms: u64) -> bool {
         let stamp = now_ms.saturating_add(1);
         let prev = self.last_dial_ms_plus_one.swap(stamp, Ordering::AcqRel);
-        prev > 0 && now_ms.saturating_sub(prev - 1) <= self.activity_window_ms
+        let recent = prev > 0 && now_ms.saturating_sub(prev - 1) <= self.activity_window_ms;
+        if recent {
+            self.recent_dials.fetch_add(1, Ordering::AcqRel);
+        } else {
+            // First dial of a new episode (no previous dial, or the window
+            // expired): it baselines the activity counter at one dial.
+            self.recent_dials.store(1, Ordering::Release);
+        }
+        recent
+    }
+
+    /// Takes the dials accumulated in the current recent-activity episode,
+    /// resetting the counter to `0` for the next episode. Called when a
+    /// warm burst fires so the same dials never size two bursts.
+    fn take_recent_dials(&self) -> u64 {
+        self.recent_dials.swap(0, Ordering::AcqRel)
     }
 
     /// Returns `true` when no warm was stamped within [`WARM_COOLDOWN_MS`], so
@@ -2773,6 +2819,27 @@ enum WarmTrigger {
     RecentActivity,
     /// The network changed and the (invalidated) pool needs a burst refill.
     NetworkChange,
+}
+
+/// Number of warm tasks one trigger may spawn, given the pool headroom
+/// (`> 0`) and, for the recent-activity trigger, the dials accumulated
+/// in the current activity episode.
+///
+/// Recent activity sizes to the activity actually seen: an isolated dial
+/// (one dial in the episode) warms a single socket instead of wasting a
+/// full burst of REALITY handshakes on it, and only a genuine
+/// multi-connection burst scales up to [`MAX_BURST_WARM_SPAWNS`]. A
+/// network change always refills two sockets: fast recovery after a
+/// handover without over-dialing on flaky Wi-Fi flap storms.
+fn warm_spawn_target(headroom: usize, trigger: WarmTrigger, recent_dials: u64) -> usize {
+    let cap = match trigger {
+        WarmTrigger::RecentActivity => usize::try_from(
+            recent_dials.clamp(1, u64::try_from(MAX_BURST_WARM_SPAWNS).unwrap_or(1)),
+        )
+        .unwrap_or(1),
+        WarmTrigger::NetworkChange => 2,
+    };
+    headroom.min(MAX_BURST_WARM_SPAWNS).min(cap)
 }
 
 /// Spawns a burst of background REALITY TLS pre-warms after a successful
@@ -2890,26 +2957,39 @@ fn maybe_spawn_warm_inner(
     // A full pool needs no warm; below target, this trigger tops it up.
     // `warm_headroom` bounds the burst to the pool's remaining room and
     // in-flight cap so a size-2 mobile pool never spawns wasted tasks.
-    let target_spawns = reality_pool.warm_headroom().min(MAX_BURST_WARM_SPAWNS);
-    if target_spawns == 0 {
+    let headroom = reality_pool.warm_headroom().min(MAX_BURST_WARM_SPAWNS);
+    if headroom == 0 {
         return;
     }
-    match trigger {
+    // Size the burst to the trigger (see `warm_spawn_target`). Taking the
+    // accumulated dial count resets the episode counter: dials that land
+    // while the cooldown blocks a burst keep accumulating for the next
+    // one, and a burst that fires (or is permit-blocked below) never
+    // sizes a second burst from the same dials.
+    let target_spawns = match trigger {
         WarmTrigger::RecentActivity => {
             if !warm_gate.record_dial_and_is_recent_activity() || !warm_gate.warm_cooldown_elapsed()
             {
                 return;
             }
+            warm_spawn_target(headroom, trigger, warm_gate.take_recent_dials())
         }
         WarmTrigger::NetworkChange => {
             if !warm_gate.warm_cooldown_elapsed() {
                 debug!("skipping network-change warm refill: warm cooldown has not elapsed");
                 return;
             }
+            // The refill is a burst firing: stale pre-handover dials must
+            // not size the next recent-activity burst.
+            let _ = warm_gate.take_recent_dials();
+            warm_spawn_target(headroom, trigger, 0)
         }
+    };
+    if target_spawns == 0 {
+        return;
     }
-    // Burst refill: spawn up to `MAX_BURST_WARM_SPAWNS` warm tasks back to
-    // back. Each task re-checks the guards inside, claims at most one
+    // Burst refill: spawn the sized number of warm tasks back to back.
+    // Each task re-checks the guards inside, claims at most one
     // in-flight pool slot, and stamps against the shared burst budget, so
     // excess tasks abort before dialing. The loop stops as soon as the
     // pool reports no room or no spare permit is left.
@@ -2942,6 +3022,10 @@ fn maybe_spawn_warm_inner(
         let task_activity = activity.clone();
         let task_network_reset = network_reset.clone();
         let task_shutdown = shutdown.clone();
+        // The window's burst budget is this trigger's sized spawn count,
+        // so a single-dial warm cannot admit a full burst of racing tasks
+        // from concurrent triggers inside the same cooldown window.
+        let task_burst_budget = target_spawns;
         tokio::spawn(async move {
             let mut network_reset = task_network_reset;
             let mut shutdown = task_shutdown;
@@ -2974,7 +3058,7 @@ fn maybe_spawn_warm_inner(
             // attempts above never burned it. The first task of a burst grants
             // the window's burst budget; tasks beyond the budget abort before
             // dialing.
-            if !task_gate.try_stamp_warm_burst(MAX_BURST_WARM_SPAWNS) {
+            if !task_gate.try_stamp_warm_burst(task_burst_budget) {
                 return;
             }
             tokio::select! {
@@ -4085,6 +4169,44 @@ mod tests {
     }
 
     #[test]
+    fn dial_failure_maps_tls_connect_io_errors_to_tcp_connect() {
+        // A refused/unreachable socket error surfacing through the TLS
+        // connect path (e.g. a TFO connect failure) is a TCP connect
+        // failure, not a REALITY handshake failure.
+        let cases = [
+            (io::ErrorKind::ConnectionRefused, DialFailureKind::Refused),
+            (
+                io::ErrorKind::NetworkUnreachable,
+                DialFailureKind::Unreachable,
+            ),
+            (io::ErrorKind::HostUnreachable, DialFailureKind::Unreachable),
+            (
+                io::ErrorKind::AddrNotAvailable,
+                DialFailureKind::AddrNotAvailable,
+            ),
+        ];
+        for (io_kind, expected_kind) in cases {
+            let failure = DialFailure::from_client_error(&ClientError::Tls(TlsStreamError::Io(
+                io::Error::from(io_kind),
+            )));
+            assert_eq!(
+                failure.stage,
+                DialFailureStage::TcpConnect,
+                "TLS I/O {io_kind:?} must classify as tcp_connect"
+            );
+            assert_eq!(failure.kind, expected_kind, "TLS I/O {io_kind:?}");
+        }
+
+        // A reset can arrive mid-handshake after the connect succeeded, so
+        // it stays a REALITY handshake failure.
+        let reset = DialFailure::from_client_error(&ClientError::Tls(TlsStreamError::Io(
+            io::Error::from(io::ErrorKind::ConnectionReset),
+        )));
+        assert_eq!(reset.stage, DialFailureStage::RealityHandshake);
+        assert_eq!(reset.kind, DialFailureKind::Other);
+    }
+
+    #[test]
     fn failure_streak_ages_out_after_the_window() {
         let window = FAILURE_STREAK_WINDOW;
         // No previous failure always starts a fresh streak.
@@ -4978,6 +5100,57 @@ mod tests {
         assert!(!gate.try_stamp_warm_burst_at(16_000, 2));
         assert!(!gate.warm_cooldown_elapsed_at(18_999));
         assert!(gate.warm_cooldown_elapsed_at(19_000));
+    }
+
+    #[test]
+    fn warm_spawn_target_scales_with_recent_dials() {
+        let max_burst = u64::try_from(MAX_BURST_WARM_SPAWNS).expect("burst cap fits u64");
+        // A single isolated dial warms one socket, not a full burst.
+        assert_eq!(warm_spawn_target(4, WarmTrigger::RecentActivity, 1), 1);
+        assert_eq!(warm_spawn_target(4, WarmTrigger::RecentActivity, 0), 1);
+        // Multi-connection bursts scale up to the burst cap.
+        assert_eq!(warm_spawn_target(4, WarmTrigger::RecentActivity, 2), 2);
+        assert_eq!(
+            warm_spawn_target(4, WarmTrigger::RecentActivity, max_burst),
+            MAX_BURST_WARM_SPAWNS
+        );
+        assert_eq!(
+            warm_spawn_target(4, WarmTrigger::RecentActivity, 100),
+            MAX_BURST_WARM_SPAWNS,
+            "the recent-dial count clamps at the burst cap"
+        );
+        // Pool headroom always bounds the burst.
+        assert_eq!(warm_spawn_target(2, WarmTrigger::RecentActivity, 100), 2);
+        assert_eq!(warm_spawn_target(0, WarmTrigger::RecentActivity, 100), 0);
+        // Network change refills two sockets regardless of recent dials.
+        assert_eq!(warm_spawn_target(4, WarmTrigger::NetworkChange, 0), 2);
+        assert_eq!(warm_spawn_target(4, WarmTrigger::NetworkChange, 100), 2);
+        assert_eq!(warm_spawn_target(1, WarmTrigger::NetworkChange, 100), 1);
+        assert_eq!(warm_spawn_target(0, WarmTrigger::NetworkChange, 100), 0);
+
+        // The episode counter accumulates dials inside the activity window
+        // (including dials a running cooldown has not consumed yet), is
+        // taken reset when a burst fires, and re-baselines to one dial
+        // after the window expires.
+        let gate = WarmBurstGate::new(Instant::now());
+        assert!(!gate.record_dial_and_is_recent_activity_at(10_000));
+        assert_eq!(gate.recent_dials.load(Ordering::Relaxed), 1);
+        assert!(gate.record_dial_and_is_recent_activity_at(11_000));
+        assert!(gate.record_dial_and_is_recent_activity_at(12_000));
+        assert_eq!(gate.recent_dials.load(Ordering::Relaxed), 3);
+        assert_eq!(gate.take_recent_dials(), 3);
+        assert_eq!(
+            gate.take_recent_dials(),
+            0,
+            "taking the count resets the episode"
+        );
+        assert!(gate.record_dial_and_is_recent_activity_at(13_000));
+        assert_eq!(gate.recent_dials.load(Ordering::Relaxed), 1);
+        assert!(
+            !gate.record_dial_and_is_recent_activity_at(28_001),
+            "a dial over the 15 s desktop window past the previous one re-baselines"
+        );
+        assert_eq!(gate.recent_dials.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]

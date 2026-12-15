@@ -420,6 +420,23 @@ class NativeClientUnitTest(unittest.TestCase):
         for key, value in CLIENT_SANDBOX.items():
             self.assertEqual(unit[("Service", key)], value, key)
 
+    def test_helper_reloads_resolved_without_blocking(self):
+        """ExecStartPost/ExecStopPost must not wait on the systemctl job queue.
+
+        beam-helper's ctrld-off/dns-off run inside beam-client's own
+        start/stop job; a blocking `systemctl reload` there can deadlock
+        the restart (ExecStopPost timeout, child killed). The reload must
+        queue with --no-block instead of waiting for job completion.
+        """
+        source = (ROOT / "clients/linux-tray/helper.c").read_text()
+        match = re.search(
+            r"static int reload_resolved\(void\)\s*\{(.*?)\n\}", source, re.DOTALL
+        )
+        self.assertIsNotNone(match, "reload_resolved not found in helper.c")
+        body = match.group(1)
+        self.assertIn('"--no-block"', body)
+        self.assertLess(body.index('"--no-block"'), body.index('"reload"'))
+
     def test_config_example_parity_with_the_unit(self):
         unit = self.unit()
         cfg = config_values(CLIENT_CONFIG.read_text())

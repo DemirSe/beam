@@ -219,8 +219,14 @@ static int write_text(const char *path, const char *text, mode_t mode)
 
 static int reload_resolved(void)
 {
+    /* --no-block: this runs from beam-client's ExecStartPost/ExecStopPost
+     * (ctrld-off/dns-off), i.e. inside beam-client's own start/stop job.
+     * A blocking systemctl call there waits on the job queue and can
+     * deadlock the restart until the ExecStopPost timeout kills it.
+     * Queue the reload job and return; a queue failure still exits
+     * nonzero and leaves the .beam-reload trigger for the boot reset. */
     char *const argv[] = {
-        SYSTEMCTL, "--no-pager", "--no-ask-password", "--quiet",
+        SYSTEMCTL, "--no-pager", "--no-ask-password", "--quiet", "--no-block",
         "reload", "systemd-resolved", NULL
     };
     return run(argv);

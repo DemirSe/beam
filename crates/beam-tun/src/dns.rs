@@ -77,10 +77,29 @@ const MOBILE_DNS_POOL_CONCURRENT: usize = 8;
 /// `Duration::ZERO` disables serve-stale. Mirrors the proven server-side
 /// pattern in `beam-core/src/dns.rs` (shorter than sing-box optimistic DNS).
 const DEFAULT_STALE_GRACE: Duration = Duration::from_secs(300);
-/// Cooldown before a new background refresh after a failed one, mirroring
-/// `beam-core/src/dns.rs`, so a persistent upstream outage cannot turn
-/// stale hits into a refresh storm (one attempt per key per cooldown).
+/// Base cooldown before a new background refresh after a failed one,
+/// mirroring `beam-core/src/dns.rs`, so a persistent upstream outage
+/// cannot turn stale hits into a refresh storm (one attempt per key per
+/// cooldown). Consecutive failures back off exponentially from this base
+/// (see [`stale_refresh_failure_cooldown`]) so a hot domain does not
+/// hammer the in-flight semaphore every base interval during an outage.
 const STALE_REFRESH_FAILURE_COOLDOWN: Duration = Duration::from_secs(5);
+/// Cap for the exponential stale-refresh failure cooldown.
+const STALE_REFRESH_FAILURE_COOLDOWN_MAX: Duration = Duration::from_secs(60);
+
+/// Bounded exponential cooldown after `consecutive_failures` failed
+/// background refreshes for one cache key (the count includes the latest
+/// failure, and `0` is treated as the first):
+/// 5 s -> 10 s -> 20 s -> 40 s -> 60 s (cap), resetting to the base on the
+/// next successful refresh (a fresh cache insert).
+fn stale_refresh_failure_cooldown(consecutive_failures: u32) -> Duration {
+    let shift = consecutive_failures.saturating_sub(1).min(4);
+    let secs = STALE_REFRESH_FAILURE_COOLDOWN
+        .as_secs()
+        .saturating_mul(1u64 << shift)
+        .min(STALE_REFRESH_FAILURE_COOLDOWN_MAX.as_secs());
+    Duration::from_secs(secs)
+}
 /// UDP-payload-limit half of the transport-neutral in-flight key used for
 /// background stale refreshes, so a miss on either transport can join one
 /// refresh instead of spawning a duplicate leader per transport switch.
@@ -1374,8 +1393,13 @@ struct CacheEntry {
     stale_until: Instant,
     /// Earliest time a background stale refresh may start: `expires_at`
     /// minus a quarter of the original TTL (the refresh-ahead window), pushed
-    /// out by [`STALE_REFRESH_FAILURE_COOLDOWN`] after a failed refresh.
+    /// out by the exponential failure cooldown (see
+    /// [`stale_refresh_failure_cooldown`]) after a failed refresh.
     next_refresh_at: Instant,
+    /// Consecutive failed background refreshes for this entry. Incremented
+    /// by every snooze and reset to `0` when a successful refresh replaces
+    /// the entry through [`DnsCache::insert`].
+    refresh_failures: u32,
     last_used: u64,
     is_local: bool,
 }
@@ -1727,6 +1751,9 @@ impl DnsCache {
 
     /// Snoozes the next background refresh after a failure so repeated
     /// stale hits during an outage spawn at most one retry per cooldown.
+    /// The cooldown grows exponentially with consecutive failures
+    /// (5 s -> 10 s -> 20 s -> 40 s -> 60 s cap) and resets when a
+    /// successful refresh inserts a fresh entry.
     pub(crate) fn snooze_stale_refresh(
         &mut self,
         qname: &str,
@@ -1746,9 +1773,9 @@ impl DnsCache {
         }) else {
             return;
         };
-        entry.next_refresh_at = now
-            .checked_add(STALE_REFRESH_FAILURE_COOLDOWN)
-            .unwrap_or(now);
+        entry.refresh_failures = entry.refresh_failures.saturating_add(1);
+        let cooldown = stale_refresh_failure_cooldown(entry.refresh_failures);
+        entry.next_refresh_at = now.checked_add(cooldown).unwrap_or(now);
     }
 
     /// Inserts a DNS response with `ttl_secs`, evicting expired or LRU entries
@@ -1870,6 +1897,9 @@ impl DnsCache {
             expires_at,
             stale_until,
             next_refresh_at: refresh_ahead_at,
+            // A fresh insert is a successful resolution: the consecutive
+            // failure count (and with it the exponential cooldown) resets.
+            refresh_failures: 0,
             last_used: self.seq,
             is_local,
         };
@@ -2342,6 +2372,25 @@ struct InFlightKey {
     net_gen: u64,
 }
 
+/// Transport-neutral in-flight key for background stale refreshes:
+/// `is_tcp` false and the [`STALE_REFRESH_KEY_UDP_LIMIT`] ceiling, so a
+/// foreground miss on either transport can join the refresh (and a
+/// foreground registration can find it) instead of dialing a duplicate
+/// leader per transport switch. Local queries never use it.
+fn transport_neutral_in_flight_key(query: &DnsQuery, net_gen: u64) -> InFlightKey {
+    InFlightKey {
+        qname: query.qname.clone(),
+        qtype: query.qtype,
+        qclass: query.qclass,
+        dnssec_ok: query.dnssec_ok,
+        checking_disabled: query.checking_disabled,
+        use_local: false,
+        is_tcp: false,
+        udp_payload_limit: STALE_REFRESH_KEY_UDP_LIMIT,
+        net_gen,
+    }
+}
+
 #[derive(Clone)]
 enum CoalescedReply {
     /// Validated upstream DNS response; followers patch their own `tx_id`.
@@ -2734,24 +2783,28 @@ impl DnsInterceptor {
             dnssec_ok: fast.dnssec_ok,
             checking_disabled: fast.checking_disabled,
         };
-        let key = InFlightKey {
-            qname: query.qname.clone(),
-            qtype: query.qtype,
-            qclass: query.qclass,
-            dnssec_ok: query.dnssec_ok,
-            checking_disabled: query.checking_disabled,
-            use_local: false,
-            is_tcp: false,
-            udp_payload_limit: STALE_REFRESH_KEY_UDP_LIMIT,
-            net_gen: start_gen,
-        };
+        let key = transport_neutral_in_flight_key(&query, start_gen);
         let (tx, rx) = watch::channel(None);
         {
             let Ok(mut map) = self.in_flight.lock() else {
                 log_pool_poisoned("dns_in_flight");
                 return;
             };
-            if map.contains_key(&key) {
+            // A foreground leader registers under its transport-specific
+            // key, not this neutral one, so scan for any non-local leader
+            // for the same question on this network generation (the
+            // neutral key itself matches too): whichever side registers
+            // second must not spawn a duplicate leader.
+            let leader_in_flight = map.keys().any(|existing| {
+                !existing.use_local
+                    && existing.net_gen == key.net_gen
+                    && existing.qname == key.qname
+                    && existing.qtype == key.qtype
+                    && existing.qclass == key.qclass
+                    && existing.dnssec_ok == key.dnssec_ok
+                    && existing.checking_disabled == key.checking_disabled
+            });
+            if leader_in_flight {
                 return;
             }
             map.insert(key.clone(), rx);
@@ -3132,17 +3185,7 @@ impl DnsInterceptor {
         // so a miss on the other transport joins it instead of dialing a
         // duplicate leader. Local misses never join: refreshes are tunneled.
         if coalescible && follower_rx.is_none() && !use_local {
-            let neutral_key = InFlightKey {
-                qname: query.qname.clone(),
-                qtype: query.qtype,
-                qclass: query.qclass,
-                dnssec_ok: query.dnssec_ok,
-                checking_disabled: query.checking_disabled,
-                use_local: false,
-                is_tcp: false,
-                udp_payload_limit: STALE_REFRESH_KEY_UDP_LIMIT,
-                net_gen: start_gen,
-            };
+            let neutral_key = transport_neutral_in_flight_key(&query, start_gen);
             match self.in_flight.lock() {
                 Ok(map) => follower_rx = map.get(&neutral_key).cloned(),
                 Err(_) => log_pool_poisoned("dns_in_flight"),
@@ -3178,8 +3221,19 @@ impl DnsInterceptor {
         if coalescible && follower_rx.is_none() {
             match self.in_flight.lock() {
                 Ok(mut map) => {
-                    // A leader may have registered since the peek above.
-                    if let Some(rx) = map.get(&in_flight_key).cloned() {
+                    // A leader may have registered since the peek above,
+                    // under either the transport-specific key checked at
+                    // the peek or the transport-neutral key a background
+                    // refresh registered in between: check both before
+                    // registering as a leader, or the foreground query
+                    // dials a duplicate of the running refresh.
+                    let neutral_rx = if use_local {
+                        None
+                    } else {
+                        map.get(&transport_neutral_in_flight_key(&query, start_gen))
+                            .cloned()
+                    };
+                    if let Some(rx) = map.get(&in_flight_key).cloned().or(neutral_rx) {
                         follower_rx = Some(rx);
                         race_loser = true;
                     } else {

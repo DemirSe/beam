@@ -4662,6 +4662,141 @@ fn dns_stale_cache_hit_serves_ttl_zero_inside_grace_and_misses_after_it() {
 }
 
 #[test]
+fn dns_stale_refresh_snooze_backs_off_exponentially_and_resets_on_insert() {
+    // The pure sequence: 5 s -> 10 s -> 20 s -> 40 s -> 60 s cap.
+    assert_eq!(
+        stale_refresh_failure_cooldown(0),
+        Duration::from_secs(5),
+        "no recorded failure yet counts as the first failure"
+    );
+    assert_eq!(stale_refresh_failure_cooldown(1), Duration::from_secs(5));
+    assert_eq!(stale_refresh_failure_cooldown(2), Duration::from_secs(10));
+    assert_eq!(stale_refresh_failure_cooldown(3), Duration::from_secs(20));
+    assert_eq!(stale_refresh_failure_cooldown(4), Duration::from_secs(40));
+    assert_eq!(stale_refresh_failure_cooldown(5), Duration::from_secs(60));
+    assert_eq!(stale_refresh_failure_cooldown(100), Duration::from_secs(60));
+
+    let mut cache = DnsCache::with_stale_grace(8, Duration::from_secs(300));
+    let t0 = Instant::now();
+    let query_wire = build_query(0x2222, "backoff.example", 1);
+    let query = parse_dns_query(&query_wire).expect("query");
+    let wire: Arc<[u8]> =
+        Arc::from(build_a_response(&query_wire, Ipv4Addr::new(203, 0, 113, 10), 2).as_slice());
+    cache.insert(&query, Arc::clone(&wire), 2, false, t0);
+    let due = |cache: &DnsCache, at: Instant| {
+        cache.stale_refresh_due("backoff.example", 1, 1, false, false, at)
+    };
+    let snooze = |cache: &mut DnsCache, at: Instant| {
+        cache.snooze_stale_refresh("backoff.example", 1, 1, false, false, at);
+    };
+
+    // Failure 1 at expiry+1 s: 5 s cooldown, due again at t0+8.
+    snooze(&mut cache, t0 + Duration::from_secs(3));
+    assert!(!due(&cache, t0 + Duration::from_secs(7)));
+    assert!(due(&cache, t0 + Duration::from_secs(8)));
+    // Failure 2: 10 s cooldown, due at t0+18 (a flat 5 s snooze would
+    // already be due at t0+13).
+    snooze(&mut cache, t0 + Duration::from_secs(8));
+    assert!(!due(&cache, t0 + Duration::from_secs(17)));
+    assert!(due(&cache, t0 + Duration::from_secs(18)));
+    // Failure 3: 20 s. Failure 4: 40 s. Failure 5: 60 s cap.
+    snooze(&mut cache, t0 + Duration::from_secs(18));
+    assert!(!due(&cache, t0 + Duration::from_secs(37)));
+    assert!(due(&cache, t0 + Duration::from_secs(38)));
+    snooze(&mut cache, t0 + Duration::from_secs(38));
+    assert!(!due(&cache, t0 + Duration::from_secs(77)));
+    assert!(due(&cache, t0 + Duration::from_secs(78)));
+    snooze(&mut cache, t0 + Duration::from_secs(78));
+    assert!(!due(&cache, t0 + Duration::from_secs(137)));
+    assert!(due(&cache, t0 + Duration::from_secs(138)));
+
+    // A successful refresh inserts a fresh entry: the failure count resets,
+    // so the next failure snoozes by the 5 s base again, not the 60 s cap.
+    cache.insert(
+        &query,
+        Arc::clone(&wire),
+        2,
+        false,
+        t0 + Duration::from_secs(138),
+    );
+    snooze(&mut cache, t0 + Duration::from_secs(140));
+    assert!(
+        !due(&cache, t0 + Duration::from_secs(144)),
+        "reset-on-success: first failure after a fresh insert waits only 5 s"
+    );
+    assert!(due(&cache, t0 + Duration::from_secs(145)));
+}
+
+#[tokio::test]
+async fn dns_background_refresh_skips_when_foreground_leader_in_flight() {
+    let (interceptor, mut tun_rx) =
+        test_interceptor_with_server(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1), None);
+    let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 57_002);
+    let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
+
+    // Stale entry (stored 70 s ago with a 60 s TTL, inside the grace).
+    let query_wire = build_query(0x5205, "hot.example", 1);
+    let query = parse_dns_query(&query_wire).expect("query");
+    let resp = build_a_response(&query_wire, Ipv4Addr::new(203, 0, 113, 62), 60);
+    interceptor.cache.lock().expect("cache").insert(
+        &query,
+        Arc::from(resp.as_slice()),
+        60,
+        false,
+        Instant::now() - Duration::from_secs(70),
+    );
+
+    // A foreground leader for the same question is already in flight under
+    // its transport-specific key (TCP, no UDP ceiling).
+    let foreground_key = InFlightKey {
+        qname: "hot.example".to_owned(),
+        qtype: 1,
+        qclass: 1,
+        dnssec_ok: false,
+        checking_disabled: false,
+        use_local: false,
+        is_tcp: true,
+        udp_payload_limit: 0,
+        net_gen: *interceptor.net_gen.borrow(),
+    };
+    let (_leader_tx, leader_rx) = watch::channel(None);
+    interceptor
+        .in_flight
+        .lock()
+        .expect("in_flight")
+        .insert(foreground_key.clone(), leader_rx);
+
+    interceptor.handle_query(src, dst, &build_query(0x5211, "hot.example", 1));
+    let pkt = tun_rx.try_recv().expect("stale reply queued");
+    let payload = crate::packet::parse_udp(crate::packet::parse_ip(&pkt).expect("ip").payload)
+        .expect("udp")
+        .payload
+        .to_vec();
+    let (_, ips) = parse_dns_response_meta(&payload);
+    assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 62))]);
+    assert_eq!(
+        interceptor.stale_refresh_spawned(),
+        0,
+        "a foreground leader in flight must suppress the duplicate background refresh"
+    );
+
+    // Once the foreground leader is gone, the next stale hit spawns the
+    // coalesced background refresh as before.
+    interceptor
+        .in_flight
+        .lock()
+        .expect("in_flight")
+        .remove(&foreground_key);
+    interceptor.handle_query(src, dst, &build_query(0x5212, "hot.example", 1));
+    let _pkt = tun_rx.try_recv().expect("stale reply queued");
+    assert_eq!(
+        interceptor.stale_refresh_spawned(),
+        1,
+        "with no leader in flight the background refresh spawns normally"
+    );
+}
+
+#[test]
 fn dns_negative_and_local_answers_never_serve_stale() {
     let t0 = Instant::now();
     let mut cache = DnsCache::with_stale_grace(8, Duration::from_secs(300));
