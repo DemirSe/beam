@@ -19,7 +19,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::windows::io::{AsRawSocket, RawSocket};
 use std::pin::Pin;
 #[cfg(any(target_os = "linux", target_os = "android"))]
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
@@ -91,6 +91,21 @@ const DEFAULT_KEEPALIVE_COUNT: u32 = 4;
 static UPSTREAM_TCP_FASTOPEN_CONNECT_LOGGED: AtomicBool = AtomicBool::new(false);
 #[cfg(any(target_os = "linux", target_os = "android"))]
 static UPSTREAM_TCP_QUICKACK_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Consecutive TFO-enabled dial timeouts that trip the Fast Open breaker.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const TFO_TIMEOUT_TRIP_THRESHOLD: u32 = 2;
+/// How long `TCP_FASTOPEN_CONNECT` stays disabled after the breaker trips.
+/// A TFO-blackholing middlebox must not flap the breaker back on at the next
+/// non-TFO success, so only this cooldown (or process restart) re-arms it.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const TFO_COOLDOWN_MS: u64 = 10 * 60 * 1000;
+/// Consecutive TFO-enabled dial timeouts (TCP connect or REALITY handshake).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+static TFO_CONSECUTIVE_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
+/// Epoch milliseconds until which TFO is disabled; zero means armed.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+static TFO_DISABLED_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Handshake stage names, shared by [`ClientError::Timeout`] and
 /// [`ClientError::Io`] so callers classify a failure by stage instead of by
@@ -332,13 +347,15 @@ pub async fn dial_reality_tls(config: &BeamClientConfig) -> Result<TlsStream, Cl
 
 /// Connects one candidate socket with the full per-socket setup: the
 /// pre-connect MSS clamp, `socket_protector` hook, and best-effort
-/// `TCP_FASTOPEN_CONNECT`, then post-connect `TCP_NODELAY`, `TCP_QUICKACK`,
-/// keepalive, `TCP_USER_TIMEOUT`, and the optional upstream lowat/BBR/pacing
-/// tuning. Every Happy Eyeballs attempt runs this, so racing never skips
-/// protection or tuning.
+/// `TCP_FASTOPEN_CONNECT` (only when `enable_tcp_fastopen` — a single
+/// candidate with the breaker armed), then post-connect `TCP_NODELAY`,
+/// `TCP_QUICKACK`, keepalive, `TCP_USER_TIMEOUT`, and the optional upstream
+/// lowat/BBR/pacing tuning. Every Happy Eyeballs attempt runs this, so
+/// racing never skips protection or tuning.
 async fn connect_candidate(
     addr: SocketAddr,
     protector: Option<SocketProtector>,
+    enable_tcp_fastopen: bool,
     keepalive_idle: Option<Duration>,
     keepalive_interval: Option<Duration>,
     keepalive_count: Option<u32>,
@@ -357,11 +374,18 @@ async fn connect_candidate(
     if let Some(protector) = &protector {
         protector(raw_socket(&tcp_socket))?;
     }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = enable_tcp_fastopen;
     // Best-effort Fast Open: with a cached kernel cookie, `connect` returns
     // immediately and defers the SYN until the REALITY ClientHello write;
     // without support the option is ignored and normal TCP connect applies.
+    // The caller sets it only for single-candidate dials with the breaker
+    // armed (see `tfo_allowed_at`): in a Happy Eyeballs race the immediate
+    // cookie return would defeat the 250 ms stagger.
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    if let Err(err) = beam_sys::socket::set_tcp_fastopen_connect(raw_socket(&tcp_socket), true) {
+    if enable_tcp_fastopen
+        && let Err(err) = beam_sys::socket::set_tcp_fastopen_connect(raw_socket(&tcp_socket), true)
+    {
         log_upstream_option_once(
             &UPSTREAM_TCP_FASTOPEN_CONNECT_LOGGED,
             &err,
@@ -402,6 +426,110 @@ fn log_upstream_option_once(logged: &AtomicBool, error: &io::Error, option: &'st
     }
 }
 
+/// Whether TFO may be set for a dial over `candidate_count` candidates at
+/// `now_ms`: only a single candidate, and only while the breaker is armed.
+/// Multi-candidate dials must skip `TCP_FASTOPEN_CONNECT` so Happy Eyeballs'
+/// 250 ms stagger is never defeated by an immediate cached-cookie `connect`
+/// return. An expired cooldown re-arms the breaker and clears the count.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn tfo_allowed_at(
+    consecutive_timeouts: &AtomicU32,
+    disabled_until_ms: &AtomicU64,
+    candidate_count: usize,
+    now_ms: u64,
+) -> bool {
+    if candidate_count != 1 {
+        return false;
+    }
+    let until = disabled_until_ms.load(Ordering::Acquire);
+    if now_ms < until {
+        return false;
+    }
+    if until != 0 {
+        disabled_until_ms.store(0, Ordering::Release);
+        consecutive_timeouts.store(0, Ordering::Release);
+    }
+    true
+}
+
+/// Records one TFO-enabled dial timeout at `now_ms`. Returns `true` only for
+/// the timeout that trips the breaker, so the caller logs the trip once.
+/// A TFO blackhole surfaces as a connect timeout without a cached cookie
+/// and as a handshake timeout with one (the SYN is deferred to first write).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn record_tfo_timeout_at(
+    consecutive_timeouts: &AtomicU32,
+    disabled_until_ms: &AtomicU64,
+    now_ms: u64,
+) -> bool {
+    let count = consecutive_timeouts
+        .fetch_add(1, Ordering::AcqRel)
+        .saturating_add(1);
+    if count < TFO_TIMEOUT_TRIP_THRESHOLD {
+        return false;
+    }
+    disabled_until_ms.store(now_ms.saturating_add(TFO_COOLDOWN_MS), Ordering::Release);
+    count == TFO_TIMEOUT_TRIP_THRESHOLD
+}
+
+/// Clears the consecutive-timeout count after a TFO-enabled dial succeeds.
+/// Only TFO successes reach this, so a non-TFO success during cooldown can
+/// never flap the breaker back on.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn record_tfo_success_at(consecutive_timeouts: &AtomicU32) {
+    consecutive_timeouts.store(0, Ordering::Release);
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn tfo_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+/// Whether this dial may set `TCP_FASTOPEN_CONNECT` (`false` off Linux/Android).
+fn tfo_enabled_for_dial(candidate_count: usize) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        tfo_allowed_at(
+            &TFO_CONSECUTIVE_TIMEOUTS,
+            &TFO_DISABLED_UNTIL_MS,
+            candidate_count,
+            tfo_now_ms(),
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = candidate_count;
+        false
+    }
+}
+
+/// Records a timeout of a TFO-enabled dial, tripping (and logging once) the
+/// breaker at [`TFO_TIMEOUT_TRIP_THRESHOLD`] consecutive timeouts.
+fn record_tfo_dial_timeout() {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if record_tfo_timeout_at(
+        &TFO_CONSECUTIVE_TIMEOUTS,
+        &TFO_DISABLED_UNTIL_MS,
+        tfo_now_ms(),
+    ) {
+        tracing::warn!(
+            cooldown_secs = TFO_COOLDOWN_MS / 1000,
+            threshold = TFO_TIMEOUT_TRIP_THRESHOLD,
+            "disabling TCP_FASTOPEN_CONNECT for the cooldown after consecutive TFO dial timeouts; continuing with normal connect"
+        );
+    }
+}
+
+/// Records a successful TFO-enabled dial, clearing the consecutive count.
+fn record_tfo_dial_success() {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    record_tfo_success_at(&TFO_CONSECUTIVE_TIMEOUTS);
+}
+
 /// Picks the socket protector for one candidate: the IPv6 hook for IPv6
 /// candidates when set, else the family-agnostic/main hook. Windows binds
 /// are family-specific, so a cross-family candidate must never receive the
@@ -434,6 +562,10 @@ async fn dial_reality_tls_at(
     let keepalive_interval = config.keepalive_interval;
     let keepalive_count = config.keepalive_count;
     let tcp_options = upstream_tcp::UpstreamTcpOptions::from_config(config);
+    // TFO only for a single-candidate dial with the breaker armed; with
+    // several candidates the cached-cookie `connect` return would defeat
+    // the stagger. One flag covers the race and any fallback dial.
+    let enable_tcp_fastopen = tfo_enabled_for_dial(candidates.len());
     // Every candidate the race actually launched, so a handshake failure
     // can fall back to candidates that never got a TCP attempt.
     let attempted: Arc<Mutex<Vec<SocketAddr>>> = Arc::new(Mutex::new(Vec::new()));
@@ -452,6 +584,7 @@ async fn dial_reality_tls_at(
                 connect_candidate(
                     addr,
                     protector,
+                    enable_tcp_fastopen,
                     keepalive_idle,
                     keepalive_interval,
                     keepalive_count,
@@ -464,9 +597,14 @@ async fn dial_reality_tls_at(
     )
     .await
     .map_err(|err| match err {
-        crate::happy_eyeballs::HappyEyeballsError::Timeout => ClientError::Timeout {
-            stage: STAGE_TCP_CONNECT,
-        },
+        crate::happy_eyeballs::HappyEyeballsError::Timeout => {
+            if enable_tcp_fastopen {
+                record_tfo_dial_timeout();
+            }
+            ClientError::Timeout {
+                stage: STAGE_TCP_CONNECT,
+            }
+        }
         crate::happy_eyeballs::HappyEyeballsError::Io(source) => ClientError::Io {
             stage: STAGE_TCP_CONNECT,
             source,
@@ -486,7 +624,12 @@ async fn dial_reality_tls_at(
     loop {
         let client_conn = build_client_connection(&config.reality)?;
         match timeout_at(deadline, TlsStream::connect(stream, client_conn)).await {
-            Ok(Ok(tls)) => return Ok(tls),
+            Ok(Ok(tls)) => {
+                if enable_tcp_fastopen {
+                    record_tfo_dial_success();
+                }
+                return Ok(tls);
+            }
             Ok(Err(error)) => {
                 let handshake_error = ClientError::Tls(error);
                 // Next never-launched candidate, if any and time remains.
@@ -508,6 +651,7 @@ async fn dial_reality_tls_at(
                         connect_candidate(
                             *addr,
                             protector_for_addr(config, *addr),
+                            enable_tcp_fastopen,
                             keepalive_idle,
                             keepalive_interval,
                             keepalive_count,
@@ -530,6 +674,9 @@ async fn dial_reality_tls_at(
                 }
             }
             Err(_) => {
+                if enable_tcp_fastopen {
+                    record_tfo_dial_timeout();
+                }
                 return Err(ClientError::Timeout {
                     stage: STAGE_REALITY_HANDSHAKE,
                 });
@@ -1229,6 +1376,58 @@ mod tests {
             vec![addr],
             "a lone candidate must stay a single inline dial"
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn tfo_breaker_trips_after_two_consecutive_timeouts_and_cools_down() {
+        use super::{
+            TFO_COOLDOWN_MS, record_tfo_success_at, record_tfo_timeout_at, tfo_allowed_at,
+        };
+        use std::sync::atomic::{AtomicU32, AtomicU64};
+
+        let consecutive = AtomicU32::new(0);
+        let disabled_until = AtomicU64::new(0);
+        let now = 1_000_000;
+        // Single candidate with an armed breaker: allowed. Multi-candidate:
+        // never, so the Happy Eyeballs stagger cannot be defeated.
+        assert!(tfo_allowed_at(&consecutive, &disabled_until, 1, now));
+        assert!(!tfo_allowed_at(&consecutive, &disabled_until, 2, now));
+        assert!(!tfo_allowed_at(&consecutive, &disabled_until, 3, now));
+        // One timeout does not trip; a success clears the consecutive count.
+        assert!(!record_tfo_timeout_at(&consecutive, &disabled_until, now));
+        assert!(tfo_allowed_at(&consecutive, &disabled_until, 1, now));
+        record_tfo_success_at(&consecutive);
+        assert!(!record_tfo_timeout_at(&consecutive, &disabled_until, now));
+        assert!(tfo_allowed_at(&consecutive, &disabled_until, 1, now));
+        // The second consecutive timeout trips the breaker for the cooldown.
+        assert!(record_tfo_timeout_at(&consecutive, &disabled_until, now));
+        assert!(!tfo_allowed_at(&consecutive, &disabled_until, 1, now));
+        assert!(!tfo_allowed_at(
+            &consecutive,
+            &disabled_until,
+            1,
+            now + TFO_COOLDOWN_MS - 1
+        ));
+        // After the cooldown the breaker re-arms with a cleared count, so
+        // one fresh timeout does not re-trip it.
+        assert!(tfo_allowed_at(
+            &consecutive,
+            &disabled_until,
+            1,
+            now + TFO_COOLDOWN_MS
+        ));
+        assert!(!record_tfo_timeout_at(
+            &consecutive,
+            &disabled_until,
+            now + TFO_COOLDOWN_MS
+        ));
+        assert!(tfo_allowed_at(
+            &consecutive,
+            &disabled_until,
+            1,
+            now + TFO_COOLDOWN_MS
+        ));
     }
 
     #[test]

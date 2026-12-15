@@ -2352,6 +2352,15 @@ pub fn apply_server_socket_tuning(fd: RawFd) {
     apply_server_bbr(fd);
 }
 
+/// Runs the once-per-process BBR probe on `fd`, initializing
+/// [`SERVER_BBR_PROBE`] deterministically (for example on the bound server
+/// listener at startup) instead of leaving the verdict to whichever
+/// accepted or outbound target socket happens to be configured first.
+/// Later calls are no-ops.
+pub fn probe_server_bbr_once(fd: RawFd) {
+    let _confirmed = SERVER_BBR_PROBE.get_or_init(|| probe_server_bbr(fd));
+}
+
 /// Applies the cached BBR verdict to `fd`, probing once per process.
 ///
 /// The first socket probes (already-BBR, select-and-confirm, or a rejected

@@ -728,6 +728,27 @@ fn fill_async(
                     return Ok(FillOutcome::Moved(total_moved));
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    // An interrupt that moved nothing on an empty source is
+                    // treated like `WouldBlock`: returning `Err(WouldBlock)`
+                    // clears `AsyncFd` readiness, so the caller waits for
+                    // the next edge instead of busy-spinning through a
+                    // signal storm. With data pending, readiness is retained
+                    // and the immediate retry moves it (the caller's round
+                    // counters still bound the loop). `Ok(Interrupted(..))`
+                    // alone would not wait: `try_io` retains readiness on
+                    // `Ok`, so `readable()` would return at once.
+                    if total_moved == 0 {
+                        match source_has_data(source_fd.as_raw_fd(), stats) {
+                            Ok(false) => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::WouldBlock,
+                                    "splice interrupted with no source data",
+                                ));
+                            }
+                            Ok(true) => {}
+                            Err(poll_error) => return Err(poll_error),
+                        }
+                    }
                     return Ok(FillOutcome::Interrupted(total_moved));
                 }
                 Err(error) => {
@@ -756,6 +777,10 @@ fn fill_async(
                     stats.eofs = stats.eofs.saturating_add(1);
                 }
                 FillOutcome::PipeFull(_) => direction.pipe_full = true,
+                // A zero-byte interrupt on an empty source never reaches
+                // here: the closure converts it to `WouldBlock` (handled
+                // below like `EAGAIN`). Remaining interrupts made progress
+                // or have data pending, so they retry at once.
                 FillOutcome::Moved(_) | FillOutcome::Interrupted(_) | FillOutcome::Failed(_) => {}
             }
             if let Some(error) = pending_error.take() {
@@ -807,7 +832,9 @@ fn drain_async(
         // `SPLICE_F_MORE` lets the kernel coalesce this slice with the data
         // that follows in the pipe. Never set it when this slice empties the
         // pipe: the kernel could then wait for a follow-up that is not
-        // coming and delay trickle traffic.
+        // coming and delay trickle traffic. It activates whenever
+        // `in_pipe > len` — a smaller per-round budget or test harnesses,
+        // not only an oversized pipe.
         let mut flags = SpliceFlags::MOVE | SpliceFlags::NONBLOCK;
         if direction.in_pipe > len {
             flags |= SpliceFlags::MORE;
