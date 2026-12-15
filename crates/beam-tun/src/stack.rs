@@ -202,7 +202,10 @@ pub struct TcpStackConfig {
     pub mtu: usize,
     /// Maximum concurrent TCP sockets tracked by the stack.
     pub max_connections: usize,
-    /// Per-socket TCP receive/send buffer ceiling in bytes.
+    /// Per-socket TCP receive/send buffer ceiling in bytes. A new flow
+    /// starts at a 64 KiB per-direction cap (or this value when smaller)
+    /// and saturated flows auto-grow toward it (at most 4 MiB per
+    /// direction), bounded globally by [`Self::global_buf_budget`].
     pub socket_buffer_bytes: usize,
     /// Timeout in milliseconds for completing the initial TCP 3-way handshake.
     pub handshake_timeout_ms: u64,
@@ -223,6 +226,17 @@ impl Default for TcpStackConfig {
 }
 
 impl TcpStackConfig {
+    /// Global ceiling for auto-tuned per-flow TCP buffer reservations:
+    /// `max_connections * socket_buffer_bytes * 2` (both directions), e.g.
+    /// 256 MiB for 256 desktop flows at 512 KiB per direction. Saturating
+    /// arithmetic keeps absurd configs bounded instead of overflowing.
+    pub fn global_buf_budget(&self) -> usize {
+        (self.max_connections as u64)
+            .saturating_mul(self.socket_buffer_bytes as u64)
+            .saturating_mul(2)
+            .min(usize::MAX as u64) as usize
+    }
+
     /// Low-RAM always-on profile for Android `VpnService`.
     ///
     /// Worst case is 128 flows times 128 KiB times two directions (32 MiB),

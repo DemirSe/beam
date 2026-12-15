@@ -935,7 +935,7 @@ fn zero_window_persist_probes_are_capped_when_the_peer_keeps_zeroing() {
     let mut now = 40;
     let mut peer_seq = 302u32;
     for probe in 1..=MAX_PERSIST_PROBES {
-        now += MAX_RTO_MS;
+        now += MAX_BACKOFF_RTO_MS;
         let snd_una = stack.conns.values().next().expect("conn").snd_una;
         peer_seq = peer_seq.wrapping_add(1);
         let _ = stack.push_ip_tcp(&make_seg(peer_seq, snd_una, TCP_ACK, 0, &[], &[])); // must_use result intentionally ignored (setup side effect only)
@@ -954,7 +954,7 @@ fn zero_window_persist_probes_are_capped_when_the_peer_keeps_zeroing() {
     }
 
     // The probe budget is exhausted: the next expiry resets the flow.
-    now += MAX_RTO_MS;
+    now += MAX_BACKOFF_RTO_MS;
     peer_seq = peer_seq.wrapping_add(1);
     let _ = stack.push_ip_tcp(&make_seg(
         // must_use result intentionally ignored (setup side effect only)
@@ -2729,7 +2729,12 @@ fn soft_eviction_requires_idle_age_for_an_empty_close_wait() {
         .expect("idle flow")
         .last_activity_ms = now - SOFT_EVICT_ESTABLISHED_IDLE_MS;
 
-    let (evicted, _) = ProxyTcpStack::evict_one_stale_conn(&mut stack.conns, now, &mut tx);
+    let (evicted, _) = ProxyTcpStack::evict_one_stale_conn(
+        &mut stack.conns,
+        &mut stack.reserved_budget_bytes,
+        now,
+        &mut tx,
+    );
     assert!(evicted);
     assert!(
         !stack.conns.contains_key(&idle),

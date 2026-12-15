@@ -27,6 +27,12 @@ use crate::stats::DropCounters;
 const OUR_WSCALE: u8 = 7; // 128x multiplier -> up to ~8 MiB window; capped at max_rcv_buf
 const MIN_TCP_BUF: usize = 64 * 1024;
 const MAX_TCP_BUF: usize = 8 * 1024 * 1024;
+/// Flow count above which mobile high-RAM profiles halve the initial per-flow
+/// buffer cap so worst-case native RSS stays bounded.
+const ADAPTIVE_BUF_HALVE_FLOW_THRESHOLD: usize = 128;
+/// Per-direction auto-tuned ceiling: no single flow direction may grow past
+/// 4 MiB, and never past a quarter of the global buffer budget.
+const MAX_FLOW_BUF_CAP: usize = 4 * 1024 * 1024;
 const MAX_OOO_SEGMENTS: usize = 256;
 const STREAM_CHANNEL_CAP: usize = 16;
 /// Upper bound on relay -> stack reply bytes queued per flow on mobile profiles
@@ -69,22 +75,29 @@ const TX_BUF_POOL_MAX: usize = 1024;
 /// Do not retain oversized buffers in `tx_buf_pool`.
 const TX_BUF_MAX_RETAIN_CAP: usize = 4096;
 const INITIAL_RTO_MS: i64 = 200;
-/// RFC 6298 retransmission timeout floor for the local TUN path.
-const MIN_RTO_MS: i64 = 50;
-/// RFC 6298 retransmission timeout ceiling (60 s).
-const MAX_RTO_MS: i64 = 60_000;
+/// RFC 6298 retransmission timeout floor for the local TUN path. 200 ms
+/// matches the Linux local-peer `TCP_RTO_MIN`, so a 40 ms delayed ACK can
+/// never trigger a spurious retransmit on loopback-class RTTs.
+const MIN_RTO_MS: i64 = 200;
+/// RFC 6298 estimator ceiling: an RTT-derived RTO never exceeds 3 s, so one
+/// long sample cannot inflate the adaptive estimate.
+const MAX_ESTIMATED_RTO_MS: i64 = 3_000;
+/// Exponential-backoff ceiling, kept separate from the estimator ceiling:
+/// repeated RTO expiry doubles `rto_ms` only up to 10 s, so 20 retransmits
+/// RST a dead local flow in ~153 s instead of ~12.7 min at a 60 s ceiling.
+const MAX_BACKOFF_RTO_MS: i64 = 10_000;
 /// Zero-window persist probes keep the older 4 s spacing cap: a peer that
 /// holds the window closed must not stretch probe spacing to the 60 s data
 /// RTO ceiling.
 const MAX_PERSIST_MS: i64 = 4_000;
 /// Bounded SACK scoreboard ranges per connection (RFC 6675 style).
-const MAX_SACK_RANGES: usize = 8;
+const MAX_SACK_RANGES: usize = 16;
 /// Segments one SACK-driven fast retransmit may emit per ACK.
 const MAX_SACK_RETRANSMIT_SEGMENTS: usize = 4;
 /// Sacked segments beyond an unsacked hole that justify SACK fast retransmit.
 const SACK_FAST_RETRANSMIT_SEGMENTS: usize = 3;
-/// Data retransmit ceiling: 200 ms doubling to the 60 s cap, 20 retransmits
-/// cover a long network flap or handover without RSTing a live flow.
+/// Data retransmit ceiling: 200 ms doubling to the 10 s backoff cap, 20
+/// retransmits cover ~153 s of flap or handover without RSTing a live flow.
 const MAX_RETRIES: u8 = 20;
 /// Zero-window persist probe ceiling: 225 probes at the 4 s cap cover about
 /// 15 min, so a peer that answers every probe with `window = 0` cannot pin a
@@ -99,9 +112,6 @@ const IDLE_BUF_SHRINK_AFTER_MS: i64 = 5_000;
 const SOFT_EVICT_SYN_MIN_AGE_MS: i64 = 3_000;
 /// Minimum idle duration before a quiescent `Established` flow can be evicted as a last resort.
 const SOFT_EVICT_ESTABLISHED_IDLE_MS: i64 = 180_000;
-/// Mobile adaptive buffer threshold: flows admitted above 128 on high-RAM mobile
-/// profiles use half the per-socket buffer (64 KiB) to preserve the native RAM ceiling.
-const ADAPTIVE_BUF_HALVE_FLOW_THRESHOLD: usize = 128;
 
 /// At most 2 connection-limit warnings per 10 s window, so a SYN flood cannot
 /// flood the journal with identical lines.
@@ -135,6 +145,59 @@ fn note_conn_limit(
 /// MQTT TLS (`8883`) never receive spurious RSTs or enter reconnect backoff.
 const fn is_protected_push_port(dst_port: u16) -> bool {
     matches!(dst_port, 5222 | 5223 | 5228 | 5229 | 5230 | 8883)
+}
+
+/// Initial per-direction buffer cap for a new flow: honors the configured
+/// `socket_buffer_bytes` (including the mobile high-RAM >128-flow halving)
+/// and scales down gracefully to `MIN_TCP_BUF` if earlier saturated flows
+/// currently hold most of the global auto-window budget.
+fn initial_buf_cap_for_flow(
+    config: &TcpStackConfig,
+    live_conns: usize,
+    remaining_budget: usize,
+) -> usize {
+    let base_buf = config.socket_buffer_bytes.clamp(MIN_TCP_BUF, MAX_TCP_BUF);
+    let configured = if live_conns >= ADAPTIVE_BUF_HALVE_FLOW_THRESHOLD
+        && config.max_connections > ADAPTIVE_BUF_HALVE_FLOW_THRESHOLD
+        && config.socket_buffer_bytes <= 128 * 1024
+    {
+        (base_buf / 2).max(MIN_TCP_BUF)
+    } else {
+        base_buf
+    };
+    let budget_half = remaining_budget / 2;
+    if budget_half >= MIN_TCP_BUF {
+        configured.min(budget_half)
+    } else {
+        configured
+    }
+}
+
+/// Reserves `delta` bytes against the global auto-window budget. Returns
+/// `false` (reserving nothing) when the delta would exceed the budget.
+fn reserve_window_budget(reserved: &mut usize, budget: usize, delta: usize) -> bool {
+    if delta == 0 {
+        return true;
+    }
+    match reserved.checked_add(delta) {
+        Some(total) if total <= budget => {
+            *reserved = total;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Releases `bytes` of window reservation. Every growth is reserved through
+/// [`reserve_window_budget`] and every removal releases the exact
+/// `max_snd_buf + max_rcv_buf` sum, so `bytes <= *reserved` must hold; the
+/// saturating subtraction keeps release paths panic-free regardless.
+fn release_window_budget(reserved: &mut usize, bytes: usize) {
+    debug_assert!(
+        bytes <= *reserved,
+        "window budget release {bytes} exceeds reserved {reserved}"
+    );
+    *reserved = reserved.saturating_sub(bytes);
 }
 
 type FlowKey = (IpAddr, u16, IpAddr, u16);
@@ -252,9 +315,22 @@ struct TcpConn {
     snd_wl2: u32,
     tx_buf: VecDeque<u8>,
     max_snd_buf: usize,
+    /// Per-direction cap this flow started with; idle decay returns grown
+    /// caps toward this floor and releases the difference to the budget.
+    initial_buf_cap: usize,
+    /// Right edge (`rcv_nxt + advertised window`) of the latest window
+    /// advertisement, so idle receive-cap decay never shrinks it.
+    last_advertised_right_edge: u32,
+    /// `in_flight_relay` snapshot taken at the last poll of this flow; a
+    /// drop since then proves the relay accepted bytes (upload draining).
+    last_poll_in_flight_relay: usize,
     fin_sent: bool,
     fin_seq: u32,
     dup_acks: u8,
+    /// RFC 6675 recovery point: `snd_nxt` when the latest fast retransmit
+    /// fired. Duplicate hole retransmits stay suppressed until the
+    /// cumulative ACK passes this sequence or the RTO fires.
+    recovery_until_seq: Option<u32>,
     /// RFC 2018 SACK negotiated: the peer offered SACK-Permitted in its SYN
     /// and our SYN-ACK confirmed it, so ACK-carried SACK blocks are parsed.
     sack_enabled: bool,
@@ -328,6 +404,13 @@ impl TcpConn {
         u16::try_from(wnd).unwrap_or(u16::MAX)
     }
 
+    /// Records the window being put on the wire together with its right
+    /// edge (`rcv_nxt + window`), the invariant idle decay must preserve.
+    fn note_advertised_window(&mut self, advertised_wnd_bytes: u32) {
+        self.last_advertised_wnd = advertised_wnd_bytes;
+        self.last_advertised_right_edge = self.rcv_nxt.wrapping_add(advertised_wnd_bytes);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build_packet_slices_pooled(
         &mut self,
@@ -340,7 +423,7 @@ impl TcpConn {
         mut tx_pool: Option<&mut Vec<Vec<u8>>>,
     ) -> Option<Vec<u8>> {
         let wnd_scaled = self.advertised_window_for(rcv_wnd_bytes);
-        self.last_advertised_wnd = u32::from(wnd_scaled) << self.our_wscale;
+        self.note_advertised_window(u32::from(wnd_scaled) << self.our_wscale);
         let mut pkt = tx_pool
             .as_deref_mut()
             .and_then(Vec::pop)
@@ -437,7 +520,10 @@ impl TcpConn {
             "TX segment must resolve exactly len bytes from tx_buf"
         );
         let wnd_scaled = self.advertised_window_for(rcv_wnd_bytes);
+        // Field writes (not `note_advertised_window`): `part_a`/`part_b`
+        // still borrow `tx_buf` slices below.
         self.last_advertised_wnd = u32::from(wnd_scaled) << self.our_wscale;
+        self.last_advertised_right_edge = self.rcv_nxt.wrapping_add(self.last_advertised_wnd);
         let mut pkt = tx_pool
             .as_deref_mut()
             .and_then(Vec::pop)
@@ -489,7 +575,7 @@ impl TcpConn {
         let options: &[u8] = &options_buf[..options_len];
         // RFC 7323 §2.2: the Window field in a SYN / SYN+ACK segment MUST NOT be scaled.
         let unscaled_wnd = self.rcv_wnd_bytes().min(u32::from(u16::MAX)) as u16;
-        self.last_advertised_wnd = u32::from(unscaled_wnd);
+        self.note_advertised_window(u32::from(unscaled_wnd));
         if let Some(pkt) = build_ip_tcp_packet_slices(
             self.flow.2,
             self.flow.3,
@@ -516,7 +602,7 @@ impl TcpConn {
             (Some(srtt), Some(rttvar)) => {
                 let candidate = srtt + (4.0 * rttvar).max(1.0);
                 candidate
-                    .clamp(MIN_RTO_MS as f64, MAX_RTO_MS as f64)
+                    .clamp(MIN_RTO_MS as f64, MAX_ESTIMATED_RTO_MS as f64)
                     .round() as i64
             }
             _ => INITIAL_RTO_MS,
@@ -526,7 +612,10 @@ impl TcpConn {
     /// Folds one RTT sample into SRTT/RTTVAR per RFC 6298 (alpha 1/8,
     /// beta 1/4) and refreshes `rto_ms` from the new estimate.
     fn note_rtt_sample(&mut self, sample_ms: i64) {
-        if sample_ms < 0 {
+        // Outlier rejection: a sample past the estimator ceiling is a
+        // stall/handover artifact, not a path RTT; folding it in would
+        // pin the estimate at the ceiling for many subsequent samples.
+        if !(0..=MAX_ESTIMATED_RTO_MS).contains(&sample_ms) {
             return;
         }
         let r = sample_ms.max(1) as f64;
@@ -593,6 +682,11 @@ impl TcpConn {
             let mut left = block.left_edge;
             let mut right = block.right_edge;
             if (right.wrapping_sub(left) as i32) <= 0 {
+                continue;
+            }
+            // Pure DSACK below `snd_una` (duplicate segment already
+            // cumulatively ACKed) carries no new information.
+            if !seq_after(right, self.snd_una) {
                 continue;
             }
             if seq_after(self.snd_una, left) {
@@ -1040,6 +1134,7 @@ impl TcpConn {
                 self.retries = 0;
                 self.clear_rtt_sample();
                 self.clear_sack_scoreboard();
+                self.recovery_until_seq = None;
             }
             return;
         }
@@ -1048,6 +1143,9 @@ impl TcpConn {
         let in_flight = self.snd_nxt.wrapping_sub(self.snd_una) as i32;
 
         if advance > 0 && advance <= in_flight {
+            // Captured before `note_rtt_sample` refreshes `rto_ms` from the
+            // estimator, so a partial ACK can keep the backed-off value.
+            let rto_before_ack = self.rto_ms;
             // RFC 6298 measurement: the timed segment counts only once the
             // cumulative ACK reaches its end sequence. Retransmitted
             // segments never reach this branch with a live sample because
@@ -1065,11 +1163,26 @@ impl TcpConn {
 
             self.snd_una = ack;
             self.dup_acks = 0;
-            // A fresh ACK restores the adaptive RTO (or the initial RTO
-            // before the first sample), discarding any backoff.
-            self.rto_ms = self.computed_rto_ms();
-            self.retries = 0;
+            // Backoff reset rule: only an ACK that acknowledges every
+            // in-flight byte (`snd_una == snd_nxt`) discards exponential
+            // backoff. A partial ACK keeps the backed-off RTO (never below
+            // the fresh estimate), so a peer that ACKs one segment per RTO
+            // cannot keep the timer pinned at the floor while loss persists.
+            let computed_rto = self.computed_rto_ms();
+            if self.snd_una == self.snd_nxt {
+                self.rto_ms = computed_rto;
+                self.retries = 0;
+            } else {
+                self.rto_ms = rto_before_ack.max(computed_rto);
+            }
             self.prune_sack_scoreboard();
+            // Leaving the RFC 6675 recovery epoch: the cumulative ACK has
+            // reached the recovery point recorded at fast retransmit time.
+            if let Some(recovery_end) = self.recovery_until_seq
+                && !seq_after(recovery_end, self.snd_una)
+            {
+                self.recovery_until_seq = None;
+            }
 
             if self.snd_una == self.snd_nxt {
                 self.rto_deadline_ms = None;
@@ -1107,13 +1220,20 @@ impl TcpConn {
         let sack_trigger = self.sack_enabled
             && sack_changed
             && self.sacked_segments_beyond_hole() >= SACK_FAST_RETRANSMIT_SEGMENTS;
-        if self.dup_acks == 3 || sack_trigger {
-            if self.sack_enabled
-                && !self.sack_scoreboard_empty()
-                && self.retransmit_sack_holes(now_ms, tx_out, tx_pool) > 0
-            {
-                // Hole(s) retransmitted; already-SACKed ranges stay unsent.
-            } else if self.dup_acks == 3 && !self.tx_buf.is_empty() {
+        // RFC 6675 recovery gate: inside a recovery epoch (until the
+        // cumulative ACK passes `recovery_until_seq` or the RTO fires) a
+        // trigger must not re-emit holes already retransmitted by this
+        // epoch, however the peer toggles its SACK blocks per ACK.
+        let recovery_active = self
+            .recovery_until_seq
+            .is_some_and(|end| seq_after(end, self.snd_una));
+        if !recovery_active && (self.dup_acks >= 3 || sack_trigger) {
+            let mut emitted = 0usize;
+            if self.sack_enabled && !self.sack_scoreboard_empty() {
+                // Hole(s) only; already-SACKed ranges stay unsent.
+                emitted = self.retransmit_sack_holes(now_ms, tx_out, tx_pool);
+            }
+            if emitted == 0 && self.dup_acks >= 3 && !self.tx_buf.is_empty() {
                 let len = self.tx_buf.len().min(self.mss);
                 let rcv_wnd_bytes = self.rcv_wnd_bytes();
                 let sent = self.emit_tx_segment(
@@ -1126,9 +1246,17 @@ impl TcpConn {
                     Some(tx_pool),
                 );
                 if sent > 0 {
+                    emitted = 1;
                     self.clear_rtt_sample();
                     self.rto_deadline_ms = Some(now_ms.saturating_add(self.rto_ms));
                 }
+            }
+            if emitted > 0 {
+                // Enter recovery and restart duplicate counting, so a lost
+                // retransmit (or a second loss) needs three fresh dup ACKs
+                // plus RTO expiry of this epoch before it fires again.
+                self.recovery_until_seq = Some(self.snd_nxt);
+                self.dup_acks = 0;
             }
         }
     }
@@ -1575,12 +1703,18 @@ impl TcpConn {
                 return;
             }
             self.retries += 1;
-            // Exponential backoff toward the 60 s ceiling. The peer may have
-            // reneged on SACK (RFC 6675), so the scoreboard is dropped and
-            // the retransmit below starts again from `snd_una`; Karn's
-            // algorithm also drops any pending RTT sample.
-            self.rto_ms = self.rto_ms.saturating_mul(2).clamp(MIN_RTO_MS, MAX_RTO_MS);
+            // Exponential backoff toward the 10 s backoff ceiling (the 3 s
+            // estimator ceiling does not apply here). The peer may have
+            // reneged on SACK (RFC 6675), so the scoreboard and the
+            // recovery epoch are dropped and the retransmit below starts
+            // again from `snd_una`; Karn's algorithm also drops any
+            // pending RTT sample.
+            self.rto_ms = self
+                .rto_ms
+                .saturating_mul(2)
+                .clamp(MIN_RTO_MS, MAX_BACKOFF_RTO_MS);
             self.clear_sack_scoreboard();
+            self.recovery_until_seq = None;
             self.clear_rtt_sample();
             self.rto_deadline_ms = Some(now_ms.saturating_add(self.rto_ms));
 
@@ -1623,6 +1757,13 @@ impl TcpConn {
 /// RFC 7323 Window Scaling, zero-copy TX segmentation, and ACK coalescing.
 pub struct ProxyTcpStack {
     config: TcpStackConfig,
+    /// Global auto-window budget (`max_connections * socket_buffer_bytes * 2`);
+    /// summed per-flow `max_snd_buf + max_rcv_buf` reservations never exceed it.
+    global_buf_budget: usize,
+    /// Sum of live per-flow buffer reservations (`max_snd_buf +
+    /// max_rcv_buf` per connection). Every insert reserves, every removal
+    /// releases the exact sum, so this returns to zero when all flows close.
+    reserved_budget_bytes: usize,
     conns: HashMap<FlowKey, TcpConn>,
     /// Packets emitted while processing segments in `push_ip_tcp` (SYN|ACK,
     /// RST, dup ACKs). Drained into the caller's `tx_out` at the next
@@ -1650,8 +1791,11 @@ pub struct ProxyTcpStack {
 impl ProxyTcpStack {
     /// Creates a new custom proxy TCP stack.
     pub fn new(config: TcpStackConfig) -> Self {
+        let global_buf_budget = config.global_buf_budget();
         Self {
             config,
+            global_buf_budget,
+            reserved_budget_bytes: 0,
             conns: HashMap::new(),
             pending_tx: Vec::with_capacity(64),
             last_now_ms: 0,
@@ -1695,6 +1839,101 @@ impl ProxyTcpStack {
         }
     }
 
+    /// Per-direction growth ceiling for one flow: 4 MiB, at most a quarter
+    /// of the global budget, and never below the flow's initial cap (tiny
+    /// budgets simply disable growth instead of shrinking the start cap).
+    fn per_flow_buf_cap(global_buf_budget: usize, initial_buf_cap: usize) -> usize {
+        MAX_FLOW_BUF_CAP
+            .min(global_buf_budget / 4)
+            .max(initial_buf_cap)
+    }
+
+    /// Doubles the send cap toward the per-flow ceiling when the global
+    /// budget can reserve the full delta; reserves nothing otherwise.
+    fn try_grow_snd_buf(
+        reserved: &mut usize,
+        global_buf_budget: usize,
+        conn: &mut TcpConn,
+    ) -> bool {
+        let desired = conn
+            .max_snd_buf
+            .saturating_mul(2)
+            .min(Self::per_flow_buf_cap(
+                global_buf_budget,
+                conn.initial_buf_cap,
+            ));
+        if desired <= conn.max_snd_buf {
+            return false;
+        }
+        let delta = desired - conn.max_snd_buf;
+        if !reserve_window_budget(reserved, global_buf_budget, delta) {
+            return false;
+        }
+        conn.max_snd_buf = desired;
+        true
+    }
+
+    /// Receive-direction twin of [`Self::try_grow_snd_buf`].
+    fn try_grow_rcv_buf(
+        reserved: &mut usize,
+        global_buf_budget: usize,
+        conn: &mut TcpConn,
+    ) -> bool {
+        let desired = conn
+            .max_rcv_buf
+            .saturating_mul(2)
+            .min(Self::per_flow_buf_cap(
+                global_buf_budget,
+                conn.initial_buf_cap,
+            ));
+        if desired <= conn.max_rcv_buf {
+            return false;
+        }
+        let delta = desired - conn.max_rcv_buf;
+        if !reserve_window_budget(reserved, global_buf_budget, delta) {
+            return false;
+        }
+        conn.max_rcv_buf = desired;
+        true
+    }
+
+    /// Idle decay (5 s): halves grown caps back toward the initial cap and
+    /// releases each delta to the global budget. The send cap decays to at
+    /// most the queued-byte floor; the receive cap decays only when the
+    /// receive buffer is completely empty and the shrunk right window edge
+    /// (`rcv_nxt + new cap`) still reaches the last advertised edge, so an
+    /// already-advertised window is never shrunk from under the peer.
+    fn decay_idle_window_caps(reserved: &mut usize, conn: &mut TcpConn, now_ms: i64) {
+        if now_ms.saturating_sub(conn.last_activity_ms) < IDLE_BUF_SHRINK_AFTER_MS {
+            return;
+        }
+        if conn.max_snd_buf > conn.initial_buf_cap {
+            let mut desired = (conn.max_snd_buf / 2).max(conn.initial_buf_cap);
+            if desired < conn.tx_buf.len() {
+                desired = conn.tx_buf.len().min(conn.max_snd_buf);
+            }
+            if desired < conn.max_snd_buf {
+                let delta = conn.max_snd_buf - desired;
+                conn.max_snd_buf = desired;
+                release_window_budget(reserved, delta);
+            }
+        }
+        let rcv_empty = conn.in_order_rcv_bytes() == 0 && conn.ooo_bytes == 0;
+        if rcv_empty && conn.max_rcv_buf > conn.initial_buf_cap {
+            let desired = (conn.max_rcv_buf / 2).max(conn.initial_buf_cap);
+            let max_scaled = usize::from(u16::MAX) << conn.our_wscale;
+            let effective = desired.min(max_scaled);
+            let candidate_edge = conn.rcv_nxt.wrapping_add(effective as u32);
+            if !seq_after(conn.last_advertised_right_edge, candidate_edge)
+                && desired < conn.max_rcv_buf
+            {
+                let delta = conn.max_rcv_buf - desired;
+                conn.max_rcv_buf = desired;
+                release_window_budget(reserved, delta);
+            }
+        }
+    }
+
     /// Tiered soft eviction when the TCP table is full so closing/stale flows
     /// yield their slot before a new SYN is rejected with `tcp_limit`:
     /// 1. Oldest closing flow (`FinWait1`/`FinWait2`/`Closing`/`LastAck`/
@@ -1714,6 +1953,7 @@ impl ProxyTcpStack {
     /// Returns `(evicted, candidates examined)`.
     fn evict_one_stale_conn(
         conns: &mut HashMap<FlowKey, TcpConn>,
+        reserved_budget_bytes: &mut usize,
         now_ms: i64,
         tx_out: &mut Vec<Vec<u8>>,
     ) -> (bool, usize) {
@@ -1778,8 +2018,10 @@ impl ProxyTcpStack {
             return (false, examined);
         };
         if let Some(mut victim) = conns.remove(&victim_flow) {
+            let reservation = victim.max_snd_buf.saturating_add(victim.max_rcv_buf);
             victim.aborted.store(true, Ordering::Release);
             victim.send_rst(victim.snd_nxt, tx_out);
+            release_window_budget(reserved_budget_bytes, reservation);
             // No batch surgery: the poll pass skips a batch entry whose flow is
             // gone or already polled, so eviction stays O(1) instead of O(batch).
             // Dropping `victim` closes `to_relay`/`from_relay`, waking and
@@ -1790,12 +2032,36 @@ impl ProxyTcpStack {
         (false, examined)
     }
 
+    /// Answers a rejected SYN with `RST|ACK` (table full or budget spent).
+    fn push_syn_reject_rst(
+        ip: &crate::packet::IpPacketView<'_>,
+        seg: &crate::packet::TcpSegmentView<'_>,
+        tx_out: &mut Vec<Vec<u8>>,
+    ) {
+        if let Some(rst) = build_ip_tcp_packet_slices(
+            ip.dst_ip,
+            seg.dst_port,
+            ip.src_ip,
+            seg.src_port,
+            0,
+            seg.seq.wrapping_add(1),
+            TCP_RST | TCP_ACK,
+            0,
+            &[],
+            &[],
+            &[],
+        ) {
+            tx_out.push(rst);
+        }
+    }
+
     /// Creates a socket for a pure SYN, or answers `RST|ACK` when the connection
     /// table is full. Returns `(inserted, eviction candidates examined)`.
     #[allow(clippy::too_many_arguments)]
     fn insert_new_conn(
         config: &TcpStackConfig,
         conns: &mut HashMap<FlowKey, TcpConn>,
+        reserved_budget_bytes: &mut usize,
         flow: FlowKey,
         ip: &crate::packet::IpPacketView<'_>,
         seg: &crate::packet::TcpSegmentView<'_>,
@@ -1806,25 +2072,12 @@ impl ProxyTcpStack {
     ) -> (bool, usize) {
         let mut evict_examined = 0usize;
         if conns.len() >= config.max_connections {
-            let (evicted, examined) = Self::evict_one_stale_conn(conns, now_ms, tx_out);
+            let (evicted, examined) =
+                Self::evict_one_stale_conn(conns, reserved_budget_bytes, now_ms, tx_out);
             evict_examined = examined;
             if !evicted {
                 note_conn_limit(drops, config.max_connections, &TCP_CONN_LIMIT_LOG);
-                if let Some(rst) = build_ip_tcp_packet_slices(
-                    ip.dst_ip,
-                    seg.dst_port,
-                    ip.src_ip,
-                    seg.src_port,
-                    0,
-                    seg.seq.wrapping_add(1),
-                    TCP_RST | TCP_ACK,
-                    0,
-                    &[],
-                    &[],
-                    &[],
-                ) {
-                    tx_out.push(rst);
-                }
+                Self::push_syn_reject_rst(ip, seg, tx_out);
                 return (false, evict_examined);
             }
         }
@@ -1842,18 +2095,14 @@ impl ProxyTcpStack {
             None => (0, 0),
         };
         let iss = next_iss();
-        let base_buf = config.socket_buffer_bytes.clamp(MIN_TCP_BUF, MAX_TCP_BUF);
-        // On high-RAM mobile profiles (>128 flows, <=128 KiB base buffer), halve
-        // the per-flow buffer above 128 concurrent flows so worst-case native RSS
-        // stays tightly bounded without sacrificing local-TUN throughput (~1 Gbps).
-        let max_buf = if conns.len() >= ADAPTIVE_BUF_HALVE_FLOW_THRESHOLD
-            && config.max_connections > ADAPTIVE_BUF_HALVE_FLOW_THRESHOLD
-            && config.socket_buffer_bytes <= 128 * 1024
-        {
-            (base_buf / 2).max(MIN_TCP_BUF)
-        } else {
-            base_buf
-        };
+        let budget = config.global_buf_budget();
+        let remaining_budget = budget.saturating_sub(*reserved_budget_bytes);
+        let max_buf = initial_buf_cap_for_flow(config, conns.len(), remaining_budget);
+        let reservation = max_buf.saturating_mul(2);
+        if !reserve_window_budget(reserved_budget_bytes, budget, reservation) {
+            Self::push_syn_reject_rst(ip, seg, tx_out);
+            return (false, evict_examined);
+        }
         let mut conn = TcpConn {
             flow,
             state: TcpState::SynReceived,
@@ -1880,9 +2129,16 @@ impl ProxyTcpStack {
             snd_wl2: seg.ack,
             tx_buf: VecDeque::new(),
             max_snd_buf: max_buf,
+            initial_buf_cap: max_buf,
+            last_advertised_right_edge: seg
+                .seq
+                .wrapping_add(1)
+                .wrapping_add(max_buf.min(usize::from(u16::MAX)) as u32),
+            last_poll_in_flight_relay: 0,
             fin_sent: false,
             fin_seq: 0,
             dup_acks: 0,
+            recovery_until_seq: None,
             sack_enabled: peer_sack_permitted,
             sack_scoreboard: [None; MAX_SACK_RANGES],
             srtt_ms: None,
@@ -1949,7 +2205,9 @@ impl ProxyTcpStack {
             })
             && let Some(mut stale) = self.conns.remove(&flow)
         {
+            let reservation = stale.max_snd_buf.saturating_add(stale.max_rcv_buf);
             stale.send_rst(stale.snd_nxt, &mut self.pending_tx);
+            release_window_budget(&mut self.reserved_budget_bytes, reservation);
         }
 
         if let Some(conn) = self.conns.get_mut(&flow) {
@@ -1962,6 +2220,7 @@ impl ProxyTcpStack {
             let (inserted, evict_candidates) = Self::insert_new_conn(
                 &self.config,
                 &mut self.conns,
+                &mut self.reserved_budget_bytes,
                 flow,
                 &ip,
                 &seg,
@@ -2098,6 +2357,7 @@ impl NetStack for ProxyTcpStack {
         let mut poll_batch = std::mem::take(&mut self.poll_batch);
         for flow in poll_batch.drain(..) {
             let mut keep = false;
+            let mut reservation_to_release = 0usize;
             if let Some(conn) = self.conns.get_mut(&flow) {
                 // A flow evicted or re-inserted during this poll can leave a
                 // stale batch entry; `in_poll_batch` marks the live one.
@@ -2112,6 +2372,9 @@ impl NetStack for ProxyTcpStack {
                 if !conn.accepted
                     && matches!(conn.state, TcpState::Established | TcpState::CloseWait)
                 {
+                    // Decoupled from the 64 KiB initial buffer cap: the
+                    // profile's socket buffer selects 1-deep mobile or
+                    // 4-deep desktop (4 x 64 KiB chunks) relay pipelining.
                     let s2c_cap = if self.config.socket_buffer_bytes <= 128 * 1024 {
                         S2C_STREAM_CHANNEL_CAP
                     } else {
@@ -2145,6 +2408,13 @@ impl NetStack for ProxyTcpStack {
                         conn.send_rst(conn.snd_nxt, tx_out);
                     }
                 } else {
+                    // Auto-window evidence, snapshotted before this poll's
+                    // flush moves bytes: the relay accepted upstream bytes
+                    // since the last poll, and the receive buffer is full.
+                    let relay_draining = conn.in_flight_relay.load(Ordering::Acquire)
+                        < conn.last_poll_in_flight_relay;
+                    let rcv_saturated = conn.in_order_rcv_bytes().saturating_add(conn.ooo_bytes)
+                        >= conn.max_rcv_buf;
                     conn.flush_rcv_to_relay();
                     if !conn.ooo.is_empty()
                         && !conn.peer_fin_received
@@ -2170,7 +2440,33 @@ impl NetStack for ProxyTcpStack {
                             conn.flush_rcv_to_relay();
                         }
                     }
+                    if relay_draining && rcv_saturated {
+                        Self::try_grow_rcv_buf(
+                            &mut self.reserved_budget_bytes,
+                            self.global_buf_budget,
+                            conn,
+                        );
+                    }
                     conn.drain_from_relay(now_ms, &self.relay_pool);
+                    // Saturated download: the send buffer is full while the
+                    // relay still holds data. Grow x2 (budget permitting)
+                    // and drain again; the loop is bounded by the 4 MiB
+                    // per-flow ceiling (at most ~6 doublings from 64 KiB).
+                    for _ in 0..8 {
+                        let relay_waiting = conn.relay_pending.is_some()
+                            || conn.from_relay.as_ref().is_some_and(|rx| !rx.is_empty());
+                        if conn.tx_buf.len() < conn.max_snd_buf || !relay_waiting {
+                            break;
+                        }
+                        if !Self::try_grow_snd_buf(
+                            &mut self.reserved_budget_bytes,
+                            self.global_buf_budget,
+                            conn,
+                        ) {
+                            break;
+                        }
+                        conn.drain_from_relay(now_ms, &self.relay_pool);
+                    }
                     conn.flush_tx(now_ms, tx_out, &mut self.tx_buf_pool);
 
                     // Emit a Window Update ACK promptly when:
@@ -2226,11 +2522,18 @@ impl NetStack for ProxyTcpStack {
                     keep = conn.state != TcpState::Closed;
                     if keep {
                         conn.shrink_idle_bufs(now_ms);
+                        Self::decay_idle_window_caps(&mut self.reserved_budget_bytes, conn, now_ms);
+                        conn.last_poll_in_flight_relay =
+                            conn.in_flight_relay.load(Ordering::Acquire);
                         Self::schedule_conn_timer(&mut self.timers, flow, conn, idle_timeout_ms);
                     }
                 }
+                if !keep {
+                    reservation_to_release = conn.max_snd_buf.saturating_add(conn.max_rcv_buf);
+                }
             }
             if !keep {
+                release_window_budget(&mut self.reserved_budget_bytes, reservation_to_release);
                 self.conns.remove(&flow);
             }
         }
@@ -2284,8 +2587,14 @@ impl NetStack for ProxyTcpStack {
 
     fn reset_all(&mut self, tx_out: &mut Vec<Vec<u8>>) {
         for (_, mut conn) in self.conns.drain() {
+            let reservation = conn.max_snd_buf.saturating_add(conn.max_rcv_buf);
             conn.send_rst(conn.snd_nxt, tx_out);
+            release_window_budget(&mut self.reserved_budget_bytes, reservation);
         }
+        debug_assert_eq!(
+            self.reserved_budget_bytes, 0,
+            "reset_all must reconcile the whole window budget"
+        );
         self.pending_tx.clear();
         self.timers.clear();
         self.poll_batch.clear();
