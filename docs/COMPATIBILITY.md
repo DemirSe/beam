@@ -445,21 +445,31 @@ with cold-dial fallback.
   pre-connect `TCP_FASTOPEN_CONNECT` on the Linux/Android client allow cold
   dials to carry the REALITY ClientHello in the SYN when the host kernel
   enables TFO (`net.ipv4.tcp_fastopen = 3`); unsupported kernels fall back
-  transparently and log once at `debug`. Both server accepted sockets and
+  transparently and log once at `debug`. To preserve dual-stack Happy
+  Eyeballs fallback, `TCP_FASTOPEN_CONNECT` is only applied on single-candidate
+  dials, and a sticky process-wide circuit breaker disables TFO for 10 minutes
+  after 2 consecutive TFO dial timeouts. Both server accepted sockets and
   client upstream sockets also apply best-effort `TCP_QUICKACK` around the
   handshake to avoid delayed-ACK stalls.
 - On Linux desktop, `beam-client` probes `IFF_VNET_HDR` + `TUNSETVNETHDRSZ(10)`
-  + `TUNSETOFFLOAD(TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6)` when opening the TUN
-  device, transparently falling back to plain `IFF_TUN | IFF_NO_PI` if the
-  kernel or sandbox rejects it (Android detached-fd mode stays plain). When
-  enabled, ingress GRO superpackets are split into bounded MTU segments and
-  contiguous same-flow TCP egress segments coalesce into a single GSO
-  superpacket write.
+  + `TUNSETOFFLOAD(TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6)` (falling back to
+  `TUN_F_CSUM` only, then plain `IFF_TUN | IFF_NO_PI`) when opening the TUN
+  device (Android detached-fd mode stays plain). When enabled, ingress GRO
+  superpackets (including ECN-marked `0x80` forms) are split into bounded MTU
+  segments and contiguous same-flow TCP egress segments coalesce into a single
+  GSO superpacket write (with batch-local plain-write fallback on
+  `EINVAL`/`EMSGSIZE`/`EOPNOTSUPP`).
 - The inner `beam-tun` proxy TCP stack negotiates `SACK-Permitted` in SYN-ACK
-  when offered by the local peer, maintains a bounded 8-range SACK scoreboard
-  for selective hole retransmission, and computes RFC 6298 adaptive SRTT/RTTVAR
-  with Karn's algorithm (`MIN_RTO = 50 ms`, `INITIAL_RTO = 200 ms`,
-  `MAX_RTO = 60 s`).
+  when offered by the local peer, maintains a bounded 16-range SACK scoreboard
+  with an RFC 6675 recovery epoch (`recovery_until_seq`) for selective hole
+  retransmission, computes RFC 6298 adaptive SRTT/RTTVAR with Karn's algorithm
+  (`MIN_RTO = 200 ms`, `INITIAL_RTO = 200 ms`, `MAX_ESTIMATED_RTO = 3 s`,
+  `MAX_BACKOFF_RTO = 10 s`, discarding RTT samples `> 3 s`), and auto-scales
+  saturated per-flow buffers up to 4 MiB within the global memory budget.
+- Server splice pipes target `128 KiB` (`TARGET_SPLICE_PIPE_SIZE`), doubling
+  default concurrent zero-copy capacity under `pipe-user-pages-soft` to ~240
+  fully-spliced connections, and `RealityPool` arms a single one-shot TTL
+  reaper when non-empty (zero periodic idle timers).
 - Upstream client TCP options are applied after `connect` succeeds and before
   TLS/VLESS data, and a failed option only logs at `debug` without aborting the
   dial. `TCP_NODELAY`, keepalive defaults, and the pre-connect
