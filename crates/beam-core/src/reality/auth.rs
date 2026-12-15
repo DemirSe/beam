@@ -295,7 +295,7 @@ pub fn authenticate(
     session_id.copy_from_slice(hello.session_id);
     let mut envelope = Zeroizing::new(session_id);
     let plaintext = cipher
-        .open_in_place(nonce, aead::Aad::from(&aad), &mut envelope[..])
+        .open_in_place(nonce, aead::Aad::from(aad.as_slice()), &mut envelope[..])
         .map_err(|_| AuthError::DecryptFailed)?;
 
     if plaintext.len() != AUTH_PLAINTEXT_LEN {
@@ -381,9 +381,55 @@ fn copy_x25519_share(share: &[u8], group: u16) -> Result<[u8; 32], AuthError> {
         })
 }
 
-fn build_aad(raw_client_hello: &[u8]) -> Result<Vec<u8>, AuthError> {
+/// Largest ClientHello copied into the stack buffer by [`build_aad`].
+///
+/// Typical ClientHellos, including hybrid key-share hellos, fit here, so
+/// authentication normally allocates nothing. Larger records up to
+/// [`MAX_RECORD_LEN`] fall back to one heap allocation.
+const AAD_STACK_CAPACITY: usize = 2048;
+
+/// Associated data for envelope opening: the raw ClientHello with the
+/// session-id envelope bytes zeroed.
+// The stack path is the point of this type, so the large variant stays.
+#[allow(clippy::large_enum_variant)]
+enum AadBuffer {
+    /// ClientHello copied into a fixed stack array; `len` bytes are valid.
+    Stack {
+        /// Backing storage; only the first `len` bytes are the AAD.
+        buffer: [u8; AAD_STACK_CAPACITY],
+        /// Number of valid bytes in `buffer`.
+        len: usize,
+    },
+    /// ClientHello copied into one heap allocation (oversized records only).
+    Heap(Vec<u8>),
+}
+
+impl AadBuffer {
+    /// Returns the AAD bytes with the session-id range already zeroed.
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Stack { buffer, len } => &buffer[..*len],
+            Self::Heap(bytes) => bytes,
+        }
+    }
+}
+
+fn build_aad(raw_client_hello: &[u8]) -> Result<AadBuffer, AuthError> {
     if raw_client_hello.len() < SESSION_ID_END || raw_client_hello.len() > MAX_RECORD_LEN {
         return Err(AuthError::InvalidClientHello);
+    }
+
+    if raw_client_hello.len() <= AAD_STACK_CAPACITY {
+        let mut buffer = [0u8; AAD_STACK_CAPACITY];
+        buffer[..raw_client_hello.len()].copy_from_slice(raw_client_hello);
+        let session_id = buffer
+            .get_mut(SESSION_ID_START..SESSION_ID_END)
+            .ok_or(AuthError::InvalidClientHello)?;
+        session_id.fill(0);
+        return Ok(AadBuffer::Stack {
+            buffer,
+            len: raw_client_hello.len(),
+        });
     }
 
     let mut aad = Vec::new();
@@ -395,7 +441,7 @@ fn build_aad(raw_client_hello: &[u8]) -> Result<Vec<u8>, AuthError> {
         .get_mut(SESSION_ID_START..SESSION_ID_END)
         .ok_or(AuthError::InvalidClientHello)?;
     session_id.fill(0);
-    Ok(aad)
+    Ok(AadBuffer::Heap(aad))
 }
 
 fn copy_array<const N: usize>(source: &[u8], offset: usize) -> Result<[u8; N], AuthError> {
@@ -1172,6 +1218,63 @@ mod tests {
                 let _ = authenticate(&hello, &auth_config);
             }
         }
+    }
+
+    #[test]
+    fn build_aad_zeroes_session_id_on_stack_and_heap_paths() {
+        // Stack path: a typical ClientHello size allocates nothing.
+        let mut raw = vec![0xabu8; 512];
+        raw[SESSION_ID_START..SESSION_ID_END].fill(0xcd);
+        let aad = build_aad(&raw).expect("512-byte hello fits the stack buffer");
+        assert!(
+            matches!(aad, AadBuffer::Stack { .. }),
+            "512 bytes must use the stack path"
+        );
+        let slice = aad.as_slice();
+        assert_eq!(slice.len(), 512);
+        assert!(
+            slice[SESSION_ID_START..SESSION_ID_END]
+                .iter()
+                .all(|&byte| byte == 0)
+        );
+        assert_eq!(slice[0], 0xab);
+        assert_eq!(slice[SESSION_ID_END], 0xab);
+        assert_eq!(slice[511], 0xab);
+
+        // Boundary: exactly the stack capacity stays on the stack.
+        let mut raw = vec![0xabu8; AAD_STACK_CAPACITY];
+        raw[SESSION_ID_START..SESSION_ID_END].fill(0xcd);
+        let aad = build_aad(&raw).expect("stack-capacity hello must build");
+        assert!(matches!(aad, AadBuffer::Stack { .. }));
+        assert_eq!(aad.as_slice().len(), AAD_STACK_CAPACITY);
+
+        // Heap path: one byte over the stack capacity up to MAX_RECORD_LEN.
+        let mut raw = vec![0xcdu8; 4096];
+        raw[SESSION_ID_START..SESSION_ID_END].fill(0xef);
+        let aad = build_aad(&raw).expect("4096-byte hello fits the heap path");
+        assert!(
+            matches!(aad, AadBuffer::Heap(_)),
+            "4096 bytes must use the heap path"
+        );
+        let slice = aad.as_slice();
+        assert_eq!(slice.len(), 4096);
+        assert!(
+            slice[SESSION_ID_START..SESSION_ID_END]
+                .iter()
+                .all(|&byte| byte == 0)
+        );
+        assert_eq!(slice[SESSION_ID_END], 0xcd);
+        assert_eq!(slice[4095], 0xcd);
+
+        // Bounds: too short to hold the envelope, and over the record cap.
+        assert_eq!(
+            build_aad(&[0u8; SESSION_ID_END - 1]).err(),
+            Some(AuthError::InvalidClientHello)
+        );
+        assert_eq!(
+            build_aad(&vec![0u8; MAX_RECORD_LEN + 1]).err(),
+            Some(AuthError::InvalidClientHello)
+        );
     }
 
     fn build_client_hello(

@@ -601,11 +601,21 @@ fn pipe_room(capacity: usize, in_pipe: usize) -> Option<usize> {
     }
 }
 
+/// Outcome of one [`fill_async`] call; every variant carries the bytes the
+/// call moved into the pipe so the caller accounts them exactly once.
 enum FillOutcome {
-    Eof,
+    /// The source ended input after moving this many bytes.
+    Eof(usize),
+    /// The source blocked (or the round budget ended) after moving this many
+    /// bytes.
     Moved(usize),
-    PipeFull,
-    Interrupted,
+    /// The pipe filled after moving this many bytes.
+    PipeFull(usize),
+    /// A syscall was interrupted after moving this many bytes.
+    Interrupted(usize),
+    /// A later splice failed after moving this many bytes; the error waits in
+    /// the caller's pending slot so the moved bytes are accounted first.
+    Failed(usize),
 }
 
 fn fill_async(
@@ -628,67 +638,131 @@ fn fill_async(
         return Ok(0);
     }
 
-    let mut len = budget.min(usize::try_from(allowance).unwrap_or(usize::MAX));
-    // Cap the fill to the room the kernel actually granted. A known-full
-    // pipe returns at once: a zero-length splice would read as EOF, and
-    // skipping `try_io` keeps source readiness for the retry after a drain.
-    if let Some(room) = pipe_room(direction.pipe_capacity, direction.in_pipe) {
-        if room == 0 {
-            direction.pipe_full = true;
-            return Ok(0);
-        }
-        len = len.min(room);
+    // A known-full pipe returns at once: a zero-length splice would read as
+    // EOF, and skipping `try_io` keeps source readiness for the retry after
+    // a drain. The loop below recomputes the room after every splice.
+    if let Some(0) = pipe_room(direction.pipe_capacity, direction.in_pipe) {
+        direction.pipe_full = true;
+        return Ok(0);
     }
-    if len == 0 {
+    if budget == 0 {
         return Ok(0);
     }
 
     let pipe_write_fd = direction.pipe_write.as_raw_fd();
-    let in_pipe = direction.in_pipe;
+    let in_pipe_at_start = direction.in_pipe;
+    let pipe_capacity = direction.pipe_capacity;
+    let committed_at_start = *committed;
+    let mut pending_error: Option<io::Error> = None;
 
+    // Loop splice-from-source until the source blocks or ends, the pipe
+    // fills, or the round budget (or `max_bytes` allowance) is spent. The
+    // budget is the fairness bound: the caller still yields to the executor
+    // after it, via its byte and round counters. A partial splice therefore
+    // costs one follow-up syscall here instead of a full reactor round trip.
     match direction.source.try_io(Interest::READABLE, |source_fd| {
-        stats.splice_calls = stats.splice_calls.saturating_add(1);
-        match splice(
-            source_fd.as_raw_fd(),
-            pipe_write_fd,
-            len,
-            SpliceFlags::MOVE | SpliceFlags::NONBLOCK,
-        ) {
-            Ok(0) => Ok(FillOutcome::Eof),
-            Ok(moved) => Ok(FillOutcome::Moved(moved)),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                // `EAGAIN` can mean the source is empty or the pipe is full
-                // (e.g. unknown pipe capacity or slot fragmentation below the
-                // byte cap). If the source still has data, the pipe must be
-                // full; return `Ok(PipeFull)` so `AsyncFd` retains `READABLE`
-                // readiness and does not miss an edge once `drain` frees space.
-                if in_pipe > 0 && source_has_data(source_fd.as_raw_fd(), stats)? {
-                    Ok(FillOutcome::PipeFull)
-                } else {
-                    Err(error)
+        let mut total_moved = 0_usize;
+        let mut in_pipe_now = in_pipe_at_start;
+        loop {
+            let remaining_budget = budget.saturating_sub(total_moved);
+            if remaining_budget == 0 {
+                return Ok(FillOutcome::Moved(total_moved));
+            }
+            let allowance_left = match max_bytes {
+                Some(limit) => limit.saturating_sub(
+                    committed_at_start
+                        .saturating_add(u64::try_from(total_moved).unwrap_or(u64::MAX)),
+                ),
+                None => u64::MAX,
+            };
+            if allowance_left == 0 {
+                return Ok(FillOutcome::Moved(total_moved));
+            }
+            let mut len =
+                remaining_budget.min(usize::try_from(allowance_left).unwrap_or(usize::MAX));
+            if let Some(room) = pipe_room(pipe_capacity, in_pipe_now) {
+                if room == 0 {
+                    return Ok(FillOutcome::PipeFull(total_moved));
+                }
+                len = len.min(room);
+            }
+            if len == 0 {
+                return Ok(FillOutcome::Moved(total_moved));
+            }
+
+            stats.splice_calls = stats.splice_calls.saturating_add(1);
+            match splice(
+                source_fd.as_raw_fd(),
+                pipe_write_fd,
+                len,
+                SpliceFlags::MOVE | SpliceFlags::NONBLOCK,
+            ) {
+                Ok(0) => return Ok(FillOutcome::Eof(total_moved)),
+                Ok(moved) => {
+                    total_moved = total_moved.saturating_add(moved);
+                    in_pipe_now = in_pipe_now.saturating_add(moved);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    // `EAGAIN` can mean the source is empty or the pipe is
+                    // full (e.g. unknown pipe capacity or slot fragmentation
+                    // below the byte cap). If the source still has data, the
+                    // pipe must be full; return `Ok(PipeFull(..))` so
+                    // `AsyncFd` retains `READABLE` readiness and does not
+                    // miss an edge once `drain` frees space.
+                    if in_pipe_now > 0 {
+                        match source_has_data(source_fd.as_raw_fd(), stats) {
+                            Ok(true) => return Ok(FillOutcome::PipeFull(total_moved)),
+                            Ok(false) => {}
+                            Err(poll_error) => {
+                                if total_moved == 0 {
+                                    return Err(poll_error);
+                                }
+                                pending_error.replace(poll_error);
+                                return Ok(FillOutcome::Failed(total_moved));
+                            }
+                        }
+                    }
+                    if total_moved == 0 {
+                        return Err(error);
+                    }
+                    return Ok(FillOutcome::Moved(total_moved));
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    return Ok(FillOutcome::Interrupted(total_moved));
+                }
+                Err(error) => {
+                    if total_moved == 0 {
+                        return Err(error);
+                    }
+                    pending_error.replace(error);
+                    return Ok(FillOutcome::Failed(total_moved));
                 }
             }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                Ok(FillOutcome::Interrupted)
-            }
-            Err(error) => Err(error),
         }
     }) {
-        Ok(FillOutcome::Eof) => {
-            direction.read_done = true;
-            stats.eofs = stats.eofs.saturating_add(1);
-            Ok(0)
-        }
-        Ok(FillOutcome::Moved(moved)) => {
+        Ok(outcome) => {
+            let moved = match outcome {
+                FillOutcome::Eof(moved)
+                | FillOutcome::Moved(moved)
+                | FillOutcome::PipeFull(moved)
+                | FillOutcome::Interrupted(moved)
+                | FillOutcome::Failed(moved) => moved,
+            };
             direction.in_pipe = direction.in_pipe.saturating_add(moved);
             *committed = committed.saturating_add(u64::try_from(moved).unwrap_or(u64::MAX));
+            match outcome {
+                FillOutcome::Eof(_) => {
+                    direction.read_done = true;
+                    stats.eofs = stats.eofs.saturating_add(1);
+                }
+                FillOutcome::PipeFull(_) => direction.pipe_full = true,
+                FillOutcome::Moved(_) | FillOutcome::Interrupted(_) | FillOutcome::Failed(_) => {}
+            }
+            if let Some(error) = pending_error.take() {
+                return Err(error);
+            }
             Ok(moved)
         }
-        Ok(FillOutcome::PipeFull) => {
-            direction.pipe_full = true;
-            Ok(0)
-        }
-        Ok(FillOutcome::Interrupted) => Ok(0),
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
             direction.source_would_block = true;
             Ok(0)
@@ -730,14 +804,17 @@ fn drain_async(
 
     while direction.in_pipe > 0 && remaining > 0 {
         let len = direction.in_pipe.min(remaining);
+        // `SPLICE_F_MORE` lets the kernel coalesce this slice with the data
+        // that follows in the pipe. Never set it when this slice empties the
+        // pipe: the kernel could then wait for a follow-up that is not
+        // coming and delay trickle traffic.
+        let mut flags = SpliceFlags::MOVE | SpliceFlags::NONBLOCK;
+        if direction.in_pipe > len {
+            flags |= SpliceFlags::MORE;
+        }
         match direction.sink.try_io(Interest::WRITABLE, |sink_fd| {
             stats.splice_calls = stats.splice_calls.saturating_add(1);
-            match splice(
-                pipe_read_fd,
-                sink_fd.as_raw_fd(),
-                len,
-                SpliceFlags::MOVE | SpliceFlags::NONBLOCK,
-            ) {
+            match splice(pipe_read_fd, sink_fd.as_raw_fd(), len, flags) {
                 Ok(0) => Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "relay pipe reported EOF with buffered data",
@@ -792,7 +869,7 @@ mod tests {
     use super::{
         DEFAULT_PIPE_SIZE, Direction, MAX_PIPE_SIZE, MIN_PIPE_SIZE, RelayActivity, RelayConfig,
         RelayStats, WORK_PER_ROUND, copy_one_way_async, copy_one_way_async_with_metrics,
-        fill_async, pipe_room, pipe_size_for_budget,
+        drain_async, fill_async, pipe_room, pipe_size_for_budget,
     };
     use crate::metrics::Metrics;
     use std::io::{self, Read, Write};
@@ -1782,6 +1859,70 @@ mod tests {
         .unwrap();
         assert_eq!(moved, 8192);
         assert_eq!(direction.in_pipe, 8192);
+    }
+
+    #[tokio::test]
+    async fn fill_async_loops_until_eof_in_one_call() {
+        // One fill call must move the queued bytes and then observe EOF in
+        // the same call, not return partial progress for the caller to
+        // re-poll. That is the loop-until-blocked-or-done contract.
+        let (mut client, relay_a, relay_b, _target) = relay_pair();
+        client.write_all(&[0x5a; 4096]).unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        let mut direction = test_direction(relay_a, relay_b, 0);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+
+        let mut committed = 0_u64;
+        let mut stats = RelayStats::default();
+        let moved = fill_async(
+            &mut direction,
+            WORK_PER_ROUND,
+            None,
+            &mut committed,
+            &mut stats,
+        )
+        .unwrap();
+        assert_eq!(moved, 4096);
+        assert_eq!(direction.in_pipe, 4096);
+        assert_eq!(committed, 4096);
+        assert!(direction.read_done);
+        assert_eq!(stats.eofs, 1);
+    }
+
+    #[tokio::test]
+    async fn drain_async_splits_at_budget_without_losing_bytes() {
+        // A budget smaller than the pipe contents takes the `SPLICE_F_MORE`
+        // path (more bytes remain after the slice). The observable contract
+        // is exact delivery with no loss or reorder across the split.
+        let (mut client, relay_a, relay_b, mut target) = relay_pair();
+        client.write_all(&[0x33; 8192]).unwrap();
+        let mut direction = test_direction(relay_a, relay_b, 0);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+
+        let mut committed = 0_u64;
+        let mut stats = RelayStats::default();
+        let moved = fill_async(&mut direction, 8192, None, &mut committed, &mut stats).unwrap();
+        assert_eq!(moved, 8192);
+        assert_eq!(direction.in_pipe, 8192);
+
+        // First slice: budget binds, so bytes remain in the pipe (MORE set).
+        let moved = drain_async(&mut direction, 4096, &mut stats).unwrap();
+        assert_eq!(moved, 4096);
+        assert_eq!(direction.in_pipe, 4096);
+        assert_eq!(direction.bytes, 4096);
+        let mut first = [0u8; 4096];
+        target.read_exact(&mut first).unwrap();
+        assert!(first.iter().all(|&byte| byte == 0x33));
+
+        // Final slice empties the pipe (MORE clear): trickle traffic must
+        // not wait for a follow-up splice.
+        let moved = drain_async(&mut direction, 4096, &mut stats).unwrap();
+        assert_eq!(moved, 4096);
+        assert_eq!(direction.in_pipe, 0);
+        assert_eq!(direction.bytes, 8192);
+        let mut second = [0u8; 4096];
+        target.read_exact(&mut second).unwrap();
+        assert!(second.iter().all(|&byte| byte == 0x33));
     }
 
     #[tokio::test]

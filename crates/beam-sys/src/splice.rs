@@ -14,6 +14,12 @@ impl SpliceFlags {
     pub const MOVE: Self = Self(libc::SPLICE_F_MOVE);
     /// Do not block; report `WouldBlock` instead.
     pub const NONBLOCK: Self = Self(libc::SPLICE_F_NONBLOCK);
+    /// Tell the kernel more data follows, so it can coalesce sends.
+    ///
+    /// Only meaningful when the output is a socket. Setting it on the final
+    /// slice that empties the pipe would let the kernel wait for a follow-up
+    /// that is not coming, so callers must leave it off there.
+    pub const MORE: Self = Self(libc::SPLICE_F_MORE);
 
     /// Returns the raw flag bits.
     #[must_use]
@@ -259,6 +265,36 @@ mod tests {
                 "pipe end must be FD_CLOEXEC"
             );
         }
+    }
+
+    #[test]
+    fn splice_f_more_flag_moves_bytes_and_combines() {
+        assert_eq!(SpliceFlags::MORE.bits(), libc::SPLICE_F_MORE);
+        let flags = SpliceFlags::MOVE | SpliceFlags::NONBLOCK | SpliceFlags::MORE;
+        assert!(flags.contains(SpliceFlags::MORE));
+        assert!(flags.contains(SpliceFlags::MOVE));
+        assert!(flags.contains(SpliceFlags::NONBLOCK));
+        assert!(!SpliceFlags::MOVE.contains(SpliceFlags::MORE));
+
+        let (source, mut sink) = socket_pair();
+        let (pipe_read, pipe_write) = pipe().unwrap();
+        let payload = b"more follows";
+        sink.write_all(payload).unwrap();
+        sink.flush().unwrap();
+
+        let moved = splice(
+            source.as_raw_fd(),
+            pipe_write.as_raw_fd(),
+            payload.len(),
+            flags,
+        )
+        .unwrap();
+        assert_eq!(moved, payload.len());
+        drop(pipe_write);
+        let mut pipe_read = File::from(pipe_read);
+        let mut received = Vec::new();
+        pipe_read.read_to_end(&mut received).unwrap();
+        assert_eq!(received, payload);
     }
 
     #[test]

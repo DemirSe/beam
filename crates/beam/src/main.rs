@@ -14,7 +14,7 @@ use anyhow::Context;
 use beam_core::address::{Address, NetLocation};
 use beam_core::admission::IpLimiter;
 use beam_core::config::{Config, LogLevel, format_path};
-use beam_core::tls::server::COVER_MAX_CONCURRENCY;
+use beam_core::tls::server::{COVER_MAX_CONCURRENCY, apply_server_socket_tuning};
 use beam_core::tls::{
     MAX_RECORD_LEN, TLS_RECORD_HEADER_LEN, TlsServerConfig, handle_connection_admitted,
 };
@@ -1036,6 +1036,10 @@ fn configure_accepted_socket(stream: &tokio::net::TcpStream, peer: SocketAddr) {
     {
         warn_socket_option_once(&TCP_USER_TIMEOUT_WARNED, &error, "TCP_USER_TIMEOUT", peer);
     }
+    // Bufferbloat and congestion tuning, best-effort: `TCP_NOTSENT_LOWAT`
+    // at 128 KiB plus the shared once-per-process BBR probe. A rejected
+    // option logs once and degrades tuning; the connection continues.
+    apply_server_socket_tuning(stream.as_raw_fd());
 }
 
 fn warn_socket_option_once(

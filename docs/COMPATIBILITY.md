@@ -426,6 +426,16 @@ stale.
 - Set `TCP_MAXSEG=1400` before connecting every target and cover socket. This
   creates an effective advertised MSS around 1388 and avoids 1460-byte PMTU
   black holes on some paths. Host TCP traffic is not clamped.
+- Server accepted sockets and outbound target sockets also receive
+  best-effort `TCP_CONGESTION=bbr` and `TCP_NOTSENT_LOWAT=131072` (128 KiB).
+  A once-per-process probe selects BBR and confirms the readback. The
+  probe logs its outcome once at `info` level. Later sockets apply BBR
+  only after a confirmed probe. A failed probe leaves the existing
+  algorithm in place. A `TCP_NOTSENT_LOWAT` failure logs only once per
+  process at `warn` level and then at `debug` level. A later BBR
+  application failure uses the same once-per-process warn rule. The
+  kernel default applies after a failure. Tuning failure never fails a
+  connection.
 - Upstream client TCP options are applied after `connect` succeeds and before
   TLS/VLESS data, and a failed option only logs at `debug` without aborting the
   dial. `TCP_NODELAY`, keepalive defaults, and the pre-connect
@@ -484,6 +494,16 @@ stale.
   raises the periodic `warn`. `splice_fd_error` means a descriptor could not be
   duplicated, which is not resource pressure, so it appears in the info counter
   line only. Both feed the `splice_fallback` total on that line.
+  `splice_permit_exhausted` counts only the first missed promotion. A
+  direction that misses a permit retries acquisition on the async copy.
+  The copy retries after every 1 MiB copied. The copy also retries after
+  a write when 500 ms passed since the last try and bytes moved since
+  that try. A freed permit then promotes the direction to splice in the
+  same flow. `fill_async` loops splice from the source until the source
+  blocks or ends. The loop stops at a full pipe or at the 1 MiB round
+  budget. `drain_async` sets `SPLICE_F_MORE` only when bytes remain after
+  the current slice. The slice that empties the pipe never sets the flag.
+  Trickle traffic therefore never waits for a follow-up slice.
 - Keep `net.ipv4.tcp_mtu_probing=0` unless a measured PMTU failure justifies a
   change. Client TUN profiles use MTU 1500; lowering that MTU loses some
   HTTP/3 paths and stalls large H3 bodies in gVisor.

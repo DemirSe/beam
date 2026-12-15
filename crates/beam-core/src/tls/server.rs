@@ -20,7 +20,7 @@ use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(any(test, feature = "fuzz"))]
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -732,6 +732,21 @@ const RELAY_BUFFER_START: usize = 4_096;
 /// descriptors. Bulk streams promote once they cross this threshold, and
 /// one-way downloads only promote the download direction.
 const SPLICE_PROMOTION_BYTES: u64 = 64 * 1024;
+/// Bytes between splice-permit retries on the async copy after a missed
+/// promotion.
+///
+/// A long-lived bulk flow that found no permit at promotion keeps copying
+/// through the async path, but retries acquisition at this stride so it
+/// promotes to `splice(2)` as soon as a permit frees instead of staying on
+/// the copy path for the life of the flow.
+const SPLICE_PROMOTION_RETRY_BYTES: u64 = 1024 * 1024;
+/// Shortest interval between splice-permit retries on the async copy.
+///
+/// A slow flow that never reaches [`SPLICE_PROMOTION_RETRY_BYTES`] between
+/// retries still promotes promptly: after a write, the copy retries when
+/// this interval passed since the last try and bytes moved since. The
+/// byte stride above remains the primary trigger for bulk flows.
+const SPLICE_PROMOTION_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Result of one accepted connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2305,6 +2320,116 @@ static TCP_NODELAY_WARNED: AtomicBool = AtomicBool::new(false);
 static TCP_KEEPCNT_WARNED: AtomicBool = AtomicBool::new(false);
 static TCP_KEEPALIVE_WARNED: AtomicBool = AtomicBool::new(false);
 static TCP_USER_TIMEOUT_WARNED: AtomicBool = AtomicBool::new(false);
+static TCP_NOTSENT_LOWAT_WARNED: AtomicBool = AtomicBool::new(false);
+static SERVER_BBR_APPLY_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// `TCP_NOTSENT_LOWAT` target for server sockets, in bytes (128 KiB).
+///
+/// Bounds bytes written but not yet sent on accepted and outbound target
+/// sockets, which limits how much unsent data a slow peer can make the
+/// kernel buffer (bufferbloat) before the relay blocks on write instead.
+const SERVER_NOTSENT_LOWAT_BYTES: u32 = 131_072;
+
+/// Once-per-process server BBR probe result: `true` when the kernel
+/// confirmed BBR is selectable and later sockets should apply it.
+static SERVER_BBR_PROBE: OnceLock<bool> = OnceLock::new();
+
+/// Applies best-effort server TCP tuning to one established socket.
+///
+/// Sets `TCP_NOTSENT_LOWAT` to [`SERVER_NOTSENT_LOWAT_BYTES`] and applies
+/// the once-per-process BBR probe verdict. Every failure is logged at most
+/// once per process and never fails the caller: tuning degrades, the
+/// connection continues on the kernel defaults. This module is
+/// Linux/Android-only, so no platform fallback is needed here.
+///
+/// The accepted-socket caller lives in the `beam` binary
+/// (`configure_accepted_socket`); `connect_target_socket` calls this for
+/// outbound target sockets. Both share the one probe cache in this module.
+pub fn apply_server_socket_tuning(fd: RawFd) {
+    if let Err(error) = beam_sys::set_tcp_notsent_lowat(fd, SERVER_NOTSENT_LOWAT_BYTES) {
+        warn_destination_option_once(&TCP_NOTSENT_LOWAT_WARNED, &error, "TCP_NOTSENT_LOWAT");
+    }
+    apply_server_bbr(fd);
+}
+
+/// Applies the cached BBR verdict to `fd`, probing once per process.
+///
+/// The first socket probes (already-BBR, select-and-confirm, or a rejected
+/// selection) and logs the outcome once at `info`, matching the upstream
+/// client probe. Later sockets select `bbr` only when the probe confirmed
+/// it; a failure there logs at most once per process.
+fn apply_server_bbr(fd: RawFd) {
+    let mut probed_here = false;
+    let confirmed = SERVER_BBR_PROBE.get_or_init(|| {
+        probed_here = true;
+        probe_server_bbr(fd)
+    });
+    if !probed_here
+        && *confirmed
+        && let Err(error) = beam_sys::set_tcp_congestion(fd, "bbr")
+    {
+        if SERVER_BBR_APPLY_WARNED.swap(true, Ordering::Relaxed) {
+            tracing::debug!(%error, "could not apply cached server BBR congestion control");
+        } else {
+            tracing::warn!(
+                %error,
+                "could not apply cached server BBR congestion control; relay tuning is degraded"
+            );
+        }
+    }
+}
+
+/// Runs the once-per-process BBR selection probe on `fd`.
+///
+/// Returns `true` only when BBR is confirmed: the socket already uses it,
+/// or selecting it reads back as `bbr`. A kernel without BBR
+/// (`ENOENT`/`EPERM`) leaves the existing algorithm in place.
+fn probe_server_bbr(fd: RawFd) -> bool {
+    if matches!(beam_sys::get_tcp_congestion(fd), Ok(current) if current == "bbr") {
+        tracing::info!(
+            outcome = "already_bbr",
+            readback = "bbr",
+            "server TCP congestion control probe finished"
+        );
+        return true;
+    }
+    match beam_sys::set_tcp_congestion(fd, "bbr") {
+        Err(error) => {
+            tracing::info!(
+                outcome = "unavailable",
+                errno = ?error.raw_os_error(),
+                "server TCP congestion control probe finished"
+            );
+            false
+        }
+        Ok(()) => match beam_sys::get_tcp_congestion(fd) {
+            Ok(current) if current == "bbr" => {
+                tracing::info!(
+                    outcome = "enabled",
+                    readback = "bbr",
+                    "server TCP congestion control probe finished"
+                );
+                true
+            }
+            Ok(current) => {
+                tracing::info!(
+                    outcome = "readback_mismatch",
+                    readback = %current,
+                    "server TCP congestion control probe finished"
+                );
+                false
+            }
+            Err(error) => {
+                tracing::info!(
+                    outcome = "unavailable",
+                    errno = ?error.raw_os_error(),
+                    "server TCP congestion control probe finished"
+                );
+                false
+            }
+        },
+    }
+}
 
 fn warn_destination_option_once(warned: &AtomicBool, error: &io::Error, option: &'static str) {
     if warned.swap(true, Ordering::Relaxed) {
@@ -2350,6 +2475,10 @@ async fn connect_target_socket(address: SocketAddr) -> io::Result<TcpStream> {
     {
         warn_destination_option_once(&TCP_USER_TIMEOUT_WARNED, &error, "TCP_USER_TIMEOUT");
     }
+    // Bufferbloat and congestion tuning, best-effort like every option
+    // above: `TCP_NOTSENT_LOWAT=128 KiB` plus the once-per-process BBR
+    // probe. A rejected option only degrades tuning; the dial succeeds.
+    apply_server_socket_tuning(stream.as_raw_fd());
     Ok(stream)
 }
 
@@ -2528,7 +2657,7 @@ async fn relay_vision(
     let up_metrics = Arc::clone(&metrics);
     let up = async move {
         let mut stop_guard = RelayStopGuard::new(&up_activity);
-        let result = async {
+        let result: Result<(), TlsServerError> = async {
             let (copied_up, raw_read) = copy_direction_until_handoff(
                 &mut vision_read,
                 &mut target_write,
@@ -2561,72 +2690,20 @@ async fn relay_vision(
                 return Ok(());
             }
 
-            let Some(splice_permit) = up_splice_permits.try_acquire_owned().ok() else {
-                up_metrics.record_splice_permit_exhausted();
-                tracing::debug!(
-                    copied_up,
-                    "Vision splice task limit reached; using async upload copy"
-                );
-                copy_direction(
-                    &mut vision_read,
-                    &mut target_write,
-                    idle_timeout,
-                    Some(&up_activity),
-                    Some(&up_metrics),
-                )
-                .await?;
-                return Ok(());
-            };
-
-            let (client_dup, target_dup) = match clone_splice_fds(client_fd, target_fd) {
-                Ok(descriptors) => descriptors,
-                Err(error) => {
-                    drop(splice_permit);
-                    up_metrics.record_splice_fd_error();
-                    tracing::debug!(
-                        %error,
-                        copied_up,
-                        "could not duplicate raw Vision sockets; using async upload copy"
-                    );
-                    copy_direction(
-                        &mut vision_read,
-                        &mut target_write,
-                        idle_timeout,
-                        Some(&up_activity),
-                        Some(&up_metrics),
-                    )
-                    .await?;
-                    return Ok(());
-                }
-            };
-
-            tracing::debug!(
+            finish_raw_vision_direction(
+                &mut vision_read,
+                &mut target_write,
+                idle_timeout,
+                &up_activity,
+                &up_metrics,
+                &up_splice_permits,
+                client_fd,
+                target_fd,
+                pipe_size,
                 copied_up,
-                "Vision read switched to raw; starting one-way upload splice"
-            );
-            let config = splice_config(idle_timeout, pipe_size);
-            let _splice_permit = splice_permit;
-            let result = Box::pin(copy_one_way_async_with_metrics(
-                client_dup,
-                target_dup,
-                &config,
-                Some(&up_activity),
-                Some(&up_metrics),
-            ))
-            .await;
-            match result {
-                Ok(stats) => tracing::debug!(
-                    copied_up,
-                    bytes = stats.bytes_a_to_b,
-                    splice_calls = stats.splice_calls,
-                    polls = stats.polls,
-                    "one-way Vision upload splice finished"
-                ),
-                Err(error) if is_peer_closed(&error) => {
-                    tracing::debug!(%error, copied_up, "one-way Vision upload splice peer closed");
-                }
-                Err(error) => return Err(TlsServerError::Io(error)),
-            }
+                "upload",
+            )
+            .await?;
             Ok(())
         }
         .await;
@@ -2639,112 +2716,192 @@ async fn relay_vision(
     let down_metrics = Arc::clone(&metrics);
     let down = async move {
         let mut stop_guard = RelayStopGuard::new(&down_activity);
-        let result = async {
-        let (copied_down, raw_write) = copy_direction_until_handoff(
-            &mut target_read,
-            &mut vision_write,
-            idle_timeout,
-            &mut write_direct,
-            Some(&down_activity),
-            Some(&down_metrics),
-        )
-        .await?;
-        if !raw_write {
-            tracing::debug!(copied_down, "Vision relay finished without a raw write");
-            return Ok(());
-        }
-
-        let (pre_splice_down, promote_down) = copy_direction_bounded(
-            &mut target_read,
-            &mut vision_write,
-            idle_timeout,
-            Some(&down_activity),
-            Some(SPLICE_PROMOTION_BYTES),
-            Some(&down_metrics),
-        )
-        .await?;
-        let copied_down = copied_down.saturating_add(pre_splice_down);
-        if !promote_down {
-            tracing::debug!(
-                copied_down,
-                "Vision download finished below splice promotion threshold"
-            );
-            return Ok(());
-        }
-
-        let Some(splice_permit) = down_splice_permits.try_acquire_owned().ok() else {
-            down_metrics.record_splice_permit_exhausted();
-            tracing::debug!(
-                copied_down,
-                "Vision splice task limit reached; using async download copy"
-            );
-            copy_direction(
+        let result: Result<(), TlsServerError> = async {
+            let (copied_down, raw_write) = copy_direction_until_handoff(
                 &mut target_read,
                 &mut vision_write,
                 idle_timeout,
+                &mut write_direct,
                 Some(&down_activity),
                 Some(&down_metrics),
             )
             .await?;
-            return Ok(());
-        };
-
-        let (target_dup, client_dup) = match clone_splice_fds(target_fd, client_fd) {
-            Ok(descriptors) => descriptors,
-            Err(error) => {
-                drop(splice_permit);
-                down_metrics.record_splice_fd_error();
-                tracing::debug!(
-                    %error,
-                    copied_down,
-                    "could not duplicate raw Vision sockets; using async download copy"
-                );
-                copy_direction(
-                    &mut target_read,
-                    &mut vision_write,
-                    idle_timeout,
-                    Some(&down_activity),
-                    Some(&down_metrics),
-                )
-                .await?;
+            if !raw_write {
+                tracing::debug!(copied_down, "Vision relay finished without a raw write");
                 return Ok(());
             }
-        };
 
-        tracing::debug!(
-            copied_down,
-            "Vision write switched to raw; starting one-way download splice"
-        );
-        let config = splice_config(idle_timeout, pipe_size);
-        let _splice_permit = splice_permit;
-        let result = Box::pin(copy_one_way_async_with_metrics(
-            target_dup,
-            client_dup,
-            &config,
-            Some(&down_activity),
-            Some(&down_metrics),
-        ))
-        .await;
-        match result {
-            Ok(stats) => tracing::debug!(
-                copied_down,
-                bytes = stats.bytes_a_to_b,
-                splice_calls = stats.splice_calls,
-                polls = stats.polls,
-                "one-way Vision download splice finished"
-            ),
-            Err(error) if is_peer_closed(&error) => {
-                tracing::debug!(%error, copied_down, "one-way Vision download splice peer closed");
+            let (pre_splice_down, promote_down) = copy_direction_bounded(
+                &mut target_read,
+                &mut vision_write,
+                idle_timeout,
+                Some(&down_activity),
+                Some(SPLICE_PROMOTION_BYTES),
+                Some(&down_metrics),
+            )
+            .await?;
+            let copied_down = copied_down.saturating_add(pre_splice_down);
+            if !promote_down {
+                tracing::debug!(
+                    copied_down,
+                    "Vision download finished below splice promotion threshold"
+                );
+                return Ok(());
             }
-            Err(error) => return Err(TlsServerError::Io(error)),
+
+            finish_raw_vision_direction(
+                &mut target_read,
+                &mut vision_write,
+                idle_timeout,
+                &down_activity,
+                &down_metrics,
+                &down_splice_permits,
+                target_fd,
+                client_fd,
+                pipe_size,
+                copied_down,
+                "download",
+            )
+            .await?;
+            Ok(())
         }
-        Ok(())
-        }.await;
+        .await;
         stop_guard.disarm();
         result
     };
 
     tokio::try_join!(up, down)?;
+    Ok(())
+}
+
+/// Finishes one raw Vision direction: splice when a permit is held, the
+/// async copy otherwise.
+///
+/// The first permit attempt happens here, at the promotion threshold. On a
+/// miss the exhausted counter records that first miss once, and the async
+/// copy retries acquisition at bounded checkpoints inside
+/// [`copy_direction_inner`] ([`SPLICE_PROMOTION_RETRY_BYTES`] copied, or
+/// [`SPLICE_PROMOTION_RETRY_INTERVAL`] between writes with progress). A
+/// retry that wins a permit hands the live sockets to `splice` mid-flow, so
+/// a long-lived bulk direction promotes as soon as capacity frees instead
+/// of staying on the copy path for its whole lifetime. The async copy
+/// never shuts the writer down on a handover, so the splice takes over
+/// exactly where the copy stopped.
+#[allow(clippy::too_many_arguments)]
+async fn finish_raw_vision_direction<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    idle_timeout: Duration,
+    activity: &RelayActivity,
+    metrics: &Metrics,
+    splice_permits: &Arc<Semaphore>,
+    source_fd: RawFd,
+    sink_fd: RawFd,
+    pipe_size: usize,
+    copied: u64,
+    direction: &'static str,
+) -> Result<(), TlsServerError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let splice_permit = match Arc::clone(splice_permits).try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            metrics.record_splice_permit_exhausted();
+            tracing::debug!(
+                copied,
+                direction,
+                "Vision splice task limit reached; retrying promotion on the async copy"
+            );
+            let mut slot: Option<OwnedSemaphorePermit> = None;
+            let (async_copied, promote) = copy_direction_inner(
+                reader,
+                writer,
+                idle_timeout,
+                Some(activity),
+                RelaySwitch {
+                    metrics: Some(metrics),
+                    splice_permits: Some(Arc::clone(splice_permits)),
+                    permit_slot: Some(&mut slot),
+                    promotion_retry_bytes: Some(SPLICE_PROMOTION_RETRY_BYTES),
+                    promotion_retry_interval: Some(SPLICE_PROMOTION_RETRY_INTERVAL),
+                    ..RelaySwitch::default()
+                },
+            )
+            .await?;
+            let copied = copied.saturating_add(async_copied);
+            if !promote {
+                tracing::debug!(
+                    copied,
+                    direction,
+                    "Vision direction finished on the async copy without a splice permit"
+                );
+                return Ok(());
+            }
+            match slot {
+                Some(permit) => permit,
+                None => {
+                    // A retry handover always carries its permit; without
+                    // one the only safe finish is the plain async copy.
+                    tracing::debug!(
+                        copied,
+                        direction,
+                        "Vision promotion retry handed over without a permit; using async copy"
+                    );
+                    copy_direction(reader, writer, idle_timeout, Some(activity), Some(metrics))
+                        .await?;
+                    return Ok(());
+                }
+            }
+        }
+    };
+
+    let (source_dup, sink_dup) = match clone_splice_fds(source_fd, sink_fd) {
+        Ok(descriptors) => descriptors,
+        Err(error) => {
+            drop(splice_permit);
+            metrics.record_splice_fd_error();
+            tracing::debug!(
+                %error,
+                copied,
+                direction,
+                "could not duplicate raw Vision sockets; using async copy"
+            );
+            copy_direction(reader, writer, idle_timeout, Some(activity), Some(metrics)).await?;
+            return Ok(());
+        }
+    };
+
+    tracing::debug!(
+        copied,
+        direction,
+        "Vision direction switched to raw; starting one-way splice"
+    );
+    let config = splice_config(idle_timeout, pipe_size);
+    let _splice_permit = splice_permit;
+    let result = Box::pin(copy_one_way_async_with_metrics(
+        source_dup,
+        sink_dup,
+        &config,
+        Some(activity),
+        Some(metrics),
+    ))
+    .await;
+    match result {
+        Ok(stats) => tracing::debug!(
+            copied,
+            direction,
+            bytes = stats.bytes_a_to_b,
+            splice_calls = stats.splice_calls,
+            polls = stats.polls,
+            "one-way Vision splice finished"
+        ),
+        Err(error) if is_peer_closed(&error) => {
+            tracing::debug!(%error, copied, direction, "one-way Vision splice peer closed");
+        }
+        Err(error) => return Err(TlsServerError::Io(error)),
+    }
     Ok(())
 }
 
@@ -2773,6 +2930,7 @@ where
             handoff: Some(handoff),
             promotion_bytes: None,
             metrics,
+            ..RelaySwitch::default()
         },
     )
     .await
@@ -2899,6 +3057,22 @@ struct RelaySwitch<'a> {
     handoff: Option<&'a mut watch::Receiver<bool>>,
     /// Hand over after this many forwarded bytes; `None` never promotes.
     promotion_bytes: Option<u64>,
+    /// Splice permits for the periodic promotion retry on the async copy.
+    ///
+    /// Set only after the caller already missed a permit at the first
+    /// promotion attempt. [`copy_direction_inner`] then retries acquisition
+    /// at each checkpoint below and hands over with the acquired permit in
+    /// `permit_slot`; the caller takes the live sockets over for `splice`.
+    splice_permits: Option<Arc<Semaphore>>,
+    /// Receives the permit acquired at a promotion-retry checkpoint.
+    /// `Some` only together with `splice_permits`.
+    permit_slot: Option<&'a mut Option<OwnedSemaphorePermit>>,
+    /// Bytes between permit-retry checkpoints; `None` disables the byte
+    /// trigger (the interval trigger can still fire).
+    promotion_retry_bytes: Option<u64>,
+    /// Minimum interval between permit-retry checkpoints, measured between
+    /// writes that moved bytes since the last try.
+    promotion_retry_interval: Option<Duration>,
     /// Sink for the relay-shutdown timeout counter; `None` where no metrics
     /// handle is threaded through (unit-test entry points).
     metrics: Option<&'a Metrics>,
@@ -2992,6 +3166,15 @@ where
 {
     let mut buffer = vec![0u8; RELAY_BUFFER_START];
     let mut relayed = 0_u64;
+    // Promotion-retry checkpoint state, used only when `switch` carries
+    // splice permits. The first checkpoint fires after the configured byte
+    // stride (or interval); each failed try pushes the next byte checkpoint
+    // one stride past the bytes relayed at the try.
+    let mut next_retry_bytes = switch
+        .promotion_retry_bytes
+        .map_or(u64::MAX, |stride| stride.max(1));
+    let mut last_retry_at = Instant::now();
+    let mut relayed_at_last_retry = 0_u64;
     // One timer-wheel entry per direction. Reads and writes share it: progress
     // only moves `last_local_activity`, and the wheel is reset solely when the
     // deadline fires while either this direction or its sibling is still active.
@@ -3085,6 +3268,34 @@ where
         }
         if switch.promotion_bytes.is_some_and(|limit| relayed >= limit) {
             return Ok((relayed, true));
+        }
+        // Bounded periodic promotion retry (missed-permit fallback only):
+        // try to take a splice permit at each checkpoint and hand over with
+        // it in the slot. The caller already counted the first miss, so a
+        // failed retry here stays silent and the async copy continues.
+        if switch.splice_permits.is_some() && switch.permit_slot.is_some() {
+            let now = Instant::now();
+            let bytes_due = relayed >= next_retry_bytes;
+            let time_due = switch.promotion_retry_interval.is_some_and(|interval| {
+                relayed > relayed_at_last_retry
+                    && now.saturating_duration_since(last_retry_at) >= interval
+            });
+            if bytes_due || time_due {
+                relayed_at_last_retry = relayed;
+                last_retry_at = now;
+                next_retry_bytes = relayed.saturating_add(
+                    switch
+                        .promotion_retry_bytes
+                        .map_or(u64::MAX, |stride| stride.max(1)),
+                );
+                if let Some(permits) = &switch.splice_permits
+                    && let Ok(permit) = permits.clone().try_acquire_owned()
+                    && let Some(slot) = switch.permit_slot.as_deref_mut()
+                {
+                    *slot = Some(permit);
+                    return Ok((relayed, true));
+                }
+            }
         }
     }
 
@@ -3557,5 +3768,195 @@ mod relay_shutdown_tests {
             "a non-timeout shutdown error must stay Io, got {result:?}"
         );
         assert_eq!(metrics.snapshot().relay_shutdown_timeout, 0);
+    }
+
+    /// Reader that supplies bytes only while the written count stays below
+    /// `allowed`, then stays pending (never EOF) with an immediate wake.
+    ///
+    /// The gate keeps the copy task from consuming the whole supply before
+    /// the test task can release the held permit: an always-ready reader
+    /// would starve the current-thread executor and every permit checkpoint
+    /// would miss before the release. The test raises `allowed` after
+    /// dropping the held permit.
+    struct GatedSupplyReader {
+        remaining: usize,
+        written: Arc<std::sync::atomic::AtomicU64>,
+        allowed: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl AsyncRead for GatedSupplyReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.remaining == 0 {
+                return Poll::Pending;
+            }
+            if self.written.load(std::sync::atomic::Ordering::SeqCst)
+                >= self.allowed.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            let n = self.remaining.min(buf.remaining());
+            let chunk = vec![0xabu8; n];
+            buf.put_slice(&chunk);
+            self.remaining -= n;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Writer that accepts everything and counts the accepted bytes.
+    struct CountingWriter {
+        written: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl AsyncWrite for CountingWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.written
+                .fetch_add(buf.len() as u64, std::sync::atomic::Ordering::SeqCst);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn splice_permit_retry_promotes_after_a_permit_frees() {
+        // The flow starts with no permit available, so the first retry
+        // checkpoint must miss. Once the held permit is released, a later
+        // checkpoint must win it and hand over with the permit in the slot:
+        // promotion strictly after the first missed checkpoint.
+        const STRIDE: u64 = 64 * 1024;
+        let permits = Arc::new(Semaphore::new(1));
+        let held = Arc::clone(&permits)
+            .try_acquire_owned()
+            .expect("the single test permit starts free");
+        let written = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let allowed = Arc::new(std::sync::atomic::AtomicU64::new(2 * STRIDE));
+
+        let retry_permits = Arc::clone(&permits);
+        let counting_written = Arc::clone(&written);
+        let reader_allowed = Arc::clone(&allowed);
+        let handle = tokio::spawn(async move {
+            let mut reader = GatedSupplyReader {
+                remaining: (16 * STRIDE) as usize,
+                written: Arc::clone(&counting_written),
+                allowed: reader_allowed,
+            };
+            let mut writer = CountingWriter {
+                written: counting_written,
+            };
+            let mut slot: Option<OwnedSemaphorePermit> = None;
+            let result = copy_direction_inner(
+                &mut reader,
+                &mut writer,
+                Duration::from_secs(30),
+                None,
+                RelaySwitch {
+                    splice_permits: Some(retry_permits),
+                    permit_slot: Some(&mut slot),
+                    promotion_retry_bytes: Some(STRIDE),
+                    promotion_retry_interval: Some(Duration::from_secs(3600)),
+                    ..RelaySwitch::default()
+                },
+            )
+            .await;
+            (result, slot)
+        });
+
+        // Wait until the gate stops the supply at two strides. The writer
+        // counts a chunk before the copy loop accounts it (lag under one
+        // 16 KiB buffer), and the reader can overshoot the gate by one
+        // chunk, but the first checkpoint at STRIDE certainly missed while
+        // the permit was held. Then release the permit and open the gate.
+        let mut spins = 0_u32;
+        while written.load(std::sync::atomic::Ordering::SeqCst) < 2 * STRIDE {
+            spins += 1;
+            assert!(
+                spins < 1_000_000,
+                "copy did not reach two strides while the permit was held"
+            );
+            tokio::task::yield_now().await;
+        }
+        drop(held);
+        allowed.store(16 * STRIDE, std::sync::atomic::Ordering::SeqCst);
+
+        let (result, slot) = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("promotion retry did not finish")
+            .expect("promotion retry task panicked");
+        let (relayed, promoted) = result.expect("retry copy must succeed");
+        assert!(promoted, "the retry must hand over after the permit frees");
+        assert!(
+            relayed > STRIDE,
+            "promotion at {relayed} bytes proves nothing past the first missed checkpoint"
+        );
+        assert!(
+            relayed <= 16 * STRIDE,
+            "relayed {relayed} exceeds the supplied bytes"
+        );
+        assert!(
+            slot.is_some(),
+            "the handover must carry the acquired permit"
+        );
+        assert_eq!(
+            permits.available_permits(),
+            0,
+            "the promoted direction must hold the only permit"
+        );
+    }
+
+    #[tokio::test]
+    async fn splice_permit_retry_without_a_permit_finishes_on_async_copy() {
+        // With the permit never released, every checkpoint misses and the
+        // direction still finishes cleanly at EOF on the async copy: no
+        // handover, no permit in the slot, no bytes lost.
+        const STRIDE: u64 = 64 * 1024;
+        let permits = Arc::new(Semaphore::new(1));
+        let _held = Arc::clone(&permits)
+            .try_acquire_owned()
+            .expect("the single test permit starts free");
+        let written = Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+        let total = 3 * STRIDE;
+        let mut reader = ChunkReader {
+            chunks: std::collections::VecDeque::from([vec![0xabu8; total as usize]]),
+        };
+        let mut writer = CountingWriter {
+            written: Arc::clone(&written),
+        };
+        let mut slot: Option<OwnedSemaphorePermit> = None;
+        let (relayed, promoted) = copy_direction_inner(
+            &mut reader,
+            &mut writer,
+            Duration::from_secs(30),
+            None,
+            RelaySwitch {
+                splice_permits: Some(Arc::clone(&permits)),
+                permit_slot: Some(&mut slot),
+                promotion_retry_bytes: Some(STRIDE),
+                promotion_retry_interval: Some(Duration::from_secs(3600)),
+                ..RelaySwitch::default()
+            },
+        )
+        .await
+        .expect("async copy must finish cleanly at EOF");
+        assert_eq!(relayed, total);
+        assert!(!promoted);
+        assert!(slot.is_none());
+        assert_eq!(written.load(std::sync::atomic::Ordering::SeqCst), total);
+        assert_eq!(permits.available_permits(), 0, "the held permit stays held");
     }
 }
