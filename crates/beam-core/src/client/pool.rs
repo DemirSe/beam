@@ -296,17 +296,28 @@ impl RealityPool {
     /// callers can skip spawning a background task when the pool is full or
     /// disabled. Prunes expired entries so stale corpses never block warming.
     pub fn can_warm(&self) -> bool {
+        self.warm_headroom() > 0
+    }
+
+    /// Returns how many additional warm dials can currently fit within both
+    /// `max_idle` and `max_in_flight_warms`. Prunes expired entries first so
+    /// callers never spawn excess warm tasks for a smaller pool (e.g., mobile).
+    pub fn warm_headroom(&self) -> usize {
         if self.max_idle == 0 {
-            return false;
+            return 0;
         }
         let in_flight = self.in_flight_warms.load(Ordering::Acquire);
-        if in_flight >= self.max_in_flight_warms {
-            return false;
+        let in_flight_room = self.max_in_flight_warms.saturating_sub(in_flight);
+        if in_flight_room == 0 {
+            return 0;
         }
         let mut entries = self.lock_entries();
         let generation = self.generation.load(Ordering::Acquire);
         let live_idle = prune_expired(&mut entries, generation, self.ttl, &self.warm_expired);
-        live_idle.saturating_add(in_flight) < self.max_idle
+        let idle_room = self
+            .max_idle
+            .saturating_sub(live_idle.saturating_add(in_flight));
+        idle_room.min(in_flight_room)
     }
 
     /// Returns the number of live (unexpired) parked idle streams.

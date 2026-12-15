@@ -331,9 +331,14 @@ The TUN cache serves a stale answer for up to `dns.stale_grace_secs` past its
 TTL. The default grace is 300 s. The value 0 disables serve-stale. The cache
 patches the stale TTL to 0. Negative and local answers never serve stale. A
 bypass-domain name never serves stale either. One background refresh runs
-per stale key. A failed refresh sleeps for 5 s before the next attempt.
-Only a positive tunneled answer with records and without `TC` can serve
-stale.
+per stale key, and positive tunneled entries also schedule a singleflight
+proactive refresh-ahead once remaining TTL drops to `<= 25%` of original TTL.
+A failed refresh sleeps for 5 s before the next attempt. Only a positive
+tunneled answer with records and without `TC` can serve stale. The default
+cache entry cap is 4096 and the desktop DoH/TCP DNS idle pool holds up to 8
+keep-alive connections. Tunneled DNS dials (DoH, DNS-over-TCP, and the UDP DNS
+XUDP mux) and `UdpNatBridge` XUDP shards draw from the shared `RealityPool`
+with cold-dial fallback.
 
 ## TLS stack, cover, and MTU
 
@@ -346,12 +351,12 @@ stale.
   on them.
 - The default cover is `whatsapp.net:443`, PQ-capable (`X25519MLKEM768`), TLS
   1.3, AES-128-GCM, ALPN `h2`. Authenticated connections do not dial the cover.
-- Native `beam-tun` clients maintain a small activity-gated pre-warmed REALITY
-  TLS pool (disabled at 0 flows; 2 slots at `<= 128` flows, 3 above 128 flows;
-  12 s TTL, no idle timers). The engine spawner parks at most one stream.
-  It refuses to warm while a socket is already parked. The other slots
-  serve the direct pool API only. A warm starts only when all of these
-  conditions hold:
+- Native `beam-tun` clients maintain an activity-gated pre-warmed REALITY
+  TLS pool (disabled at 0 flows; 2 slots at `<= 128` flows, 6 above 128 flows;
+  12 s TTL, no idle timers) shared across TCP Vision flows, tunneled DNS, and
+  XUDP shards. Each trigger spawns up to `DEFAULT_MAX_IN_FLIGHT_WARMS` (4)
+  warm tasks back to back until the pool fills or in-flight capacity is
+  reached. A warm starts only when all of these conditions hold:
   - The host is interactive. Screen off (Android `ACTION_SCREEN_OFF`) stops
     warming and invalidates parked entries at once. The client then closes
     the parked sockets. The sockets do not hold FDs until the TTL. Desktop
@@ -361,11 +366,11 @@ stale.
     failure-streak gate. Production callers pass a tracker.
   - A successful TCP dial fell within the recent-activity window: 15 s on
     desktop profiles (above 128 flows) and 8 s on mobile profiles (at or
-    below 128 flows). At least 3 s elapsed since the previous warm
-    (`WARM_COOLDOWN_MS`). The pool has no parked idle socket
-    (`idle_len() == 0`). Isolated background syncs and push reconnects do
-    not warm. Regular polling starts at most one warm per cooldown.
-    After a network change invalidates the pool, one refill warm may start
+    below 128 flows). At least 3 s elapsed since the previous warm burst
+    (`WARM_COOLDOWN_MS`). Isolated background syncs and push reconnects do
+    not warm. Regular polling starts at most one burst (up to 4 in-flight
+    warms, bounded by pool capacity) per cooldown.
+    After a network change invalidates the pool, a refill burst may start
     through the same gates. The refill warm does not need the activity
     test. The host must be interactive for a refill warm. The dial-failure
     streak must be healthy for a refill warm. A failed warm dial feeds the
@@ -377,7 +382,7 @@ stale.
     A warm task re-checks the failure streak before it dials.
     A warm already spawned when an outage begins may still complete
     its bounded dial.
-  - The pool has an empty slot and in-flight warms below the cap of 2. At
+  - The pool has an empty slot and in-flight warms below the cap of 4. At
     least two dial permits are free at the decision. The warm acquires one
     permit first. The warm spawns only if one permit remains after that
     acquisition. A gate of 1 never warms. Warming never takes the last

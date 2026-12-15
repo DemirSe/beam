@@ -1011,18 +1011,22 @@ where
             .as_ref()
             .map(|tracker| tracker.udp_session_counter()),
     )
-    .with_max_shards(xudp_max_shards);
+    .with_max_shards(xudp_max_shards)
+    .with_reality_pool(Arc::clone(&reality_pool));
     let dns_interceptor = config
         .dns
         .as_ref()
-        .map(|dns_cfg| match dns_counters.as_ref() {
-            Some(counters) => DnsInterceptor::with_counters(
-                config.client.clone(),
-                dns_cfg.clone(),
-                tun_tx.clone(),
-                Arc::clone(counters),
-            ),
-            None => DnsInterceptor::new(config.client.clone(), dns_cfg.clone(), tun_tx.clone()),
+        .map(|dns_cfg| {
+            let interceptor = match dns_counters.as_ref() {
+                Some(counters) => DnsInterceptor::with_counters(
+                    config.client.clone(),
+                    dns_cfg.clone(),
+                    tun_tx.clone(),
+                    Arc::clone(counters),
+                ),
+                None => DnsInterceptor::new(config.client.clone(), dns_cfg.clone(), tun_tx.clone()),
+            };
+            interceptor.with_reality_pool(Arc::clone(&reality_pool))
         })
         .map(Arc::new);
     let tun_dns_peer = config.dns.as_ref().and_then(|dns| dns.tun_dns_peer);
@@ -2884,9 +2888,10 @@ fn maybe_spawn_warm_inner(
         return;
     }
     // A full pool needs no warm; below target, this trigger tops it up.
-    // `can_warm` below re-checks room (idle + in-flight < capacity) per
-    // spawned task, so a burst can never overfill the pool.
-    if !reality_pool.can_warm() {
+    // `warm_headroom` bounds the burst to the pool's remaining room and
+    // in-flight cap so a size-2 mobile pool never spawns wasted tasks.
+    let target_spawns = reality_pool.warm_headroom().min(MAX_BURST_WARM_SPAWNS);
+    if target_spawns == 0 {
         return;
     }
     match trigger {
@@ -2908,7 +2913,7 @@ fn maybe_spawn_warm_inner(
     // in-flight pool slot, and stamps against the shared burst budget, so
     // excess tasks abort before dialing. The loop stops as soon as the
     // pool reports no room or no spare permit is left.
-    for _ in 0..MAX_BURST_WARM_SPAWNS {
+    for _ in 0..target_spawns {
         if !reality_pool.can_warm() {
             break;
         }
@@ -5393,8 +5398,8 @@ mod tests {
             );
             assert_eq!(
                 gate.spawned_warm_count(),
-                MAX_BURST_WARM_SPAWNS as u64,
-                "one trigger must spawn a burst of warm tasks (synchronous proof)"
+                2,
+                "one trigger must spawn a burst matching the size-2 pool headroom"
             );
             wait_for_idle(&pool, 2).await;
             wait_for_accepts(&harness, 2).await;
@@ -5531,8 +5536,8 @@ mod tests {
             );
             assert_eq!(
                 gate.spawned_warm_count(),
-                MAX_BURST_WARM_SPAWNS as u64,
-                "healthy screen-on network change must spawn a burst refill"
+                2,
+                "healthy screen-on network change must spawn a burst refill matching pool headroom"
             );
             wait_for_idle(&pool, 2).await;
             wait_for_accepts(&harness, 2).await;
@@ -5554,7 +5559,7 @@ mod tests {
                 Some(activity),
                 shutdown_rx,
             );
-            assert_eq!(gate.spawned_warm_count(), MAX_BURST_WARM_SPAWNS as u64);
+            assert_eq!(gate.spawned_warm_count(), 2);
             assert_no_new_accepts(&harness, 2).await;
 
             harness.shutdown();
@@ -5632,7 +5637,7 @@ mod tests {
                 shutdown_rx.clone(),
             );
             wait_for_idle(&pool, 2).await;
-            assert_eq!(gate.spawned_warm_count(), MAX_BURST_WARM_SPAWNS as u64);
+            assert_eq!(gate.spawned_warm_count(), 2);
             assert!(pool.take().is_some(), "consume the refill");
             assert_eq!(
                 pool.warm_consumed(),
@@ -5649,7 +5654,7 @@ mod tests {
             );
             assert_eq!(
                 gate.spawned_warm_count(),
-                MAX_BURST_WARM_SPAWNS as u64,
+                2,
                 "the 3 s cooldown must refuse an immediate second refill"
             );
             assert_no_new_accepts(&harness, 2).await;
@@ -5708,8 +5713,8 @@ mod tests {
                     break;
                 }
                 assert_eq!(
-                    spawned, MAX_BURST_WARM_SPAWNS as u64,
-                    "each flap must spawn one burst before the streak engages"
+                    spawned, 2,
+                    "each flap must spawn one burst matching pool headroom before the streak engages"
                 );
                 failures_expected += spawned;
                 timeout(Duration::from_secs(5), async {

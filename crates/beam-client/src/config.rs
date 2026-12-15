@@ -259,7 +259,7 @@ fn default_local_suffixes() -> Vec<String> {
     DnsConfig::default_local_suffixes()
 }
 fn default_dns_cache_size() -> usize {
-    1024
+    4096
 }
 fn default_dns_timeout_ms() -> u64 {
     4_000
