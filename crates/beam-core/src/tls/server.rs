@@ -20,7 +20,7 @@ use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 #[cfg(any(test, feature = "fuzz"))]
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -2320,125 +2320,6 @@ static TCP_NODELAY_WARNED: AtomicBool = AtomicBool::new(false);
 static TCP_KEEPCNT_WARNED: AtomicBool = AtomicBool::new(false);
 static TCP_KEEPALIVE_WARNED: AtomicBool = AtomicBool::new(false);
 static TCP_USER_TIMEOUT_WARNED: AtomicBool = AtomicBool::new(false);
-static TCP_NOTSENT_LOWAT_WARNED: AtomicBool = AtomicBool::new(false);
-static SERVER_BBR_APPLY_WARNED: AtomicBool = AtomicBool::new(false);
-
-/// `TCP_NOTSENT_LOWAT` target for server sockets, in bytes (128 KiB).
-///
-/// Bounds bytes written but not yet sent on accepted and outbound target
-/// sockets, which limits how much unsent data a slow peer can make the
-/// kernel buffer (bufferbloat) before the relay blocks on write instead.
-const SERVER_NOTSENT_LOWAT_BYTES: u32 = 131_072;
-
-/// Once-per-process server BBR probe result: `true` when the kernel
-/// confirmed BBR is selectable and later sockets should apply it.
-static SERVER_BBR_PROBE: OnceLock<bool> = OnceLock::new();
-
-/// Applies best-effort server TCP tuning to one established socket.
-///
-/// Sets `TCP_NOTSENT_LOWAT` to [`SERVER_NOTSENT_LOWAT_BYTES`] and applies
-/// the once-per-process BBR probe verdict. Every failure is logged at most
-/// once per process and never fails the caller: tuning degrades, the
-/// connection continues on the kernel defaults. This module is
-/// Linux/Android-only, so no platform fallback is needed here.
-///
-/// The accepted-socket caller lives in the `beam` binary
-/// (`configure_accepted_socket`); `connect_target_socket` calls this for
-/// outbound target sockets. Both share the one probe cache in this module.
-pub fn apply_server_socket_tuning(fd: RawFd) {
-    if let Err(error) = beam_sys::set_tcp_notsent_lowat(fd, SERVER_NOTSENT_LOWAT_BYTES) {
-        warn_destination_option_once(&TCP_NOTSENT_LOWAT_WARNED, &error, "TCP_NOTSENT_LOWAT");
-    }
-    apply_server_bbr(fd);
-}
-
-/// Runs the once-per-process BBR probe on `fd`, initializing
-/// [`SERVER_BBR_PROBE`] deterministically (for example on the bound server
-/// listener at startup) instead of leaving the verdict to whichever
-/// accepted or outbound target socket happens to be configured first.
-/// Later calls are no-ops.
-pub fn probe_server_bbr_once(fd: RawFd) {
-    let _confirmed = SERVER_BBR_PROBE.get_or_init(|| probe_server_bbr(fd));
-}
-
-/// Applies the cached BBR verdict to `fd`, probing once per process.
-///
-/// The first socket probes (already-BBR, select-and-confirm, or a rejected
-/// selection) and logs the outcome once at `info`, matching the upstream
-/// client probe. Later sockets select `bbr` only when the probe confirmed
-/// it; a failure there logs at most once per process.
-fn apply_server_bbr(fd: RawFd) {
-    let mut probed_here = false;
-    let confirmed = SERVER_BBR_PROBE.get_or_init(|| {
-        probed_here = true;
-        probe_server_bbr(fd)
-    });
-    if !probed_here
-        && *confirmed
-        && let Err(error) = beam_sys::set_tcp_congestion(fd, "bbr")
-    {
-        if SERVER_BBR_APPLY_WARNED.swap(true, Ordering::Relaxed) {
-            tracing::debug!(%error, "could not apply cached server BBR congestion control");
-        } else {
-            tracing::warn!(
-                %error,
-                "could not apply cached server BBR congestion control; relay tuning is degraded"
-            );
-        }
-    }
-}
-
-/// Runs the once-per-process BBR selection probe on `fd`.
-///
-/// Returns `true` only when BBR is confirmed: the socket already uses it,
-/// or selecting it reads back as `bbr`. A kernel without BBR
-/// (`ENOENT`/`EPERM`) leaves the existing algorithm in place.
-fn probe_server_bbr(fd: RawFd) -> bool {
-    if matches!(beam_sys::get_tcp_congestion(fd), Ok(current) if current == "bbr") {
-        tracing::info!(
-            outcome = "already_bbr",
-            readback = "bbr",
-            "server TCP congestion control probe finished"
-        );
-        return true;
-    }
-    match beam_sys::set_tcp_congestion(fd, "bbr") {
-        Err(error) => {
-            tracing::info!(
-                outcome = "unavailable",
-                errno = ?error.raw_os_error(),
-                "server TCP congestion control probe finished"
-            );
-            false
-        }
-        Ok(()) => match beam_sys::get_tcp_congestion(fd) {
-            Ok(current) if current == "bbr" => {
-                tracing::info!(
-                    outcome = "enabled",
-                    readback = "bbr",
-                    "server TCP congestion control probe finished"
-                );
-                true
-            }
-            Ok(current) => {
-                tracing::info!(
-                    outcome = "readback_mismatch",
-                    readback = %current,
-                    "server TCP congestion control probe finished"
-                );
-                false
-            }
-            Err(error) => {
-                tracing::info!(
-                    outcome = "unavailable",
-                    errno = ?error.raw_os_error(),
-                    "server TCP congestion control probe finished"
-                );
-                false
-            }
-        },
-    }
-}
 
 fn warn_destination_option_once(warned: &AtomicBool, error: &io::Error, option: &'static str) {
     if warned.swap(true, Ordering::Relaxed) {
@@ -2484,10 +2365,6 @@ async fn connect_target_socket(address: SocketAddr) -> io::Result<TcpStream> {
     {
         warn_destination_option_once(&TCP_USER_TIMEOUT_WARNED, &error, "TCP_USER_TIMEOUT");
     }
-    // Bufferbloat and congestion tuning, best-effort like every option
-    // above: `TCP_NOTSENT_LOWAT=128 KiB` plus the once-per-process BBR
-    // probe. A rejected option only degrades tuning; the dial succeeds.
-    apply_server_socket_tuning(stream.as_raw_fd());
     Ok(stream)
 }
 

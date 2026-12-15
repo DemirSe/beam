@@ -14,9 +14,7 @@ use anyhow::Context;
 use beam_core::address::{Address, NetLocation};
 use beam_core::admission::IpLimiter;
 use beam_core::config::{Config, LogLevel, format_path};
-use beam_core::tls::server::{
-    COVER_MAX_CONCURRENCY, apply_server_socket_tuning, probe_server_bbr_once,
-};
+use beam_core::tls::server::COVER_MAX_CONCURRENCY;
 use beam_core::tls::{
     MAX_RECORD_LEN, TLS_RECORD_HEADER_LEN, TlsServerConfig, handle_connection_admitted,
 };
@@ -1049,10 +1047,6 @@ fn configure_accepted_socket(stream: &tokio::net::TcpStream, peer: SocketAddr) {
     {
         warn_socket_option_once(&TCP_USER_TIMEOUT_WARNED, &error, "TCP_USER_TIMEOUT", peer);
     }
-    // Bufferbloat and congestion tuning, best-effort: `TCP_NOTSENT_LOWAT`
-    // at 128 KiB plus the shared once-per-process BBR probe. A rejected
-    // option logs once and degrades tuning; the connection continues.
-    apply_server_socket_tuning(stream.as_raw_fd());
 }
 
 /// Logs a best-effort socket option failure once per process at `debug`.
@@ -1261,10 +1255,6 @@ fn bind_listener(address: SocketAddr, backlog: u32) -> anyhow::Result<TcpListene
     let listener = socket
         .listen(backlog)
         .with_context(|| format!("failed to listen on `{address}` with backlog {backlog}"))?;
-    // Probe BBR once on the bound listener so the once-per-process verdict
-    // is deterministic at startup, not dependent on the first accepted or
-    // outbound target socket.
-    probe_server_bbr_once(listener.as_raw_fd());
     Ok(listener)
 }
 

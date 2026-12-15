@@ -431,16 +431,11 @@ with cold-dial fallback.
 - Set `TCP_MAXSEG=1400` before connecting every target and cover socket. This
   creates an effective advertised MSS around 1388 and avoids 1460-byte PMTU
   black holes on some paths. Host TCP traffic is not clamped.
-- Server accepted sockets and outbound target sockets also receive
-  best-effort `TCP_CONGESTION=bbr` and `TCP_NOTSENT_LOWAT=131072` (128 KiB).
-  A once-per-process probe selects BBR and confirms the readback. The
-  probe logs its outcome once at `info` level. Later sockets apply BBR
-  only after a confirmed probe. A failed probe leaves the existing
-  algorithm in place. A `TCP_NOTSENT_LOWAT` failure logs only once per
-  process at `warn` level and then at `debug` level. A later BBR
-  application failure uses the same once-per-process warn rule. The
-  kernel default applies after a failure. Tuning failure never fails a
-  connection.
+- Server accepted sockets and outbound target sockets inherit the host
+  TCP congestion control. Operators enable BBR and the `fq` qdisc
+  globally via sysctl (see `docs/DEPLOY.md`); the server does not force
+  per-socket BBR. The server also leaves `TCP_NOTSENT_LOWAT` unset, so
+  high-BDP splice downloads are not gated on `fq`-less paths.
 - Best-effort `TCP_FASTOPEN` (listener queue 256) on the Linux server and
   pre-connect `TCP_FASTOPEN_CONNECT` on the Linux/Android client allow cold
   dials to carry the REALITY ClientHello in the SYN when the host kernel
