@@ -441,6 +441,25 @@ with cold-dial fallback.
   application failure uses the same once-per-process warn rule. The
   kernel default applies after a failure. Tuning failure never fails a
   connection.
+- Best-effort `TCP_FASTOPEN` (listener queue 256) on the Linux server and
+  pre-connect `TCP_FASTOPEN_CONNECT` on the Linux/Android client allow cold
+  dials to carry the REALITY ClientHello in the SYN when the host kernel
+  enables TFO (`net.ipv4.tcp_fastopen = 3`); unsupported kernels fall back
+  transparently and log once at `debug`. Both server accepted sockets and
+  client upstream sockets also apply best-effort `TCP_QUICKACK` around the
+  handshake to avoid delayed-ACK stalls.
+- On Linux desktop, `beam-client` probes `IFF_VNET_HDR` + `TUNSETVNETHDRSZ(10)`
+  + `TUNSETOFFLOAD(TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6)` when opening the TUN
+  device, transparently falling back to plain `IFF_TUN | IFF_NO_PI` if the
+  kernel or sandbox rejects it (Android detached-fd mode stays plain). When
+  enabled, ingress GRO superpackets are split into bounded MTU segments and
+  contiguous same-flow TCP egress segments coalesce into a single GSO
+  superpacket write.
+- The inner `beam-tun` proxy TCP stack negotiates `SACK-Permitted` in SYN-ACK
+  when offered by the local peer, maintains a bounded 8-range SACK scoreboard
+  for selective hole retransmission, and computes RFC 6298 adaptive SRTT/RTTVAR
+  with Karn's algorithm (`MIN_RTO = 50 ms`, `INITIAL_RTO = 200 ms`,
+  `MAX_RTO = 60 s`).
 - Upstream client TCP options are applied after `connect` succeeds and before
   TLS/VLESS data, and a failed option only logs at `debug` without aborting the
   dial. `TCP_NODELAY`, keepalive defaults, and the pre-connect
