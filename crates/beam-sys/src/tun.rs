@@ -32,6 +32,9 @@ pub const VIRTIO_NET_HDR_GSO_NONE: u8 = 0;
 pub const VIRTIO_NET_HDR_GSO_TCPV4: u8 = 1;
 /// `VIRTIO_NET_HDR_GSO_TCPV6`: GSO frame, IPv6 TCP.
 pub const VIRTIO_NET_HDR_GSO_TCPV6: u8 = 4;
+/// `VIRTIO_NET_HDR_GSO_ECN`: ECN-capable GSO/GRO frame; OR-ed with
+/// `VIRTIO_NET_HDR_GSO_TCPV4`/`VIRTIO_NET_HDR_GSO_TCPV6` (e.g. `0x81`/`0x84`).
+pub const VIRTIO_NET_HDR_GSO_ECN: u8 = 0x80;
 /// `TUN_F_CSUM`: kernel completes partial checksums on this device.
 pub const TUN_F_CSUM: u32 = 0x01;
 /// `TUN_F_TSO4`: kernel segments IPv4 TCP superpackets on this device.
@@ -152,7 +155,16 @@ impl LinuxTun {
             let offload = (TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6) as libc::c_ulong;
             let rc = unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETOFFLOAD as _, offload) };
             if rc < 0 {
-                return Err(io::Error::last_os_error());
+                // Staged fallback: a kernel without TSO offload may still
+                // accept checksum completion alone; keep VNET_HDR around.
+                // SAFETY: `fd` is a valid `/dev/net/tun` descriptor;
+                // `TUNSETOFFLOAD` takes the offload bitmask by value as an
+                // `unsigned long`.
+                let offload = TUN_F_CSUM as libc::c_ulong;
+                let rc = unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETOFFLOAD as _, offload) };
+                if rc < 0 {
+                    return Err(io::Error::last_os_error());
+                }
             }
         }
 
@@ -338,6 +350,7 @@ mod tests {
         assert_eq!(VIRTIO_NET_HDR_GSO_NONE, 0);
         assert_eq!(VIRTIO_NET_HDR_GSO_TCPV4, 1);
         assert_eq!(VIRTIO_NET_HDR_GSO_TCPV6, 4);
+        assert_eq!(VIRTIO_NET_HDR_GSO_ECN, 0x80);
         assert_eq!(TUN_F_CSUM, 0x01);
         assert_eq!(TUN_F_TSO4, 0x02);
         assert_eq!(TUN_F_TSO6, 0x04);

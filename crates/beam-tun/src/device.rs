@@ -18,6 +18,12 @@ pub trait TunDevice: Send + 'static {
     /// Interface MTU in bytes (typically 1500).
     fn mtu(&self) -> usize;
 
+    /// Whether the device accepts coalesced GSO superpackets on transmit
+    /// (Linux `IFF_VNET_HDR` with TSO). Defaults to `false`.
+    fn tx_gso(&self) -> bool {
+        false
+    }
+
     /// Receives one IP packet into `buf` and returns its byte length.
     fn recv(&mut self, buf: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send;
 

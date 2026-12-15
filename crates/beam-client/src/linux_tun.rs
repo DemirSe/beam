@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use beam_sys::LinuxTun;
 use beam_sys::tun::{
-    VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_NONE, VIRTIO_NET_HDR_GSO_TCPV4,
-    VIRTIO_NET_HDR_GSO_TCPV6, VIRTIO_NET_HDR_LEN, VirtioNetHdr,
+    VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_ECN, VIRTIO_NET_HDR_GSO_NONE,
+    VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_HDR_GSO_TCPV6, VIRTIO_NET_HDR_LEN, VirtioNetHdr,
 };
 use beam_tun::{IpNet, RateLimiter, TUN_TX_WRITABLE_TIMEOUT, TUN_V6_NET, TunDevice};
 use tokio::io::unix::AsyncFd;
@@ -143,16 +143,34 @@ const MAX_GRO_SEGMENTS: usize = 128;
 const MAX_RX_QUEUE_SEGMENTS: usize = 128;
 const MAX_RX_QUEUE_BYTES: usize = 256 * 1024;
 /// Maximum packets coalesced into one GSO superpacket per `send_batch` run.
-const MAX_GSO_RUN: usize = 64;
+const MAX_GSO_RUN: usize = 128;
 
 const TCP_FLAG_FIN: u8 = 0x01;
 const TCP_FLAG_SYN: u8 = 0x02;
 const TCP_FLAG_RST: u8 = 0x04;
 const TCP_FLAG_PSH: u8 = 0x08;
+const TCP_FLAG_URG: u8 = 0x20;
+const TCP_FLAG_ECE: u8 = 0x40;
 const TCP_FLAG_CWR: u8 = 0x80;
+/// Segments carrying URG or ECE never join a GSO run: the kernel template
+/// cannot reproduce the urgent pointer or per-segment ECN bits.
+const TCP_FLAG_GSO_EXCLUDED: u8 = TCP_FLAG_URG | TCP_FLAG_ECE;
 /// Flags allowed to differ between GSO-coalesced segments: the kernel sets
 /// FIN/PSH on the final segment only and CWR on the first only.
 const TCP_FLAG_GSO_VARIABLE: u8 = TCP_FLAG_CWR | TCP_FLAG_PSH | TCP_FLAG_FIN;
+
+// Linux asm-generic errnos for a rejected GSO superpacket write.
+const ERRNO_EINVAL: i32 = 22;
+const ERRNO_EMSGSIZE: i32 = 90;
+const ERRNO_EOPNOTSUPP: i32 = 95;
+
+/// Whether a GSO superpacket write failed in a way a plain retry can fix.
+fn gso_write_fallback(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(ERRNO_EINVAL | ERRNO_EMSGSIZE | ERRNO_EOPNOTSUPP)
+    )
+}
 
 impl AsyncLinuxTun {
     /// Opens a Linux TUN interface and wraps it in Tokio's `AsyncFd`.
@@ -218,15 +236,24 @@ impl AsyncLinuxTun {
             debug!(len = n, "dropping short vnet_hdr packet");
             return VnetRx::Dropped;
         };
-        if hdr.gso_type != VIRTIO_NET_HDR_GSO_TCPV4 && hdr.gso_type != VIRTIO_NET_HDR_GSO_TCPV6 {
+        let gso_type = hdr.gso_type & !VIRTIO_NET_HDR_GSO_ECN;
+        if gso_type != VIRTIO_NET_HDR_GSO_TCPV4 && gso_type != VIRTIO_NET_HDR_GSO_TCPV6 {
             return VnetRx::Passthrough;
         }
         if hdr.gso_size == 0 {
             debug!("dropping GRO superpacket with zero gso_size");
             return VnetRx::Dropped;
         }
-        let Some(segments) = split_gro_superpacket(&hdr, &self.rx_scratch[VIRTIO_NET_HDR_LEN..n])
-        else {
+        // Hand the splitter the remaining queue budget so a full queue
+        // stops the split instead of allocating segments nobody can keep.
+        let remaining_segments = MAX_RX_QUEUE_SEGMENTS.saturating_sub(self.rx_queue.len());
+        let remaining_bytes = MAX_RX_QUEUE_BYTES.saturating_sub(self.rx_queue_bytes);
+        let Some(segments) = split_gro_superpacket(
+            &hdr,
+            &self.rx_scratch[VIRTIO_NET_HDR_LEN..n],
+            remaining_segments,
+            remaining_bytes,
+        ) else {
             debug!("dropping malformed GRO superpacket");
             return VnetRx::Dropped;
         };
@@ -529,12 +556,6 @@ fn pseudo_header_sum(src: &[u8], dst: &[u8], l4_len: usize) -> u32 {
     sum.wrapping_add(6)
 }
 
-fn tcp_checksum_value(src: &[u8], dst: &[u8], segment: &[u8]) -> u16 {
-    let sum = csum_add(pseudo_header_sum(src, dst, segment.len()), segment);
-    let value = !csum_fold(sum);
-    if value == 0 { 0xffff } else { value }
-}
-
 /// Parsed TCP packet layout shared by the GRO splitter and GSO coalescer.
 #[derive(Clone, Copy)]
 struct TcpPacketInfo {
@@ -625,14 +646,23 @@ fn parse_tcp_packet(pkt: &[u8]) -> Option<TcpPacketInfo> {
 /// Splits one GRO `superpacket` (bare IP packet, prefix already stripped)
 /// into standard MTU segments. Per segment: IPv4 length/ID/checksum and
 /// IPv6 payload length are fixed up, TCP sequence advances by the bytes
-/// already emitted, CWR survives only on the first segment, FIN/PSH only
-/// on the last, and the TCP checksum is recomputed because the split
-/// changed every segment's pseudo-header length. Returns `None` on any
-/// malformed or over-bound input instead of panicking or allocating past
-/// [`MAX_GRO_SEGMENTS`].
-fn split_gro_superpacket(hdr: &VirtioNetHdr, packet: &[u8]) -> Option<Vec<Vec<u8>>> {
+/// already emitted, CWR survives only on the first segment, and FIN/PSH
+/// only on the last. The TCP checksum is cleared, not recomputed:
+/// `beam-tun`'s `parse_tcp` never verifies inbound TCP checksums, so a
+/// scalar sum over every payload byte would be pure waste. Splitting
+/// stops at `max_segments`/`max_bytes` (the caller's remaining receive
+/// queue budget) before allocating a segment that cannot be queued;
+/// flag placement still uses the true segment count, so a truncated
+/// tail keeps no FIN/PSH. Returns `None` on any malformed or over-bound
+/// input instead of panicking or allocating past [`MAX_GRO_SEGMENTS`].
+fn split_gro_superpacket(
+    hdr: &VirtioNetHdr,
+    packet: &[u8],
+    max_segments: usize,
+    max_bytes: usize,
+) -> Option<Vec<Vec<u8>>> {
     let info = parse_tcp_packet(packet)?;
-    match (hdr.gso_type, info.is_v6) {
+    match (hdr.gso_type & !VIRTIO_NET_HDR_GSO_ECN, info.is_v6) {
         (VIRTIO_NET_HDR_GSO_TCPV4, false) | (VIRTIO_NET_HDR_GSO_TCPV6, true) => {}
         _ => return None,
     }
@@ -656,7 +686,8 @@ fn split_gro_superpacket(hdr: &VirtioNetHdr, packet: &[u8]) -> Option<Vec<Vec<u8
     } else {
         u16::from_be_bytes([packet[4], packet[5]])
     };
-    let mut segments = Vec::with_capacity(segment_count);
+    let mut segments = Vec::with_capacity(segment_count.min(max_segments));
+    let mut emitted_bytes = 0usize;
     let mut offset = 0usize;
     for index in 0..segment_count {
         let chunk_end = (offset + gso_size).min(payload.len());
@@ -664,6 +695,9 @@ fn split_gro_superpacket(hdr: &VirtioNetHdr, packet: &[u8]) -> Option<Vec<Vec<u8
         let segment_len = header_len + chunk.len();
         if segment_len > u16::MAX as usize {
             return None;
+        }
+        if segments.len() >= max_segments || emitted_bytes.saturating_add(segment_len) > max_bytes {
+            break;
         }
         let mut segment = Vec::with_capacity(segment_len);
         segment.extend_from_slice(&packet[..header_len]);
@@ -691,15 +725,10 @@ fn split_gro_superpacket(hdr: &VirtioNetHdr, packet: &[u8]) -> Option<Vec<Vec<u8
             let check = internet_checksum(&segment[..info.ip_hlen]);
             segment[10..12].copy_from_slice(&check.to_be_bytes());
         }
+        // Cleared, not recomputed (see doc comment): the copied
+        // superpacket checksum is stale for a split segment.
         segment[tcp_off + 16..tcp_off + 18].copy_from_slice(&[0, 0]);
-        let (src_lo, src_hi) = info.src_range();
-        let (dst_lo, dst_hi) = info.dst_range();
-        let check = tcp_checksum_value(
-            &segment[src_lo..src_hi],
-            &segment[dst_lo..dst_hi],
-            &segment[tcp_off..],
-        );
-        segment[tcp_off + 16..tcp_off + 18].copy_from_slice(&check.to_be_bytes());
+        emitted_bytes += segment_len;
         segments.push(segment);
         offset = chunk_end;
     }
@@ -730,6 +759,7 @@ fn coalesce_prefix(packets: &[Vec<u8>], start: usize) -> (usize, Option<GsoRunIn
     };
     if first_info.payload_len == 0
         || first_info.flags & (TCP_FLAG_SYN | TCP_FLAG_RST | TCP_FLAG_FIN) != 0
+        || first_info.flags & TCP_FLAG_GSO_EXCLUDED != 0
     {
         return (0, None);
     }
@@ -749,6 +779,7 @@ fn coalesce_prefix(packets: &[Vec<u8>], start: usize) -> (usize, Option<GsoRunIn
             || info.payload_len == 0
             || info.payload_len > mss
             || info.flags & (TCP_FLAG_SYN | TCP_FLAG_RST) != 0
+            || info.flags & TCP_FLAG_GSO_EXCLUDED != 0
         {
             break;
         }
@@ -850,6 +881,11 @@ fn build_gso_frame_into(run_packets: &[Vec<u8>], out: &mut Vec<u8>) -> Option<()
         let check = internet_checksum(&out[ip_start..ip_start + info.ip_hlen]);
         out[ip_start + 10..ip_start + 12].copy_from_slice(&check.to_be_bytes());
     }
+    // The kernel stamps FIN/PSH on the final segment only when the
+    // template header carries them; OR the last segment's bits in so a
+    // FIN/PSH there is not silently dropped.
+    let last_flags = parse_tcp_packet(run_packets.last()?)?.flags;
+    out[ip_start + info.ip_hlen + 13] |= last_flags & (TCP_FLAG_FIN | TCP_FLAG_PSH);
     let (src_lo, src_hi) = first_info.src_range();
     let (dst_lo, dst_hi) = first_info.dst_range();
     let psum = pseudo_header_sum(
@@ -894,6 +930,12 @@ fn build_plain_frame_into(packet: &[u8], out: &mut Vec<u8>) {
 impl TunDevice for AsyncLinuxTun {
     fn mtu(&self) -> usize {
         self.mtu
+    }
+
+    fn tx_gso(&self) -> bool {
+        // Cached from `LinuxTun::has_vnet_hdr()` at open; the same flag
+        // gates every vnet-header path in this adapter.
+        self.vnet_hdr
     }
 
     async fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -1012,9 +1054,17 @@ impl AsyncLinuxTun {
     /// reports the run's first packet and the caller retries from there.
     async fn send_batch_vnet(&mut self, packets: &[Vec<u8>]) -> (usize, Option<io::Error>) {
         let deadline = tokio::time::Instant::now() + self.tx_writable_timeout;
+        // Batch-local: once the kernel rejects one GSO superpacket, every
+        // remaining packet in this batch goes out plain instead of
+        // retrying (and failing) the same way per run.
+        let mut gso_disabled = false;
         let mut index = 0usize;
         while index < packets.len() {
-            let (run, info) = coalesce_prefix(packets, index);
+            let (run, info) = if gso_disabled {
+                (0, None)
+            } else {
+                coalesce_prefix(packets, index)
+            };
             if info.is_some() && run >= 2 {
                 let framed =
                     build_gso_frame_into(&packets[index..index + run], &mut self.tx_scratch);
@@ -1024,11 +1074,18 @@ impl AsyncLinuxTun {
                             index += run;
                             continue;
                         }
+                        Err(err) if gso_write_fallback(&err) => {
+                            // Nothing was queued for the rejected
+                            // superpacket; retry the whole run plain
+                            // below so zero packets are dropped.
+                            gso_disabled = true;
+                        }
                         Err(err) => return (index, Some(err)),
                     }
                 }
                 // Validation disagreed with the run scan (unreachable in
-                // practice); fall through and send this packet plain.
+                // practice), or GSO was just rejected: fall through and
+                // send this packet plain; the loop replays the rest.
             }
             build_plain_frame_into(&packets[index], &mut self.tx_scratch);
             match self.write_packet_until(&self.tx_scratch, deadline).await {
@@ -4960,28 +5017,6 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
         sum as u16
     }
 
-    fn test_tcp_checksum_valid(pkt: &[u8]) -> bool {
-        let is_v6 = pkt[0] >> 4 == 6;
-        let ip_hlen = if is_v6 {
-            40
-        } else {
-            (pkt[0] & 0x0f) as usize * 4
-        };
-        let segment = &pkt[ip_hlen..];
-        let mut pseudo = Vec::new();
-        if is_v6 {
-            pseudo.extend_from_slice(&pkt[8..40]);
-            pseudo.extend_from_slice(&(segment.len() as u32).to_be_bytes());
-            pseudo.extend_from_slice(&[0, 0, 0, 6]);
-        } else {
-            pseudo.extend_from_slice(&pkt[12..20]);
-            pseudo.push(0);
-            pseudo.push(6);
-            pseudo.extend_from_slice(&(segment.len() as u16).to_be_bytes());
-        }
-        test_fold(test_sum(&pseudo) + test_sum(segment)) == 0xffff
-    }
-
     fn test_ipv4_header_checksum_valid(pkt: &[u8]) -> bool {
         let ihl = (pkt[0] & 0x0f) as usize * 4;
         test_fold(test_sum(&pkt[..ihl])) == 0xffff
@@ -5103,7 +5138,9 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
             gso_size: 1000,
             ..VirtioNetHdr::default()
         };
-        let segments = split_gro_superpacket(&hdr, &packet).expect("valid GRO split");
+        let segments =
+            split_gro_superpacket(&hdr, &packet, MAX_RX_QUEUE_SEGMENTS, MAX_RX_QUEUE_BYTES)
+                .expect("valid GRO split");
         assert_eq!(segments.len(), 3);
         let mut reassembled = Vec::new();
         for (i, seg) in segments.iter().enumerate() {
@@ -5111,7 +5148,9 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
             assert_eq!(u16::from_be_bytes([seg[2], seg[3]]), 1040, "total_len {i}");
             assert_eq!(u16::from_be_bytes([seg[4], seg[5]]), 7 + i as u16, "id {i}");
             assert!(test_ipv4_header_checksum_valid(seg), "ip cksum {i}");
-            assert!(test_tcp_checksum_valid(seg), "tcp cksum {i}");
+            // TCP checksum is cleared, not recomputed: `beam-tun` never
+            // verifies inbound checksums.
+            assert_eq!(&seg[36..38], &[0, 0], "tcp cksum cleared {i}");
             assert_eq!(
                 u32::from_be_bytes(seg[24..28].try_into().unwrap()),
                 1000 + 1000 * i as u32,
@@ -5140,7 +5179,9 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
             gso_size: 1000,
             ..VirtioNetHdr::default()
         };
-        let segments = split_gro_superpacket(&hdr, &packet).expect("valid GRO split");
+        let segments =
+            split_gro_superpacket(&hdr, &packet, MAX_RX_QUEUE_SEGMENTS, MAX_RX_QUEUE_BYTES)
+                .expect("valid GRO split");
         assert_eq!(segments.len(), 3);
         let mut reassembled = Vec::new();
         let expected_lens = [1060usize, 1060, 560];
@@ -5151,7 +5192,7 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
                 seg.len() - 40,
                 "payload_len {i}"
             );
-            assert!(test_tcp_checksum_valid(seg), "tcp cksum {i}");
+            assert_eq!(&seg[56..58], &[0, 0], "tcp cksum cleared {i}");
             assert_eq!(
                 u32::from_be_bytes(seg[44..48].try_into().unwrap()),
                 5000 + 1000 * i as u32,
@@ -5177,15 +5218,28 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
             gso_size: 1000,
             ..VirtioNetHdr::default()
         };
-        assert_eq!(split_gro_superpacket(&base, &[]), None);
-        assert_eq!(split_gro_superpacket(&base, &packet4[..30]), None);
+        assert_eq!(
+            split_gro_superpacket(&base, &[], MAX_RX_QUEUE_SEGMENTS, MAX_RX_QUEUE_BYTES),
+            None
+        );
+        assert_eq!(
+            split_gro_superpacket(
+                &base,
+                &packet4[..30],
+                MAX_RX_QUEUE_SEGMENTS,
+                MAX_RX_QUEUE_BYTES
+            ),
+            None
+        );
         assert_eq!(
             split_gro_superpacket(
                 &VirtioNetHdr {
                     gso_size: 0,
                     ..base
                 },
-                &packet4
+                &packet4,
+                MAX_RX_QUEUE_SEGMENTS,
+                MAX_RX_QUEUE_BYTES
             ),
             None
         );
@@ -5195,7 +5249,9 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
                     gso_type: VIRTIO_NET_HDR_GSO_NONE,
                     ..base
                 },
-                &packet4
+                &packet4,
+                MAX_RX_QUEUE_SEGMENTS,
+                MAX_RX_QUEUE_BYTES
             ),
             None
         );
@@ -5205,23 +5261,74 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
                     gso_size: 1,
                     ..base
                 },
-                &packet4
+                &packet4,
+                MAX_RX_QUEUE_SEGMENTS,
+                MAX_RX_QUEUE_BYTES
             ),
             None,
             "segment-count bound"
         );
         assert_eq!(
-            split_gro_superpacket(&base, &packet6),
+            split_gro_superpacket(&base, &packet6, MAX_RX_QUEUE_SEGMENTS, MAX_RX_QUEUE_BYTES),
             None,
             "family mismatch"
         );
         let mut corrupt = packet4.clone();
         corrupt[3] = corrupt[3].wrapping_add(1);
         assert_eq!(
-            split_gro_superpacket(&base, &corrupt),
+            split_gro_superpacket(&base, &corrupt, MAX_RX_QUEUE_SEGMENTS, MAX_RX_QUEUE_BYTES),
             None,
             "length mismatch"
         );
+    }
+
+    #[test]
+    fn gro_split_accepts_ecn_and_respects_queue_budget() {
+        let payload = vec![9u8; 2500];
+        let packet = build_tcp4(1000, 9000, 0x10 | 0x08 | 0x01, 7, &payload);
+        // ECN-marked superpacket (`0x81`) splits like a plain TCPV4 one.
+        let ecn_hdr = VirtioNetHdr {
+            gso_type: VIRTIO_NET_HDR_GSO_TCPV4 | VIRTIO_NET_HDR_GSO_ECN,
+            gso_size: 1000,
+            ..VirtioNetHdr::default()
+        };
+        let segments =
+            split_gro_superpacket(&ecn_hdr, &packet, MAX_RX_QUEUE_SEGMENTS, MAX_RX_QUEUE_BYTES)
+                .expect("ECN superpacket splits");
+        assert_eq!(segments.len(), 3);
+        // Segment budget truncates before allocating the tail; FIN/PSH stay
+        // on the true last segment, so truncated segments carry neither.
+        let capped =
+            split_gro_superpacket(&ecn_hdr, &packet, 2, usize::MAX).expect("budget-capped split");
+        assert_eq!(capped.len(), 2);
+        assert_eq!(capped[1][33] & (TCP_FLAG_FIN | TCP_FLAG_PSH), 0);
+        // Byte budget fits exactly one 1040-byte segment.
+        let by_bytes = split_gro_superpacket(&ecn_hdr, &packet, MAX_RX_QUEUE_SEGMENTS, 1040)
+            .expect("byte-capped split");
+        assert_eq!(by_bytes.len(), 1);
+        // No queue room at all: an empty split, no allocation beyond the vec.
+        let none = split_gro_superpacket(&ecn_hdr, &packet, 0, 0).expect("empty split");
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn gso_write_fallback_matches_only_unsupported_errnos() {
+        for errno in [ERRNO_EINVAL, ERRNO_EMSGSIZE, ERRNO_EOPNOTSUPP] {
+            let err = io::Error::from_raw_os_error(errno);
+            assert!(gso_write_fallback(&err), "errno {errno} must fall back");
+        }
+        for errno in [11, 32, 110] {
+            // EAGAIN, EPIPE, ETIMEDOUT: never a plain-retry signal.
+            let err = io::Error::from_raw_os_error(errno);
+            assert!(
+                !gso_write_fallback(&err),
+                "errno {errno} must not fall back"
+            );
+        }
+        assert!(!gso_write_fallback(&io::Error::new(
+            io::ErrorKind::TimedOut,
+            "x"
+        )));
     }
 
     #[test]
@@ -5229,7 +5336,7 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
         let packets = vec![
             build_tcp4(500, 7000, 0x10, 10, &[1u8; 100]),
             build_tcp4(600, 7000, 0x10 | 0x08, 11, &[2u8; 100]),
-            build_tcp4(700, 7000, 0x10 | 0x01, 12, &[3u8; 50]),
+            build_tcp4(700, 7000, 0x10 | 0x08 | 0x01, 12, &[3u8; 50]),
         ];
         let (run, info) = coalesce_prefix(&packets, 0);
         assert_eq!(run, 3);
@@ -5255,6 +5362,13 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
             "pseudo-header placeholder"
         );
         assert_eq!(u32::from_be_bytes(ip[24..28].try_into().unwrap()), 500);
+        // The template must carry the last segment's FIN|PSH so the kernel
+        // stamps them on the final segment instead of dropping them.
+        assert_eq!(
+            ip[33] & (TCP_FLAG_FIN | TCP_FLAG_PSH),
+            TCP_FLAG_FIN | TCP_FLAG_PSH,
+            "template flags carry FIN|PSH"
+        );
         let mut expected_payload = vec![1u8; 100];
         expected_payload.extend_from_slice(&[2u8; 100]);
         expected_payload.extend_from_slice(&[3u8; 50]);
@@ -5329,6 +5443,22 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
             build_tcp4(600, 7000, ack, 11, &[2u8; 100]),
         ];
         assert!(coalesce_prefix(&fin_first, 0).1.is_none(), "FIN first");
+        // URG and ECE segments never coalesce (first or later).
+        let urg_first = vec![
+            build_tcp4(500, 7000, ack | TCP_FLAG_URG, 10, &[1u8; 100]),
+            build_tcp4(600, 7000, ack, 11, &[2u8; 100]),
+        ];
+        assert!(coalesce_prefix(&urg_first, 0).1.is_none(), "URG first");
+        let ece_second = vec![
+            build_tcp4(500, 7000, ack, 10, &[1u8; 100]),
+            build_tcp4(600, 7000, ack | TCP_FLAG_ECE, 11, &[2u8; 100]),
+        ];
+        assert!(coalesce_prefix(&ece_second, 0).1.is_none(), "ECE second");
+        let urg_second = vec![
+            build_tcp4(500, 7000, ack, 10, &[1u8; 100]),
+            build_tcp4(600, 7000, ack | TCP_FLAG_URG, 11, &[2u8; 100]),
+        ];
+        assert!(coalesce_prefix(&urg_second, 0).1.is_none(), "URG second");
         // Empty payload first segment.
         let empty = vec![
             build_tcp4(500, 7000, ack, 10, &[]),
@@ -5362,7 +5492,9 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
             gso_size: 1000,
             ..VirtioNetHdr::default()
         };
-        let expected = split_gro_superpacket(&hdr, &packet).expect("split");
+        let expected =
+            split_gro_superpacket(&hdr, &packet, MAX_RX_QUEUE_SEGMENTS, MAX_RX_QUEUE_BYTES)
+                .expect("split");
         peer.send(&test_gro_frame(&hdr, &packet))
             .expect("peer send gro");
         let n = tun.recv(&mut buf).await.expect("recv gro first");
@@ -5408,7 +5540,9 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
     #[tokio::test]
     async fn vnet_send_batch_coalesces_run_and_prefixes_plain() {
         let (mut tun, peer) = socketpair_tun();
+        assert!(!tun.tx_gso(), "plain device reports no TX GSO");
         tun.vnet_hdr = true;
+        assert!(tun.tx_gso(), "vnet_hdr device reports TX GSO");
         let packets = vec![
             build_tcp4(500, 7000, 0x10, 10, &[1u8; 100]),
             build_tcp4(600, 7000, 0x10, 11, &[2u8; 100]),
