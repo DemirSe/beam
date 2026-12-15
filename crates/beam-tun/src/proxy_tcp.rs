@@ -14,8 +14,9 @@ use tokio::sync::{Notify, mpsc};
 use tracing::warn;
 
 use crate::packet::{
-    IP_PROTO_TCP, TCP_ACK, TCP_FIN, TCP_PSH, TCP_RST, TCP_SYN, build_ip_tcp_packet_slices,
-    build_ip_tcp_packet_slices_into, parse_ip, parse_tcp, parse_tcp_syn_options,
+    IP_PROTO_TCP, SackBlock, TCP_ACK, TCP_FIN, TCP_PSH, TCP_RST, TCP_SYN,
+    build_ip_tcp_packet_slices, build_ip_tcp_packet_slices_into, parse_ip, parse_tcp,
+    parse_tcp_sack_blocks, parse_tcp_syn_options,
 };
 use crate::ratelimit::RateLimiter;
 use crate::stack::{
@@ -68,10 +69,22 @@ const TX_BUF_POOL_MAX: usize = 1024;
 /// Do not retain oversized buffers in `tx_buf_pool`.
 const TX_BUF_MAX_RETAIN_CAP: usize = 4096;
 const INITIAL_RTO_MS: i64 = 200;
-const MAX_RTO_MS: i64 = 4_000;
-/// Data retransmit ceiling: 200 ms doubling to the 4 s cap, 20 retransmits
-/// cover about 66 s, so a brief network flap or handover does not RST a flow
-/// that is still being used.
+/// RFC 6298 retransmission timeout floor for the local TUN path.
+const MIN_RTO_MS: i64 = 50;
+/// RFC 6298 retransmission timeout ceiling (60 s).
+const MAX_RTO_MS: i64 = 60_000;
+/// Zero-window persist probes keep the older 4 s spacing cap: a peer that
+/// holds the window closed must not stretch probe spacing to the 60 s data
+/// RTO ceiling.
+const MAX_PERSIST_MS: i64 = 4_000;
+/// Bounded SACK scoreboard ranges per connection (RFC 6675 style).
+const MAX_SACK_RANGES: usize = 8;
+/// Segments one SACK-driven fast retransmit may emit per ACK.
+const MAX_SACK_RETRANSMIT_SEGMENTS: usize = 4;
+/// Sacked segments beyond an unsacked hole that justify SACK fast retransmit.
+const SACK_FAST_RETRANSMIT_SEGMENTS: usize = 3;
+/// Data retransmit ceiling: 200 ms doubling to the 60 s cap, 20 retransmits
+/// cover a long network flap or handover without RSTing a live flow.
 const MAX_RETRIES: u8 = 20;
 /// Zero-window persist probe ceiling: 225 probes at the 4 s cap cover about
 /// 15 min, so a peer that answers every probe with `window = 0` cannot pin a
@@ -242,6 +255,19 @@ struct TcpConn {
     fin_sent: bool,
     fin_seq: u32,
     dup_acks: u8,
+    /// RFC 2018 SACK negotiated: the peer offered SACK-Permitted in its SYN
+    /// and our SYN-ACK confirmed it, so ACK-carried SACK blocks are parsed.
+    sack_enabled: bool,
+    /// Bounded SACK scoreboard: non-overlapping half-open ranges within
+    /// `[snd_una, snd_nxt)` the peer reported as received, sorted by sequence.
+    sack_scoreboard: [Option<(u32, u32)>; MAX_SACK_RANGES],
+    /// RFC 6298 smoothed RTT and variation in milliseconds.
+    srtt_ms: Option<f64>,
+    rttvar_ms: Option<f64>,
+    /// End sequence of the one segment being timed (Karn's algorithm).
+    rtt_seq: Option<u32>,
+    /// Send time of the segment being timed.
+    rtt_sent_at_ms: Option<i64>,
     rto_ms: i64,
     rto_deadline_ms: Option<i64>,
     /// Zero-window persist timer when `snd_wnd == 0` and `tx_buf` has unsent bytes.
@@ -446,17 +472,21 @@ impl TcpConn {
     fn send_syn_ack(&mut self, now_ms: i64, tx_out: &mut Vec<Vec<u8>>) {
         let mss_bytes = (self.mss as u16).to_be_bytes();
         // Fixed stack buffer: SYN|ACK is the first packet of every flow, so it
-        // must not allocate an options `Vec`.
-        let mut options_buf = [0u8; 8];
+        // must not allocate an options `Vec`. Layout is MSS (4 B), optional
+        // NOP+Window-Scale (4 B), optional SACK-Permitted padded with NOPs
+        // to 4-byte alignment (4 B), per RFC 2018/7323.
+        let mut options_buf = [0u8; 12];
         options_buf[..4].copy_from_slice(&[2, 4, mss_bytes[0], mss_bytes[1]]);
+        let mut options_len = 4usize;
         if self.our_wscale > 0 {
-            options_buf[4..].copy_from_slice(&[1, 3, 3, self.our_wscale]);
+            options_buf[4..8].copy_from_slice(&[1, 3, 3, self.our_wscale]);
+            options_len = 8;
         }
-        let options: &[u8] = if self.our_wscale > 0 {
-            &options_buf
-        } else {
-            &options_buf[..4]
-        };
+        if self.sack_enabled {
+            options_buf[options_len..options_len + 4].copy_from_slice(&[4, 2, 1, 1]);
+            options_len += 4;
+        }
+        let options: &[u8] = &options_buf[..options_len];
         // RFC 7323 §2.2: the Window field in a SYN / SYN+ACK segment MUST NOT be scaled.
         let unscaled_wnd = self.rcv_wnd_bytes().min(u32::from(u16::MAX)) as u16;
         self.last_advertised_wnd = u32::from(unscaled_wnd);
@@ -477,6 +507,263 @@ impl TcpConn {
         }
         self.snd_nxt = self.snd_una.wrapping_add(1);
         self.rto_deadline_ms = Some(now_ms + self.rto_ms);
+    }
+
+    /// RFC 6298 adaptive RTO from the current SRTT/RTTVAR estimate, or the
+    /// initial RTO before the first measurement.
+    fn computed_rto_ms(&self) -> i64 {
+        match (self.srtt_ms, self.rttvar_ms) {
+            (Some(srtt), Some(rttvar)) => {
+                let candidate = srtt + (4.0 * rttvar).max(1.0);
+                candidate
+                    .clamp(MIN_RTO_MS as f64, MAX_RTO_MS as f64)
+                    .round() as i64
+            }
+            _ => INITIAL_RTO_MS,
+        }
+    }
+
+    /// Folds one RTT sample into SRTT/RTTVAR per RFC 6298 (alpha 1/8,
+    /// beta 1/4) and refreshes `rto_ms` from the new estimate.
+    fn note_rtt_sample(&mut self, sample_ms: i64) {
+        if sample_ms < 0 {
+            return;
+        }
+        let r = sample_ms.max(1) as f64;
+        match (self.srtt_ms, self.rttvar_ms) {
+            (Some(srtt), Some(rttvar)) => {
+                let err = r - srtt;
+                self.srtt_ms = Some(srtt + err / 8.0);
+                self.rttvar_ms = Some(rttvar + (err.abs() - rttvar) / 4.0);
+            }
+            _ => {
+                self.srtt_ms = Some(r);
+                self.rttvar_ms = Some(r / 2.0);
+            }
+        }
+        self.rto_ms = self.computed_rto_ms();
+    }
+
+    /// Drops the in-flight RTT measurement. Retransmitted segments are never
+    /// sampled (Karn's algorithm, RFC 6298 section 5), so every retransmit
+    /// path clears the pending sample.
+    fn clear_rtt_sample(&mut self) {
+        self.rtt_seq = None;
+        self.rtt_sent_at_ms = None;
+    }
+
+    fn clear_sack_scoreboard(&mut self) {
+        self.sack_scoreboard = [None; MAX_SACK_RANGES];
+    }
+
+    fn sack_scoreboard_empty(&self) -> bool {
+        self.sack_scoreboard.iter().all(Option::is_none)
+    }
+
+    /// Drops scoreboard ranges the cumulative ACK has passed and clips the
+    /// survivors to the new `snd_una`.
+    fn prune_sack_scoreboard(&mut self) {
+        for slot in &mut self.sack_scoreboard {
+            if let Some((left, right)) = *slot {
+                if !seq_after(right, self.snd_una) {
+                    *slot = None;
+                } else if seq_after(self.snd_una, left) {
+                    *slot = Some((self.snd_una, right));
+                }
+            }
+        }
+    }
+
+    /// Merges peer-reported SACK blocks into the bounded scoreboard, clipped
+    /// to `[snd_una, snd_nxt)`. Returns `true` when the scoreboard changed.
+    fn record_sack_blocks(&mut self, blocks: &[SackBlock]) -> bool {
+        let before = self.sack_scoreboard;
+        // Candidate ranges as offsets from `snd_una` (in-flight data is far
+        // below 2^31 bytes, so offset order matches sequence order).
+        let mut ranges = [(0u32, 0u32); MAX_SACK_RANGES + 1];
+        let mut n = 0usize;
+        for slot in self.sack_scoreboard.iter().flatten() {
+            ranges[n] = (
+                slot.0.wrapping_sub(self.snd_una),
+                slot.1.wrapping_sub(self.snd_una),
+            );
+            n += 1;
+        }
+        for block in blocks.iter().take(4) {
+            let mut left = block.left_edge;
+            let mut right = block.right_edge;
+            if (right.wrapping_sub(left) as i32) <= 0 {
+                continue;
+            }
+            if seq_after(self.snd_una, left) {
+                left = self.snd_una;
+            }
+            if seq_after(right, self.snd_nxt) {
+                right = self.snd_nxt;
+            }
+            if (right.wrapping_sub(left) as i32) <= 0 {
+                continue;
+            }
+            if n >= ranges.len() {
+                break;
+            }
+            ranges[n] = (
+                left.wrapping_sub(self.snd_una),
+                right.wrapping_sub(self.snd_una),
+            );
+            n += 1;
+        }
+        // Insertion sort (n <= 9) by left offset, then merge overlaps.
+        for i in 1..n {
+            let mut j = i;
+            while j > 0 && ranges[j - 1].0 > ranges[j].0 {
+                ranges.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+        let mut merged_offsets = [(0u32, 0u32); MAX_SACK_RANGES];
+        let mut m = 0usize;
+        for &(left, right) in ranges.iter().take(n) {
+            if m > 0 && left <= merged_offsets[m - 1].1 {
+                let prev = merged_offsets[m - 1];
+                merged_offsets[m - 1] = (prev.0, prev.1.max(right));
+                continue;
+            }
+            if m >= MAX_SACK_RANGES {
+                break;
+            }
+            merged_offsets[m] = (left, right);
+            m += 1;
+        }
+        let mut merged: [Option<(u32, u32)>; MAX_SACK_RANGES] = [None; MAX_SACK_RANGES];
+        for (slot, &(left, right)) in merged.iter_mut().zip(merged_offsets.iter().take(m)) {
+            *slot = Some((
+                self.snd_una.wrapping_add(left),
+                self.snd_una.wrapping_add(right),
+            ));
+        }
+        self.sack_scoreboard = merged;
+        self.sack_scoreboard != before
+    }
+
+    /// End sequence of sent-but-unacked data bytes (excludes a trailing FIN).
+    fn data_in_flight_end(&self) -> u32 {
+        let in_flight = self.snd_nxt.wrapping_sub(self.snd_una) as i32;
+        if in_flight <= 0 {
+            return self.snd_una;
+        }
+        let mut end_offset = in_flight as usize;
+        if self.fin_sent {
+            let fin_off = self.fin_seq.wrapping_sub(self.snd_una) as i32;
+            if fin_off >= 0 {
+                end_offset = end_offset.min(fin_off as usize);
+            }
+        }
+        end_offset = end_offset.min(self.tx_buf.len());
+        self.snd_una.wrapping_add(end_offset as u32)
+    }
+
+    /// Unsacked holes within the sent data range, in sequence order.
+    /// Returns `(holes, count)`; the array is bounded by the scoreboard size.
+    fn sack_holes(&self) -> ([(u32, u32); MAX_SACK_RANGES + 1], usize) {
+        let mut holes = [(0u32, 0u32); MAX_SACK_RANGES + 1];
+        let mut count = 0usize;
+        let data_end = self.data_in_flight_end();
+        let mut cursor = self.snd_una;
+        for slot in self.sack_scoreboard.iter().flatten() {
+            let (left, right) = *slot;
+            if !seq_after(right, cursor) {
+                continue;
+            }
+            if seq_after(left, cursor) && count < holes.len() {
+                holes[count] = (cursor, left);
+                count += 1;
+            }
+            if seq_after(right, cursor) {
+                cursor = right;
+            }
+        }
+        if seq_after(data_end, cursor) && count < holes.len() {
+            holes[count] = (cursor, data_end);
+            count += 1;
+        }
+        (holes, count)
+    }
+
+    /// Whole MSS-sized segments the peer sacked beyond the first hole.
+    fn sacked_segments_beyond_hole(&self) -> usize {
+        let (holes, count) = self.sack_holes();
+        if count == 0 {
+            return 0;
+        }
+        let hole_start = holes[0].0;
+        let mut beyond = 0usize;
+        for slot in self.sack_scoreboard.iter().flatten() {
+            let (left, right) = *slot;
+            if !seq_after(right, hole_start) {
+                continue;
+            }
+            let start = if seq_after(hole_start, left) {
+                hole_start
+            } else {
+                left
+            };
+            let len = right.wrapping_sub(start) as i32;
+            if len > 0 {
+                beyond = beyond.saturating_add(len as usize);
+            }
+        }
+        beyond / self.mss.max(1)
+    }
+
+    /// Retransmits unsacked holes only (never SACKed ranges), bounded to
+    /// [`MAX_SACK_RETRANSMIT_SEGMENTS`] segments. Returns segments emitted.
+    fn retransmit_sack_holes(
+        &mut self,
+        now_ms: i64,
+        tx_out: &mut Vec<Vec<u8>>,
+        tx_pool: &mut Vec<Vec<u8>>,
+    ) -> usize {
+        let (holes, count) = self.sack_holes();
+        let rcv_wnd_bytes = self.rcv_wnd_bytes();
+        let mut emitted = 0usize;
+        for &(hole_start, hole_end) in holes.iter().take(count) {
+            let mut offset = hole_start.wrapping_sub(self.snd_una) as usize;
+            let mut remaining = hole_end.wrapping_sub(hole_start) as usize;
+            while remaining > 0 && emitted < MAX_SACK_RETRANSMIT_SEGMENTS {
+                let len = remaining
+                    .min(self.mss)
+                    .min(self.tx_buf.len().saturating_sub(offset));
+                if len == 0 {
+                    break;
+                }
+                let seq = self.snd_una.wrapping_add(offset as u32);
+                let sent = self.emit_tx_segment(
+                    offset,
+                    len,
+                    TCP_ACK | TCP_PSH,
+                    seq,
+                    rcv_wnd_bytes,
+                    tx_out,
+                    Some(tx_pool),
+                );
+                if sent == 0 {
+                    break;
+                }
+                emitted += 1;
+                offset = offset.saturating_add(sent);
+                remaining = remaining.saturating_sub(sent);
+            }
+            if emitted >= MAX_SACK_RETRANSMIT_SEGMENTS {
+                break;
+            }
+        }
+        if emitted > 0 {
+            // Karn's algorithm: a retransmitted segment must not be sampled.
+            self.clear_rtt_sample();
+            self.rto_deadline_ms = Some(now_ms.saturating_add(self.rto_ms));
+        }
+        emitted
     }
 
     /// Releases oversized empty per-flow buffers once the connection has been
@@ -592,7 +879,15 @@ impl TcpConn {
                 && self.fin_sent
                 && seg.ack == self.fin_seq.wrapping_add(1)
                 && seg.seq.wrapping_add(seg.payload.len() as u32) == self.rcv_nxt.wrapping_sub(1);
-            self.process_ack(seg.seq, seg.ack, seg.window, now_ms, tx_out, tx_pool);
+            self.process_ack(
+                seg.seq,
+                seg.ack,
+                seg.window,
+                seg.options,
+                now_ms,
+                tx_out,
+                tx_pool,
+            );
             if ack_closes_peer_fin_retransmit && self.state == TcpState::Closed {
                 if let Some(pkt) = self.build_packet_slices(TCP_ACK, &[], &[], &[], self.snd_nxt) {
                     tx_out.push(pkt);
@@ -703,11 +998,13 @@ impl TcpConn {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn process_ack(
         &mut self,
         seg_seq: u32,
         ack: u32,
         raw_window: u16,
+        options: &[u8],
         now_ms: i64,
         tx_out: &mut Vec<Vec<u8>>,
         tx_pool: &mut Vec<Vec<u8>>,
@@ -741,6 +1038,8 @@ impl TcpConn {
                 self.rto_deadline_ms = None;
                 self.rto_ms = INITIAL_RTO_MS;
                 self.retries = 0;
+                self.clear_rtt_sample();
+                self.clear_sack_scoreboard();
             }
             return;
         }
@@ -749,6 +1048,16 @@ impl TcpConn {
         let in_flight = self.snd_nxt.wrapping_sub(self.snd_una) as i32;
 
         if advance > 0 && advance <= in_flight {
+            // RFC 6298 measurement: the timed segment counts only once the
+            // cumulative ACK reaches its end sequence. Retransmitted
+            // segments never reach this branch with a live sample because
+            // every retransmit path clears it (Karn's algorithm).
+            if let (Some(rtt_seq), Some(sent_at)) = (self.rtt_seq, self.rtt_sent_at_ms)
+                && !seq_after(rtt_seq, ack)
+            {
+                self.clear_rtt_sample();
+                self.note_rtt_sample(now_ms.saturating_sub(sent_at));
+            }
             let mut acked = advance as usize;
             let data_acked = acked.min(self.tx_buf.len());
             self.tx_buf.drain(..data_acked);
@@ -756,13 +1065,16 @@ impl TcpConn {
 
             self.snd_una = ack;
             self.dup_acks = 0;
-            self.rto_ms = INITIAL_RTO_MS;
+            // A fresh ACK restores the adaptive RTO (or the initial RTO
+            // before the first sample), discarding any backoff.
+            self.rto_ms = self.computed_rto_ms();
             self.retries = 0;
+            self.prune_sack_scoreboard();
 
             if self.snd_una == self.snd_nxt {
                 self.rto_deadline_ms = None;
             } else {
-                self.rto_deadline_ms = Some(now_ms + self.rto_ms);
+                self.rto_deadline_ms = Some(now_ms.saturating_add(self.rto_ms));
             }
 
             if self.fin_sent && acked > 0 && ack == self.fin_seq.wrapping_add(1) {
@@ -779,10 +1091,32 @@ impl TcpConn {
             }
         } else if advance == 0 && in_flight > 0 && !self.tx_buf.is_empty() {
             self.dup_acks = self.dup_acks.saturating_add(1);
-            if self.dup_acks == 3 {
+        }
+
+        // RFC 2018: fold any SACK blocks into the scoreboard. A segment may
+        // advance `snd_una` and carry SACK blocks past a hole in one ACK.
+        let mut sack_changed = false;
+        if self.sack_enabled && (ack.wrapping_sub(self.snd_nxt) as i32) <= 0 {
+            let (blocks, count) = parse_tcp_sack_blocks(options);
+            if count > 0 {
+                self.prune_sack_scoreboard();
+                sack_changed = self.record_sack_blocks(&blocks[..count]);
+            }
+        }
+
+        let sack_trigger = self.sack_enabled
+            && sack_changed
+            && self.sacked_segments_beyond_hole() >= SACK_FAST_RETRANSMIT_SEGMENTS;
+        if self.dup_acks == 3 || sack_trigger {
+            if self.sack_enabled
+                && !self.sack_scoreboard_empty()
+                && self.retransmit_sack_holes(now_ms, tx_out, tx_pool) > 0
+            {
+                // Hole(s) retransmitted; already-SACKed ranges stay unsent.
+            } else if self.dup_acks == 3 && !self.tx_buf.is_empty() {
                 let len = self.tx_buf.len().min(self.mss);
                 let rcv_wnd_bytes = self.rcv_wnd_bytes();
-                self.emit_tx_segment(
+                let sent = self.emit_tx_segment(
                     0,
                     len,
                     TCP_ACK | TCP_PSH,
@@ -791,7 +1125,10 @@ impl TcpConn {
                     tx_out,
                     Some(tx_pool),
                 );
-                self.rto_deadline_ms = Some(now_ms + self.rto_ms);
+                if sent > 0 {
+                    self.clear_rtt_sample();
+                    self.rto_deadline_ms = Some(now_ms.saturating_add(self.rto_ms));
+                }
             }
         }
     }
@@ -1104,6 +1441,13 @@ impl TcpConn {
             }
             sent_segments += 1;
             sent_bytes = sent_bytes.saturating_add(sent);
+            // Arm the single RFC 6298 measurement on the first new segment
+            // sent while none is in flight; later segments in this burst
+            // share it (the ACK reaching this end sequence samples it).
+            if self.rtt_seq.is_none() {
+                self.rtt_seq = Some(seq.wrapping_add(sent as u32));
+                self.rtt_sent_at_ms = Some(now_ms);
+            }
             self.snd_nxt = self.snd_nxt.wrapping_add(sent as u32);
             self.need_ack = false;
             if self.rto_deadline_ms.is_none() {
@@ -1200,7 +1544,7 @@ impl TcpConn {
             return;
         }
 
-        // Zero-window persist probe. Probes are spaced by at most `MAX_RTO_MS`
+        // Zero-window persist probe. Probes are spaced by at most `MAX_PERSIST_MS`
         // and never touch the data retransmit counter, so a long zero-window
         // stall cannot exhaust the data RTO budget. They stop after
         // `MAX_PERSIST_PROBES` so a peer that keeps answering with `window = 0`
@@ -1213,7 +1557,7 @@ impl TcpConn {
                 return;
             }
             self.persist_probes += 1;
-            self.persist_ms = (self.persist_ms * 2).min(MAX_RTO_MS);
+            self.persist_ms = (self.persist_ms * 2).min(MAX_PERSIST_MS);
             self.persist_deadline_ms = Some(now_ms + self.persist_ms);
             // Send a zero-window probe ACK (`seq = snd_una - 1`) to elicit a
             // window update from the peer without advancing `snd_nxt`.
@@ -1231,8 +1575,14 @@ impl TcpConn {
                 return;
             }
             self.retries += 1;
-            self.rto_ms = (self.rto_ms * 2).min(MAX_RTO_MS);
-            self.rto_deadline_ms = Some(now_ms + self.rto_ms);
+            // Exponential backoff toward the 60 s ceiling. The peer may have
+            // reneged on SACK (RFC 6675), so the scoreboard is dropped and
+            // the retransmit below starts again from `snd_una`; Karn's
+            // algorithm also drops any pending RTT sample.
+            self.rto_ms = self.rto_ms.saturating_mul(2).clamp(MIN_RTO_MS, MAX_RTO_MS);
+            self.clear_sack_scoreboard();
+            self.clear_rtt_sample();
+            self.rto_deadline_ms = Some(now_ms.saturating_add(self.rto_ms));
 
             match self.state {
                 TcpState::SynReceived => {
@@ -1478,7 +1828,7 @@ impl ProxyTcpStack {
                 return (false, evict_examined);
             }
         }
-        let (peer_mss, peer_wscale) = parse_tcp_syn_options(seg.options);
+        let (peer_mss, peer_wscale, peer_sack_permitted) = parse_tcp_syn_options(seg.options);
         let header_overhead = match ip.src_ip {
             IpAddr::V4(_) => 40,
             IpAddr::V6(_) => 60,
@@ -1533,6 +1883,12 @@ impl ProxyTcpStack {
             fin_sent: false,
             fin_seq: 0,
             dup_acks: 0,
+            sack_enabled: peer_sack_permitted,
+            sack_scoreboard: [None; MAX_SACK_RANGES],
+            srtt_ms: None,
+            rttvar_ms: None,
+            rtt_seq: None,
+            rtt_sent_at_ms: None,
             rto_ms: INITIAL_RTO_MS,
             rto_deadline_ms: None,
             persist_ms: INITIAL_RTO_MS,

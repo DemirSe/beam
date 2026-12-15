@@ -876,7 +876,7 @@ fn zero_window_persist_probes_indefinitely_without_consuming_data_rto_budget() {
     // Far more probes than the retransmit ceiling the data path uses.
     let mut now = 40;
     for probe in 0..40 {
-        now += MAX_RTO_MS;
+        now += MAX_PERSIST_MS;
         tx.clear();
         stack.poll(now, &mut tx, &mut accepted);
         assert_eq!(tx.len(), 1, "persist probe {probe} must be emitted");
@@ -887,11 +887,14 @@ fn zero_window_persist_probes_indefinitely_without_consuming_data_rto_budget() {
             "persist probes must not consume the data retransmit budget"
         );
         assert!(
-            conn.persist_ms <= MAX_RTO_MS,
-            "probe spacing must stay capped at MAX_RTO_MS"
+            conn.persist_ms <= MAX_PERSIST_MS,
+            "probe spacing must stay capped at MAX_PERSIST_MS"
         );
         if probe >= 4 {
-            assert_eq!(conn.persist_ms, MAX_RTO_MS, "probe spacing reaches the cap");
+            assert_eq!(
+                conn.persist_ms, MAX_PERSIST_MS,
+                "probe spacing reaches the cap"
+            );
         }
         let probe_seq = parse_tcp(parse_ip(&tx[0]).expect("ip").payload)
             .expect("tcp")
@@ -978,7 +981,11 @@ fn zero_window_persist_probes_are_capped_when_the_peer_keeps_zeroing() {
 
 #[test]
 fn data_rto_survives_twenty_retransmits_before_resetting() {
-    let mut stack = ProxyTcpStack::new(TcpStackConfig::default());
+    let cfg = TcpStackConfig {
+        idle_timeout_ms: 3_600_000,
+        ..TcpStackConfig::default()
+    };
+    let mut stack = ProxyTcpStack::new(cfg);
     let (_srv_nxt, acc) = handshake(&mut stack, 400);
     let (_reader, _writer) = acc.stream.into_split();
 
@@ -992,7 +999,8 @@ fn data_rto_survives_twenty_retransmits_before_resetting() {
 
     let mut now = 50;
     for retransmit in 1..=MAX_RETRIES {
-        now += MAX_RTO_MS;
+        // Step by the live (exponentially backed-off) RTO, not a fixed cap.
+        now += stack.conns.values().next().expect("conn").rto_ms;
         tx.clear();
         stack.poll(now, &mut tx, &mut accepted);
         let conn = stack.conns.values().next().expect("flow must survive");
@@ -1008,7 +1016,7 @@ fn data_rto_survives_twenty_retransmits_before_resetting() {
     }
 
     // The retransmit budget is now exhausted: the next expiry resets.
-    now += MAX_RTO_MS;
+    now += stack.conns.values().next().expect("conn").rto_ms;
     tx.clear();
     stack.poll(now, &mut tx, &mut accepted);
     assert!(stack.conns.is_empty(), "exhausted RTO budget must reset");
@@ -2938,4 +2946,276 @@ fn desktop_and_mobile_profiles_select_expected_s2c_channel_cap() {
         desktop_w.try_send_chunk(vec![2u8; 4]),
         Err(crate::stack::TrySendChunkError::Full(_))
     ));
+}
+
+fn sack_option_bytes(blocks: &[(u32, u32)]) -> Vec<u8> {
+    let mut opt = vec![5u8, (2 + 8 * blocks.len()) as u8];
+    for &(left, right) in blocks {
+        opt.extend_from_slice(&left.to_be_bytes());
+        opt.extend_from_slice(&right.to_be_bytes());
+    }
+    while opt.len() % 4 != 0 {
+        opt.push(1); // NOP padding to 4-byte alignment
+    }
+    opt
+}
+
+/// Handshake with caller-supplied SYN options; also returns the SYN-ACK
+/// options so negotiation tests can inspect them.
+fn handshake_with_opts(
+    stack: &mut ProxyTcpStack,
+    client_isn: u32,
+    opts: &[u8],
+) -> (u32, AcceptedTcpStream, Vec<u8>) {
+    let _ = stack.push_ip_tcp(&make_seg(client_isn, 0, TCP_SYN, 65535, opts, &[])); // must_use result intentionally ignored (setup side effect only)
+    let mut tx = Vec::new();
+    let mut accepted = Vec::new();
+    stack.poll(10, &mut tx, &mut accepted);
+    assert_eq!(tx.len(), 1);
+    let syn_ack = parse_tcp(parse_ip(&tx[0]).expect("ip").payload).expect("tcp");
+    assert_eq!(syn_ack.flags, TCP_SYN | TCP_ACK);
+    let syn_ack_options = syn_ack.options.to_vec();
+    let srv_isn = syn_ack.seq;
+    let _ = stack.push_ip_tcp(&make_seg(
+        client_isn.wrapping_add(1),
+        srv_isn.wrapping_add(1),
+        TCP_ACK,
+        1024,
+        &[],
+        &[],
+    )); // must_use result intentionally ignored (setup side effect only)
+    tx.clear();
+    stack.poll(20, &mut tx, &mut accepted);
+    assert_eq!(accepted.len(), 1);
+    (
+        srv_isn.wrapping_add(1),
+        accepted.pop().expect("accepted"),
+        syn_ack_options,
+    )
+}
+
+#[test]
+fn sack_permitted_negotiated_only_when_peer_offers_it() {
+    // Peer offers SACK-Permitted: SYN-ACK must confirm it (NOP-padded).
+    let mut stack = ProxyTcpStack::new(TcpStackConfig::default());
+    let opts = [2, 4, 0x05, 0xb4, 1, 3, 3, 6, 4, 2, 1, 1];
+    let (_srv_nxt, _stream, syn_ack_options) = handshake_with_opts(&mut stack, 1000, &opts);
+    assert_eq!(&syn_ack_options[8..12], &[4, 2, 1, 1]);
+    assert!(crate::packet::parse_tcp_syn_options(&syn_ack_options).2);
+    let conn = stack.conns.values().next().expect("conn");
+    assert!(conn.sack_enabled);
+
+    // Peer omits SACK-Permitted: no confirmation, SACK stays disabled.
+    let mut stack = ProxyTcpStack::new(TcpStackConfig::default());
+    let opts = [2, 4, 0x05, 0xb4, 1, 3, 3, 6];
+    let (_srv_nxt, _stream, syn_ack_options) = handshake_with_opts(&mut stack, 1000, &opts);
+    assert!(!crate::packet::parse_tcp_syn_options(&syn_ack_options).2);
+    assert!(!syn_ack_options.windows(2).any(|w| w == [4, 2]));
+    let conn = stack.conns.values().next().expect("conn");
+    assert!(!conn.sack_enabled);
+}
+
+#[test]
+fn sack_selective_retransmit_sends_only_missing_holes() {
+    let mut stack = ProxyTcpStack::new(TcpStackConfig::default());
+    // MSS 536 keeps segments countable; SACK-Permitted offered.
+    let opts = [2, 4, 0x02, 0x18, 1, 3, 3, 6, 4, 2, 1, 1];
+    let (srv_nxt, _stream, _) = handshake_with_opts(&mut stack, 1000, &opts);
+    let una = srv_nxt;
+    let mss = 536u32;
+    let conn = stack.conns.values_mut().next().expect("conn");
+    assert_eq!(conn.mss, mss as usize);
+    assert!(conn.sack_enabled);
+    for seg in 0..6u8 {
+        conn.tx_buf
+            .extend(std::iter::repeat_n(0xa0 + seg, mss as usize));
+    }
+    conn.dirty_handle.as_ref().expect("dirty handle").wake();
+    let mut tx = Vec::new();
+    let mut accepted = Vec::new();
+    stack.poll(30, &mut tx, &mut accepted);
+    assert_eq!(tx.len(), 6, "six segments must be sent");
+    for (k, pkt) in tx.iter().enumerate() {
+        let seg = parse_tcp(parse_ip(pkt).expect("ip").payload).expect("tcp");
+        assert_eq!(seg.seq, una.wrapping_add(k as u32 * mss));
+        assert!(seg.payload.iter().all(|&b| b == 0xa0 + k as u8));
+    }
+
+    // Peer received segment 0, dropped 1-2, received 3-5: cumulative ACK
+    // for segment 0 plus one SACK block covering 3..6.
+    tx.clear();
+    stack.poll(40, &mut tx, &mut accepted);
+    let sack_opts = sack_option_bytes(&[(una.wrapping_add(3 * mss), una.wrapping_add(6 * mss))]);
+    let _ = stack.push_ip_tcp(&make_seg(
+        1001,
+        una.wrapping_add(mss),
+        TCP_ACK,
+        1024,
+        &sack_opts,
+        &[],
+    )); // must_use result intentionally ignored (setup side effect only)
+    stack.poll(40, &mut tx, &mut accepted);
+
+    // Exactly the two holes are retransmitted; SACKed segments are not.
+    assert_eq!(tx.len(), 2, "only the two missing holes must be resent");
+    for (k, pkt) in tx.iter().enumerate() {
+        let seg = parse_tcp(parse_ip(pkt).expect("ip").payload).expect("tcp");
+        assert_eq!(seg.seq, una.wrapping_add((k as u32 + 1) * mss));
+        assert_eq!(seg.payload.len() as u32, mss);
+        assert!(
+            seg.payload.iter().all(|&b| b == 0xa1 + k as u8),
+            "hole {k} must carry its original bytes"
+        );
+    }
+    let conn = stack.conns.values().next().expect("conn");
+    assert_eq!(conn.snd_una, una.wrapping_add(mss));
+    assert_eq!(
+        conn.sack_scoreboard[0],
+        Some((una.wrapping_add(3 * mss), una.wrapping_add(6 * mss)))
+    );
+
+    // A cumulative ACK covering the holes prunes the scoreboard.
+    tx.clear();
+    stack.poll(50, &mut tx, &mut accepted);
+    let _ = stack.push_ip_tcp(&make_seg(
+        1002,
+        una.wrapping_add(6 * mss),
+        TCP_ACK,
+        1024,
+        &[],
+        &[],
+    )); // must_use result intentionally ignored (setup side effect only)
+    stack.poll(50, &mut tx, &mut accepted);
+    let conn = stack.conns.values().next().expect("conn");
+    assert_eq!(conn.snd_una, una.wrapping_add(6 * mss));
+    assert!(conn.sack_scoreboard_empty());
+    assert!(conn.tx_buf.is_empty());
+}
+
+#[test]
+fn adaptive_rto_uses_fast_samples_and_karn_ignores_retransmits() {
+    let mut stack = ProxyTcpStack::new(TcpStackConfig::default());
+    let (srv_nxt, _stream) = handshake(&mut stack, 1000);
+    let mut tx = Vec::new();
+    let mut accepted = Vec::new();
+
+    // First data segment, ACKed 10 ms later: SRTT=10, RTTVAR=5,
+    // RTO = clamp(10 + 20, 50, 60_000) = 50 ms floor.
+    let conn = stack.conns.values_mut().next().expect("conn");
+    conn.tx_buf.extend(std::iter::repeat_n(b'a', 100));
+    conn.dirty_handle.as_ref().expect("dirty handle").wake();
+    stack.poll(100, &mut tx, &mut accepted);
+    assert_eq!(tx.len(), 1);
+    let end_a = stack.conns.values().next().expect("conn").snd_nxt;
+    assert_eq!(end_a, srv_nxt.wrapping_add(100));
+    tx.clear();
+    stack.poll(110, &mut tx, &mut accepted);
+    let _ = stack.push_ip_tcp(&make_seg(1001, end_a, TCP_ACK, 1024, &[], &[])); // must_use result intentionally ignored (setup side effect only)
+    stack.poll(110, &mut tx, &mut accepted);
+    let conn = stack.conns.values().next().expect("conn");
+    assert_eq!(conn.srtt_ms, Some(10.0));
+    assert_eq!(conn.rttvar_ms, Some(5.0));
+    assert_eq!(conn.rto_ms, MIN_RTO_MS);
+
+    // Second segment times out at the 50 ms floor and is retransmitted.
+    let conn = stack.conns.values_mut().next().expect("conn");
+    conn.tx_buf.extend(std::iter::repeat_n(b'b', 100));
+    conn.dirty_handle.as_ref().expect("dirty handle").wake();
+    tx.clear();
+    stack.poll(120, &mut tx, &mut accepted);
+    assert_eq!(tx.len(), 1);
+    let end_b = stack.conns.values().next().expect("conn").snd_nxt;
+    tx.clear();
+    stack.poll(120 + MIN_RTO_MS, &mut tx, &mut accepted);
+    assert_eq!(tx.len(), 1, "RTO must retransmit the segment");
+    let conn = stack.conns.values().next().expect("conn");
+    assert_eq!(conn.retries, 1);
+    assert_eq!(conn.rto_ms, MIN_RTO_MS * 2, "RTO backoff must double");
+    assert_eq!(conn.rtt_seq, None, "Karn: retransmit drops the sample");
+
+    // The ACK for the retransmitted segment arrives 140 ms after the
+    // retransmit: advancing `snd_una` must not fold it into SRTT.
+    tx.clear();
+    stack.poll(260, &mut tx, &mut accepted);
+    let _ = stack.push_ip_tcp(&make_seg(1002, end_b, TCP_ACK, 1024, &[], &[])); // must_use result intentionally ignored (setup side effect only)
+    stack.poll(260, &mut tx, &mut accepted);
+    let conn = stack.conns.values().next().expect("conn");
+    assert_eq!(conn.snd_una, end_b);
+    assert_eq!(
+        conn.srtt_ms,
+        Some(10.0),
+        "retransmit ACK must not corrupt SRTT"
+    );
+    assert_eq!(conn.rttvar_ms, Some(5.0));
+    assert_eq!(
+        conn.rto_ms, MIN_RTO_MS,
+        "fresh ACK restores the adaptive RTO"
+    );
+    assert_eq!(conn.retries, 0);
+}
+
+#[test]
+fn rto_timeout_clears_sack_scoreboard_and_backs_off_exponentially() {
+    let mut stack = ProxyTcpStack::new(TcpStackConfig::default());
+    let opts = [2, 4, 0x02, 0x18, 1, 3, 3, 6, 4, 2, 1, 1];
+    let (srv_nxt, _stream, _) = handshake_with_opts(&mut stack, 1000, &opts);
+    let una = srv_nxt;
+    let mss = 536u32;
+    let conn = stack.conns.values_mut().next().expect("conn");
+    for seg in 0..4u8 {
+        conn.tx_buf
+            .extend(std::iter::repeat_n(0xb0 + seg, mss as usize));
+    }
+    conn.dirty_handle.as_ref().expect("dirty handle").wake();
+    let mut tx = Vec::new();
+    let mut accepted = Vec::new();
+    stack.poll(100, &mut tx, &mut accepted);
+    assert_eq!(tx.len(), 4);
+    assert_eq!(
+        stack.conns.values().next().expect("conn").rto_ms,
+        INITIAL_RTO_MS
+    );
+
+    // One SACKed segment beyond a hole: recorded, but below the fast
+    // retransmit threshold (1 of 3 segments), so nothing is resent yet.
+    tx.clear();
+    stack.poll(110, &mut tx, &mut accepted);
+    let sack_opts = sack_option_bytes(&[(una.wrapping_add(mss), una.wrapping_add(2 * mss))]);
+    let _ = stack.push_ip_tcp(&make_seg(1001, una, TCP_ACK, 1024, &sack_opts, &[])); // must_use result intentionally ignored (setup side effect only)
+    stack.poll(110, &mut tx, &mut accepted);
+    assert!(tx.is_empty(), "one SACKed segment must not fast-retransmit");
+    let conn = stack.conns.values().next().expect("conn");
+    assert_eq!(
+        conn.sack_scoreboard[0],
+        Some((una.wrapping_add(mss), una.wrapping_add(2 * mss)))
+    );
+    assert!(conn.rtt_seq.is_some());
+
+    // RTO at 100 + 200 ms: scoreboard and RTT sample are dropped, the
+    // head segment is retransmitted, and the RTO doubles to 400 ms.
+    tx.clear();
+    stack.poll(100 + INITIAL_RTO_MS, &mut tx, &mut accepted);
+    assert_eq!(tx.len(), 1, "RTO must retransmit from snd_una");
+    let seg = parse_tcp(parse_ip(&tx[0]).expect("ip").payload).expect("tcp");
+    assert_eq!(seg.seq, una);
+    let conn = stack.conns.values().next().expect("conn");
+    assert!(
+        conn.sack_scoreboard_empty(),
+        "RTO must clear the scoreboard"
+    );
+    assert_eq!(conn.rtt_seq, None);
+    assert_eq!(conn.retries, 1);
+    assert_eq!(conn.rto_ms, INITIAL_RTO_MS * 2);
+
+    // The next timeout doubles again (400 -> 800 ms).
+    tx.clear();
+    stack.poll(
+        100 + INITIAL_RTO_MS + INITIAL_RTO_MS * 2,
+        &mut tx,
+        &mut accepted,
+    );
+    assert_eq!(tx.len(), 1);
+    let conn = stack.conns.values().next().expect("conn");
+    assert_eq!(conn.retries, 2);
+    assert_eq!(conn.rto_ms, INITIAL_RTO_MS * 4);
 }

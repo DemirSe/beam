@@ -411,10 +411,21 @@ pub fn parse_tcp(payload: &[u8]) -> Option<TcpSegmentView<'_>> {
     })
 }
 
-/// Parses MSS and RFC 7323 Window Scale from TCP SYN options.
-pub fn parse_tcp_syn_options(options: &[u8]) -> (Option<u16>, Option<u8>) {
+/// One selective-acknowledgement block from a TCP SACK option (RFC 2018):
+/// the half-open byte range `[left_edge, right_edge)` in sequence space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SackBlock {
+    pub left_edge: u32,
+    pub right_edge: u32,
+}
+
+/// Parses MSS, RFC 7323 Window Scale, and RFC 2018 SACK-Permitted from TCP
+/// SYN options. The third element is `true` only for a well-formed
+/// SACK-Permitted option (kind 4, length 2).
+pub fn parse_tcp_syn_options(options: &[u8]) -> (Option<u16>, Option<u8>, bool) {
     let mut mss = None;
     let mut wscale = None;
+    let mut sack_permitted = false;
     let mut i = 0;
     while i < options.len() {
         match options[i] {
@@ -432,12 +443,76 @@ pub fn parse_tcp_syn_options(options: &[u8]) -> (Option<u16>, Option<u8>) {
                     mss = Some(u16::from_be_bytes([options[i + 2], options[i + 3]]));
                 } else if kind == 3 && len == 3 {
                     wscale = Some(options[i + 2].min(14));
+                } else if kind == 4 && len == 2 {
+                    sack_permitted = true;
                 }
                 i += len;
             }
         }
     }
-    (mss, wscale)
+    (mss, wscale, sack_permitted)
+}
+
+/// Parses RFC 2018 SACK blocks (option kind 5) from TCP options.
+///
+/// Returns at most 4 blocks (the RFC 2018 limit per option) and their count.
+/// A SACK option is accepted only with length `2 + 8*n` for `n` in `1..=4`;
+/// malformed or truncated options are ignored without panicking, and option
+/// walking stops at the same malformed-length boundary as
+/// [`parse_tcp_syn_options`]. Empty ranges are returned as-is; the caller
+/// clips them to the send window.
+pub fn parse_tcp_sack_blocks(options: &[u8]) -> ([SackBlock; 4], usize) {
+    let mut blocks = [SackBlock::default(); 4];
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < options.len() {
+        match options[i] {
+            0 => break,
+            1 => i += 1,
+            kind => {
+                if i + 1 >= options.len() {
+                    break;
+                }
+                let len = usize::from(options[i + 1]);
+                if len < 2 || i + len > options.len() {
+                    break;
+                }
+                if kind == 5 {
+                    let body = len.saturating_sub(2);
+                    let n = body / 8;
+                    if body % 8 == 0 && (1..=4).contains(&n) {
+                        for k in 0..n {
+                            if count >= 4 {
+                                break;
+                            }
+                            let off = i + 2 + k * 8;
+                            let left = u32::from_be_bytes([
+                                options[off],
+                                options[off + 1],
+                                options[off + 2],
+                                options[off + 3],
+                            ]);
+                            let right = u32::from_be_bytes([
+                                options[off + 4],
+                                options[off + 5],
+                                options[off + 6],
+                                options[off + 7],
+                            ]);
+                            blocks[count] = SackBlock {
+                                left_edge: left,
+                                right_edge: right,
+                            };
+                            count += 1;
+                        }
+                    }
+                    // Malformed SACK lengths are ignored; walking resumes
+                    // after this option because its length was validated.
+                }
+                i += len;
+            }
+        }
+    }
+    (blocks, count)
 }
 
 /// Builds a complete IPv4 or IPv6 TCP packet directly from two payload slices
@@ -1496,6 +1571,77 @@ mod tests {
         assert_eq!(seg.ack, 1001);
         // Never reply to an incoming RST.
         assert!(build_tcp_rst_for_packet(&rst_ip).is_none());
+    }
+
+    fn sack_option(blocks: &[(u32, u32)]) -> Vec<u8> {
+        let mut opt = vec![5u8, (2 + 8 * blocks.len()) as u8];
+        for &(left, right) in blocks {
+            opt.extend_from_slice(&left.to_be_bytes());
+            opt.extend_from_slice(&right.to_be_bytes());
+        }
+        opt
+    }
+
+    #[test]
+    fn syn_options_report_sack_permitted_only_for_well_formed_kind_4() {
+        // MSS + NOP + Window Scale + SACK-Permitted.
+        let opts = [2, 4, 0x05, 0xb4, 1, 3, 3, 6, 4, 2, 1, 1];
+        let (mss, wscale, sack) = parse_tcp_syn_options(&opts);
+        assert_eq!(mss, Some(1460));
+        assert_eq!(wscale, Some(6));
+        assert!(sack);
+
+        // No SACK-Permitted: not negotiated.
+        let opts = [2, 4, 0x05, 0xb4, 1, 3, 3, 6];
+        let (_, _, sack) = parse_tcp_syn_options(&opts);
+        assert!(!sack);
+
+        // Malformed kind 4 (length other than 2) does not negotiate either.
+        for opts in [&[4, 3, 9, 0][..], &[4, 1][..], &[4][..], &[][..]] {
+            let (_, _, sack) = parse_tcp_syn_options(opts);
+            assert!(!sack, "options {opts:?}");
+        }
+    }
+
+    #[test]
+    fn sack_blocks_parse_one_to_four_and_ignore_malformed_options() {
+        for n in 1..=4usize {
+            let blocks_in: Vec<(u32, u32)> = (0..n)
+                .map(|k| (1000 + 100 * k as u32, 1100 + 100 * k as u32))
+                .collect();
+            let mut opts = vec![1u8]; // leading NOP
+            opts.extend_from_slice(&sack_option(&blocks_in));
+            opts.extend_from_slice(&[0, 0]);
+            let (blocks, count) = parse_tcp_sack_blocks(&opts);
+            assert_eq!(count, n);
+            for (got, want) in blocks.iter().take(count).zip(&blocks_in) {
+                assert_eq!((got.left_edge, got.right_edge), *want);
+            }
+        }
+
+        // Malformed or truncated inputs never panic and yield no blocks.
+        let malformed: Vec<Vec<u8>> = vec![
+            vec![],
+            vec![0],
+            vec![1, 1, 1],
+            vec![5],
+            vec![5, 2],                                 // zero blocks
+            vec![5, 12, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10], // length not 2+8*n
+            vec![5, 10, 1, 2, 3],                       // truncated body
+            vec![5, 255, 1, 2, 3],                      // length past options
+            vec![5, 0, 1, 2],                           // length below 2
+            vec![4, 2, 1, 1],                           // SACK-Permitted, not SACK
+            {
+                // five blocks exceed RFC 2018
+                let mut v = vec![5u8, 42];
+                v.extend_from_slice(&[0u8; 40]);
+                v
+            },
+        ];
+        for opts in &malformed {
+            let (_, count) = parse_tcp_sack_blocks(opts);
+            assert_eq!(count, 0, "options {opts:?}");
+        }
     }
 
     fn build_ipv6_with_headers(
