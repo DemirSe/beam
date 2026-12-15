@@ -4462,48 +4462,38 @@ async fn local_answer_blocked_on_cache_lock_after_network_change_is_not_cached()
     let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_301);
     let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
     interceptor.handle_query(src, dst, &wire);
-    // A holder thread owns the cache lock (leader is still awaiting the
+    // A holder OS thread owns the cache lock (leader is still awaiting the
     // server) and clears local entries under it only after release, exactly
-    // like on_network_change after its generation bump.
+    // like on_network_change after its generation bump. All waiting while the
+    // mutex is held stays on the OS thread (never Tokio timers) so a resolver
+    // worker blocking on cache.lock() cannot starve the timer that releases it.
     let (acq_tx, acq_rx) = std::sync::mpsc::channel::<()>();
-    let (rel_tx, rel_rx) = std::sync::mpsc::channel::<()>();
-    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
     let cache_arc = Arc::clone(&interceptor.cache);
-    std::thread::spawn(move || {
+    let net_gen = interceptor.net_gen.clone();
+    let holder = std::thread::spawn(move || {
         let mut guard = cache_arc.lock().expect("cache lock");
         let _ = acq_tx.send(());
-        let _ = rel_rx.recv();
+        go_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("holder go signal");
+        std::thread::sleep(Duration::from_millis(150));
+        net_gen.send_modify(|g| *g = g.wrapping_add(1));
         guard.clear_local();
         drop(guard);
-        let _ = done_tx.send(());
     });
-    timeout(Duration::from_secs(5), async {
-        while acq_rx.try_recv().is_err() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("holder acquires cache lock");
+    acq_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("holder acquires cache lock");
     release.notify_one();
-    timeout(
-        Duration::from_secs(5),
-        tokio::time::sleep(Duration::from_millis(500)),
-    )
-    .await
-    .expect("sleep bounded");
-    interceptor.net_gen.send_modify(|g| *g = g.wrapping_add(1));
-    let _ = rel_tx.send(());
+    let _ = go_tx.send(());
+    tokio::task::spawn_blocking(move || holder.join().expect("holder thread"))
+        .await
+        .expect("holder join");
     let _pkt = timeout(Duration::from_secs(5), tun_rx.recv())
         .await
         .expect("reply timeout")
         .expect("reply pkt");
-    timeout(Duration::from_secs(5), async {
-        while done_rx.try_recv().is_err() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("holder releases cache lock");
     timeout(Duration::from_secs(5), server)
         .await
         .expect("server timeout")
