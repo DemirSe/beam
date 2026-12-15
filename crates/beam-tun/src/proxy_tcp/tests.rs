@@ -215,6 +215,27 @@ fn stalled_small_pending_chunks_stay_memory_bounded() {
 }
 
 #[test]
+fn small_coalesce_chunks_keep_pooled_capacity() {
+    // At or below the 16 KiB shrink floor, a pooled 4 KiB buffer must pass
+    // through untouched instead of paying a shrink-and-regrow per chunk.
+    let mut stack = ProxyTcpStack::new(TcpStackConfig::default());
+    let (_srv_nxt, _stream) = handshake(&mut stack, 1000);
+    let conn = stack.conns.values_mut().next().expect("conn");
+    let mut buf = Vec::with_capacity(RELAY_SMALL_BUF_BYTES);
+    buf.extend_from_slice(&[0x5a; 128]);
+    let cap_before = buf.capacity();
+    conn.rcv_coalesce = buf;
+    conn.queue_coalesce_chunk();
+    let queued = conn.pending_to_relay.back().expect("queued chunk");
+    assert_eq!(queued.len(), 128);
+    assert_eq!(
+        queued.capacity(),
+        cap_before,
+        "a small pooled buffer must not be reallocated by the shrink path"
+    );
+}
+
+#[test]
 fn drain_ooo_delivers_across_the_u32_wraparound() {
     let mut stack = ProxyTcpStack::new(TcpStackConfig::default());
     let (_srv_nxt, _acc) = handshake(&mut stack, 1000);
@@ -677,8 +698,8 @@ fn in_window_rst_gets_challenge_ack_out_of_window_rst_is_silent() {
         .expect("flow must survive a blind RST");
     assert_eq!(conn.state, TcpState::Established);
     assert_eq!(
-        conn.last_activity_ms, 20,
-        "rejected RST must not refresh the idle clock (handshake ACK was at 20)"
+        conn.last_activity_ms, 10,
+        "rejected RST must not refresh the idle clock (handshake ACK was pushed after the poll at 10)"
     );
     assert!(
         tx.is_empty(),
@@ -694,7 +715,7 @@ fn in_window_rst_gets_challenge_ack_out_of_window_rst_is_silent() {
     let conn = stack.conns.values().next().expect("flow must survive");
     assert_eq!(conn.state, TcpState::Established);
     assert_eq!(
-        conn.last_activity_ms, 20,
+        conn.last_activity_ms, 10,
         "challenge ACK must not stamp activity"
     );
     assert_eq!(tx.len(), 1, "in-window RST must get a challenge ACK");
@@ -1169,29 +1190,40 @@ async fn dropping_an_unsplit_stream_releases_in_flight_bytes() {
 }
 
 #[test]
-fn rx_queue_overflow_is_counted() {
+fn segments_are_processed_on_push_without_a_queue() {
     let drops = Arc::new(DropCounters::default());
     let mut stack = ProxyTcpStack::new(TcpStackConfig::default());
     stack.set_drop_counters(Arc::clone(&drops));
 
+    // Direct processing: the SYN creates the flow and emits its SYN|ACK into
+    // `pending_tx` at push time, with no poll in between and no incoming
+    // queue that could overflow.
     let syn = make_seg(1000, 0, TCP_SYN, 65_535, &[], &[]);
-    for _ in 0..MAX_INCOMING_PACKETS {
-        let _ = stack.push_ip_tcp(&syn); // must_use result intentionally ignored (setup side effect only)
-    }
-    assert_eq!(drops.snapshot().tcp_rx_overflow, 0);
-
-    let _ = stack.push_ip_tcp(&syn); // must_use result intentionally ignored (setup side effect only)
-    assert_eq!(drops.snapshot().tcp_rx_overflow, 1);
-    assert!(
-        drops.snapshot().as_status_value().contains("tcp_rx_ovf:1"),
-        "overflow must be visible in the status value"
+    assert!(stack.push_ip_tcp(&syn));
+    assert_eq!(
+        stack.conns.len(),
+        1,
+        "push must create the flow immediately"
+    );
+    assert_eq!(
+        stack.pending_tx.len(),
+        1,
+        "the SYN|ACK waits in pending_tx for the next poll"
     );
 
-    // The bounded queue still drains normally.
+    // Duplicate SYNs re-send SYN|ACK immediately; still no queue to overflow.
+    for _ in 0..4 {
+        assert!(stack.push_ip_tcp(&syn));
+    }
+    assert_eq!(drops.snapshot().tcp_rx_overflow, 0);
+    assert_eq!(stack.pending_tx.len(), 5);
+
     let mut tx = Vec::new();
     let mut accepted = Vec::new();
     stack.poll(10, &mut tx, &mut accepted);
+    assert_eq!(tx.len(), 5, "poll drains every pending SYN|ACK in order");
     assert_eq!(stack.conns.len(), 1);
+    assert!(stack.pending_tx.is_empty(), "poll must drain pending TX");
 }
 
 #[test]
@@ -2015,14 +2047,16 @@ fn custom_handshake_and_idle_timeouts_take_effect() {
     let mut accepted = Vec::new();
 
     // 1. Half-open SYN expires at custom handshake_timeout_ms (1_500 ms), not 10_000 ms.
+    // The SYN is processed on push at the stack clock (last poll, initially
+    // 0), so its deadline is 0 + 1_500.
     let _ = stack.push_ip_tcp(&make_seg(100, 0, TCP_SYN, 65535, &[], &[])); // must_use result intentionally ignored (setup side effect only)
     stack.poll(100, &mut tx, &mut accepted);
     assert_eq!(stack.conns.len(), 1);
     tx.clear();
-    stack.poll(1599, &mut tx, &mut accepted);
+    stack.poll(1499, &mut tx, &mut accepted);
     assert_eq!(stack.conns.len(), 1);
     tx.clear();
-    stack.poll(1600, &mut tx, &mut accepted);
+    stack.poll(1500, &mut tx, &mut accepted);
     assert!(
         stack.conns.is_empty(),
         "half-open handshake must expire at custom handshake_timeout_ms"
@@ -2031,13 +2065,14 @@ fn custom_handshake_and_idle_timeouts_take_effect() {
     // 2. Established connection expires at custom idle_timeout_ms (4_000 ms), not 300_000 ms.
     let (_srv_nxt, _acc) = handshake(&mut stack, 500);
     assert_eq!(stack.conns.len(), 1);
-    // `handshake()` completes at now_ms = 20, so idle deadline is 4020.
-    assert_eq!(stack.poll_delay_ms(20), Some(4_000));
+    // `handshake()` pushes its ACK after its poll at 10, so the segment
+    // stamps activity at 10 and the idle deadline is 4010.
+    assert_eq!(stack.poll_delay_ms(20), Some(3_990));
     tx.clear();
-    stack.poll(4019, &mut tx, &mut accepted);
+    stack.poll(4009, &mut tx, &mut accepted);
     assert_eq!(stack.conns.len(), 1);
     tx.clear();
-    stack.poll(4020, &mut tx, &mut accepted);
+    stack.poll(4010, &mut tx, &mut accepted);
     assert!(
         stack.conns.is_empty(),
         "established connection must expire at custom idle_timeout_ms"
@@ -2048,35 +2083,27 @@ fn custom_handshake_and_idle_timeouts_take_effect() {
 }
 
 #[test]
-fn incoming_buffers_shrink_after_a_large_burst_is_polled() {
+fn large_burst_is_processed_on_push_and_drains_at_poll() {
     let mut stack = ProxyTcpStack::new(TcpStackConfig::default());
     let (srv_nxt, _acc) = handshake(&mut stack, 1000);
 
-    // Queue one burst that is well above both shrink thresholds.
+    // Push one burst well beyond the old incoming-queue shrink thresholds.
+    // Direct processing folds it into flow state at push time, so the
+    // receive sequence has already advanced before any poll runs and no
+    // burst-sized incoming buffer is retained.
     let payload = vec![0x11u8; 1200];
     let mut seq = 1001u32;
     for _ in 0..512 {
-        let _ = stack.push_ip_tcp(&make_seg(seq, srv_nxt, TCP_ACK, 65535, &[], &payload)); // must_use result intentionally ignored (setup side effect only)
+        assert!(stack.push_ip_tcp(&make_seg(seq, srv_nxt, TCP_ACK, 65535, &[], &payload)));
         seq = seq.wrapping_add(payload.len() as u32);
     }
-    assert!(
-        stack.incoming_buf.capacity() > INCOMING_BUF_SHRINK_THRESHOLD,
-        "burst must grow the buffer past the shrink threshold"
-    );
-    assert!(stack.incoming_lens.capacity() > INCOMING_LENS_SHRINK_THRESHOLD);
+    let conn = stack.conns.values().next().expect("conn");
+    assert_eq!(conn.rcv_nxt, seq, "burst must be folded in at push time");
 
     let mut tx = Vec::new();
     let mut accepted = Vec::new();
     stack.poll(50, &mut tx, &mut accepted);
-
-    assert!(
-        stack.incoming_buf.capacity() <= INCOMING_BUF_SHRINK_THRESHOLD,
-        "polling a burst must release its peak allocation"
-    );
-    assert!(
-        stack.incoming_lens.capacity() <= INCOMING_LENS_SHRINK_THRESHOLD,
-        "polling a burst must release its peak length-vector allocation"
-    );
+    assert!(stack.pending_tx.is_empty(), "poll must drain pending TX");
 }
 
 #[test]
@@ -2305,6 +2332,9 @@ fn syn_at_capacity_evicts_the_oldest_stale_flow_on_the_first_attempt() {
 
     // One SYN finds the only eligible victim, however large the table is: the
     // scan is a full pass, not a rotating candidate window that could miss it.
+    // Poll at the probe time first so the stack clock (stamped on push) is
+    // the probe time, as in the engine loop.
+    stack.poll(probe_now, &mut tx, &mut accepted);
     tx.clear();
     push_from_port(&mut stack, 41_000, 5000, TCP_SYN, 65_535);
     stack.poll(probe_now, &mut tx, &mut accepted);
@@ -2424,6 +2454,8 @@ fn soft_eviction_prefers_closing_then_stale_syn_then_idle_established_and_never_
         .extend(b"active");
 
     // Now a 3rd SYN evicts the Closing flow1, sends RST, sets aborted, and admits 40003.
+    stack.poll(300, &mut tx, &mut accepted);
+    tx.clear();
     let _ = stack.push_ip_tcp(&syn3); // must_use result intentionally ignored (setup side effect only)
     stack.poll(300, &mut tx, &mut accepted);
     assert!(
@@ -2460,6 +2492,8 @@ fn soft_eviction_prefers_closing_then_stale_syn_then_idle_established_and_never_
         &[],
     )
     .expect("syn4");
+    stack.poll(300 + SOFT_EVICT_SYN_MIN_AGE_MS, &mut tx, &mut accepted);
+    tx.clear();
     let _ = stack.push_ip_tcp(&syn4); // must_use result intentionally ignored (setup side effect only)
     stack.poll(300 + SOFT_EVICT_SYN_MIN_AGE_MS, &mut tx, &mut accepted);
     assert!(!stack.conns.contains_key(&(client, 40003, server, 443)));
@@ -2496,6 +2530,12 @@ fn soft_eviction_prefers_closing_then_stale_syn_then_idle_established_and_never_
         &[],
     )
     .expect("syn5");
+    stack.poll(
+        idle_at + SOFT_EVICT_ESTABLISHED_IDLE_MS,
+        &mut tx,
+        &mut accepted,
+    );
+    tx.clear();
     let _ = stack.push_ip_tcp(&syn5); // must_use result intentionally ignored (setup side effect only)
     stack.poll(
         idle_at + SOFT_EVICT_ESTABLISHED_IDLE_MS,
@@ -2767,6 +2807,12 @@ fn soft_eviction_never_evicts_protected_push_ports_and_respects_3m_idle_threshol
         &[],
     )
     .expect("syn3");
+    stack.poll(
+        200 + SOFT_EVICT_ESTABLISHED_IDLE_MS - 1,
+        &mut tx,
+        &mut accepted,
+    );
+    tx.clear();
     let _ = stack.push_ip_tcp(&syn3); // must_use result intentionally ignored (setup side effect only)
     stack.poll(
         200 + SOFT_EVICT_ESTABLISHED_IDLE_MS - 1,
@@ -2783,6 +2829,8 @@ fn soft_eviction_never_evicts_protected_push_ports_and_respects_3m_idle_threshol
 
     // At t = 200 + 180_000: https_flow reaches 180 s idle and yields its slot,
     // while the older FCM push_flow (5228) stays untouched.
+    stack.poll(200 + SOFT_EVICT_ESTABLISHED_IDLE_MS, &mut tx, &mut accepted);
+    tx.clear();
     let _ = stack.push_ip_tcp(&syn3); // must_use result intentionally ignored (setup side effect only)
     stack.poll(200 + SOFT_EVICT_ESTABLISHED_IDLE_MS, &mut tx, &mut accepted);
     assert!(

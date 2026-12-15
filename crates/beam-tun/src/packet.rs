@@ -538,6 +538,19 @@ pub fn build_ip_tcp_packet_slices_into(
                 window,
                 tcp_header_len,
             );
+            // Accumulate the TCP checksum from the header and the source
+            // slices before copying them, instead of re-reading the assembled
+            // packet a second time. The 20-byte header and the options
+            // (length a multiple of 4) stay word-aligned; only the payload
+            // pair needs the odd-boundary join in `sum_bytes_pair`. The
+            // header checksum field is still zero here, as the fold needs.
+            let tcp_sum = addr_sum
+                + u64::from(IP_PROTO_TCP)
+                + tcp_len as u64
+                + sum_bytes(&hdr[IPV4_MIN_HEADER_LEN..])
+                + sum_bytes(options)
+                + sum_bytes_pair(payload_a, payload_b);
+            let tcp_cksum = fold_checksum(tcp_sum);
             pkt.extend_from_slice(&hdr);
             if !options.is_empty() {
                 pkt.extend_from_slice(options);
@@ -548,10 +561,8 @@ pub fn build_ip_tcp_packet_slices_into(
             if !payload_b.is_empty() {
                 pkt.extend_from_slice(payload_b);
             }
-            let tcp = &mut pkt[IPV4_MIN_HEADER_LEN..];
-            let tcp_sum = addr_sum + u64::from(IP_PROTO_TCP) + tcp.len() as u64 + sum_bytes(tcp);
-            let tcp_cksum = fold_checksum(tcp_sum);
-            tcp[16..18].copy_from_slice(&tcp_cksum.to_be_bytes());
+            pkt[IPV4_MIN_HEADER_LEN + 16..IPV4_MIN_HEADER_LEN + 18]
+                .copy_from_slice(&tcp_cksum.to_be_bytes());
             true
         }
         (IpAddr::V6(s6), IpAddr::V6(d6)) => {
@@ -580,6 +591,16 @@ pub fn build_ip_tcp_packet_slices_into(
                 window,
                 tcp_header_len,
             );
+            // Same accumulate-before-copy checksum as the IPv4 arm; the
+            // pseudo-header words come from the addresses directly.
+            let tcp_sum = sum_bytes(&s6.octets())
+                + sum_bytes(&d6.octets())
+                + u64::from(IP_PROTO_TCP)
+                + tcp_len as u64
+                + sum_bytes(&pkt[IPV6_HEADER_LEN..])
+                + sum_bytes(options)
+                + sum_bytes_pair(payload_a, payload_b);
+            let tcp_cksum = fold_checksum(tcp_sum);
             if !options.is_empty() {
                 pkt.extend_from_slice(options);
             }
@@ -589,9 +610,8 @@ pub fn build_ip_tcp_packet_slices_into(
             if !payload_b.is_empty() {
                 pkt.extend_from_slice(payload_b);
             }
-            let tcp = &mut pkt[IPV6_HEADER_LEN..];
-            let tcp_cksum = l4_ipv6_checksum(s6, d6, IP_PROTO_TCP, tcp);
-            tcp[16..18].copy_from_slice(&tcp_cksum.to_be_bytes());
+            pkt[IPV6_HEADER_LEN + 16..IPV6_HEADER_LEN + 18]
+                .copy_from_slice(&tcp_cksum.to_be_bytes());
             true
         }
         _ => false,
@@ -1054,6 +1074,23 @@ pub fn sum_bytes(data: &[u8]) -> u64 {
     }
 }
 
+/// Sums two consecutive slices as one byte stream, so callers can checksum
+/// payload slices before copying them into the packet being built.
+///
+/// The result is equivalent to `sum_bytes` over the concatenation under the
+/// modulo-65535 equivalence the checksum fold consumes. An even-length
+/// first slice keeps word alignment and sums independently; an odd-length
+/// first slice ends mid-word, so its last byte is the high byte of the word
+/// completed by the second slice's first byte, and the rest of the second
+/// slice continues word-aligned.
+fn sum_bytes_pair(a: &[u8], b: &[u8]) -> u64 {
+    if a.len().is_multiple_of(2) || b.is_empty() {
+        return sum_bytes(a) + sum_bytes(b);
+    }
+    let last = a[a.len() - 1];
+    sum_bytes(&a[..a.len() - 1]) + (u64::from(last) << 8 | u64::from(b[0])) + sum_bytes(&b[1..])
+}
+
 #[inline]
 fn fold_checksum(mut sum: u64) -> u16 {
     sum = (sum & 0xffff_ffff) + (sum >> 32);
@@ -1127,6 +1164,63 @@ mod tests {
         assert_eq!(ip6.src_ip, IpAddr::V6(src6));
         assert_eq!(ip6.dst_ip, IpAddr::V6(dst6));
         assert_eq!(parse_udp(ip6.payload).expect("udp6").payload, b"dns-v6");
+    }
+
+    #[test]
+    fn tcp_checksum_is_valid_for_odd_payload_splits() {
+        // The checksum accumulates over the source slices before copying;
+        // an odd-length first slice joins mid-word into the second, which
+        // is where a naive per-slice sum would corrupt the result.
+        let src4 = Ipv4Addr::new(172, 19, 0, 1);
+        let dst4 = Ipv4Addr::new(1, 1, 1, 1);
+        for (a, b) in [
+            (b"abc" as &[u8], b"defgh" as &[u8]),
+            (b"abc", b""),
+            (b"abcd", b"xyz"),
+        ] {
+            let pkt = build_ip_tcp_packet_slices(
+                IpAddr::V4(src4),
+                50000,
+                IpAddr::V4(dst4),
+                443,
+                7,
+                9,
+                TCP_ACK | TCP_PSH,
+                65535,
+                &[],
+                a,
+                b,
+            )
+            .expect("build v4");
+            assert_eq!(internet_checksum(&pkt[..20]), 0, "v4 header {a:?}/{b:?}");
+            assert_eq!(
+                l4_ipv4_checksum(src4, dst4, IP_PROTO_TCP, &pkt[20..]),
+                0,
+                "v4 tcp {a:?}/{b:?}"
+            );
+        }
+
+        let src6: Ipv6Addr = "fd00:1::1".parse().expect("v6 src");
+        let dst6: Ipv6Addr = "fd00:2::2".parse().expect("v6 dst");
+        let pkt = build_ip_tcp_packet_slices(
+            IpAddr::V6(src6),
+            50000,
+            IpAddr::V6(dst6),
+            443,
+            7,
+            9,
+            TCP_ACK | TCP_PSH,
+            65535,
+            &[],
+            b"abc",
+            b"defgh",
+        )
+        .expect("build v6");
+        assert_eq!(
+            l4_ipv6_checksum(src6, dst6, IP_PROTO_TCP, &pkt[40..]),
+            0,
+            "v6 tcp odd split"
+        );
     }
 
     #[test]

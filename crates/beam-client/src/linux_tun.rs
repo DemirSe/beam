@@ -30,6 +30,11 @@ const MAX_PERSISTED_ROUTES: usize = 1024;
 /// Maximum `routes.state` size read during cleanup: 256 KiB, matching
 /// `beam_core::bounded_read`. Real state files are far below it.
 const MAX_ROUTES_STATE_BYTES: u64 = 256 * 1024;
+/// Transmit queue length for the TUN interface. The kernel default (500)
+/// is shallow for a burst-oriented tunnel interface; 1000 packets of
+/// headroom absorbs scheduler jitter without pinning meaningful memory
+/// (the queue only holds packets the reader has not consumed yet).
+const TUN_TXQUEUELEN: usize = 1000;
 const IP_CHILD_DEADLINE: Duration = Duration::from_millis(500);
 const IP_CHILD_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const MAX_IP_OUTPUT_BYTES: u64 = 64 * 1024;
@@ -438,6 +443,25 @@ impl LinuxRouteGuard {
     ) -> io::Result<Self> {
         run_ip(&["addr", "replace", cidr, "dev", ifname])?;
         run_ip(&["link", "set", "dev", ifname, "mtu", &mtu.to_string(), "up"])?;
+        // Best-effort: a healthy txqueuelen keeps bursts from hitting the
+        // 500-packet default and paying writability waits, but a kernel or
+        // iproute2 build that rejects it must not fail TUN setup — the
+        // default queue still works, just with more backpressure.
+        if let Err(err) = run_ip(&[
+            "link",
+            "set",
+            "dev",
+            ifname,
+            "txqueuelen",
+            &TUN_TXQUEUELEN.to_string(),
+        ]) {
+            debug!(
+                dev = %ifname,
+                error = %err,
+                txqueuelen = TUN_TXQUEUELEN,
+                "could not set TUN txqueuelen; keeping the kernel default"
+            );
+        }
 
         let configured_bypass_v4: Vec<String> = bypass_cidrs
             .iter()
@@ -3949,6 +3973,10 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
         assert!(result.is_err(), "a failed split route must fail setup");
 
         let log = read_fake_ip_log(&_fake.log_path());
+        assert!(
+            log.contains("link set dev lo txqueuelen 1000"),
+            "setup must raise the TUN txqueuelen above the 500 default: {log}"
+        );
         assert!(
             log.contains("route del 0.0.0.0/1 dev lo"),
             "installed split route survived: {log}"

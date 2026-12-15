@@ -9,7 +9,7 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use beam_core::address::{Address, NetLocation};
-use beam_core::client::pool::{DEFAULT_POOL_TTL, WarmPoolStats};
+use beam_core::client::pool::{DEFAULT_MAX_IN_FLIGHT_WARMS, DEFAULT_POOL_TTL, WarmPoolStats};
 use beam_core::client::{
     BeamClientConfig, ClientError, RealityPool, connect_tcp_vision_pooled, dial_reality_tls,
 };
@@ -977,6 +977,10 @@ where
     let relay_activity_registry = config
         .tcp_relay_idle_timeout
         .map(|_| Arc::new(RelayActivityRegistry::new()));
+    // Engine-loop-local flow->clock cache: segment touches hit the registry
+    // lock at most once per flow per `RELAY_TOUCH_CACHE_TTL` instead of once
+    // per segment (see `RelayActivityTouchCache`).
+    let mut relay_touch_cache = RelayActivityTouchCache::default();
     let tcp_permits = Arc::new(Semaphore::new(config.max_tcp_connections.max(1)));
     let dial_gate = Arc::new(DialGate::new(
         dial_concurrency(config.max_tcp_connections),
@@ -1255,7 +1259,7 @@ where
                                         && let Some(registry) =
                                             relay_activity_registry.as_ref()
                                     {
-                                        registry.touch_segment(&ip);
+                                        relay_touch_cache.touch_segment(registry, &ip, now);
                                     }
                                 }
                                 RouteDecision::ProxyUdp => {
@@ -1364,26 +1368,31 @@ where
 
 /// Drains at most [`TUN_RX_DRAIN_MAX`] queued replies before the engine reads
 /// more packets, keeping the loop bounded by [`TUN_TX_CHANNEL_CAP`].
+///
+/// The drained packets go out as one `send_tun_batch`, so a stalled device
+/// costs one shared TX writability budget for the whole drain instead of a
+/// fresh per-packet budget; on a stall the batch path counts and drops the
+/// undrained remainder (like the main TX batch) instead of re-waiting on
+/// the next engine iteration. Buffers are recycled after the flush.
 async fn drain_reply_queue<D: TunDevice>(
     device: &mut D,
     tun_rx: &mut mpsc::Receiver<Vec<u8>>,
     drops: &DropCounters,
     udp_bridge: &UdpNatBridge,
 ) -> Result<(), EngineError> {
+    let mut batch: Vec<Vec<u8>> = Vec::new();
     for _ in 0..TUN_RX_DRAIN_MAX {
-        let Ok(pkt) = tun_rx.try_recv() else {
-            break;
-        };
-        let stalled = send_tun_packet(device, &pkt, drops).await?;
-        // Reuse the packet allocation for the next reply instead of dropping it.
-        udp_bridge.recycle_reply_buf(pkt);
-        if stalled {
-            // The device is unwritable for a whole TX budget; pushing the
-            // rest of the queue through it would re-wait per packet and
-            // delay shutdown. Leave the remainder queued for the next
-            // engine iteration (bounded by the channel capacity).
-            break;
+        match tun_rx.try_recv() {
+            Ok(pkt) => batch.push(pkt),
+            Err(_) => break,
         }
+    }
+    if batch.is_empty() {
+        return Ok(());
+    }
+    send_tun_batch(device, &batch, drops).await?;
+    for pkt in batch {
+        udp_bridge.recycle_reply_buf(pkt);
     }
     Ok(())
 }
@@ -1758,20 +1767,92 @@ impl RelayActivityRegistry {
     /// relay for it is registered. Mirrors the stack's own activity rule:
     /// any parseable TCP header for a known flow counts, no payload needed.
     /// The store itself is throttled (see [`RelayIdle::touch_throttled`]);
-    /// the lookup still costs one lock and hash per segment.
+    /// the lookup still costs one lock and hash per call, so the engine hot
+    /// path goes through [`RelayActivityTouchCache`]; production cache
+    /// misses use [`Self::clock_for_key`] directly.
+    #[cfg(test)]
     fn touch_segment(&self, ip: &IpPacketView<'_>) {
         let Some(seg) = parse_tcp(ip.payload) else {
             return;
         };
         let key = (ip.src_ip, seg.src_port, ip.dst_ip, seg.dst_port);
-        let clock = self
-            .flows
+        if let Some(clock) = self.clock_for_key(key) {
+            clock.touch_throttled();
+        }
+    }
+
+    /// Returns the registered clock for `key`, cloning the shared handle so
+    /// the registry lock is released before the caller touches it.
+    fn clock_for_key(&self, key: TcpFlowKey) -> Option<RelayIdle> {
+        self.flows
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&key)
-            .cloned();
-        if let Some(clock) = clock {
+            .cloned()
+    }
+}
+
+/// How long one engine-loop-local cache entry skips the registry lookup.
+/// Production relay idle budgets are minutes, so a 1 s identity-refresh
+/// window cannot change stall detection; the per-hit
+/// [`RelayIdle::touch_throttled`] store still applies its own `idle / 16`
+/// throttle on top.
+const RELAY_TOUCH_CACHE_TTL: Duration = Duration::from_secs(1);
+/// Upper bound on cached flow touches. Distinct flows seen since the last
+/// clear; at the bound the cache clears wholesale and relearns lazily,
+/// which only costs one registry lookup per live flow.
+const RELAY_TOUCH_CACHE_MAX_ENTRIES: usize = 1024;
+
+/// Engine-loop-local `flow -> RelayIdle` cache in front of
+/// [`RelayActivityRegistry`].
+///
+/// Bulk transfers deliver a segment for the same flow at packet rate, and
+/// the registry lookup (global lock + hash + handle clone) dominated that
+/// path for no benefit: the clock store is already throttled. A cache hit
+/// inside [`RELAY_TOUCH_CACHE_TTL`] touches the cached clock directly with
+/// no lock; a miss or an expired entry takes the registry lock once and
+/// refreshes the entry. A reused four-tuple whose previous registration
+/// ended inside the TTL window may touch the old (orphaned) clock until
+/// the window expires — harmless, because the old relay is gone and the
+/// new clock starts fresh; after the window the lookup refreshes the
+/// identity, so stall detection for the new flow is exact from then on.
+#[derive(Default)]
+struct RelayActivityTouchCache {
+    entries: HashMap<TcpFlowKey, (RelayIdle, Instant)>,
+}
+
+impl RelayActivityTouchCache {
+    /// Refreshes the idle clock for the flow this segment belongs to,
+    /// consulting the registry lock only on a cache miss or TTL expiry.
+    /// Invalid segments and unregistered flows are silent no-ops, exactly
+    /// like [`RelayActivityRegistry::touch_segment`].
+    fn touch_segment(
+        &mut self,
+        registry: &RelayActivityRegistry,
+        ip: &IpPacketView<'_>,
+        now: Instant,
+    ) {
+        let Some(seg) = parse_tcp(ip.payload) else {
+            return;
+        };
+        let key = (ip.src_ip, seg.src_port, ip.dst_ip, seg.dst_port);
+        if let Some((clock, last_lookup)) = self.entries.get(&key)
+            && now.saturating_duration_since(*last_lookup) < RELAY_TOUCH_CACHE_TTL
+        {
             clock.touch_throttled();
+            return;
+        }
+        match registry.clock_for_key(key) {
+            Some(clock) => {
+                clock.touch_throttled();
+                if self.entries.len() >= RELAY_TOUCH_CACHE_MAX_ENTRIES {
+                    self.entries.clear();
+                }
+                self.entries.insert(key, (clock, now));
+            }
+            None => {
+                self.entries.remove(&key);
+            }
         }
     }
 }
@@ -2491,21 +2572,23 @@ fn server_candidate_ips(candidates: &[SocketAddr]) -> Vec<IpAddr> {
 }
 
 /// Pre-warmed REALITY TLS pool size: 0 when disabled, 2 on mobile profiles
-/// (`<= 128` flows), and 3 on desktop profiles. Warming only runs on demand
-/// after a real TCP dial succeeds; at most `max_idle` sockets may rest parked
-/// until next use, network reset, or shutdown.
+/// (`<= 128` flows, kept small to protect battery and radio wakeups), and
+/// 6 on desktop profiles. Warming only runs on demand after a real TCP dial
+/// succeeds (or on network recovery); at most `max_idle` sockets may rest
+/// parked until next use, network reset, or shutdown.
 ///
-/// Note: the engine spawner refuses to warm while any socket is already
-/// parked (`idle_len() != 0`), so the engine path itself never parks more
-/// than one stream; slots 2-3 are reachable only through the direct pool
-/// API. The sizes are kept for that API and a future multi-warm spawner.
+/// The engine spawner fills the pool in bursts (see
+/// `maybe_spawn_warm_inner`): one trigger spawns up to
+/// [`MAX_BURST_WARM_SPAWNS`] tasks, bounded by the pool's own in-flight
+/// claim cap and idle capacity, and later triggers top the pool back up
+/// toward this size on the warm-cooldown cadence.
 fn reality_pool_size(max_tcp_connections: usize) -> usize {
     if max_tcp_connections == 0 {
         0
     } else if max_tcp_connections <= 128 {
         2
     } else {
-        3
+        6
     }
 }
 
@@ -2534,6 +2617,23 @@ fn warm_activity_window_ms(max_tcp_connections: usize) -> u64 {
 /// this floor each poll would double the upstream handshake rate.
 const WARM_COOLDOWN_MS: u64 = 3_000;
 
+/// Max warm tasks one trigger may spawn. The pool itself caps concurrent
+/// in-flight claims (`min(max_idle, DEFAULT_MAX_IN_FLIGHT_WARMS)`), so this
+/// never over-admits dials; tasks that lose the claim or the cooldown
+/// stamp abort before dialing. Later triggers refill toward the pool
+/// target on the [`WARM_COOLDOWN_MS`] cadence.
+const MAX_BURST_WARM_SPAWNS: usize = DEFAULT_MAX_IN_FLIGHT_WARMS;
+
+/// Bit position of the burst-left counter packed into the warm window
+/// stamp (see `WarmBurstGate::last_warm_window_packed`).
+const WARM_BURST_LEFT_SHIFT: u32 = 4;
+
+/// Packs a warm-window stamp (`elapsed_ms + 1`) with the number of burst
+/// admissions still available inside that window (low 4 bits).
+fn pack_warm_window(stamp_plus_one: u64, burst_left: u64) -> u64 {
+    (stamp_plus_one << WARM_BURST_LEFT_SHIFT) | (burst_left & 0xf)
+}
+
 /// Lock-free recent-activity detector for speculative REALITY TLS pre-warming.
 struct WarmBurstGate {
     /// Gap in ms between consecutive successful dials that still counts as
@@ -2542,9 +2642,12 @@ struct WarmBurstGate {
     /// Elapsed ms since `engine_start` + 1 of the previous successful TCP dial
     /// (`0` = none yet).
     last_dial_ms_plus_one: AtomicU64,
-    /// Elapsed ms since `engine_start` + 1 of the last admitted warm
-    /// (`0` = none yet).
-    last_warm_ms_plus_one: AtomicU64,
+    /// Packed warm-window stamp: `(stamp_ms + 1) << 4 | burst_left`, where
+    /// `stamp_ms` is the elapsed-ms time the current cooldown window opened
+    /// and `burst_left` is how many further burst admissions that window
+    /// still grants. `0` = no window yet. Packing both into one atomic
+    /// keeps stamp-plus-budget updates race-free with a single CAS.
+    last_warm_window_packed: AtomicU64,
     /// Test-only count of warm tasks spawned at the synchronous decision,
     /// incremented before `tokio::spawn`. This counts spawns, not dials:
     /// a burst can spawn several tasks of which at most one stamps the
@@ -2572,7 +2675,7 @@ impl WarmBurstGate {
         Self {
             activity_window_ms,
             last_dial_ms_plus_one: AtomicU64::new(0),
-            last_warm_ms_plus_one: AtomicU64::new(0),
+            last_warm_window_packed: AtomicU64::new(0),
             #[cfg(test)]
             spawned_warms: AtomicU64::new(0),
             engine_start,
@@ -2582,7 +2685,7 @@ impl WarmBurstGate {
     /// Records one successful TCP dial and returns `true` when it lands within
     /// the recent-activity window of the previous dial. Recording activity
     /// does NOT stamp the warm cooldown: the stamp is only taken by
-    /// [`Self::try_stamp_warm`] after every other warm precondition (pool
+    /// [`Self::try_stamp_warm_burst`] after every other warm precondition (pool
     /// room, spare dial permit, warm claim) has succeeded, so a rejected warm
     /// attempt never burns the cooldown window.
     fn record_dial_and_is_recent_activity(&self) -> bool {
@@ -2604,26 +2707,53 @@ impl WarmBurstGate {
     }
 
     fn warm_cooldown_elapsed_at(&self, now_ms: u64) -> bool {
-        let last = self.last_warm_ms_plus_one.load(Ordering::Acquire);
-        last == 0 || now_ms.saturating_sub(last - 1) >= WARM_COOLDOWN_MS
+        let packed = self.last_warm_window_packed.load(Ordering::Acquire);
+        packed == 0
+            || now_ms.saturating_sub((packed >> WARM_BURST_LEFT_SHIFT) - 1) >= WARM_COOLDOWN_MS
     }
 
     /// Atomically stamps the warm cooldown when it has elapsed. Stamping is
-    /// the admission itself, so two spawned warms racing past the pure
-    /// cooldown check cannot both dial: the loser sees `false` and aborts
-    /// before dialing.
-    fn try_stamp_warm(&self) -> bool {
+    /// the admission itself, so spawned warms racing past the pure
+    /// cooldown check cannot exceed the window's burst budget: excess
+    /// tasks see `false` and abort before dialing. The first admission in
+    /// a window grants `burst` dials for that window, so one trigger can
+    /// refill several pool slots at once while later triggers still wait
+    /// out the cooldown.
+    fn try_stamp_warm_burst(&self, burst: usize) -> bool {
         let now_ms = u64::try_from(self.engine_start.elapsed().as_millis()).unwrap_or(u64::MAX - 1);
-        self.try_stamp_warm_at(now_ms)
+        self.try_stamp_warm_burst_at(now_ms, burst)
     }
 
+    #[cfg(test)]
     fn try_stamp_warm_at(&self, now_ms: u64) -> bool {
+        self.try_stamp_warm_burst_at(now_ms, 1)
+    }
+
+    fn try_stamp_warm_burst_at(&self, now_ms: u64, burst: usize) -> bool {
+        let burst = u64::try_from(burst.clamp(1, 15)).unwrap_or(1);
         let stamp = now_ms.saturating_add(1);
-        self.last_warm_ms_plus_one
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |last| {
-                (last == 0 || now_ms.saturating_sub(last - 1) >= WARM_COOLDOWN_MS).then_some(stamp)
-            })
-            .is_ok()
+        loop {
+            let packed = self.last_warm_window_packed.load(Ordering::Acquire);
+            let window_open = packed == 0
+                || now_ms.saturating_sub((packed >> WARM_BURST_LEFT_SHIFT) - 1) >= WARM_COOLDOWN_MS;
+            let next = if window_open {
+                // This admission opens the window and spends one of `burst`.
+                pack_warm_window(stamp, burst - 1)
+            } else {
+                let left = packed & 0xf;
+                if left == 0 {
+                    return false;
+                }
+                pack_warm_window(packed >> WARM_BURST_LEFT_SHIFT, left - 1)
+            };
+            if self
+                .last_warm_window_packed
+                .compare_exchange(packed, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return true;
+            }
+        }
     }
 
     #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
@@ -2637,13 +2767,14 @@ impl WarmBurstGate {
 enum WarmTrigger {
     /// A successful dial landed within the recent-activity window.
     RecentActivity,
-    /// The network changed and the (invalidated) pool needs one refill.
+    /// The network changed and the (invalidated) pool needs a burst refill.
     NetworkChange,
 }
 
-/// Spawns at most one background REALITY TLS pre-warm after a successful dial
-/// when recent dial activity proves the host is in use (see
-/// [`WarmBurstGate::record_dial_and_is_recent_activity`]).
+/// Spawns a burst of background REALITY TLS pre-warms after a successful
+/// dial (pool consumption) when recent dial activity proves the host is in
+/// use (see [`WarmBurstGate::record_dial_and_is_recent_activity`]), topping
+/// the pool back up toward its target size.
 #[allow(clippy::too_many_arguments)]
 fn maybe_spawn_reality_warm(
     client_config: Arc<BeamClientConfig>,
@@ -2666,13 +2797,13 @@ fn maybe_spawn_reality_warm(
     );
 }
 
-/// Spawns at most one background REALITY TLS pre-warm to refill the pool
+/// Spawns a burst of background REALITY TLS pre-warms to refill the pool
 /// after a network change invalidated it. Unlike the recent-activity
 /// trigger, no dial has succeeded on the new network yet, so the activity
 /// test cannot apply; every other gate is identical (interactive/screen-on
-/// only, healthy failure streak, pool empty, pool room, spare dial permit,
-/// and the `>= 3 s` warm cooldown stamped inside the task), which bounds
-/// network-flap storms to one warm per cooldown window. Skips are logged.
+/// only, healthy failure streak, pool room, spare dial permits, and the
+/// `>= 3 s` warm cooldown stamped inside the tasks), which bounds
+/// network-flap storms to one burst per cooldown window. Skips are logged.
 #[allow(clippy::too_many_arguments)]
 fn maybe_spawn_reality_warm_on_network_change(
     client_config: Arc<BeamClientConfig>,
@@ -2695,14 +2826,17 @@ fn maybe_spawn_reality_warm_on_network_change(
     );
 }
 
-/// Spawns at most one background REALITY TLS pre-warm when the host is
-/// interactive, the trigger fired, no socket is already parked, the tunnel
-/// is not in an outage, the pool has room, and at least one spare dial
-/// permit remains after taking one for the warm (so warming never wastes
+/// Spawns a burst of background REALITY TLS pre-warms (up to
+/// [`MAX_BURST_WARM_SPAWNS`] tasks, further bounded by the pool's in-flight
+/// claim cap and remaining idle capacity) when the host is interactive,
+/// the trigger fired, the tunnel is not in an outage, the pool has room
+/// (`idle_len < target`, via `can_warm`), and at least one spare dial
+/// permit remains after taking one for each warm (so warming never wastes
 /// battery on screen-off and never steals the last dial slot from user
-/// flows or outage probes).
+/// flows or outage probes). Repeated triggers refill further on the
+/// cooldown cadence until the pool reaches its target size.
 ///
-/// The warm cooldown is stamped only inside the spawned task, after
+/// The warm cooldown is stamped only inside the spawned tasks, after
 /// `try_claim_warm` succeeds and interactivity is re-checked, so rejected
 /// attempts (no recent activity, pool full, no spare permit, claim lost)
 /// never burn the cooldown.
@@ -2713,8 +2847,8 @@ fn maybe_spawn_warm_inner(
     reality_pool: Arc<RealityPool>,
     warm_gate: Arc<WarmBurstGate>,
     activity: Option<Arc<TunnelActivity>>,
-    mut network_reset: Option<watch::Receiver<u64>>,
-    mut shutdown: watch::Receiver<bool>,
+    network_reset: Option<watch::Receiver<u64>>,
+    shutdown: watch::Receiver<bool>,
     trigger: WarmTrigger,
 ) {
     if *shutdown.borrow() {
@@ -2749,9 +2883,10 @@ fn maybe_spawn_warm_inner(
     }) {
         return;
     }
-    // A parked socket already covers the next flow; warming again would only
-    // multiply upstream handshakes without improving the first byte.
-    if reality_pool.idle_len() != 0 {
+    // A full pool needs no warm; below target, this trigger tops it up.
+    // `can_warm` below re-checks room (idle + in-flight < capacity) per
+    // spawned task, so a burst can never overfill the pool.
+    if !reality_pool.can_warm() {
         return;
     }
     match trigger {
@@ -2768,107 +2903,124 @@ fn maybe_spawn_warm_inner(
             }
         }
     }
-    if !reality_pool.can_warm() {
-        return;
-    }
-    // Leave at least one spare permit for real user dials and outage probes:
-    // a speculative warm may only keep a permit when at least one spare
-    // remains after taking its own. Acquiring first and checking afterwards
-    // (instead of a `available_permits() < 2` pre-check) closes the race
-    // where two concurrent warms both pass the pre-check and the loser
-    // still steals the last permit for a full handshake. Dropping the
-    // permit here returns without spawning or stamping the cooldown.
-    let Ok(dial_permit) = Arc::clone(&dial_gate.permits).try_acquire_owned() else {
-        return;
-    };
-    if dial_gate.permits.available_permits() < 1 {
-        return;
-    }
-    #[cfg(test)]
-    warm_gate.spawned_warms.fetch_add(1, Ordering::Relaxed);
-    let mut interactive_rx = activity
-        .as_ref()
-        .map(|tracker| tracker.subscribe_interactive());
-    tokio::spawn(async move {
-        let _dial_permit = dial_permit;
-        let Some(guard) = reality_pool.try_claim_warm() else {
-            return;
+    // Burst refill: spawn up to `MAX_BURST_WARM_SPAWNS` warm tasks back to
+    // back. Each task re-checks the guards inside, claims at most one
+    // in-flight pool slot, and stamps against the shared burst budget, so
+    // excess tasks abort before dialing. The loop stops as soon as the
+    // pool reports no room or no spare permit is left.
+    for _ in 0..MAX_BURST_WARM_SPAWNS {
+        if !reality_pool.can_warm() {
+            break;
+        }
+        // Leave at least one spare permit for real user dials and outage
+        // probes: a speculative warm may only keep a permit when at least
+        // one spare remains after taking its own. Acquiring first and
+        // checking afterwards (instead of a `available_permits() < 2`
+        // pre-check) closes the race where two concurrent warms both pass
+        // the pre-check and the loser still steals the last permit for a
+        // full handshake. Dropping the permit here stops the burst without
+        // spawning or stamping the cooldown for that task.
+        let Ok(dial_permit) = Arc::clone(&dial_gate.permits).try_acquire_owned() else {
+            break;
         };
-        // Screen-off may have landed between the synchronous checks above and
-        // this task actually running; re-check before spending a handshake.
-        // The generation comparison also catches a transient off-then-on flap
-        // that ended interactive again before this re-check.
-        if activity.as_deref().is_some_and(|tracker| {
-            !tracker.is_interactive()
-                || baseline_off_generation
-                    .is_some_and(|baseline| tracker.screen_off_generation() != baseline)
-        }) {
-            return;
+        if dial_gate.permits.available_permits() < 1 {
+            break;
         }
-        // Re-check the outage streak inside the task too: failing real (or
-        // warm) dials may have built the streak after the synchronous
-        // check but before this task ran. Without this, a network flap
-        // during a sustained outage spends one full handshake per flap
-        // with no bound on count or duration.
-        if activity.as_deref().is_some_and(|tracker| {
-            tracker.recent_failure_streak(FAILURE_STREAK_WINDOW) >= OUTAGE_BACKOFF_STREAK
-        }) {
-            return;
-        }
-        // Stamp the cooldown only now that the claim succeeded, so rejected
-        // attempts above never burned it. A racing warm that stamps first
-        // makes this task abort before dialing.
-        if !warm_gate.try_stamp_warm() {
-            return;
-        }
-        tokio::select! {
-            biased;
-            () = async {
-                match interactive_rx.as_mut() {
-                    Some(rx) => {
-                        wait_interactive_off(rx, baseline_off_generation.unwrap_or(0)).await
-                    }
-                    None => std::future::pending::<()>().await,
-                }
-            } => {}
-            () = wait_shutdown(&mut shutdown) => {}
-            Ok(()) = async {
-                match network_reset.as_mut() {
-                    Some(rx) => rx.changed().await,
-                    None => std::future::pending().await,
-                }
-            } => {}
-            res = dial_reality_tls(&client_config) => {
-                match res {
-                    Ok(tls) => {
-                        // Deliberately no `record_dial_success`: a speculative
-                        // warm must not clear the failure streak built up by
-                        // real user dials.
-                        guard.finish(tls);
-                    }
-                    Err(err) => {
-                        // Warm failures feed the dial-failure streak (success
-                        // still must not clear it): after OUTAGE_BACKOFF_STREAK
-                        // failures inside the window, both the synchronous
-                        // and in-task gates suppress further warms until the
-                        // streak ages out, bounding flap storms during a
-                        // sustained outage to a small renewal rate instead of
-                        // one handshake per cooldown forever.
-                        let failure = DialFailure::from_client_error(&err);
-                        if let Some(tracker) = activity.as_ref() {
-                            tracker.record_dial_failure(failure);
+        #[cfg(test)]
+        warm_gate.spawned_warms.fetch_add(1, Ordering::Relaxed);
+        let mut interactive_rx = activity
+            .as_ref()
+            .map(|tracker| tracker.subscribe_interactive());
+        let task_client_config = Arc::clone(&client_config);
+        let task_pool = Arc::clone(&reality_pool);
+        let task_gate = Arc::clone(&warm_gate);
+        let task_activity = activity.clone();
+        let task_network_reset = network_reset.clone();
+        let task_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            let mut network_reset = task_network_reset;
+            let mut shutdown = task_shutdown;
+            let _dial_permit = dial_permit;
+            let Some(guard) = task_pool.try_claim_warm() else {
+                return;
+            };
+            // Screen-off may have landed between the synchronous checks above and
+            // this task actually running; re-check before spending a handshake.
+            // The generation comparison also catches a transient off-then-on flap
+            // that ended interactive again before this re-check.
+            if task_activity.as_deref().is_some_and(|tracker| {
+                !tracker.is_interactive()
+                    || baseline_off_generation
+                        .is_some_and(|baseline| tracker.screen_off_generation() != baseline)
+            }) {
+                return;
+            }
+            // Re-check the outage streak inside the task too: failing real (or
+            // warm) dials may have built the streak after the synchronous
+            // check but before this task ran. Without this, a network flap
+            // during a sustained outage spends one full handshake per flap
+            // with no bound on count or duration.
+            if task_activity.as_deref().is_some_and(|tracker| {
+                tracker.recent_failure_streak(FAILURE_STREAK_WINDOW) >= OUTAGE_BACKOFF_STREAK
+            }) {
+                return;
+            }
+            // Stamp the cooldown only now that the claim succeeded, so rejected
+            // attempts above never burned it. The first task of a burst grants
+            // the window's burst budget; tasks beyond the budget abort before
+            // dialing.
+            if !task_gate.try_stamp_warm_burst(MAX_BURST_WARM_SPAWNS) {
+                return;
+            }
+            tokio::select! {
+                biased;
+                () = async {
+                    match interactive_rx.as_mut() {
+                        Some(rx) => {
+                            wait_interactive_off(rx, baseline_off_generation.unwrap_or(0)).await
                         }
-                        debug!(
-                            error = %err,
-                            stage = failure.stage.as_str(),
-                            kind = failure.kind.as_str(),
-                            "speculative REALITY warm dial failed"
-                        );
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {}
+                () = wait_shutdown(&mut shutdown) => {}
+                Ok(()) = async {
+                    match network_reset.as_mut() {
+                        Some(rx) => rx.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => {}
+                res = dial_reality_tls(&task_client_config) => {
+                    match res {
+                        Ok(tls) => {
+                            // Deliberately no `record_dial_success`: a speculative
+                            // warm must not clear the failure streak built up by
+                            // real user dials.
+                            guard.finish(tls);
+                        }
+                        Err(err) => {
+                            // Warm failures feed the dial-failure streak (success
+                            // still must not clear it): after OUTAGE_BACKOFF_STREAK
+                            // failures inside the window, both the synchronous
+                            // and in-task gates suppress further warms until the
+                            // streak ages out, bounding flap storms during a
+                            // sustained outage to a small renewal rate instead of
+                            // one handshake per cooldown forever.
+                            let failure = DialFailure::from_client_error(&err);
+                            if let Some(tracker) = task_activity.as_ref() {
+                                tracker.record_dial_failure(failure);
+                            }
+                            debug!(
+                                error = %err,
+                                stage = failure.stage.as_str(),
+                                kind = failure.kind.as_str(),
+                                "speculative REALITY warm dial failed"
+                            );
+                        }
                     }
                 }
             }
-        }
-    });
+        });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4386,6 +4538,68 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn relay_touch_cache_skips_registry_within_ttl_and_refreshes_after() {
+        let registry = Arc::new(RelayActivityRegistry::new());
+        let src = IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1));
+        let dst = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+        let key = (src, 54_000, dst, 22);
+        let segment = build_ip_tcp_packet_slices(
+            src,
+            54_000,
+            dst,
+            22,
+            999,
+            1_000,
+            0x10,
+            65_535,
+            &[],
+            &[],
+            &[],
+        )
+        .expect("test TCP packet");
+        let ip = parse_ip(&segment).expect("test IP packet");
+        let mut cache = RelayActivityTouchCache::default();
+        let t0 = Instant::now();
+
+        // First touch misses the cache, takes the registry lock, touches.
+        let clock = RelayIdle::new(Duration::from_millis(100));
+        let guard = registry.register(key, clock.clone());
+        tokio::time::advance(Duration::from_millis(10)).await;
+        cache.touch_segment(&registry, &ip, t0);
+        assert_eq!(clock.last_activity_ms.load(Ordering::Acquire), 10);
+
+        // The registration ends, but inside the TTL the cached handle still
+        // receives the touch with no registry lookup (the entry is gone, so
+        // a lookup would be a no-op and the timestamp would not move).
+        drop(guard);
+        tokio::time::advance(Duration::from_millis(10)).await;
+        cache.touch_segment(&registry, &ip, t0 + Duration::from_millis(500));
+        assert_eq!(
+            clock.last_activity_ms.load(Ordering::Acquire),
+            20,
+            "cache hit within TTL must touch without consulting the registry"
+        );
+
+        // After the TTL the cache re-looks-up, finds no registration, and
+        // stops touching the orphaned clock.
+        tokio::time::advance(Duration::from_millis(10)).await;
+        cache.touch_segment(&registry, &ip, t0 + Duration::from_millis(1_500));
+        assert_eq!(clock.last_activity_ms.load(Ordering::Acquire), 20);
+
+        // A re-registered tuple is picked up again on the next touch.
+        let new_clock = RelayIdle::new(Duration::from_millis(100));
+        let _new_guard = registry.register(key, new_clock.clone());
+        tokio::time::advance(Duration::from_millis(10)).await;
+        cache.touch_segment(&registry, &ip, t0 + Duration::from_millis(1_600));
+        assert_eq!(
+            new_clock.last_activity_ms.load(Ordering::Acquire),
+            10,
+            "expired cache entries must refresh to the new registration"
+        );
+        assert_eq!(clock.last_activity_ms.load(Ordering::Acquire), 20);
+    }
+
     #[tokio::test]
     async fn aborting_the_task_that_owns_a_registration_unregisters_its_flow() {
         let registry = Arc::new(RelayActivityRegistry::new());
@@ -4658,7 +4872,7 @@ mod tests {
         assert_eq!(reality_pool_size(0), 0);
         assert_eq!(reality_pool_size(64), 2);
         assert_eq!(reality_pool_size(128), 2);
-        assert_eq!(reality_pool_size(256), 3);
+        assert_eq!(reality_pool_size(256), 6);
 
         // Profile windows: desktop (>128 flows) 15 s, mobile (<=128) 8 s.
         assert_eq!(
@@ -4740,6 +4954,25 @@ mod tests {
         assert!(activity.is_interactive());
         assert!(interactive_rx.borrow_and_update().interactive);
         assert!(pool.can_warm(), "warming resumes on screen-on");
+    }
+
+    #[test]
+    fn warm_burst_stamp_admits_up_to_burst_per_window() {
+        let gate = WarmBurstGate::new(Instant::now());
+        // One window grants exactly `burst` admissions, then refuses.
+        assert!(gate.try_stamp_warm_burst_at(10_000, 2));
+        assert!(gate.try_stamp_warm_burst_at(10_000, 2));
+        assert!(!gate.try_stamp_warm_burst_at(10_000, 2));
+        assert!(!gate.try_stamp_warm_burst_at(12_999, 2));
+        // The single-stamp form still grants exactly one per window.
+        assert!(gate.try_stamp_warm_burst_at(13_000, 1));
+        assert!(!gate.try_stamp_warm_burst_at(13_000, 1));
+        // A later burst reopens with its own budget.
+        assert!(gate.try_stamp_warm_burst_at(16_000, 2));
+        assert!(gate.try_stamp_warm_burst_at(16_000, 2));
+        assert!(!gate.try_stamp_warm_burst_at(16_000, 2));
+        assert!(!gate.warm_cooldown_elapsed_at(18_999));
+        assert!(gate.warm_cooldown_elapsed_at(19_000));
     }
 
     #[tokio::test]
@@ -5125,11 +5358,12 @@ mod tests {
         .expect("test timed out");
     }
 
-    /// C-26: burst + interactive + spare permit spawns exactly one warm, and
-    /// a further attempt with a parked socket spawns none.
+    /// C-26: burst + interactive + spare permits spawn a burst of warms
+    /// that fills the pool to capacity, and a further attempt against the
+    /// full pool spawns none.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[tokio::test]
-    async fn speculative_warm_fires_once_on_burst_with_spare_permit() {
+    async fn speculative_warm_burst_fills_pool_with_spare_permit() {
         timeout(WARM_TIMEOUT, async {
             let harness = WarmHarness::start().await;
             let client = Arc::new(warm_test_client_config(harness.addr));
@@ -5157,9 +5391,18 @@ mod tests {
                 Some(Arc::clone(&activity)),
                 shutdown_rx.clone(),
             );
-            wait_for_idle(&pool, 1).await;
-            wait_for_accepts(&harness, 1).await;
-            assert_eq!(harness.accept_count(), 1, "exactly one warm dial");
+            assert_eq!(
+                gate.spawned_warm_count(),
+                MAX_BURST_WARM_SPAWNS as u64,
+                "one trigger must spawn a burst of warm tasks (synchronous proof)"
+            );
+            wait_for_idle(&pool, 2).await;
+            wait_for_accepts(&harness, 2).await;
+            assert_eq!(
+                harness.accept_count(),
+                2,
+                "both burst warms dial and park, filling the size-2 pool"
+            );
 
             let spawns_before = gate.spawned_warm_count();
             attempt_warm(
@@ -5173,9 +5416,9 @@ mod tests {
             assert_eq!(
                 gate.spawned_warm_count(),
                 spawns_before,
-                "a parked socket must not spawn a warm task (synchronous proof)"
+                "a full pool must not spawn a warm task (synchronous proof)"
             );
-            assert_no_new_accepts(&harness, 1).await;
+            assert_no_new_accepts(&harness, 2).await;
 
             harness.shutdown();
         })
@@ -5263,12 +5506,12 @@ mod tests {
         .expect("test timed out");
     }
 
-    /// Network-change refill: screen-on + healthy spawns exactly one warm
+    /// Network-change refill: screen-on + healthy spawns a burst of warms
     /// even though no dial succeeded on the new network yet, counted in the
     /// pool's warm_spawned counter.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[tokio::test]
-    async fn network_change_warm_refill_fires_once_when_screen_on_and_healthy() {
+    async fn network_change_warm_refill_fires_burst_when_screen_on_and_healthy() {
         timeout(WARM_TIMEOUT, async {
             let harness = WarmHarness::start().await;
             let client = Arc::new(warm_test_client_config(harness.addr));
@@ -5288,17 +5531,21 @@ mod tests {
             );
             assert_eq!(
                 gate.spawned_warm_count(),
-                1,
-                "healthy screen-on network change must spawn one refill"
+                MAX_BURST_WARM_SPAWNS as u64,
+                "healthy screen-on network change must spawn a burst refill"
             );
-            wait_for_idle(&pool, 1).await;
-            wait_for_accepts(&harness, 1).await;
-            assert_eq!(harness.accept_count(), 1, "exactly one refill dial");
-            assert_eq!(pool.warm_spawned(), 1);
+            wait_for_idle(&pool, 2).await;
+            wait_for_accepts(&harness, 2).await;
+            assert_eq!(
+                harness.accept_count(),
+                2,
+                "both burst refill warms dial and park"
+            );
+            assert_eq!(pool.warm_spawned(), 2);
             assert_eq!(pool.warm_consumed(), 0);
             assert_eq!(pool.warm_expired(), 0);
 
-            // A second refill while parked spawns nothing (pool-nonempty gate).
+            // A second refill against the full pool spawns nothing.
             attempt_network_change_warm(
                 client,
                 dial_gate,
@@ -5307,8 +5554,8 @@ mod tests {
                 Some(activity),
                 shutdown_rx,
             );
-            assert_eq!(gate.spawned_warm_count(), 1);
-            assert_no_new_accepts(&harness, 1).await;
+            assert_eq!(gate.spawned_warm_count(), MAX_BURST_WARM_SPAWNS as u64);
+            assert_no_new_accepts(&harness, 2).await;
 
             harness.shutdown();
         })
@@ -5371,8 +5618,8 @@ mod tests {
             );
             assert_no_new_accepts(&harness, 0).await;
 
-            // Cooldown: one refill succeeds and is consumed; an immediate
-            // retry is refused by the 3 s cooldown floor.
+            // Cooldown: a refill burst succeeds and one is consumed; an
+            // immediate retry is refused by the 3 s cooldown floor.
             let pool = Arc::new(RealityPool::new(2, DEFAULT_POOL_TTL));
             let gate = Arc::new(WarmBurstGate::new(Instant::now()));
             let activity = Arc::new(TunnelActivity::new());
@@ -5384,8 +5631,8 @@ mod tests {
                 Some(Arc::clone(&activity)),
                 shutdown_rx.clone(),
             );
-            wait_for_idle(&pool, 1).await;
-            assert_eq!(gate.spawned_warm_count(), 1);
+            wait_for_idle(&pool, 2).await;
+            assert_eq!(gate.spawned_warm_count(), MAX_BURST_WARM_SPAWNS as u64);
             assert!(pool.take().is_some(), "consume the refill");
             assert_eq!(
                 pool.warm_consumed(),
@@ -5402,10 +5649,10 @@ mod tests {
             );
             assert_eq!(
                 gate.spawned_warm_count(),
-                1,
+                MAX_BURST_WARM_SPAWNS as u64,
                 "the 3 s cooldown must refuse an immediate second refill"
             );
-            assert_no_new_accepts(&harness, 1).await;
+            assert_no_new_accepts(&harness, 2).await;
 
             harness.shutdown();
         })
@@ -5438,9 +5685,14 @@ mod tests {
             let activity = Arc::new(TunnelActivity::new());
             let (_shutdown_tx, shutdown_rx) = watch::channel(false);
 
-            for expected_failures in 1..=OUTAGE_BACKOFF_STREAK {
+            // Each flap spawns one burst; every burst task dials the dead
+            // server and feeds the streak, so the streak gate must engage
+            // within a few flaps and then suppress spawns completely.
+            let mut failures_expected = 0u64;
+            let mut suppressed = false;
+            for _flap in 0..16 {
                 // Simulate the cooldown elapsing between flaps.
-                gate.last_warm_ms_plus_one.store(0, Ordering::Relaxed);
+                gate.last_warm_window_packed.store(0, Ordering::Relaxed);
                 let spawns_before = gate.spawned_warm_count();
                 attempt_network_change_warm(
                     Arc::clone(&client),
@@ -5450,50 +5702,41 @@ mod tests {
                     Some(Arc::clone(&activity)),
                     shutdown_rx.clone(),
                 );
+                let spawned = gate.spawned_warm_count() - spawns_before;
+                if spawned == 0 {
+                    suppressed = true;
+                    break;
+                }
                 assert_eq!(
-                    gate.spawned_warm_count(),
-                    spawns_before + 1,
-                    "flap {expected_failures} must spawn one refill before the streak engages"
+                    spawned, MAX_BURST_WARM_SPAWNS as u64,
+                    "each flap must spawn one burst before the streak engages"
                 );
+                failures_expected += spawned;
                 timeout(Duration::from_secs(5), async {
                     loop {
-                        if activity.dial_failure_count() >= expected_failures {
+                        if activity.dial_failure_count() >= failures_expected {
                             return;
                         }
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                 })
                 .await
-                .expect("the warm failure must be recorded in the streak");
+                .expect("the warm failures must be recorded in the streak");
             }
-            assert_eq!(
-                activity.recent_failure_streak(FAILURE_STREAK_WINDOW),
-                OUTAGE_BACKOFF_STREAK,
+            assert!(
+                suppressed,
+                "flap refills must decay to zero spawns once the streak engages"
+            );
+            assert!(
+                activity.recent_failure_streak(FAILURE_STREAK_WINDOW) >= OUTAGE_BACKOFF_STREAK,
                 "warm failures must build the outage streak"
             );
-            assert_eq!(pool.warm_attempted(), OUTAGE_BACKOFF_STREAK);
+            assert_eq!(pool.warm_attempted(), failures_expected);
             assert_eq!(pool.idle_len(), 0, "no warm may park against a dead server");
-
-            // The streak now suppresses spawns: the next flap dials nothing.
-            gate.last_warm_ms_plus_one.store(0, Ordering::Relaxed);
-            let spawns_before = gate.spawned_warm_count();
-            attempt_network_change_warm(
-                client,
-                dial_gate,
-                pool,
-                Arc::clone(&gate),
-                Some(activity.clone()),
-                shutdown_rx,
-            );
-            assert_eq!(
-                gate.spawned_warm_count(),
-                spawns_before,
-                "after the streak engages, flap refills must decay to zero spawns"
-            );
             tokio::time::sleep(Duration::from_millis(300)).await;
             assert_eq!(
                 activity.dial_failure_count(),
-                OUTAGE_BACKOFF_STREAK,
+                failures_expected,
                 "no further warm dial may run once suppressed"
             );
         })
@@ -5501,10 +5744,11 @@ mod tests {
         .expect("test timed out");
     }
 
-    /// C-26: a non-empty pool already covers the next flow, so no warm.
+    /// C-26: a non-empty but below-target pool is topped up to capacity;
+    /// once full, further attempts spawn nothing.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[tokio::test]
-    async fn speculative_warm_skips_nonempty_pool() {
+    async fn speculative_warm_tops_up_nonempty_pool_to_capacity() {
         timeout(WARM_TIMEOUT, async {
             let harness = WarmHarness::start().await;
             let client = Arc::new(warm_test_client_config(harness.addr));
@@ -5528,13 +5772,29 @@ mod tests {
                     shutdown_rx.clone(),
                 );
             }
+            // The burst tops the pool up: exactly one more dial parks the
+            // second (final) slot, however many tasks the burst spawned.
+            wait_for_idle(&pool, 2).await;
+            wait_for_accepts(&harness, 2).await;
+            assert_eq!(pool.idle_len(), 2);
+            assert!(gate.spawned_warm_count() > spawns_before);
+
+            // Full pool: no further warm spawns (synchronous proof).
+            let spawns_before = gate.spawned_warm_count();
+            attempt_warm(
+                client,
+                dial_gate,
+                pool,
+                Arc::clone(&gate),
+                Some(activity),
+                shutdown_rx,
+            );
             assert_eq!(
                 gate.spawned_warm_count(),
                 spawns_before,
-                "a non-empty pool must not spawn a warm task (synchronous proof)"
+                "a full pool must not spawn a warm task"
             );
-            assert_no_new_accepts(&harness, 1).await;
-            assert_eq!(pool.idle_len(), 1);
+            assert_no_new_accepts(&harness, 2).await;
 
             harness.shutdown();
         })

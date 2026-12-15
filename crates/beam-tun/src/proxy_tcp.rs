@@ -26,8 +26,6 @@ use crate::stats::DropCounters;
 const OUR_WSCALE: u8 = 7; // 128x multiplier -> up to ~8 MiB window; capped at max_rcv_buf
 const MIN_TCP_BUF: usize = 64 * 1024;
 const MAX_TCP_BUF: usize = 8 * 1024 * 1024;
-const MAX_INCOMING_PACKETS: usize = 2048;
-const MAX_INCOMING_BYTES: usize = 4 * 1024 * 1024;
 const MAX_OOO_SEGMENTS: usize = 256;
 const STREAM_CHANNEL_CAP: usize = 16;
 /// Upper bound on relay -> stack reply bytes queued per flow on mobile profiles
@@ -52,6 +50,10 @@ const RELAY_COALESCE_BYTES: usize = 64 * 1024;
 /// pool, so an interactive write keeps a reusable buffer instead of dropping
 /// the coalesce capacity on every poll.
 const RELAY_SMALL_BUF_BYTES: usize = 4 * 1024;
+/// Floor for releasing coalesce-chunk capacity in `queue_coalesce_chunk`:
+/// buffers at or below this stay pooled untouched so small chunks never
+/// pay a shrink-and-regrow cycle.
+const RELAY_COALESCE_SHRINK_FLOOR_BYTES: usize = 16 * 1024;
 /// Upper bound on data segments one flow may emit in a single `poll()`.
 const FLOW_TX_SEGMENTS_PER_POLL: usize = 128;
 /// Upper bound on data bytes one flow may emit in a single `poll()`.
@@ -76,12 +78,6 @@ const MAX_RETRIES: u8 = 20;
 /// TCP slot forever.
 const MAX_PERSIST_PROBES: u16 = 225;
 const CLOSING_TIMEOUT_MS: i64 = 5_000;
-/// Release an oversized `ProxyTcpStack::incoming_buf` once the burst is polled.
-const INCOMING_BUF_SHRINK_THRESHOLD: usize = 256 * 1024;
-const INCOMING_BUF_SHRINK_TARGET: usize = 64 * 1024;
-/// Same for the per-packet length list (`incoming_lens`).
-const INCOMING_LENS_SHRINK_THRESHOLD: usize = 256;
-const INCOMING_LENS_SHRINK_TARGET: usize = 64;
 /// Shrink an empty `TcpConn::tx_buf` once it has been idle for this long so
 /// long-lived keep-alive/push sockets release burst capacity with zero timers.
 const IDLE_TX_BUF_SHRINK_THRESHOLD: usize = 16 * 1024;
@@ -959,8 +955,12 @@ impl TcpConn {
         let next_buf = pooled.unwrap_or_else(|| Vec::with_capacity(min_cap));
         let mut chunk = std::mem::replace(&mut self.rcv_coalesce, next_buf);
         // A stalled chunk sits in `pending_to_relay` until the relay drains,
-        // so never retain burst capacity far above the bytes it carries.
-        if chunk.capacity() > chunk.len().saturating_mul(2).max(1024) {
+        // so release burst capacity far above the bytes it carries — but
+        // only above the 16 KiB floor: a pooled 4 KiB small-chunk buffer
+        // would otherwise shrink-and-regrow on every small chunk.
+        if chunk.capacity() > RELAY_COALESCE_SHRINK_FLOOR_BYTES
+            && chunk.capacity() > chunk.len().saturating_mul(2)
+        {
             chunk.shrink_to_fit();
         }
         self.pending_to_relay_bytes = self.pending_to_relay_bytes.saturating_add(chunk.len());
@@ -1274,8 +1274,17 @@ impl TcpConn {
 pub struct ProxyTcpStack {
     config: TcpStackConfig,
     conns: HashMap<FlowKey, TcpConn>,
-    incoming_buf: Vec<u8>,
-    incoming_lens: Vec<usize>,
+    /// Packets emitted while processing segments in `push_ip_tcp` (SYN|ACK,
+    /// RST, dup ACKs). Drained into the caller's `tx_out` at the next
+    /// `poll`, preserving the emit order of the old queue-then-poll path.
+    /// Bounded by the engine's per-iteration receive batch plus direct
+    /// callers that push without polling.
+    pending_tx: Vec<Vec<u8>>,
+    /// `now_ms` of the most recent `poll`; the clock `push_ip_tcp` stamps
+    /// segment activity with. The engine polls at the top of every loop
+    /// iteration and pushes segments later in that same iteration, so this
+    /// is never more than one iteration stale on the production path.
+    last_now_ms: i64,
     dirty: Arc<DirtyFlowQueue>,
     timers: BinaryHeap<Reverse<(i64, FlowKey)>>,
     poll_batch: Vec<FlowKey>,
@@ -1294,8 +1303,8 @@ impl ProxyTcpStack {
         Self {
             config,
             conns: HashMap::new(),
-            incoming_buf: Vec::with_capacity(64 * 1024),
-            incoming_lens: Vec::with_capacity(128),
+            pending_tx: Vec::with_capacity(64),
+            last_now_ms: 0,
             dirty: Arc::new(DirtyFlowQueue {
                 queue: Mutex::new(VecDeque::with_capacity(64)),
                 waker: Arc::new(Notify::new()),
@@ -1316,17 +1325,6 @@ impl ProxyTcpStack {
         i64::try_from(self.config.idle_timeout_ms)
             .unwrap_or(i64::MAX)
             .max(1)
-    }
-
-    /// Releases the oversized inbound buffers a burst left behind, so a single
-    /// burst does not pin its peak allocation for the life of the stack.
-    fn shrink_incoming_bufs(&mut self) {
-        if self.incoming_buf.capacity() > INCOMING_BUF_SHRINK_THRESHOLD {
-            self.incoming_buf.shrink_to(INCOMING_BUF_SHRINK_TARGET);
-        }
-        if self.incoming_lens.capacity() > INCOMING_LENS_SHRINK_THRESHOLD {
-            self.incoming_lens.shrink_to(INCOMING_LENS_SHRINK_TARGET);
-        }
     }
 
     fn schedule_conn_timer(
@@ -1558,22 +1556,109 @@ impl ProxyTcpStack {
         conns.insert(flow, conn);
         (true, evict_examined)
     }
+
+    /// Processes one incoming IP packet immediately, against the caller's
+    /// already-parsed TUN receive slice: no copy into an incoming queue and
+    /// no second parse at `poll` time. Packets emitted here (SYN|ACK, RST,
+    /// immediate dup ACKs) collect in `pending_tx` and drain into `tx_out`
+    /// at the next `poll`; cumulative ACKs still coalesce through
+    /// `need_ack` in the poll batch, and accepted streams are still created
+    /// only there. Unparseable and non-TCP packets are silently ignored,
+    /// exactly as the old queued-then-polled path ignored them.
+    fn process_tcp_packet(&mut self, packet: &[u8], now_ms: i64) {
+        let Some(ip) = parse_ip(packet) else {
+            return;
+        };
+        if ip.protocol != IP_PROTO_TCP {
+            return;
+        }
+        let Some(seg) = parse_tcp(ip.payload) else {
+            return;
+        };
+        let flow: FlowKey = (ip.src_ip, seg.src_port, ip.dst_ip, seg.dst_port);
+        let pure_syn = (seg.flags & TCP_SYN) != 0 && (seg.flags & TCP_ACK) == 0;
+
+        // A pure SYN for a 4-tuple that is already tracked (`SynReceived`
+        // or synchronized) and carries a different ISN than the live flow
+        // is a new connection attempt: the local peer restarted and its
+        // old socket is gone. Reset the stale flow and accept the new SYN
+        // instead of dropping the handshake. This assumes a local TUN
+        // peer, which keeps one socket per 4-tuple, so a repeated ISN can
+        // only be a duplicate of the original SYN (which re-sends
+        // SYN|ACK via `on_segment`).
+        if pure_syn
+            && self.conns.get(&flow).is_some_and(|conn| {
+                (conn.state.is_synchronized() || conn.state == TcpState::SynReceived)
+                    && seg.seq != conn.rcv_isn
+            })
+            && let Some(mut stale) = self.conns.remove(&flow)
+        {
+            stale.send_rst(stale.snd_nxt, &mut self.pending_tx);
+        }
+
+        if let Some(conn) = self.conns.get_mut(&flow) {
+            conn.on_segment(&seg, now_ms, &mut self.pending_tx, &mut self.tx_buf_pool);
+            if !conn.in_poll_batch {
+                conn.in_poll_batch = true;
+                self.poll_batch.push(flow);
+            }
+        } else if pure_syn {
+            let (inserted, evict_candidates) = Self::insert_new_conn(
+                &self.config,
+                &mut self.conns,
+                flow,
+                &ip,
+                &seg,
+                now_ms,
+                &mut self.pending_tx,
+                self.drops.as_deref(),
+                &self.relay_pool,
+            );
+            #[cfg(test)]
+            {
+                self.last_evict_candidates = evict_candidates;
+            }
+            #[cfg(not(test))]
+            let _ = evict_candidates;
+            if inserted && let Some(conn) = self.conns.get_mut(&flow) {
+                conn.in_poll_batch = true;
+                self.poll_batch.push(flow);
+            }
+        } else if (seg.flags & TCP_RST) == 0 {
+            let rst_seq = if (seg.flags & TCP_ACK) != 0 {
+                seg.ack
+            } else {
+                0
+            };
+            if let Some(rst) = build_ip_tcp_packet_slices(
+                ip.dst_ip,
+                seg.dst_port,
+                ip.src_ip,
+                seg.src_port,
+                rst_seq,
+                seg.seq.wrapping_add(seg.payload.len() as u32),
+                TCP_RST | TCP_ACK,
+                0,
+                &[],
+                &[],
+                &[],
+            ) {
+                self.pending_tx.push(rst);
+            }
+        }
+    }
 }
 
 impl NetStack for ProxyTcpStack {
     fn push_ip_tcp(&mut self, packet: &[u8]) -> bool {
-        if self.incoming_lens.len() < MAX_INCOMING_PACKETS
-            && self.incoming_buf.len().saturating_add(packet.len()) <= MAX_INCOMING_BYTES
-        {
-            self.incoming_buf.extend_from_slice(packet);
-            self.incoming_lens.push(packet.len());
-            true
-        } else {
-            if let Some(drops) = self.drops.as_ref() {
-                drops.tcp_rx_overflow.incr();
-            }
-            false
-        }
+        // Process in place from the caller's slice; nothing is queued, so
+        // there is no receive-queue overflow case to report. The engine
+        // bounds work per iteration (the next `poll` drains `pending_tx`
+        // and runs the poll batch before more segments arrive), so `true`
+        // keeps meaning "this segment reached the stack" for callers that
+        // refresh a relay clock only for queued segments.
+        self.process_tcp_packet(packet, self.last_now_ms);
+        true
     }
 
     fn set_drop_counters(&mut self, drops: Arc<DropCounters>) {
@@ -1597,95 +1682,14 @@ impl NetStack for ProxyTcpStack {
         accepted: &mut Vec<AcceptedTcpStream>,
     ) {
         let idle_timeout_ms = self.idle_timeout_ms();
-        self.poll_batch.clear();
-
-        let mut offset = 0usize;
-        for idx in 0..self.incoming_lens.len() {
-            let len = self.incoming_lens[idx];
-            let pkt = &self.incoming_buf[offset..offset + len];
-            offset += len;
-            let Some(ip) = parse_ip(pkt) else {
-                continue;
-            };
-            if ip.protocol != IP_PROTO_TCP {
-                continue;
-            }
-            let Some(seg) = parse_tcp(ip.payload) else {
-                continue;
-            };
-            let flow: FlowKey = (ip.src_ip, seg.src_port, ip.dst_ip, seg.dst_port);
-            let pure_syn = (seg.flags & TCP_SYN) != 0 && (seg.flags & TCP_ACK) == 0;
-
-            // A pure SYN for a 4-tuple that is already tracked (`SynReceived`
-            // or synchronized) and carries a different ISN than the live flow
-            // is a new connection attempt: the local peer restarted and its
-            // old socket is gone. Reset the stale flow and accept the new SYN
-            // instead of dropping the handshake. This assumes a local TUN
-            // peer, which keeps one socket per 4-tuple, so a repeated ISN can
-            // only be a duplicate of the original SYN (which re-sends
-            // SYN|ACK via `on_segment`).
-            if pure_syn
-                && self.conns.get(&flow).is_some_and(|conn| {
-                    (conn.state.is_synchronized() || conn.state == TcpState::SynReceived)
-                        && seg.seq != conn.rcv_isn
-                })
-                && let Some(mut stale) = self.conns.remove(&flow)
-            {
-                stale.send_rst(stale.snd_nxt, tx_out);
-            }
-
-            if let Some(conn) = self.conns.get_mut(&flow) {
-                conn.on_segment(&seg, now_ms, tx_out, &mut self.tx_buf_pool);
-                if !conn.in_poll_batch {
-                    conn.in_poll_batch = true;
-                    self.poll_batch.push(flow);
-                }
-            } else if pure_syn {
-                let (inserted, _evict_candidates) = Self::insert_new_conn(
-                    &self.config,
-                    &mut self.conns,
-                    flow,
-                    &ip,
-                    &seg,
-                    now_ms,
-                    tx_out,
-                    self.drops.as_deref(),
-                    &self.relay_pool,
-                );
-                #[cfg(test)]
-                {
-                    self.last_evict_candidates = _evict_candidates;
-                }
-                if inserted && let Some(conn) = self.conns.get_mut(&flow) {
-                    conn.in_poll_batch = true;
-                    self.poll_batch.push(flow);
-                }
-            } else if (seg.flags & TCP_RST) == 0 {
-                let rst_seq = if (seg.flags & TCP_ACK) != 0 {
-                    seg.ack
-                } else {
-                    0
-                };
-                if let Some(rst) = build_ip_tcp_packet_slices(
-                    ip.dst_ip,
-                    seg.dst_port,
-                    ip.src_ip,
-                    seg.src_port,
-                    rst_seq,
-                    seg.seq.wrapping_add(seg.payload.len() as u32),
-                    TCP_RST | TCP_ACK,
-                    0,
-                    &[],
-                    &[],
-                    &[],
-                ) {
-                    tx_out.push(rst);
-                }
-            }
-        }
-        self.incoming_buf.clear();
-        self.incoming_lens.clear();
-        self.shrink_incoming_bufs();
+        // No `poll_batch.clear()` here: `push_ip_tcp` now populates the
+        // batch before `poll` runs. The batch loop below drains it via
+        // `mem::take` and restores the empty vec, so it starts empty.
+        self.last_now_ms = now_ms;
+        // Segments processed in `push_ip_tcp` since the last poll already
+        // emitted their SYN|ACK/RST/dup-ACK packets into `pending_tx`;
+        // drain them first so TX order matches the old queue-then-poll path.
+        tx_out.append(&mut self.pending_tx);
 
         // Drain flows dirtied by async relay tasks (`TunTcpStream` / Reader / Writer).
         {
@@ -1926,9 +1930,7 @@ impl NetStack for ProxyTcpStack {
         for (_, mut conn) in self.conns.drain() {
             conn.send_rst(conn.snd_nxt, tx_out);
         }
-        self.incoming_buf.clear();
-        self.incoming_lens.clear();
-        self.shrink_incoming_bufs();
+        self.pending_tx.clear();
         self.timers.clear();
         self.poll_batch.clear();
         self.dirty
