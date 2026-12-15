@@ -57,6 +57,27 @@ Run `bash tests/linux-tray/test_dns_state.sh` and
 `bash tests/linux-tray/test_tray_logic.sh` after changing the helper, tray, or
 installer.
 
+### Linux client TCP tuning
+
+When `tcp_bbr` is available, the Linux tray installer writes
+`/etc/sysctl.d/99-beam-client-bbr.conf` and loads it. Besides BBR and
+`net.core.default_qdisc = fq`, the drop-in sets
+`net.ipv4.tcp_slow_start_after_idle = 0` so bursty or idle-resumed tunnel TCP
+streams keep their congestion window instead of restarting slow start.
+
+For hosts that churn many short-lived outbound tunnel connections, also reuse
+`TIME_WAIT` sockets and apply the `fq` pacing qdisc to the live interface
+(`net.core.default_qdisc` only affects interfaces created afterwards):
+
+```sysctl
+# Reuse TIME_WAIT sockets for new outbound tunnel connections.
+net.ipv4.tcp_tw_reuse = 1
+```
+
+```bash
+sudo tc qdisc replace dev <iface> root fq
+```
+
 ## Mobile profile
 
 The canonical Android profile is a mode-0600 file under `$HOME/.config/beam/`,
