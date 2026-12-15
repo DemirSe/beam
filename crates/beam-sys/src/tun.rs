@@ -12,8 +12,74 @@ pub const MAX_IFNAME_LEN: usize = libc::IFNAMSIZ - 1;
 
 // Linux TUNSETIFF ioctl request code (`_IOW('T', 202, int)` = 0x400454ca).
 const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
+/// `_IOW('T', 216, int)`.
+const TUNSETVNETHDRSZ: libc::c_ulong = 0x4004_54d8;
+/// `_IOW('T', 208, unsigned int)`.
+const TUNSETOFFLOAD: libc::c_ulong = 0x4004_54d0;
 const IFF_TUN: libc::c_short = 0x0001;
 const IFF_NO_PI: libc::c_short = 0x1000;
+const IFF_VNET_HDR: libc::c_short = 0x4000;
+
+/// Length of the `virtio_net_hdr` prefix carried by every packet on a
+/// [`LinuxTun`] opened with `IFF_VNET_HDR`.
+pub const VIRTIO_NET_HDR_LEN: usize = 10;
+/// `VIRTIO_NET_HDR_F_NEEDS_CSUM`: the kernel completes the checksum that
+/// starts at `csum_start`; the checksum field holds the pseudo-header sum.
+pub const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1;
+/// `VIRTIO_NET_HDR_GSO_NONE`: not a GSO frame.
+pub const VIRTIO_NET_HDR_GSO_NONE: u8 = 0;
+/// `VIRTIO_NET_HDR_GSO_TCPV4`: GSO frame, IPv4 TCP (TSO).
+pub const VIRTIO_NET_HDR_GSO_TCPV4: u8 = 1;
+/// `VIRTIO_NET_HDR_GSO_TCPV6`: GSO frame, IPv6 TCP.
+pub const VIRTIO_NET_HDR_GSO_TCPV6: u8 = 4;
+/// `TUN_F_CSUM`: kernel completes partial checksums on this device.
+pub const TUN_F_CSUM: u32 = 0x01;
+/// `TUN_F_TSO4`: kernel segments IPv4 TCP superpackets on this device.
+pub const TUN_F_TSO4: u32 = 0x02;
+/// `TUN_F_TSO6`: kernel segments IPv6 TCP superpackets on this device.
+pub const TUN_F_TSO6: u32 = 0x04;
+
+/// The 10-byte `virtio_net_hdr` prefix (little-endian fields) carried by
+/// every packet when `IFF_VNET_HDR` is set.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VirtioNetHdr {
+    pub flags: u8,
+    pub gso_type: u8,
+    pub hdr_len: u16,
+    pub gso_size: u16,
+    pub csum_start: u16,
+    pub csum_offset: u16,
+}
+
+impl VirtioNetHdr {
+    /// Writes the header into the first [`VIRTIO_NET_HDR_LEN`] bytes of `out`.
+    /// Returns `false` when `out` is too short.
+    pub fn encode(&self, out: &mut [u8]) -> bool {
+        let Some(dst) = out.first_chunk_mut::<VIRTIO_NET_HDR_LEN>() else {
+            return false;
+        };
+        dst[0] = self.flags;
+        dst[1] = self.gso_type;
+        dst[2..4].copy_from_slice(&self.hdr_len.to_le_bytes());
+        dst[4..6].copy_from_slice(&self.gso_size.to_le_bytes());
+        dst[6..8].copy_from_slice(&self.csum_start.to_le_bytes());
+        dst[8..10].copy_from_slice(&self.csum_offset.to_le_bytes());
+        true
+    }
+
+    /// Decodes a header from the first [`VIRTIO_NET_HDR_LEN`] bytes.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let src = bytes.first_chunk::<VIRTIO_NET_HDR_LEN>()?;
+        Some(Self {
+            flags: src[0],
+            gso_type: src[1],
+            hdr_len: u16::from_le_bytes([src[2], src[3]]),
+            gso_size: u16::from_le_bytes([src[4], src[5]]),
+            csum_start: u16::from_le_bytes([src[6], src[7]]),
+            csum_offset: u16::from_le_bytes([src[8], src[9]]),
+        })
+    }
+}
 
 const MAX_EINTR_RETRIES: usize = 32;
 
@@ -32,6 +98,7 @@ const _: () = assert!(std::mem::align_of::<IfReq>() == std::mem::align_of::<libc
 pub struct LinuxTun {
     fd: OwnedFd,
     name: String,
+    vnet_hdr: bool,
 }
 
 impl LinuxTun {
@@ -41,7 +108,17 @@ impl LinuxTun {
     /// process user).
     pub fn open(name: &str) -> io::Result<Self> {
         validate_ifname(name)?;
+        // Prefer `IFF_VNET_HDR` so the kernel can coalesce/segment TCP
+        // superpackets and complete checksums (`TUNSETOFFLOAD`). A kernel
+        // without VNET_HDR/GSO support rejects one of these ioctls with
+        // `EINVAL`/`EOPNOTSUPP`; reopen plain so startup never depends on it.
+        match Self::open_with_flags(name, IFF_TUN | IFF_NO_PI | IFF_VNET_HDR, true) {
+            Ok(tun) => Ok(tun),
+            Err(_) => Self::open_with_flags(name, IFF_TUN | IFF_NO_PI, false),
+        }
+    }
 
+    fn open_with_flags(name: &str, flags: libc::c_short, vnet_hdr: bool) -> io::Result<Self> {
         let path = CString::new("/dev/net/tun")
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid tun device path"))?;
 
@@ -59,42 +136,30 @@ impl LinuxTun {
         // SAFETY: `raw_fd` was just returned by `open(2)` and is uniquely owned.
         let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
 
-        let mut req = IfReq {
-            ifr_name: [0; libc::IFNAMSIZ],
-            ifr_flags: IFF_TUN | IFF_NO_PI,
-            _pad: [0; 22],
-        };
-        for (dst, &src) in req.ifr_name.iter_mut().zip(name.as_bytes()) {
-            *dst = src as libc::c_char;
-        }
+        let actual_name = tunsetiff(fd.as_raw_fd(), name, flags)?;
 
-        // SAFETY: `fd` is a valid `/dev/net/tun` descriptor and `req` is a
-        // properly initialized `IfReq` with NUL-terminated `ifr_name` matching
-        // Linux's `struct ifreq` layout for `TUNSETIFF`.
-        let rc = unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETIFF as _, &mut req) };
-        if rc < 0 {
-            return Err(io::Error::last_os_error());
+        if vnet_hdr {
+            // SAFETY: `fd` is a valid `/dev/net/tun` descriptor attached by
+            // `TUNSETIFF` above; `size` is a valid initialized `c_int` and
+            // the kernel does not retain the pointer after the ioctl.
+            let mut size = VIRTIO_NET_HDR_LEN as libc::c_int;
+            let rc = unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETVNETHDRSZ as _, &mut size) };
+            if rc < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `fd` is a valid `/dev/net/tun` descriptor; `offload`
+            // is a valid `c_uint` passed by value and not retained.
+            let mut offload = TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6;
+            let rc = unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETOFFLOAD as _, &mut offload) };
+            if rc < 0 {
+                return Err(io::Error::last_os_error());
+            }
         }
-
-        let actual_len = req
-            .ifr_name
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(MAX_IFNAME_LEN);
-        let actual_bytes: Vec<u8> = req.ifr_name[..actual_len]
-            .iter()
-            .map(|&b| b as u8)
-            .collect();
-        let actual_name = String::from_utf8(actual_bytes).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "kernel returned non-UTF-8 TUN interface name",
-            )
-        })?;
 
         Ok(Self {
             fd,
             name: actual_name,
+            vnet_hdr,
         })
     }
 
@@ -125,7 +190,14 @@ impl LinuxTun {
         Ok(Self {
             fd,
             name: name.to_owned(),
+            vnet_hdr: false,
         })
+    }
+
+    /// Whether packets carry the 10-byte `virtio_net_hdr` prefix and
+    /// GRO/GSO + checksum offload are enabled on this device.
+    pub fn has_vnet_hdr(&self) -> bool {
+        self.vnet_hdr
     }
 
     /// Returns the kernel-assigned interface name.
@@ -200,6 +272,41 @@ impl AsFd for LinuxTun {
     }
 }
 
+/// Runs `TUNSETIFF` for `name`/`flags` on a fresh `/dev/net/tun` descriptor
+/// and returns the kernel-assigned interface name.
+fn tunsetiff(fd: RawFd, name: &str, flags: libc::c_short) -> io::Result<String> {
+    let mut req = IfReq {
+        ifr_name: [0; libc::IFNAMSIZ],
+        ifr_flags: flags,
+        _pad: [0; 22],
+    };
+    for (dst, &src) in req.ifr_name.iter_mut().zip(name.as_bytes()) {
+        *dst = src as libc::c_char;
+    }
+    // SAFETY: `fd` is a valid `/dev/net/tun` descriptor and `req` is a
+    // properly initialized `IfReq` with NUL-terminated `ifr_name` matching
+    // Linux's `struct ifreq` layout for `TUNSETIFF`.
+    let rc = unsafe { libc::ioctl(fd, TUNSETIFF as _, &mut req) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let actual_len = req
+        .ifr_name
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(MAX_IFNAME_LEN);
+    let actual_bytes: Vec<u8> = req.ifr_name[..actual_len]
+        .iter()
+        .map(|&b| b as u8)
+        .collect();
+    String::from_utf8(actual_bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "kernel returned non-UTF-8 TUN interface name",
+        )
+    })
+}
+
 /// Validates a Linux interface name (`1..=15` ASCII alphanumerics, `-`, or `_`).
 pub fn validate_ifname(name: &str) -> io::Result<()> {
     if name.is_empty() || name.len() > MAX_IFNAME_LEN {
@@ -223,6 +330,52 @@ pub fn validate_ifname(name: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn virtio_net_hdr_constants_match_linux_uapi() {
+        assert_eq!(VIRTIO_NET_HDR_LEN, 10);
+        assert_eq!(VIRTIO_NET_HDR_F_NEEDS_CSUM, 1);
+        assert_eq!(VIRTIO_NET_HDR_GSO_NONE, 0);
+        assert_eq!(VIRTIO_NET_HDR_GSO_TCPV4, 1);
+        assert_eq!(VIRTIO_NET_HDR_GSO_TCPV6, 4);
+        assert_eq!(TUN_F_CSUM, 0x01);
+        assert_eq!(TUN_F_TSO4, 0x02);
+        assert_eq!(TUN_F_TSO6, 0x04);
+        assert_eq!(TUNSETVNETHDRSZ, 0x4004_54d8);
+        assert_eq!(TUNSETOFFLOAD, 0x4004_54d0);
+    }
+
+    #[test]
+    fn virtio_net_hdr_encode_decode_round_trip() {
+        let hdr = VirtioNetHdr {
+            flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+            gso_type: VIRTIO_NET_HDR_GSO_TCPV6,
+            hdr_len: 60,
+            gso_size: 1440,
+            csum_start: 40,
+            csum_offset: 16,
+        };
+        let mut buf = [0xAAu8; 16];
+        assert!(hdr.encode(&mut buf));
+        assert_eq!(
+            &buf[10..],
+            &[0xAA; 6],
+            "encode must not touch trailing bytes"
+        );
+        // Little-endian field bytes.
+        assert_eq!(buf[0], 1);
+        assert_eq!(buf[1], 4);
+        assert_eq!(&buf[2..4], &60u16.to_le_bytes());
+        assert_eq!(&buf[4..6], &1440u16.to_le_bytes());
+        assert_eq!(&buf[6..8], &40u16.to_le_bytes());
+        assert_eq!(&buf[8..10], &16u16.to_le_bytes());
+        assert_eq!(VirtioNetHdr::decode(&buf), Some(hdr));
+        assert_eq!(VirtioNetHdr::decode(&buf[..9]), None);
+        assert_eq!(VirtioNetHdr::decode(&[]), None);
+        let mut short = [0u8; 9];
+        assert!(!hdr.encode(&mut short));
+        assert_eq!(VirtioNetHdr::default().gso_type, VIRTIO_NET_HDR_GSO_NONE);
+    }
 
     #[test]
     fn validate_ifname_accepts_valid_and_rejects_invalid_names() {
@@ -307,6 +460,7 @@ mod tests {
             let tun = LinuxTun::from_detached_fd(raw, "beamtun0").expect("valid detached fd");
 
             assert_eq!(tun.name(), "beamtun0");
+            assert!(!tun.has_vnet_hdr(), "detached fd keeps vnet_hdr off");
             assert_ne!(get_flags(raw, libc::F_GETFL) & libc::O_NONBLOCK, 0);
             assert_ne!(get_flags(raw, libc::F_GETFD) & libc::FD_CLOEXEC, 0);
 
