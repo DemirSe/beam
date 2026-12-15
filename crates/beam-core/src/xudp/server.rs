@@ -1046,6 +1046,14 @@ where
     // The first interval tick is immediate; use the first real sweep later.
     sweep.tick().await;
 
+    // One-shot deadline that closes an idle empty mux. It is armed only
+    // while the mux is empty with no pending resolution; the periodic sweep
+    // below stays disarmed (pending) in that state, so an idle empty mux
+    // costs no wakeups until this deadline fires.
+    let empty_deadline = sleep(Duration::from_secs(86_400));
+    tokio::pin!(empty_deadline);
+    let mut empty_deadline_at: Option<Instant> = None;
+
     // Arm the read backstop once. Rebuilding it per `select!` iteration would
     // let any ready branch (the sweep tick, in particular) restart the window.
     let read_deadline = sleep(STREAM_IDLE_TIMEOUT);
@@ -1179,6 +1187,31 @@ where
             buffer.reserve(READ_CHUNK_LEN);
         }
 
+        // A session removed by the send-failure branch (not a frame batch,
+        // resolution, or sweep) left `empty_since` as `None`; restart the
+        // empty clock now so the one-shot deadline can close the mux.
+        let has_active = state.has_active_sessions();
+        if empty_since.is_none() && !has_active {
+            empty_since = Some(Instant::now());
+        }
+        // Arm the sweep only while it has work: an active session that can
+        // idle-expire or a retained socket that can expire.
+        let sweep_armed = state.needs_sweep();
+        let empty_at = match empty_since {
+            Some(since) if !has_active && resolutions.pending.is_empty() => Some(
+                since
+                    .checked_add(state.config.session_idle_timeout)
+                    .unwrap_or_else(|| Instant::now() + Duration::from_secs(86_400)),
+            ),
+            _ => None,
+        };
+        if empty_at != empty_deadline_at {
+            empty_deadline
+                .as_mut()
+                .reset(empty_at.unwrap_or_else(|| Instant::now() + Duration::from_secs(86_400)));
+            empty_deadline_at = empty_at;
+        }
+
         tokio::select! {
             changed = writer_failed.changed() => {
                 let _ = changed;
@@ -1211,7 +1244,13 @@ where
                     }
                 }
             }
-            _ = sweep.tick() => {
+            _ = async {
+                if sweep_armed {
+                    sweep.tick().await;
+                } else {
+                    std::future::pending::<()>().await
+                }
+            } => {
                 let had_sessions = state.has_active_sessions();
                 state.sweep().await?;
                 // A mux stream that has stayed empty for the session idle
@@ -1233,6 +1272,11 @@ where
                         return Ok(());
                     }
                 }
+            }
+            _ = &mut empty_deadline, if empty_deadline_at.is_some() => {
+                // Armed only while empty with no pending resolution (see
+                // above), so the mux stayed empty for the full idle timeout.
+                return Ok(());
             }
             _ = &mut read_deadline => {
                 return Err(MuxError::Timeout {
@@ -1792,6 +1836,14 @@ impl MuxState {
     /// kept for reattachment must not keep an otherwise empty mux alive.
     fn has_active_sessions(&self) -> bool {
         lock_table(&self.table).active_len() > 0
+    }
+
+    /// Returns `true` while the periodic sweep has work: an active session
+    /// that can idle-expire, or a retained socket that can expire. An empty
+    /// mux (neither) disarms the sweep timer entirely.
+    fn needs_sweep(&self) -> bool {
+        let table = lock_table(&self.table);
+        table.active_len() > 0 || table.retained_len() > 0
     }
 
     /// Returns the duplicate-ID classification for a `New`.

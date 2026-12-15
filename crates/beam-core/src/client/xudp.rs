@@ -595,6 +595,11 @@ async fn run_mux_reader<R: AsyncRead + Unpin>(
     let mut buf = Vec::with_capacity(READ_BUF_CAPACITY);
     let mut offset = 0usize;
     let mut reply_targets = ReplyTargetCache::default();
+    // One pinned idle timer for the reader's whole life: reset it only when
+    // the liveness deadline actually moves, instead of registering a fresh
+    // `sleep_until` on every select iteration (cf. `beam-tun` engine loop).
+    let mut idle_sleep = std::pin::pin!(tokio::time::sleep_until(tokio::time::Instant::now()));
+    let mut idle_deadline: Option<tokio::time::Instant> = None;
 
     'read_loop: loop {
         // Keep one bounded read of spare room so each read lands directly in
@@ -616,6 +621,10 @@ async fn run_mux_reader<R: AsyncRead + Unpin>(
             let mut read_fut = std::pin::pin!(read_half.read_buf(&mut limited));
             loop {
                 let deadline = liveness.deadline(idle_timeout);
+                if idle_deadline != Some(deadline) {
+                    idle_sleep.as_mut().reset(deadline);
+                    idle_deadline = Some(deadline);
+                }
                 tokio::select! {
                     biased;
                     _ = reader_closed_rx.changed() => {
@@ -625,7 +634,7 @@ async fn run_mux_reader<R: AsyncRead + Unpin>(
                         continue;
                     }
                     res = read_fut.as_mut() => break res,
-                    _ = tokio::time::sleep_until(deadline) => {
+                    _ = &mut idle_sleep => {
                         // Outbound writes only updated the atomic clock; if
                         // they moved the deadline, re-arm the timer.
                         if liveness.deadline(idle_timeout) <= deadline {

@@ -9,9 +9,10 @@ use crate::xudp::frame::{
     XudpError, encode_frame, parse_frame,
 };
 use crate::xudp::session::{
-    ActiveSession, DEFAULT_RESOLUTION_QUEUE_BUDGET, DEFAULT_STREAM_REPLY_BUDGET, QueuedFrame,
-    ReplyQueueBudget, RetainedLookup, Session, SessionTable, SlotGuard, SocketFamily, XudpConfig,
-    XudpConfigError, XudpSessionLimiter, spawn_reply_task, test_resolve_calls,
+    ActiveSession, DEFAULT_RESOLUTION_QUEUE_BUDGET, DEFAULT_STREAM_REPLY_BUDGET, ExpiringSession,
+    GlobalSlot, QueuedFrame, ReplyQueueBudget, RetainedLookup, Session, SessionTable, SlotGuard,
+    SocketFamily, XudpConfig, XudpConfigError, XudpSessionLimiter, spawn_reply_task,
+    test_resolve_calls,
 };
 use std::collections::VecDeque;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -1496,6 +1497,89 @@ async fn empty_stream_closes_after_the_idle_timeout() {
         .expect("empty stream did not close")
         .expect("mux handler panicked");
     assert!(result.is_ok(), "empty stream close failed: {result:?}");
+}
+
+#[tokio::test]
+async fn sweep_is_armed_only_for_active_or_retained_sessions() {
+    let config = test_config();
+    let table = Arc::new(Mutex::new(SessionTable::default()));
+    let (outbound, _outbound_rx) = mpsc::channel(SEND_QUEUE_CAPACITY);
+    let state = MuxState {
+        config,
+        table: Arc::clone(&table),
+        outbound,
+        queued: Arc::new(AtomicUsize::new(0)),
+        stream_reply_budget: ReplyQueueBudget::new(DEFAULT_STREAM_REPLY_BUDGET),
+        limiter: XudpSessionLimiter::default(),
+        send_tx: test_send_sender(),
+    };
+    assert!(
+        !state.needs_sweep(),
+        "an empty mux must keep the periodic sweep disarmed"
+    );
+
+    insert_test_session(&state, 1).await;
+    assert!(state.needs_sweep(), "an active session must arm the sweep");
+    let taken = table
+        .lock()
+        .expect("test session table")
+        .take(1)
+        .expect("inserted session");
+    taken.session.stop();
+    drop(taken);
+    assert!(
+        !state.needs_sweep(),
+        "removing the last session must disarm the sweep"
+    );
+
+    let socket = Arc::new(
+        UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("retained test socket must bind"),
+    );
+    table.lock().expect("test session table").insert_expiring(
+        [9; GLOBAL_ID_LEN],
+        ExpiringSession {
+            socket,
+            family: SocketFamily::V4,
+            expires_at: Instant::now() + Duration::from_secs(60),
+            permit: GlobalSlot::new(None),
+        },
+    );
+    assert!(
+        state.needs_sweep(),
+        "a retained socket must arm the sweep so it can expire"
+    );
+    let expired = table
+        .lock()
+        .expect("test session table")
+        .expire_retained(Instant::now() + Duration::from_secs(61));
+    assert_eq!(expired, 1);
+    assert!(
+        !state.needs_sweep(),
+        "expiring the retained socket must disarm the sweep"
+    );
+}
+
+#[tokio::test]
+async fn empty_mux_one_shot_deadline_closes_without_periodic_sweep() {
+    let config = Arc::new(XudpConfig {
+        session_idle_timeout: Duration::from_millis(300),
+        close_expiry: Duration::from_secs(5),
+        io_timeout: Duration::from_secs(2),
+        ..XudpConfig::default()
+    });
+    let (_client, task) = start_mux(config);
+    sleep(Duration::from_millis(120)).await;
+    assert!(
+        !task.is_finished(),
+        "an empty mux must stay open before its idle deadline"
+    );
+    let result = timeout(TEST_TIMEOUT, task)
+        .await
+        .expect("empty mux did not close at its idle deadline")
+        .expect("mux handler panicked");
+    assert!(result.is_ok(), "empty mux close failed: {result:?}");
 }
 
 #[tokio::test]

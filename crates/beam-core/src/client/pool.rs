@@ -6,10 +6,13 @@
 //! outer-handshake latency while preserving the cover SNI and Vision Direct zero-copy
 //! `splice` path, because the pooled stream is byte-identical to a fresh dial.
 //!
-//! Zero idle wakeups by construction: there are no timers, no background tasks,
-//! and no refill loop. A pooled stream is only created when activity explicitly
+//! Zero idle wakeups: a pooled stream is only created when activity explicitly
 //! claims a [`WarmGuard`], and at most `max_idle` sockets may rest parked until
-//! next use, [`RealityPool::invalidate`], or shutdown. Entries expire by `ttl`
+//! next use, [`RealityPool::invalidate`], or shutdown. The only background task
+//! is a one-shot reaper armed by the first parked stream: it sleeps until the
+//! earliest expiry, drops expired sockets, and exits disarmed once the pool is
+//! empty (outside a Tokio runtime nothing is spawned and expiry stays lazy).
+//! Entries expire by `ttl`
 //! (default 12 s, below the desktop 30 s TCP keepalive idle so parked sockets
 //! emit no keepalive probes), are pruned under lock on every pool access, and
 //! are also probed with [`TlsStream::is_peer_gone_at_rest`] before reuse so a
@@ -22,9 +25,10 @@
 //! `beam_tun::EngineTelemetry::snapshot` and Android `telemetry_json`.
 
 use std::collections::VecDeque;
+use std::ops::Deref;
 use std::sync::{
-    Mutex,
-    atomic::{AtomicU64, AtomicUsize, Ordering},
+    Arc, Mutex, Weak,
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -123,12 +127,8 @@ impl WarmPoolStats {
     }
 }
 
-/// Pre-warmed REALITY TLS connection pool with zero idle wakeups.
-///
-/// Share one instance per server (e.g. per [`BeamClientConfig`]). All methods
-/// are synchronous and lock-free except for a brief mutex hold that never
-/// crosses an `.await`, so the pool is safe to use from any async task.
-pub struct RealityPool {
+#[doc(hidden)]
+pub struct PoolInner {
     max_idle: usize,
     ttl: Duration,
     max_in_flight_warms: usize,
@@ -143,6 +143,70 @@ pub struct RealityPool {
     warm_finish_dropped: AtomicU64,
     warm_open_failed: AtomicU64,
     entries: Mutex<VecDeque<PooledTls>>,
+    /// `true` while the one-shot reaper task is armed (see [`run_pool_reaper`]).
+    reaper_armed: AtomicBool,
+}
+
+/// Pre-warmed REALITY TLS connection pool with zero idle wakeups.
+///
+/// Share one instance per server (e.g. per [`BeamClientConfig`]). All methods
+/// are synchronous and lock-free except for a brief mutex hold that never
+/// crosses an `.await`, so the pool is safe to use from any async task. The
+/// shareable state lives behind an `Arc` so the one-shot TTL reaper can hold
+/// only a [`Weak`] and never keep a dropped pool (or its entries) alive.
+pub struct RealityPool {
+    inner: Arc<PoolInner>,
+}
+
+impl Deref for RealityPool {
+    type Target = PoolInner;
+
+    fn deref(&self) -> &PoolInner {
+        &self.inner
+    }
+}
+
+impl PoolInner {
+    /// Locks the entries, recovering the guard if a panic poisoned the
+    /// mutex (matching the rest of the codebase): a poisoned pool must not
+    /// silently disable pooling forever.
+    fn lock_entries(&self) -> std::sync::MutexGuard<'_, VecDeque<PooledTls>> {
+        match self.entries.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+}
+
+/// One-shot TTL reaper: sleeps until the earliest parked entry expires, prunes
+/// expired entries (dropping their sockets), and repeats only while entries
+/// remain. When the pool empties it clears `reaper_armed` *under the entries
+/// lock* and exits, so a concurrent `finish` either is seen by this loop or
+/// observes the cleared flag after inserting and arms a fresh reaper.
+async fn run_pool_reaper(inner: Weak<PoolInner>) {
+    loop {
+        let wait = {
+            let Some(pool) = inner.upgrade() else {
+                return;
+            };
+            let mut entries = pool.lock_entries();
+            let generation = pool.generation.load(Ordering::Acquire);
+            let live = prune_expired(&mut entries, generation, pool.ttl, &pool.warm_expired);
+            if live == 0 {
+                pool.reaper_armed.store(false, Ordering::Release);
+                return;
+            }
+            entries
+                .iter()
+                .map(|p| pool.ttl.saturating_sub(p.created_at.elapsed()))
+                .min()
+                .unwrap_or(Duration::ZERO)
+        };
+        // Clamp the sleep so an absurd TTL cannot overflow `Instant`
+        // arithmetic inside Tokio's timer; the loop recomputes the real
+        // remaining wait on each wake.
+        tokio::time::sleep(wait.min(Duration::from_secs(86_400))).await;
+    }
 }
 
 fn prune_expired(
@@ -179,31 +243,38 @@ impl RealityPool {
     /// cap defaults to [`DEFAULT_MAX_IN_FLIGHT_WARMS`], capped to `max_idle`.
     pub fn new(max_idle: usize, ttl: Duration) -> Self {
         Self {
-            max_idle,
-            ttl,
-            max_in_flight_warms: max_idle.min(DEFAULT_MAX_IN_FLIGHT_WARMS),
-            generation: AtomicU64::new(0),
-            in_flight_warms: AtomicUsize::new(0),
-            warm_attempted: AtomicU64::new(0),
-            warm_spawned: AtomicU64::new(0),
-            warm_consumed: AtomicU64::new(0),
-            warm_expired: AtomicU64::new(0),
-            warm_peer_gone: AtomicU64::new(0),
-            warm_invalidated: AtomicU64::new(0),
-            warm_finish_dropped: AtomicU64::new(0),
-            warm_open_failed: AtomicU64::new(0),
-            entries: Mutex::new(VecDeque::new()),
+            inner: Arc::new(PoolInner {
+                max_idle,
+                ttl,
+                max_in_flight_warms: max_idle.min(DEFAULT_MAX_IN_FLIGHT_WARMS),
+                generation: AtomicU64::new(0),
+                in_flight_warms: AtomicUsize::new(0),
+                warm_attempted: AtomicU64::new(0),
+                warm_spawned: AtomicU64::new(0),
+                warm_consumed: AtomicU64::new(0),
+                warm_expired: AtomicU64::new(0),
+                warm_peer_gone: AtomicU64::new(0),
+                warm_invalidated: AtomicU64::new(0),
+                warm_finish_dropped: AtomicU64::new(0),
+                warm_open_failed: AtomicU64::new(0),
+                entries: Mutex::new(VecDeque::new()),
+                reaper_armed: AtomicBool::new(false),
+            }),
         }
     }
 
-    /// Locks the entries, recovering the guard if a panic poisoned the
-    /// mutex (matching the rest of the codebase): a poisoned pool must not
-    /// silently disable pooling forever.
-    fn lock_entries(&self) -> std::sync::MutexGuard<'_, VecDeque<PooledTls>> {
-        match self.entries.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
+    /// Arms the one-shot TTL reaper if it is not already armed. Outside a
+    /// Tokio runtime (sync unit tests) spawning is skipped cleanly and the
+    /// flag is reset, leaving lazy expiry on the next pool access.
+    fn ensure_reaper(&self) {
+        if self.reaper_armed.swap(true, Ordering::AcqRel) {
+            return;
         }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.reaper_armed.store(false, Ordering::Release);
+            return;
+        };
+        handle.spawn(run_pool_reaper(Arc::downgrade(&self.inner)));
     }
 
     /// Pops the freshest (LIFO) live, non-expired entry of the current
@@ -427,7 +498,9 @@ impl WarmGuard<'_> {
             false
         };
         drop(entries);
-        if !parked {
+        if parked {
+            self.pool.ensure_reaper();
+        } else {
             // Stale generation or full pool: the dialed stream is dropped
             // unused. It was attempted but never spawned.
             self.pool
@@ -614,6 +687,17 @@ mod tests {
     }
 
     #[test]
+    fn reaper_stays_disarmed_outside_a_tokio_runtime() {
+        // Sync context: no runtime to spawn on, so arming must reset cleanly.
+        let pool = RealityPool::new(1, DEFAULT_POOL_TTL);
+        pool.ensure_reaper();
+        assert!(
+            !pool.reaper_armed.load(Ordering::Acquire),
+            "reaper must stay disarmed outside a Tokio runtime"
+        );
+    }
+
+    #[test]
     fn warm_slots_are_released_on_cancel() {
         let pool = RealityPool::new(1, DEFAULT_POOL_TTL);
         {
@@ -747,6 +831,41 @@ mod tests {
             wait_until_peer_gone(&client).await;
             assert!(client.is_peer_gone_at_rest(), "a peer RST must look gone");
         }
+    }
+
+    #[tokio::test]
+    async fn parked_stream_is_reaped_automatically_after_ttl_without_pool_access() {
+        let (client, server_rx) = plain_tls_pair(false).await;
+        let server = tokio::time::timeout(Duration::from_secs(5), server_rx)
+            .await
+            .expect("server handshake")
+            .expect("server stream");
+        let pool = RealityPool::new(1, Duration::from_millis(200));
+        pool.try_claim_warm().expect("claim").finish(client);
+        assert!(
+            pool.reaper_armed.load(Ordering::Acquire),
+            "the first parked stream must arm the one-shot reaper"
+        );
+        assert_eq!(pool.warm_spawned(), 1);
+        // No `take()`/`idle_len()`/`can_warm()` from here on: only the atomic
+        // counters and the server socket may observe the reaper. The parked
+        // client socket must be dropped (server sees FIN) shortly after TTL,
+        // and the reaper must return `reaper_armed` to false once empty.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if server.is_peer_gone_at_rest()
+                    && pool.warm_expired() == 1
+                    && !pool.reaper_armed.load(Ordering::Acquire)
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("reaper must drop the parked stream after TTL without pool access");
+        assert!(!pool.reaper_armed.load(Ordering::Acquire));
+        assert_eq!(pool.warm_expired(), 1);
     }
 }
 
