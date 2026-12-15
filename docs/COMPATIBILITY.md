@@ -243,6 +243,18 @@ VLESS with `xtls-rprx-vision` is expected to work.
 - An empty mux closes after `session_idle_timeout` even while KeepAlive frames
   arrive or a retained GlobalID socket is waiting for `close_expiry`. Retained
   sockets do not extend the empty-mux timer.
+- On the client, a mux's shared idle clock refreshes on every positive inbound
+  read and every positive outbound write step of the underlying stream, not
+  when a frame is queued. Queued-but-unwritten frames therefore do not keep a
+  dead mux alive. A truly idle mux (no inbound bytes and no outbound write
+  progress for `max(idle_timeout, 30 s)`) still closes and ends its sessions
+  as before; wire framing, KeepAlive behavior, and server behavior are
+  unchanged. One coalesced client write batch has a 10 s no-progress step
+  budget and an 80 s total budget (eight steps): a slow batch that keeps making
+  progress completes past 10 s, a stalled sink aborts at 10 s, and a 1-byte
+  trickle stops at 80 s with its lost-frame count reported. Flush stays bounded
+  by the 10 s step timeout. A close/shutdown signal observed during a batch
+  aborts that batch promptly instead of waiting out the 80 s total budget.
 - XUDP limits come from `limits.max_xudp_sessions` and
   `limits.xudp_recv_buffer_bytes` (example defaults: 256 sessions and 128 KiB
   per socket). A mux holds at most half the global active slots. XUDP idle
@@ -414,6 +426,31 @@ stale.
 - Set `TCP_MAXSEG=1400` before connecting every target and cover socket. This
   creates an effective advertised MSS around 1388 and avoids 1460-byte PMTU
   black holes on some paths. Host TCP traffic is not clamped.
+- Upstream client TCP options are applied after `connect` succeeds and before
+  TLS/VLESS data, and a failed option only logs at `debug` without aborting the
+  dial. `TCP_NODELAY`, keepalive defaults, and the pre-connect
+  `TCP_MAXSEG=1400` behavior are unchanged; `TCP_USER_TIMEOUT` comes from
+  `BeamClientConfig` (desktop/Windows default 30 s, Android 60 s). Android also
+  disables keepalive and sets `TCP_NOTSENT_LOWAT=64 KiB`; desktop and Windows
+  leave lowat unset. `SO_SNDBUF` is never set. `SO_MAX_PACING_RATE` is off by
+  default (`upstream_tcp_max_pacing_rate_bps = None`); when configured, the
+  bits-per-second value is rounded down to whole bytes per second and applied
+  only on Linux/Android. On Linux/Android the first established candidate runs
+  a once-per-process `TCP_CONGESTION=bbr` probe: an already-`bbr` socket records
+  no change, otherwise it attempts to select `bbr` and confirms the readback.
+  The outcome is logged once at `info`; later sockets best-effort select `bbr`
+  only when the probe confirmed it. A failed probe (`ENOENT`/`EPERM` on a kernel
+  without BBR) leaves the existing algorithm in place and never fails the dial.
+  A `TCP_NOTSENT_LOWAT` set failure or readback mismatch logs at `debug` at most
+  once per process, so a kernel that denies or clamps the option does not log on
+  every dial.
+  When debug logging is enabled, `TCP_INFO` is sampled at most once per
+  process using the verified 232-byte Linux 6.1 / Android common 6.1 layout;
+  compile-time size/offset assertions guard the struct and the kernel's
+  `returned_len` is honored so older or shorter returns zero-fill missing
+  fields (`complete = returned_len >= 232`). The Windows helpers return
+  `Unsupported` without issuing WinSock calls. Only the client process's outer
+  TCP socket is tuned; REALITY ClientHello/SNI and cover behavior are unchanged.
 - Destination and cover dials share a process-wide 32-job DNS admission
   limit. Address literals are dialed without a lookup, so an exhausted
   resolver budget never delays an IP target. A blocking `getaddrinfo` job
@@ -453,12 +490,35 @@ stale.
 
 ## Proxy TCP stack
 
-- Ordinary receive-window updates use the RFC 1122 / Linux threshold: a
-  reopening from below 128 KiB to at least 128 KiB, or 128 KiB of growth, emits
-  an ACK at the default socket-buffer size. A zero-window peer's persist probe
-  (`seq = rcv_nxt - 1` in the peer's send / our receive sequence space) instead
-  gets one ACK as soon as the window is above zero, so a single freed 64 KiB
-  chunk does not leave the peer stalled.
+- Upload receive-window credit is held until upstream write acceptance: the
+  stack charges `in_flight_relay` when it hands a chunk to the relay channel,
+  and reading a guarded chunk from the channel does not release that charge.
+  The relay releases each upload batch's remaining credit in one coalesced
+  counter update and stack wake only after the upstream writer accepts that
+  batch (a write error or timeout releases all remaining credit so the flow can
+  abort); the batch's own buffers and credit queue are reused across batches.
+  The advertised receive window therefore cannot reopen merely because the
+  relay task read the chunk. Pipelining is released at write acceptance rather
+  than waiting for remote TCP ACKs directly; once the upstream send buffer (or
+  Android's 64 KiB `TCP_NOTSENT_LOWAT` cap) fills, write acceptance becomes
+  ACK-coupled, so the window then reflects upstream ACK progress indirectly.
+  Intercepted DNS-over-TCP still reads through the pre-split
+  `TunTcpStream::poll_read` compatibility path, which releases a chunk's credit
+  as it is read rather than at upstream acceptance.
+- Ordinary receive-window updates use prompt thresholds: a reopening from below
+  `reopen_threshold = min(max(mss, 1 << wscale), effective_max_wnd)` to an
+  advertised window of at least that threshold emits an ACK, where the
+  advertised window is the available window rounded down to the `1 << wscale`
+  granularity (`our_wscale = 7` means a 1460-byte MSS reopens when the wire
+  window first reaches 1536 bytes; the 1408-byte band below it stays silent).
+  Growth of at least
+  `growth_step = clamp(max(effective_max_wnd / 8, 2 * mss), 1, effective_max_wnd)`
+  in the advertised window emits an ACK. At a 128 KiB window that is a
+  one-scaled-MSS reopen and 16 KiB growth; at 64 KiB it is 8 KiB growth. The
+  zero-window peer's persist probe
+  (`seq = rcv_nxt - 1` in the peer's send / our receive sequence space) remains
+  a backup and gets one ACK as soon as the window is above zero; crossing the
+  reopen threshold is the primary reopen path.
 - The local TCP handshake can finish before the upstream dial. An app then sees
   a successful `connect()` even when the upstream dial has not succeeded. This
   result stops Happy Eyeballs and connect-timeout code from trying another
@@ -592,6 +652,17 @@ platform-independent core shared with the Android `VpnService` backend.
   under concurrent sessions. Zero muxes exist at idle. An empty shard
   closes while the other shards stay open. Each shard queues at most 64
   datagrams before its mux connects.
+- **Android validation-flap grace:** a same-handle network validation loss
+  shorter than 5 s that regains validation before any handle change keeps
+  flows (no native flow reset; the service still re-seats the underlying
+  network and advances its baseline). A validation interruption whose loss
+  measured at regain is at least 5 s, an unknown-duration interruption measured
+  at regain (coalesced debounce preserves an unknown duration over later brief
+  losses), a real handle, fingerprint, address, interface, DNS, route, or MTU
+  change, a degraded tunnel, a pending reset, or the `onLost` recovery path
+  still resets flows as before. A validation loss that never regains triggers
+  no validation-driven reset; the native idle and `TCP_USER_TIMEOUT` bounds
+  apply.
 - **Limit visibility:** a rejected SYN over `max_tcp_connections` logs a
   rate-limited `warn` (2 lines per 10 s), and a full UDP session table logs a
   rate-limited `info` (1 line per 30 s). Both lines carry the number of

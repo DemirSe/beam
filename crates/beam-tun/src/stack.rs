@@ -1,6 +1,7 @@
 //! Pluggable Layer 3 -> Layer 4 TCP stack abstraction (`NetStack`) and its
 //! async stream bridge (`TunTcpStream`, `TunTcpReader`, `TunTcpWriter`).
 
+use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -393,12 +394,167 @@ pub struct TunTcpStream {
     pool: Arc<RelayBufPool>,
 }
 
+/// In-flight receive-window credit for one upload chunk queued for the relay.
+///
+/// The stack charges `in_flight_relay` when it hands a chunk to the relay
+/// channel. Reading a guarded chunk does not release that charge; the credit
+/// guard releases the bytes the upstream writer accepted (or all remaining
+/// bytes when dropped on an aborted upload), and [`release_credits`] coalesces
+/// a whole upload batch's release into one shared counter update and wake. A
+/// pre-split `pending` remainder carries a credit with no counter or waker:
+/// its bytes were already released by `TunTcpStream::poll_read`, but the span
+/// still keeps byte order exact when batches mix carried and channel chunks.
+pub struct InFlightCredit {
+    counter: Option<Arc<AtomicUsize>>,
+    remaining: usize,
+    waker: Option<Arc<Notify>>,
+    flow_waker: Option<Arc<dyn FlowWaker>>,
+}
+
+impl InFlightCredit {
+    /// Bytes still charged to the receive window in this credit span.
+    pub fn remaining(&self) -> usize {
+        self.remaining
+    }
+
+    /// Releases `n` bytes (clamped to the remaining span), wakes the stack so
+    /// pending window updates are emitted promptly, and returns the number of
+    /// bytes actually released. Extra calls after the span is exhausted are
+    /// harmless no-ops.
+    pub fn accept(&mut self, n: usize) -> usize {
+        let released = n.min(self.remaining);
+        if released == 0 {
+            return 0;
+        }
+        self.remaining -= released;
+        if let Some(counter) = self.counter.as_ref() {
+            release_in_flight(counter, released);
+        }
+        if let Some(waker) = self.waker.as_ref() {
+            wake_stack(waker, self.flow_waker.as_ref());
+        }
+        released
+    }
+}
+
+impl Drop for InFlightCredit {
+    fn drop(&mut self) {
+        let remaining = std::mem::take(&mut self.remaining);
+        if remaining == 0 {
+            return;
+        }
+        if let Some(counter) = self.counter.as_ref() {
+            release_in_flight(counter, remaining);
+        }
+        if let Some(waker) = self.waker.as_ref() {
+            wake_stack(waker, self.flow_waker.as_ref());
+        }
+    }
+}
+
+/// Releases up to `bytes` from `counter` without ever underflowing.
+///
+/// A terminal reader drop swaps the counter to zero while checked-out
+/// [`InFlightCredit`]s may still exist; their later accepts or drops must
+/// clamp at zero instead of wrapping the `AtomicUsize`.
+fn release_in_flight(counter: &AtomicUsize, bytes: usize) {
+    let _ = counter.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+        Some(current.saturating_sub(bytes))
+    });
+}
+
+/// Releases every remaining byte held by a queued upload batch in one shared
+/// counter update and one stack wake, then empties `credits` while keeping its
+/// allocation for reuse.
+///
+/// Every counter-bearing span in one batch comes from the same reader, so the
+/// counter and waker are identical; pre-split `pending` spans carry neither and
+/// are simply cleared. An exhausted span is a no-op.
+pub(crate) fn release_credits(credits: &mut VecDeque<InFlightCredit>) {
+    let mut counter_bytes = 0usize;
+    let mut owner_idx = None;
+    for (idx, credit) in credits.iter_mut().enumerate() {
+        let remaining = std::mem::take(&mut credit.remaining);
+        if remaining == 0 {
+            continue;
+        }
+        if credit.counter.is_some() {
+            counter_bytes = counter_bytes.saturating_add(remaining);
+            if owner_idx.is_none() {
+                owner_idx = Some(idx);
+            }
+        }
+    }
+    if counter_bytes > 0
+        && let Some(owner) = owner_idx.and_then(|idx| credits.get(idx))
+    {
+        if let Some(counter) = owner.counter.as_ref() {
+            release_in_flight(counter, counter_bytes);
+        }
+        if let Some(waker) = owner.waker.as_ref() {
+            wake_stack(waker, owner.flow_waker.as_ref());
+        }
+    }
+    credits.clear();
+}
+
+/// Chunk received from the TUN TCP stack together with its receive-window
+/// credit. The credit stays charged until [`Self::accept`] releases it, so the
+/// advertised window cannot reopen merely because the relay task read the
+/// chunk.
+pub struct UploadChunk {
+    data: Vec<u8>,
+    credit: InFlightCredit,
+}
+
+impl UploadChunk {
+    /// Bytes in this chunk.
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// Length of this chunk in bytes.
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    /// `true` when this chunk carries no bytes.
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    /// Releases up to `n` bytes of receive-window credit after the upstream
+    /// writer accepted those bytes. Returns the number of bytes released.
+    pub fn accept(&mut self, n: usize) -> usize {
+        self.credit.accept(n)
+    }
+
+    /// Bytes still charged to the receive window for this chunk.
+    pub fn credit_remaining(&self) -> usize {
+        self.credit.remaining()
+    }
+
+    /// Splits the chunk into its owned buffer and its remaining credit guard,
+    /// so the caller can return the buffer to the relay pool while keeping the
+    /// credit charged until upstream write acceptance.
+    pub fn into_parts(self) -> (Vec<u8>, InFlightCredit) {
+        let UploadChunk { data, credit } = self;
+        debug_assert_eq!(
+            credit.remaining(),
+            data.len(),
+            "accept() must not precede into_parts() on an upload chunk"
+        );
+        (data, credit)
+    }
+}
+
 /// Owned read half of a [`TunTcpStream`].
 pub struct TunTcpReader {
     from_stack: mpsc::Receiver<Vec<u8>>,
     /// Remainder of a chunk `poll_read` already credited to
     /// `in_flight_relay` but only partly copied into the caller's buffer
-    /// before `into_split`. Delivered first, with no second credit.
+    /// before `into_split`. Delivered first with a no-op credit span, so its
+    /// bytes keep batch alignment without a second charge.
     pending: Vec<u8>,
     waker: Arc<Notify>,
     flow_waker: Option<Arc<dyn FlowWaker>>,
@@ -412,32 +568,55 @@ impl TunTcpReader {
     pub fn return_buf(&self, buf: Vec<u8>) {
         self.pool.put(buf);
     }
+
+    fn pending_chunk(&mut self) -> UploadChunk {
+        let data = std::mem::take(&mut self.pending);
+        let remaining = data.len();
+        UploadChunk {
+            data,
+            credit: InFlightCredit {
+                counter: None,
+                remaining,
+                waker: None,
+                flow_waker: None,
+            },
+        }
+    }
+
+    fn guarded_chunk(&self, data: Vec<u8>) -> UploadChunk {
+        let remaining = data.len();
+        UploadChunk {
+            data,
+            credit: InFlightCredit {
+                counter: self.in_flight_relay.clone(),
+                remaining,
+                waker: Some(Arc::clone(&self.waker)),
+                flow_waker: self.flow_waker.clone(),
+            },
+        }
+    }
+
     /// Receives the next chunk from the TUN TCP socket, or `None` on EOF.
-    pub async fn recv_chunk(&mut self) -> Option<Vec<u8>> {
+    ///
+    /// The returned chunk holds its receive-window credit until accepted by
+    /// the upstream writer or dropped.
+    pub async fn recv_chunk(&mut self) -> Option<UploadChunk> {
         if !self.pending.is_empty() {
             // Already credited by `poll_read` before the split: deliver the
             // carried remainder without subtracting `in_flight_relay` again.
-            return Some(std::mem::take(&mut self.pending));
+            return Some(self.pending_chunk());
         }
         let chunk = self.from_stack.recv().await?;
-        if let Some(counter) = self.in_flight_relay.as_ref() {
-            counter.fetch_sub(chunk.len(), Ordering::AcqRel);
-        }
-        wake_stack(&self.waker, self.flow_waker.as_ref());
-        Some(chunk)
+        Some(self.guarded_chunk(chunk))
     }
 
     /// Non-blocking receive of an already-queued chunk from the TUN TCP socket.
-    pub fn try_recv_chunk(&mut self) -> Option<Vec<u8>> {
+    pub fn try_recv_chunk(&mut self) -> Option<UploadChunk> {
         if !self.pending.is_empty() {
-            return Some(std::mem::take(&mut self.pending));
+            return Some(self.pending_chunk());
         }
         let chunk = self.from_stack.try_recv().ok()?;
-        if let Some(counter) = self.in_flight_relay.as_ref() {
-            counter.fetch_sub(chunk.len(), Ordering::AcqRel);
-        }
-        wake_stack(&self.waker, self.flow_waker.as_ref());
-        Some(chunk)
+        Some(self.guarded_chunk(chunk))
     }
 
     /// Returns `true` if another chunk is already buffered in the channel
@@ -452,8 +631,10 @@ impl TunTcpReader {
 /// receive window shrunken for the rest of the flow.
 ///
 /// Both call sites are terminal drops of the reader half. After `close()` and
-/// draining, the counter is swapped to zero: even a Tokio `Permit` reserved
-/// before `close()` cannot leave permanently charged bytes.
+/// draining, the counter is swapped to zero so queued chunks do not stay
+/// charged. A Tokio `Permit` reserved just before `close()` can still send and
+/// charge after this swap (a narrow pre-existing race); the saturating release
+/// in [`InFlightCredit`] only prevents atomic underflow, not that leak.
 fn release_queued_in_flight(
     from_stack: &mut mpsc::Receiver<Vec<u8>>,
     in_flight_relay: Option<&Arc<AtomicUsize>>,
@@ -654,6 +835,14 @@ impl TunTcpStream {
 }
 
 impl AsyncRead for TunTcpStream {
+    /// Pre-split compatibility path: releases the whole chunk's in-flight
+    /// credit when the chunk is pulled from the channel, even when only part
+    /// of it fits `buf` (the remainder is stashed and carried through
+    /// `into_split` with a no-op credit span). Relay uploads split the stream
+    /// first and read guarded chunks through [`TunTcpReader`] so credit stays
+    /// charged until the upstream writer accepts a batch; intercepted
+    /// DNS-over-TCP uses this `AsyncRead` path, so its credit is released on
+    /// read instead.
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -682,7 +871,7 @@ impl AsyncRead for TunTcpStream {
             Poll::Ready(None) => Poll::Ready(Ok(())),
             Poll::Ready(Some(chunk)) => {
                 if let Some(counter) = this.in_flight_relay.as_ref() {
-                    counter.fetch_sub(chunk.len(), Ordering::AcqRel);
+                    release_in_flight(counter, chunk.len());
                 }
                 let n = chunk.len().min(buf.remaining());
                 buf.put_slice(&chunk[..n]);
@@ -787,6 +976,33 @@ impl Drop for TunTcpStream {
 #[cfg(test)]
 mod accounting_tests {
     use super::*;
+    use std::time::Duration;
+
+    fn test_stream(
+        chunks: Vec<Vec<u8>>,
+        counter: Arc<AtomicUsize>,
+        waker: Arc<Notify>,
+    ) -> (TunTcpReader, TunTcpWriter) {
+        let (tx_in, rx_in) = mpsc::channel::<Vec<u8>>(chunks.len().max(1) + 1);
+        let (tx_out, _rx_out) = mpsc::channel::<Vec<u8>>(4);
+        for chunk in chunks {
+            counter.fetch_add(chunk.len(), Ordering::AcqRel);
+            tx_in
+                .try_send(chunk)
+                .expect("test chunk must fit the bounded test channel");
+        }
+        let stream = TunTcpStream::new_with_accounting(
+            rx_in,
+            tx_out,
+            waker,
+            None,
+            Some(Arc::clone(&counter)),
+            None,
+            RelayBufPool::new(),
+        );
+        let (reader, writer) = stream.into_split();
+        (reader, writer)
+    }
 
     #[test]
     fn dropping_the_relay_reader_never_loses_in_flight_bytes() {
@@ -867,16 +1083,24 @@ mod accounting_tests {
             reader.has_queued(),
             "split must keep the buffered remainder"
         );
-        let rest = reader
+        let mut rest = reader
             .try_recv_chunk()
             .expect("buffered remainder must survive into_split");
         assert_eq!(rest.len(), 90);
-        assert!(rest.iter().all(|&b| b == 7));
+        assert!(rest.data().iter().all(|&b| b == 7));
         assert_eq!(
             counter.load(Ordering::Acquire),
             0,
             "the carried remainder must not be credited a second time"
         );
+        assert_eq!(rest.credit_remaining(), 90);
+        assert_eq!(rest.accept(90), 90);
+        assert_eq!(
+            counter.load(Ordering::Acquire),
+            0,
+            "the carried remainder's credit span is a no-op"
+        );
+        drop(rest);
         assert!(reader.try_recv_chunk().is_none());
     }
 
@@ -900,5 +1124,127 @@ mod accounting_tests {
         let (reader, _writer) = stream.into_split();
         drop(reader);
         assert_eq!(counter.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn guarded_recv_holds_credit_until_accept() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let waker = Arc::new(Notify::new());
+        let (mut reader, _writer) = test_stream(
+            vec![vec![0xabu8; 100]],
+            Arc::clone(&counter),
+            Arc::clone(&waker),
+        );
+
+        let mut chunk = reader.recv_chunk().await.expect("guarded chunk");
+        assert_eq!(chunk.len(), 100);
+        assert_eq!(chunk.credit_remaining(), 100);
+        assert_eq!(
+            counter.load(Ordering::Acquire),
+            100,
+            "receiving a chunk must not release its credit"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), waker.notified())
+                .await
+                .is_err(),
+            "receiving a chunk must not wake the stack"
+        );
+
+        let notified = waker.notified();
+        assert_eq!(chunk.accept(40), 40);
+        assert_eq!(counter.load(Ordering::Acquire), 60);
+        tokio::time::timeout(Duration::from_millis(10), notified)
+            .await
+            .expect("accept must wake the stack");
+
+        let notified = waker.notified();
+        drop(chunk);
+        assert_eq!(
+            counter.load(Ordering::Acquire),
+            0,
+            "dropping the chunk releases the remaining credit"
+        );
+        tokio::time::timeout(Duration::from_millis(10), notified)
+            .await
+            .expect("drop must wake the stack");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn partial_credit_release_across_steps() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let waker = Arc::new(Notify::new());
+        let (mut reader, _writer) =
+            test_stream(vec![vec![0x11u8; 100]], Arc::clone(&counter), waker);
+
+        let mut chunk = reader.recv_chunk().await.expect("guarded chunk");
+        assert_eq!(chunk.accept(30), 30);
+        assert_eq!(counter.load(Ordering::Acquire), 70);
+        assert_eq!(chunk.accept(30), 30);
+        assert_eq!(counter.load(Ordering::Acquire), 40);
+        assert_eq!(chunk.accept(40), 40);
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+        assert_eq!(chunk.credit_remaining(), 0);
+
+        assert_eq!(
+            chunk.accept(10),
+            0,
+            "extra full-span accept calls must be no-ops"
+        );
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+        drop(chunk);
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn terminal_drop_with_checked_out_credits_never_underflows() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let waker = Arc::new(Notify::new());
+        let (mut reader, _writer) =
+            test_stream(vec![vec![0x22u8; 100]], Arc::clone(&counter), waker);
+
+        let mut chunk = reader.recv_chunk().await.expect("guarded chunk");
+        drop(reader);
+        assert_eq!(
+            counter.load(Ordering::Acquire),
+            0,
+            "terminal reader drop zeroes the counter"
+        );
+
+        assert_eq!(chunk.accept(40), 40);
+        assert_eq!(
+            counter.load(Ordering::Acquire),
+            0,
+            "checked-out accept must clamp at zero"
+        );
+        drop(chunk);
+        assert_eq!(
+            counter.load(Ordering::Acquire),
+            0,
+            "checked-out drop must clamp at zero"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn aborted_upload_credit_drop_reopens_window() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let waker = Arc::new(Notify::new());
+        let (mut reader, _writer) = test_stream(
+            vec![vec![0x33u8; 100]],
+            Arc::clone(&counter),
+            Arc::clone(&waker),
+        );
+
+        let chunk = reader.recv_chunk().await.expect("guarded chunk");
+        let notified = waker.notified();
+        drop(chunk);
+        assert_eq!(
+            counter.load(Ordering::Acquire),
+            0,
+            "an aborted upload must release its credit"
+        );
+        tokio::time::timeout(Duration::from_millis(10), notified)
+            .await
+            .expect("aborted upload credit drop must wake the stack");
     }
 }

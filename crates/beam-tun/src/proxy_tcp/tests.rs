@@ -117,7 +117,7 @@ async fn ooo_reassembly_and_ooo_fin_deliver_in_order_and_emit_dup_acks() {
     stack.poll(40, &mut tx, &mut accepted);
 
     let chunk = reader.recv_chunk().await.expect("reassembled data");
-    assert_eq!(chunk, b"helloworld");
+    assert_eq!(chunk.data(), b"helloworld");
     // OOO FIN must now have closed the reader cleanly (EOF).
     assert!(reader.recv_chunk().await.is_none());
 }
@@ -1078,7 +1078,10 @@ async fn late_duplicate_syn_keeps_flow_while_a_new_isn_replaces_it() {
         b"still-alive",
     ));
     stack.poll(40, &mut tx, &mut accepted);
-    assert_eq!(reader.recv_chunk().await.expect("data"), b"still-alive");
+    assert_eq!(
+        reader.recv_chunk().await.expect("data").data(),
+        b"still-alive"
+    );
 
     // A different ISN means a new connection on the same 4-tuple: RST + SYN|ACK.
     let new_isn = 9_000u32;
@@ -1106,15 +1109,22 @@ fn small_buffer_stack() -> ProxyTcpStack {
 /// Fills the receive path with 64 KiB so the relay channel holds the whole
 /// receive buffer and the advertised window is zero.
 fn fill_receive_path(stack: &mut ProxyTcpStack, srv_nxt: u32) {
+    fill_receive_path_with(stack, srv_nxt, MIN_TCP_BUF);
+}
+
+/// Fills the receive path with `bytes` of in-order data and returns the next
+/// peer send sequence number. `bytes` must be a multiple of 1024.
+fn fill_receive_path_with(stack: &mut ProxyTcpStack, srv_nxt: u32, bytes: usize) -> u32 {
     let payload = vec![0x42u8; 1024];
     let mut seq = 101u32;
-    for _ in 0..64 {
+    for _ in 0..(bytes / payload.len()) {
         let _ = stack.push_ip_tcp(&make_seg(seq, srv_nxt, TCP_ACK, 1024, &[], &payload)); // must_use result intentionally ignored (setup side effect only)
         seq = seq.wrapping_add(payload.len() as u32);
     }
     let mut tx = Vec::new();
     let mut accepted = Vec::new();
     stack.poll(30, &mut tx, &mut accepted);
+    seq
 }
 
 #[tokio::test]
@@ -1233,13 +1243,13 @@ async fn u32_sequence_wraparound_transfers_cleanly() {
     stack.poll(30, &mut tx, &mut accepted);
 
     let chunk = reader.recv_chunk().await.expect("wrapped data");
-    assert_eq!(chunk, b"123456");
+    assert_eq!(chunk.data(), b"123456");
 }
 
 #[tokio::test]
 async fn window_growth_emits_prompt_window_update_ack() {
     let cfg = TcpStackConfig {
-        socket_buffer_bytes: 1024 * 1024, // 1 MiB -> growth_step = 256 KiB
+        socket_buffer_bytes: 1024 * 1024, // 1 MiB -> growth_step = 128 KiB
         ..TcpStackConfig::default()
     };
     let mut stack = ProxyTcpStack::new(cfg);
@@ -1258,17 +1268,19 @@ async fn window_growth_emits_prompt_window_update_ack() {
     stack.poll(30, &mut tx, &mut accepted);
     tx.clear();
 
-    // Drain >= 256 KiB from the relay reader; next poll must emit a Window Update ACK.
+    // Accept >= 128 KiB from the relay chunks; next poll emits a Window Update ACK.
     let mut drained = 0usize;
     while drained < 300 * 1024 {
-        let chunk = reader.recv_chunk().await.expect("chunk");
-        drained += chunk.len();
+        let mut chunk = reader.recv_chunk().await.expect("chunk");
+        let len = chunk.len();
+        chunk.accept(len);
+        drained += len;
     }
     stack.poll(40, &mut tx, &mut accepted);
     assert_eq!(
         tx.len(),
         1,
-        "expected prompt window-update ACK after >=256 KiB drain"
+        "expected prompt window-update ACK after >=128 KiB accepted"
     );
     let ack_seg = parse_tcp(parse_ip(&tx[0]).expect("ip").payload).expect("tcp");
     assert_eq!(ack_seg.flags, TCP_ACK);
@@ -1300,10 +1312,12 @@ async fn zero_window_persist_probe_acknowledges_the_reopened_window() {
     assert_eq!(conn.rcv_wnd_bytes(), 0);
     assert_eq!(conn.last_advertised_wnd, 0);
 
-    // One drained 64 KiB chunk reopens the window below the 128 KiB
-    // ordinary update threshold, so no unsolicited ACK is expected.
-    let chunk = reader.recv_chunk().await.expect("queued chunk");
+    // One 64 KiB chunk accepted below the one-MSS reopen threshold leaves a
+    // sub-MSS window: no unsolicited ACK is expected, so the peer's persist
+    // probe remains the backup path that elicits the window update.
+    let mut chunk = reader.recv_chunk().await.expect("queued chunk");
     assert_eq!(chunk.len(), RELAY_COALESCE_BYTES);
+    assert_eq!(chunk.accept(1024), 1024);
     tx.clear();
     stack.poll(40, &mut tx, &mut accepted);
     assert!(tx.is_empty(), "small window growth must stay silent");
@@ -1324,14 +1338,298 @@ async fn zero_window_persist_probe_acknowledges_the_reopened_window() {
     assert_eq!(ack_seg.flags, TCP_ACK);
     assert_eq!(ack_seg.seq, srv_nxt);
     assert_eq!(
-        ack_seg.window, 512,
-        "64 KiB scaled by 128 must be advertised"
+        ack_seg.window, 8,
+        "1024 bytes scaled by 128 must be advertised"
     );
 
     tx.clear();
     let _ = stack.push_ip_tcp(&make_seg(probe_seq, srv_nxt, TCP_ACK, 0, &[], &[])); // must_use result intentionally ignored (setup side effect only)
     stack.poll(60, &mut tx, &mut accepted);
     assert!(tx.is_empty(), "repeated must not flood window ACKs");
+}
+
+#[tokio::test]
+async fn window_stays_closed_after_relay_read_until_upstream_accepts() {
+    let cfg = TcpStackConfig {
+        socket_buffer_bytes: 128 * 1024,
+        ..TcpStackConfig::default()
+    };
+    let mut stack = ProxyTcpStack::new(cfg);
+    let (srv_nxt, acc) = handshake(&mut stack, 100);
+    let (mut reader, _writer) = acc.stream.into_split();
+    let next_seq = fill_receive_path_with(&mut stack, srv_nxt, 128 * 1024);
+
+    let conn = stack.conns.values().next().expect("conn");
+    assert_eq!(conn.in_flight_relay.load(Ordering::Acquire), 128 * 1024);
+    assert_eq!(conn.rcv_wnd_bytes(), 0);
+    assert_eq!(conn.last_advertised_wnd, 0);
+
+    // Reading the first guarded chunk must not reopen the advertised window.
+    let mut chunk = reader.recv_chunk().await.expect("first chunk");
+    assert_eq!(chunk.len(), RELAY_COALESCE_BYTES);
+    assert_eq!(
+        stack
+            .conns
+            .values()
+            .next()
+            .expect("conn")
+            .in_flight_relay
+            .load(Ordering::Acquire),
+        128 * 1024,
+        "relay read must hold the chunk's full credit"
+    );
+    let mut tx = Vec::new();
+    let mut accepted = Vec::new();
+    // Duplicate data forces a flow poll and a fresh ACK; the window must
+    // still be advertised as zero without an upstream acceptance.
+    let _ = stack.push_ip_tcp(&make_seg(
+        // must_use result intentionally ignored (setup side effect only)
+        101,
+        srv_nxt,
+        TCP_ACK,
+        1024,
+        &[],
+        &[0x42u8; 1024],
+    ));
+    stack.poll(40, &mut tx, &mut accepted);
+    let ack = tx
+        .iter()
+        .find_map(|pkt| parse_tcp(parse_ip(pkt).expect("ip").payload))
+        .expect("duplicate data must elicit an ACK");
+    assert_eq!(
+        ack.window, 0,
+        "reading the chunk alone must not reopen the advertised window"
+    );
+
+    // Accepting 4 KiB reopens the window at the byte-aligned amount, far below
+    // the old max_rcv_buf/4 (32 KiB) threshold.
+    assert_eq!(chunk.accept(4096), 4096);
+    tx.clear();
+    stack.poll(50, &mut tx, &mut accepted);
+    assert_eq!(tx.len(), 1, "credit accept must emit one window-update ACK");
+    let ack = parse_tcp(parse_ip(&tx[0]).expect("ip").payload).expect("tcp");
+    assert_eq!(ack.flags, TCP_ACK);
+    assert_eq!(ack.window, 32, "4 KiB scaled by 128 must be advertised");
+    let conn = stack.conns.values().next().expect("conn");
+    assert_eq!(
+        conn.in_flight_relay.load(Ordering::Acquire),
+        128 * 1024 - 4096
+    );
+    assert_eq!(conn.last_advertised_wnd, 4096);
+    assert_eq!(next_seq, 101 + 128 * 1024);
+}
+
+#[tokio::test]
+async fn zero_window_reopens_promptly_at_one_mss() {
+    let cfg = TcpStackConfig {
+        socket_buffer_bytes: 128 * 1024,
+        ..TcpStackConfig::default()
+    };
+    let mut stack = ProxyTcpStack::new(cfg);
+    let (srv_nxt, acc) = handshake(&mut stack, 100);
+    let (mut reader, _writer) = acc.stream.into_split();
+    let next_seq = fill_receive_path_with(&mut stack, srv_nxt, 128 * 1024);
+    let mss = stack.conns.values().next().expect("conn").mss;
+    assert_eq!(
+        stack
+            .conns
+            .values()
+            .next()
+            .expect("conn")
+            .last_advertised_wnd,
+        0
+    );
+
+    // Accept two MSS: at least one full segment fits, but still far below the
+    // old max_rcv_buf/4 (32 KiB) threshold and without any persist probe.
+    let accepted = mss * 2;
+    assert!(accepted >= mss && accepted < 128 * 1024 / 4);
+    let mut chunk = reader.recv_chunk().await.expect("first chunk");
+    assert_eq!(chunk.accept(accepted), accepted);
+    let mut tx = Vec::new();
+    let mut accepted_streams = Vec::new();
+    stack.poll(40, &mut tx, &mut accepted_streams);
+    assert_eq!(
+        tx.len(),
+        1,
+        "zero-window must reopen promptly after one MSS without a persist probe"
+    );
+    let ack = parse_tcp(parse_ip(&tx[0]).expect("ip").payload).expect("tcp");
+    assert_eq!(ack.flags, TCP_ACK);
+    assert!(ack.window > 0, "reopened window must be advertised");
+
+    // The peer's next segment fits the reopened window and is accepted.
+    let payload = vec![0x99u8; mss];
+    let _ = stack.push_ip_tcp(&make_seg(next_seq, srv_nxt, TCP_ACK, 1024, &[], &payload)); // must_use result intentionally ignored (setup side effect only)
+    tx.clear();
+    stack.poll(50, &mut tx, &mut accepted_streams);
+    let conn = stack.conns.values().next().expect("conn");
+    assert_eq!(conn.rcv_nxt, next_seq.wrapping_add(mss as u32));
+    assert_eq!(conn.ooo_bytes, 0);
+    assert_eq!(
+        conn.in_flight_relay.load(Ordering::Acquire),
+        128 * 1024 - accepted + mss
+    );
+}
+
+#[tokio::test]
+async fn sub_mss_credit_release_does_not_emit_tiny_window_updates() {
+    let mut stack = small_buffer_stack();
+    let (srv_nxt, acc) = handshake(&mut stack, 100);
+    let (mut reader, _writer) = acc.stream.into_split();
+    let next_seq = fill_receive_path_with(&mut stack, srv_nxt, MIN_TCP_BUF);
+    let conn = stack.conns.values().next().expect("conn");
+    let mss = conn.mss;
+    let wscale = conn.our_wscale;
+    let quantum = 1u32 << wscale;
+    let scaled_mss = (mss as u32).div_ceil(quantum) * quantum;
+    assert!(
+        scaled_mss > mss as u32,
+        "test must exercise a non-quantized MSS (mss={mss}, quantum={quantum})"
+    );
+    let mut chunk = reader.recv_chunk().await.expect("chunk");
+    let mut tx = Vec::new();
+    let mut accepted = Vec::new();
+
+    let first = mss / 3;
+    assert_eq!(chunk.accept(first), first);
+    stack.poll(40, &mut tx, &mut accepted);
+    assert!(
+        tx.is_empty(),
+        "sub-MSS credit release must not emit a tiny window update"
+    );
+
+    let to_one_mss = mss - first;
+    assert_eq!(chunk.accept(to_one_mss), to_one_mss);
+    stack.poll(50, &mut tx, &mut accepted);
+    assert!(
+        tx.is_empty(),
+        "one unscaled MSS still rounds below mss on the wire (floor(mss/quantum)*quantum)"
+    );
+
+    let to_scaled_threshold = (scaled_mss - mss as u32) as usize;
+    assert_eq!(chunk.accept(to_scaled_threshold), to_scaled_threshold);
+    stack.poll(55, &mut tx, &mut accepted);
+    assert_eq!(
+        tx.len(),
+        1,
+        "the first wire window at least one MSS must emit exactly one window update"
+    );
+    let ack = parse_tcp(parse_ip(&tx[0]).expect("ip").payload).expect("tcp");
+    assert_eq!(ack.flags, TCP_ACK);
+    assert_eq!(ack.window as u32, scaled_mss >> wscale);
+    let conn = stack.conns.values().next().expect("conn");
+    assert_eq!(conn.last_advertised_wnd, scaled_mss);
+
+    // A later pure ACK forces another flow poll while the window sits in the
+    // rounded band; it must not repeat the same window update.
+    tx.clear();
+    let _ = stack.push_ip_tcp(&make_seg(next_seq, srv_nxt, TCP_ACK, 1024, &[], &[])); // must_use result intentionally ignored (setup side effect only)
+    stack.poll(60, &mut tx, &mut accepted);
+    assert!(
+        tx.is_empty(),
+        "no repeated window update while the wire window is unchanged"
+    );
+}
+
+async fn assert_growth_threshold(buffer_bytes: usize, fill_bytes: usize, growth_step: usize) {
+    let cfg = TcpStackConfig {
+        socket_buffer_bytes: buffer_bytes,
+        ..TcpStackConfig::default()
+    };
+    let mut stack = ProxyTcpStack::new(cfg);
+    let (srv_nxt, acc) = handshake(&mut stack, 100);
+    let (mut reader, _writer) = acc.stream.into_split();
+    let _ = fill_receive_path_with(&mut stack, srv_nxt, fill_bytes);
+    let conn = stack.conns.values().next().expect("conn");
+    assert_eq!(conn.last_advertised_wnd as usize, buffer_bytes - fill_bytes);
+
+    let mut chunk = reader.recv_chunk().await.expect("chunk");
+    assert_eq!(chunk.len(), fill_bytes);
+    let mut tx = Vec::new();
+    let mut accepted = Vec::new();
+
+    let below = growth_step - 128;
+    assert_eq!(chunk.accept(below), below);
+    stack.poll(40, &mut tx, &mut accepted);
+    assert!(
+        tx.is_empty(),
+        "growth below the eighth threshold must stay silent"
+    );
+
+    assert_eq!(chunk.accept(128), 128);
+    stack.poll(50, &mut tx, &mut accepted);
+    assert_eq!(
+        tx.len(),
+        1,
+        "growth at the eighth threshold must emit one window update"
+    );
+    let ack = parse_tcp(parse_ip(&tx[0]).expect("ip").payload).expect("tcp");
+    assert_eq!(ack.flags, TCP_ACK);
+    let expected_wnd = (buffer_bytes - fill_bytes + growth_step) as u32;
+    assert_eq!(ack.window as u32, expected_wnd >> 7);
+}
+
+#[tokio::test]
+async fn ordinary_window_growth_uses_eighth_threshold() {
+    assert_growth_threshold(128 * 1024, 32 * 1024, 16 * 1024).await;
+    assert_growth_threshold(64 * 1024, 16 * 1024, 8 * 1024).await;
+}
+
+#[tokio::test]
+async fn credit_release_wakes_stack_without_upstream_ack() {
+    let mut stack = small_buffer_stack();
+    let (srv_nxt, acc) = handshake(&mut stack, 100);
+    let (mut reader, _writer) = acc.stream.into_split();
+    fill_receive_path(&mut stack, srv_nxt);
+
+    // No incoming packet and no upstream ACK: only the credit release wakes.
+    let mut chunk = reader.recv_chunk().await.expect("chunk");
+    assert_eq!(chunk.len(), MIN_TCP_BUF);
+    let mut tx = Vec::new();
+    let mut accepted = Vec::new();
+    stack.poll(40, &mut tx, &mut accepted);
+    assert!(tx.is_empty(), "relay read alone must emit no packet");
+
+    chunk.accept(4096);
+    let mut tx = Vec::new();
+    stack.poll(50, &mut tx, &mut accepted);
+    assert_eq!(
+        tx.len(),
+        1,
+        "credit release alone must wake the flow and emit a window update"
+    );
+    let ack = parse_tcp(parse_ip(&tx[0]).expect("ip").payload).expect("tcp");
+    assert_eq!(ack.flags, TCP_ACK);
+    assert_eq!(ack.window, 32);
+    assert_eq!(ack.ack, 101 + MIN_TCP_BUF as u32);
+}
+
+#[tokio::test]
+async fn failed_write_or_abort_releases_credit() {
+    let mut stack = small_buffer_stack();
+    let (srv_nxt, acc) = handshake(&mut stack, 100);
+    let (mut reader, _writer) = acc.stream.into_split();
+    fill_receive_path(&mut stack, srv_nxt);
+    let chunk = reader.recv_chunk().await.expect("chunk");
+    assert_eq!(chunk.len(), MIN_TCP_BUF);
+
+    // Simulate an upstream write failure/abort: dropping the chunk releases
+    // its credit without upstream acceptance.
+    drop(chunk);
+    let conn = stack.conns.values().next().expect("conn");
+    assert_eq!(conn.in_flight_relay.load(Ordering::Acquire), 0);
+    assert_eq!(conn.rcv_wnd_bytes(), MIN_TCP_BUF as u32);
+
+    let mut tx = Vec::new();
+    let mut accepted = Vec::new();
+    stack.poll(40, &mut tx, &mut accepted);
+    assert_eq!(tx.len(), 1, "dropped credit must reopen the window");
+    let ack = parse_tcp(parse_ip(&tx[0]).expect("ip").payload).expect("tcp");
+    assert_eq!(ack.flags, TCP_ACK);
+    assert_eq!(ack.window as usize, MIN_TCP_BUF >> 7);
+    let conn = stack.conns.values().next().expect("conn");
+    assert_eq!(conn.last_advertised_wnd, MIN_TCP_BUF as u32);
 }
 
 #[tokio::test]
@@ -1403,7 +1701,10 @@ async fn ipv6_tcp_handshake_data_and_fin() {
     assert_eq!(accepted.len(), 1);
 
     let (mut reader, mut writer) = accepted.pop().expect("acc").stream.into_split();
-    assert_eq!(reader.recv_chunk().await.expect("data"), b"hello-ipv6");
+    assert_eq!(
+        reader.recv_chunk().await.expect("data").data(),
+        b"hello-ipv6"
+    );
 
     writer
         .send_chunk(b"reply-ipv6".to_vec())
@@ -1524,7 +1825,10 @@ async fn failed_dial_abort_resets_early_acked_bytes() {
     let ack = parse_tcp(parse_ip(&tx[0]).expect("ip").payload).expect("tcp");
     assert_eq!(ack.flags, TCP_ACK);
     assert_eq!(ack.ack, 6001 + 6);
-    assert_eq!(reader.recv_chunk().await.expect("early bytes"), b"POST /");
+    assert_eq!(
+        reader.recv_chunk().await.expect("early bytes").data(),
+        b"POST /"
+    );
 
     // The engine calls `abort()` when the upstream dial fails or times out.
     writer.abort();

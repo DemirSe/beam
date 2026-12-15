@@ -20,6 +20,72 @@ use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::time::Duration;
 
+/// Snapshot of Linux 6.1 / Android common 6.1 `struct tcp_info` fields.
+///
+/// `tcp_info` is append-only across kernel versions, so callers request the
+/// 232-byte Linux 6.1 layout and parse only the bytes the kernel actually
+/// returned. Fields whose bytes were not returned are zero (and
+/// `delivery_rate_app_limited` is `false`); `complete` reports whether the
+/// full 232-byte layout was present.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TcpInfoSnapshot {
+    /// Number of bytes the kernel returned, clamped to the 232-byte layout.
+    pub returned_len: usize,
+    /// True when the kernel returned the full 232-byte Linux 6.1 layout.
+    pub complete: bool,
+    /// TCP state (`tcpi_state`, e.g. `TCP_ESTABLISHED = 1`).
+    pub state: u8,
+    /// Congestion-avoidance state (`tcpi_ca_state`).
+    pub ca_state: u8,
+    /// Send window scaling shift (`tcpi_snd_wscale`).
+    pub snd_wscale: u8,
+    /// Receive window scaling shift (`tcpi_rcv_wscale`).
+    pub rcv_wscale: u8,
+    /// Delivery-rate estimate was application-limited.
+    pub delivery_rate_app_limited: bool,
+    /// Send maximum segment size in bytes (`tcpi_snd_mss`).
+    pub snd_mss: u32,
+    /// Unacknowledged segments (`tcpi_unacked`).
+    pub unacked: u32,
+    /// Segments marked lost (`tcpi_lost`).
+    pub lost: u32,
+    /// Segments retransmitted in the current recovery (`tcpi_retrans`).
+    pub retrans: u32,
+    /// Total retransmissions (`tcpi_total_retrans`).
+    pub total_retrans: u32,
+    /// Smoothed round-trip time in microseconds (`tcpi_rtt`).
+    pub rtt_us: u32,
+    /// Minimum observed round-trip time in microseconds (`tcpi_min_rtt`).
+    pub min_rtt_us: u32,
+    /// Slow-start threshold in segments (`tcpi_snd_ssthresh`).
+    pub snd_ssthresh: u32,
+    /// Congestion window in segments (`tcpi_snd_cwnd`).
+    pub snd_cwnd: u32,
+    /// Bytes acknowledged (`tcpi_bytes_acked`).
+    pub bytes_acked: u64,
+    /// Bytes sent (`tcpi_bytes_sent`).
+    pub bytes_sent: u64,
+    /// Bytes retransmitted (`tcpi_bytes_retrans`).
+    pub bytes_retrans: u64,
+    /// Delivery rate in bytes per second (`tcpi_delivery_rate`).
+    pub delivery_rate: u64,
+    /// Pacing rate in bytes per second (`tcpi_pacing_rate`).
+    pub pacing_rate: u64,
+    /// Maximum pacing rate in bytes per second (`tcpi_max_pacing_rate`),
+    /// with `~0` meaning unlimited.
+    pub max_pacing_rate: u64,
+    /// Bytes written by user space but not yet sent (`tcpi_notsent_bytes`).
+    pub notsent_bytes: u32,
+    /// Peer-advertised receive window after scaling (`tcpi_snd_wnd`).
+    pub snd_wnd: u32,
+    /// Time busy sending data in microseconds (`tcpi_busy_time`).
+    pub busy_time_us: u64,
+    /// Time limited by the receive window in microseconds (`tcpi_rwnd_limited`).
+    pub rwnd_limited_us: u64,
+    /// Time limited by the send buffer in microseconds (`tcpi_sndbuf_limited`).
+    pub sndbuf_limited_us: u64,
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod eventfd;
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -51,10 +117,12 @@ pub use poll::{PollEvents, PollFd, poll};
 pub use protect::CachedProtect;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use socket::{
-    AcceptError, get_ipv6_v6only, get_tcp_keepalive, get_tcp_keepcnt, get_tcp_maxseg,
-    get_tcp_user_timeout, get_udp_recv_buffer, get_udp_send_buffer, set_reuse_addr,
-    set_tcp_keepalive, set_tcp_keepcnt, set_tcp_maxseg, set_tcp_nodelay, set_tcp_user_timeout,
-    set_udp_recv_buffer, set_udp_send_buffer,
+    AcceptError, decode_tcp_info, get_ipv6_v6only, get_tcp_congestion, get_tcp_info,
+    get_tcp_keepalive, get_tcp_keepcnt, get_tcp_max_pacing_rate, get_tcp_maxseg,
+    get_tcp_notsent_lowat, get_tcp_user_timeout, get_udp_recv_buffer, get_udp_send_buffer,
+    set_reuse_addr, set_tcp_congestion, set_tcp_keepalive, set_tcp_keepcnt,
+    set_tcp_max_pacing_rate, set_tcp_maxseg, set_tcp_nodelay, set_tcp_notsent_lowat,
+    set_tcp_user_timeout, set_udp_recv_buffer, set_udp_send_buffer,
 };
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use splice::{SpliceFlags, pipe, splice};
@@ -63,8 +131,9 @@ pub use tun::{LinuxTun, MAX_IFNAME_LEN, validate_ifname};
 #[cfg(target_os = "windows")]
 pub use windows::{
     MAX_IFNAME_LEN, bind_socket_to_interface_v4, bind_socket_to_interface_v6, boottime_offset,
-    set_tcp_keepalive, set_tcp_keepcnt, set_tcp_maxseg, set_tcp_nodelay, set_tcp_user_timeout,
-    validate_ifname,
+    get_tcp_congestion, get_tcp_info, get_tcp_max_pacing_rate, get_tcp_notsent_lowat,
+    set_tcp_congestion, set_tcp_keepalive, set_tcp_keepcnt, set_tcp_max_pacing_rate,
+    set_tcp_maxseg, set_tcp_nodelay, set_tcp_notsent_lowat, set_tcp_user_timeout, validate_ifname,
 };
 
 /// Resizes the kernel buffer of a pipe.

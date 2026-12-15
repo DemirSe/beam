@@ -1,7 +1,7 @@
 //! Main async TUN engine loop connecting [`TunDevice`], [`RoutePolicy`],
 //! [`NetStack`], `beam_core::client::dial_tcp`, and [`UdpNatBridge`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -28,7 +28,10 @@ use crate::packet::{
 use crate::ratelimit::RateLimiter;
 use crate::reassembly::{Reassembled, Reassembler};
 use crate::router::{RouteDecision, RoutePolicy, TUN_V6_ADDR};
-use crate::stack::{AcceptedTcpStream, NetStack, TrySendChunkError, TunTcpReader, TunTcpWriter};
+use crate::stack::{
+    AcceptedTcpStream, InFlightCredit, NetStack, TrySendChunkError, TunTcpReader, TunTcpWriter,
+    UploadChunk, release_credits,
+};
 use crate::stats::{DnsCounters, DnsSnapshot, DropCounters, DropSnapshot};
 use crate::udp::{UdpBridgeConfig, UdpNatBridge};
 
@@ -1821,6 +1824,9 @@ async fn relay_c2s<W: AsyncWriteExt + Unpin>(
     // Reused across iterations so coalescing never grows a fresh Vec per
     // write; stays empty (zero allocation) when no coalescing is needed.
     let mut scratch: Vec<u8> = Vec::new();
+    // Reused across iterations so a batch never allocates a fresh credit
+    // queue; cleared after every batch release.
+    let mut credits: VecDeque<InFlightCredit> = VecDeque::new();
     let mut idle_sleep = std::pin::pin!(tokio::time::sleep_until(tokio::time::Instant::now()));
     let mut idle_armed = false;
     loop {
@@ -1848,11 +1854,23 @@ async fn relay_c2s<W: AsyncWriteExt + Unpin>(
         touch_relay(relay_activity);
         // Coalesce immediately-queued small chunks up to C2S_COALESCE_TARGET
         // so multi-flow uploads write full TLS records with fewer syscalls.
-        let coalesced = coalesce_c2s(&chunk, &mut scratch, || tun_r.try_recv_chunk());
-        let out: &[u8] = if coalesced { &scratch } else { &chunk };
-        let write_result = write_all_with_progress(up_w, out, write_idle, relay_activity).await;
+        // The batch keeps each chunk's in-flight credit in byte order until
+        // the upstream writer accepts the whole batch.
+        let C2sBatch { direct } = coalesce_c2s(chunk, &mut scratch, &mut tun_r, &mut credits);
+        let direct = direct.map(|buf| DirectBatchBuf::new(&tun_r, buf));
+        let out: &[u8] = match direct.as_ref().and_then(DirectBatchBuf::as_slice) {
+            Some(buf) => buf,
+            None => scratch.as_slice(),
+        };
         let written_len = out.len() as u64;
-        tun_r.return_buf(chunk);
+        let write_result = write_all_with_progress(up_w, out, write_idle, relay_activity).await;
+        // Release the whole batch's receive-window credit in one shared
+        // counter update and stack wake; on a write error/timeout this
+        // releases all remaining credit so the flow can be torn down. Dropping
+        // the guard returns the direct chunk buffer to the relay pool even when
+        // this future is cancelled at the write await.
+        release_credits(&mut credits);
+        drop(direct);
         match write_result {
             Ok(Ok(())) => {
                 sent_any = true;
@@ -3089,33 +3107,92 @@ fn spawn_tcp_relay(
     });
 }
 
-/// Appends already-queued chunks to `scratch` until it reaches
-/// [`C2S_COALESCE_TARGET`].
-///
-/// Returns `false` and leaves `scratch` empty when `first` alone already fills
-/// a whole window or no second chunk is queued, so single-chunk writes go out
-/// directly from the caller's buffer without an extra copy. The bound is
-/// checked on the accumulated length, never on `first` alone.
-fn coalesce_c2s<F>(first: &[u8], scratch: &mut Vec<u8>, mut next: F) -> bool
-where
-    F: FnMut() -> Option<Vec<u8>>,
-{
-    scratch.clear();
-    if first.len() >= C2S_COALESCE_TARGET {
-        return false;
+/// One client-to-server upload batch built from the first received chunk and
+/// any immediately queued chunks.
+struct C2sBatch {
+    /// First chunk's owned buffer when the batch was not coalesced into
+    /// `scratch`; `None` means `scratch` holds the coalesced bytes.
+    direct: Option<Vec<u8>>,
+}
+
+/// Keeps a direct chunk buffer in a guard so cancellation at the upstream
+/// write await also recycles it into the relay pool.
+struct DirectBatchBuf<'a> {
+    reader: &'a TunTcpReader,
+    buf: Option<Vec<u8>>,
+}
+
+impl<'a> DirectBatchBuf<'a> {
+    fn new(reader: &'a TunTcpReader, buf: Vec<u8>) -> Self {
+        Self {
+            reader,
+            buf: Some(buf),
+        }
     }
-    let Some(second) = next() else {
-        return false;
+
+    fn as_slice(&self) -> Option<&[u8]> {
+        self.buf.as_deref()
+    }
+}
+
+impl Drop for DirectBatchBuf<'_> {
+    fn drop(&mut self) {
+        if let Some(buf) = self.buf.take() {
+            self.reader.return_buf(buf);
+        }
+    }
+}
+
+/// Copies a chunk into `scratch`, returns its buffer to the relay pool, and
+/// keeps its credit span in byte order.
+fn append_coalesced_chunk(
+    chunk: UploadChunk,
+    scratch: &mut Vec<u8>,
+    reader: &TunTcpReader,
+    credits: &mut VecDeque<InFlightCredit>,
+) {
+    let (buf, credit) = chunk.into_parts();
+    scratch.extend_from_slice(&buf);
+    reader.return_buf(buf);
+    credits.push_back(credit);
+}
+
+/// Builds one upload batch from `first` and any immediately queued chunks up
+/// to [`C2S_COALESCE_TARGET`].
+///
+/// Returns a direct batch (leaving `scratch` empty) when `first` alone already
+/// fills a whole window or no second chunk is queued, so single-chunk writes go
+/// out directly from the caller's buffer without an extra copy. Otherwise
+/// copies every included chunk into `scratch`, returns those buffers to the
+/// relay pool, and retains their credits in byte order. The bound is checked on
+/// the accumulated length, never on `first` alone.
+fn coalesce_c2s(
+    first: UploadChunk,
+    scratch: &mut Vec<u8>,
+    reader: &mut TunTcpReader,
+    credits: &mut VecDeque<InFlightCredit>,
+) -> C2sBatch {
+    scratch.clear();
+    credits.clear();
+    if first.len() >= C2S_COALESCE_TARGET {
+        let (data, credit) = first.into_parts();
+        credits.push_back(credit);
+        return C2sBatch { direct: Some(data) };
+    }
+    let Some(second) = reader.try_recv_chunk() else {
+        let (data, credit) = first.into_parts();
+        credits.push_back(credit);
+        return C2sBatch { direct: Some(data) };
     };
-    scratch.extend_from_slice(first);
-    scratch.extend_from_slice(&second);
+    append_coalesced_chunk(first, scratch, reader, credits);
+    append_coalesced_chunk(second, scratch, reader, credits);
     while scratch.len() < C2S_COALESCE_TARGET {
-        let Some(chunk) = next() else {
+        let Some(chunk) = reader.try_recv_chunk() else {
             break;
         };
-        scratch.extend_from_slice(&chunk);
+        append_coalesced_chunk(chunk, scratch, reader, credits);
     }
-    true
+    C2sBatch { direct: None }
 }
 
 /// Returns `true` when a failure recorded at `previous_ms_plus_one` is too old
@@ -3183,9 +3260,9 @@ mod tests {
     use super::*;
     use crate::device::MemoryTun;
     use crate::packet::build_ip_tcp_packet_slices;
-    use crate::stack::{RelayBufPool, TunTcpStream};
-    use std::collections::VecDeque;
+    use crate::stack::{FlowWaker, RelayBufPool, TunTcpStream};
     use std::net::Ipv6Addr;
+    use std::sync::atomic::AtomicUsize;
 
     fn test_failure() -> DialFailure {
         DialFailure {
@@ -3365,41 +3442,434 @@ mod tests {
         assert_eq!(drops.snapshot().tun_tx_full, 0, "no reply may drop");
     }
 
-    #[test]
-    fn c2s_coalescing_stops_once_the_target_is_reached() {
+    fn guarded_test_stream(
+        chunks: Vec<Vec<u8>>,
+    ) -> (
+        TunTcpReader,
+        TunTcpWriter,
+        Arc<AtomicUsize>,
+        Arc<RelayBufPool>,
+    ) {
+        guarded_test_stream_with_flow_waker(chunks, None)
+    }
+
+    fn guarded_test_stream_with_flow_waker(
+        chunks: Vec<Vec<u8>>,
+        flow_waker: Option<Arc<dyn FlowWaker>>,
+    ) -> (
+        TunTcpReader,
+        TunTcpWriter,
+        Arc<AtomicUsize>,
+        Arc<RelayBufPool>,
+    ) {
+        let (stack_tx, stack_rx) = mpsc::channel::<Vec<u8>>(chunks.len().max(1));
+        let (to_stack_tx, _to_stack_rx) = mpsc::channel::<Vec<u8>>(4);
+        let counter = Arc::new(AtomicUsize::new(0));
+        for chunk in chunks {
+            counter.fetch_add(chunk.len(), Ordering::AcqRel);
+            stack_tx
+                .try_send(chunk)
+                .expect("test chunk must fit the bounded test channel");
+        }
+        drop(stack_tx);
+        let pool = RelayBufPool::new();
+        let stream = TunTcpStream::new_with_accounting(
+            stack_rx,
+            to_stack_tx,
+            Arc::new(Notify::new()),
+            flow_waker,
+            Some(Arc::clone(&counter)),
+            None,
+            Arc::clone(&pool),
+        );
+        let (reader, writer) = stream.into_split();
+        (reader, writer, counter, pool)
+    }
+
+    fn guarded_chunk(byte: u8, len: usize) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(4096);
+        buf.resize(len, byte);
+        buf
+    }
+
+    struct CountingFlowWaker(AtomicUsize);
+
+    impl FlowWaker for CountingFlowWaker {
+        fn wake(&self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    struct CreditTrackingSink {
+        step: usize,
+        tick: Duration,
+        sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+        written: usize,
+        accepted: Vec<u8>,
+        counter: Arc<AtomicUsize>,
+        observations: Vec<(usize, usize)>,
+    }
+
+    impl CreditTrackingSink {
+        fn new(counter: Arc<AtomicUsize>, step: usize, tick: Duration) -> Self {
+            Self {
+                step,
+                tick,
+                sleep: None,
+                written: 0,
+                accepted: Vec::new(),
+                counter,
+                observations: Vec::new(),
+            }
+        }
+    }
+
+    impl tokio::io::AsyncWrite for CreditTrackingSink {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            if buf.is_empty() {
+                return std::task::Poll::Ready(Ok(0));
+            }
+            let tick = this.tick;
+            let sleep = this
+                .sleep
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(tick)));
+            if std::future::Future::poll(sleep.as_mut(), cx).is_pending() {
+                return std::task::Poll::Pending;
+            }
+            this.sleep = None;
+            let observed = this.counter.load(Ordering::Acquire);
+            this.observations.push((this.written, observed));
+            let n = buf.len().min(this.step);
+            this.accepted.extend_from_slice(&buf[..n]);
+            this.written += n;
+            std::task::Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn c2s_coalescing_stops_once_the_target_is_reached() {
         let chunk_len = C2S_COALESCE_TARGET / 2;
-        let mut queue: VecDeque<Vec<u8>> = (0..4).map(|_| vec![0xab; chunk_len]).collect();
-        let first = vec![0x11u8; 1024];
+        let chunks = vec![
+            guarded_chunk(0x11, 1024),
+            guarded_chunk(0xab, chunk_len),
+            guarded_chunk(0xcd, chunk_len),
+            guarded_chunk(0xef, 1024),
+        ];
+        let (mut reader, _writer, counter, _pool) = guarded_test_stream(chunks);
+        let first = reader.recv_chunk().await.expect("first chunk");
         let mut scratch = Vec::new();
+        let mut credits = VecDeque::new();
+        let C2sBatch { direct } = coalesce_c2s(first, &mut scratch, &mut reader, &mut credits);
 
-        let coalesced = coalesce_c2s(&first, &mut scratch, || queue.pop_front());
-
-        assert!(coalesced);
-        assert!(scratch.starts_with(&first));
+        assert!(direct.is_none(), "small chunks must be copied into scratch");
+        assert!(scratch.starts_with(&[0x11u8; 1024]));
         assert_eq!(
             scratch.len(),
             1024 + 2 * chunk_len,
             "the bound must be checked on the accumulated length, not on the first chunk"
         );
+        let credit_lens: Vec<usize> = credits.iter().map(InFlightCredit::remaining).collect();
         assert_eq!(
-            queue.len(),
-            2,
+            credit_lens,
+            vec![1024, chunk_len, chunk_len],
+            "credits must stay in byte order"
+        );
+        assert!(
+            reader.has_queued(),
             "coalescing must stop once the target is reached"
         );
+        release_credits(&mut credits);
+        assert_eq!(
+            counter.load(Ordering::Acquire),
+            1024,
+            "releasing the batch leaves only the queued chunk's credit"
+        );
+        let mut rest = reader.recv_chunk().await.expect("remaining chunk");
+        assert_eq!(rest.len(), 1024);
+        assert_eq!(rest.accept(1024), 1024);
+        assert_eq!(counter.load(Ordering::Acquire), 0);
 
         // A chunk that already fills a window is written without a copy or a pull.
+        let chunks = vec![
+            guarded_chunk(0x77, C2S_COALESCE_TARGET),
+            guarded_chunk(0x88, 1024),
+        ];
+        let (mut reader, _writer, counter, _pool) = guarded_test_stream(chunks);
+        let big = reader.recv_chunk().await.expect("big chunk");
         let mut scratch = Vec::new();
-        let big = vec![7u8; C2S_COALESCE_TARGET];
-        let coalesced = coalesce_c2s(&big, &mut scratch, || -> Option<Vec<u8>> {
-            panic!("an oversize chunk must not pull more data")
-        });
-        assert!(!coalesced);
+        let mut credits = VecDeque::new();
+        let C2sBatch { direct } = coalesce_c2s(big, &mut scratch, &mut reader, &mut credits);
+        let direct = direct.expect("oversize chunk must be written directly");
+        assert_eq!(direct.len(), C2S_COALESCE_TARGET);
         assert!(scratch.is_empty());
+        assert_eq!(credits.len(), 1);
+        assert!(
+            reader.has_queued(),
+            "an oversize chunk must not pull more data"
+        );
+        release_credits(&mut credits);
+        let rest = reader.recv_chunk().await.expect("queued second chunk");
+        assert_eq!(rest.len(), 1024);
+        assert_eq!(
+            counter.load(Ordering::Acquire),
+            1024,
+            "only the second chunk stays charged"
+        );
+        drop(rest);
+        assert_eq!(counter.load(Ordering::Acquire), 0);
 
         // An empty queue leaves the first chunk alone without copying into `scratch`.
+        let chunks = vec![guarded_chunk(0x55, 1024)];
+        let (mut reader, _writer, counter, _pool) = guarded_test_stream(chunks);
+        let first = reader.recv_chunk().await.expect("first chunk");
         let mut scratch = Vec::new();
-        assert!(!coalesce_c2s(&first, &mut scratch, || None));
+        let mut credits = VecDeque::new();
+        let C2sBatch { direct } = coalesce_c2s(first, &mut scratch, &mut reader, &mut credits);
+        assert_eq!(direct.expect("single chunk direct").len(), 1024);
         assert!(scratch.is_empty());
+        assert_eq!(credits.len(), 1);
+        release_credits(&mut credits);
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_c2s_releases_credit_as_upstream_accepts() {
+        const CHUNK: usize = 1024;
+        let data = vec![0x5au8; CHUNK];
+        let (tun_r, _writer, counter, _pool) = guarded_test_stream(vec![data.clone()]);
+        let write_idle = Duration::from_millis(50);
+        let mut sink = CreditTrackingSink::new(Arc::clone(&counter), 128, Duration::from_millis(5));
+        let c2s_aborted = Notify::new();
+        let mut shutdown = UpstreamShutdown::default();
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
+        timeout(
+            Duration::from_secs(5),
+            relay_c2s(
+                tun_r,
+                &mut sink,
+                dst,
+                None,
+                None,
+                None,
+                write_idle,
+                &c2s_aborted,
+                &mut shutdown,
+                false,
+            ),
+        )
+        .await
+        .expect("relay must finish");
+        assert_eq!(sink.written, CHUNK);
+        assert_eq!(sink.accepted, data);
+        assert!(!sink.observations.is_empty());
+        for &(written_before, observed) in &sink.observations {
+            assert!(
+                observed >= CHUNK - written_before,
+                "credit must never be released ahead of write acceptance before written={written_before}"
+            );
+        }
+        assert_eq!(
+            counter.load(Ordering::Acquire),
+            0,
+            "all credit must be released after the write completes"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_c2s_coalesces_multiple_guarded_chunks_preserving_credit_order() {
+        let chunks = vec![
+            guarded_chunk(0x11, 100),
+            guarded_chunk(0x22, 200),
+            guarded_chunk(0x33, 300),
+        ];
+        let total: usize = chunks.iter().map(Vec::len).sum();
+        let mut expected = Vec::with_capacity(total);
+        for chunk in &chunks {
+            expected.extend_from_slice(chunk);
+        }
+        let (tun_r, _writer, counter, pool) = guarded_test_stream(chunks);
+        let write_idle = Duration::from_millis(50);
+        // 64 bytes per step crosses both coalesced chunk boundaries (100, 300).
+        let mut sink = CreditTrackingSink::new(Arc::clone(&counter), 64, Duration::from_millis(5));
+        let c2s_aborted = Notify::new();
+        let mut shutdown = UpstreamShutdown::default();
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
+        timeout(
+            Duration::from_secs(5),
+            relay_c2s(
+                tun_r,
+                &mut sink,
+                dst,
+                None,
+                None,
+                None,
+                write_idle,
+                &c2s_aborted,
+                &mut shutdown,
+                false,
+            ),
+        )
+        .await
+        .expect("relay must finish");
+        assert_eq!(sink.written, total);
+        assert_eq!(sink.accepted, expected);
+        assert!(!sink.observations.is_empty());
+        for &(written_before, observed) in &sink.observations {
+            assert!(
+                observed >= total - written_before,
+                "credit must never be released ahead of write acceptance before written={written_before}"
+            );
+        }
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+        let mut returned = 0usize;
+        while pool.take_at_least(4096).is_some() {
+            returned += 1;
+        }
+        assert_eq!(
+            returned, 3,
+            "coalesced chunk buffers must return to the relay pool"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_c2s_wakes_stack_once_per_upload_batch() {
+        let data = vec![0x5au8; 1024];
+        let waker = Arc::new(CountingFlowWaker(AtomicUsize::new(0)));
+        let flow_waker: Arc<dyn FlowWaker> = Arc::clone(&waker) as Arc<dyn FlowWaker>;
+        let (tun_r, _writer, counter, _pool) =
+            guarded_test_stream_with_flow_waker(vec![data], Some(flow_waker));
+        let write_idle = Duration::from_millis(50);
+        let mut sink = CreditTrackingSink::new(Arc::clone(&counter), 128, Duration::from_millis(5));
+        let c2s_aborted = Notify::new();
+        let mut shutdown = UpstreamShutdown::default();
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
+        timeout(
+            Duration::from_secs(5),
+            relay_c2s(
+                tun_r,
+                &mut sink,
+                dst,
+                None,
+                None,
+                None,
+                write_idle,
+                &c2s_aborted,
+                &mut shutdown,
+                false,
+            ),
+        )
+        .await
+        .expect("relay must finish");
+        assert_eq!(
+            sink.observations.len(),
+            8,
+            "one 1024-byte batch, 128 bytes per step"
+        );
+        assert_eq!(
+            waker.0.load(Ordering::Relaxed),
+            1,
+            "every write step of one batch must coalesce into one stack wake"
+        );
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_relay_c2s_releases_credit_and_returns_direct_buffer() {
+        let (tun_r, _writer, counter, pool) = guarded_test_stream(vec![guarded_chunk(0x66, 512)]);
+        let write_idle = Duration::from_millis(50);
+        let calls = Arc::new(AtomicU64::new(0));
+        let mut sink = StalledUpstream::new(calls);
+        let c2s_aborted = Notify::new();
+        let mut shutdown = UpstreamShutdown::default();
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
+        let cancelled = timeout(
+            Duration::from_millis(10),
+            relay_c2s(
+                tun_r,
+                &mut sink,
+                dst,
+                None,
+                None,
+                None,
+                write_idle,
+                &c2s_aborted,
+                &mut shutdown,
+                false,
+            ),
+        )
+        .await;
+        assert!(
+            cancelled.is_err(),
+            "the stalled write must still be pending when the relay is cancelled"
+        );
+        assert_eq!(
+            counter.load(Ordering::Acquire),
+            0,
+            "cancelling the relay must drop the batch's remaining credit"
+        );
+        assert!(
+            pool.take_at_least(4096).is_some(),
+            "cancelling the relay must return the direct batch buffer to the pool"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_c2s_timeout_releases_remaining_credit_and_aborts() {
+        let (tun_r, _writer, counter, pool) = guarded_test_stream(vec![guarded_chunk(0x44, 512)]);
+        let write_idle = Duration::from_millis(50);
+        let calls = Arc::new(AtomicU64::new(0));
+        let mut sink = StalledUpstream::new(Arc::clone(&calls));
+        let c2s_aborted = Notify::new();
+        let mut shutdown = UpstreamShutdown::default();
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
+        timeout(
+            Duration::from_secs(5),
+            relay_c2s(
+                tun_r,
+                &mut sink,
+                dst,
+                None,
+                None,
+                None,
+                write_idle,
+                &c2s_aborted,
+                &mut shutdown,
+                false,
+            ),
+        )
+        .await
+        .expect("stalled relay must abort at the write timeout");
+        assert_eq!(
+            counter.load(Ordering::Acquire),
+            0,
+            "write timeout must release remaining credit"
+        );
+        timeout(Duration::from_millis(1), c2s_aborted.notified())
+            .await
+            .expect("write timeout must notify c2s_aborted");
+        assert!(
+            pool.take_at_least(4096).is_some(),
+            "direct chunk buffer must return to the relay pool on timeout"
+        );
     }
 
     #[test]

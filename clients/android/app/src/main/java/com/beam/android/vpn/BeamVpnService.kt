@@ -720,7 +720,7 @@ class BeamVpnService : VpnService() {
                     seedResetBaseline(network, fingerprint, myGen)
                     reseatUnderlyingNetworks(arrayOf(network), expectedGen = myGen)
                 },
-                onNetworkSwitch = { network, pathInterrupted, fingerprint ->
+                onNetworkSwitch = { network, pathInterrupted, validationLossMs, fingerprint ->
                     if (connectGeneration.get() == myGen) {
                         synchronized(stateLock) {
                             if (connectGeneration.get() == myGen) {
@@ -732,6 +732,7 @@ class BeamVpnService : VpnService() {
                                         myGen,
                                         switchGen,
                                         pathInterrupted,
+                                        validationLossMs,
                                         fingerprint,
                                     )
                                 }
@@ -1064,11 +1065,20 @@ class BeamVpnService : VpnService() {
         expectedGen: Long,
         expectedSwitchGen: Long,
         pathInterrupted: Boolean = false,
+        validationLossMs: Long? = null,
         observedFingerprint: VpnServiceDecisions.NetworkFingerprint? = null,
     ) {
         if (connectGeneration.get() != expectedGen || networkSwitchGeneration.get() != expectedSwitchGen) {
             return
         }
+        // A short same-handle validation loss is a normal cellular flap: keep
+        // healthy flows and only re-seat the underlying network. Prolonged or
+        // unknown-duration interruptions still reset flows conservatively.
+        val prolongedInterruption = VpnServiceDecisions.validationFlapNeedsReset(
+            pathInterrupted,
+            validationLossMs,
+            VpnServiceDecisions.VALIDATION_FLAP_RESET_AFTER_MS,
+        )
         // Live-refresh native state on this IO thread BEFORE the degraded
         // decision, and capture degradation before any reset below can heal
         // the tunnel: a same-handle degraded switch must still run the
@@ -1123,7 +1133,7 @@ class BeamVpnService : VpnService() {
                 fingerprint,
                 isDegraded = wasDegraded,
                 lastFingerprintUnknown = lastResetFingerprintUnknown,
-                pathInterrupted = pathInterrupted,
+                pathInterrupted = prolongedInterruption,
                 pendingReset = pendingReset,
             )
             val resolveNeeded = VpnServiceDecisions.needsServerResolve(
@@ -1142,7 +1152,14 @@ class BeamVpnService : VpnService() {
             // notifyNativeNetworkChange rechecks both generations under stateLock.
             notifyNativeNetworkChange(expectedGen, expectedSwitchGen)
         } else {
-            Log.i(TAG, "network callback with unchanged addresses; flows kept")
+            if (pathInterrupted && !prolongedInterruption) {
+                Log.i(
+                    TAG,
+                    "brief validation flap (${validationLossMs} ms) kept flows without RST; reseating network",
+                )
+            } else {
+                Log.i(TAG, "network callback with unchanged addresses; flows kept")
+            }
             false
         }
         // Advance the baseline on a delivered reset, or on a no-reset

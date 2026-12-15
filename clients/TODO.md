@@ -47,3 +47,22 @@ latency, throughput, and whether the WAN side still shows `whatsapp.net`
 TCP/443). If that fails, quantify custom-client pacing/queue only; a QUIC
 transport is a separate product decision because it changes the visible
 transport.
+
+## Beam-side mobile upload fixes
+
+Status: implemented in the client; awaiting Samsung SM-S721B (S24 FE)
+measurement.
+
+Beam-side mitigations are now in place: XUDP mux liveness refreshes on inbound
+reads or outbound write progress and the batch writer is progress-aware; proxy
+upload receive-window credit is held until upstream write acceptance with
+prompt window reopen; Android enables mobile upstream socket tuning
+(`TCP_USER_TIMEOUT=60 s`, `TCP_NOTSENT_LOWAT=64 KiB`, no `SO_SNDBUF`, and
+`SO_MAX_PACING_RATE` off by default); Linux/Android clients run an opportunistic
+once-per-process `TCP_CONGESTION=bbr` probe with readback (the SM-S721B target
+has no `tcp_bbr`, so there the probe is expected to record `Unavailable` and
+leave CUBIC); and a 5 s validation-flap grace measured at regain keeps flows on
+brief same-network validation loss. The external BBR gateway/QUIC decision and
+the evidence above that the BBR contrast was not reproduced remain unchanged.
+Device measurement and the hosted clean-link benchmark stay open before
+claiming any benefit.

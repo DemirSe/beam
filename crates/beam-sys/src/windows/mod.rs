@@ -13,8 +13,10 @@ pub mod wfp;
 pub mod wintun;
 
 pub use socket::{
-    bind_socket_to_interface_v4, bind_socket_to_interface_v6, set_tcp_keepalive, set_tcp_keepcnt,
-    set_tcp_maxseg, set_tcp_nodelay, set_tcp_user_timeout,
+    bind_socket_to_interface_v4, bind_socket_to_interface_v6, get_tcp_congestion, get_tcp_info,
+    get_tcp_max_pacing_rate, get_tcp_notsent_lowat, set_tcp_congestion, set_tcp_keepalive,
+    set_tcp_keepcnt, set_tcp_max_pacing_rate, set_tcp_maxseg, set_tcp_nodelay,
+    set_tcp_notsent_lowat, set_tcp_user_timeout,
 };
 
 use std::io;

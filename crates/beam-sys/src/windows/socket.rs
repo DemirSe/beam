@@ -10,6 +10,8 @@ use std::mem::size_of;
 use std::os::windows::io::RawSocket;
 use std::time::Duration;
 
+use crate::TcpInfoSnapshot;
+
 use windows_sys::Win32::Networking::WinSock::{
     IP_UNICAST_IF, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_TCP, IPV6_UNICAST_IF, SIO_KEEPALIVE_VALS,
     SO_KEEPALIVE, SOCKET, SOCKET_ERROR, SOL_SOCKET, TCP_KEEPCNT, TCP_KEEPIDLE, TCP_KEEPINTVL,
@@ -108,6 +110,60 @@ pub fn set_tcp_user_timeout(sock: RawSocket, timeout: Duration) -> io::Result<()
         }
         result => result,
     }
+}
+
+fn unsupported(option: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!("{option} is not supported on Windows"),
+    )
+}
+
+/// Reports that `TCP_INFO` snapshots are unavailable on Windows.
+///
+/// The Windows socket layer has no Linux `tcp_info` equivalent and core keeps
+/// the snapshot path gated to Linux/Android, so this stub performs no WinSock
+/// call.
+pub fn get_tcp_info(_sock: RawSocket) -> io::Result<TcpInfoSnapshot> {
+    Err(unsupported("TCP_INFO"))
+}
+
+/// Reports that `TCP_NOTSENT_LOWAT` is unavailable on Windows.
+///
+/// Performs no WinSock call; core gates upstream lowat tuning to
+/// Linux/Android.
+pub fn set_tcp_notsent_lowat(_sock: RawSocket, _bytes: u32) -> io::Result<()> {
+    Err(unsupported("TCP_NOTSENT_LOWAT"))
+}
+
+/// Reports that `TCP_NOTSENT_LOWAT` is unavailable on Windows.
+pub fn get_tcp_notsent_lowat(_sock: RawSocket) -> io::Result<u32> {
+    Err(unsupported("TCP_NOTSENT_LOWAT"))
+}
+
+/// Reports that `TCP_CONGESTION` is unavailable on Windows.
+///
+/// Performs no WinSock call; core gates congestion-control tuning to
+/// Linux/Android.
+pub fn set_tcp_congestion(_sock: RawSocket, _name: &str) -> io::Result<()> {
+    Err(unsupported("TCP_CONGESTION"))
+}
+
+/// Reports that `TCP_CONGESTION` is unavailable on Windows.
+pub fn get_tcp_congestion(_sock: RawSocket) -> io::Result<String> {
+    Err(unsupported("TCP_CONGESTION"))
+}
+
+/// Reports that `SO_MAX_PACING_RATE` is unavailable on Windows.
+///
+/// Performs no WinSock call; core gates pacing-rate tuning to Linux/Android.
+pub fn set_tcp_max_pacing_rate(_sock: RawSocket, _bytes_per_second: u32) -> io::Result<()> {
+    Err(unsupported("SO_MAX_PACING_RATE"))
+}
+
+/// Reports that `SO_MAX_PACING_RATE` is unavailable on Windows.
+pub fn get_tcp_max_pacing_rate(_sock: RawSocket) -> io::Result<u64> {
+    Err(unsupported("SO_MAX_PACING_RATE"))
 }
 
 /// Pins an IPv4 socket to the interface with index `if_index`.
@@ -268,8 +324,10 @@ fn duration_secs(value: Duration, name: &str) -> io::Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::{
-        bind_socket_to_interface_v4, bind_socket_to_interface_v6, duration_secs, set_tcp_keepalive,
-        set_tcp_keepcnt, set_tcp_maxseg, set_tcp_nodelay, set_tcp_user_timeout,
+        bind_socket_to_interface_v4, bind_socket_to_interface_v6, duration_secs,
+        get_tcp_congestion, get_tcp_info, get_tcp_max_pacing_rate, get_tcp_notsent_lowat,
+        set_tcp_congestion, set_tcp_keepalive, set_tcp_keepcnt, set_tcp_max_pacing_rate,
+        set_tcp_maxseg, set_tcp_nodelay, set_tcp_notsent_lowat, set_tcp_user_timeout,
         v4_unicast_if_bytes, v6_unicast_if_bytes,
     };
     use std::io;
@@ -347,6 +405,38 @@ mod tests {
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn tcp_info_and_tuning_stubs_report_unsupported_without_winsock() {
+        assert_eq!(
+            get_tcp_info(0).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            get_tcp_notsent_lowat(0).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            set_tcp_notsent_lowat(0, 64 * 1024).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            get_tcp_congestion(0).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            set_tcp_congestion(0, "bbr").unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            get_tcp_max_pacing_rate(0).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            set_tcp_max_pacing_rate(0, 2_500_000).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
         );
     }
 

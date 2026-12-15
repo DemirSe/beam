@@ -13,6 +13,13 @@ import kotlinx.coroutines.delay
  */
 object VpnServiceDecisions {
 
+    /**
+     * Same-network validation loss shorter than this is a transient flap: the
+     * service keeps healthy flows while re-seating the underlying network.
+     * Longer or unknown-duration interruptions still reset flows.
+     */
+    const val VALIDATION_FLAP_RESET_AFTER_MS: Long = 5_000L
+
     /** A handle from nativeStart is adopted only by the attempt that still owns the generation. */
     fun adoptsHandle(currentGeneration: Long, attemptGeneration: Long): Boolean =
         currentGeneration == attemptGeneration
@@ -59,9 +66,132 @@ object VpnServiceDecisions {
     )
 
     /**
+     * True when a same-handle validation loss/regain must reset engine flows:
+     * [pathInterrupted] is set and either the measured [validationLossMs]
+     * (clamped to at least 0) reached [graceMs] or the duration is unknown
+     * (`null`, conservative reset). An uninterrupted path never resets here,
+     * and a loss shorter than [graceMs] is a brief validation flap that keeps
+     * flows.
+     */
+    fun validationFlapNeedsReset(
+        pathInterrupted: Boolean,
+        validationLossMs: Long?,
+        graceMs: Long,
+    ): Boolean {
+        if (!pathInterrupted) return false
+        val lossMs = validationLossMs?.coerceAtLeast(0L) ?: return true
+        return lossMs >= graceMs
+    }
+
+    /**
+     * Pure state for same-handle validation-loss tracking. [lostAtMs] is the
+     * elapsed-realtime stamp when validation was lost and stays null when the
+     * loss had no measured start, which reports as an unknown duration
+     * (conservative reset) at regain. The caller supplies every clock reading
+     * so this stays JVM-testable.
+     */
+    data class ValidationLossState(
+        val lastValidated: Boolean = false,
+        val lost: Boolean = false,
+        val lostAtMs: Long? = null,
+    ) {
+        /**
+         * Applies one capability observation on the same handle. Returns null
+         * when validation stayed true (no switch callback), otherwise the next
+         * state and whether to emit a switch callback; a validated transition
+         * reports whether validation was interrupted and its measured duration.
+         */
+        fun observe(validated: Boolean, nowMs: Long): Observation? {
+            if (!validated) {
+                if (lastValidated) {
+                    return Observation(
+                        copy(lastValidated = false, lost = true, lostAtMs = nowMs),
+                        emitSwitch = false,
+                    )
+                }
+                // Repeated unvalidated callbacks must not overwrite the start
+                // stamp of an ongoing loss.
+                return Observation(copy(lastValidated = false), emitSwitch = false)
+            }
+            if (lastValidated) return null
+            val interrupted = lost
+            val lossMs = if (interrupted && lostAtMs != null) {
+                (nowMs - lostAtMs).coerceAtLeast(0L)
+            } else {
+                null
+            }
+            return Observation(
+                copy(lastValidated = true, lost = false, lostAtMs = null),
+                emitSwitch = true,
+                pathInterrupted = interrupted,
+                validationLossMs = lossMs,
+            )
+        }
+
+        /** Result of one capability observation: the next state and switch metadata. */
+        data class Observation(
+            val next: ValidationLossState,
+            val emitSwitch: Boolean,
+            val pathInterrupted: Boolean = false,
+            val validationLossMs: Long? = null,
+        )
+    }
+
+    /**
+     * Pure coalescing state for callbacks queued in the 300 ms network-switch
+     * debounce. Any flap sticks, an unknown validation-loss duration is sticky
+     * and overrides later measured brief losses, measured durations keep the
+     * maximum, and the newest non-null fingerprint wins.
+     */
+    data class PendingNetworkSwitch(
+        val pathInterrupted: Boolean = false,
+        val validationLossUnknown: Boolean = false,
+        val validationLossMs: Long? = null,
+        val fingerprint: NetworkFingerprint? = null,
+    ) {
+        /** Merges one callback's metadata into this queued switch. */
+        fun merge(
+            pathInterrupted: Boolean,
+            validationLossMs: Long?,
+            fingerprint: NetworkFingerprint?,
+        ): PendingNetworkSwitch {
+            val interrupted = this.pathInterrupted || pathInterrupted
+            val unknown = validationLossUnknown || (pathInterrupted && validationLossMs == null)
+            val measured = when {
+                unknown -> null
+                pathInterrupted -> {
+                    val prior = this.validationLossMs
+                    when {
+                        prior == null -> validationLossMs
+                        validationLossMs == null -> prior
+                        else -> maxOf(prior, validationLossMs)
+                    }
+                }
+                else -> this.validationLossMs
+            }
+            return PendingNetworkSwitch(
+                pathInterrupted = interrupted,
+                validationLossUnknown = unknown,
+                validationLossMs = measured,
+                fingerprint = fingerprint ?: this.fingerprint,
+            )
+        }
+
+        /** Duration handed to the service: null when unknown or not interrupted. */
+        fun reportedValidationLossMs(): Long? =
+            if (!pathInterrupted || validationLossUnknown) null else validationLossMs
+    }
+
+    /**
      * True when a debounced network callback must reset engine flows: the first
      * observation, a different underlying network, a lost set of link
-     * addresses, or a changed interface/DNS/route/MTU configuration.
+     * addresses, a changed interface/DNS/route/MTU configuration, degradation,
+     * or a pending redelivery.
+     *
+     * [pathInterrupted] means a *prolonged* validation interruption, already
+     * filtered through [validationFlapNeedsReset] so a brief same-network flap
+     * does not reset flows; an unknown duration on an interrupted path still
+     * arrives as true and resets conservatively.
      *
      * A `null` [fingerprint] indicates a transient `getLinkProperties()` lookup
      * failure rather than lost addresses; it returns `false` so a failed binder
@@ -79,10 +209,12 @@ object VpnServiceDecisions {
     ): Boolean {
         // A degraded tunnel may sit on a silently broken path on the same AP:
         // force the reset so it heals promptly instead of waiting for a move.
-        // A validation flap ([pathInterrupted]) means the path went away and
-        // came back on the same handle/fingerprint, and a [pendingReset] is a
-        // reset an earlier callback failed or was superseded before delivering;
-        // both force a (re)delivery even when handle and fingerprint match.
+        // A prolonged validation interruption ([pathInterrupted], already
+        // filtered through [validationFlapNeedsReset] so brief flaps do not
+        // qualify) means the path went away and came back on the same
+        // handle/fingerprint, and a [pendingReset] is a reset an earlier
+        // callback failed or was superseded before delivering; both force a
+        // (re)delivery even when handle and fingerprint match.
         if (isDegraded || pathInterrupted || pendingReset) return true
         if (lastHandle == null || lastHandle != handle) return true
         if (fingerprint == null) return false

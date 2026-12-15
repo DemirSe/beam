@@ -7,6 +7,7 @@
 
 pub mod link;
 pub mod pool;
+mod upstream_tcp;
 pub mod xudp;
 
 use std::fmt;
@@ -76,7 +77,6 @@ const UPSTREAM_TCP_MSS: u16 = 1400;
 pub(crate) const DEFAULT_KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
 const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const DEFAULT_KEEPALIVE_COUNT: u32 = 4;
-const UPSTREAM_TCP_USER_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Handshake stage names, shared by [`ClientError::Timeout`] and
 /// [`ClientError::Io`] so callers classify a failure by stage instead of by
@@ -126,6 +126,19 @@ pub struct BeamClientConfig {
     /// Unanswered keepalive probes before the kernel drops the connection.
     /// `None` keeps the kernel default.
     pub keepalive_count: Option<u32>,
+    /// Upstream TCP `TCP_USER_TIMEOUT`: how long unacknowledged data may stay
+    /// unanswered before the kernel aborts the connection. Default 30 s; the
+    /// Android config overrides it to 60 s.
+    pub upstream_tcp_user_timeout: Duration,
+    /// Optional upstream TCP `TCP_NOTSENT_LOWAT` cap in bytes. `None` leaves
+    /// the kernel default (desktop/Windows); `Some(64 * 1024)` bounds the
+    /// unsent queue on mobile. Only applied on Linux/Android.
+    pub upstream_tcp_notsent_lowat: Option<u32>,
+    /// Optional upstream `SO_MAX_PACING_RATE` ceiling in bits per second.
+    /// `None` leaves the kernel default (unlimited). When set, the value is
+    /// rounded down to whole bytes per second for the kernel option. Only
+    /// applied on Linux/Android and gated off by default.
+    pub upstream_tcp_max_pacing_rate_bps: Option<u32>,
 }
 
 impl BeamClientConfig {
@@ -144,6 +157,9 @@ impl BeamClientConfig {
             keepalive_idle: Some(DEFAULT_KEEPALIVE_IDLE),
             keepalive_interval: Some(DEFAULT_KEEPALIVE_INTERVAL),
             keepalive_count: Some(DEFAULT_KEEPALIVE_COUNT),
+            upstream_tcp_user_timeout: upstream_tcp::DEFAULT_UPSTREAM_TCP_USER_TIMEOUT,
+            upstream_tcp_notsent_lowat: None,
+            upstream_tcp_max_pacing_rate_bps: None,
         }
     }
 
@@ -200,6 +216,15 @@ impl fmt::Debug for BeamClientConfig {
             .field("keepalive_idle", &self.keepalive_idle)
             .field("keepalive_interval", &self.keepalive_interval)
             .field("keepalive_count", &self.keepalive_count)
+            .field("upstream_tcp_user_timeout", &self.upstream_tcp_user_timeout)
+            .field(
+                "upstream_tcp_notsent_lowat",
+                &self.upstream_tcp_notsent_lowat,
+            )
+            .field(
+                "upstream_tcp_max_pacing_rate_bps",
+                &self.upstream_tcp_max_pacing_rate_bps,
+            )
             .finish()
     }
 }
@@ -288,14 +313,16 @@ pub async fn dial_reality_tls(config: &BeamClientConfig) -> Result<TlsStream, Cl
 
 /// Connects one candidate socket with the full per-socket setup: the
 /// pre-connect MSS clamp and `socket_protector` hook, then post-connect
-/// `TCP_NODELAY`, keepalive, and `TCP_USER_TIMEOUT`. Every Happy Eyeballs
-/// attempt runs this, so racing never skips protection or tuning.
+/// `TCP_NODELAY`, keepalive, `TCP_USER_TIMEOUT`, and the optional upstream
+/// lowat/BBR/pacing tuning. Every Happy Eyeballs attempt runs this, so racing
+/// never skips protection or tuning.
 async fn connect_candidate(
     addr: SocketAddr,
     protector: Option<SocketProtector>,
     keepalive_idle: Option<Duration>,
     keepalive_interval: Option<Duration>,
     keepalive_count: Option<u32>,
+    upstream_tcp: upstream_tcp::UpstreamTcpOptions,
 ) -> io::Result<TcpStream> {
     let tcp_socket = match addr {
         SocketAddr::V4(_) => TcpSocket::new_v4(),
@@ -326,9 +353,7 @@ async fn connect_candidate(
     {
         tracing::debug!(error = %err, "failed to set upstream TCP keepalive");
     }
-    if let Err(err) = beam_sys::set_tcp_user_timeout(fd, UPSTREAM_TCP_USER_TIMEOUT) {
-        tracing::debug!(error = %err, "failed to set upstream TCP_USER_TIMEOUT");
-    }
+    upstream_tcp::apply_post_connect_tuning(fd, &upstream_tcp);
     Ok(socket)
 }
 
@@ -363,6 +388,7 @@ async fn dial_reality_tls_at(
     let keepalive_idle = config.keepalive_idle;
     let keepalive_interval = config.keepalive_interval;
     let keepalive_count = config.keepalive_count;
+    let tcp_options = upstream_tcp::UpstreamTcpOptions::from_config(config);
     // Every candidate the race actually launched, so a handshake failure
     // can fall back to candidates that never got a TCP attempt.
     let attempted: Arc<Mutex<Vec<SocketAddr>>> = Arc::new(Mutex::new(Vec::new()));
@@ -384,6 +410,7 @@ async fn dial_reality_tls_at(
                     keepalive_idle,
                     keepalive_interval,
                     keepalive_count,
+                    tcp_options,
                 )
                 .await
                 .map(|stream| (addr, stream))
@@ -439,6 +466,7 @@ async fn dial_reality_tls_at(
                             keepalive_idle,
                             keepalive_interval,
                             keepalive_count,
+                            tcp_options,
                         ),
                     )
                     .await
@@ -850,6 +878,27 @@ mod tests {
         assert_eq!(client.keepalive_idle, Some(DEFAULT_KEEPALIVE_IDLE));
         assert_eq!(client.keepalive_interval, Some(DEFAULT_KEEPALIVE_INTERVAL));
         assert_eq!(client.keepalive_count, Some(DEFAULT_KEEPALIVE_COUNT));
+    }
+
+    #[test]
+    fn default_config_keeps_desktop_safe_upstream_tcp_fields() {
+        let client = config(SocketAddr::from((Ipv4Addr::LOCALHOST, 443)));
+        assert_eq!(client.upstream_tcp_user_timeout, Duration::from_secs(30));
+        assert_eq!(client.upstream_tcp_notsent_lowat, None);
+        assert_eq!(client.upstream_tcp_max_pacing_rate_bps, None);
+        let rendered = format!("{client:?}");
+        assert!(
+            rendered.contains("upstream_tcp_user_timeout: 30s"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("upstream_tcp_notsent_lowat: None"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("upstream_tcp_max_pacing_rate_bps: None"),
+            "{rendered}"
+        );
     }
 
     #[test]

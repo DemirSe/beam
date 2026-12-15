@@ -6,6 +6,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import java.net.InetAddress
 
@@ -21,11 +22,19 @@ class NetworkMonitor(
      * @param pathInterrupted true when this handle lost and regained
      * `NET_CAPABILITY_VALIDATED` since the last delivered switch: the path
      * was interrupted even if handle and link properties now match again.
+     * @param validationLossMs how long validation was missing before it
+     * returned, in milliseconds, or null when no duration was measured (the
+     * service treats an unknown duration on an interrupted path as prolonged).
      * @param fingerprint the latest observed link properties, or null when no
      * properties callback supplied one; passing it avoids a binder re-fetch
      * (and a possible transient null) in the service.
      */
-    private val onNetworkSwitch: (Network, Boolean, VpnServiceDecisions.NetworkFingerprint?) -> Unit,
+    private val onNetworkSwitch: (
+        Network,
+        Boolean,
+        Long?,
+        VpnServiceDecisions.NetworkFingerprint?,
+    ) -> Unit,
     private val onNetworkLost: () -> Unit,
     private val onInitialNetwork: (
         Network,
@@ -45,22 +54,21 @@ class NetworkMonitor(
     @Volatile private var stopped: Boolean = false
     @Volatile private var registered: Boolean = false
     @Volatile private var lastNetworkHandle: Long? = null
-    @Volatile private var lastValidated: Boolean = false
     /**
-     * Latched when [lastNetworkHandle] loses validation after having had it;
-     * consumed by the revalidation switch as `pathInterrupted`. A network
-     * that was never validated does not latch: gaining validation for the
-     * first time is a plain switch, not an interruption.
+     * Same-handle validation loss/regain tracker: latches a loss after a
+     * validated state and preserves its start stamp across repeated
+     * unvalidated callbacks so regain reports the full duration (or null when
+     * the loss had no measurable start).
      */
-    @Volatile private var validationLost: Boolean = false
+    @Volatile private var validationLoss: VpnServiceDecisions.ValidationLossState =
+        VpnServiceDecisions.ValidationLossState()
     /** Addresses of [lastNetworkHandle]; null means no baseline for the current network. */
     @Volatile private var lastLinkAddrs: List<InetAddress>? = null
     /** Full link-properties snapshot of [lastNetworkHandle]; null means none observed yet. */
     @Volatile private var lastFingerprint: VpnServiceDecisions.NetworkFingerprint? = null
-    /** Coalesced validation-flap flag for the queued switch in [pending]. */
-    @Volatile private var pendingPathInterrupted: Boolean = false
-    /** Latest observed fingerprint for the queued switch in [pending]. */
-    @Volatile private var pendingFingerprint: VpnServiceDecisions.NetworkFingerprint? = null
+    /** Coalesced validation-flap metadata for the queued switch in [pending]. */
+    @Volatile private var pendingSwitch: VpnServiceDecisions.PendingNetworkSwitch =
+        VpnServiceDecisions.PendingNetworkSwitch()
 
     /**
      * Registers the default-network callback and seeds the switch baseline.
@@ -83,8 +91,9 @@ class NetworkMonitor(
         // profile surfaces a VPN network, never seed or hand it to the engine.
         if (active != null && !isVpnNetwork(caps)) {
             lastNetworkHandle = active.networkHandle
-            lastValidated = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
-            validationLost = false
+            validationLoss = VpnServiceDecisions.ValidationLossState(
+                lastValidated = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true,
+            )
             lastLinkAddrs = linkAddresses(active)
             val lp = runCatching { connectivityManager.getLinkProperties(active) }.getOrNull()
             lastFingerprint = lp?.let(::fingerprintOf)
@@ -104,12 +113,10 @@ class NetworkMonitor(
             pendingLoss?.let(handler::removeCallbacks)
             pendingLoss = null
             lastNetworkHandle = null
-            lastValidated = false
-            validationLost = false
+            validationLoss = VpnServiceDecisions.ValidationLossState()
             lastLinkAddrs = null
             lastFingerprint = null
-            pendingPathInterrupted = false
-            pendingFingerprint = null
+            clearPendingSwitchLocked()
         }
     }
 
@@ -143,8 +150,9 @@ class NetworkMonitor(
                 return
             }
             lastNetworkHandle = handle
-            lastValidated = false
-            validationLost = false
+            validationLoss = VpnServiceDecisions.ValidationLossState()
+            // A new handle discards coalesced metadata from the departing network.
+            clearPendingSwitchLocked()
             // onLinkPropertiesChanged() for this network follows onAvailable().
             lastLinkAddrs = null
             lastFingerprint = null
@@ -194,24 +202,26 @@ class NetworkMonitor(
             val sameNetwork = (lastNetworkHandle == handle)
             if (sameNetwork) {
                 // Latch validation loss so the captive-portal revalidation that
-                // follows is reported as an interrupted path, not a no-op.
-                if (!validated) {
-                    if (lastValidated) validationLost = true
-                    lastValidated = false
-                    return
-                }
-                // Signal/bandwidth fluctuations on an already-validated network must not RST flows.
-                if (lastValidated) return
-                lastValidated = true
-                val interrupted = validationLost
-                validationLost = false
-                debounceLocked(network, pathInterrupted = interrupted)
+                // follows is reported as an interrupted path, not a no-op;
+                // signal/bandwidth fluctuations on an already-validated
+                // network do not emit a switch callback.
+                val observation = validationLoss.observe(
+                    validated,
+                    SystemClock.elapsedRealtime(),
+                ) ?: return
+                validationLoss = observation.next
+                if (!observation.emitSwitch) return
+                debounceLocked(
+                    network,
+                    pathInterrupted = observation.pathInterrupted,
+                    validationLossMs = observation.validationLossMs,
+                )
                 return
             }
             if (lastNetworkHandle == null) {
                 lastNetworkHandle = handle
-                lastValidated = validated
-                validationLost = false
+                validationLoss = VpnServiceDecisions.ValidationLossState(lastValidated = validated)
+                clearPendingSwitchLocked()
                 lastLinkAddrs = null
                 lastFingerprint = null
                 debounceLocked(network)
@@ -229,8 +239,8 @@ class NetworkMonitor(
             if (stopped) return
             if (lastNetworkHandle == handle) return
             lastNetworkHandle = handle
-            lastValidated = validated
-            validationLost = false
+            validationLoss = VpnServiceDecisions.ValidationLossState(lastValidated = validated)
+            clearPendingSwitchLocked()
             lastLinkAddrs = null
             lastFingerprint = null
             debounceLocked(network)
@@ -244,8 +254,11 @@ class NetworkMonitor(
             // A queued switch to the lost network must not apply afterwards.
             pending?.let(handler::removeCallbacks)
             pending = null
-            pendingPathInterrupted = false
-            pendingFingerprint = null
+            clearPendingSwitchLocked()
+            // Drop the loss start stamp but keep the latched loss flag: a
+            // revalidation after a cancelled loss reports an unknown duration
+            // conservatively.
+            validationLoss = validationLoss.copy(lostAtMs = null)
             // Debounce loss so a rapid Wi-Fi <-> 5G handoff doesn't reset twice.
             pendingLoss?.let(handler::removeCallbacks)
             val r = Runnable {
@@ -253,8 +266,7 @@ class NetworkMonitor(
                     pendingLoss = null
                     if (stopped) return@Runnable
                     lastNetworkHandle = null
-                    lastValidated = false
-                    validationLost = false
+                    validationLoss = VpnServiceDecisions.ValidationLossState()
                     lastLinkAddrs = null
                     lastFingerprint = null
                 }
@@ -267,6 +279,11 @@ class NetworkMonitor(
 
     private fun isVpnNetwork(caps: NetworkCapabilities?): Boolean =
         caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+
+    /** Clears coalesced switch metadata; callers hold [callbackLock]. */
+    private fun clearPendingSwitchLocked() {
+        pendingSwitch = VpnServiceDecisions.PendingNetworkSwitch()
+    }
 
     private fun linkAddresses(network: Network): List<InetAddress>? = runCatching {
         connectivityManager.getLinkProperties(network)?.linkAddresses?.map { it.address }
@@ -291,28 +308,31 @@ class NetworkMonitor(
     private fun debounceLocked(
         network: Network,
         pathInterrupted: Boolean = false,
+        validationLossMs: Long? = null,
         fingerprint: VpnServiceDecisions.NetworkFingerprint? = null,
     ) {
         if (stopped) return
         pendingLoss?.let(handler::removeCallbacks)
         pendingLoss = null
         pending?.let(handler::removeCallbacks)
-        // Coalesced callbacks merge: any flap in the window sticks, and the
-        // newest observed fingerprint wins over an earlier placeholder.
-        pendingPathInterrupted = pendingPathInterrupted || pathInterrupted
-        if (fingerprint != null) pendingFingerprint = fingerprint
+        // Coalesced callbacks merge: any flap sticks, an unknown duration stays
+        // sticky and conservative, the longest observed validation loss wins,
+        // and the newest observed fingerprint wins over an earlier placeholder.
+        pendingSwitch = pendingSwitch.merge(pathInterrupted, validationLossMs, fingerprint)
         val r = Runnable {
             val interrupted: Boolean
+            val lossMs: Long?
             val observed: VpnServiceDecisions.NetworkFingerprint?
             synchronized(callbackLock) {
                 pending = null
                 if (stopped) return@Runnable
-                interrupted = pendingPathInterrupted
-                observed = pendingFingerprint
-                pendingPathInterrupted = false
-                pendingFingerprint = null
+                val coalesced = pendingSwitch
+                clearPendingSwitchLocked()
+                interrupted = coalesced.pathInterrupted
+                lossMs = coalesced.reportedValidationLossMs()
+                observed = coalesced.fingerprint
             }
-            onNetworkSwitch(network, interrupted, observed)
+            onNetworkSwitch(network, interrupted, lossMs, observed)
         }
         pending = r
         handler.postDelayed(r, DEBOUNCE_MS)

@@ -5,6 +5,111 @@ use std::mem::size_of;
 use std::os::fd::RawFd;
 use std::time::Duration;
 
+use crate::TcpInfoSnapshot;
+
+/// Byte length of the Linux 6.1 / Android common 6.1 `struct tcp_info`.
+const TCP_INFO_V61_LEN: usize = 232;
+/// Longest congestion-control algorithm name, excluding its NUL terminator.
+const TCP_CA_NAME_MAX: usize = 15;
+/// `SO_MAX_PACING_RATE` is not exported by libc 0.2.191 for Android.
+const SO_MAX_PACING_RATE: libc::c_int = 47;
+
+const _: () = {
+    assert!(libc::TCP_INFO == 11);
+    assert!(libc::TCP_CONGESTION == 13);
+    assert!(libc::TCP_USER_TIMEOUT == 18);
+    assert!(libc::TCP_NOTSENT_LOWAT == 25);
+    assert!(SO_MAX_PACING_RATE == 47);
+};
+
+/// Linux 6.1 / Android common 6.1 `struct tcp_info` layout.
+///
+/// Used only for compile-time layout assertions; parsing goes through checked
+/// byte-slice helpers so a shorter kernel response or a different host layout
+/// cannot cause an out-of-bounds read or unaligned access.
+#[repr(C)]
+#[allow(dead_code)]
+struct RawTcpInfoV61 {
+    tcpi_state: u8,
+    tcpi_ca_state: u8,
+    tcpi_retransmits: u8,
+    tcpi_probes: u8,
+    tcpi_backoff: u8,
+    tcpi_options: u8,
+    tcpi_wscale: u8,
+    tcpi_delivery_rate_flags: u8,
+    tcpi_rto: u32,
+    tcpi_ato: u32,
+    tcpi_snd_mss: u32,
+    tcpi_rcv_mss: u32,
+    tcpi_unacked: u32,
+    tcpi_sacked: u32,
+    tcpi_lost: u32,
+    tcpi_retrans: u32,
+    tcpi_fackets: u32,
+    tcpi_last_data_sent: u32,
+    tcpi_last_ack_sent: u32,
+    tcpi_last_data_recv: u32,
+    tcpi_last_ack_recv: u32,
+    tcpi_pmtu: u32,
+    tcpi_rcv_ssthresh: u32,
+    tcpi_rtt: u32,
+    tcpi_rttvar: u32,
+    tcpi_snd_ssthresh: u32,
+    tcpi_snd_cwnd: u32,
+    tcpi_advmss: u32,
+    tcpi_reordering: u32,
+    tcpi_rcv_rtt: u32,
+    tcpi_rcv_space: u32,
+    tcpi_total_retrans: u32,
+    tcpi_pacing_rate: u64,
+    tcpi_max_pacing_rate: u64,
+    tcpi_bytes_acked: u64,
+    tcpi_bytes_received: u64,
+    tcpi_segs_out: u32,
+    tcpi_segs_in: u32,
+    tcpi_notsent_bytes: u32,
+    tcpi_min_rtt: u32,
+    tcpi_data_segs_in: u32,
+    tcpi_data_segs_out: u32,
+    tcpi_delivery_rate: u64,
+    tcpi_busy_time: u64,
+    tcpi_rwnd_limited: u64,
+    tcpi_sndbuf_limited: u64,
+    tcpi_delivered: u32,
+    tcpi_delivered_ce: u32,
+    tcpi_bytes_sent: u64,
+    tcpi_bytes_retrans: u64,
+    tcpi_dsack_dups: u32,
+    tcpi_reord_seen: u32,
+    tcpi_rcv_ooopack: u32,
+    tcpi_snd_wnd: u32,
+}
+
+const _: () = {
+    use std::mem::{offset_of, size_of};
+    assert!(size_of::<RawTcpInfoV61>() == TCP_INFO_V61_LEN);
+    assert!(offset_of!(RawTcpInfoV61, tcpi_unacked) == 24);
+    assert!(offset_of!(RawTcpInfoV61, tcpi_lost) == 32);
+    assert!(offset_of!(RawTcpInfoV61, tcpi_retrans) == 36);
+    assert!(offset_of!(RawTcpInfoV61, tcpi_rtt) == 68);
+    assert!(offset_of!(RawTcpInfoV61, tcpi_snd_ssthresh) == 76);
+    assert!(offset_of!(RawTcpInfoV61, tcpi_snd_cwnd) == 80);
+    assert!(offset_of!(RawTcpInfoV61, tcpi_total_retrans) == 100);
+    assert!(offset_of!(RawTcpInfoV61, tcpi_pacing_rate) == 104);
+    assert!(offset_of!(RawTcpInfoV61, tcpi_max_pacing_rate) == 112);
+    assert!(offset_of!(RawTcpInfoV61, tcpi_bytes_acked) == 120);
+    assert!(offset_of!(RawTcpInfoV61, tcpi_notsent_bytes) == 144);
+    assert!(offset_of!(RawTcpInfoV61, tcpi_min_rtt) == 148);
+    assert!(offset_of!(RawTcpInfoV61, tcpi_delivery_rate) == 160);
+    assert!(offset_of!(RawTcpInfoV61, tcpi_busy_time) == 168);
+    assert!(offset_of!(RawTcpInfoV61, tcpi_rwnd_limited) == 176);
+    assert!(offset_of!(RawTcpInfoV61, tcpi_sndbuf_limited) == 184);
+    assert!(offset_of!(RawTcpInfoV61, tcpi_bytes_sent) == 200);
+    assert!(offset_of!(RawTcpInfoV61, tcpi_bytes_retrans) == 208);
+    assert!(offset_of!(RawTcpInfoV61, tcpi_snd_wnd) == 228);
+};
+
 /// Classifies a listener `accept` error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AcceptError {
@@ -115,6 +220,264 @@ pub fn get_tcp_user_timeout(fd: RawFd) -> io::Result<Duration> {
                 "kernel returned a negative TCP user timeout",
             )
         })
+}
+
+fn decode_u8(bytes: &[u8], offset: usize) -> u8 {
+    bytes.get(offset).copied().unwrap_or(0)
+}
+
+fn decode_u32(bytes: &[u8], offset: usize) -> u32 {
+    let Some(end) = offset.checked_add(4) else {
+        return 0;
+    };
+    let Some([b0, b1, b2, b3]) = bytes.get(offset..end) else {
+        return 0;
+    };
+    u32::from_ne_bytes([*b0, *b1, *b2, *b3])
+}
+
+fn decode_u64(bytes: &[u8], offset: usize) -> u64 {
+    let Some(end) = offset.checked_add(8) else {
+        return 0;
+    };
+    let Some([b0, b1, b2, b3, b4, b5, b6, b7]) = bytes.get(offset..end) else {
+        return 0;
+    };
+    u64::from_ne_bytes([*b0, *b1, *b2, *b3, *b4, *b5, *b6, *b7])
+}
+
+/// Decodes the bytes returned by `getsockopt(TCP_INFO)` using the Linux 6.1
+/// layout.
+///
+/// Only bytes present in `bytes` (up to the 232-byte layout) are parsed;
+/// fields whose bytes are missing stay zero and `complete` is false. No
+/// out-of-bounds access or unaligned dereference is performed.
+#[must_use]
+pub fn decode_tcp_info(bytes: &[u8]) -> TcpInfoSnapshot {
+    let returned_len = bytes.len().min(TCP_INFO_V61_LEN);
+    let Some(bytes) = bytes.get(..returned_len) else {
+        return TcpInfoSnapshot::default();
+    };
+    let wscale = decode_u8(bytes, 6);
+    let flags = decode_u8(bytes, 7);
+    TcpInfoSnapshot {
+        returned_len,
+        complete: returned_len >= TCP_INFO_V61_LEN,
+        state: decode_u8(bytes, 0),
+        ca_state: decode_u8(bytes, 1),
+        snd_wscale: wscale & 0x0f,
+        rcv_wscale: (wscale >> 4) & 0x0f,
+        delivery_rate_app_limited: (flags & 0x01) != 0,
+        snd_mss: decode_u32(bytes, 16),
+        unacked: decode_u32(bytes, 24),
+        lost: decode_u32(bytes, 32),
+        retrans: decode_u32(bytes, 36),
+        total_retrans: decode_u32(bytes, 100),
+        rtt_us: decode_u32(bytes, 68),
+        min_rtt_us: decode_u32(bytes, 148),
+        snd_ssthresh: decode_u32(bytes, 76),
+        snd_cwnd: decode_u32(bytes, 80),
+        bytes_acked: decode_u64(bytes, 120),
+        bytes_sent: decode_u64(bytes, 200),
+        bytes_retrans: decode_u64(bytes, 208),
+        delivery_rate: decode_u64(bytes, 160),
+        pacing_rate: decode_u64(bytes, 104),
+        max_pacing_rate: decode_u64(bytes, 112),
+        notsent_bytes: decode_u32(bytes, 144),
+        snd_wnd: decode_u32(bytes, 228),
+        busy_time_us: decode_u64(bytes, 168),
+        rwnd_limited_us: decode_u64(bytes, 176),
+        sndbuf_limited_us: decode_u64(bytes, 184),
+    }
+}
+
+/// Reads a `TCP_INFO` snapshot for `fd` using the Linux 6.1 232-byte layout.
+///
+/// The kernel may return fewer bytes on older kernels or append fields on
+/// newer ones; the returned length is clamped to the 232-byte request and
+/// `complete` reports whether the full layout was present.
+pub fn get_tcp_info(fd: RawFd) -> io::Result<TcpInfoSnapshot> {
+    let mut buffer = [0u8; TCP_INFO_V61_LEN];
+    let mut length = TCP_INFO_V61_LEN as libc::socklen_t;
+
+    // SAFETY: `buffer` is a live stack array of exactly `TCP_INFO_V61_LEN`
+    // bytes and `length` describes its size. `getsockopt` writes at most
+    // `length` bytes into `buffer`, updates `length` with the bytes written,
+    // and retains no pointer after the call. The kernel validates the
+    // descriptor and option name.
+    let result = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            (&raw mut buffer).cast::<libc::c_void>(),
+            &mut length,
+        )
+    };
+    if result == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    let returned_len = usize::try_from(length)
+        .unwrap_or(buffer.len())
+        .min(buffer.len());
+    let bytes = buffer.get(..returned_len).unwrap_or(&[]);
+    Ok(decode_tcp_info(bytes))
+}
+
+fn positive_u32_option(value: u32, name: &str) -> io::Result<libc::c_int> {
+    if value == 0 || value > libc::c_int::MAX as u32 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{name} must be in 1..={}", libc::c_int::MAX),
+        ));
+    }
+    libc::c_int::try_from(value).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{name} does not fit in c_int"),
+        )
+    })
+}
+
+/// Sets `TCP_NOTSENT_LOWAT` on `fd`.
+///
+/// The value bounds bytes written by user space but not yet sent. Values
+/// outside `1..=i32::MAX` are rejected before any socket option is changed.
+pub fn set_tcp_notsent_lowat(fd: RawFd, bytes: u32) -> io::Result<()> {
+    let value = positive_u32_option(bytes, "TCP_NOTSENT_LOWAT")?;
+    setsockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_NOTSENT_LOWAT, value)
+}
+
+/// Returns the current `TCP_NOTSENT_LOWAT` value for `fd`.
+pub fn get_tcp_notsent_lowat(fd: RawFd) -> io::Result<u32> {
+    let value = getsockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_NOTSENT_LOWAT)?;
+    u32::try_from(value).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "kernel returned a negative TCP_NOTSENT_LOWAT",
+        )
+    })
+}
+
+/// Sets `TCP_CONGESTION` on `fd` to `name`.
+///
+/// Names must be ASCII, non-empty, at most 15 bytes, and NUL-free. The exact
+/// name bytes are passed to the kernel, which copies and NUL-terminates them.
+/// Unknown algorithms and host policy errors are reported as I/O errors and
+/// leave the current algorithm unchanged.
+pub fn set_tcp_congestion(fd: RawFd, name: &str) -> io::Result<()> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > TCP_CA_NAME_MAX {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("TCP congestion control name must be 1..={TCP_CA_NAME_MAX} bytes"),
+        ));
+    }
+    if bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "TCP congestion control name must not contain NUL",
+        ));
+    }
+    if !name.is_ascii() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "TCP congestion control name must be ASCII",
+        ));
+    }
+    let length = libc::socklen_t::try_from(bytes.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "TCP congestion control name is too long",
+        )
+    })?;
+
+    // SAFETY: `bytes` is the live byte slice behind `name` and `length` is
+    // exactly `bytes.len()`. `setsockopt` reads at most `length` bytes from
+    // the pointer, copies the name into the kernel without retaining the
+    // pointer, and validates the descriptor and option.
+    let result = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_CONGESTION,
+            bytes.as_ptr().cast::<libc::c_void>(),
+            length,
+        )
+    };
+    if result == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Returns the current `TCP_CONGESTION` name for `fd`.
+///
+/// The returned name is bounded to 15 ASCII bytes and allocated on the heap
+/// from a 16-byte stack buffer.
+pub fn get_tcp_congestion(fd: RawFd) -> io::Result<String> {
+    let mut buffer = [0u8; TCP_CA_NAME_MAX + 1];
+    let mut length = buffer.len() as libc::socklen_t;
+
+    // SAFETY: `buffer` is a live stack array of exactly `buffer.len()` bytes
+    // and `length` describes its size. `getsockopt` writes at most `length`
+    // bytes into `buffer`, updates `length` with the bytes written, and
+    // retains no pointer after the call. The kernel validates the descriptor
+    // and option name.
+    let result = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_CONGESTION,
+            (&raw mut buffer).cast::<libc::c_void>(),
+            &mut length,
+        )
+    };
+    if result == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    let returned_len = usize::try_from(length)
+        .unwrap_or(buffer.len())
+        .min(buffer.len());
+    let bytes = buffer.get(..returned_len).unwrap_or(&[]);
+    let end = bytes
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(bytes.len());
+    let name = bytes.get(..end).unwrap_or(&[]);
+    if name.is_empty() || name.len() > TCP_CA_NAME_MAX || !name.is_ascii() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "kernel returned an invalid TCP congestion control name",
+        ));
+    }
+    String::from_utf8(name.to_vec()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "kernel returned a non-UTF-8 TCP congestion control name",
+        )
+    })
+}
+
+/// Sets `SO_MAX_PACING_RATE` on `fd`, in bytes per second.
+///
+/// Values outside `1..=i32::MAX` are rejected before any socket option is
+/// changed, so the option is never set to zero or `~0U`.
+pub fn set_tcp_max_pacing_rate(fd: RawFd, bytes_per_second: u32) -> io::Result<()> {
+    let value = positive_u32_option(bytes_per_second, "SO_MAX_PACING_RATE")?;
+    setsockopt_int(fd, libc::SOL_SOCKET, SO_MAX_PACING_RATE, value)
+}
+
+/// Returns the current `SO_MAX_PACING_RATE` value for `fd`, in bytes per
+/// second.
+///
+/// `u64::MAX` is the unlimited sentinel, matching the kernel's `~0U` default.
+pub fn get_tcp_max_pacing_rate(fd: RawFd) -> io::Result<u64> {
+    let value = getsockopt_int(fd, libc::SOL_SOCKET, SO_MAX_PACING_RATE)?;
+    match u64::try_from(value) {
+        Ok(rate) => Ok(rate),
+        Err(_) => Ok(u64::MAX),
+    }
 }
 
 /// Sets the TCP maximum segment size for `fd`.
@@ -319,14 +682,20 @@ fn setsockopt_int(
 #[cfg(test)]
 mod tests {
     use super::{
-        AcceptError, get_ipv6_v6only, get_tcp_keepcnt, get_tcp_maxseg, get_tcp_user_timeout,
-        get_udp_recv_buffer, getsockopt_int, set_reuse_addr, set_tcp_keepalive, set_tcp_keepcnt,
-        set_tcp_maxseg, set_tcp_nodelay, set_tcp_user_timeout, set_udp_recv_buffer,
+        AcceptError, decode_tcp_info, get_ipv6_v6only, get_tcp_congestion, get_tcp_info,
+        get_tcp_keepcnt, get_tcp_max_pacing_rate, get_tcp_maxseg, get_tcp_notsent_lowat,
+        get_tcp_user_timeout, get_udp_recv_buffer, getsockopt_int, set_reuse_addr,
+        set_tcp_congestion, set_tcp_keepalive, set_tcp_keepcnt, set_tcp_max_pacing_rate,
+        set_tcp_maxseg, set_tcp_nodelay, set_tcp_notsent_lowat, set_tcp_user_timeout,
+        set_udp_recv_buffer,
     };
     use std::io;
     use std::net::{TcpListener, TcpStream, UdpSocket};
     use std::os::fd::AsRawFd;
     use std::time::Duration;
+
+    /// `TCP_ESTABLISHED` from `<linux/tcp.h>` (not exported by libc).
+    const TCP_ESTABLISHED: u8 = 1;
 
     fn rmem_max() -> Option<libc::c_int> {
         std::fs::read_to_string("/proc/sys/net/core/rmem_max")
@@ -341,6 +710,198 @@ mod tests {
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, _) = listener.accept().unwrap();
         (client, server)
+    }
+
+    fn put_u32(bytes: &mut [u8; super::TCP_INFO_V61_LEN], offset: usize, value: u32) {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
+    }
+
+    fn put_u64(bytes: &mut [u8; super::TCP_INFO_V61_LEN], offset: usize, value: u64) {
+        bytes[offset..offset + 8].copy_from_slice(&value.to_ne_bytes());
+    }
+
+    #[test]
+    fn tcp_info_layout_matches_linux_6_1_uapi() {
+        use std::mem::{offset_of, size_of};
+        type Raw = super::RawTcpInfoV61;
+        assert_eq!(size_of::<Raw>(), 232);
+        assert_eq!(offset_of!(Raw, tcpi_snd_wnd), 228);
+        assert_eq!(offset_of!(Raw, tcpi_snd_cwnd), 80);
+        assert_eq!(offset_of!(Raw, tcpi_rtt), 68);
+        assert_eq!(offset_of!(Raw, tcpi_notsent_bytes), 144);
+        assert_eq!(offset_of!(Raw, tcpi_min_rtt), 148);
+        assert_eq!(offset_of!(Raw, tcpi_delivery_rate), 160);
+
+        let mut raw = [0u8; super::TCP_INFO_V61_LEN];
+        raw[0] = TCP_ESTABLISHED;
+        raw[1] = 2;
+        raw[6] = 0x53;
+        raw[7] = 0x01;
+        put_u32(&mut raw, 16, 1400);
+        put_u32(&mut raw, 24, 7);
+        put_u32(&mut raw, 32, 3);
+        put_u32(&mut raw, 36, 2);
+        put_u32(&mut raw, 68, 12_345);
+        put_u32(&mut raw, 76, 32);
+        put_u32(&mut raw, 80, 11);
+        put_u32(&mut raw, 100, 9);
+        put_u64(&mut raw, 104, 1_000_000);
+        put_u64(&mut raw, 112, 2_000_000);
+        put_u64(&mut raw, 120, 4_000_000);
+        put_u32(&mut raw, 144, 65_536);
+        put_u32(&mut raw, 148, 8_000);
+        put_u64(&mut raw, 160, 500_000);
+        put_u64(&mut raw, 168, 12_000);
+        put_u64(&mut raw, 176, 3_000);
+        put_u64(&mut raw, 184, 4_000);
+        put_u64(&mut raw, 200, 5_000_000);
+        put_u64(&mut raw, 208, 50_000);
+        put_u32(&mut raw, 228, 128_000);
+
+        let full = decode_tcp_info(&raw);
+        assert_eq!(full.returned_len, 232);
+        assert!(full.complete);
+        assert_eq!(full.state, TCP_ESTABLISHED);
+        assert_eq!(full.ca_state, 2);
+        assert_eq!(full.snd_wscale, 3);
+        assert_eq!(full.rcv_wscale, 5);
+        assert!(full.delivery_rate_app_limited);
+        assert_eq!(full.snd_mss, 1400);
+        assert_eq!(full.unacked, 7);
+        assert_eq!(full.lost, 3);
+        assert_eq!(full.retrans, 2);
+        assert_eq!(full.total_retrans, 9);
+        assert_eq!(full.rtt_us, 12_345);
+        assert_eq!(full.min_rtt_us, 8_000);
+        assert_eq!(full.snd_ssthresh, 32);
+        assert_eq!(full.snd_cwnd, 11);
+        assert_eq!(full.bytes_acked, 4_000_000);
+        assert_eq!(full.bytes_sent, 5_000_000);
+        assert_eq!(full.bytes_retrans, 50_000);
+        assert_eq!(full.delivery_rate, 500_000);
+        assert_eq!(full.pacing_rate, 1_000_000);
+        assert_eq!(full.max_pacing_rate, 2_000_000);
+        assert_eq!(full.notsent_bytes, 65_536);
+        assert_eq!(full.snd_wnd, 128_000);
+        assert_eq!(full.busy_time_us, 12_000);
+        assert_eq!(full.rwnd_limited_us, 3_000);
+        assert_eq!(full.sndbuf_limited_us, 4_000);
+
+        let empty = decode_tcp_info(&[]);
+        assert_eq!(empty.returned_len, 0);
+        assert!(!empty.complete);
+        assert_eq!(empty, super::TcpInfoSnapshot::default());
+
+        let one = decode_tcp_info(&raw[..1]);
+        assert_eq!(one.returned_len, 1);
+        assert!(!one.complete);
+        assert_eq!(one.state, TCP_ESTABLISHED);
+        assert_eq!(one.ca_state, 0);
+        assert!(!one.delivery_rate_app_limited);
+
+        let truncated = decode_tcp_info(&raw[..176]);
+        assert_eq!(truncated.returned_len, 176);
+        assert!(!truncated.complete);
+        assert_eq!(truncated.snd_mss, 1400);
+        assert_eq!(truncated.snd_cwnd, 11);
+        assert_eq!(truncated.rtt_us, 12_345);
+        assert_eq!(truncated.notsent_bytes, 65_536);
+        assert_eq!(truncated.min_rtt_us, 8_000);
+        assert_eq!(truncated.delivery_rate, 500_000);
+        assert_eq!(truncated.busy_time_us, 12_000);
+        assert_eq!(truncated.bytes_sent, 0);
+        assert_eq!(truncated.rwnd_limited_us, 0);
+        assert_eq!(truncated.sndbuf_limited_us, 0);
+        assert_eq!(truncated.snd_wnd, 0);
+
+        let partial_field = decode_tcp_info(&raw[..177]);
+        assert_eq!(partial_field.returned_len, 177);
+        assert!(!partial_field.complete);
+        assert_eq!(partial_field.rwnd_limited_us, 0);
+
+        let oversize = decode_tcp_info(&[0xff; 300]);
+        assert_eq!(oversize.returned_len, 232);
+        assert!(oversize.complete);
+    }
+
+    #[test]
+    fn tcp_info_loopback_snapshot_is_complete() {
+        use std::io::{Read, Write};
+        let (mut client, mut server) = loopback_pair();
+        client.write_all(b"ping").unwrap();
+        let mut received = [0u8; 4];
+        server.read_exact(&mut received).unwrap();
+        assert_eq!(&received, b"ping");
+
+        let snapshot = get_tcp_info(client.as_raw_fd()).unwrap();
+        assert!(snapshot.complete, "snapshot: {snapshot:?}");
+        assert!(snapshot.returned_len >= 232);
+        assert_eq!(snapshot.state, TCP_ESTABLISHED);
+        assert!(
+            snapshot.snd_mss > 0,
+            "loopback snd_mss must be plausible, got {}",
+            snapshot.snd_mss
+        );
+        assert!(
+            snapshot.snd_cwnd > 0,
+            "loopback snd_cwnd must be plausible, got {}",
+            snapshot.snd_cwnd
+        );
+    }
+
+    #[test]
+    fn tcp_notsent_lowat_round_trips_and_validates() {
+        let (client, _server) = loopback_pair();
+        let fd = client.as_raw_fd();
+
+        set_tcp_notsent_lowat(fd, 64 * 1024).unwrap();
+        assert_eq!(get_tcp_notsent_lowat(fd).unwrap(), 64 * 1024);
+
+        for bad in [0, u32::try_from(i32::MAX).unwrap() + 1, u32::MAX] {
+            let error = set_tcp_notsent_lowat(fd, bad).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "bad={bad}");
+        }
+        assert_eq!(get_tcp_notsent_lowat(fd).unwrap(), 64 * 1024);
+    }
+
+    #[test]
+    fn tcp_congestion_round_trips_and_rejects_invalid_names() {
+        let (client, _server) = loopback_pair();
+        let fd = client.as_raw_fd();
+
+        let current = get_tcp_congestion(fd).unwrap();
+        assert!(!current.is_empty());
+        assert!(current.len() <= 15);
+        assert!(current.is_ascii());
+        set_tcp_congestion(fd, &current).unwrap();
+        assert_eq!(get_tcp_congestion(fd).unwrap(), current);
+
+        for bad in ["", "1234567890123456", "cubic\0x", "\u{00e9}"] {
+            let error = set_tcp_congestion(fd, bad).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "bad={bad:?}");
+            assert_eq!(get_tcp_congestion(fd).unwrap(), current);
+        }
+
+        let error = set_tcp_congestion(fd, "no_such_cc").unwrap_err();
+        assert_ne!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.raw_os_error().is_some());
+        assert_eq!(get_tcp_congestion(fd).unwrap(), current);
+    }
+
+    #[test]
+    fn max_pacing_rate_round_trips() {
+        let (client, _server) = loopback_pair();
+        let fd = client.as_raw_fd();
+
+        assert_eq!(get_tcp_max_pacing_rate(fd).unwrap(), u64::MAX);
+        set_tcp_max_pacing_rate(fd, 2_500_000).unwrap();
+        assert_eq!(get_tcp_max_pacing_rate(fd).unwrap(), 2_500_000);
+
+        for bad in [0, u32::MAX, u32::try_from(i32::MAX).unwrap() + 1] {
+            let error = set_tcp_max_pacing_rate(fd, bad).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "bad={bad}");
+        }
+        assert_eq!(get_tcp_max_pacing_rate(fd).unwrap(), 2_500_000);
     }
 
     #[test]

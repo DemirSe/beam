@@ -27,6 +27,8 @@ const DEFAULT_REPLY_QUEUE: usize = 64;
 const READ_BUF_CAPACITY: usize = 16 * 1024;
 const MAX_READ_BUF: usize = 64 * 1024;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// One XUDP write batch may use at most this many no-progress step budgets.
+const WRITE_TOTAL_BUDGET_IDLES: u32 = 8;
 /// Upper bound for one coalesced `write_all` of already-encoded XUDP frames.
 const WRITE_COALESCE_CAP: usize = 64 * 1024;
 /// Header room reserved in a queued datagram so [`XudpSession::send_owned`] can
@@ -40,6 +42,56 @@ pub const MIN_MUX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn effective_mux_idle_timeout(configured: Duration) -> Duration {
     configured.max(MIN_MUX_IDLE_TIMEOUT)
+}
+
+/// Shared liveness clock for one XUDP mux.
+///
+/// The reader owns the idle deadline and refreshes it on every positive
+/// inbound read; the writer refreshes it on every positive outbound write
+/// step. Activity is monotonic milliseconds since `origin` in an `AtomicU64`,
+/// and a `watch` channel wakes the reader when outbound progress needs a new
+/// deadline without cancelling its in-progress read. Queueing a frame never
+/// touches this clock.
+struct MuxLiveness {
+    origin: tokio::time::Instant,
+    last_activity_ms: AtomicU64,
+    progress_tx: watch::Sender<u64>,
+}
+
+impl MuxLiveness {
+    fn new() -> Self {
+        let (progress_tx, _progress_rx) = watch::channel(0_u64);
+        Self {
+            origin: tokio::time::Instant::now(),
+            last_activity_ms: AtomicU64::new(0),
+            progress_tx,
+        }
+    }
+
+    /// Records one positive inbound read or outbound write step.
+    fn touch(&self) {
+        let elapsed_ms = u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last_activity_ms
+            .fetch_max(elapsed_ms, Ordering::AcqRel);
+        self.progress_tx
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+
+    /// Returns the instant at which an idle mux must close.
+    fn deadline(&self, idle_timeout: Duration) -> tokio::time::Instant {
+        let last_ms = self.last_activity_ms.load(Ordering::Acquire);
+        let activity = Duration::from_millis(last_ms);
+        if let Some(target) = activity.checked_add(idle_timeout)
+            && let Some(deadline) = self.origin.checked_add(target)
+        {
+            return deadline;
+        }
+        tokio::time::Instant::now() + Duration::from_secs(86_400 * 365)
+    }
+
+    fn subscribe(&self) -> watch::Receiver<u64> {
+        self.progress_tx.subscribe()
+    }
 }
 
 /// Tuning parameters for [`XudpClient`].
@@ -236,6 +288,118 @@ pub async fn run_writer<W: AsyncWriteExt + Unpin>(
     outbound_rx: &mut mpsc::Receiver<Vec<u8>>,
     writer_closed_rx: &mut watch::Receiver<bool>,
 ) -> usize {
+    run_writer_with_liveness(write_half, outbound_rx, writer_closed_rx, None).await
+}
+
+/// Writes one coalesced batch in steps with a no-progress step budget of
+/// [`WRITE_TIMEOUT`] and a total budget of
+/// [`WRITE_TOTAL_BUDGET_IDLES`] step budgets.
+///
+/// A slow but progressing batch resets the step deadline after every accepted
+/// write step and touches `liveness`; a stalled sink still fails after
+/// [`WRITE_TIMEOUT`], and a trickling sink is bounded by the total budget. A
+/// new close/shutdown signal observed during the batch ends it promptly instead
+/// of letting an up-to-80 s slow batch outlive the mux.
+async fn write_all_progress<W: AsyncWriteExt + Unpin>(
+    write_half: &mut W,
+    mut rest: &[u8],
+    liveness: Option<&MuxLiveness>,
+    writer_closed_rx: &mut watch::Receiver<bool>,
+) -> io::Result<()> {
+    let total_budget = WRITE_TIMEOUT.saturating_mul(WRITE_TOTAL_BUDGET_IDLES);
+    let total_deadline = tokio::time::Instant::now() + total_budget;
+    while !rest.is_empty() {
+        // A close signal that arrived while a previous immediate write step
+        // was Ready must abort before the next step starts.
+        if writer_closed_rx.has_changed().unwrap_or(false) && *writer_closed_rx.borrow_and_update()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "XUDP writer closed during batch",
+            ));
+        }
+        let total_remaining = total_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if total_remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "XUDP write exceeded the total batch budget",
+            ));
+        }
+        let step_budget = WRITE_TIMEOUT.min(total_remaining);
+        // Non-blocking fast path avoids registering a timer when the stream
+        // accepts bytes immediately.
+        let immediate = std::future::poll_fn(|cx| {
+            match std::pin::Pin::new(&mut *write_half).poll_write(cx, rest) {
+                std::task::Poll::Ready(result) => std::task::Poll::Ready(Some(result)),
+                std::task::Poll::Pending => std::task::Poll::Ready(None),
+            }
+        })
+        .await;
+        let write_result = match immediate {
+            Some(result) => Ok(result),
+            None => {
+                let write_fut = timeout(step_budget, write_half.write(rest));
+                tokio::select! {
+                    biased;
+                    () = wait_writer_closed(writer_closed_rx) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            "XUDP writer closed during batch",
+                        ));
+                    }
+                    result = write_fut => result,
+                }
+            }
+        };
+        match write_result {
+            Ok(Ok(0)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole XUDP batch",
+                ));
+            }
+            Ok(Ok(written)) => {
+                let written = written.min(rest.len());
+                rest = rest.get(written..).unwrap_or(&[]);
+                if let Some(liveness) = liveness {
+                    liveness.touch();
+                }
+            }
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "XUDP write step timed out",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolves once [`watch::Receiver`] carries a new `true` close/shutdown value.
+///
+/// A dropped sender never signals a close and resolves to pending forever so a
+/// select around it can keep waiting on the write without spinning.
+async fn wait_writer_closed(writer_closed_rx: &mut watch::Receiver<bool>) {
+    loop {
+        match writer_closed_rx.changed().await {
+            Ok(()) => {
+                if *writer_closed_rx.borrow_and_update() {
+                    return;
+                }
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    }
+}
+
+async fn run_writer_with_liveness<W: AsyncWriteExt + Unpin>(
+    write_half: &mut W,
+    outbound_rx: &mut mpsc::Receiver<Vec<u8>>,
+    writer_closed_rx: &mut watch::Receiver<bool>,
+    liveness: Option<&MuxLiveness>,
+) -> usize {
     let mut batch: Vec<u8> = Vec::with_capacity(WRITE_COALESCE_CAP);
     let mut carry: Option<Vec<u8>> = None;
     let mut closing = false;
@@ -296,10 +460,10 @@ pub async fn run_writer<W: AsyncWriteExt + Unpin>(
             }
         }
 
-        if !matches!(
-            timeout(WRITE_TIMEOUT, write_half.write_all(&batch)).await,
-            Ok(Ok(()))
-        ) {
+        if write_all_progress(write_half, &batch, liveness, writer_closed_rx)
+            .await
+            .is_err()
+        {
             return batch_frames
                 .saturating_add(usize::from(carry.is_some()))
                 .saturating_add(outbound_rx.len());
@@ -404,12 +568,14 @@ async fn run_mux_reader<R: AsyncRead + Unpin>(
     mut reader_closed_rx: watch::Receiver<bool>,
     closed_tx: watch::Sender<bool>,
     idle_timeout: Duration,
+    liveness: Arc<MuxLiveness>,
 ) {
     let mut buf = Vec::with_capacity(READ_BUF_CAPACITY);
     let mut offset = 0usize;
     let mut reply_targets = ReplyTargetCache::default();
+    let mut progress_rx = liveness.subscribe();
 
-    loop {
+    'read_loop: loop {
         // Keep one bounded read of spare room so each read lands directly in
         // `buf` instead of a scratch chunk that has to be copied in again.
         // Compaction stays rare: only a read that needs room moves the
@@ -424,22 +590,32 @@ async fn run_mux_reader<R: AsyncRead + Unpin>(
         if buf.len() - offset >= MAX_READ_BUF {
             break;
         }
-        let read_res = tokio::select! {
-            biased;
-            _ = reader_closed_rx.changed() => {
-                if *reader_closed_rx.borrow() {
-                    break;
+        let read_res = {
+            let mut limited = (&mut buf).limit(READ_BUF_CAPACITY);
+            let mut read_fut = std::pin::pin!(read_half.read_buf(&mut limited));
+            loop {
+                let deadline = liveness.deadline(idle_timeout);
+                tokio::select! {
+                    biased;
+                    _ = reader_closed_rx.changed() => {
+                        if *reader_closed_rx.borrow() {
+                            break 'read_loop;
+                        }
+                        continue;
+                    }
+                    res = read_fut.as_mut() => break res,
+                    _ = progress_rx.changed() => continue,
+                    _ = tokio::time::sleep_until(deadline) => break 'read_loop,
                 }
-                continue;
             }
-            res = timeout(idle_timeout, async {
-                let mut limited = (&mut buf).limit(READ_BUF_CAPACITY);
-                read_half.read_buf(&mut limited).await
-            }) => res,
         };
         match read_res {
-            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
-            Ok(Ok(_)) => {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                liveness.touch();
+                // Mark our own inbound progress event as seen; the next
+                // iteration recomputes the deadline from the shared clock.
+                let _ = progress_rx.borrow_and_update();
                 if buf.len() - offset > MAX_READ_BUF {
                     break;
                 }
@@ -516,8 +692,15 @@ async fn run_mux_writer<W: AsyncWriteExt + Unpin>(
     writer_closed_tx: watch::Sender<bool>,
     writer_table: Arc<Mutex<SessionTable>>,
     dropped_frames: Arc<AtomicU64>,
+    liveness: Arc<MuxLiveness>,
 ) {
-    let lost = run_writer(&mut write_half, &mut outbound_rx, &mut writer_closed_rx).await;
+    let lost = run_writer_with_liveness(
+        &mut write_half,
+        &mut outbound_rx,
+        &mut writer_closed_rx,
+        Some(&liveness),
+    )
+    .await;
     if lost > 0 {
         dropped_frames.fetch_add(lost as u64, Ordering::Relaxed);
     }
@@ -562,6 +745,7 @@ impl XudpClient {
         let reader_closed_rx = closed_tx.subscribe();
 
         let writer_drops = Arc::new(AtomicU64::new(0));
+        let liveness = Arc::new(MuxLiveness::new());
         let writer_task = tokio::spawn(run_mux_writer(
             write_half,
             outbound_rx,
@@ -569,6 +753,7 @@ impl XudpClient {
             closed_tx.clone(),
             Arc::clone(&table),
             Arc::clone(&writer_drops),
+            Arc::clone(&liveness),
         ));
 
         let reader_table = Arc::clone(&table);
@@ -579,6 +764,7 @@ impl XudpClient {
             reader_closed_rx,
             closed_tx.clone(),
             idle_timeout,
+            liveness,
         ));
 
         Ok(Self {
@@ -979,6 +1165,7 @@ impl Drop for XudpSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::Future;
     use std::pin::Pin;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::task::{Context, Poll};
@@ -1755,6 +1942,65 @@ mod tests {
         }
     }
 
+    /// Sink that accepts at most `chunk_size` bytes every `interval` of
+    /// virtual time, waking itself through a pinned timer.
+    struct TrickleSink {
+        bytes: Vec<u8>,
+        chunk_size: usize,
+        interval: Duration,
+        next_ready: Option<tokio::time::Instant>,
+        sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    }
+
+    impl TrickleSink {
+        fn new(interval: Duration, chunk_size: usize) -> Self {
+            Self {
+                bytes: Vec::new(),
+                chunk_size,
+                interval,
+                next_ready: None,
+                sleep: None,
+            }
+        }
+    }
+
+    impl tokio::io::AsyncWrite for TrickleSink {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if buf.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
+            let this = self.get_mut();
+            if let Some(ready_at) = this.next_ready {
+                if tokio::time::Instant::now() < ready_at {
+                    let sleep = this
+                        .sleep
+                        .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(ready_at)));
+                    if sleep.as_mut().poll(cx).is_pending() {
+                        return Poll::Pending;
+                    }
+                }
+                this.sleep = None;
+                this.next_ready = None;
+            }
+            let count = buf.len().min(this.chunk_size);
+            this.bytes.extend_from_slice(&buf[..count]);
+            this.next_ready = Some(tokio::time::Instant::now() + this.interval);
+            Poll::Ready(Ok(count))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn stalled_writer_counts_the_whole_lost_batch() {
         let (tx, rx) = mpsc::channel(4);
@@ -1771,6 +2017,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
         )));
         let dropped_frames = Arc::new(AtomicU64::new(0));
+        let liveness = Arc::new(MuxLiveness::new());
         let writer = tokio::spawn(run_mux_writer(
             StalledSink,
             rx,
@@ -1778,12 +2025,19 @@ mod tests {
             closed_tx.clone(),
             Arc::clone(&table),
             Arc::clone(&dropped_frames),
+            liveness,
         ));
 
+        let started = tokio::time::Instant::now();
         timeout(Duration::from_secs(WRITE_TIMEOUT.as_secs() + 2), writer)
             .await
             .expect("writer must hit its bounded timeout")
             .expect("writer task");
+        assert_eq!(
+            started.elapsed(),
+            WRITE_TIMEOUT,
+            "a stalled sink must abort after one no-progress step budget"
+        );
         assert_eq!(
             dropped_frames.load(Ordering::Relaxed),
             2,
@@ -1805,6 +2059,7 @@ mod tests {
         let (_closed_tx, mut closed_rx) = watch::channel(false);
         let mut sink = StalledSink;
 
+        let started = tokio::time::Instant::now();
         let lost = timeout(
             Duration::from_secs(WRITE_TIMEOUT.as_secs() + 2),
             run_writer(&mut sink, &mut rx, &mut closed_rx),
@@ -1812,9 +2067,412 @@ mod tests {
         .await
         .expect("writer must hit its bounded timeout");
         assert_eq!(
+            started.elapsed(),
+            WRITE_TIMEOUT,
+            "a stalled sink must abort after one no-progress step budget"
+        );
+        assert_eq!(
             lost, frames,
             "carry and queued frames must be counted with the timed-out batch"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_xudp_writer_still_aborts_at_no_progress_timeout() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let frames = 3u16;
+        for id in 1..=frames {
+            tx.send(encode_test_frame(id, SessionStatus::New, b"stall"))
+                .await
+                .expect("queue frame");
+        }
+        drop(tx);
+        let (_closed_tx, mut closed_rx) = watch::channel(false);
+        let mut sink = StalledSink;
+        let started = tokio::time::Instant::now();
+        let lost = run_writer(&mut sink, &mut rx, &mut closed_rx).await;
+        assert_eq!(lost, usize::from(frames), "all coalesced frames are lost");
+        assert_eq!(
+            started.elapsed(),
+            WRITE_TIMEOUT,
+            "a stalled sink aborts at 10 s, not the 80 s total budget"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_progressing_xudp_batch_finishes_past_10s() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let payloads: Vec<Vec<u8>> = (0..4u8).map(|index| vec![index + 1; 4096]).collect();
+        let mut expected = Vec::new();
+        for (index, payload) in payloads.iter().enumerate() {
+            let frame = encode_test_frame(index as u16 + 1, SessionStatus::New, payload);
+            expected.extend_from_slice(&frame);
+            tx.send(frame).await.expect("queue frame");
+        }
+        drop(tx);
+        let (_closed_tx, mut closed_rx) = watch::channel(false);
+        let liveness = MuxLiveness::new();
+        let mut sink = TrickleSink::new(Duration::from_secs(4), 1024);
+        let started = tokio::time::Instant::now();
+        let lost =
+            run_writer_with_liveness(&mut sink, &mut rx, &mut closed_rx, Some(&liveness)).await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(lost, 0, "a progressing batch must not be dropped");
+        assert_eq!(sink.bytes, expected, "all bytes must be written in order");
+        let frames = decode_all_frames(&sink.bytes);
+        assert_eq!(frames.len(), payloads.len());
+        for (index, (session_id, payload)) in frames.iter().enumerate() {
+            assert_eq!(*session_id, index as u16 + 1);
+            assert_eq!(payload, &payloads[index]);
+        }
+        assert!(
+            elapsed > WRITE_TIMEOUT,
+            "the batch must outlive one write timeout, took {elapsed:?}"
+        );
+        assert!(
+            elapsed < WRITE_TIMEOUT * WRITE_TOTAL_BUDGET_IDLES,
+            "the batch must finish within the total budget, took {elapsed:?}"
+        );
+        assert!(
+            liveness.last_activity_ms.load(Ordering::Acquire) > 0,
+            "write progress must refresh the shared mux liveness"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn trickle_xudp_batch_ends_at_total_budget() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let payload = vec![0x5a_u8; 8_000];
+        let frames = 8u16;
+        for id in 1..=frames {
+            tx.send(encode_test_frame(id, SessionStatus::New, &payload))
+                .await
+                .expect("queue frame");
+        }
+        drop(tx);
+        let (_closed_tx, mut closed_rx) = watch::channel(false);
+        let liveness = MuxLiveness::new();
+        let mut sink = TrickleSink::new(Duration::from_secs(9), 1);
+        let started = tokio::time::Instant::now();
+        let lost =
+            run_writer_with_liveness(&mut sink, &mut rx, &mut closed_rx, Some(&liveness)).await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            lost,
+            usize::from(frames),
+            "all coalesced frames must be reported lost"
+        );
+        assert_eq!(
+            elapsed,
+            WRITE_TIMEOUT * WRITE_TOTAL_BUDGET_IDLES,
+            "a 1-byte-per-9-s trickle must end at the 80 s total budget"
+        );
+        assert!(
+            liveness.last_activity_ms.load(Ordering::Acquire) >= 9_000,
+            "slow progress must still refresh liveness during the batch"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_xudp_batch_stops_promptly_on_close_signal() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let payloads: Vec<Vec<u8>> = (0..4u8).map(|index| vec![index + 1; 4096]).collect();
+        let frames = payloads.len();
+        for (index, payload) in payloads.iter().enumerate() {
+            tx.send(encode_test_frame(
+                index as u16 + 1,
+                SessionStatus::New,
+                payload,
+            ))
+            .await
+            .expect("queue frame");
+        }
+        drop(tx);
+        let (closed_tx, mut closed_rx) = watch::channel(false);
+        let liveness = MuxLiveness::new();
+        let mut sink = TrickleSink::new(Duration::from_secs(9), 1);
+        let closer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            closed_tx.send(true).expect("signal close");
+        });
+        let started = tokio::time::Instant::now();
+        let lost = timeout(
+            Duration::from_secs(30),
+            run_writer_with_liveness(&mut sink, &mut rx, &mut closed_rx, Some(&liveness)),
+        )
+        .await
+        .expect("a close signal must end the slow batch well before the 80 s total budget");
+        let elapsed = started.elapsed();
+        closer.await.expect("closer");
+
+        assert_eq!(
+            lost, frames,
+            "every frame remaining in the aborted batch must be reported lost"
+        );
+        assert!(
+            elapsed >= Duration::from_secs(15) && elapsed < Duration::from_secs(20),
+            "close must abort the batch promptly, took {elapsed:?}"
+        );
+        assert!(
+            elapsed < WRITE_TIMEOUT * WRITE_TOTAL_BUDGET_IDLES,
+            "the batch must not run to the 80 s total budget after close"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn inbound_only_mux_reader_is_refreshed_by_reads() {
+        let idle = Duration::from_secs(3);
+        let closed = Arc::new(AtomicBool::new(false));
+        let table = Arc::new(Mutex::new(SessionTable::new(4, Arc::clone(&closed))));
+        let (reply_tx, mut reply_rx) = mpsc::channel(16);
+        let (session_id, _dropped, live) = table
+            .lock()
+            .expect("table")
+            .allocate(reply_tx)
+            .expect("allocate session");
+
+        let liveness = Arc::new(MuxLiveness::new());
+        let (mut server_io, client_io) = tokio::io::duplex(4096);
+        let (closed_tx, _) = watch::channel(false);
+        let reader_closed_rx = closed_tx.subscribe();
+        let reader_task = tokio::spawn(run_mux_reader(
+            client_io,
+            Arc::clone(&table),
+            reader_closed_rx,
+            closed_tx.clone(),
+            idle,
+            Arc::clone(&liveness),
+        ));
+
+        // Download-only: valid inbound frames every 0.5 s with zero outbound
+        // bytes must keep the shared mux clock alive past one idle timeout.
+        for index in 0..8u8 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            server_io
+                .write_all(&encode_test_frame(
+                    session_id,
+                    SessionStatus::Keep,
+                    &[index],
+                ))
+                .await
+                .expect("write inbound frame");
+            let reply = timeout(Duration::from_secs(1), reply_rx.recv())
+                .await
+                .expect("inbound reply must not time out while the mux is alive")
+                .expect("session reply");
+            assert_eq!(reply.payload, vec![index]);
+        }
+        // Writes happened at 0.5 s .. 4.0 s, already past the 3 s idle timeout.
+        assert!(
+            live.load(Ordering::Acquire),
+            "inbound reads must keep the mux alive past one idle timeout"
+        );
+        assert!(
+            !closed.load(Ordering::Acquire),
+            "the mux must still be open after 4.5 s of inbound-only progress"
+        );
+        assert!(
+            liveness.last_activity_ms.load(Ordering::Acquire) > 0,
+            "inbound reads must refresh the shared liveness clock"
+        );
+
+        // Once inbound traffic stops, the reader still expires after one idle timeout.
+        tokio::time::sleep(Duration::from_millis(3_100)).await;
+        assert!(
+            !live.load(Ordering::Acquire),
+            "a quiet download-only mux must close at the idle timeout"
+        );
+        assert!(closed.load(Ordering::Acquire));
+        reader_task.await.expect("reader task joins");
+        drop(server_io);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn upload_only_mux_reader_is_refreshed_by_outbound_write_progress() {
+        let idle = Duration::from_secs(3);
+        let closed = Arc::new(AtomicBool::new(false));
+        let table = Arc::new(Mutex::new(SessionTable::new(4, Arc::clone(&closed))));
+        let (reply_tx, _reply_rx) = mpsc::channel(4);
+        let (session_id, _dropped, live) = table
+            .lock()
+            .expect("table")
+            .allocate(reply_tx)
+            .expect("allocate session");
+
+        let liveness = Arc::new(MuxLiveness::new());
+        let (reader_io, _reader_peer) = tokio::io::duplex(64);
+        let (writer_io, _writer_peer) = tokio::io::duplex(4096);
+        let (closed_tx, _) = watch::channel(false);
+        let reader_closed_rx = closed_tx.subscribe();
+        let writer_closed_rx = closed_tx.subscribe();
+        let (outbound_tx, outbound_rx) = mpsc::channel(16);
+        let dropped_frames = Arc::new(AtomicU64::new(0));
+
+        let reader_task = tokio::spawn(run_mux_reader(
+            reader_io,
+            Arc::clone(&table),
+            reader_closed_rx,
+            closed_tx.clone(),
+            idle,
+            Arc::clone(&liveness),
+        ));
+        let writer_task = tokio::spawn(run_mux_writer(
+            writer_io,
+            outbound_rx,
+            writer_closed_rx,
+            closed_tx.clone(),
+            Arc::clone(&table),
+            Arc::clone(&dropped_frames),
+            Arc::clone(&liveness),
+        ));
+
+        // Zero inbound bytes arrive; only outbound write progress keeps the
+        // mux alive for longer than one idle timeout.
+        for index in 0..8u8 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            outbound_tx
+                .send(encode_test_frame(session_id, SessionStatus::Keep, &[index]))
+                .await
+                .expect("queue frame");
+            tokio::task::yield_now().await;
+        }
+        // t = 4.0 s: past the 3 s idle timeout with progress at least every
+        // 0.5 s.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            live.load(Ordering::Acquire),
+            "outbound write progress must keep the mux alive past one idle timeout"
+        );
+        assert!(
+            !closed.load(Ordering::Acquire),
+            "the mux must still be open after 4.5 s of upload-only progress"
+        );
+
+        // Once writes stop, the mux still expires after one idle timeout.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(
+            !live.load(Ordering::Acquire),
+            "a quiet mux must close after the idle timeout"
+        );
+        assert!(closed.load(Ordering::Acquire));
+        drop(outbound_tx);
+        reader_task.await.expect("reader task joins");
+        writer_task.await.expect("writer task joins");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn truly_idle_mux_still_closes_at_idle_timeout() {
+        let idle = Duration::from_secs(3);
+        let closed = Arc::new(AtomicBool::new(false));
+        let table = Arc::new(Mutex::new(SessionTable::new(4, Arc::clone(&closed))));
+        let (reply_tx, _reply_rx) = mpsc::channel(4);
+        let (_session_id, _dropped, live) = table
+            .lock()
+            .expect("table")
+            .allocate(reply_tx)
+            .expect("allocate session");
+        let (reader_io, _reader_peer) = tokio::io::duplex(64);
+        let (closed_tx, _) = watch::channel(false);
+        let reader_closed_rx = closed_tx.subscribe();
+        let started = tokio::time::Instant::now();
+        let reader_task = tokio::spawn(run_mux_reader(
+            reader_io,
+            Arc::clone(&table),
+            reader_closed_rx,
+            closed_tx,
+            idle,
+            Arc::new(MuxLiveness::new()),
+        ));
+
+        tokio::time::sleep(Duration::from_millis(2_900)).await;
+        assert!(
+            live.load(Ordering::Acquire),
+            "mux must stay open just before the idle timeout"
+        );
+        assert!(!closed.load(Ordering::Acquire));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !live.load(Ordering::Acquire),
+            "a truly idle mux must close at the idle timeout"
+        );
+        assert!(closed.load(Ordering::Acquire));
+        reader_task.await.expect("reader task joins");
+        assert!(
+            started.elapsed() >= idle,
+            "closing must not happen before the idle timeout"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_but_unwritten_frames_do_not_refresh_mux_liveness() {
+        let idle = Duration::from_secs(3);
+        let closed = Arc::new(AtomicBool::new(false));
+        let table = Arc::new(Mutex::new(SessionTable::new(4, Arc::clone(&closed))));
+        let (reply_tx, _reply_rx) = mpsc::channel(4);
+        let (session_id, _dropped, live) = table
+            .lock()
+            .expect("table")
+            .allocate(reply_tx)
+            .expect("allocate session");
+
+        let liveness = Arc::new(MuxLiveness::new());
+        let (reader_io, _reader_peer) = tokio::io::duplex(64);
+        let (closed_tx, _) = watch::channel(false);
+        let reader_closed_rx = closed_tx.subscribe();
+        let reader_task = tokio::spawn(run_mux_reader(
+            reader_io,
+            Arc::clone(&table),
+            reader_closed_rx,
+            closed_tx.clone(),
+            idle,
+            Arc::clone(&liveness),
+        ));
+
+        // Fill the outbound queue before the writer starts, then give it a sink
+        // that never accepts a byte.
+        let (outbound_tx, outbound_rx) = mpsc::channel(4);
+        for index in 0..4u8 {
+            outbound_tx
+                .send(encode_test_frame(session_id, SessionStatus::Keep, &[index]))
+                .await
+                .expect("queue frame");
+        }
+        let writer_closed_rx = closed_tx.subscribe();
+        let writer_task = tokio::spawn(run_mux_writer(
+            StalledSink,
+            outbound_rx,
+            writer_closed_rx,
+            closed_tx.clone(),
+            Arc::clone(&table),
+            Arc::new(AtomicU64::new(0)),
+            Arc::clone(&liveness),
+        ));
+        tokio::task::yield_now().await;
+
+        tokio::time::sleep(Duration::from_millis(2_900)).await;
+        assert!(
+            live.load(Ordering::Acquire),
+            "mux is still within its idle window"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !live.load(Ordering::Acquire),
+            "queued but unwritten frames must not refresh mux liveness"
+        );
+        assert!(closed.load(Ordering::Acquire));
+        assert_eq!(
+            liveness.last_activity_ms.load(Ordering::Acquire),
+            0,
+            "no positive write step happened, so liveness was never touched"
+        );
+        drop(outbound_tx);
+        reader_task.await.expect("reader task joins");
+        timeout(Duration::from_secs(1), writer_task)
+            .await
+            .expect("closing the reader must abort the stalled writer before its 10 s timeout")
+            .expect("writer task");
     }
 
     #[tokio::test]
@@ -1825,6 +2483,7 @@ mod tests {
         let (closed_tx, writer_closed_rx) = watch::channel(false);
         let (mut server_io, client_io) = tokio::io::duplex(4096);
         let dropped_frames = Arc::new(AtomicU64::new(0));
+        let liveness = Arc::new(MuxLiveness::new());
         let writer_task = tokio::spawn(run_mux_writer(
             client_io,
             outbound_rx,
@@ -1832,6 +2491,7 @@ mod tests {
             closed_tx.clone(),
             Arc::clone(&table),
             Arc::clone(&dropped_frames),
+            liveness,
         ));
         let reader_task = tokio::spawn(std::future::pending::<()>());
         let client = XudpClient {
@@ -1952,6 +2612,7 @@ mod tests {
             closed_rx,
             closed_tx,
             Duration::from_secs(5),
+            Arc::new(MuxLiveness::new()),
         ));
 
         // Force `buf` capacity past `MAX_READ_BUF` (64 KiB) via partial frames,

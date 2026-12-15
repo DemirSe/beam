@@ -23,6 +23,15 @@ pub const MAX_BYPASS_CIDRS: usize = 256;
 /// Mobile idle timeout for TCP relay writes and idle XUDP mux connections.
 /// Relay reads remain uncapped (`tcp_relay_idle_timeout: None`) for push sockets.
 pub const MOBILE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Mobile upstream `TCP_USER_TIMEOUT`: bound a dead upstream socket at 60 s,
+/// matching the mobile relay write idle so active uploads get the same budget
+/// instead of the desktop 30 s default.
+pub const MOBILE_UPSTREAM_TCP_USER_TIMEOUT: Duration = Duration::from_secs(60);
+/// Mobile upstream `TCP_NOTSENT_LOWAT`: keep the kernel's unsent queue shallow
+/// (64 KiB) so a lossy uplink cannot build a megabyte-scale backlog of stale
+/// upload bytes. Only unsent bytes are bounded; in-flight/retransmit data and
+/// `SO_SNDBUF` autotuning stay untouched.
+pub const MOBILE_TCP_NOTSENT_LOWAT: u32 = 64 * 1024;
 /// Mobile DNS LRU cache cap (half of desktop's 1024; ~200 KiB worst-case RSS).
 pub const MOBILE_DNS_CACHE_SIZE: usize = 512;
 /// Lowest accepted mobile TCP connection cap.
@@ -223,6 +232,13 @@ impl AndroidEngineConfig {
         // Bound stalled TCP relay writes and idle XUDP muxes to 60 s instead of
         // the desktop 300 s default while keeping relay reads uncapped for push.
         client.idle_timeout = MOBILE_IDLE_TIMEOUT;
+        // Mobile upstream socket policy: 60 s user timeout, a shallow 64 KiB
+        // unsent queue for lossy cellular uplinks, and no pacing ceiling
+        // (gated off until A/B shows it does not throttle clean links).
+        // Desktop keeps the 30 s timeout, no lowat, and no pacing cap.
+        client.upstream_tcp_user_timeout = MOBILE_UPSTREAM_TCP_USER_TIMEOUT;
+        client.upstream_tcp_notsent_lowat = Some(MOBILE_TCP_NOTSENT_LOWAT);
+        client.upstream_tcp_max_pacing_rate_bps = None;
 
         let dns = self.dns_config(socket_protector)?;
         let mut bypass_nets = Vec::with_capacity(self.bypass_cidrs.len());
@@ -457,6 +473,12 @@ mod tests {
         assert!(engine.client.keepalive_interval.is_none());
         assert!(engine.client.keepalive_count.is_none());
         assert_eq!(engine.client.idle_timeout, MOBILE_IDLE_TIMEOUT);
+        assert_eq!(
+            engine.client.upstream_tcp_user_timeout,
+            Duration::from_secs(60)
+        );
+        assert_eq!(engine.client.upstream_tcp_notsent_lowat, Some(64 * 1024));
+        assert_eq!(engine.client.upstream_tcp_max_pacing_rate_bps, None);
         assert_eq!(
             engine.client.server_addr,
             "203.0.113.10:443".parse().unwrap()

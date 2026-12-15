@@ -214,10 +214,35 @@ class VpnServiceDecisionsTest {
     @Test
     fun `a validation flap forces a reset on the same handle and fingerprint`() {
         val base = fp()
+        val grace = VpnServiceDecisions.VALIDATION_FLAP_RESET_AFTER_MS
         // validated -> unvalidated -> validated on one handle: identical
-        // handle/fingerprint, but the path was interrupted mid-window.
+        // handle/fingerprint, but the path was interrupted mid-window. A loss
+        // at or beyond the grace (or of unknown duration) resets as before.
         assertTrue(
-            VpnServiceDecisions.networkResetNeeded(7L, base, 7L, base, pathInterrupted = true),
+            VpnServiceDecisions.networkResetNeeded(
+                7L,
+                base,
+                7L,
+                base,
+                pathInterrupted = VpnServiceDecisions.validationFlapNeedsReset(
+                    pathInterrupted = true,
+                    validationLossMs = grace,
+                    graceMs = grace,
+                ),
+            ),
+        )
+        assertTrue(
+            VpnServiceDecisions.networkResetNeeded(
+                7L,
+                base,
+                7L,
+                base,
+                pathInterrupted = VpnServiceDecisions.validationFlapNeedsReset(
+                    pathInterrupted = true,
+                    validationLossMs = null,
+                    graceMs = grace,
+                ),
+            ),
         )
         // Even a transiently null fingerprint lookup cannot suppress it.
         assertTrue(
@@ -225,6 +250,319 @@ class VpnServiceDecisionsTest {
         )
         // Without the flap the identical baseline keeps flows.
         assertFalse(VpnServiceDecisions.networkResetNeeded(7L, base, 7L, base))
+    }
+
+    @Test
+    fun `a brief validation flap keeps flows on the same handle`() {
+        val base = fp()
+        val grace = VpnServiceDecisions.VALIDATION_FLAP_RESET_AFTER_MS
+        // A same-handle validation loss shorter than the grace is a transient
+        // flap: the gate filters it out so no flow reset is requested.
+        for (lossMs in listOf(0L, 1L, 4_999L)) {
+            val interrupted = VpnServiceDecisions.validationFlapNeedsReset(
+                pathInterrupted = true,
+                validationLossMs = lossMs,
+                graceMs = grace,
+            )
+            assertFalse("lossMs=$lossMs must be treated as brief", interrupted)
+            assertFalse(
+                VpnServiceDecisions.networkResetNeeded(
+                    7L,
+                    base,
+                    7L,
+                    base,
+                    pathInterrupted = interrupted,
+                ),
+            )
+        }
+        // Same handle with a transiently null fingerprint lookup keeps flows.
+        assertFalse(
+            VpnServiceDecisions.networkResetNeeded(7L, base, 7L, null, pathInterrupted = false),
+        )
+        // A baseline recorded with an unknown fingerprint also keeps flows
+        // when the flap was brief (only the first valid fingerprint is skipped).
+        assertFalse(
+            VpnServiceDecisions.networkResetNeeded(
+                7L,
+                null,
+                7L,
+                base,
+                lastFingerprintUnknown = true,
+                pathInterrupted = false,
+            ),
+        )
+        // Boundary: exactly at the grace the interruption is prolonged.
+        val atBoundary = VpnServiceDecisions.validationFlapNeedsReset(
+            pathInterrupted = true,
+            validationLossMs = 5_000L,
+            graceMs = grace,
+        )
+        assertTrue(atBoundary)
+        assertTrue(
+            VpnServiceDecisions.networkResetNeeded(
+                7L,
+                base,
+                7L,
+                base,
+                pathInterrupted = atBoundary,
+            ),
+        )
+    }
+
+    @Test
+    fun `validationFlapNeedsReset gates brief flaps and resets prolonged or unknown losses`() {
+        val grace = VpnServiceDecisions.VALIDATION_FLAP_RESET_AFTER_MS
+        assertEquals(5_000L, grace)
+        // An uninterrupted path never resets here, whatever the duration.
+        assertFalse(VpnServiceDecisions.validationFlapNeedsReset(false, null, grace))
+        assertFalse(VpnServiceDecisions.validationFlapNeedsReset(false, 0L, grace))
+        assertFalse(VpnServiceDecisions.validationFlapNeedsReset(false, 5_000L, grace))
+        assertFalse(VpnServiceDecisions.validationFlapNeedsReset(false, Long.MAX_VALUE, grace))
+        // An unknown duration on an interrupted path is conservative: reset.
+        assertTrue(VpnServiceDecisions.validationFlapNeedsReset(true, null, grace))
+        // Brief losses stay under the grace; the boundary and above reset.
+        assertFalse(VpnServiceDecisions.validationFlapNeedsReset(true, 0L, grace))
+        assertFalse(VpnServiceDecisions.validationFlapNeedsReset(true, 4_999L, grace))
+        assertTrue(VpnServiceDecisions.validationFlapNeedsReset(true, 5_000L, grace))
+        assertTrue(VpnServiceDecisions.validationFlapNeedsReset(true, Long.MAX_VALUE, grace))
+        // Negative durations are clamped to 0 at the clock and stay brief.
+        assertFalse(VpnServiceDecisions.validationFlapNeedsReset(true, -1L, grace))
+        assertFalse(VpnServiceDecisions.validationFlapNeedsReset(true, Long.MIN_VALUE, grace))
+        // A zero grace resets on any measured or unknown interruption.
+        assertTrue(VpnServiceDecisions.validationFlapNeedsReset(true, 0L, 0L))
+        assertTrue(VpnServiceDecisions.validationFlapNeedsReset(true, -1L, 0L))
+        assertTrue(VpnServiceDecisions.validationFlapNeedsReset(true, null, 0L))
+    }
+
+    @Test
+    fun `validation loss state times the loss across repeated unvalidated callbacks`() {
+        var state = VpnServiceDecisions.ValidationLossState(lastValidated = true)
+        val lost = state.observe(validated = false, nowMs = 1_000L)
+        assertTrue(lost != null)
+        assertFalse(lost!!.emitSwitch)
+        state = lost.next
+        assertTrue(state.lost)
+        assertEquals(1_000L, state.lostAtMs)
+
+        // Repeated unvalidated callbacks must not overwrite the start stamp.
+        val stillUnvalidated = state.observe(validated = false, nowMs = 2_500L)!!
+        assertFalse(stillUnvalidated.emitSwitch)
+        state = stillUnvalidated.next
+        assertTrue(state.lost)
+        assertEquals(1_000L, state.lostAtMs)
+
+        val regained = state.observe(validated = true, nowMs = 6_000L)!!
+        assertTrue(regained.emitSwitch)
+        assertTrue(regained.pathInterrupted)
+        assertEquals(5_000L, regained.validationLossMs)
+        assertFalse(regained.next.lost)
+        assertNull(regained.next.lostAtMs)
+        assertTrue(regained.next.lastValidated)
+        // Already validated: no switch callback.
+        assertNull(regained.next.observe(validated = true, nowMs = 7_000L))
+        // Starting unvalidated and gaining validation is a plain switch.
+        val first = VpnServiceDecisions.ValidationLossState()
+            .observe(validated = true, nowMs = 10_000L)!!
+        assertTrue(first.emitSwitch)
+        assertFalse(first.pathInterrupted)
+        assertNull(first.validationLossMs)
+    }
+
+    @Test
+    fun `validation loss state reports unknown duration when the start stamp was cleared`() {
+        // `onLost` clears the stamp while keeping the latched loss flag; a
+        // same-handle revalidation then reports an unknown duration.
+        val latched = VpnServiceDecisions.ValidationLossState(lost = true, lostAtMs = null)
+        val regained = latched.observe(validated = true, nowMs = 10_000L)!!
+        assertTrue(regained.emitSwitch)
+        assertTrue(regained.pathInterrupted)
+        assertNull(regained.validationLossMs)
+        assertFalse(regained.next.lost)
+        assertNull(regained.next.lostAtMs)
+    }
+
+    @Test
+    fun `pending switch coalescing keeps an unknown validation loss sticky`() {
+        val fpA = VpnServiceDecisions.NetworkFingerprint(
+            interfaceName = "wlan0",
+            linkAddresses = emptyList(),
+            dnsServers = emptyList(),
+            routeSpecs = emptyList(),
+            mtu = 1500,
+        )
+        val fpB = fpA.copy(interfaceName = "rmnet0")
+
+        // Unknown duration followed by a measured brief loss in the same
+        // debounce window must stay unknown (conservative reset), not downgrade.
+        var pending = VpnServiceDecisions.PendingNetworkSwitch()
+        pending = pending.merge(
+            pathInterrupted = true,
+            validationLossMs = null,
+            fingerprint = null,
+        )
+        assertTrue(pending.pathInterrupted)
+        assertTrue(pending.validationLossUnknown)
+        assertNull(pending.reportedValidationLossMs())
+        pending = pending.merge(
+            pathInterrupted = true,
+            validationLossMs = 50L,
+            fingerprint = fpA,
+        )
+        assertTrue(pending.pathInterrupted)
+        assertTrue(pending.validationLossUnknown)
+        assertNull(pending.reportedValidationLossMs())
+        assertEquals(fpA, pending.fingerprint)
+
+        // Reverse order: measured then unknown also collapses to unknown.
+        var reverse = VpnServiceDecisions.PendingNetworkSwitch().merge(
+            pathInterrupted = true,
+            validationLossMs = 50L,
+            fingerprint = null,
+        )
+        assertEquals(50L, reverse.reportedValidationLossMs())
+        reverse = reverse.merge(
+            pathInterrupted = true,
+            validationLossMs = null,
+            fingerprint = null,
+        )
+        assertTrue(reverse.pathInterrupted)
+        assertTrue(reverse.validationLossUnknown)
+        assertNull(reverse.reportedValidationLossMs())
+
+        // Longest measured duration wins, interruption sticks, newest fingerprint wins.
+        var measured = VpnServiceDecisions.PendingNetworkSwitch().merge(
+            pathInterrupted = true,
+            validationLossMs = 120L,
+            fingerprint = fpA,
+        )
+        measured = measured.merge(
+            pathInterrupted = true,
+            validationLossMs = 50L,
+            fingerprint = fpB,
+        )
+        assertTrue(measured.pathInterrupted)
+        assertFalse(measured.validationLossUnknown)
+        assertEquals(120L, measured.reportedValidationLossMs())
+        assertEquals(fpB, measured.fingerprint)
+
+        // A plain callback never invents an interruption, and clearing on a
+        // new handle drops all coalesced metadata.
+        val plain = VpnServiceDecisions.PendingNetworkSwitch().merge(
+            pathInterrupted = false,
+            validationLossMs = null,
+            fingerprint = fpA,
+        )
+        assertFalse(plain.pathInterrupted)
+        assertNull(plain.reportedValidationLossMs())
+        val cleared = VpnServiceDecisions.PendingNetworkSwitch().merge(
+            pathInterrupted = false,
+            validationLossMs = null,
+            fingerprint = null,
+        )
+        assertFalse(cleared.pathInterrupted)
+        assertFalse(cleared.validationLossUnknown)
+        assertNull(cleared.validationLossMs)
+        assertNull(cleared.fingerprint)
+    }
+
+    @Test
+    fun `real network changes still reset during or beside a transient flap`() {
+        val v4A = InetAddress.getByName("192.0.2.10")
+        val v6A = InetAddress.getByName("2001:db8:1:1::a")
+        val v6B = InetAddress.getByName("2001:db8:1:1::b")
+        val v6Renumbered = InetAddress.getByName("2001:db8:2:2::a")
+        val dns1 = InetAddress.getByName("1.1.1.1")
+        val dns2 = InetAddress.getByName("8.8.8.8")
+        fun fp(
+            addrs: List<InetAddress> = listOf(v4A, v6A, v6B),
+            dns: List<InetAddress> = listOf(dns1),
+            routes: List<String> = listOf("0.0.0.0/0 -> 192.0.2.1"),
+            iface: String? = "wlan0",
+            mtu: Int = 1500,
+        ) = VpnServiceDecisions.NetworkFingerprint(iface, addrs, dns, routes, mtu)
+        val base = fp()
+        // Different network handle resets even when the flap gate cleared the flag.
+        assertTrue(
+            VpnServiceDecisions.networkResetNeeded(7L, base, 8L, base, pathInterrupted = false),
+        )
+        // Lost IPv4 resets.
+        assertTrue(
+            VpnServiceDecisions.networkResetNeeded(
+                7L,
+                base,
+                7L,
+                fp(addrs = listOf(v6A, v6B)),
+                pathInterrupted = false,
+            ),
+        )
+        // Lost last IPv6 address of a /64 (renumbering) resets.
+        assertTrue(
+            VpnServiceDecisions.networkResetNeeded(
+                7L,
+                base,
+                7L,
+                fp(addrs = listOf(v4A, v6Renumbered)),
+                pathInterrupted = false,
+            ),
+        )
+        // DNS, route, interface, and MTU changes all reset.
+        assertTrue(
+            VpnServiceDecisions.networkResetNeeded(
+                7L,
+                base,
+                7L,
+                fp(dns = listOf(dns2)),
+                pathInterrupted = false,
+            ),
+        )
+        assertTrue(
+            VpnServiceDecisions.networkResetNeeded(
+                7L,
+                base,
+                7L,
+                fp(routes = listOf("0.0.0.0/0 -> 192.0.2.254")),
+                pathInterrupted = false,
+            ),
+        )
+        assertTrue(
+            VpnServiceDecisions.networkResetNeeded(
+                7L,
+                base,
+                7L,
+                fp(iface = "rmnet0"),
+                pathInterrupted = false,
+            ),
+        )
+        assertTrue(
+            VpnServiceDecisions.networkResetNeeded(
+                7L,
+                base,
+                7L,
+                fp(mtu = 1400),
+                pathInterrupted = false,
+            ),
+        )
+        // Degradation and pending-reset checks stay immediate.
+        assertTrue(
+            VpnServiceDecisions.networkResetNeeded(
+                7L,
+                base,
+                7L,
+                base,
+                isDegraded = true,
+                pathInterrupted = false,
+            ),
+        )
+        assertTrue(
+            VpnServiceDecisions.networkResetNeeded(
+                7L,
+                base,
+                7L,
+                base,
+                pathInterrupted = false,
+                pendingReset = true,
+            ),
+        )
     }
 
     @Test

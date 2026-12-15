@@ -223,6 +223,9 @@ struct TcpConn {
     pending_to_relay_bytes: usize,
     ooo: BTreeMap<u32, Vec<u8>>,
     ooo_bytes: usize,
+    /// Bytes handed to the relay channel whose receive-window credit has not
+    /// yet been accepted by the upstream writer. Reading a chunk from the
+    /// channel does not release this charge.
     in_flight_relay: Arc<AtomicUsize>,
     max_rcv_buf: usize,
     last_advertised_wnd: u32,
@@ -1816,19 +1819,30 @@ impl NetStack for ProxyTcpStack {
                     //    `last_advertised_wnd` (RFC 1122 / Linux tcp_select_window).
                     // Thresholds are derived from `effective_max_wnd` so peers without
                     // RFC 7323 Window Scale (`our_wscale == 0`, max 65_535) still reopen.
+                    // Comparisons use the quantized wire window (`advertised_wnd`) so a
+                    // value just below one scaled MSS does not emit a sub-MSS update
+                    // and then repeat it on every later flow poll.
                     let effective_max_wnd =
                         (conn.max_rcv_buf as u32).min(u32::from(u16::MAX) << conn.our_wscale);
+                    let window_quantum = 1u32 << conn.our_wscale;
                     let current_wnd = conn.rcv_wnd_bytes();
-                    let reopen_threshold = (effective_max_wnd / 4).clamp(1, 256 * 1024);
-                    let growth_step = (effective_max_wnd / 4).clamp(1, 1024 * 1024);
+                    let advertised_wnd =
+                        u32::from(conn.advertised_window_for(current_wnd)) << conn.our_wscale;
+                    let reopen_threshold =
+                        (conn.mss as u32).max(window_quantum).min(effective_max_wnd);
+                    let growth_step = (effective_max_wnd / 8)
+                        .max((conn.mss as u32).saturating_mul(2))
+                        .min(effective_max_wnd)
+                        .max(1);
                     if !conn.need_ack
                         && matches!(
                             conn.state,
                             TcpState::Established | TcpState::FinWait1 | TcpState::FinWait2
                         )
                         && ((conn.last_advertised_wnd < reopen_threshold
-                            && current_wnd >= reopen_threshold)
-                            || current_wnd.saturating_sub(conn.last_advertised_wnd) >= growth_step)
+                            && advertised_wnd >= reopen_threshold)
+                            || advertised_wnd.saturating_sub(conn.last_advertised_wnd)
+                                >= growth_step)
                     {
                         conn.need_ack = true;
                     }
