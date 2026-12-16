@@ -233,10 +233,15 @@ impl TlsState {
             self.outgoing_offset = 0;
         }
         while self.conn.wants_write() {
-            // Pending ciphertext is the vec minus its consumed prefix; the
-            // 64 KiB cap bounds the pending bytes, not the retained prefix.
-            let pending = self.outgoing.len().saturating_sub(self.outgoing_offset);
-            let room = MAX_OUTGOING.saturating_sub(pending);
+            // Keep the physical outgoing buffer strictly bounded by
+            // `MAX_OUTGOING`; compact the consumed prefix lazily only when the
+            // remaining physical tail has no room left.
+            let mut room = MAX_OUTGOING.saturating_sub(self.outgoing.len());
+            if room == 0 && self.outgoing_offset > 0 {
+                self.outgoing.drain(..self.outgoing_offset);
+                self.outgoing_offset = 0;
+                room = MAX_OUTGOING.saturating_sub(self.outgoing.len());
+            }
             if room == 0 {
                 break;
             }
