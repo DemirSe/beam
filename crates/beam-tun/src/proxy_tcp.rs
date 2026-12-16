@@ -37,6 +37,12 @@ const MAX_OOO_SEGMENTS: usize = 256;
 const STREAM_CHANNEL_CAP: usize = 16;
 /// Upper bound on relay -> stack reply bytes queued per flow on mobile profiles
 /// (`socket_buffer_bytes <= 128 KiB`). This is charged on top of the two socket buffers.
+/// Android queues 256 KiB (4 x 64 KiB chunks) so upstream reads wake Tokio
+/// 4x less often than the old 16 KiB chunk / 64 KiB queue; other targets keep
+/// the 64 KiB queue (`S2C_STREAM_CHANNEL_CAP` derives the depth either way).
+#[cfg(target_os = "android")]
+pub(crate) const S2C_QUEUE_BYTES_PER_FLOW: usize = 256 * 1024;
+#[cfg(not(target_os = "android"))]
 pub(crate) const S2C_QUEUE_BYTES_PER_FLOW: usize = 64 * 1024;
 /// Upper bound on relay -> stack reply bytes queued per flow on desktop profiles
 /// (`socket_buffer_bytes > 128 KiB`), giving 4 pipelined 64 KiB chunks so the
@@ -44,7 +50,7 @@ pub(crate) const S2C_QUEUE_BYTES_PER_FLOW: usize = 64 * 1024;
 pub(crate) const S2C_DESKTOP_QUEUE_BYTES_PER_FLOW: usize = 256 * 1024;
 /// Relay read chunk size. Keep in sync with `engine::S2C_READ_BUF_BYTES`.
 #[cfg(target_os = "android")]
-pub(crate) const S2C_READ_CHUNK_BYTES: usize = 16 * 1024;
+pub(crate) const S2C_READ_CHUNK_BYTES: usize = 64 * 1024;
 #[cfg(not(target_os = "android"))]
 pub(crate) const S2C_READ_CHUNK_BYTES: usize = 64 * 1024;
 /// Depth of the per-flow relay -> stack reply queue on mobile profiles.
@@ -73,11 +79,11 @@ const TX_BUF_POOL_MAX: usize = 128;
 #[cfg(not(target_os = "android"))]
 const TX_BUF_POOL_MAX: usize = 1024;
 /// Do not retain oversized buffers in `tx_buf_pool`. Must cover a full
-/// 4096 B-MTU packet plus `Vec` growth overshoot: `reserve` on a smaller
-/// pooled buffer can double its capacity past 4096, and retaining only
-/// `<= 4096` would drop exactly those buffers and allocate per packet.
-/// The entry cap above bounds retained memory (Android: <= 1 MiB).
-const TX_BUF_MAX_RETAIN_CAP: usize = 8192;
+/// 8192 B-MTU packet plus `Vec` growth overshoot: `reserve` on a smaller
+/// pooled buffer can double its capacity past 8192, and retaining only
+/// `<= 8192` would drop exactly those buffers and allocate per packet.
+/// The entry cap above bounds retained memory (Android: <= 2 MiB).
+const TX_BUF_MAX_RETAIN_CAP: usize = 16384;
 const INITIAL_RTO_MS: i64 = 200;
 /// RFC 6298 retransmission timeout floor for the local TUN path. 200 ms
 /// matches the Linux local-peer `TCP_RTO_MIN`, so a 40 ms delayed ACK can
@@ -147,9 +153,13 @@ fn note_conn_limit(
 /// Well-known mobile push / messaging ports exempt from Tier-3 idle eviction so
 /// Google Play Services FCM (`5228..=5230`), WhatsApp/XMPP (`5222`/`5223`), and
 /// MQTT TLS (`8883`) never receive spurious RSTs or enter reconnect backoff.
-const fn is_protected_push_port(dst_port: u16) -> bool {
+pub(crate) const fn is_protected_push_port(dst_port: u16) -> bool {
     matches!(dst_port, 5222 | 5223 | 5228 | 5229 | 5230 | 8883)
 }
+/// Idle floor for protected push ports: 4 hours instead of the profile's
+/// 30-minute mobile idle timeout, so a silent WhatsApp/FCM/MQTT socket is
+/// never reaped locally while server keepalives and CGNAT mappings live.
+const PUSH_IDLE_FLOOR_MS: i64 = 14_400_000;
 
 /// Initial per-direction buffer cap for a new flow: honors the configured
 /// `socket_buffer_bytes` (including the mobile high-RAM >128-flow halving)
@@ -1631,12 +1641,25 @@ impl TcpConn {
         }
     }
 
+    /// Idle timeout for this flow: protected push ports keep a 4-hour floor
+    /// so Doze-silent push sockets are not reaped at the profile timeout.
+    fn effective_idle_timeout_ms(&self, idle_timeout_ms: i64) -> i64 {
+        if is_protected_push_port(self.flow.3) {
+            idle_timeout_ms.max(PUSH_IDLE_FLOOR_MS)
+        } else {
+            idle_timeout_ms
+        }
+    }
+
     fn next_deadline_ms(&self, idle_timeout_ms: i64) -> Option<i64> {
         if self.state == TcpState::Closed {
             return None;
         }
         let idle_deadline = matches!(self.state, TcpState::Established | TcpState::CloseWait)
-            .then_some(self.last_activity_ms.saturating_add(idle_timeout_ms));
+            .then_some(
+                self.last_activity_ms
+                    .saturating_add(self.effective_idle_timeout_ms(idle_timeout_ms)),
+            );
         [
             self.rto_deadline_ms,
             self.persist_deadline_ms,
@@ -1668,9 +1691,10 @@ impl TcpConn {
         }
 
         // Bound idle `Established` / `CloseWait` connections so abandoned flows
-        // cannot leak indefinitely.
+        // cannot leak indefinitely. Push ports use the 4-hour floor instead.
         if matches!(self.state, TcpState::Established | TcpState::CloseWait)
-            && now_ms.saturating_sub(self.last_activity_ms) >= idle_timeout_ms
+            && now_ms.saturating_sub(self.last_activity_ms)
+                >= self.effective_idle_timeout_ms(idle_timeout_ms)
         {
             self.send_rst(self.snd_nxt, tx_out);
             return;
@@ -2090,7 +2114,7 @@ impl ProxyTcpStack {
             IpAddr::V4(_) => 40,
             IpAddr::V6(_) => 60,
         };
-        // Local TUN MSS only: derived from the TUN MTU (4056 for a 4096 B
+        // Local TUN MSS only: derived from the TUN MTU (8152 for an 8192 B
         // IPv4 TUN) so large local segments cut TUN syscalls. The outer
         // socket to the server keeps the physical interface's MSS.
         let max_mss = config.mtu.saturating_sub(header_overhead).max(536);
@@ -2637,7 +2661,7 @@ fn next_iss() -> u32 {
 mod tests;
 
 #[cfg(test)]
-mod mtu4096_tests {
+mod mtu8192_tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -2661,19 +2685,19 @@ mod mtu4096_tests {
         .expect("build tcp seg")
     }
 
-    /// A 4096 B TUN MTU must negotiate a 4056 B MSS, carry full-MTU segments
+    /// An 8192 B TUN MTU must negotiate an 8152 B MSS, carry full-MTU segments
     /// in both directions, and keep the TX buffer pool recycling the grown
-    /// 4096 B packet buffers instead of allocating per packet.
+    /// 8192 B packet buffers instead of allocating per packet.
     #[tokio::test]
-    async fn mtu_4096_round_trip_and_tx_pool_recycles_grown_buffers() {
+    async fn mtu_8192_round_trip_and_tx_pool_recycles_grown_buffers() {
         let config = TcpStackConfig {
-            mtu: 4096,
+            mtu: 8192,
             ..TcpStackConfig::mobile()
         };
         let mut stack = ProxyTcpStack::new(config);
 
-        // Peer (app kernel behind the 4096 B TUN) advertises MSS 4056 + WScale 6.
-        let mss_bytes = 4056u16.to_be_bytes();
+        // Peer (app kernel behind the 8192 B TUN) advertises MSS 8152 + WScale 6.
+        let mss_bytes = 8152u16.to_be_bytes();
         let opts = [2, 4, mss_bytes[0], mss_bytes[1], 1, 3, 3, 6];
         let _ = stack.push_ip_tcp(&seg(1000, 0, TCP_SYN, 65535, &opts, &[]));
         let mut tx = Vec::new();
@@ -2685,7 +2709,7 @@ mod mtu4096_tests {
         assert_eq!(&syn_ack.options[..4], &[2, 4, mss_bytes[0], mss_bytes[1]]);
         let srv_isn = syn_ack.seq;
         let conn = stack.conns.values().next().expect("conn");
-        assert_eq!(conn.mss, 4056, "4096 B MTU - 40 B headers");
+        assert_eq!(conn.mss, 8152, "8192 B MTU - 40 B headers");
 
         let _ = stack.push_ip_tcp(&seg(
             1001,
@@ -2701,7 +2725,7 @@ mod mtu4096_tests {
         let (mut reader, _writer) = accepted.pop().expect("accepted").stream.into_split();
 
         // Inbound: one full-MTU segment arrives intact at the relay reader.
-        let payload_in: Vec<u8> = (0..4056u32).map(|i| (i % 251) as u8).collect();
+        let payload_in: Vec<u8> = (0..8152u32).map(|i| (i % 251) as u8).collect();
         let _ = stack.push_ip_tcp(&seg(
             1001,
             srv_isn.wrapping_add(1),
@@ -2716,9 +2740,9 @@ mod mtu4096_tests {
         assert_eq!(chunk.data(), payload_in.as_slice());
         drop(chunk);
 
-        // Outbound: queued reply data leaves as exactly one 4096 B packet,
+        // Outbound: queued reply data leaves as exactly one 8192 B packet,
         // byte-identical to a fresh build (valid checksums included).
-        let payload_out: Vec<u8> = (0..4056u32).map(|i| 0xa5u8 ^ (i % 251) as u8).collect();
+        let payload_out: Vec<u8> = (0..8152u32).map(|i| 0xa5u8 ^ (i % 251) as u8).collect();
         stack
             .conns
             .values_mut()
@@ -2727,7 +2751,7 @@ mod mtu4096_tests {
             .tx_buf
             .extend(payload_out.iter().copied());
         let _ = stack.push_ip_tcp(&seg(
-            1001 + 4056,
+            1001 + 8152,
             srv_isn.wrapping_add(1),
             TCP_ACK,
             65535,
@@ -2741,13 +2765,13 @@ mod mtu4096_tests {
             .position(|pkt| {
                 parse_ip(pkt)
                     .and_then(|ip| parse_tcp(ip.payload))
-                    .is_some_and(|seg| seg.payload.len() == 4056)
+                    .is_some_and(|seg| seg.payload.len() == 8152)
             })
             .expect("full-MTU data segment");
         let pkt = tx.remove(idx);
-        assert_eq!(pkt.len(), 4096);
+        assert_eq!(pkt.len(), 8192);
         let ip = parse_ip(&pkt).expect("ip");
-        assert_eq!(ip.raw.len(), 4096);
+        assert_eq!(ip.raw.len(), 8192);
         let out_seg = parse_tcp(ip.payload).expect("tcp");
         assert_eq!(out_seg.payload, payload_out.as_slice());
         let fresh = build_ip_tcp_packet_slices(
@@ -2766,12 +2790,12 @@ mod mtu4096_tests {
         .expect("fresh packet");
         assert_eq!(pkt, fresh);
 
-        // Recycling: the emitted 4096 B buffer returns to the pool and the
-        // next build reuses the same allocation.
+        // Recycling: the emitted 8192 B buffer returns to the pool and the
+        // next build reuses the same allocation (zero-alloc steady state).
         let ptr = pkt.as_ptr();
-        assert!(pkt.capacity() >= 4096);
+        assert!(pkt.capacity() >= 8192);
         stack.recycle_tx_buf(pkt);
-        assert_eq!(stack.tx_buf_pool.len(), 1, "4096 B buffer must be retained");
+        assert_eq!(stack.tx_buf_pool.len(), 1, "8192 B buffer must be retained");
         let mut pooled = stack.tx_buf_pool.pop().expect("pooled buffer");
         assert_eq!(pooled.as_ptr(), ptr);
         assert!(build_ip_tcp_packet_slices_into(
@@ -2789,11 +2813,11 @@ mod mtu4096_tests {
             &[],
         ));
         assert_eq!(pooled.as_ptr(), ptr, "pooled allocation reused");
-        assert_eq!(pooled.len(), 4096);
+        assert_eq!(pooled.len(), 8192);
 
-        // Growth overshoot: a buffer whose capacity grew past 4096 (e.g. a
-        // 6000 B allocation reused for a 4096 B packet) must also be retained.
-        let mut grown = Vec::with_capacity(6000);
+        // Growth overshoot: a buffer whose capacity grew past 8192 (e.g. a
+        // 10000 B allocation reused for an 8192 B packet) must also be retained.
+        let mut grown = Vec::with_capacity(10000);
         assert!(build_ip_tcp_packet_slices_into(
             &mut grown,
             DST_IP,
@@ -2808,21 +2832,21 @@ mod mtu4096_tests {
             &payload_out,
             &[],
         ));
-        assert_eq!(grown.len(), 4096);
+        assert_eq!(grown.len(), 8192);
         assert!(
-            grown.capacity() > 4096,
+            grown.capacity() > 8192,
             "overshoot case: {}",
             grown.capacity()
         );
         stack.recycle_tx_buf(grown);
         assert_eq!(stack.tx_buf_pool.len(), 1, "grown buffer must be retained");
 
-        // IPv6 at the same MTU: 4036 B payload fills a 4096 B packet and
+        // IPv6 at the same MTU: 8132 B payload fills an 8192 B packet and
         // reuses a grown buffer without reallocating.
         let src6 = IpAddr::V6("2001:db8::2".parse::<Ipv6Addr>().expect("v6"));
         let dst6 = IpAddr::V6("2001:db8::1".parse::<Ipv6Addr>().expect("v6"));
-        let payload6 = vec![0xcdu8; 4036];
-        let mut dirty6 = Vec::with_capacity(6000);
+        let payload6 = vec![0xcdu8; 8132];
+        let mut dirty6 = Vec::with_capacity(10000);
         let ptr6 = dirty6.as_ptr();
         assert!(build_ip_tcp_packet_slices_into(
             &mut dirty6,
@@ -2838,7 +2862,7 @@ mod mtu4096_tests {
             &payload6,
             &[],
         ));
-        assert_eq!(dirty6.len(), 4096);
+        assert_eq!(dirty6.len(), 8192);
         assert_eq!(dirty6.as_ptr(), ptr6);
         let fresh6 = build_ip_tcp_packet_slices(
             src6,
@@ -2855,5 +2879,83 @@ mod mtu4096_tests {
         )
         .expect("fresh ipv6 packet");
         assert_eq!(dirty6, fresh6);
+    }
+}
+
+#[cfg(test)]
+mod push_idle_floor_tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    const CLIENT: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 19, 0, 1));
+    const SERVER: IpAddr = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+
+    fn seg(dst_port: u16, seq: u32, ack: u32, flags: u8) -> Vec<u8> {
+        build_ip_tcp_packet_slices(
+            CLIENT,
+            42_000,
+            SERVER,
+            dst_port,
+            seq,
+            ack,
+            flags,
+            65_535,
+            &[],
+            &[],
+            &[],
+        )
+        .expect("seg")
+    }
+
+    fn established(dst_port: u16) -> (ProxyTcpStack, FlowKey, AcceptedTcpStream) {
+        let mut stack = ProxyTcpStack::new(TcpStackConfig::mobile());
+        let mut tx = Vec::new();
+        let mut accepted = Vec::new();
+        let _ = stack.push_ip_tcp(&seg(dst_port, 1000, 0, TCP_SYN));
+        stack.poll(10, &mut tx, &mut accepted);
+        let syn_ack = parse_tcp(parse_ip(&tx[0]).expect("ip").payload).expect("tcp");
+        let srv_isn = syn_ack.seq;
+        let _ = stack.push_ip_tcp(&seg(dst_port, 1001, srv_isn.wrapping_add(1), TCP_ACK));
+        stack.poll(20, &mut tx, &mut accepted);
+        // The accepted stream must stay alive: dropping it half-closes the
+        // flow into FinWait1, which the idle clock no longer governs. The
+        // ACK segment stamps activity at the last poll time (10 ms).
+        let stream = accepted.pop().expect("accepted stream");
+        (stack, (CLIENT, 42_000, SERVER, dst_port), stream)
+    }
+
+    #[test]
+    fn push_ports_get_four_hour_idle_floor_https_keeps_profile_timeout() {
+        // Mobile profile idle timeout is 1_800_000 ms (30 min).
+        let (mut push, push_flow, _push_stream) = established(5228);
+        let mut tx = Vec::new();
+        let mut accepted = Vec::new();
+        push.poll(10 + 1_800_000, &mut tx, &mut accepted);
+        assert!(
+            push.conns.contains_key(&push_flow),
+            "5228 must survive the 30 min profile timeout"
+        );
+        push.poll(10 + PUSH_IDLE_FLOOR_MS - 1, &mut tx, &mut accepted);
+        assert!(
+            push.conns.contains_key(&push_flow),
+            "5228 must survive until the 4 h floor"
+        );
+        push.poll(10 + PUSH_IDLE_FLOOR_MS, &mut tx, &mut accepted);
+        assert!(
+            !push.conns.contains_key(&push_flow),
+            "5228 must expire at the 4 h floor"
+        );
+
+        let (mut https, https_flow, _https_stream) = established(443);
+        https.poll(10 + 1_800_000 - 1, &mut tx, &mut accepted);
+        assert!(
+            https.conns.contains_key(&https_flow),
+            "443 alive just before profile timeout"
+        );
+        https.poll(10 + 1_800_000, &mut tx, &mut accepted);
+        assert!(
+            !https.conns.contains_key(&https_flow),
+            "443 keeps the 30 min profile timeout"
+        );
     }
 }

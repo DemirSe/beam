@@ -70,7 +70,7 @@ const DEFAULT_PER_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
 /// answer within one RTT) to merge both families for Happy Eyeballs, short
 /// enough that a blackholed second family cannot stall the lookup to the
 /// per-attempt timeout.
-const FAMILY_RACE_GRACE: Duration = Duration::from_millis(75);
+const FAMILY_RACE_GRACE: Duration = Duration::from_millis(25);
 
 /// Grace for the other nameserver lanes after a negative answer (NXDOMAIN
 /// or empty NODATA) arrives: only a non-empty answer may win immediately,
@@ -400,7 +400,9 @@ fn lookup_cached_hosts(key: &str) -> Option<Vec<IpAddr>> {
 }
 
 /// Encodes a standard recursive DNS query (`RD=1`, `QDCOUNT=1`) for `domain`
-/// and `qtype` (`A` or `AAAA`).
+/// and `qtype` (`A` or `AAAA`). The query carries one EDNS0 OPT record
+/// (`ARCOUNT=1`) that advertises a 1232-byte UDP payload, so a resolver can
+/// answer without the truncation that forces a TCP retry.
 pub(crate) fn encode_query(id: u16, domain: &str, qtype: u16) -> io::Result<Vec<u8>> {
     let trimmed = domain.trim_end_matches('.');
     if trimmed.is_empty() || trimmed.len() > MAX_NAME_LEN {
@@ -409,13 +411,14 @@ pub(crate) fn encode_query(id: u16, domain: &str, qtype: u16) -> io::Result<Vec<
             "invalid DNS hostname length",
         ));
     }
-    let mut out = Vec::with_capacity(DNS_HEADER_LEN + trimmed.len() + 2 + 4);
+    // Header + wire name + question (4) + OPT record (11).
+    let mut out = Vec::with_capacity(DNS_HEADER_LEN + trimmed.len() + 2 + 4 + 11);
     out.extend_from_slice(&id.to_be_bytes());
     out.extend_from_slice(&FLAG_RD.to_be_bytes());
     out.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT = 1
     out.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT = 0
     out.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT = 0
-    out.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT = 0
+    out.extend_from_slice(&1u16.to_be_bytes()); // ARCOUNT = 1 (EDNS0 OPT)
 
     let mut wire_name_len = 1usize; // root NUL label
     for label in trimmed.split('.') {
@@ -438,6 +441,13 @@ pub(crate) fn encode_query(id: u16, domain: &str, qtype: u16) -> io::Result<Vec<
     out.push(0); // root label
     out.extend_from_slice(&qtype.to_be_bytes());
     out.extend_from_slice(&QCLASS_IN.to_be_bytes());
+    // EDNS0 OPT record: root name, type 41, class = sender UDP payload size
+    // (1232 bytes), TTL 0 (no extension flags), RDLEN 0 (no options).
+    out.push(0);
+    out.extend_from_slice(&41u16.to_be_bytes());
+    out.extend_from_slice(&1232u16.to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
     Ok(out)
 }
 
@@ -1231,6 +1241,47 @@ mod tests {
         );
     }
 
+    #[test]
+    fn encode_query_carries_edns0_opt_and_response_parses_with_one() {
+        // The query advertises a 1232-byte EDNS0 payload in one OPT record.
+        let query = encode_query(0x1234, "example.com", QTYPE_A).expect("encode query");
+        assert_eq!(
+            u16::from_be_bytes([query[10], query[11]]),
+            1,
+            "ARCOUNT must carry the OPT record"
+        );
+        let mut expected_opt = vec![0u8, 0, 41];
+        expected_opt.extend_from_slice(&1232u16.to_be_bytes());
+        expected_opt.extend_from_slice(&0u32.to_be_bytes());
+        expected_opt.extend_from_slice(&0u16.to_be_bytes());
+        assert!(
+            query.ends_with(&expected_opt),
+            "query must end with the EDNS0 OPT record"
+        );
+
+        // A response that echoes a 1232-byte OPT in the additional section
+        // still yields its answers.
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&0x1234u16.to_be_bytes());
+        pkt.extend_from_slice(&0x8180u16.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // ANCOUNT
+        pkt.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // ARCOUNT
+        pkt.extend_from_slice(&wire_name("example.com"));
+        pkt.extend_from_slice(&QTYPE_A.to_be_bytes());
+        pkt.extend_from_slice(&QCLASS_IN.to_be_bytes());
+        pkt.extend_from_slice(&a_answer([203, 0, 113, 7]));
+        pkt.extend_from_slice(&expected_opt);
+        assert_eq!(
+            parse_response(&pkt, 0x1234, "example.com", QTYPE_A).expect("response with OPT"),
+            ParsedResponse::Answers {
+                ips: vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))],
+                min_ttl: Some(300),
+            }
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn transient_file_read_error_keeps_previous_cached_value_for_retry() {
@@ -1365,6 +1416,18 @@ mod tests {
     }
 
     fn fake_response(query: &[u8], flags: u16, answers: &[u8], ancount: u16) -> Vec<u8> {
+        // Copy only the question section: the query tail now also carries
+        // the EDNS0 OPT record, which a resolver does not echo ahead of
+        // the answer section.
+        let mut offset = DNS_HEADER_LEN;
+        while let Some(&len) = query.get(offset) {
+            offset += 1;
+            if len == 0 {
+                break;
+            }
+            offset += usize::from(len);
+        }
+        let question_end = (offset + 4).min(query.len());
         let mut pkt = Vec::new();
         pkt.extend_from_slice(&query[0..2]);
         pkt.extend_from_slice(&flags.to_be_bytes());
@@ -1372,7 +1435,7 @@ mod tests {
         pkt.extend_from_slice(&ancount.to_be_bytes());
         pkt.extend_from_slice(&0u16.to_be_bytes());
         pkt.extend_from_slice(&0u16.to_be_bytes());
-        pkt.extend_from_slice(&query[DNS_HEADER_LEN..]);
+        pkt.extend_from_slice(&query[DNS_HEADER_LEN..question_end]);
         pkt.extend_from_slice(answers);
         pkt
     }
@@ -1486,7 +1549,7 @@ mod tests {
         task.abort();
         assert_eq!(resolved.ips, vec![test_v4_ip()]);
         assert!(
-            elapsed >= Duration::from_millis(60),
+            elapsed >= Duration::from_millis(20),
             "the grace window must be waited out, took only {elapsed:?}"
         );
         assert!(
@@ -1499,7 +1562,7 @@ mod tests {
     async fn both_fast_families_are_merged_within_the_grace_window() {
         let (only, task) = spawn_fake_nameserver(|q| match fake_query_qtype(q) {
             Some(QTYPE_A) => fake_answer_for(q, Duration::from_millis(5), TEST_V4, TEST_V6),
-            Some(QTYPE_AAAA) => fake_answer_for(q, Duration::from_millis(30), TEST_V4, TEST_V6),
+            Some(QTYPE_AAAA) => fake_answer_for(q, Duration::from_millis(15), TEST_V4, TEST_V6),
             _ => None,
         })
         .await;

@@ -20,7 +20,10 @@ import java.net.InetAddress
  * (network_reset++). On loss: lets the service reseat and reset flows so the
  * engine cannot keep a dead underlying network. Every callback inspects the
  * live active physical network for the self-excluded Beam UID. No polling, no
- * timers while idle.
+ * timers while idle. Same-handle capability/link callbacks on the already
+ * tracked physical network with an unchanged validation state skip the
+ * activeNetworkSnapshot() binder IPCs; switches, loss, and validation
+ * transitions still inspect the live active network.
  */
 class NetworkMonitor(
     private val connectivityManager: ConnectivityManager,
@@ -207,6 +210,27 @@ class NetworkMonitor(
      * underlying network and re-resolves without RSTing flows.
      */
     override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+        // Battery fast path: a link-properties callback for the already-tracked
+        // physical handle with a stable validation state cannot be a real
+        // physical switch, so handle it without activeNetworkSnapshot()'s
+        // binder IPCs. A callback for another handle, a lost/unvalidated path,
+        // or a concurrent stop still takes the snapshot path.
+        val fastPath = synchronized(callbackLock) {
+            if (stopped) return
+            if (VpnServiceDecisions.isTrackedNetworkCallback(
+                    callbackHandle = network.networkHandle,
+                    lastHandle = lastNetworkHandle,
+                    callbackValidated = null,
+                    trackedValidated = validationLoss.lastValidated,
+                ) && !validationLoss.lost
+            ) {
+                handleSameNetworkLinkPropertiesLocked(network, linkProperties)
+                true
+            } else {
+                false
+            }
+        }
+        if (fastPath) return
         val snap = activeNetworkSnapshot()
         synchronized(callbackLock) {
             if (stopped) return
@@ -231,15 +255,7 @@ class NetworkMonitor(
                     debounceLocked(active, fingerprint = next)
                 }
                 PhysicalNetworkEvent.SAME_NETWORK -> {
-                    val next = fingerprintOf(linkProperties)
-                    val previousAddrs = lastLinkAddrs
-                    val previous = lastFingerprint
-                    lastLinkAddrs = next.linkAddresses
-                    lastFingerprint = next
-                    val changed = previous == null ||
-                        previous != next ||
-                        VpnServiceDecisions.linkChangeNeedsReset(previousAddrs, next.linkAddresses)
-                    if (changed) debounceLocked(network, fingerprint = next)
+                    handleSameNetworkLinkPropertiesLocked(network, linkProperties)
                 }
             }
         }
@@ -247,8 +263,23 @@ class NetworkMonitor(
 
     override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
         if (isVpnNetwork(caps)) return
-        val snap = activeNetworkSnapshot()
         val validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        // Battery fast path: a capability callback for the already-tracked
+        // physical handle whose validated state is unchanged cannot emit a
+        // switch (the slow path would observe a no-op on SAME_NETWORK). Skip
+        // activeNetworkSnapshot()'s binder IPCs so cellular signal/bandwidth
+        // churn does not wake system_server.
+        val fastPath = synchronized(callbackLock) {
+            if (stopped) return
+            VpnServiceDecisions.isTrackedNetworkCallback(
+                callbackHandle = network.networkHandle,
+                lastHandle = lastNetworkHandle,
+                callbackValidated = validated,
+                trackedValidated = validationLoss.lastValidated,
+            )
+        }
+        if (fastPath) return
+        val snap = activeNetworkSnapshot()
         synchronized(callbackLock) {
             if (stopped) return
             when (VpnServiceDecisions.physicalNetworkEvent(
@@ -345,6 +376,26 @@ class NetworkMonitor(
 
     private fun isVpnNetwork(caps: NetworkCapabilities?): Boolean =
         caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+
+    /**
+     * Applies a same-handle link-properties observation; callers hold
+     * [callbackLock] and have already established the callback targets the
+     * tracked physical network.
+     */
+    private fun handleSameNetworkLinkPropertiesLocked(
+        network: Network,
+        linkProperties: LinkProperties,
+    ) {
+        val next = fingerprintOf(linkProperties)
+        val previousAddrs = lastLinkAddrs
+        val previous = lastFingerprint
+        lastLinkAddrs = next.linkAddresses
+        lastFingerprint = next
+        val changed = previous == null ||
+            previous != next ||
+            VpnServiceDecisions.linkChangeNeedsReset(previousAddrs, next.linkAddresses)
+        if (changed) debounceLocked(network, fingerprint = next)
+    }
 
     private data class ActiveNetworkSnapshot(
         val network: Network?,

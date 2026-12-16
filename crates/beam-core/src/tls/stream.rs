@@ -22,6 +22,13 @@ const MAX_TLS_RECORD_BODY: usize = 16_384 + 256;
 const MAX_PENDING_CIPHERTEXT: usize = TLS_RECORD_HEADER_LEN + MAX_TLS_RECORD_BODY;
 const MAX_PLAINTEXT: usize = 64 * 1024;
 const MAX_OUTGOING: usize = 64 * 1024;
+/// Consumed outgoing prefix at which `pump_outgoing` compacts the buffer.
+///
+/// Partial socket writes advance `outgoing_offset` in place; shifting the
+/// unwritten tail on every partial write costs a memmove of up to
+/// [`MAX_OUTGOING`] per record. Compacting at 32 KiB amortizes that copy
+/// while keeping the retained prefix bounded.
+const OUTGOING_COMPACT_THRESHOLD: usize = 32 * 1024;
 const READ_CHUNK: usize = 8192;
 const BULK_READ_LEN: usize = 32 * 1024;
 
@@ -216,12 +223,20 @@ impl TlsState {
     }
 
     fn pump_outgoing(&mut self) -> Result<(), TlsStreamError> {
-        if self.outgoing_offset > 0 {
+        // Compact the consumed prefix only once it is large (or fully
+        // drained); partial writes otherwise just advance the offset.
+        if self.outgoing_offset > 0
+            && (self.outgoing_offset >= OUTGOING_COMPACT_THRESHOLD
+                || self.outgoing_offset >= self.outgoing.len())
+        {
             self.outgoing.drain(..self.outgoing_offset);
             self.outgoing_offset = 0;
         }
         while self.conn.wants_write() {
-            let room = MAX_OUTGOING.saturating_sub(self.outgoing.len());
+            // Pending ciphertext is the vec minus its consumed prefix; the
+            // 64 KiB cap bounds the pending bytes, not the retained prefix.
+            let pending = self.outgoing.len().saturating_sub(self.outgoing_offset);
+            let room = MAX_OUTGOING.saturating_sub(pending);
             if room == 0 {
                 break;
             }

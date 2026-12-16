@@ -24,7 +24,7 @@ class VpnConfigBuilderTest {
         )
         val o = JSONObject(json)
         assertEquals("vless://uuid@example.com:443?security=reality#t", o.getString("vless_uri"))
-        assertEquals(4096, o.getInt("mtu"))
+        assertEquals(8192, o.getInt("mtu"))
         assertFalse(o.has("tun_name"))
         assertEquals("198.19.0.1", o.getString("tun_ipv4"))
         assertEquals("198.19.0.2", o.getString("tun_dns_ipv4"))

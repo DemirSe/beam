@@ -2925,6 +2925,38 @@ async fn bypass_domain_miss_installs_route_before_reply() {
 }
 
 #[tokio::test]
+async fn clear_keepalive_pools_drops_idle_tcp_and_local_udp_sockets() {
+    let (interceptor, _tun_rx) = test_interceptor(None);
+    let (client, _server) = tokio::io::duplex(64);
+    let stream: TcpDnsStream = Box::new(client);
+    let generation = interceptor.tcp_pool.generation();
+    interceptor.tcp_pool.put(stream, generation, Instant::now());
+    let key = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53);
+    let (_, udp_generation) = interceptor.local_udp_pool.take(key, Instant::now());
+    let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind");
+    interceptor
+        .local_udp_pool
+        .put(sock, key, udp_generation, Instant::now());
+    assert_eq!(interceptor.tcp_pool.len(), 1);
+    assert_eq!(interceptor.local_udp_pool.len(), 1);
+
+    interceptor.clear_keepalive_pools();
+
+    assert_eq!(
+        interceptor.tcp_pool.len(),
+        0,
+        "screen-off must drop idle TCP DNS sockets"
+    );
+    assert_eq!(
+        interceptor.local_udp_pool.len(),
+        0,
+        "screen-off must drop idle local UDP sockets"
+    );
+}
+
+#[tokio::test]
 async fn pooled_tcp_mismatch_servfails_and_evicts_the_stream() {
     let (interceptor, mut tun_rx) = test_interceptor(None);
     let cache = Arc::clone(&interceptor.cache);

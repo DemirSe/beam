@@ -2672,6 +2672,17 @@ impl DnsInterceptor {
         }
     }
 
+    /// Drops every idle keep-alive pool entry (DoH, DNS-over-TCP, local UDP)
+    /// without touching the cache, in-flight map, or network generation, so
+    /// screen-off releases the outer TLS/UDP sockets instead of pinning them
+    /// in RAM overnight. In-flight queries keep their sockets; the pool
+    /// generation bump rejects their return to the pool.
+    pub(crate) fn clear_keepalive_pools(&self) {
+        self.doh_pool.clear();
+        self.tcp_pool.clear();
+        self.local_udp_pool.clear();
+    }
+
     /// Handles one intercepted UDP/53 query packet without blocking the TUN loop.
     pub fn handle_query(&self, src: SocketAddr, dst: SocketAddr, wire: &[u8]) {
         self.answer_query(

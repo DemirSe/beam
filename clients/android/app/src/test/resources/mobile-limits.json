@@ -1,5 +1,5 @@
 {
-  "mtu": 4096,
+  "mtu": 8192,
   "min_mtu": 576,
   "max_mtu": 9000,
   "default_max_tcp_connections": 128,

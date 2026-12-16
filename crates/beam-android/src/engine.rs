@@ -1,6 +1,6 @@
 //! Owner of the mobile `beam-tun` engine: runtime, channels, and telemetry.
 //!
-//! The engine runs on its own bounded multi-worker runtime (2..=4 workers) for
+//! The engine runs on its own bounded multi-worker runtime (2 workers) for
 //! the life of a `VpnService` session. State is derived from lock-free
 //! telemetry on demand, so an idle tunnel holds no timer and no wakeup.
 
@@ -42,11 +42,10 @@ pub const DEGRADED_FAILURE_STREAK: u64 = 3;
 const RTT_MAX_AGE: Duration = Duration::from_secs(30);
 
 /// Minimum and maximum Tokio worker threads for the mobile engine runtime.
-/// Idle workers park with zero periodic wakeups, while up to 4 workers let
-/// high-throughput upstream REALITY TLS relay tasks run in parallel with the
-/// TUN loop.
+/// Idle workers park with zero periodic wakeups, and clamping to 2 workers
+/// keeps active bursts from waking 4 big cores unnecessarily.
 const MIN_WORKER_THREADS: usize = 2;
-const MAX_WORKER_THREADS: usize = 4;
+const MAX_WORKER_THREADS: usize = 2;
 
 fn android_worker_threads_from(available: usize) -> usize {
     available.clamp(MIN_WORKER_THREADS, MAX_WORKER_THREADS)
@@ -1069,9 +1068,9 @@ mod tests {
     fn android_worker_threads_clamps_to_mobile_bounds() {
         assert_eq!(android_worker_threads_from(1), 2);
         assert_eq!(android_worker_threads_from(2), 2);
-        assert_eq!(android_worker_threads_from(3), 3);
-        assert_eq!(android_worker_threads_from(4), 4);
-        assert_eq!(android_worker_threads_from(16), 4);
+        assert_eq!(android_worker_threads_from(3), 2);
+        assert_eq!(android_worker_threads_from(4), 2);
+        assert_eq!(android_worker_threads_from(16), 2);
     }
 
     #[test]

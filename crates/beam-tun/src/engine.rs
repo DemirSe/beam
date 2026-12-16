@@ -27,6 +27,7 @@ use crate::packet::{
     build_icmpv6_packet_too_big, build_tcp_rst_for_packet, is_fragment, parse_ip,
     parse_ipv4_fragment, parse_ipv6_fragment, parse_tcp, parse_udp,
 };
+use crate::proxy_tcp::is_protected_push_port;
 use crate::ratelimit::RateLimiter;
 use crate::reassembly::{Reassembled, Reassembler};
 use crate::router::{RouteDecision, RoutePolicy, TUN_V6_ADDR};
@@ -54,10 +55,11 @@ const C2S_COALESCE_TARGET: usize = 64 * 1024;
 /// proceeds with an empty initial payload; flows whose first segment is
 /// already queued pay nothing.
 const FIRST_PAYLOAD_WAIT: Duration = Duration::from_millis(10);
-// Android uses 16 KiB (one max TLS 1.3 record) to cut worst-case 128-flow
-// transient RSS by 4x without hurting TLS throughput.
+// Android reads upstream replies in 64 KiB chunks (matching desktop) so
+// Tokio wakes 4x less often per byte than the old 16 KiB chunk; the bounded
+// 256 KiB per-flow reply queue caps the transient RSS cost.
 #[cfg(target_os = "android")]
-const S2C_READ_BUF_BYTES: usize = 16 * 1024;
+const S2C_READ_BUF_BYTES: usize = 64 * 1024;
 #[cfg(not(target_os = "android"))]
 const S2C_READ_BUF_BYTES: usize = 64 * 1024;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -419,6 +421,10 @@ pub struct TunnelActivity {
     /// idle TLS sockets release their FDs on screen-off instead of waiting for
     /// the pool TTL.
     screen_off_pool: ScreenOffPool,
+    /// DNS interceptor whose idle keep-alive pools (DoH / DNS-over-TCP /
+    /// local UDP) are cleared on screen-off, so idle outer TLS sockets do
+    /// not sit in RAM overnight.
+    screen_off_dns: ScreenOffDns,
 }
 
 /// Weak handle to the REALITY pool that [`TunnelActivity::set_interactive`]
@@ -471,6 +477,41 @@ impl ScreenOffPool {
     }
 }
 
+/// Weak handle to the DNS interceptor whose idle keep-alive pools
+/// [`TunnelActivity::set_interactive`] clears on screen-off.
+#[derive(Default)]
+struct ScreenOffDns(Mutex<Option<Weak<DnsInterceptor>>>);
+
+impl std::fmt::Debug for ScreenOffDns {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let attached = match self.0.lock() {
+            Ok(guard) => guard.is_some(),
+            Err(poisoned) => poisoned.into_inner().is_some(),
+        };
+        f.debug_tuple("ScreenOffDns").field(&attached).finish()
+    }
+}
+
+impl ScreenOffDns {
+    fn attach(&self, dns: &Arc<DnsInterceptor>) {
+        let downgraded = Arc::downgrade(dns);
+        match self.0.lock() {
+            Ok(mut guard) => *guard = Some(downgraded),
+            Err(poisoned) => *poisoned.into_inner() = Some(downgraded),
+        }
+    }
+
+    fn clear_pools(&self) {
+        let weak = match self.0.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        if let Some(dns) = weak.and_then(|weak| weak.upgrade()) {
+            dns.clear_keepalive_pools();
+        }
+    }
+}
+
 impl TunnelActivity {
     /// Creates an empty [`TunnelActivity`] tracker with no recorded dials.
     pub fn new() -> Self {
@@ -501,14 +542,16 @@ impl TunnelActivity {
             })
             .0,
             screen_off_pool: ScreenOffPool::default(),
+            screen_off_dns: ScreenOffDns::default(),
         }
     }
 
     /// Updates whether the host is interactive (e.g. Android screen on/off).
     ///
-    /// Screen-off also invalidates the attached REALITY pool, so parked warm
-    /// sockets are closed right away instead of holding idle FDs for the pool
-    /// TTL while nothing speculative is dialed.
+    /// Screen-off also invalidates the attached REALITY pool and clears the
+    /// attached DNS interceptor's idle keep-alive pools, so parked warm and
+    /// DNS sockets are closed right away instead of holding idle FDs for the
+    /// pool TTL while nothing speculative is dialed.
     pub fn set_interactive(&self, interactive: bool) {
         self.interactive.store(interactive, Ordering::Release);
         let off_generation = if interactive {
@@ -526,6 +569,7 @@ impl TunnelActivity {
         });
         if !interactive {
             self.screen_off_pool.invalidate();
+            self.screen_off_dns.clear_pools();
         }
     }
 
@@ -534,6 +578,13 @@ impl TunnelActivity {
     /// builds a fresh pool on the same tracker invalidates the live pool.
     pub fn attach_reality_pool(&self, pool: &Arc<RealityPool>) {
         self.screen_off_pool.attach(pool);
+    }
+
+    /// Attaches the DNS interceptor whose idle keep-alive pools screen-off
+    /// must clear. Each attach replaces the previous interceptor, mirroring
+    /// [`Self::attach_reality_pool`].
+    pub fn attach_dns_interceptor(&self, dns: &Arc<DnsInterceptor>) {
+        self.screen_off_dns.attach(dns);
     }
 
     /// Warm-pool efficiency counters of the attached REALITY pool, when one
@@ -1057,6 +1108,9 @@ where
             interceptor.with_reality_pool(Arc::clone(&reality_pool))
         })
         .map(Arc::new);
+    if let (Some(tracker), Some(dns)) = (activity.as_ref(), dns_interceptor.as_ref()) {
+        tracker.attach_dns_interceptor(dns);
+    }
     let tun_dns_peer = config.dns.as_ref().and_then(|dns| dns.tun_dns_peer);
     let mut network_reset = config.network_reset.clone();
     // The server candidate IPs currently excluded from tunneling; a handover
@@ -2158,7 +2212,17 @@ async fn relay_s2c<R: AsyncReadExt + Unpin>(
                 "TUN TCP socket closed",
             ))),
             Err(TrySendChunkError::Full(buf)) => {
-                with_relay_idle(Some(write_idle), tun_w.send_chunk(buf)).await
+                // Push ports during Doze/screen-off are exempt from the 60 s
+                // TUN reply backpressure abort: the TUN writer stalls while
+                // the device sleeps, and aborting would RST a live
+                // WhatsApp/FCM socket whose peer is only queued behind sleep.
+                // The wait stays bounded by channel close / flow reset.
+                let push_exempt = is_protected_push_port(dst.port())
+                    && tracker
+                        .as_ref()
+                        .is_some_and(|activity| !activity.is_interactive());
+                let budget = if push_exempt { None } else { Some(write_idle) };
+                with_relay_idle(budget, tun_w.send_chunk(buf)).await
             }
         };
         match send_res {
@@ -7060,6 +7124,91 @@ mod tests {
         assert!(
             aborted.load(Ordering::Acquire),
             "a failed upload direction must abort (RST), not clean-FIN"
+        );
+    }
+
+    /// Push-port regression: with the screen off (Doze), a full TUN reply
+    /// channel must not abort the flow at `write_idle`; the send waits
+    /// until the channel drains and then finishes cleanly, not with RST.
+    #[tokio::test(start_paused = true)]
+    async fn s2c_push_port_send_backpressure_is_exempt_during_screen_off() {
+        struct OneChunkReader {
+            sent: bool,
+        }
+        impl tokio::io::AsyncRead for OneChunkReader {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<io::Result<()>> {
+                let this = self.get_mut();
+                if this.sent {
+                    return std::task::Poll::Pending;
+                }
+                this.sent = true;
+                buf.put_slice(b"push-data");
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let aborted = Arc::new(AtomicBool::new(false));
+        let (mut tun_w, mut rx_out) = s2c_test_writer(Arc::clone(&aborted));
+        for _ in 0..4 {
+            assert!(
+                tun_w.try_send_chunk(vec![0xEE; 8]).is_ok(),
+                "filler must fit"
+            );
+        }
+        let tracker = Arc::new(TunnelActivity::new());
+        tracker.set_interactive(false);
+        let c2s_aborted = Notify::new();
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5228);
+        let handle = tokio::spawn(async move {
+            relay_s2c(
+                tun_w,
+                OneChunkReader { sent: false },
+                dst,
+                None,
+                None,
+                Some(tracker),
+                Duration::from_secs(30),
+                &c2s_aborted,
+                false,
+            )
+            .await;
+        });
+        // Let the relay read its chunk and block on the full channel, then
+        // jump far past the 30 s backpressure budget: a push flow in Doze
+        // must survive instead of being RST-aborted.
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_secs(3600)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !handle.is_finished(),
+            "push send must wait out Doze backpressure"
+        );
+        assert!(!aborted.load(Ordering::Acquire), "no RST while waiting");
+
+        // Draining one slot lets the queued chunk through; dropping the
+        // receiver then ends the relay cleanly (FIN, never RST). Yield so
+        // the pending send lands in the channel before the receiver drops
+        // (dropping first would fail the send with Closed and RST).
+        assert!(rx_out.recv().await.is_some());
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        drop(rx_out);
+        timeout(Duration::from_secs(10), handle)
+            .await
+            .expect("relay finishes after drain")
+            .expect("relay task");
+        assert!(
+            !aborted.load(Ordering::Acquire),
+            "clean drain must keep the FIN ending"
         );
     }
 

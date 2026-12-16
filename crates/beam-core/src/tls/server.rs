@@ -68,17 +68,91 @@ const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// Minimum relay idle timeout for well-known mobile push destinations.
 ///
 /// WhatsApp/FCM/MQTT push sockets (`5222`, `5223`, `5228..=5230`, `8883`)
-/// are silent for long stretches under Doze; a 5-minute idle timeout kills
+/// stay silent for long stretches under Doze; a 5-minute idle timeout kills
 /// them and wakes the radio on every reconnect. Push ports therefore get at
-/// least 30 minutes even on conservative configs.
-const PUSH_PORT_MIN_IDLE_TIMEOUT: Duration = Duration::from_millis(1_800_000);
+/// least 4 hours even on conservative configs. The matching server-side
+/// keepalive ([`apply_push_keepalive`]) keeps the carrier CGNAT mapping for
+/// the client socket alive across the same window.
+const PUSH_PORT_MIN_IDLE_TIMEOUT: Duration = Duration::from_millis(14_400_000);
 
-/// Relay idle timeout for one destination port: push ports get a 30-minute floor.
+/// Default idle time before the server probes a push-port client socket.
+const PUSH_KEEPALIVE_DEFAULT_IDLE_SECS: u64 = 420;
+
+/// Interval between push-port keepalive probes.
+const PUSH_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Unanswered push-port keepalive probes before the kernel drops the socket.
+const PUSH_KEEPALIVE_COUNT: u32 = 3;
+
+/// Environment override for the push-port keepalive idle time, in seconds.
+///
+/// `0` disables the keepalive. Any other value clamps to `60..=3600`; an
+/// unset or unparsable value uses the 420 s default.
+const PUSH_KEEPALIVE_IDLE_ENV: &str = "BEAM_PUSH_KEEPALIVE_IDLE_SECS";
+
+/// Whether `port` is a well-known mobile push destination.
+const fn is_push_port(port: u16) -> bool {
+    matches!(port, 5222 | 5223 | 5228..=5230 | 8883)
+}
+
+/// Relay idle timeout for one destination port: push ports get a 4-hour floor.
 fn relay_idle_timeout_for_port(configured: Duration, port: u16) -> Duration {
-    if matches!(port, 5222 | 5223 | 5228..=5230 | 8883) {
+    if is_push_port(port) {
         configured.max(PUSH_PORT_MIN_IDLE_TIMEOUT)
     } else {
         configured
+    }
+}
+
+/// Parses [`PUSH_KEEPALIVE_IDLE_ENV`]: `None` disables keepalive, `Some`
+/// carries the clamped idle duration.
+fn parse_push_keepalive_idle_secs(raw: Option<&str>) -> Option<Duration> {
+    let Some(raw) = raw else {
+        return Some(Duration::from_secs(PUSH_KEEPALIVE_DEFAULT_IDLE_SECS));
+    };
+    match raw.trim().parse::<u64>() {
+        Ok(0) => None,
+        Ok(secs) => Some(Duration::from_secs(secs.clamp(60, 3600))),
+        Err(_) => Some(Duration::from_secs(PUSH_KEEPALIVE_DEFAULT_IDLE_SECS)),
+    }
+}
+
+static PUSH_KEEPALIVE_WARNED: AtomicBool = AtomicBool::new(false);
+
+fn warn_push_keepalive_once(error: &io::Error) {
+    if PUSH_KEEPALIVE_WARNED.swap(true, Ordering::Relaxed) {
+        tracing::debug!(%error, "could not apply push-port TCP keepalive");
+    } else {
+        tracing::warn!(
+            %error,
+            "could not apply push-port TCP keepalive; push sockets rely on the idle floor alone"
+        );
+    }
+}
+
+/// Applies lightweight TCP keepalive to the accepted client socket when the
+/// authenticated destination is a push port.
+///
+/// The probes (420 s idle, one probe every 15 s, 3 probes by default) keep
+/// 5G carrier CGNAT mappings alive during deep Android Doze. Only push-port
+/// sockets get them, so idle non-push clients are never woken. A failure
+/// logs once and the relay continues on the push idle floor alone.
+#[cfg(unix)]
+fn apply_push_keepalive(tls: &TlsStream, port: u16) {
+    if !is_push_port(port) {
+        return;
+    }
+    let Some(idle) =
+        parse_push_keepalive_idle_secs(std::env::var(PUSH_KEEPALIVE_IDLE_ENV).ok().as_deref())
+    else {
+        return;
+    };
+    let fd = tls.as_raw_fd();
+    if let Err(error) = beam_sys::set_tcp_keepalive(fd, idle, PUSH_KEEPALIVE_INTERVAL) {
+        warn_push_keepalive_once(&error);
+    }
+    if let Err(error) = beam_sys::set_tcp_keepcnt(fd, PUSH_KEEPALIVE_COUNT) {
+        warn_push_keepalive_once(&error);
     }
 }
 
@@ -87,21 +161,56 @@ mod push_port_idle_tests {
     use super::*;
 
     #[test]
-    fn push_ports_get_a_thirty_minute_idle_floor() {
+    fn push_ports_get_a_four_hour_idle_floor() {
         let five_min = Duration::from_millis(300_000);
         for port in [5222_u16, 5223, 5228, 5229, 5230, 8883] {
+            assert!(is_push_port(port), "port {port} must be a push port");
             assert_eq!(
                 relay_idle_timeout_for_port(five_min, port),
-                Duration::from_millis(1_800_000),
-                "push port {port} must floor at 30 minutes"
+                Duration::from_millis(14_400_000),
+                "push port {port} must floor at 4 hours"
             );
         }
+        assert!(!is_push_port(443));
+        assert!(!is_push_port(5224));
+        assert!(!is_push_port(5231));
         // A longer configured timeout wins; non-push ports are unchanged.
-        let hour = Duration::from_secs(3600);
-        assert_eq!(relay_idle_timeout_for_port(hour, 5222), hour);
+        let five_hours = Duration::from_secs(5 * 3600);
+        assert_eq!(relay_idle_timeout_for_port(five_hours, 5222), five_hours);
         assert_eq!(relay_idle_timeout_for_port(five_min, 443), five_min);
         assert_eq!(relay_idle_timeout_for_port(five_min, 5224), five_min);
         assert_eq!(relay_idle_timeout_for_port(five_min, 5231), five_min);
+    }
+
+    #[test]
+    fn push_keepalive_idle_env_parses_and_clamps() {
+        // Unset or unparsable uses the 420 s default; 0 disables.
+        assert_eq!(
+            parse_push_keepalive_idle_secs(None),
+            Some(Duration::from_secs(420))
+        );
+        assert_eq!(
+            parse_push_keepalive_idle_secs(Some("junk")),
+            Some(Duration::from_secs(420))
+        );
+        assert_eq!(parse_push_keepalive_idle_secs(Some("0")), None);
+        // In-range values pass through; out-of-range values clamp to 60..=3600.
+        assert_eq!(
+            parse_push_keepalive_idle_secs(Some("300")),
+            Some(Duration::from_secs(300))
+        );
+        assert_eq!(
+            parse_push_keepalive_idle_secs(Some(" 60 ")),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            parse_push_keepalive_idle_secs(Some("30")),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            parse_push_keepalive_idle_secs(Some("7200")),
+            Some(Duration::from_secs(3600))
+        );
     }
 }
 
@@ -2013,6 +2122,10 @@ async fn handle_authenticated(
             let destination = request
                 .destination
                 .ok_or(TlsServerError::MissingDestination)?;
+            // Push destinations keep the client socket alive with server-side
+            // keepalive probes so carrier CGNAT state survives deep Doze.
+            #[cfg(unix)]
+            apply_push_keepalive(&tls, destination.port);
             let dial_budget = deadline
                 .saturating_duration_since(tokio::time::Instant::now())
                 .min(MAX_DIAL_TIMEOUT);
@@ -2362,6 +2475,7 @@ static TCP_NODELAY_WARNED: AtomicBool = AtomicBool::new(false);
 static TCP_KEEPCNT_WARNED: AtomicBool = AtomicBool::new(false);
 static TCP_KEEPALIVE_WARNED: AtomicBool = AtomicBool::new(false);
 static TCP_USER_TIMEOUT_WARNED: AtomicBool = AtomicBool::new(false);
+static TCP_QUICKACK_WARNED: AtomicBool = AtomicBool::new(false);
 
 fn warn_destination_option_once(warned: &AtomicBool, error: &io::Error, option: &'static str) {
     if warned.swap(true, Ordering::Relaxed) {
@@ -2392,6 +2506,11 @@ async fn connect_target_socket(address: SocketAddr) -> io::Result<TcpStream> {
     // client socket already sets this in `main`.
     if let Err(error) = stream.set_nodelay(true) {
         warn_destination_option_once(&TCP_NODELAY_WARNED, &error, "TCP_NODELAY");
+    }
+    // Send ACKs immediately for small interactive destination replies
+    // instead of waiting out the delayed-ACK timer. Best-effort tuning.
+    if let Err(error) = beam_sys::socket::set_tcp_quickack(stream.as_raw_fd(), true) {
+        warn_destination_option_once(&TCP_QUICKACK_WARNED, &error, "TCP_QUICKACK");
     }
     if let Err(error) = beam_sys::set_tcp_keepcnt(stream.as_raw_fd(), TARGET_TCP_KEEPALIVE_COUNT) {
         warn_destination_option_once(&TCP_KEEPCNT_WARNED, &error, "TCP_KEEPCNT");

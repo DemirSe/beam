@@ -317,8 +317,12 @@ handling; it does not become a truncated or error answer. `ANCOUNT` above 64
 is clamped to the first 64 answer records (records past the bound are ignored;
 a malformed record within the bound still fails the response).
 
+Stub queries carry one EDNS0 OPT record. The OPT record advertises a
+1232-byte UDP payload. A response OPT record in the additional section does
+not affect answer parsing.
+
 The stub resolver races the A and AAAA queries for one name. The first family
-with a non-empty answer starts a 75 ms grace window. If the other family
+with a non-empty answer starts a 25 ms grace window. If the other family
 answers inside the window, the stub merges both families in A-then-AAAA
 order. Otherwise the stub drops the pending family query. An empty,
 NXDOMAIN, or error result from the first family does not start the window.
@@ -361,8 +365,9 @@ with cold-dial fallback.
 - The default cover is `whatsapp.net:443`, PQ-capable (`X25519MLKEM768`), TLS
   1.3, AES-128-GCM, ALPN `h2`. Authenticated connections do not dial the cover.
 - Native `beam-tun` clients maintain an activity-gated pre-warmed REALITY
-  TLS pool (disabled at 0 flows; 2 slots at `<= 128` flows, 6 above 128 flows;
-  12 s TTL, no idle timers) shared across TCP Vision flows, tunneled DNS, and
+  TLS pool (disabled at 0 flows; up to 4 slots at `<= 128` flows, 6 above
+  128 flows; 30 s TTL, no idle timers) shared across TCP Vision flows,
+  tunneled DNS, and
   XUDP shards. Each trigger spawns up to `DEFAULT_MAX_IN_FLIGHT_WARMS` (4)
   warm tasks back to back until the pool fills or in-flight capacity is
   reached. A warm starts only when all of these conditions hold:
@@ -400,7 +405,7 @@ with cold-dial fallback.
     The server waits for the VLESS request only until its handshake
     deadline. A short `limits.handshake_timeout_ms` closes the parked
     stream early. The generated guidance sets 20000 ms. The example
-    config sets 60000 ms. Both values exceed the 12 s TTL plus one
+    config sets 60000 ms. Both values exceed the 30 s TTL plus one
     handshake RTT. An authenticated parked socket holds one connection
     permit until the server deadline. Operators who set a shorter server
     timeout keep correct fallback behaviour. The client probes parked
@@ -520,7 +525,17 @@ with cold-dial fallback.
   (non-splice) copy caps its final writer shutdown the same way, at
   `min(idle_timeout, 30 s)`, so a half-open sink cannot hold an async relay
   task for the full idle timeout after its source has finished; expiry there
-  is reported as a `relay shutdown` timeout. Both paths count that expiry
+  is reported as a `relay shutdown` timeout. Destinations on push ports
+  (`5222`, `5223`, `5228` to `5230`, and `8883`) get a relay idle floor of
+  4 hours. The floor applies even if the configured idle timeout is
+  shorter. For a push-port TCP destination, the server also sets TCP
+  keepalive on the accepted client socket. The default is 420 s idle,
+  a 15 s probe interval, and 3 probes. The server probes keep the carrier
+  CGNAT mapping alive during phone sleep. `BEAM_PUSH_KEEPALIVE_IDLE_SECS`
+  sets the idle time in seconds. The value `0` disables the keepalive. The
+  server clamps other values to the range 60 to 3600 seconds. A failed
+  socket option logs once and the relay continues. Non-push sockets get no
+  client keepalive. Both paths count that expiry
   once per direction in the `relay_shutdown_timeout` counter: only
   attempted shutdowns count (a direction dropped as a sibling before its
   final shutdown does not), a writer that itself reports `TimedOut` counts

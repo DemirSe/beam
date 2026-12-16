@@ -241,15 +241,17 @@ impl TcpStackConfig {
     ///
     /// Worst case is 128 flows times 128 KiB times two directions (32 MiB),
     /// plus the bounded relay reply queue (`S2C_STREAM_CHANNEL_CAP` queued
-    /// chunks, at most 64 KiB per flow, 8 MiB in total),
+    /// 64 KiB chunks: 4 per flow on Android, 256 KiB per flow, 32 MiB in
+    /// total, and 1 per flow elsewhere),
     /// plus up to 64 KiB of retained bulk-upload coalesce capacity per flow
     /// (8 MiB in total). The 30-minute idle timeout keeps 15-minute FCM/MTalk
-    /// push sockets alive with zero relay wakeups while idle.
+    /// push sockets alive with zero relay wakeups while idle (push ports
+    /// carry a further 4-hour floor in the TCP stack).
     pub fn mobile() -> Self {
         Self {
             // Android VpnService TUN MTU (local interface only; the Android
             // config overrides this from `mtu`, kept in sync as the default).
-            mtu: 4096,
+            mtu: 8192,
             max_connections: 128,
             socket_buffer_bytes: 128 * 1024,
             handshake_timeout_ms: 10_000,
@@ -293,25 +295,37 @@ mod mobile_tests {
     #[test]
     fn mobile_profile_fits_android_ram_and_keeps_push_sockets_alive() {
         let cfg = TcpStackConfig::mobile();
-        assert_eq!(cfg.mtu, 4096, "mobile profile carries the Android TUN MTU");
+        assert_eq!(cfg.mtu, 8192, "mobile profile carries the Android TUN MTU");
         // Worst case counts both directions per flow.
         let socket_budget = cfg.max_connections as u64 * cfg.socket_buffer_bytes as u64 * 2;
         assert!(
             socket_budget <= 32 * 1024 * 1024,
             "mobile buffer budget {socket_budget} bytes exceeds 32 MiB"
         );
-        // The bounded reply queue adds at most 64 KiB per flow on top of the
-        // socket buffers.
+        // The bounded reply queue adds at most `S2C_QUEUE_BYTES_PER_FLOW`
+        // per flow on top of the socket buffers: 256 KiB on Android
+        // (4 queued 64 KiB chunks), 64 KiB elsewhere.
         let reply_budget = cfg.max_connections as u64 * S2C_QUEUE_BYTES_PER_FLOW as u64;
+        let reply_limit = if cfg!(target_os = "android") {
+            32 * 1024 * 1024
+        } else {
+            8 * 1024 * 1024
+        };
         assert!(
-            reply_budget <= 8 * 1024 * 1024,
-            "mobile relay reply queue budget {reply_budget} bytes exceeds 8 MiB"
+            reply_budget <= reply_limit,
+            "mobile relay reply queue budget {reply_budget} bytes exceeds {reply_limit}"
+        );
+        assert_eq!(
+            S2C_QUEUE_BYTES_PER_FLOW / S2C_READ_CHUNK_BYTES,
+            S2C_STREAM_CHANNEL_CAP,
+            "mobile reply queue must stay 4 chunks deep on Android"
         );
         // Bulk-upload flows can retain one 64 KiB coalesce window after a full flush.
         let coalesce_budget = cfg.max_connections as u64 * (64 * 1024);
+        let total_limit = reply_limit + 40 * 1024 * 1024;
         assert!(
-            socket_budget + reply_budget + coalesce_budget <= 48 * 1024 * 1024,
-            "mobile total budget {} bytes exceeds 48 MiB",
+            socket_budget + reply_budget + coalesce_budget <= total_limit,
+            "mobile total budget {} bytes exceeds {total_limit}",
             socket_budget + reply_budget + coalesce_budget
         );
         assert!(

@@ -58,8 +58,9 @@ const SWEEP_CACHE_REFRESH_MS: u64 = 250;
 /// DNS answers alike). The engine returns each buffer after writing it to the
 /// device, so a reply stream reuses one allocation per datagram.
 const REPLY_BUF_POOL_MAX: usize = 32;
-/// Upper capacity bound for a pooled reply buffer: a reply is at most one MTU.
-const REPLY_BUF_RETAIN_CAP: usize = 4096;
+/// Upper capacity bound for a pooled reply buffer: a reply is at most one MTU
+/// (8192 B on the Android TUN, plus `Vec` growth overshoot).
+const REPLY_BUF_RETAIN_CAP: usize = 16384;
 
 /// At most one session-limit line per 30 s window, so a datagram flood cannot
 /// flood the journal with identical lines.

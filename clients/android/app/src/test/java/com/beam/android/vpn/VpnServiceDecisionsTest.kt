@@ -272,7 +272,7 @@ class VpnServiceDecisionsTest {
     }
 
     @Test
-    fun `a network reset is needed only on a real network or link-property change`() {
+    fun `a network reset is needed only on a real network or link-address change`() {
         val v4A = InetAddress.getByName("192.0.2.10")
         val v4B = InetAddress.getByName("192.0.2.11")
         val dns1 = InetAddress.getByName("1.1.1.1")
@@ -307,15 +307,102 @@ class VpnServiceDecisionsTest {
                 7L, fp(addrs = listOf(v4A, v4B)), 7L, fp(addrs = listOf(v4B)),
             ),
         )
-        // Same handle with DNS, route, interface, or MTU change also resets.
-        assertTrue(VpnServiceDecisions.networkResetNeeded(7L, base, 7L, fp(dns = listOf(dns2))))
-        assertTrue(
+        // Same handle with DNS, route, or MTU-only churn keeps flows: common
+        // 5G <-> 4G changes must not RST every healthy TCP/XUDP flow.
+        assertFalse(VpnServiceDecisions.networkResetNeeded(7L, base, 7L, fp(dns = listOf(dns2))))
+        assertFalse(
             VpnServiceDecisions.networkResetNeeded(
                 7L, base, 7L, fp(routes = listOf("0.0.0.0/0 -> 192.0.2.254")),
             ),
         )
+        assertFalse(VpnServiceDecisions.networkResetNeeded(7L, base, 7L, fp(mtu = 1400)))
+        assertFalse(
+            VpnServiceDecisions.networkResetNeeded(
+                7L,
+                base,
+                7L,
+                fp(
+                    dns = listOf(dns2),
+                    routes = listOf("0.0.0.0/0 -> 192.0.2.254"),
+                    mtu = 1400,
+                ),
+            ),
+        )
+        // Same handle with an interface change resets.
         assertTrue(VpnServiceDecisions.networkResetNeeded(7L, base, 7L, fp(iface = "rmnet0")))
-        assertTrue(VpnServiceDecisions.networkResetNeeded(7L, base, 7L, fp(mtu = 1400)))
+        // Same handle with an IPv4 address replacement resets.
+        assertTrue(VpnServiceDecisions.networkResetNeeded(7L, base, 7L, fp(addrs = listOf(v4B))))
+    }
+
+    @Test
+    fun `tracked callback fast path skips snapshots only for same handle and validation state`() {
+        assertTrue(
+            VpnServiceDecisions.isTrackedNetworkCallback(
+                callbackHandle = 7L,
+                lastHandle = 7L,
+                callbackValidated = true,
+                trackedValidated = true,
+            ),
+        )
+        assertTrue(
+            VpnServiceDecisions.isTrackedNetworkCallback(
+                callbackHandle = 7L,
+                lastHandle = 7L,
+                callbackValidated = false,
+                trackedValidated = false,
+            ),
+        )
+        // Link-properties callbacks carry no capability observation.
+        assertTrue(
+            VpnServiceDecisions.isTrackedNetworkCallback(
+                callbackHandle = 7L,
+                lastHandle = 7L,
+                callbackValidated = null,
+                trackedValidated = true,
+            ),
+        )
+        assertTrue(
+            VpnServiceDecisions.isTrackedNetworkCallback(
+                callbackHandle = 7L,
+                lastHandle = 7L,
+                callbackValidated = null,
+                trackedValidated = false,
+            ),
+        )
+        // Real physical switches and validation transitions still inspect the
+        // live active network.
+        assertFalse(
+            VpnServiceDecisions.isTrackedNetworkCallback(
+                callbackHandle = 8L,
+                lastHandle = 7L,
+                callbackValidated = true,
+                trackedValidated = true,
+            ),
+        )
+        assertFalse(
+            VpnServiceDecisions.isTrackedNetworkCallback(
+                callbackHandle = 7L,
+                lastHandle = null,
+                callbackValidated = true,
+                trackedValidated = true,
+            ),
+        )
+        assertFalse(
+            VpnServiceDecisions.isTrackedNetworkCallback(
+                callbackHandle = 7L,
+                lastHandle = 7L,
+                callbackValidated = false,
+                trackedValidated = true,
+            ),
+        )
+        assertFalse(
+            VpnServiceDecisions.isTrackedNetworkCallback(
+                callbackHandle = 7L,
+                lastHandle = 7L,
+                callbackValidated = true,
+                trackedValidated = false,
+            ),
+        )
     }
 
     @Test
@@ -667,8 +754,8 @@ class VpnServiceDecisionsTest {
                 pathInterrupted = false,
             ),
         )
-        // DNS, route, interface, and MTU changes all reset.
-        assertTrue(
+        // DNS, route, and MTU-only changes on the same handle keep flows.
+        assertFalse(
             VpnServiceDecisions.networkResetNeeded(
                 7L,
                 base,
@@ -677,7 +764,7 @@ class VpnServiceDecisionsTest {
                 pathInterrupted = false,
             ),
         )
-        assertTrue(
+        assertFalse(
             VpnServiceDecisions.networkResetNeeded(
                 7L,
                 base,
@@ -686,21 +773,22 @@ class VpnServiceDecisionsTest {
                 pathInterrupted = false,
             ),
         )
+        assertFalse(
+            VpnServiceDecisions.networkResetNeeded(
+                7L,
+                base,
+                7L,
+                fp(mtu = 1400),
+                pathInterrupted = false,
+            ),
+        )
+        // Interface change still resets.
         assertTrue(
             VpnServiceDecisions.networkResetNeeded(
                 7L,
                 base,
                 7L,
                 fp(iface = "rmnet0"),
-                pathInterrupted = false,
-            ),
-        )
-        assertTrue(
-            VpnServiceDecisions.networkResetNeeded(
-                7L,
-                base,
-                7L,
-                fp(mtu = 1400),
                 pathInterrupted = false,
             ),
         )
@@ -792,12 +880,22 @@ class VpnServiceDecisionsTest {
         assertFalse(
             VpnServiceDecisions.networkResetNeeded(seeded.handle, seeded.fingerprint, 7L, base),
         )
-        assertTrue(
+        // Same-handle DNS churn keeps flows even against a seeded baseline.
+        assertFalse(
             VpnServiceDecisions.networkResetNeeded(
                 seeded.handle,
                 seeded.fingerprint,
                 7L,
                 fp(InetAddress.getByName("8.8.8.8")),
+            ),
+        )
+        // An interface change still resets.
+        assertTrue(
+            VpnServiceDecisions.networkResetNeeded(
+                seeded.handle,
+                seeded.fingerprint,
+                7L,
+                fp().copy(interfaceName = "rmnet0"),
             ),
         )
         // Empty-address and missing fingerprints seed nothing: the first real
@@ -817,11 +915,16 @@ class VpnServiceDecisionsTest {
     @Test
     fun `a doze exit resets only degraded or changed networks after a long sleep`() {
         val v4A = InetAddress.getByName("192.0.2.10")
+        val v4B = InetAddress.getByName("192.0.2.11")
         val dns1 = InetAddress.getByName("1.1.1.1")
         val dns2 = InetAddress.getByName("8.8.8.8")
-        fun fp(dns: List<InetAddress> = listOf(dns1)) = VpnServiceDecisions.NetworkFingerprint(
-            "wlan0",
-            listOf(v4A),
+        fun fp(
+            dns: List<InetAddress> = listOf(dns1),
+            iface: String = "wlan0",
+            addrs: List<InetAddress> = listOf(v4A),
+        ) = VpnServiceDecisions.NetworkFingerprint(
+            iface,
+            addrs,
             dns,
             listOf("0.0.0.0/0 -> 192.0.2.1"),
             1500,
@@ -864,7 +967,7 @@ class VpnServiceDecisionsTest {
                 fingerprint = base,
             ),
         )
-        // A changed handle or fingerprint resets after a long sleep.
+        // A changed handle, interface, or address resets after a long sleep.
         assertTrue(
             VpnServiceDecisions.dozeExitResetNeeded(
                 isDegraded = false,
@@ -877,6 +980,29 @@ class VpnServiceDecisionsTest {
             ),
         )
         assertTrue(
+            VpnServiceDecisions.dozeExitResetNeeded(
+                isDegraded = false,
+                sleepMs = minSleepMs,
+                minSleepMs = minSleepMs,
+                lastHandle = 7L,
+                lastFingerprint = base,
+                handle = 7L,
+                fingerprint = fp(iface = "rmnet0"),
+            ),
+        )
+        assertTrue(
+            VpnServiceDecisions.dozeExitResetNeeded(
+                isDegraded = false,
+                sleepMs = minSleepMs,
+                minSleepMs = minSleepMs,
+                lastHandle = 7L,
+                lastFingerprint = base,
+                handle = 7L,
+                fingerprint = fp(addrs = listOf(v4B)),
+            ),
+        )
+        // Same-handle DNS churn keeps flows even after a long sleep.
+        assertFalse(
             VpnServiceDecisions.dozeExitResetNeeded(
                 isDegraded = false,
                 sleepMs = minSleepMs,

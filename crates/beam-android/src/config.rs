@@ -13,8 +13,8 @@ use serde::Deserialize;
 use tokio::sync::watch;
 
 /// Default interface MTU for the `VpnService` TUN: local TUN interface only,
-/// so 4096 cuts TUN syscalls per byte without touching the outer socket MSS.
-pub const DEFAULT_MTU: usize = 4096;
+/// so 8192 cuts TUN syscalls per byte without touching the outer socket MSS.
+pub const DEFAULT_MTU: usize = 8192;
 /// Highest accepted interface MTU.
 pub const MAX_MTU: usize = 9000;
 /// Lowest accepted interface MTU.
@@ -29,10 +29,10 @@ pub const MOBILE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// instead of the desktop 30 s default.
 pub const MOBILE_UPSTREAM_TCP_USER_TIMEOUT: Duration = Duration::from_secs(60);
 /// Mobile upstream `TCP_NOTSENT_LOWAT`: keep the kernel's unsent queue shallow
-/// (64 KiB) so a lossy uplink cannot build a megabyte-scale backlog of stale
+/// (256 KiB) so a lossy uplink cannot build a megabyte-scale backlog of stale
 /// upload bytes. Only unsent bytes are bounded; in-flight/retransmit data and
 /// `SO_SNDBUF` autotuning stay untouched.
-pub const MOBILE_TCP_NOTSENT_LOWAT: u32 = 64 * 1024;
+pub const MOBILE_TCP_NOTSENT_LOWAT: u32 = 256 * 1024;
 /// Mobile DNS LRU cache cap (half of desktop's 1024; ~200 KiB worst-case RSS).
 pub const MOBILE_DNS_CACHE_SIZE: usize = 512;
 /// Lowest accepted mobile TCP connection cap.
@@ -233,7 +233,7 @@ impl AndroidEngineConfig {
         // Bound stalled TCP relay writes and idle XUDP muxes to 60 s instead of
         // the desktop 300 s default while keeping relay reads uncapped for push.
         client.idle_timeout = MOBILE_IDLE_TIMEOUT;
-        // Mobile upstream socket policy: 60 s user timeout, a shallow 64 KiB
+        // Mobile upstream socket policy: 60 s user timeout, a shallow 256 KiB
         // unsent queue for lossy cellular uplinks, and no pacing ceiling
         // (gated off until A/B shows it does not throttle clean links).
         // Desktop keeps the 30 s timeout, no lowat, and no pacing cap.
@@ -437,7 +437,7 @@ mod tests {
     #[test]
     fn defaults_follow_the_mobile_plan() {
         let cfg = AndroidEngineConfig::default();
-        assert_eq!(cfg.mtu, 4096);
+        assert_eq!(cfg.mtu, 8192);
         assert_eq!(cfg.tun_name, "tun0");
         assert_eq!(cfg.tun_ipv4, "198.19.0.1");
         assert_eq!(cfg.tun_dns_ipv4, "198.19.0.2");
@@ -478,7 +478,7 @@ mod tests {
             engine.client.upstream_tcp_user_timeout,
             Duration::from_secs(60)
         );
-        assert_eq!(engine.client.upstream_tcp_notsent_lowat, Some(64 * 1024));
+        assert_eq!(engine.client.upstream_tcp_notsent_lowat, Some(256 * 1024));
         assert_eq!(engine.client.upstream_tcp_max_pacing_rate_bps, None);
         assert_eq!(
             engine.client.server_addr,

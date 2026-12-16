@@ -1480,6 +1480,29 @@ mod tests {
         assert_eq!(updated, vec![SocketAddr::from(([192, 0, 2, 2], 443))]);
     }
 
+    /// Offset just past the question section (name + qtype + qclass).
+    ///
+    /// Stub queries end with an EDNS0 OPT record after the question, so
+    /// fixtures must not read the qtype from the packet tail or echo the
+    /// whole query tail as the question.
+    fn query_question_end(query: &[u8]) -> usize {
+        let mut offset = 12;
+        loop {
+            let len = usize::from(*query.get(offset).expect("query name label"));
+            offset += 1;
+            if len == 0 {
+                break;
+            }
+            offset += len;
+        }
+        offset + 4
+    }
+
+    fn query_qtype(query: &[u8]) -> u16 {
+        let end = query_question_end(query);
+        u16::from_be_bytes([query[end - 4], query[end - 3]])
+    }
+
     fn build_dns_answer(query: &[u8], flags: u16, answers: &[(u16, u32, &[u8])]) -> Vec<u8> {
         let mut resp = Vec::new();
         // Echo transaction ID from query.
@@ -1489,8 +1512,8 @@ mod tests {
         resp.extend_from_slice(&(answers.len() as u16).to_be_bytes()); // ANCOUNT
         resp.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
         resp.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
-        // Echo original question section.
-        resp.extend_from_slice(&query[12..]);
+        // Echo original question section (not the trailing EDNS0 OPT).
+        resp.extend_from_slice(&query[12..query_question_end(query)]);
         for &(rtype, ttl, rdata) in answers {
             // Compression pointer to QNAME at offset 12 (0xc00c).
             resp.extend_from_slice(&[0xc0, 0x0c]);
@@ -1659,7 +1682,7 @@ mod tests {
             let mut buf = [0u8; 512];
             for _ in 0..2 {
                 let (n, peer) = udp.recv_from(&mut buf).await.expect("udp recv");
-                let qtype = u16::from_be_bytes([buf[n - 4], buf[n - 3]]);
+                let qtype = query_qtype(&buf[..n]);
                 let resp = if qtype == 1 {
                     // Return TC=1 (truncated) for A query so stub must retry over TCP.
                     build_dns_answer(&buf[..n], 0x8380, &[])
@@ -1745,7 +1768,7 @@ mod tests {
             let mut buf = [0u8; 512];
             for _ in 0..2 {
                 let (n, peer) = good_ns.recv_from(&mut buf).await.expect("good recv");
-                let qtype = u16::from_be_bytes([buf[n - 4], buf[n - 3]]);
+                let qtype = query_qtype(&buf[..n]);
                 let resp = if qtype == 1 {
                     build_dns_answer(&buf[..n], 0x8180, &[(1, 1, &[198, 51, 100, 9])])
                 } else {
@@ -1796,7 +1819,7 @@ mod tests {
             for _ in 0..2 {
                 let (n, peer) = server.recv_from(&mut buf).await.expect("recv query");
                 let query = &buf[..n];
-                let qtype = u16::from_be_bytes([query[n - 4], query[n - 3]]);
+                let qtype = query_qtype(query);
                 let mut resp = Vec::new();
                 resp.extend_from_slice(&query[..2]);
                 resp.extend_from_slice(&0x8180u16.to_be_bytes());

@@ -53,9 +53,9 @@ object VpnServiceDecisions {
 
     /**
      * Pure-JVM snapshot of the underlying network's routing/address properties.
-     * Comparing all fields ensures same-handle DNS, gateway/route, interface,
-     * or MTU changes still trigger a native reset while benign validation flaps
-     * keep healthy flows alive.
+     * Interface and link-address changes drive flow resets; DNS, route, and MTU
+     * are captured for observation but same-handle churn in them keeps healthy
+     * flows alive (common during 5G <-> 4G handovers).
      */
     data class NetworkFingerprint(
         val interfaceName: String?,
@@ -184,9 +184,10 @@ object VpnServiceDecisions {
 
     /**
      * True when a debounced network callback must reset engine flows: the first
-     * observation, a different underlying network, a lost set of link
-     * addresses, a changed interface/DNS/route/MTU configuration, degradation,
-     * or a pending redelivery.
+     * observation, a different underlying network, a changed interface, a lost
+     * or replaced link address, degradation, or a pending redelivery. Same-handle
+     * DNS, route, and MTU-only changes keep flows: 5G <-> 4G churn commonly
+     * rewrites them without invalidating existing TCP/XUDP sockets.
      *
      * [pathInterrupted] means a *prolonged* validation interruption, already
      * filtered through [validationFlapNeedsReset] so a brief same-network flap
@@ -224,11 +225,27 @@ object VpnServiceDecisions {
         // just records the baseline instead of RSTing flows a second time.
         if (lastFingerprint == null) return !lastFingerprintUnknown
         if (linkChangeNeedsReset(lastFingerprint.linkAddresses, fingerprint.linkAddresses)) return true
-        return lastFingerprint.interfaceName != fingerprint.interfaceName ||
-            lastFingerprint.dnsServers != fingerprint.dnsServers ||
-            lastFingerprint.routeSpecs != fingerprint.routeSpecs ||
-            lastFingerprint.mtu != fingerprint.mtu
+        return lastFingerprint.interfaceName != fingerprint.interfaceName
     }
+
+    /**
+     * True when a [NetworkMonitor] callback for [callbackHandle] targets the
+     * already-tracked physical network [lastHandle] and its validation state is
+     * unchanged: [callbackValidated] equals [trackedValidated], or is null when
+     * the callback carries no capability observation (onLinkPropertiesChanged).
+     * Such a callback can be handled without activeNetworkSnapshot() binder
+     * IPCs. Any handle mismatch or validation transition still takes the
+     * snapshot path so physical switches, loss, VPN rejection, and validation
+     * transitions stay reliable.
+     */
+    fun isTrackedNetworkCallback(
+        callbackHandle: Long,
+        lastHandle: Long?,
+        callbackValidated: Boolean?,
+        trackedValidated: Boolean,
+    ): Boolean = lastHandle != null &&
+        callbackHandle == lastHandle &&
+        (callbackValidated == null || callbackValidated == trackedValidated)
 
     /**
      * The physical network handle selected from an active-network lookup, or

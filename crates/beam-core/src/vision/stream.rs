@@ -225,6 +225,14 @@ where
         if self.direct_publish_pending && self.write_carry_pending_len() == 0 {
             self.publish_write_direct();
             self.direct_publish_pending = false;
+        } else if !self.writer.padding_enabled()
+            && !self.write_direct
+            && self.write_queue.is_empty()
+            && self.write_carry_pending_len() == 0
+        {
+            // End (not Direct) has drained: later writes bypass framing, so
+            // the framed-slot buffers return their allocations.
+            self.release_write_buffers();
         }
     }
 
@@ -537,6 +545,13 @@ where
                     // without consuming the first raw bytes.
                     this.release_read_buffers();
                     this.read_handoff_tx.send_replace(true);
+                } else if matches!(this.reader.mode(), VisionReaderMode::Ended)
+                    && this.read_out_offset >= this.read_out.len()
+                {
+                    // End has drained (the read buffer and read-ahead above
+                    // are empty, and `read_out` drained at the loop top):
+                    // later reads bypass framing, so release the buffers.
+                    this.release_read_buffers();
                 }
                 return Pin::new(&mut this.inner).poll_read(cx, buf);
             }
