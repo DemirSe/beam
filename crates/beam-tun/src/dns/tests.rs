@@ -802,6 +802,44 @@ async fn oversized_query_is_rejected_before_a_udp_only_upstream_dial() {
     );
 }
 
+#[tokio::test]
+async fn oversized_udp_query_gets_immediate_servfail_with_matching_id() {
+    let (interceptor, mut tun_rx) = test_interceptor(None);
+    let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_001);
+    let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
+    let mut wire = build_query(0xbeef, "big.example", 1);
+    wire.resize(MAX_DNS_QUERY_BYTES + 1, 0);
+    assert_eq!(wire.len(), MAX_DNS_QUERY_BYTES + 1);
+    let dropped_before = interceptor.stats().dropped_malformed;
+
+    interceptor.handle_query(src, dst, &wire);
+
+    let reply = timeout(Duration::from_secs(2), tun_rx.recv())
+        .await
+        .expect("oversized UDP query must get an immediate SERVFAIL, not a drop")
+        .expect("reply packet");
+    let udp = crate::packet::parse_udp(crate::packet::parse_ip(&reply).expect("ip").payload)
+        .expect("udp");
+    assert_eq!(udp.payload.len(), 12, "SERVFAIL must be header-only");
+    assert_eq!(
+        u16::from_be_bytes([udp.payload[0], udp.payload[1]]),
+        0xbeef,
+        "transaction ID must be copied from the query"
+    );
+    assert_eq!(udp.payload[2] & 0x80, 0x80, "QR must be 1");
+    assert_eq!(udp.payload[2] & 0x01, 0x01, "RD bit must be copied");
+    assert_eq!(udp.payload[3] & 0x0f, 2, "RCODE must be SERVFAIL");
+    assert!(
+        udp.payload[4..12].iter().all(|&b| b == 0),
+        "all section counts must be zero"
+    );
+    assert_eq!(
+        interceptor.stats().dropped_malformed,
+        dropped_before + 1,
+        "the oversized query must still be counted"
+    );
+}
+
 #[test]
 fn dns_upstream_display_omits_the_doh_path() {
     // Profile IDs and tokens live in the DoH path, and this string reaches

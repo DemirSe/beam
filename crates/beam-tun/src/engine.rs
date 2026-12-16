@@ -57,7 +57,7 @@ const C2S_COALESCE_TARGET: usize = 64 * 1024;
 const FIRST_PAYLOAD_WAIT: Duration = Duration::from_millis(10);
 // Android reads upstream replies in 64 KiB chunks (matching desktop) so
 // Tokio wakes 4x less often per byte than the old 16 KiB chunk; the bounded
-// 256 KiB per-flow reply queue caps the transient RSS cost.
+// 192 KiB per-flow reply queue caps the transient RSS cost.
 #[cfg(target_os = "android")]
 const S2C_READ_BUF_BYTES: usize = 64 * 1024;
 #[cfg(not(target_os = "android"))]
@@ -1326,6 +1326,13 @@ where
                                 // private-drop policy would blackhole the
                                 // stub's TCP retry before the stack sees it.
                                 RouteDecision::ProxyTcp
+                            } else if is_tun_dns_dot_packet(&ip, tun_dns_peer) {
+                                // DoT to the configured TUN DNS peer: RST at
+                                // once so the Private DNS probe fails over
+                                // instead of stalling on the private drop.
+                                // The default peer address is also rejected
+                                // inside `RoutePolicy::classify`.
+                                RouteDecision::RejectTcpRst
                             } else {
                                 config.route.classify(&ip)
                             };
@@ -2121,7 +2128,10 @@ async fn relay_c2s<W: AsyncWriteExt + Unpin>(
 /// A clean upstream EOF ends the write half with FIN; every failure exit
 /// (read error/timeout, send error/timeout, aborted upload direction) ends
 /// it with RST via [`TunTcpWriter::abort`], so truncation never looks like
-/// a clean EOF to the local application.
+/// a clean EOF to the local application. One read error is not a failure:
+/// `UnexpectedEof` is a bare FIN without TLS `close_notify`, which is how
+/// a peer closes an idle established flow (the server relay treats it the
+/// same way), so it also ends with FIN.
 #[allow(clippy::too_many_arguments)]
 async fn relay_s2c<R: AsyncReadExt + Unpin>(
     mut tun_w: TunTcpWriter,
@@ -2184,6 +2194,13 @@ async fn relay_s2c<R: AsyncReadExt + Unpin>(
                     tracker.record_pool_late_failure();
                 }
                 tun_w.return_buf(buf);
+                if err.kind() == io::ErrorKind::UnexpectedEof {
+                    // Bare FIN without `close_notify` on an established flow:
+                    // every complete record read so far was already
+                    // forwarded, so end with FIN instead of an RST that
+                    // would put push/idle sockets into reconnect backoff.
+                    break;
+                }
                 warn_relay_io(dst, "read", &err);
                 failed = true;
                 break;
@@ -2615,6 +2632,19 @@ fn is_tun_dns_tcp_packet(ip: &IpPacketView<'_>, peer: Option<Ipv4Addr>) -> bool 
         && parse_tcp(ip.payload).is_some_and(|tcp| {
             is_tun_dns_tcp_target(SocketAddr::new(ip.dst_ip, tcp.dst_port), peer)
         })
+}
+
+/// Returns `true` only for TCP packets addressed to the configured DNS peer
+/// on port 853 (DNS-over-TLS), so the engine can RST the probe at once
+/// instead of letting the private-destination drop stall it.
+fn is_tun_dns_dot_packet(ip: &IpPacketView<'_>, peer: Option<Ipv4Addr>) -> bool {
+    // No DNS peer configured: skip the TCP parse entirely (runs per packet).
+    let Some(peer) = peer else {
+        return false;
+    };
+    ip.protocol == IP_PROTO_TCP
+        && ip.dst_ip == IpAddr::V4(peer)
+        && parse_tcp(ip.payload).is_some_and(|tcp| tcp.dst_port == 853)
 }
 
 /// Serves an accepted local stream on the DNS interceptor instead of dialing
@@ -3777,6 +3807,48 @@ mod tests {
         ));
         let raw = packet(peer, 53);
         assert!(!is_tun_dns_tcp_packet(
+            &parse_ip(&raw).expect("test IP packet"),
+            None
+        ));
+    }
+
+    #[test]
+    fn tun_dns_dot_packet_predicate_matches_only_the_configured_peer_853() {
+        let peer = Ipv4Addr::new(172, 19, 0, 2);
+        let src = IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1));
+        let packet = |dst: Ipv4Addr, port: u16| {
+            build_ip_tcp_packet_slices(
+                src,
+                54_000,
+                IpAddr::V4(dst),
+                port,
+                1,
+                0,
+                0x02,
+                65_535,
+                &[],
+                &[],
+                &[],
+            )
+            .expect("test TCP packet")
+        };
+        let raw = packet(peer, 853);
+        assert!(is_tun_dns_dot_packet(
+            &parse_ip(&raw).expect("test IP packet"),
+            Some(peer)
+        ));
+        let raw = packet(peer, 443);
+        assert!(!is_tun_dns_dot_packet(
+            &parse_ip(&raw).expect("test IP packet"),
+            Some(peer)
+        ));
+        let raw = packet(Ipv4Addr::new(172, 19, 0, 3), 853);
+        assert!(!is_tun_dns_dot_packet(
+            &parse_ip(&raw).expect("test IP packet"),
+            Some(peer)
+        ));
+        let raw = packet(peer, 853);
+        assert!(!is_tun_dns_dot_packet(
             &parse_ip(&raw).expect("test IP packet"),
             None
         ));
@@ -7042,6 +7114,47 @@ mod tests {
         assert!(
             !aborted.load(Ordering::Acquire),
             "a clean upstream EOF must keep the FIN ending"
+        );
+    }
+
+    /// Peer closed the TLS stream without `close_notify` (bare TCP FIN):
+    /// the read fails with `UnexpectedEof` instead of returning `Ok(0)`.
+    struct EofWithoutCloseNotifyReader;
+
+    impl tokio::io::AsyncRead for EofWithoutCloseNotifyReader {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "bare FIN without close_notify",
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn s2c_eof_without_close_notify_ends_with_fin_not_rst() {
+        let aborted = Arc::new(AtomicBool::new(false));
+        let (tun_w, _rx_out) = s2c_test_writer(Arc::clone(&aborted));
+        let c2s_aborted = Notify::new();
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5228);
+        relay_s2c(
+            tun_w,
+            EofWithoutCloseNotifyReader,
+            dst,
+            None,
+            None,
+            None,
+            Duration::from_secs(30),
+            &c2s_aborted,
+            false,
+        )
+        .await;
+        assert!(
+            !aborted.load(Ordering::Acquire),
+            "a bare FIN without close_notify must end with FIN, not RST"
         );
     }
 

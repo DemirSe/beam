@@ -267,7 +267,8 @@ VLESS with `xtls-rprx-vision` is expected to work.
 - XUDP limits come from `limits.max_xudp_sessions` and
   `limits.xudp_recv_buffer_bytes` (example defaults: 256 sessions and 128 KiB
   per socket). A mux holds at most half the global active slots. XUDP idle
-  expiry is at most 60 seconds even when `idle_timeout_ms` is 300 seconds.
+  expiry is at most 60 seconds even with the 30-minute default
+  `idle_timeout_ms` (1800000).
 - A GlobalID socket keeps one global session slot through retention and
   reattachment. The slot is shared with any queued work that still owns the
   session, so evicting or expiring the retained entry cannot release a permit
@@ -277,8 +278,8 @@ VLESS with `xtls-rprx-vision` is expected to work.
   connection, and the pool equals `max_xudp_sessions` (256 with the example
   config); a stream owns one relay socket, or up to two in packetaddr mode when
   both address families bind. The legacy idle clock is capped at 60 seconds
-  like the XUDP one, so with the documented 300 s `idle_timeout_ms` an idle
-  flow releases its permit five times sooner than the TCP relay would; a send
+  like the XUDP one, so with the 30-minute default `idle_timeout_ms` an idle
+  flow releases its permit 30 times sooner than the TCP relay would; a send
   or an admitted reply resets the clock. The effective clock is
   `min(idle_timeout_ms, 60 s)`, so a smaller configured value shortens UDP
   flows too. Legacy relay sockets request 128 KiB for both `SO_RCVBUF`
@@ -301,7 +302,12 @@ VLESS with `xtls-rprx-vision` is expected to work.
 A TCP/53 query for a local name is retried over TCP to the local resolver when
 the UDP answer is truncated, and a local query above 1232 bytes uses that TCP
 path. A failed retry returns SERVFAIL, never `TC=1`. UDP/53 clients keep the
-`TC=1` fallback, and the tunneled resolver is unchanged. A query sent to the
+`TC=1` fallback, while a UDP/53 query above 1232 bytes receives an immediate
+minimal SERVFAIL instead of a silent drop: a 12-byte header copies the
+transaction ID and RD bit, sets QR=1, RA=1, and RCODE=2 (SERVFAIL), and zeroes
+every section count. The oversized query is still counted in
+`dropped_malformed`, and a packet with QR=1 is never answered. The tunneled
+resolver is unchanged. A query sent to the
 local resolver carries an EDNS0 UDP payload of at most 4096 bytes, the size of
 the receive buffer, so the resolver cannot answer with a datagram that this
 socket would truncate. A synthetic answer to a TCP/53 query keeps the client's
@@ -309,6 +315,12 @@ EDNS0 OPT for queries up to 16 384 bytes; a UDP/53 answer stays bounded at 1232
 bytes. A cache hit serves every answer, authority, and additional record with
 its remaining TTL, `original - elapsed`; the OPT TTL word is never changed, and
 a TTL of 0 tells the stub not to cache.
+
+TCP to the TUN DNS peer on port 853 (DNS-over-TLS), by default
+`198.19.0.2:853`, gets an immediate TCP RST instead of the private-destination
+silent drop, so Android's opportunistic Private DNS probe fails over promptly.
+Port 853 to any other private destination still drops silently, and other
+ports to the peer keep normal destination policy.
 
 The stub resolver binds a response to its query before it trusts flags or
 records. `QDCOUNT` must be 1. The question name (case-insensitive), qtype, and
@@ -404,8 +416,8 @@ with cold-dial fallback.
   - The server can close a parked connection before the TTL expires.
     The server waits for the VLESS request only until its handshake
     deadline. A short `limits.handshake_timeout_ms` closes the parked
-    stream early. The generated guidance sets 20000 ms. The example
-    config sets 60000 ms. Both values exceed the 30 s TTL plus one
+    stream early. The generated guidance recommends 40000 ms or more. The
+    example config sets 60000 ms. Both values exceed the 30 s TTL plus one
     handshake RTT. An authenticated parked socket holds one connection
     permit until the server deadline. Operators who set a shorter server
     timeout keep correct fallback behaviour. The client probes parked
@@ -526,16 +538,30 @@ with cold-dial fallback.
   `min(idle_timeout, 30 s)`, so a half-open sink cannot hold an async relay
   task for the full idle timeout after its source has finished; expiry there
   is reported as a `relay shutdown` timeout. Destinations on push ports
-  (`5222`, `5223`, `5228` to `5230`, and `8883`) get a relay idle floor of
-  4 hours. The floor applies even if the configured idle timeout is
-  shorter. For a push-port TCP destination, the server also sets TCP
-  keepalive on the accepted client socket. The default is 420 s idle,
+  (`5222`, `5223`, `5228` to `5230`, `8883`, and MQTT `1883`) get a relay
+  idle floor of 4 hours. The floor applies even if the configured idle timeout
+  is shorter. The shipped `config.example.toml` default is
+  `idle_timeout_ms = 1800000` (30 minutes, matching the mobile client's
+  30-minute TCP idle timeout); generated guidance recommends keeping it at
+  1800000 so idle app sockets (WhatsApp `443`, Telegram, WebSockets) are not
+  reaped at 5 minutes. For a push-port TCP destination, the server also sets
+  TCP keepalive on the accepted client socket. The default is 180 s idle,
   a 15 s probe interval, and 3 probes. The server probes keep the carrier
-  CGNAT mapping alive during phone sleep. `BEAM_PUSH_KEEPALIVE_IDLE_SECS`
-  sets the idle time in seconds. The value `0` disables the keepalive. The
-  server clamps other values to the range 60 to 3600 seconds. A failed
-  socket option logs once and the relay continues. Non-push sockets get no
-  client keepalive. Both paths count that expiry
+  CGNAT mapping alive during phone sleep. Because the accepted socket starts
+  with `TCP_USER_TIMEOUT = 45 s`, which takes precedence over `TCP_KEEPCNT`
+  once a probe is outstanding, the push-port path also sets
+  `TCP_USER_TIMEOUT = idle + (count - 1) * interval` (210 s at the default)
+  so all 3 probes run instead of aborting after the first.
+  `BEAM_PUSH_KEEPALIVE_IDLE_SECS` sets the idle time in seconds. The value `0`
+  disables the keepalive. The server clamps other values to the range 60 to
+  3600 seconds. A failed socket option logs once and the relay continues.
+  Non-push sockets get no client keepalive. When an authenticated relay's
+  whole-connection idle timeout fires, both relay paths attempt one
+  best-effort clean shutdown of the client writer and target writer, bounded
+  by a shared 2 s deadline. A non-raw TLS writer sends `close_notify` before
+  FIN; a Vision writer already switched to Direct raw skips `close_notify`
+  and ends with a raw FIN. A shutdown error or timeout is logged at `debug`
+  and does not replace the idle-timeout error. Both paths count that expiry
   once per direction in the `relay_shutdown_timeout` counter: only
   attempted shutdowns count (a direction dropped as a sibling before its
   final shutdown does not), a writer that itself reports `TimedOut` counts
@@ -558,8 +584,11 @@ with cold-dial fallback.
   the current slice. The slice that empties the pipe never sets the flag.
   Trickle traffic therefore never waits for a follow-up slice.
 - Keep `net.ipv4.tcp_mtu_probing=0` unless a measured PMTU failure justifies a
-  change. Client TUN profiles use MTU 1500; lowering that MTU loses some
-  HTTP/3 paths and stalls large H3 bodies in gVisor.
+  change. Desktop client TUN profiles use MTU 1500; lowering that MTU loses
+  some HTTP/3 paths and stalls large H3 bodies in gVisor. The Android
+  `VpnService` profile defaults its local TUN MTU to 8192 (`DEFAULT_MTU`,
+  accepted range 576..=9000), which cuts TUN syscalls per byte without
+  changing outer socket MSS or `TCP_MAXSEG=1400`.
 
 ## Proxy TCP stack
 
@@ -624,11 +653,13 @@ with cold-dial fallback.
   tail in the out-of-order queue only while in-order plus out-of-order bytes
   stay within `max_rcv_buf`. Otherwise the tail is dropped and the peer
   retransmits it.
-- A clean server-to-client EOF ends the local write side with FIN. Every
-  failure exit ends it with RST instead: upstream read error or timeout,
-  send error or timeout, and an aborted client-to-server direction. RST
-  discards unsent buffered bytes. Truncation is therefore not presented as a
-  clean FIN. The client-to-server direction keeps its existing ending.
+- A clean server-to-client EOF ends the local write side with FIN. A bare TCP
+  FIN without TLS `close_notify` (`UnexpectedEof`) is also a clean EOF and
+  ends with FIN, so an idle push socket does not enter reconnect backoff.
+  Every other failure exit ends it with RST instead: upstream read error or
+  timeout, send error or timeout, and an aborted client-to-server direction.
+  RST discards unsent buffered bytes. Truncation is therefore not presented
+  as a clean FIN. The client-to-server direction keeps its existing ending.
 
 ## Client (`beam-client`)
 
@@ -783,7 +814,9 @@ platform-independent core shared with the Android `VpnService` backend.
   for the interceptor, and sets the derived TUN DNS peer from its TUN DNS
   address (default `198.19.0.2`) whenever the interceptor is enabled, so
   TCP/53 to that peer is served by the local interceptor on Android too
-  rather than proxied. Its profile sets `single_label_local = false`,
+  rather than proxied; TCP/853 to that peer is fast-rejected with RST so the
+  Android Private DNS probe does not stall on the private-destination drop.
+  Its profile sets `single_label_local = false`,
   so dotless names use the tunneled resolver. Other clients keep the local
   resolver default for dotless names. Note the LAN DNS trust
   boundary for `bypass.domains`: those names are resolved via the unauthenticated

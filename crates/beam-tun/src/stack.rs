@@ -241,7 +241,7 @@ impl TcpStackConfig {
     ///
     /// Worst case is 128 flows times 128 KiB times two directions (32 MiB),
     /// plus the bounded relay reply queue (`S2C_STREAM_CHANNEL_CAP` queued
-    /// 64 KiB chunks: 4 per flow on Android, 256 KiB per flow, 32 MiB in
+    /// 64 KiB chunks: 3 per flow on Android, 192 KiB per flow, 24 MiB in
     /// total, and 1 per flow elsewhere),
     /// plus up to 64 KiB of retained bulk-upload coalesce capacity per flow
     /// (8 MiB in total). The 30-minute idle timeout keeps 15-minute FCM/MTalk
@@ -303,8 +303,8 @@ mod mobile_tests {
             "mobile buffer budget {socket_budget} bytes exceeds 32 MiB"
         );
         // The bounded reply queue adds at most `S2C_QUEUE_BYTES_PER_FLOW`
-        // per flow on top of the socket buffers: 256 KiB on Android
-        // (4 queued 64 KiB chunks), 64 KiB elsewhere.
+        // per flow on top of the socket buffers: 192 KiB on Android
+        // (3 queued 64 KiB chunks), 64 KiB elsewhere.
         let reply_budget = cfg.max_connections as u64 * S2C_QUEUE_BYTES_PER_FLOW as u64;
         let reply_limit = if cfg!(target_os = "android") {
             32 * 1024 * 1024
@@ -318,8 +318,15 @@ mod mobile_tests {
         assert_eq!(
             S2C_QUEUE_BYTES_PER_FLOW / S2C_READ_CHUNK_BYTES,
             S2C_STREAM_CHANNEL_CAP,
-            "mobile reply queue must stay 4 chunks deep on Android"
+            "mobile reply queue depth must derive from the queue byte budget"
         );
+        if cfg!(target_os = "android") {
+            assert_eq!(
+                S2C_STREAM_CHANNEL_CAP, 3,
+                "Android reply queue stays 3 chunks deep (192 KiB)"
+            );
+            assert_eq!(S2C_QUEUE_BYTES_PER_FLOW, 192 * 1024);
+        }
         // Bulk-upload flows can retain one 64 KiB coalesce window after a full flush.
         let coalesce_budget = cfg.max_connections as u64 * (64 * 1024);
         let total_limit = reply_limit + 40 * 1024 * 1024;
@@ -332,6 +339,58 @@ mod mobile_tests {
             cfg.idle_timeout_ms >= 1_800_000,
             "mobile idle timeout must cover 15-minute push sockets"
         );
+    }
+
+    #[test]
+    fn mobile_high_ram_256_flow_worst_case_s2c_budget() {
+        // High-RAM tier: the mobile profile with the flow cap raised to the
+        // 256-flow maximum (`MAX_MOBILE_TCP_CONNECTIONS` on Android).
+        let cfg = TcpStackConfig {
+            max_connections: 256,
+            ..TcpStackConfig::mobile()
+        };
+        assert_eq!(cfg.max_connections, 256);
+        assert_eq!(cfg.socket_buffer_bytes, 128 * 1024);
+
+        // Worst-case server-to-client bytes held per flow: the bounded
+        // reply channel slots, plus one chunk held by `relay_s2c` while it
+        // waits for channel room, plus one `relay_pending` chunk held by
+        // the stack while its send buffer is full.
+        let held_chunks = S2C_STREAM_CHANNEL_CAP as u64 + 2;
+        let per_flow = held_chunks * S2C_READ_CHUNK_BYTES as u64;
+        let expected_per_flow: u64 = if cfg!(target_os = "android") {
+            5 * 64 * 1024 // 3 channel + relay-held + relay_pending = 320 KiB
+        } else {
+            3 * 64 * 1024 // 1 channel + relay-held + relay_pending = 192 KiB
+        };
+        assert_eq!(
+            per_flow, expected_per_flow,
+            "256-flow worst-case s2c bytes per flow must stay documented"
+        );
+        let s2c_total = per_flow * cfg.max_connections as u64;
+        let expected_s2c_total: u64 = if cfg!(target_os = "android") {
+            80 * 1024 * 1024
+        } else {
+            48 * 1024 * 1024
+        };
+        assert_eq!(s2c_total, expected_s2c_total);
+
+        // Total worst case: both socket buffer directions, the s2c held
+        // chunks above, and one retained 64 KiB bulk-upload coalesce
+        // window per flow.
+        let socket_total = cfg.max_connections as u64 * cfg.socket_buffer_bytes as u64 * 2;
+        let coalesce_total = cfg.max_connections as u64 * (64 * 1024);
+        let total = socket_total + s2c_total + coalesce_total;
+        let limit: u64 = if cfg!(target_os = "android") {
+            160 * 1024 * 1024 // 64 MiB sockets + 80 MiB s2c + 16 MiB coalesce
+        } else {
+            128 * 1024 * 1024 // 64 MiB sockets + 48 MiB s2c + 16 MiB coalesce
+        };
+        assert!(
+            total <= limit,
+            "256-flow mobile worst-case budget {total} bytes exceeds {limit}"
+        );
+        assert_eq!(total, limit, "256-flow budget must stay accounted exactly");
     }
 }
 

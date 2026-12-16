@@ -37,11 +37,14 @@ const MAX_OOO_SEGMENTS: usize = 256;
 const STREAM_CHANNEL_CAP: usize = 16;
 /// Upper bound on relay -> stack reply bytes queued per flow on mobile profiles
 /// (`socket_buffer_bytes <= 128 KiB`). This is charged on top of the two socket buffers.
-/// Android queues 256 KiB (4 x 64 KiB chunks) so upstream reads wake Tokio
+/// Android queues 192 KiB (3 x 64 KiB chunks) so upstream reads wake Tokio
 /// 4x less often than the old 16 KiB chunk / 64 KiB queue; other targets keep
 /// the 64 KiB queue (`S2C_STREAM_CHANNEL_CAP` derives the depth either way).
+/// Counting the chunk held in `relay_s2c` and the one `relay_pending` chunk
+/// in the stack, the Android worst case is 5 chunks (320 KiB) per flow,
+/// down from 6 chunks (384 KiB).
 #[cfg(target_os = "android")]
-pub(crate) const S2C_QUEUE_BYTES_PER_FLOW: usize = 256 * 1024;
+pub(crate) const S2C_QUEUE_BYTES_PER_FLOW: usize = 192 * 1024;
 #[cfg(not(target_os = "android"))]
 pub(crate) const S2C_QUEUE_BYTES_PER_FLOW: usize = 64 * 1024;
 /// Upper bound on relay -> stack reply bytes queued per flow on desktop profiles
@@ -152,9 +155,10 @@ fn note_conn_limit(
 
 /// Well-known mobile push / messaging ports exempt from Tier-3 idle eviction so
 /// Google Play Services FCM (`5228..=5230`), WhatsApp/XMPP (`5222`/`5223`), and
-/// MQTT TLS (`8883`) never receive spurious RSTs or enter reconnect backoff.
+/// MQTT (`1883` plain, `8883` TLS) never receive spurious RSTs or enter
+/// reconnect backoff.
 pub(crate) const fn is_protected_push_port(dst_port: u16) -> bool {
-    matches!(dst_port, 5222 | 5223 | 5228 | 5229 | 5230 | 8883)
+    matches!(dst_port, 5222 | 5223 | 5228 | 5229 | 5230 | 8883 | 1883)
 }
 /// Idle floor for protected push ports: 4 hours instead of the profile's
 /// 30-minute mobile idle timeout, so a silent WhatsApp/FCM/MQTT socket is
@@ -2926,6 +2930,18 @@ mod push_idle_floor_tests {
 
     #[test]
     fn push_ports_get_four_hour_idle_floor_https_keeps_profile_timeout() {
+        for port in [5222_u16, 5223, 5228, 5229, 5230, 8883, 1883] {
+            assert!(
+                is_protected_push_port(port),
+                "port {port} must be a push port"
+            );
+        }
+        for port in [443_u16, 1884, 5224, 5231] {
+            assert!(
+                !is_protected_push_port(port),
+                "port {port} must not be a push port"
+            );
+        }
         // Mobile profile idle timeout is 1_800_000 ms (30 min).
         let (mut push, push_flow, _push_stream) = established(5228);
         let mut tx = Vec::new();

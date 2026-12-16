@@ -3,7 +3,15 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use crate::packet::{IP_PROTO_TCP, IP_PROTO_UDP, IpPacketView, parse_udp};
+use crate::packet::{IP_PROTO_TCP, IP_PROTO_UDP, IpPacketView, parse_tcp, parse_udp};
+
+/// Default TUN DNS IPv4 peer (`198.19.0.2` inside `198.19.0.0/30`).
+///
+/// [`RoutePolicy`] carries no configured DNS peer (that lives in the DNS
+/// config, which the engine checks before classifying), so the router
+/// fast-rejects only this default peer address. Destinations are
+/// normalized before the check, so IPv4-mapped forms match as well.
+pub(crate) const TUN_DNS_IPV4: Ipv4Addr = Ipv4Addr::new(198, 19, 0, 2);
 
 /// IPv6 TUN subnet `fd00:be:a::/126` as a compile-time constant so the hot
 /// paths never parse the CIDR string.
@@ -366,6 +374,18 @@ impl RoutePolicy {
                 IP_PROTO_UDP => RouteDecision::RejectIcmpUnreachable,
                 _ => RouteDecision::Drop,
             };
+        }
+        // TCP to the default TUN DNS peer on port 853 (DNS-over-TLS) gets
+        // an immediate RST instead of the private-destination silent drop,
+        // so Android's Automatic Private DNS probe fails over at once
+        // instead of stalling. Every other private destination still drops.
+        // Checked only for the one peer address, so the parse is off the
+        // hot path for all other packets.
+        if dst_ip == IpAddr::V4(TUN_DNS_IPV4)
+            && pkt.protocol == IP_PROTO_TCP
+            && parse_tcp(pkt.payload).is_some_and(|tcp| tcp.dst_port == 853)
+        {
+            return RouteDecision::RejectTcpRst;
         }
         if self.drop_private_destinations && is_non_global_ip_normalized(dst_ip) {
             return RouteDecision::Drop;
@@ -1249,6 +1269,48 @@ mod tests {
         .expect("udp");
         assert_eq!(
             policy.classify(&parse_ip(&other).expect("ip")),
+            RouteDecision::Drop
+        );
+    }
+
+    #[test]
+    fn tun_dns_dot_tcp_gets_fast_rst_other_private_destinations_drop() {
+        let policy = RoutePolicy::default();
+        let src = Ipv4Addr::new(172, 19, 0, 1);
+        let tcp_to = |dst: Ipv4Addr, port: u16| {
+            crate::packet::build_ip_tcp_packet_slices(
+                IpAddr::V4(src),
+                40_000,
+                IpAddr::V4(dst),
+                port,
+                100,
+                0,
+                crate::packet::TCP_SYN,
+                65_535,
+                &[],
+                &[],
+                &[],
+            )
+            .expect("tcp packet")
+        };
+
+        // DNS-over-TLS to the TUN DNS peer: immediate RST so the
+        // opportunistic Private DNS probe does not stall.
+        let dot = tcp_to(Ipv4Addr::new(198, 19, 0, 2), 853);
+        assert_eq!(
+            policy.classify(&parse_ip(&dot).expect("ip")),
+            RouteDecision::RejectTcpRst
+        );
+        // The same peer on any other port still drops silently.
+        let https = tcp_to(Ipv4Addr::new(198, 19, 0, 2), 443);
+        assert_eq!(
+            policy.classify(&parse_ip(&https).expect("ip")),
+            RouteDecision::Drop
+        );
+        // Port 853 to any other private destination still drops silently.
+        let lan_dot = tcp_to(Ipv4Addr::new(192, 168, 1, 1), 853);
+        assert_eq!(
+            policy.classify(&parse_ip(&lan_dot).expect("ip")),
             RouteDecision::Drop
         );
     }

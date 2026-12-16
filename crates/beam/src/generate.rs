@@ -216,7 +216,10 @@ fn render_server_toml(
          # TTL; a shorter server VLESS-wait deadline closes the parked stream\n\
          # before use and every warm is wasted (counted client-side; a fresh\n\
          # dial still works). At 40000 ms an authenticated parked socket holds\n\
-         # one connection permit for up to that long.\n"
+         # one connection permit for up to that long.\n\
+         # Mobile idle sockets: keep limits.idle_timeout_ms = 1800000 (30\n\
+         # minutes) so idle WhatsApp/Telegram/WebSocket flows are not reaped\n\
+         # at the older 5-minute default.\n"
     ))
 }
 
@@ -611,6 +614,11 @@ mod tests {
         assert!(
             server_only.contains("handshake_timeout_ms at 40000 or more"),
             "generated fragment must carry the warm-pool timeout guidance: {}",
+            server_only.as_str()
+        );
+        assert!(
+            server_only.contains("limits.idle_timeout_ms = 1800000"),
+            "generated fragment must carry the 30-minute idle-timeout guidance: {}",
             server_only.as_str()
         );
 

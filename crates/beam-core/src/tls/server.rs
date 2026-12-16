@@ -67,7 +67,8 @@ const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Minimum relay idle timeout for well-known mobile push destinations.
 ///
-/// WhatsApp/FCM/MQTT push sockets (`5222`, `5223`, `5228..=5230`, `8883`)
+/// WhatsApp/FCM/MQTT push sockets (`5222`, `5223`, `5228..=5230`, `8883`,
+/// `1883`)
 /// stay silent for long stretches under Doze; a 5-minute idle timeout kills
 /// them and wakes the radio on every reconnect. Push ports therefore get at
 /// least 4 hours even on conservative configs. The matching server-side
@@ -76,7 +77,7 @@ const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const PUSH_PORT_MIN_IDLE_TIMEOUT: Duration = Duration::from_millis(14_400_000);
 
 /// Default idle time before the server probes a push-port client socket.
-const PUSH_KEEPALIVE_DEFAULT_IDLE_SECS: u64 = 420;
+const PUSH_KEEPALIVE_DEFAULT_IDLE_SECS: u64 = 180;
 
 /// Interval between push-port keepalive probes.
 const PUSH_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
@@ -87,12 +88,12 @@ const PUSH_KEEPALIVE_COUNT: u32 = 3;
 /// Environment override for the push-port keepalive idle time, in seconds.
 ///
 /// `0` disables the keepalive. Any other value clamps to `60..=3600`; an
-/// unset or unparsable value uses the 420 s default.
+/// unset or unparsable value uses the 180 s default.
 const PUSH_KEEPALIVE_IDLE_ENV: &str = "BEAM_PUSH_KEEPALIVE_IDLE_SECS";
 
 /// Whether `port` is a well-known mobile push destination.
 const fn is_push_port(port: u16) -> bool {
-    matches!(port, 5222 | 5223 | 5228..=5230 | 8883)
+    matches!(port, 5222 | 5223 | 5228..=5230 | 8883 | 1883)
 }
 
 /// Relay idle timeout for one destination port: push ports get a 4-hour floor.
@@ -117,6 +118,20 @@ fn parse_push_keepalive_idle_secs(raw: Option<&str>) -> Option<Duration> {
     }
 }
 
+/// `TCP_USER_TIMEOUT` needed for the configured keepalive probes to all run.
+///
+/// Linux's `tcp_keepalive_timer` lets `TCP_USER_TIMEOUT` take precedence over
+/// `TCP_KEEPCNT` once a probe is outstanding. The accepted socket starts with
+/// a 45 s `TCP_USER_TIMEOUT`, so leaving it in place would abort after the
+/// first 180 s probe instead of sending the remaining two. Aligning it to
+/// `idle + (count - 1) * interval` lets all three probes fire before the
+/// kernel gives up.
+fn push_keepalive_user_timeout(idle: Duration) -> Duration {
+    idle.saturating_add(
+        PUSH_KEEPALIVE_INTERVAL.saturating_mul(PUSH_KEEPALIVE_COUNT.saturating_sub(1)),
+    )
+}
+
 static PUSH_KEEPALIVE_WARNED: AtomicBool = AtomicBool::new(false);
 
 fn warn_push_keepalive_once(error: &io::Error) {
@@ -133,12 +148,14 @@ fn warn_push_keepalive_once(error: &io::Error) {
 /// Applies lightweight TCP keepalive to the accepted client socket when the
 /// authenticated destination is a push port.
 ///
-/// The probes (420 s idle, one probe every 15 s, 3 probes by default) keep
+/// The probes (180 s idle, one probe every 15 s, 3 probes by default) keep
 /// 5G carrier CGNAT mappings alive during deep Android Doze. Only push-port
-/// sockets get them, so idle non-push clients are never woken. A failure
-/// logs once and the relay continues on the push idle floor alone.
+/// sockets get them, so idle non-push clients are never woken. The socket's
+/// `TCP_USER_TIMEOUT` is aligned with the probes so the 45 s accepted-socket
+/// default cannot cut the keepalive short. A failure logs once and the relay
+/// continues on the push idle floor alone.
 #[cfg(unix)]
-fn apply_push_keepalive(tls: &TlsStream, port: u16) {
+fn apply_push_keepalive(fd: RawFd, port: u16) {
     if !is_push_port(port) {
         return;
     }
@@ -147,11 +164,21 @@ fn apply_push_keepalive(tls: &TlsStream, port: u16) {
     else {
         return;
     };
-    let fd = tls.as_raw_fd();
-    if let Err(error) = beam_sys::set_tcp_keepalive(fd, idle, PUSH_KEEPALIVE_INTERVAL) {
+    let keepalive_enabled = match beam_sys::set_tcp_keepalive(fd, idle, PUSH_KEEPALIVE_INTERVAL) {
+        Ok(()) => true,
+        Err(error) => {
+            warn_push_keepalive_once(&error);
+            false
+        }
+    };
+    if let Err(error) = beam_sys::set_tcp_keepcnt(fd, PUSH_KEEPALIVE_COUNT) {
         warn_push_keepalive_once(&error);
     }
-    if let Err(error) = beam_sys::set_tcp_keepcnt(fd, PUSH_KEEPALIVE_COUNT) {
+    // Only widen the accepted socket's 45 s `TCP_USER_TIMEOUT` once keepalive
+    // is actually enabled; if enabling it failed, keep the shorter bound.
+    if keepalive_enabled
+        && let Err(error) = beam_sys::set_tcp_user_timeout(fd, push_keepalive_user_timeout(idle))
+    {
         warn_push_keepalive_once(&error);
     }
 }
@@ -163,7 +190,7 @@ mod push_port_idle_tests {
     #[test]
     fn push_ports_get_a_four_hour_idle_floor() {
         let five_min = Duration::from_millis(300_000);
-        for port in [5222_u16, 5223, 5228, 5229, 5230, 8883] {
+        for port in [5222_u16, 5223, 5228, 5229, 5230, 8883, 1883] {
             assert!(is_push_port(port), "port {port} must be a push port");
             assert_eq!(
                 relay_idle_timeout_for_port(five_min, port),
@@ -174,6 +201,7 @@ mod push_port_idle_tests {
         assert!(!is_push_port(443));
         assert!(!is_push_port(5224));
         assert!(!is_push_port(5231));
+        assert!(!is_push_port(1884));
         // A longer configured timeout wins; non-push ports are unchanged.
         let five_hours = Duration::from_secs(5 * 3600);
         assert_eq!(relay_idle_timeout_for_port(five_hours, 5222), five_hours);
@@ -184,20 +212,20 @@ mod push_port_idle_tests {
 
     #[test]
     fn push_keepalive_idle_env_parses_and_clamps() {
-        // Unset or unparsable uses the 420 s default; 0 disables.
+        // Unset or unparsable uses the 180 s default; 0 disables.
         assert_eq!(
             parse_push_keepalive_idle_secs(None),
-            Some(Duration::from_secs(420))
+            Some(Duration::from_secs(180))
         );
         assert_eq!(
             parse_push_keepalive_idle_secs(Some("junk")),
-            Some(Duration::from_secs(420))
+            Some(Duration::from_secs(180))
         );
         assert_eq!(parse_push_keepalive_idle_secs(Some("0")), None);
         // In-range values pass through; out-of-range values clamp to 60..=3600.
         assert_eq!(
-            parse_push_keepalive_idle_secs(Some("300")),
-            Some(Duration::from_secs(300))
+            parse_push_keepalive_idle_secs(Some("120")),
+            Some(Duration::from_secs(120))
         );
         assert_eq!(
             parse_push_keepalive_idle_secs(Some(" 60 ")),
@@ -210,6 +238,220 @@ mod push_port_idle_tests {
         assert_eq!(
             parse_push_keepalive_idle_secs(Some("7200")),
             Some(Duration::from_secs(3600))
+        );
+    }
+
+    #[test]
+    fn push_keepalive_user_timeout_allows_all_probes() {
+        assert_eq!(
+            push_keepalive_user_timeout(Duration::from_secs(180)),
+            Duration::from_secs(180 + 2 * 15)
+        );
+        assert_eq!(
+            push_keepalive_user_timeout(Duration::from_secs(60)),
+            Duration::from_secs(60 + 2 * 15)
+        );
+        assert_eq!(
+            push_keepalive_user_timeout(Duration::from_secs(3600)),
+            Duration::from_secs(3600 + 2 * 15)
+        );
+        assert_eq!(
+            push_keepalive_user_timeout(Duration::from_secs(180)),
+            Duration::from_secs(
+                180 + u64::from(PUSH_KEEPALIVE_COUNT - 1) * PUSH_KEEPALIVE_INTERVAL.as_secs()
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn apply_push_keepalive_sets_keepalive_and_user_timeout_on_loopback() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let address = listener.local_addr().expect("loopback address");
+        let accept = tokio::spawn(async move { listener.accept().await });
+        let _client = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("connect loopback");
+        let (server, _) = accept.await.expect("accept join").expect("accept loopback");
+        let fd = server.as_raw_fd();
+
+        apply_push_keepalive(fd, 5228);
+
+        assert!(
+            beam_sys::get_tcp_keepalive(fd).expect("read SO_KEEPALIVE"),
+            "push-port keepalive must be enabled"
+        );
+        assert_eq!(
+            beam_sys::get_tcp_keepcnt(fd).expect("read TCP_KEEPCNT"),
+            PUSH_KEEPALIVE_COUNT,
+            "push-port keepalive must use the configured probe count"
+        );
+        let idle =
+            parse_push_keepalive_idle_secs(std::env::var(PUSH_KEEPALIVE_IDLE_ENV).ok().as_deref())
+                .expect("the test expects keepalive to be enabled");
+        assert_eq!(
+            beam_sys::get_tcp_user_timeout(fd).expect("read TCP_USER_TIMEOUT"),
+            push_keepalive_user_timeout(idle),
+            "TCP_USER_TIMEOUT must match the keepalive probe window"
+        );
+        if std::env::var_os(PUSH_KEEPALIVE_IDLE_ENV).is_none() {
+            assert_eq!(idle, Duration::from_secs(180));
+            assert_eq!(
+                beam_sys::get_tcp_user_timeout(fd).expect("read TCP_USER_TIMEOUT"),
+                Duration::from_secs(210)
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn apply_push_keepalive_skips_non_push_ports() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let address = listener.local_addr().expect("loopback address");
+        let accept = tokio::spawn(async move { listener.accept().await });
+        let _client = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("connect loopback");
+        let (server, _) = accept.await.expect("accept join").expect("accept loopback");
+        let fd = server.as_raw_fd();
+        let before = beam_sys::get_tcp_user_timeout(fd).expect("read initial TCP_USER_TIMEOUT");
+
+        apply_push_keepalive(fd, 443);
+
+        assert!(
+            !beam_sys::get_tcp_keepalive(fd).expect("read SO_KEEPALIVE"),
+            "non-push ports must not enable keepalive"
+        );
+        assert_eq!(
+            beam_sys::get_tcp_user_timeout(fd).expect("read TCP_USER_TIMEOUT"),
+            before,
+            "non-push ports must keep the existing TCP_USER_TIMEOUT"
+        );
+    }
+}
+
+#[cfg(test)]
+mod relay_idle_close_tests {
+    use super::*;
+
+    struct IdleSpyStream {
+        shutdowns: Arc<AtomicUsize>,
+        shutdown_pending: bool,
+    }
+
+    impl AsyncRead for IdleSpyStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for IdleSpyStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.shutdowns.fetch_add(1, Ordering::AcqRel);
+            if self.shutdown_pending {
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_relay_attempts_a_clean_shutdown_of_both_writers() {
+        let left_shutdowns = Arc::new(AtomicUsize::new(0));
+        let right_shutdowns = Arc::new(AtomicUsize::new(0));
+        let left = IdleSpyStream {
+            shutdowns: Arc::clone(&left_shutdowns),
+            shutdown_pending: false,
+        };
+        let right = IdleSpyStream {
+            shutdowns: Arc::clone(&right_shutdowns),
+            shutdown_pending: false,
+        };
+
+        let result = relay_bidirectional(left, right, Duration::from_millis(50), None).await;
+
+        assert!(
+            matches!(
+                result,
+                Err(TlsServerError::Timeout {
+                    stage: "relay read" | "relay write"
+                })
+            ),
+            "an idle relay must report its timeout, got {result:?}"
+        );
+        assert_eq!(
+            left_shutdowns.load(Ordering::Acquire),
+            1,
+            "the client TLS writer must get one clean shutdown attempt"
+        );
+        assert_eq!(
+            right_shutdowns.load(Ordering::Acquire),
+            1,
+            "the target writer must get one clean shutdown attempt"
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_relay_clean_shutdown_is_bounded() {
+        let left_shutdowns = Arc::new(AtomicUsize::new(0));
+        let right_shutdowns = Arc::new(AtomicUsize::new(0));
+        let left = IdleSpyStream {
+            shutdowns: Arc::clone(&left_shutdowns),
+            shutdown_pending: true,
+        };
+        let right = IdleSpyStream {
+            shutdowns: Arc::clone(&right_shutdowns),
+            shutdown_pending: true,
+        };
+        let started = Instant::now();
+
+        let result = timeout(
+            Duration::from_secs(5),
+            relay_bidirectional(left, right, Duration::from_millis(50), None),
+        )
+        .await
+        .expect("a pending idle shutdown must finish at its bound");
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(
+                result,
+                Err(TlsServerError::Timeout {
+                    stage: "relay read" | "relay write"
+                })
+            ),
+            "an idle relay must keep its timeout error, got {result:?}"
+        );
+        assert!(left_shutdowns.load(Ordering::Acquire) >= 1);
+        assert!(right_shutdowns.load(Ordering::Acquire) >= 1);
+        assert!(
+            elapsed >= RELAY_IDLE_SHUTDOWN_TIMEOUT,
+            "a pending shutdown must be waited out only up to its bound: {elapsed:?}"
+        );
+        assert!(
+            elapsed <= RELAY_IDLE_SHUTDOWN_TIMEOUT + Duration::from_secs(1),
+            "a pending shutdown must not outlive its bound: {elapsed:?}"
         );
     }
 }
@@ -2125,7 +2367,7 @@ async fn handle_authenticated(
             // Push destinations keep the client socket alive with server-side
             // keepalive probes so carrier CGNAT state survives deep Doze.
             #[cfg(unix)]
-            apply_push_keepalive(&tls, destination.port);
+            apply_push_keepalive(tls.as_raw_fd(), destination.port);
             let dial_budget = deadline
                 .saturating_duration_since(tokio::time::Instant::now())
                 .min(MAX_DIAL_TIMEOUT);
@@ -2570,22 +2812,81 @@ where
     // download-only or upload-only transfer must not be torn down because the
     // opposite direction has nothing to send, and a blocked write is retried
     // while the other direction is recent. The splice relay shares this clock.
-    let left_to_right = copy_direction(
-        &mut left_read,
-        &mut right_write,
-        idle_timeout,
-        Some(&activity),
-        metrics,
-    );
-    let right_to_left = copy_direction(
-        &mut right_read,
-        &mut left_write,
-        idle_timeout,
-        Some(&activity),
-        metrics,
-    );
-    tokio::try_join!(left_to_right, right_to_left)?;
-    Ok(())
+    let result = {
+        let left_to_right = copy_direction(
+            &mut left_read,
+            &mut right_write,
+            idle_timeout,
+            Some(&activity),
+            metrics,
+        );
+        let right_to_left = copy_direction(
+            &mut right_read,
+            &mut left_write,
+            idle_timeout,
+            Some(&activity),
+            metrics,
+        );
+        tokio::try_join!(left_to_right, right_to_left)
+    };
+    match result {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            if is_relay_idle_timeout(&error) {
+                shutdown_idle_relay(&mut left_write, &mut right_write).await;
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Bound for the best-effort clean shutdown after a relay idle timeout.
+///
+/// The connection is already over; this only gives `close_notify` (or a raw
+/// FIN) a chance to reach the peer without letting a stalled peer pin the
+/// relay task past the idle deadline.
+const RELAY_IDLE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Whether `error` is a whole-connection idle timeout rather than an I/O
+/// failure or a failed shutdown.
+fn is_relay_idle_timeout(error: &TlsServerError) -> bool {
+    match error {
+        TlsServerError::Timeout {
+            stage: "relay read" | "relay write",
+        } => true,
+        // A Vision splice idle timeout surfaces as an I/O `TimedOut` error.
+        TlsServerError::Io(error) => error.kind() == io::ErrorKind::TimedOut,
+        _ => false,
+    }
+}
+
+/// Attempts a clean, bounded shutdown of both relay writers after idle expiry.
+///
+/// For a non-raw TLS writer this sends `close_notify` before FIN; a Vision
+/// writer that already switched to raw skips `close_notify` and ends with a
+/// raw FIN. Idle expiry is already final, so a shutdown error or timeout is
+/// logged at `debug` and dropped instead of replacing the idle-timeout error.
+async fn shutdown_idle_relay<C, T>(client: &mut C, target: &mut T)
+where
+    C: AsyncWrite + Unpin,
+    T: AsyncWrite + Unpin,
+{
+    let deadline = tokio::time::Instant::now() + RELAY_IDLE_SHUTDOWN_TIMEOUT;
+    let client_result = timeout_at(deadline, client.shutdown());
+    let target_result = timeout_at(deadline, target.shutdown());
+    let (client_result, target_result) = tokio::join!(client_result, target_result);
+    for result in [client_result, target_result] {
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) if is_peer_closed(&error) => {}
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "relay idle close could not shut a stream down");
+            }
+            Err(_) => {
+                tracing::debug!("relay idle close shutdown timed out");
+            }
+        }
+    }
 }
 
 /// Relays an unauthenticated cover connection.
@@ -2699,126 +3000,130 @@ async fn relay_vision(
     let (mut vision_read, mut vision_write) = tokio::io::split(vision);
     let (mut target_read, mut target_write) = target.into_split();
 
-    let up_activity = Arc::clone(&activity);
-    let up_splice_permits = Arc::clone(&splice_permits);
-    let up_metrics = Arc::clone(&metrics);
-    let up = async move {
-        let mut stop_guard = RelayStopGuard::new(&up_activity);
-        let result: Result<(), TlsServerError> = async {
-            let (copied_up, raw_read) = copy_direction_until_handoff(
-                &mut vision_read,
-                &mut target_write,
-                idle_timeout,
-                &mut read_handoff,
-                Some(&up_activity),
-                Some(&up_metrics),
-            )
-            .await?;
-            if !raw_read {
-                tracing::debug!(copied_up, "Vision relay finished without a raw read");
-                return Ok(());
-            }
+    let result = {
+        let up = async {
+            let mut stop_guard = RelayStopGuard::new(activity.as_ref());
+            let result: Result<(), TlsServerError> = async {
+                let (copied_up, raw_read) = copy_direction_until_handoff(
+                    &mut vision_read,
+                    &mut target_write,
+                    idle_timeout,
+                    &mut read_handoff,
+                    Some(activity.as_ref()),
+                    Some(metrics.as_ref()),
+                )
+                .await?;
+                if !raw_read {
+                    tracing::debug!(copied_up, "Vision relay finished without a raw read");
+                    return Ok(());
+                }
 
-            let (pre_splice_up, promote_up) = copy_direction_bounded(
-                &mut vision_read,
-                &mut target_write,
-                idle_timeout,
-                Some(&up_activity),
-                Some(SPLICE_PROMOTION_BYTES),
-                Some(&up_metrics),
-            )
-            .await?;
-            let copied_up = copied_up.saturating_add(pre_splice_up);
-            if !promote_up {
-                tracing::debug!(
+                let (pre_splice_up, promote_up) = copy_direction_bounded(
+                    &mut vision_read,
+                    &mut target_write,
+                    idle_timeout,
+                    Some(activity.as_ref()),
+                    Some(SPLICE_PROMOTION_BYTES),
+                    Some(metrics.as_ref()),
+                )
+                .await?;
+                let copied_up = copied_up.saturating_add(pre_splice_up);
+                if !promote_up {
+                    tracing::debug!(
+                        copied_up,
+                        "Vision upload finished below splice promotion threshold"
+                    );
+                    return Ok(());
+                }
+
+                finish_raw_vision_direction(
+                    &mut vision_read,
+                    &mut target_write,
+                    idle_timeout,
+                    activity.as_ref(),
+                    metrics.as_ref(),
+                    &splice_permits,
+                    client_fd,
+                    target_fd,
+                    pipe_size,
                     copied_up,
-                    "Vision upload finished below splice promotion threshold"
-                );
-                return Ok(());
+                    "upload",
+                )
+                .await?;
+                Ok(())
             }
+            .await;
+            stop_guard.disarm();
+            result
+        };
 
-            finish_raw_vision_direction(
-                &mut vision_read,
-                &mut target_write,
-                idle_timeout,
-                &up_activity,
-                &up_metrics,
-                &up_splice_permits,
-                client_fd,
-                target_fd,
-                pipe_size,
-                copied_up,
-                "upload",
-            )
-            .await?;
-            Ok(())
-        }
-        .await;
-        stop_guard.disarm();
-        result
-    };
+        let down = async {
+            let mut stop_guard = RelayStopGuard::new(activity.as_ref());
+            let result: Result<(), TlsServerError> = async {
+                let (copied_down, raw_write) = copy_direction_until_handoff(
+                    &mut target_read,
+                    &mut vision_write,
+                    idle_timeout,
+                    &mut write_direct,
+                    Some(activity.as_ref()),
+                    Some(metrics.as_ref()),
+                )
+                .await?;
+                if !raw_write {
+                    tracing::debug!(copied_down, "Vision relay finished without a raw write");
+                    return Ok(());
+                }
 
-    let down_activity = Arc::clone(&activity);
-    let down_splice_permits = Arc::clone(&splice_permits);
-    let down_metrics = Arc::clone(&metrics);
-    let down = async move {
-        let mut stop_guard = RelayStopGuard::new(&down_activity);
-        let result: Result<(), TlsServerError> = async {
-            let (copied_down, raw_write) = copy_direction_until_handoff(
-                &mut target_read,
-                &mut vision_write,
-                idle_timeout,
-                &mut write_direct,
-                Some(&down_activity),
-                Some(&down_metrics),
-            )
-            .await?;
-            if !raw_write {
-                tracing::debug!(copied_down, "Vision relay finished without a raw write");
-                return Ok(());
-            }
+                let (pre_splice_down, promote_down) = copy_direction_bounded(
+                    &mut target_read,
+                    &mut vision_write,
+                    idle_timeout,
+                    Some(activity.as_ref()),
+                    Some(SPLICE_PROMOTION_BYTES),
+                    Some(metrics.as_ref()),
+                )
+                .await?;
+                let copied_down = copied_down.saturating_add(pre_splice_down);
+                if !promote_down {
+                    tracing::debug!(
+                        copied_down,
+                        "Vision download finished below splice promotion threshold"
+                    );
+                    return Ok(());
+                }
 
-            let (pre_splice_down, promote_down) = copy_direction_bounded(
-                &mut target_read,
-                &mut vision_write,
-                idle_timeout,
-                Some(&down_activity),
-                Some(SPLICE_PROMOTION_BYTES),
-                Some(&down_metrics),
-            )
-            .await?;
-            let copied_down = copied_down.saturating_add(pre_splice_down);
-            if !promote_down {
-                tracing::debug!(
+                finish_raw_vision_direction(
+                    &mut target_read,
+                    &mut vision_write,
+                    idle_timeout,
+                    activity.as_ref(),
+                    metrics.as_ref(),
+                    &splice_permits,
+                    target_fd,
+                    client_fd,
+                    pipe_size,
                     copied_down,
-                    "Vision download finished below splice promotion threshold"
-                );
-                return Ok(());
+                    "download",
+                )
+                .await?;
+                Ok(())
             }
+            .await;
+            stop_guard.disarm();
+            result
+        };
 
-            finish_raw_vision_direction(
-                &mut target_read,
-                &mut vision_write,
-                idle_timeout,
-                &down_activity,
-                &down_metrics,
-                &down_splice_permits,
-                target_fd,
-                client_fd,
-                pipe_size,
-                copied_down,
-                "download",
-            )
-            .await?;
-            Ok(())
-        }
-        .await;
-        stop_guard.disarm();
-        result
+        tokio::try_join!(up, down)
     };
-
-    tokio::try_join!(up, down)?;
-    Ok(())
+    match result {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            if is_relay_idle_timeout(&error) {
+                shutdown_idle_relay(&mut vision_write, &mut target_write).await;
+            }
+            Err(error)
+        }
+    }
 }
 
 /// Finishes one raw Vision direction: splice when a permit is held, the

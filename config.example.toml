@@ -35,9 +35,10 @@ shutdown_drain_ms = 2000
 # Overall authenticated handshake budget. Individual stages apply tighter caps:
 # pre-auth ClientHello read (5 s), TCP/cover dial (5 s), and XUDP DNS lookup (2 s).
 handshake_timeout_ms = 60000
-# TCP relays to mobile push ports (5222, 5223, 5228-5230, 8883) automatically
-# get at least 30 minutes here, so Doze-silent push sockets survive.
-idle_timeout_ms = 300000
+# TCP relays to mobile push ports (5222, 5223, 5228-5230, 8883, 1883) get at
+# least 4 hours here, so Doze-silent push sockets survive. The 30-minute
+# default matches the mobile client's 30-minute TCP idle timeout.
+idle_timeout_ms = 1800000
 # Optional env override (not a config key): BEAM_SERVER_NOTSENT_LOWAT=<bytes>
 # between 65536 and 4194304 sets TCP_NOTSENT_LOWAT on accepted sockets for
 # download-bufferbloat A/B tests. Unset leaves the kernel default.

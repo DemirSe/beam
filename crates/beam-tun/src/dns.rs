@@ -1084,6 +1084,25 @@ fn build_servfail_response_bounded(query_wire: &[u8], max_len: usize) -> Option<
     build_empty_dns_response(query_wire, question_end, 2, max_len)
 }
 
+/// Builds a minimal 12-byte `SERVFAIL` reply for an oversized UDP query.
+///
+/// Unlike [`build_servfail_response_bounded`], this reads only the fixed
+/// 12-byte header: it copies the transaction ID and RD bit, sets QR=1 and
+/// RCODE=2, and zeroes every count, so an oversized query still gets an
+/// immediate answer instead of a silent drop timeout. Returns `None` for a
+/// short wire or a response (QR=1), which must never be answered.
+fn build_oversized_servfail_response(query_wire: &[u8]) -> Option<Vec<u8>> {
+    if query_wire.len() < 12 || query_wire[2] & 0x80 != 0 {
+        return None;
+    }
+    let mut resp = [0u8; 12];
+    resp[0] = query_wire[0];
+    resp[1] = query_wire[1];
+    resp[2] = 0x80 | (query_wire[2] & 0x01); // QR=1, RD copied
+    resp[3] = 0x80 | 2; // RA=1, RCODE=SERVFAIL
+    Some(resp.to_vec())
+}
+
 /// Builds a minimal `NOERROR` (0 answers) response matching `query_wire`'s
 /// `tx_id` and question (used to suppress `AAAA` records in `ipv4_only` mode).
 pub fn build_empty_noerror_response(query_wire: &[u8]) -> Option<Vec<u8>> {
@@ -2969,6 +2988,16 @@ impl DnsInterceptor {
         // when the owned `DnsQuery` is built for the slow path.
         let Some(fast) = parse_dns_query_borrowed_bounded(wire, max_query_bytes) else {
             self.counters.dropped_malformed.incr();
+            // An oversized UDP query (above the 1232-byte bound) still has a
+            // readable header, so answer it with an immediate SERVFAIL
+            // instead of a silent drop that stalls the stub for seconds.
+            // The malformed counter above already counted it.
+            if wire.len() > max_query_bytes
+                && matches!(target, DnsReplySink::Udp { .. })
+                && let Some(sf) = build_oversized_servfail_response(wire)
+            {
+                target.send(wire, &sf, PayloadPatch::default(), false, &self.counters);
+            }
             return;
         };
 
