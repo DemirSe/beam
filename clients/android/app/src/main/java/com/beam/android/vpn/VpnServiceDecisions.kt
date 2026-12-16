@@ -231,6 +231,92 @@ object VpnServiceDecisions {
     }
 
     /**
+     * The physical network handle selected from an active-network lookup, or
+     * null when it must be rejected: no active network, or a VPN active
+     * network (a failed self-exclusion or an OEM surfacing the tunnel's own
+     * network). Beam self-excludes its UID from its VPN, so a non-VPN active
+     * network is the live physical network.
+     */
+    fun physicalNetworkHandle(activeHandle: Long?, activeIsVpn: Boolean): Long? =
+        if (activeIsVpn) null else activeHandle
+
+    /**
+     * Outcome of one ConnectivityManager network callback after inspecting the
+     * live active network for the self-excluded Beam UID.
+     */
+    enum class PhysicalNetworkEvent {
+        /** No usable active physical network for this callback; take no action. */
+        IGNORE,
+
+        /** The callback belongs to the already-tracked live physical network. */
+        SAME_NETWORK,
+
+        /** A different live physical network is active; debounce a switch to it. */
+        SWITCH_TO_ACTIVE,
+
+        /** The lost callback leaves no usable active physical network; debounce loss. */
+        DEBOUNCE_LOSS,
+    }
+
+    /**
+     * Decides what a physical-network callback should do from the live
+     * active-network lookup. [callbackHandle] is the network the framework
+     * callback carried, [activeHandle]/[activeIsVpn] are the current
+     * activeNetwork lookup (rejected when null/VPN by
+     * [physicalNetworkHandle]), and [lastHandle] is the tracked baseline.
+     *
+     * A non-lost callback applies only when it targets the live active
+     * physical network; secondary networks are ignored so their lifecycle
+     * does not drive resets. A lost callback for the tracked active network,
+     * or with no usable active physical network left, schedules loss; if the
+     * active network already moved to another live physical network (a fast
+     * handoff), it switches to that network instead. Returning to a physical
+     * network after a loss always reports [PhysicalNetworkEvent.SWITCH_TO_ACTIVE].
+     */
+    fun physicalNetworkEvent(
+        callbackLost: Boolean,
+        callbackHandle: Long,
+        activeHandle: Long?,
+        activeIsVpn: Boolean,
+        lastHandle: Long?,
+    ): PhysicalNetworkEvent {
+        val active = physicalNetworkHandle(activeHandle, activeIsVpn)
+        if (!callbackLost) {
+            if (active == null || callbackHandle != active) return PhysicalNetworkEvent.IGNORE
+            return if (lastHandle == active) {
+                PhysicalNetworkEvent.SAME_NETWORK
+            } else {
+                PhysicalNetworkEvent.SWITCH_TO_ACTIVE
+            }
+        }
+        if (active != null) {
+            if (lastHandle != active) return PhysicalNetworkEvent.SWITCH_TO_ACTIVE
+            // The active lookup still names the tracked network while it is
+            // reported lost (a stale lookup race): honor the loss callback.
+            return if (callbackHandle == active) {
+                PhysicalNetworkEvent.DEBOUNCE_LOSS
+            } else {
+                PhysicalNetworkEvent.IGNORE
+            }
+        }
+        return if (lastHandle == null) {
+            PhysicalNetworkEvent.IGNORE
+        } else {
+            PhysicalNetworkEvent.DEBOUNCE_LOSS
+        }
+    }
+
+    /**
+     * Applies the underlying networks through [applySetUnderlyingNetworks]
+     * and returns its boolean result unchanged. Always passes null: Beam
+     * never calls Network.bindSocket(), so pinning a Network[] freezes the
+     * engine on a stale transport across 5G/Wi-Fi handoffs; null lets AOSP
+     * resolve the live system default network on every capability update.
+     */
+    fun <N> applyUnderlyingNetworks(applySetUnderlyingNetworks: (Array<N>?) -> Boolean): Boolean =
+        applySetUnderlyingNetworks(null)
+
+    /**
      * True when leaving Doze idle mode must reset engine flows: the tunnel is
      * already degraded, or the device slept long enough that flows are stale
      * AND the active network cannot be proven unchanged (no trusted baseline,

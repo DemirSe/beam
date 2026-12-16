@@ -17,7 +17,7 @@ use beam_android::config::{
 use beam_android::engine::{
     STATE_CONNECTED, STATE_CONNECTING, STATE_DEGRADED, STATE_DISCONNECTED, STATE_DISCONNECTING,
 };
-use beam_tun::{DnsUpstream, IpNet, TcpStackConfig};
+use beam_tun::{DnsUpstream, IpNet, MOBILE_XUDP_SHARDS, TcpStackConfig, UdpBridgeConfig};
 use serde::Deserialize;
 
 const CORPUS: &str =
@@ -79,6 +79,7 @@ struct Limits {
     default_max_tcp_connections: usize,
     high_ram_max_tcp_connections: usize,
     dns_cache_entries: usize,
+    udp_shards: usize,
     idle_timeout_seconds: u64,
     max_bypass_cidrs: usize,
     min_mobile_tcp_connections: usize,
@@ -356,6 +357,12 @@ fn constants_match_the_limits_table() {
         MAX_MOBILE_TCP_CONNECTIONS
     );
     assert_eq!(limits.dns_cache_entries, MOBILE_DNS_CACHE_SIZE);
+    assert_eq!(limits.udp_shards, MOBILE_XUDP_SHARDS);
+    assert_eq!(
+        UdpBridgeConfig::mobile().max_shards,
+        limits.udp_shards,
+        "the mobile UDP bridge must pin sessions to the table's shard count"
+    );
     assert_eq!(limits.idle_timeout_seconds, MOBILE_IDLE_TIMEOUT.as_secs());
     assert_eq!(limits.max_bypass_cidrs, MAX_BYPASS_CIDRS);
     assert_eq!(

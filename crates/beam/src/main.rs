@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
+use std::num::NonZeroUsize;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -69,6 +70,43 @@ const SAMPLE_SHORT_ID: &str = "0123456789abcdef";
 const DEFAULT_MAX_BLOCKING_THREADS: usize = 160;
 const MIN_MAX_BLOCKING_THREADS: usize = 1;
 const MAX_MAX_BLOCKING_THREADS: usize = 512;
+
+/// Bounds for the optional `BEAM_SERVER_NOTSENT_LOWAT` override (bytes).
+/// Unset or invalid disables the override, so the kernel default applies.
+const MIN_SERVER_NOTSENT_LOWAT: u32 = 65_536;
+const MAX_SERVER_NOTSENT_LOWAT: u32 = 4_194_304;
+
+/// Reason `BEAM_SERVER_NOTSENT_LOWAT` was ignored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NotsentLowatFallback {
+    NotUtf8,
+    Invalid(String),
+}
+
+/// Parses `BEAM_SERVER_NOTSENT_LOWAT` once so startup diagnostics and the
+/// accepted-socket tuning always agree, including on non-UTF-8 values.
+fn parse_server_notsent_lowat(
+    raw: Option<OsString>,
+) -> (Option<u32>, Option<NotsentLowatFallback>) {
+    let Some(raw) = raw else {
+        return (None, None);
+    };
+    let Ok(text) = raw.into_string() else {
+        return (None, Some(NotsentLowatFallback::NotUtf8));
+    };
+    match text.parse::<u32>() {
+        Ok(value) if (MIN_SERVER_NOTSENT_LOWAT..=MAX_SERVER_NOTSENT_LOWAT).contains(&value) => {
+            (Some(value), None)
+        }
+        _ => (None, Some(NotsentLowatFallback::Invalid(text))),
+    }
+}
+
+/// Resolves the Tokio worker count: the detected parallelism (1 on a 1-vCPU
+/// host, where the runtime then uses a single worker thread), else 1.
+fn resolve_worker_threads(detected: Option<NonZeroUsize>) -> usize {
+    detected.map_or(1, NonZeroUsize::get).max(1)
+}
 
 /// Fallback soft pipe-page limit used when `/proc/sys/fs/pipe-user-pages-soft`
 /// cannot be read or parsed.
@@ -257,7 +295,11 @@ fn main() -> anyhow::Result<()> {
     // Tokio's epoll reactor and does not consume blocking threads.
     let (max_blocking_threads, blocking_threads_fallback) =
         parse_max_blocking_threads(std::env::var_os("BEAM_MAX_BLOCKING_THREADS"));
+    let (server_notsent_lowat, notsent_lowat_fallback) =
+        parse_server_notsent_lowat(std::env::var_os("BEAM_SERVER_NOTSENT_LOWAT"));
+    let worker_threads = resolve_worker_threads(std::thread::available_parallelism().ok());
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
         .max_blocking_threads(max_blocking_threads)
         .enable_all()
         .build()
@@ -266,6 +308,9 @@ fn main() -> anyhow::Result<()> {
         cli,
         max_blocking_threads,
         blocking_threads_fallback,
+        worker_threads,
+        server_notsent_lowat,
+        notsent_lowat_fallback,
     ));
     // A blocking DNS lookup (`getaddrinfo`) cannot be aborted once it has
     // started. The shutdown path drains normal connections briefly; this bound
@@ -278,6 +323,9 @@ async fn async_main(
     cli: Cli,
     max_blocking_threads: usize,
     blocking_threads_fallback: Option<BlockingThreadsFallback>,
+    worker_threads: usize,
+    server_notsent_lowat: Option<u32>,
+    notsent_lowat_fallback: Option<NotsentLowatFallback>,
 ) -> anyhow::Result<()> {
     // Install SIGHUP before any blocking startup work so an operator's hangup
     // cannot kill the service mid-start. SIGTERM and SIGINT keep their default
@@ -294,6 +342,25 @@ async fn async_main(
         .with_context(|| format!("failed to load `{config_path}`"))?;
 
     init_logging(config.log.level);
+    tracing::info!(
+        worker_threads,
+        max_blocking_threads,
+        server_notsent_lowat_bytes = ?server_notsent_lowat,
+        "Tokio runtime threads"
+    );
+    if let Some(fallback) = &notsent_lowat_fallback {
+        emit_operator_warning(|| match fallback {
+            NotsentLowatFallback::NotUtf8 => tracing::warn!(
+                "invalid non-UTF-8 BEAM_SERVER_NOTSENT_LOWAT; TCP_NOTSENT_LOWAT left unset"
+            ),
+            NotsentLowatFallback::Invalid(raw) => tracing::warn!(
+                value = %raw,
+                min = MIN_SERVER_NOTSENT_LOWAT,
+                max = MAX_SERVER_NOTSENT_LOWAT,
+                "invalid BEAM_SERVER_NOTSENT_LOWAT; TCP_NOTSENT_LOWAT left unset"
+            ),
+        });
+    }
     if let Some(fallback) = &blocking_threads_fallback {
         emit_operator_warning(|| match fallback {
             BlockingThreadsFallback::NotUtf8 => tracing::warn!(
@@ -712,7 +779,7 @@ async fn async_main(
         let tls_config = Arc::clone(&tls_config);
 
         tokio::spawn(async move {
-            configure_accepted_socket(&stream, peer);
+            configure_accepted_socket(&stream, peer, server_notsent_lowat);
 
             match handle_connection_admitted(stream, tls_config, Some(preauth_permit)).await {
                 Ok(outcome) => tracing::debug!(%peer, ?outcome, "connection finished"),
@@ -1028,8 +1095,13 @@ static TCP_NODELAY_WARNED: AtomicBool = AtomicBool::new(false);
 static TCP_USER_TIMEOUT_WARNED: AtomicBool = AtomicBool::new(false);
 static TCP_QUICKACK_WARNED: AtomicBool = AtomicBool::new(false);
 static TCP_FASTOPEN_WARNED: AtomicBool = AtomicBool::new(false);
+static TCP_NOTSENT_LOWAT_WARNED: AtomicBool = AtomicBool::new(false);
 
-fn configure_accepted_socket(stream: &tokio::net::TcpStream, peer: SocketAddr) {
+fn configure_accepted_socket(
+    stream: &tokio::net::TcpStream,
+    peer: SocketAddr,
+    server_notsent_lowat: Option<u32>,
+) {
     if let Err(error) = stream.set_nodelay(true) {
         warn_socket_option_once(&TCP_NODELAY_WARNED, &error, "TCP_NODELAY", peer);
     }
@@ -1046,6 +1118,15 @@ fn configure_accepted_socket(stream: &tokio::net::TcpStream, peer: SocketAddr) {
     if let Err(error) = beam_sys::set_tcp_user_timeout(stream.as_raw_fd(), CLIENT_TCP_USER_TIMEOUT)
     {
         warn_socket_option_once(&TCP_USER_TIMEOUT_WARNED, &error, "TCP_USER_TIMEOUT", peer);
+    }
+    // Optional A/B override (`BEAM_SERVER_NOTSENT_LOWAT`, Linux): bound unsent
+    // bytes below the value to curb download bufferbloat. Unset by default
+    // because a forced value regressed high-BDP splice downloads; a rejected
+    // option logs once and the connection continues on kernel defaults.
+    if let Some(bytes) = server_notsent_lowat
+        && let Err(error) = beam_sys::set_tcp_notsent_lowat(stream.as_raw_fd(), bytes)
+    {
+        warn_socket_option_once(&TCP_NOTSENT_LOWAT_WARNED, &error, "TCP_NOTSENT_LOWAT", peer);
     }
 }
 
@@ -1663,6 +1744,42 @@ mod tests {
     }
 
     #[test]
+    fn parse_server_notsent_lowat_handles_unset_valid_and_invalid_values() {
+        use std::os::unix::ffi::OsStringExt;
+
+        assert_eq!(parse_server_notsent_lowat(None), (None, None));
+        assert_eq!(
+            parse_server_notsent_lowat(Some(OsString::from("65536"))),
+            (Some(65_536), None)
+        );
+        assert_eq!(
+            parse_server_notsent_lowat(Some(OsString::from("4194304"))),
+            (Some(4_194_304), None)
+        );
+        for raw in ["65535", "4194305", "abc"] {
+            assert_eq!(
+                parse_server_notsent_lowat(Some(OsString::from(raw))),
+                (None, Some(NotsentLowatFallback::Invalid(raw.to_owned())))
+            );
+        }
+        assert_eq!(
+            parse_server_notsent_lowat(Some(OsString::from_vec(vec![0xff, 0xfe]))),
+            (None, Some(NotsentLowatFallback::NotUtf8))
+        );
+    }
+
+    #[test]
+    fn resolve_worker_threads_uses_one_worker_on_single_cpu_hosts() {
+        assert_eq!(resolve_worker_threads(None), 1);
+        assert_eq!(
+            resolve_worker_threads(NonZeroUsize::new(1)),
+            1,
+            "1-vCPU hosts must use a single Tokio worker thread"
+        );
+        assert_eq!(resolve_worker_threads(NonZeroUsize::new(4)), 4);
+    }
+
+    #[test]
     fn resolve_log_filter_handles_empty_invalid_and_override_values() {
         use std::os::unix::ffi::OsStringExt;
 
@@ -2093,7 +2210,7 @@ mod tests {
         let (server_stream, peer) = accept_res.expect("accept");
         let _client_stream = connect_res.expect("connect");
 
-        configure_accepted_socket(&server_stream, peer);
+        configure_accepted_socket(&server_stream, peer, None);
 
         assert!(
             server_stream.nodelay().expect("read TCP_NODELAY"),

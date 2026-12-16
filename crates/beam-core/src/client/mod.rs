@@ -106,6 +106,15 @@ static TFO_CONSECUTIVE_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
 /// Epoch milliseconds until which TFO is disabled; zero means armed.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 static TFO_DISABLED_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+/// Handshake budget for a primary candidate that won the race on a cached
+/// TFO cookie (instant `connect` return) while fallback candidates remain
+/// unlaunched: roughly four Happy Eyeballs staggers. A healthy REALITY
+/// handshake is one RTT after the already-instant connect, so 1 s is
+/// generous on weak 5G; a primary that hangs during the handshake is
+/// abandoned at this bound and the race falls back instead of stalling
+/// until the full dial deadline.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const TFO_PRIMARY_HANDSHAKE_BUDGET: Duration = Duration::from_millis(1_000);
 
 /// Handshake stage names, shared by [`ClientError::Timeout`] and
 /// [`ClientError::Io`] so callers classify a failure by stage instead of by
@@ -347,7 +356,7 @@ pub async fn dial_reality_tls(config: &BeamClientConfig) -> Result<TlsStream, Cl
 
 /// Connects one candidate socket with the full per-socket setup: the
 /// pre-connect MSS clamp, `socket_protector` hook, and best-effort
-/// `TCP_FASTOPEN_CONNECT` (only when `enable_tcp_fastopen` — a single
+/// `TCP_FASTOPEN_CONNECT` (only when `enable_tcp_fastopen` — the primary
 /// candidate with the breaker armed), then post-connect `TCP_NODELAY`,
 /// `TCP_QUICKACK`, keepalive, `TCP_USER_TIMEOUT`, and the optional upstream
 /// lowat/BBR/pacing tuning. Every Happy Eyeballs attempt runs this, so
@@ -379,9 +388,11 @@ async fn connect_candidate(
     // Best-effort Fast Open: with a cached kernel cookie, `connect` returns
     // immediately and defers the SYN until the REALITY ClientHello write;
     // without support the option is ignored and normal TCP connect applies.
-    // The caller sets it only for single-candidate dials with the breaker
-    // armed (see `tfo_allowed_at`): in a Happy Eyeballs race the immediate
-    // cookie return would defeat the 250 ms stagger.
+    // The caller sets it only on the primary candidate with the breaker
+    // armed (see `tfo_allowed_at` and `tfo_for_candidate`); the bounded
+    // primary-handshake budget in `dial_reality_tls_at` keeps an instant
+    // cookie return from defeating Happy Eyeballs fallback when the
+    // primary hangs during the handshake.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if enable_tcp_fastopen
         && let Err(err) = beam_sys::socket::set_tcp_fastopen_connect(raw_socket(&tcp_socket), true)
@@ -426,11 +437,12 @@ fn log_upstream_option_once(logged: &AtomicBool, error: &io::Error, option: &'st
     }
 }
 
-/// Whether TFO may be set for a dial over `candidate_count` candidates at
-/// `now_ms`: only a single candidate, and only while the breaker is armed.
-/// Multi-candidate dials must skip `TCP_FASTOPEN_CONNECT` so Happy Eyeballs'
-/// 250 ms stagger is never defeated by an immediate cached-cookie `connect`
-/// return. An expired cooldown re-arms the breaker and clears the count.
+/// Whether this dial's breaker is armed at `now_ms` for a dial over
+/// `candidate_count` candidates: only while the breaker is armed. The
+/// caller applies the result to the primary candidate only (see
+/// `tfo_for_candidate`); every other candidate dials normally, so Happy
+/// Eyeballs' 250 ms stagger for fallback candidates is unchanged. An
+/// expired cooldown re-arms the breaker and clears the count.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn tfo_allowed_at(
     consecutive_timeouts: &AtomicU32,
@@ -438,7 +450,7 @@ fn tfo_allowed_at(
     candidate_count: usize,
     now_ms: u64,
 ) -> bool {
-    if candidate_count != 1 {
+    if candidate_count == 0 {
         return false;
     }
     let until = disabled_until_ms.load(Ordering::Acquire);
@@ -489,7 +501,14 @@ fn tfo_now_ms() -> u64 {
         })
 }
 
-/// Whether this dial may set `TCP_FASTOPEN_CONNECT` (`false` off Linux/Android).
+/// Whether `addr` may set `TCP_FASTOPEN_CONNECT`: only the primary
+/// candidate, and only while the breaker is armed for this dial. All
+/// other candidates connect normally, preserving their stagger.
+fn tfo_for_candidate(breaker_armed: bool, primary: Option<SocketAddr>, addr: SocketAddr) -> bool {
+    breaker_armed && primary == Some(addr)
+}
+
+/// Whether this dial's TFO breaker is armed (`false` off Linux/Android).
 fn tfo_enabled_for_dial(candidate_count: usize) -> bool {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
@@ -562,10 +581,14 @@ async fn dial_reality_tls_at(
     let keepalive_interval = config.keepalive_interval;
     let keepalive_count = config.keepalive_count;
     let tcp_options = upstream_tcp::UpstreamTcpOptions::from_config(config);
-    // TFO only for a single-candidate dial with the breaker armed; with
-    // several candidates the cached-cookie `connect` return would defeat
-    // the stagger. One flag covers the race and any fallback dial.
-    let enable_tcp_fastopen = tfo_enabled_for_dial(candidates.len());
+    let ordered = crate::happy_eyeballs::interleave_address_families(&candidates);
+    // TFO on the primary candidate only, with the breaker armed. A cached
+    // cookie makes that `connect` return instantly and win the race before
+    // the stagger launches a fallback; the bounded handshake budget below
+    // (and the fallback on handshake failure/timeout) keeps that from
+    // defeating Happy Eyeballs when the primary hangs mid-handshake.
+    let tfo_breaker_armed = tfo_enabled_for_dial(candidates.len());
+    let primary_addr = ordered.first().copied();
     // Every candidate the race actually launched, so a handshake failure
     // can fall back to candidates that never got a TCP attempt.
     let attempted: Arc<Mutex<Vec<SocketAddr>>> = Arc::new(Mutex::new(Vec::new()));
@@ -576,6 +599,7 @@ async fn dial_reality_tls_at(
         |addr| {
             let protector = protector_for_addr(config, addr);
             let attempted = Arc::clone(&attempted);
+            let candidate_tfo = tfo_for_candidate(tfo_breaker_armed, primary_addr, addr);
             async move {
                 attempted
                     .lock()
@@ -584,7 +608,7 @@ async fn dial_reality_tls_at(
                 connect_candidate(
                     addr,
                     protector,
-                    enable_tcp_fastopen,
+                    candidate_tfo,
                     keepalive_idle,
                     keepalive_interval,
                     keepalive_count,
@@ -598,7 +622,7 @@ async fn dial_reality_tls_at(
     .await
     .map_err(|err| match err {
         crate::happy_eyeballs::HappyEyeballsError::Timeout => {
-            if enable_tcp_fastopen {
+            if tfo_breaker_armed {
                 record_tfo_dial_timeout();
             }
             ClientError::Timeout {
@@ -616,71 +640,91 @@ async fn dial_reality_tls_at(
     })?;
 
     // REALITY handshake on the TCP winner. If that endpoint accepts TCP
-    // but fails the handshake (wrong/stale endpoint), fall back to
-    // candidates the race never launched, still under this deadline.
-    // Candidates already connect-attempted (and aborted) are not retried.
-    let ordered = crate::happy_eyeballs::interleave_address_families(&candidates);
+    // but fails or stalls the handshake (wrong/stale endpoint, or a
+    // TFO-cookie primary blackholing after its instant connect return),
+    // fall back to candidates the race never launched, still under this
+    // deadline. Candidates already connect-attempted (and aborted) are
+    // not retried.
+    let mut winner_addr = socket.0;
     let mut stream = socket.1;
     loop {
+        let winner_uses_tfo = tfo_for_candidate(tfo_breaker_armed, primary_addr, winner_addr);
+        let attempted_snapshot: Vec<SocketAddr> = attempted
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let has_fallback_candidate = ordered
+            .iter()
+            .any(|addr| !attempted_snapshot.contains(addr));
+        // A TFO-cookie primary won instantly, possibly before the stagger
+        // launched any fallback. Cap its handshake so a hang falls back
+        // with time to spare instead of consuming the whole deadline.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let handshake_deadline = if winner_uses_tfo && has_fallback_candidate {
+            deadline.min(Instant::now() + TFO_PRIMARY_HANDSHAKE_BUDGET)
+        } else {
+            deadline
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let handshake_deadline = deadline;
         let client_conn = build_client_connection(&config.reality)?;
-        match timeout_at(deadline, TlsStream::connect(stream, client_conn)).await {
-            Ok(Ok(tls)) => {
-                if enable_tcp_fastopen {
-                    record_tfo_dial_success();
+        let failure: ClientError =
+            match timeout_at(handshake_deadline, TlsStream::connect(stream, client_conn)).await {
+                Ok(Ok(tls)) => {
+                    if winner_uses_tfo {
+                        record_tfo_dial_success();
+                    }
+                    return Ok(tls);
                 }
-                return Ok(tls);
-            }
-            Ok(Err(error)) => {
-                let handshake_error = ClientError::Tls(error);
-                // Next never-launched candidate, if any and time remains.
-                let attempted_snapshot: Vec<SocketAddr> = attempted
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .clone();
-                let mut fallback: Option<TcpStream> = None;
-                for addr in ordered
-                    .iter()
-                    .filter(|addr| !attempted_snapshot.contains(addr))
-                {
-                    attempted
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .push(*addr);
-                    match timeout_at(
-                        deadline,
-                        connect_candidate(
-                            *addr,
-                            protector_for_addr(config, *addr),
-                            enable_tcp_fastopen,
-                            keepalive_idle,
-                            keepalive_interval,
-                            keepalive_count,
-                            tcp_options,
-                        ),
-                    )
-                    .await
-                    {
-                        Ok(Ok(s)) => {
-                            fallback = Some(s);
-                            break;
-                        }
-                        Ok(Err(_)) => continue,
-                        Err(_) => return Err(handshake_error),
+                Ok(Err(error)) => ClientError::Tls(error),
+                Err(_) => {
+                    if winner_uses_tfo {
+                        record_tfo_dial_timeout();
+                    }
+                    ClientError::Timeout {
+                        stage: STAGE_REALITY_HANDSHAKE,
                     }
                 }
-                match fallback {
-                    Some(s) => stream = s,
-                    None => return Err(handshake_error),
+            };
+        // Next never-launched candidate, if any and time remains.
+        let mut fallback: Option<(SocketAddr, TcpStream)> = None;
+        for addr in ordered
+            .iter()
+            .filter(|addr| !attempted_snapshot.contains(addr))
+        {
+            attempted
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(*addr);
+            let candidate_tfo = tfo_for_candidate(tfo_breaker_armed, primary_addr, *addr);
+            match timeout_at(
+                deadline,
+                connect_candidate(
+                    *addr,
+                    protector_for_addr(config, *addr),
+                    candidate_tfo,
+                    keepalive_idle,
+                    keepalive_interval,
+                    keepalive_count,
+                    tcp_options,
+                ),
+            )
+            .await
+            {
+                Ok(Ok(s)) => {
+                    fallback = Some((*addr, s));
+                    break;
                 }
+                Ok(Err(_)) => continue,
+                Err(_) => return Err(failure),
             }
-            Err(_) => {
-                if enable_tcp_fastopen {
-                    record_tfo_dial_timeout();
-                }
-                return Err(ClientError::Timeout {
-                    stage: STAGE_REALITY_HANDSHAKE,
-                });
+        }
+        match fallback {
+            Some((addr, s)) => {
+                winner_addr = addr;
+                stream = s;
             }
+            None => return Err(failure),
         }
     }
 }
@@ -1383,17 +1427,27 @@ mod tests {
     fn tfo_breaker_trips_after_two_consecutive_timeouts_and_cools_down() {
         use super::{
             TFO_COOLDOWN_MS, record_tfo_success_at, record_tfo_timeout_at, tfo_allowed_at,
+            tfo_for_candidate,
         };
         use std::sync::atomic::{AtomicU32, AtomicU64};
 
         let consecutive = AtomicU32::new(0);
         let disabled_until = AtomicU64::new(0);
         let now = 1_000_000;
-        // Single candidate with an armed breaker: allowed. Multi-candidate:
-        // never, so the Happy Eyeballs stagger cannot be defeated.
+        // An armed breaker allows TFO at any candidate count, but the
+        // caller applies it to the primary candidate only: fallbacks keep
+        // connecting normally, so their 250 ms stagger is never defeated
+        // by an immediate cached-cookie `connect` return.
         assert!(tfo_allowed_at(&consecutive, &disabled_until, 1, now));
-        assert!(!tfo_allowed_at(&consecutive, &disabled_until, 2, now));
-        assert!(!tfo_allowed_at(&consecutive, &disabled_until, 3, now));
+        assert!(tfo_allowed_at(&consecutive, &disabled_until, 2, now));
+        assert!(tfo_allowed_at(&consecutive, &disabled_until, 3, now));
+        assert!(!tfo_allowed_at(&consecutive, &disabled_until, 0, now));
+        let primary = SocketAddr::from((Ipv4Addr::LOCALHOST, 443));
+        let fallback = SocketAddr::from((Ipv4Addr::LOCALHOST, 8443));
+        assert!(tfo_for_candidate(true, Some(primary), primary));
+        assert!(!tfo_for_candidate(true, Some(primary), fallback));
+        assert!(!tfo_for_candidate(false, Some(primary), primary));
+        assert!(!tfo_for_candidate(true, None, primary));
         // One timeout does not trip; a success clears the consecutive count.
         assert!(!record_tfo_timeout_at(&consecutive, &disabled_until, now));
         assert!(tfo_allowed_at(&consecutive, &disabled_until, 1, now));

@@ -211,11 +211,11 @@ fn render_server_toml(
          server_names = [\"{server_name}\"]\n\
          # Cover: set reality.dest to a host:port whose certificate is valid for\n\
          # {server_name} (for example \"{server_name}:443\"), not an unrelated sample dest.\n\
-         # Client warm pool: keep limits.handshake_timeout_ms at 20000 or more.\n\
-         # The native client parks one pre-warmed stream for up to its 12 s pool\n\
+         # Client warm pool: keep limits.handshake_timeout_ms at 40000 or more.\n\
+         # The native client parks pre-warmed streams for up to its 30 s pool\n\
          # TTL; a shorter server VLESS-wait deadline closes the parked stream\n\
          # before use and every warm is wasted (counted client-side; a fresh\n\
-         # dial still works). At 20000 ms an authenticated parked socket holds\n\
+         # dial still works). At 40000 ms an authenticated parked socket holds\n\
          # one connection permit for up to that long.\n"
     ))
 }
@@ -592,7 +592,7 @@ mod tests {
              xudp_recv_buffer_bytes = 65536\n\
              listen_backlog = 128\n\
              shutdown_drain_ms = 1000\n\
-             handshake_timeout_ms = 20000\n\
+             handshake_timeout_ms = 40000\n\
              idle_timeout_ms = 10000\n",
             server = server_only.as_str()
         );
@@ -601,7 +601,7 @@ mod tests {
         assert_eq!(parsed.user.id.to_string(), user_id);
         assert_eq!(parsed.reality.server_names, vec!["example.com"]);
         // The generated guidance budget must comfortably exceed the client
-        // pool TTL (12 s) plus a handshake RTT, or every parked warm dies
+        // pool TTL (30 s) plus a handshake RTT, or every parked warm dies
         // server-side before it can be consumed.
         assert!(
             std::time::Duration::from_millis(parsed.limits.handshake_timeout_ms)
@@ -609,7 +609,7 @@ mod tests {
             "generated handshake_timeout_ms must exceed DEFAULT_POOL_TTL plus an RTT"
         );
         assert!(
-            server_only.contains("handshake_timeout_ms at 20000 or more"),
+            server_only.contains("handshake_timeout_ms at 40000 or more"),
             "generated fragment must carry the warm-pool timeout guidance: {}",
             server_only.as_str()
         );

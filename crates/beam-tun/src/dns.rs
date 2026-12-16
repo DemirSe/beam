@@ -61,7 +61,7 @@ const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(4);
 /// separate budgets: idle sockets are the standing RAM/radio cost, while
 /// concurrency only exists transiently during a burst.
 const MAX_DNS_POOL_SIZE: usize = 8;
-const DNS_POOL_IDLE_TTL: Duration = Duration::from_secs(30);
+const DNS_POOL_IDLE_TTL: Duration = Duration::from_secs(60);
 /// Concurrent pooled queries on desktop. A 64-name burst (A+AAAA) queues
 /// behind eight handshakes; 16 cuts the queue to one wave while `put` still
 /// parks at most [`MAX_DNS_POOL_SIZE`] idle streams.
@@ -112,10 +112,14 @@ const BG_REFRESH_SLOT_WAIT: Duration = Duration::from_millis(200);
 /// reach `Semaphore::new` (which panics above its permit ceiling) or pin an
 /// unbounded idle pool (C-14).
 const DNS_POOL_BUDGET_UPPER_LIMIT: usize = 64;
-/// Android `VpnService` profile: two pooled connections with a 20 s idle TTL,
-/// so an idle phone keeps no warm TLS handshakes in a bounded RAM budget.
+/// Android `VpnService` profile: two pooled connections with a 60 s idle
+/// TTL. The pool is passive (zero timers, zero idle wakeups; expiry is
+/// checked lazily on reuse), so the longer TTL only bounds how long two
+/// idle sockets may rest in the bounded RAM budget — it never wakes the
+/// CPU. Longer rests also keep a warm DoH connection across the gaps
+/// between background app bursts, where screen-on work is bursty.
 const MOBILE_DNS_POOL_SIZE: usize = 2;
-const MOBILE_DNS_POOL_IDLE_TTL: Duration = Duration::from_secs(20);
+const MOBILE_DNS_POOL_IDLE_TTL: Duration = Duration::from_secs(60);
 /// Stale replies discarded while waiting for the reply to the current query.
 const MAX_LOCAL_UDP_STALE_REPLIES: usize = 8;
 /// Bound on the cache-miss bypass route install await: a hung `ip` command
@@ -431,7 +435,7 @@ impl DnsConfig {
     }
 
     /// Low-RAM always-on profile for Android `VpnService`: two idle DoH/TCP
-    /// connections with a 20 s idle TTL and 8 concurrent pooled queries
+    /// connections with a 60 s idle TTL and 8 concurrent pooled queries
     /// (idle sockets are the standing cost; concurrency is transient),
     /// dotless names kept on the tunneled resolver (no local resolver
     /// exists before the VPN), and the desktop cache, timeout, and

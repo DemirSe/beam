@@ -132,8 +132,8 @@ fn mobile_profile_uses_a_smaller_pool_and_shorter_ttl() {
         "mobile must bound warm connections harder"
     );
     assert!(
-        mobile.pool_idle_ttl < desktop.pool_idle_ttl,
-        "mobile must release warm connections sooner"
+        mobile.pool_idle_ttl <= desktop.pool_idle_ttl,
+        "mobile must not hold warm DNS sockets longer than desktop"
     );
     assert!(!mobile.single_label_local);
     assert_eq!(
@@ -172,7 +172,7 @@ async fn mobile_interceptor_pools_enforce_idle_concurrent_and_ttl_limits() {
     );
     assert_eq!(
         interceptor.doh_pool.idle_ttl,
-        Duration::from_secs(20),
+        Duration::from_secs(60),
         "doh idle TTL"
     );
     assert_eq!(interceptor.tcp_pool.max_idle, 2, "tcp idle budget");
@@ -183,7 +183,7 @@ async fn mobile_interceptor_pools_enforce_idle_concurrent_and_ttl_limits() {
     );
     assert_eq!(
         interceptor.tcp_pool.idle_ttl,
-        Duration::from_secs(20),
+        Duration::from_secs(60),
         "tcp idle TTL"
     );
     assert_eq!(
@@ -192,7 +192,7 @@ async fn mobile_interceptor_pools_enforce_idle_concurrent_and_ttl_limits() {
     );
     assert_eq!(
         interceptor.local_udp_pool.idle_ttl,
-        Duration::from_secs(20),
+        Duration::from_secs(60),
         "local UDP idle TTL"
     );
 
@@ -209,15 +209,15 @@ async fn mobile_interceptor_pools_enforce_idle_concurrent_and_ttl_limits() {
         .put(sock, local_addr, generation, t0);
     let (fresh, _) = interceptor
         .local_udp_pool
-        .take(local_addr, t0 + Duration::from_secs(19));
+        .take(local_addr, t0 + Duration::from_secs(59));
     assert!(fresh.is_some(), "socket inside the TTL must be reusable");
     let sock = fresh.expect("fresh socket");
     interceptor
         .local_udp_pool
-        .put(sock, local_addr, generation, t0 + Duration::from_secs(19));
+        .put(sock, local_addr, generation, t0 + Duration::from_secs(59));
     let (stale, _) = interceptor
         .local_udp_pool
-        .take(local_addr, t0 + Duration::from_secs(39));
+        .take(local_addr, t0 + Duration::from_secs(119));
     assert!(stale.is_none(), "socket idle for the TTL must expire");
     assert_eq!(
         interceptor.local_udp_pool.len(),

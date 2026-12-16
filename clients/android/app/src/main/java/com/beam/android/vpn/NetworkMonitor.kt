@@ -1,20 +1,26 @@
 package com.beam.android.vpn
 
+import android.annotation.SuppressLint
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import com.beam.android.vpn.VpnServiceDecisions.PhysicalNetworkEvent
 import java.net.InetAddress
 
 /**
- * Debounced (300 ms) default-network callback. On switch: updates
- * setUnderlyingNetworks() and pokes the Rust engine (network_reset++).
- * On loss: clears the underlying network so the engine cannot keep a dead one.
- * No polling, no timers while idle.
+ * Debounced (300 ms) physical-network callback registered with an explicit
+ * non-VPN NetworkRequest. On switch: re-seats setUnderlyingNetworks(null) so
+ * AOSP resolves the live system default and pokes the Rust engine
+ * (network_reset++). On loss: lets the service reseat and reset flows so the
+ * engine cannot keep a dead underlying network. Every callback inspects the
+ * live active physical network for the self-excluded Beam UID. No polling, no
+ * timers while idle.
  */
 class NetworkMonitor(
     private val connectivityManager: ConnectivityManager,
@@ -45,6 +51,28 @@ class NetworkMonitor(
     companion object {
         const val DEBOUNCE_MS = 300L
         private const val TAG = "NetworkMonitor"
+
+        /**
+         * NetworkCapabilities.NET_CAPABILITY_NOT_VCN_MANAGED is @SystemApi
+         * (value 28) and absent from the public SDK stubs; request it by
+         * value so OEM VCN-managed networks never look like physical default
+         * networks.
+         */
+        private const val NET_CAPABILITY_NOT_VCN_MANAGED = 28
+
+        /**
+         * Matches physical internet networks only: never the VPN's own network
+         * and never a VCN-managed (OEM proxy) network. Default-network callbacks
+         * can stop surfacing physical changes while our VPN is the system
+         * default, so physical networks are observed explicitly.
+         */
+        @SuppressLint("WrongConstant") // @SystemApi constant absent from public SDK stubs.
+        private fun physicalNetworkRequest(): NetworkRequest =
+            NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NET_CAPABILITY_NOT_VCN_MANAGED)
+                .build()
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -71,37 +99,37 @@ class NetworkMonitor(
         VpnServiceDecisions.PendingNetworkSwitch()
 
     /**
-     * Registers the default-network callback and seeds the switch baseline.
+     * Registers the physical-network callback and seeds the switch baseline.
      * Returns false when registration failed, so the caller can report and
      * retry instead of following a dead network until flows time out.
      */
     fun start(): Boolean {
         stopped = false
-        // Seed baseline from the already-active default network so the immediate
-        // onAvailable()/onCapabilitiesChanged() delivered by registerDefaultNetworkCallback()
+        // Seed baseline from the already-active physical network so the immediate
+        // onAvailable()/onCapabilitiesChanged() replay from registerNetworkCallback()
         // does not fire a spurious network_reset ~300 ms after every VPN connect.
-        val active = runCatching { connectivityManager.activeNetwork }.getOrNull()
-        val caps = if (active != null) {
-            runCatching { connectivityManager.getNetworkCapabilities(active) }.getOrNull()
-        } else {
-            null
-        }
+        val snap = activeNetworkSnapshot()
+        val active = snap.network
         // Defensive guard: addDisallowedApplication(packageName) normally keeps the
         // physical network as our default, but if self-exclude fails or an OEM/work
         // profile surfaces a VPN network, never seed or hand it to the engine.
-        if (active != null && !isVpnNetwork(caps)) {
-            lastNetworkHandle = active.networkHandle
+        if (active != null &&
+            VpnServiceDecisions.physicalNetworkHandle(snap.handle, snap.isVpn) != null
+        ) {
+            lastNetworkHandle = snap.handle
             validationLoss = VpnServiceDecisions.ValidationLossState(
-                lastValidated = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true,
+                lastValidated = snap.validated,
             )
             lastLinkAddrs = linkAddresses(active)
             val lp = runCatching { connectivityManager.getLinkProperties(active) }.getOrNull()
             lastFingerprint = lp?.let(::fingerprintOf)
             onInitialNetwork(active, lastFingerprint)
         }
-        val result = runCatching { connectivityManager.registerDefaultNetworkCallback(this) }
+        val result = runCatching {
+            connectivityManager.registerNetworkCallback(physicalNetworkRequest(), this)
+        }
             .onSuccess { registered = true }
-            .onFailure { Log.w(TAG, "registerDefaultNetworkCallback failed", it) }
+            .onFailure { Log.w(TAG, "registerNetworkCallback failed", it) }
         return result.isSuccess
     }
 
@@ -136,27 +164,37 @@ class NetworkMonitor(
     }
 
     override fun onAvailable(network: Network) {
-        // Never let the VPN's own network become the underlying network.
-        val caps = runCatching { connectivityManager.getNetworkCapabilities(network) }.getOrNull()
-        if (isVpnNetwork(caps)) return
+        val snap = activeNetworkSnapshot()
         synchronized(callbackLock) {
             if (stopped) return
-            val handle = network.networkHandle
-            val previous = lastNetworkHandle
-            if (previous == handle) {
-                // Network came back before loss debounce fired; cancel the loss.
-                pendingLoss?.let(handler::removeCallbacks)
-                pendingLoss = null
-                return
+            when (VpnServiceDecisions.physicalNetworkEvent(
+                callbackLost = false,
+                callbackHandle = network.networkHandle,
+                activeHandle = snap.handle,
+                activeIsVpn = snap.isVpn,
+                lastHandle = lastNetworkHandle,
+            )) {
+                PhysicalNetworkEvent.IGNORE, PhysicalNetworkEvent.DEBOUNCE_LOSS -> return
+                PhysicalNetworkEvent.SAME_NETWORK -> {
+                    // Network came back before loss debounce fired; cancel the loss.
+                    pendingLoss?.let(handler::removeCallbacks)
+                    pendingLoss = null
+                    return
+                }
+                PhysicalNetworkEvent.SWITCH_TO_ACTIVE -> {
+                    val active = snap.network ?: return
+                    lastNetworkHandle = snap.handle
+                    validationLoss = VpnServiceDecisions.ValidationLossState(
+                        lastValidated = snap.validated,
+                    )
+                    // A new handle discards coalesced metadata from the departing network.
+                    clearPendingSwitchLocked()
+                    // onLinkPropertiesChanged() for this network follows onAvailable().
+                    lastLinkAddrs = null
+                    lastFingerprint = null
+                    debounceLocked(active)
+                }
             }
-            lastNetworkHandle = handle
-            validationLoss = VpnServiceDecisions.ValidationLossState()
-            // A new handle discards coalesced metadata from the departing network.
-            clearPendingSwitchLocked()
-            // onLinkPropertiesChanged() for this network follows onAvailable().
-            lastLinkAddrs = null
-            lastFingerprint = null
-            debounceLocked(network)
         }
     }
 
@@ -169,116 +207,170 @@ class NetworkMonitor(
      * underlying network and re-resolves without RSTing flows.
      */
     override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-        // Never take the VPN's own addresses as the underlying link.
-        val caps = runCatching { connectivityManager.getNetworkCapabilities(network) }.getOrNull()
-        if (isVpnNetwork(caps)) return
-        val next = fingerprintOf(linkProperties)
+        val snap = activeNetworkSnapshot()
         synchronized(callbackLock) {
             if (stopped) return
-            if (network.networkHandle != lastNetworkHandle) {
-                // Properties callback for a non-current handle (either an
-                // incoming switch before onAvailable() or a late callback from
-                // the departing network): leave the current handle's baseline
-                // untouched; onAvailable()/onCapabilitiesChanged() carries it.
-                return
+            when (VpnServiceDecisions.physicalNetworkEvent(
+                callbackLost = false,
+                callbackHandle = network.networkHandle,
+                activeHandle = snap.handle,
+                activeIsVpn = snap.isVpn,
+                lastHandle = lastNetworkHandle,
+            )) {
+                PhysicalNetworkEvent.IGNORE, PhysicalNetworkEvent.DEBOUNCE_LOSS -> return
+                PhysicalNetworkEvent.SWITCH_TO_ACTIVE -> {
+                    val active = snap.network ?: return
+                    val next = fingerprintOf(linkProperties)
+                    lastNetworkHandle = snap.handle
+                    validationLoss = VpnServiceDecisions.ValidationLossState(
+                        lastValidated = snap.validated,
+                    )
+                    clearPendingSwitchLocked()
+                    lastLinkAddrs = next.linkAddresses
+                    lastFingerprint = next
+                    debounceLocked(active, fingerprint = next)
+                }
+                PhysicalNetworkEvent.SAME_NETWORK -> {
+                    val next = fingerprintOf(linkProperties)
+                    val previousAddrs = lastLinkAddrs
+                    val previous = lastFingerprint
+                    lastLinkAddrs = next.linkAddresses
+                    lastFingerprint = next
+                    val changed = previous == null ||
+                        previous != next ||
+                        VpnServiceDecisions.linkChangeNeedsReset(previousAddrs, next.linkAddresses)
+                    if (changed) debounceLocked(network, fingerprint = next)
+                }
             }
-            val previousAddrs = lastLinkAddrs
-            val previous = lastFingerprint
-            lastLinkAddrs = next.linkAddresses
-            lastFingerprint = next
-            val changed = previous == null ||
-                previous != next ||
-                VpnServiceDecisions.linkChangeNeedsReset(previousAddrs, next.linkAddresses)
-            if (changed) debounceLocked(network, fingerprint = next)
         }
     }
 
     override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
         if (isVpnNetwork(caps)) return
-        val handle = network.networkHandle
+        val snap = activeNetworkSnapshot()
         val validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-        val needsDefaultCheck = synchronized(callbackLock) {
-            if (stopped) return
-            val sameNetwork = (lastNetworkHandle == handle)
-            if (sameNetwork) {
-                // Latch validation loss so the captive-portal revalidation that
-                // follows is reported as an interrupted path, not a no-op;
-                // signal/bandwidth fluctuations on an already-validated
-                // network do not emit a switch callback.
-                val observation = validationLoss.observe(
-                    validated,
-                    SystemClock.elapsedRealtime(),
-                ) ?: return
-                validationLoss = observation.next
-                if (!observation.emitSwitch) return
-                debounceLocked(
-                    network,
-                    pathInterrupted = observation.pathInterrupted,
-                    validationLossMs = observation.validationLossMs,
-                )
-                return
-            }
-            if (lastNetworkHandle == null) {
-                lastNetworkHandle = handle
-                validationLoss = VpnServiceDecisions.ValidationLossState(lastValidated = validated)
-                clearPendingSwitchLocked()
-                lastLinkAddrs = null
-                lastFingerprint = null
-                debounceLocked(network)
-                return
-            }
-            true
-        }
-        if (!needsDefaultCheck) return
-        // Read activeNetwork outside callbackLock so a system_server IPC never blocks markStopped().
-        val currentDefault = runCatching {
-            connectivityManager.activeNetwork?.networkHandle
-        }.getOrNull()
-        if (currentDefault != null && currentDefault != handle) return
         synchronized(callbackLock) {
             if (stopped) return
-            if (lastNetworkHandle == handle) return
-            lastNetworkHandle = handle
-            validationLoss = VpnServiceDecisions.ValidationLossState(lastValidated = validated)
-            clearPendingSwitchLocked()
-            lastLinkAddrs = null
-            lastFingerprint = null
-            debounceLocked(network)
+            when (VpnServiceDecisions.physicalNetworkEvent(
+                callbackLost = false,
+                callbackHandle = network.networkHandle,
+                activeHandle = snap.handle,
+                activeIsVpn = snap.isVpn,
+                lastHandle = lastNetworkHandle,
+            )) {
+                PhysicalNetworkEvent.IGNORE, PhysicalNetworkEvent.DEBOUNCE_LOSS -> return
+                PhysicalNetworkEvent.SAME_NETWORK -> {
+                    // Latch validation loss so the captive-portal revalidation that
+                    // follows is reported as an interrupted path, not a no-op;
+                    // signal/bandwidth fluctuations on an already-validated
+                    // network do not emit a switch callback.
+                    val observation = validationLoss.observe(
+                        validated,
+                        SystemClock.elapsedRealtime(),
+                    ) ?: return
+                    validationLoss = observation.next
+                    if (!observation.emitSwitch) return
+                    debounceLocked(
+                        network,
+                        pathInterrupted = observation.pathInterrupted,
+                        validationLossMs = observation.validationLossMs,
+                    )
+                }
+                PhysicalNetworkEvent.SWITCH_TO_ACTIVE -> {
+                    val active = snap.network ?: return
+                    lastNetworkHandle = snap.handle
+                    validationLoss = VpnServiceDecisions.ValidationLossState(
+                        lastValidated = validated,
+                    )
+                    clearPendingSwitchLocked()
+                    lastLinkAddrs = null
+                    lastFingerprint = null
+                    debounceLocked(active)
+                }
+            }
         }
     }
 
     override fun onLost(network: Network) {
+        val snap = activeNetworkSnapshot()
         synchronized(callbackLock) {
             if (stopped) return
-            if (lastNetworkHandle != network.networkHandle) return
-            // A queued switch to the lost network must not apply afterwards.
-            pending?.let(handler::removeCallbacks)
-            pending = null
-            clearPendingSwitchLocked()
-            // Drop the loss start stamp but keep the latched loss flag: a
-            // revalidation after a cancelled loss reports an unknown duration
-            // conservatively.
-            validationLoss = validationLoss.copy(lostAtMs = null)
-            // Debounce loss so a rapid Wi-Fi <-> 5G handoff doesn't reset twice.
-            pendingLoss?.let(handler::removeCallbacks)
-            val r = Runnable {
-                synchronized(callbackLock) {
-                    pendingLoss = null
-                    if (stopped) return@Runnable
-                    lastNetworkHandle = null
-                    validationLoss = VpnServiceDecisions.ValidationLossState()
+            when (VpnServiceDecisions.physicalNetworkEvent(
+                callbackLost = true,
+                callbackHandle = network.networkHandle,
+                activeHandle = snap.handle,
+                activeIsVpn = snap.isVpn,
+                lastHandle = lastNetworkHandle,
+            )) {
+                PhysicalNetworkEvent.IGNORE, PhysicalNetworkEvent.SAME_NETWORK -> return
+                PhysicalNetworkEvent.SWITCH_TO_ACTIVE -> {
+                    val active = snap.network ?: return
+                    lastNetworkHandle = snap.handle
+                    validationLoss = VpnServiceDecisions.ValidationLossState(
+                        lastValidated = snap.validated,
+                    )
+                    clearPendingSwitchLocked()
                     lastLinkAddrs = null
                     lastFingerprint = null
+                    debounceLocked(active)
                 }
-                onNetworkLost()
+                PhysicalNetworkEvent.DEBOUNCE_LOSS -> {
+                    // A queued switch to the lost network must not apply afterwards.
+                    pending?.let(handler::removeCallbacks)
+                    pending = null
+                    clearPendingSwitchLocked()
+                    // Drop the loss start stamp but keep the latched loss flag: a
+                    // revalidation after a cancelled loss reports an unknown duration
+                    // conservatively.
+                    validationLoss = validationLoss.copy(lostAtMs = null)
+                    // Debounce loss so a rapid Wi-Fi <-> 5G handoff doesn't reset twice.
+                    pendingLoss?.let(handler::removeCallbacks)
+                    val r = Runnable {
+                        synchronized(callbackLock) {
+                            pendingLoss = null
+                            if (stopped) return@Runnable
+                            lastNetworkHandle = null
+                            validationLoss = VpnServiceDecisions.ValidationLossState()
+                            lastLinkAddrs = null
+                            lastFingerprint = null
+                        }
+                        onNetworkLost()
+                    }
+                    pendingLoss = r
+                    handler.postDelayed(r, DEBOUNCE_MS)
+                }
             }
-            pendingLoss = r
-            handler.postDelayed(r, DEBOUNCE_MS)
         }
     }
 
     private fun isVpnNetwork(caps: NetworkCapabilities?): Boolean =
         caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+
+    private data class ActiveNetworkSnapshot(
+        val network: Network?,
+        val handle: Long?,
+        val isVpn: Boolean,
+        val validated: Boolean,
+    )
+
+    /**
+     * Point-in-time activeNetwork lookup for the self-excluded Beam UID. The
+     * raw handle and VPN-transport state are returned together so the callback
+     * decisions can reject null/VPN active networks; the system IPC runs
+     * outside callbackLock.
+     */
+    private fun activeNetworkSnapshot(): ActiveNetworkSnapshot {
+        val active = runCatching { connectivityManager.activeNetwork }.getOrNull()
+        val caps = active?.let {
+            runCatching { connectivityManager.getNetworkCapabilities(it) }.getOrNull()
+        }
+        return ActiveNetworkSnapshot(
+            network = active,
+            handle = active?.networkHandle,
+            isVpn = isVpnNetwork(caps),
+            validated = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true,
+        )
+    }
 
     /** Clears coalesced switch metadata; callers hold [callbackLock]. */
     private fun clearPendingSwitchLocked() {

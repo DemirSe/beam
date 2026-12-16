@@ -697,7 +697,7 @@ class BeamVpnService : VpnService() {
     }
 
     /**
-     * Builds and registers the default-network callback, retrying a failed
+     * Builds and registers the physical-network callback, retrying a failed
      * registration a bounded number of times on the connect coroutine so that a
      * disconnect cancels it. Returns null when the tunnel must run without
      * monitoring; the caller still brings the tunnel up.
@@ -718,7 +718,7 @@ class BeamVpnService : VpnService() {
                     // reseatUnderlyingLock, so a superseded attempt cannot
                     // reseat after a newer connect()/disconnect().
                     seedResetBaseline(network, fingerprint, myGen)
-                    reseatUnderlyingNetworks(arrayOf(network), expectedGen = myGen)
+                    reseatUnderlyingNetworks(expectedGen = myGen)
                 },
                 onNetworkSwitch = { network, pathInterrupted, validationLossMs, fingerprint ->
                     if (connectGeneration.get() == myGen) {
@@ -756,7 +756,7 @@ class BeamVpnService : VpnService() {
                                     // baseline, latches pendingReset inside
                                     // notifyNativeNetworkChange, and the next
                                     // callback redelivers the reset.
-                                    reseatUnderlyingNetworks(null, myGen, lostGen)
+                                    reseatUnderlyingNetworks(myGen, lostGen)
                                     notifyNativeNetworkChange(myGen, lostGen)
                                 }
                             }
@@ -768,7 +768,7 @@ class BeamVpnService : VpnService() {
             next.start().also { started -> if (!started) next.stop() }
         }
         if (!registered) {
-            Log.w(TAG, "default-network callback unavailable; continuing without monitoring")
+            Log.w(TAG, "physical-network callback unavailable; continuing without monitoring")
             return null
         }
         return candidate
@@ -1145,7 +1145,7 @@ class BeamVpnService : VpnService() {
         }
         // Reseat under reseatUnderlyingLock with the generation check inside
         // the lock immediately before the framework call.
-        reseatUnderlyingNetworks(arrayOf(network), expectedGen, expectedSwitchGen)
+        reseatUnderlyingNetworks(expectedGen, expectedSwitchGen)
         val delivered = if (needsReset) {
             // Reset stale TCP flows from the old network now instead of leaving them
             // stalled until DNS resolves; server_ip is refreshed below when it changed.
@@ -1616,15 +1616,18 @@ class BeamVpnService : VpnService() {
         )
 
     /**
-     * Reseats the underlying networks under [reseatUnderlyingLock], checking
+     * Re-seats the underlying networks under [reseatUnderlyingLock], checking
      * generation currency inside the lock immediately before the call, so a
      * superseded switch/lost job cannot reseat after a newer one. With a
      * null [expectedSwitchGen] only the connect generation is checked (the
-     * initial-network site has no switch generation). Returns false when
-     * superseded or when the framework call threw.
+     * initial-network site has no switch generation). Always passes null:
+     * Beam never calls Network.bindSocket(), so pinning a Network[] freezes
+     * the engine on a stale transport across 5G/Wi-Fi handoffs; null lets
+     * AOSP resolve the live system default network on every capability
+     * update. Returns false when superseded, when the framework call threw,
+     * or when setUnderlyingNetworks() returned false.
      */
     private fun reseatUnderlyingNetworks(
-        networks: Array<Network>?,
         expectedGen: Long,
         expectedSwitchGen: Long? = null,
     ): Boolean {
@@ -1635,9 +1638,15 @@ class BeamVpnService : VpnService() {
                 isSwitchCurrentNow(expectedGen, expectedSwitchGen)
             }
             if (!current) return false
-            return runCatching { setUnderlyingNetworks(networks) }
-                .onFailure { Log.w(TAG, "setUnderlyingNetworks failed", it) }
-                .isSuccess
+            val applied = VpnServiceDecisions.applyUnderlyingNetworks<Network> { networks ->
+                runCatching { setUnderlyingNetworks(networks) }
+                    .onFailure { Log.w(TAG, "setUnderlyingNetworks failed", it) }
+                    .getOrDefault(false)
+            }
+            if (!applied) {
+                Log.w(TAG, "setUnderlyingNetworks(null) refused; continuing without pinning")
+            }
+            return applied
         }
     }
 

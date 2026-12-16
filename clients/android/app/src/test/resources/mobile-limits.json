@@ -6,6 +6,7 @@
   "high_ram_max_tcp_connections": 256,
   "high_ram_threshold_bytes": 6442450944,
   "dns_cache_entries": 512,
+  "udp_shards": 4,
   "idle_timeout_seconds": 60,
   "max_bypass_cidrs": 256,
   "min_mobile_tcp_connections": 64,

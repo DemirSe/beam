@@ -1,5 +1,6 @@
 package com.beam.android.vpn
 
+import com.beam.android.vpn.VpnServiceDecisions.PhysicalNetworkEvent
 import java.net.InetAddress
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -54,6 +55,167 @@ class VpnServiceDecisionsTest {
         assertFalse(VpnServiceDecisions.mayNotifyNetworkChange(7L, null, 7L))
         // Active engine belongs to a different generation.
         assertFalse(VpnServiceDecisions.mayNotifyNetworkChange(7L, 6L, 7L))
+    }
+
+    @Test
+    fun `the active physical network handle rejects null and VPN networks`() {
+        assertEquals(7L, VpnServiceDecisions.physicalNetworkHandle(7L, activeIsVpn = false))
+        assertNull(VpnServiceDecisions.physicalNetworkHandle(null, activeIsVpn = false))
+        assertNull(VpnServiceDecisions.physicalNetworkHandle(7L, activeIsVpn = true))
+        assertNull(VpnServiceDecisions.physicalNetworkHandle(null, activeIsVpn = true))
+    }
+
+    @Test
+    fun `physical 5g loss debounces loss and return switches instead of being ignored`() {
+        // The self-excluded Beam UID sees the live physical handle (5G) as active.
+        val live = VpnServiceDecisions.physicalNetworkHandle(7L, activeIsVpn = false)
+        assertEquals(7L, live)
+        // Capability callback for the live physical network takes the same-network path.
+        assertEquals(
+            PhysicalNetworkEvent.SAME_NETWORK,
+            VpnServiceDecisions.physicalNetworkEvent(
+                callbackLost = false,
+                callbackHandle = 7L,
+                activeHandle = live,
+                activeIsVpn = false,
+                lastHandle = 7L,
+            ),
+        )
+        // 5G drops: the activeNetwork lookup becomes null, so the lost callback
+        // must drive onNetworkLost instead of being dropped as a VPN callback.
+        assertEquals(
+            PhysicalNetworkEvent.DEBOUNCE_LOSS,
+            VpnServiceDecisions.physicalNetworkEvent(
+                callbackLost = true,
+                callbackHandle = 7L,
+                activeHandle = null,
+                activeIsVpn = false,
+                lastHandle = 7L,
+            ),
+        )
+        // A VPN network surfacing as active is also rejected as no physical network.
+        assertEquals(
+            PhysicalNetworkEvent.DEBOUNCE_LOSS,
+            VpnServiceDecisions.physicalNetworkEvent(
+                callbackLost = true,
+                callbackHandle = 7L,
+                activeHandle = 7L,
+                activeIsVpn = true,
+                lastHandle = 7L,
+            ),
+        )
+        // After loss clears the tracked handle, 5G returning (new handle 8) is a
+        // switch to the live physical network rather than an ignored VPN callback.
+        assertEquals(
+            PhysicalNetworkEvent.SWITCH_TO_ACTIVE,
+            VpnServiceDecisions.physicalNetworkEvent(
+                callbackLost = false,
+                callbackHandle = 8L,
+                activeHandle = VpnServiceDecisions.physicalNetworkHandle(8L, activeIsVpn = false),
+                activeIsVpn = false,
+                lastHandle = null,
+            ),
+        )
+        // Subsequent capability updates on the returned network are same-network.
+        assertEquals(
+            PhysicalNetworkEvent.SAME_NETWORK,
+            VpnServiceDecisions.physicalNetworkEvent(
+                callbackLost = false,
+                callbackHandle = 8L,
+                activeHandle = 8L,
+                activeIsVpn = false,
+                lastHandle = 8L,
+            ),
+        )
+    }
+
+    @Test
+    fun `physical network events ignore secondary callbacks and follow live handoffs`() {
+        // Secondary cellular available/lost while Wi-Fi remains active is ignored.
+        assertEquals(
+            PhysicalNetworkEvent.IGNORE,
+            VpnServiceDecisions.physicalNetworkEvent(
+                callbackLost = false,
+                callbackHandle = 8L,
+                activeHandle = 7L,
+                activeIsVpn = false,
+                lastHandle = 7L,
+            ),
+        )
+        assertEquals(
+            PhysicalNetworkEvent.IGNORE,
+            VpnServiceDecisions.physicalNetworkEvent(
+                callbackLost = true,
+                callbackHandle = 8L,
+                activeHandle = 7L,
+                activeIsVpn = false,
+                lastHandle = 7L,
+            ),
+        )
+        // Wi-Fi lost after activeNetwork already moved to cellular switches to it.
+        assertEquals(
+            PhysicalNetworkEvent.SWITCH_TO_ACTIVE,
+            VpnServiceDecisions.physicalNetworkEvent(
+                callbackLost = true,
+                callbackHandle = 7L,
+                activeHandle = 8L,
+                activeIsVpn = false,
+                lastHandle = 7L,
+            ),
+        )
+        // A stale active lookup still naming the lost tracked network honors the loss.
+        assertEquals(
+            PhysicalNetworkEvent.DEBOUNCE_LOSS,
+            VpnServiceDecisions.physicalNetworkEvent(
+                callbackLost = true,
+                callbackHandle = 7L,
+                activeHandle = 7L,
+                activeIsVpn = false,
+                lastHandle = 7L,
+            ),
+        )
+        // Already-lost state does not fire a duplicate loss on later lost callbacks.
+        assertEquals(
+            PhysicalNetworkEvent.IGNORE,
+            VpnServiceDecisions.physicalNetworkEvent(
+                callbackLost = true,
+                callbackHandle = 7L,
+                activeHandle = null,
+                activeIsVpn = false,
+                lastHandle = null,
+            ),
+        )
+        // A VPN active network is never adopted on a non-loss callback.
+        assertEquals(
+            PhysicalNetworkEvent.IGNORE,
+            VpnServiceDecisions.physicalNetworkEvent(
+                callbackLost = false,
+                callbackHandle = 7L,
+                activeHandle = 7L,
+                activeIsVpn = true,
+                lastHandle = null,
+            ),
+        )
+    }
+
+    @Test
+    fun `underlying networks are always cleared to null and the framework result is checked`() {
+        var calls = 0
+        var received: Array<String>? = null
+        val accepted = VpnServiceDecisions.applyUnderlyingNetworks<String> { networks ->
+            calls += 1
+            received = networks
+            true
+        }
+        assertEquals(1, calls)
+        assertNull(received)
+        assertTrue(accepted)
+        // A refused framework call is surfaced as false so the service can log it.
+        val refused = VpnServiceDecisions.applyUnderlyingNetworks<String> { networks ->
+            assertNull(networks)
+            false
+        }
+        assertFalse(refused)
     }
 
     @Test

@@ -65,6 +65,46 @@ use crate::xudp::{
 /// Idle timeout for each relay read, write, and shutdown.
 const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Minimum relay idle timeout for well-known mobile push destinations.
+///
+/// WhatsApp/FCM/MQTT push sockets (`5222`, `5223`, `5228..=5230`, `8883`)
+/// are silent for long stretches under Doze; a 5-minute idle timeout kills
+/// them and wakes the radio on every reconnect. Push ports therefore get at
+/// least 30 minutes even on conservative configs.
+const PUSH_PORT_MIN_IDLE_TIMEOUT: Duration = Duration::from_millis(1_800_000);
+
+/// Relay idle timeout for one destination port: push ports get a 30-minute floor.
+fn relay_idle_timeout_for_port(configured: Duration, port: u16) -> Duration {
+    if matches!(port, 5222 | 5223 | 5228..=5230 | 8883) {
+        configured.max(PUSH_PORT_MIN_IDLE_TIMEOUT)
+    } else {
+        configured
+    }
+}
+
+#[cfg(test)]
+mod push_port_idle_tests {
+    use super::*;
+
+    #[test]
+    fn push_ports_get_a_thirty_minute_idle_floor() {
+        let five_min = Duration::from_millis(300_000);
+        for port in [5222_u16, 5223, 5228, 5229, 5230, 8883] {
+            assert_eq!(
+                relay_idle_timeout_for_port(five_min, port),
+                Duration::from_millis(1_800_000),
+                "push port {port} must floor at 30 minutes"
+            );
+        }
+        // A longer configured timeout wins; non-push ports are unchanged.
+        let hour = Duration::from_secs(3600);
+        assert_eq!(relay_idle_timeout_for_port(hour, 5222), hour);
+        assert_eq!(relay_idle_timeout_for_port(five_min, 443), five_min);
+        assert_eq!(relay_idle_timeout_for_port(five_min, 5224), five_min);
+        assert_eq!(relay_idle_timeout_for_port(five_min, 5231), five_min);
+    }
+}
+
 /// Cap for the final shutdown of one async relay direction after a half-close.
 ///
 /// The idle timeout budgets inactivity, not teardown: a peer that half-closes
@@ -731,7 +771,7 @@ const RELAY_BUFFER_START: usize = 4_096;
 /// path without consuming a splice permit, kernel pipe, or duplicated
 /// descriptors. Bulk streams promote once they cross this threshold, and
 /// one-way downloads only promote the download direction.
-const SPLICE_PROMOTION_BYTES: u64 = 64 * 1024;
+const SPLICE_PROMOTION_BYTES: u64 = 16 * 1024;
 /// Bytes between splice-permit retries on the async copy after a missed
 /// promotion.
 ///
@@ -1984,13 +2024,15 @@ async fn handle_authenticated(
                     stage: "VLESS response write",
                 })??;
 
+            let relay_idle_timeout =
+                relay_idle_timeout_for_port(config.relay_idle_timeout, destination.port);
             if request.vision {
                 let rng = SmallRng::seed_from_u64(vision_seed());
                 let vision = VisionStream::new(tls, request.user_id, request.body, rng);
                 relay_vision(
                     vision,
                     target,
-                    config.relay_idle_timeout,
+                    relay_idle_timeout,
                     config.relay_pipe_size,
                     Arc::clone(&config.splice_permits),
                     Arc::clone(&config.metrics),
@@ -2009,7 +2051,7 @@ async fn handle_authenticated(
                 relay_bidirectional(
                     tls,
                     target,
-                    config.relay_idle_timeout,
+                    relay_idle_timeout,
                     Some(config.metrics.as_ref()),
                 )
                 .await?;

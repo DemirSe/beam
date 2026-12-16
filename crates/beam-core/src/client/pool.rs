@@ -13,9 +13,11 @@
 //! earliest expiry, drops expired sockets, and exits disarmed once the pool is
 //! empty (outside a Tokio runtime nothing is spawned and expiry stays lazy).
 //! Entries expire by `ttl`
-//! (default 12 s, below the desktop 30 s TCP keepalive idle so parked sockets
-//! emit no keepalive probes), are pruned under lock on every pool access, and
-//! are also probed with [`TlsStream::is_peer_gone_at_rest`] before reuse so a
+//! (default 30 s; the live server's `handshake_timeout_ms` is 60 s, so a
+//! parked stream stays usable for the full TTL on mobile, where keepalive
+//! is disabled and parked sockets emit no probes), are pruned under lock on
+//! every pool access, and are also probed with
+//! [`TlsStream::is_peer_gone_at_rest`] before reuse so a
 //! server-side FIN or RST (including a server `handshake_timeout_ms` shorter
 //! than the TTL) triggers a fresh dial instead of a broken write. The
 //! fallback is transparent for correctness, but not free: the warm handshake
@@ -47,22 +49,25 @@ use crate::tls::stream::TlsStream;
 use crate::vision::VisionStream;
 use crate::vless::{Addons, Command};
 
-/// Default pooled-stream time to live: 12 s, below the desktop 30 s TCP
-/// keepalive idle so parked sockets emit no keepalive probes and cause no
-/// radio wakeups. A server may still close a parked stream earlier (its
-/// `handshake_timeout_ms` can be shorter than this TTL); combined with
-/// [`TlsStream::is_peer_gone_at_rest`] at `take()` and the VLESS-open fallback
-/// in [`connect_tcp_vision_pooled`], that falls back cleanly on FIN/RST.
-/// Callers may pass any other `ttl` to [`RealityPool::new`].
+/// Default pooled-stream time to live: 30 s, inside the live server's
+/// 60 s `handshake_timeout_ms` budget, so parked streams stay usable for
+/// the full TTL. Desktop keepalive idle equals this TTL, so a parked
+/// desktop socket can emit at most one boundary probe as it expires;
+/// mobile disables keepalive (`None`), so parked mobile sockets emit no
+/// probes and cause no radio wakeups. A server may still close a parked
+/// stream earlier (its `handshake_timeout_ms` can be shorter than this
+/// TTL); combined with [`TlsStream::is_peer_gone_at_rest`] at `take()` and
+/// the VLESS-open fallback in [`connect_tcp_vision_pooled`], that falls
+/// back cleanly on FIN/RST. Callers may pass any other `ttl` to
+/// [`RealityPool::new`].
 ///
 /// Precondition: the client keepalive idle must exceed this TTL (or be
 /// disabled with `None`, as Android does). An embedder that sets
-/// `keepalive_idle` at or below the TTL silently reintroduces parked-socket
-/// keepalive probes. The binding server-side budget is the server's
-/// VLESS-wait deadline (`limits.handshake_timeout_ms`), which must exceed
-/// the TTL plus a handshake RTT for a parked stream to stay usable; the
-/// generated server guidance sets 20 s.
-pub const DEFAULT_POOL_TTL: Duration = Duration::from_secs(12);
+/// `keepalive_idle` below the TTL reintroduces parked-socket keepalive
+/// probes. The binding server-side budget is the server's VLESS-wait
+/// deadline (`limits.handshake_timeout_ms`), which must exceed the TTL
+/// plus a handshake RTT for a parked stream to stay usable.
+pub const DEFAULT_POOL_TTL: Duration = Duration::from_secs(30);
 
 /// Default cap on concurrent in-flight warms. Bounded by `max_idle`; four
 /// lets a burst refill the small parked pool in one wave while staying
@@ -675,11 +680,11 @@ mod tests {
     }
 
     #[test]
-    fn default_ttl_is_12s_below_desktop_keepalive_idle() {
-        assert_eq!(DEFAULT_POOL_TTL, Duration::from_secs(12));
+    fn default_ttl_is_30s_within_the_live_server_budget() {
+        assert_eq!(DEFAULT_POOL_TTL, Duration::from_secs(30));
         assert!(
-            DEFAULT_POOL_TTL < super::super::DEFAULT_KEEPALIVE_IDLE,
-            "parked sockets must emit no keepalive probes"
+            DEFAULT_POOL_TTL <= super::super::DEFAULT_KEEPALIVE_IDLE,
+            "parked sockets expire no later than the desktop keepalive idle"
         );
         // The TTL stays caller-configurable via `RealityPool::new`.
         let custom = RealityPool::new(1, Duration::from_secs(5));

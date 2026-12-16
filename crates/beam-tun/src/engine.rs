@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use beam_core::address::{Address, NetLocation};
 use beam_core::client::pool::{DEFAULT_MAX_IN_FLIGHT_WARMS, DEFAULT_POOL_TTL, WarmPoolStats};
 use beam_core::client::{
-    BeamClientConfig, ClientError, RealityPool, connect_tcp_vision_pooled, dial_reality_tls,
+    BeamClientConfig, ClientError, RealityPool, connect_tcp_vision_pooled_with_initial,
+    dial_reality_tls,
 };
 use beam_core::tls::TlsStreamError;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -46,6 +47,13 @@ const TUN_RX_DRAIN_MAX: usize = RX_BATCH_MAX;
 const _: () = assert!(TUN_RX_DRAIN_MAX >= RX_BATCH_MAX);
 const _: () = assert!(TUN_RX_DRAIN_MAX <= TUN_TX_CHANNEL_CAP);
 const C2S_COALESCE_TARGET: usize = 64 * 1024;
+/// Bounded wait for the flow's first payload before dialing upstream, so
+/// the VLESS header and that payload can coalesce into one outer TLS
+/// record (see `connect_tcp_vision_pooled_with_initial`). Server-first
+/// flows (banner before payload) pay at most this delay before the dial
+/// proceeds with an empty initial payload; flows whose first segment is
+/// already queued pay nothing.
+const FIRST_PAYLOAD_WAIT: Duration = Duration::from_millis(10);
 // Android uses 16 KiB (one max TLS 1.3 record) to cut worst-case 128-flow
 // transient RSS by 4x without hurting TLS throughput.
 #[cfg(target_os = "android")]
@@ -2595,11 +2603,16 @@ fn server_candidate_ips(candidates: &[SocketAddr]) -> Vec<IpAddr> {
     ips
 }
 
-/// Pre-warmed REALITY TLS pool size: 0 when disabled, 2 on mobile profiles
-/// (`<= 128` flows, kept small to protect battery and radio wakeups), and
-/// 6 on desktop profiles. Warming only runs on demand after a real TCP dial
-/// succeeds (or on network recovery); at most `max_idle` sockets may rest
-/// parked until next use, network reset, or shutdown.
+/// Pre-warmed REALITY TLS pool size: 0 when disabled, up to 4 on mobile
+/// profiles (`<= 128` flows), and 6 on desktop profiles. The mobile cap
+/// is adaptive, not standing inventory: `warm_spawn_target` warms one
+/// socket for an isolated dial and scales to the cap only on active
+/// bursts, and warming runs only while the host is interactive
+/// (screen-on) with zero idle timers, so parked sockets cost no wakeups
+/// and screen-off still invalidates the pool. Warming only runs on demand
+/// after a real TCP dial succeeds (or on network recovery); at most
+/// `max_idle` sockets may rest parked until next use, network reset, or
+/// shutdown.
 ///
 /// The engine spawner fills the pool in bursts (see
 /// `maybe_spawn_warm_inner`): one trigger spawns up to
@@ -2610,7 +2623,7 @@ fn reality_pool_size(max_tcp_connections: usize) -> usize {
     if max_tcp_connections == 0 {
         0
     } else if max_tcp_connections <= 128 {
-        2
+        4
     } else {
         6
     }
@@ -2956,7 +2969,7 @@ fn maybe_spawn_warm_inner(
     }
     // A full pool needs no warm; below target, this trigger tops it up.
     // `warm_headroom` bounds the burst to the pool's remaining room and
-    // in-flight cap so a size-2 mobile pool never spawns wasted tasks.
+    // in-flight cap so a bounded mobile pool never spawns wasted tasks.
     let headroom = reality_pool.warm_headroom().min(MAX_BURST_WARM_SPAWNS);
     if headroom == 0 {
         return;
@@ -3186,12 +3199,16 @@ fn spawn_tcp_relay(
             address,
             port: conn.dst.port(),
         };
-        let dial_start = Instant::now();
-        let (upstream, pooled) = tokio::select! {
+        // Split before dialing so the first payload can be read while the
+        // dial permit is held (bounded by FIRST_PAYLOAD_WAIT) and passed
+        // to the dial as its initial bytes: the VLESS header and that
+        // payload then share one outer TLS record instead of two writes.
+        let (mut tun_r, mut tun_w) = conn.stream.into_split();
+        let first_chunk = tokio::select! {
             biased;
             () = wait_shutdown(&mut shutdown) => {
                 drop(dial_permit);
-                conn.stream.abort();
+                tun_w.abort();
                 return;
             }
             Ok(()) = async {
@@ -3201,10 +3218,37 @@ fn spawn_tcp_relay(
                 }
             } => {
                 drop(dial_permit);
-                conn.stream.abort();
+                tun_w.abort();
                 return;
             }
-            res = connect_tcp_vision_pooled(&client_config, dest, &reality_pool) => {
+            chunk = take_first_payload(&mut tun_r, FIRST_PAYLOAD_WAIT) => chunk,
+        };
+        let (initial, mut initial_credit) = match first_chunk {
+            Some(chunk) => {
+                let (data, credit) = chunk.into_parts();
+                (data, Some(credit))
+            }
+            None => (Vec::new(), None),
+        };
+        let dial_start = Instant::now();
+        let (upstream, pooled) = tokio::select! {
+            biased;
+            () = wait_shutdown(&mut shutdown) => {
+                drop(dial_permit);
+                tun_w.abort();
+                return;
+            }
+            Ok(()) = async {
+                match network_reset.as_mut() {
+                    Some(rx) => rx.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                drop(dial_permit);
+                tun_w.abort();
+                return;
+            }
+            res = connect_tcp_vision_pooled_with_initial(&client_config, dest, &reality_pool, &initial) => {
                 drop(dial_permit);
                 match res {
                     Ok((stream, used_pool)) => {
@@ -3264,12 +3308,19 @@ fn spawn_tcp_relay(
                                 "upstream dial failed; resetting local flow"
                             );
                         }
-                        conn.stream.abort();
+                        tun_w.abort();
                         return;
                     }
                 }
             }
         };
+        // The initial payload reached upstream inside the dial, so release
+        // its receive-window credit now; on every earlier exit the credit
+        // guard dropped above and released it instead.
+        if let Some(credit) = initial_credit.as_mut() {
+            credit.accept(initial.len());
+        }
+        drop(initial_credit);
 
         let _flow_guard = activity.as_ref().map(TunnelActivity::enter_tcp_flow);
         let c2s_tracker = activity.clone();
@@ -3295,7 +3346,6 @@ fn spawn_tcp_relay(
                 _ => None,
             };
         let write_idle = relay_write_idle(relay_idle, client_config.idle_timeout);
-        let (tun_r, tun_w) = conn.stream.into_split();
         let (up_r, mut up_w) = tokio::io::split(upstream);
 
         // Fires only on an abnormal client-to-server exit (write/flush error or
@@ -3396,6 +3446,15 @@ fn append_coalesced_chunk(
     scratch.extend_from_slice(&buf);
     reader.return_buf(buf);
     credits.push_back(credit);
+}
+
+/// Takes the flow's first payload chunk if one arrives within `wait`, so
+/// the caller can coalesce it with the VLESS header at dial time. A
+/// timeout (server-first flow) or an immediate EOF yields `None` and the
+/// dial proceeds with an empty initial payload. Cancelling the timed-out
+/// receive is safe: no chunk is consumed unless the receive completes.
+async fn take_first_payload(reader: &mut TunTcpReader, wait: Duration) -> Option<UploadChunk> {
+    timeout(wait, reader.recv_chunk()).await.unwrap_or_default()
 }
 
 /// Builds one upload batch from `first` and any immediately queued chunks up
@@ -4997,8 +5056,10 @@ mod tests {
             "a disabled stack still needs one dial"
         );
         assert_eq!(reality_pool_size(0), 0);
-        assert_eq!(reality_pool_size(64), 2);
-        assert_eq!(reality_pool_size(128), 2);
+        // Mobile pool cap rises to 4; the burst spawner stays adaptive
+        // (1 warm for an isolated dial, up to 4 only on active bursts).
+        assert_eq!(reality_pool_size(64), 4);
+        assert_eq!(reality_pool_size(128), 4);
         assert_eq!(reality_pool_size(256), 6);
 
         // Profile windows: desktop (>128 flows) 15 s, mobile (<=128) 8 s.
@@ -5832,6 +5893,101 @@ mod tests {
             );
             assert_no_new_accepts(&harness, 2).await;
 
+            harness.shutdown();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    /// The first payload already queued when a flow is accepted must be
+    /// handed to the dial as its initial bytes (coalesced with the VLESS
+    /// header by `connect_tcp_vision_pooled_with_initial`): the echo
+    /// destination receives those exact bytes once, and the chunk's
+    /// receive-window credit is released after the dial accepts them.
+    /// The single-TLS-record property itself is covered by the Vision
+    /// pool tests in `beam-core`.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn tcp_relay_dials_with_first_payload_as_initial_bytes() {
+        timeout(WARM_TIMEOUT, async {
+            // Echo destination for the VLESS-forwarded connection.
+            let echo_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind echo listener");
+            let echo_addr = echo_listener.local_addr().expect("echo addr");
+            let echo_task = tokio::spawn(async move {
+                if let Ok((mut sock, _)) = echo_listener.accept().await {
+                    let mut buf = [0u8; 64];
+                    loop {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if sock.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            let harness = WarmHarness::start().await;
+            let client = Arc::new(warm_test_client_config(harness.addr));
+            let payload: &[u8] = b"first-payload-coalesce";
+            let counter = Arc::new(AtomicUsize::new(payload.len()));
+            let (tx_in, rx_in) = mpsc::channel::<Vec<u8>>(4);
+            tx_in
+                .try_send(payload.to_vec())
+                .expect("first payload must queue");
+            let (tx_out, mut rx_out) = mpsc::channel::<Vec<u8>>(4);
+            let stream = TunTcpStream::new_with_accounting(
+                rx_in,
+                tx_out,
+                Arc::new(Notify::new()),
+                None,
+                Some(Arc::clone(&counter)),
+                None,
+                RelayBufPool::new(),
+            );
+            let conn = AcceptedTcpStream {
+                src: SocketAddr::from((Ipv4Addr::LOCALHOST, 47_501)),
+                dst: echo_addr,
+                stream,
+            };
+            let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+            spawn_tcp_relay(
+                conn,
+                client,
+                Arc::new(Semaphore::new(4)),
+                Arc::new(DialGate::new(4, Instant::now())),
+                Arc::new(RealityPool::new(0, DEFAULT_POOL_TTL)),
+                Arc::new(WarmBurstGate::new(Instant::now())),
+                None,
+                None,
+                Arc::new(DropCounters::default()),
+                None,
+                None,
+                shutdown_rx,
+            );
+            let echoed = timeout(Duration::from_secs(5), rx_out.recv())
+                .await
+                .expect("echo reply must arrive")
+                .expect("relay output channel must stay open");
+            assert_eq!(
+                echoed.as_slice(),
+                payload,
+                "the destination must receive the first payload exactly once"
+            );
+            // The initial chunk's window credit is released once the dial
+            // has accepted its bytes upstream.
+            timeout(Duration::from_secs(5), async {
+                while counter.load(Ordering::Relaxed) != 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("first-payload credit must be released after the dial");
+            drop(tx_in);
+            echo_task.abort();
             harness.shutdown();
         })
         .await

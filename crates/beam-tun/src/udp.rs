@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
+use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -31,8 +32,11 @@ use crate::stats::DropCounters;
 /// head-of-line block UDP sessions pinned to another shard. Shards open
 /// only as concurrent NAT sessions arrive; zero muxes exist at idle.
 pub const DEFAULT_XUDP_SHARDS: usize = 4;
-/// Shard count for the low-RAM mobile profile (`UdpBridgeConfig::mobile`).
-pub const MOBILE_XUDP_SHARDS: usize = 2;
+/// Shard count for the mobile profile (`UdpBridgeConfig::mobile`): shards
+/// are lazy (a mux opens only when a session pins to it), so four shards
+/// cost nothing at idle and a loss stall on one mux cannot head-of-line
+/// block sessions on the other three.
+pub const MOBILE_XUDP_SHARDS: usize = 4;
 /// Hard upper bound for [`UdpNatBridge::with_max_shards`].
 pub const MAX_XUDP_SHARDS: usize = 8;
 
@@ -86,7 +90,7 @@ pub struct UdpBridgeConfig {
     /// Idle expiry for a NAT session with no outbound or inbound traffic.
     pub idle_timeout: Duration,
     /// Maximum number of lazy XUDP mux shards (clamped to `1..=8` when the
-    /// bridge is built). Desktop default 4, mobile default 2.
+    /// bridge is built). Desktop default 4, mobile default 4.
     pub max_shards: usize,
 }
 
@@ -122,6 +126,7 @@ mod mobile_tests {
         assert_eq!(cfg.max_sessions, 128);
         assert_eq!(cfg.idle_timeout, Duration::from_secs(60));
         assert_eq!(cfg.max_shards, MOBILE_XUDP_SHARDS);
+        assert_eq!(MOBILE_XUDP_SHARDS, 4, "mobile shards stay pinned at 4");
         assert_eq!(UdpBridgeConfig::default().max_shards, DEFAULT_XUDP_SHARDS);
     }
 
@@ -150,10 +155,57 @@ struct NatEntry {
     shard_idx: usize,
 }
 
+/// Fires `dropped` when the last `Arc<MuxLastHolder>` drops. Every
+/// [`MuxHandle`] clone holds one guard Arc alongside its mux Arc clone,
+/// so the guard drops exactly when the last session handle drops.
+struct MuxLastHolder {
+    dropped: Arc<Notify>,
+}
+
+impl Drop for MuxLastHolder {
+    fn drop(&mut self) {
+        self.dropped.notify_one();
+    }
+}
+
+/// A shard mux plus its last-holder guard. Clones always carry both Arcs
+/// together, which lets `spawn_graceful_close` wait on a `Notify` instead
+/// of polling the mux `Arc` strong count: the waiter keeps no guard ref,
+/// so the final session handle dropping wakes it immediately.
+#[derive(Clone)]
+struct MuxHandle {
+    client: Arc<XudpClient>,
+    _last: Arc<MuxLastHolder>,
+}
+
+impl MuxHandle {
+    #[cfg(test)]
+    fn new(client: XudpClient) -> Self {
+        Self::from_arc(Arc::new(client))
+    }
+
+    fn from_arc(client: Arc<XudpClient>) -> Self {
+        Self {
+            client,
+            _last: Arc::new(MuxLastHolder {
+                dropped: Arc::new(Notify::new()),
+            }),
+        }
+    }
+}
+
+impl Deref for MuxHandle {
+    type Target = XudpClient;
+
+    fn deref(&self) -> &Self::Target {
+        &self.client
+    }
+}
+
 /// One lazy underlying XUDP mux connection plus its connect state.
 /// A shard owns no connection until a NAT session is assigned to it.
 struct XudpShard {
-    mux: Option<Arc<XudpClient>>,
+    mux: Option<MuxHandle>,
     connecting: Option<oneshot::Receiver<Option<Arc<XudpClient>>>>,
     connect_task: Option<JoinHandle<()>>,
     connect_backoff_ms: u64,
@@ -529,7 +581,7 @@ impl UdpNatBridge {
             };
             match result {
                 Ok(Some(client)) => {
-                    self.shards[idx].mux = Some(client);
+                    self.shards[idx].mux = Some(MuxHandle::from_arc(client));
                     self.shards[idx].connecting = None;
                     self.shards[idx].connect_task = None;
                     self.shards[idx].connect_backoff_ms = 0;
@@ -723,7 +775,7 @@ impl UdpNatBridge {
             _ => self.pick_shard(),
         };
         let mux = match self.shards.get(shard_idx).and_then(|s| s.mux.as_ref()) {
-            Some(existing) if existing.is_open() => Arc::clone(existing),
+            Some(existing) if existing.is_open() => existing.clone(),
             _ => {
                 if let Some(shard) = self.shards.get_mut(shard_idx) {
                     shard.mux = None;
@@ -734,7 +786,7 @@ impl UdpNatBridge {
             }
         };
 
-        let task_mux = Arc::clone(&mux);
+        let task_mux = mux.clone();
         let first_dest = socket_to_netloc(dst);
         let mut session = match mux.open_session(first_dest) {
             Ok(session) => session,
@@ -743,7 +795,10 @@ impl UdpNatBridge {
                 if !mux.is_open() {
                     // Only clear the slot if it still holds this dead mux.
                     if let Some(shard) = self.shards.get_mut(shard_idx)
-                        && shard.mux.as_ref().is_some_and(|m| Arc::ptr_eq(m, &mux))
+                        && shard
+                            .mux
+                            .as_ref()
+                            .is_some_and(|m| Arc::ptr_eq(&m.client, &mux.client))
                     {
                         shard.mux = None;
                     }
@@ -1132,31 +1187,43 @@ impl Drop for UdpNatBridge {
 /// inside `XudpClient::close`.
 const CLOSE_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Gracefully closes `mux` once it is the only Arc holder left: flushes
-/// queued frames and sends `close_notify`. Session tasks aborted in the
-/// sweep that took the slot still hold an Arc until the runtime polls
-/// them, so an immediate `try_unwrap` would skip the flush; this waiter
-/// polls the strong count for at most [`CLOSE_WAIT_TIMEOUT`] and then
-/// drops its ref (the client then drops abruptly when the last holder
+/// Gracefully closes `handle`'s mux once it is the only Arc holder left:
+/// flushes queued frames and sends `close_notify`. Session tasks aborted
+/// in the sweep that took the slot still hold a handle clone until the
+/// runtime polls them, so an immediate `try_unwrap` would skip the flush.
+/// The waiter holds no last-holder guard ref (see [`MuxHandle`]), so the
+/// final session handle dropping fires its `Notify` and wakes this waiter
+/// with zero polling; after at most [`CLOSE_WAIT_TIMEOUT`] it drops its
+/// ref instead (the client then drops abruptly when the last holder
 /// releases, discarding any still-queued frames uncounted). With no Tokio
 /// runtime the ref is dropped immediately as the same fallback.
-fn spawn_graceful_close(mux: Arc<XudpClient>) {
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+fn spawn_graceful_close(handle: MuxHandle) {
+    let MuxHandle { client, _last } = handle;
+    let dropped = Arc::clone(&_last.dropped);
+    // Dropping our guard ref here means the guard fires when the last
+    // session handle drops — or right now, storing a `Notify` permit for
+    // the waiter below, when this handle was already the last one.
+    drop(_last);
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
     };
-    handle.spawn(async move {
-        let deadline = tokio::time::Instant::now() + CLOSE_WAIT_TIMEOUT;
-        loop {
-            if Arc::strong_count(&mux) == 1 {
-                break;
+    runtime.spawn(async move {
+        let drained = async {
+            loop {
+                if Arc::strong_count(&client) == 1 {
+                    return;
+                }
+                dropped.notified().await;
             }
-            if tokio::time::Instant::now() >= deadline {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        if tokio::time::timeout(CLOSE_WAIT_TIMEOUT, drained)
+            .await
+            .is_err()
+        {
+            return;
         }
         // No await since the count check, so no new Arc can have appeared.
-        if let Ok(client) = Arc::try_unwrap(mux) {
+        if let Ok(client) = Arc::try_unwrap(client) {
             client.close().await;
         }
     });
@@ -1436,7 +1503,7 @@ mod tests {
     ) -> mpsc::Receiver<Vec<u8>> {
         let (client, outbound_rx) =
             XudpClient::new_for_test(max_sessions, reply_queue, outbound_queue);
-        bridge.shards[idx].mux = Some(Arc::new(client));
+        bridge.shards[idx].mux = Some(MuxHandle::new(client));
         outbound_rx
     }
 
@@ -2125,7 +2192,7 @@ mod tests {
             Arc::clone(&drops),
         );
         let (client, mut outbound_rx) = XudpClient::new_for_test(4, 4, 8);
-        bridge.shards[0].mux = Some(Arc::new(client));
+        bridge.shards[0].mux = Some(MuxHandle::new(client));
         let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 61_000);
         let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53);
         bridge.handle_datagram(src, dst, b"first");
@@ -2296,7 +2363,7 @@ mod tests {
     #[test]
     fn shard_constants_clamp_and_default() {
         assert_eq!(DEFAULT_XUDP_SHARDS, 4);
-        assert_eq!(MOBILE_XUDP_SHARDS, 2);
+        assert_eq!(MOBILE_XUDP_SHARDS, 4);
         assert_eq!(MAX_XUDP_SHARDS, 8);
         // `new` defaults to 4 shards and opens none of them.
         let (tun_tx, _tun_rx) = mpsc::channel(8);
@@ -2315,7 +2382,7 @@ mod tests {
         let (bridge, _rx) = test_bridge(99, 8, Duration::from_secs(60));
         assert_eq!(bridge.max_shards(), MAX_XUDP_SHARDS);
         let (bridge, _rx) = test_bridge(MOBILE_XUDP_SHARDS, 8, Duration::from_secs(60));
-        assert_eq!(bridge.max_shards(), 2);
+        assert_eq!(bridge.max_shards(), 4);
     }
 
     #[tokio::test]
@@ -2924,7 +2991,7 @@ mod tests {
             .expect("real mux connect");
         let (mut bridge, _tun_rx) = test_bridge(1, 4, Duration::from_secs(60));
         bridge.client_config = client_cfg;
-        bridge.shards[0].mux = Some(Arc::new(client));
+        bridge.shards[0].mux = Some(MuxHandle::new(client));
         let src = nat_src(47_500);
         let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53);
         bridge.handle_datagram(src, dst, b"graceful-first");
