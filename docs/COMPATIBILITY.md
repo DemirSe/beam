@@ -161,6 +161,15 @@ VLESS with `xtls-rprx-vision` is expected to work.
   require an End. Keep frames may carry a per-datagram destination; empty or
   non-Data Keeps do not update the session destination, and address-less Keeps
   reuse the last destination accepted from `New` or a non-empty Data Keep.
+  The native beam client omits the destination on a Keep when it matches the
+  last destination sent for that session (the New destination or a previous
+  retargeting Keep), reducing steady-state per-datagram overhead to the
+  8-byte header (2 metadata length, 2 session id, 1 status, 1 option, 2
+  payload length) instead of 16 bytes for IPv4 or 28 bytes for IPv6. A Keep
+  with a different destination still carries the address and retargets the
+  session, so per-datagram routing and full-cone replies are preserved; the
+  server resolves address-less Keeps from the session's remembered
+  destination as described above.
   Replies are Keep with Data, plus End on closure (Error only when relay
   failed). The empty-mux timer pauses while an accepted DNS lookup is pending.
   Only requests accepted by the UDP socket or send queue refresh session idle

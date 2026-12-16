@@ -15,7 +15,10 @@ import org.json.JSONObject
  * before `detachFd()`.
  */
 object VpnConfigBuilder {
-    const val MTU = 1500
+    // Local VpnService TUN MTU only: 4096 cuts TUN read/write syscalls per byte
+    // ~2.7x vs 1500. The outer (cellular) socket keeps its OS-chosen MSS, so
+    // there is no extra on-the-wire fragmentation.
+    const val MTU = 4096
     // 198.19.0.0/30 is outside the RFC 1918 bypass defaults, so the TUN DNS
     // server can never be reached through a bypass route.
     const val TUN_IPV4 = "198.19.0.1"

@@ -12,8 +12,9 @@ use beam_tun::{
 use serde::Deserialize;
 use tokio::sync::watch;
 
-/// Default interface MTU for the `VpnService` TUN.
-pub const DEFAULT_MTU: usize = 1500;
+/// Default interface MTU for the `VpnService` TUN: local TUN interface only,
+/// so 4096 cuts TUN syscalls per byte without touching the outer socket MSS.
+pub const DEFAULT_MTU: usize = 4096;
 /// Highest accepted interface MTU.
 pub const MAX_MTU: usize = 9000;
 /// Lowest accepted interface MTU.
@@ -436,7 +437,7 @@ mod tests {
     #[test]
     fn defaults_follow_the_mobile_plan() {
         let cfg = AndroidEngineConfig::default();
-        assert_eq!(cfg.mtu, 1500);
+        assert_eq!(cfg.mtu, 4096);
         assert_eq!(cfg.tun_name, "tun0");
         assert_eq!(cfg.tun_ipv4, "198.19.0.1");
         assert_eq!(cfg.tun_dns_ipv4, "198.19.0.2");

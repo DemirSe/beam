@@ -66,14 +66,18 @@ const FLOW_TX_SEGMENTS_PER_POLL: usize = 128;
 /// Upper bound on data bytes one flow may emit in a single `poll()`.
 const FLOW_TX_BYTES_PER_POLL: usize = 256 * 1024;
 /// Upper bound on recycled outbound IP/TCP packet buffers held by [`ProxyTcpStack`].
-/// Android keeps 128 entries (<= 512 KiB worst case); desktop keeps 1024 entries
-/// (~1.5 MiB at 1500 B MTU) so multi-flow high-BDP bursts never churn heap allocations.
+/// Android keeps 128 entries; desktop keeps 1024 entries so multi-flow
+/// high-BDP bursts never churn heap allocations.
 #[cfg(target_os = "android")]
 const TX_BUF_POOL_MAX: usize = 128;
 #[cfg(not(target_os = "android"))]
 const TX_BUF_POOL_MAX: usize = 1024;
-/// Do not retain oversized buffers in `tx_buf_pool`.
-const TX_BUF_MAX_RETAIN_CAP: usize = 4096;
+/// Do not retain oversized buffers in `tx_buf_pool`. Must cover a full
+/// 4096 B-MTU packet plus `Vec` growth overshoot: `reserve` on a smaller
+/// pooled buffer can double its capacity past 4096, and retaining only
+/// `<= 4096` would drop exactly those buffers and allocate per packet.
+/// The entry cap above bounds retained memory (Android: <= 1 MiB).
+const TX_BUF_MAX_RETAIN_CAP: usize = 8192;
 const INITIAL_RTO_MS: i64 = 200;
 /// RFC 6298 retransmission timeout floor for the local TUN path. 200 ms
 /// matches the Linux local-peer `TCP_RTO_MIN`, so a 40 ms delayed ACK can
@@ -2086,7 +2090,10 @@ impl ProxyTcpStack {
             IpAddr::V4(_) => 40,
             IpAddr::V6(_) => 60,
         };
-        let max_mss = config.mtu.saturating_sub(header_overhead).clamp(536, 1460);
+        // Local TUN MSS only: derived from the TUN MTU (4056 for a 4096 B
+        // IPv4 TUN) so large local segments cut TUN syscalls. The outer
+        // socket to the server keeps the physical interface's MSS.
+        let max_mss = config.mtu.saturating_sub(header_overhead).max(536);
         let mss = peer_mss
             .map(|m| usize::from(m).clamp(536, max_mss))
             .unwrap_or(max_mss);
@@ -2628,3 +2635,225 @@ fn next_iss() -> u32 {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod mtu4096_tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    const SRC_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1));
+    const DST_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+
+    fn seg(seq: u32, ack: u32, flags: u8, window: u16, opts: &[u8], payload: &[u8]) -> Vec<u8> {
+        build_ip_tcp_packet_slices(
+            SRC_IP,
+            40_000,
+            DST_IP,
+            443,
+            seq,
+            ack,
+            flags,
+            window,
+            opts,
+            payload,
+            &[],
+        )
+        .expect("build tcp seg")
+    }
+
+    /// A 4096 B TUN MTU must negotiate a 4056 B MSS, carry full-MTU segments
+    /// in both directions, and keep the TX buffer pool recycling the grown
+    /// 4096 B packet buffers instead of allocating per packet.
+    #[tokio::test]
+    async fn mtu_4096_round_trip_and_tx_pool_recycles_grown_buffers() {
+        let config = TcpStackConfig {
+            mtu: 4096,
+            ..TcpStackConfig::mobile()
+        };
+        let mut stack = ProxyTcpStack::new(config);
+
+        // Peer (app kernel behind the 4096 B TUN) advertises MSS 4056 + WScale 6.
+        let mss_bytes = 4056u16.to_be_bytes();
+        let opts = [2, 4, mss_bytes[0], mss_bytes[1], 1, 3, 3, 6];
+        let _ = stack.push_ip_tcp(&seg(1000, 0, TCP_SYN, 65535, &opts, &[]));
+        let mut tx = Vec::new();
+        let mut accepted = Vec::new();
+        stack.poll(10, &mut tx, &mut accepted);
+        assert_eq!(tx.len(), 1);
+        let syn_ack = parse_tcp(parse_ip(&tx[0]).expect("ip").payload).expect("tcp");
+        assert_eq!(syn_ack.flags, TCP_SYN | TCP_ACK);
+        assert_eq!(&syn_ack.options[..4], &[2, 4, mss_bytes[0], mss_bytes[1]]);
+        let srv_isn = syn_ack.seq;
+        let conn = stack.conns.values().next().expect("conn");
+        assert_eq!(conn.mss, 4056, "4096 B MTU - 40 B headers");
+
+        let _ = stack.push_ip_tcp(&seg(
+            1001,
+            srv_isn.wrapping_add(1),
+            TCP_ACK,
+            65535,
+            &[],
+            &[],
+        ));
+        tx.clear();
+        stack.poll(20, &mut tx, &mut accepted);
+        assert_eq!(accepted.len(), 1);
+        let (mut reader, _writer) = accepted.pop().expect("accepted").stream.into_split();
+
+        // Inbound: one full-MTU segment arrives intact at the relay reader.
+        let payload_in: Vec<u8> = (0..4056u32).map(|i| (i % 251) as u8).collect();
+        let _ = stack.push_ip_tcp(&seg(
+            1001,
+            srv_isn.wrapping_add(1),
+            TCP_ACK,
+            65535,
+            &[],
+            &payload_in,
+        ));
+        tx.clear();
+        stack.poll(30, &mut tx, &mut accepted);
+        let chunk = reader.recv_chunk().await.expect("inbound chunk");
+        assert_eq!(chunk.data(), payload_in.as_slice());
+        drop(chunk);
+
+        // Outbound: queued reply data leaves as exactly one 4096 B packet,
+        // byte-identical to a fresh build (valid checksums included).
+        let payload_out: Vec<u8> = (0..4056u32).map(|i| 0xa5u8 ^ (i % 251) as u8).collect();
+        stack
+            .conns
+            .values_mut()
+            .next()
+            .expect("conn")
+            .tx_buf
+            .extend(payload_out.iter().copied());
+        let _ = stack.push_ip_tcp(&seg(
+            1001 + 4056,
+            srv_isn.wrapping_add(1),
+            TCP_ACK,
+            65535,
+            &[],
+            &[],
+        ));
+        tx.clear();
+        stack.poll(40, &mut tx, &mut accepted);
+        let idx = tx
+            .iter()
+            .position(|pkt| {
+                parse_ip(pkt)
+                    .and_then(|ip| parse_tcp(ip.payload))
+                    .is_some_and(|seg| seg.payload.len() == 4056)
+            })
+            .expect("full-MTU data segment");
+        let pkt = tx.remove(idx);
+        assert_eq!(pkt.len(), 4096);
+        let ip = parse_ip(&pkt).expect("ip");
+        assert_eq!(ip.raw.len(), 4096);
+        let out_seg = parse_tcp(ip.payload).expect("tcp");
+        assert_eq!(out_seg.payload, payload_out.as_slice());
+        let fresh = build_ip_tcp_packet_slices(
+            DST_IP,
+            443,
+            SRC_IP,
+            40_000,
+            out_seg.seq,
+            out_seg.ack,
+            out_seg.flags,
+            out_seg.window,
+            &[],
+            &payload_out,
+            &[],
+        )
+        .expect("fresh packet");
+        assert_eq!(pkt, fresh);
+
+        // Recycling: the emitted 4096 B buffer returns to the pool and the
+        // next build reuses the same allocation.
+        let ptr = pkt.as_ptr();
+        assert!(pkt.capacity() >= 4096);
+        stack.recycle_tx_buf(pkt);
+        assert_eq!(stack.tx_buf_pool.len(), 1, "4096 B buffer must be retained");
+        let mut pooled = stack.tx_buf_pool.pop().expect("pooled buffer");
+        assert_eq!(pooled.as_ptr(), ptr);
+        assert!(build_ip_tcp_packet_slices_into(
+            &mut pooled,
+            DST_IP,
+            443,
+            SRC_IP,
+            40_000,
+            7000,
+            8000,
+            TCP_ACK | TCP_PSH,
+            1024,
+            &[],
+            &payload_out,
+            &[],
+        ));
+        assert_eq!(pooled.as_ptr(), ptr, "pooled allocation reused");
+        assert_eq!(pooled.len(), 4096);
+
+        // Growth overshoot: a buffer whose capacity grew past 4096 (e.g. a
+        // 6000 B allocation reused for a 4096 B packet) must also be retained.
+        let mut grown = Vec::with_capacity(6000);
+        assert!(build_ip_tcp_packet_slices_into(
+            &mut grown,
+            DST_IP,
+            443,
+            SRC_IP,
+            40_000,
+            7000,
+            8000,
+            TCP_ACK | TCP_PSH,
+            1024,
+            &[],
+            &payload_out,
+            &[],
+        ));
+        assert_eq!(grown.len(), 4096);
+        assert!(
+            grown.capacity() > 4096,
+            "overshoot case: {}",
+            grown.capacity()
+        );
+        stack.recycle_tx_buf(grown);
+        assert_eq!(stack.tx_buf_pool.len(), 1, "grown buffer must be retained");
+
+        // IPv6 at the same MTU: 4036 B payload fills a 4096 B packet and
+        // reuses a grown buffer without reallocating.
+        let src6 = IpAddr::V6("2001:db8::2".parse::<Ipv6Addr>().expect("v6"));
+        let dst6 = IpAddr::V6("2001:db8::1".parse::<Ipv6Addr>().expect("v6"));
+        let payload6 = vec![0xcdu8; 4036];
+        let mut dirty6 = Vec::with_capacity(6000);
+        let ptr6 = dirty6.as_ptr();
+        assert!(build_ip_tcp_packet_slices_into(
+            &mut dirty6,
+            src6,
+            443,
+            dst6,
+            50_001,
+            3000,
+            4000,
+            TCP_ACK | TCP_PSH,
+            2048,
+            &[],
+            &payload6,
+            &[],
+        ));
+        assert_eq!(dirty6.len(), 4096);
+        assert_eq!(dirty6.as_ptr(), ptr6);
+        let fresh6 = build_ip_tcp_packet_slices(
+            src6,
+            443,
+            dst6,
+            50_001,
+            3000,
+            4000,
+            TCP_ACK | TCP_PSH,
+            2048,
+            &[],
+            &payload6,
+            &[],
+        )
+        .expect("fresh ipv6 packet");
+        assert_eq!(dirty6, fresh6);
+    }
+}

@@ -901,6 +901,7 @@ impl XudpClient {
         };
         Ok(XudpSession {
             session_id,
+            last_dest: destination.clone(),
             default_dest: destination,
             sent_new: false,
             table: Arc::clone(&self.table),
@@ -976,6 +977,10 @@ impl Drop for XudpClient {
 pub struct XudpSession {
     session_id: u16,
     default_dest: NetLocation,
+    /// Last destination sent to the server (`New` or a retargeting `Keep`).
+    /// Steady-state `Keep` frames omit the destination when it matches, which
+    /// is resolved by the server from the session id.
+    last_dest: NetLocation,
     sent_new: bool,
     table: Arc<Mutex<SessionTable>>,
     outbound_tx: mpsc::Sender<Vec<u8>>,
@@ -1020,13 +1025,33 @@ impl XudpSession {
         destination: NetLocation,
         payload: Vec<u8>,
     ) -> Result<(), XudpClientError> {
-        let frame = self.encode_owned(destination, payload)?;
+        if !self.is_live() {
+            return Err(XudpClientError::Closed);
+        }
+        if payload.is_empty() || payload.len() > MAX_PAYLOAD_LEN {
+            return Err(XudpClientError::InvalidPayloadLength {
+                length: payload.len(),
+                max: MAX_PAYLOAD_LEN,
+            });
+        }
+        let status = self.next_status();
+        let omit_destination = status == SessionStatus::Keep && destination == self.last_dest;
+        let frame = Self::encode_frame_owned(
+            &mut self.header_buf,
+            self.session_id,
+            status,
+            (!omit_destination).then_some(&destination),
+            payload,
+        )?;
         match timeout(WRITE_TIMEOUT, self.outbound_tx.send(frame)).await {
             Ok(Ok(())) => {}
             Ok(Err(_)) => return Err(XudpClientError::Closed),
             Err(_) => return Err(XudpClientError::OutboundQueueFull),
         }
         self.sent_new = true;
+        if !omit_destination {
+            self.last_dest = destination;
+        }
         Ok(())
     }
 
@@ -1059,20 +1084,25 @@ impl XudpSession {
             Err(mpsc::error::TrySendError::Closed(())) => return Err(XudpClientError::Closed),
         };
         let status = self.next_status();
+        let omit_destination = status == SessionStatus::Keep && destination == self.last_dest;
         // A dropped permit returns the reserved slot to the queue.
         let frame = Self::encode_frame_owned(
             &mut self.header_buf,
             self.session_id,
             status,
-            destination,
+            (!omit_destination).then_some(&destination),
             payload,
         )?;
         permit.send(frame);
         self.sent_new = true;
+        if !omit_destination {
+            self.last_dest = destination;
+        }
         Ok(())
     }
 
     /// Encodes one owned payload into a mux frame without queueing it.
+    #[cfg(test)]
     fn encode_owned(
         &mut self,
         destination: NetLocation,
@@ -1088,13 +1118,18 @@ impl XudpSession {
             });
         }
         let status = self.next_status();
-        Self::encode_frame_owned(
+        let omit_destination = status == SessionStatus::Keep && destination == self.last_dest;
+        let frame = Self::encode_frame_owned(
             &mut self.header_buf,
             self.session_id,
             status,
-            destination,
+            (!omit_destination).then_some(&destination),
             payload,
-        )
+        )?;
+        if !omit_destination {
+            self.last_dest = destination;
+        }
+        Ok(frame)
     }
 
     fn next_status(&self) -> SessionStatus {
@@ -1114,15 +1149,15 @@ impl XudpSession {
         header_buf: &mut Vec<u8>,
         session_id: u16,
         status: SessionStatus,
-        destination: NetLocation,
+        destination: Option<&NetLocation>,
         payload: Vec<u8>,
     ) -> Result<Vec<u8>, XudpClientError> {
         let spec = FrameSpec {
             session_id,
             status,
             option: FrameOption::DATA,
-            network: Some(TargetNetwork::Udp),
-            destination: Some(&destination),
+            network: destination.map(|_| TargetNetwork::Udp),
+            destination,
             global_id: None,
             payload: &[],
         };
@@ -1170,13 +1205,22 @@ impl XudpSession {
             });
         }
         let status = self.next_status();
-        let network = destination.as_ref().map(|_| TargetNetwork::Udp);
+        let include_destination = match destination.as_ref() {
+            Some(dest) => !(status == SessionStatus::Keep && *dest == self.last_dest),
+            None => false,
+        };
+        let destination_ref = if include_destination {
+            destination.as_ref()
+        } else {
+            None
+        };
+        let network = destination_ref.map(|_| TargetNetwork::Udp);
         let spec = FrameSpec {
             session_id: self.session_id,
             status,
             option: FrameOption::DATA,
             network,
-            destination: destination.as_ref(),
+            destination: destination_ref,
             global_id: None,
             payload,
         };
@@ -1188,6 +1232,9 @@ impl XudpSession {
             Err(_) => return Err(XudpClientError::OutboundQueueFull),
         }
         self.sent_new = true;
+        if include_destination && let Some(destination) = destination {
+            self.last_dest = destination;
+        }
         Ok(())
     }
 
@@ -1325,6 +1372,7 @@ mod tests {
         (
             XudpSession {
                 session_id,
+                last_dest: test_dest(false),
                 default_dest: test_dest(false),
                 sent_new: false,
                 table: Arc::clone(&table),
@@ -1352,13 +1400,17 @@ mod tests {
     }
 
     /// Encodes the frame both send paths must produce for the same arguments.
-    fn expected_data_frame(status: SessionStatus, dest: &NetLocation, payload: &[u8]) -> Vec<u8> {
+    fn expected_data_frame(
+        status: SessionStatus,
+        dest: Option<&NetLocation>,
+        payload: &[u8],
+    ) -> Vec<u8> {
         let spec = FrameSpec {
             session_id: 1,
             status,
             option: FrameOption::DATA,
-            network: Some(TargetNetwork::Udp),
-            destination: Some(dest),
+            network: dest.map(|_| TargetNetwork::Udp),
+            destination: dest,
             global_id: None,
             payload,
         };
@@ -1394,7 +1446,7 @@ mod tests {
                     .expect("send_owned new");
                 let owned = owned_rx.try_recv().expect("send_owned frame");
 
-                let expected = expected_data_frame(SessionStatus::New, &dest, payload);
+                let expected = expected_data_frame(SessionStatus::New, Some(&dest), payload);
                 assert_eq!(copied, expected, "send_to New frame (ipv6={ipv6})");
                 assert_eq!(
                     owned,
@@ -1416,11 +1468,16 @@ mod tests {
                     .await
                     .expect("send_owned keep");
                 let owned = owned_rx.try_recv().expect("send_owned keep frame");
-                let expected = expected_data_frame(SessionStatus::Keep, &dest, &keep_payload);
+                let expected = expected_data_frame(SessionStatus::Keep, None, &keep_payload);
                 assert_eq!(copied, expected, "send_to Keep frame (ipv6={ipv6})");
                 assert_eq!(
                     owned, expected,
                     "send_owned must be byte-identical for Keep frames (ipv6={ipv6})"
+                );
+                assert_eq!(
+                    owned.len() - keep_payload.len(),
+                    8,
+                    "an unchanged-destination Keep carries an 8-byte header (ipv6={ipv6})"
                 );
 
                 // Both frames must decode to the original payloads.
@@ -1428,7 +1485,83 @@ mod tests {
                 assert_eq!(decoded.len(), 1);
                 assert_eq!(decoded[0].0, 1);
                 assert_eq!(decoded[0].1, keep_payload);
+                let (parsed, _) = parse_frame(&owned)
+                    .expect("parse keep")
+                    .expect("complete keep");
+                assert_eq!(parsed.status, SessionStatus::Keep);
+                assert_eq!(parsed.destination, None);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn keep_omits_unchanged_destination_but_retargeting_still_sends_it() {
+        for ipv6 in [false, true] {
+            let dest = test_dest(ipv6);
+            let other = if ipv6 {
+                test_dest(false)
+            } else {
+                test_dest(true)
+            };
+            let (mut session, mut rx, _table) = new_test_session();
+
+            // New always carries the destination.
+            session
+                .send_owned(dest.clone(), alloc_owned(b"new"))
+                .await
+                .expect("new");
+            let new_frame = rx.try_recv().expect("new frame");
+            let (parsed, _) = parse_frame(&new_frame)
+                .expect("parse new")
+                .expect("complete new");
+            assert_eq!(parsed.destination.as_ref(), Some(&dest));
+
+            // A Keep to the same destination omits it.
+            session
+                .send_owned(dest.clone(), alloc_owned(b"keep"))
+                .await
+                .expect("keep");
+            let keep_frame = rx.try_recv().expect("keep frame");
+            assert_eq!(keep_frame.len() - b"keep".len(), 8);
+            let (parsed, _) = parse_frame(&keep_frame)
+                .expect("parse keep")
+                .expect("complete keep");
+            assert_eq!(parsed.destination, None);
+            assert_eq!(parsed.payload, b"keep");
+
+            // A Keep to a new destination carries it and retargets the session.
+            session
+                .send_owned(other.clone(), alloc_owned(b"move"))
+                .await
+                .expect("retarget");
+            let retarget = rx.try_recv().expect("retarget frame");
+            let (parsed, _) = parse_frame(&retarget)
+                .expect("parse retarget")
+                .expect("complete retarget");
+            assert_eq!(parsed.destination.as_ref(), Some(&other));
+
+            // Later Keeps to the retargeted destination omit it again.
+            session
+                .try_send_owned(other.clone(), alloc_owned(b"stay"))
+                .expect("stay");
+            let stay = rx.try_recv().expect("stay frame");
+            assert_eq!(stay.len() - b"stay".len(), 8);
+            let (parsed, _) = parse_frame(&stay)
+                .expect("parse stay")
+                .expect("complete stay");
+            assert_eq!(parsed.destination, None);
+
+            // `send_to` follows the same rule on its copy path.
+            session
+                .send_to(other.clone(), b"copy")
+                .await
+                .expect("send_to same");
+            let copied = rx.try_recv().expect("send_to frame");
+            assert_eq!(copied.len() - b"copy".len(), 8);
+            let (parsed, _) = parse_frame(&copied)
+                .expect("parse copied")
+                .expect("complete copied");
+            assert_eq!(parsed.destination, None);
         }
     }
 
@@ -1541,6 +1674,7 @@ mod tests {
         outbound_tx.try_send(vec![0u8]).expect("prefill queue");
         let mut session = XudpSession {
             session_id,
+            last_dest: test_dest(false),
             default_dest: test_dest(false),
             sent_new: false,
             table,
@@ -1728,11 +1862,11 @@ mod tests {
 
         assert_eq!(
             new_frame,
-            expected_data_frame(SessionStatus::New, &dest4, b"new")
+            expected_data_frame(SessionStatus::New, Some(&dest4), b"new")
         );
         assert_eq!(
             keep_frame,
-            expected_data_frame(SessionStatus::Keep, &dest6, b"keep")
+            expected_data_frame(SessionStatus::Keep, Some(&dest6), b"keep")
         );
         let decoded_new = decode_all_frames(&new_frame);
         assert_eq!(decoded_new, vec![(session.session_id, b"new".to_vec())]);

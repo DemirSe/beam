@@ -247,7 +247,9 @@ impl TcpStackConfig {
     /// push sockets alive with zero relay wakeups while idle.
     pub fn mobile() -> Self {
         Self {
-            mtu: 1500,
+            // Android VpnService TUN MTU (local interface only; the Android
+            // config overrides this from `mtu`, kept in sync as the default).
+            mtu: 4096,
             max_connections: 128,
             socket_buffer_bytes: 128 * 1024,
             handshake_timeout_ms: 10_000,
@@ -291,6 +293,7 @@ mod mobile_tests {
     #[test]
     fn mobile_profile_fits_android_ram_and_keeps_push_sockets_alive() {
         let cfg = TcpStackConfig::mobile();
+        assert_eq!(cfg.mtu, 4096, "mobile profile carries the Android TUN MTU");
         // Worst case counts both directions per flow.
         let socket_budget = cfg.max_connections as u64 * cfg.socket_buffer_bytes as u64 * 2;
         assert!(
