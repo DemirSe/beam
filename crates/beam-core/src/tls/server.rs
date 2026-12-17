@@ -1345,10 +1345,10 @@ type ResumeSenders = Arc<Mutex<HashMap<SessionId, mpsc::Sender<ResumeHandoff>>>>
 /// to raw Vision Direct + `splice(2)`.
 ///
 /// Production defaults are exact: the server-to-client ring saturated
-/// for at least 250 ms, or at least 256 KiB acknowledged within a
-/// ~1 s window. Tests override these via
+/// for at least 250 ms, or at least 64 KiB acknowledged within a
+/// ~250 ms window (256 KiB/s sustained rate). Tests override these via
 /// [`TlsServerConfig::with_promotion_thresholds`] to trigger promotion
-/// deterministically without waiting a second or moving huge buffers.
+/// deterministically without waiting or moving huge buffers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PromotionThresholds {
     /// Ring-saturation duration that counts as sustained bulk demand.
@@ -1364,8 +1364,8 @@ impl Default for PromotionThresholds {
     fn default() -> Self {
         Self {
             saturation: Duration::from_millis(250),
-            acked_bytes: 256 * 1024,
-            window: Duration::from_secs(1),
+            acked_bytes: 64 * 1024,
+            window: Duration::from_millis(250),
         }
     }
 }
@@ -3079,6 +3079,26 @@ impl InnerRecordBoundary {
     const fn at_boundary(&self) -> bool {
         self.valid && self.header_have == 0
     }
+
+    /// Bytes needed from the next read to land cleanly on an inner TLS
+    /// record boundary (`header_have == 0`). When a real TLS 1.3 record
+    /// is 16,406 bytes (exceeding the 16,384-byte `DATA` frame cap),
+    /// unaligned 16 KiB reads can straddle every consecutive record and
+    /// never reach `at_boundary()`. Capping `target_read` to this count
+    /// once promotion demand is met lands on the exact boundary in one
+    /// read.
+    const fn bytes_to_boundary(&self) -> Option<usize> {
+        if !self.valid || self.header_have == 0 {
+            return None;
+        }
+        if self.header_have < TLS_RECORD_HEADER_LEN {
+            Some(TLS_RECORD_HEADER_LEN - self.header_have)
+        } else if self.body_remaining > 0 {
+            Some(self.body_remaining)
+        } else {
+            None
+        }
+    }
 }
 
 /// Event-driven sustained-bulk-demand tracker. It arms no timer: it
@@ -3899,7 +3919,13 @@ async fn run_resume_session(
             .unwrap_or(usize::MAX);
         let available = capacity.saturating_sub(buffered);
         let target_enabled = !target_eof && available > 0;
-        let read_len = available.min(crate::resume::MAX_PAYLOAD_LEN);
+        let mut read_len = available.min(crate::resume::MAX_PAYLOAD_LEN);
+        if demand.met
+            && tls13_seen
+            && let Some(rem) = s2c_boundary.bytes_to_boundary()
+        {
+            read_len = read_len.min(rem);
+        }
         let event = {
             let Some(outer_stream) = outer.as_mut() else {
                 continue;

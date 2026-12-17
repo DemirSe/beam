@@ -922,9 +922,13 @@ fn tls_server_hello_record() -> Vec<u8> {
 /// 16 KiB chunk on the wire so target reads and DATA frames stay on
 /// record boundaries.
 fn tls_app_data_stream(records: usize) -> Vec<u8> {
-    let mut stream = Vec::with_capacity(records * 16_384);
+    // Real TLS 1.3 ApplicationData records carry 16 KiB plaintext + 1 B
+    // inner content type + 16 B AEAD tag = 16,401 B body (16,406 B total),
+    // which intentionally exceeds `MAX_PAYLOAD_LEN` (16,384 B) so tests
+    // exercise `InnerRecordBoundary::bytes_to_boundary()` alignment.
+    let body_len = 16_384 + 17;
+    let mut stream = Vec::with_capacity(records * (body_len + TLS_RECORD_HEADER_LEN));
     for record_index in 0..records {
-        let body_len = 16_384 - TLS_RECORD_HEADER_LEN;
         let mut body = Vec::with_capacity(body_len);
         for index in 0..body_len {
             body.push(((record_index * 31 + index) % 251) as u8);
