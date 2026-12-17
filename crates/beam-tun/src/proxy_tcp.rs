@@ -74,6 +74,16 @@ const RELAY_COALESCE_SHRINK_FLOOR_BYTES: usize = 16 * 1024;
 const FLOW_TX_SEGMENTS_PER_POLL: usize = 128;
 /// Upper bound on data bytes one flow may emit in a single `poll()`.
 const FLOW_TX_BYTES_PER_POLL: usize = 256 * 1024;
+/// Flows that transferred fewer bytes than this keep Tier-1 (interactive)
+/// priority; at or past it a flow is sustained bulk (Tier 2).
+const INTERACTIVE_FLOW_BYTE_LIMIT: u64 = 64 * 1024;
+/// Idle gap after which `total_bytes_transferred` resets in `poll()`
+/// before classification, so resumed sparse bursts return to Tier 1.
+const INTERACTIVE_IDLE_DECAY_MS: i64 = 5_000;
+/// Tightened Tier-2 per-poll byte budget (one relay chunk) while any
+/// Tier-0/Tier-1 flow actually emits in the batch, so bulk bursts cannot
+/// delay interactive traffic locally.
+const FLOW_TX_BYTES_PER_POLL_TIER2_TIGHT: usize = 64 * 1024;
 /// Upper bound on recycled outbound IP/TCP packet buffers held by [`ProxyTcpStack`].
 /// Android keeps 128 entries; desktop keeps 1024 entries so multi-flow
 /// high-BDP bursts never churn heap allocations.
@@ -342,6 +352,11 @@ struct TcpConn {
     /// `in_flight_relay` snapshot taken at the last poll of this flow; a
     /// drop since then proves the relay accepted bytes (upload draining).
     last_poll_in_flight_relay: usize,
+    /// Total payload bytes this flow has transferred, saturating-added
+    /// once when upload bytes are accepted into the relay path and when
+    /// `flush_tx` sends download bytes (never on relay drain, which would
+    /// double-count). Drives Tier-1/Tier-2 classification; zero allocation.
+    total_bytes_transferred: u64,
     fin_sent: bool,
     fin_seq: u32,
     dup_acks: u8,
@@ -390,6 +405,25 @@ struct TcpConn {
 }
 
 impl TcpConn {
+    /// Interactive-first scheduler tier, computed once per dirty flow per
+    /// `poll()`: Tier 0 immediate (push port, control-only state, or a pure
+    /// ACK with no unsent payload), Tier 1 interactive (under 64 KiB
+    /// transferred), Tier 2 sustained bulk.
+    fn scheduler_tier(&self) -> u8 {
+        if is_protected_push_port(self.flow.3)
+            || !matches!(self.state, TcpState::Established | TcpState::CloseWait)
+            || (self.need_ack
+                && (self.snd_nxt.wrapping_sub(self.snd_una) as usize) >= self.tx_buf.len())
+        {
+            return 0;
+        }
+        if self.total_bytes_transferred < INTERACTIVE_FLOW_BYTE_LIMIT {
+            1
+        } else {
+            2
+        }
+    }
+
     fn in_order_rcv_bytes(&self) -> usize {
         self.in_flight_relay
             .load(Ordering::Acquire)
@@ -1464,6 +1498,8 @@ impl TcpConn {
                             self.pending_to_relay_bytes =
                                 self.pending_to_relay_bytes.saturating_sub(len);
                             self.in_flight_relay.fetch_add(len, Ordering::AcqRel);
+                            self.total_bytes_transferred =
+                                self.total_bytes_transferred.saturating_add(len as u64);
                             permit.send(chunk);
                         }
                     }
@@ -1529,7 +1565,13 @@ impl TcpConn {
         }
     }
 
-    fn flush_tx(&mut self, now_ms: i64, tx_out: &mut Vec<Vec<u8>>, tx_pool: &mut Vec<Vec<u8>>) {
+    fn flush_tx(
+        &mut self,
+        now_ms: i64,
+        tx_out: &mut Vec<Vec<u8>>,
+        tx_pool: &mut Vec<Vec<u8>>,
+        byte_budget: usize,
+    ) {
         if !matches!(self.state, TcpState::Established | TcpState::CloseWait) {
             return;
         }
@@ -1544,7 +1586,7 @@ impl TcpConn {
             // Bound what one flow may emit per poll: a full window must leave
             // room for TUN reads, ACKs of inbound data, and other flows instead
             // of draining the whole `tx_buf` in a single pass.
-            if sent_segments >= FLOW_TX_SEGMENTS_PER_POLL || sent_bytes >= FLOW_TX_BYTES_PER_POLL {
+            if sent_segments >= FLOW_TX_SEGMENTS_PER_POLL || sent_bytes >= byte_budget {
                 capped = true;
                 break;
             }
@@ -1600,6 +1642,9 @@ impl TcpConn {
                 self.rto_deadline_ms = Some(now_ms + self.rto_ms);
             }
         }
+        self.total_bytes_transferred = self
+            .total_bytes_transferred
+            .saturating_add(sent_bytes as u64);
         if capped {
             // Data is still queued: wake the engine so the next poll continues
             // instead of waiting for an ACK or the RTO timer.
@@ -1811,6 +1856,12 @@ pub struct ProxyTcpStack {
     dirty: Arc<DirtyFlowQueue>,
     timers: BinaryHeap<Reverse<(i64, FlowKey)>>,
     poll_batch: Vec<FlowKey>,
+    /// Retained tier-partition scratch for `poll()`: drained empty after
+    /// every pass, so capacity is reused with zero allocation after
+    /// warm-up and never exceeds the deduplicated batch (`max_connections`).
+    poll_scratch_tier0: Vec<FlowKey>,
+    poll_scratch_tier1: Vec<FlowKey>,
+    poll_scratch_tier2: Vec<FlowKey>,
     relay_pool: Arc<RelayBufPool>,
     tx_buf_pool: Vec<Vec<u8>>,
     drops: Option<Arc<DropCounters>>,
@@ -1824,6 +1875,7 @@ impl ProxyTcpStack {
     /// Creates a new custom proxy TCP stack.
     pub fn new(config: TcpStackConfig) -> Self {
         let global_buf_budget = config.global_buf_budget();
+        let scratch_cap = config.max_connections.clamp(1, 256);
         Self {
             config,
             global_buf_budget,
@@ -1837,6 +1889,9 @@ impl ProxyTcpStack {
             }),
             timers: BinaryHeap::new(),
             poll_batch: Vec::with_capacity(64),
+            poll_scratch_tier0: Vec::with_capacity(scratch_cap),
+            poll_scratch_tier1: Vec::with_capacity(scratch_cap),
+            poll_scratch_tier2: Vec::with_capacity(scratch_cap),
             relay_pool: RelayBufPool::new(),
             tx_buf_pool: Vec::with_capacity(64),
             drops: None,
@@ -2170,6 +2225,7 @@ impl ProxyTcpStack {
                 .wrapping_add(1)
                 .wrapping_add(max_buf.min(usize::from(u16::MAX)) as u32),
             last_poll_in_flight_relay: 0,
+            total_bytes_transferred: 0,
             fin_sent: false,
             fin_seq: 0,
             dup_acks: 0,
@@ -2390,7 +2446,46 @@ impl NetStack for ProxyTcpStack {
         }
 
         let mut poll_batch = std::mem::take(&mut self.poll_batch);
-        for flow in poll_batch.drain(..) {
+        // Stable-partition the batch into Tier 0 -> Tier 1 -> Tier 2,
+        // classifying each flow once here; retained scratch keeps the
+        // steady state allocation-free. A flow that vanished before the
+        // partition lands in Tier 2, where the drain loop skips it.
+        let mut tier0 = std::mem::take(&mut self.poll_scratch_tier0);
+        let mut tier1 = std::mem::take(&mut self.poll_scratch_tier1);
+        let mut tier2 = std::mem::take(&mut self.poll_scratch_tier2);
+        tier0.clear();
+        tier1.clear();
+        tier2.clear();
+        for &flow in &poll_batch {
+            // Idle decay before classifying: a flow quiet for
+            // `INTERACTIVE_IDLE_DECAY_MS` restarts as interactive, so a
+            // long-lived chat/SSH/API socket does not stay bulk after idle.
+            let tier = match self.conns.get_mut(&flow) {
+                Some(conn) => {
+                    if now_ms.saturating_sub(conn.last_activity_ms) >= INTERACTIVE_IDLE_DECAY_MS {
+                        conn.total_bytes_transferred = 0;
+                    }
+                    conn.scheduler_tier()
+                }
+                None => 2,
+            };
+            match tier {
+                0 => tier0.push(flow),
+                1 => tier1.push(flow),
+                _ => tier2.push(flow),
+            }
+        }
+        // Set only when a Tier-0/1 flow actually emits a packet below, so a
+        // woken silent interactive flow cannot tighten the solo Tier-2 quantum.
+        let mut batch_has_interactive = false;
+        poll_batch.clear();
+        for (flow, tier) in tier0
+            .drain(..)
+            .map(|flow| (flow, 0u8))
+            .chain(tier1.drain(..).map(|flow| (flow, 1u8)))
+            .chain(tier2.drain(..).map(|flow| (flow, 2u8)))
+        {
+            let tx_before_flow = tx_out.len();
             let mut keep = false;
             let mut reservation_to_release = 0usize;
             if let Some(conn) = self.conns.get_mut(&flow) {
@@ -2502,7 +2597,36 @@ impl NetStack for ProxyTcpStack {
                         }
                         conn.drain_from_relay(now_ms, &self.relay_pool);
                     }
-                    conn.flush_tx(now_ms, tx_out, &mut self.tx_buf_pool);
+                    // Pure-ACK priority: a flow owing an ACK with no unsent
+                    // payload emits it before `flush_tx`, so download ACKs
+                    // never wait behind bulk segments (or the FIN below).
+                    if conn.need_ack
+                        && conn.state != TcpState::Closed
+                        && (conn.snd_nxt.wrapping_sub(conn.snd_una) as usize) >= conn.tx_buf.len()
+                        && let Some(pkt) = conn.build_packet_slices_pooled(
+                            TCP_ACK,
+                            &[],
+                            &[],
+                            &[],
+                            conn.snd_nxt,
+                            conn.rcv_wnd_bytes(),
+                            Some(&mut self.tx_buf_pool),
+                        )
+                    {
+                        tx_out.push(pkt);
+                        conn.need_ack = false;
+                    }
+                    // Dynamic Tier-2 quantum: full 256 KiB when this batch
+                    // has no Tier-0/1 flow, tightened to one relay chunk
+                    // while interactive traffic shares the batch. A flow
+                    // capped by either budget re-wakes to the dirty tail in
+                    // `flush_tx`, so tightening cannot starve it.
+                    let byte_budget = if tier == 2 && batch_has_interactive {
+                        FLOW_TX_BYTES_PER_POLL_TIER2_TIGHT
+                    } else {
+                        FLOW_TX_BYTES_PER_POLL
+                    };
+                    conn.flush_tx(now_ms, tx_out, &mut self.tx_buf_pool, byte_budget);
 
                     // Emit a Window Update ACK promptly when:
                     // 1. Reopening from a low/zero advertised window to >= reopen_threshold, OR
@@ -2538,8 +2662,9 @@ impl NetStack for ProxyTcpStack {
                         conn.need_ack = true;
                     }
 
-                    if conn.need_ack && conn.state != TcpState::Closed {
-                        if let Some(pkt) = conn.build_packet_slices_pooled(
+                    if conn.need_ack
+                        && conn.state != TcpState::Closed
+                        && let Some(pkt) = conn.build_packet_slices_pooled(
                             TCP_ACK,
                             &[],
                             &[],
@@ -2547,9 +2672,9 @@ impl NetStack for ProxyTcpStack {
                             conn.snd_nxt,
                             current_wnd,
                             Some(&mut self.tx_buf_pool),
-                        ) {
-                            tx_out.push(pkt);
-                        }
+                        )
+                    {
+                        tx_out.push(pkt);
                         conn.need_ack = false;
                     }
 
@@ -2567,12 +2692,18 @@ impl NetStack for ProxyTcpStack {
                     reservation_to_release = conn.max_snd_buf.saturating_add(conn.max_rcv_buf);
                 }
             }
+            if tier < 2 && tx_out.len() > tx_before_flow {
+                batch_has_interactive = true;
+            }
             if !keep {
                 release_window_budget(&mut self.reserved_budget_bytes, reservation_to_release);
                 self.conns.remove(&flow);
             }
         }
         self.poll_batch = poll_batch;
+        self.poll_scratch_tier0 = tier0;
+        self.poll_scratch_tier1 = tier1;
+        self.poll_scratch_tier2 = tier2;
 
         // Keep the timer heap strictly bounded against stale entries.
         let max_heap_entries = self.conns.len().saturating_mul(4).saturating_add(64);
@@ -2972,6 +3103,421 @@ mod push_idle_floor_tests {
         assert!(
             !https.conns.contains_key(&https_flow),
             "443 keeps the 30 min profile timeout"
+        );
+    }
+}
+
+#[cfg(test)]
+mod scheduler_tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    const CLIENT: IpAddr = IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1));
+    const SERVER: IpAddr = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+
+    fn seg(
+        src_port: u16,
+        dst_port: u16,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        window: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        build_ip_tcp_packet_slices(
+            CLIENT,
+            src_port,
+            SERVER,
+            dst_port,
+            seq,
+            ack,
+            flags,
+            window,
+            &[],
+            payload,
+            &[],
+        )
+        .expect("build seg")
+    }
+
+    fn flow_key(src_port: u16, dst_port: u16) -> FlowKey {
+        (CLIENT, src_port, SERVER, dst_port)
+    }
+
+    /// Establishes one flow (MSS 1460 + WScale 6 offer, wide peer window)
+    /// and returns the accepted stream, which the caller must keep alive.
+    fn establish(
+        stack: &mut ProxyTcpStack,
+        src_port: u16,
+        dst_port: u16,
+        client_isn: u32,
+        now_ms: i64,
+    ) -> AcceptedTcpStream {
+        let mss_bytes = 1460u16.to_be_bytes();
+        let syn = build_ip_tcp_packet_slices(
+            CLIENT,
+            src_port,
+            SERVER,
+            dst_port,
+            client_isn,
+            0,
+            TCP_SYN,
+            65_535,
+            &[2, 4, mss_bytes[0], mss_bytes[1], 1, 3, 3, 6],
+            &[],
+            &[],
+        )
+        .expect("build SYN");
+        let _ = stack.push_ip_tcp(&syn);
+        let mut tx = Vec::new();
+        let mut accepted = Vec::new();
+        stack.poll(now_ms, &mut tx, &mut accepted);
+        let syn_ack = parse_tcp(parse_ip(&tx[0]).expect("ip").payload).expect("tcp");
+        assert_eq!(syn_ack.flags, TCP_SYN | TCP_ACK);
+        let srv_isn = syn_ack.seq;
+        let _ = stack.push_ip_tcp(&seg(
+            src_port,
+            dst_port,
+            client_isn.wrapping_add(1),
+            srv_isn.wrapping_add(1),
+            TCP_ACK,
+            65_535,
+            &[],
+        ));
+        stack.poll(now_ms + 10, &mut tx, &mut accepted);
+        assert_eq!(accepted.len(), 1, "flow must be accepted");
+        accepted.pop().expect("accepted stream")
+    }
+
+    fn wake_flow(stack: &ProxyTcpStack, flow: FlowKey) {
+        stack
+            .conns
+            .get(&flow)
+            .expect("flow")
+            .dirty_handle
+            .as_ref()
+            .expect("dirty handle")
+            .wake();
+    }
+
+    fn tx_dst_ports(tx: &[Vec<u8>]) -> Vec<u16> {
+        tx.iter()
+            .map(|pkt| {
+                parse_tcp(parse_ip(pkt).expect("ip").payload)
+                    .expect("tcp")
+                    .dst_port
+            })
+            .collect()
+    }
+
+    fn payload_bytes_for(tx: &[Vec<u8>], client_src_port: u16) -> usize {
+        tx.iter()
+            .map(|pkt| parse_tcp(parse_ip(pkt).expect("ip").payload).expect("tcp"))
+            .filter(|seg| seg.dst_port == client_src_port)
+            .map(|seg| seg.payload.len())
+            .sum()
+    }
+
+    #[test]
+    fn tier0_drains_ahead_of_tier1_ahead_of_tier2_in_one_poll() {
+        const TIER2_PORT: u16 = 40_001;
+        const TIER1_PORT: u16 = 40_002;
+        const TIER0_ACK_PORT: u16 = 40_003;
+        const TIER0_PUSH_PORT: u16 = 40_004;
+        let mut stack = ProxyTcpStack::new(TcpStackConfig::default());
+        let keep = [
+            establish(&mut stack, TIER2_PORT, 443, 1000, 10),
+            establish(&mut stack, TIER1_PORT, 443, 5000, 100),
+            establish(&mut stack, TIER0_ACK_PORT, 443, 9000, 200),
+            establish(&mut stack, TIER0_PUSH_PORT, 5228, 13_000, 300),
+        ];
+        assert_eq!(keep.len(), 4);
+
+        // Tier 2: at the 64 KiB boundary with unsent bulk queued.
+        let conn = stack
+            .conns
+            .get_mut(&flow_key(TIER2_PORT, 443))
+            .expect("tier2");
+        conn.total_bytes_transferred = INTERACTIVE_FLOW_BYTE_LIMIT;
+        conn.tx_buf.extend(vec![0xb2; 512]);
+        // Tier 1: fresh flow with a small reply queued.
+        let conn = stack
+            .conns
+            .get_mut(&flow_key(TIER1_PORT, 443))
+            .expect("tier1");
+        conn.tx_buf.extend(vec![0x11; 512]);
+        // Tier 0 via pure ACK: sustained total, but owing an ACK, nothing unsent.
+        let conn = stack
+            .conns
+            .get_mut(&flow_key(TIER0_ACK_PORT, 443))
+            .expect("tier0 ack");
+        conn.total_bytes_transferred = 200_000;
+        conn.need_ack = true;
+        // Tier 0 via protected push port.
+        let conn = stack
+            .conns
+            .get_mut(&flow_key(TIER0_PUSH_PORT, 5228))
+            .expect("tier0 push");
+        conn.tx_buf.extend(vec![0x50; 512]);
+
+        // Dirty the queue in exact reverse priority order.
+        wake_flow(&stack, flow_key(TIER2_PORT, 443));
+        wake_flow(&stack, flow_key(TIER1_PORT, 443));
+        wake_flow(&stack, flow_key(TIER0_ACK_PORT, 443));
+        wake_flow(&stack, flow_key(TIER0_PUSH_PORT, 5228));
+
+        let mut tx = Vec::new();
+        let mut accepted = Vec::new();
+        stack.poll(1000, &mut tx, &mut accepted);
+        assert_eq!(
+            tx_dst_ports(&tx),
+            vec![TIER0_ACK_PORT, TIER0_PUSH_PORT, TIER1_PORT, TIER2_PORT],
+            "Tier 0 (stable wake order), then Tier 1, then Tier 2"
+        );
+        assert_eq!(tx.len(), 4);
+    }
+
+    #[test]
+    fn tier2_quantum_tightens_only_with_interactive_present_and_completes() {
+        // Only Tier 2 in the batch: the full 256 KiB quantum applies.
+        let mut solo = ProxyTcpStack::new(TcpStackConfig::default());
+        let keep_solo = establish(&mut solo, 41_001, 443, 1000, 10);
+        let conn = solo.conns.get_mut(&flow_key(41_001, 443)).expect("bulk");
+        conn.mss = 8192;
+        conn.total_bytes_transferred = 1 << 20;
+        conn.tx_buf.extend(vec![0xbb; 2 * FLOW_TX_BYTES_PER_POLL]);
+        wake_flow(&solo, flow_key(41_001, 443));
+        let mut tx = Vec::new();
+        let mut accepted = Vec::new();
+        solo.poll(1000, &mut tx, &mut accepted);
+        assert_eq!(
+            payload_bytes_for(&tx, 41_001),
+            FLOW_TX_BYTES_PER_POLL,
+            "solo Tier-2 keeps the 256 KiB quantum"
+        );
+        drop(keep_solo);
+
+        // Tier 1 present: Tier 2 tightens to 64 KiB, then its capped
+        // re-wake drains the remainder without starvation.
+        let mut stack = ProxyTcpStack::new(TcpStackConfig::default());
+        let _keep = [
+            establish(&mut stack, 42_001, 443, 1000, 10),
+            establish(&mut stack, 42_002, 443, 5000, 100),
+        ];
+        let conn = stack.conns.get_mut(&flow_key(42_001, 443)).expect("bulk");
+        conn.mss = 8192;
+        conn.total_bytes_transferred = 1 << 20;
+        conn.tx_buf.extend(vec![0xbb; 2 * FLOW_TX_BYTES_PER_POLL]);
+        let conn = stack
+            .conns
+            .get_mut(&flow_key(42_002, 443))
+            .expect("interactive");
+        conn.tx_buf.extend(vec![0x11; 8192]);
+        wake_flow(&stack, flow_key(42_001, 443));
+        wake_flow(&stack, flow_key(42_002, 443));
+
+        let mut tx = Vec::new();
+        let mut accepted = Vec::new();
+        stack.poll(1000, &mut tx, &mut accepted);
+        assert_eq!(
+            payload_bytes_for(&tx, 42_002),
+            8192,
+            "interactive flow drains"
+        );
+        let mut bulk_seen = payload_bytes_for(&tx, 42_001);
+        assert_eq!(
+            bulk_seen, FLOW_TX_BYTES_PER_POLL_TIER2_TIGHT,
+            "Tier-2 quantum tightens to 64 KiB beside Tier-1 traffic"
+        );
+        for step in 1..=6i64 {
+            if bulk_seen >= 2 * FLOW_TX_BYTES_PER_POLL {
+                break;
+            }
+            tx.clear();
+            // No new wake: the capped flow re-queued itself to the dirty tail.
+            stack.poll(1000 + 10 * step, &mut tx, &mut accepted);
+            bulk_seen += payload_bytes_for(&tx, 42_001);
+        }
+        assert_eq!(
+            bulk_seen,
+            2 * FLOW_TX_BYTES_PER_POLL,
+            "capped Tier-2 flow completes without starvation"
+        );
+    }
+
+    #[test]
+    fn pure_ack_emits_before_flush_tx_when_no_unsent_data() {
+        let mut stack = ProxyTcpStack::new(TcpStackConfig::default());
+        let _keep = establish(&mut stack, 43_001, 443, 1000, 10);
+        let flow = flow_key(43_001, 443);
+        let conn = stack.conns.get_mut(&flow).expect("conn");
+        assert!(conn.tx_buf.is_empty(), "setup: nothing unsent");
+        conn.need_ack = true;
+        // `flush_tx` would emit its FIN here; the pure ACK must precede it.
+        conn.relay_eof = true;
+        wake_flow(&stack, flow);
+
+        let mut tx = Vec::new();
+        let mut accepted = Vec::new();
+        stack.poll(1000, &mut tx, &mut accepted);
+        assert_eq!(tx.len(), 2, "pure ACK then FIN, nothing else");
+        let first = parse_tcp(parse_ip(&tx[0]).expect("ip").payload).expect("tcp");
+        assert_eq!(first.flags, TCP_ACK, "first packet is the pure ACK");
+        assert!(first.payload.is_empty());
+        let second = parse_tcp(parse_ip(&tx[1]).expect("ip").payload).expect("tcp");
+        assert_ne!(
+            second.flags & TCP_FIN,
+            0,
+            "second packet is the FIN from flush_tx"
+        );
+        let conn = stack.conns.get(&flow).expect("conn");
+        assert!(conn.fin_sent);
+        assert_eq!(conn.state, TcpState::FinWait1);
+    }
+
+    #[test]
+    fn tier_classification_boundaries_and_byte_counters() {
+        let mut stack = ProxyTcpStack::new(TcpStackConfig::default());
+        let _keep = establish(&mut stack, 44_001, 443, 1000, 10);
+        let flow = flow_key(44_001, 443);
+        let conn = stack.conns.get_mut(&flow).expect("conn");
+        conn.total_bytes_transferred = INTERACTIVE_FLOW_BYTE_LIMIT - 1;
+        assert_eq!(
+            conn.scheduler_tier(),
+            1,
+            "one byte under the limit is Tier 1"
+        );
+        conn.total_bytes_transferred = INTERACTIVE_FLOW_BYTE_LIMIT;
+        assert_eq!(conn.scheduler_tier(), 2, "at the limit is Tier 2");
+        conn.need_ack = true;
+        assert_eq!(
+            conn.scheduler_tier(),
+            0,
+            "pure ACK with nothing unsent is Tier 0"
+        );
+        conn.tx_buf.extend(vec![1u8; 16]);
+        assert_eq!(
+            conn.scheduler_tier(),
+            2,
+            "unsent payload demotes the ACK case"
+        );
+        conn.state = TcpState::SynReceived;
+        assert_eq!(conn.scheduler_tier(), 0, "control state is Tier 0");
+        conn.state = TcpState::Established;
+        conn.tx_buf.clear();
+        conn.need_ack = false;
+        conn.total_bytes_transferred = 0;
+
+        // `flush_tx` counts sent payload bytes.
+        conn.tx_buf.extend(vec![3u8; 1000]);
+        let mut tx = Vec::new();
+        let mut tx_pool: Vec<Vec<u8>> = Vec::new();
+        conn.flush_tx(100, &mut tx, &mut tx_pool, FLOW_TX_BYTES_PER_POLL);
+        assert_eq!(payload_bytes_for(&tx, 44_001), 1000);
+        assert_eq!(conn.total_bytes_transferred, 1000);
+
+        // `drain_from_relay` must not count download bytes: `flush_tx`
+        // counts them once when sent, otherwise 32 KiB would count twice
+        // and hit the 64 KiB limit at half the real transfer.
+        let (relay_tx, relay_rx) = mpsc::channel(4);
+        conn.from_relay = Some(relay_rx);
+        conn.max_snd_buf = conn.tx_buf.len() + 10;
+        relay_tx
+            .try_send(vec![7u8; 100])
+            .expect("queued relay chunk");
+        let pool = RelayBufPool::new();
+        conn.drain_from_relay(110, &pool);
+        assert_eq!(
+            conn.total_bytes_transferred, 1000,
+            "draining into tx_buf does not count download bytes"
+        );
+        assert!(conn.relay_pending.is_some(), "remainder retained");
+        conn.max_snd_buf = 4096;
+        conn.drain_from_relay(120, &pool);
+        assert_eq!(
+            conn.total_bytes_transferred, 1000,
+            "accepted remainder still counts only when flush_tx sends it"
+        );
+        assert!(conn.relay_pending.is_none());
+    }
+
+    #[test]
+    fn bulk_upload_counts_once_and_transitions_to_tier2() {
+        let mut stack = ProxyTcpStack::new(TcpStackConfig::default());
+        let _keep = establish(&mut stack, 45_001, 443, 1000, 10);
+        let flow = flow_key(45_001, 443);
+        let conn = stack.conns.get_mut(&flow).expect("conn");
+        assert_eq!(conn.scheduler_tier(), 1, "starts interactive");
+        let (to_relay_tx, mut to_relay_rx) = mpsc::channel(4);
+        conn.to_relay = Some(to_relay_tx);
+        conn.rcv_coalesce
+            .extend(vec![0x5au8; INTERACTIVE_FLOW_BYTE_LIMIT as usize]);
+        conn.flush_rcv_to_relay();
+        assert_eq!(
+            conn.total_bytes_transferred, INTERACTIVE_FLOW_BYTE_LIMIT,
+            "upload counted once at relay acceptance"
+        );
+        assert_eq!(conn.scheduler_tier(), 2, "bulk upload is Tier 2");
+        let chunk = to_relay_rx.try_recv().expect("upload chunk in relay");
+        assert_eq!(chunk.len() as u64, INTERACTIVE_FLOW_BYTE_LIMIT);
+        conn.flush_rcv_to_relay();
+        assert_eq!(
+            conn.total_bytes_transferred, INTERACTIVE_FLOW_BYTE_LIMIT,
+            "an empty flush does not recount"
+        );
+    }
+
+    #[test]
+    fn idle_decay_restores_tier1_after_five_seconds_idle() {
+        let mut stack = ProxyTcpStack::new(TcpStackConfig::default());
+        let _keep = establish(&mut stack, 46_001, 443, 1000, 10);
+        let flow = flow_key(46_001, 443);
+        let conn = stack.conns.get_mut(&flow).expect("conn");
+        conn.total_bytes_transferred = INTERACTIVE_FLOW_BYTE_LIMIT;
+        conn.last_activity_ms = 1000;
+        wake_flow(&stack, flow);
+        let mut tx = Vec::new();
+        let mut accepted = Vec::new();
+        stack.poll(1000 + INTERACTIVE_IDLE_DECAY_MS - 1, &mut tx, &mut accepted);
+        let conn = stack.conns.get(&flow).expect("conn");
+        assert_eq!(
+            conn.total_bytes_transferred, INTERACTIVE_FLOW_BYTE_LIMIT,
+            "no decay before the idle threshold"
+        );
+        assert_eq!(conn.scheduler_tier(), 2);
+        wake_flow(&stack, flow);
+        tx.clear();
+        stack.poll(1000 + INTERACTIVE_IDLE_DECAY_MS, &mut tx, &mut accepted);
+        let conn = stack.conns.get(&flow).expect("conn");
+        assert_eq!(conn.total_bytes_transferred, 0, "idle gap resets the total");
+        assert_eq!(conn.scheduler_tier(), 1, "resumed burst is Tier 1 again");
+    }
+
+    #[test]
+    fn silent_tier1_does_not_tighten_solo_tier2_quantum() {
+        let mut stack = ProxyTcpStack::new(TcpStackConfig::default());
+        let _keep = [
+            establish(&mut stack, 47_001, 443, 1000, 10),
+            establish(&mut stack, 47_002, 443, 5000, 100),
+        ];
+        let conn = stack.conns.get_mut(&flow_key(47_001, 443)).expect("bulk");
+        conn.mss = 8192;
+        conn.total_bytes_transferred = 1 << 20;
+        conn.tx_buf.extend(vec![0xbb; 2 * FLOW_TX_BYTES_PER_POLL]);
+        // 47_002 is Tier 1 but silent: woken, it emits nothing this poll.
+        wake_flow(&stack, flow_key(47_002, 443));
+        wake_flow(&stack, flow_key(47_001, 443));
+        let mut tx = Vec::new();
+        let mut accepted = Vec::new();
+        stack.poll(1000, &mut tx, &mut accepted);
+        assert!(
+            tx_dst_ports(&tx).iter().all(|&port| port == 47_001),
+            "only the bulk flow emits"
+        );
+        assert_eq!(
+            payload_bytes_for(&tx, 47_001),
+            FLOW_TX_BYTES_PER_POLL,
+            "full 256 KiB quantum retained beside a silent Tier-1 flow"
         );
     }
 }

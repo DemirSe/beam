@@ -762,11 +762,22 @@ platform-independent core shared with the Android `VpnService` backend.
   network and advances its baseline). A validation interruption whose loss
   measured at regain is at least 5 s, an unknown-duration interruption measured
   at regain (coalesced debounce preserves an unknown duration over later brief
-  losses), a real handle, fingerprint, address, interface, DNS, route, or MTU
-  change, a degraded tunnel, a pending reset, or the `onLost` recovery path
-  still resets flows as before. A validation loss that never regains triggers
-  no validation-driven reset; the native idle and `TCP_USER_TIMEOUT` bounds
-  apply.
+  losses), a real handle change, a lost IPv4 address or lost IPv6 `/64` prefix,
+  an interface change, a degraded tunnel, a pending reset, or the `onLost`
+  recovery path still resets flows. Same-handle DNS, route, or MTU-only churn keeps flows: it does not
+  invalidate existing TCP or XUDP sockets. A validation loss that never
+  regains triggers no validation-driven reset; the native idle and
+  `TCP_USER_TIMEOUT` bounds apply.
+- **Android handover epochs:** a physical path change and a server candidate
+  update are separate signals. The path signal resets TCP flows, XUDP
+  sessions, the local DNS cache, and the REALITY warm pool, then allows one
+  gated warm refill. A candidate-only update swaps the dial candidates and
+  `exclude_ips` for future dials and resets nothing, so the DNS cache and
+  active flows stay intact. Post-handover server re-resolution uses the
+  candidate-only update, never a second reset. One handover therefore emits
+  at most one reset wave: a wave delivered on network loss coalesces the
+  following switch or wake-from-sleep wave, unless the tunnel is degraded or
+  a reset is still pending; both cases redeliver conservatively.
 - **Limit visibility:** a rejected SYN over `max_tcp_connections` logs a
   rate-limited `warn` (2 lines per 10 s), and a full UDP session table logs a
   rate-limited `info` (1 line per 30 s). Both lines carry the number of

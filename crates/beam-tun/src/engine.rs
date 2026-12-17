@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use beam_core::address::{Address, NetLocation};
 use beam_core::client::pool::{DEFAULT_MAX_IN_FLIGHT_WARMS, DEFAULT_POOL_TTL, WarmPoolStats};
 use beam_core::client::{
-    BeamClientConfig, ClientError, RealityPool, connect_tcp_vision_pooled_with_initial,
-    dial_reality_tls,
+    AdaptiveNotsentLowat, BeamClientConfig, ClientError, RealityPool,
+    connect_tcp_vision_pooled_with_initial, dial_reality_tls,
 };
 use beam_core::tls::TlsStreamError;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -30,7 +30,7 @@ use crate::packet::{
 use crate::proxy_tcp::is_protected_push_port;
 use crate::ratelimit::RateLimiter;
 use crate::reassembly::{Reassembled, Reassembler};
-use crate::router::{RouteDecision, RoutePolicy, TUN_V6_ADDR};
+use crate::router::{ExcludeIps, RouteDecision, RoutePolicy, TUN_V6_ADDR};
 use crate::stack::{
     AcceptedTcpStream, InFlightCredit, NetStack, TrySendChunkError, TunTcpReader, TunTcpWriter,
     UploadChunk, release_credits,
@@ -170,8 +170,13 @@ pub struct TunEngineConfig {
     pub udp: UdpBridgeConfig,
     /// Optional built-in DNS interceptor (DoH / plain DNS + local suffix split).
     pub dns: Option<DnsConfig>,
-    /// Optional generation counter incremented on network/gateway switches or
-    /// wake-from-sleep to reset active TCP flows (`RST`), XUDP mux, and local DNS.
+    /// Optional path-epoch counter incremented on a real physical
+    /// network/gateway switch or wake-from-sleep: resets active TCP flows
+    /// (`RST`), the XUDP mux, the local DNS cache, and the REALITY warm pool.
+    /// Server candidate updates use the separate candidate epoch of
+    /// [`run_tun_engine_with_telemetry_and_candidate_epoch`] and reset
+    /// nothing. Callers without that entry point keep `None` here for the
+    /// candidate epoch and are unaffected.
     pub network_reset: Option<watch::Receiver<u64>>,
 }
 
@@ -918,7 +923,7 @@ where
     S: NetStack,
 {
     let drops = Arc::new(DropCounters::default());
-    run_engine_inner(device, stack, config, shutdown, activity, drops, None).await
+    run_engine_inner(device, stack, config, shutdown, activity, drops, None, None).await
 }
 
 /// Pure-Rust live health handle for Android UI and notification polling.
@@ -1019,6 +1024,32 @@ where
     D: TunDevice,
     S: NetStack,
 {
+    run_tun_engine_with_telemetry_and_candidate_epoch(
+        device, stack, config, shutdown, telemetry, None,
+    )
+    .await
+}
+
+/// Runs the TUN packet engine with telemetry and a candidate epoch.
+///
+/// `candidate_change` bumps when only the server dial candidates changed
+/// (post-handover re-resolution): the engine swaps `route.exclude_ips` to
+/// the current candidates for future dials and resets nothing (no flow
+/// RST, no XUDP/DNS/pool reset, no warm refill). `config.network_reset`
+/// remains the path epoch and keeps its full reset semantics. Desktop
+/// callers keep using [`run_tun_engine_with_telemetry`] with `None` here.
+pub async fn run_tun_engine_with_telemetry_and_candidate_epoch<D, S>(
+    device: D,
+    stack: S,
+    config: TunEngineConfig,
+    shutdown: watch::Receiver<bool>,
+    telemetry: EngineTelemetry,
+    candidate_change: Option<watch::Receiver<u64>>,
+) -> Result<(), EngineError>
+where
+    D: TunDevice,
+    S: NetStack,
+{
     run_engine_inner(
         device,
         stack,
@@ -1027,10 +1058,12 @@ where
         Some(Arc::clone(&telemetry.activity)),
         Arc::clone(&telemetry.drops),
         telemetry.dns.clone(),
+        candidate_change,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_engine_inner<D, S>(
     mut device: D,
     mut stack: S,
@@ -1039,6 +1072,7 @@ async fn run_engine_inner<D, S>(
     activity: Option<Arc<TunnelActivity>>,
     drops: Arc<DropCounters>,
     dns_counters: Option<Arc<DnsCounters>>,
+    mut candidate_change: Option<watch::Receiver<u64>>,
 ) -> Result<(), EngineError>
 where
     D: TunDevice,
@@ -1233,15 +1267,11 @@ where
                 }
             } => {
                 let generation = network_reset.as_ref().map(|rx| *rx.borrow()).unwrap_or(0);
-                let new_server_ips =
-                    server_candidate_ips(&client_config.resolved_server_addrs());
-                if new_server_ips != active_server_ips {
-                    config
-                        .route
-                        .exclude_ips
-                        .replace_set(&active_server_ips, &new_server_ips);
-                    active_server_ips = new_server_ips;
-                }
+                sync_server_candidate_excludes(
+                    &mut config.route.exclude_ips,
+                    &mut active_server_ips,
+                    &client_config.resolved_server_addrs(),
+                );
                 info!(generation, "network transition detected; resetting TCP flows, XUDP mux, and local DNS cache");
                 stack.reset_all(&mut tx_batch);
                 let reset_total = tx_batch.len();
@@ -1291,6 +1321,23 @@ where
                     activity.clone(),
                     network_reset.clone(),
                     shutdown.clone(),
+                );
+            }
+            Ok(()) = async {
+                match candidate_change.as_mut() {
+                    Some(rx) => rx.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                // Candidate-only update (post-handover server
+                // re-resolution): swap the dial candidates and
+                // `exclude_ips` for future dials. No flow reset, no
+                // XUDP/DNS/pool reset, and no warm refill: active
+                // flows and the DNS cache stay untouched.
+                sync_server_candidate_excludes(
+                    &mut config.route.exclude_ips,
+                    &mut active_server_ips,
+                    &client_config.resolved_server_addrs(),
                 );
             }
             read_res = device.recv(&mut recv_buf) => {
@@ -1991,7 +2038,14 @@ async fn relay_c2s<W: AsyncWriteExt + Unpin>(
     c2s_aborted: &Notify,
     upstream_shutdown: &mut UpstreamShutdown,
     pooled: bool,
+    upstream_notsent_lowat: Option<u32>,
+    upstream_fd: Option<std::os::raw::c_int>,
 ) {
+    // Adaptive `TCP_NOTSENT_LOWAT` tracking (Android sets the initial
+    // value; desktop profiles keep `None` and pay nothing here). The
+    // tracker samples `TCP_INFO` once per 1 MiB written from
+    // `on_bytes_written`, so there are no timers and no idle syscalls.
+    let mut lowat_tracker = upstream_notsent_lowat.map(AdaptiveNotsentLowat::new);
     // First-bytes failure on a pooled stream is the zombie-reuse race (peer
     // died after the pool probe); count it once, before any byte lands.
     let mut sent_any = false;
@@ -2050,6 +2104,12 @@ async fn relay_c2s<W: AsyncWriteExt + Unpin>(
                 sent_any = true;
                 if let Some(tracker) = tracker.as_ref() {
                     tracker.record_bytes_tx(written_len);
+                }
+                if let Some(lowat) = lowat_tracker.as_mut() {
+                    lowat.on_bytes_written(
+                        usize::try_from(written_len).unwrap_or(usize::MAX),
+                        upstream_fd,
+                    );
                 }
             }
             Ok(Err(err)) => {
@@ -2695,6 +2755,24 @@ fn server_candidate_ips(candidates: &[SocketAddr]) -> Vec<IpAddr> {
         }
     }
     ips
+}
+
+/// Swaps `exclude_ips` (and the tracked active set) to `candidates` when
+/// the set changed, preserving unrelated exclusions. Returns whether the
+/// set changed. This is the whole candidate-epoch reaction: it touches no
+/// flow, session, cache, or pool state.
+fn sync_server_candidate_excludes(
+    exclude_ips: &mut ExcludeIps,
+    active_server_ips: &mut Vec<IpAddr>,
+    candidates: &[SocketAddr],
+) -> bool {
+    let new_server_ips = server_candidate_ips(candidates);
+    if new_server_ips == *active_server_ips {
+        return false;
+    }
+    exclude_ips.replace_set(active_server_ips, &new_server_ips);
+    *active_server_ips = new_server_ips;
+    true
 }
 
 /// Pre-warmed REALITY TLS pool size: 0 when disabled, up to 4 on mobile
@@ -3440,6 +3518,12 @@ fn spawn_tcp_relay(
                 _ => None,
             };
         let write_idle = relay_write_idle(relay_idle, client_config.idle_timeout);
+        // Capture the socket descriptor before the split: the copied value
+        // is only used inside the `relay_c2s` future, which the select
+        // below drops or joins before `up_r`/`up_w` drop at the end of
+        // this scope, so the descriptor outlives every use. Zero `unsafe`:
+        // `raw_fd` delegates through the existing `AsRawFd` chain.
+        let upstream_fd = upstream.raw_fd();
         let (up_r, mut up_w) = tokio::io::split(upstream);
 
         // Fires only on an abnormal client-to-server exit (write/flush error or
@@ -3459,6 +3543,8 @@ fn spawn_tcp_relay(
             &c2s_aborted,
             &mut upstream_shutdown,
             pooled,
+            client_config.upstream_tcp_notsent_lowat,
+            upstream_fd,
         );
 
         let s2c = relay_s2c(
@@ -4110,6 +4196,8 @@ mod tests {
                 &c2s_aborted,
                 &mut shutdown,
                 false,
+                None,
+                None,
             ),
         )
         .await
@@ -4162,6 +4250,8 @@ mod tests {
                 &c2s_aborted,
                 &mut shutdown,
                 false,
+                None,
+                None,
             ),
         )
         .await
@@ -4211,6 +4301,8 @@ mod tests {
                 &c2s_aborted,
                 &mut shutdown,
                 false,
+                None,
+                None,
             ),
         )
         .await
@@ -4250,6 +4342,8 @@ mod tests {
                 &c2s_aborted,
                 &mut shutdown,
                 false,
+                None,
+                None,
             ),
         )
         .await;
@@ -4290,6 +4384,8 @@ mod tests {
                 &c2s_aborted,
                 &mut shutdown,
                 false,
+                None,
+                None,
             ),
         )
         .await
@@ -4306,6 +4402,58 @@ mod tests {
             pool.take_at_least(4096).is_some(),
             "direct chunk buffer must return to the relay pool on timeout"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_c2s_adaptive_lowat_wiring_preserves_bytes_past_one_mib() {
+        // 17 x 64 KiB crosses the tracker's 1 MiB sample threshold, so the
+        // relay exercises `on_bytes_written` with a tracker (and a real
+        // loopback descriptor on Unix) without losing or reordering data.
+        // The tracker formula itself is covered in beam-core; this is the
+        // engine wiring smoke test.
+        let chunks: Vec<Vec<u8>> = (0..17)
+            .map(|_| guarded_chunk(0x77, C2S_COALESCE_TARGET))
+            .collect();
+        let total: usize = chunks.iter().map(Vec::len).sum();
+        let (tun_r, _writer, counter, _pool) = guarded_test_stream(chunks);
+        let mut sink = CreditTrackingSink::new(Arc::clone(&counter), 4096, Duration::ZERO);
+        #[cfg(unix)]
+        let (upstream_fd, _loopback_sockets) = {
+            use std::os::fd::AsRawFd as _;
+            let listener =
+                std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind loopback");
+            let client = std::net::TcpStream::connect(listener.local_addr().expect("addr"))
+                .expect("connect loopback");
+            let server = listener.accept().expect("accept loopback").0;
+            (Some(client.as_raw_fd()), Some((client, server)))
+        };
+        #[cfg(not(unix))]
+        let upstream_fd: Option<std::os::raw::c_int> = None;
+        let c2s_aborted = Notify::new();
+        let mut shutdown = UpstreamShutdown::default();
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
+        timeout(
+            Duration::from_secs(5),
+            relay_c2s(
+                tun_r,
+                &mut sink,
+                dst,
+                None,
+                None,
+                None,
+                Duration::from_millis(50),
+                &c2s_aborted,
+                &mut shutdown,
+                false,
+                Some(256 * 1024),
+                upstream_fd,
+            ),
+        )
+        .await
+        .expect("relay must finish");
+        assert_eq!(sink.written, total);
+        assert!(sink.accepted.iter().all(|byte| *byte == 0x77));
+        assert_eq!(counter.load(Ordering::Acquire), 0);
     }
 
     #[test]
@@ -6910,6 +7058,8 @@ mod tests {
                 &c2s_aborted,
                 &mut shutdown,
                 false,
+                None,
+                None,
             )
             .await;
             finish_tcp_relay(permit, TcpRelayExit::Complete, &mut shutdown, &mut sink).await;
@@ -7084,6 +7234,8 @@ mod tests {
             &c2s_aborted,
             &mut shutdown_state,
             true,
+            None,
+            None,
         )
         .await;
         assert_eq!(
@@ -7424,6 +7576,8 @@ mod tests {
                 &c2s_aborted,
                 &mut shutdown,
                 false,
+                None,
+                None,
             )
             .await;
         });
@@ -7563,6 +7717,254 @@ mod tests {
             "network reset must skip the best-effort upstream shutdown"
         );
         drop(acquired);
+    }
+
+    #[test]
+    fn candidate_sync_swaps_excludes_and_preserves_unrelated_entries() {
+        // The candidate-epoch reaction in the engine loop is exactly this
+        // helper: it swaps the excluded server set for future dials and
+        // touches no flow/session/cache state, so a candidate-only update
+        // cannot RST active flows (unlike the path-epoch branch).
+        let old: IpAddr = "203.0.113.7".parse().expect("old candidate");
+        let new_ip: IpAddr = "198.51.100.9".parse().expect("new candidate");
+        let unrelated: IpAddr = "192.0.2.1".parse().expect("unrelated exclusion");
+        let mut excludes = ExcludeIps::new(&[old, unrelated]);
+        let mut active = vec![old];
+        // Duplicate IPs across ports collapse to one excluded IP.
+        let candidates = [SocketAddr::new(new_ip, 443), SocketAddr::new(new_ip, 8443)];
+        assert!(sync_server_candidate_excludes(
+            &mut excludes,
+            &mut active,
+            &candidates
+        ));
+        assert!(excludes.contains(new_ip), "new candidate must be excluded");
+        assert!(!excludes.contains(old), "stale candidate must be dropped");
+        assert!(
+            excludes.contains(unrelated),
+            "unrelated exclusions must survive a candidate swap"
+        );
+        assert_eq!(active, vec![new_ip]);
+        // An unchanged candidate set is a no-op (no churn on repeat bumps).
+        assert!(!sync_server_candidate_excludes(
+            &mut excludes,
+            &mut active,
+            &candidates
+        ));
+        assert!(excludes.contains(new_ip));
+    }
+
+    /// A [`NetStack`] that only records pushed destinations and `reset_all`
+    /// calls, for loop-level epoch tests.
+    struct RecordingNetStack {
+        resets: Arc<AtomicUsize>,
+        pushed: Arc<Mutex<Vec<IpAddr>>>,
+        waker: Arc<Notify>,
+    }
+
+    impl RecordingNetStack {
+        fn new(resets: Arc<AtomicUsize>, pushed: Arc<Mutex<Vec<IpAddr>>>) -> Self {
+            Self {
+                resets,
+                pushed,
+                waker: Arc::new(Notify::new()),
+            }
+        }
+    }
+
+    impl NetStack for RecordingNetStack {
+        fn push_ip_tcp(&mut self, packet: &[u8]) -> bool {
+            if let Some(ip) = parse_ip(packet) {
+                self.pushed.lock().expect("pushed lock").push(ip.dst_ip);
+                true
+            } else {
+                false
+            }
+        }
+
+        fn poll(
+            &mut self,
+            _now_ms: i64,
+            _tx_out: &mut Vec<Vec<u8>>,
+            _accepted: &mut Vec<AcceptedTcpStream>,
+        ) {
+        }
+
+        fn poll_delay_ms(&mut self, _now_ms: i64) -> Option<u64> {
+            None
+        }
+
+        fn waker(&self) -> Arc<Notify> {
+            Arc::clone(&self.waker)
+        }
+
+        fn reset_all(&mut self, _tx_out: &mut Vec<Vec<u8>>) {
+            self.resets.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn candidate_epoch_swaps_excludes_without_resetting_flows() {
+        // Loop-level proof for the candidate-epoch branch: bumping it must
+        // swap `exclude_ips` in the running engine while leaving active
+        // flows untouched. The path branch is the only one that calls
+        // `reset_all`, resets the DNS interceptor, and invalidates the warm
+        // pool, so observing none of those here (with the path epoch as a
+        // positive control at the end) covers the whole reset wave.
+        let old_ip: IpAddr = "127.0.0.1".parse().expect("old candidate");
+        let new_ip: IpAddr = "127.0.0.2".parse().expect("new candidate");
+        let control_ip: IpAddr = "127.0.0.3".parse().expect("control destination");
+        let candidates = Arc::new(std::sync::RwLock::new(vec![SocketAddr::new(old_ip, 443)]));
+        let reality = beam_core::reality::RealityClientConfig::new(
+            [1u8; 32],
+            "0123456789abcdef",
+            "whatsapp.net",
+        )
+        .expect("reality");
+        let mut client = BeamClientConfig::new(SocketAddr::new(old_ip, 443), reality, [2u8; 16]);
+        client.server_candidates_override = Some(Arc::clone(&candidates));
+        let (network_tx, network_rx) = watch::channel(0_u64);
+        let (candidate_tx, candidate_rx) = watch::channel(0_u64);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let config = TunEngineConfig {
+            client,
+            route: RoutePolicy {
+                reject_quic: false,
+                reject_ipv6: false,
+                drop_private_destinations: false,
+                exclude_ips: ExcludeIps::new(&[old_ip]),
+                bypass_cidrs: Default::default(),
+                intercept_dns: false,
+            },
+            max_tcp_connections: 8,
+            tcp_relay_idle_timeout: None,
+            udp: UdpBridgeConfig::default(),
+            dns: None,
+            network_reset: Some(network_rx),
+        };
+        let (device, mut peer) = MemoryTun::pair(1500, 16);
+        let resets = Arc::new(AtomicUsize::new(0));
+        let pushed = Arc::new(Mutex::new(Vec::new()));
+        let stack = RecordingNetStack::new(Arc::clone(&resets), Arc::clone(&pushed));
+        let telemetry = EngineTelemetry::new();
+        // The engine future is not `Send` (the UDP bridge holds a `Cell`
+        // across an await), so drive it on a `LocalSet`.
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async move {
+                let engine =
+                    tokio::task::spawn_local(run_tun_engine_with_telemetry_and_candidate_epoch(
+                        device,
+                        stack,
+                        config,
+                        shutdown_rx,
+                        telemetry.clone(),
+                        Some(candidate_rx),
+                    ));
+                tokio::time::sleep(Duration::from_millis(20)).await;
+
+                let tcp_packet = |dst: IpAddr| {
+                    build_ip_tcp_packet_slices(
+                        IpAddr::V4(INNER_SRC),
+                        54_000,
+                        dst,
+                        443,
+                        1,
+                        0,
+                        0x02,
+                        65_535,
+                        &[],
+                        &[],
+                        &[],
+                    )
+                    .expect("tcp packet")
+                };
+                // The initial candidate starts excluded and a control destination
+                // does not. The TUN queue is FIFO, so once the control packet is
+                // pushed the earlier candidate packet was already classified.
+                peer.send(&tcp_packet(old_ip)).await.expect("peer send");
+                peer.send(&tcp_packet(control_ip)).await.expect("peer send");
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !pushed.lock().expect("pushed lock").contains(&control_ip) {
+                    assert!(
+                        Instant::now() < deadline,
+                        "engine did not process queued packets"
+                    );
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                assert!(
+                    !pushed.lock().expect("pushed lock").contains(&old_ip),
+                    "initial candidate must start excluded"
+                );
+                let warm_before = telemetry.snapshot().warm_pool.map(|stats| {
+                    (
+                        stats.warm_attempted,
+                        stats.warm_spawned,
+                        stats.warm_invalidated,
+                    )
+                });
+                assert!(warm_before.is_some(), "engine must attach the warm pool");
+
+                // Candidate-only bump: new candidates, no path epoch.
+                *candidates.write().expect("candidates lock") = vec![SocketAddr::new(new_ip, 443)];
+                candidate_tx.send_modify(|generation| {
+                    *generation = generation.wrapping_add(1);
+                });
+                peer.send(&tcp_packet(new_ip)).await.expect("peer send");
+                peer.send(&tcp_packet(old_ip)).await.expect("peer send");
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !pushed.lock().expect("pushed lock").contains(&old_ip) {
+                    assert!(
+                        Instant::now() < deadline,
+                        "candidate swap never took effect in the engine loop"
+                    );
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                assert!(
+                    !pushed.lock().expect("pushed lock").contains(&new_ip),
+                    "new candidate must be excluded after the epoch bump"
+                );
+                assert_eq!(
+                    resets.load(Ordering::Relaxed),
+                    0,
+                    "candidate epoch must not reset active flows"
+                );
+                assert!(
+                    peer.try_recv().is_none(),
+                    "candidate epoch must not emit reset packets"
+                );
+                assert_eq!(
+                    warm_before,
+                    telemetry.snapshot().warm_pool.map(|stats| {
+                        (
+                            stats.warm_attempted,
+                            stats.warm_spawned,
+                            stats.warm_invalidated,
+                        )
+                    }),
+                    "candidate epoch must not touch the warm pool"
+                );
+
+                // Positive control: the path epoch still resets flows, so the
+                // zero above is a real observation and not a dead counter.
+                network_tx.send_modify(|generation| {
+                    *generation = generation.wrapping_add(1);
+                });
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while resets.load(Ordering::Relaxed) == 0 {
+                    assert!(
+                        Instant::now() < deadline,
+                        "path epoch did not reset flows (control)"
+                    );
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                shutdown_tx.send(true).expect("shutdown send");
+                timeout(Duration::from_secs(2), engine)
+                    .await
+                    .expect("engine must exit on shutdown")
+                    .expect("engine task")
+                    .expect("engine run");
+            })
+            .await;
     }
 
     #[tokio::test(start_paused = true)]

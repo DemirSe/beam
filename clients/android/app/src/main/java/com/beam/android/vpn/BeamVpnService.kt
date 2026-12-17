@@ -131,6 +131,16 @@ class BeamVpnService : VpnService() {
      * redelivers the reset instead of trusting the untouched baseline.
      */
     @Volatile private var pendingReset: Boolean = false
+    /**
+     * Guarded by [stateLock]; stamped by the `onNetworkLost` path
+     * immediately before its notify (and cleared again when that notify
+     * fails) for the current handover, so a switch/doze decision arriving
+     * during the notify already sees it. The next switch/doze decision
+     * consumes it and suppresses its own wave (see
+     * [VpnServiceDecisions.handoverResetAlreadyDelivered]), so one
+     * handover emits at most one RST wave.
+     */
+    private var lostResetDelivered: Boolean = false
     /** Serialises initial and broadcast interactive pushes to native. */
     private val interactiveLock = Any()
     /** Elapsed-realtime ms of the last native state observation (callback or refresh). */
@@ -757,7 +767,42 @@ class BeamVpnService : VpnService() {
                                     // notifyNativeNetworkChange, and the next
                                     // callback redelivers the reset.
                                     reseatUnderlyingNetworks(myGen, lostGen)
-                                    notifyNativeNetworkChange(myGen, lostGen)
+                                    // Stamp the loss wave BEFORE the notify,
+                                    // verified against both generations under
+                                    // stateLock: a switch/doze decision that
+                                    // preempts between the stamp and the
+                                    // native call already sees the token and
+                                    // coalesces its wave, so one handover
+                                    // emits at most one RST wave and no stale
+                                    // token survives the preemption.
+                                    synchronized(stateLock) {
+                                        if (VpnServiceDecisions.isSwitchCurrent(
+                                                connectGeneration.get(),
+                                                myGen,
+                                                networkSwitchGeneration.get(),
+                                                lostGen,
+                                            )
+                                        ) {
+                                            lostResetDelivered = true
+                                        }
+                                    }
+                                    val delivered =
+                                        notifyNativeNetworkChange(myGen, lostGen)
+                                    // A failed/suppressed notify delivered no
+                                    // wave: clear the stamp (same connect and
+                                    // lost generations only, so a newer loss
+                                    // stamp is never erased) and let the
+                                    // pendingReset latch inside the notify
+                                    // redeliver on the next callback.
+                                    if (!delivered) {
+                                        synchronized(stateLock) {
+                                            if (connectGeneration.get() == myGen &&
+                                                networkSwitchGeneration.get() == lostGen
+                                            ) {
+                                                lostResetDelivered = false
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -949,7 +994,7 @@ class BeamVpnService : VpnService() {
                     }
                 }
             }.getOrNull()
-            val shouldReset = synchronized(stateLock) {
+            val (shouldReset, suppressReset) = synchronized(stateLock) {
                 if (!VpnServiceDecisions.isSwitchCurrent(
                         connectGeneration.get(),
                         expectedGen,
@@ -957,11 +1002,12 @@ class BeamVpnService : VpnService() {
                         expectedSwitchGen,
                     )
                 ) {
-                    return@synchronized false
+                    return@synchronized false to false
                 }
-                VpnServiceDecisions.dozeExitResetNeeded(
-                    isDegraded = liveState == VpnState.DEGRADED ||
-                        stateSnapshot.state == VpnState.DEGRADED,
+                val wasDegraded = liveState == VpnState.DEGRADED ||
+                    stateSnapshot.state == VpnState.DEGRADED
+                val needed = VpnServiceDecisions.dozeExitResetNeeded(
+                    isDegraded = wasDegraded,
                     sleepMs = sleepDeltaMs,
                     minSleepMs = DOZE_RECOVERY_MIN_SLEEP_MS,
                     lastHandle = lastResetNetworkHandle,
@@ -972,15 +1018,27 @@ class BeamVpnService : VpnService() {
                     isVpnNetwork = isVpnNetwork,
                     pendingReset = pendingReset,
                 )
+                // Same loss->observation coalescing as the switch path:
+                // a wave delivered on onNetworkLost before the sleep
+                // satisfies a doze-exit reset for this handover. The
+                // token is consumed by this decision either way.
+                val alreadyDelivered = VpnServiceDecisions.handoverResetAlreadyDelivered(
+                    lostResetDelivered,
+                    pendingReset,
+                    wasDegraded,
+                )
+                lostResetDelivered = false
+                needed to (needed && alreadyDelivered)
             }
             // Advance the baseline only after a delivered reset (or when
             // no reset is needed, to record the fresh observation). A
             // suppressed/failed notify leaves the baseline untouched so
             // the next callback redelivers the reset. A VPN active
             // network is never stored as the baseline.
-            val delivered = shouldReset &&
+            val effectiveReset = shouldReset && !suppressReset
+            val delivered = effectiveReset &&
                 notifyNativeNetworkChange(expectedGen, expectedSwitchGen)
-            if (!shouldReset || delivered) {
+            if (!effectiveReset || delivered) {
                 synchronized(stateLock) {
                     if (isSwitchCurrentNow(expectedGen, expectedSwitchGen) &&
                         !isVpnNetwork && currentHandle != null
@@ -991,7 +1049,7 @@ class BeamVpnService : VpnService() {
                             lastResetFingerprintUnknown,
                             currentHandle,
                             currentFingerprint,
-                            resetApplied = shouldReset && delivered,
+                            resetApplied = (effectiveReset && delivered) || suppressReset,
                         )
                         lastResetNetworkHandle = baseline.handle
                         lastResetFingerprint = baseline.fingerprint
@@ -1112,7 +1170,7 @@ class BeamVpnService : VpnService() {
         // reset may still need a (re)resolution. The baseline is NOT advanced
         // yet: a needed reset records it only after a delivered notify, so a
         // suppressed/failed notify is redelivered by the next callback.
-        val (needsReset, needsResolve) = synchronized(stateLock) {
+        val (needsReset, needsResolve, suppressReset) = synchronized(stateLock) {
             if (!VpnServiceDecisions.isSwitchCurrent(
                     connectGeneration.get(),
                     expectedGen,
@@ -1141,18 +1199,36 @@ class BeamVpnService : VpnService() {
                 network.networkHandle,
                 isDegraded = wasDegraded,
             )
-            needed to resolveNeeded
+            // Coalesce loss -> switch: a wave already delivered on
+            // onNetworkLost satisfies this handover's reset, so this
+            // switch must not RST flows a second time. The token is
+            // consumed by this decision either way (degraded/pending
+            // still redeliver below); a superseded switch returns
+            // above before consuming it.
+            val alreadyDelivered = VpnServiceDecisions.handoverResetAlreadyDelivered(
+                lostResetDelivered,
+                pendingReset,
+                wasDegraded,
+            )
+            lostResetDelivered = false
+            Triple(needed, resolveNeeded, needed && alreadyDelivered)
         }
         // Reseat under reseatUnderlyingLock with the generation check inside
         // the lock immediately before the framework call.
         reseatUnderlyingNetworks(expectedGen, expectedSwitchGen)
-        val delivered = if (needsReset) {
+        val effectiveNeedsReset = needsReset && !suppressReset
+        val delivered = if (effectiveNeedsReset) {
             // Reset stale TCP flows from the old network now instead of leaving them
             // stalled until DNS resolves; server_ip is refreshed below when it changed.
             // notifyNativeNetworkChange rechecks both generations under stateLock.
             notifyNativeNetworkChange(expectedGen, expectedSwitchGen)
         } else {
-            if (pathInterrupted && !prolongedInterruption) {
+            if (suppressReset) {
+                Log.i(
+                    TAG,
+                    "handover reset already delivered on network loss; switch wave coalesced",
+                )
+            } else if (pathInterrupted && !prolongedInterruption) {
                 Log.i(
                     TAG,
                     "brief validation flap (${validationLossMs} ms) kept flows without RST; reseating network",
@@ -1162,9 +1238,10 @@ class BeamVpnService : VpnService() {
             }
             false
         }
-        // Advance the baseline on a delivered reset, or on a no-reset
+        // Advance the baseline on a delivered reset (or a reset already
+        // delivered on loss and coalesced here), or on a no-reset
         // observation to record its fingerprint; never before delivery.
-        if (!needsReset || delivered) {
+        if (!effectiveNeedsReset || delivered) {
             synchronized(stateLock) {
                 if (isSwitchCurrentNow(expectedGen, expectedSwitchGen)) {
                     val baseline = VpnServiceDecisions.advanceResetBaseline(
@@ -1173,7 +1250,7 @@ class BeamVpnService : VpnService() {
                         lastResetFingerprintUnknown,
                         network.networkHandle,
                         fingerprint,
-                        resetApplied = needsReset && delivered,
+                        resetApplied = (effectiveNeedsReset && delivered) || suppressReset,
                     )
                     lastResetNetworkHandle = baseline.handle
                     lastResetFingerprint = baseline.fingerprint
@@ -1296,15 +1373,31 @@ class BeamVpnService : VpnService() {
                 resolvedIp = serverIp,
                 currentMarkerIp = markerAtEntry,
             )
-            if (!entryDecision.deliver) return entryDecision.markResolved
+            if (!entryDecision.deliver) {
+                // Already-applied candidates need no native call, but a
+                // latched pending path reset still owes one redelivery
+                // (see the delivered path below).
+                val redeliver = synchronized(stateLock) {
+                    VpnServiceDecisions.shouldRedeliverPendingPathReset(
+                        candidateApplied = entryDecision.markResolved,
+                        pendingReset = pendingReset,
+                        stillCurrent = genCurrent,
+                    )
+                }
+                if (redeliver) notifyNativeNetworkChange(expectedGen, expectedSwitchGen)
+                return entryDecision.markResolved
+            }
             val engineHandle = handle ?: return false
             val delivered = try {
-                // serverIp may be a comma-separated candidate list; the
-                // native parser accepts a single IP in the same field.
-                BeamNativeBridge.nativeNotifyNetworkChangeWithServerIps(engineHandle, serverIp)
-                true
+                // Candidate-only update: serverIp may be a comma-separated
+                // candidate list; the native parser accepts a single IP in
+                // the same field. This bumps only the candidate epoch, so
+                // post-handover re-resolution cannot fire a second RST
+                // wave after the handover's path reset. False means native
+                // holds no live engine for this handle.
+                BeamNativeBridge.nativeUpdateServerIps(engineHandle, serverIp)
             } catch (t: Throwable) {
-                Log.w(TAG, "nativeNotifyNetworkChange failed", t)
+                Log.w(TAG, "nativeUpdateServerIps failed", t)
                 false
             }
             // Record the outcome under stateLock. When native delivered, the
@@ -1315,7 +1408,9 @@ class BeamVpnService : VpnService() {
             // delivering engine is still active; after a handle change the
             // new engine owns the marker via its adopt/detach path. A failed
             // delivery retains the marker, so a retry redelivers the IP.
-            return synchronized(stateLock) {
+            var markResolved = false
+            var redeliverPendingReset = false
+            synchronized(stateLock) {
                 val sameEngine = activeEngine?.handle == engineHandle
                 val stillCurrent = sameEngine &&
                     VpnServiceDecisions.mayNotifyNetworkChange(
@@ -1334,13 +1429,25 @@ class BeamVpnService : VpnService() {
                 if (sameEngine) {
                     activeServerIp = decision.markerIp
                 }
-                // This delivery is also a native network-change notify: a
-                // delivered reset discharges any latched pending reset.
-                if (sameEngine && delivered) {
-                    pendingReset = false
-                }
-                decision.markResolved
+                markResolved = decision.markResolved
+                // A candidate-only delivery is NOT itself a path reset and
+                // must not discharge a latched pendingReset by implication.
+                // But on a stable network no further switch/doze callback
+                // may ever arrive to redeliver it, so a successful apply
+                // while still current makes exactly one explicit path-notify
+                // attempt below; that notify (not the candidate update) is
+                // what clears the latch on success.
+                redeliverPendingReset =
+                    VpnServiceDecisions.shouldRedeliverPendingPathReset(
+                        candidateApplied = delivered,
+                        pendingReset = pendingReset,
+                        stillCurrent = stillCurrent,
+                    )
             }
+            if (redeliverPendingReset) {
+                notifyNativeNetworkChange(expectedGen, expectedSwitchGen)
+            }
+            return markResolved
         }
     }
 
@@ -1512,6 +1619,7 @@ class BeamVpnService : VpnService() {
         lastResetFingerprintUnknown = false
         lastResolvedNetworkHandle = null
         pendingReset = false
+        lostResetDelivered = false
         connectedSinceMs = 0L
         val h = activeEngine?.handle ?: 0L
         activeEngine = null

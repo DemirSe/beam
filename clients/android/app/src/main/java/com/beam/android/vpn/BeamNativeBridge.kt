@@ -36,6 +36,14 @@ object BeamNativeBridge {
     /** [serverIps] is a comma-separated candidate list, e.g. `2001:db8::1,203.0.113.7`. */
     @JvmStatic external fun nativeNotifyNetworkChangeWithServerIps(handle: Long, serverIps: String?)
 
+    /**
+     * Candidate-only server-IP update: [serverIpsCsv] is a comma-separated
+     * candidate list, e.g. `2001:db8::1,203.0.113.7`. Swaps dial candidates
+     * and `exclude_ips` in native and resets no flow. Returns false when
+     * [handle] is unknown to native.
+     */
+    @JvmStatic external fun nativeUpdateServerIps(handle: Long, serverIpsCsv: String?): Boolean
+
     @JvmStatic external fun nativeSetInteractive(handle: Long, interactive: Boolean)
 
     @JvmStatic external fun nativeRefreshState(handle: Long): Int

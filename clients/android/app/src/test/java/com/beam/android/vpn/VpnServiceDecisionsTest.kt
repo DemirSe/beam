@@ -856,6 +856,136 @@ class VpnServiceDecisionsTest {
     }
 
     @Test
+    fun `handover reset already delivered suppresses only the redundant wave`() {
+        // Loss wave delivered, healthy tunnel, nothing pending: the
+        // following switch wave is redundant and must be suppressed.
+        assertTrue(
+            VpnServiceDecisions.handoverResetAlreadyDelivered(
+                lostResetDelivered = true,
+                pendingReset = false,
+                isDegraded = false,
+            ),
+        )
+        // No delivered loss wave: nothing to coalesce into.
+        assertFalse(
+            VpnServiceDecisions.handoverResetAlreadyDelivered(
+                lostResetDelivered = false,
+                pendingReset = false,
+                isDegraded = false,
+            ),
+        )
+        // A degraded tunnel redelivers conservatively (existing heal path).
+        assertFalse(
+            VpnServiceDecisions.handoverResetAlreadyDelivered(
+                lostResetDelivered = true,
+                pendingReset = false,
+                isDegraded = true,
+            ),
+        )
+        // A still-pending (undelivered) reset stays owed and redelivers.
+        assertFalse(
+            VpnServiceDecisions.handoverResetAlreadyDelivered(
+                lostResetDelivered = true,
+                pendingReset = true,
+                isDegraded = false,
+            ),
+        )
+    }
+
+    @Test
+    fun `pending path reset redelivers once after a successful candidate apply`() {
+        // Candidate applied, an earlier path notify failed (pending), and
+        // this switch is still current: one explicit redelivery attempt,
+        // so the reset cannot strand on a stable network.
+        assertTrue(
+            VpnServiceDecisions.shouldRedeliverPendingPathReset(
+                candidateApplied = true,
+                pendingReset = true,
+                stillCurrent = true,
+            ),
+        )
+        // Nothing pending: no redundant second reset wave.
+        assertFalse(
+            VpnServiceDecisions.shouldRedeliverPendingPathReset(
+                candidateApplied = true,
+                pendingReset = false,
+                stillCurrent = true,
+            ),
+        )
+        // Candidate delivery failed: the retry loop owns redelivery.
+        assertFalse(
+            VpnServiceDecisions.shouldRedeliverPendingPathReset(
+                candidateApplied = false,
+                pendingReset = true,
+                stillCurrent = true,
+            ),
+        )
+        // Superseded during the apply: the superseding switch owns it.
+        assertFalse(
+            VpnServiceDecisions.shouldRedeliverPendingPathReset(
+                candidateApplied = true,
+                pendingReset = true,
+                stillCurrent = false,
+            ),
+        )
+    }
+
+    @Test
+    fun `loss then switch then resolve emits a single reset wave`() {
+        val base = fp()
+        var waves = 0
+        var candidateUpdates = 0
+
+        // onNetworkLost: the path notify delivers exactly one wave.
+        waves += 1
+        var lostResetDelivered = true
+        var pendingReset = false
+
+        // onNetworkSwitch to the new handle (8): a reset is nominally
+        // needed (handle changed), but it is coalesced into the loss wave.
+        val needed = VpnServiceDecisions.networkResetNeeded(7L, base, 8L, base)
+        assertTrue(needed)
+        val suppress = VpnServiceDecisions.handoverResetAlreadyDelivered(
+            lostResetDelivered,
+            pendingReset,
+            isDegraded = false,
+        )
+        if (needed && !suppress) waves += 1
+        lostResetDelivered = false
+        assertEquals(1, waves)
+
+        // resolveServerIp on the new network: resolution is needed, but
+        // the apply is candidate-only (nativeUpdateServerIps), never a
+        // reset wave.
+        assertTrue(VpnServiceDecisions.needsServerResolve(7L, 8L))
+        candidateUpdates += 1
+        assertEquals(1, waves)
+        assertEquals(1, candidateUpdates)
+
+        // Degraded exception: the switch redelivers its own wave, so the
+        // handover emits two waves conservatively (heal over coalescing).
+        var degradedWaves = 1
+        val degradedSuppress = VpnServiceDecisions.handoverResetAlreadyDelivered(
+            lostResetDelivered = true,
+            pendingReset = false,
+            isDegraded = true,
+        )
+        if (needed && !degradedSuppress) degradedWaves += 1
+        assertEquals(2, degradedWaves)
+
+        // Pending-reset exception: an undelivered reset is still owed.
+        pendingReset = true
+        var pendingWaves = 1
+        val pendingSuppress = VpnServiceDecisions.handoverResetAlreadyDelivered(
+            lostResetDelivered = true,
+            pendingReset = pendingReset,
+            isDegraded = false,
+        )
+        if (needed && !pendingSuppress) pendingWaves += 1
+        assertEquals(2, pendingWaves)
+    }
+
+    @Test
     fun `a degraded same-handle switch re-resolves the server`() {
         // Same handle was already resolved, but degradation (captured before
         // the reset) forces a fresh hostname resolution through the bounded

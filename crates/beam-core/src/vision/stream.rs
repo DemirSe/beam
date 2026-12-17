@@ -20,6 +20,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::watch;
 
 use crate::tls::stream::RawTlsHandoff;
+#[cfg(unix)]
+use crate::tls::stream::TlsStream;
 
 use super::frame::{
     Command, MAX_BLOCK_LEN, MAX_CONTENT_LEN, VisionError, encode_block, parse_block,
@@ -469,12 +471,24 @@ where
     }
 }
 
-/// Socket descriptor access for the server-side relay, so it is Unix only.
+/// Socket descriptor access, so it is Unix only.
 #[cfg(unix)]
-impl<S, R> VisionStream<S, R>
+impl<S, R> AsRawFd for VisionStream<S, R>
 where
     S: AsRawFd,
 {
+    /// Delegates to the inner stream's socket descriptor.
+    ///
+    /// Valid only while this stream is alive. Callers must not retain the
+    /// descriptor beyond the stream's lifetime.
+    fn as_raw_fd(&self) -> RawFd {
+        self.inner.as_raw_fd()
+    }
+}
+
+/// Socket descriptor for the server-side relay's TLS stream, so it is Unix only.
+#[cfg(unix)]
+impl VisionStream<TlsStream> {
     /// Returns the underlying socket descriptor.
     ///
     /// Valid only while this stream is alive. Callers duplicate it before the
@@ -962,6 +976,37 @@ mod tests {
         fn take_plaintext(&mut self) -> Result<Vec<u8>, crate::tls::stream::TlsStreamError> {
             Ok(Vec::new())
         }
+    }
+
+    #[cfg(unix)]
+    impl RawTlsHandoff for tokio::net::TcpStream {
+        fn switch_read_to_raw(&mut self) {}
+
+        fn switch_write_to_raw(&mut self) {}
+
+        fn take_plaintext(&mut self) -> Result<Vec<u8>, crate::tls::stream::TlsStreamError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn vision_stream_as_raw_fd_delegates_to_the_inner_socket() {
+        use std::os::fd::AsRawFd as _;
+
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind loopback listener");
+        let addr = listener.local_addr().expect("listener address");
+        let client = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect loopback");
+        let (_server, _) = listener.accept().await.expect("accept loopback");
+        let expected = client.as_raw_fd();
+
+        let vision = VisionStream::new(client, USER_ID, Vec::new(), rng(41));
+        assert_eq!(vision.as_raw_fd(), expected);
+        assert_eq!(AsRawFd::as_raw_fd(&vision), expected);
     }
 
     /// Inner stream that accepts a bounded number of bytes per write and

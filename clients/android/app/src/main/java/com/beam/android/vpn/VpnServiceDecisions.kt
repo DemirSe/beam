@@ -52,6 +52,35 @@ object VpnServiceDecisions {
         activeEngineGeneration == expectedGeneration
 
     /**
+     * True when a path-reset wave already delivered for this handover (the
+     * `onNetworkLost` notify) makes the following switch or doze-exit wave
+     * redundant, so one handover emits at most one reset wave. A degraded
+     * tunnel or a still-pending (undelivered) reset always redelivers
+     * conservatively instead of suppressing.
+     */
+    fun handoverResetAlreadyDelivered(
+        lostResetDelivered: Boolean,
+        pendingReset: Boolean,
+        isDegraded: Boolean,
+    ): Boolean = lostResetDelivered && !pendingReset && !isDegraded
+
+    /**
+     * True when a successful candidate-only apply must make one explicit
+     * path-notify redelivery attempt for a still-latched [pendingReset]:
+     * the candidate update itself resets no flow and must not discharge
+     * the latch by implication, yet a stable network may emit no further
+     * switch/doze callback to redeliver it, so waiting would strand the
+     * reset indefinitely. Only a delivered candidate apply on a still-
+     * current switch qualifies; a superseded attempt leaves redelivery
+     * to the superseding switch.
+     */
+    fun shouldRedeliverPendingPathReset(
+        candidateApplied: Boolean,
+        pendingReset: Boolean,
+        stillCurrent: Boolean,
+    ): Boolean = candidateApplied && pendingReset && stillCurrent
+
+    /**
      * Pure-JVM snapshot of the underlying network's routing/address properties.
      * Interface and link-address changes drive flow resets; DNS, route, and MTU
      * are captured for observation but same-handle churn in them keeps healthy

@@ -19,7 +19,6 @@ use std::time::Duration;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use tracing::Level;
 
-#[cfg(any(target_os = "linux", target_os = "android", test))]
 use beam_sys::TcpInfoSnapshot;
 
 use super::BeamClientConfig;
@@ -54,6 +53,155 @@ impl Default for UpstreamTcpOptions {
             user_timeout: DEFAULT_UPSTREAM_TCP_USER_TIMEOUT,
             notsent_lowat: None,
             max_pacing_rate_bps: None,
+        }
+    }
+}
+
+/// Bytes written before the adaptive lowat tracker samples `TCP_INFO` again.
+pub const ADAPTIVE_LOWAT_SAMPLE_BYTES: usize = 1024 * 1024;
+/// Minimum adaptive `TCP_NOTSENT_LOWAT` target in bytes.
+pub const ADAPTIVE_LOWAT_MIN: u32 = 32 * 1024;
+/// Maximum adaptive `TCP_NOTSENT_LOWAT` target in bytes.
+pub const ADAPTIVE_LOWAT_MAX: u32 = 256 * 1024;
+/// Divisor that turns a rate in bytes per second into a roughly 50 ms queue.
+pub const ADAPTIVE_LOWAT_TARGET_DIVISOR: u64 = 20;
+/// Minimum `tcp_info` bytes needed for adaptive lowat.
+///
+/// Covers `tcpi_total_retrans` (offset 100), `tcpi_pacing_rate` (104),
+/// `tcpi_delivery_rate` (offset 160, ends at 168), and the
+/// delivery-rate-app-limited flag (byte 7). Kernels with 5.10/5.15
+/// `tcp_info` layouts return at least 168 bytes.
+pub const ADAPTIVE_LOWAT_MIN_RETURNED_LEN: usize = 168;
+
+/// Computes the next adaptive `TCP_NOTSENT_LOWAT` value, if it should change.
+///
+/// The target keeps about 50 ms of unsent data queued
+/// (`rate_bytes_per_sec / 20`), clamped to 32-256 KiB. The rate is
+/// `delivery_rate` when it is positive and not application-limited;
+/// otherwise it is `pacing_rate`, falling back to `delivery_rate` when
+/// `pacing_rate` is zero. A retransmission increase halves the raw target
+/// and caps it at half of `current_lowat`, so loss backoff can only lower
+/// the value; it bypasses hysteresis only when the target is below the
+/// current value. Otherwise a change applies only when it moves the
+/// current value by at least 25 percent, which avoids `setsockopt` churn on
+/// small rate wobbles. Snapshots shorter than
+/// [`ADAPTIVE_LOWAT_MIN_RETURNED_LEN`] and zero rates keep the current
+/// value (`None`). This is a pure function: no syscall, no allocation.
+pub fn compute_adaptive_notsent_lowat(
+    info: &TcpInfoSnapshot,
+    prev_retrans: u32,
+    current_lowat: u32,
+) -> Option<u32> {
+    let rate_bytes_per_sec = if info.delivery_rate > 0 && !info.delivery_rate_app_limited {
+        info.delivery_rate
+    } else if info.pacing_rate > 0 {
+        info.pacing_rate
+    } else {
+        info.delivery_rate
+    };
+    if info.returned_len < ADAPTIVE_LOWAT_MIN_RETURNED_LEN || rate_bytes_per_sec == 0 {
+        return None;
+    }
+    let mut raw_target = rate_bytes_per_sec / ADAPTIVE_LOWAT_TARGET_DIVISOR;
+    let retrans_increased = info.total_retrans > prev_retrans;
+    if retrans_increased {
+        raw_target = (raw_target / 2).min(u64::from(current_lowat) / 2);
+    }
+    let target = u32::try_from(
+        raw_target.clamp(u64::from(ADAPTIVE_LOWAT_MIN), u64::from(ADAPTIVE_LOWAT_MAX)),
+    )
+    .unwrap_or(ADAPTIVE_LOWAT_MAX);
+    if target == current_lowat {
+        return None;
+    }
+    if (retrans_increased && target < current_lowat)
+        || u64::from(target.abs_diff(current_lowat)) * 4 >= u64::from(current_lowat)
+    {
+        Some(target)
+    } else {
+        None
+    }
+}
+
+/// Stateful, zero-allocation tracker for adaptive `TCP_NOTSENT_LOWAT`.
+///
+/// Call [`Self::on_bytes_written`] after each upstream write. Every
+/// [`ADAPTIVE_LOWAT_SAMPLE_BYTES`] written, it samples `TCP_INFO` once and
+/// applies [`compute_adaptive_notsent_lowat`] when the target should change.
+/// There are no timers and no syscalls between samples, so an idle flow does
+/// no work. The first usable sample only sets the retransmission baseline,
+/// so a connection that already retransmitted before tracking started does
+/// not falsely trigger backoff.
+#[derive(Clone, Debug)]
+pub struct AdaptiveNotsentLowat {
+    bytes_since_sample: usize,
+    current_lowat: u32,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    prev_retrans: Option<u32>,
+}
+
+impl AdaptiveNotsentLowat {
+    /// Creates a tracker with `initial_lowat` clamped to the adaptive range.
+    pub fn new(initial_lowat: u32) -> Self {
+        Self {
+            bytes_since_sample: 0,
+            current_lowat: initial_lowat.clamp(ADAPTIVE_LOWAT_MIN, ADAPTIVE_LOWAT_MAX),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            prev_retrans: None,
+        }
+    }
+
+    /// Returns the lowat value the tracker currently believes is applied.
+    pub fn current_lowat(&self) -> u32 {
+        self.current_lowat
+    }
+
+    /// Records `written` upstream bytes and samples once per 1 MiB written.
+    ///
+    /// `fd` is the stream socket descriptor (`RawFd` on Unix, which is
+    /// `c_int`); pass `None` when no descriptor is available. Sampling
+    /// failures and `setsockopt` errors are logged at `debug!` and never
+    /// fail the write path.
+    pub fn on_bytes_written(&mut self, written: usize, fd: Option<std::os::raw::c_int>) {
+        self.bytes_since_sample = self.bytes_since_sample.saturating_add(written);
+        if self.bytes_since_sample >= ADAPTIVE_LOWAT_SAMPLE_BYTES {
+            self.bytes_since_sample %= ADAPTIVE_LOWAT_SAMPLE_BYTES;
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            self.sample(fd);
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            let _ = fd;
+        }
+    }
+
+    /// Samples `TCP_INFO` once and applies the computed target, if any.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn sample(&mut self, fd: Option<std::os::raw::c_int>) {
+        let Some(fd) = fd else {
+            return;
+        };
+        let fd: std::os::fd::RawFd = fd;
+        let Ok(info) = beam_sys::get_tcp_info(fd) else {
+            return;
+        };
+        // A snapshot shorter than the delivery-rate field carries no
+        // trustworthy rate or retransmit count, so it must not move the
+        // baseline or the applied value.
+        if info.returned_len < ADAPTIVE_LOWAT_MIN_RETURNED_LEN {
+            return;
+        }
+        let prev_retrans = self.prev_retrans.unwrap_or(info.total_retrans);
+        let new_lowat = compute_adaptive_notsent_lowat(&info, prev_retrans, self.current_lowat);
+        self.prev_retrans = Some(info.total_retrans);
+        let Some(new_lowat) = new_lowat else {
+            return;
+        };
+        match beam_sys::set_tcp_notsent_lowat(fd, new_lowat) {
+            Ok(()) => self.current_lowat = new_lowat,
+            Err(error) => tracing::debug!(
+                error = %error,
+                new_lowat,
+                "failed to set adaptive TCP_NOTSENT_LOWAT; keeping current value"
+            ),
         }
     }
 }
@@ -749,5 +897,236 @@ mod tests {
         }
         assert_eq!(error_samples.load(Ordering::SeqCst), 1);
         assert!(error_slot.load(Ordering::Acquire));
+    }
+
+    fn tcp_info(
+        complete: bool,
+        pacing_rate: u64,
+        delivery_rate: u64,
+        total_retrans: u32,
+    ) -> TcpInfoSnapshot {
+        TcpInfoSnapshot {
+            complete,
+            // Full-length by default; tests override for short snapshots.
+            returned_len: 232,
+            pacing_rate,
+            delivery_rate,
+            total_retrans,
+            ..TcpInfoSnapshot::default()
+        }
+    }
+
+    #[test]
+    fn adaptive_lowat_clamps_to_the_floor_and_cap() {
+        // A tiny rate targets far below the floor.
+        let slow = tcp_info(true, 10_000, 0, 0);
+        assert_eq!(
+            compute_adaptive_notsent_lowat(&slow, 0, ADAPTIVE_LOWAT_MAX),
+            Some(ADAPTIVE_LOWAT_MIN)
+        );
+        assert_eq!(
+            compute_adaptive_notsent_lowat(&slow, 0, ADAPTIVE_LOWAT_MIN),
+            None,
+            "already at the floor keeps the current value"
+        );
+
+        // A huge rate targets far above the cap.
+        let fast = tcp_info(true, 100_000_000, 0, 0);
+        assert_eq!(
+            compute_adaptive_notsent_lowat(&fast, 0, ADAPTIVE_LOWAT_MIN),
+            Some(ADAPTIVE_LOWAT_MAX)
+        );
+    }
+
+    #[test]
+    fn adaptive_lowat_keeps_current_when_short_or_zero_rate() {
+        // A 100-byte snapshot has no delivery_rate field (ends at 168).
+        let mut short = tcp_info(false, 2_000_000, 2_000_000, 0);
+        short.returned_len = 100;
+        assert_eq!(compute_adaptive_notsent_lowat(&short, 0, 100_000), None);
+
+        let zero = tcp_info(true, 0, 0, 0);
+        assert_eq!(compute_adaptive_notsent_lowat(&zero, 0, 100_000), None);
+    }
+
+    #[test]
+    fn adaptive_lowat_uses_168_byte_snapshot_and_rejects_shorter() {
+        // Pre-6.1 kernels: complete is false, but every field the adaptive
+        // calculation needs is present at 168 bytes.
+        let mut old_kernel = tcp_info(false, 0, 2_000_000, 0);
+        old_kernel.returned_len = 168;
+        assert_eq!(
+            compute_adaptive_notsent_lowat(&old_kernel, 0, ADAPTIVE_LOWAT_MAX),
+            Some(100_000)
+        );
+
+        let mut just_short = tcp_info(false, 0, 2_000_000, 0);
+        just_short.returned_len = 167;
+        assert_eq!(
+            compute_adaptive_notsent_lowat(&just_short, 0, ADAPTIVE_LOWAT_MAX),
+            None
+        );
+    }
+
+    #[test]
+    fn adaptive_lowat_prefers_delivery_rate_unless_app_limited() {
+        // 2_000_000 B/s / 20 = 100_000 in every case below.
+        // Not app-limited: delivery_rate wins over a large pacing_rate.
+        let delivery = tcp_info(true, 999_999_999, 2_000_000, 0);
+        assert_eq!(
+            compute_adaptive_notsent_lowat(&delivery, 0, ADAPTIVE_LOWAT_MAX),
+            Some(100_000)
+        );
+        // App-limited: delivery_rate is not a bottleneck estimate, so the
+        // pacing_rate is used instead.
+        let mut app_limited = tcp_info(true, 2_000_000, 999_999_999, 0);
+        app_limited.delivery_rate_app_limited = true;
+        assert_eq!(
+            compute_adaptive_notsent_lowat(&app_limited, 0, ADAPTIVE_LOWAT_MAX),
+            Some(100_000)
+        );
+        // App-limited with no pacing_rate: fall back to delivery_rate.
+        let mut app_limited_no_pacing = tcp_info(true, 0, 2_000_000, 0);
+        app_limited_no_pacing.delivery_rate_app_limited = true;
+        assert_eq!(
+            compute_adaptive_notsent_lowat(&app_limited_no_pacing, 0, ADAPTIVE_LOWAT_MAX,),
+            Some(100_000)
+        );
+        // No delivery_rate: pacing_rate is used.
+        let pacing_only = tcp_info(true, 2_000_000, 0, 0);
+        assert_eq!(
+            compute_adaptive_notsent_lowat(&pacing_only, 0, ADAPTIVE_LOWAT_MAX),
+            Some(100_000)
+        );
+    }
+
+    #[test]
+    fn adaptive_lowat_hysteresis_skips_small_moves_and_applies_large_ones() {
+        // Target is 100_000 (2_000_000 / 20).
+        let info = tcp_info(true, 2_000_000, 0, 0);
+        // 31_072 away from 131_072 is under 25 percent: keep current.
+        assert_eq!(compute_adaptive_notsent_lowat(&info, 0, 131_072), None);
+        // Exactly 25 percent away (100_000 -> 75_000) applies.
+        let info75 = tcp_info(true, 1_500_000, 0, 0);
+        assert_eq!(
+            compute_adaptive_notsent_lowat(&info75, 0, 100_000),
+            Some(75_000)
+        );
+        // Far away applies.
+        assert_eq!(
+            compute_adaptive_notsent_lowat(&info, 0, 200_000),
+            Some(100_000)
+        );
+        assert_eq!(compute_adaptive_notsent_lowat(&info, 0, 100_000), None);
+    }
+
+    #[test]
+    fn adaptive_lowat_retransmit_increase_halves_and_bypasses_hysteresis() {
+        let info = tcp_info(true, 2_000_000, 0, 6);
+        // No increase (prev == current): full 100_000 target.
+        assert_eq!(
+            compute_adaptive_notsent_lowat(&info, 6, 200_000),
+            Some(100_000)
+        );
+        // Increase (5 -> 6): raw target halved to 50_000 and capped at half
+        // of current (30_000), so the floor 32 KiB applies.
+        assert_eq!(
+            compute_adaptive_notsent_lowat(&info, 5, 60_000),
+            Some(ADAPTIVE_LOWAT_MIN)
+        );
+        // Hysteresis bypass: 32 KiB is under 25 percent below 40_000, so
+        // only the retransmit bypass (target is lower) can apply it.
+        assert_eq!(
+            compute_adaptive_notsent_lowat(&info, 5, 40_000),
+            Some(ADAPTIVE_LOWAT_MIN)
+        );
+        // First-sample baseline (prev is set to the snapshot value itself)
+        // must not halve: historical retransmissions are not a new increase.
+        assert_eq!(
+            compute_adaptive_notsent_lowat(&info, info.total_retrans, 200_000),
+            Some(100_000)
+        );
+    }
+
+    #[test]
+    fn adaptive_lowat_retransmit_backoff_never_raises_lowat() {
+        // Regression: at a high rate, raw/2 alone would clamp to the cap and
+        // the old bypass would raise 100 KiB to 256 KiB during loss.
+        let current = 100 * 1024;
+        let info = tcp_info(true, 100_000_000, 0, 1);
+        assert_eq!(
+            compute_adaptive_notsent_lowat(&info, 0, current),
+            Some(50 * 1024)
+        );
+        // Already at the floor: backoff keeps the current value.
+        assert_eq!(
+            compute_adaptive_notsent_lowat(&info, 0, ADAPTIVE_LOWAT_MIN),
+            None
+        );
+    }
+
+    #[test]
+    fn adaptive_tracker_clamps_its_initial_value() {
+        assert_eq!(
+            AdaptiveNotsentLowat::new(0).current_lowat(),
+            ADAPTIVE_LOWAT_MIN
+        );
+        assert_eq!(
+            AdaptiveNotsentLowat::new(u32::MAX).current_lowat(),
+            ADAPTIVE_LOWAT_MAX
+        );
+        assert_eq!(AdaptiveNotsentLowat::new(100_000).current_lowat(), 100_000);
+        assert_eq!(ADAPTIVE_LOWAT_SAMPLE_BYTES, 1024 * 1024);
+        assert_eq!(ADAPTIVE_LOWAT_TARGET_DIVISOR, 20);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn adaptive_tracker_samples_a_loopback_socket_once_per_mib() {
+        use std::net::{Ipv4Addr, TcpListener, TcpStream};
+        use std::os::fd::AsRawFd;
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind listener");
+        let client = TcpStream::connect(listener.local_addr().expect("listener addr"))
+            .expect("connect loopback");
+        let _server = listener.accept().expect("accept loopback");
+        let fd = client.as_raw_fd();
+
+        // Start at the floor so loopback's high rate must move the kernel
+        // value; a tracker that never calls setsockopt fails below.
+        let mut tracker = AdaptiveNotsentLowat::new(ADAPTIVE_LOWAT_MIN);
+        tracker.on_bytes_written(ADAPTIVE_LOWAT_SAMPLE_BYTES - 1, Some(fd));
+        assert_eq!(tracker.prev_retrans, None, "no sample before 1 MiB");
+
+        tracker.on_bytes_written(1, Some(fd));
+        assert_eq!(tracker.bytes_since_sample, 0);
+        let info = beam_sys::get_tcp_info(fd).expect("loopback TCP_INFO");
+        assert_eq!(
+            tracker.prev_retrans,
+            Some(info.total_retrans),
+            "first usable sample sets the retransmit baseline"
+        );
+        assert!(
+            (ADAPTIVE_LOWAT_MIN..=ADAPTIVE_LOWAT_MAX).contains(&tracker.current_lowat()),
+            "tracked lowat stays in the adaptive range"
+        );
+        let kernel_lowat = beam_sys::get_tcp_notsent_lowat(fd).expect("read kernel lowat");
+        assert_eq!(
+            kernel_lowat, ADAPTIVE_LOWAT_MAX,
+            "loopback high rate must drive the kernel TCP_NOTSENT_LOWAT to the cap"
+        );
+        assert_eq!(kernel_lowat, tracker.current_lowat());
+
+        // A second MiB re-samples without panic and keeps the baseline sane.
+        tracker.on_bytes_written(ADAPTIVE_LOWAT_SAMPLE_BYTES, Some(fd));
+        assert_eq!(tracker.bytes_since_sample, 0);
+        assert!(tracker.prev_retrans.is_some());
+
+        // No descriptor: accounting still resets and nothing is sampled.
+        let mut no_fd = AdaptiveNotsentLowat::new(100_000);
+        no_fd.on_bytes_written(ADAPTIVE_LOWAT_SAMPLE_BYTES, None);
+        assert_eq!(no_fd.prev_retrans, None);
+        assert_eq!(no_fd.bytes_since_sample, 0);
+        assert_eq!(no_fd.current_lowat(), 100_000);
     }
 }

@@ -45,6 +45,10 @@ pub use pool::{
     RealityPool, WarmGuard, connect_tcp_vision_pooled, connect_tcp_vision_pooled_with_initial,
     connect_vless_pooled,
 };
+pub use upstream_tcp::{
+    ADAPTIVE_LOWAT_MAX, ADAPTIVE_LOWAT_MIN, ADAPTIVE_LOWAT_SAMPLE_BYTES,
+    ADAPTIVE_LOWAT_TARGET_DIVISOR, AdaptiveNotsentLowat, compute_adaptive_notsent_lowat,
+};
 pub use xudp::{XudpClient, XudpClientConfig, XudpClientError, XudpReply, XudpSession};
 
 /// Binds a socket descriptor to the VPN transport before it connects.
@@ -307,6 +311,26 @@ pub enum ClientError {
 
 /// A Vision-framed VLESS TCP stream over a REALITY TLS connection.
 pub type BeamTcpStream = VisionStream<VlessClientStream<TlsStream>>;
+
+impl BeamTcpStream {
+    /// Returns the underlying TCP socket descriptor on Unix.
+    ///
+    /// Valid only while this stream is alive; the relay tasks that use it
+    /// join before the stream drops in the same scope. Returns `None` on
+    /// non-Unix targets, which have no `RawFd` socket layer here.
+    #[cfg(unix)]
+    pub fn raw_fd(&self) -> Option<RawFd> {
+        Some(<Self as AsRawFd>::as_raw_fd(self))
+    }
+
+    /// Returns the underlying TCP socket descriptor on Unix.
+    ///
+    /// Non-Unix targets have no `RawFd` socket layer here, so this is `None`.
+    #[cfg(not(unix))]
+    pub fn raw_fd(&self) -> Option<std::os::raw::c_int> {
+        None
+    }
+}
 
 /// Connects to the `beam` server, performs the REALITY TLS 1.3 handshake, sends
 /// a VLESS TCP + Vision request for `destination`, and returns a [`BeamTcpStream`].

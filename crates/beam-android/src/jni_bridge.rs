@@ -1,4 +1,5 @@
-//! The nine JNI entrypoints of `com.beam.android.vpn.BeamNativeBridge`.
+//! The JNI entrypoints of `com.beam.android.vpn.BeamNativeBridge`,
+//! including `nativeUpdateServerIps` (candidate-only update).
 //!
 //! Every exported function is a thin, panic-guarded wrapper: it converts JNI
 //! arguments, calls safe crate code, and maps failures to a Java
@@ -439,6 +440,55 @@ pub extern "system" fn Java_com_beam_android_vpn_BeamNativeBridge_nativeNotifyNe
     }));
     if outcome.is_err() {
         throw_illegal_state(&mut env, "beam engine panicked on network change");
+    }
+}
+
+/// Updates the server dial candidates from a comma-separated IP list
+/// (`2001:db8::1,203.0.113.7`) WITHOUT resetting flows: bumps only the
+/// candidate epoch. Used for post-handover re-resolution so it cannot
+/// fire a second RST wave after the path-change reset. Returns `JNI_TRUE`
+/// when `handle` named a live engine, `JNI_FALSE` for an unknown handle
+/// or a panicked update.
+///
+/// # Safety
+///
+/// The JVM passes a valid `JNIEnv` and valid refs; `handle` may be unknown or
+/// stale (registry lookup only), and `server_ips` may be null.
+// SAFETY: The JVM passes a valid `JNIEnv` and valid refs; `handle` may be
+// unknown or stale (registry lookup only), and `server_ips` may be null.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_beam_android_vpn_BeamNativeBridge_nativeUpdateServerIps<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JObject<'local>,
+    handle: jlong,
+    server_ips: JString<'local>,
+) -> jboolean {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let updated_ips: Option<String> = if server_ips.as_raw().is_null() {
+            None
+        } else {
+            match env.get_string(&server_ips) {
+                Ok(text) => Some(text.into()),
+                Err(_) => {
+                    let _ = env.exception_clear();
+                    None
+                }
+            }
+        };
+        match find(handle) {
+            Some(engine) => {
+                engine.update_server_ips(updated_ips.as_deref());
+                jni::sys::JNI_TRUE
+            }
+            None => jni::sys::JNI_FALSE,
+        }
+    }));
+    match outcome {
+        Ok(updated) => updated,
+        Err(_) => {
+            throw_illegal_state(&mut env, "beam engine panicked on server IP update");
+            jni::sys::JNI_FALSE
+        }
     }
 }
 

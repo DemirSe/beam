@@ -14,7 +14,8 @@ use std::time::Duration;
 
 use beam_core::client::SocketProtector;
 use beam_sys::LinuxTun;
-use beam_tun::{EngineTelemetry, ProxyTcpStack, run_tun_engine_with_telemetry};
+use beam_tun::engine::run_tun_engine_with_telemetry_and_candidate_epoch;
+use beam_tun::{EngineTelemetry, ProxyTcpStack};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::watch;
 
@@ -150,7 +151,14 @@ struct LifecycleState {
 pub struct AndroidEngine {
     runtime: Mutex<Option<Runtime>>,
     shutdown_tx: watch::Sender<bool>,
-    network_reset_tx: watch::Sender<u64>,
+    /// Path epoch: bumped only on a real physical network change. The
+    /// engine resets TCP flows, XUDP sessions, the DNS cache, and the
+    /// REALITY pool, then allows one gated warm refill.
+    path_epoch_tx: watch::Sender<u64>,
+    /// Candidate epoch: bumped only when the server dial candidates were
+    /// re-resolved (e.g. after a handover). The engine swaps
+    /// `exclude_ips` and future dial candidates and resets nothing.
+    candidate_epoch_tx: watch::Sender<u64>,
     /// Whole Happy Eyeballs candidate snapshot (primary first), replaced
     /// wholesale under one lock on every network-change re-resolution, so
     /// readers never see a torn primary/extras pair.
@@ -269,9 +277,10 @@ impl AndroidEngine {
         // Validate and build engine configuration before spawning the Tokio
         // runtime so invalid configs close `tun` without creating worker threads.
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let (network_reset_tx, network_reset_rx) = watch::channel(0_u64);
+        let (path_epoch_tx, path_epoch_rx) = watch::channel(0_u64);
+        let (candidate_epoch_tx, candidate_epoch_rx) = watch::channel(0_u64);
         let mut engine_config =
-            config.build_engine_config(socket_protector, Some(network_reset_rx))?;
+            config.build_engine_config(socket_protector, Some(path_epoch_rx))?;
         let server_candidates_override =
             Arc::new(RwLock::new(engine_config.client.resolved_server_addrs()));
         engine_config.client.server_candidates_override =
@@ -319,12 +328,13 @@ impl AndroidEngine {
             Arc::clone(&callback_dispatch),
             on_state.clone(),
             async move {
-                match run_tun_engine_with_telemetry(
+                match run_tun_engine_with_telemetry_and_candidate_epoch(
                     tun,
                     stack,
                     engine_config,
                     shutdown_rx,
                     task_telemetry,
+                    Some(candidate_epoch_rx),
                 )
                 .await
                 {
@@ -343,7 +353,8 @@ impl AndroidEngine {
         Ok(Self {
             runtime: Mutex::new(Some(runtime)),
             shutdown_tx,
-            network_reset_tx,
+            path_epoch_tx,
+            candidate_epoch_tx,
             server_candidates_override,
             telemetry,
             telemetry_cache: Mutex::new((None, String::new())),
@@ -397,35 +408,55 @@ impl AndroidEngine {
         self.notify_network_change_with_server_addrs(candidates);
     }
 
-    /// Updates the server candidates when a freshly resolved list is
-    /// provided, then bumps the network-reset generation. An empty list
-    /// only bumps the generation.
-    /// The engine swaps the whole candidate set into `exclude_ips` and
-    /// races every candidate with Happy Eyeballs.
-    pub fn notify_network_change_with_server_addrs(&self, candidates: Vec<SocketAddr>) {
-        if !candidates.is_empty() {
-            // Deduplicate by `SocketAddr` preserving order *before* the
-            // cap, so duplicates cannot consume cap slots and starve a
-            // later distinct candidate (and the stored list stays bounded
-            // at the cap regardless of the caller's input size).
-            let mut deduped: Vec<SocketAddr> = Vec::with_capacity(
-                candidates
-                    .len()
-                    .min(beam_core::happy_eyeballs::MAX_DIAL_CANDIDATES),
-            );
-            for addr in candidates {
-                if deduped.len() >= beam_core::happy_eyeballs::MAX_DIAL_CANDIDATES {
-                    break;
-                }
-                if !deduped.contains(&addr) {
-                    deduped.push(addr);
-                }
-            }
-            *self
-                .server_candidates_override
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = deduped;
+    /// Stores a deduped, capped candidate set as the override future
+    /// dials race. Returns false (storing nothing) for an empty list.
+    fn store_server_candidates(&self, candidates: Vec<SocketAddr>) -> bool {
+        if candidates.is_empty() {
+            return false;
         }
+        // Deduplicate by `SocketAddr` preserving order *before* the
+        // cap, so duplicates cannot consume cap slots and starve a
+        // later distinct candidate (and the stored list stays bounded
+        // at the cap regardless of the caller's input size).
+        let mut deduped: Vec<SocketAddr> = Vec::with_capacity(
+            candidates
+                .len()
+                .min(beam_core::happy_eyeballs::MAX_DIAL_CANDIDATES),
+        );
+        for addr in candidates {
+            if deduped.len() >= beam_core::happy_eyeballs::MAX_DIAL_CANDIDATES {
+                break;
+            }
+            if !deduped.contains(&addr) {
+                deduped.push(addr);
+            }
+        }
+        *self
+            .server_candidates_override
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = deduped;
+        true
+    }
+
+    fn bump_path_epoch(&self) {
+        self.path_epoch_tx.send_modify(|generation| {
+            *generation = generation.wrapping_add(1);
+        });
+    }
+
+    fn bump_candidate_epoch(&self) {
+        self.candidate_epoch_tx.send_modify(|generation| {
+            *generation = generation.wrapping_add(1);
+        });
+    }
+
+    /// Updates the server candidates when a freshly resolved list is
+    /// provided, then bumps the path epoch. An empty list only bumps the
+    /// path epoch. The engine swaps the whole candidate set into
+    /// `exclude_ips`, resets flows/pool/DNS, and races every candidate
+    /// with Happy Eyeballs.
+    pub fn notify_network_change_with_server_addrs(&self, candidates: Vec<SocketAddr>) {
+        self.store_server_candidates(candidates);
         // Deliberately do NOT clear the consecutive dial-failure streak here
         // (or in the engine's network-reset handler): that handler clears
         // only the DialGate outage backoff and invalidates the REALITY pool,
@@ -433,19 +464,28 @@ impl AndroidEngine {
         // that was `STATE_DEGRADED` before the handover stays degraded until
         // that first fresh dial succeeds. Pooled successes do not clear the
         // streak, and the reset invalidates the pool first anyway.
-        self.network_reset_tx.send_modify(|generation| {
-            *generation = generation.wrapping_add(1);
-        });
+        self.bump_path_epoch();
         self.refresh_state();
     }
 
-    /// Comma-separated-IP form of
-    /// [`Self::notify_network_change_with_server_addrs`] for the JNI bridge:
-    /// `2001:db8::1,203.0.113.7`. Every address keeps the configured port;
-    /// unparseable entries are skipped, and a list with no usable entry
-    /// only bumps the network-reset generation.
-    pub fn notify_network_change_with_server_ips(&self, server_ips: Option<&str>) {
-        let candidates = match server_ips.map(str::trim).filter(|s| !s.is_empty()) {
+    /// Candidate-only update: stores a freshly resolved candidate set and
+    /// bumps only the candidate epoch. The engine swaps `exclude_ips` and
+    /// future dial candidates; active TCP/UDP flows, the DNS cache, and
+    /// the REALITY pool stay untouched (no second RST wave after a
+    /// handover whose path reset already fired). An empty list stores
+    /// and bumps nothing.
+    pub fn update_server_candidates(&self, candidates: Vec<SocketAddr>) {
+        if self.store_server_candidates(candidates) {
+            self.bump_candidate_epoch();
+        }
+        self.refresh_state();
+    }
+
+    /// Parses a comma-separated candidate list (`2001:db8::1,203.0.113.7`):
+    /// every address keeps the configured port, unparseable entries are
+    /// skipped, and scanning stops at the candidate cap.
+    fn parse_server_ip_list(&self, server_ips: Option<&str>) -> Vec<SocketAddr> {
+        match server_ips.map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => {
                 let port = self.current_server_port();
                 // Stop after the cap of *unique* candidates: scanning a
@@ -470,8 +510,24 @@ impl AndroidEngine {
                 parsed
             }
             None => Vec::new(),
-        };
+        }
+    }
+
+    /// Comma-separated-IP form of
+    /// [`Self::notify_network_change_with_server_addrs`] for the JNI bridge.
+    /// A list with no usable entry only bumps the path epoch.
+    pub fn notify_network_change_with_server_ips(&self, server_ips: Option<&str>) {
+        let candidates = self.parse_server_ip_list(server_ips);
         self.notify_network_change_with_server_addrs(candidates);
+    }
+
+    /// Candidate-only, comma-separated-IP form of
+    /// [`Self::update_server_candidates`] for the JNI bridge
+    /// (`nativeUpdateServerIps`): post-handover re-resolution updates dial
+    /// candidates without a flow reset.
+    pub fn update_server_ips(&self, server_ips: Option<&str>) {
+        let candidates = self.parse_server_ip_list(server_ips);
+        self.update_server_candidates(candidates);
     }
 
     /// Derives CONNECTED/DEGRADED from the consecutive dial-failure streak.
@@ -981,6 +1037,60 @@ mod tests {
         // The engine owns the receiver; sending must never fail or panic.
         engine.notify_network_change();
         engine.notify_network_change();
+        assert_eq!(*engine.path_epoch_tx.borrow(), 2);
+        engine.stop();
+    }
+
+    #[test]
+    fn candidate_update_bumps_only_candidate_epoch_path_bumps_only_path() {
+        let (engine, _peer) = test_engine(None);
+        let snapshot = || {
+            engine
+                .server_candidates_override
+                .read()
+                .expect("candidates override read")
+                .clone()
+        };
+        let port = snapshot()[0].port();
+        assert_eq!(*engine.path_epoch_tx.borrow(), 0);
+        assert_eq!(*engine.candidate_epoch_tx.borrow(), 0);
+
+        // Candidate-only update (post-handover re-resolution): candidates
+        // change, but the path epoch that drives flow/pool/DNS resets in
+        // beam-tun must not move, so no second RST wave can fire.
+        engine.update_server_ips(Some("203.0.113.99,2001:db8::9"));
+        assert_eq!(*engine.candidate_epoch_tx.borrow(), 1);
+        assert_eq!(
+            *engine.path_epoch_tx.borrow(),
+            0,
+            "candidate update must not bump the path epoch"
+        );
+        let updated = snapshot();
+        assert_eq!(updated.len(), 2);
+        assert_eq!(
+            updated[0],
+            SocketAddr::new("203.0.113.99".parse().expect("v4"), port)
+        );
+        assert!(updated[1].is_ipv6());
+
+        // An unusable candidate list bumps neither epoch.
+        engine.update_server_ips(Some("bogus"));
+        assert_eq!(*engine.candidate_epoch_tx.borrow(), 1);
+        assert_eq!(snapshot(), updated);
+
+        // A real path change bumps only the path epoch (the candidate
+        // store still updates, without a candidate-epoch bump).
+        engine.notify_network_change_with_server_ips(Some("198.51.100.9"));
+        assert_eq!(*engine.path_epoch_tx.borrow(), 1);
+        assert_eq!(
+            *engine.candidate_epoch_tx.borrow(),
+            1,
+            "path change must not bump the candidate epoch"
+        );
+        assert_eq!(
+            snapshot(),
+            vec![SocketAddr::new("198.51.100.9".parse().expect("v4"), port)]
+        );
         engine.stop();
     }
 
