@@ -1948,6 +1948,23 @@ impl ProxyTcpStack {
         }
     }
 
+    /// Reclaims peak-grown spare capacity no live flow needs: the drained
+    /// poll scratch tiers and both spare buffer pools. Safe with live flows
+    /// (scratch refills on the next poll; pooled buffers reallocate on
+    /// demand), so selective reset can call it too.
+    fn reclaim_spare_capacity(&mut self) {
+        for scratch in [
+            &mut self.poll_scratch_tier0,
+            &mut self.poll_scratch_tier1,
+            &mut self.poll_scratch_tier2,
+        ] {
+            scratch.clear();
+            scratch.shrink_to_fit();
+        }
+        self.clear_spare_pools();
+        self.tx_buf_pool.shrink_to_fit();
+    }
+
     fn idle_timeout_ms(&self) -> i64 {
         i64::try_from(self.config.idle_timeout_ms)
             .unwrap_or(i64::MAX)
@@ -2825,6 +2842,7 @@ impl NetStack for ProxyTcpStack {
                 drop(conn);
             }
         }
+        self.reclaim_spare_capacity();
     }
 
     fn reset_all(&mut self, tx_out: &mut Vec<Vec<u8>>) {
@@ -2840,11 +2858,21 @@ impl NetStack for ProxyTcpStack {
         self.pending_tx.clear();
         self.timers.clear();
         self.poll_batch.clear();
-        self.dirty
-            .queue
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        {
+            let mut queue = self.dirty.queue.lock().unwrap_or_else(|e| e.into_inner());
+            queue.clear();
+            queue.shrink_to_fit();
+        }
+        // Reclaim burst high-water capacity so a handover/VPN reset returns
+        // the native heap to baseline instead of retaining peak containers
+        // (and pooled packet buffers) for the process lifetime. Every shrink
+        // runs on an empty container, so each is a single free; later polls
+        // and connections regrow on demand.
+        self.conns.shrink_to_fit();
+        self.pending_tx.shrink_to_fit();
+        self.timers.shrink_to_fit();
+        self.poll_batch.shrink_to_fit();
+        self.reclaim_spare_capacity();
     }
 }
 
@@ -3837,5 +3865,99 @@ mod resumable_tests {
         );
         assert!(!stack.conns.contains_key(&flow_key(43_003, 22)));
         drop(bulk);
+    }
+
+    #[test]
+    fn reset_all_reclaims_peak_capacity_and_stack_stays_usable() {
+        let mut stack = ProxyTcpStack::new(TcpStackConfig::mobile());
+        let _keep = [
+            establish(&mut stack, 44_001, 443, 1000, 10).0,
+            establish(&mut stack, 44_002, 443, 5000, 30).0,
+        ];
+        // Grow every peak-retained container past its baseline capacity.
+        stack.conns.reserve(512);
+        for i in 0..256 {
+            stack.timers.push(Reverse((i, flow_key(44_001, 443))));
+        }
+        stack.pending_tx.push(vec![0u8; 4096]);
+        stack.poll_batch.reserve(512);
+        stack.poll_batch.push(flow_key(44_001, 443));
+        stack.poll_scratch_tier0.reserve(512);
+        stack.poll_scratch_tier1.reserve(512);
+        stack.poll_scratch_tier2.reserve(512);
+        stack
+            .dirty
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reserve(128);
+        for _ in 0..4 {
+            stack.recycle_tx_buf(vec![0u8; 8192]);
+        }
+        stack.relay_pool.put(vec![0u8; 8192]);
+        assert!(stack.conns.capacity() >= 512, "conns grew to peak");
+        assert!(stack.timers.capacity() >= 256, "timers grew to peak");
+        assert!(stack.poll_batch.capacity() >= 512, "poll batch grew");
+        assert!(stack.poll_scratch_tier0.capacity() >= 512);
+        assert!(stack.poll_scratch_tier1.capacity() >= 512);
+        assert!(stack.poll_scratch_tier2.capacity() >= 512);
+        assert!(
+            stack
+                .dirty
+                .queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .capacity()
+                >= 128,
+            "dirty queue grew to peak"
+        );
+        assert_eq!(stack.tx_buf_pool.len(), 4);
+
+        let mut tx = Vec::new();
+        stack.reset_all(&mut tx);
+        assert_eq!(rst_count(&tx, 44_001), 1, "reset RSTs the first flow");
+        assert_eq!(rst_count(&tx, 44_002), 1, "reset RSTs the second flow");
+        assert!(
+            stack.conns.is_empty() && stack.conns.capacity() == 0,
+            "conns capacity reclaimed"
+        );
+        assert!(
+            stack.timers.is_empty() && stack.timers.capacity() == 0,
+            "timer heap capacity reclaimed"
+        );
+        assert!(
+            stack.pending_tx.is_empty() && stack.pending_tx.capacity() == 0,
+            "pending TX capacity reclaimed"
+        );
+        assert_eq!(stack.poll_batch.capacity(), 0, "poll batch reclaimed");
+        assert_eq!(stack.poll_scratch_tier0.capacity(), 0);
+        assert_eq!(stack.poll_scratch_tier1.capacity(), 0);
+        assert_eq!(stack.poll_scratch_tier2.capacity(), 0);
+        assert_eq!(
+            stack
+                .dirty
+                .queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .capacity(),
+            0,
+            "dirty queue capacity reclaimed"
+        );
+        assert!(
+            stack.tx_buf_pool.is_empty() && stack.tx_buf_pool.capacity() == 0,
+            "spare TX packet buffers reclaimed"
+        );
+        assert!(
+            stack.relay_pool.take_at_least(1).is_none(),
+            "spare relay buffers reclaimed"
+        );
+        assert_eq!(stack.reserved_budget_bytes, 0);
+
+        // The stack stays reusable: a fresh handshake completes afterward
+        // and the pools refill on demand.
+        let (_reused, _isn) = establish(&mut stack, 44_003, 443, 9000, 500);
+        stack.recycle_tx_buf(vec![0u8; 8192]);
+        assert_eq!(stack.tx_buf_pool.len(), 1);
+        drop(_keep);
     }
 }

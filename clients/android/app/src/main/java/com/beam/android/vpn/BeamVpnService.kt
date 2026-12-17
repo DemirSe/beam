@@ -25,7 +25,6 @@ import com.beam.android.storage.EncryptedProfileStore
 import com.beam.android.storage.SettingsStore
 import com.beam.android.storage.SettingsValidator
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.ThreadPoolExecutor
@@ -172,9 +171,15 @@ class BeamVpnService : VpnService() {
         LinkedBlockingQueue<Runnable>(MAX_PENDING_RELEASES),
         cleanupThreadFactory,
     )
-    /** One reused daemon thread for a release the bounded queue rejected. */
-    private val cleanupSpillExecutor: ExecutorService =
-        Executors.newSingleThreadExecutor(cleanupThreadFactory)
+    /** One reused daemon thread with a bounded queue for releases rejected by [cleanupExecutor]. */
+    private val cleanupSpillExecutor: ExecutorService = ThreadPoolExecutor(
+        1,
+        1,
+        60L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue<Runnable>(MAX_PENDING_RELEASES),
+        cleanupThreadFactory,
+    )
     /** Queued releases that have not finished [releaseResources]; gates new detaches. */
     private val pendingReleases = AtomicInteger(0)
 

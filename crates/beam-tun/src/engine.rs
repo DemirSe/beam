@@ -73,7 +73,7 @@ const MAX_CONCURRENT_DIALS: usize = 32;
 const DIAL_QUEUE_WAIT: Duration = Duration::from_secs(2);
 /// Consecutive dial failures within [`FAILURE_STREAK_WINDOW`] that engage
 /// outage fast-fail backoff (probing with exponential delay 1 s -> 5 s).
-const OUTAGE_BACKOFF_STREAK: u64 = 5;
+pub(crate) const OUTAGE_BACKOFF_STREAK: u64 = 5;
 const OUTAGE_PROBE_INITIAL_MS: u64 = 1_000;
 const OUTAGE_PROBE_MAX_MS: u64 = 5_000;
 /// Gap after which a new dial failure starts a fresh streak instead of reviving
@@ -318,7 +318,7 @@ pub struct DialFailure {
 }
 
 impl DialFailure {
-    fn from_client_error(err: &ClientError) -> Self {
+    pub(crate) fn from_client_error(err: &ClientError) -> Self {
         match err {
             ClientError::Timeout { stage } => Self {
                 stage: DialFailureStage::from_client_stage(stage),
@@ -355,6 +355,16 @@ impl DialFailure {
                 stage: DialFailureStage::Upstream,
                 kind: DialFailureKind::Other,
             },
+        }
+    }
+
+    /// Classifies a plain I/O failure at a known stage (e.g. the DoH TLS
+    /// handshake over an already-opened `beam` stream, which has no
+    /// [`ClientError`] stage of its own).
+    pub(crate) fn from_io_error(err: &io::Error, stage: DialFailureStage) -> Self {
+        Self {
+            stage,
+            kind: DialFailureKind::from_io_error(err),
         }
     }
 }
@@ -1204,7 +1214,9 @@ where
                 ),
                 None => DnsInterceptor::new(config.client.clone(), dns_cfg.clone(), tun_tx.clone()),
             };
-            interceptor.with_reality_pool(Arc::clone(&reality_pool))
+            interceptor
+                .with_reality_pool(Arc::clone(&reality_pool))
+                .with_dial_gate(Arc::clone(&dial_gate), activity.clone())
         })
         .map(Arc::new);
     if let (Some(tracker), Some(dns)) = (activity.as_ref(), dns_interceptor.as_ref()) {
@@ -1235,12 +1247,17 @@ where
     // engine loop (its only `&mut` owner) when the screen-off generation
     // advances. The watch receiver wakes this loop promptly on screen-off;
     // no timer is armed for it.
-    let mut interactive_rx = activity
-        .as_ref()
-        .map(|tracker| tracker.subscribe_interactive());
+    // Snapshot the generation BEFORE subscribing: a screen-off landing
+    // between subscribe and snapshot would otherwise be captured as the
+    // baseline and its TX-pool trim missed. Snapshot first means any
+    // screen-off after this point advances the generation past the
+    // baseline and the loop trims on its next pass.
     let mut last_screen_off_gen = activity
         .as_ref()
         .map_or(0, |tracker| tracker.screen_off_generation());
+    let mut interactive_rx = activity
+        .as_ref()
+        .map(|tracker| tracker.subscribe_interactive());
 
     info!(
         mtu = device.mtu(),
@@ -2655,14 +2672,26 @@ fn dial_concurrency(max_tcp_connections: usize) -> usize {
 
 /// Bounds concurrent upstream handshakes (queuing normal bursts rather than
 /// RSTing them) and fast-fails excess dials during sustained server outages.
-struct DialGate {
+///
+/// The failure streak itself lives in [`TunnelActivity`]; this gate only
+/// owns the probe clock (`next_probe_ms`) and the handshake permits.
+pub(crate) struct DialGate {
     permits: Arc<Semaphore>,
     next_probe_ms: AtomicU64,
     engine_start: Instant,
 }
 
+/// Admission decision for a fresh dial that must not queue behind healthy
+/// bursts (tunneled DNS): `Allowed(None)` in the healthy state costs no
+/// permit and no wait, `Allowed(Some(permit))` is the single outage probe
+/// (permit held for the dial's duration), and `Rejected` fast-fails.
+pub(crate) enum DialAdmission {
+    Allowed(Option<tokio::sync::OwnedSemaphorePermit>),
+    Rejected,
+}
+
 impl DialGate {
-    fn new(max_concurrent: usize, engine_start: Instant) -> Self {
+    pub(crate) fn new(max_concurrent: usize, engine_start: Instant) -> Self {
         Self {
             permits: Arc::new(Semaphore::new(max_concurrent.max(1))),
             next_probe_ms: AtomicU64::new(0),
@@ -2677,6 +2706,36 @@ impl DialGate {
             .min(OUTAGE_PROBE_MAX_MS)
     }
 
+    /// Takes the single outage-probe permit when the backoff window has
+    /// elapsed, advancing `next_probe_ms` so concurrent dials fast-fail
+    /// until the window passes or a fresh handshake succeeds.
+    fn try_outage_probe(&self, streak: u64) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let now_ms = u64::try_from(self.engine_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let next = self.next_probe_ms.load(Ordering::Relaxed);
+        if now_ms < next {
+            return None;
+        }
+        // Acquire the semaphore permit before advancing `next_probe_ms` so
+        // an exhausted pool cannot burn the outage-probe slot.
+        let permit = Arc::clone(&self.permits).try_acquire_owned().ok()?;
+        let next_deadline = now_ms.saturating_add(Self::outage_backoff_ms(streak));
+        if self
+            .next_probe_ms
+            .compare_exchange(next, next_deadline, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            drop(permit);
+            return None;
+        }
+        Some(permit)
+    }
+
+    fn recent_streak(activity: Option<&TunnelActivity>) -> u64 {
+        activity
+            .map(|tracker| tracker.recent_failure_streak(FAILURE_STREAK_WINDOW))
+            .unwrap_or(0)
+    }
+
     /// Acquires a dial concurrency permit. Normal bursts above
     /// `MAX_CONCURRENT_DIALS` queue cleanly (bounded by `wait_budget`). During
     /// a sustained outage, only one probe per backoff interval is permitted and
@@ -2686,28 +2745,9 @@ impl DialGate {
         activity: Option<&TunnelActivity>,
         wait_budget: Duration,
     ) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        let streak = activity
-            .map(|tracker| tracker.recent_failure_streak(FAILURE_STREAK_WINDOW))
-            .unwrap_or(0);
+        let streak = Self::recent_streak(activity);
         if streak >= OUTAGE_BACKOFF_STREAK {
-            let now_ms = self.engine_start.elapsed().as_millis() as u64;
-            let next = self.next_probe_ms.load(Ordering::Relaxed);
-            if now_ms < next {
-                return None;
-            }
-            // Acquire the semaphore permit before advancing `next_probe_ms` so
-            // an exhausted pool cannot burn the outage-probe slot.
-            let permit = Arc::clone(&self.permits).try_acquire_owned().ok()?;
-            let next_deadline = now_ms.saturating_add(Self::outage_backoff_ms(streak));
-            if self
-                .next_probe_ms
-                .compare_exchange(next, next_deadline, Ordering::Relaxed, Ordering::Relaxed)
-                .is_err()
-            {
-                drop(permit);
-                return None;
-            }
-            return Some(permit);
+            return self.try_outage_probe(streak);
         }
         timeout(wait_budget, Arc::clone(&self.permits).acquire_owned())
             .await
@@ -2715,7 +2755,27 @@ impl DialGate {
             .ok()
     }
 
-    fn record_success(&self) {
+    /// Admits a fresh dial without queueing: healthy dials take no permit
+    /// (zero latency and no contention with relay handshakes), while during
+    /// a sustained outage only the single due probe is admitted and every
+    /// other dial is rejected at once. The caller holds the returned permit
+    /// for the dial's duration and records the outcome: a fresh-handshake
+    /// success via [`Self::record_success`] plus `record_dial_success`, a
+    /// failure via `record_dial_failure` (which rebuilds the streak that
+    /// keeps this gate in outage). A rejected dial records nothing, so
+    /// throttled attempts cannot renew the streak.
+    pub(crate) fn admit_fresh_dial(&self, activity: Option<&TunnelActivity>) -> DialAdmission {
+        let streak = Self::recent_streak(activity);
+        if streak < OUTAGE_BACKOFF_STREAK {
+            return DialAdmission::Allowed(None);
+        }
+        match self.try_outage_probe(streak) {
+            Some(permit) => DialAdmission::Allowed(Some(permit)),
+            None => DialAdmission::Rejected,
+        }
+    }
+
+    pub(crate) fn record_success(&self) {
         self.next_probe_ms.store(0, Ordering::Relaxed);
     }
 }

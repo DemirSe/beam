@@ -79,7 +79,10 @@ const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Bound on a send that could not be completed immediately.
-const SEND_WAIT: Duration = Duration::from_millis(100);
+///
+/// Kept short so one congested session socket cannot head-of-line block
+/// queued datagrams for other sessions (VoIP/QUIC) behind it in `send_loop`.
+const SEND_WAIT: Duration = Duration::from_millis(5);
 
 /// Bound on datagrams waiting for kernel send-buffer space per mux.
 const SEND_QUEUE_CAPACITY: usize = 128;
