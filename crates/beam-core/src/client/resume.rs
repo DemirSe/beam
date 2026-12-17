@@ -488,18 +488,7 @@ impl AsyncWrite for ResumableTcpStream {
                 Poll::Pending => Poll::Pending,
             };
         }
-        // Keep complete TLS 1.3 records (e.g. 16,406 B) intact inside one
-        // driver command when `buf` starts at a record boundary.
-        let n = if buf.len() >= 5 && matches!(buf[0], 20..=23) && buf[1] == 0x03 {
-            let rec_len = 5 + usize::from(u16::from_be_bytes([buf[3], buf[4]]));
-            if rec_len <= C2sRecordBoundary::MAX_BODY + 5 && rec_len <= buf.len() {
-                rec_len
-            } else {
-                buf.len().min(MAX_PAYLOAD_LEN)
-            }
-        } else {
-            buf.len().min(MAX_PAYLOAD_LEN)
-        };
+        let n = buf.len().min(MAX_PAYLOAD_LEN);
         self.pending_write = Some(buf[..n].to_vec());
         match self.poll_send_pending(cx) {
             Poll::Ready(Ok(())) => Poll::Ready(Ok(n)),
@@ -604,11 +593,10 @@ where
     initial_transport: Option<S>,
     write_half: Option<WriteHalf<S>>,
     frame_rx: Option<mpsc::Receiver<ResumeFrame>>,
-    /// Join handle (not just an abort handle): after `promote()` finishes
-    /// draining all client DATA/ACKs and signals `reader_stop`, the reader
-    /// task exits cleanly and returns its read half for reunification.
+    /// Join handle (not just an abort handle): after forwarding
+    /// `PROMOTE_COMMIT` the reader task exits and returns its read
+    /// half so the driver can reunite the transport for raw handoff.
     reader_handle: Option<tokio::task::JoinHandle<Option<ReadHalf<S>>>>,
-    reader_stop: Option<tokio::sync::oneshot::Sender<()>>,
     on_promoted: Option<Arc<dyn Fn() + Send + Sync>>,
     pending: Vec<u8>,
     pending_off: usize,
@@ -624,98 +612,6 @@ where
     eof_sent: bool,
     /// The transport reader ended; no more frames can arrive on it.
     frame_rx_closed: bool,
-    /// Tracks outgoing inner TLS record boundaries so 16,406-byte TLS 1.3
-    /// upload records land cleanly on a record boundary instead of straddling
-    /// every 16,384-byte `DATA` frame (which prevented Phase-D upload promotion).
-    c2s_boundary: C2sRecordBoundary,
-}
-
-/// Lightweight inner TLS record boundary tracker for outgoing C->S bytes.
-///
-/// Mirrors the server's `InnerRecordBoundary`: non-TLS streams latch
-/// `valid = false` on the first non-TLS header and incur zero extra framing.
-struct C2sRecordBoundary {
-    header: [u8; 5],
-    header_have: usize,
-    body_remaining: usize,
-    valid: bool,
-}
-
-impl Default for C2sRecordBoundary {
-    fn default() -> Self {
-        Self {
-            header: [0u8; 5],
-            header_have: 0,
-            body_remaining: 0,
-            valid: true,
-        }
-    }
-}
-
-impl C2sRecordBoundary {
-    const MAX_BODY: usize = 16_640;
-
-    fn feed(&mut self, mut bytes: &[u8]) {
-        while !bytes.is_empty() && self.valid {
-            if self.body_remaining == 0 {
-                let take = (5 - self.header_have).min(bytes.len());
-                self.header[self.header_have..self.header_have + take]
-                    .copy_from_slice(&bytes[..take]);
-                self.header_have += take;
-                bytes = &bytes[take..];
-                if self.header_have == 5 {
-                    let len = usize::from(u16::from_be_bytes([self.header[3], self.header[4]]));
-                    let plausible = matches!(self.header[0], 20..=23)
-                        && self.header[1] == 0x03
-                        && len <= Self::MAX_BODY;
-                    if !plausible {
-                        self.valid = false;
-                        return;
-                    }
-                    if len == 0 {
-                        self.header_have = 0;
-                    } else {
-                        self.body_remaining = len;
-                    }
-                }
-            } else {
-                let take = self.body_remaining.min(bytes.len());
-                self.body_remaining -= take;
-                bytes = &bytes[take..];
-                if self.body_remaining == 0 {
-                    self.header_have = 0;
-                }
-            }
-        }
-    }
-
-    const fn at_boundary(&self) -> bool {
-        self.valid && self.header_have == 0
-    }
-
-    /// If `self` is at a record boundary and `next` starts with a plausible
-    /// 5-byte TLS record header, returns the full record length (`5 + body`).
-    fn peek_record_len(&self, next: &[u8]) -> Option<usize> {
-        if !self.at_boundary() || next.len() < 5 {
-            return None;
-        }
-        let body_len = usize::from(u16::from_be_bytes([next[3], next[4]]));
-        let plausible = matches!(next[0], 20..=23) && next[1] == 0x03 && body_len <= Self::MAX_BODY;
-        plausible.then_some(5 + body_len)
-    }
-
-    const fn bytes_to_boundary(&self) -> Option<usize> {
-        if !self.valid || self.header_have == 0 {
-            return None;
-        }
-        if self.header_have < 5 {
-            Some(5 - self.header_have)
-        } else if self.body_remaining > 0 {
-            Some(self.body_remaining)
-        } else {
-            None
-        }
-    }
 }
 
 // Aborting the driver task drops this future without running
@@ -751,29 +647,17 @@ where
     fn install_transport(&mut self, transport: S) {
         let (read_half, write_half) = tokio::io::split(transport);
         let (frame_tx, frame_rx) = mpsc::channel(FRAME_CHANNEL_CAP);
-        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
         let handle = tokio::spawn(async move {
             let mut read_half = read_half;
             loop {
-                // Cancel ONLY on the 1-byte frame-boundary read so `stop_rx`
-                // can never drop a partially-read frame mid-header/payload.
-                let mut first = [0u8; 1];
-                let first_read = tokio::select! {
-                    biased;
-                    _ = &mut stop_rx => return Some(read_half),
-                    res = read_half.read(&mut first) => res,
-                };
-                match first_read {
-                    Ok(1) => {
-                        let mut chained =
-                            AsyncReadExt::chain(io::Cursor::new(first), &mut read_half);
-                        match read_frame(&mut chained).await {
-                            Ok(Some(frame)) => {
-                                if frame_tx.send(frame).await.is_err() {
-                                    return None;
-                                }
-                            }
-                            _ => return None,
+                match read_frame(&mut read_half).await {
+                    Ok(Some(frame)) => {
+                        let is_commit = matches!(frame, ResumeFrame::PromoteCommit);
+                        if frame_tx.send(frame).await.is_err() {
+                            return None;
+                        }
+                        if is_commit {
+                            return Some(read_half);
                         }
                     }
                     _ => return None,
@@ -783,12 +667,10 @@ where
         self.write_half = Some(write_half);
         self.frame_rx = Some(frame_rx);
         self.reader_handle = Some(handle);
-        self.reader_stop = Some(stop_tx);
         self.frame_rx_closed = false;
     }
 
     fn suspendify(&mut self) {
-        self.reader_stop.take();
         if let Some(handle) = self.reader_handle.take() {
             handle.abort();
         }
@@ -868,27 +750,8 @@ where
                 break;
             }
             let remaining = self.pending.len() - self.pending_off;
-            // When at a clean TLS record boundary with data already in flight,
-            // do not split a new TLS record across a partial remaining window
-            // if the full record fits in `granted_window`: waiting one ACK keeps
-            // every pipelined flight ending on an exact record boundary so
-            // server Phase-D promotion succeeds on the first attempt.
-            if !self.ring.is_empty()
-                && !self.app_write_closed
-                && let Some(rec_len) = self
-                    .c2s_boundary
-                    .peek_record_len(&self.pending[self.pending_off..])
-                && u64::try_from(rec_len).unwrap_or(u64::MAX) <= self.granted_window
-                && ((sendable as usize) < rec_len || remaining < rec_len)
-            {
-                break;
-            }
-            let boundary_cap = self
-                .c2s_boundary
-                .bytes_to_boundary()
-                .map_or(MAX_PAYLOAD_LEN, |rem| rem.min(MAX_PAYLOAD_LEN));
             let n = (sendable as usize)
-                .min(boundary_cap)
+                .min(MAX_PAYLOAD_LEN)
                 .min(remaining)
                 .max(1)
                 .min(remaining);
@@ -896,7 +759,6 @@ where
             self.ring
                 .push(&chunk)
                 .map_err(|_| Stop::Terminal(io::ErrorKind::ConnectionReset, "resume ring error"))?;
-            self.c2s_boundary.feed(&chunk);
             self.pending_off += n;
             if self.pending_off >= self.pending.len() {
                 self.pending.clear();
@@ -1139,9 +1001,6 @@ where
         // before taking the join handle: a timeout drops the join
         // handle and detaches the task, and the clone guarantees the
         // task (and its file descriptor) can never leak.
-        if let Some(stop_tx) = self.reader_stop.take() {
-            let _ = stop_tx.send(());
-        }
         let Some(reader) = self.reader_handle.take() else {
             return Err(Stop::Suspend);
         };
@@ -1700,10 +1559,6 @@ where
     let granted_window = u64::from(seed.granted_window)
         .min(u64::try_from(seed.ring.capacity()).unwrap_or(u64::MAX))
         .max(1);
-    let mut c2s_boundary = C2sRecordBoundary::default();
-    if let Ok(initial_bytes) = seed.ring.slice_from(seed.ring.base_offset()) {
-        c2s_boundary.feed(initial_bytes);
-    }
     let driver = ResumeDriver {
         session_id: seed.session_id,
         token: Zeroizing::new(seed.token),
@@ -1722,7 +1577,6 @@ where
         write_half: None,
         frame_rx: None,
         reader_handle: None,
-        reader_stop: None,
         pending: seed.queued,
         pending_off: 0,
         pending_app_data: VecDeque::new(),
@@ -1732,7 +1586,6 @@ where
         peer_fin: false,
         eof_sent: false,
         frame_rx_closed: false,
-        c2s_boundary,
         on_promoted: seed.on_promoted,
     };
     let handle = tokio::spawn(driver.run());
