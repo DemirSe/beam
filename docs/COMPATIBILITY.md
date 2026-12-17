@@ -233,7 +233,11 @@ VLESS with `xtls-rprx-vision` is expected to work.
   ACKed. If `PROMOTE_COMMIT` arrives while bytes are still
   unacknowledged, the client keeps waiting for the ACKs within the
   deadline instead of dropping the held bytes or acknowledging promotion
-  early. A drop, timeout, or error before `PROMOTE_ACK` is written is
+  early; if more than 1.7 s elapses after `PROMOTE_COMMIT` arrives
+  (leaving margin inside the server's 2 s commit window) or any unparsed
+  plaintext remains in the outer TLS buffer before `PROMOTE_ACK`, the
+  client aborts promotion resumably (`Suspend`) so a late ack cannot race
+  a server abort. A drop, timeout, or error before `PROMOTE_ACK` is written is
   resumable: the client collects the framed reader's read half, reunites
   the transport halves, and extracts and validates any already-decrypted
   plaintext prefix before sending `PROMOTE_ACK` (the server waits idle
@@ -298,9 +302,11 @@ VLESS with `xtls-rprx-vision` is expected to work.
   failed). The empty-mux timer pauses while an accepted DNS lookup is pending.
   Only requests accepted by the UDP socket or send queue refresh session idle
   time. A transient send error (`WouldBlock`, `TimedOut`, `Interrupted`) or the
-  100 ms send deadline drops only that datagram and never closes the session; a
+  5 ms XUDP send deadline drops only that datagram and never closes the session; a
   datagram that fails the immediate send is retried once through the bounded
-  send queue, and other send errors close the session with an error End.
+  send queue (capped at 5 ms per queued datagram so one congested socket cannot
+  head-of-line block VoIP/QUIC sessions behind it), and other send errors close
+  the session with an error End.
   Removing a live session owns its terminal report, including a reply
   failure already observed when it closes. An unknown stream ID gets a clean
   End and is discarded.
@@ -350,7 +356,8 @@ VLESS with `xtls-rprx-vision` is expected to work.
   most four concurrent lookups; the resolver permit is held until the result
   is queued, so a full result channel backpressures the request queue instead
   of spawning unbounded tasks. Pending payload has a process-wide 4 MiB budget
-  plus bounded metadata, and UDP send/close waits are capped at 100 ms. The
+  plus bounded metadata, XUDP queued sends are capped at 5 ms, and legacy UDP
+  send/close waits are capped at 100 ms. The
   cache key is the domain, port, and requested address family, so a
   family-constrained lookup never answers an unconstrained one. Only a later
   `New` that would itself be accepted (UDP target, usable destination, payload
@@ -503,7 +510,7 @@ with cold-dial fallback.
 - Native `beam-tun` clients maintain an activity-gated pre-warmed REALITY
   TLS pool (disabled at 0 flows; up to 4 slots at `<= 128` flows, 6 above
   128 flows; 30 s TTL, no idle timers) shared across TCP Vision flows,
-  tunneled DNS, and
+  `beam-resume-v1` resumable flows, tunneled DNS, and
   XUDP shards. Each trigger spawns up to `DEFAULT_MAX_IN_FLIGHT_WARMS` (4)
   warm tasks back to back until the pool fills or in-flight capacity is
   reached. A warm starts only when all of these conditions hold:
@@ -940,10 +947,13 @@ platform-independent core shared with the Android `VpnService` backend.
   or DoH upstream, it returns the full upstream response and keeps EDNS0 DO
   for queries up to 16 KiB. A tunneled UDP-only upstream accepts queries up
   to 1232 bytes and returns SERVFAIL for a larger one. Local-name truncation
-  and TCP/53 handling are described in Compatibility § DNS. The mobile
-  (Android) profile keeps 2 idle DoH/TCP connections with a 20 s idle TTL
-  and allows 8 concurrent pooled queries. The desktop profile keeps 4 idle
-  connections with a 30 s idle TTL and allows 16 concurrent pooled queries.
+  and TCP/53 handling are described in Compatibility § DNS. The
+  `DnsConfig::mobile()` default keeps 2 idle DoH/TCP connections with a 60 s
+  idle TTL and allows 8 concurrent pooled queries; the Android client builder
+  overrides this to 4 idle connections and 16 concurrent pooled queries
+  (passive pool, no idle timers or keepalives) to avoid serialized cold-start
+  DNS waves while keeping the same 60 s idle TTL. The desktop profile keeps 4
+  idle connections with a 30 s idle TTL and allows 16 concurrent pooled queries.
   `dns.stale_grace_secs` sets the serve-stale grace (default 300 s, 0
   disables it). Android takes the same setting as `dns_stale_grace_secs`. Android has no pre-VPN local DNS upstream
   for the interceptor, and sets the derived TUN DNS peer from its TUN DNS

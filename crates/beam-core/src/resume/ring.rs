@@ -5,8 +5,8 @@
 //! fixed at construction (default 32 KiB); every offset is a `u64` moved
 //! only with checked arithmetic. Invariants, held after every operation:
 //!
-//! - `end_offset - base_offset == buffered.len()`
-//! - `buffered.len() <= capacity`
+//! - `end_offset - base_offset == self.len()` (logical unacknowledged bytes, `buf.len() - head`)
+//! - `self.len() <= capacity` and `buf.len() <= capacity`
 //! - `base_offset` is the oldest unacknowledged byte offset.
 
 /// Default ring capacity in bytes (one direction, per session).
