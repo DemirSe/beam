@@ -33,8 +33,8 @@ use crate::ratelimit::RateLimiter;
 use crate::reassembly::{Reassembled, Reassembler};
 use crate::router::{ExcludeIps, RouteDecision, RoutePolicy, TUN_V6_ADDR};
 use crate::stack::{
-    AcceptedTcpStream, InFlightCredit, NetStack, TrySendChunkError, TunTcpReader, TunTcpWriter,
-    UploadChunk, release_credits,
+    AcceptedTcpStream, InFlightCredit, NetStack, RelayBufPool, TrySendChunkError, TunTcpReader,
+    TunTcpWriter, UploadChunk, release_credits,
 };
 use crate::stats::{DnsCounters, DnsSnapshot, DropCounters, DropSnapshot};
 use crate::udp::{UdpBridgeConfig, UdpNatBridge};
@@ -442,6 +442,9 @@ pub struct TunnelActivity {
     /// local UDP) are cleared on screen-off, so idle outer TLS sockets do
     /// not sit in RAM overnight.
     screen_off_dns: ScreenOffDns,
+    /// Relay buffer pool whose spare buffers screen-off drops, so retained
+    /// relay capacity does not sit in RAM overnight.
+    screen_off_relay_pool: ScreenOffRelayPool,
 }
 
 /// Weak handle to the REALITY pool that [`TunnelActivity::set_interactive`]
@@ -529,6 +532,43 @@ impl ScreenOffDns {
     }
 }
 
+/// Weak handle to the stack relay buffer pool that
+/// [`TunnelActivity::set_interactive`] clears on screen-off.
+#[derive(Default)]
+struct ScreenOffRelayPool(Mutex<Option<Weak<RelayBufPool>>>);
+
+impl std::fmt::Debug for ScreenOffRelayPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let attached = match self.0.lock() {
+            Ok(guard) => guard.is_some(),
+            Err(poisoned) => poisoned.into_inner().is_some(),
+        };
+        f.debug_tuple("ScreenOffRelayPool")
+            .field(&attached)
+            .finish()
+    }
+}
+
+impl ScreenOffRelayPool {
+    fn attach(&self, pool: &Arc<RelayBufPool>) {
+        let downgraded = Arc::downgrade(pool);
+        match self.0.lock() {
+            Ok(mut guard) => *guard = Some(downgraded),
+            Err(poisoned) => *poisoned.into_inner() = Some(downgraded),
+        }
+    }
+
+    fn clear(&self) {
+        let weak = match self.0.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        if let Some(pool) = weak.and_then(|weak| weak.upgrade()) {
+            pool.clear();
+        }
+    }
+}
+
 impl TunnelActivity {
     /// Creates an empty [`TunnelActivity`] tracker with no recorded dials.
     pub fn new() -> Self {
@@ -560,14 +600,16 @@ impl TunnelActivity {
             .0,
             screen_off_pool: ScreenOffPool::default(),
             screen_off_dns: ScreenOffDns::default(),
+            screen_off_relay_pool: ScreenOffRelayPool::default(),
         }
     }
 
     /// Updates whether the host is interactive (e.g. Android screen on/off).
     ///
-    /// Screen-off also invalidates the attached REALITY pool and clears the
-    /// attached DNS interceptor's idle keep-alive pools, so parked warm and
-    /// DNS sockets are closed right away instead of holding idle FDs for the
+    /// Screen-off also invalidates the attached REALITY pool, clears the
+    /// attached DNS interceptor's idle keep-alive pools, and drops the
+    /// attached relay buffer pool's spare buffers, so parked warm and DNS
+    /// sockets are closed right away instead of holding idle FDs for the
     /// pool TTL while nothing speculative is dialed.
     pub fn set_interactive(&self, interactive: bool) {
         self.interactive.store(interactive, Ordering::Release);
@@ -587,6 +629,7 @@ impl TunnelActivity {
         if !interactive {
             self.screen_off_pool.invalidate();
             self.screen_off_dns.clear_pools();
+            self.screen_off_relay_pool.clear();
         }
     }
 
@@ -602,6 +645,13 @@ impl TunnelActivity {
     /// [`Self::attach_reality_pool`].
     pub fn attach_dns_interceptor(&self, dns: &Arc<DnsInterceptor>) {
         self.screen_off_dns.attach(dns);
+    }
+
+    /// Attaches the stack relay buffer pool whose spare buffers screen-off
+    /// must drop. Each attach replaces the previous pool, mirroring
+    /// [`Self::attach_reality_pool`].
+    pub fn attach_relay_buf_pool(&self, pool: &Arc<RelayBufPool>) {
+        self.screen_off_relay_pool.attach(pool);
     }
 
     /// Warm-pool efficiency counters of the attached REALITY pool, when one
@@ -1124,6 +1174,9 @@ where
     if let Some(tracker) = activity.as_ref() {
         tracker.attach_drop_counters(Arc::clone(&drops));
         tracker.attach_reality_pool(&reality_pool);
+        if let Some(relay_pool) = stack.relay_buf_pool() {
+            tracker.attach_relay_buf_pool(&relay_pool);
+        }
     }
     let xudp_max_shards = config.udp.max_shards;
     let mut udp_bridge = UdpNatBridge::with_session_counter(
@@ -1177,6 +1230,17 @@ where
     // than registering and dropping a fresh `sleep` on every iteration.
     let mut timer_deadline: Option<Instant> = None;
     let mut timer_sleep = std::pin::pin!(tokio::time::sleep_until(tokio::time::Instant::now()));
+    // Screen-off pool trim: the relay pool clears synchronously in
+    // `set_interactive`; the stack-owned TX packet pool clears here on the
+    // engine loop (its only `&mut` owner) when the screen-off generation
+    // advances. The watch receiver wakes this loop promptly on screen-off;
+    // no timer is armed for it.
+    let mut interactive_rx = activity
+        .as_ref()
+        .map(|tracker| tracker.subscribe_interactive());
+    let mut last_screen_off_gen = activity
+        .as_ref()
+        .map_or(0, |tracker| tracker.screen_off_generation());
 
     info!(
         mtu = device.mtu(),
@@ -1193,6 +1257,13 @@ where
 
         let now = Instant::now();
         let now_ms = now.saturating_duration_since(start).as_millis() as i64;
+        if let Some(tracker) = activity.as_ref() {
+            let generation = tracker.screen_off_generation();
+            if generation != last_screen_off_gen {
+                last_screen_off_gen = generation;
+                stack.clear_spare_pools();
+            }
+        }
         udp_bridge.poll_connect();
         stack.poll(now_ms, &mut tx_batch, &mut accepted);
 
@@ -1497,6 +1568,14 @@ where
                 send_tun_packet(&mut device, &reply_pkt, &drops).await?;
                 udp_bridge.recycle_reply_buf(reply_pkt);
             }
+            // Screen-off wake only: the loop top clears the stack TX pool
+            // when the generation advanced. No packet or timer work here.
+            Ok(()) = async {
+                match interactive_rx.as_mut() {
+                    Some(rx) => rx.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {}
             () = stack_waker.notified() => {}
             () = async {
                 match timer_deadline {
@@ -5523,6 +5602,27 @@ mod tests {
         assert!(activity.is_interactive());
         assert!(interactive_rx.borrow_and_update().interactive);
         assert!(pool.can_warm(), "warming resumes on screen-on");
+    }
+
+    #[test]
+    fn screen_off_clears_attached_relay_buf_pool_and_stays_usable() {
+        let activity = TunnelActivity::new();
+        let pool = RelayBufPool::new();
+        pool.put(vec![0u8; 8192]);
+        activity.attach_relay_buf_pool(&pool);
+
+        activity.set_interactive(false);
+        assert!(
+            pool.take_at_least(1).is_none(),
+            "screen-off drops pooled relay buffers"
+        );
+
+        activity.set_interactive(true);
+        pool.put(vec![0u8; 8192]);
+        assert!(
+            pool.take_at_least(8192).is_some(),
+            "pool stays usable after the screen-off clear"
+        );
     }
 
     #[test]

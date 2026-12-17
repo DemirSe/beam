@@ -352,8 +352,6 @@ class NetworkMonitor(
                     pending?.let(handler::removeCallbacks)
                     pending = null
                     clearPendingSwitchLocked()
-                    // Drop the loss start stamp but keep the latched loss flag: a
-                    // revalidation after a cancelled loss reports an unknown duration
                     // Debounce loss briefly so sub-75ms flaps coalesce while real drops reseat fast.
                     // Keep `validationLoss.lostAtMs` intact until the loss runnable actually fires
                     // so a cancelled sub-75ms flap still benefits from the 5s validation grace.

@@ -933,24 +933,32 @@ impl TcpConn {
         emitted
     }
 
+    /// `true` when an empty per-flow buffer still exceeds its idle-shrink
+    /// threshold. `next_deadline_ms` arms a one-shot deadline at
+    /// `last_activity + IDLE_BUF_SHRINK_AFTER_MS` for such buffers; once
+    /// shrunk this turns `false`, so no further wakeup is scheduled.
+    fn needs_idle_buf_shrink(&self) -> bool {
+        (self.tx_buf.is_empty() && self.tx_buf.capacity() > IDLE_TX_BUF_SHRINK_THRESHOLD)
+            || (self.rcv_coalesce.is_empty() && self.rcv_coalesce.capacity() > 0)
+    }
+
     /// Releases oversized empty per-flow buffers once the connection has been
-    /// quiet past `IDLE_BUF_SHRINK_AFTER_MS`. Opportunistic only — never arms a
-    /// timer or causes a Doze wakeup.
+    /// quiet past `IDLE_BUF_SHRINK_AFTER_MS`. Runs at most once per burst:
+    /// `next_deadline_ms` arms the one-shot deadline while
+    /// [`Self::needs_idle_buf_shrink`] holds and stops after the shrink.
     fn shrink_idle_bufs(&mut self, now_ms: i64) {
-        if self.tx_buf.is_empty()
-            && self.tx_buf.capacity() > IDLE_TX_BUF_SHRINK_THRESHOLD
+        if self.needs_idle_buf_shrink()
             && now_ms.saturating_sub(self.last_activity_ms) >= IDLE_BUF_SHRINK_AFTER_MS
         {
-            self.tx_buf.shrink_to(0);
+            if self.tx_buf.is_empty() && self.tx_buf.capacity() > IDLE_TX_BUF_SHRINK_THRESHOLD {
+                self.tx_buf.shrink_to(0);
+            }
+            if self.rcv_coalesce.is_empty() && self.rcv_coalesce.capacity() > 0 {
+                self.rcv_coalesce.shrink_to(0);
+            }
         }
         if self.pending_to_relay.is_empty() && self.pending_to_relay.capacity() > 16 {
             self.pending_to_relay.shrink_to(0);
-        }
-        if self.rcv_coalesce.is_empty()
-            && self.rcv_coalesce.capacity() > 0
-            && now_ms.saturating_sub(self.last_activity_ms) >= IDLE_BUF_SHRINK_AFTER_MS
-        {
-            self.rcv_coalesce.shrink_to(0);
         }
     }
 
@@ -1730,10 +1738,18 @@ impl TcpConn {
                 self.last_activity_ms
                     .saturating_add(self.effective_idle_timeout_ms(idle_timeout_ms)),
             );
+        // One-shot idle-shrink deadline: armed only while an empty buffer
+        // exceeds its shrink threshold, so a bursty flow wakes once at the
+        // 5 s mark and never periodically afterwards.
+        let shrink_deadline = self.needs_idle_buf_shrink().then_some(
+            self.last_activity_ms
+                .saturating_add(IDLE_BUF_SHRINK_AFTER_MS),
+        );
         [
             self.rto_deadline_ms,
             self.persist_deadline_ms,
             self.state_deadline_ms,
+            shrink_deadline,
             idle_deadline,
         ]
         .into_iter()
@@ -2410,6 +2426,15 @@ impl NetStack for ProxyTcpStack {
             buf.clear();
             self.tx_buf_pool.push(buf);
         }
+    }
+
+    fn relay_buf_pool(&self) -> Option<Arc<RelayBufPool>> {
+        Some(Arc::clone(&self.relay_pool))
+    }
+
+    fn clear_spare_pools(&mut self) {
+        self.tx_buf_pool.clear();
+        self.relay_pool.clear();
     }
 
     fn poll(
@@ -3542,6 +3567,58 @@ mod scheduler_tests {
         let conn = stack.conns.get(&flow).expect("conn");
         assert_eq!(conn.total_bytes_transferred, 0, "idle gap resets the total");
         assert_eq!(conn.scheduler_tier(), 1, "resumed burst is Tier 1 again");
+    }
+
+    #[test]
+    fn idle_buf_shrink_deadline_is_one_shot() {
+        let mut stack = ProxyTcpStack::new(TcpStackConfig::default());
+        let _keep = establish(&mut stack, 48_001, 443, 1000, 10);
+        let conn = stack.conns.get_mut(&flow_key(48_001, 443)).expect("conn");
+
+        // Empty but oversized buffers after a burst: the shrink deadline is
+        // armed at last activity + 5 s, ahead of the idle timeout.
+        conn.tx_buf
+            .extend(vec![0u8; IDLE_TX_BUF_SHRINK_THRESHOLD + 1]);
+        conn.tx_buf.clear();
+        conn.rcv_coalesce.reserve(4096);
+        assert!(conn.needs_idle_buf_shrink());
+        let last = conn.last_activity_ms;
+        assert_eq!(
+            conn.next_deadline_ms(300_000),
+            Some(last + IDLE_BUF_SHRINK_AFTER_MS),
+            "shrink deadline must be scheduled while empty+oversized"
+        );
+
+        // Shrinking at the deadline disarms it: only the idle timeout
+        // remains, so an idle flow gets no periodic wakeups.
+        conn.shrink_idle_bufs(last + IDLE_BUF_SHRINK_AFTER_MS);
+        assert!(!conn.needs_idle_buf_shrink());
+        assert_eq!(conn.next_deadline_ms(300_000), Some(last + 300_000));
+    }
+
+    #[test]
+    fn clear_spare_pools_drops_tx_and_relay_buffers_and_stays_usable() {
+        let mut stack = ProxyTcpStack::new(TcpStackConfig::default());
+        stack.recycle_tx_buf(vec![0u8; 8192]);
+        stack.relay_pool.put(vec![0u8; 8192]);
+        assert_eq!(stack.tx_buf_pool.len(), 1);
+
+        stack.clear_spare_pools();
+        assert!(stack.tx_buf_pool.is_empty(), "tx packet pool dropped");
+        assert!(
+            stack.relay_pool.take_at_least(1).is_none(),
+            "relay pool dropped"
+        );
+
+        // Both pools keep working after the clear.
+        stack.recycle_tx_buf(vec![0u8; 8192]);
+        assert_eq!(stack.tx_buf_pool.len(), 1);
+        stack.relay_pool.put(vec![0u8; 8192]);
+        let buf = stack
+            .relay_pool
+            .take_at_least(8192)
+            .expect("relay pool usable after clear");
+        assert!(buf.is_empty() && buf.capacity() >= 8192);
     }
 
     #[test]

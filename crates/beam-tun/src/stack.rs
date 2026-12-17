@@ -86,6 +86,15 @@ impl RelayBufPool {
         free.push(buf);
     }
 
+    /// Drops every pooled buffer, freeing their allocations at once.
+    /// Called on screen-off so retained relay capacity does not sit in RAM
+    /// overnight; later takes allocate fresh buffers as needed.
+    pub fn clear(&self) {
+        if let Ok(mut free) = self.free.lock() {
+            free.clear();
+        }
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.free.lock().map(|f| f.len()).unwrap_or(0)
@@ -111,6 +120,26 @@ mod pool_tests {
         assert!(buf.is_empty(), "returned buffers are cleared");
         assert!(buf.capacity() > 0);
         assert_eq!(pool.len(), RELAY_BUF_POOL_MAX - 1);
+    }
+
+    #[test]
+    fn relay_buf_pool_clear_drops_buffers_and_stays_usable() {
+        let pool = RelayBufPool::new();
+        pool.put(vec![0u8; RELAY_BUF_MIN_RETAIN_CAP]);
+        pool.put(vec![0u8; RELAY_BUF_MAX_RETAIN_CAP]);
+        assert_eq!(pool.len(), 2);
+
+        pool.clear();
+        assert_eq!(pool.len(), 0, "clear drops every pooled buffer");
+        assert!(pool.take().is_none());
+
+        pool.clear();
+        assert_eq!(pool.len(), 0, "clearing an empty pool is a no-op");
+
+        pool.put(vec![0u8; RELAY_BUF_MIN_RETAIN_CAP]);
+        let buf = pool.take().expect("pool stays usable after clear");
+        assert!(buf.is_empty(), "returned buffers are cleared");
+        assert!(buf.capacity() >= RELAY_BUF_MIN_RETAIN_CAP);
     }
 
     #[test]
@@ -484,6 +513,18 @@ pub trait NetStack: Send + 'static {
     /// Returns a transmitted packet buffer from `tx_out` back to the stack for
     /// reuse so high-throughput paths avoid per-packet heap allocations.
     fn recycle_tx_buf(&mut self, _buf: Vec<u8>) {}
+
+    /// Drops spare/recycled buffers (relay pool, TX packet pool) so retained
+    /// capacity does not sit in RAM while the host is idle or the screen is
+    /// off. Event-driven only; implementations must not arm timers for it.
+    /// Default no-op for stacks that hold no spare pool.
+    fn clear_spare_pools(&mut self) {}
+
+    /// Shared relay buffer pool, when the stack owns one that callers may
+    /// attach for screen-off clearing. Default `None`.
+    fn relay_buf_pool(&self) -> Option<Arc<RelayBufPool>> {
+        None
+    }
 }
 
 type WriteReserveFuture = Pin<

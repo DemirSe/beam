@@ -2056,7 +2056,8 @@ impl<S> KeepAlivePool<S> {
 
     /// Acquires one concurrency slot, optionally bounded by `wait` so a
     /// background refresh gives up instead of queueing behind foreground
-    /// queries. `None` waits (inside the caller's outer query timeout).
+    /// queries. `None` waits unbounded; production callers must bound it
+    /// first (see `run_io_after_bounded_slot`).
     async fn acquire_slot(
         &self,
         wait: Option<Duration>,
@@ -4025,42 +4026,75 @@ async fn resolve_tunneled(
             "DNS query too large for a UDP-only upstream",
         ));
     }
-    timeout(query_timeout, async {
-        match upstream {
-            DnsUpstream::Doh { host, port, path } => {
-                resolve_doh_over_beam(
-                    client_cfg,
-                    tls_cfg,
-                    doh_pool,
-                    reality_pool,
-                    host,
-                    *port,
-                    path,
-                    doh_prefix,
-                    query,
-                    slot_wait,
-                )
-                .await
-            }
-            DnsUpstream::PlainTcp(addr) => {
-                resolve_tcp_over_beam(
-                    client_cfg,
-                    tcp_pool,
-                    reality_pool,
-                    *addr,
-                    counters,
-                    query,
-                    slot_wait,
-                )
-                .await
-            }
-            DnsUpstream::PlainUdp(addr) => {
-                resolve_udp_over_beam(client_cfg, udp_mux_pool, reality_pool, *addr, query).await
-            }
+    // DoH/TCP acquire a pool slot with their own bounded wait, then get a
+    // fresh `query_timeout` for I/O (`run_io_after_bounded_slot`). The
+    // UDP/XUDP path has no pool slot, so its whole exchange keeps the
+    // single `query_timeout`.
+    match upstream {
+        DnsUpstream::Doh { host, port, path } => {
+            resolve_doh_over_beam(
+                client_cfg,
+                tls_cfg,
+                doh_pool,
+                reality_pool,
+                host,
+                *port,
+                path,
+                doh_prefix,
+                query,
+                slot_wait,
+                query_timeout,
+            )
+            .await
         }
-    })
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tunneled DNS query timed out"))?
+        DnsUpstream::PlainTcp(addr) => {
+            resolve_tcp_over_beam(
+                client_cfg,
+                tcp_pool,
+                reality_pool,
+                *addr,
+                counters,
+                query,
+                slot_wait,
+                query_timeout,
+            )
+            .await
+        }
+        DnsUpstream::PlainUdp(addr) => timeout(
+            query_timeout,
+            resolve_udp_over_beam(client_cfg, udp_mux_pool, reality_pool, *addr, query),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tunneled DNS query timed out"))?,
+    }
+}
+
+/// Acquires one pool slot with a bounded wait, then runs `io` under a
+/// fresh `query_timeout`.
+///
+/// The slot wait and the I/O timeout are separate budgets: `None` (a
+/// foreground query) waits at most `query_timeout` for a slot, and an
+/// explicit `slot_wait` (a background refresh) waits at most that long.
+/// Once the slot is held, `io` gets the full `query_timeout` for its
+/// network I/O, so a wave-2 query that queued behind a cold burst does
+/// not expire SERVFAIL while still queued. Total time stays bounded by
+/// the slot wait plus `query_timeout`; neither wait is unbounded. The
+/// `io` future is not polled until the slot is held, so its timeout
+/// starts fresh at acquisition.
+async fn run_io_after_bounded_slot<S, Fut, T>(
+    pool: &KeepAlivePool<S>,
+    slot_wait: Option<Duration>,
+    query_timeout: Duration,
+    io: Fut,
+) -> io::Result<T>
+where
+    Fut: std::future::Future<Output = io::Result<T>>,
+{
+    let effective_slot_wait = slot_wait.unwrap_or(query_timeout);
+    let _slot = pool.acquire_slot(Some(effective_slot_wait)).await?;
+    timeout(query_timeout, io)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tunneled DNS query timed out"))?
 }
 
 /// Marks a response mismatch whose `servfail_mismatch` was counted at rejection.
@@ -4130,6 +4164,7 @@ fn tcp_dns_dest(addr: SocketAddr) -> NetLocation {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn resolve_tcp_over_beam(
     client_cfg: &BeamClientConfig,
     tcp_pool: &Arc<KeepAlivePool<TcpDnsStream>>,
@@ -4138,12 +4173,30 @@ async fn resolve_tcp_over_beam(
     counters: &DnsCounters,
     query: &[u8],
     slot_wait: Option<Duration>,
+    query_timeout: Duration,
 ) -> io::Result<Vec<u8>> {
     // Bounded slot held across `take -> (dial if empty) -> request I/O ->
     // put`: at most `pool_max_concurrent` concurrent REALITY handshakes,
     // up to that many queries run I/O in parallel, and `put()` happens
     // before the permit is released so waiters reuse warm connections.
-    let _slot = tcp_pool.acquire_slot(slot_wait).await?;
+    // The slot wait is bounded separately; I/O gets a fresh timeout.
+    run_io_after_bounded_slot(
+        tcp_pool,
+        slot_wait,
+        query_timeout,
+        resolve_tcp_with_slot(client_cfg, tcp_pool, reality_pool, addr, counters, query),
+    )
+    .await
+}
+
+async fn resolve_tcp_with_slot(
+    client_cfg: &BeamClientConfig,
+    tcp_pool: &Arc<KeepAlivePool<TcpDnsStream>>,
+    reality_pool: Option<&RealityPool>,
+    addr: SocketAddr,
+    counters: &DnsCounters,
+    query: &[u8],
+) -> io::Result<Vec<u8>> {
     let dest = tcp_dns_dest(addr);
     let (pooled, pool_gen) = tcp_pool.take(Instant::now());
     let (mut stream, stream_gen, from_pool) = match pooled {
@@ -4429,6 +4482,7 @@ async fn resolve_doh_over_beam(
     prefix: Option<&[u8]>,
     query: &[u8],
     slot_wait: Option<Duration>,
+    query_timeout: Duration,
 ) -> io::Result<Vec<u8>> {
     // Fast path: reuse the interceptor-wide pre-formatted header prefix, so a
     // cache miss performs zero header allocations. The fallback rebuilds the
@@ -4446,7 +4500,36 @@ async fn resolve_doh_over_beam(
     // put`: at most `pool_max_concurrent` concurrent REALITY+TLS handshakes,
     // up to that many queries run I/O in parallel, and `put()` happens
     // before the permit is released so waiters reuse warm connections.
-    let _slot = doh_pool.acquire_slot(slot_wait).await?;
+    // The slot wait is bounded separately; I/O gets a fresh timeout.
+    run_io_after_bounded_slot(
+        doh_pool,
+        slot_wait,
+        query_timeout,
+        resolve_doh_with_slot(
+            client_cfg,
+            tls_cfg,
+            doh_pool,
+            reality_pool,
+            host,
+            port,
+            prefix,
+            query,
+        ),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_doh_with_slot(
+    client_cfg: &BeamClientConfig,
+    tls_cfg: &Arc<ClientConfig>,
+    doh_pool: &Arc<KeepAlivePool<DohTlsStream>>,
+    reality_pool: Option<&RealityPool>,
+    host: &str,
+    port: u16,
+    prefix: &[u8],
+    query: &[u8],
+) -> io::Result<Vec<u8>> {
     let (pooled, pooled_gen) = doh_pool.take(Instant::now());
     let (mut tls, dial_gen, from_pool) = match pooled {
         Some(tls) => (tls, pooled_gen, true),
@@ -4789,5 +4872,59 @@ mod pool_concurrency_tests {
             MOBILE_DNS_POOL_SIZE,
             "only the low-RAM idle budget may stay parked on mobile"
         );
+    }
+
+    #[tokio::test]
+    async fn queued_query_gets_fresh_io_timeout_after_slot_frees() {
+        // Regression: the slot wait and the I/O timeout are separate
+        // budgets. A wave-2 query queued behind a held slot still gets
+        // its full `query_timeout` for I/O once the slot frees, instead
+        // of expiring SERVFAIL while queued. The slot wait itself stays
+        // bounded (`None` waits at most `query_timeout`).
+        let pool = Arc::new(KeepAlivePool::<()>::new(
+            "slot_io_timeout_test",
+            1,
+            1,
+            Duration::from_secs(30),
+        ));
+        let query_timeout = Duration::from_millis(400);
+        let held = pool.slots.acquire().await.expect("only slot");
+        let queued_pool = Arc::clone(&pool);
+        let started = Instant::now();
+        let queued = tokio::spawn(async move {
+            run_io_after_bounded_slot(&queued_pool, None, query_timeout, async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                Ok::<(), io::Error>(())
+            })
+            .await
+        });
+        // Free the slot after 250 ms: inside the slot-wait budget, but
+        // queue (250 ms) + I/O (300 ms) exceeds one shared 400 ms budget.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        drop(held);
+        timeout(Duration::from_secs(5), queued)
+            .await
+            .expect("queued query must stay bounded")
+            .expect("queued task")
+            .expect("queued I/O gets a fresh query_timeout after the slot");
+        assert!(
+            started.elapsed() > query_timeout,
+            "slot wait plus I/O proves separate budgets: {:?}",
+            started.elapsed()
+        );
+
+        // Bounded wait: a slot that never frees expires, never hangs.
+        let held = pool.slots.acquire().await.expect("only slot again");
+        let err = timeout(
+            Duration::from_secs(2),
+            run_io_after_bounded_slot(&pool, None, Duration::from_millis(50), async {
+                Ok::<(), io::Error>(())
+            }),
+        )
+        .await
+        .expect("slot wait must return")
+        .expect_err("slot wait must expire while the only slot is held");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        drop(held);
     }
 }
