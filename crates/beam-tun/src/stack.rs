@@ -419,6 +419,23 @@ pub struct AcceptedTcpStream {
     pub stream: TunTcpStream,
 }
 
+impl AcceptedTcpStream {
+    /// Marks this flow actively resumable (only after resume `OPEN_OK`).
+    pub fn mark_resumable(&self) {
+        self.stream.mark_resumable();
+    }
+
+    /// Clears resumable marking (Vision fallback or failure).
+    pub fn clear_resumable(&self) {
+        self.stream.clear_resumable();
+    }
+
+    /// `true` while this flow is marked actively resumable.
+    pub fn is_resumable(&self) -> bool {
+        self.stream.is_resumable()
+    }
+}
+
 /// Pluggable Layer 3 -> Layer 4 TCP stack interface.
 pub trait NetStack: Send + 'static {
     /// Feeds one incoming IPv4 or IPv6 TCP packet from the TUN device into the stack.
@@ -452,6 +469,13 @@ pub trait NetStack: Send + 'static {
     /// applications reconnect immediately instead of hanging on dead sockets.
     fn reset_all(&mut self, _tx_out: &mut Vec<Vec<u8>>) {}
 
+    /// Resets only flows not marked resumable, preserving resumable flows
+    /// (local TCP state intact) for resume handshakes. Default resets all
+    /// flows so mock/test stacks keep the old behavior.
+    fn reset_non_resumable(&mut self, tx_out: &mut Vec<Vec<u8>>) {
+        self.reset_all(tx_out);
+    }
+
     /// Attaches the engine drop counters so the stack can report silent drops
     /// (for example an overflowing receive queue). Implementations that cannot
     /// drop silently keep the default no-op.
@@ -481,6 +505,7 @@ pub struct TunTcpStream {
     flow_waker: Option<Arc<dyn FlowWaker>>,
     in_flight_relay: Option<Arc<AtomicUsize>>,
     aborted: Option<Arc<AtomicBool>>,
+    resumable: Option<Arc<AtomicBool>>,
     pool: Arc<RelayBufPool>,
 }
 
@@ -649,10 +674,32 @@ pub struct TunTcpReader {
     waker: Arc<Notify>,
     flow_waker: Option<Arc<dyn FlowWaker>>,
     in_flight_relay: Option<Arc<AtomicUsize>>,
+    resumable: Option<Arc<AtomicBool>>,
     pool: Arc<RelayBufPool>,
 }
 
 impl TunTcpReader {
+    /// Marks this flow actively resumable (only after resume `OPEN_OK`).
+    pub fn mark_resumable(&self) {
+        if let Some(flag) = self.resumable.as_ref() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    /// Clears resumable marking (Vision fallback or failure).
+    pub fn clear_resumable(&self) {
+        if let Some(flag) = self.resumable.as_ref() {
+            flag.store(false, Ordering::Release);
+        }
+    }
+
+    /// `true` while this flow is marked actively resumable.
+    pub fn is_resumable(&self) -> bool {
+        self.resumable
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
     /// Returns a consumed upload chunk buffer back to the shared relay pool
     /// so steady-state uploads stop allocating a fresh 64 KiB buffer per chunk.
     pub fn return_buf(&self, buf: Vec<u8>) {
@@ -754,6 +801,7 @@ pub struct TunTcpWriter {
     waker: Arc<Notify>,
     flow_waker: Option<Arc<dyn FlowWaker>>,
     aborted: Option<Arc<AtomicBool>>,
+    resumable: Option<Arc<AtomicBool>>,
     pool: Arc<RelayBufPool>,
 }
 
@@ -767,6 +815,27 @@ pub enum TrySendChunkError {
 }
 
 impl TunTcpWriter {
+    /// Marks this flow actively resumable (only after resume `OPEN_OK`).
+    pub fn mark_resumable(&self) {
+        if let Some(flag) = self.resumable.as_ref() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    /// Clears resumable marking (Vision fallback or failure).
+    pub fn clear_resumable(&self) {
+        if let Some(flag) = self.resumable.as_ref() {
+            flag.store(false, Ordering::Release);
+        }
+    }
+
+    /// `true` while this flow is marked actively resumable.
+    pub fn is_resumable(&self) -> bool {
+        self.resumable
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
     /// Non-blocking fast path for sending a chunk to the TUN TCP socket.
     ///
     /// Returns `Ok(())` without registering any async waiter or timeout when
@@ -873,8 +942,39 @@ impl TunTcpStream {
             flow_waker,
             in_flight_relay,
             aborted,
+            resumable: None,
             pool,
         }
+    }
+
+    /// Attaches the stack-owned resumable flag so relay/engine code can mark
+    /// this flow actively resumable only once resume `OPEN_OK` succeeds.
+    pub(crate) fn with_resumable_handle(mut self, resumable: Arc<AtomicBool>) -> Self {
+        self.resumable = Some(resumable);
+        self
+    }
+
+    /// Marks this flow actively resumable. `NetStack::reset_non_resumable`
+    /// then preserves its local TCP state across network transitions.
+    pub fn mark_resumable(&self) {
+        if let Some(flag) = self.resumable.as_ref() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    /// Clears resumable marking (Vision fallback or failure) so the next
+    /// selective reset RSTs this flow like any bulk flow.
+    pub fn clear_resumable(&self) {
+        if let Some(flag) = self.resumable.as_ref() {
+            flag.store(false, Ordering::Release);
+        }
+    }
+
+    /// `true` while this flow is marked actively resumable.
+    pub fn is_resumable(&self) -> bool {
+        self.resumable
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 
     /// Aborts the stream, signaling the stack to emit TCP `RST` instead of `FIN`.
@@ -895,6 +995,7 @@ impl TunTcpStream {
         let flow_waker = self.flow_waker.take();
         let in_flight_relay = self.in_flight_relay.take();
         let aborted = self.aborted.take();
+        let resumable = self.resumable.take();
         let pool = Arc::clone(&self.pool);
         // Carry any partially read remainder into the reader instead of
         // dropping it: poll_read already credited those bytes, so losing
@@ -911,6 +1012,7 @@ impl TunTcpStream {
                 waker: Arc::clone(&waker),
                 flow_waker: flow_waker.clone(),
                 in_flight_relay,
+                resumable: resumable.clone(),
                 pool: Arc::clone(&pool),
             },
             TunTcpWriter {
@@ -918,6 +1020,7 @@ impl TunTcpStream {
                 waker,
                 flow_waker,
                 aborted,
+                resumable,
                 pool,
             },
         )

@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use beam_core::address::{Address, NetLocation};
 use beam_core::client::pool::{DEFAULT_MAX_IN_FLIGHT_WARMS, DEFAULT_POOL_TTL, WarmPoolStats};
 use beam_core::client::{
-    AdaptiveNotsentLowat, BeamClientConfig, ClientError, RealityPool,
-    connect_tcp_vision_pooled_with_initial, dial_reality_tls,
+    AdaptiveNotsentLowat, BeamClientConfig, BeamTcpStream, ClientError, RealityPool,
+    connect_tcp_resumable_or_vision, connect_tcp_vision_pooled_with_initial, dial_reality_tls,
 };
 use beam_core::tls::TlsStreamError;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -27,7 +27,7 @@ use crate::packet::{
     build_icmpv6_packet_too_big, build_tcp_rst_for_packet, is_fragment, parse_ip,
     parse_ipv4_fragment, parse_ipv6_fragment, parse_tcp, parse_udp,
 };
-use crate::proxy_tcp::is_protected_push_port;
+use crate::proxy_tcp::{is_protected_push_port, is_resumable_port};
 use crate::ratelimit::RateLimiter;
 use crate::reassembly::{Reassembled, Reassembler};
 use crate::router::{ExcludeIps, RouteDecision, RoutePolicy, TUN_V6_ADDR};
@@ -166,6 +166,17 @@ pub struct TunEngineConfig {
     /// segments keep arriving has no absolute read cap while that
     /// signalling continues.
     pub tcp_relay_idle_timeout: Option<Duration>,
+    /// Opt-in selective `beam-resume-v1` lane for low-rate flows
+    /// (push ports plus SSH by default, see
+    /// [`crate::proxy_tcp::is_resumable_port`]). `false` (the default)
+    /// keeps every flow on stock Vision exactly as before. When a
+    /// resumable dial falls back to Vision, the flow stays
+    /// non-resumable; only a stream that actually opened
+    /// `beam-resume-v1` is marked resumable in the stack.
+    pub enable_resume: bool,
+    /// Extra destination ports treated as resumable when
+    /// [`Self::enable_resume`] is set. Empty by default.
+    pub resume_extra_ports: Vec<u16>,
     /// UDP NAT bridge configuration.
     pub udp: UdpBridgeConfig,
     /// Optional built-in DNS interceptor (DoH / plain DNS + local suffix split).
@@ -1221,6 +1232,8 @@ where
                 Arc::clone(&drops),
                 config.tcp_relay_idle_timeout,
                 relay_activity_registry.clone(),
+                config.enable_resume,
+                config.resume_extra_ports.clone(),
                 shutdown.clone(),
             );
         }
@@ -1273,7 +1286,7 @@ where
                     &client_config.resolved_server_addrs(),
                 );
                 info!(generation, "network transition detected; resetting TCP flows, XUDP mux, and local DNS cache");
-                stack.reset_all(&mut tx_batch);
+                stack.reset_non_resumable(&mut tx_batch);
                 let reset_total = tx_batch.len();
                 let mut reset_attempted = 0usize;
                 for pkt in tx_batch.drain(..) {
@@ -3310,6 +3323,8 @@ fn spawn_tcp_relay(
     drops: Arc<DropCounters>,
     relay_idle: Option<Duration>,
     relay_activity_registry: Option<Arc<RelayActivityRegistry>>,
+    enable_resume: bool,
+    resume_extra_ports: Vec<u16>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let Ok(permit) = permits.try_acquire_owned() else {
@@ -3371,11 +3386,19 @@ fn spawn_tcp_relay(
             address,
             port: conn.dst.port(),
         };
+        let use_resume = enable_resume && is_resumable_port(dest.port, &resume_extra_ports);
         // Split before dialing so the first payload can be read while the
         // dial permit is held (bounded by FIRST_PAYLOAD_WAIT) and passed
         // to the dial as its initial bytes: the VLESS header and that
         // payload then share one outer TLS record instead of two writes.
         let (mut tun_r, mut tun_w) = conn.stream.into_split();
+        // Mark before the first-payload read and dial: a handover in
+        // either phase must not let `reset_non_resumable` RST a flow that
+        // is about to open resumably. Cleared below on Vision fallback or
+        // dial failure, so non-resumable flows never stay marked.
+        if use_resume {
+            tun_r.mark_resumable();
+        }
         let first_chunk = tokio::select! {
             biased;
             () = wait_shutdown(&mut shutdown) => {
@@ -3403,7 +3426,11 @@ fn spawn_tcp_relay(
             None => (Vec::new(), None),
         };
         let dial_start = Instant::now();
-        let (upstream, pooled) = tokio::select! {
+        // Cloned before the select: the reset branch borrows
+        // `network_reset` mutably, while the dial branch hands the
+        // driver its own receiver for path-epoch bumps.
+        let dial_path_epoch = network_reset.clone();
+        let (upstream, pooled, stream_is_resumable) = tokio::select! {
             biased;
             () = wait_shutdown(&mut shutdown) => {
                 drop(dial_permit);
@@ -3420,7 +3447,26 @@ fn spawn_tcp_relay(
                 tun_w.abort();
                 return;
             }
-            res = connect_tcp_vision_pooled_with_initial(&client_config, dest, &reality_pool, &initial) => {
+            res = async {
+                if use_resume {
+                    connect_tcp_resumable_or_vision(
+                        &client_config,
+                        dest.clone(),
+                        &reality_pool,
+                        &initial,
+                        dial_path_epoch.clone(),
+                    )
+                    .await
+                } else {
+                    connect_tcp_vision_pooled_with_initial(
+                        &client_config,
+                        dest.clone(),
+                        &reality_pool,
+                        &initial,
+                    )
+                    .await
+                }
+            } => {
                 drop(dial_permit);
                 match res {
                     Ok((stream, used_pool)) => {
@@ -3451,7 +3497,12 @@ fn spawn_tcp_relay(
                             network_reset.clone(),
                             shutdown.clone(),
                         );
-                        (stream, used_pool)
+                        let stream_is_resumable =
+                            matches!(stream, BeamTcpStream::Resumable(_));
+                        if use_resume && !stream_is_resumable {
+                            tun_r.clear_resumable();
+                        }
+                        (stream, used_pool, stream_is_resumable)
                     }
                     Err(err) => {
                         let failure = DialFailure::from_client_error(&err);
@@ -3480,6 +3531,9 @@ fn spawn_tcp_relay(
                                 "upstream dial failed; resetting local flow"
                             );
                         }
+                        if use_resume {
+                            tun_r.clear_resumable();
+                        }
                         tun_w.abort();
                         return;
                     }
@@ -3493,6 +3547,20 @@ fn spawn_tcp_relay(
             credit.accept(initial.len());
         }
         drop(initial_credit);
+
+        // Confirm the mark taken before dialing: only a stream that
+        // actually opened `beam-resume-v1` stays resumable, so
+        // `reset_non_resumable` keeps its local TCP state alive across
+        // handovers while its driver resumes. A Vision fallback was
+        // already cleared in the dial arm and stays non-resumable,
+        // resetting like any bulk flow. A failed resume surfaces as an
+        // I/O error from the stream (never a clean EOF), which
+        // `relay_s2c` turns into `tun_w.abort()` (RST) below.
+        if stream_is_resumable {
+            tun_r.mark_resumable();
+        } else {
+            tun_r.clear_resumable();
+        }
 
         let _flow_guard = activity.as_ref().map(TunnelActivity::enter_tcp_flow);
         let c2s_tracker = activity.clone();
@@ -3562,10 +3630,15 @@ fn spawn_tcp_relay(
         let exit = tokio::select! {
             biased;
             () = wait_shutdown(&mut shutdown) => TcpRelayExit::Shutdown,
+            // A resumable flow ignores the relay-level reset arm: its
+            // driver received the same path-epoch bump and suspends /
+            // resumes internally, and `reset_non_resumable` already
+            // spared its local TCP state. Non-resumable flows keep the
+            // immediate NetworkReset exit.
             Ok(()) = async {
                 match network_reset.as_mut() {
-                    Some(rx) => rx.changed().await,
-                    None => std::future::pending().await,
+                    Some(rx) if !stream_is_resumable => rx.changed().await,
+                    _ => std::future::pending().await,
                 }
             } => TcpRelayExit::NetworkReset,
             _ = async { tokio::join!(c2s, s2c) } => TcpRelayExit::Complete,
@@ -6250,6 +6323,8 @@ mod tests {
                 Arc::new(DropCounters::default()),
                 None,
                 None,
+                false,
+                Vec::new(),
                 shutdown_rx,
             );
             let echoed = timeout(Duration::from_secs(5), rx_out.recv())
@@ -7839,6 +7914,8 @@ mod tests {
             tcp_relay_idle_timeout: None,
             udp: UdpBridgeConfig::default(),
             dns: None,
+            enable_resume: false,
+            resume_extra_ports: Vec::new(),
             network_reset: Some(network_rx),
         };
         let (device, mut peer) = MemoryTun::pair(1500, 16);

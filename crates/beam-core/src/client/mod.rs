@@ -7,6 +7,7 @@
 
 pub mod link;
 pub mod pool;
+pub mod resume;
 mod upstream_tcp;
 pub mod xudp;
 
@@ -45,6 +46,7 @@ pub use pool::{
     RealityPool, WarmGuard, connect_tcp_vision_pooled, connect_tcp_vision_pooled_with_initial,
     connect_vless_pooled,
 };
+pub use resume::{ResumableTcpStream, ResumeCapabilityCache, connect_tcp_resumable_or_vision};
 pub use upstream_tcp::{
     ADAPTIVE_LOWAT_MAX, ADAPTIVE_LOWAT_MIN, ADAPTIVE_LOWAT_SAMPLE_BYTES,
     ADAPTIVE_LOWAT_TARGET_DIVISOR, AdaptiveNotsentLowat, compute_adaptive_notsent_lowat,
@@ -309,18 +311,54 @@ pub enum ClientError {
     Vless(#[from] VlessError),
 }
 
-/// A Vision-framed VLESS TCP stream over a REALITY TLS connection.
-pub type BeamTcpStream = VisionStream<VlessClientStream<TlsStream>>;
+/// A proxied TCP stream over a REALITY TLS connection: either the
+/// stock Vision-framed stream, or a `beam-resume-v1` resumable stream
+/// whose single-owner driver survives outer-transport loss.
+pub enum BeamTcpStream {
+    /// Stock `xtls-rprx-vision` stream (bulk and fallback flows).
+    Vision(Box<VisionStream<VlessClientStream<TlsStream>>>),
+    /// Selective `beam-resume-v1` stream (push/SSH-class flows).
+    Resumable(Box<ResumableTcpStream>),
+}
 
 impl BeamTcpStream {
+    /// Returns `true` when this is a resumable (`beam-resume-v1`)
+    /// stream whose local flow state survives a network handover.
+    pub const fn is_resumable(&self) -> bool {
+        matches!(self, Self::Resumable(_))
+    }
+
+    /// Returns `true` when the Vision read side switched to raw Direct.
+    /// Resumable streams never switch (framing stays until promotion).
+    pub fn read_is_raw(&self) -> bool {
+        match self {
+            Self::Vision(stream) => stream.read_is_raw(),
+            Self::Resumable(_) => false,
+        }
+    }
+
+    /// Returns `true` when the Vision write side switched to raw Direct.
+    /// Resumable streams never switch (framing stays until promotion).
+    pub fn write_is_raw(&self) -> bool {
+        match self {
+            Self::Vision(stream) => stream.write_is_raw(),
+            Self::Resumable(_) => false,
+        }
+    }
+
     /// Returns the underlying TCP socket descriptor on Unix.
     ///
     /// Valid only while this stream is alive; the relay tasks that use it
-    /// join before the stream drops in the same scope. Returns `None` on
+    /// join before the stream drops in the same scope. Returns `None`
+    /// for [`BeamTcpStream::Resumable`] (the driver owns a changing
+    /// outer transport, so no single descriptor is stable) and on
     /// non-Unix targets, which have no `RawFd` socket layer here.
     #[cfg(unix)]
     pub fn raw_fd(&self) -> Option<RawFd> {
-        Some(<Self as AsRawFd>::as_raw_fd(self))
+        match self {
+            Self::Vision(stream) => Some(AsRawFd::as_raw_fd(stream.as_ref())),
+            Self::Resumable(_) => None,
+        }
     }
 
     /// Returns the underlying TCP socket descriptor on Unix.
@@ -329,6 +367,52 @@ impl BeamTcpStream {
     #[cfg(not(unix))]
     pub fn raw_fd(&self) -> Option<std::os::raw::c_int> {
         None
+    }
+}
+
+impl From<VisionStream<VlessClientStream<TlsStream>>> for BeamTcpStream {
+    fn from(stream: VisionStream<VlessClientStream<TlsStream>>) -> Self {
+        Self::Vision(Box::new(stream))
+    }
+}
+
+impl AsyncRead for BeamTcpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Vision(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
+            Self::Resumable(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for BeamTcpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match &mut *self {
+            Self::Vision(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
+            Self::Resumable(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Vision(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
+            Self::Resumable(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Vision(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
+            Self::Resumable(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
+        }
     }
 }
 
@@ -363,7 +447,12 @@ pub(crate) async fn dial_tcp_at(
     )
     .await?;
     let rng = SmallRng::seed_from_u64(vision_seed());
-    Ok(VisionStream::new(vless, config.user_id, Vec::new(), rng))
+    Ok(BeamTcpStream::Vision(Box::new(VisionStream::new(
+        vless,
+        config.user_id,
+        Vec::new(),
+        rng,
+    ))))
 }
 
 /// Performs TCP connect, socket tuning, and the REALITY TLS 1.3 handshake.

@@ -38,6 +38,13 @@ pub const MAX_ADDONS_LEN: usize = u8::MAX as usize;
 /// Flow value used by XTLS Vision.
 pub const VISION_FLOW: &str = "xtls-rprx-vision";
 
+/// Flow value used by the native `beam-resume-v1` resumable lane.
+///
+/// Stock flows (`xtls-rprx-vision`, `beam-direct-v1`, empty) are unchanged;
+/// this value only selects the Phase C resumable framing inside the outer
+/// REALITY TLS stream.
+pub const FLOW_BEAM_RESUME_V1: &str = "beam-resume-v1";
+
 /// Wire length of the stock Vision addons protobuf message.
 pub const VISION_ADDONS_LEN: u8 = 0x12;
 
@@ -46,6 +53,15 @@ pub const VISION_ADDONS_LEN: u8 = 0x12;
 /// This is field 1 (`0x0a`), length 16 (`0x10`), followed by
 /// [`VISION_FLOW`].
 pub const VISION_ADDONS: &[u8] = b"\x0a\x10xtls-rprx-vision";
+
+/// Wire length of the `beam-resume-v1` addons protobuf message.
+pub const BEAM_RESUME_V1_ADDONS_LEN: u8 = 0x10;
+
+/// Protobuf bytes a beam client sends for the `beam-resume-v1` flow.
+///
+/// This is field 1 (`0x0a`), length 14 (`0x0e`), followed by
+/// [`FLOW_BEAM_RESUME_V1`].
+pub const BEAM_RESUME_V1_ADDONS: &[u8] = b"\x0a\x0ebeam-resume-v1";
 
 const FLOW_FIELD: u64 = 1;
 const SEED_FIELD: u64 = 2;
@@ -201,6 +217,15 @@ impl<'a> Addons<'a> {
         }
     }
 
+    /// Returns the native `beam-resume-v1` addons.
+    pub const fn beam_resume_v1() -> Self {
+        Self {
+            flow: Some(FLOW_BEAM_RESUME_V1),
+            seed: None,
+            raw: BEAM_RESUME_V1_ADDONS,
+        }
+    }
+
     /// Parses a protobuf addons message.
     ///
     /// Unknown fields of every valid wire type are skipped. Lengths are checked
@@ -266,6 +291,11 @@ impl<'a> Addons<'a> {
     /// Returns `true` if the Flow value is `xtls-rprx-vision`.
     pub fn is_vision(&self) -> bool {
         self.flow == Some(VISION_FLOW)
+    }
+
+    /// Returns `true` if the Flow value is `beam-resume-v1`.
+    pub fn is_beam_resume_v1(&self) -> bool {
+        self.flow == Some(FLOW_BEAM_RESUME_V1)
     }
 }
 
@@ -338,6 +368,11 @@ impl<'a> RequestHeader<'a> {
     /// Returns `true` if the request selected the XTLS Vision flow.
     pub fn is_vision(&self) -> bool {
         self.addons.is_vision()
+    }
+
+    /// Returns `true` if the request selected the `beam-resume-v1` flow.
+    pub fn is_beam_resume_v1(&self) -> bool {
+        self.addons.is_beam_resume_v1()
     }
 
     /// Encodes this request header into `out`.
@@ -706,6 +741,39 @@ mod tests {
         let parsed = Addons::parse(&addons).expect("valid Vision addons");
         assert_eq!(parsed, Addons::vision());
         assert_eq!(parsed.raw, VISION_ADDONS);
+    }
+
+    #[test]
+    fn parses_beam_resume_v1_addons() {
+        assert_eq!(FLOW_BEAM_RESUME_V1, "beam-resume-v1");
+        assert_eq!(FLOW_BEAM_RESUME_V1.len(), 14);
+        assert_eq!(BEAM_RESUME_V1_ADDONS_LEN, 0x10);
+        assert_eq!(
+            BEAM_RESUME_V1_ADDONS.len(),
+            usize::from(BEAM_RESUME_V1_ADDONS_LEN)
+        );
+
+        let addons = proto_bytes_field(FLOW_FIELD, FLOW_BEAM_RESUME_V1.as_bytes());
+        assert_eq!(addons, BEAM_RESUME_V1_ADDONS);
+
+        let destination = ipv4_destination(443);
+        let input = request(&addons, Command::Tcp, Some(&destination), b"");
+        let (header, body) = RequestHeader::parse(&input).expect("valid resume request");
+        assert!(header.addons.is_beam_resume_v1());
+        assert!(header.is_beam_resume_v1());
+        assert!(!header.is_vision());
+        assert!(body.is_empty());
+
+        let parsed = Addons::parse(&addons).expect("valid resume addons");
+        assert_eq!(parsed, Addons::beam_resume_v1());
+        assert_eq!(parsed.flow, Some(FLOW_BEAM_RESUME_V1));
+
+        // Stock flows are unchanged: Vision still parses as Vision, and an
+        // empty flow is neither Vision nor beam-resume-v1.
+        assert!(Addons::vision().is_vision());
+        assert!(!Addons::vision().is_beam_resume_v1());
+        assert!(!Addons::empty().is_beam_resume_v1());
+        assert_eq!(VISION_FLOW, "xtls-rprx-vision");
     }
 
     #[test]

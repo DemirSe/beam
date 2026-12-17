@@ -152,6 +152,81 @@ VLESS with `xtls-rprx-vision` is expected to work.
   (`sp.packet-addr.v2fly.arpa`), which selects packetaddr framing; a fixed UDP
   destination with port 0 is rejected before a socket is bound.
 
+### `beam-resume-v1` selective resumable lane
+
+- Scope: opt-in and selective. A client dials `beam-resume-v1` only for
+  configured low-rate flows (Android enables it for push ports `5222`, `5223`,
+  `5228..=5230`, `8883`, `1883` plus SSH `22`); every other flow, and every
+  flow when the client opt-in is off, stays on stock `xtls-rprx-vision`
+  byte-for-byte. The outer REALITY ClientHello and cover behaviour are
+  unchanged: the VLESS addons flow string is `beam-resume-v1` instead of
+  `xtls-rprx-vision`, and frames run inside the outer REALITY TLS stream
+  after standard VLESS authentication. Unauthenticated traffic never enters
+  this lane.
+- Framing: every frame is a 4-byte header `type u8 | flags u8 | len u16 BE`
+  plus `len` payload bytes. `flags` must be zero in v1 and `len` must not
+  exceed 16 KiB; the bound is checked from the header before any payload
+  buffer is allocated. Types: `OPEN (0x01)` = `version u8 (=1) |
+  requested_window u32 | initial_data`; `OPEN_OK (0x02)` = `session_id[16] |
+  token[32] | epoch u32 (=0) | granted_window u32`; `OPEN_DENIED (0x03)` =
+  `reason u8` (`1` disabled, `2` session budget exhausted); `DATA (0x04)` =
+  1..=16 KiB payload with an implicit monotonic `u64` offset per direction;
+  `ACK (0x05)` = `cumulative_accepted_offset u64`; `FIN (0x06)` =
+  `final_offset u64`; `RESUME_REQ (0x07)` = `session_id[16] | token[32] |
+  epoch u32 | client_recv_offset u64`; `RESUME_OK (0x08)` = `new_epoch u32 |
+  new_token[32] | server_recv_offset u64`. `PROMOTE_PREP/COMMIT/ACK
+  (0x09..0x0b)` are reserved empty frames for the later promotion phase.
+- Authentication and replay: the session token is 256-bit CSPRNG material,
+  compared in constant time and never logged. Every successful resume
+  rotates the token and increments the monotonic epoch; only
+  `epoch = current + 1` with the current token is accepted, and one
+  transport owns a session at a time. Offsets presented at resume must fall
+  inside the peer's retained replay range or the session closes.
+- Bounds: the replay window is 32 KiB per direction with at most 64
+  concurrent sessions (4 MiB replay RAM per side). On transport loss or a
+  path-epoch bump the client enters `Suspended`, keeps the local flow alive,
+  and retries the resume with 150 ms to 2 s exponential backoff inside a
+  60 s orphan-grace window (one one-shot deadline, armed only while
+  suspended; no periodic timers while active). It replays only bytes the
+  server has not acknowledged, from its 32 KiB client-to-server ring.
+  Every outer client write (`DATA`, `ACK`, `FIN`, replay, and
+  `RESUME_REQ`) is bounded by the client handshake timeout; a timeout
+  drops the wedged transport and suspends or retries instead of blocking
+  forever. Received application data is buffered in a driver-owned queue
+  bounded by the granted window and flushed to the application only when
+  its channel has room, so a saturated application reader never blocks
+  incoming or outgoing `ACK`s, a peer `FIN`, or a path-epoch bump.
+  Dropping the local stream aborts the driver and its transport reader
+  task at once and closes the outer socket; no task or file descriptor
+  leaks.
+- Resume retry and grace: a transient dial, write, read, timeout, or EOF
+  failure during `RESUME_REQ`/`RESUME_OK` is not an immediate reject.
+  The client retries with the same 150 ms to 2 s backoff until the 60 s
+  grace deadline expires. A malformed or unexpected frame, or a
+  `RESUME_OK` with a wrong epoch or out-of-range offset, is a definitive
+  reject and fails fast. Each successful resume rotates the session
+  token and increments the epoch. If the server rotates the token but
+  `RESUME_OK` is lost, later retries with the old token cannot succeed;
+  the flow then ends with an I/O error when the grace window expires.
+- Fallback: if the server answers `OPEN_DENIED` or closes/rejects the
+  connection before `OPEN_OK` (stock Xray/sing-box, or a beam server without
+  resume enabled), the client performs exactly one fallback dial on stock
+  Vision with the buffered initial payload. Only an explicit
+  `OPEN_DENIED(Disabled)` (reason `1`) or a protocol reject before
+  `OPEN_OK` negatively caches the endpoint for 5 minutes, so later flows
+  to that server skip the resume attempt. `OPEN_DENIED(SessionsFull)`
+  (reason `2`) and transient timeouts or resets fall back for that flow
+  only and are not cached; the next flow tries resume again. A failed
+  REALITY dial itself is not cached and does not fall back.
+- Termination: `FIN` is sent only for a real application half-close, never
+  synthesized on error. A peer `FIN` delivers read-EOF to the application
+  at once (queued once, behind any buffered data) while the client write
+  half stays open until the application shuts down writing and sends its
+  own `FIN`; mutual `FIN` then ends the stream with a clean EOF. A
+  definitively rejected resume or an expired grace window ends the
+  stream with an I/O error (never a clean EOF), so the TUN layer aborts
+  the local flow with RST instead of presenting truncation as FIN.
+
 ## XUDP, legacy UDP, and packetaddr
 
 - XUDP is carried in VLESS Mux frames: metadata length, stream ID, status,

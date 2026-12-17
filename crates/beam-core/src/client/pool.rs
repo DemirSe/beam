@@ -582,7 +582,12 @@ pub async fn connect_tcp_vision_pooled(
     .await?;
     let rng = SmallRng::seed_from_u64(vision_seed());
     Ok((
-        VisionStream::new(vless, config.user_id, Vec::new(), rng),
+        BeamTcpStream::Vision(Box::new(VisionStream::new(
+            vless,
+            config.user_id,
+            Vec::new(),
+            rng,
+        ))),
         used,
     ))
 }
@@ -663,7 +668,7 @@ async fn open_vision_with_initial_at(
             stage: STAGE_VLESS_FLUSH,
             source: err,
         })?;
-    Ok(stream)
+    Ok(BeamTcpStream::Vision(Box::new(stream)))
 }
 
 #[cfg(test)]

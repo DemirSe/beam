@@ -181,6 +181,8 @@ async fn tun_tcp_through_beam_server() {
             udp: UdpBridgeConfig::default(),
             dns: None,
             network_reset: None,
+            enable_resume: false,
+            resume_extra_ports: Vec::new(),
         };
         let stack = ProxyTcpStack::new(TcpStackConfig::default());
         let engine_task = tokio::spawn(run_tun_engine(engine_tun, stack, engine_cfg, shutdown_rx));
@@ -325,6 +327,8 @@ async fn tun_udp_and_reject_quic_work_end_to_end() {
             udp: UdpBridgeConfig::default(),
             dns: None,
             network_reset: None,
+            enable_resume: false,
+            resume_extra_ports: Vec::new(),
         };
         let stack = ProxyTcpStack::new(TcpStackConfig::default());
         let engine_task = tokio::spawn(run_tun_engine(engine_tun, stack, engine_cfg, shutdown_rx));
@@ -476,6 +480,8 @@ async fn tun_dns_split_and_tunneled_tcp_dns_end_to_end() {
             udp: UdpBridgeConfig::default(),
             dns: Some(dns_cfg),
             network_reset: None,
+            enable_resume: false,
+            resume_extra_ports: Vec::new(),
         };
         let stack = ProxyTcpStack::new(TcpStackConfig::default());
         let engine_task = tokio::spawn(run_tun_engine(engine_tun, stack, engine_cfg, shutdown_rx));
@@ -555,6 +561,8 @@ async fn tun_ipv6_quic_reject_end_to_end() {
             udp: UdpBridgeConfig::default(),
             dns: None,
             network_reset: None,
+            enable_resume: false,
+            resume_extra_ports: Vec::new(),
         };
         let stack = ProxyTcpStack::new(TcpStackConfig::default());
         let engine_task = tokio::spawn(run_tun_engine(engine_tun, stack, engine_cfg, shutdown_rx));
@@ -656,6 +664,8 @@ async fn tun_tcp_recovers_after_network_reset() {
             udp: UdpBridgeConfig::default(),
             dns: None,
             network_reset: Some(reset_rx),
+            enable_resume: false,
+            resume_extra_ports: Vec::new(),
         };
         let stack = ProxyTcpStack::new(TcpStackConfig::default());
         let engine_task = tokio::spawn(run_tun_engine(engine_tun, stack, engine_cfg, shutdown_rx));
@@ -838,6 +848,8 @@ async fn tun_ipv6_tcp_and_udp_loopback_end_to_end() {
             udp: UdpBridgeConfig::default(),
             dns: None,
             network_reset: None,
+            enable_resume: false,
+            resume_extra_ports: Vec::new(),
         };
         let stack = ProxyTcpStack::new(TcpStackConfig::default());
         let engine_task = tokio::spawn(run_tun_engine(engine_tun, stack, engine_cfg, shutdown_rx));
@@ -983,6 +995,8 @@ async fn tun_unreassemblable_udp_fragment_gets_one_frag_needed_reply() {
             udp: UdpBridgeConfig::default(),
             dns: None,
             network_reset: None,
+            enable_resume: false,
+            resume_extra_ports: Vec::new(),
         };
         let stack = ProxyTcpStack::new(TcpStackConfig::default());
         let engine_task = tokio::spawn(run_tun_engine(engine_tun, stack, engine_cfg, shutdown_rx));

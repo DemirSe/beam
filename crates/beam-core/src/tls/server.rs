@@ -37,7 +37,7 @@ use subtle::ConstantTimeEq;
 use tokio::io::ReadBuf;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::time::{Sleep, timeout, timeout_at};
 use zeroize::Zeroizing;
 
@@ -49,6 +49,10 @@ use crate::reality::auth::decode_short_id;
 use crate::reality::{Auth, AuthError, RealityAuthConfig, authenticate};
 use crate::relay::{
     DEFAULT_PIPE_SIZE, RelayActivity, RelayConfig, copy_one_way_async_with_metrics,
+};
+use crate::resume::{
+    RegistryError, ResumeFrame, ResumeIoError, ResumeRegistry, ResumeRequest, Session, SessionId,
+    SessionState, read_frame, write_frame,
 };
 use crate::tls::stream::{TlsStream, TlsStreamError};
 use crate::tls::{
@@ -1307,7 +1311,39 @@ pub struct TlsServerConfig {
     /// Sharded exact-replay filter for authenticated ClientHellos; each shard
     /// carries its own lock so handshakes only serialize within one shard.
     replay_cache: ReplayCache,
+    /// Opt-in `beam-resume-v1` session registry. `None` keeps stock
+    /// behavior byte-for-byte; when set, each session holds its
+    /// authenticated connection permit until close or grace expiry.
+    resume_registry: Option<Arc<ResumeRegistry<OwnedSemaphorePermit>>>,
+    /// Live transport-handoff senders keyed by session id. A successful
+    /// `RESUME_REQ` sends the new outer transport here; the session loop
+    /// that owns the target socket adopts it and detaches the stale one.
+    resume_senders: ResumeSenders,
 }
+
+/// Bounded handoff of one authenticated outer transport to a session loop.
+struct ResumeHandoff {
+    /// New outer transport (VLESS body prefix already applied).
+    transport: PrependStream<TlsStream>,
+    /// Attach generation after the resume rotation.
+    generation: u64,
+    /// Rotated epoch for `RESUME_OK`.
+    new_epoch: u32,
+    /// Rotated token for `RESUME_OK`. Secret: never logged.
+    new_token: [u8; 32],
+    /// Client-declared received offset into the server-to-client stream.
+    /// The unacked tail is re-snapshotted from the live ring at
+    /// adoption time, never carried from `registry.resume()`.
+    client_recv_offset: u64,
+}
+
+/// Session-id keyed handoff senders (capacity one per session loop).
+type ResumeSenders = Arc<Mutex<HashMap<SessionId, mpsc::Sender<ResumeHandoff>>>>;
+
+/// `OPEN_DENIED` reason: resume lane disabled on this server.
+const RESUME_OPEN_DENIED_DISABLED: u8 = 1;
+/// `OPEN_DENIED` reason: resumable-session budget exhausted.
+const RESUME_OPEN_DENIED_FULL: u8 = 2;
 
 impl TlsServerConfig {
     /// Builds a server configuration and generates the process-lifetime
@@ -1420,6 +1456,8 @@ impl TlsServerConfig {
             cover_limiter: Arc::new(IpLimiter::new(COVER_MAX_CONCURRENCY, COVER_MAX_PER_IP)),
             metrics: Arc::new(Metrics::default()),
             replay_cache: ReplayCache::with_capacity(max_time_diff, REPLAY_CACHE_CAPACITY),
+            resume_registry: None,
+            resume_senders: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -1512,6 +1550,34 @@ impl TlsServerConfig {
     pub fn with_relay_pipe_size(mut self, pipe_size: usize) -> Self {
         self.relay_pipe_size = pipe_size;
         self
+    }
+
+    /// Enables the `beam-resume-v1` lane with the given session registry.
+    ///
+    /// Sessions created from this registry hold their authenticated
+    /// connection permit, so target sockets never escape the configured
+    /// authenticated-connection limit.
+    #[must_use]
+    pub fn with_resume_registry(
+        mut self,
+        registry: Arc<ResumeRegistry<OwnedSemaphorePermit>>,
+    ) -> Self {
+        self.resume_registry = Some(registry);
+        self
+    }
+
+    /// Returns the resumable-session registry, if the lane is enabled.
+    #[must_use]
+    pub fn resume_registry(&self) -> Option<Arc<ResumeRegistry<OwnedSemaphorePermit>>> {
+        self.resume_registry.clone()
+    }
+
+    /// Returns the number of registered resumable sessions (0 when disabled).
+    #[must_use]
+    pub fn resume_session_count(&self) -> usize {
+        self.resume_registry
+            .as_ref()
+            .map_or(0, |registry| registry.len())
     }
 
     fn reality_config(&self) -> RealityAuthConfig<'_> {
@@ -1641,6 +1707,7 @@ impl fmt::Debug for TlsServerConfig {
                 "legacy_udp_available",
                 &self.legacy_udp_permits.available_permits(),
             )
+            .field("resume_sessions", &self.resume_session_count())
             .finish()
     }
 }
@@ -2279,7 +2346,11 @@ pub fn fuzz_client_hello_assembler(data: &[u8]) {
 /// Stock accepts an absent or explicitly empty flow (no Vision) and rejects
 /// unknown non-empty values.
 fn is_supported_flow(flow: Option<&str>) -> bool {
-    flow.is_none_or(|flow| flow.is_empty() || flow == crate::vless::VISION_FLOW)
+    flow.is_none_or(|flow| {
+        flow.is_empty()
+            || flow == crate::vless::VISION_FLOW
+            || flow == crate::vless::header::FLOW_BEAM_RESUME_V1
+    })
 }
 
 /// Returns the account UUID used for lookup.
@@ -2299,7 +2370,7 @@ async fn handle_authenticated(
     record: Vec<u8>,
     auth: Auth,
     config: &TlsServerConfig,
-    _connection_permit: OwnedSemaphorePermit,
+    connection_permit: OwnedSemaphorePermit,
     reservation: ReplayReservation<'_>,
 ) -> Result<ConnectionOutcome, TlsServerError> {
     // One absolute deadline covers TLS, VLESS request parsing, response
@@ -2358,6 +2429,12 @@ async fn handle_authenticated(
     if !request.flow_allowed {
         return Err(VlessError::UnsupportedFlow.into());
     }
+    // The resumable lane is TCP-only. Reject UDP/Mux/Rvs with this flow
+    // before any response header or dial, exactly like Vision UDP.
+    if request.resume_v1 && request.command != Command::Tcp {
+        tracing::debug!("beam-resume-v1 requires TCP; closing authenticated connection");
+        return Err(VlessError::UnsupportedFlow.into());
+    }
 
     match request.command {
         Command::Tcp => {
@@ -2368,6 +2445,20 @@ async fn handle_authenticated(
             // keepalive probes so carrier CGNAT state survives deep Doze.
             #[cfg(unix)]
             apply_push_keepalive(tls.as_raw_fd(), destination.port);
+            if request.resume_v1 {
+                // Boxed: the resume lane (frames, ring snapshot, session
+                // loop) must not inflate every connection future; only
+                // resume connections pay for its heap allocation.
+                return Box::pin(handle_resume_stream(
+                    tls,
+                    request.body,
+                    destination,
+                    config,
+                    connection_permit,
+                    deadline,
+                ))
+                .await;
+            }
             let dial_budget = deadline
                 .saturating_duration_since(tokio::time::Instant::now())
                 .min(MAX_DIAL_TIMEOUT);
@@ -2488,6 +2579,712 @@ async fn handle_authenticated(
     }
 }
 
+/// Removes the handoff sender and closes the registry slot, releasing
+/// the session permit. Idempotent; safe on every terminal loop exit.
+fn close_resume_session(
+    registry: &ResumeRegistry<OwnedSemaphorePermit>,
+    senders: &ResumeSenders,
+    session_id: &SessionId,
+) {
+    senders
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(session_id);
+    registry.close(session_id);
+}
+
+/// Writes one resume frame under a caller-owned deadline.
+async fn resume_write_outer<W>(
+    writer: &mut W,
+    frame: &ResumeFrame,
+    bound: Duration,
+) -> Result<(), ResumeIoError>
+where
+    W: AsyncWrite + Unpin,
+{
+    match timeout(bound, write_frame(writer, frame)).await {
+        Ok(result) => result,
+        Err(_) => Err(ResumeIoError::Io(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "resume write timed out",
+        ))),
+    }
+}
+
+/// Best-effort `OPEN_DENIED` answer: response header first, then the frame.
+async fn write_resume_denied(
+    outer: &mut PrependStream<TlsStream>,
+    deadline: tokio::time::Instant,
+    reason: u8,
+) {
+    let _ = timeout_at(deadline, outer.write_all(&ResponseHeader::new().to_bytes())).await;
+    let frame = ResumeFrame::OpenDenied { reason };
+    let _ = timeout_at(deadline, write_frame(outer, &frame)).await;
+}
+
+/// Handles one authenticated `beam-resume-v1` TCP stream.
+///
+/// The first frame decides the path: `OPEN` dials and registers a fresh
+/// session, `RESUME_REQ` authenticates against the registry and hands
+/// this transport to the owning session loop. Every other first frame,
+/// and every failed resume authentication, closes generically without
+/// touching the cover. `connection_permit` moves into the registry on
+/// `OPEN` success, drops inside `create` when the budget is full, and
+/// drops here once a resumed transport has been handed off.
+#[allow(clippy::too_many_arguments)]
+async fn handle_resume_stream(
+    mut tls: TlsStream,
+    body: Vec<u8>,
+    destination: NetLocation,
+    config: &TlsServerConfig,
+    connection_permit: OwnedSemaphorePermit,
+    deadline: tokio::time::Instant,
+) -> Result<ConnectionOutcome, TlsServerError> {
+    let outcome = ConnectionOutcome::Authenticated {
+        command: Command::Tcp,
+    };
+    tls.enable_bulk_reads();
+    let mut outer = PrependStream::new(tls, body);
+    // The absolute handshake deadline already bounds the TLS and VLESS
+    // reads; the first resume frame gets no extra budget beyond it.
+    let first = match timeout_at(deadline, read_frame(&mut outer)).await {
+        Ok(Ok(Some(frame))) => frame,
+        Ok(Ok(None)) => {
+            return Err(TlsServerError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "resume stream ended before the first frame",
+            )));
+        }
+        Ok(Err(ResumeIoError::Io(error))) => return Err(TlsServerError::Io(error)),
+        Ok(Err(_)) => {
+            return Err(TlsServerError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid resume first frame",
+            )));
+        }
+        Err(_) => {
+            return Err(TlsServerError::Timeout {
+                stage: "resume first frame read",
+            });
+        }
+    };
+
+    match first {
+        ResumeFrame::Open {
+            version: _,
+            requested_window,
+            initial_data,
+        } => {
+            let Some(registry) = config.resume_registry.clone() else {
+                write_resume_denied(&mut outer, deadline, RESUME_OPEN_DENIED_DISABLED).await;
+                return Ok(outcome);
+            };
+            // Grant the requested window clamped to the registry
+            // window; a zero request means "no preference".
+            let config_window = u32::try_from(registry.config().window_bytes()).unwrap_or(u32::MAX);
+            let granted_window = if requested_window > 0 {
+                requested_window.clamp(16_384u32.min(config_window), config_window)
+            } else {
+                config_window
+            };
+            // Reserve the registry slot and permit BEFORE dialing the
+            // target, so a full registry never churns a target TCP dial.
+            // A dial failure below closes the fresh session again.
+            let created =
+                match registry.create_with_granted_window(connection_permit, granted_window) {
+                    Ok(created) => created,
+                    Err(RegistryError::SessionsFull) => {
+                        write_resume_denied(&mut outer, deadline, RESUME_OPEN_DENIED_FULL).await;
+                        return Ok(outcome);
+                    }
+                    Err(_) => {
+                        write_resume_denied(&mut outer, deadline, RESUME_OPEN_DENIED_FULL).await;
+                        return Ok(outcome);
+                    }
+                };
+            // Register the handoff receiver before `OPEN_OK` so a fast
+            // resume can never arrive before the session loop exists.
+            let (sender, handoff_rx) = mpsc::channel::<ResumeHandoff>(1);
+            config
+                .resume_senders
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(created.session_id, sender);
+            let fail_open = |registry: &ResumeRegistry<OwnedSemaphorePermit>| {
+                close_resume_session(registry, &config.resume_senders, &created.session_id);
+            };
+            let dial_budget = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .min(MAX_DIAL_TIMEOUT);
+            // `dial` reaches `connect_target_socket`, which tunes the
+            // target socket (MSS, keepalive, user timeout). The push-port
+            // keepalive and idle floor were applied by the caller path.
+            let mut target = match dial(&destination, dial_budget).await {
+                Ok(target) => target,
+                Err(error) => {
+                    fail_open(&registry);
+                    return Err(error);
+                }
+            };
+            match timeout_at(deadline, outer.write_all(&ResponseHeader::new().to_bytes())).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    fail_open(&registry);
+                    return Err(TlsServerError::Io(error));
+                }
+                Err(_) => {
+                    fail_open(&registry);
+                    return Err(TlsServerError::Timeout {
+                        stage: "VLESS response write",
+                    });
+                }
+            }
+            let open_ok = ResumeFrame::OpenOk {
+                session_id: created.session_id,
+                token: created.token,
+                epoch: created.epoch,
+                granted_window: created.granted_window,
+            };
+            match timeout_at(deadline, write_frame(&mut outer, &open_ok)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => {
+                    fail_open(&registry);
+                    return Err(TlsServerError::Io(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "resume open-ok write failed",
+                    )));
+                }
+                Err(_) => {
+                    fail_open(&registry);
+                    return Err(TlsServerError::Timeout {
+                        stage: "resume open-ok write",
+                    });
+                }
+            }
+            let mut server_recv_offset = 0u64;
+            if !initial_data.is_empty() {
+                match timeout_at(deadline, target.write_all(&initial_data)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        fail_open(&registry);
+                        return Err(TlsServerError::Io(error));
+                    }
+                    Err(_) => {
+                        fail_open(&registry);
+                        return Err(TlsServerError::Timeout {
+                            stage: "resume initial data write",
+                        });
+                    }
+                }
+                match created.session.note_client_bytes(initial_data.len()) {
+                    Ok(offset) => server_recv_offset = offset,
+                    Err(_) => {
+                        fail_open(&registry);
+                        return Err(TlsServerError::Io(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "resume byte counter overflow",
+                        )));
+                    }
+                }
+            }
+            let idle_timeout =
+                relay_idle_timeout_for_port(config.relay_idle_timeout, destination.port);
+            // Outer frame writes get a short fixed bound, distinct
+            // from the (possibly hours-long) relay idle timeout: a
+            // stuck outer write must suspend, not hang or close.
+            let outer_write_timeout = config.handshake_timeout.min(Duration::from_secs(15));
+            Box::pin(run_resume_session(
+                registry,
+                Arc::clone(&config.resume_senders),
+                created.session,
+                created.session_id,
+                target,
+                outer,
+                server_recv_offset,
+                idle_timeout,
+                outer_write_timeout,
+                handoff_rx,
+            ))
+            .await
+        }
+        ResumeFrame::ResumeReq {
+            session_id,
+            token,
+            epoch,
+            client_recv_offset,
+        } => {
+            let Some(registry) = config.resume_registry.clone() else {
+                return Ok(outcome);
+            };
+            // Verify the handoff sender exists BEFORE rotating the
+            // token/epoch: a missing sender means the owning loop is
+            // gone, and rotating would strand the session unauthenticated.
+            let sender = config
+                .resume_senders
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&session_id)
+                .cloned();
+            let Some(sender) = sender else {
+                close_resume_session(&registry, &config.resume_senders, &session_id);
+                return Ok(outcome);
+            };
+            let request = ResumeRequest {
+                session_id,
+                token,
+                epoch,
+                client_recv_offset,
+            };
+            // One generic failure for unknown id, bad token, stale epoch,
+            // closed session, and out-of-range offset: close without a
+            // response header or frame, and never forward to the cover.
+            let resumed = match registry.resume(&request) {
+                Ok(resumed) => resumed,
+                Err(_) => return Ok(outcome),
+            };
+            // The session loop writes `RESUME_OK`, so the VLESS response
+            // header must precede it on this transport. Both a timeout
+            // and an inner I/O error mean the header did not land.
+            match timeout_at(deadline, outer.write_all(&ResponseHeader::new().to_bytes())).await {
+                Ok(Ok(())) => {}
+                _ => {
+                    // The token already rotated but `RESUME_OK` can no longer
+                    // arrive; re-suspend so the one-shot grace re-arms and the
+                    // loop expires the stranded session on schedule.
+                    let _ = registry.suspend(&session_id);
+                    return Ok(outcome);
+                }
+            }
+            let handoff = ResumeHandoff {
+                transport: outer,
+                generation: resumed.attach_generation,
+                new_epoch: resumed.new_epoch,
+                new_token: resumed.new_token,
+                client_recv_offset,
+            };
+            // Handed off: the session loop owns this transport now, and
+            // the temporary incoming permit is released below. A full or
+            // closed channel means a newer handoff already won or the
+            // loop is gone; close the session instead of stranding it
+            // in `Active` with a rotated token nobody can present.
+            if sender.try_send(handoff).is_err() {
+                close_resume_session(&registry, &config.resume_senders, &session_id);
+                drop(connection_permit);
+                return Ok(outcome);
+            }
+            drop(connection_permit);
+            Ok(outcome)
+        }
+        // Any other first frame is a protocol error on this lane: close
+        // cleanly without dialing, answering, or forwarding to the cover.
+        _ => Ok(outcome),
+    }
+}
+
+/// RAII cleanup for one resumable session: dropping the session
+/// future (abort or panic) without a terminal close must still
+/// unregister the session and release its permit. All terminal paths
+/// close explicitly first; this guard is the safety net, and closing
+/// twice is a no-op.
+struct ResumeSessionGuard {
+    registry: Arc<ResumeRegistry<OwnedSemaphorePermit>>,
+    senders: ResumeSenders,
+    session_id: SessionId,
+}
+
+impl Drop for ResumeSessionGuard {
+    fn drop(&mut self) {
+        close_resume_session(&self.registry, &self.senders, &self.session_id);
+    }
+}
+
+/// Single-owner loop for one resumable session.
+///
+/// Owns the target socket, the active outer transport, and every offset.
+/// The registry ring (via `Session`) is the shared replay store: this
+/// loop pushes acknowledged-flow bytes into it, and the `RESUME_REQ`
+/// handler reads its snapshot atomically under the same lock. While a
+/// transport is attached there is no periodic timer, only the relay idle
+/// deadline; while suspended the only timers are the registry one-shot
+/// grace deadline and one bounded re-suspend guard. A `FIN` is sent only
+/// on a real target EOF or after a valid client `FIN` -- never on error.
+/// Every outer frame write is bounded by `outer_write_timeout` (never
+/// the relay idle timeout): a timed-out or failed write suspends the
+/// session so its ring replays on resume instead of closing it.
+#[allow(clippy::too_many_arguments)]
+async fn run_resume_session(
+    registry: Arc<ResumeRegistry<OwnedSemaphorePermit>>,
+    senders: ResumeSenders,
+    session: Arc<Session<OwnedSemaphorePermit>>,
+    session_id: SessionId,
+    target: TcpStream,
+    first_transport: PrependStream<TlsStream>,
+    mut server_recv_offset: u64,
+    idle_timeout: Duration,
+    outer_write_timeout: Duration,
+    mut handoff_rx: mpsc::Receiver<ResumeHandoff>,
+) -> Result<ConnectionOutcome, TlsServerError> {
+    let _session_guard = ResumeSessionGuard {
+        registry: Arc::clone(&registry),
+        senders: Arc::clone(&senders),
+        session_id,
+    };
+    let outcome = ConnectionOutcome::Authenticated {
+        command: Command::Tcp,
+    };
+    let (mut target_read, mut target_write) = tokio::io::split(target);
+    let mut outer: Option<PrependStream<TlsStream>> = Some(first_transport);
+    let mut adopted_generation = session.current_attach_generation();
+    let mut client_fin = false;
+    let mut target_eof = false;
+    let mut target_fin_sent = false;
+    let mut last_ack_sent = server_recv_offset;
+    let mut pending: Option<ResumeHandoff> = None;
+    let mut target_buf = [0u8; crate::resume::MAX_PAYLOAD_LEN];
+    // One pinned idle deadline, reset on activity, instead of a fresh
+    // `sleep` allocation on every loop iteration.
+    let mut idle_sleep = Box::pin(tokio::time::sleep(idle_timeout));
+
+    loop {
+        if let Some(handoff) = pending.take() {
+            // Adopting a handoff detaches the stale transport.
+            outer = None;
+            if handoff.generation <= adopted_generation {
+                continue;
+            }
+            adopted_generation = handoff.generation;
+            // `resume` already checked this range atomically; re-check
+            // against the live ring before writing anything.
+            let in_range = handoff.client_recv_offset >= session.base_offset()
+                && handoff.client_recv_offset <= session.end_offset();
+            if !in_range {
+                close_resume_session(&registry, &senders, &session_id);
+                return Ok(outcome);
+            }
+            let mut transport = handoff.transport;
+            server_recv_offset = session.client_send_end();
+            let resume_ok = ResumeFrame::ResumeOk {
+                new_epoch: handoff.new_epoch,
+                new_token: handoff.new_token,
+                server_recv_offset,
+            };
+            if resume_write_outer(&mut transport, &resume_ok, outer_write_timeout)
+                .await
+                .is_err()
+            {
+                let _ = session.suspend();
+                continue;
+            }
+            last_ack_sent = server_recv_offset;
+            // Re-snapshot the unacked tail from the LIVE ring right
+            // before replaying: bytes the still-attached stale
+            // transport delivered between `registry.resume()` and this
+            // adoption are in the ring but not in any earlier snapshot.
+            let replay = match session.replay_from(handoff.client_recv_offset) {
+                Ok(replay) => replay,
+                Err(_) => {
+                    let _ = session.suspend();
+                    continue;
+                }
+            };
+            let mut write_failed = false;
+            for chunk in replay.chunks(crate::resume::MAX_PAYLOAD_LEN) {
+                let frame = ResumeFrame::Data {
+                    payload: chunk.to_vec(),
+                };
+                if resume_write_outer(&mut transport, &frame, outer_write_timeout)
+                    .await
+                    .is_err()
+                {
+                    write_failed = true;
+                    break;
+                }
+            }
+            if write_failed {
+                let _ = session.suspend();
+                continue;
+            }
+            outer = Some(transport);
+            if client_fin && target_eof {
+                if !target_fin_sent {
+                    let fin = ResumeFrame::Fin {
+                        final_offset: session.end_offset(),
+                    };
+                    if let Some(outer_stream) = outer.as_mut() {
+                        let _ = resume_write_outer(outer_stream, &fin, outer_write_timeout).await;
+                    }
+                }
+                close_resume_session(&registry, &senders, &session_id);
+                return Ok(outcome);
+            }
+            if target_eof && !target_fin_sent {
+                let fin = ResumeFrame::Fin {
+                    final_offset: session.end_offset(),
+                };
+                let mut sent = false;
+                if let Some(outer_stream) = outer.as_mut() {
+                    sent = resume_write_outer(outer_stream, &fin, outer_write_timeout)
+                        .await
+                        .is_ok();
+                }
+                if sent {
+                    target_fin_sent = true;
+                } else {
+                    outer = None;
+                    let _ = session.suspend();
+                }
+            }
+            continue;
+        }
+
+        if outer.is_none() {
+            // Suspended: wait for a handoff or the one grace deadline.
+            if session.state() == SessionState::Closed {
+                close_resume_session(&registry, &senders, &session_id);
+                return Ok(outcome);
+            }
+            // Idempotent while suspended: keeps the original deadline.
+            let _ = session.suspend();
+            let deadline = session.grace_deadline();
+            let no_deadline = deadline.is_none();
+            tokio::select! {
+                biased;
+                handoff = handoff_rx.recv() => {
+                    match handoff {
+                        Some(handoff) => pending = Some(handoff),
+                        None => {
+                            close_resume_session(&registry, &senders, &session_id);
+                            return Ok(outcome);
+                        }
+                    }
+                }
+                _ = async move {
+                    match deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending::<>().await,
+                    }
+                } => {}
+                // A resume rotated the session to Active but its handoff
+                // never arrived (handler died mid-write). Re-suspend
+                // within one idle bound instead of waiting forever.
+                _ = tokio::time::sleep(idle_timeout), if no_deadline => {
+                    let _ = session.suspend();
+                }
+            }
+            if pending.is_none()
+                && session.state() == SessionState::Suspended
+                && let Some(deadline) = session.grace_deadline()
+                && tokio::time::Instant::now() >= deadline
+            {
+                registry.expire_sessions(tokio::time::Instant::now());
+                close_resume_session(&registry, &senders, &session_id);
+                return Ok(outcome);
+            }
+            continue;
+        }
+
+        // Active: biased toward a detaching handoff, then outer frames,
+        // then target bytes, then the idle deadline.
+        enum ActiveEvent {
+            Handoff(Option<ResumeHandoff>),
+            Frame(Result<Option<ResumeFrame>, ResumeIoError>),
+            Target(io::Result<usize>),
+            Idle,
+        }
+        let capacity = registry.config().window_bytes();
+        let buffered = usize::try_from(session.end_offset().saturating_sub(session.base_offset()))
+            .unwrap_or(usize::MAX);
+        let available = capacity.saturating_sub(buffered);
+        let target_enabled = !target_eof && available > 0;
+        let read_len = available.min(crate::resume::MAX_PAYLOAD_LEN);
+        let event = {
+            let Some(outer_stream) = outer.as_mut() else {
+                continue;
+            };
+            tokio::select! {
+                biased;
+                handoff = handoff_rx.recv() => ActiveEvent::Handoff(handoff),
+                frame = read_frame(outer_stream) => ActiveEvent::Frame(frame),
+                count = target_read.read(&mut target_buf[..read_len]), if target_enabled => {
+                    ActiveEvent::Target(count)
+                }
+                _ = &mut idle_sleep => ActiveEvent::Idle,
+            }
+        };
+        // Any non-idle event is activity: restart the one idle deadline.
+        if !matches!(event, ActiveEvent::Idle) {
+            idle_sleep
+                .as_mut()
+                .reset(tokio::time::Instant::now() + idle_timeout);
+        }
+
+        match event {
+            ActiveEvent::Handoff(Some(handoff)) => pending = Some(handoff),
+            ActiveEvent::Handoff(None) => {
+                close_resume_session(&registry, &senders, &session_id);
+                return Ok(outcome);
+            }
+            ActiveEvent::Idle => {
+                close_resume_session(&registry, &senders, &session_id);
+                return Err(TlsServerError::Timeout {
+                    stage: "resume idle",
+                });
+            }
+            ActiveEvent::Target(Ok(0)) => {
+                target_eof = true;
+                if !target_fin_sent {
+                    let fin = ResumeFrame::Fin {
+                        final_offset: session.end_offset(),
+                    };
+                    let mut sent = false;
+                    if let Some(outer_stream) = outer.as_mut() {
+                        sent = resume_write_outer(outer_stream, &fin, outer_write_timeout)
+                            .await
+                            .is_ok();
+                    }
+                    if sent {
+                        target_fin_sent = true;
+                    } else if !client_fin {
+                        outer = None;
+                        let _ = session.suspend();
+                        continue;
+                    }
+                }
+                if client_fin {
+                    close_resume_session(&registry, &senders, &session_id);
+                    return Ok(outcome);
+                }
+            }
+            ActiveEvent::Target(Ok(count)) => {
+                let data = target_buf[..count].to_vec();
+                if session.push_server_data(&data).is_err() {
+                    // Window raced shut since the read length was picked;
+                    // close cleanly rather than dropping bytes silently.
+                    close_resume_session(&registry, &senders, &session_id);
+                    return Ok(outcome);
+                }
+                let frame = ResumeFrame::Data { payload: data };
+                let mut failed = true;
+                if let Some(outer_stream) = outer.as_mut() {
+                    failed = resume_write_outer(outer_stream, &frame, outer_write_timeout)
+                        .await
+                        .is_err();
+                }
+                if failed {
+                    // Bytes stay in the ring for replay on resume.
+                    outer = None;
+                    let _ = session.suspend();
+                }
+            }
+            ActiveEvent::Target(Err(error)) => {
+                close_resume_session(&registry, &senders, &session_id);
+                return Err(TlsServerError::Io(error));
+            }
+            ActiveEvent::Frame(Err(ResumeIoError::Frame(_))) => {
+                close_resume_session(&registry, &senders, &session_id);
+                return Ok(outcome);
+            }
+            ActiveEvent::Frame(Err(_)) | ActiveEvent::Frame(Ok(None)) => {
+                // Transport EOF or I/O error: suspend, never synthesize FIN.
+                outer = None;
+                let _ = session.suspend();
+            }
+            ActiveEvent::Frame(Ok(Some(frame))) => match frame {
+                ResumeFrame::Data { payload } => {
+                    if client_fin {
+                        close_resume_session(&registry, &senders, &session_id);
+                        return Ok(outcome);
+                    }
+                    match timeout(idle_timeout, target_write.write_all(&payload)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            close_resume_session(&registry, &senders, &session_id);
+                            return Err(TlsServerError::Io(error));
+                        }
+                        Err(_) => {
+                            close_resume_session(&registry, &senders, &session_id);
+                            return Err(TlsServerError::Timeout {
+                                stage: "resume target write",
+                            });
+                        }
+                    }
+                    match session.note_client_bytes(payload.len()) {
+                        Ok(offset) => server_recv_offset = offset,
+                        Err(_) => {
+                            close_resume_session(&registry, &senders, &session_id);
+                            return Ok(outcome);
+                        }
+                    }
+                    if server_recv_offset != last_ack_sent {
+                        let ack = ResumeFrame::Ack {
+                            cumulative_accepted_offset: server_recv_offset,
+                        };
+                        let mut failed = true;
+                        if let Some(outer_stream) = outer.as_mut() {
+                            failed = resume_write_outer(outer_stream, &ack, outer_write_timeout)
+                                .await
+                                .is_err();
+                        }
+                        if failed {
+                            outer = None;
+                            let _ = session.suspend();
+                        } else {
+                            last_ack_sent = server_recv_offset;
+                        }
+                    }
+                }
+                ResumeFrame::Ack {
+                    cumulative_accepted_offset,
+                } => {
+                    if session.ack_server_data(cumulative_accepted_offset).is_err() {
+                        close_resume_session(&registry, &senders, &session_id);
+                        return Ok(outcome);
+                    }
+                }
+                ResumeFrame::Fin { final_offset } => {
+                    if final_offset != server_recv_offset {
+                        close_resume_session(&registry, &senders, &session_id);
+                        return Ok(outcome);
+                    }
+                    client_fin = true;
+                    match timeout(idle_timeout, target_write.shutdown()).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            close_resume_session(&registry, &senders, &session_id);
+                            return Err(TlsServerError::Io(error));
+                        }
+                        Err(_) => {
+                            close_resume_session(&registry, &senders, &session_id);
+                            return Err(TlsServerError::Timeout {
+                                stage: "resume target shutdown",
+                            });
+                        }
+                    }
+                    if target_eof {
+                        if !target_fin_sent {
+                            let fin = ResumeFrame::Fin {
+                                final_offset: session.end_offset(),
+                            };
+                            if let Some(outer_stream) = outer.as_mut() {
+                                let _ = resume_write_outer(outer_stream, &fin, outer_write_timeout)
+                                    .await;
+                            }
+                        }
+                        close_resume_session(&registry, &senders, &session_id);
+                        return Ok(outcome);
+                    }
+                }
+                // OPEN/RESUME/PROMOTE frames mid-session are protocol
+                // errors on this lane (promotion is Phase D): close.
+                _ => {
+                    close_resume_session(&registry, &senders, &session_id);
+                    return Ok(outcome);
+                }
+            },
+        }
+    }
+}
+
 /// Returns a per-connection seed for Vision padding.
 ///
 /// Padding lengths are traffic shaping, not authentication material. The seed
@@ -2595,6 +3392,8 @@ struct OwnedRequest {
     command: Command,
     destination: Option<NetLocation>,
     vision: bool,
+    /// Whether the request selected the `beam-resume-v1` flow.
+    resume_v1: bool,
     /// Resolved from the addons flow while the header is still borrowed, so no
     /// per-connection `String` is allocated just to compare it once.
     flow_allowed: bool,
@@ -2630,6 +3429,7 @@ where
                     command: header.command,
                     destination: header.destination,
                     vision: header.addons.is_vision(),
+                    resume_v1: header.addons.is_beam_resume_v1(),
                     flow_allowed: is_supported_flow(header.addons.flow),
                     body: body.to_vec(),
                 });

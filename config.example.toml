@@ -39,6 +39,13 @@ handshake_timeout_ms = 60000
 # least 4 hours here, so Doze-silent push sockets survive. The 30-minute
 # default matches the mobile client's 30-minute TCP idle timeout.
 idle_timeout_ms = 1800000
+# Optional seamless-mobility resume (`beam-resume-v1`, opt-in; default off).
+# When enabled, `max_resumable_sessions` must be at least 1 and at most
+# `max_connections / 4` (minimum 1), so resume permits cannot starve new
+# connections. `resume_orphan_grace_secs` must be between 5 and 120.
+# enable_resume = true
+# max_resumable_sessions = 64
+# resume_orphan_grace_secs = 60
 # Optional env override (not a config key): BEAM_SERVER_NOTSENT_LOWAT=<bytes>
 # between 65536 and 4194304 sets TCP_NOTSENT_LOWAT on accepted sockets for
 # download-bufferbloat A/B tests. Unset leaves the kernel default.
