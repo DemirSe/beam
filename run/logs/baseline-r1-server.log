@@ -1,0 +1,3 @@
+2026-12-17T18:24:33.585294Z  WARN beam: process soft fd limit is below the deployment floor; validate the service limit actual_fd_limit=1024 deployment_floor=65536
+2026-12-17T18:24:33.585330Z  WARN beam: sample identity values are unchanged; replace them before deployment fields=user.id, reality.private_key, reality.short_ids[0]
+2026-12-17T18:24:33.585357Z  WARN beam: splice task count clamped by pipe budget soft_pages=16384 soft_pages_source="sysctl" page_size=4096 page_size_source="sysconf" tasks_requested=2048 tasks_used=480

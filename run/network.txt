@@ -1,0 +1,54 @@
+== client ==
+1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000
+    link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00
+    inet 127.0.0.1/8 scope host lo
+       valid_lft forever preferred_lft forever
+    inet6 ::1/128 scope host 
+       valid_lft forever preferred_lft forever
+3: vc@if2: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc netem state UP group default qlen 10000
+    link/ether d6:56:08:9b:56:03 brd ff:ff:ff:ff:ff:ff link-netns tun-server
+    inet 10.10.1.2/24 scope global vc
+       valid_lft forever preferred_lft forever
+    inet6 fe80::d456:8ff:fe9b:5603/64 scope link tentative 
+       valid_lft forever preferred_lft forever
+10.10.1.0/24 dev vc proto kernel scope link src 10.10.1.2 
+fe80::/64 dev vc proto kernel metric 256 pref medium
+== server ==
+1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000
+    link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00
+    inet 127.0.0.1/8 scope host lo
+       valid_lft forever preferred_lft forever
+    inet6 ::1/128 scope host 
+       valid_lft forever preferred_lft forever
+2: sc@if3: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc netem state UP group default qlen 10000
+    link/ether fa:57:93:88:88:b0 brd ff:ff:ff:ff:ff:ff link-netns tun-client
+    inet 10.10.1.1/24 scope global sc
+       valid_lft forever preferred_lft forever
+    inet6 fe80::f857:93ff:fe88:88b0/64 scope link tentative 
+       valid_lft forever preferred_lft forever
+5: vs@if4: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default qlen 10000
+    link/ether 82:32:df:5b:4c:67 brd ff:ff:ff:ff:ff:ff link-netns tun-target
+    inet 10.10.2.1/24 scope global vs
+       valid_lft forever preferred_lft forever
+    inet6 fd00:2::1/64 scope global 
+       valid_lft forever preferred_lft forever
+    inet6 fe80::8032:dfff:fe5b:4c67/64 scope link tentative 
+       valid_lft forever preferred_lft forever
+10.10.1.0/24 dev sc proto kernel scope link src 10.10.1.1 
+10.10.2.0/24 dev vs proto kernel scope link src 10.10.2.1 
+== target ==
+1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000
+    link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00
+    inet 127.0.0.1/8 scope host lo
+       valid_lft forever preferred_lft forever
+    inet6 ::1/128 scope host 
+       valid_lft forever preferred_lft forever
+4: ts@if5: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default qlen 10000
+    link/ether 6e:f7:dc:18:c6:74 brd ff:ff:ff:ff:ff:ff link-netns tun-server
+    inet 10.10.2.2/24 scope global ts
+       valid_lft forever preferred_lft forever
+    inet6 fd00:2::2/64 scope global 
+       valid_lft forever preferred_lft forever
+    inet6 fe80::6cf7:dcff:fe18:c674/64 scope link tentative 
+       valid_lft forever preferred_lft forever
+10.10.2.0/24 dev ts proto kernel scope link src 10.10.2.2 
