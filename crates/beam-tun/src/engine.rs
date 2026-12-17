@@ -12,7 +12,8 @@ use beam_core::address::{Address, NetLocation};
 use beam_core::client::pool::{DEFAULT_MAX_IN_FLIGHT_WARMS, DEFAULT_POOL_TTL, WarmPoolStats};
 use beam_core::client::{
     AdaptiveNotsentLowat, BeamClientConfig, BeamTcpStream, ClientError, RealityPool,
-    connect_tcp_resumable_or_vision, connect_tcp_vision_pooled_with_initial, dial_reality_tls,
+    connect_tcp_resumable_or_vision_with_promote_hook, connect_tcp_vision_pooled_with_initial,
+    dial_reality_tls,
 };
 use beam_core::tls::TlsStreamError;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -3391,6 +3392,10 @@ fn spawn_tcp_relay(
         // dial permit is held (bounded by FIRST_PAYLOAD_WAIT) and passed
         // to the dial as its initial bytes: the VLESS header and that
         // payload then share one outer TLS record instead of two writes.
+        // Shared with the stack `TcpConn` (see `resumable_flag`): the
+        // promotion hook clears it directly, so a promoted flow stops
+        // being resumable at once, not on its next relay chunk.
+        let resumable_flag = conn.stream.resumable_flag();
         let (mut tun_r, mut tun_w) = conn.stream.into_split();
         // Mark before the first-payload read and dial: a handover in
         // either phase must not let `reset_non_resumable` RST a flow that
@@ -3399,6 +3404,23 @@ fn spawn_tcp_relay(
         if use_resume {
             tun_r.mark_resumable();
         }
+        // Set by the resume driver if the server promotes this flow
+        // to raw forwarding (Phase D). The hook clears the shared
+        // stack resumable flag immediately, so `reset_non_resumable`
+        // RSTs a promoted flow even while it sits idle; the
+        // `promoted` flag only stops the post-dial mark below from
+        // re-marking a flow that promoted during the dial.
+        let promoted = Arc::new(AtomicBool::new(false));
+        let on_promoted: Option<Arc<dyn Fn() + Send + Sync>> = if use_resume {
+            let flag = Arc::clone(&promoted);
+            let resumable_flag = Arc::clone(&resumable_flag);
+            Some(Arc::new(move || {
+                resumable_flag.store(false, Ordering::Release);
+                flag.store(true, Ordering::Release);
+            }))
+        } else {
+            None
+        };
         let first_chunk = tokio::select! {
             biased;
             () = wait_shutdown(&mut shutdown) => {
@@ -3449,12 +3471,13 @@ fn spawn_tcp_relay(
             }
             res = async {
                 if use_resume {
-                    connect_tcp_resumable_or_vision(
+                    connect_tcp_resumable_or_vision_with_promote_hook(
                         &client_config,
                         dest.clone(),
                         &reality_pool,
                         &initial,
                         dial_path_epoch.clone(),
+                        on_promoted.clone(),
                     )
                     .await
                 } else {
@@ -3549,14 +3572,15 @@ fn spawn_tcp_relay(
         drop(initial_credit);
 
         // Confirm the mark taken before dialing: only a stream that
-        // actually opened `beam-resume-v1` stays resumable, so
+        // actually opened `beam-resume-v1` (and has not already
+        // promoted to raw forwarding) stays resumable, so
         // `reset_non_resumable` keeps its local TCP state alive across
         // handovers while its driver resumes. A Vision fallback was
         // already cleared in the dial arm and stays non-resumable,
         // resetting like any bulk flow. A failed resume surfaces as an
         // I/O error from the stream (never a clean EOF), which
         // `relay_s2c` turns into `tun_w.abort()` (RST) below.
-        if stream_is_resumable {
+        if stream_is_resumable && !promoted.load(Ordering::Acquire) {
             tun_r.mark_resumable();
         } else {
             tun_r.clear_resumable();

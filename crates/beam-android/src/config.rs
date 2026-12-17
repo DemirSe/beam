@@ -273,14 +273,15 @@ impl AndroidEngineConfig {
             },
             max_tcp_connections: tcp_stack.max_connections,
             tcp_relay_idle_timeout: None,
-            // Android enables the selective resumable lane: push ports
-            // (5222, 5223, 5228..=5230, 8883, 1883) plus SSH (22) dial
-            // `beam-resume-v1` first and transparently fall back to
-            // stock Vision when the server has no resume support, so
-            // handovers keep those long-lived sockets alive with zero
-            // lost bytes while bulk flows stay on Vision/splice.
+            // Android enables the resumable lane for push ports
+            // (5222, 5223, 5228..=5230, 8883, 1883), SSH (22), and 443:
+            // short/interactive TLS flows (chat, WebSockets, short
+            // HTTPS APIs) survive handovers with zero lost bytes, and
+            // sustained TLS bulk on 443 promotes to raw/splice after
+            // the two-phase handoff. Flows transparently fall back to
+            // stock Vision when the server has no resume support.
             enable_resume: true,
-            resume_extra_ports: Vec::new(),
+            resume_extra_ports: vec![443],
             udp,
             dns,
             network_reset,
@@ -495,7 +496,11 @@ mod tests {
         assert_eq!(engine.max_tcp_connections, 128);
         assert!(engine.tcp_relay_idle_timeout.is_none());
         assert!(engine.enable_resume, "Android enables selective resume");
-        assert!(engine.resume_extra_ports.is_empty());
+        assert_eq!(
+            engine.resume_extra_ports,
+            vec![443],
+            "Android makes 443 resumable (Phase D promotion handles bulk)"
+        );
         assert_eq!(engine.udp.max_sessions, 128);
         assert_eq!(engine.udp.max_shards, beam_tun::MOBILE_XUDP_SHARDS);
         assert!(engine.route.reject_quic && engine.route.reject_ipv6);

@@ -155,8 +155,8 @@ VLESS with `xtls-rprx-vision` is expected to work.
 ### `beam-resume-v1` selective resumable lane
 
 - Scope: opt-in and selective. A client dials `beam-resume-v1` only for
-  configured low-rate flows (Android enables it for push ports `5222`, `5223`,
-  `5228..=5230`, `8883`, `1883` plus SSH `22`); every other flow, and every
+  configured flows (Android enables it for push ports `5222`, `5223`,
+  `5228..=5230`, `8883`, `1883`, SSH `22`, and port `443`); every other flow, and every
   flow when the client opt-in is off, stays on stock `xtls-rprx-vision`
   byte-for-byte. The outer REALITY ClientHello and cover behaviour are
   unchanged: the VLESS addons flow string is `beam-resume-v1` instead of
@@ -174,16 +174,19 @@ VLESS with `xtls-rprx-vision` is expected to work.
   `ACK (0x05)` = `cumulative_accepted_offset u64`; `FIN (0x06)` =
   `final_offset u64`; `RESUME_REQ (0x07)` = `session_id[16] | token[32] |
   epoch u32 | client_recv_offset u64`; `RESUME_OK (0x08)` = `new_epoch u32 |
-  new_token[32] | server_recv_offset u64`. `PROMOTE_PREP/COMMIT/ACK
-  (0x09..0x0b)` are reserved empty frames for the later promotion phase.
+  new_token[32] | server_recv_offset u64`. `PROMOTE_PREP (0x09)` /
+  `PROMOTE_COMMIT (0x0a)` / `PROMOTE_ACK (0x0b)` are empty frames for the
+  Phase D two-phase promotion below.
 - Authentication and replay: the session token is 256-bit CSPRNG material,
   compared in constant time and never logged. Every successful resume
   rotates the token and increments the monotonic epoch; only
   `epoch = current + 1` with the current token is accepted, and one
   transport owns a session at a time. Offsets presented at resume must fall
   inside the peer's retained replay range or the session closes.
-- Bounds: the replay window is 32 KiB per direction with at most 64
-  concurrent sessions (4 MiB replay RAM per side). On transport loss or a
+- Bounds: the replay window is 32 KiB per direction, with 64
+  concurrent sessions by default and a configured value of at most
+  `max_connections / 4` (minimum 1) (4 MiB replay RAM per side at the
+  default). On transport loss or a
   path-epoch bump the client enters `Suspended`, keeps the local flow alive,
   and retries the resume with 150 ms to 2 s exponential backoff inside a
   60 s orphan-grace window (one one-shot deadline, armed only while
@@ -218,6 +221,52 @@ VLESS with `xtls-rprx-vision` is expected to work.
   (reason `2`) and transient timeouts or resets fall back for that flow
   only and are not cached; the next flow tries resume again. A failed
   REALITY dial itself is not cached and does not fall back.
+- Promotion to raw (Phase D): when a resumable flow shows sustained bulk
+  demand, the server pauses at a complete inner TLS record boundary and
+  sends `PROMOTE_PREP`. The client pauses new application writes, flushes
+  every accepted byte, sends a final `ACK` for all received bytes, and
+  waits at most 5 s for `PROMOTE_COMMIT` (the client deadline covers the
+  server's 2 s drain plus 2 s commit phases plus margin). After every
+  `ACK` that frees window space the client drains more accepted bytes
+  held beyond the 32 KiB window, and it sends `PROMOTE_ACK` only once no
+  accepted bytes remain outside the replay ring and the ring is fully
+  ACKed. If `PROMOTE_COMMIT` arrives while bytes are still
+  unacknowledged, the client keeps waiting for the ACKs within the
+  deadline instead of dropping the held bytes or acknowledging promotion
+  early. A drop, timeout, or error before `PROMOTE_ACK` is written is
+  resumable: the client collects the framed reader's read half, reunites
+  the transport halves, and extracts and validates any already-decrypted
+  plaintext prefix before sending `PROMOTE_ACK` (the server waits idle
+  in its commit phase, so this order is race-free), and a failure at any
+  of those steps suspends the promotion back to the resumable lane with
+  zero lost bytes, because the ring, offsets, and held bytes survive.
+  Any failure after `PROMOTE_ACK` is written is terminal instead: the
+  server frees the session as soon as it reads the ack, so the client
+  surfaces an I/O error (RST at the TUN layer) and never tries to resume
+  the freed session. On the success path the client flushes the outer
+  TLS stream, switches the inner stream to raw handoff (any plaintext
+  prefix is delivered first; a partial-record state before the ack
+  aborts promotion resumably instead of panicking), frees the 32 KiB
+  replay ring and the session token, and forwards raw bytes in both
+  directions with half-close preserved. The server mirrors the switch
+  into its existing `splice(2)` path, so bulk flows run with zero framing
+  overhead. Promotion is allowed only for inner TLS 1.3 flows: the
+  server's Vision TLS detector must have observed a complete TLS 1.3
+  ServerHello. Non-TLS or plaintext flows never promote; they stay framed
+  inside the outer REALITY TLS stream. After promotion the TUN layer
+  clears the flow's resumable marking at once, so a later handover resets
+  the promoted bulk flow with the normal single reset wave instead of
+  sparing it. Android enables port `443` in the resumable scope: short or
+  interactive 443 flows (chat, WebSockets, short HTTPS APIs) are zero-drop
+  across handovers, while sustained TLS 1.3 bulk on 443 promotes to raw
+  `splice(2)`. That wider scope makes `limits.max_resumable_sessions` a
+  sizing knob: each session holds a 32 KiB replay window per direction
+  and keeps its slot while suspended until it resumes, closes, or its
+  grace expires, so size the budget for the peak number of concurrent
+  resumable flows (including suspended ones), not the steady state. At
+  the cap the server replies `OPEN_DENIED(SessionsFull)` and that flow
+  falls back to stock Vision with no zero-drop handover; it is not
+  negatively cached, so the next flow tries resume again.
 - Termination: `FIN` is sent only for a real application half-close, never
   synthesized on error. A peer `FIN` delivers read-EOF to the application
   at once (queued once, behind any buffered data) while the client write

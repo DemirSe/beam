@@ -46,7 +46,10 @@ pub use pool::{
     RealityPool, WarmGuard, connect_tcp_vision_pooled, connect_tcp_vision_pooled_with_initial,
     connect_vless_pooled,
 };
-pub use resume::{ResumableTcpStream, ResumeCapabilityCache, connect_tcp_resumable_or_vision};
+pub use resume::{
+    PROMOTE_TIMEOUT, ResumableTcpStream, ResumeCapabilityCache, connect_tcp_resumable_or_vision,
+    connect_tcp_resumable_or_vision_with_promote_hook,
+};
 pub use upstream_tcp::{
     ADAPTIVE_LOWAT_MAX, ADAPTIVE_LOWAT_MIN, ADAPTIVE_LOWAT_SAMPLE_BYTES,
     ADAPTIVE_LOWAT_TARGET_DIVISOR, AdaptiveNotsentLowat, compute_adaptive_notsent_lowat,

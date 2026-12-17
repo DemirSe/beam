@@ -448,3 +448,27 @@ fn tun_dns_peer_matches_kotlin_vpn_config_builder() {
         "Android dns_config must set tun_dns_peer to Kotlin TUN_DNS_IPV4"
     );
 }
+
+#[test]
+fn android_engine_enables_resume_on_443() {
+    // Android turns on the resumable lane and adds 443 to it: short TLS
+    // flows survive handovers, and sustained bulk on 443 promotes to raw
+    // forwarding (Phase D) instead of staying resumable.
+    let cfg = AndroidEngineConfig {
+        vless_uri: "vless://11111111-2222-3333-4444-555555555555@198.51.100.1:443?security=reality&pbk=AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE&sni=example.com&sid=01020304&flow=xtls-rprx-vision".to_owned(),
+        server_ip: Some("198.51.100.1".to_owned()),
+        ..AndroidEngineConfig::default()
+    };
+    let engine = cfg
+        .build_engine_config(None, None)
+        .expect("Android build_engine_config");
+    assert!(
+        engine.enable_resume,
+        "Android TunEngineConfig must enable resume"
+    );
+    assert_eq!(
+        engine.resume_extra_ports,
+        vec![443],
+        "Android TunEngineConfig must treat port 443 as resumable"
+    );
+}

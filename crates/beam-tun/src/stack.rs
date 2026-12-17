@@ -977,6 +977,18 @@ impl TunTcpStream {
             .is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 
+    /// Shared resumable flag: the same `Arc<AtomicBool>` the stack's
+    /// `TcpConn` holds and `reset_non_resumable` reads, so storing
+    /// `false` through the returned clone clears this flow's resumable
+    /// marking immediately, even while the flow sits idle. Stacks that
+    /// never attach a flag (`None`) yield a detached flag whose stores
+    /// affect nothing.
+    pub fn resumable_flag(&self) -> Arc<AtomicBool> {
+        self.resumable
+            .clone()
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)))
+    }
+
     /// Aborts the stream, signaling the stack to emit TCP `RST` instead of `FIN`.
     pub fn abort(&mut self) {
         if let Some(flag) = self.aborted.as_ref() {

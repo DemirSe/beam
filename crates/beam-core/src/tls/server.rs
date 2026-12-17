@@ -21,7 +21,6 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-#[cfg(any(test, feature = "fuzz"))]
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -33,7 +32,6 @@ use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, SubjectPublicKeyInfo
 use rustls::sign::{CertifiedKey, Signer, SigningKey, SingleCertAndKey};
 use rustls::{SignatureAlgorithm, SignatureScheme};
 use subtle::ConstantTimeEq;
-#[cfg(any(test, feature = "fuzz"))]
 use tokio::io::ReadBuf;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
@@ -60,7 +58,7 @@ use crate::tls::{
     TLS_RECORD_HEADER_LEN, client_hello_message_len,
 };
 use crate::udp::{LegacyUdpConfig, UdpClose, UdpError, handle_udp_stream};
-use crate::vision::VisionStream;
+use crate::vision::{TlsDetector, VisionStream};
 use crate::vless::{Command, MAX_REQUEST_HEADER_LEN, RequestHeader, ResponseHeader, VlessError};
 use crate::xudp::{
     DEFAULT_MAX_GLOBAL_SESSIONS, MuxError, XudpConfig, XudpSessionLimiter, handle_mux_stream,
@@ -1319,12 +1317,15 @@ pub struct TlsServerConfig {
     /// `RESUME_REQ` sends the new outer transport here; the session loop
     /// that owns the target socket adopts it and detaches the stale one.
     resume_senders: ResumeSenders,
+    /// Phase D promotion demand thresholds (production defaults unless
+    /// overridden; see [`PromotionThresholds`]).
+    promotion_thresholds: PromotionThresholds,
 }
 
 /// Bounded handoff of one authenticated outer transport to a session loop.
 struct ResumeHandoff {
     /// New outer transport (VLESS body prefix already applied).
-    transport: PrependStream<TlsStream>,
+    transport: ResumeOuter,
     /// Attach generation after the resume rotation.
     generation: u64,
     /// Rotated epoch for `RESUME_OK`.
@@ -1339,6 +1340,108 @@ struct ResumeHandoff {
 
 /// Session-id keyed handoff senders (capacity one per session loop).
 type ResumeSenders = Arc<Mutex<HashMap<SessionId, mpsc::Sender<ResumeHandoff>>>>;
+
+/// Phase D bulk-demand thresholds for promoting a resumable session
+/// to raw Vision Direct + `splice(2)`.
+///
+/// Production defaults are exact: the server-to-client ring saturated
+/// for at least 250 ms, or at least 256 KiB acknowledged within a
+/// ~1 s window. Tests override these via
+/// [`TlsServerConfig::with_promotion_thresholds`] to trigger promotion
+/// deterministically without waiting a second or moving huge buffers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromotionThresholds {
+    /// Ring-saturation duration that counts as sustained bulk demand.
+    pub saturation: Duration,
+    /// Acknowledged server-to-client bytes per window that count as
+    /// sustained bulk demand.
+    pub acked_bytes: u64,
+    /// Acknowledged-throughput window.
+    pub window: Duration,
+}
+
+impl Default for PromotionThresholds {
+    fn default() -> Self {
+        Self {
+            saturation: Duration::from_millis(250),
+            acked_bytes: 256 * 1024,
+            window: Duration::from_secs(1),
+        }
+    }
+}
+
+/// Bounded drain wait after `PROMOTE_PREP` (Phase D).
+const PROMOTE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bounded wait for `PROMOTE_ACK` after `PROMOTE_COMMIT` (Phase D).
+const PROMOTE_COMMIT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Event-checked cooldown before another promotion attempt after an
+/// abort. No timer is armed: eligibility is re-checked only when the
+/// next frame or target event arrives.
+const PROMOTE_ABORT_COOLDOWN: Duration = Duration::from_secs(30);
+
+/// Outer resumable transport: a served VLESS-body prefix over the
+/// inner `TlsStream`.
+///
+/// Unlike [`PrependStream`] this wrapper can hand the inner stream
+/// back at Phase D promotion, once the prefix is consumed (any
+/// remainder is returned as trailing client-to-server bytes).
+struct ResumeOuter {
+    prefix: Vec<u8>,
+    offset: usize,
+    tls: TlsStream,
+}
+
+impl ResumeOuter {
+    fn new(tls: TlsStream, prefix: Vec<u8>) -> Self {
+        Self {
+            prefix,
+            offset: 0,
+            tls,
+        }
+    }
+
+    /// Extracts the inner TLS stream plus any unconsumed prefix bytes.
+    fn into_tls(self) -> (TlsStream, Vec<u8>) {
+        let rest = self.prefix[self.offset..].to_vec();
+        (self.tls, rest)
+    }
+}
+
+impl AsyncRead for ResumeOuter {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        if this.offset < this.prefix.len() {
+            let remaining = &this.prefix[this.offset..];
+            let count = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..count]);
+            this.offset += count;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut this.tls).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for ResumeOuter {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.as_mut().get_mut().tls).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.as_mut().get_mut().tls).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.as_mut().get_mut().tls).poll_shutdown(cx)
+    }
+}
 
 /// `OPEN_DENIED` reason: resume lane disabled on this server.
 const RESUME_OPEN_DENIED_DISABLED: u8 = 1;
@@ -1458,6 +1561,7 @@ impl TlsServerConfig {
             replay_cache: ReplayCache::with_capacity(max_time_diff, REPLAY_CACHE_CAPACITY),
             resume_registry: None,
             resume_senders: Arc::new(Mutex::new(HashMap::new())),
+            promotion_thresholds: PromotionThresholds::default(),
         })
     }
 
@@ -1570,6 +1674,16 @@ impl TlsServerConfig {
     #[must_use]
     pub fn resume_registry(&self) -> Option<Arc<ResumeRegistry<OwnedSemaphorePermit>>> {
         self.resume_registry.clone()
+    }
+
+    /// Overrides the Phase D promotion demand thresholds.
+    ///
+    /// Production keeps [`PromotionThresholds::default`]; tests pass
+    /// smaller values so promotion triggers deterministically.
+    #[must_use]
+    pub fn with_promotion_thresholds(mut self, thresholds: PromotionThresholds) -> Self {
+        self.promotion_thresholds = thresholds;
+        self
     }
 
     /// Returns the number of registered resumable sessions (0 when disabled).
@@ -1708,6 +1822,7 @@ impl fmt::Debug for TlsServerConfig {
                 &self.legacy_udp_permits.available_permits(),
             )
             .field("resume_sessions", &self.resume_session_count())
+            .field("promotion_thresholds", &self.promotion_thresholds)
             .finish()
     }
 }
@@ -2612,11 +2727,7 @@ where
 }
 
 /// Best-effort `OPEN_DENIED` answer: response header first, then the frame.
-async fn write_resume_denied(
-    outer: &mut PrependStream<TlsStream>,
-    deadline: tokio::time::Instant,
-    reason: u8,
-) {
+async fn write_resume_denied(outer: &mut ResumeOuter, deadline: tokio::time::Instant, reason: u8) {
     let _ = timeout_at(deadline, outer.write_all(&ResponseHeader::new().to_bytes())).await;
     let frame = ResumeFrame::OpenDenied { reason };
     let _ = timeout_at(deadline, write_frame(outer, &frame)).await;
@@ -2633,7 +2744,7 @@ async fn write_resume_denied(
 /// drops here once a resumed transport has been handed off.
 #[allow(clippy::too_many_arguments)]
 async fn handle_resume_stream(
-    mut tls: TlsStream,
+    tls: TlsStream,
     body: Vec<u8>,
     destination: NetLocation,
     config: &TlsServerConfig,
@@ -2643,8 +2754,11 @@ async fn handle_resume_stream(
     let outcome = ConnectionOutcome::Authenticated {
         command: Command::Tcp,
     };
-    tls.enable_bulk_reads();
-    let mut outer = PrependStream::new(tls, body);
+    // No bulk reads on this lane: strict one-record-at-a-time reads
+    // keep the outer TLS record boundary clean so Phase D promotion
+    // can switch to raw without stranding coalesced ciphertext. The
+    // resumable lane is low-rate until promotion hands off to splice.
+    let mut outer = ResumeOuter::new(tls, body);
     // The absolute handshake deadline already bounds the TLS and VLESS
     // reads; the first resume frame gets no extra budget beyond it.
     let first = match timeout_at(deadline, read_frame(&mut outer)).await {
@@ -2800,9 +2914,14 @@ async fn handle_resume_stream(
                 created.session_id,
                 target,
                 outer,
+                initial_data,
                 server_recv_offset,
                 idle_timeout,
                 outer_write_timeout,
+                config.promotion_thresholds,
+                Arc::clone(&config.splice_permits),
+                config.relay_pipe_size,
+                Arc::clone(&config.metrics),
                 handoff_rx,
             ))
             .await
@@ -2898,6 +3017,577 @@ impl Drop for ResumeSessionGuard {
     }
 }
 
+/// Tracks whether one inner byte stream sits on a TLS record
+/// boundary. Any non-TLS byte pattern marks the stream invalid
+/// forever, so plaintext flows can never be promoted to raw.
+#[derive(Clone, Copy)]
+struct InnerRecordBoundary {
+    header: [u8; 5],
+    header_have: usize,
+    body_remaining: usize,
+    valid: bool,
+}
+
+impl Default for InnerRecordBoundary {
+    fn default() -> Self {
+        Self {
+            header: [0u8; 5],
+            header_have: 0,
+            body_remaining: 0,
+            valid: true,
+        }
+    }
+}
+
+impl InnerRecordBoundary {
+    const MAX_BODY: usize = 16_640;
+
+    fn feed(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() && self.valid {
+            if self.body_remaining == 0 {
+                let take = (TLS_RECORD_HEADER_LEN - self.header_have).min(bytes.len());
+                self.header[self.header_have..self.header_have + take]
+                    .copy_from_slice(&bytes[..take]);
+                self.header_have += take;
+                bytes = &bytes[take..];
+                if self.header_have == TLS_RECORD_HEADER_LEN {
+                    let len = usize::from(u16::from_be_bytes([self.header[3], self.header[4]]));
+                    let plausible = matches!(self.header[0], 20..=23)
+                        && self.header[1] == 0x03
+                        && len <= Self::MAX_BODY;
+                    if !plausible {
+                        self.valid = false;
+                        return;
+                    }
+                    if len == 0 {
+                        self.header_have = 0;
+                    } else {
+                        self.body_remaining = len;
+                    }
+                }
+            } else {
+                let take = self.body_remaining.min(bytes.len());
+                self.body_remaining -= take;
+                bytes = &bytes[take..];
+                if self.body_remaining == 0 {
+                    self.header_have = 0;
+                }
+            }
+        }
+    }
+
+    const fn at_boundary(&self) -> bool {
+        self.valid && self.header_have == 0
+    }
+}
+
+/// Event-driven sustained-bulk-demand tracker. It arms no timer: it
+/// is only evaluated when ACK or push events arrive, using their
+/// timestamps.
+struct PromotionDemand {
+    saturated_since: Option<tokio::time::Instant>,
+    window_start: tokio::time::Instant,
+    acked_at_window_start: u64,
+    met: bool,
+}
+
+impl PromotionDemand {
+    fn new() -> Self {
+        Self {
+            saturated_since: None,
+            window_start: tokio::time::Instant::now(),
+            acked_at_window_start: 0,
+            met: false,
+        }
+    }
+
+    fn note_push(&mut self, now: tokio::time::Instant, buffered: usize, capacity: usize) {
+        if buffered >= capacity && self.saturated_since.is_none() {
+            self.saturated_since = Some(now);
+        }
+    }
+
+    fn note_ack(
+        &mut self,
+        now: tokio::time::Instant,
+        acked_cumulative: u64,
+        buffered: usize,
+        capacity: usize,
+        thresholds: &PromotionThresholds,
+    ) {
+        if let Some(since) = self.saturated_since
+            && now.duration_since(since) >= thresholds.saturation
+        {
+            self.met = true;
+        }
+        if buffered < capacity {
+            self.saturated_since = None;
+        } else if self.saturated_since.is_none() {
+            self.saturated_since = Some(now);
+        }
+        let elapsed = now.duration_since(self.window_start);
+        if !thresholds.window.is_zero() && elapsed >= thresholds.window {
+            if acked_cumulative.saturating_sub(self.acked_at_window_start) >= thresholds.acked_bytes
+            {
+                self.met = true;
+            }
+            self.window_start = now;
+            self.acked_at_window_start = acked_cumulative;
+        }
+    }
+}
+
+/// Outcome of one `PROMOTE_PREP`/`PROMOTE_COMMIT` attempt.
+enum PromoteAttempt {
+    /// Raw handoff ready; the caller reunites the target halves and
+    /// enters the promoted splice relay.
+    Promoted(TlsStream),
+    /// Aborted cleanly; the session stays framed and `Active`.
+    Aborted,
+    /// Outer transport failed; the attempt already suspended.
+    Suspended,
+    /// A newer transport handoff arrived during the attempt.
+    Handoff(ResumeHandoff),
+    /// Protocol or I/O failure; the caller closes the session.
+    Fatal,
+}
+
+/// Runs the two-phase promotion handshake on the attached transport.
+///
+/// Phase 1 sends `PROMOTE_PREP`, pauses target reads, and drains
+/// until the replay ring is empty (bounded by
+/// [`PROMOTE_DRAIN_TIMEOUT`]). DATA frames already sent by the
+/// client are still written to the target, in wire order, before
+/// the commit ACK. Phase 2 sends `PROMOTE_COMMIT`, waits bounded
+/// for `PROMOTE_ACK`, flushes, then switches the outer stream to
+/// raw and returns any buffered trailing client bytes already
+/// written to the target. A timeout, transport drop, or handoff
+/// aborts cleanly: framed delivery continues or the session
+/// suspends for replay, with zero bytes lost either way.
+#[allow(clippy::too_many_arguments)]
+async fn attempt_promotion(
+    outer: &mut Option<ResumeOuter>,
+    target_write: &mut tokio::io::WriteHalf<TcpStream>,
+    session: &Session<OwnedSemaphorePermit>,
+    c2s_boundary: &mut InnerRecordBoundary,
+    s2c_boundary: &InnerRecordBoundary,
+    server_recv_offset: &mut u64,
+    last_ack_sent: &mut u64,
+    client_fin: &mut bool,
+    outer_write_timeout: Duration,
+    window_bytes: usize,
+    thresholds: &PromotionThresholds,
+    demand: &mut PromotionDemand,
+    abort_at: &mut Option<tokio::time::Instant>,
+    handoff_rx: &mut mpsc::Receiver<ResumeHandoff>,
+) -> PromoteAttempt {
+    let prep_failed = match outer.as_mut() {
+        Some(outer_stream) => {
+            resume_write_outer(outer_stream, &ResumeFrame::PromotePrep, outer_write_timeout)
+                .await
+                .is_err()
+        }
+        None => true,
+    };
+    if prep_failed {
+        *outer = None;
+        let _ = session.suspend();
+        return PromoteAttempt::Suspended;
+    }
+
+    // Phase 1: drain. Target reads stay paused in the caller loop
+    // because this future owns the loop until it returns.
+    let drain_deadline = tokio::time::Instant::now() + PROMOTE_DRAIN_TIMEOUT;
+    loop {
+        // Drained means the replay ring is empty. Client DATA sent
+        // before it read the prep is still consumed below (and
+        // again, in wire order, before the commit ACK), and the
+        // client's commit wait refuses to ACK promotion with a
+        // non-empty ring, so the ACK proves both sides drained.
+        if session.base_offset() == session.end_offset() {
+            break;
+        }
+        if tokio::time::Instant::now() >= drain_deadline {
+            *abort_at = Some(tokio::time::Instant::now());
+            return PromoteAttempt::Aborted;
+        }
+        enum DrainEvent {
+            Handoff(Option<ResumeHandoff>),
+            Frame(Result<Option<ResumeFrame>, ResumeIoError>),
+            Timeout,
+        }
+        let event = {
+            let Some(outer_stream) = outer.as_mut() else {
+                let _ = session.suspend();
+                return PromoteAttempt::Suspended;
+            };
+            tokio::select! {
+                biased;
+                handoff = handoff_rx.recv() => DrainEvent::Handoff(handoff),
+                frame = read_frame(outer_stream) => DrainEvent::Frame(frame),
+                _ = tokio::time::sleep_until(drain_deadline) => DrainEvent::Timeout,
+            }
+        };
+        match event {
+            DrainEvent::Handoff(Some(handoff)) => return PromoteAttempt::Handoff(handoff),
+            DrainEvent::Handoff(None) => return PromoteAttempt::Fatal,
+            DrainEvent::Timeout => {
+                *abort_at = Some(tokio::time::Instant::now());
+                return PromoteAttempt::Aborted;
+            }
+            DrainEvent::Frame(Err(ResumeIoError::Frame(_))) => return PromoteAttempt::Fatal,
+            DrainEvent::Frame(Err(_)) | DrainEvent::Frame(Ok(None)) => {
+                *outer = None;
+                let _ = session.suspend();
+                return PromoteAttempt::Suspended;
+            }
+            DrainEvent::Frame(Ok(Some(ResumeFrame::Ack {
+                cumulative_accepted_offset,
+            }))) => {
+                if session.ack_server_data(cumulative_accepted_offset).is_err() {
+                    return PromoteAttempt::Fatal;
+                }
+                let buffered =
+                    usize::try_from(session.end_offset().saturating_sub(session.base_offset()))
+                        .unwrap_or(usize::MAX);
+                demand.note_ack(
+                    tokio::time::Instant::now(),
+                    session.base_offset(),
+                    buffered,
+                    window_bytes,
+                    thresholds,
+                );
+            }
+            DrainEvent::Frame(Ok(Some(ResumeFrame::Data { payload }))) => {
+                c2s_boundary.feed(&payload);
+                match timeout_at(drain_deadline, target_write.write_all(&payload)).await {
+                    Ok(Ok(())) => {}
+                    _ => return PromoteAttempt::Fatal,
+                }
+                match session.note_client_bytes(payload.len()) {
+                    Ok(offset) => *server_recv_offset = offset,
+                    Err(_) => return PromoteAttempt::Fatal,
+                }
+                let ack = ResumeFrame::Ack {
+                    cumulative_accepted_offset: *server_recv_offset,
+                };
+                let mut failed = true;
+                if let Some(outer_stream) = outer.as_mut() {
+                    failed = resume_write_outer(outer_stream, &ack, outer_write_timeout)
+                        .await
+                        .is_err();
+                }
+                // A failed ACK write here only means the peer may
+                // already be gone; keep draining buffered DATA
+                // frames (each already written to the target above)
+                // until the drain condition or the transport EOF,
+                // so no buffered client bytes are stranded.
+                if !failed {
+                    *last_ack_sent = *server_recv_offset;
+                }
+            }
+            DrainEvent::Frame(Ok(Some(ResumeFrame::Fin { final_offset }))) => {
+                if final_offset != *server_recv_offset {
+                    return PromoteAttempt::Fatal;
+                }
+                *client_fin = true;
+                match timeout_at(drain_deadline, target_write.shutdown()).await {
+                    Ok(Ok(())) => {}
+                    _ => return PromoteAttempt::Fatal,
+                }
+                *abort_at = Some(tokio::time::Instant::now());
+                return PromoteAttempt::Aborted;
+            }
+            DrainEvent::Frame(Ok(Some(_))) => return PromoteAttempt::Fatal,
+        }
+    }
+
+    // Revalidate both inner record boundaries after the drain:
+    // C->S DATA consumed above may have left the client-to-server
+    // stream mid-record (or invalid), and the raw handoff is only
+    // safe on a clean boundary in both directions. Abort
+    // pre-Commit so the session stays framed and resumable.
+    if !c2s_boundary.at_boundary() || !s2c_boundary.at_boundary() {
+        *abort_at = Some(tokio::time::Instant::now());
+        return PromoteAttempt::Aborted;
+    }
+
+    // Phase 2: commit, then a bounded wait for the ACK frame. The
+    // client sends `PROMOTE_ACK` inside the outer TLS and only then
+    // switches its own sides to raw, so the ACK never races raw
+    // bytes into the server's TLS record reader.
+    let commit_failed = match outer.as_mut() {
+        Some(outer_stream) => resume_write_outer(
+            outer_stream,
+            &ResumeFrame::PromoteCommit,
+            outer_write_timeout,
+        )
+        .await
+        .is_err(),
+        None => true,
+    };
+    if commit_failed {
+        *outer = None;
+        let _ = session.suspend();
+        return PromoteAttempt::Suspended;
+    }
+    let commit_deadline = tokio::time::Instant::now() + PROMOTE_COMMIT_TIMEOUT;
+    loop {
+        enum CommitEvent {
+            Handoff(Option<ResumeHandoff>),
+            Frame(Result<Option<ResumeFrame>, ResumeIoError>),
+            Timeout,
+        }
+        let event = {
+            let Some(outer_stream) = outer.as_mut() else {
+                let _ = session.suspend();
+                return PromoteAttempt::Suspended;
+            };
+            tokio::select! {
+                biased;
+                handoff = handoff_rx.recv() => CommitEvent::Handoff(handoff),
+                frame = read_frame(outer_stream) => CommitEvent::Frame(frame),
+                _ = tokio::time::sleep_until(commit_deadline) => CommitEvent::Timeout,
+            }
+        };
+        match event {
+            CommitEvent::Handoff(Some(handoff)) => return PromoteAttempt::Handoff(handoff),
+            CommitEvent::Handoff(None) => return PromoteAttempt::Fatal,
+            CommitEvent::Timeout => {
+                *abort_at = Some(tokio::time::Instant::now());
+                return PromoteAttempt::Aborted;
+            }
+            CommitEvent::Frame(Err(ResumeIoError::Frame(_))) => return PromoteAttempt::Fatal,
+            CommitEvent::Frame(Err(_)) | CommitEvent::Frame(Ok(None)) => {
+                *outer = None;
+                let _ = session.suspend();
+                return PromoteAttempt::Suspended;
+            }
+            CommitEvent::Frame(Ok(Some(ResumeFrame::PromoteAck))) => break,
+            CommitEvent::Frame(Ok(Some(ResumeFrame::Ack {
+                cumulative_accepted_offset,
+            }))) => {
+                if session.ack_server_data(cumulative_accepted_offset).is_err() {
+                    return PromoteAttempt::Fatal;
+                }
+            }
+            CommitEvent::Frame(Ok(Some(ResumeFrame::Data { payload }))) => {
+                c2s_boundary.feed(&payload);
+                match timeout_at(commit_deadline, target_write.write_all(&payload)).await {
+                    Ok(Ok(())) => {}
+                    _ => return PromoteAttempt::Fatal,
+                }
+                match session.note_client_bytes(payload.len()) {
+                    Ok(offset) => *server_recv_offset = offset,
+                    Err(_) => return PromoteAttempt::Fatal,
+                }
+                // Mirror the drain phase: ACK so the client can
+                // drain its C->S replay ring before the raw switch.
+                // A failed ACK write only means the peer may already
+                // be gone; the next frame read surfaces that cleanly.
+                let ack = ResumeFrame::Ack {
+                    cumulative_accepted_offset: *server_recv_offset,
+                };
+                let mut failed = true;
+                if let Some(outer_stream) = outer.as_mut() {
+                    failed = resume_write_outer(outer_stream, &ack, outer_write_timeout)
+                        .await
+                        .is_err();
+                }
+                if !failed {
+                    *last_ack_sent = *server_recv_offset;
+                }
+            }
+            CommitEvent::Frame(Ok(Some(_))) => return PromoteAttempt::Fatal,
+        }
+    }
+
+    // Flush the outer TLS stream, switch both directions to raw,
+    // and forward any decrypted-but-unread trailing bytes to the
+    // target first so byte order is preserved across the boundary.
+    let flush_failed = match outer.as_mut() {
+        Some(outer_stream) => timeout(outer_write_timeout, outer_stream.flush())
+            .await
+            .map(|result| result.is_err())
+            .unwrap_or(true),
+        None => true,
+    };
+    if flush_failed {
+        *outer = None;
+        let _ = session.suspend();
+        return PromoteAttempt::Suspended;
+    }
+    let Some(taken) = outer.take() else {
+        return PromoteAttempt::Fatal;
+    };
+    let (mut tls, mut trailing) = taken.into_tls();
+    tls.switch_read_to_raw();
+    match tls.take_plaintext() {
+        Ok(mut buffered) => trailing.append(&mut buffered),
+        // Any TLS-buffer failure at the boundary (including a
+        // partial record) closes cleanly: the caller drops the
+        // sockets rather than risk losing or reordering bytes.
+        Err(_) => return PromoteAttempt::Fatal,
+    }
+    tls.switch_write_to_raw();
+    if !trailing.is_empty() {
+        match timeout_at(commit_deadline, target_write.write_all(&trailing)).await {
+            Ok(Ok(())) => {}
+            _ => return PromoteAttempt::Fatal,
+        }
+        match session.note_client_bytes(trailing.len()) {
+            Ok(offset) => *server_recv_offset = offset,
+            Err(_) => return PromoteAttempt::Fatal,
+        }
+    }
+    PromoteAttempt::Promoted(tls)
+}
+
+/// Relays a promoted raw client stream and target socket.
+///
+/// Each direction first copies through the (now raw) client stream
+/// up to the splice promotion threshold, then hands the duplicated
+/// descriptors to the same one-way `splice(2)` finish the Vision
+/// relay uses, permit acquisition included. A partial outer record
+/// surfaces as a read error in that first copy phase and closes the
+/// connection cleanly instead of reaching `splice` with bytes
+/// stranded in userspace.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+async fn relay_promoted_raw(
+    client: TlsStream,
+    mut target_read: tokio::io::ReadHalf<TcpStream>,
+    mut target_write: tokio::io::WriteHalf<TcpStream>,
+    target_fd: RawFd,
+    idle_timeout: Duration,
+    pipe_size: usize,
+    splice_permits: Arc<Semaphore>,
+    metrics: Arc<Metrics>,
+) -> Result<(), TlsServerError> {
+    let activity = Arc::new(RelayActivity::new());
+    let client_fd = client.as_raw_fd();
+    let (mut client_read, mut client_write) = tokio::io::split(client);
+    let result = {
+        let up = async {
+            let mut stop_guard = RelayStopGuard::new(activity.as_ref());
+            let result: Result<(), TlsServerError> = async {
+                let (copied_up, promote_up) = copy_direction_bounded(
+                    &mut client_read,
+                    &mut target_write,
+                    idle_timeout,
+                    Some(activity.as_ref()),
+                    Some(SPLICE_PROMOTION_BYTES),
+                    Some(metrics.as_ref()),
+                )
+                .await?;
+                if promote_up {
+                    finish_raw_vision_direction(
+                        &mut client_read,
+                        &mut target_write,
+                        idle_timeout,
+                        activity.as_ref(),
+                        metrics.as_ref(),
+                        &splice_permits,
+                        client_fd,
+                        target_fd,
+                        pipe_size,
+                        copied_up,
+                        "upload",
+                    )
+                    .await?;
+                }
+                Ok(())
+            }
+            .await;
+            stop_guard.disarm();
+            result
+        };
+        let down = async {
+            let mut stop_guard = RelayStopGuard::new(activity.as_ref());
+            let result: Result<(), TlsServerError> = async {
+                let (copied_down, promote_down) = copy_direction_bounded(
+                    &mut target_read,
+                    &mut client_write,
+                    idle_timeout,
+                    Some(activity.as_ref()),
+                    Some(SPLICE_PROMOTION_BYTES),
+                    Some(metrics.as_ref()),
+                )
+                .await?;
+                if promote_down {
+                    finish_raw_vision_direction(
+                        &mut target_read,
+                        &mut client_write,
+                        idle_timeout,
+                        activity.as_ref(),
+                        metrics.as_ref(),
+                        &splice_permits,
+                        target_fd,
+                        client_fd,
+                        pipe_size,
+                        copied_down,
+                        "download",
+                    )
+                    .await?;
+                }
+                Ok(())
+            }
+            .await;
+            stop_guard.disarm();
+            result
+        };
+        tokio::try_join!(up, down)
+    };
+    match result {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            if is_relay_idle_timeout(&error) {
+                shutdown_idle_relay(&mut client_write, &mut target_write).await;
+            }
+            Err(error)
+        }
+    }
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::too_many_arguments)]
+async fn relay_promoted_raw(
+    client: TlsStream,
+    mut target_read: tokio::io::ReadHalf<TcpStream>,
+    mut target_write: tokio::io::WriteHalf<TcpStream>,
+    _target_fd: (),
+    idle_timeout: Duration,
+    _pipe_size: usize,
+    _splice_permits: Arc<Semaphore>,
+    metrics: Arc<Metrics>,
+) -> Result<(), TlsServerError> {
+    let activity = Arc::new(RelayActivity::new());
+    let (mut client_read, mut client_write) = tokio::io::split(client);
+    let up = copy_direction(
+        &mut client_read,
+        &mut target_write,
+        idle_timeout,
+        Some(activity.as_ref()),
+        Some(metrics.as_ref()),
+    );
+    let down = copy_direction(
+        &mut target_read,
+        &mut client_write,
+        idle_timeout,
+        Some(activity.as_ref()),
+        Some(metrics.as_ref()),
+    );
+    match tokio::try_join!(up, down) {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            if is_relay_idle_timeout(&error) {
+                shutdown_idle_relay(&mut client_write, &mut target_write).await;
+            }
+            Err(error)
+        }
+    }
+}
+
 /// Single-owner loop for one resumable session.
 ///
 /// Owns the target socket, the active outer transport, and every offset.
@@ -2918,10 +3608,15 @@ async fn run_resume_session(
     session: Arc<Session<OwnedSemaphorePermit>>,
     session_id: SessionId,
     target: TcpStream,
-    first_transport: PrependStream<TlsStream>,
+    first_transport: ResumeOuter,
+    initial_data: Vec<u8>,
     mut server_recv_offset: u64,
     idle_timeout: Duration,
     outer_write_timeout: Duration,
+    promotion_thresholds: PromotionThresholds,
+    splice_permits: Arc<Semaphore>,
+    relay_pipe_size: usize,
+    metrics: Arc<Metrics>,
     mut handoff_rx: mpsc::Receiver<ResumeHandoff>,
 ) -> Result<ConnectionOutcome, TlsServerError> {
     let _session_guard = ResumeSessionGuard {
@@ -2932,8 +3627,12 @@ async fn run_resume_session(
     let outcome = ConnectionOutcome::Authenticated {
         command: Command::Tcp,
     };
+    #[cfg(unix)]
+    let target_fd = target.as_raw_fd();
+    #[cfg(not(unix))]
+    let target_fd = ();
     let (mut target_read, mut target_write) = tokio::io::split(target);
-    let mut outer: Option<PrependStream<TlsStream>> = Some(first_transport);
+    let mut outer: Option<ResumeOuter> = Some(first_transport);
     let mut adopted_generation = session.current_attach_generation();
     let mut client_fin = false;
     let mut target_eof = false;
@@ -2944,6 +3643,20 @@ async fn run_resume_session(
     // One pinned idle deadline, reset on activity, instead of a fresh
     // `sleep` allocation on every loop iteration.
     let mut idle_sleep = Box::pin(tokio::time::sleep(idle_timeout));
+    // Phase D promotion state. The dedicated detector inspects
+    // ONLY server-to-client target bytes: C->S bytes (initial data
+    // or DATA frames) never reach it, so many small C->S frames
+    // cannot exhaust its eight-buffer budget and crafted C->S
+    // bytes can never spoof the TLS 1.3 latch. `tls13_seen` flips
+    // only when a TLS 1.3 ServerHello completes during an S->C
+    // inspect. Non-TLS flows never set it and stay framed forever.
+    let mut s2c_detector = TlsDetector::new();
+    let mut tls13_seen = false;
+    let mut c2s_boundary = InnerRecordBoundary::default();
+    let mut s2c_boundary = InnerRecordBoundary::default();
+    let mut demand = PromotionDemand::new();
+    let mut promotion_abort_at: Option<tokio::time::Instant> = None;
+    c2s_boundary.feed(&initial_data);
 
     loop {
         if let Some(handoff) = pending.take() {
@@ -3035,6 +3748,96 @@ async fn run_resume_session(
                 }
             }
             continue;
+        }
+
+        // Phase D promotion gate: event-driven only, checked here at
+        // the top of the loop after the event that may have latched
+        // demand. Promotion requires an observed inner TLS 1.3
+        // ServerHello, sustained bulk demand, clean inner record
+        // boundaries in both directions, and cooldown expiry after
+        // any aborted attempt. Plaintext flows never pass the TLS
+        // gate and stay framed inside the outer TLS forever.
+        let promotion_cooled_down = promotion_abort_at.is_none_or(|at| {
+            tokio::time::Instant::now().duration_since(at) >= PROMOTE_ABORT_COOLDOWN
+        });
+        if outer.is_some()
+            && pending.is_none()
+            && demand.met
+            && tls13_seen
+            && !client_fin
+            && !target_eof
+            && c2s_boundary.at_boundary()
+            && s2c_boundary.at_boundary()
+            && promotion_cooled_down
+        {
+            match attempt_promotion(
+                &mut outer,
+                &mut target_write,
+                &session,
+                &mut c2s_boundary,
+                &s2c_boundary,
+                &mut server_recv_offset,
+                &mut last_ack_sent,
+                &mut client_fin,
+                outer_write_timeout,
+                registry.config().window_bytes(),
+                &promotion_thresholds,
+                &mut demand,
+                &mut promotion_abort_at,
+                &mut handoff_rx,
+            )
+            .await
+            {
+                PromoteAttempt::Promoted(tls) => {
+                    // Free the registry slot and replay rings now;
+                    // the connection permit stays held for the whole
+                    // promoted relay lifetime.
+                    let promoted_permit = registry.promote_remove(&session_id);
+                    senders
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(&session_id);
+                    let Some(promoted_permit) = promoted_permit else {
+                        close_resume_session(&registry, &senders, &session_id);
+                        return Ok(outcome);
+                    };
+                    let _promoted_permit = promoted_permit;
+                    return match relay_promoted_raw(
+                        tls,
+                        target_read,
+                        target_write,
+                        target_fd,
+                        idle_timeout,
+                        relay_pipe_size,
+                        splice_permits,
+                        metrics,
+                    )
+                    .await
+                    {
+                        Ok(()) => Ok(outcome),
+                        Err(error) => Err(error),
+                    };
+                }
+                PromoteAttempt::Aborted => {
+                    demand.met = false;
+                    continue;
+                }
+                PromoteAttempt::Suspended => {
+                    demand.met = false;
+                    promotion_abort_at = Some(tokio::time::Instant::now());
+                    continue;
+                }
+                PromoteAttempt::Handoff(handoff) => {
+                    demand.met = false;
+                    promotion_abort_at = Some(tokio::time::Instant::now());
+                    pending = Some(handoff);
+                    continue;
+                }
+                PromoteAttempt::Fatal => {
+                    close_resume_session(&registry, &senders, &session_id);
+                    return Ok(outcome);
+                }
+            }
         }
 
         if outer.is_none() {
@@ -3156,12 +3959,32 @@ async fn run_resume_session(
                 }
             }
             ActiveEvent::Target(Ok(count)) => {
+                // Inspect only freshly read target (S->C) bytes
+                // (never replay re-sends); the TLS 1.3 latch
+                // requires the dedicated detector to flip during
+                // this direction.
+                let was_xtls = s2c_detector.enable_xtls();
+                s2c_detector.inspect(&target_buf[..count]);
+                if !tls13_seen && s2c_detector.enable_xtls() && !was_xtls {
+                    tls13_seen = true;
+                }
+                s2c_boundary.feed(&target_buf[..count]);
                 let data = target_buf[..count].to_vec();
                 if session.push_server_data(&data).is_err() {
                     // Window raced shut since the read length was picked;
                     // close cleanly rather than dropping bytes silently.
                     close_resume_session(&registry, &senders, &session_id);
                     return Ok(outcome);
+                }
+                {
+                    let buffered =
+                        usize::try_from(session.end_offset().saturating_sub(session.base_offset()))
+                            .unwrap_or(usize::MAX);
+                    demand.note_push(
+                        tokio::time::Instant::now(),
+                        buffered,
+                        registry.config().window_bytes(),
+                    );
                 }
                 let frame = ResumeFrame::Data { payload: data };
                 let mut failed = true;
@@ -3191,6 +4014,8 @@ async fn run_resume_session(
             }
             ActiveEvent::Frame(Ok(Some(frame))) => match frame {
                 ResumeFrame::Data { payload } => {
+                    // C->S bytes never feed the S->C TLS detector.
+                    c2s_boundary.feed(&payload);
                     if client_fin {
                         close_resume_session(&registry, &senders, &session_id);
                         return Ok(outcome);
@@ -3240,6 +4065,19 @@ async fn run_resume_session(
                         close_resume_session(&registry, &senders, &session_id);
                         return Ok(outcome);
                     }
+                    {
+                        let buffered = usize::try_from(
+                            session.end_offset().saturating_sub(session.base_offset()),
+                        )
+                        .unwrap_or(usize::MAX);
+                        demand.note_ack(
+                            tokio::time::Instant::now(),
+                            session.base_offset(),
+                            buffered,
+                            registry.config().window_bytes(),
+                            &promotion_thresholds,
+                        );
+                    }
                 }
                 ResumeFrame::Fin { final_offset } => {
                     if final_offset != server_recv_offset {
@@ -3274,8 +4112,8 @@ async fn run_resume_session(
                         return Ok(outcome);
                     }
                 }
-                // OPEN/RESUME/PROMOTE frames mid-session are protocol
-                // errors on this lane (promotion is Phase D): close.
+                // OPEN/RESUME and stray PROMOTE frames outside a
+                // promotion attempt are protocol errors: close.
                 _ => {
                     close_resume_session(&registry, &senders, &session_id);
                     return Ok(outcome);

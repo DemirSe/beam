@@ -394,6 +394,9 @@ impl<P> Session<P> {
                 inner.state = SessionState::Closed;
                 inner.suspend_deadline = None;
                 inner.token.iter_mut().for_each(|byte| *byte = 0);
+                // Free the replay buffer now; a closed session never
+                // replays, and the `Arc` may outlive this call.
+                inner.ring = ReplayRing::new();
                 drop(inner.permit.take());
                 notify = true;
             }
@@ -401,6 +404,33 @@ impl<P> Session<P> {
         if notify {
             self.state_tx.send_replace(SessionState::Closed);
         }
+    }
+
+    /// Takes the connection permit for a Phase D promotion and closes
+    /// the session without dropping the permit. The caller holds the
+    /// permit for the promoted relay's lifetime. Returns `None` if the
+    /// session was already closed (its permit already dropped).
+    pub fn take_permit_and_close(&self) -> Option<P> {
+        let mut permit = None;
+        let mut notify = false;
+        {
+            let mut inner = self.lock_inner();
+            if inner.state != SessionState::Closed {
+                inner.state = SessionState::Closed;
+                inner.suspend_deadline = None;
+                inner.token.iter_mut().for_each(|byte| *byte = 0);
+                // Free the replay buffer (up to the 32 KiB window)
+                // immediately, even while this session `Arc` finishes
+                // dropping: promotion must not keep ring memory alive.
+                inner.ring = ReplayRing::new();
+                permit = inner.permit.take();
+                notify = true;
+            }
+        }
+        if notify {
+            self.state_tx.send_replace(SessionState::Closed);
+        }
+        permit
     }
 
     /// Resolves when the armed grace deadline passes, the session is
@@ -695,6 +725,16 @@ impl<P: Send + 'static> ResumeRegistry<P> {
             .cloned()
             .ok_or(RegistryError::AuthFailed)?;
         session.suspend()
+    }
+
+    /// Unregisters a session for Phase D promotion and returns its
+    /// connection permit WITHOUT dropping it: the registry slot and
+    /// replay ring are freed immediately while the caller keeps the
+    /// permit alive for the promoted raw/splice relay. Returns `None`
+    /// for an unknown session.
+    pub fn promote_remove(&self, session_id: &SessionId) -> Option<P> {
+        let session = self.lock_sessions().remove(session_id)?;
+        session.take_permit_and_close()
     }
 
     /// Closes and unregisters a session, releasing its permit.
@@ -1150,6 +1190,56 @@ mod tests {
 
         drop(created);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn promote_remove_frees_slot_without_dropping_permit() {
+        let drops = drop_counter();
+        let registry = registry_with(4, Duration::from_secs(60));
+        let created = registry
+            .create(CountingPermit(drops.clone()))
+            .expect("create");
+        let id = created.session_id;
+        created
+            .session
+            .push_server_data(&[0x5a; 64])
+            .expect("push buffered data");
+        assert_eq!(created.session.end_offset(), 64);
+
+        let permit = registry.promote_remove(&id).expect("permit taken");
+        assert_eq!(registry.len(), 0, "slot freed immediately");
+        assert_eq!(
+            created.session.base_offset(),
+            0,
+            "ring cleared on promotion"
+        );
+        assert_eq!(created.session.end_offset(), 0, "ring cleared on promotion");
+        assert!(
+            created
+                .session
+                .replay_from(0)
+                .expect("replay cleared ring")
+                .is_empty(),
+            "no buffered bytes survive promotion"
+        );
+        assert!(!registry.contains(&id));
+        assert_eq!(created.session.state(), SessionState::Closed);
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            0,
+            "permit still held by caller"
+        );
+
+        assert!(
+            registry.promote_remove(&id).is_none(),
+            "second take finds nothing"
+        );
+        drop(permit);
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            1,
+            "permit dropped exactly once, by caller"
+        );
     }
 
     #[test]
