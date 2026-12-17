@@ -297,6 +297,10 @@ impl AndroidEngineConfig {
         }
         let upstream = DnsUpstream::parse(&self.doh_url).map_err(|_| ConfigError::Dns)?;
         let mut dns = DnsConfig::mobile(upstream, None);
+        // Allow up to 16 concurrent DoH lookups with 4 passive pooled sockets
+        // so cold page loads resolve in 1-2 waves without adding idle timers.
+        dns.pool_max_size = 4;
+        dns.pool_max_concurrent = 16;
         // No pre-VPN local resolver is available here. Keep dotless names on
         // the tunneled resolver instead of failing them closed.
         dns.single_label_local = false;

@@ -536,6 +536,17 @@ pub async fn connect_vless_pooled(
     destination: Option<NetLocation>,
 ) -> Result<(VlessClientStream<TlsStream>, bool), ClientError> {
     let deadline = tokio::time::Instant::now() + config.handshake_timeout;
+    connect_vless_pooled_at(config, pool, command, addons, destination, deadline).await
+}
+
+async fn connect_vless_pooled_at(
+    config: &BeamClientConfig,
+    pool: &RealityPool,
+    command: Command,
+    addons: Addons<'_>,
+    destination: Option<NetLocation>,
+    deadline: tokio::time::Instant,
+) -> Result<(VlessClientStream<TlsStream>, bool), ClientError> {
     if let Some(tls) = pool.take() {
         match open_vless_on_tls_at(tls, config, command, addons, destination.clone(), deadline)
             .await
@@ -606,10 +617,40 @@ pub async fn connect_tcp_vision_pooled_with_initial(
     pool: &RealityPool,
     initial: &[u8],
 ) -> Result<(BeamTcpStream, bool), ClientError> {
-    if initial.is_empty() {
-        return connect_tcp_vision_pooled(config, destination, pool).await;
-    }
     let deadline = tokio::time::Instant::now() + config.handshake_timeout;
+    connect_tcp_vision_pooled_with_initial_at(config, destination, pool, initial, deadline).await
+}
+
+/// Like [`connect_tcp_vision_pooled_with_initial`], bounded by a caller-supplied
+/// deadline so a resume-to-Vision fallback shares one handshake budget.
+pub(crate) async fn connect_tcp_vision_pooled_with_initial_at(
+    config: &BeamClientConfig,
+    destination: NetLocation,
+    pool: &RealityPool,
+    initial: &[u8],
+    deadline: tokio::time::Instant,
+) -> Result<(BeamTcpStream, bool), ClientError> {
+    if initial.is_empty() {
+        let (vless, used) = connect_vless_pooled_at(
+            config,
+            pool,
+            Command::Tcp,
+            Addons::vision(),
+            Some(destination),
+            deadline,
+        )
+        .await?;
+        let rng = SmallRng::seed_from_u64(vision_seed());
+        return Ok((
+            BeamTcpStream::Vision(Box::new(VisionStream::new(
+                vless,
+                config.user_id,
+                Vec::new(),
+                rng,
+            ))),
+            used,
+        ));
+    }
     if let Some(tls) = pool.take() {
         match open_vision_with_initial_at(tls, config, destination.clone(), initial, deadline).await
         {

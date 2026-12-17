@@ -60,6 +60,7 @@ pub enum RingError {
 #[derive(Debug, Clone)]
 pub struct ReplayRing {
     buf: Vec<u8>,
+    head: usize,
     capacity: usize,
     base_offset: u64,
     end_offset: u64,
@@ -79,6 +80,7 @@ impl ReplayRing {
     pub fn new() -> Self {
         Self {
             buf: Vec::new(),
+            head: 0,
             capacity: DEFAULT_RING_CAPACITY,
             base_offset: 0,
             end_offset: 0,
@@ -94,6 +96,7 @@ impl ReplayRing {
         }
         Ok(Self {
             buf: Vec::new(),
+            head: 0,
             capacity,
             base_offset: 0,
             end_offset: 0,
@@ -107,12 +110,12 @@ impl ReplayRing {
 
     /// Number of bytes currently buffered (sent but unacknowledged).
     pub fn len(&self) -> usize {
-        self.buf.len()
+        self.buf.len().saturating_sub(self.head)
     }
 
     /// Returns `true` when no bytes are buffered.
     pub fn is_empty(&self) -> bool {
-        self.buf.is_empty()
+        self.head >= self.buf.len()
     }
 
     /// Offset of the oldest unacknowledged byte.
@@ -127,7 +130,19 @@ impl ReplayRing {
 
     /// Bytes that can still be pushed before the window fills.
     pub fn available_window(&self) -> usize {
-        self.capacity.saturating_sub(self.buf.len())
+        self.capacity.saturating_sub(self.len())
+    }
+
+    fn compact(&mut self) {
+        if self.head == 0 {
+            return;
+        }
+        if self.head >= self.buf.len() {
+            self.buf.clear();
+        } else {
+            self.buf.drain(..self.head);
+        }
+        self.head = 0;
     }
 
     /// Appends `data`, returning the offset at which it starts.
@@ -145,6 +160,9 @@ impl ReplayRing {
         let start = self.end_offset;
         let added = u64::try_from(data.len()).map_err(|_| RingError::OffsetOverflow)?;
         let end = start.checked_add(added).ok_or(RingError::OffsetOverflow)?;
+        if self.head > 0 && self.buf.len().saturating_add(data.len()) > self.capacity {
+            self.compact();
+        }
         self.buf.extend_from_slice(data);
         self.end_offset = end;
         Ok(start)
@@ -170,7 +188,13 @@ impl ReplayRing {
                 end: self.end_offset,
             }
         })?;
-        self.buf.drain(..drop_len);
+        self.head = self.head.saturating_add(drop_len);
+        if self.head >= self.buf.len() {
+            self.buf.clear();
+            self.head = 0;
+        } else if self.head >= self.capacity / 2 && self.head > 0 {
+            self.compact();
+        }
         self.base_offset = cumulative_offset;
         Ok(drop_len)
     }
@@ -179,7 +203,7 @@ impl ReplayRing {
     /// `offset`. `offset == end_offset` yields an empty slice.
     pub fn slice_from(&self, offset: u64) -> Result<&[u8], RingError> {
         let index = self.index_of(offset)?;
-        Ok(&self.buf[index..])
+        Ok(&self.buf[self.head + index..])
     }
 
     /// Copies the buffered bytes starting at `offset` (the replay tail).
@@ -327,6 +351,7 @@ mod tests {
         // direct field setup (same-module test).
         let mut ring = ReplayRing {
             buf: b"ab".to_vec(),
+            head: 0,
             capacity: 16,
             base_offset: u64::MAX - 2,
             end_offset: u64::MAX,
@@ -358,5 +383,24 @@ mod tests {
             );
         }
         assert_eq!(ring.replay_from(ring.base_offset()).expect("tail"), b"ddd");
+    }
+
+    #[test]
+    fn head_cursor_compacts_without_exceeding_capacity() {
+        let mut ring = ReplayRing::with_capacity(16).expect("capacity");
+        // Exercise push-triggered compaction: fill 12 bytes, ack 4 (head=4 < cap/2),
+        // then push 8 bytes (buf.len()+8 = 20 > 16) so `push` compacts in place.
+        ring.push(b"0123456789ab").expect("push 12");
+        assert_eq!(ring.ack(4).expect("ack 4"), 4);
+        assert_eq!(ring.head, 4);
+        ring.push(b"CDEFGHIJ").expect("push 8 triggers compact");
+        assert_eq!(ring.head, 0);
+        assert!(ring.buf.len() <= ring.capacity());
+        assert_eq!(ring.slice_from(4).expect("slice"), b"456789abCDEFGHIJ");
+        let remaining = ring.len();
+        assert_eq!(ring.ack(ring.end_offset()).expect("ack all"), remaining);
+        assert!(ring.is_empty());
+        assert_eq!(ring.head, 0);
+        assert!(ring.buf.is_empty());
     }
 }

@@ -53,6 +53,8 @@ class NetworkMonitor(
 
     companion object {
         const val DEBOUNCE_MS = 300L
+        /** Shorter debounce for loss so real Wi-Fi <-> 5G drops reseat promptly. */
+        const val LOSS_DEBOUNCE_MS = 75L
         private const val TAG = "NetworkMonitor"
 
         /**
@@ -352,9 +354,9 @@ class NetworkMonitor(
                     clearPendingSwitchLocked()
                     // Drop the loss start stamp but keep the latched loss flag: a
                     // revalidation after a cancelled loss reports an unknown duration
-                    // conservatively.
-                    validationLoss = validationLoss.copy(lostAtMs = null)
-                    // Debounce loss so a rapid Wi-Fi <-> 5G handoff doesn't reset twice.
+                    // Debounce loss briefly so sub-75ms flaps coalesce while real drops reseat fast.
+                    // Keep `validationLoss.lostAtMs` intact until the loss runnable actually fires
+                    // so a cancelled sub-75ms flap still benefits from the 5s validation grace.
                     pendingLoss?.let(handler::removeCallbacks)
                     val r = Runnable {
                         synchronized(callbackLock) {
@@ -368,7 +370,7 @@ class NetworkMonitor(
                         onNetworkLost()
                     }
                     pendingLoss = r
-                    handler.postDelayed(r, DEBOUNCE_MS)
+                    handler.postDelayed(r, LOSS_DEBOUNCE_MS)
                 }
             }
         }

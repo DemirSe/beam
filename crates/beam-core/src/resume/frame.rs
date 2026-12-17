@@ -251,32 +251,57 @@ impl fmt::Debug for ResumeFrame {
     }
 }
 
-/// Builds the bounded payload for `frame`, validating sizes first.
+/// Encodes `frame` (header + payload) onto the end of `out`.
 ///
-/// Returns `Err` before copying any payload bytes when the payload would
-/// exceed [`MAX_PAYLOAD_LEN`], so an oversized frame is never partially
-/// encoded into `out`.
-fn build_payload(frame: &ResumeFrame) -> Result<Vec<u8>, FrameError> {
+/// Validation completes before anything is appended, so a rejected frame
+/// leaves `out` unchanged.
+pub fn encode_frame(frame: &ResumeFrame, out: &mut Vec<u8>) -> Result<(), FrameError> {
+    let payload_len = match frame {
+        ResumeFrame::Open {
+            version,
+            initial_data,
+            ..
+        } => {
+            if *version != RESUME_VERSION {
+                return Err(FrameError::UnsupportedVersion(*version));
+            }
+            let len = 5usize.saturating_add(initial_data.len());
+            if len > MAX_PAYLOAD_LEN {
+                return Err(FrameError::PayloadTooLarge { len });
+            }
+            len
+        }
+        ResumeFrame::OpenOk { .. } => OPEN_OK_PAYLOAD_LEN,
+        ResumeFrame::OpenDenied { .. } => OPEN_DENIED_PAYLOAD_LEN,
+        ResumeFrame::Data { payload } => {
+            if payload.is_empty() {
+                return Err(FrameError::EmptyData);
+            }
+            if payload.len() > MAX_PAYLOAD_LEN {
+                return Err(FrameError::PayloadTooLarge { len: payload.len() });
+            }
+            payload.len()
+        }
+        ResumeFrame::Ack { .. } | ResumeFrame::Fin { .. } => OFFSET_PAYLOAD_LEN,
+        ResumeFrame::ResumeReq { .. } => RESUME_REQ_PAYLOAD_LEN,
+        ResumeFrame::ResumeOk { .. } => RESUME_OK_PAYLOAD_LEN,
+        ResumeFrame::PromotePrep | ResumeFrame::PromoteCommit | ResumeFrame::PromoteAck => 0,
+    };
+    let len =
+        u16::try_from(payload_len).map_err(|_| FrameError::PayloadTooLarge { len: payload_len })?;
+    out.reserve(HEADER_LEN + payload_len);
+    out.push(frame.frame_type());
+    out.push(0);
+    out.extend_from_slice(&len.to_be_bytes());
     match frame {
         ResumeFrame::Open {
             version,
             requested_window,
             initial_data,
         } => {
-            if *version != RESUME_VERSION {
-                return Err(FrameError::UnsupportedVersion(*version));
-            }
-            let len = 5usize
-                .checked_add(initial_data.len())
-                .ok_or(FrameError::PayloadTooLarge { len: usize::MAX })?;
-            if len > MAX_PAYLOAD_LEN {
-                return Err(FrameError::PayloadTooLarge { len });
-            }
-            let mut payload = Vec::with_capacity(len);
-            payload.push(*version);
-            payload.extend_from_slice(&requested_window.to_be_bytes());
-            payload.extend_from_slice(initial_data);
-            Ok(payload)
+            out.push(*version);
+            out.extend_from_slice(&requested_window.to_be_bytes());
+            out.extend_from_slice(initial_data);
         }
         ResumeFrame::OpenOk {
             session_id,
@@ -284,69 +309,39 @@ fn build_payload(frame: &ResumeFrame) -> Result<Vec<u8>, FrameError> {
             epoch,
             granted_window,
         } => {
-            let mut payload = Vec::with_capacity(OPEN_OK_PAYLOAD_LEN);
-            payload.extend_from_slice(session_id);
-            payload.extend_from_slice(token);
-            payload.extend_from_slice(&epoch.to_be_bytes());
-            payload.extend_from_slice(&granted_window.to_be_bytes());
-            Ok(payload)
+            out.extend_from_slice(session_id);
+            out.extend_from_slice(token);
+            out.extend_from_slice(&epoch.to_be_bytes());
+            out.extend_from_slice(&granted_window.to_be_bytes());
         }
-        ResumeFrame::OpenDenied { reason } => Ok(vec![*reason]),
-        ResumeFrame::Data { payload: data } => {
-            if data.is_empty() {
-                return Err(FrameError::EmptyData);
-            }
-            if data.len() > MAX_PAYLOAD_LEN {
-                return Err(FrameError::PayloadTooLarge { len: data.len() });
-            }
-            Ok(data.clone())
-        }
+        ResumeFrame::OpenDenied { reason } => out.push(*reason),
+        ResumeFrame::Data { payload } => out.extend_from_slice(payload),
         ResumeFrame::Ack {
             cumulative_accepted_offset,
-        } => Ok(cumulative_accepted_offset.to_be_bytes().to_vec()),
-        ResumeFrame::Fin { final_offset } => Ok(final_offset.to_be_bytes().to_vec()),
+        } => out.extend_from_slice(&cumulative_accepted_offset.to_be_bytes()),
+        ResumeFrame::Fin { final_offset } => out.extend_from_slice(&final_offset.to_be_bytes()),
         ResumeFrame::ResumeReq {
             session_id,
             token,
             epoch,
             client_recv_offset,
         } => {
-            let mut payload = Vec::with_capacity(RESUME_REQ_PAYLOAD_LEN);
-            payload.extend_from_slice(session_id);
-            payload.extend_from_slice(token);
-            payload.extend_from_slice(&epoch.to_be_bytes());
-            payload.extend_from_slice(&client_recv_offset.to_be_bytes());
-            Ok(payload)
+            out.extend_from_slice(session_id);
+            out.extend_from_slice(token);
+            out.extend_from_slice(&epoch.to_be_bytes());
+            out.extend_from_slice(&client_recv_offset.to_be_bytes());
         }
         ResumeFrame::ResumeOk {
             new_epoch,
             new_token,
             server_recv_offset,
         } => {
-            let mut payload = Vec::with_capacity(RESUME_OK_PAYLOAD_LEN);
-            payload.extend_from_slice(&new_epoch.to_be_bytes());
-            payload.extend_from_slice(new_token);
-            payload.extend_from_slice(&server_recv_offset.to_be_bytes());
-            Ok(payload)
+            out.extend_from_slice(&new_epoch.to_be_bytes());
+            out.extend_from_slice(new_token);
+            out.extend_from_slice(&server_recv_offset.to_be_bytes());
         }
-        ResumeFrame::PromotePrep | ResumeFrame::PromoteCommit | ResumeFrame::PromoteAck => {
-            Ok(Vec::new())
-        }
+        ResumeFrame::PromotePrep | ResumeFrame::PromoteCommit | ResumeFrame::PromoteAck => {}
     }
-}
-
-/// Encodes `frame` (header + payload) onto the end of `out`.
-///
-/// Validation completes before anything is appended, so a rejected frame
-/// leaves `out` unchanged.
-pub fn encode_frame(frame: &ResumeFrame, out: &mut Vec<u8>) -> Result<(), FrameError> {
-    let payload = build_payload(frame)?;
-    let len = u16::try_from(payload.len())
-        .map_err(|_| FrameError::PayloadTooLarge { len: payload.len() })?;
-    out.push(frame.frame_type());
-    out.push(0);
-    out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(&payload);
     Ok(())
 }
 
@@ -537,23 +532,40 @@ where
     if reader.read(&mut header[0..1]).await? == 0 {
         return Ok(None);
     }
-    reader
-        .read_exact(&mut header[1..])
-        .await
-        .map_err(|_| ResumeIoError::UnexpectedEof)?;
+    reader.read_exact(&mut header[1..]).await.map_err(|err| {
+        if err.kind() == std::io::ErrorKind::UnexpectedEof {
+            ResumeIoError::UnexpectedEof
+        } else {
+            ResumeIoError::Io(err)
+        }
+    })?;
+    let frame_type = header[0];
+    let flags = header[1];
+    if flags != 0 {
+        return Err(FrameError::NonZeroFlags(flags).into());
+    }
     let len = usize::from(u16::from_be_bytes([header[2], header[3]]));
     if len > MAX_PAYLOAD_LEN {
         return Err(FrameError::PayloadTooLarge { len }.into());
     }
     let mut payload = vec![0u8; len];
-    reader
-        .read_exact(&mut payload)
-        .await
-        .map_err(|_| ResumeIoError::UnexpectedEof)?;
-    let mut buf = Vec::with_capacity(HEADER_LEN + len);
-    buf.extend_from_slice(&header);
-    buf.extend_from_slice(&payload);
-    let (frame, _) = decode_frame(&buf)?;
+    if len > 0 {
+        reader.read_exact(&mut payload).await.map_err(|err| {
+            if err.kind() == std::io::ErrorKind::UnexpectedEof {
+                ResumeIoError::UnexpectedEof
+            } else {
+                ResumeIoError::Io(err)
+            }
+        })?;
+    }
+    let frame = if frame_type == FRAME_TYPE_DATA {
+        if payload.is_empty() {
+            return Err(FrameError::EmptyData.into());
+        }
+        ResumeFrame::Data { payload }
+    } else {
+        decode_payload(frame_type, &payload)?
+    };
     Ok(Some(frame))
 }
 

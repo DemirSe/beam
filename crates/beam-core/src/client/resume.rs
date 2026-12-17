@@ -488,7 +488,18 @@ impl AsyncWrite for ResumableTcpStream {
                 Poll::Pending => Poll::Pending,
             };
         }
-        let n = buf.len().min(MAX_PAYLOAD_LEN);
+        // Keep complete TLS 1.3 records (e.g. 16,406 B) intact inside one
+        // driver command when `buf` starts at a record boundary.
+        let n = if buf.len() >= 5 && matches!(buf[0], 20..=23) && buf[1] == 0x03 {
+            let rec_len = 5 + usize::from(u16::from_be_bytes([buf[3], buf[4]]));
+            if rec_len <= C2sRecordBoundary::MAX_BODY + 5 && rec_len <= buf.len() {
+                rec_len
+            } else {
+                buf.len().min(MAX_PAYLOAD_LEN)
+            }
+        } else {
+            buf.len().min(MAX_PAYLOAD_LEN)
+        };
         self.pending_write = Some(buf[..n].to_vec());
         match self.poll_send_pending(cx) {
             Poll::Ready(Ok(())) => Poll::Ready(Ok(n)),
@@ -593,10 +604,11 @@ where
     initial_transport: Option<S>,
     write_half: Option<WriteHalf<S>>,
     frame_rx: Option<mpsc::Receiver<ResumeFrame>>,
-    /// Join handle (not just an abort handle): after forwarding
-    /// `PROMOTE_COMMIT` the reader task exits and returns its read
-    /// half so the driver can reunite the transport for raw handoff.
+    /// Join handle (not just an abort handle): after `promote()` finishes
+    /// draining all client DATA/ACKs and signals `reader_stop`, the reader
+    /// task exits cleanly and returns its read half for reunification.
     reader_handle: Option<tokio::task::JoinHandle<Option<ReadHalf<S>>>>,
+    reader_stop: Option<tokio::sync::oneshot::Sender<()>>,
     on_promoted: Option<Arc<dyn Fn() + Send + Sync>>,
     pending: Vec<u8>,
     pending_off: usize,
@@ -612,6 +624,98 @@ where
     eof_sent: bool,
     /// The transport reader ended; no more frames can arrive on it.
     frame_rx_closed: bool,
+    /// Tracks outgoing inner TLS record boundaries so 16,406-byte TLS 1.3
+    /// upload records land cleanly on a record boundary instead of straddling
+    /// every 16,384-byte `DATA` frame (which prevented Phase-D upload promotion).
+    c2s_boundary: C2sRecordBoundary,
+}
+
+/// Lightweight inner TLS record boundary tracker for outgoing C->S bytes.
+///
+/// Mirrors the server's `InnerRecordBoundary`: non-TLS streams latch
+/// `valid = false` on the first non-TLS header and incur zero extra framing.
+struct C2sRecordBoundary {
+    header: [u8; 5],
+    header_have: usize,
+    body_remaining: usize,
+    valid: bool,
+}
+
+impl Default for C2sRecordBoundary {
+    fn default() -> Self {
+        Self {
+            header: [0u8; 5],
+            header_have: 0,
+            body_remaining: 0,
+            valid: true,
+        }
+    }
+}
+
+impl C2sRecordBoundary {
+    const MAX_BODY: usize = 16_640;
+
+    fn feed(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() && self.valid {
+            if self.body_remaining == 0 {
+                let take = (5 - self.header_have).min(bytes.len());
+                self.header[self.header_have..self.header_have + take]
+                    .copy_from_slice(&bytes[..take]);
+                self.header_have += take;
+                bytes = &bytes[take..];
+                if self.header_have == 5 {
+                    let len = usize::from(u16::from_be_bytes([self.header[3], self.header[4]]));
+                    let plausible = matches!(self.header[0], 20..=23)
+                        && self.header[1] == 0x03
+                        && len <= Self::MAX_BODY;
+                    if !plausible {
+                        self.valid = false;
+                        return;
+                    }
+                    if len == 0 {
+                        self.header_have = 0;
+                    } else {
+                        self.body_remaining = len;
+                    }
+                }
+            } else {
+                let take = self.body_remaining.min(bytes.len());
+                self.body_remaining -= take;
+                bytes = &bytes[take..];
+                if self.body_remaining == 0 {
+                    self.header_have = 0;
+                }
+            }
+        }
+    }
+
+    const fn at_boundary(&self) -> bool {
+        self.valid && self.header_have == 0
+    }
+
+    /// If `self` is at a record boundary and `next` starts with a plausible
+    /// 5-byte TLS record header, returns the full record length (`5 + body`).
+    fn peek_record_len(&self, next: &[u8]) -> Option<usize> {
+        if !self.at_boundary() || next.len() < 5 {
+            return None;
+        }
+        let body_len = usize::from(u16::from_be_bytes([next[3], next[4]]));
+        let plausible = matches!(next[0], 20..=23) && next[1] == 0x03 && body_len <= Self::MAX_BODY;
+        plausible.then_some(5 + body_len)
+    }
+
+    const fn bytes_to_boundary(&self) -> Option<usize> {
+        if !self.valid || self.header_have == 0 {
+            return None;
+        }
+        if self.header_have < 5 {
+            Some(5 - self.header_have)
+        } else if self.body_remaining > 0 {
+            Some(self.body_remaining)
+        } else {
+            None
+        }
+    }
 }
 
 // Aborting the driver task drops this future without running
@@ -647,21 +751,29 @@ where
     fn install_transport(&mut self, transport: S) {
         let (read_half, write_half) = tokio::io::split(transport);
         let (frame_tx, frame_rx) = mpsc::channel(FRAME_CHANNEL_CAP);
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
         let handle = tokio::spawn(async move {
             let mut read_half = read_half;
             loop {
-                match read_frame(&mut read_half).await {
-                    Ok(Some(frame)) => {
-                        // After `PROMOTE_COMMIT` the server switches to
-                        // raw bytes: stop framing here and hand the read
-                        // half back for reunification instead of trying
-                        // to parse raw payload as another frame.
-                        let is_commit = matches!(frame, ResumeFrame::PromoteCommit);
-                        if frame_tx.send(frame).await.is_err() {
-                            return None;
-                        }
-                        if is_commit {
-                            return Some(read_half);
+                // Cancel ONLY on the 1-byte frame-boundary read so `stop_rx`
+                // can never drop a partially-read frame mid-header/payload.
+                let mut first = [0u8; 1];
+                let first_read = tokio::select! {
+                    biased;
+                    _ = &mut stop_rx => return Some(read_half),
+                    res = read_half.read(&mut first) => res,
+                };
+                match first_read {
+                    Ok(1) => {
+                        let mut chained =
+                            AsyncReadExt::chain(io::Cursor::new(first), &mut read_half);
+                        match read_frame(&mut chained).await {
+                            Ok(Some(frame)) => {
+                                if frame_tx.send(frame).await.is_err() {
+                                    return None;
+                                }
+                            }
+                            _ => return None,
                         }
                     }
                     _ => return None,
@@ -671,10 +783,12 @@ where
         self.write_half = Some(write_half);
         self.frame_rx = Some(frame_rx);
         self.reader_handle = Some(handle);
+        self.reader_stop = Some(stop_tx);
         self.frame_rx_closed = false;
     }
 
     fn suspendify(&mut self) {
+        self.reader_stop.take();
         if let Some(handle) = self.reader_handle.take() {
             handle.abort();
         }
@@ -754,8 +868,27 @@ where
                 break;
             }
             let remaining = self.pending.len() - self.pending_off;
+            // When at a clean TLS record boundary with data already in flight,
+            // do not split a new TLS record across a partial remaining window
+            // if the full record fits in `granted_window`: waiting one ACK keeps
+            // every pipelined flight ending on an exact record boundary so
+            // server Phase-D promotion succeeds on the first attempt.
+            if !self.ring.is_empty()
+                && !self.app_write_closed
+                && let Some(rec_len) = self
+                    .c2s_boundary
+                    .peek_record_len(&self.pending[self.pending_off..])
+                && u64::try_from(rec_len).unwrap_or(u64::MAX) <= self.granted_window
+                && ((sendable as usize) < rec_len || remaining < rec_len)
+            {
+                break;
+            }
+            let boundary_cap = self
+                .c2s_boundary
+                .bytes_to_boundary()
+                .map_or(MAX_PAYLOAD_LEN, |rem| rem.min(MAX_PAYLOAD_LEN));
             let n = (sendable as usize)
-                .min(MAX_PAYLOAD_LEN)
+                .min(boundary_cap)
                 .min(remaining)
                 .max(1)
                 .min(remaining);
@@ -763,6 +896,7 @@ where
             self.ring
                 .push(&chunk)
                 .map_err(|_| Stop::Terminal(io::ErrorKind::ConnectionReset, "resume ring error"))?;
+            self.c2s_boundary.feed(&chunk);
             self.pending_off += n;
             if self.pending_off >= self.pending.len() {
                 self.pending.clear();
@@ -864,9 +998,12 @@ where
         })
         .await?;
         let deadline = Instant::now() + self.cfg.promote_timeout;
-        let mut commit_received = false;
+        let mut commit_received_at: Option<Instant> = None;
         loop {
-            if commit_received && self.pending_off == self.pending.len() && self.ring.is_empty() {
+            if commit_received_at.is_some()
+                && self.pending_off == self.pending.len()
+                && self.ring.is_empty()
+            {
                 break;
             }
             let has_pending_app = !self.pending_app_data.is_empty();
@@ -919,7 +1056,7 @@ where
                             // breaks only once `pending` is drained and
                             // the ring is empty, so an early commit
                             // keeps waiting for ACKs until the deadline.
-                            commit_received = true;
+                            commit_received_at.get_or_insert_with(Instant::now);
                             self.drain_pending().await?;
                         }
                         Some(ResumeFrame::Ack { cumulative_accepted_offset }) => {
@@ -962,7 +1099,7 @@ where
                         Some(_) => return Err(Stop::Suspend),
                         None => {
                             self.frame_rx_closed = true;
-                            if !commit_received {
+                            if commit_received_at.is_none() {
                                 return Err(Stop::Suspend);
                             }
                             // The reader exited after forwarding the
@@ -985,6 +1122,14 @@ where
         if self.pending_off != self.pending.len() || !self.ring.is_empty() {
             return Err(Stop::Suspend);
         }
+        // Guard against the server's 2 s Phase-2 `PROMOTE_COMMIT_TIMEOUT`:
+        // if draining took too long after `PromoteCommit` arrived, the server
+        // may already have aborted back to framed mode. Suspending pre-ack is
+        // lossless, whereas sending a late `PROMOTE_ACK` would close the flow.
+        const MAX_POST_COMMIT_ACK_DELAY: Duration = Duration::from_millis(1_700);
+        if commit_received_at.is_none_or(|at| at.elapsed() >= MAX_POST_COMMIT_ACK_DELAY) {
+            return Err(Stop::Suspend);
+        }
         // Collect the reader half, reunite the halves, and extract /
         // validate any plaintext the TLS stack already decrypted
         // BEFORE sending `PROMOTE_ACK`: the server sits idle in its
@@ -994,6 +1139,9 @@ where
         // before taking the join handle: a timeout drops the join
         // handle and detaches the task, and the clone guarantees the
         // task (and its file descriptor) can never leak.
+        if let Some(stop_tx) = self.reader_stop.take() {
+            let _ = stop_tx.send(());
+        }
         let Some(reader) = self.reader_handle.take() else {
             return Err(Stop::Suspend);
         };
@@ -1005,6 +1153,13 @@ where
                 return Err(Stop::Suspend);
             }
         };
+        // If any frame arrived after our final ACK (e.g. the server timed out
+        // Phase 2 at 2 s and resumed framed DATA/FIN), abort pre-ack to
+        // `Suspend` instead of dropping that frame or writing `PROMOTE_ACK`
+        // into a framed server loop.
+        if frame_rx.as_mut().is_some_and(|rx| rx.try_recv().is_ok()) {
+            return Err(Stop::Suspend);
+        }
         let Some(write_half) = self.write_half.take() else {
             reader_abort.abort();
             return Err(Stop::Suspend);
@@ -1018,11 +1173,12 @@ where
             }
         };
         if !buffered.is_empty() {
-            // Queue ahead of the ack write: driver-owned app data
-            // survives a suspend, so even a failed ack write below
-            // cannot lose already-decrypted bytes, and the bytes
-            // precede every raw byte that follows.
-            self.queue_app_data(buffered);
+            // Before `PROMOTE_ACK` is sent the server is still in framed mode,
+            // so unread TLS plaintext here can only be an unparsed frame (e.g.
+            // server resumed framed delivery after commit timeout). Abort
+            // pre-ack cleanly to `Suspend` instead of surfacing framed bytes
+            // as raw application payload.
+            return Err(Stop::Suspend);
         }
         // A failed ack write still leaves the session intact
         // server-side (it frees the session only on reading the ack),
@@ -1095,6 +1251,11 @@ where
             }
         }
         debug_assert!(self.pending.is_empty() && self.pending_off == 0);
+        if !terminal && self.app_write_closed {
+            // Propagate a pre-promotion application shutdown that was deferred
+            // while framed writes drained.
+            let _ = tokio::time::timeout(self.cfg.handshake_timeout, write_half.shutdown()).await;
+        }
         let mut buf = vec![0u8; RAW_CHUNK];
         loop {
             if self.pending_app_data.is_empty()
@@ -1539,6 +1700,10 @@ where
     let granted_window = u64::from(seed.granted_window)
         .min(u64::try_from(seed.ring.capacity()).unwrap_or(u64::MAX))
         .max(1);
+    let mut c2s_boundary = C2sRecordBoundary::default();
+    if let Ok(initial_bytes) = seed.ring.slice_from(seed.ring.base_offset()) {
+        c2s_boundary.feed(initial_bytes);
+    }
     let driver = ResumeDriver {
         session_id: seed.session_id,
         token: Zeroizing::new(seed.token),
@@ -1557,6 +1722,7 @@ where
         write_half: None,
         frame_rx: None,
         reader_handle: None,
+        reader_stop: None,
         pending: seed.queued,
         pending_off: 0,
         pending_app_data: VecDeque::new(),
@@ -1566,6 +1732,7 @@ where
         peer_fin: false,
         eof_sent: false,
         frame_rx_closed: false,
+        c2s_boundary,
         on_promoted: seed.on_promoted,
     };
     let handle = tokio::spawn(driver.run());
@@ -1587,6 +1754,7 @@ struct OpenedTransport {
     token: [u8; 32],
     granted_window: u32,
     initial_sent_len: usize,
+    used_pool: bool,
 }
 
 enum TryOpen {
@@ -1612,10 +1780,10 @@ enum TryOpen {
 async fn try_open_resume(
     config: &BeamClientConfig,
     destination: &NetLocation,
+    pool: &RealityPool,
     initial: &[u8],
     deadline: Instant,
 ) -> Result<TryOpen, ClientError> {
-    let tls = dial_reality_tls_at(config, deadline).await?;
     let open_len = initial.len().min(MAX_PAYLOAD_LEN - 5);
     let open_frame = ResumeFrame::Open {
         version: RESUME_VERSION,
@@ -1627,6 +1795,79 @@ async fn try_open_resume(
             cache_negative: false,
         });
     };
+
+    // Fast path: reuse a warm pooled REALITY TLS stream when one is parked,
+    // saving a full TCP + REALITY TLS RTT on every port-443/push dial. Bound
+    // the pooled attempt to a sub-deadline so a silently blackholed parked
+    // socket still leaves the majority of the handshake budget for a fresh
+    // dial, and never poison `CAPABILITY_CACHE` from a pooled failure.
+    if let Some(tls) = pool.take() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let pool_budget = (remaining / 3).min(Duration::from_secs(3));
+        let pool_deadline = Instant::now() + pool_budget;
+        match open_vless_on_tls_with_initial_at(
+            tls,
+            config,
+            Command::Tcp,
+            Addons::beam_resume_v1(),
+            Some(destination.clone()),
+            &wire,
+            pool_deadline,
+        )
+        .await
+        {
+            Ok(mut vless) => {
+                if let Ok(response) =
+                    tokio::time::timeout_at(pool_deadline, read_open_response(&mut vless)).await
+                {
+                    match response {
+                        OpenResponse::OpenOk {
+                            session_id,
+                            token,
+                            granted_window,
+                            ..
+                        } => {
+                            pool.record_consumed();
+                            return Ok(TryOpen::Opened(Box::new(OpenedTransport {
+                                transport: vless,
+                                session_id,
+                                token,
+                                granted_window,
+                                initial_sent_len: open_len,
+                                used_pool: true,
+                            })));
+                        }
+                        OpenResponse::Denied { .. } => {
+                            pool.record_consumed();
+                            return Ok(TryOpen::Fallback {
+                                cache_negative: fallback_should_cache_negative(&response),
+                            });
+                        }
+                        OpenResponse::Reject | OpenResponse::Transient => {
+                            pool.record_open_failed();
+                            tracing::debug!(
+                                "pooled REALITY stream closed before OPEN_OK; retrying fresh resume dial"
+                            );
+                        }
+                    }
+                } else {
+                    pool.record_open_failed();
+                    tracing::debug!(
+                        "pooled REALITY stream timed out before OPEN_OK; retrying fresh resume dial"
+                    );
+                }
+            }
+            Err(err) => {
+                pool.record_open_failed();
+                tracing::debug!(
+                    error = %err,
+                    "pooled REALITY stream failed resume VLESS open; retrying fresh dial"
+                );
+            }
+        }
+    }
+
+    let tls = dial_reality_tls_at(config, deadline).await?;
     let mut vless = match open_vless_on_tls_with_initial_at(
         tls,
         config,
@@ -1639,11 +1880,12 @@ async fn try_open_resume(
     .await
     {
         Ok(vless) => vless,
-        // No `OPEN_OK` was possible: a stock server rejects the
-        // `beam-resume-v1` flow here, which is a protocol reject.
-        Err(_) => {
+        // Only a protocol-level VLESS rejection (e.g. stock server rejecting
+        // `beam-resume-v1`) should poison the negative capability cache;
+        // transient I/O resets and timeouts must not.
+        Err(err) => {
             return Ok(TryOpen::Fallback {
-                cache_negative: true,
+                cache_negative: matches!(err, ClientError::Vless(_)),
             });
         }
     };
@@ -1679,6 +1921,7 @@ async fn try_open_resume(
                 token,
                 granted_window,
                 initial_sent_len: open_len,
+                used_pool: false,
             })))
         }
     }
@@ -1698,8 +1941,7 @@ async fn try_open_resume(
 /// flow retries resume. `path_epoch` bumps suspend the driver
 /// into its reconnect window instead of killing the flow. The
 /// returned flag mirrors the Vision dial: `true` when a pooled
-/// stream carried the flow (Vision fallback only), `false` for a
-/// fresh REALITY handshake.
+/// stream carried the flow, `false` for a fresh REALITY handshake.
 pub async fn connect_tcp_resumable_or_vision(
     config: &BeamClientConfig,
     destination: NetLocation,
@@ -1735,8 +1977,9 @@ pub async fn connect_tcp_resumable_or_vision_with_promote_hook(
         return connect_tcp_vision_pooled_with_initial(config, destination, pool, initial).await;
     }
     let deadline = Instant::now() + config.handshake_timeout;
-    match try_open_resume(config, &destination, initial, deadline).await? {
+    match try_open_resume(config, &destination, pool, initial, deadline).await? {
         TryOpen::Opened(opened) => {
+            let used_pool = opened.used_pool;
             CAPABILITY_CACHE.mark_supported(endpoint);
             let mut ring = ReplayRing::new();
             // `initial_sent_len` is bounded by the OPEN payload cap,
@@ -1769,13 +2012,20 @@ pub async fn connect_tcp_resumable_or_vision_with_promote_hook(
                     ..ResumeDriverConfig::default()
                 },
             );
-            Ok((BeamTcpStream::Resumable(Box::new(stream)), false))
+            Ok((BeamTcpStream::Resumable(Box::new(stream)), used_pool))
         }
         TryOpen::Fallback { cache_negative } => {
             if cache_negative {
                 CAPABILITY_CACHE.mark_unsupported(endpoint, DEFAULT_NEGATIVE_TTL, Instant::now());
             }
-            connect_tcp_vision_pooled_with_initial(config, destination, pool, initial).await
+            super::pool::connect_tcp_vision_pooled_with_initial_at(
+                config,
+                destination,
+                pool,
+                initial,
+                deadline,
+            )
+            .await
         }
     }
 }

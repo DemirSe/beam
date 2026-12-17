@@ -458,6 +458,7 @@ async fn run_one_way_async(
     let mut rounds_since_yield = 0_usize;
     let timer = tokio::time::sleep(Duration::ZERO);
     tokio::pin!(timer);
+    let mut timer_armed = false;
 
     loop {
         if activity_clock.is_some_and(RelayActivity::is_stopped) {
@@ -528,6 +529,8 @@ async fn run_one_way_async(
         if shutdown_started.is_none() && direction.read_done {
             shutdown_started = Some(now);
             last_activity = now;
+            // Re-arm the timer so the shorter shutdown timeout takes effect promptly.
+            timer_armed = false;
         }
         if direction.is_done() {
             break;
@@ -551,16 +554,19 @@ async fn run_one_way_async(
         rounds_since_yield = 0;
         let wait_read = !direction.read_done && !direction.pipe_full;
         let wait_write = direction.in_pipe > 0;
-        let local_elapsed = now.saturating_duration_since(last_activity);
-        let idle_elapsed = activity_clock
-            .and_then(|clock| clock.elapsed_at(now))
-            .map_or(local_elapsed, |shared| shared.min(local_elapsed));
-        let remaining =
-            inactivity_limit(config, shutdown_started.is_some()).saturating_sub(idle_elapsed);
         stats.polls = stats.polls.saturating_add(1);
-        timer
-            .as_mut()
-            .reset(tokio::time::Instant::now() + remaining);
+        if !timer_armed {
+            let local_elapsed = now.saturating_duration_since(last_activity);
+            let idle_elapsed = activity_clock
+                .and_then(|clock| clock.elapsed_at(now))
+                .map_or(local_elapsed, |shared| shared.min(local_elapsed));
+            let remaining =
+                inactivity_limit(config, shutdown_started.is_some()).saturating_sub(idle_elapsed);
+            timer
+                .as_mut()
+                .reset(tokio::time::Instant::now() + remaining);
+            timer_armed = true;
+        }
 
         tokio::select! {
             biased;
@@ -575,7 +581,9 @@ async fn run_one_way_async(
                 let _guard = result?;
                 direction.sink_would_block = false;
             }
-            () = &mut timer => {}
+            () = &mut timer => {
+                timer_armed = false;
+            }
         }
     }
 
@@ -813,9 +821,20 @@ fn source_has_data(fd: RawFd, stats: &mut RelayStats) -> io::Result<bool> {
     }
 }
 
+fn sink_has_space(fd: RawFd, stats: &mut RelayStats) -> io::Result<bool> {
+    let mut fds = [PollFd::new(fd, PollEvents::WRITE)];
+
+    stats.polls = stats.polls.saturating_add(1);
+    match poll(&mut fds, Some(Duration::ZERO)) {
+        Ok(ready) => Ok(ready > 0 && !fds[0].revents().is_empty()),
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
 enum DrainOutcome {
     Moved(usize),
-    Interrupted,
+    Failed(usize),
 }
 
 fn drain_async(
@@ -823,55 +842,107 @@ fn drain_async(
     budget: usize,
     stats: &mut RelayStats,
 ) -> io::Result<usize> {
-    let mut total_moved = 0_usize;
-    let mut remaining = budget;
+    if direction.in_pipe == 0 || budget == 0 {
+        return Ok(0);
+    }
     let pipe_read_fd = direction.pipe_read.as_raw_fd();
+    let in_pipe_at_start = direction.in_pipe;
+    let mut pending_error: Option<io::Error> = None;
 
-    while direction.in_pipe > 0 && remaining > 0 {
-        let len = direction.in_pipe.min(remaining);
-        // `SPLICE_F_MORE` lets the kernel coalesce this slice with the data
-        // that follows in the pipe. Never set it when this slice empties the
-        // pipe: the kernel could then wait for a follow-up that is not
-        // coming and delay trickle traffic. It activates whenever
-        // `in_pipe > len` — a smaller per-round budget or test harnesses,
-        // not only an oversized pipe.
-        let mut flags = SpliceFlags::MOVE | SpliceFlags::NONBLOCK;
-        if direction.in_pipe > len {
-            flags |= SpliceFlags::MORE;
-        }
-        match direction.sink.try_io(Interest::WRITABLE, |sink_fd| {
+    // Mirror `fill_async`: drain inside a single `try_io` wrapper so partial
+    // chunks loop directly without re-entering `AsyncFd::try_io`.
+    match direction.sink.try_io(Interest::WRITABLE, |sink_fd| {
+        let mut total_moved = 0_usize;
+        let mut in_pipe_now = in_pipe_at_start;
+        let mut remaining = budget;
+        while in_pipe_now > 0 && remaining > 0 {
+            let len = in_pipe_now.min(remaining);
+            // `SPLICE_F_MORE` lets the kernel coalesce this slice with the data
+            // that follows in the pipe. Never set it when this slice empties the
+            // pipe: the kernel could then wait for a follow-up that is not
+            // coming and delay trickle traffic. It activates whenever
+            // `in_pipe > len` — a smaller per-round budget or test harnesses,
+            // not only an oversized pipe.
+            let mut flags = SpliceFlags::MOVE | SpliceFlags::NONBLOCK;
+            if in_pipe_now > len {
+                flags |= SpliceFlags::MORE;
+            }
             stats.splice_calls = stats.splice_calls.saturating_add(1);
             match splice(pipe_read_fd, sink_fd.as_raw_fd(), len, flags) {
-                Ok(0) => Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "relay pipe reported EOF with buffered data",
-                )),
-                Ok(moved) => Ok(DrainOutcome::Moved(moved)),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                    Ok(DrainOutcome::Interrupted)
+                Ok(0) => {
+                    let err = io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "relay pipe reported EOF with buffered data",
+                    );
+                    if total_moved == 0 {
+                        return Err(err);
+                    }
+                    pending_error = Some(err);
+                    return Ok(DrainOutcome::Failed(total_moved));
                 }
-                Err(error) => Err(error),
+                Ok(moved) => {
+                    in_pipe_now = in_pipe_now.saturating_sub(moved);
+                    remaining = remaining.saturating_sub(moved);
+                    total_moved = total_moved.saturating_add(moved);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if total_moved == 0 {
+                        return Err(error);
+                    }
+                    return Ok(DrainOutcome::Moved(total_moved));
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    if total_moved == 0 {
+                        match sink_has_space(sink_fd.as_raw_fd(), stats) {
+                            Ok(false) => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::WouldBlock,
+                                    "splice drain interrupted with no sink space",
+                                ));
+                            }
+                            Ok(true) => {}
+                            Err(poll_error) => return Err(poll_error),
+                        }
+                    }
+                    return Ok(DrainOutcome::Moved(total_moved));
+                }
+                Err(error) => {
+                    if total_moved == 0 {
+                        return Err(error);
+                    }
+                    pending_error = Some(error);
+                    return Ok(DrainOutcome::Failed(total_moved));
+                }
             }
-        }) {
-            Ok(DrainOutcome::Moved(moved)) => {
+        }
+        Ok(DrainOutcome::Moved(total_moved))
+    }) {
+        Ok(DrainOutcome::Moved(moved)) => {
+            if moved > 0 {
                 direction.in_pipe = direction.in_pipe.saturating_sub(moved);
                 direction.bytes = direction
                     .bytes
                     .saturating_add(u64::try_from(moved).unwrap_or(u64::MAX));
-                remaining = remaining.saturating_sub(moved);
-                total_moved = total_moved.saturating_add(moved);
                 direction.pipe_full = false;
             }
-            Ok(DrainOutcome::Interrupted) => return Ok(total_moved),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                direction.sink_would_block = true;
-                return Ok(total_moved);
-            }
-            Err(error) => return Err(error),
+            Ok(moved)
         }
+        Ok(DrainOutcome::Failed(moved)) => {
+            if moved > 0 {
+                direction.in_pipe = direction.in_pipe.saturating_sub(moved);
+                direction.bytes = direction
+                    .bytes
+                    .saturating_add(u64::try_from(moved).unwrap_or(u64::MAX));
+                direction.pipe_full = false;
+            }
+            Err(pending_error.unwrap_or_else(|| io::Error::other("splice drain failed")))
+        }
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            direction.sink_would_block = true;
+            Ok(0)
+        }
+        Err(error) => Err(error),
     }
-
-    Ok(total_moved)
 }
 
 fn maybe_shutdown(direction: &mut Direction, stats: &mut RelayStats) -> io::Result<()> {

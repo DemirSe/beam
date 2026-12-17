@@ -1458,3 +1458,262 @@ async fn resumable_stream_promotes_to_raw_end_to_end() {
     .await
     .expect("resumable promotion e2e test timed out");
 }
+
+#[tokio::test]
+async fn resumable_dial_reuses_warm_pool_and_recovers_from_dead_pooled_stream() {
+    use beam_core::client::dial_reality_tls;
+    use std::sync::atomic::AtomicUsize;
+
+    timeout(Duration::from_secs(20), async {
+        let cover = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind cover");
+        let cover_port = cover.local_addr().expect("cover addr").port();
+        let (echo_port, _target_closed) = spawn_echo_target().await;
+        let config = server_config(cover_port, 4, Duration::from_secs(30));
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind beam server");
+        let address = listener.local_addr().expect("beam addr");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accept_counter = Arc::clone(&accepts);
+        let server_cfg = Arc::clone(&config);
+        tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = listener.accept().await else {
+                    break;
+                };
+                accept_counter.fetch_add(1, Ordering::SeqCst);
+                let cfg = Arc::clone(&server_cfg);
+                tokio::spawn(async move {
+                    let _ = handle_connection(sock, cfg).await;
+                });
+            }
+        });
+
+        let destination = NetLocation {
+            address: Address::Ipv4(Ipv4Addr::LOCALHOST),
+            port: echo_port,
+        };
+        let cfg = client_config(address);
+
+        // 1. Warm pooled stream is reused directly for beam-resume-v1.
+        let pool = RealityPool::new(2, Duration::from_secs(30));
+        let guard = pool.try_claim_warm().expect("claim warm slot");
+        let warm_tls = dial_reality_tls(&cfg).await.expect("warm REALITY dial");
+        guard.finish(warm_tls);
+        assert_eq!(pool.idle_len(), 1);
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+        let payload_a = patterned_sequence(2_048);
+        let (mut stream_a, pooled_a) =
+            connect_tcp_resumable_or_vision(&cfg, destination.clone(), &pool, &payload_a, None)
+                .await
+                .expect("pooled resumable connect");
+        assert!(stream_a.is_resumable(), "must stay on resumable lane");
+        assert!(pooled_a, "must report pooled stream reuse");
+        assert_eq!(pool.warm_consumed(), 1);
+        assert_eq!(pool.warm_open_failed(), 0);
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "reusing warm stream must not open a second TCP connection"
+        );
+        let mut echo_a = vec![0u8; payload_a.len()];
+        stream_a.read_exact(&mut echo_a).await.expect("echo a");
+        assert_eq!(echo_a, payload_a);
+        drop(stream_a);
+
+        // 2. A dead/closed warm pooled stream falls through to a fresh dial
+        // without poisoning the resume capability cache.
+        let dead_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind dead server");
+        let dead_addr = dead_listener.local_addr().expect("dead addr");
+        let dead_cfg = server_config(cover_port, 4, Duration::from_secs(30));
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            if let Ok((sock, _)) = dead_listener.accept().await {
+                let conn = tokio::spawn(async move {
+                    let _ = handle_connection(sock, dead_cfg).await;
+                });
+                let _ = close_rx.await;
+                conn.abort();
+            }
+        });
+        let dead_client_cfg = client_config(dead_addr);
+        let guard2 = pool.try_claim_warm().expect("claim second warm slot");
+        let stale_tls = dial_reality_tls(&dead_client_cfg)
+            .await
+            .expect("dial stale server");
+        let _ = close_tx.send(());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        guard2.finish(stale_tls);
+
+        let payload_b = patterned_sequence(1_024);
+        let (mut stream_b, pooled_b) =
+            connect_tcp_resumable_or_vision(&cfg, destination, &pool, &payload_b, None)
+                .await
+                .expect("fresh fallback after stale pooled stream");
+        assert!(
+            stream_b.is_resumable(),
+            "stale pooled stream must fall through to fresh resume dial, not Vision"
+        );
+        assert!(!pooled_b, "fresh retry must report pooled=false");
+        assert_eq!(
+            pool.warm_peer_gone() + pool.warm_open_failed(),
+            1,
+            "dead pooled stream must be counted once as peer_gone or open_failed"
+        );
+        assert_eq!(pool.warm_consumed(), 1);
+        let mut echo_b = vec![0u8; payload_b.len()];
+        stream_b.read_exact(&mut echo_b).await.expect("echo b");
+        assert_eq!(echo_b, payload_b);
+    })
+    .await
+    .expect("pooled resume integration test timed out");
+}
+
+#[tokio::test]
+async fn upload_only_tls13_16406b_records_promote_to_raw() {
+    use std::sync::atomic::AtomicBool;
+
+    timeout(Duration::from_secs(20), async {
+        let cover = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind cover");
+        let cover_port = cover.local_addr().expect("cover addr").port();
+
+        // Upload-only TLS target: sends ServerHello once, then drains all
+        // client bytes without sending anything back (exercises C->S demand
+        // + client-side 16,406B record-boundary alignment).
+        let target_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind upload target");
+        let target_port = target_listener.local_addr().expect("target addr").port();
+        let (sink_tx, sink_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+        let expected_hello_len = tls_client_hello_record().len();
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = target_listener.accept().await else {
+                return;
+            };
+            let mut hello = vec![0u8; expected_hello_len];
+            if sock.read_exact(&mut hello).await.is_err() {
+                return;
+            }
+            if sock.write_all(&tls_server_hello_record()).await.is_err() {
+                return;
+            }
+            // Real TLS 1.3 servers follow ServerHello with EncryptedExtensions/Finished
+            // (0x17 ApplicationData), which latches the server's S->C TLS 1.3 detector.
+            if sock
+                .write_all(&tls_record(0x17, b"finished"))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let _ = sock.flush().await;
+            let mut received = Vec::new();
+            let _ = sock.read_to_end(&mut received).await;
+            let _ = sink_tx.send(received);
+        });
+
+        let config = server_config_with_promotion(
+            cover_port,
+            4,
+            Duration::from_secs(30),
+            test_promotion_thresholds(),
+        );
+        let address = spawn_server(Arc::clone(&config)).await;
+
+        let promoted = Arc::new(AtomicBool::new(false));
+        let hook_flag = Arc::clone(&promoted);
+        let on_promoted = Arc::new(move || {
+            hook_flag.store(true, Ordering::SeqCst);
+        });
+        let destination = NetLocation {
+            address: Address::Ipv4(Ipv4Addr::LOCALHOST),
+            port: target_port,
+        };
+        let pool = RealityPool::new(2, Duration::from_secs(30));
+        let (mut stream, _) = timeout(
+            Duration::from_secs(10),
+            connect_tcp_resumable_or_vision_with_promote_hook(
+                &client_config(address),
+                destination,
+                &pool,
+                &tls_client_hello_record(),
+                None,
+                Some(on_promoted),
+            ),
+        )
+        .await
+        .expect("connect timed out")
+        .expect("connect");
+        assert!(stream.is_resumable());
+
+        // Read the S->C ServerHello + Finished records; server sends no more data.
+        let mut expected_handshake = tls_server_hello_record();
+        expected_handshake.extend_from_slice(&tls_record(0x17, b"finished"));
+        let mut hello_got = vec![0u8; expected_handshake.len()];
+        stream
+            .read_exact(&mut hello_got)
+            .await
+            .expect("read server handshake");
+        assert_eq!(hello_got, expected_handshake);
+
+        // Build 10 realistic 16,406-byte TLS 1.3 Application Data records
+        // (5-byte header + 16,401-byte body = 16,406 B > 16,384 B DATA cap).
+        let mut upload_payload = Vec::with_capacity(10 * 16_406);
+        for i in 0u8..10 {
+            let body_len: u16 = 16_401;
+            upload_payload.extend_from_slice(&[0x17, 0x03, 0x03]);
+            upload_payload.extend_from_slice(&body_len.to_be_bytes());
+            upload_payload.extend(std::iter::repeat_n(
+                i.wrapping_add(1),
+                usize::from(body_len),
+            ));
+        }
+
+        // Write in two waves spaced > window so PromotionDemand::note_client_data
+        // observes sustained upload throughput and promotes to raw/splice.
+        let half = upload_payload.len() / 2;
+        stream
+            .write_all(&upload_payload[..half])
+            .await
+            .expect("write wave 1");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        stream
+            .write_all(&upload_payload[half..])
+            .await
+            .expect("write wave 2");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !promoted.load(Ordering::SeqCst) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "upload-only 16,406B TLS 1.3 flow never promoted to raw"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while config.resume_session_count() != 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "promoted upload session did not release registry slot"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        stream.shutdown().await.expect("shutdown");
+        let received = timeout(Duration::from_secs(5), sink_rx)
+            .await
+            .expect("sink timed out")
+            .expect("sink closed");
+        assert_eq!(received, upload_payload, "upload bytes must be byte-exact");
+    })
+    .await
+    .expect("upload promotion test timed out");
+}

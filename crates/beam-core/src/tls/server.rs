@@ -3108,15 +3108,20 @@ struct PromotionDemand {
     saturated_since: Option<tokio::time::Instant>,
     window_start: tokio::time::Instant,
     acked_at_window_start: u64,
+    client_window_start: tokio::time::Instant,
+    client_recv_at_window_start: u64,
     met: bool,
 }
 
 impl PromotionDemand {
     fn new() -> Self {
+        let now = tokio::time::Instant::now();
         Self {
             saturated_since: None,
-            window_start: tokio::time::Instant::now(),
+            window_start: now,
             acked_at_window_start: 0,
+            client_window_start: now,
+            client_recv_at_window_start: 0,
             met: false,
         }
     }
@@ -3124,6 +3129,29 @@ impl PromotionDemand {
     fn note_push(&mut self, now: tokio::time::Instant, buffered: usize, capacity: usize) {
         if buffered >= capacity && self.saturated_since.is_none() {
             self.saturated_since = Some(now);
+        }
+    }
+
+    /// Tracks sustained client-to-server (upload) bulk throughput so
+    /// upload-heavy TLS 1.3 flows (e.g. HTTPS uploads on port 443) also
+    /// meet the promotion demand threshold instead of staying capped at
+    /// one replay window per RTT. The S->C TLS 1.3 ServerHello latch is
+    /// still required separately before promotion can start.
+    fn note_client_data(
+        &mut self,
+        now: tokio::time::Instant,
+        client_recv_cumulative: u64,
+        thresholds: &PromotionThresholds,
+    ) {
+        let elapsed = now.duration_since(self.client_window_start);
+        if !thresholds.window.is_zero() && elapsed >= thresholds.window {
+            if client_recv_cumulative.saturating_sub(self.client_recv_at_window_start)
+                >= thresholds.acked_bytes
+            {
+                self.met = true;
+            }
+            self.client_window_start = now;
+            self.client_recv_at_window_start = client_recv_cumulative;
         }
     }
 
@@ -3739,18 +3767,19 @@ async fn run_resume_session(
             }
             outer = Some(transport);
             if client_fin && target_eof {
-                if !target_fin_sent {
-                    let fin = ResumeFrame::Fin {
-                        final_offset: session.end_offset(),
-                    };
-                    if let Some(outer_stream) = outer.as_mut() {
-                        let _ = resume_write_outer(outer_stream, &fin, outer_write_timeout).await;
-                    }
+                // Always resend FIN on adoption: a FIN written to a dying
+                // transport may never have reached the client, and client
+                // FIN handling is idempotent.
+                let fin = ResumeFrame::Fin {
+                    final_offset: session.end_offset(),
+                };
+                if let Some(outer_stream) = outer.as_mut() {
+                    let _ = resume_write_outer(outer_stream, &fin, outer_write_timeout).await;
                 }
                 close_resume_session(&registry, &senders, &session_id);
                 return Ok(outcome);
             }
-            if target_eof && !target_fin_sent {
+            if target_eof {
                 let fin = ResumeFrame::Fin {
                     final_offset: session.end_offset(),
                 };
@@ -4066,6 +4095,11 @@ async fn run_resume_session(
                             return Ok(outcome);
                         }
                     }
+                    demand.note_client_data(
+                        tokio::time::Instant::now(),
+                        server_recv_offset,
+                        &promotion_thresholds,
+                    );
                     if server_recv_offset != last_ack_sent {
                         let ack = ResumeFrame::Ack {
                             cumulative_accepted_offset: server_recv_offset,
@@ -5974,5 +6008,29 @@ mod relay_shutdown_tests {
         assert!(slot.is_none());
         assert_eq!(written.load(std::sync::atomic::Ordering::SeqCst), total);
         assert_eq!(permits.available_permits(), 0, "the held permit stays held");
+    }
+
+    #[test]
+    fn promotion_demand_tracks_sustained_client_upload_volume() {
+        let thresholds = PromotionThresholds {
+            saturation: Duration::from_millis(250),
+            window: Duration::from_millis(250),
+            acked_bytes: 64 * 1024,
+        };
+        let mut demand = PromotionDemand::new();
+        let t0 = demand.client_window_start;
+        // Below window duration: must not trigger yet even above byte threshold.
+        demand.note_client_data(t0 + Duration::from_millis(100), 128 * 1024, &thresholds);
+        assert!(!demand.met);
+        // Past window duration but below byte threshold: rolls window without meeting demand.
+        demand.note_client_data(t0 + Duration::from_millis(260), 16 * 1024, &thresholds);
+        assert!(!demand.met);
+        // Sustained upload volume past the next window meets promotion demand.
+        demand.note_client_data(
+            t0 + Duration::from_millis(520),
+            16 * 1024 + 64 * 1024,
+            &thresholds,
+        );
+        assert!(demand.met);
     }
 }
