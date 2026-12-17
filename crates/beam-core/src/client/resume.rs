@@ -84,15 +84,7 @@ pub const OPEN_DENIED_DISABLED: u8 = 1;
 pub const OPEN_DENIED_SESSIONS_FULL: u8 = 2;
 
 const CMD_CHANNEL_CAP: usize = 8;
-/// Depth of the driver -> application data channel, shared by the framed
-/// lane (payloads at most `MAX_PAYLOAD_LEN`) and the promoted raw lane
-/// (payloads at most `RAW_CHUNK`). 4 keeps worst-case queued bytes at the
-/// previous 8 * 16 KiB = 128 KiB bound in both lanes (framed drops to
-/// 4 * 16 KiB = 64 KiB). Halving is liveness-safe: the driver flushes via
-/// a non-blocking `reserve()` select arm and ACKs framed payloads before
-/// delivery, so a full channel only backpressures through
-/// `pending_app_bytes`, never deadlocks.
-const DATA_CHANNEL_CAP: usize = 4;
+const DATA_CHANNEL_CAP: usize = 8;
 const FRAME_CHANNEL_CAP: usize = 4;
 /// Driver-side cap on application bytes accepted but not yet pushed
 /// into the ring. Beyond this the command channel itself backpressures.
@@ -100,13 +92,8 @@ const MAX_PENDING_BYTES: usize = 48 * 1024;
 const BACKOFF_INITIAL: Duration = Duration::from_millis(150);
 const BACKOFF_MAX: Duration = Duration::from_secs(2);
 const MAX_CACHED_ENDPOINTS: usize = 16;
-/// Raw forwarding read chunk after promotion: 32 KiB matches the TLS
-/// bulk-read size (`tls::stream::BULK_READ_LEN`), halving promoted read
-/// wakeups versus the framed 16 KiB payload bound. Read-side only:
-/// application writes stay capped at `MAX_PAYLOAD_LEN` by `poll_write`,
-/// so `CMD_CHANNEL_CAP` is unchanged and framed upload pipelining (the
-/// shared command channel) is untouched.
-const RAW_CHUNK: usize = 32 * 1024;
+/// Raw forwarding chunk after promotion (matches the frame payload bound).
+const RAW_CHUNK: usize = 16 * 1024;
 /// Total client promotion deadline after `PROMOTE_PREP`: covers the
 /// server's 2 s drain plus 2 s commit phases plus margin, so the
 /// client never gives up before the server has had its full window.
@@ -1939,18 +1926,6 @@ mod tests {
             client_recv_offset: 0,
             queued: Vec::new(),
             on_promoted: None,
-        }
-    }
-
-    #[test]
-    fn raw_chunk_keeps_channel_byte_budgets_at_or_below_previous_bound() {
-        // Previous bound: 8 queued 16 KiB messages per app channel.
-        const PREV_BOUND: usize = 8 * 16 * 1024;
-        const {
-            assert!(RAW_CHUNK == 32 * 1024);
-            assert!(DATA_CHANNEL_CAP * RAW_CHUNK <= PREV_BOUND);
-            assert!(DATA_CHANNEL_CAP * MAX_PAYLOAD_LEN <= PREV_BOUND);
-            assert!(CMD_CHANNEL_CAP * MAX_PAYLOAD_LEN == PREV_BOUND);
         }
     }
 
