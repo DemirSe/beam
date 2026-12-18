@@ -35,6 +35,14 @@ pub const MOBILE_UPSTREAM_TCP_USER_TIMEOUT: Duration = Duration::from_secs(60);
 pub const MOBILE_TCP_NOTSENT_LOWAT: u32 = 256 * 1024;
 /// Mobile DNS LRU cache cap (half of desktop's 1024; ~200 KiB worst-case RSS).
 pub const MOBILE_DNS_CACHE_SIZE: usize = 512;
+/// Longest accepted `vless://` link handed to the preview parser. A real
+/// link is well under 1 KiB; 16 KiB leaves room for a long remark without
+/// letting a hostile or buggy caller force an unbounded parse.
+pub(crate) const MAX_VLESS_LINK_BYTES: usize = 16 * 1024;
+/// Longest accepted comma-separated server-IP list. Sixteen IPv6
+/// candidates need under 800 bytes; 4 KiB still validates far past the
+/// candidate cap while bounding the scan.
+pub(crate) const MAX_SERVER_IP_LIST_BYTES: usize = 4096;
 /// Lowest accepted mobile TCP connection cap.
 pub const MIN_MOBILE_TCP_CONNECTIONS: usize = 64;
 /// Highest accepted mobile TCP connection cap (high-RAM devices).
@@ -329,6 +337,9 @@ impl AndroidEngineConfig {
 /// validated before being dropped.
 fn parse_server_ip_candidates(raw: &str, port: u16) -> Result<Vec<SocketAddr>, ConfigError> {
     let invalid = || ConfigError::Invalid("server_ip must be an IPv4 or IPv6 address".to_owned());
+    if raw.len() > MAX_SERVER_IP_LIST_BYTES {
+        return Err(invalid());
+    }
     let mut ips: Vec<IpAddr> = Vec::new();
     for part in raw.split(',') {
         let part = part.trim();
@@ -394,6 +405,11 @@ fn resolve_servers(
 /// The UUID, REALITY public key, short id, and the link itself never appear in
 /// the output.
 pub fn parse_vless_link_json(uri: &str) -> String {
+    // Bound the parse before it starts: an oversized link is reported
+    // unreadable without echoing any part of it.
+    if uri.len() > MAX_VLESS_LINK_BYTES {
+        return serde_json::json!({"ok": false, "error": "link is not readable"}).to_string();
+    }
     match parse_client_link(uri) {
         Ok(parsed) => {
             let ParsedClientLink {
@@ -905,6 +921,42 @@ mod tests {
         assert!(!json.contains("b831381d-6324-4d53-ad4f-8cda48b30811"));
         assert!(!json.contains("WlpaWlpa"));
         assert!(!json.contains("vless://"));
+    }
+
+    #[test]
+    fn link_preview_rejects_an_oversized_link_without_echoing_it() {
+        let oversized = format!(
+            "{}-{}",
+            TEST_VLESS_URI,
+            "A".repeat(super::MAX_VLESS_LINK_BYTES)
+        );
+        assert!(oversized.len() > super::MAX_VLESS_LINK_BYTES);
+        let json = parse_vless_link_json(&oversized);
+        let value: serde_json::Value = serde_json::from_str(&json).expect("json");
+        assert_eq!(value["ok"], false);
+        assert!(!json.contains("b831381d-6324-4d53-ad4f-8cda48b30811"));
+    }
+
+    #[test]
+    fn oversized_server_ip_list_is_rejected_without_echoing_it() {
+        // Every entry is a valid address, so only the length bound can
+        // reject this list (dedup alone would cap it to 16 candidates).
+        let many: Vec<String> = (0..400u32)
+            .map(|n| format!("203.0.{}.{}", n % 256, n / 256))
+            .collect();
+        let joined = many.join(",");
+        assert!(joined.len() > super::MAX_SERVER_IP_LIST_BYTES);
+        let cfg = AndroidEngineConfig {
+            vless_uri: TEST_VLESS_URI.replace("203.0.113.10", "server.invalid"),
+            server_ip: Some(joined),
+            ..AndroidEngineConfig::default()
+        };
+        match cfg.build_engine_config(None, None) {
+            Err(error @ ConfigError::Invalid(_)) => {
+                assert!(!error.to_string().contains("203.0.113"), "{error}");
+            }
+            other => panic!("oversized server_ip list must be rejected: {other:?}"),
+        }
     }
 
     #[test]

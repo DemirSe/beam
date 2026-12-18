@@ -29,6 +29,10 @@ static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
 /// Maximum live engines. Legitimate live count reaches 9 (8 pending releases
 /// plus 1 active), so 16 leaves bounded headroom above that maximum.
 const MAX_LIVE_ENGINES: usize = 16;
+/// Longest accepted `nativeStart` config JSON. The server config cap is
+/// 256 KiB; a mobile config (link, bypass list, scalars) fits in a few
+/// KiB, so the same cap bounds the serde allocation before parsing.
+const MAX_CONFIG_JSON_BYTES: usize = 256 * 1024;
 
 /// Label of the descriptor that `VpnService.Builder` already attached. The
 /// kernel name is fixed before `detachFd()`, so it cannot be set here.
@@ -208,6 +212,24 @@ fn claim_tun(tun_fd: jint) -> Result<LinuxTun, String> {
         .map_err(|error| format!("TUN descriptor rejected: {error}"))
 }
 
+/// Parses the `nativeStart` config JSON behind a size bound, so an
+/// oversized payload is refused before serde allocates from it. The
+/// rejection messages name no config content.
+fn parse_config_json(raw: &str) -> Result<AndroidEngineConfig, String> {
+    if raw.len() > MAX_CONFIG_JSON_BYTES {
+        return Err("config JSON exceeds the size limit".to_owned());
+    }
+    serde_json::from_str(raw).map_err(|error| {
+        tracing::warn!(
+            kind = ?error.classify(),
+            line = error.line(),
+            column = error.column(),
+            "android config JSON rejected"
+        );
+        "config JSON rejected".to_owned()
+    })
+}
+
 fn start_engine(
     env: &mut JNIEnv,
     tun_fd: jint,
@@ -218,19 +240,16 @@ fn start_engine(
     // Claim the descriptor before any other work: `LinuxTun` owns it from here,
     // so every `?` below closes the fd that `detachFd()` handed over.
     let tun = claim_tun(tun_fd)?;
+    // `get_string` on a null ref is not a defined JNI call; reject it here
+    // (the claimed descriptor closes as `tun` drops on return).
+    if config_json.as_raw().is_null() {
+        return Err("config JSON is not readable".to_owned());
+    }
     let raw: String = env
         .get_string(config_json)
         .map_err(|_| "config JSON is not readable".to_owned())?
         .into();
-    let config: AndroidEngineConfig = serde_json::from_str(&raw).map_err(|error| {
-        tracing::warn!(
-            kind = ?error.classify(),
-            line = error.line(),
-            column = error.column(),
-            "android config JSON rejected"
-        );
-        "config JSON rejected".to_owned()
-    })?;
+    let config = parse_config_json(&raw)?;
     crate::init_logging(&config.log_level);
 
     let bridge = Arc::new(JavaBridge::new(env, vpn_service, listener)?);
@@ -261,8 +280,9 @@ fn start_engine(
 /// arguments that match `BeamNativeBridge.nativeStart`. `tunFd` came from
 /// `ParcelFileDescriptor.detachFd()`, so this function becomes its only owner
 /// and closes it on every error path.
-// SAFETY: The JVM passes a valid `JNIEnv`/class and valid refs for the args;
-// after `detachFd()`, `tunFd` is solely owned by this call on every path.
+// SAFETY: The JVM passes a valid `JNIEnv`/class and valid refs for the args
+// (`config_json` may be null and is rejected before use); after
+// `detachFd()`, `tunFd` is solely owned by this call on every path.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_beam_android_vpn_BeamNativeBridge_nativeStart<'local>(
     mut env: JNIEnv<'local>,
@@ -554,8 +574,9 @@ pub extern "system" fn Java_com_beam_android_vpn_BeamNativeBridge_nativePollTele
 ///
 /// The JVM calls this with a valid `JNIEnv`. The returned string is a new local
 /// reference and can be `null` when string allocation fails.
-// SAFETY: The JVM passes a valid `JNIEnv` and a valid `uri` ref; the returned
-// `jstring` is a new local reference or null.
+// SAFETY: The JVM passes a valid `JNIEnv`; `uri` may be null and is
+// rejected as unreadable before use; the returned `jstring` is a new local
+// reference or null.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_beam_android_vpn_BeamNativeBridge_nativeParseVlessLink<'local>(
     mut env: JNIEnv<'local>,
@@ -563,14 +584,22 @@ pub extern "system" fn Java_com_beam_android_vpn_BeamNativeBridge_nativeParseVle
     uri: JString<'local>,
 ) -> jstring {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let json = match env.get_string(&uri) {
-            Ok(text) => {
-                let uri: String = text.into();
-                parse_vless_link_json(&uri)
-            }
-            Err(_) => {
-                let _ = env.exception_clear();
-                serde_json::json!({"ok": false, "error": "link is not readable"}).to_string()
+        // A null `uri` ref must never reach `get_string`; report it exactly
+        // like an unreadable link.
+        let unreadable =
+            || serde_json::json!({"ok": false, "error": "link is not readable"}).to_string();
+        let json = if uri.as_raw().is_null() {
+            unreadable()
+        } else {
+            match env.get_string(&uri) {
+                Ok(text) => {
+                    let uri: String = text.into();
+                    parse_vless_link_json(&uri)
+                }
+                Err(_) => {
+                    let _ = env.exception_clear();
+                    unreadable()
+                }
             }
         };
         match env.new_string(json) {
@@ -609,6 +638,24 @@ mod tests {
         })
         .expect("engine start");
         (engine, peer)
+    }
+
+    #[test]
+    fn config_json_parses_within_the_size_bound() {
+        let raw = format!(r#"{{"vless_uri":"{TEST_VLESS_URI}"}}"#);
+        let config = parse_config_json(&raw).expect("minimal config JSON");
+        assert_eq!(config.vless_uri, TEST_VLESS_URI);
+
+        let oversized = "x".repeat(MAX_CONFIG_JSON_BYTES + 1);
+        assert_eq!(
+            parse_config_json(&oversized).unwrap_err(),
+            "config JSON exceeds the size limit"
+        );
+        // A well-sized malformed payload keeps the generic rejection.
+        assert_eq!(
+            parse_config_json("not json").unwrap_err(),
+            "config JSON rejected"
+        );
     }
 
     #[test]

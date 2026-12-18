@@ -485,6 +485,15 @@ impl AndroidEngine {
     /// every address keeps the configured port, unparseable entries are
     /// skipped, and scanning stops at the candidate cap.
     fn parse_server_ip_list(&self, server_ips: Option<&str>) -> Vec<SocketAddr> {
+        // Bound the scan: a list of only invalid entries never reaches the
+        // candidate cap, so without this an arbitrarily long JNI string
+        // would be split and parsed in full. An oversized list parses as
+        // empty (path epoch still bumps for a network change; a
+        // candidate-only update stores and bumps nothing).
+        if server_ips.is_some_and(|s| s.len() > crate::config::MAX_SERVER_IP_LIST_BYTES) {
+            tracing::warn!("ignoring oversized server_ip list on network change");
+            return Vec::new();
+        }
         match server_ips.map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => {
                 let port = self.current_server_port();
@@ -1038,6 +1047,33 @@ mod tests {
         engine.notify_network_change();
         engine.notify_network_change();
         assert_eq!(*engine.path_epoch_tx.borrow(), 2);
+        engine.stop();
+    }
+
+    #[test]
+    fn oversized_server_ip_list_is_ignored_without_storing_candidates() {
+        let (engine, _peer) = test_engine(None);
+        let snapshot = || {
+            engine
+                .server_candidates_override
+                .read()
+                .expect("candidates override read")
+                .clone()
+        };
+        let before = snapshot();
+        // 2000 copies of one valid address exceed the length bound; without
+        // it the list would dedup to that single new candidate and store it.
+        let huge = vec!["203.0.113.7"; 2000].join(",");
+        assert!(huge.len() > crate::config::MAX_SERVER_IP_LIST_BYTES);
+
+        engine.update_server_ips(Some(&huge));
+        assert_eq!(*engine.candidate_epoch_tx.borrow(), 0);
+        assert_eq!(snapshot(), before);
+
+        // The network-change form still bumps only the path epoch.
+        engine.notify_network_change_with_server_ips(Some(&huge));
+        assert_eq!(*engine.path_epoch_tx.borrow(), 1);
+        assert_eq!(snapshot(), before);
         engine.stop();
     }
 
