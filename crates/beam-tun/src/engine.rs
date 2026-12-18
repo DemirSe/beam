@@ -1785,7 +1785,13 @@ async fn write_all_with_progress<W: AsyncWriteExt + Unpin>(
     idle: Duration,
     activity: Option<&RelayIdle>,
 ) -> Result<io::Result<()>, ()> {
-    let deadline = tokio::time::Instant::now() + idle.saturating_mul(WRITE_TOTAL_BUDGET_IDLES);
+    // `checked_add` like `RelayIdle::deadline_at_ms`: an absurd direct-API
+    // idle saturates the multiplication and `Instant + Duration` would
+    // panic on overflow; a far-future fallback keeps the write bounded
+    // by the step timeout alone instead.
+    let deadline = tokio::time::Instant::now()
+        .checked_add(idle.saturating_mul(WRITE_TOTAL_BUDGET_IDLES))
+        .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(31_536_000));
     while !rest.is_empty() {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -3924,7 +3930,11 @@ fn failure_streak_is_stale(previous_ms_plus_one: u64, now_ms: u64, window: Durat
 /// Returns the absolute deadline the engine timer must be reset to, or `None`
 /// while the armed timer is already the earliest wakeup.
 fn rearm_deadline(armed: Option<Instant>, now: Instant, delay_ms: Option<u64>) -> Option<Instant> {
-    let deadline = now + Duration::from_millis(delay_ms?);
+    // Absurd direct-API deadlines can saturate the delay at `u64::MAX`;
+    // adding it overflows the timer wheel's range, so clamp the arm to
+    // about a year out (device/stack wakeups still drive the loop, and
+    // the next pass re-arms from the then-current deadline).
+    let deadline = now + Duration::from_millis(delay_ms?.min(31_536_000_000));
     match armed {
         Some(armed) if armed <= deadline => None,
         _ => Some(deadline),
@@ -4908,6 +4918,24 @@ mod tests {
         let sooner =
             rearm_deadline(Some(armed), now + Duration::from_millis(1), Some(2)).expect("re-armed");
         assert_eq!(sooner, now + Duration::from_millis(3));
+    }
+
+    #[test]
+    fn rearm_deadline_with_absurd_delay_does_not_panic() {
+        let now = Instant::now();
+        let armed = rearm_deadline(None, now, Some(u64::MAX)).expect("far-future arm");
+        assert!(armed > now, "absurd delay must arm in the future");
+        assert!(
+            armed <= now + Duration::from_secs(31_536_000 + 1),
+            "absurd delay must clamp near one year out, not overflow"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_all_with_progress_with_absurd_idle_does_not_panic() {
+        let mut sink = tokio::io::sink();
+        let res = write_all_with_progress(&mut sink, b"payload", Duration::MAX, None).await;
+        assert!(matches!(res, Ok(Ok(()))), "absurd idle must still write");
     }
 
     #[test]
