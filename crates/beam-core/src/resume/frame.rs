@@ -635,11 +635,10 @@ impl<R> FrameReader<R> {
         self.reader
     }
 
-    /// Returns the inner reader positioned at a frame boundary.
-    ///
-    /// Only valid between frames: a partial frame's buffered bytes
-    /// would be lost, so callers must not extract the reader while
-    /// `poll_next_frame` has a frame in progress.
+    /// Clears the partial-frame counters after a complete payload was
+    /// taken, returning the reader to a frame boundary. Extraction of
+    /// the inner reader is `into_inner`'s job, and callers must not do
+    /// it while `poll_next_frame` has a frame in progress.
     fn reset(&mut self) {
         self.header_filled = 0;
         self.header_done = false;
@@ -681,6 +680,14 @@ where
                     let mut buf = ReadBuf::new(&mut self.header[self.header_filled..]);
                     match Pin::new(&mut self.reader).poll_read(cx, &mut buf) {
                         Poll::Pending => return Poll::Pending,
+                        // `read_frame` gets this retry from tokio's
+                        // `AsyncReadExt`; a raw poll must do it itself,
+                        // or one EINTR tears the lane down mid-frame.
+                        Poll::Ready(Err(error))
+                            if error.kind() == std::io::ErrorKind::Interrupted =>
+                        {
+                            continue;
+                        }
                         Poll::Ready(Err(error)) => {
                             return Poll::Ready(Err(map_read_error(error)));
                         }
@@ -721,6 +728,9 @@ where
             let mut buf = ReadBuf::new(&mut self.payload[self.payload_filled..]);
             match Pin::new(&mut self.reader).poll_read(cx, &mut buf) {
                 Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) if error.kind() == std::io::ErrorKind::Interrupted => {
+                    continue;
+                }
                 Poll::Ready(Err(error)) => {
                     return Poll::Ready(Err(map_read_error(error)));
                 }
@@ -1377,5 +1387,55 @@ mod tests {
             Err(ResumeIoError::Frame(FrameError::PayloadTooLarge { .. }))
         ));
         drop(peer);
+    }
+
+    #[tokio::test]
+    async fn frame_reader_retries_interrupted_reads() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        use tokio::io::{AsyncRead, ReadBuf};
+
+        // Reader that answers Interrupted a fixed number of times
+        // (before and between frame stages), then serves bytes.
+        struct InterruptedThenCursor {
+            data: std::io::Cursor<Vec<u8>>,
+            interrupts_left: usize,
+        }
+        impl AsyncRead for InterruptedThenCursor {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                if self.interrupts_left > 0 {
+                    self.interrupts_left -= 1;
+                    return Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::Interrupted)));
+                }
+                Pin::new(&mut self.data).poll_read(cx, buf)
+            }
+        }
+
+        let frame = ResumeFrame::Ack {
+            cumulative_accepted_offset: 9,
+        };
+        let mut wire = Vec::new();
+        encode_frame(&frame, &mut wire).expect("encode");
+        // Two interrupts land in the header stage, the third in the
+        // payload stage; every one must retry in place.
+        let inner = InterruptedThenCursor {
+            data: std::io::Cursor::new(wire),
+            interrupts_left: 3,
+        };
+        let mut reader = FrameReader::new(inner);
+        let got = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            std::future::poll_fn(|cx| reader.poll_next_frame(cx)),
+        )
+        .await
+        .expect("frame poll timed out")
+        .expect("frame");
+        assert_eq!(got, Some(frame));
+        assert_eq!(reader.into_inner().interrupts_left, 0);
     }
 }
