@@ -372,8 +372,15 @@ impl<P> Session<P> {
                 SessionState::Suspended => {}
                 SessionState::Active => {
                     inner.state = SessionState::Suspended;
-                    let deadline = Instant::now().checked_add(self.orphan_grace);
-                    inner.suspend_deadline = deadline;
+                    // An unrepresentable deadline (absurd grace near the
+                    // `Instant` ceiling) expires immediately: a `None`
+                    // deadline while Suspended would make every grace
+                    // wait hang forever and leak the session, its target
+                    // socket, and its connection permit.
+                    let deadline = Instant::now()
+                        .checked_add(self.orphan_grace)
+                        .unwrap_or_else(Instant::now);
+                    inner.suspend_deadline = Some(deadline);
                     notify = Some(SessionState::Suspended);
                 }
             }
@@ -1129,6 +1136,36 @@ mod tests {
             .expect("resume");
         assert_eq!(created.session.grace_deadline(), None);
         assert_eq!(created.session.state(), SessionState::Active);
+    }
+
+    #[test]
+    fn suspend_with_unrepresentable_grace_gets_an_immediate_deadline() {
+        let (state_tx, _) = watch::channel(SessionState::Active);
+        let (attach_tx, _) = watch::channel(Some(1u64));
+        let session = Session {
+            id: [1u8; 16],
+            inner: Mutex::new(SessionInner {
+                token: Zeroizing::new([0u8; 32]),
+                epoch: 0,
+                state: SessionState::Active,
+                ring: ReplayRing::new(),
+                permit: Some(()),
+                client_send_end: 0,
+                attach_generation: 1,
+                suspend_deadline: None,
+            }),
+            state_tx,
+            attach_tx,
+            orphan_grace: Duration::from_secs(u64::MAX),
+        };
+        session.suspend().expect("suspend");
+        let deadline = session
+            .grace_deadline()
+            .expect("a suspended session always carries a deadline");
+        assert!(
+            deadline <= Instant::now(),
+            "the fallback deadline must already be due"
+        );
     }
 
     #[test]
