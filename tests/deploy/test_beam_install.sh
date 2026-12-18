@@ -769,6 +769,57 @@ check "update oversize kept config: 1 MiB limit named" \
 check "update oversize kept config: binary unchanged" \
   "$([ "$(cat "$ROOT/usr/local/bin/beam")" = OLD-BIN ] && echo 0 || echo 1)"
 
+# Grow-during-copy for resolve_config (install replace path): the source
+# passes the stat, the staged copy does not (cp shim appends on copy).
+setup_case install_oversize_staged
+ARTIFACT="$(make_artifact install_oversize_staged)"
+make_generated_config "$CASE/config.toml"
+REAL_CP="$(command -v cp)"
+cat >"$STUBS/cp" <<EOF
+#!/usr/bin/env bash
+"$REAL_CP" "\$@"
+rc=\$?
+for arg in "\$@"; do last="\$arg"; done
+case "\$last" in
+  */config.toml) head -c 1050000 /dev/zero | tr '\\0' 'x' >>"\$last" ;;
+esac
+exit \$rc
+EOF
+chmod 0755 "$STUBS/cp"
+BEAM_ARTIFACT="$ARTIFACT" BEAM_CONFIG="$CASE/config.toml" run_script install
+rc=$?
+rm -f "$STUBS/cp"
+check "install oversize staged: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "install oversize staged: 1 MiB limit named" \
+  "$(grep -q '1 MiB limit' "$LOGS/err" && echo 0 || echo 1)"
+check "install oversize staged: no live config installed" \
+  "$([ ! -e "$ROOT/etc/beam/config.toml" ] && echo 0 || echo 1)"
+
+# Same grow-during-copy for the kept-config update path.
+setup_case update_oversize_staged_kept
+seed_live
+ARTIFACT="$(make_artifact update_oversize_staged_kept)"
+REAL_CP="$(command -v cp)"
+cat >"$STUBS/cp" <<EOF
+#!/usr/bin/env bash
+"$REAL_CP" "\$@"
+rc=\$?
+for arg in "\$@"; do last="\$arg"; done
+case "\$last" in
+  */config.toml) head -c 1050000 /dev/zero | tr '\\0' 'x' >>"\$last" ;;
+esac
+exit \$rc
+EOF
+chmod 0755 "$STUBS/cp"
+BEAM_ARTIFACT="$ARTIFACT" run_script update
+rc=$?
+rm -f "$STUBS/cp"
+check "update oversize staged kept: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "update oversize staged kept: 1 MiB limit named" \
+  "$(grep -q '1 MiB limit' "$LOGS/err" && echo 0 || echo 1)"
+check "update oversize staged kept: binary unchanged" \
+  "$([ "$(cat "$ROOT/usr/local/bin/beam")" = OLD-BIN ] && echo 0 || echo 1)"
+
 # ---- case 6: a failed --check leaves live state alone -----------------
 setup_case checkfail
 seed_live
