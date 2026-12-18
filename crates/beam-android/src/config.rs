@@ -35,10 +35,6 @@ pub const MOBILE_UPSTREAM_TCP_USER_TIMEOUT: Duration = Duration::from_secs(60);
 pub const MOBILE_TCP_NOTSENT_LOWAT: u32 = 256 * 1024;
 /// Mobile DNS LRU cache cap (half of desktop's 1024; ~200 KiB worst-case RSS).
 pub const MOBILE_DNS_CACHE_SIZE: usize = 512;
-/// Longest accepted `vless://` link handed to the preview parser. A real
-/// link is well under 1 KiB; 16 KiB leaves room for a long remark without
-/// letting a hostile or buggy caller force an unbounded parse.
-pub(crate) const MAX_VLESS_LINK_BYTES: usize = 16 * 1024;
 /// Longest accepted comma-separated server-IP list. Sixteen IPv6
 /// candidates need under 800 bytes; 4 KiB still validates far past the
 /// candidate cap while bounding the scan.
@@ -405,11 +401,9 @@ fn resolve_servers(
 /// The UUID, REALITY public key, short id, and the link itself never appear in
 /// the output.
 pub fn parse_vless_link_json(uri: &str) -> String {
-    // Bound the parse before it starts: an oversized link is reported
-    // unreadable without echoing any part of it.
-    if uri.len() > MAX_VLESS_LINK_BYTES {
-        return serde_json::json!({"ok": false, "error": "link is not readable"}).to_string();
-    }
+    // No local length bound: `parse_client_link` rejects anything over
+    // its own cap before parsing, with static error text that never
+    // echoes the link (see the oversized-link test below).
     match parse_client_link(uri) {
         Ok(parsed) => {
             let ParsedClientLink {
@@ -925,12 +919,10 @@ mod tests {
 
     #[test]
     fn link_preview_rejects_an_oversized_link_without_echoing_it() {
-        let oversized = format!(
-            "{}-{}",
-            TEST_VLESS_URI,
-            "A".repeat(super::MAX_VLESS_LINK_BYTES)
-        );
-        assert!(oversized.len() > super::MAX_VLESS_LINK_BYTES);
+        // Past the inner parser's 2048-byte cap the link is rejected
+        // before parsing; the UUID must not echo into the preview JSON.
+        let oversized = format!("{}-{}", TEST_VLESS_URI, "A".repeat(4096));
+        assert!(oversized.len() > 2048);
         let json = parse_vless_link_json(&oversized);
         let value: serde_json::Value = serde_json::from_str(&json).expect("json");
         assert_eq!(value["ok"], false);
