@@ -18,7 +18,8 @@ use beam_core::client::{
 };
 use beam_core::reality::RealityClientConfig;
 use beam_core::resume::{
-    DEFAULT_WINDOW_BYTES, ResumeConfig, ResumeFrame, ResumeRegistry, read_frame, write_frame,
+    DEFAULT_WINDOW_BYTES, ResumeConfig, ResumeFrame, ResumeRegistry, encode_frame_to_vec,
+    read_frame, write_frame,
 };
 use beam_core::tls::server::{PromotionThresholds, TlsServerConfig, handle_connection};
 use beam_core::tls::{MAX_RECORD_LEN, TLS_RECORD_HEADER_LEN, TlsStream};
@@ -1573,4 +1574,102 @@ async fn resumable_dial_reuses_warm_pool_and_recovers_from_dead_pooled_stream() 
     })
     .await
     .expect("pooled resume integration test timed out");
+}
+
+/// Echo target that sends a banner after a delay, then echoes.
+async fn spawn_delayed_banner_echo_target(delay: Duration, banner: Vec<u8>) -> u16 {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind banner target");
+    let port = listener.local_addr().expect("banner addr").port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let banner = banner.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                if sock.write_all(&banner).await.is_err() {
+                    return;
+                }
+                let mut buf = vec![0u8; 16 * 1024];
+                loop {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(count) => {
+                            if sock.write_all(&buf[..count]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+#[tokio::test]
+async fn split_frame_survives_target_arm_winning_mid_frame() {
+    // Regression: the server resume loop polls the client frame in a
+    // select! arm against target reads. A frame split across TLS
+    // records must keep its partial bytes when the target arm wins;
+    // a composed read_frame future loses them on drop and desyncs.
+    timeout(Duration::from_secs(20), async {
+        let cover = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind cover");
+        let cover_port = cover.local_addr().expect("cover addr").port();
+        let banner = b"banner-before-echo".to_vec();
+        let target_port =
+            spawn_delayed_banner_echo_target(Duration::from_millis(300), banner.clone()).await;
+        let config = server_config(cover_port, 4, Duration::from_secs(30));
+        let address = spawn_server(Arc::clone(&config)).await;
+
+        let mut client = ResumeTestClient::open(address, target_port, &[]).await;
+        let payload = b"split-frame-survives-the-target-arm".to_vec();
+        let wire = encode_frame_to_vec(&ResumeFrame::Data {
+            payload: payload.clone(),
+        })
+        .expect("encode data frame");
+        assert!(wire.len() > 16);
+        // First part of the frame only: the server consumes it and
+        // pends mid-payload inside its frame arm.
+        timeout(IO_TIMEOUT, client.transport().write_all(&wire[..10]))
+            .await
+            .expect("partial write timed out")
+            .expect("partial write");
+        client.transport().flush().await.expect("flush partial");
+        // The delayed banner makes the target arm win a select round
+        // while the frame is incomplete; the server forwards it.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let mut got_banner = Vec::new();
+        while got_banner.len() < banner.len() {
+            match next_frame(client.transport()).await {
+                ResumeFrame::Data { payload: p } => {
+                    client.recv_offset += p.len() as u64;
+                    got_banner.extend_from_slice(&p);
+                }
+                ResumeFrame::Ack { .. } => {}
+                other => panic!("unexpected frame before banner: {other:?}"),
+            }
+        }
+        assert_eq!(got_banner, banner);
+        // Remainder of the frame: echoed whole only if the partial
+        // bytes survived the target arm winning.
+        timeout(IO_TIMEOUT, client.transport().write_all(&wire[10..]))
+            .await
+            .expect("rest write timed out")
+            .expect("rest write");
+        client.transport().flush().await.expect("flush rest");
+        client.sent_offset += payload.len() as u64;
+        let echo = client.read_echo(payload.len()).await;
+        assert_eq!(echo, payload);
+        client.send_ack().await;
+        client.send_fin_and_expect_server_fin().await;
+        assert_eq!(config.resume_session_count(), 0, "slot freed after FIN");
+    })
+    .await
+    .expect("split-frame resume test timed out");
 }
