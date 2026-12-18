@@ -487,6 +487,9 @@ resolve_config() {
       die "cannot stage config $INSTALL_CONFIG"
     chmod 0600 "$WORK/config.toml" ||
       die "cannot secure the staged config copy"
+    # Re-bound the staged bytes: a source swapped or grown between the
+    # stat above and this copy must not stage an unbounded file.
+    require_config_size "$WORK/config.toml"
     reject_sample_identity "$WORK/config.toml"
     CONFIG_SRC="$WORK/config.toml"
     CHECK_CONFIG="$INSTALL_CONFIG.new"
@@ -511,6 +514,8 @@ resolve_config() {
     die "cannot stage config $src"
   chmod 0600 "$WORK/config.toml" ||
     die "cannot secure the staged config copy"
+  # Re-bound the staged bytes, as in the kept-config path above.
+  require_config_size "$WORK/config.toml"
   reject_sample_identity "$WORK/config.toml"
   CONFIG_SRC="$WORK/config.toml"
   CHECK_CONFIG="$INSTALL_CONFIG.new"
