@@ -1396,11 +1396,14 @@ mod tests {
 
         use tokio::io::{AsyncRead, ReadBuf};
 
-        // Reader that answers Interrupted a fixed number of times
-        // (before and between frame stages), then serves bytes.
+        // Reader that interrupts once up front (header stage) and once
+        // after the header bytes were served (payload stage), then
+        // serves bytes; both stages must retry in place.
         struct InterruptedThenCursor {
             data: std::io::Cursor<Vec<u8>>,
-            interrupts_left: usize,
+            interrupted_at_start: bool,
+            interrupted_after_header: bool,
+            bytes_served: usize,
         }
         impl AsyncRead for InterruptedThenCursor {
             fn poll_read(
@@ -1408,11 +1411,22 @@ mod tests {
                 cx: &mut Context<'_>,
                 buf: &mut ReadBuf<'_>,
             ) -> Poll<std::io::Result<()>> {
-                if self.interrupts_left > 0 {
-                    self.interrupts_left -= 1;
-                    return Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::Interrupted)));
+                let interrupt =
+                    || Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::Interrupted)));
+                if !self.interrupted_at_start {
+                    self.interrupted_at_start = true;
+                    return interrupt();
                 }
-                Pin::new(&mut self.data).poll_read(cx, buf)
+                if self.bytes_served >= HEADER_LEN && !self.interrupted_after_header {
+                    self.interrupted_after_header = true;
+                    return interrupt();
+                }
+                let before = buf.filled().len();
+                let result = Pin::new(&mut self.data).poll_read(cx, buf);
+                if result.is_ready() {
+                    self.bytes_served += buf.filled().len() - before;
+                }
+                result
             }
         }
 
@@ -1421,11 +1435,11 @@ mod tests {
         };
         let mut wire = Vec::new();
         encode_frame(&frame, &mut wire).expect("encode");
-        // Two interrupts land in the header stage, the third in the
-        // payload stage; every one must retry in place.
         let inner = InterruptedThenCursor {
             data: std::io::Cursor::new(wire),
-            interrupts_left: 3,
+            interrupted_at_start: false,
+            interrupted_after_header: false,
+            bytes_served: 0,
         };
         let mut reader = FrameReader::new(inner);
         let got = tokio::time::timeout(
@@ -1436,6 +1450,11 @@ mod tests {
         .expect("frame poll timed out")
         .expect("frame");
         assert_eq!(got, Some(frame));
-        assert_eq!(reader.into_inner().interrupts_left, 0);
+        let inner = reader.into_inner();
+        assert!(inner.interrupted_at_start, "header-stage interrupt fired");
+        assert!(
+            inner.interrupted_after_header,
+            "payload-stage interrupt fired"
+        );
     }
 }
