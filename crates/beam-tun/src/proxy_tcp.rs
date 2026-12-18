@@ -1339,13 +1339,20 @@ impl TcpConn {
             // tx_buf holds unsent new data, and emitting its head here
             // would duplicate flush_tx's new-data segment (which this
             // does not advance past) while bypassing the send window.
-            let still_in_flight = seq_after(self.snd_nxt, self.snd_una);
+            // The same clamp applies to a partial final segment: the
+            // length is bounded by the in-flight remainder, never by
+            // tx_buf alone, or never-sent tail bytes ride along.
+            let in_flight_bytes = self.snd_nxt.wrapping_sub(self.snd_una) as i32;
             if emitted == 0
-                && still_in_flight
+                && in_flight_bytes > 0
                 && (self.dup_acks >= 3 || recovery_progress)
                 && !self.tx_buf.is_empty()
             {
-                let len = self.tx_buf.len().min(self.mss);
+                let len = self
+                    .tx_buf
+                    .len()
+                    .min(self.mss)
+                    .min(in_flight_bytes as usize);
                 let rcv_wnd_bytes = self.rcv_wnd_bytes();
                 let sent = self.emit_tx_segment(
                     0,
@@ -1871,8 +1878,15 @@ impl TcpConn {
                 | TcpState::FinWait1
                 | TcpState::Closing
                 | TcpState::LastAck => {
-                    if !self.tx_buf.is_empty() {
-                        let len = self.tx_buf.len().min(self.mss);
+                    // Same in-flight clamp as the ACK-progress fallback:
+                    // never emit never-sent tail bytes as a retransmit.
+                    let in_flight_bytes = self.snd_nxt.wrapping_sub(self.snd_una) as i32;
+                    if in_flight_bytes > 0 && !self.tx_buf.is_empty() {
+                        let len = self
+                            .tx_buf
+                            .len()
+                            .min(self.mss)
+                            .min(in_flight_bytes as usize);
                         let rcv_wnd_bytes = self.rcv_wnd_bytes();
                         let sent = self.emit_tx_segment(
                             0,

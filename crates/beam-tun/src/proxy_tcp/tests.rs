@@ -3337,6 +3337,69 @@ fn ack_progress_past_all_in_flight_does_not_retransmit_unsent_tail() {
 }
 
 #[test]
+fn ack_progress_retransmit_clamps_to_partial_in_flight_remainder() {
+    // Regression (QC1 round 3): with a partial final segment still in
+    // flight (remainder < MSS) and unsent data queued behind it, the
+    // ACK-progress fallback must emit only the partial remainder.
+    // Clamping by tx_buf alone sent never-sent tail bytes past snd_nxt
+    // as a "retransmit" and duplicated them via flush_tx.
+    let mut stack = ProxyTcpStack::new(TcpStackConfig::default());
+    let (srv_nxt, _stream) = handshake(&mut stack, 5000);
+    let una = srv_nxt;
+    let conn = stack.conns.values_mut().next().expect("conn");
+    let mss = conn.mss as u32;
+    for seg in 0..4u8 {
+        conn.tx_buf
+            .extend(std::iter::repeat_n(0xc0 + seg, mss as usize));
+    }
+    conn.tx_buf.extend(std::iter::repeat_n(0xc4, 200));
+    conn.dirty_handle.as_ref().expect("dirty handle").wake();
+    let mut tx = Vec::new();
+    let mut accepted = Vec::new();
+    stack.poll(30, &mut tx, &mut accepted);
+    assert_eq!(tx.len(), 5, "four full segments plus the partial must send");
+
+    // Peer lost seg 0, received 1..3 and the partial seg 4: three dup
+    // ACKs fast-retransmit seg 0 and enter recovery.
+    tx.clear();
+    stack.poll(40, &mut tx, &mut accepted);
+    for seq in 1..4u32 {
+        let _ = stack.push_ip_tcp(&make_seg(5000 + seq, una, TCP_ACK, 1024, &[], &[]));
+    }
+    stack.poll(40, &mut tx, &mut accepted);
+    assert_eq!(tx.len(), 1, "seg 0 must fast retransmit");
+
+    // One full segment queues unsent behind the in-flight partial.
+    let conn = stack.conns.values_mut().next().expect("conn");
+    conn.tx_buf.extend(std::iter::repeat_n(0xc5, mss as usize));
+
+    // Seg 0's retransmit lands; the peer still misses the partial:
+    // cumulative ACK stops 200 bytes short of snd_nxt. The fallback
+    // must retransmit exactly those 200 bytes, then flush sends the
+    // queued segment once.
+    tx.clear();
+    stack.poll(50, &mut tx, &mut accepted);
+    let _ = stack.push_ip_tcp(&make_seg(
+        5010,
+        una.wrapping_add(4 * mss),
+        TCP_ACK,
+        1024,
+        &[],
+        &[],
+    ));
+    stack.poll(50, &mut tx, &mut accepted);
+    assert_eq!(tx.len(), 2, "partial retransmit plus one new segment");
+    let first = parse_tcp(parse_ip(&tx[0]).expect("ip").payload).expect("tcp");
+    assert_eq!(first.seq, una.wrapping_add(4 * mss));
+    assert_eq!(first.payload.len(), 200, "retransmit clamped to remainder");
+    assert!(first.payload.iter().all(|&b| b == 0xc4));
+    let second = parse_tcp(parse_ip(&tx[1]).expect("ip").payload).expect("tcp");
+    assert_eq!(second.seq, una.wrapping_add(4 * mss + 200));
+    assert_eq!(second.payload.len(), mss as usize);
+    assert!(second.payload.iter().all(|&b| b == 0xc5));
+}
+
+#[test]
 fn adaptive_rto_uses_fast_samples_and_karn_ignores_retransmits() {
     let mut stack = ProxyTcpStack::new(TcpStackConfig::default());
     let (srv_nxt, _stream) = handshake(&mut stack, 1000);
