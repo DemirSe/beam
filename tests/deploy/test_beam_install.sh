@@ -741,6 +741,34 @@ check "public live config: warns about the mode" \
 check "public live config: live config kept" \
   "$([ "$(cat "$ROOT/etc/beam/config.toml")" = "LIVE-CONFIG" ] && echo 0 || echo 1)"
 
+setup_case install_oversize_config
+ARTIFACT="$(make_artifact install_oversize_config)"
+# make_generated_config reads GENID/GENKEY, defined with the apply-config
+# helpers further down; default them here (same values) for this case.
+GENID="${GENID:-11111111-2222-3333-4444-555555555555}"
+GENKEY="${GENKEY:-$(printf 'A%.0s' $(seq 1 43))}"
+make_generated_config "$CASE/config.toml"
+head -c 1050000 /dev/zero | tr '\0' 'x' >>"$CASE/config.toml"
+BEAM_ARTIFACT="$ARTIFACT" BEAM_CONFIG="$CASE/config.toml" run_script install
+rc=$?
+check "install oversize config: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "install oversize config: 1 MiB limit named" \
+  "$(grep -q '1 MiB limit' "$LOGS/err" && echo 0 || echo 1)"
+check "install oversize config: no live config installed" \
+  "$([ ! -e "$ROOT/etc/beam/config.toml" ] && echo 0 || echo 1)"
+
+setup_case update_oversize_kept_config
+seed_live
+head -c 1050000 /dev/zero | tr '\0' 'x' >>"$ROOT/etc/beam/config.toml"
+ARTIFACT="$(make_artifact update_oversize_kept_config)"
+BEAM_ARTIFACT="$ARTIFACT" run_script update
+rc=$?
+check "update oversize kept config: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "update oversize kept config: 1 MiB limit named" \
+  "$(grep -q '1 MiB limit' "$LOGS/err" && echo 0 || echo 1)"
+check "update oversize kept config: binary unchanged" \
+  "$([ "$(cat "$ROOT/usr/local/bin/beam")" = OLD-BIN ] && echo 0 || echo 1)"
+
 # ---- case 6: a failed --check leaves live state alone -----------------
 setup_case checkfail
 seed_live
