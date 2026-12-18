@@ -835,6 +835,9 @@ apply_config() { # staged config path
   chmod 0700 "$WORK"
   cp -- "$src" "$WORK/config.toml" || die "cannot stage config $src"
   chmod 0600 "$WORK/config.toml" || die "cannot secure the staged config copy"
+  # Re-bound the staged bytes, as in resolve_config: a source swapped or
+  # grown between the stat above and this copy must not be staged.
+  require_config_size "$WORK/config.toml"
   CONFIG_SRC="$WORK/config.toml"
   CHECK_CONFIG="$INSTALL_CONFIG.new"
   MANAGED=("$INSTALL_CONFIG")

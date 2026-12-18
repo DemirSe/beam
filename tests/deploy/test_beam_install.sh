@@ -1815,6 +1815,29 @@ rc=$?
 check_apply_rejected "apply P18 oversize source" "1 MiB limit"
 check "apply P18 oversize source: source mode unchanged" "$([ "$(stat -c %a -- "$SRC")" = 600 ] && echo 0 || echo 1)"
 
+# P19: a source that grows between the stat and the staging copy is
+# caught by re-bounding the staged bytes (cp shim appends after copying).
+setup_case apply_oversize_staged_growth
+seed_apply_host liveness
+capture_live
+SRC="$CASE/staged.toml"; make_generated_config "$SRC"
+REAL_CP="$(command -v cp)"
+cat >"$STUBS/cp" <<EOF
+#!/usr/bin/env bash
+"$REAL_CP" "\$@"
+rc=\$?
+for arg in "\$@"; do last="\$arg"; done
+case "\$last" in
+  */config.toml) head -c 1050000 /dev/zero | tr '\\0' 'x' >>"\$last" ;;
+esac
+exit \$rc
+EOF
+chmod 0755 "$STUBS/cp"
+run_apply apply-config "$SRC"
+rc=$?
+rm -f "$STUBS/cp"
+check_apply_rejected "apply P19 staged growth" "1 MiB limit"
+
 # V1: a failing root --check rejects before backup or restart, and the
 # validated path is the staged .new copy, never the live path.
 setup_case apply_check_fails
