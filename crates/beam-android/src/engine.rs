@@ -392,13 +392,17 @@ impl AndroidEngine {
     /// form of [`Self::notify_network_change_with_server_addrs`]; the new
     /// address becomes the first candidate and clears the extra candidates.
     pub fn notify_network_change_with_server_ip(&self, new_server_ip: Option<&str>) {
-        let candidates = match new_server_ip.map(str::trim).filter(|s| !s.is_empty()) {
-            // Same bound as the list and config paths: the singular JNI
-            // entry must not hand an unbounded string to trim/parse.
+        // Same bound as the list and config paths, applied to the raw
+        // string before trim/parse: the singular JNI entry must not
+        // hand an unbounded string to either.
+        let bounded = match new_server_ip {
             Some(raw) if raw.len() > crate::config::MAX_SERVER_IP_LIST_BYTES => {
                 tracing::warn!("ignoring oversized server_ip update on network change");
-                Vec::new()
+                None
             }
+            other => other,
+        };
+        let candidates = match bounded.map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => match raw.parse::<IpAddr>() {
                 Ok(ip) => {
                     let port = self.current_server_port();
@@ -1094,10 +1098,10 @@ mod tests {
                 .clone()
         };
         let before = snapshot();
-        // The singular form shares the list bound: an over-long string
-        // (here a valid address with a junk tail past the cap) is
-        // ignored whole instead of reaching trim/parse.
-        let huge = format!("203.0.113.7{}", "x".repeat(5000));
+        // The singular form shares the list bound, applied before
+        // trim: a valid address padded past the cap is ignored whole
+        // (without the bound it would trim, parse, and be stored).
+        let huge = format!("{:>5000}", "203.0.113.7");
         assert!(huge.len() > crate::config::MAX_SERVER_IP_LIST_BYTES);
 
         engine.notify_network_change_with_server_ip(Some(&huge));
