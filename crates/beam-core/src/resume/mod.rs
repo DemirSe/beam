@@ -17,9 +17,9 @@ pub mod ring;
 pub use frame::{
     FRAME_TYPE_ACK, FRAME_TYPE_DATA, FRAME_TYPE_FIN, FRAME_TYPE_OPEN, FRAME_TYPE_OPEN_DENIED,
     FRAME_TYPE_OPEN_OK, FRAME_TYPE_PROMOTE_ACK, FRAME_TYPE_PROMOTE_COMMIT, FRAME_TYPE_PROMOTE_PREP,
-    FRAME_TYPE_RESUME_OK, FRAME_TYPE_RESUME_REQ, FrameError, HEADER_LEN, MAX_PAYLOAD_LEN,
-    RESUME_VERSION, ResumeFrame, ResumeIoError, decode_frame, encode_frame, encode_frame_to_vec,
-    read_frame, write_frame,
+    FRAME_TYPE_RESUME_OK, FRAME_TYPE_RESUME_REQ, FrameError, FrameReader, HEADER_LEN,
+    MAX_PAYLOAD_LEN, RESUME_VERSION, ResumeFrame, ResumeIoError, decode_frame, encode_frame,
+    encode_frame_to_vec, read_frame, write_frame,
 };
 pub use registry::{
     CreatedSession, DEFAULT_MAX_SESSIONS, DEFAULT_ORPHAN_GRACE, DEFAULT_WINDOW_BYTES,

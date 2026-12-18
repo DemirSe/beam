@@ -19,8 +19,10 @@
 //! silently dropped. Tokens never appear in `Debug` output or error text.
 
 use std::fmt;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 /// Common header length in bytes.
 pub const HEADER_LEN: usize = 4;
@@ -584,6 +586,185 @@ where
     Ok(())
 }
 
+/// Stateful frame reader whose progress survives a dropped poll.
+///
+/// [`read_frame`] composes several reads into one future, so dropping
+/// that future mid-frame (as a losing `tokio::select!` arm does) loses
+/// the bytes it already copied out of the transport and desynchronizes
+/// the stream. `FrameReader` keeps the header/payload progress in the
+/// struct instead: [`poll_next_frame`](Self::poll_next_frame) can be
+/// polled from a fresh `poll_fn` wrapper on every `select!` iteration
+/// and resumes exactly where the last poll stopped, so a competing
+/// ready arm (target bytes, a handoff, a deadline) can no longer eat
+/// half a frame. The payload buffer is allocated only after the
+/// header length passes the [`MAX_PAYLOAD_LEN`] check, exactly like
+/// [`read_frame`]. On a decode or I/O error the state is terminal:
+/// callers drop the transport, as they already do for [`read_frame`]
+/// errors.
+///
+/// Writes delegate straight to the inner reader, so one owned
+/// `FrameReader` can serve both directions of a session loop.
+/// `AsyncRead` is deliberately not implemented: mixing a trait read
+/// with an in-progress frame would skip the buffered bytes.
+pub struct FrameReader<R> {
+    reader: R,
+    header: [u8; HEADER_LEN],
+    header_filled: usize,
+    header_done: bool,
+    frame_type: u8,
+    payload: Vec<u8>,
+    payload_filled: usize,
+}
+
+impl<R> FrameReader<R> {
+    /// Wraps `reader` positioned exactly at a frame boundary.
+    pub fn new(reader: R) -> Self {
+        Self {
+            reader,
+            header: [0u8; HEADER_LEN],
+            header_filled: 0,
+            header_done: false,
+            frame_type: 0,
+            payload: Vec::new(),
+            payload_filled: 0,
+        }
+    }
+
+    /// Returns the inner reader, discarding any partial-frame state.
+    pub fn into_inner(self) -> R {
+        self.reader
+    }
+
+    /// Returns the inner reader positioned at a frame boundary.
+    ///
+    /// Only valid between frames: a partial frame's buffered bytes
+    /// would be lost, so callers must not extract the reader while
+    /// `poll_next_frame` has a frame in progress.
+    fn reset(&mut self) {
+        self.header_filled = 0;
+        self.header_done = false;
+        self.payload.clear();
+        self.payload_filled = 0;
+    }
+}
+
+impl<R> FrameReader<R>
+where
+    R: AsyncRead + Unpin,
+{
+    /// Polls for the next complete frame.
+    ///
+    /// Returns `Ok(None)` only on a clean EOF exactly at a frame
+    /// boundary and [`ResumeIoError::UnexpectedEof`] on EOF
+    /// mid-header or mid-payload, matching [`read_frame`]. `Poll::Pending`
+    /// retains every byte consumed so far inside the struct.
+    pub fn poll_next_frame(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<ResumeFrame>, ResumeIoError>> {
+        loop {
+            if !self.header_done {
+                if self.header_filled == HEADER_LEN {
+                    let flags = self.header[1];
+                    if flags != 0 {
+                        return Poll::Ready(Err(FrameError::NonZeroFlags(flags).into()));
+                    }
+                    let len = usize::from(u16::from_be_bytes([self.header[2], self.header[3]]));
+                    if len > MAX_PAYLOAD_LEN {
+                        return Poll::Ready(Err(FrameError::PayloadTooLarge { len }.into()));
+                    }
+                    self.frame_type = self.header[0];
+                    self.payload = vec![0u8; len];
+                    self.payload_filled = 0;
+                    self.header_done = true;
+                } else {
+                    let mut buf = ReadBuf::new(&mut self.header[self.header_filled..]);
+                    match Pin::new(&mut self.reader).poll_read(cx, &mut buf) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(error)) => {
+                            return Poll::Ready(Err(map_read_error(error)));
+                        }
+                        Poll::Ready(Ok(())) => {
+                            let filled = buf.filled().len();
+                            if filled == 0 {
+                                // EOF with nothing in flight is a clean
+                                // frame-boundary EOF; EOF after part of the
+                                // header is a truncation.
+                                if self.header_filled == 0 {
+                                    return Poll::Ready(Ok(None));
+                                }
+                                return Poll::Ready(Err(ResumeIoError::UnexpectedEof));
+                            }
+                            self.header_filled += filled;
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            if self.payload_filled == self.payload.len() {
+                let frame_type = self.frame_type;
+                let payload = std::mem::take(&mut self.payload);
+                self.reset();
+                if frame_type == FRAME_TYPE_DATA {
+                    if payload.is_empty() {
+                        return Poll::Ready(Err(FrameError::EmptyData.into()));
+                    }
+                    return Poll::Ready(Ok(Some(ResumeFrame::Data { payload })));
+                }
+                return Poll::Ready(match decode_payload(frame_type, &payload) {
+                    Ok(frame) => Ok(Some(frame)),
+                    Err(error) => Err(error.into()),
+                });
+            }
+
+            let mut buf = ReadBuf::new(&mut self.payload[self.payload_filled..]);
+            match Pin::new(&mut self.reader).poll_read(cx, &mut buf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) => {
+                    return Poll::Ready(Err(map_read_error(error)));
+                }
+                Poll::Ready(Ok(())) => {
+                    let filled = buf.filled().len();
+                    if filled == 0 {
+                        return Poll::Ready(Err(ResumeIoError::UnexpectedEof));
+                    }
+                    self.payload_filled += filled;
+                }
+            }
+        }
+    }
+}
+
+fn map_read_error(error: std::io::Error) -> ResumeIoError {
+    if error.kind() == std::io::ErrorKind::UnexpectedEof {
+        ResumeIoError::UnexpectedEof
+    } else {
+        ResumeIoError::Io(error)
+    }
+}
+
+impl<R> AsyncWrite for FrameReader<R>
+where
+    R: AsyncWrite + Unpin,
+{
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.as_mut().get_mut().reader).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.as_mut().get_mut().reader).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.as_mut().get_mut().reader).poll_shutdown(cx)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1082,6 +1263,117 @@ mod tests {
                 .expect("header rejection is immediate");
         assert!(matches!(
             result,
+            Err(ResumeIoError::Frame(FrameError::PayloadTooLarge { .. }))
+        ));
+        drop(peer);
+    }
+
+    async fn next_frame(
+        reader: &mut FrameReader<tokio::io::DuplexStream>,
+    ) -> Result<Option<ResumeFrame>, ResumeIoError> {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            std::future::poll_fn(|cx| reader.poll_next_frame(cx)),
+        )
+        .await
+        .expect("frame poll timed out")
+    }
+
+    #[tokio::test]
+    async fn frame_reader_survives_a_dropped_poll_mid_payload() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let payload: Vec<u8> = (0u8..40).collect();
+        let frame = ResumeFrame::Data {
+            payload: payload.clone(),
+        };
+        let mut wire = Vec::new();
+        encode_frame(&frame, &mut wire).expect("encode");
+        assert!(wire.len() > 16);
+
+        let (mut peer, stream) = duplex(64);
+        let mut reader = FrameReader::new(stream);
+
+        // Deliver only the header and part of the payload, then poll:
+        // the poll goes Pending with bytes already copied out of the
+        // transport. Dropping the poll wrapper here is exactly what a
+        // losing `select!` arm does; a composed `read_frame` future
+        // would lose those bytes and desynchronize the stream.
+        peer.write_all(&wire[..16]).await.expect("write partial");
+        let first = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            std::future::poll_fn(|cx| reader.poll_next_frame(cx)),
+        )
+        .await;
+        assert!(first.is_err(), "partial frame must pend, got {first:?}");
+
+        // The remainder lands later (as a second TLS record would):
+        // the frame must still decode byte-for-byte, and the reader
+        // must be reusable for the next frame.
+        peer.write_all(&wire[16..]).await.expect("write rest");
+        assert_eq!(next_frame(&mut reader).await.expect("frame"), Some(frame));
+
+        let ack = ResumeFrame::Ack {
+            cumulative_accepted_offset: 7,
+        };
+        let mut ack_wire = Vec::new();
+        encode_frame(&ack, &mut ack_wire).expect("encode ack");
+        peer.write_all(&ack_wire).await.expect("write ack");
+        assert_eq!(next_frame(&mut reader).await.expect("ack"), Some(ack));
+    }
+
+    #[tokio::test]
+    async fn frame_reader_eof_matches_read_frame() {
+        use tokio::io::AsyncWriteExt as _;
+
+        // Clean EOF at a frame boundary.
+        let (peer, stream) = duplex(64);
+        drop(peer);
+        let mut reader = FrameReader::new(stream);
+        assert_eq!(next_frame(&mut reader).await.expect("clean eof"), None);
+
+        // EOF after a partial header.
+        let (mut peer, stream) = duplex(64);
+        peer.write_all(&[FRAME_TYPE_ACK, 0]).await.expect("write");
+        drop(peer);
+        let mut reader = FrameReader::new(stream);
+        assert!(matches!(
+            next_frame(&mut reader).await,
+            Err(ResumeIoError::UnexpectedEof)
+        ));
+
+        // EOF mid-payload.
+        let (mut peer, stream) = duplex(64);
+        peer.write_all(&[FRAME_TYPE_ACK, 0, 0, 8, 1, 2])
+            .await
+            .expect("write");
+        drop(peer);
+        let mut reader = FrameReader::new(stream);
+        assert!(matches!(
+            next_frame(&mut reader).await,
+            Err(ResumeIoError::UnexpectedEof)
+        ));
+    }
+
+    #[tokio::test]
+    async fn frame_reader_rejects_oversized_header_without_payload() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let (mut peer, stream) = duplex(64);
+        let len = (MAX_PAYLOAD_LEN as u16) + 1;
+        peer.write_all(&[
+            FRAME_TYPE_DATA,
+            0,
+            len.to_be_bytes()[0],
+            len.to_be_bytes()[1],
+        ])
+        .await
+        .expect("write header");
+        let mut reader = FrameReader::new(stream);
+        // The peer stays open with no payload: rejection must come
+        // from the header check alone (the helper bounds the poll).
+        assert!(matches!(
+            next_frame(&mut reader).await,
             Err(ResumeIoError::Frame(FrameError::PayloadTooLarge { .. }))
         ));
         drop(peer);

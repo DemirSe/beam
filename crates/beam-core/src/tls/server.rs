@@ -49,8 +49,8 @@ use crate::relay::{
     DEFAULT_PIPE_SIZE, RelayActivity, RelayConfig, copy_one_way_async_with_metrics,
 };
 use crate::resume::{
-    RegistryError, ResumeFrame, ResumeIoError, ResumeRegistry, ResumeRequest, Session, SessionId,
-    SessionState, read_frame, write_frame,
+    FrameReader, RegistryError, ResumeFrame, ResumeIoError, ResumeRegistry, ResumeRequest, Session,
+    SessionId, SessionState, read_frame, write_frame,
 };
 use crate::tls::stream::{TlsStream, TlsStreamError};
 use crate::tls::{
@@ -3186,7 +3186,7 @@ enum PromoteAttempt {
 /// suspends for replay, with zero bytes lost either way.
 #[allow(clippy::too_many_arguments)]
 async fn attempt_promotion(
-    outer: &mut Option<ResumeOuter>,
+    outer: &mut Option<FrameReader<ResumeOuter>>,
     target_write: &mut tokio::io::WriteHalf<TcpStream>,
     session: &Session<OwnedSemaphorePermit>,
     c2s_boundary: &mut InnerRecordBoundary,
@@ -3244,7 +3244,7 @@ async fn attempt_promotion(
             tokio::select! {
                 biased;
                 handoff = handoff_rx.recv() => DrainEvent::Handoff(handoff),
-                frame = read_frame(outer_stream) => DrainEvent::Frame(frame),
+                frame = std::future::poll_fn(|cx| outer_stream.poll_next_frame(cx)) => DrainEvent::Frame(frame),
                 _ = tokio::time::sleep_until(drain_deadline) => DrainEvent::Timeout,
             }
         };
@@ -3366,7 +3366,7 @@ async fn attempt_promotion(
             tokio::select! {
                 biased;
                 handoff = handoff_rx.recv() => CommitEvent::Handoff(handoff),
-                frame = read_frame(outer_stream) => CommitEvent::Frame(frame),
+                frame = std::future::poll_fn(|cx| outer_stream.poll_next_frame(cx)) => CommitEvent::Frame(frame),
                 _ = tokio::time::sleep_until(commit_deadline) => CommitEvent::Timeout,
             }
         };
@@ -3440,7 +3440,7 @@ async fn attempt_promotion(
     let Some(taken) = outer.take() else {
         return PromoteAttempt::Fatal;
     };
-    let (mut tls, mut trailing) = taken.into_tls();
+    let (mut tls, mut trailing) = taken.into_inner().into_tls();
     tls.switch_read_to_raw();
     match tls.take_plaintext() {
         Ok(mut buffered) => trailing.append(&mut buffered),
@@ -3652,7 +3652,12 @@ async fn run_resume_session(
     #[cfg(not(unix))]
     let target_fd = ();
     let (mut target_read, mut target_write) = tokio::io::split(target);
-    let mut outer: Option<ResumeOuter> = Some(first_transport);
+    // The transport rides in a frame reader so a frame split across TLS
+    // records keeps its already-read bytes when a sibling select arm
+    // (target data, handoff, idle) wins over the frame arm (see
+    // `FrameReader`); a freshly composed `read_frame` future would lose
+    // them on drop and desynchronize the lane.
+    let mut outer: Option<FrameReader<ResumeOuter>> = Some(FrameReader::new(first_transport));
     let mut adopted_generation = session.current_attach_generation();
     let mut client_fin = false;
     let mut target_eof = false;
@@ -3737,7 +3742,7 @@ async fn run_resume_session(
                 let _ = session.suspend();
                 continue;
             }
-            outer = Some(transport);
+            outer = Some(FrameReader::new(transport));
             if client_fin && target_eof {
                 // Always resend FIN on adoption: a FIN written to a dying
                 // transport may never have reached the client, and client
@@ -3934,7 +3939,7 @@ async fn run_resume_session(
             tokio::select! {
                 biased;
                 handoff = handoff_rx.recv() => ActiveEvent::Handoff(handoff),
-                frame = read_frame(outer_stream) => ActiveEvent::Frame(frame),
+                frame = std::future::poll_fn(|cx| outer_stream.poll_next_frame(cx)) => ActiveEvent::Frame(frame),
                 count = target_read.read(&mut target_buf[..read_len]), if target_enabled => {
                     ActiveEvent::Target(count)
                 }
