@@ -1222,8 +1222,19 @@ impl TcpConn {
 
         let advance = ack.wrapping_sub(self.snd_una) as i32;
         let in_flight = self.snd_nxt.wrapping_sub(self.snd_una) as i32;
+        // Recovery was entered by an earlier fast/RTO retransmit whose
+        // segment has not been cumulatively ACKed yet. An advancing ACK
+        // in this state means that retransmit landed and the cumulative
+        // ACK now stops at the next hole; no further dup ACKs will arrive
+        // for it (nothing new is in flight), so the trigger below may
+        // retransmit that hole at once instead of waiting out the epoch.
+        let recovery_was_active = self
+            .recovery_until_seq
+            .is_some_and(|end| seq_after(end, self.snd_una));
+        let mut ack_advanced = false;
 
         if advance > 0 && advance <= in_flight {
+            ack_advanced = true;
             // Captured before `note_rtt_sample` refreshes `rto_ms` from the
             // estimator, so a partial ACK can keep the backed-off value.
             let rto_before_ack = self.rto_ms;
@@ -1304,17 +1315,26 @@ impl TcpConn {
         // RFC 6675 recovery gate: inside a recovery epoch (until the
         // cumulative ACK passes `recovery_until_seq` or the RTO fires) a
         // trigger must not re-emit holes already retransmitted by this
-        // epoch, however the peer toggles its SACK blocks per ACK.
+        // epoch, however the peer toggles its SACK blocks per ACK. The
+        // one exception is ACK progress itself: when the cumulative ACK
+        // advances past the retransmitted segment, it stops at the next
+        // hole, whose retransmit cannot be dup-ACK/SACK triggered (the
+        // surviving SACK block is unchanged and no new segments arrive),
+        // so progress re-arms the trigger for that next hole only. Each
+        // such emission re-enters recovery below, bounding the chain to
+        // one hole per advancing ACK.
         let recovery_active = self
             .recovery_until_seq
             .is_some_and(|end| seq_after(end, self.snd_una));
-        if !recovery_active && (self.dup_acks >= 3 || sack_trigger) {
+        let recovery_progress = recovery_was_active && ack_advanced;
+        if recovery_progress || (!recovery_active && (self.dup_acks >= 3 || sack_trigger)) {
             let mut emitted = 0usize;
             if self.sack_enabled && !self.sack_scoreboard_empty() {
                 // Hole(s) only; already-SACKed ranges stay unsent.
                 emitted = self.retransmit_sack_holes(now_ms, tx_out, tx_pool);
             }
-            if emitted == 0 && self.dup_acks >= 3 && !self.tx_buf.is_empty() {
+            if emitted == 0 && (self.dup_acks >= 3 || recovery_progress) && !self.tx_buf.is_empty()
+            {
                 let len = self.tx_buf.len().min(self.mss);
                 let rcv_wnd_bytes = self.rcv_wnd_bytes();
                 let sent = self.emit_tx_segment(
@@ -1844,7 +1864,7 @@ impl TcpConn {
                     if !self.tx_buf.is_empty() {
                         let len = self.tx_buf.len().min(self.mss);
                         let rcv_wnd_bytes = self.rcv_wnd_bytes();
-                        self.emit_tx_segment(
+                        let sent = self.emit_tx_segment(
                             0,
                             len,
                             TCP_ACK | TCP_PSH,
@@ -1853,6 +1873,14 @@ impl TcpConn {
                             tx_out,
                             Some(tx_pool),
                         );
+                        if sent > 0 {
+                            // Enter recovery like a fast retransmit: if this
+                            // segment lands, the ACK progress that follows
+                            // retransmits the next hole at once (see
+                            // `process_ack`) instead of paying another
+                            // backed-off RTO per hole.
+                            self.recovery_until_seq = Some(self.snd_nxt);
+                        }
                     } else if self.fin_sent
                         && self.snd_una == self.fin_seq
                         && let Some(pkt) =

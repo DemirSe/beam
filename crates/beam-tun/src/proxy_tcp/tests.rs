@@ -3098,6 +3098,177 @@ fn sack_selective_retransmit_sends_only_missing_holes() {
 }
 
 #[test]
+fn sack_next_hole_retransmits_when_ack_advances_past_filled_hole() {
+    // Regression: with two separated holes, filling the first hole advances
+    // the cumulative ACK to the second hole. The recovery gate must not
+    // force the second hole to wait for a backed-off RTO.
+    let mut stack = ProxyTcpStack::new(TcpStackConfig::default());
+    let opts = [2, 4, 0x02, 0x18, 1, 3, 3, 6, 4, 2, 1, 1];
+    let (srv_nxt, _stream, _) = handshake_with_opts(&mut stack, 2000, &opts);
+    let una = srv_nxt;
+    let mss = 536u32;
+    let conn = stack.conns.values_mut().next().expect("conn");
+    for seg in 0..9u8 {
+        conn.tx_buf
+            .extend(std::iter::repeat_n(0xa0 + seg, mss as usize));
+    }
+    conn.dirty_handle.as_ref().expect("dirty handle").wake();
+    let mut tx = Vec::new();
+    let mut accepted = Vec::new();
+    stack.poll(30, &mut tx, &mut accepted);
+    assert_eq!(tx.len(), 9, "nine segments must be sent");
+
+    // Peer received 0,2,3,4 and 6,7,8; holes at 1 and 5.
+    tx.clear();
+    stack.poll(40, &mut tx, &mut accepted);
+    let sack_opts = sack_option_bytes(&[
+        (una.wrapping_add(2 * mss), una.wrapping_add(5 * mss)),
+        (una.wrapping_add(6 * mss), una.wrapping_add(9 * mss)),
+    ]);
+    let _ = stack.push_ip_tcp(&make_seg(
+        2001,
+        una.wrapping_add(mss),
+        TCP_ACK,
+        1024,
+        &sack_opts,
+        &[],
+    ));
+    stack.poll(40, &mut tx, &mut accepted);
+    assert_eq!(tx.len(), 2, "both holes must be retransmitted");
+    assert_eq!(
+        parse_tcp(parse_ip(&tx[0]).expect("ip").payload)
+            .expect("tcp")
+            .seq,
+        una.wrapping_add(mss)
+    );
+    assert_eq!(
+        parse_tcp(parse_ip(&tx[1]).expect("ip").payload)
+            .expect("tcp")
+            .seq,
+        una.wrapping_add(5 * mss)
+    );
+
+    // Retransmit of hole 1 arrives: cumulative ACK jumps to hole 5 and the
+    // surviving SACK block is unchanged. Hole 5 must retransmit now, not
+    // at the next RTO.
+    tx.clear();
+    stack.poll(50, &mut tx, &mut accepted);
+    let sack_opts = sack_option_bytes(&[(una.wrapping_add(6 * mss), una.wrapping_add(9 * mss))]);
+    let _ = stack.push_ip_tcp(&make_seg(
+        2002,
+        una.wrapping_add(5 * mss),
+        TCP_ACK,
+        1024,
+        &sack_opts,
+        &[],
+    ));
+    stack.poll(50, &mut tx, &mut accepted);
+    assert_eq!(tx.len(), 1, "second hole must retransmit on ACK progress");
+    let seg = parse_tcp(parse_ip(&tx[0]).expect("ip").payload).expect("tcp");
+    assert_eq!(seg.seq, una.wrapping_add(5 * mss));
+    assert!(seg.payload.iter().all(|&b| b == 0xa5));
+}
+
+#[test]
+fn dup_ack_next_hole_retransmits_when_ack_advances_past_filled_hole() {
+    // Non-SACK twin: holes at 1, 3 and 5. Filling hole 1 by fast
+    // retransmit, hole 3 by fast retransmit, then losing hole 3's
+    // retransmit and refilling it by RTO must each trigger an immediate
+    // retransmit of the next hole on cumulative-ACK progress.
+    let mut stack = ProxyTcpStack::new(TcpStackConfig::default());
+    let (srv_nxt, _stream) = handshake(&mut stack, 3000);
+    let una = srv_nxt;
+    let conn = stack.conns.values_mut().next().expect("conn");
+    let mss = conn.mss as u32;
+    for seg in 0..8u8 {
+        conn.tx_buf
+            .extend(std::iter::repeat_n(0xb0 + seg, mss as usize));
+    }
+    conn.dirty_handle.as_ref().expect("dirty handle").wake();
+    let mut tx = Vec::new();
+    let mut accepted = Vec::new();
+    stack.poll(30, &mut tx, &mut accepted);
+    assert_eq!(tx.len(), 8, "eight segments must be sent");
+
+    // Peer received 0,2,4,6,7: the seg-2 arrival carries the advancing
+    // cum ACK at 1, then three dup ACKs (segs 4,6,7) fast-retransmit hole 1.
+    tx.clear();
+    stack.poll(40, &mut tx, &mut accepted);
+    for seq in 0..4u32 {
+        let _ = stack.push_ip_tcp(&make_seg(
+            3001 + seq,
+            una.wrapping_add(mss),
+            TCP_ACK,
+            1024,
+            &[],
+            &[],
+        ));
+    }
+    stack.poll(40, &mut tx, &mut accepted);
+    assert_eq!(tx.len(), 1, "hole 1 must fast retransmit");
+    assert_eq!(
+        parse_tcp(parse_ip(&tx[0]).expect("ip").payload)
+            .expect("tcp")
+            .seq,
+        una.wrapping_add(mss)
+    );
+
+    // Hole 1 filled: ACK jumps over buffered 2 to hole 3, which must
+    // retransmit immediately (no new dup ACKs will arrive).
+    tx.clear();
+    stack.poll(50, &mut tx, &mut accepted);
+    let _ = stack.push_ip_tcp(&make_seg(
+        3010,
+        una.wrapping_add(3 * mss),
+        TCP_ACK,
+        1024,
+        &[],
+        &[],
+    ));
+    stack.poll(50, &mut tx, &mut accepted);
+    assert_eq!(tx.len(), 1, "hole 3 must retransmit on ACK progress");
+    assert_eq!(
+        parse_tcp(parse_ip(&tx[0]).expect("ip").payload)
+            .expect("tcp")
+            .seq,
+        una.wrapping_add(3 * mss)
+    );
+
+    // Hole 3's retransmit is lost too: the RTO refills it, and the ACK
+    // jump to hole 5 must immediately retransmit hole 5.
+    tx.clear();
+    stack.poll(50 + INITIAL_RTO_MS * 4, &mut tx, &mut accepted);
+    assert_eq!(tx.len(), 1, "RTO must refill hole 3");
+    assert_eq!(
+        parse_tcp(parse_ip(&tx[0]).expect("ip").payload)
+            .expect("tcp")
+            .seq,
+        una.wrapping_add(3 * mss)
+    );
+    tx.clear();
+    let _ = stack.push_ip_tcp(&make_seg(
+        3011,
+        una.wrapping_add(5 * mss),
+        TCP_ACK,
+        1024,
+        &[],
+        &[],
+    ));
+    stack.poll(50 + INITIAL_RTO_MS * 4, &mut tx, &mut accepted);
+    assert_eq!(
+        tx.len(),
+        1,
+        "hole 5 must retransmit on ACK progress after RTO refill"
+    );
+    assert_eq!(
+        parse_tcp(parse_ip(&tx[0]).expect("ip").payload)
+            .expect("tcp")
+            .seq,
+        una.wrapping_add(5 * mss)
+    );
+}
+
+#[test]
 fn adaptive_rto_uses_fast_samples_and_karn_ignores_retransmits() {
     let mut stack = ProxyTcpStack::new(TcpStackConfig::default());
     let (srv_nxt, _stream) = handshake(&mut stack, 1000);
