@@ -435,6 +435,17 @@ reject_sample_identity() { # path
   die "config $path contains the published sample identity (user.id and/or reality.private_key and/or reality.short_ids from config.example.toml, possibly in an encoded form); replace it with a generated identity, or pass --allow-sample-identity to install it anyway"
 }
 
+# Refuse an oversized config before a staged copy is made, mirroring
+# apply-config: beam itself caps the live config at 256 KiB, so a larger
+# file can only fail --check later, after a copy into /tmp staging that a
+# huge source could use to fill the filesystem for nothing.
+require_config_size() { # path
+  local bytes
+  bytes="$(stat -c %s -- "$1")" || die "cannot stat config $1"
+  [ "$bytes" -le 1048576 ] ||
+    die "config is larger than the 1 MiB limit (1048576 bytes): $1"
+}
+
 # An existing live config is kept by default. Replacing it needs an explicit
 # BEAM_KEEP_CONFIG=0, so a plain update cannot swap the identity or limits.
 resolve_config() {
@@ -461,6 +472,7 @@ resolve_config() {
       *0) ;;
       *) say "warning: the kept $INSTALL_CONFIG is readable by other users; chmod 640 it" ;;
     esac
+    require_config_size "$INSTALL_CONFIG"
     # Stage a private copy exactly like the replace path below, and scan,
     # --check, and promote that copy: the bytes checked are the bytes
     # installed, so a swapped live file cannot change between this check
@@ -489,6 +501,7 @@ resolve_config() {
     *0) ;;
     *) die "$src is readable by other users; chmod 600 it before installing" ;;
   esac
+  require_config_size "$src"
   # Stage a private copy first: the sample check, the --check runs, and the
   # install all read the copy, so a swapped source cannot change the bytes
   # between the check at this point and the install further below.
