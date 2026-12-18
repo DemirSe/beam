@@ -1,147 +1,164 @@
 # AI agent rules
 
-This repository is written and maintained by AI agents. These rules exist to
-keep the codebase correct, reviewable, and safe to change without human
-supervision.
+Agents write and maintain this repository. These rules keep the repository correct, reviewable, and safe to change without human supervision.
 
-## Read order
+## Models and precedence
 
-1. `README.md` and `docs/COMPATIBILITY.md`
-2. `docs/STRESS-FINDINGS.md` for historical lab evidence
-3. The code you are about to change
+- Use model `muse-ember-1.1` with thinking `max` for the parent agent and for all subagents.
+- When rule files conflict, follow this file.
+- This file wins over the global AGENTS.md file and COMMON.md.
+
+## Small work
+
+- For a single-question answer, answer directly.
+- For a one-line text fix, apply the fix directly.
+- Do not start a swarm for small work.
+- Do not require document reading for small work.
+
+## Read first
+
+- For code work, read `README.md`, `docs/COMPATIBILITY.md`, and `docs/STRESS-FINDINGS.md` before you start.
+
+## Workflow and reports
+
+- At the start of substantive work, state the change, the checks, and the success criteria.
+- During work, send no progress reports to the owner.
+- At the end of work, report each check as passed, failed, pending, or not tested.
+- In the final report, name the tested commit and the Actions run.
+- In the final report, name the changed files and the remaining risks.
+- Report a failed check as failed.
+- Separate observations, assumptions, and conclusions in reports.
+- Do not present untested behavior as proven.
+- State each item that remains unverified.
+- Keep one short checklist for delegated work.
+- Record files, status, acceptance criteria, and verification results in the checklist.
+- Keep each subagent report to a maximum of six lines.
+- Put the result and the tested commit in each report.
+- Put the failed checks and the findings in each report.
+- Put the missing evidence and the next step in each report.
+- Link Actions logs instead of repeated report text.
+- Present an important decision to the owner before the decision takes effect.
+- Continue authorized routine work without a new approval request.
+
+## Worker swarms
+
+- Treat security work, secret work, unsafe work, protocol changes, data deletion, and prod moves as risky work.
+- A worker swarm has three subagents.
+- If a change touches three files or fewer and the change is not risky, the parent agent does the work.
+- If a change touches more than three files or the change is risky, a worker swarm does the work.
+- Give a different file set to each worker subagent.
+- Workers must not edit the same file at the same time.
+- If parallel changes overlap, assign one agent to combine the changes.
+
+## Quality-check rounds
+
+- After the work step, run a quality-check (QC) swarm for every code change.
+- A QC swarm has three subagents.
+- Do not use a worker subagent in a QC swarm.
+- Assign correctness and security checks to the first QC subagent.
+- Assign test checks to the second QC subagent.
+- Assign a complete re-read to the third QC subagent.
+- Fix each defect that a QC check finds.
+- Only when QC checks find no defect and `make verify` passes, call the change clean.
+- Repeat QC rounds until the change is clean.
+- Run a maximum of four QC rounds.
+- If a change is not clean after four QC rounds, stop the work.
+- If a change is not clean after four QC rounds, report the open defects to the owner.
+- Do not deliver a change that is not clean.
+- In the parent agent, merge all subagent changes.
+- In the parent agent, resolve conflicts between subagent changes.
+- In the parent agent, run `make verify` after the final QC round.
+- In the parent agent, decide whether the change is clean.
+
+## Research work
+
+- For research work, the parent agent searches for sources.
+- Give one source URL for each claim.
+- Do not start a code swarm for research work.
+- If the owner requests a second check, run a second check.
+- Separate direct evidence, source interpretation, and inference.
+- Report a search tool failure to the owner.
 
 ## Golden rules
 
-- Correctness first, then performance, then elegance.
-- Never change wire behavior without updating `docs/COMPATIBILITY.md`
-  and adding a test.
-- Never commit credentials, private keys, UUIDs from real configs, or captures
-  of real traffic.
-- No `unsafe` outside `crates/beam-sys` (which covers Linux, Android, and
-  Windows low-level primitives such as `splice`, `WinTun`, `WFP`, `IP Helper`,
-  and socket options), except the narrow `#[unsafe(no_mangle)]` JNI entrypoint
-  declarations in `crates/beam-android/src/jni_bridge.rs` (FD ownership and
-  syscall wrappers still live in `crates/beam-sys`). Every unsafe block or
-  attribute needs a `// SAFETY:` comment that states the invariant.
-- No panics, `unwrap`, `expect`, `todo`, or `unimplemented` on paths reachable
-  from network input.
-- Bound every allocation, queue, frame, handshake, and retry loop.
-- Every network read and write must have a timeout or an explicit shutdown
-  deadline.
-- Use `tracing`, not `println!`, for diagnostics. Development profiles may be
-  verbose; deployment profiles must be minimal.
-- Keep dependencies small. A new crate needs a reason in the commit message or
-  PR description.
-- Update the relevant document when a decision or behavior changes.
+- Put correctness first, performance second, and elegance third.
+- Do not change wire behavior without a test and a `docs/COMPATIBILITY.md` update.
+- Never commit a credential, a private key, a real UUID, or a capture of real traffic.
+- Write unsafe code only in `crates/beam-sys`.
+- Write no-mangle JNI entry points only in `crates/beam-android/src/jni_bridge.rs`.
+- Add a SAFETY comment to each unsafe block and attribute.
+- Do not use panic, unwrap, expect, todo, or unimplemented on a path that network input can reach.
+- Bound each allocation, queue, frame, handshake, and retry loop.
+- Give each network read and write a timeout or a shutdown deadline.
+- Use `tracing` for diagnostics.
+- Do not use `println!` for diagnostics.
+- Keep logs verbose in the development profile.
+- Keep logs minimal in the deployment profile.
+- Give a reason for each new crate in the commit message.
+- Update the relevant document after a behavior change.
 
-## Agent workflow and evidence
+## Verification
 
-- Before substantive work, state the intended change, verification and success
-  criteria briefly. Report each relevant check as passed, failed, pending or
-  not tested, with the tested commit and Actions run where applicable. Scale
-  the detail to the task; a small edit does not need a formal table.
-- Separate observations from assumptions and conclusions. Do not claim that
-  untested behavior is proven; state what remains unverified. Report failed
-  gates as failed even when an interpretation suggests another explanation.
-- Independent review is only started at the owner's request, using the model
-  and reasoning level specified by the owner. For risky changes, the owner may
-  request it before an implementation decision. Ask the reviewer to challenge
-  assumptions, user-visible effects and whether the tests prove the claims.
-- When work is delegated in parallel, assign non-overlapping file ownership
-  or make a task read-only. If changes overlap, designate one agent to combine
-  them and verify the result.
-- Keep one short checklist in the task's shared context for delegated work.
-  Record each item’s relevant files, status, acceptance criteria, and verification
-  result. Update it after each round. When handing work to another agent, send
-  the open items, verification commands, and any constraints they need. Link
-  to prior evidence instead of repeating reports.
-- Keep delegation briefs to the goal, tested SHA, existing evidence link,
-  acceptance criteria and task-specific constraints. Reference existing
-  instructions and the shared checklist instead of repeating rules or history.
-- Keep subagent reports to at most six lines: result, tested SHA/run link,
-  failed checks, actionable findings, unverified evidence, and next step.
-  Link existing Actions logs or artifacts for details instead of repeating
-  context. Create a separate report file only when the owner requests one.
-- Present consequential decisions early and briefly: options, user impact,
-  tradeoffs and missing evidence. Continue already authorized routine work,
-  including Actions dispatches, without asking again; preserve the owner's
-  approval requirement for merging into `main`.
+- Run `make verify` before each commit.
+- `make verify` runs the format check, clippy, and all workspace tests.
+- After a hot-path change, compare benchmark results.
+- After a parser change, run the relevant fuzz target.
+- Run short checks on the development machine.
+- Run lab, TUN, stress, bench, and protocol campaigns on GitHub Actions.
+- Record the commit, purpose, and success criteria for each Actions run.
+- Use `scripts/gh-watch.sh` for a long Actions run.
+- Dispatch lab campaigns with `gh workflow run lab-hosted.yml`.
+- Record the exact name of each failed local test in the report.
+- Require a pass from the matching Actions job before you merge after a local host failure.
 
-## Verification before every commit
+## Branches and prod
 
-Run `make verify`. It runs the formatting check, clippy, and the workspace
-tests. Hot-path changes also require a benchmark comparison. Parser changes
-also require the relevant fuzz target to run locally.
+CAUTION: A wrong push to prod can stop the production host.
 
-## Branch and release workflow
-
-- `main` is the development branch. Work directly on it.
-- `prod` is the stable line: it points only at a `main` commit the owner
-  approved, it is what the production host runs, and it is the release source.
-  Advance it with `git push origin <sha>:prod` after the host runs that commit,
-  and never commit on it, so a deploy stays a fast-forward from `main`. A
-  hotfix goes to `main` first and reaches `prod` the same way. There is no
-  separate release branch.
-- Short-lived branches are for risky work only; delete them after the merge.
-- Only the repository owner pushes to `main` or `prod`, and only after
-  `make verify` passes. Do not push a change the owner has not approved.
-- A push to `prod` runs the release workflow, which proves `make verify` and
-  the artifact contract and publishes nothing by itself. Publishing needs a
-  manual dispatch with `publish` set. The workflow refuses `main`.
-- Run lab, TUN, stress, bench, and protocol campaigns on GitHub Actions, not
-  locally. Dispatch them with `gh workflow run lab-hosted.yml ...`.
-- Record the commit, purpose and success criteria for each Actions run. If a
-  push cancels or supersedes a run, verify that its replacement covers the
-  same requirements. Reuse applicable evidence when later changes do not
-  affect it; do not claim that an earlier run tested a later commit.
-- When an authorized task depends on a long-running Actions run, use an
-  available background completion notification to resume this thread and
-  inspect its result automatically. Avoid repeated model polling or recurring
-  timers. Suppress intermediate `gh run watch` refresh output by running
-  `gh run watch <id> --exit-status >/dev/null && gh run view <id> || gh run view <id> --log-failed`
-  so only the final summary or failed logs enter context. If no such
-  notification is available, say so instead of promising automatic
-  continuation. Continue only within the owner's existing approvals.
-- Locally, run only the short isolated checks: the three commands in
-  "Verification before every commit" and the report contract tests in
-  `make test`.
-- A check that needs root, a TUN device, netem, pinned tool binaries, or a long
-  wall-clock window belongs to Actions. Do not add it to the local loop.
-- If a local check cannot pass because of the host itself (for example, no IPv6
-  for a loopback test), record the exact failing test names in the report and
-  require the matching Actions job to pass before the merge. Do not skip a check
-  silently and do not merge a red check without that evidence.
+- `main` is the development branch.
+- `prod` is the stable branch.
+- Work directly on `main`.
+- Never commit directly on `prod`.
+- Advance `prod` only with a fast-forward push from `main`.
+- Only push `main` after `make verify` passes and the change is clean.
+- Do not push `prod` without a request from the owner.
+- Do not publish without approval from the owner.
+- Dispatch publish manually.
+- The release workflow refuses a publish dispatch from `main`.
+- Move a commit to `prod` only after all tests pass.
+- Get a separate request and approval from the owner before each prod move.
+- Run the lab-hosted campaign before each prod move.
+- Run the campaign on two machines at the same time.
+- Run old version A and new version B in `A/B/A/B/A/B` order on each machine.
+- Compare the A results with the B results on each machine.
+- Compare the results between the two machines.
+- If prod shows a defect, revert the defect commit on `main`.
+- Run all tests on the revert commit.
+- Move the revert commit to `prod` only with owner approval.
 
 ## Architecture boundaries
 
-- `beam`: process lifecycle, CLI, config loading, logging, signal handling.
+- `beam`: program lifecycle, CLI, configuration loading, logging, and signal handling.
 - `beam-core`: REALITY, TLS record handling, VLESS, Vision, XUDP, relay logic.
-- `beam-sys`: Linux, Android, and Windows low-level primitives (`splice`,
-  `io_uring`, `WinTun`, `WFP`, `IP Helper`, socket options, etc.). This is the
-  only crate allowed to use `unsafe` (besides the narrow JNI entrypoint
-  declarations in `crates/beam-android/src/jni_bridge.rs`).
+- `beam-sys`: Linux, Android, and Windows low-level primitives, for example splice, io_uring, WinTun, WFP, IP Helper, and socket options.
 - `beam-tun`: client TUN packet engine, proxy TCP/IP stack, DNS, and routing.
 - `beam-client`: headless client binary, desktop service, and Windows IPC.
 - `beam-android`: JNI entry point for the Android `VpnService` client.
-
-`beam-core` must stay testable without root, without a real network, and without
-a VPS. Tests use loopback, temporary directories, and generated certificates.
+- Keep beam-core tests free of root, network, and VPS needs.
+- Use loopback, temporary directories, and generated certificates in beam-core tests.
 
 ## Platform integration
 
-- Do not add a branch for a named DNS resolver, VPN, firewall, or other
-  third-party product. Detect the mechanism it uses: a `systemd-resolved` global
-  drop-in that sets `DNS=` and `Domains=~.`, a competing default route, a
-  foreign packet filter, and so on. The generic path must work with no product
-  installed.
-- When one product needs an adapter, keep its name in a single module or file.
-  Everywhere else (logs, docs, tests) name the mechanism, not the product.
-- Test with a differently named fixture, so a hard-coded file or product name
-  fails the suite.
+- Do not add a product-specific code branch for a named DNS resolver, VPN, or firewall.
+- Detect the mechanism that a product uses.
+- Make the generic path work without the product.
+- Keep a product name in one module or one file only.
+- Name the mechanism in logs, documents, and tests.
+- Test with a fixture that uses a different product name.
 
 ## Commits
 
-Use short conventional commits:
+- Use a short conventional-commit message.
 
 ```text
 feat(reality): authenticate client hello
@@ -151,14 +168,12 @@ docs(scope): record the single-user constraint
 test(vision): cover padding flush
 ```
 
-Keep each commit focused on one concern. `main` must always build and pass the
-verification commands above.
+- Keep each commit to one concern.
 
 ## Security
 
-- Treat every byte from the network as hostile.
-- Keep secrets out of logs, error messages, test fixtures, and benchmark output.
-- Use constant-time comparison for authentication material.
-- Prefer `subtle` or an equivalent constant-time primitive over `==`.
-- Do not add a feature that weakens the REALITY cover behavior without an
-  explicit decision in `docs/COMPATIBILITY.md`.
+- Treat each network byte as hostile.
+- Keep secrets out of logs, errors, test fixtures, and benchmark output.
+- Compare authentication material in constant time.
+- Use the `subtle` crate for constant-time comparison.
+- Do not weaken REALITY cover behavior without a decision in `docs/COMPATIBILITY.md`.
