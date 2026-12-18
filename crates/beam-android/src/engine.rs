@@ -393,6 +393,12 @@ impl AndroidEngine {
     /// address becomes the first candidate and clears the extra candidates.
     pub fn notify_network_change_with_server_ip(&self, new_server_ip: Option<&str>) {
         let candidates = match new_server_ip.map(str::trim).filter(|s| !s.is_empty()) {
+            // Same bound as the list and config paths: the singular JNI
+            // entry must not hand an unbounded string to trim/parse.
+            Some(raw) if raw.len() > crate::config::MAX_SERVER_IP_LIST_BYTES => {
+                tracing::warn!("ignoring oversized server_ip update on network change");
+                Vec::new()
+            }
             Some(raw) => match raw.parse::<IpAddr>() {
                 Ok(ip) => {
                     let port = self.current_server_port();
@@ -1074,6 +1080,30 @@ mod tests {
         engine.notify_network_change_with_server_ips(Some(&huge));
         assert_eq!(*engine.path_epoch_tx.borrow(), 1);
         assert_eq!(snapshot(), before);
+        engine.stop();
+    }
+
+    #[test]
+    fn oversized_singular_server_ip_is_ignored_without_storing_candidates() {
+        let (engine, _peer) = test_engine(None);
+        let snapshot = || {
+            engine
+                .server_candidates_override
+                .read()
+                .expect("candidates override read")
+                .clone()
+        };
+        let before = snapshot();
+        // The singular form shares the list bound: an over-long string
+        // (here a valid address with a junk tail past the cap) is
+        // ignored whole instead of reaching trim/parse.
+        let huge = format!("203.0.113.7{}", "x".repeat(5000));
+        assert!(huge.len() > crate::config::MAX_SERVER_IP_LIST_BYTES);
+
+        engine.notify_network_change_with_server_ip(Some(&huge));
+        assert_eq!(*engine.candidate_epoch_tx.borrow(), 0);
+        assert_eq!(snapshot(), before);
+        assert_eq!(*engine.path_epoch_tx.borrow(), 1);
         engine.stop();
     }
 
