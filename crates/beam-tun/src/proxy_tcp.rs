@@ -1333,7 +1333,16 @@ impl TcpConn {
                 // Hole(s) only; already-SACKed ranges stay unsent.
                 emitted = self.retransmit_sack_holes(now_ms, tx_out, tx_pool);
             }
-            if emitted == 0 && (self.dup_acks >= 3 || recovery_progress) && !self.tx_buf.is_empty()
+            // The fallback may only retransmit bytes already in flight:
+            // when the ACK advanced snd_una all the way to snd_nxt,
+            // tx_buf holds unsent new data, and emitting its head here
+            // would duplicate flush_tx's new-data segment (which this
+            // does not advance past) while bypassing the send window.
+            let still_in_flight = seq_after(self.snd_nxt, self.snd_una);
+            if emitted == 0
+                && still_in_flight
+                && (self.dup_acks >= 3 || recovery_progress)
+                && !self.tx_buf.is_empty()
             {
                 let len = self.tx_buf.len().min(self.mss);
                 let rcv_wnd_bytes = self.rcv_wnd_bytes();

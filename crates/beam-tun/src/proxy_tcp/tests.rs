@@ -3269,6 +3269,74 @@ fn dup_ack_next_hole_retransmits_when_ack_advances_past_filled_hole() {
 }
 
 #[test]
+fn ack_progress_past_all_in_flight_does_not_retransmit_unsent_tail() {
+    // Regression (QC1): when an advancing ACK inside a recovery epoch
+    // moves snd_una all the way to snd_nxt, the recovery-progress
+    // fallback must not emit the head of tx_buf: those bytes are unsent
+    // new data, and emitting them as a "retransmit" (without advancing
+    // snd_nxt) makes flush_tx send the identical segment again.
+    let mut stack = ProxyTcpStack::new(TcpStackConfig::default());
+    let (srv_nxt, _stream) = handshake(&mut stack, 4000);
+    let una = srv_nxt;
+    let conn = stack.conns.values_mut().next().expect("conn");
+    let mss = conn.mss as u32;
+    for seg in 0..4u8 {
+        conn.tx_buf
+            .extend(std::iter::repeat_n(0xb0 + seg, mss as usize));
+    }
+    conn.dirty_handle.as_ref().expect("dirty handle").wake();
+    let mut tx = Vec::new();
+    let mut accepted = Vec::new();
+    stack.poll(30, &mut tx, &mut accepted);
+    assert_eq!(tx.len(), 4, "four segments must be sent");
+
+    // Peer lost seg 0 and dup-ACKs segs 1..3: fast retransmit of seg 0
+    // enters a recovery epoch covering all four in-flight segments.
+    tx.clear();
+    stack.poll(40, &mut tx, &mut accepted);
+    for seq in 1..4u32 {
+        let _ = stack.push_ip_tcp(&make_seg(4000 + seq, una, TCP_ACK, 1024, &[], &[]));
+    }
+    stack.poll(40, &mut tx, &mut accepted);
+    assert_eq!(tx.len(), 1, "seg 0 must fast retransmit");
+
+    // Two more segments queue unsent behind the in-flight four.
+    let conn = stack.conns.values_mut().next().expect("conn");
+    for seg in 4..6u8 {
+        conn.tx_buf
+            .extend(std::iter::repeat_n(0xb0 + seg, mss as usize));
+    }
+
+    // The retransmit lands: the cumulative ACK jumps to snd_nxt while
+    // recovery was active. The poll must emit only the two new segments,
+    // each exactly once (the buggy fallback emitted seg 4 twice).
+    tx.clear();
+    stack.poll(50, &mut tx, &mut accepted);
+    let _ = stack.push_ip_tcp(&make_seg(
+        4010,
+        una.wrapping_add(4 * mss),
+        TCP_ACK,
+        1024,
+        &[],
+        &[],
+    ));
+    stack.poll(50, &mut tx, &mut accepted);
+    assert_eq!(tx.len(), 2, "only the two unsent segments may be emitted");
+    let seqs: Vec<u32> = tx
+        .iter()
+        .map(|p| {
+            parse_tcp(parse_ip(p).expect("ip").payload)
+                .expect("tcp")
+                .seq
+        })
+        .collect();
+    assert_eq!(
+        seqs,
+        vec![una.wrapping_add(4 * mss), una.wrapping_add(5 * mss)]
+    );
+}
+
+#[test]
 fn adaptive_rto_uses_fast_samples_and_karn_ignores_retransmits() {
     let mut stack = ProxyTcpStack::new(TcpStackConfig::default());
     let (srv_nxt, _stream) = handshake(&mut stack, 1000);
