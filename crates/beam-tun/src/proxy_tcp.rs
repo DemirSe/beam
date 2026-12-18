@@ -884,12 +884,13 @@ impl TcpConn {
     }
 
     /// Retransmits unsacked holes only (never SACKed ranges), bounded to
-    /// [`MAX_SACK_RETRANSMIT_SEGMENTS`] segments. Returns segments emitted.
+    /// `limit` segments. Returns segments emitted.
     fn retransmit_sack_holes(
         &mut self,
         now_ms: i64,
         tx_out: &mut Vec<Vec<u8>>,
         tx_pool: &mut Vec<Vec<u8>>,
+        limit: usize,
     ) -> usize {
         let (holes, count) = self.sack_holes();
         let rcv_wnd_bytes = self.rcv_wnd_bytes();
@@ -897,7 +898,7 @@ impl TcpConn {
         for &(hole_start, hole_end) in holes.iter().take(count) {
             let mut offset = hole_start.wrapping_sub(self.snd_una) as usize;
             let mut remaining = hole_end.wrapping_sub(hole_start) as usize;
-            while remaining > 0 && emitted < MAX_SACK_RETRANSMIT_SEGMENTS {
+            while remaining > 0 && emitted < limit {
                 let len = remaining
                     .min(self.mss)
                     .min(self.tx_buf.len().saturating_sub(offset));
@@ -921,7 +922,7 @@ impl TcpConn {
                 offset = offset.saturating_add(sent);
                 remaining = remaining.saturating_sub(sent);
             }
-            if emitted >= MAX_SACK_RETRANSMIT_SEGMENTS {
+            if emitted >= limit {
                 break;
             }
         }
@@ -1320,10 +1321,12 @@ impl TcpConn {
         // advances past the retransmitted segment, it stops at the next
         // hole, whose retransmit cannot be dup-ACK/SACK triggered (the
         // surviving SACK block is unchanged and no new segments arrive),
-        // so progress re-arms the normal selective retransmit (bounded
-        // to MAX_SACK_RETRANSMIT_SEGMENTS segments over the current
-        // scoreboard holes). Each emission re-enters recovery below,
-        // so the chain stays driven by advancing ACKs and the RTO.
+        // so progress re-arms the trigger for that next hole only: one
+        // segment per advancing ACK, never a burst over every current
+        // hole (the scoreboard carries no already-retransmitted
+        // marking, so a wider emission would re-send holes this epoch
+        // already resent). Each emission re-enters recovery below, so
+        // the chain stays driven by advancing ACKs and the RTO.
         let recovery_active = self
             .recovery_until_seq
             .is_some_and(|end| seq_after(end, self.snd_una));
@@ -1331,8 +1334,16 @@ impl TcpConn {
         if recovery_progress || (!recovery_active && (self.dup_acks >= 3 || sack_trigger)) {
             let mut emitted = 0usize;
             if self.sack_enabled && !self.sack_scoreboard_empty() {
-                // Hole(s) only; already-SACKed ranges stay unsent.
-                emitted = self.retransmit_sack_holes(now_ms, tx_out, tx_pool);
+                // Hole(s) only; already-SACKed ranges stay unsent. An
+                // ACK-progress trigger emits only the next hole's first
+                // segment; a fresh dup-ACK/SACK trigger may emit up to
+                // MAX_SACK_RETRANSMIT_SEGMENTS over all current holes.
+                let limit = if recovery_progress {
+                    1
+                } else {
+                    MAX_SACK_RETRANSMIT_SEGMENTS
+                };
+                emitted = self.retransmit_sack_holes(now_ms, tx_out, tx_pool, limit);
             }
             // The fallback may only retransmit bytes already in flight:
             // when the ACK advanced snd_una all the way to snd_nxt,

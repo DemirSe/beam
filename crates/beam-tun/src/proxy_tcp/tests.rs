@@ -3170,6 +3170,91 @@ fn sack_next_hole_retransmits_when_ack_advances_past_filled_hole() {
 }
 
 #[test]
+fn sack_ack_progress_retransmits_only_the_next_hole() {
+    // Regression (lab bench A/B): an ACK advancing inside recovery must
+    // retransmit only the next hole (one segment). Emitting every
+    // current hole re-sends holes this epoch already resent (the
+    // scoreboard has no retransmitted marking) and cost ~3% download
+    // throughput at 250 ms RTT in the preprod lab gate.
+    let mut stack = ProxyTcpStack::new(TcpStackConfig::default());
+    let opts = [2, 4, 0x02, 0x18, 1, 3, 3, 6, 4, 2, 1, 1];
+    let (srv_nxt, _stream, _) = handshake_with_opts(&mut stack, 6000, &opts);
+    let una = srv_nxt;
+    let mss = 536u32;
+    let conn = stack.conns.values_mut().next().expect("conn");
+    for seg in 0..9u8 {
+        conn.tx_buf
+            .extend(std::iter::repeat_n(0xa0 + seg, mss as usize));
+    }
+    conn.dirty_handle.as_ref().expect("dirty handle").wake();
+    let mut tx = Vec::new();
+    let mut accepted = Vec::new();
+    stack.poll(30, &mut tx, &mut accepted);
+    assert_eq!(tx.len(), 9, "nine segments must be sent");
+
+    // Peer received 0,2,3,4,6,8; holes at 1, 5, 7. The fresh SACK
+    // trigger retransmits all three holes (bounded to 4 segments).
+    tx.clear();
+    stack.poll(40, &mut tx, &mut accepted);
+    let sack_opts = sack_option_bytes(&[
+        (una.wrapping_add(2 * mss), una.wrapping_add(5 * mss)),
+        (una.wrapping_add(6 * mss), una.wrapping_add(7 * mss)),
+        (una.wrapping_add(8 * mss), una.wrapping_add(9 * mss)),
+    ]);
+    let _ = stack.push_ip_tcp(&make_seg(
+        6001,
+        una.wrapping_add(mss),
+        TCP_ACK,
+        1024,
+        &sack_opts,
+        &[],
+    ));
+    stack.poll(40, &mut tx, &mut accepted);
+    assert_eq!(tx.len(), 3, "fresh trigger retransmits all three holes");
+
+    // Hole 1 filled: cumulative ACK stops at hole 5. Progress must
+    // retransmit only hole 5 now, not hole 7 again.
+    tx.clear();
+    stack.poll(50, &mut tx, &mut accepted);
+    let sack_opts = sack_option_bytes(&[
+        (una.wrapping_add(6 * mss), una.wrapping_add(7 * mss)),
+        (una.wrapping_add(8 * mss), una.wrapping_add(9 * mss)),
+    ]);
+    let _ = stack.push_ip_tcp(&make_seg(
+        6002,
+        una.wrapping_add(5 * mss),
+        TCP_ACK,
+        1024,
+        &sack_opts,
+        &[],
+    ));
+    stack.poll(50, &mut tx, &mut accepted);
+    assert_eq!(tx.len(), 1, "ACK progress retransmits only the next hole");
+    let seg = parse_tcp(parse_ip(&tx[0]).expect("ip").payload).expect("tcp");
+    assert_eq!(seg.seq, una.wrapping_add(5 * mss));
+    assert!(seg.payload.iter().all(|&b| b == 0xa5));
+
+    // Hole 5 filled: cumulative ACK stops at hole 7, which now
+    // retransmits on the next advancing ACK.
+    tx.clear();
+    stack.poll(60, &mut tx, &mut accepted);
+    let sack_opts = sack_option_bytes(&[(una.wrapping_add(8 * mss), una.wrapping_add(9 * mss))]);
+    let _ = stack.push_ip_tcp(&make_seg(
+        6003,
+        una.wrapping_add(7 * mss),
+        TCP_ACK,
+        1024,
+        &sack_opts,
+        &[],
+    ));
+    stack.poll(60, &mut tx, &mut accepted);
+    assert_eq!(tx.len(), 1, "next advancing ACK retransmits hole 7");
+    let seg = parse_tcp(parse_ip(&tx[0]).expect("ip").payload).expect("tcp");
+    assert_eq!(seg.seq, una.wrapping_add(7 * mss));
+    assert!(seg.payload.iter().all(|&b| b == 0xa7));
+}
+
+#[test]
 fn dup_ack_next_hole_retransmits_when_ack_advances_past_filled_hole() {
     // Non-SACK twin: holes at 1, 3 and 5. Filling hole 1 by fast
     // retransmit, hole 3 by fast retransmit, then losing hole 3's
