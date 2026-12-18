@@ -694,28 +694,53 @@ fn duration_secs(value: Duration, name: &str) -> io::Result<libc::c_int> {
     })
 }
 
-fn getsockopt_int(fd: RawFd, level: libc::c_int, name: libc::c_int) -> io::Result<libc::c_int> {
-    let mut value: libc::c_int = 0;
-    let mut length = size_of::<libc::c_int>() as libc::socklen_t;
+/// Decodes a `c_int` socket option from exactly `size_of::<c_int>()` bytes.
+///
+/// A short or long kernel return is an `InvalidData` error, never a
+/// partially written value read as if it were complete.
+fn decode_sockopt_int(bytes: &[u8]) -> io::Result<libc::c_int> {
+    let raw: [u8; size_of::<libc::c_int>()] = bytes.try_into().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "kernel returned an unexpected socket option length",
+        )
+    })?;
+    Ok(libc::c_int::from_ne_bytes(raw))
+}
 
-    // SAFETY: `value` is a live `c_int` and `length` describes exactly its
-    // size. `getsockopt` writes at most that many bytes and does not retain
-    // the pointer. The kernel validates the descriptor and option name.
+fn getsockopt_int(fd: RawFd, level: libc::c_int, name: libc::c_int) -> io::Result<libc::c_int> {
+    let mut buffer = [0u8; size_of::<libc::c_int>()];
+    let mut length = buffer.len() as libc::socklen_t;
+
+    // SAFETY: `buffer` is a live byte array and `length` describes exactly
+    // its size. `getsockopt` writes at most that many bytes, updates
+    // `length` with the bytes written, and does not retain the pointer.
+    // The kernel validates the descriptor and option name.
     let result = unsafe {
         libc::getsockopt(
             fd,
             level,
             name,
-            (&raw mut value).cast::<libc::c_void>(),
+            buffer.as_mut_ptr().cast::<libc::c_void>(),
             &mut length,
         )
     };
-
     if result == -1 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(value)
+        return Err(io::Error::last_os_error());
     }
+    let returned = usize::try_from(length).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "kernel returned an unexpected socket option length",
+        )
+    })?;
+    if returned != buffer.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "kernel returned an unexpected socket option length",
+        ));
+    }
+    decode_sockopt_int(&buffer)
 }
 
 fn setsockopt_int(
@@ -749,12 +774,13 @@ fn setsockopt_int(
 #[cfg(test)]
 mod tests {
     use super::{
-        AcceptError, decode_tcp_info, get_ipv6_v6only, get_tcp_congestion, get_tcp_info,
-        get_tcp_keepcnt, get_tcp_max_pacing_rate, get_tcp_maxseg, get_tcp_notsent_lowat,
-        get_tcp_user_timeout, get_udp_recv_buffer, getsockopt_int, set_reuse_addr,
-        set_tcp_congestion, set_tcp_fastopen, set_tcp_fastopen_connect, set_tcp_keepalive,
-        set_tcp_keepcnt, set_tcp_max_pacing_rate, set_tcp_maxseg, set_tcp_nodelay,
-        set_tcp_notsent_lowat, set_tcp_quickack, set_tcp_user_timeout, set_udp_recv_buffer,
+        AcceptError, decode_sockopt_int, decode_tcp_info, get_ipv6_v6only, get_tcp_congestion,
+        get_tcp_info, get_tcp_keepcnt, get_tcp_max_pacing_rate, get_tcp_maxseg,
+        get_tcp_notsent_lowat, get_tcp_user_timeout, get_udp_recv_buffer, getsockopt_int,
+        set_reuse_addr, set_tcp_congestion, set_tcp_fastopen, set_tcp_fastopen_connect,
+        set_tcp_keepalive, set_tcp_keepcnt, set_tcp_max_pacing_rate, set_tcp_maxseg,
+        set_tcp_nodelay, set_tcp_notsent_lowat, set_tcp_quickack, set_tcp_user_timeout,
+        set_udp_recv_buffer,
     };
     use std::io;
     use std::net::{TcpListener, TcpStream, UdpSocket};
@@ -809,6 +835,25 @@ mod tests {
 
     fn put_u64(bytes: &mut [u8; super::TCP_INFO_V61_LEN], offset: usize, value: u64) {
         bytes[offset..offset + 8].copy_from_slice(&value.to_ne_bytes());
+    }
+
+    #[test]
+    fn sockopt_int_decoding_rejects_short_and_long_kernel_returns() {
+        let value: libc::c_int = -7;
+        assert_eq!(
+            decode_sockopt_int(&value.to_ne_bytes()).unwrap(),
+            value,
+            "an exact-width return decodes"
+        );
+        for bad in [&[][..], &[1][..], &[1, 2, 3][..], &[1, 2, 3, 4, 5][..]] {
+            let error = decode_sockopt_int(bad).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::InvalidData,
+                "{}-byte return must be rejected",
+                bad.len()
+            );
+        }
     }
 
     #[test]
