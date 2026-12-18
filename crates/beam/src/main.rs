@@ -1064,7 +1064,9 @@ fn loose_config_mode(mode: u32) -> Option<&'static str> {
 /// Returns the next accept backoff, bounded so a persistent failure keeps
 /// retrying at one attempt per second instead of spinning.
 fn next_accept_backoff(current: Duration) -> Duration {
-    (current * 2).min(ACCEPT_BACKOFF_LIMIT)
+    // Saturating: a corrupted or future caller-supplied value must clamp
+    // to the limit instead of panicking on Duration overflow.
+    current.saturating_mul(2).min(ACCEPT_BACKOFF_LIMIT)
 }
 
 /// Counts one accept failure, isolating a resource shortage from a failure
@@ -1972,6 +1974,12 @@ mod tests {
         );
         assert_eq!(
             next_accept_backoff(ACCEPT_BACKOFF_LIMIT),
+            ACCEPT_BACKOFF_LIMIT
+        );
+        // Overflow-sized inputs clamp to the limit instead of panicking.
+        assert_eq!(next_accept_backoff(Duration::MAX), ACCEPT_BACKOFF_LIMIT);
+        assert_eq!(
+            next_accept_backoff(Duration::from_secs(2)),
             ACCEPT_BACKOFF_LIMIT
         );
     }
