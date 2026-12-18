@@ -93,6 +93,10 @@ const MAX_TUNNEL_TYPE_LEN: usize = 64;
 ///
 /// The signatures follow `wintun.h` 0.14.1. Every pointer is unretained except
 /// the adapter and session handles, which the wrappers in this module own.
+// SAFETY: each alias below matches its `wintun.h` 0.14.1 export exactly:
+// `system` (stdcall) convention, argument and return types as documented,
+// and no callback crosses the boundary, so an `unsafe` call through any of
+// them upholds the export's own contract (see the call sites).
 type CreateAdapterFn = unsafe extern "system" fn(
     name: PCWSTR,
     tunnel_type: PCWSTR,
