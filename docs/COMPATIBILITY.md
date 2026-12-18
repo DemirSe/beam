@@ -615,8 +615,9 @@ with cold-dial fallback.
   when offered by the local peer, maintains a bounded 16-range SACK scoreboard
   with an RFC 6675 recovery epoch (`recovery_until_seq`) for selective hole
   retransmission. Inside an epoch, a cumulative ACK that advances past a
-  retransmitted segment makes the next hole retransmit at once instead of
-  waiting for the RTO; at most one extra hole is emitted per advancing ACK.
+  retransmitted segment re-arms the selective hole retransmit at once
+  (bounded to four segments over the current scoreboard holes) instead of
+  waiting for the RTO.
   The stack computes RFC 6298 adaptive SRTT/RTTVAR with Karn's algorithm
   (`MIN_RTO = 200 ms`, `INITIAL_RTO = 200 ms`, `MAX_ESTIMATED_RTO = 3 s`,
   `MAX_BACKOFF_RTO = 10 s`, discarding RTT samples `> 3 s`), and auto-scales

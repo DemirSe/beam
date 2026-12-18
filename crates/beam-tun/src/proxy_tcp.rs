@@ -1320,9 +1320,10 @@ impl TcpConn {
         // advances past the retransmitted segment, it stops at the next
         // hole, whose retransmit cannot be dup-ACK/SACK triggered (the
         // surviving SACK block is unchanged and no new segments arrive),
-        // so progress re-arms the trigger for that next hole only. Each
-        // such emission re-enters recovery below, bounding the chain to
-        // one hole per advancing ACK.
+        // so progress re-arms the normal selective retransmit (bounded
+        // to MAX_SACK_RETRANSMIT_SEGMENTS segments over the current
+        // scoreboard holes). Each emission re-enters recovery below,
+        // so the chain stays driven by advancing ACKs and the RTO.
         let recovery_active = self
             .recovery_until_seq
             .is_some_and(|end| seq_after(end, self.snd_una));
