@@ -629,7 +629,10 @@ with cold-dial fallback.
   TLS/VLESS data, and a failed option only logs at `debug` without aborting the
   dial. `TCP_NODELAY`, keepalive defaults, and the pre-connect
   `TCP_MAXSEG=1400` behavior are unchanged; `TCP_USER_TIMEOUT` comes from
-  `BeamClientConfig` (desktop/Windows default 30 s, Android 60 s). Android also
+  `BeamClientConfig` (desktop/Windows configured default 30 s, Android
+  60 s); when keepalive is enabled the effective value is
+  `max(configured, idle + (count - 1) * interval)` (60 s at desktop
+  defaults, 30 s configured floor). Android also
   disables keepalive and sets `TCP_NOTSENT_LOWAT=64 KiB`; desktop and Windows
   leave lowat unset. `SO_SNDBUF` is never set. `SO_MAX_PACING_RATE` is off by
   default (`upstream_tcp_max_pacing_rate_bps = None`); when configured, the
@@ -790,6 +793,7 @@ with cold-dial fallback.
 - A clean server-to-client EOF ends the local write side with FIN. A bare TCP
   FIN without TLS `close_notify` (`UnexpectedEof`) is also a clean EOF and
   ends with FIN, so an idle push socket does not enter reconnect backoff.
+  A locally closed TUN socket is not a failure and also ends with FIN.
   Every other failure exit ends it with RST instead: upstream read error or
   timeout, send error or timeout, and an aborted client-to-server direction.
   RST discards unsent buffered bytes. Truncation is therefore not presented

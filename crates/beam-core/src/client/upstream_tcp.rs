@@ -37,10 +37,37 @@ pub(crate) struct UpstreamTcpOptions {
     pub(crate) max_pacing_rate_bps: Option<u32>,
 }
 
+/// Effective `TCP_USER_TIMEOUT` for one upstream socket.
+///
+/// When keepalive is enabled (idle and interval both set), the result is
+/// at least `idle + (count - 1) * interval` (a missing count counts as
+/// zero extra probes, so the floor is `idle` alone), mirroring the server
+/// push-port alignment: Linux lets `TCP_USER_TIMEOUT` take precedence
+/// over `TCP_KEEPCNT` once a probe is outstanding, so a shorter timeout
+/// would hard-kill the flow before dead-detection finishes (60 s at the
+/// defaults: 30 s + 3 * 10 s). Without keepalive, `configured` stands.
+pub(crate) fn effective_user_timeout(
+    configured: Duration,
+    keepalive_idle: Option<Duration>,
+    keepalive_interval: Option<Duration>,
+    keepalive_count: Option<u32>,
+) -> Duration {
+    let (Some(idle), Some(interval)) = (keepalive_idle, keepalive_interval) else {
+        return configured;
+    };
+    let probes = keepalive_count.unwrap_or(0).saturating_sub(1);
+    configured.max(idle.saturating_add(interval.saturating_mul(probes)))
+}
+
 impl UpstreamTcpOptions {
     pub(crate) fn from_config(config: &BeamClientConfig) -> Self {
         Self {
-            user_timeout: config.upstream_tcp_user_timeout,
+            user_timeout: effective_user_timeout(
+                config.upstream_tcp_user_timeout,
+                config.keepalive_idle,
+                config.keepalive_interval,
+                config.keepalive_count,
+            ),
             notsent_lowat: config.upstream_tcp_notsent_lowat,
             max_pacing_rate_bps: config.upstream_tcp_max_pacing_rate_bps,
         }

@@ -180,7 +180,12 @@ pub struct BeamClientConfig {
     pub keepalive_count: Option<u32>,
     /// Upstream TCP `TCP_USER_TIMEOUT`: how long unacknowledged data may stay
     /// unanswered before the kernel aborts the connection. Default 30 s; the
-    /// Android config overrides it to 60 s.
+    /// Android config overrides it to 60 s. When keepalive is enabled the
+    /// effective value is raised to at least
+    /// `keepalive_idle + (keepalive_count - 1) * keepalive_interval`
+    /// (60 s at the defaults), so it cannot kill a flow before keepalive
+    /// dead-detection finishes; see
+    /// [`upstream_tcp::effective_user_timeout`].
     pub upstream_tcp_user_timeout: Duration,
     /// Optional upstream TCP `TCP_NOTSENT_LOWAT` cap in bytes. `None` leaves
     /// the kernel default (desktop/Windows); `Some(64 * 1024)` bounds the
@@ -1321,7 +1326,7 @@ mod tests {
     use super::{
         Addons, BeamClientConfig, Command, DEFAULT_KEEPALIVE_COUNT, DEFAULT_KEEPALIVE_IDLE,
         DEFAULT_KEEPALIVE_INTERVAL, MAX_COALESCED_INITIAL_BYTES, RequestHeader, VLESS_VERSION,
-        VlessClientStream, dial_vless, vision_seed, write_vless_request_with_initial,
+        VlessClientStream, dial_vless, upstream_tcp, vision_seed, write_vless_request_with_initial,
     };
     use crate::address::{Address, NetLocation};
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1462,6 +1467,38 @@ mod tests {
             rendered.contains("upstream_tcp_max_pacing_rate_bps: None"),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn effective_user_timeout_covers_keepalive_probe_window() {
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 443));
+        let effective = |client: &BeamClientConfig| {
+            upstream_tcp::UpstreamTcpOptions::from_config(client).user_timeout
+        };
+        // Defaults: 30 s idle + 3 * 10 s probes = 60 s, above the 30 s field.
+        assert_eq!(effective(&config(addr)), Duration::from_secs(60));
+        // A larger configured value stands.
+        let mut larger = config(addr);
+        larger.upstream_tcp_user_timeout = Duration::from_secs(120);
+        assert_eq!(effective(&larger), Duration::from_secs(120));
+        // Keepalive disabled: the configured value stands unchanged.
+        let mut disabled = config(addr);
+        disabled.keepalive_idle = None;
+        disabled.keepalive_interval = None;
+        disabled.keepalive_count = None;
+        assert_eq!(effective(&disabled), Duration::from_secs(30));
+        // No count: the floor is the idle window alone.
+        let mut no_count = config(addr);
+        no_count.upstream_tcp_user_timeout = Duration::from_secs(10);
+        no_count.keepalive_count = None;
+        assert_eq!(effective(&no_count), Duration::from_secs(30));
+        // Count 0 or 1 adds no probe beyond the idle window.
+        for count in [0, 1] {
+            let mut few = config(addr);
+            few.upstream_tcp_user_timeout = Duration::from_secs(10);
+            few.keepalive_count = Some(count);
+            assert_eq!(effective(&few), Duration::from_secs(30), "count={count}");
+        }
     }
 
     #[test]

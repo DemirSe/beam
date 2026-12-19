@@ -1200,7 +1200,8 @@ where
             .map(|tracker| tracker.udp_session_counter()),
     )
     .with_max_shards(xudp_max_shards)
-    .with_reality_pool(Arc::clone(&reality_pool));
+    .with_reality_pool(Arc::clone(&reality_pool))
+    .with_tunnel_activity(activity.clone());
     let dns_interceptor = config
         .dns
         .as_ref()
@@ -2304,7 +2305,9 @@ async fn relay_c2s<W: AsyncWriteExt + Unpin>(
 /// A clean upstream EOF ends the write half with FIN; every failure exit
 /// (read error/timeout, send error/timeout, aborted upload direction) ends
 /// it with RST via [`TunTcpWriter::abort`], so truncation never looks like
-/// a clean EOF to the local application. One read error is not a failure:
+/// a clean EOF to the local application. A locally closed TUN socket is
+/// not a failure: it ends with FIN, like the `tun_w.closed()` arm. One
+/// read error is not a failure:
 /// `UnexpectedEof` is a bare FIN without TLS `close_notify`, which is how
 /// a peer closes an idle established flow (the server relay treats it the
 /// same way), so it also ends with FIN.
@@ -2398,12 +2401,20 @@ async fn relay_s2c<R: AsyncReadExt + Unpin>(
         };
         // Non-blocking fast path skips `tokio::time::timeout` timer
         // registration whenever the bounded reply channel has room.
-        let send_res = match tun_w.try_send_chunk(buf) {
-            Ok(()) => Ok(Ok(())),
-            Err(TrySendChunkError::Closed) => Ok(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "TUN TCP socket closed",
-            ))),
+        // A closed TUN socket is a clean local close, not an upstream
+        // failure: mirror the `tun_w.closed()` arm above (debug only,
+        // `failed` stays false) instead of warning and RST-aborting.
+        match tun_w.try_send_chunk(buf) {
+            Ok(()) => {
+                if let Some(tracker) = tracker.as_ref() {
+                    tracker.record_bytes_rx(n as u64);
+                }
+                touch_relay(relay_activity);
+            }
+            Err(TrySendChunkError::Closed) => {
+                debug!(%dst, "TUN TCP socket closed locally; ending relay cleanly");
+                break;
+            }
             Err(TrySendChunkError::Full(buf)) => {
                 // Push ports during Doze/screen-off are exempt from the 60 s
                 // TUN reply backpressure abort: the TUN writer stalls while
@@ -2415,25 +2426,30 @@ async fn relay_s2c<R: AsyncReadExt + Unpin>(
                         .as_ref()
                         .is_some_and(|activity| !activity.is_interactive());
                 let budget = if push_exempt { None } else { Some(write_idle) };
-                with_relay_idle(budget, tun_w.send_chunk(buf)).await
-            }
-        };
-        match send_res {
-            Ok(Ok(())) => {
-                if let Some(tracker) = tracker.as_ref() {
-                    tracker.record_bytes_rx(n as u64);
+                match with_relay_idle(budget, tun_w.send_chunk(buf)).await {
+                    Ok(Ok(())) => {
+                        if let Some(tracker) = tracker.as_ref() {
+                            tracker.record_bytes_rx(n as u64);
+                        }
+                        touch_relay(relay_activity);
+                    }
+                    // `send_chunk` only fails with `BrokenPipe` when the
+                    // local TUN socket closed ("TUN TCP socket closed").
+                    Ok(Err(err)) if err.kind() == io::ErrorKind::BrokenPipe => {
+                        debug!(%dst, error = %err, "TUN TCP socket closed locally; ending relay cleanly");
+                        break;
+                    }
+                    Ok(Err(err)) => {
+                        warn_relay_io(dst, "send_chunk", &err);
+                        failed = true;
+                        break;
+                    }
+                    Err(_) => {
+                        warn_relay_timeout(dst, "send_chunk", write_idle);
+                        failed = true;
+                        break;
+                    }
                 }
-                touch_relay(relay_activity);
-            }
-            Ok(Err(err)) => {
-                warn_relay_io(dst, "send_chunk", &err);
-                failed = true;
-                break;
-            }
-            Err(_) => {
-                warn_relay_timeout(dst, "send_chunk", write_idle);
-                failed = true;
-                break;
             }
         }
     }
@@ -7599,9 +7615,9 @@ mod tests {
 
     /// Reader that drops the TUN receiver during its first read, then
     /// returns data. The relay's `try_send_chunk` then reports `Closed`,
-    /// which must end the flow with RST (`failed`), not a clean FIN. The
-    /// drop must happen mid-read: dropping the receiver before the relay
-    /// starts would instead trip the `tun_w.closed()` select branch.
+    /// which must end the flow cleanly (FIN), mirroring the
+    /// `tun_w.closed()` arm. The drop must happen mid-read: dropping the
+    /// receiver before the relay starts would instead trip that branch.
     struct DropReceiverReader {
         rx: Option<mpsc::Receiver<Vec<u8>>>,
         payload: &'static [u8],
@@ -7626,7 +7642,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn s2c_closed_send_aborts_with_rst_not_fin() {
+    async fn s2c_closed_send_ends_cleanly_with_fin() {
         let aborted = Arc::new(AtomicBool::new(false));
         let (tun_w, rx_out) = s2c_test_writer(Arc::clone(&aborted));
         let c2s_aborted = Notify::new();
@@ -7649,8 +7665,8 @@ mod tests {
         )
         .await;
         assert!(
-            aborted.load(Ordering::Acquire),
-            "a closed send must abort (RST), not clean-FIN"
+            !aborted.load(Ordering::Acquire),
+            "a closed send is a clean local close (FIN), not an RST abort"
         );
     }
 
@@ -7748,7 +7764,7 @@ mod tests {
         // Draining one slot lets the queued chunk through; dropping the
         // receiver then ends the relay cleanly (FIN, never RST). Yield so
         // the pending send lands in the channel before the receiver drops
-        // (dropping first would fail the send with Closed and RST).
+        // (dropping first would close the send and lose the chunk).
         assert!(rx_out.recv().await.is_some());
         for _ in 0..10 {
             tokio::task::yield_now().await;
@@ -7761,6 +7777,76 @@ mod tests {
         assert!(
             !aborted.load(Ordering::Acquire),
             "clean drain must keep the FIN ending"
+        );
+    }
+
+    /// `TrySendChunkError::Full` fallback: dropping the receiver while
+    /// `relay_s2c` is blocked in `send_chunk` surfaces `BrokenPipe` from
+    /// `send_chunk`, which must end the relay cleanly (FIN), not RST.
+    #[tokio::test]
+    async fn s2c_send_chunk_broken_pipe_after_receiver_drop_ends_cleanly() {
+        struct OneChunkReader {
+            sent: bool,
+        }
+        impl tokio::io::AsyncRead for OneChunkReader {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<io::Result<()>> {
+                let this = self.get_mut();
+                if this.sent {
+                    return std::task::Poll::Pending;
+                }
+                this.sent = true;
+                buf.put_slice(b"blocked-data");
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let aborted = Arc::new(AtomicBool::new(false));
+        let (mut tun_w, rx_out) = s2c_test_writer(Arc::clone(&aborted));
+        for _ in 0..4 {
+            assert!(
+                tun_w.try_send_chunk(vec![0xEE; 8]).is_ok(),
+                "filler must fit"
+            );
+        }
+        let c2s_aborted = Notify::new();
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
+        let handle = tokio::spawn(async move {
+            relay_s2c(
+                tun_w,
+                OneChunkReader { sent: false },
+                dst,
+                None,
+                None,
+                None,
+                Duration::from_secs(30),
+                &c2s_aborted,
+                false,
+            )
+            .await;
+        });
+        // Let the relay read its chunk, hit `Full`, and block in
+        // `send_chunk`. It cannot be blocked reading: a second read only
+        // happens after the queued chunk is sent, which the full channel
+        // prevents.
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !handle.is_finished(),
+            "relay must be blocked in send_chunk on the full channel"
+        );
+        drop(rx_out);
+        timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("relay finishes after receiver drop")
+            .expect("relay task");
+        assert!(
+            !aborted.load(Ordering::Acquire),
+            "BrokenPipe from send_chunk is a clean local close (FIN), not an RST abort"
         );
     }
 

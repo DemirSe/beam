@@ -21,6 +21,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
+use crate::engine::{DialFailure, DialFailureKind, DialFailureStage, TunnelActivity};
 use crate::packet::{
     IP_PROTO_UDP, IPV4_MIN_HEADER_LEN, IPV6_HEADER_LEN, UDP_HEADER_LEN, sum_bytes,
 };
@@ -66,6 +67,24 @@ const REPLY_BUF_RETAIN_CAP: usize = 16384;
 /// flood the journal with identical lines.
 static UDP_SESSION_LIMIT_LOG: LazyLock<RateLimiter> =
     LazyLock::new(|| RateLimiter::new(1, Duration::from_secs(30)));
+/// At most one XUDP mux connect-failure line per 30 s window; reconnect
+/// backoff retries would otherwise flood the journal during an outage.
+static UDP_MUX_CONNECT_LOG: LazyLock<RateLimiter> =
+    LazyLock::new(|| RateLimiter::new(1, Duration::from_secs(30)));
+/// At most one generic XUDP session-send failure line per 30 s window.
+static UDP_SESSION_SEND_LOG: LazyLock<RateLimiter> =
+    LazyLock::new(|| RateLimiter::new(1, Duration::from_secs(30)));
+
+/// Maps a failed XUDP mux connect onto the engine dial-failure taxonomy.
+fn mux_connect_failure(err: &XudpClientError) -> DialFailure {
+    match err {
+        XudpClientError::Connect(client_err) => DialFailure::from_client_error(client_err),
+        _ => DialFailure {
+            stage: DialFailureStage::Upstream,
+            kind: DialFailureKind::Other,
+        },
+    }
+}
 
 /// Counts one rejected datagram against `udp_session_table_full` and reports it
 /// at most once per window. Returns `true` when the operator line was emitted.
@@ -356,6 +375,9 @@ pub struct UdpNatBridge {
     /// Optional shared REALITY warm pool; when set, new shard muxes dial via
     /// [`XudpClient::connect_pooled`] with cold fallback.
     reality_pool: Option<Arc<RealityPool>>,
+    /// Optional engine tracker recording XUDP mux connect outcomes, so a
+    /// UDP-only outage stays visible in the tunnel status.
+    activity: Option<Arc<TunnelActivity>>,
     /// Number of shards with an in-flight background XUDP connect. Lets the
     /// per-datagram path skip scanning shards for completed connects.
     connecting_shards: usize,
@@ -409,6 +431,7 @@ impl UdpNatBridge {
             polling: false,
             flushing_shard: None,
             reality_pool: None,
+            activity: None,
             connecting_shards: 0,
             sessions: HashMap::new(),
             drops,
@@ -438,6 +461,15 @@ impl UdpNatBridge {
     /// shard's first UDP packet skips the outer TCP + REALITY handshake RTTs.
     pub fn with_reality_pool(mut self, pool: Arc<RealityPool>) -> Self {
         self.reality_pool = Some(pool);
+        self
+    }
+
+    /// Builder: record background XUDP mux connect success/failure into
+    /// `activity` via [`TunnelActivity::record_dial_success`] /
+    /// [`TunnelActivity::record_dial_failure`]. `None` keeps the bridge
+    /// silent, as before.
+    pub fn with_tunnel_activity(mut self, activity: Option<Arc<TunnelActivity>>) -> Self {
+        self.activity = activity;
         self
     }
 
@@ -884,7 +916,9 @@ impl UdpNatBridge {
                                             .udp_dropped
                                             .add(1u64.saturating_add(rx.len() as u64));
                                         while rx.try_recv().is_ok() {}
-                                        warn!(%target, error = %err, "xudp session send_to failed");
+                                        if let Some(suppressed) = UDP_SESSION_SEND_LOG.allow() {
+                                            warn!(%target, error = %err, suppressed, "xudp session send_to failed");
+                                        }
                                         break 'session;
                                     }
                                 }
@@ -1145,16 +1179,30 @@ impl UdpNatBridge {
             ..XudpClientConfig::default()
         };
         let reality_pool = self.reality_pool.clone();
+        let activity = self.activity.clone();
         let waker = Arc::clone(&self.waker);
         let handle = tokio::spawn(async move {
+            let started = Instant::now();
             let result = match reality_pool {
                 Some(pool) => XudpClient::connect_pooled(&client_cfg, xudp_cfg, &pool).await,
                 None => XudpClient::connect(&client_cfg, xudp_cfg).await,
             };
             let result = match result {
-                Ok(client) => Some(Arc::new(client)),
+                Ok(client) => {
+                    if let Some(tracker) = activity.as_ref() {
+                        tracker.record_dial_success(
+                            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        );
+                    }
+                    Some(Arc::new(client))
+                }
                 Err(err) => {
-                    warn!(error = %err, "failed to connect XUDP mux to beam server");
+                    if let Some(tracker) = activity.as_ref() {
+                        tracker.record_dial_failure(mux_connect_failure(&err));
+                    }
+                    if let Some(suppressed) = UDP_MUX_CONNECT_LOG.allow() {
+                        warn!(error = %err, suppressed, "failed to connect XUDP mux to beam server");
+                    }
                     None
                 }
             };
@@ -1640,6 +1688,36 @@ mod tests {
             "every rejected datagram is counted"
         );
         assert_eq!(fired, 1, "one line per window under a burst");
+    }
+
+    #[test]
+    fn mux_connect_failure_maps_connect_and_other_errors() {
+        use beam_core::client::ClientError;
+        // `Connect` delegates to `DialFailure::from_client_error`, so a
+        // TCP-connect timeout keeps its stage and kind instead of the
+        // generic fallback below.
+        let connect_err = XudpClientError::Connect(ClientError::Timeout {
+            stage: beam_core::client::STAGE_TCP_CONNECT,
+        });
+        assert_eq!(
+            mux_connect_failure(&connect_err),
+            DialFailure {
+                stage: DialFailureStage::TcpConnect,
+                kind: DialFailureKind::Timeout,
+            }
+        );
+        // Every non-`Connect` error maps to the generic upstream failure.
+        for err in [
+            XudpClientError::Closed,
+            XudpClientError::SessionLimit,
+            XudpClientError::InvalidPayloadLength { length: 0, max: 1 },
+            XudpClientError::OutboundQueueFull,
+            XudpClientError::Frame(beam_core::xudp::XudpError::MissingDestination),
+        ] {
+            let failure = mux_connect_failure(&err);
+            assert_eq!(failure.stage, DialFailureStage::Upstream, "{err:?}");
+            assert_eq!(failure.kind, DialFailureKind::Other, "{err:?}");
+        }
     }
 
     #[tokio::test]
