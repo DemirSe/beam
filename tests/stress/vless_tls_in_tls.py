@@ -126,7 +126,11 @@ def squeeze_clones(
             break
         time.sleep(0.05)
     duplicated = "could not duplicate raw Vision sockets" in text
-    fallback = "using async upload copy" in text or "using async download copy" in text
+    fallback = (
+        "using async upload copy" in text
+        or "using async download copy" in text
+        or "finished on the async copy without a splice permit" in text
+    )
     check(
         "squeeze_clone_fallback",
         "switched to raw" in text and duplicated and fallback,
