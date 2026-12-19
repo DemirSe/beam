@@ -67,6 +67,9 @@ static ROUTES_STATE_WRITE_LOG: LazyLock<RateLimiter> =
 /// unhealthy.
 static RESOLVED_DNS_WARN_LOG: LazyLock<RateLimiter> =
     LazyLock::new(|| RateLimiter::new(2, Duration::from_secs(600)));
+/// At most 3 vnet-header RX drop warnings per 60 s window.
+static VNET_RX_DROP_LOG: LazyLock<RateLimiter> =
+    LazyLock::new(|| RateLimiter::new(3, Duration::from_secs(60)));
 /// Resolved `ip` (iproute2) path, cached only on success so a package installed
 /// after startup is still picked up on the next call.
 static IP_BINARY: OnceLock<&'static str> = OnceLock::new();
@@ -141,6 +144,12 @@ pub struct AsyncLinuxTun {
     rx_queue_bytes: usize,
     /// Reusable frame scratch for GSO/passthrough vnet-header writes.
     tx_scratch: Vec<u8>,
+    /// Latched once the kernel rejects GSO superpackets three times in a
+    /// row; every later batch then goes out plain instead of paying a
+    /// rejected superpacket write per batch.
+    gso_disabled: bool,
+    /// Consecutive kernel GSO rejects since the last successful superpacket.
+    gso_reject_streak: u32,
 }
 
 /// Scratch size for one vnet-header read: a maximum IPv4 packet plus prefix.
@@ -152,6 +161,12 @@ const MAX_RX_QUEUE_SEGMENTS: usize = 128;
 const MAX_RX_QUEUE_BYTES: usize = 256 * 1024;
 /// Maximum packets coalesced into one GSO superpacket per `send_batch` run.
 const MAX_GSO_RUN: usize = 128;
+/// Maximum dropped/oversize datagrams one `try_recv` call skips while
+/// looking for the next deliverable packet, so a hostile GRO stream cannot
+/// keep one poll spinning forever.
+const MAX_VNET_RX_DROPS_PER_TRY_RECV: usize = 128;
+/// Consecutive kernel GSO rejects that latch GSO off for this device.
+const GSO_MAX_CONSECUTIVE_REJECTS: u32 = 3;
 
 const TCP_FLAG_FIN: u8 = 0x01;
 const TCP_FLAG_SYN: u8 = 0x02;
@@ -200,6 +215,8 @@ impl AsyncLinuxTun {
             rx_queue: VecDeque::new(),
             rx_queue_bytes: 0,
             tx_scratch: Vec::new(),
+            gso_disabled: false,
+            gso_reject_streak: 0,
         })
     }
 
@@ -371,6 +388,10 @@ impl AsyncLinuxTun {
             return result.map(Some);
         }
         let mut interrupted = 0u32;
+        // A dropped or oversize datagram must not end the poll as
+        // `WouldBlock`: the next valid packet may already be queued behind
+        // it, so keep reading (bounded) and deliver it in this same call.
+        let mut drops = 0usize;
         loop {
             match self.inner.get_ref().read_packet(&mut self.rx_scratch) {
                 Ok(0) => {
@@ -380,27 +401,41 @@ impl AsyncLinuxTun {
                     ));
                 }
                 Ok(n) => {
-                    return match self.handle_vnet_raw(n) {
-                        VnetRx::Queued => match self.pop_rx_queue(buf) {
-                            Some(result) => result.map(Some),
-                            None => Ok(None),
-                        },
+                    match self.handle_vnet_raw(n) {
+                        VnetRx::Queued => {
+                            if let Some(result) = self.pop_rx_queue(buf) {
+                                return result.map(Some);
+                            }
+                            // Every queued segment was oversize for `buf`
+                            // and dropped inside `pop_rx_queue`.
+                        }
                         VnetRx::Passthrough => {
                             let packet_len = n - VIRTIO_NET_HDR_LEN;
-                            if packet_len > buf.len() {
-                                debug!(
-                                    len = packet_len,
-                                    buf = buf.len(),
-                                    "dropping packet larger than receive buffer"
-                                );
-                                return Ok(None);
+                            if packet_len <= buf.len() {
+                                buf[..packet_len]
+                                    .copy_from_slice(&self.rx_scratch[VIRTIO_NET_HDR_LEN..n]);
+                                return Ok(Some(packet_len));
                             }
-                            buf[..packet_len]
-                                .copy_from_slice(&self.rx_scratch[VIRTIO_NET_HDR_LEN..n]);
-                            Ok(Some(packet_len))
+                            debug!(
+                                len = packet_len,
+                                buf = buf.len(),
+                                "dropping packet larger than receive buffer"
+                            );
                         }
-                        VnetRx::Dropped => Ok(None),
-                    };
+                        VnetRx::Dropped => {}
+                    }
+                    drops += 1;
+                    if let Some(suppressed) = VNET_RX_DROP_LOG.allow() {
+                        warn!(
+                            drops,
+                            suppressed,
+                            "dropping vnet-header RX datagrams in try_recv; continuing to next packet"
+                        );
+                    }
+                    if drops >= MAX_VNET_RX_DROPS_PER_TRY_RECV {
+                        return Ok(None);
+                    }
+                    continue;
                 }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {
                     interrupted += 1;
@@ -860,12 +895,16 @@ fn gso_segment_matches(
 /// `VIRTIO_NET_HDR_F_NEEDS_CSUM` header, the first segment's IP/TCP header
 /// with superpacket lengths (and IPv4 header checksum) fixed up, the
 /// pseudo-header checksum placeholder in the TCP checksum field, and all
-/// payloads concatenated. Returns `None` when `run_packets` is not exactly
-/// one maximal valid run.
-fn build_gso_frame_into(run_packets: &[Vec<u8>], out: &mut Vec<u8>) -> Option<()> {
-    let (run, info) = coalesce_prefix(run_packets, 0);
-    let info = info?;
-    if run != run_packets.len() {
+/// payloads concatenated. `info` is the `GsoRunInfo` the caller's
+/// `coalesce_prefix` scan already produced, so building the frame never
+/// rescans the run. Returns `None` for a run shorter than two packets or
+/// a first packet the scan facts do not describe.
+fn build_gso_frame_into(
+    run_packets: &[Vec<u8>],
+    info: &GsoRunInfo,
+    out: &mut Vec<u8>,
+) -> Option<()> {
+    if run_packets.len() < 2 {
         return None;
     }
     let first = &run_packets[0];
@@ -1062,23 +1101,29 @@ impl AsyncLinuxTun {
     /// reports the run's first packet and the caller retries from there.
     async fn send_batch_vnet(&mut self, packets: &[Vec<u8>]) -> (usize, Option<io::Error>) {
         let deadline = tokio::time::Instant::now() + self.tx_writable_timeout;
-        // Batch-local: once the kernel rejects one GSO superpacket, every
-        // remaining packet in this batch goes out plain instead of
-        // retrying (and failing) the same way per run.
-        let mut gso_disabled = false;
+        // Once the kernel rejects one GSO superpacket, every remaining
+        // packet in this batch goes out plain instead of retrying (and
+        // failing) the same way per run. Across batches the reject streak
+        // latches `gso_disabled` on the device after
+        // `GSO_MAX_CONSECUTIVE_REJECTS` consecutive rejects, so a kernel
+        // without GSO stops costing one failed superpacket per batch.
+        let mut batch_gso_disabled = self.gso_disabled;
         let mut index = 0usize;
         while index < packets.len() {
-            let (run, info) = if gso_disabled {
+            let (run, info) = if batch_gso_disabled {
                 (0, None)
             } else {
                 coalesce_prefix(packets, index)
             };
-            if info.is_some() && run >= 2 {
+            if let Some(info) = info
+                && run >= 2
+            {
                 let framed =
-                    build_gso_frame_into(&packets[index..index + run], &mut self.tx_scratch);
+                    build_gso_frame_into(&packets[index..index + run], &info, &mut self.tx_scratch);
                 if framed.is_some() {
                     match self.write_packet_until(&self.tx_scratch, deadline).await {
                         Ok(()) => {
+                            self.gso_reject_streak = 0;
                             index += run;
                             continue;
                         }
@@ -1086,14 +1131,19 @@ impl AsyncLinuxTun {
                             // Nothing was queued for the rejected
                             // superpacket; retry the whole run plain
                             // below so zero packets are dropped.
-                            gso_disabled = true;
+                            batch_gso_disabled = true;
+                            self.gso_reject_streak = self.gso_reject_streak.saturating_add(1);
+                            if self.gso_reject_streak >= GSO_MAX_CONSECUTIVE_REJECTS {
+                                self.gso_disabled = true;
+                            }
                         }
                         Err(err) => return (index, Some(err)),
                     }
                 }
-                // Validation disagreed with the run scan (unreachable in
-                // practice), or GSO was just rejected: fall through and
-                // send this packet plain; the loop replays the rest.
+                // The frame build disagreed with the run scan
+                // (unreachable in practice), or GSO was just rejected:
+                // fall through and send this packet plain; the loop
+                // replays the rest.
             }
             build_plain_frame_into(&packets[index], &mut self.tx_scratch);
             match self.write_packet_until(&self.tx_scratch, deadline).await {
@@ -1262,12 +1312,22 @@ impl LinuxRouteGuard {
             // Reclaim any orphaned bypass routes left behind by an unclean exit
             // outside systemd before probing pre-existing routes.
             let _ = cleanup_persisted_routes(&guard.routes_state_path);
-            let detected_gw = detect_physical_gateways_excluding(ifname);
+            let detected_gw = match detect_physical_gateways_excluding(ifname) {
+                Ok(gw) => gw,
+                Err(err) => {
+                    warn!(error = %err, "physical gateway detection failed at startup; running fail-closed until the monitor retries");
+                    PhysicalGateways::default()
+                }
+            };
             if detected_gw.v4.is_none() && detected_gw.v6.is_none() {
                 warn!(
                     "no physical default gateway detected at startup; running fail-closed until network comes up"
                 );
             }
+            // Re-apply is part of every reconcile; it runs here, before
+            // `update_bypass_gateway` takes its route decisions, so the
+            // monitor can do the same before locking the guard.
+            guard.reapply_resolved_link_dns();
             if !guard.update_bypass_gateway(&detected_gw, local_dns_ip) {
                 warn!(
                     "initial bypass route reconcile incomplete due to ip lookup error; TUN split routes stay installed and monitor will retry"
@@ -1304,8 +1364,9 @@ impl LinuxRouteGuard {
             // `beamtun0` instead of leaking over the LAN router's /24 route.
             // systemd-resolved automatically reverts per-link DNS when the TUN closes.
             if tun_dns_peer.is_some() {
-                // `update_bypass_gateway` above applied the per-link DNS and
-                // re-applies it on every later reconcile.
+                // The `reapply_resolved_link_dns` above applied the per-link
+                // DNS; every later health reconcile re-applies it before
+                // locking this guard.
                 // A global systemd-resolved drop-in that sets `DNS=` and
                 // `Domains=~.` is also queried alongside the per-link DNS set
                 // above, and removing it needs root, so name the files instead
@@ -1434,17 +1495,31 @@ impl LinuxRouteGuard {
         }
     }
 
+    /// Immutable `(ifname, TUN DNS peer)` for lock-free re-apply: the
+    /// health monitor copies this under a brief lock, drops the lock, and
+    /// runs `resolvectl` via [`reapply_resolved_link_dns_for`] before
+    /// locking the guard for route work.
+    pub fn resolved_link_dns_target(&self) -> Option<(String, Ipv4Addr)> {
+        self.tun_dns_peer.map(|peer| (self.ifname.clone(), peer))
+    }
+
     /// Migrates server, local-DNS, and bypass CIDR/domain routes to `new_gw`
     /// while keeping TUN split routes active (fail-closed kill-switch) and
     /// preserving any pre-existing exact routes in the main table.
     ///
-    /// A failed exact-route lookup (`ip` missing, transient non-zero exit) is
-    /// not treated as "route absent": the whole reconcile is skipped for this
-    /// cycle, so every route keeps its last-known state.
+    /// Tuple-aware: one snapshot supplies the actual `(via, dev)` of every
+    /// kernel route. A route that already matches the desired tuple is left
+    /// completely alone (no `route del` blackhole window); a route still
+    /// carrying our tracked stale tuple is moved with one atomic
+    /// `route replace`; only a route missing from the snapshot takes the
+    /// delete-tracked-then-recheck path, and a foreign tuple is preserved
+    /// untouched. A failed lookup (`ip` missing, transient non-zero exit, or
+    /// a `linkdown` route) is never treated as "route absent": that route
+    /// keeps its last-known tracked state.
     ///
-    /// Returns `false` if a pre-check or recheck lookup failed, so callers keep
-    /// their retry timer instead of treating the reconcile as complete.
-    /// `route_check_error` logs the rate-limited warning that carries the signal.
+    /// Returns whether every required bypass route is installed after this
+    /// reconcile, computed from the reconcile outcome itself (no second
+    /// snapshot), so callers schedule their retry from this value alone.
     pub fn update_bypass_gateway(
         &mut self,
         new_gw: &PhysicalGateways,
@@ -1453,60 +1528,73 @@ impl LinuxRouteGuard {
         if !self.auto_route {
             return true;
         }
-        self.reapply_resolved_link_dns();
         let snapshot = RouteSnapshot::load(new_gw);
         let state = self.bypass_routes_installed_with(new_gw, new_local_dns, |flag, prefix| {
             snapshot.check(flag, prefix)
         });
-        // A genuine miss authorizes the reinstall. When any route is an error,
-        // keep the last-known routes and let the caller retry.
+        // A genuine miss authorizes the reinstall. When any route is an error
+        // or unusable, keep the last-known routes and let the caller retry.
         if state == BypassRouteState::Error {
             return false;
         }
 
-        // A failed removal means the route probably still exists (`run_ip`
-        // already treats an already-gone route as success): keep the entry
-        // tracked so `persist_routes_state` and `Drop` retry it instead of
-        // orphaning it behind a stale `routes.state`.
-        let mut failed_v4 = Vec::new();
-        for entry in self.extra_bypass_v4.drain(..) {
-            if remove_v4_bypass(&entry.0, entry.1.as_deref(), &entry.2).is_err() {
-                failed_v4.push(entry);
-            }
-        }
-        let mut failed_v6 = Vec::new();
-        for entry in self.extra_bypass_v6.drain(..) {
-            if remove_v6_bypass(&entry.0, entry.1.as_deref(), &entry.2).is_err() {
-                failed_v6.push(entry);
-            }
-        }
-        self.extra_bypass_v4 = failed_v4;
-        self.extra_bypass_v6 = failed_v6;
-        if let Some(route) = self.local_dns_bypass_route.take()
-            && remove_host_bypass(route.0, route.1.as_deref(), &route.2).is_err()
-        {
-            self.local_dns_bypass_route = Some(route);
-        }
-        for slot in &mut self.server_bypass_routes {
-            if let Some(route) = slot.take()
-                && remove_host_bypass(route.0, route.1.as_deref(), &route.2).is_err()
-            {
-                *slot = Some(route);
-            }
-        }
-        self.server_bypass_preexisting.fill(false);
-        self.local_dns_bypass_preexisting = false;
-
+        let old_local_dns = self.local_dns_ip;
         let now = Instant::now();
         self.dynamic_bypass_v4
             .retain(|(_, ts)| now.saturating_duration_since(*ts) < DYNAMIC_BYPASS_TTL);
         self.dynamic_bypass_v6
             .retain(|(_, ts)| now.saturating_duration_since(*ts) < DYNAMIC_BYPASS_TTL);
 
-        self.current_gw = new_gw.clone();
-        self.local_dns_ip = new_local_dns;
-        let recheck = RouteSnapshot::load(new_gw);
-        let mut recheck_failed = false;
+        let mut complete = true;
+        let mut recheck: Option<RouteSnapshot> = None;
+
+        // Tracked extras whose prefix is no longer required (expired dynamic
+        // route, or a family that lost its gateway) are removed by their
+        // tracked tuple. A failed removal keeps the entry tracked so
+        // `persist_routes_state` and `Drop` retry it instead of orphaning it
+        // behind a stale `routes.state`.
+        let required_v4: Vec<String> = if new_gw.v4.is_some() {
+            let mut required = self.configured_bypass_v4.clone();
+            required.extend(
+                self.dynamic_bypass_v4
+                    .iter()
+                    .map(|(ip, _)| format!("{ip}/32")),
+            );
+            required
+        } else {
+            Vec::new()
+        };
+        let mut kept_v4 = Vec::new();
+        for entry in self.extra_bypass_v4.drain(..) {
+            if required_v4.contains(&entry.0) {
+                kept_v4.push(entry);
+            } else if remove_v4_bypass(&entry.0, entry.1.as_deref(), &entry.2).is_err() {
+                complete = false;
+                kept_v4.push(entry);
+            }
+        }
+        self.extra_bypass_v4 = kept_v4;
+        let required_v6: Vec<String> = if new_gw.v6.is_some() {
+            let mut required = self.configured_bypass_v6.clone();
+            required.extend(
+                self.dynamic_bypass_v6
+                    .iter()
+                    .map(|(ip, _)| format!("{ip}/128")),
+            );
+            required
+        } else {
+            Vec::new()
+        };
+        let mut kept_v6 = Vec::new();
+        for entry in self.extra_bypass_v6.drain(..) {
+            if required_v6.contains(&entry.0) {
+                kept_v6.push(entry);
+            } else if remove_v6_bypass(&entry.0, entry.1.as_deref(), &entry.2).is_err() {
+                complete = false;
+                kept_v6.push(entry);
+            }
+        }
+        self.extra_bypass_v6 = kept_v6;
 
         // Zip the candidate with its parallel slots: a desynced vector
         // truncates instead of panicking a route-monitor tick.
@@ -1521,154 +1609,264 @@ impl LinuxRouteGuard {
                 continue;
             }
             let Some((maybe_gw, dev)) = gateway_for_ip(new_gw, ip) else {
+                // No gateway for this family: drop our tracked route by its
+                // own tuple; a foreign route is never matched by that del.
+                if let Some(route) = slot.take()
+                    && remove_host_bypass(route.0, route.1.as_deref(), &route.2).is_err()
+                {
+                    complete = false;
+                    *slot = Some(route);
+                }
                 continue;
             };
-            // Re-check after removing our own route: only a route that is still
-            // present here was pre-existing and must be preserved.
+            let tracked = slot
+                .as_ref()
+                .map(|(_, tracked_gw, tracked_dev)| (tracked_gw.clone(), tracked_dev.clone()));
             let (flag, prefix) = host_route_args(ip);
-            match recheck.check(flag, &prefix) {
-                RouteCheck::Present => {
-                    info!(ip = %ip, "preserving pre-existing exact route for beam server");
-                    // A still-tracked route whose removal just failed is ours,
-                    // not pre-existing; keep it tracked for the next retry.
-                    if slot.is_none() {
+            let outcome = reconcile_bypass_route(
+                flag,
+                &prefix,
+                maybe_gw.as_deref(),
+                dev,
+                tracked.as_ref(),
+                &snapshot,
+                &mut recheck,
+                new_gw,
+            );
+            match outcome {
+                ReconcileOutcome::DesiredExisting => {
+                    if slot.is_some() {
+                        *slot = Some((ip, maybe_gw.clone(), dev.clone()));
+                    } else {
                         *preexisting = true;
                     }
                 }
-                RouteCheck::Absent => match install_host_bypass(ip, maybe_gw.as_deref(), dev) {
-                    Ok(()) => {
-                        info!(ip = %ip, via = ?maybe_gw, dev = %dev, "installed server bypass route");
-                        *slot = Some((ip, maybe_gw.clone(), dev.clone()));
-                    }
-                    Err(err) => {
-                        warn!(ip = %ip, dev = %dev, error = %err, "failed to install server bypass route");
-                    }
-                },
-                // The lookup is unresolved or the route is linkdown: keep the
-                // last-known route state and ask the caller to retry.
-                RouteCheck::Unusable | RouteCheck::Error(_) => recheck_failed = true,
+                ReconcileOutcome::Installed => {
+                    *preexisting = false;
+                    *slot = Some((ip, maybe_gw.clone(), dev.clone()));
+                }
+                ReconcileOutcome::Preserved => {
+                    info!(ip = %ip, "preserving pre-existing exact route for beam server");
+                    *slot = None;
+                    *preexisting = true;
+                }
+                ReconcileOutcome::FailedKeep => complete = false,
+                ReconcileOutcome::FailedRemoved => {
+                    complete = false;
+                    *slot = None;
+                    *preexisting = false;
+                }
             }
         }
 
-        if let Some(dns_ip) = self.local_dns_ip
+        // A tracked local-DNS route for a superseded DNS address is stale:
+        // remove it by its own tuple before reconciling the new address.
+        // Peek before `take()`: taking unconditionally dropped the tracked
+        // route on every unchanged-DNS reconcile.
+        let mut superseded_dns_removal_pending = false;
+        if self
+            .local_dns_bypass_route
+            .as_ref()
+            .is_some_and(|route| Some(route.0) != new_local_dns)
+            && let Some(route) = self.local_dns_bypass_route.take()
+        {
+            if remove_host_bypass(route.0, route.1.as_deref(), &route.2).is_err() {
+                complete = false;
+                self.local_dns_bypass_route = Some(route);
+                superseded_dns_removal_pending = true;
+            } else {
+                self.local_dns_bypass_preexisting = false;
+            }
+        }
+
+        // Unchanged local DNS with no gateway for its family: drop the
+        // tracked route by its own tuple (mirrors the server branch) so a
+        // dead-gateway route does not persist.
+        if old_local_dns == new_local_dns
+            && let Some(dns_ip) = new_local_dns
+            && !dns_ip.is_loopback()
+            && !self.server_ips.contains(&dns_ip)
+            && !self.is_in_tun_subnet(dns_ip)
+            && gateway_for_ip(new_gw, dns_ip).is_none()
+            && let Some(route) = self.local_dns_bypass_route.take()
+        {
+            if remove_host_bypass(route.0, route.1.as_deref(), &route.2).is_err() {
+                complete = false;
+                self.local_dns_bypass_route = Some(route);
+            } else {
+                self.local_dns_bypass_preexisting = false;
+            }
+        }
+
+        // A failed superseded-DNS removal restores the old tracked route;
+        // reconciling the new address now would overwrite or drop that
+        // tracked slot and orphan the old kernel route. Skip until a later
+        // reconcile removes the superseded route cleanly.
+        if !superseded_dns_removal_pending
+            && let Some(dns_ip) = new_local_dns
             && !dns_ip.is_loopback()
             && !self.server_ips.contains(&dns_ip)
             && !self.is_in_tun_subnet(dns_ip)
             && let Some((maybe_gw, dev)) = gateway_for_ip(new_gw, dns_ip)
         {
+            // Only a tracked route for this very address may classify as
+            // tracked-stale; a restored superseded route's tuple must not
+            // match (and replace) a foreign route on the new prefix.
+            let tracked = self
+                .local_dns_bypass_route
+                .as_ref()
+                .filter(|(route_ip, _, _)| *route_ip == dns_ip)
+                .map(|(_, tracked_gw, tracked_dev)| (tracked_gw.clone(), tracked_dev.clone()));
             let (flag, prefix) = host_route_args(dns_ip);
-            match recheck.check(flag, &prefix) {
-                RouteCheck::Present => {
-                    debug!(ip = %dns_ip, "preserving pre-existing exact route for local DNS");
-                    if self.local_dns_bypass_route.is_none() {
+            let outcome = reconcile_bypass_route(
+                flag,
+                &prefix,
+                maybe_gw.as_deref(),
+                dev,
+                tracked.as_ref(),
+                &snapshot,
+                &mut recheck,
+                new_gw,
+            );
+            match outcome {
+                ReconcileOutcome::DesiredExisting => {
+                    if self.local_dns_bypass_route.is_some() {
+                        self.local_dns_bypass_route = Some((dns_ip, maybe_gw.clone(), dev.clone()));
+                    } else {
                         self.local_dns_bypass_preexisting = true;
                     }
                 }
-                RouteCheck::Absent => match install_host_bypass(dns_ip, maybe_gw.as_deref(), dev) {
-                    Ok(()) => {
-                        debug!(ip = %dns_ip, via = ?maybe_gw, dev = %dev, "installed local DNS bypass route");
-                        self.local_dns_bypass_route = Some((dns_ip, maybe_gw.clone(), dev.clone()));
-                    }
-                    Err(err) => {
-                        warn!(ip = %dns_ip, dev = %dev, error = %err, "failed to install local DNS bypass route");
-                    }
-                },
-                // The lookup is unresolved or the route is linkdown: keep the
-                // last-known route state and ask the caller to retry.
-                RouteCheck::Unusable | RouteCheck::Error(_) => recheck_failed = true,
+                ReconcileOutcome::Installed => {
+                    self.local_dns_bypass_preexisting = false;
+                    self.local_dns_bypass_route = Some((dns_ip, maybe_gw.clone(), dev.clone()));
+                }
+                ReconcileOutcome::Preserved => {
+                    debug!(ip = %dns_ip, "preserving pre-existing exact route for local DNS");
+                    self.local_dns_bypass_route = None;
+                    self.local_dns_bypass_preexisting = true;
+                }
+                ReconcileOutcome::FailedKeep => complete = false,
+                ReconcileOutcome::FailedRemoved => {
+                    complete = false;
+                    self.local_dns_bypass_route = None;
+                    self.local_dns_bypass_preexisting = false;
+                }
             }
         }
 
         if let Some((maybe_gw, dev)) = new_gw.v4.as_ref() {
-            for cidr_entry in &self.configured_bypass_v4 {
-                match recheck.check("-4", cidr_entry) {
-                    RouteCheck::Present => {
-                        debug!(cidr = %cidr_entry, "preserving pre-existing exact IPv4 route");
-                        continue;
+            let mut prefixes: Vec<String> = self.configured_bypass_v4.clone();
+            prefixes.extend(
+                self.dynamic_bypass_v4
+                    .iter()
+                    .map(|(ip, _)| format!("{ip}/32")),
+            );
+            for prefix in &prefixes {
+                let tracked = self
+                    .extra_bypass_v4
+                    .iter()
+                    .find(|(p, _, _)| p == prefix)
+                    .map(|(_, tracked_gw, tracked_dev)| (tracked_gw.clone(), tracked_dev.clone()));
+                let outcome = reconcile_bypass_route(
+                    "-4",
+                    prefix,
+                    maybe_gw.as_deref(),
+                    dev,
+                    tracked.as_ref(),
+                    &snapshot,
+                    &mut recheck,
+                    new_gw,
+                );
+                match outcome {
+                    ReconcileOutcome::DesiredExisting => {
+                        if let Some(entry) = self
+                            .extra_bypass_v4
+                            .iter_mut()
+                            .find(|(p, _, _)| p == prefix)
+                        {
+                            entry.1 = maybe_gw.clone();
+                            entry.2 = dev.clone();
+                        }
                     }
-                    RouteCheck::Absent => {}
-                    RouteCheck::Unusable | RouteCheck::Error(_) => {
-                        recheck_failed = true;
-                        continue;
+                    ReconcileOutcome::Installed => {
+                        self.extra_bypass_v4.retain(|(p, _, _)| p != prefix);
+                        self.extra_bypass_v4
+                            .push((prefix.clone(), maybe_gw.clone(), dev.clone()));
                     }
-                }
-                if let Err(err) = install_v4_bypass(cidr_entry, maybe_gw.as_deref(), dev) {
-                    warn!(cidr = %cidr_entry, error = %err, "failed to install IPv4 bypass CIDR route");
-                } else {
-                    // Replace a kept failed-removal entry so its stale tuple
-                    // cannot shadow the freshly installed route.
-                    self.extra_bypass_v4.retain(|(p, _, _)| p != cidr_entry);
-                    self.extra_bypass_v4
-                        .push((cidr_entry.clone(), maybe_gw.clone(), dev.clone()));
-                }
-            }
-            for &(ip, _) in &self.dynamic_bypass_v4 {
-                let host = format!("{ip}/32");
-                match recheck.check("-4", &host) {
-                    RouteCheck::Present => {
-                        debug!(prefix = %host, "preserving pre-existing exact IPv4 route");
-                        continue;
+                    ReconcileOutcome::Preserved => {
+                        debug!(cidr = %prefix, "preserving pre-existing exact IPv4 route");
+                        self.extra_bypass_v4.retain(|(p, _, _)| p != prefix);
                     }
-                    RouteCheck::Absent => {}
-                    RouteCheck::Unusable | RouteCheck::Error(_) => {
-                        recheck_failed = true;
-                        continue;
+                    ReconcileOutcome::FailedKeep => complete = false,
+                    ReconcileOutcome::FailedRemoved => {
+                        complete = false;
+                        self.extra_bypass_v4.retain(|(p, _, _)| p != prefix);
                     }
-                }
-                if install_v4_bypass(&host, maybe_gw.as_deref(), dev).is_ok() {
-                    info!(prefix = %host, via = ?maybe_gw, dev = %dev, "installed dynamic bypass.domains route");
-                    self.extra_bypass_v4.retain(|(p, _, _)| p != &host);
-                    self.extra_bypass_v4
-                        .push((host, maybe_gw.clone(), dev.clone()));
                 }
             }
         }
 
         if let Some((maybe_gw, dev)) = new_gw.v6.as_ref() {
-            for cidr_entry in &self.configured_bypass_v6 {
-                match recheck.check("-6", cidr_entry) {
-                    RouteCheck::Present => {
-                        debug!(cidr = %cidr_entry, "preserving pre-existing exact IPv6 route");
-                        continue;
+            let mut prefixes: Vec<String> = self.configured_bypass_v6.clone();
+            prefixes.extend(
+                self.dynamic_bypass_v6
+                    .iter()
+                    .map(|(ip, _)| format!("{ip}/128")),
+            );
+            for prefix in &prefixes {
+                let tracked = self
+                    .extra_bypass_v6
+                    .iter()
+                    .find(|(p, _, _)| p == prefix)
+                    .map(|(_, tracked_gw, tracked_dev)| (tracked_gw.clone(), tracked_dev.clone()));
+                let outcome = reconcile_bypass_route(
+                    "-6",
+                    prefix,
+                    maybe_gw.as_deref(),
+                    dev,
+                    tracked.as_ref(),
+                    &snapshot,
+                    &mut recheck,
+                    new_gw,
+                );
+                match outcome {
+                    ReconcileOutcome::DesiredExisting => {
+                        if let Some(entry) = self
+                            .extra_bypass_v6
+                            .iter_mut()
+                            .find(|(p, _, _)| p == prefix)
+                        {
+                            entry.1 = maybe_gw.clone();
+                            entry.2 = dev.clone();
+                        }
                     }
-                    RouteCheck::Absent => {}
-                    RouteCheck::Unusable | RouteCheck::Error(_) => {
-                        recheck_failed = true;
-                        continue;
+                    ReconcileOutcome::Installed => {
+                        self.extra_bypass_v6.retain(|(p, _, _)| p != prefix);
+                        self.extra_bypass_v6
+                            .push((prefix.clone(), maybe_gw.clone(), dev.clone()));
                     }
-                }
-                if let Err(err) = install_v6_bypass(cidr_entry, maybe_gw.as_deref(), dev) {
-                    warn!(cidr = %cidr_entry, error = %err, "failed to install IPv6 bypass CIDR route");
-                } else {
-                    self.extra_bypass_v6.retain(|(p, _, _)| p != cidr_entry);
-                    self.extra_bypass_v6
-                        .push((cidr_entry.clone(), maybe_gw.clone(), dev.clone()));
-                }
-            }
-            for &(ip, _) in &self.dynamic_bypass_v6 {
-                let host = format!("{ip}/128");
-                match recheck.check("-6", &host) {
-                    RouteCheck::Present => {
-                        debug!(prefix = %host, "preserving pre-existing exact IPv6 route");
-                        continue;
+                    ReconcileOutcome::Preserved => {
+                        debug!(cidr = %prefix, "preserving pre-existing exact IPv6 route");
+                        self.extra_bypass_v6.retain(|(p, _, _)| p != prefix);
                     }
-                    RouteCheck::Absent => {}
-                    RouteCheck::Unusable | RouteCheck::Error(_) => {
-                        recheck_failed = true;
-                        continue;
+                    ReconcileOutcome::FailedKeep => complete = false,
+                    ReconcileOutcome::FailedRemoved => {
+                        complete = false;
+                        self.extra_bypass_v6.retain(|(p, _, _)| p != prefix);
                     }
-                }
-                if install_v6_bypass(&host, maybe_gw.as_deref(), dev).is_ok() {
-                    info!(prefix = %host, via = ?maybe_gw, dev = %dev, "installed dynamic bypass.domains route");
-                    self.extra_bypass_v6.retain(|(p, _, _)| p != &host);
-                    self.extra_bypass_v6
-                        .push((host, maybe_gw.clone(), dev.clone()));
                 }
             }
         }
 
+        self.current_gw = new_gw.clone();
+        // Do not advance past a pending superseded-DNS removal: the next
+        // reconcile retries it (the tracked IP still differs from the new
+        // DNS address) before installing the new address.
+        if !superseded_dns_removal_pending {
+            self.local_dns_ip = new_local_dns;
+        }
         self.persist_routes_state();
-        !recheck_failed
+        complete
     }
 
     /// Dynamically installs a `/32` or `/128` bypass route for an IP resolved
@@ -2234,10 +2432,130 @@ fn is_ipv6_cidr(cidr: &str) -> bool {
         .is_some_and(|(ip, _)| ip.parse::<Ipv6Addr>().is_ok())
 }
 
-fn install_host_bypass(ip: IpAddr, gw: Option<&str>, dev: &str) -> io::Result<()> {
-    match ip {
-        IpAddr::V4(v4) => install_v4_bypass(&format!("{v4}/32"), gw, dev),
-        IpAddr::V6(v6) => install_v6_bypass(&format!("{v6}/128"), gw, dev),
+/// Outcome of reconciling one bypass prefix against the snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReconcileOutcome {
+    /// The kernel route already was the desired route.
+    DesiredExisting,
+    /// This reconcile installed/replaced the desired route.
+    Installed,
+    /// A foreign (or post-delete reappearing) route is preserved untouched.
+    Preserved,
+    /// Unresolved lookup, or the atomic replace failed: keep tracked state.
+    FailedKeep,
+    /// The tracked route was deleted, then the recheck/install failed:
+    /// drop the tracked state (the kernel route is gone).
+    FailedRemoved,
+}
+
+fn install_bypass_prefix(
+    family_flag: &str,
+    prefix: &str,
+    gw: Option<&str>,
+    dev: &str,
+) -> io::Result<()> {
+    if family_flag == "-6" {
+        install_v6_bypass(prefix, gw, dev)
+    } else {
+        install_v4_bypass(prefix, gw, dev)
+    }
+}
+
+fn remove_bypass_prefix(
+    family_flag: &str,
+    prefix: &str,
+    gw: Option<&str>,
+    dev: &str,
+) -> io::Result<()> {
+    if family_flag == "-6" {
+        remove_v6_bypass(prefix, gw, dev)
+    } else {
+        remove_v4_bypass(prefix, gw, dev)
+    }
+}
+
+/// Reconciles one prefix from the tuple snapshot. `route replace` is atomic,
+/// so a stale tracked tuple moves with no delete (no blackhole window) and
+/// a desired tuple is not touched at all. Only a snapshot-absent route pays
+/// a tracked-tuple delete plus one lazily loaded recheck snapshot, which
+/// keeps a route that appeared (or a failed recheck) from being overwritten.
+#[allow(clippy::too_many_arguments)]
+fn reconcile_bypass_route(
+    family_flag: &str,
+    prefix: &str,
+    desired_gw: Option<&str>,
+    desired_dev: &str,
+    tracked: Option<&(Option<String>, String)>,
+    snapshot: &RouteSnapshot,
+    recheck: &mut Option<RouteSnapshot>,
+    new_gw: &PhysicalGateways,
+) -> ReconcileOutcome {
+    match snapshot.check_tuple(family_flag, prefix) {
+        RouteTupleCheck::Error(err) => {
+            debug!(prefix = %prefix, error = %err, "tuple route lookup failed; keeping tracked route");
+            ReconcileOutcome::FailedKeep
+        }
+        RouteTupleCheck::Unusable => ReconcileOutcome::FailedKeep,
+        RouteTupleCheck::Present(tuples) => {
+            match classify_route_tuples(&tuples, desired_gw, desired_dev, tracked) {
+                TupleRelation::Desired => ReconcileOutcome::DesiredExisting,
+                TupleRelation::TrackedStale => {
+                    match install_bypass_prefix(family_flag, prefix, desired_gw, desired_dev) {
+                        Ok(()) => {
+                            info!(prefix = %prefix, via = ?desired_gw, dev = %desired_dev, "installed bypass route via atomic replace");
+                            ReconcileOutcome::Installed
+                        }
+                        Err(err) => {
+                            warn!(prefix = %prefix, dev = %desired_dev, error = %err, "failed to install bypass route");
+                            ReconcileOutcome::FailedKeep
+                        }
+                    }
+                }
+                TupleRelation::Foreign => ReconcileOutcome::Preserved,
+            }
+        }
+        RouteTupleCheck::Absent => {
+            let mut del_failed = false;
+            if let Some((tracked_gw, tracked_dev)) = tracked
+                && remove_bypass_prefix(family_flag, prefix, tracked_gw.as_deref(), tracked_dev)
+                    .is_err()
+            {
+                del_failed = true;
+            }
+            let recheck_snapshot = recheck.get_or_insert_with(|| RouteSnapshot::load(new_gw));
+            match recheck_snapshot.check_tuple(family_flag, prefix) {
+                RouteTupleCheck::Present(_) => {
+                    if del_failed {
+                        ReconcileOutcome::FailedKeep
+                    } else {
+                        ReconcileOutcome::Preserved
+                    }
+                }
+                RouteTupleCheck::Absent => {
+                    match install_bypass_prefix(family_flag, prefix, desired_gw, desired_dev) {
+                        Ok(()) => {
+                            info!(prefix = %prefix, via = ?desired_gw, dev = %desired_dev, "installed bypass route");
+                            ReconcileOutcome::Installed
+                        }
+                        Err(err) => {
+                            warn!(prefix = %prefix, dev = %desired_dev, error = %err, "failed to install bypass route");
+                            if del_failed {
+                                ReconcileOutcome::FailedKeep
+                            } else {
+                                ReconcileOutcome::FailedRemoved
+                            }
+                        }
+                    }
+                }
+                RouteTupleCheck::Unusable | RouteTupleCheck::Error(_) => {
+                    if del_failed {
+                        ReconcileOutcome::FailedKeep
+                    } else {
+                        ReconcileOutcome::FailedRemoved
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2628,6 +2946,23 @@ impl RouteSnapshot {
             RouteTable::Failed(err) => route_check_error(prefix, io::Error::other(err.clone())),
         }
     }
+
+    /// Tuple-aware twin of [`Self::check`]: a present route carries the
+    /// `(via, dev)` tuples parsed from its matching lines, so reconcile can
+    /// tell "already the route we want" from "our stale route" and "a
+    /// foreign host route" without a second snapshot.
+    fn check_tuple(&self, family_flag: &str, prefix: &str) -> RouteTupleCheck {
+        let table = if family_flag == "-4" {
+            &self.v4
+        } else {
+            &self.v6
+        };
+        match table {
+            RouteTable::Loaded(output) => route_snapshot_check_tuple(output, prefix),
+            RouteTable::Truncated => exact_route_tuple_check(family_flag, prefix),
+            RouteTable::Failed(err) => RouteTupleCheck::Error(io::Error::other(err.clone())),
+        }
+    }
 }
 
 fn parse_route_prefix(word: &str, family_flag: &str) -> Option<IpNet> {
@@ -2693,6 +3028,183 @@ fn route_snapshot_check(output: &str, prefix: &str) -> RouteCheck {
     } else {
         RouteCheck::Absent
     }
+}
+
+/// One parsed `(via, dev)` pair from a route line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RouteTuple {
+    via: Option<String>,
+    dev: Option<String>,
+}
+
+/// Parses the `via`/`dev` pair from one `ip route` line.
+fn parse_route_tuple(line: &str) -> RouteTuple {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let mut tuple = RouteTuple {
+        via: None,
+        dev: None,
+    };
+    let mut i = 0;
+    while i + 1 < words.len() {
+        match words[i] {
+            "via" => tuple.via = Some(words[i + 1].to_owned()),
+            "dev" => tuple.dev = Some(words[i + 1].to_owned()),
+            _ => {}
+        }
+        i += 1;
+    }
+    tuple
+}
+
+/// Result of a tuple-aware exact-route lookup.
+#[derive(Debug)]
+enum RouteTupleCheck {
+    /// Usable route(s) exist; carries every parsed `(via, dev)` tuple.
+    Present(Vec<RouteTuple>),
+    /// The route exists but is unusable (`linkdown`/blocked type).
+    Unusable,
+    /// The lookup succeeded and found no route.
+    Absent,
+    /// The lookup could not be completed.
+    Error(io::Error),
+}
+
+/// Tuple-aware twin of [`route_snapshot_check`] over one loaded table.
+/// Indented `nexthop` lines contribute their own tuple to the preceding
+/// destination, mirroring the multipath layout `ip` prints.
+fn route_snapshot_check_tuple(output: &str, prefix: &str) -> RouteTupleCheck {
+    let family_flag = if prefix.contains(':') { "-6" } else { "-4" };
+    let Some(wanted) = parse_route_prefix(prefix, family_flag) else {
+        return RouteTupleCheck::Absent;
+    };
+    let mut saw_route = false;
+    let mut usable: Vec<RouteTuple> = Vec::new();
+    let mut matches_prefix = false;
+    let mut route_usable = false;
+    let mut tuples: Vec<RouteTuple> = Vec::new();
+    for line in output.lines() {
+        if line.split_whitespace().next() == Some("nexthop") {
+            if matches_prefix {
+                if route_line_has_linkdown(line) {
+                    route_usable = false;
+                }
+                tuples.push(parse_route_tuple(line));
+            }
+            continue;
+        }
+        if matches_prefix {
+            saw_route = true;
+            if route_usable {
+                usable.append(&mut tuples);
+            } else {
+                tuples.clear();
+            }
+        }
+        matches_prefix = false;
+        route_usable = false;
+        tuples.clear();
+        let mut words = line.split_whitespace();
+        let first = words.next();
+        let blocked_type = first.is_some_and(|word| BLOCKED_ROUTE_TYPES.contains(&word));
+        let Some(destination) = (if blocked_type { words.next() } else { first }) else {
+            continue;
+        };
+        if parse_route_prefix(destination, family_flag).is_some_and(|net| net == wanted) {
+            matches_prefix = true;
+            route_usable = !route_line_is_unusable(line);
+            tuples.push(parse_route_tuple(line));
+        }
+    }
+    if matches_prefix {
+        saw_route = true;
+        if route_usable {
+            usable.append(&mut tuples);
+        }
+    }
+    if !usable.is_empty() {
+        RouteTupleCheck::Present(usable)
+    } else if saw_route {
+        RouteTupleCheck::Unusable
+    } else {
+        RouteTupleCheck::Absent
+    }
+}
+
+/// Runs `ip route show exact <prefix>` for the tuple-aware path used when
+/// the loaded table was truncated.
+fn exact_route_tuple_check(family_flag: &str, prefix: &str) -> RouteTupleCheck {
+    let ip = match ip_binary() {
+        Ok(ip) => ip,
+        Err(err) => return RouteTupleCheck::Error(err),
+    };
+    let args = [family_flag, "route", "show", "exact", prefix];
+    let output = match spawn_child_with_deadline(ip, &args, Instant::now() + IP_CHILD_DEADLINE) {
+        Ok(output) => output,
+        Err(err) => return RouteTupleCheck::Error(err),
+    };
+    if !output.status.success() {
+        return RouteTupleCheck::Error(io::Error::other(format!(
+            "`ip route show exact {prefix}` exited with {}",
+            output.status
+        )));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut tuples = Vec::new();
+    let mut saw_route = false;
+    for line in stdout.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        saw_route = true;
+        if !route_line_is_unusable(line) {
+            tuples.push(parse_route_tuple(line));
+        }
+    }
+    if !tuples.is_empty() {
+        RouteTupleCheck::Present(tuples)
+    } else if saw_route {
+        RouteTupleCheck::Unusable
+    } else {
+        RouteTupleCheck::Absent
+    }
+}
+
+/// How the kernel's route for one prefix relates to the desired and the
+/// tracked `(via, dev)` tuples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TupleRelation {
+    /// The kernel route already is the desired route.
+    Desired,
+    /// The kernel route still is our tracked route, but the desired
+    /// gateway/dev changed: an atomic `route replace` finishes the move.
+    TrackedStale,
+    /// A usable route exists that is neither desired nor ours: a foreign
+    /// host route to preserve untouched.
+    Foreign,
+}
+
+/// Classifies usable kernel tuples against the desired tuple and the
+/// optionally tracked stale tuple.
+fn classify_route_tuples(
+    tuples: &[RouteTuple],
+    desired_gw: Option<&str>,
+    desired_dev: &str,
+    tracked: Option<&(Option<String>, String)>,
+) -> TupleRelation {
+    let matches = |via: Option<&str>, dev: &str| {
+        tuples
+            .iter()
+            .any(|tuple| tuple.via.as_deref() == via && tuple.dev.as_deref() == Some(dev))
+    };
+    if matches(desired_gw, desired_dev) {
+        return TupleRelation::Desired;
+    }
+    if let Some((tracked_gw, tracked_dev)) = tracked
+        && matches(tracked_gw.as_deref(), tracked_dev)
+    {
+        return TupleRelation::TrackedStale;
+    }
+    TupleRelation::Foreign
 }
 
 const BLOCKED_ROUTE_TYPES: &[&str] = &[
@@ -3028,6 +3540,12 @@ pub(crate) fn resolved_global_dns_warning_default(auto_route: bool) -> Option<St
     resolved_setup_warning(auto_route, Path::new(RESOLVED_DROP_IN_DIR))
 }
 
+/// Lock-free twin of [`LinuxRouteGuard::reapply_resolved_link_dns`] for
+/// callers holding only a copied [`LinuxRouteGuard::resolved_link_dns_target`].
+pub fn reapply_resolved_link_dns_for(ifname: &str, peer_ip: Ipv4Addr) {
+    configure_resolved_link_dns(ifname, peer_ip);
+}
+
 fn configure_resolved_link_dns(ifname: &str, peer_ip: Ipv4Addr) {
     let bin = if Path::new("/usr/bin/resolvectl").is_file() {
         "/usr/bin/resolvectl"
@@ -3068,26 +3586,43 @@ fn configure_resolved_link_dns(ifname: &str, peer_ip: Ipv4Addr) {
 
 /// Detects the current physical default IPv4 and IPv6 gateways, skipping
 /// `exclude_ifname` and any route carrying the `linkdown` flag.
-pub fn detect_physical_gateways_excluding(exclude_ifname: &str) -> PhysicalGateways {
-    PhysicalGateways {
-        v4: detect_default_gateway("-4", exclude_ifname),
-        v6: detect_default_gateway("-6", exclude_ifname),
-    }
+///
+/// Tri-state: `Ok` gateways may legitimately be `None` for a family, while
+/// a transient `ip` failure (spawn, timeout, non-zero exit, non-UTF-8
+/// output) is an `Err`, so callers keep their last-known gateways instead
+/// of mistaking it for "no default route".
+///
+/// # Errors
+/// Returns the first family detection error; no partial result is used.
+pub fn detect_physical_gateways_excluding(
+    exclude_ifname: &str,
+) -> Result<PhysicalGateways, io::Error> {
+    Ok(PhysicalGateways {
+        v4: detect_default_gateway("-4", exclude_ifname)?,
+        v6: detect_default_gateway("-6", exclude_ifname)?,
+    })
 }
 
 fn detect_default_gateway(
     family_flag: &str,
     exclude_ifname: &str,
-) -> Option<(Option<String>, String)> {
+) -> Result<Option<(Option<String>, String)>, io::Error> {
     let args = [family_flag, "route", "show", "default"];
     let output =
-        spawn_child_with_deadline(ip_binary().ok()?, &args, Instant::now() + IP_CHILD_DEADLINE)
-            .ok()?;
+        spawn_child_with_deadline(ip_binary()?, &args, Instant::now() + IP_CHILD_DEADLINE)?;
     if !output.status.success() {
-        return None;
+        return Err(io::Error::other(format!(
+            "`ip {family_flag} route show default` exited with {}",
+            output.status
+        )));
     }
-    let text = String::from_utf8(output.stdout).ok()?;
-    parse_default_route_output(&text, exclude_ifname)
+    let text = String::from_utf8(output.stdout).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("`ip {family_flag} route show default` produced non-UTF-8 output: {err}"),
+        )
+    })?;
+    Ok(parse_default_route_output(&text, exclude_ifname))
 }
 
 fn parse_default_route_output(
@@ -3297,6 +3832,250 @@ default via 192.168.88.1 dev wlan0 proto dhcp metric 600
             "linkdown route overwritten: {log}"
         );
         assert_eq!(guard.extra_bypass_v4.len(), 1);
+    }
+
+    #[test]
+    fn unchanged_gateway_reconcile_skips_route_delete() {
+        let dir = test_dir("unchanged-gateway-no-del");
+        let log = dir.join("ip.log");
+        let fake = FakeIp::new_in(
+            dir,
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> \"{}\"\n\
+                 case \"$*\" in\n\
+                   *\"route show\"*) printf '%s\\n' '203.0.113.10 via 192.168.1.1 dev eth0 proto static metric 100' ;;\n\
+                 esac\n\
+                 exit 0\n",
+                log.display(),
+            ),
+        );
+        let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
+        let mut guard = route_guard_for_tests();
+        guard.server_ips = vec![ip];
+        guard.server_bypass_routes = vec![Some((
+            ip,
+            Some("192.168.1.1".to_owned()),
+            "eth0".to_owned(),
+        ))];
+        guard.server_bypass_preexisting = vec![false];
+        let gw = guard.current_gw.clone();
+
+        assert!(
+            guard.update_bypass_gateway(&gw, None),
+            "unchanged gateways with the desired route in place are installed"
+        );
+        let log = read_fake_ip_log(&fake.log_path());
+        assert!(
+            !log.contains("route del 203.0.113.10/32"),
+            "unchanged gateway must emit zero route del for the server prefix: {log}"
+        );
+        assert!(
+            !log.contains("route replace 203.0.113.10/32"),
+            "already-desired route must not be reinstalled: {log}"
+        );
+        assert_eq!(
+            guard.server_bypass_routes[0],
+            Some((ip, Some("192.168.1.1".to_owned()), "eth0".to_owned()))
+        );
+    }
+
+    #[test]
+    fn local_dns_route_survives_unchanged_reconcile_and_failed_supersede_retries() {
+        let dir = test_dir("local-dns-superseded-retry");
+        let log = dir.join("ip.log");
+        let fail_del = dir.join("fail-del");
+        let fake = FakeIp::new_in(
+            dir.clone(),
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> \"{}\"\n\
+                 case \"$*\" in\n\
+                   *\"route show\"*) printf '%s\\n' '192.168.1.53 via 192.168.1.1 dev eth0 proto static metric 100' '192.168.1.54 via 192.168.1.1 dev eth0 proto static metric 100' ;;\n\
+                   *\"route del\"*) if [ -e \"{}\" ]; then echo del-failed >&2; exit 2; fi ;;\n\
+                 esac\n\
+                 exit 0\n",
+                log.display(),
+                fail_del.display(),
+            ),
+        );
+        let old_dns = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 53));
+        let new_dns = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 54));
+        let tracked_old = (old_dns, Some("192.168.1.1".to_owned()), "eth0".to_owned());
+        let mut guard = route_guard_for_tests();
+        guard.local_dns_ip = Some(old_dns);
+        guard.local_dns_bypass_route = Some(tracked_old.clone());
+        let gw = guard.current_gw.clone();
+
+        // (a) Unchanged DNS: the tracked route must survive the reconcile
+        // untouched (no take-and-drop, no `route del`).
+        assert!(guard.update_bypass_gateway(&gw, Some(old_dns)));
+        assert_eq!(guard.local_dns_bypass_route, Some(tracked_old.clone()));
+        assert_eq!(guard.local_dns_ip, Some(old_dns));
+        let log = read_fake_ip_log(&fake.log_path());
+        assert!(
+            !log.contains("route del 192.168.1.53/32"),
+            "unchanged DNS must not delete the tracked route: {log}"
+        );
+
+        // (b) Superseded DNS with a failing removal: the old tracked route
+        // is retained, the new DNS address is not reconciled over it, and
+        // `local_dns_ip` does not advance past the pending removal.
+        std::fs::write(&fail_del, "").expect("write fail-del flag");
+        assert!(!guard.update_bypass_gateway(&gw, Some(new_dns)));
+        assert_eq!(guard.local_dns_bypass_route, Some(tracked_old));
+        assert_eq!(guard.local_dns_ip, Some(old_dns));
+        let log = read_fake_ip_log(&fake.log_path());
+        assert_eq!(
+            log.matches("route del 192.168.1.53/32 via 192.168.1.1 dev eth0")
+                .count(),
+            1,
+            "superseded removal attempted once: {log}"
+        );
+        assert!(
+            !log.contains("route replace 192.168.1.54/32"),
+            "new DNS must not be installed over the pending removal: {log}"
+        );
+
+        // The next reconcile retries the superseded removal (tracked IP
+        // still differs from the new DNS) and only then advances.
+        std::fs::remove_file(&fail_del).expect("clear fail-del flag");
+        assert!(guard.update_bypass_gateway(&gw, Some(new_dns)));
+        assert_eq!(guard.local_dns_ip, Some(new_dns));
+        assert_ne!(
+            guard.local_dns_bypass_route.as_ref().map(|route| route.0),
+            Some(old_dns),
+            "old tracked route must be gone after the retry"
+        );
+        let log = read_fake_ip_log(&fake.log_path());
+        assert_eq!(
+            log.matches("route del 192.168.1.53/32 via 192.168.1.1 dev eth0")
+                .count(),
+            2,
+            "superseded removal retried on the next reconcile: {log}"
+        );
+    }
+
+    #[test]
+    fn foreign_server_route_is_preserved_with_zero_del_replace() {
+        let dir = test_dir("foreign-route-preserved");
+        let log = dir.join("ip.log");
+        let fake = FakeIp::new_in(
+            dir,
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> \"{}\"\n\
+                 case \"$*\" in\n\
+                   *\"route show\"*) printf '%s\\n' '203.0.113.10 via 192.168.1.99 dev wlan0 proto static metric 100' ;;\n\
+                 esac\n\
+                 exit 0\n",
+                log.display(),
+            ),
+        );
+        let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
+        let mut guard = route_guard_for_tests();
+        guard.server_ips = vec![ip];
+        // The tracked tuple is our old route; the kernel route matches
+        // neither it nor the desired gateway, so it is foreign.
+        guard.server_bypass_routes = vec![Some((
+            ip,
+            Some("192.168.1.254".to_owned()),
+            "eth0".to_owned(),
+        ))];
+        guard.server_bypass_preexisting = vec![false];
+        let gw = guard.current_gw.clone();
+
+        assert!(guard.update_bypass_gateway(&gw, None));
+        let log = read_fake_ip_log(&fake.log_path());
+        assert!(!log.contains("route del"), "foreign route deleted: {log}");
+        assert!(
+            !log.contains("route replace"),
+            "foreign route replaced: {log}"
+        );
+        assert_eq!(guard.server_bypass_routes[0], None);
+        assert!(guard.server_bypass_preexisting[0]);
+    }
+
+    #[test]
+    fn changed_gateway_replaces_tracked_route_without_delete() {
+        let dir = test_dir("changed-gateway-replace");
+        let log = dir.join("ip.log");
+        let fake = FakeIp::new_in(
+            dir.clone(),
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> \"{}\"\n\
+                 case \"$*\" in\n\
+                   *\"route show\"*) printf '%s\\n' '203.0.113.10 via 192.168.1.254 dev eth0 proto static metric 100' ;;\n\
+                 esac\n\
+                 exit 0\n",
+                log.display(),
+            ),
+        );
+        let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
+        let mut guard = route_guard_for_tests();
+        guard.routes_state_path = dir.join("routes.state");
+        guard.server_ips = vec![ip];
+        guard.server_bypass_routes = vec![Some((
+            ip,
+            Some("192.168.1.254".to_owned()),
+            "eth0".to_owned(),
+        ))];
+        guard.server_bypass_preexisting = vec![false];
+        // Kernel still carries the tracked route via the old gateway;
+        // the desired gateway is the guard's current one (192.168.1.1).
+        let gw = guard.current_gw.clone();
+
+        assert!(guard.update_bypass_gateway(&gw, None));
+        let log = read_fake_ip_log(&fake.log_path());
+        assert!(
+            log.contains("route replace 203.0.113.10/32 via 192.168.1.1 dev eth0"),
+            "a moved gateway must use atomic replace: {log}"
+        );
+        assert!(
+            !log.contains("route del"),
+            "a moved gateway must not delete first (blackhole window): {log}"
+        );
+        assert_eq!(
+            guard.server_bypass_routes[0],
+            Some((ip, Some("192.168.1.1".to_owned()), "eth0".to_owned()))
+        );
+    }
+
+    #[test]
+    fn transient_gateway_detection_failure_is_error_not_empty() {
+        // Transient `ip` failure surfaces as `Err` (never empty gateways)
+        // and emits no route deletion, so health keeps `last_gw` intact.
+        let dir = test_dir("detect-transient-failure");
+        let log = dir.join("ip.log");
+        let fake = FakeIp::new_in(
+            dir,
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> \"{}\"\n\
+                 case \"$*\" in\n\
+                   *\"route show default\"*) echo transient >&2; exit 2 ;;\n\
+                 esac\n\
+                 exit 0\n",
+                log.display(),
+            ),
+        );
+        assert!(
+            detect_physical_gateways_excluding("beamtun0").is_err(),
+            "a failing `ip` must not read as \"no default route\""
+        );
+        let log = read_fake_ip_log(&fake.log_path());
+        assert!(!log.contains("route del"), "detection deleted: {log}");
+        drop(fake);
+
+        // A successful lookup with no default route stays `Ok(empty)`.
+        let dir = test_dir("detect-no-default-route");
+        let _fake = FakeIp::new_in(dir, "#!/bin/sh\nexit 0\n");
+        assert_eq!(
+            detect_physical_gateways_excluding("beamtun0")
+                .expect("empty lookup is a legitimate Ok"),
+            PhysicalGateways::default()
+        );
     }
 
     #[test]
@@ -4867,6 +5646,8 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
                 rx_queue: VecDeque::new(),
                 rx_queue_bytes: 0,
                 tx_scratch: Vec::new(),
+                gso_disabled: false,
+                gso_reject_streak: 0,
             },
             peer,
         )
@@ -5005,6 +5786,61 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
         let mut buf = [0_u8; 64];
         let n = peer.recv(&mut buf).expect("peer recv");
         assert_eq!(&buf[..n], b"delivered");
+    }
+
+    #[tokio::test]
+    async fn gso_reject_latch_engages_after_three_kernel_rejects() {
+        let (mut tun, peer) = socketpair_tun();
+        // Cap the datagram buffer far below one coalesced superpacket
+        // (8 x 4000-byte payloads) but above one plain frame, so the
+        // superpacket write fails EMSGSIZE while each plain retry lands.
+        limit_send_buffer(&tun);
+        tun.tx_writable_timeout = Duration::from_secs(5);
+        peer.set_nonblocking(true).expect("nonblocking peer");
+        let peer = tokio::net::UnixDatagram::from_std(peer).expect("async peer");
+        // Each batch tries one GSO superpacket first, then falls back to
+        // plain frames; drain exactly the plain frames of all 3 batches.
+        let drain = tokio::spawn(async move {
+            let mut buf = vec![0u8; 8192];
+            let mut lens = Vec::new();
+            for _ in 0..24 {
+                let n = peer.recv(&mut buf).await.expect("peer recv");
+                lens.push(n);
+            }
+            lens
+        });
+
+        let packets: Vec<Vec<u8>> = (0..8)
+            .map(|i| {
+                build_tcp4(
+                    1000 + i as u32 * 4000,
+                    7000,
+                    0x10,
+                    20 + i as u16,
+                    &vec![3u8; 4000],
+                )
+            })
+            .collect();
+        assert_eq!(coalesce_prefix(&packets, 0).0, 8, "one coalesceable run");
+        assert!(coalesce_prefix(&packets, 0).1.is_some());
+
+        for streak in 1..=3u32 {
+            let (sent, err) = tun.send_batch_vnet(&packets).await;
+            assert_eq!(sent, 8, "batch {streak}: plain retry delivers all");
+            assert!(err.is_none(), "batch {streak}: {err:?}");
+            assert_eq!(tun.gso_reject_streak, streak);
+            assert_eq!(tun.gso_disabled, streak == 3, "latch after batch {streak}");
+        }
+
+        let lens = tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .expect("drain timed out")
+            .expect("drain task");
+        assert_eq!(lens.len(), 24);
+        assert!(
+            lens.iter().all(|&n| n == 4050),
+            "plain frames only, no superpacket: {lens:?}"
+        );
     }
 
     #[tokio::test]
@@ -5440,7 +6276,7 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
         assert_eq!(info.mss, 100);
         assert_eq!(info.total_payload, 250);
         let mut frame = Vec::new();
-        build_gso_frame_into(&packets, &mut frame).expect("build GSO frame");
+        build_gso_frame_into(&packets, &info, &mut frame).expect("build GSO frame");
         let hdr = VirtioNetHdr::decode(&frame).expect("decode frame header");
         assert_eq!(hdr.flags, VIRTIO_NET_HDR_F_NEEDS_CSUM);
         assert_eq!(hdr.gso_type, VIRTIO_NET_HDR_GSO_TCPV4);
@@ -5477,8 +6313,10 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
             build_tcp6(500, 7000, 0x10, &[4u8; 80]),
             build_tcp6(580, 7000, 0x10 | 0x08, &[5u8; 80]),
         ];
+        let (_, info) = coalesce_prefix(&packets, 0);
+        let info = info.expect("coalesceable run");
         let mut frame = Vec::new();
-        build_gso_frame_into(&packets, &mut frame).expect("build GSO frame");
+        build_gso_frame_into(&packets, &info, &mut frame).expect("build GSO frame");
         let hdr = VirtioNetHdr::decode(&frame).expect("decode frame header");
         assert_eq!(hdr.gso_type, VIRTIO_NET_HDR_GSO_TCPV6);
         assert_eq!(hdr.csum_start, 40);
@@ -5620,17 +6458,22 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
         };
         peer.send(&test_gro_frame(&hdr, &packet))
             .expect("peer send gro");
-        let mut small = [0u8; 512];
-        // 1040-byte segments do not fit; they are dropped, not an error.
-        assert_eq!(tun.try_recv_into(&mut small).expect("no error"), None);
-        // The device stays usable for the next packet.
+        // Queue a valid packet right behind the oversize GRO datagram: the
+        // same `try_recv` call must skip the oversize segments and deliver
+        // this packet instead of reporting `WouldBlock` (`None`).
         let plain = build_tcp4(1, 2, 0x10, 3, b"alive");
         let mut frame = Vec::new();
         build_plain_frame_into(&plain, &mut frame);
         peer.send(&frame).expect("peer send plain");
-        let mut buf = [0u8; 4096];
-        let n = tun.recv(&mut buf).await.expect("recv after drops");
-        assert_eq!(&buf[..n], plain.as_slice());
+        let mut small = [0u8; 512];
+        // 1040-byte segments do not fit; they are dropped, not an error,
+        // and the next valid packet arrives in this same call.
+        let n = tun
+            .try_recv_into(&mut small)
+            .expect("no error")
+            .expect("next valid packet in same try_recv");
+        assert_eq!(&small[..n], plain.as_slice());
+        assert_eq!(tun.try_recv_into(&mut small).expect("drained"), None);
     }
 
     #[tokio::test]

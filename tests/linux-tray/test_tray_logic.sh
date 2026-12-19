@@ -23,7 +23,7 @@ CC="${CC:-cc}"
 # The pure logic only helps when the tray uses it: the watched command carries
 # the intent, and the poll clears the label once the tunnel reached that state.
 TRAY="$HERE/../../clients/linux-tray/tray.c"
-grep -qF 'g_child_watch_add(pid, helper_done, (gpointer)command);' "$TRAY" || {
+grep -qF 'g_child_watch_add(pid, helper_done, (gpointer)command)' "$TRAY" || {
     echo "tray.c: the child watch does not carry the helper command" >&2
     exit 1
 }

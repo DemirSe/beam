@@ -12,6 +12,7 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <syslog.h>
+#include <time.h>
 #include <unistd.h>
 
 #define syslog beam_test_syslog
@@ -374,6 +375,27 @@ static void test_reload_failure_sets_and_clears_trigger(void)
     CHECK(!exists(CTRL_RELOAD_PENDING));
 }
 
+/* run() must SIGKILL and reap a child that overruns its timeout and
+ * return a bounded -1 instead of waiting out the child's full sleep. */
+static void test_run_timeout_kills_and_reaps(void)
+{
+    char *argv[] = { "/bin/sleep", "30", NULL };
+    struct timespec start;
+    struct timespec end;
+    int status;
+    double elapsed_ms;
+
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+    CHECK(run(argv, 1000) == -1);
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &end) == 0);
+    elapsed_ms = (double)(end.tv_sec - start.tv_sec) * 1000.0 +
+                 (double)(end.tv_nsec - start.tv_nsec) / 1e6;
+    CHECK(elapsed_ms < 5000.0);
+    /* The killed child was reaped inside run(): no zombie remains. */
+    errno = 0;
+    CHECK(waitpid(-1, &status, WNOHANG) == -1 && errno == ECHILD);
+}
+
 static void test_restore_rename_failure_keeps_saved(void)
 {
     const char *ctrld = "[Resolve]\nDNS=127.0.0.1:5300\n";
@@ -389,6 +411,7 @@ static void test_restore_rename_failure_keeps_saved(void)
 
 int main(void)
 {
+    test_run_timeout_kills_and_reaps();
     test_reject_logging();
     test_reject_stderr();
     test_start_stop_aliases();

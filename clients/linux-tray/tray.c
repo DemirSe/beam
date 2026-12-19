@@ -60,6 +60,8 @@ extern unsigned long g_signal_connect_data(gpointer instance, const gchar *signa
                                            gpointer destroy, int flags);
 extern guint g_timeout_add_seconds(guint interval, GSourceFunc function,
                                    gpointer data);
+extern guint g_timeout_add(guint interval, GSourceFunc function,
+                           gpointer data);
 extern gboolean g_source_remove(guint tag);
 extern guint g_child_watch_add(pid_t pid, GChildWatchFunc function,
                                gpointer data);
@@ -440,6 +442,34 @@ static void helper_done(pid_t pid, gint status, gpointer data)
     arm_cooldown_timer(3);
 }
 
+/*
+ * Fallback reap poll for when g_child_watch_add fails (id 0): the child was
+ * spawned with DO_NOT_REAP_CHILD, so poll it with WNOHANG until it exits
+ * (reaping it), then run the shared helper_done completion.
+ */
+typedef struct {
+    pid_t pid;
+    const char *command;
+} HelperPoll;
+
+static gboolean helper_poll_cb(gpointer data)
+{
+    HelperPoll *poll = data;
+    int status;
+    pid_t done;
+    pid_t pid = poll->pid;
+    const char *command = poll->command;
+
+    done = waitpid(pid, &status, WNOHANG);
+    if (done == 0 || (done < 0 && errno == EINTR))
+        return 1; /* G_SOURCE_CONTINUE: still running, poll again */
+    free(poll);
+    if (done < 0)
+        status = 1 << 8; /* child vanished: report as exited 1 */
+    helper_done(pid, status, (gpointer)command);
+    return 0; /* G_SOURCE_REMOVE */
+}
+
 static void on_toggle(GtkWidget *item, gpointer data)
 {
     pid_t pid = 0;
@@ -473,8 +503,25 @@ static void on_toggle(GtkWidget *item, gpointer data)
         update_ui();
         return;
     }
-    /* `command` is a string literal with static storage duration. */
-    g_child_watch_add(pid, helper_done, (gpointer)command);
+    /* `command` is a string literal with static storage duration. A failed
+     * watch registration (id 0) would never call helper_done and would
+     * wedge the tray in the busy state forever, leaving the
+     * DO_NOT_REAP_CHILD child as a zombie; poll-reap it instead. Only if
+     * the poll also fails to register, fail the intent at once. */
+    if (g_child_watch_add(pid, helper_done, (gpointer)command) == 0) {
+        HelperPoll *poll = malloc(sizeof(*poll));
+
+        if (poll != NULL) {
+            poll->pid = pid;
+            poll->command = command;
+            if (g_timeout_add(100, helper_poll_cb, poll) != 0)
+                return;
+            free(poll);
+        }
+        g_busy = 0;
+        g_failed_intent = tray_intent_for_command(command);
+        update_ui();
+    }
 }
 
 static void on_quit(GtkWidget *item, gpointer data)

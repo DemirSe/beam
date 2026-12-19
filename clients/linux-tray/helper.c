@@ -58,10 +58,16 @@
 #define RENAME rename
 #endif
 
-static int run(char *const argv[])
+/* Bounded child wait: poll WNOHANG every 10 ms up to timeout_ms, then
+ * SIGKILL and reap (bounded) and fail. A hung systemctl must never hang
+ * the helper (or the beam-client start/stop job holding it) forever. */
+#define RUN_POLL_MS 10
+#define RUN_KILL_REAP_POLLS 100
+static int run(char *const argv[], long timeout_ms)
 {
     pid_t pid;
     int status;
+    long waited_ms = 0;
 
     pid = fork();
     if (pid < 0)
@@ -70,13 +76,31 @@ static int run(char *const argv[])
         execv(argv[0], argv);
         _exit(127);
     }
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR)
+    for (;;) {
+        pid_t done = waitpid(pid, &status, WNOHANG);
+        if (done == pid) {
+            if (!WIFEXITED(status))
+                return -1;
+            return WEXITSTATUS(status);
+        }
+        if (done < 0 && errno != EINTR) {
+            kill(pid, SIGKILL);
             return -1;
+        }
+        if (waited_ms >= timeout_ms) {
+            int reap_polls;
+            kill(pid, SIGKILL);
+            for (reap_polls = 0; reap_polls < RUN_KILL_REAP_POLLS; reap_polls++) {
+                if (waitpid(pid, &status, WNOHANG) == pid ||
+                    (errno == ECHILD && reap_polls > 0))
+                    break;
+                usleep(RUN_POLL_MS * 1000);
+            }
+            return -1;
+        }
+        usleep(RUN_POLL_MS * 1000);
+        waited_ms += RUN_POLL_MS;
     }
-    if (!WIFEXITED(status))
-        return -1;
-    return WEXITSTATUS(status);
 }
 
 static int allowed_user(void)
@@ -234,7 +258,8 @@ static int reload_resolved(void)
         SYSTEMCTL, "--no-pager", "--no-ask-password", "--quiet", "--no-block",
         "reload", "systemd-resolved", NULL
     };
-    return run(argv);
+    /* --no-block queues the job; it should answer almost immediately. */
+    return run(argv, 15000);
 }
 
 static void record_reload_result(int failed)
@@ -330,7 +355,7 @@ static int do_up(void)
         SYSTEMCTL, "--no-pager", "--no-ask-password", "--quiet",
         "start", SERVICE, NULL
     };
-    int rc = run(argv);
+    int rc = run(argv, 40000);
 
     if (rc != 0) {
         syslog(LOG_ERR, "systemctl start %s failed: exit status %d", SERVICE, rc);
@@ -345,7 +370,7 @@ static int do_down(void)
         SYSTEMCTL, "--no-pager", "--no-ask-password", "--quiet",
         "stop", SERVICE, NULL
     };
-    int rc = run(argv);
+    int rc = run(argv, 40000);
 
     if (rc != 0) {
         syslog(LOG_ERR, "systemctl stop %s failed: exit status %d", SERVICE, rc);

@@ -22,7 +22,10 @@ use crate::health_shared::{
     STATE_RECONNECTING, STATE_WAITING_NETWORK, activity_should_wake_monitor,
     server_has_any_gateway,
 };
-use crate::linux_tun::{LinuxRouteGuard, PhysicalGateways, detect_physical_gateways_excluding};
+use crate::linux_tun::{
+    LinuxRouteGuard, PhysicalGateways, detect_physical_gateways_excluding,
+    reapply_resolved_link_dns_for,
+};
 use crate::win_ipc::create_temp_sibling;
 
 /// Default runtime status file path (owned by `RuntimeDirectory=beam-client`).
@@ -140,9 +143,19 @@ pub fn spawn_network_monitor(
 
         let mut last_gw = if auto_route {
             let name = ifname.clone();
-            tokio::task::spawn_blocking(move || detect_physical_gateways_excluding(&name))
+            match tokio::task::spawn_blocking(move || detect_physical_gateways_excluding(&name))
                 .await
-                .unwrap_or_default()
+            {
+                Ok(Ok(gw)) => gw,
+                Ok(Err(err)) => {
+                    warn!(error = %err, "physical gateway detection failed at startup; running fail-closed until the monitor retries");
+                    PhysicalGateways::default()
+                }
+                Err(err) => {
+                    warn!(error = %err, "physical gateway detection task failed at startup; running fail-closed until the monitor retries");
+                    PhysicalGateways::default()
+                }
+            }
         } else {
             PhysicalGateways::default()
         };
@@ -198,37 +211,52 @@ pub fn spawn_network_monitor(
                 next_route_check_at = now_mono + ROUTE_HEALTH_CHECK_INTERVAL;
             }
 
-            let (current_gw, mut bypass_missing) = if should_check_routes {
+            let (current_gw, mut bypass_missing, gw_detect_failed) = if should_check_routes {
                 let name = ifname.clone();
-                let gw =
+                let detected =
                     tokio::task::spawn_blocking(move || detect_physical_gateways_excluding(&name))
-                        .await
-                        .unwrap_or_default();
-                let routes_chk = Arc::clone(&routes);
-                let missing = tokio::task::spawn_blocking(move || {
-                    // Recover from poison instead of reading as healthy for
-                    // the rest of the run: a panic while holding the lock
-                    // must not blind route repair.
-                    let mut guard = routes_chk.lock().unwrap_or_else(|poisoned| {
-                        warn!("recovering poisoned routes lock; route state may be half-migrated");
-                        poisoned.into_inner()
-                    });
-                    if route_periodic_due {
-                        guard.sweep_expired_dynamic_bypass();
-                    }
-                    let missing = !guard.bypass_routes_installed();
-                    if route_periodic_due {
-                        // A systemd-resolved restart drops per-link DNS with
-                        // no gateway change to trigger a reconcile.
-                        guard.reapply_resolved_link_dns();
-                    }
-                    missing
-                })
-                .await
-                .unwrap_or(false);
-                (gw, missing)
+                        .await;
+                let detected = match detected {
+                    Ok(result) => result,
+                    Err(err) => Err(io::Error::other(format!(
+                        "gateway detection task failed: {err}"
+                    ))),
+                };
+                // Tri-state: a transient `ip` failure keeps `last_gw` so no
+                // bypass route is wiped and no generation bump fires; the
+                // route-retry backoff below re-detects on its own schedule.
+                // A legitimate "no default route" stays `Ok` and reconciles.
+                let (gw, failed) = gateway_after_detection(detected, &last_gw);
+                if failed {
+                    warn!(
+                        "physical gateway detection failed; keeping last-known gateways and bypass routes"
+                    );
+                    (gw, false, true)
+                } else {
+                    let routes_chk = Arc::clone(&routes);
+                    let missing = tokio::task::spawn_blocking(move || {
+                        if route_periodic_due {
+                            // A systemd-resolved restart drops per-link DNS
+                            // with no gateway change to trigger a reconcile.
+                            // Copy the immutable target under a brief lock,
+                            // then run `resolvectl` with no lock held.
+                            let target = lock_routes(&routes_chk).resolved_link_dns_target();
+                            if let Some((dns_ifname, peer)) = target {
+                                reapply_resolved_link_dns_for(&dns_ifname, peer);
+                            }
+                        }
+                        let mut guard = lock_routes(&routes_chk);
+                        if route_periodic_due {
+                            guard.sweep_expired_dynamic_bypass();
+                        }
+                        !guard.bypass_routes_installed()
+                    })
+                    .await
+                    .unwrap_or(false);
+                    (gw, missing, false)
+                }
             } else {
-                (last_gw.clone(), false)
+                (last_gw.clone(), false, false)
             };
 
             let gw_changed = auto_route && current_gw != last_gw;
@@ -256,14 +284,17 @@ pub fn spawn_network_monitor(
                         let local_dns = fixed_local_dns.or_else(|| {
                             detect_system_local_dns_excluding(Some(tun_net)).map(|s| s.ip())
                         });
-                        let mut guard = routes_upd.lock().unwrap_or_else(|poisoned| {
-                            warn!(
-                                "recovering poisoned routes lock; route state may be half-migrated"
-                            );
-                            poisoned.into_inner()
-                        });
-                        let reconciled = guard.update_bypass_gateway(&gw_clone, local_dns);
-                        reconciled && guard.bypass_routes_installed()
+                        // `resolvectl` runs before the guard lock is taken
+                        // for route work: copy the immutable target under a
+                        // brief lock, drop it, re-apply, then lock.
+                        let target = lock_routes(&routes_upd).resolved_link_dns_target();
+                        if let Some((dns_ifname, peer)) = target {
+                            reapply_resolved_link_dns_for(&dns_ifname, peer);
+                        }
+                        let mut guard = lock_routes(&routes_upd);
+                        // The reconcile reports bypass installation itself;
+                        // no second route snapshot is needed here.
+                        guard.update_bypass_gateway(&gw_clone, local_dns)
                     })
                     .await
                     .unwrap_or(false);
@@ -296,12 +327,28 @@ pub fn spawn_network_monitor(
                 }
                 offline_backoff_secs = INITIAL_OFFLINE_BACKOFF_SECS;
                 next_probe_at = Instant::now();
-            } else if should_check_routes && !bypass_missing {
+            } else if should_check_routes && !bypass_missing && !gw_detect_failed {
                 next_route_retry_at = None;
                 route_retry_backoff_secs = INITIAL_OFFLINE_BACKOFF_SECS;
             }
 
-            bypass_ok = latch_bypass_ok(bypass_ok, should_check_routes, bypass_missing);
+            if gw_detect_failed && next_route_retry_at.is_none_or(|t| t <= Instant::now()) {
+                warn!(
+                    backoff_secs = route_retry_backoff_secs,
+                    "gateway detection failed; scheduling retry with last-known gateways kept"
+                );
+                next_route_retry_at =
+                    Some(Instant::now() + Duration::from_secs(route_retry_backoff_secs));
+                route_retry_backoff_secs = next_offline_backoff(route_retry_backoff_secs);
+            }
+
+            // A failed gateway detection skips the route check
+            // (`bypass_missing` stays false); do not latch that as healthy.
+            bypass_ok = latch_bypass_ok(
+                bypass_ok,
+                should_check_routes && !gw_detect_failed,
+                bypass_missing,
+            );
             let mut probe_failed = false;
             if Instant::now() >= next_probe_at {
                 let recent_window = match last_reset_at {
@@ -509,6 +556,30 @@ pub fn spawn_network_monitor(
             }
         }
     })
+}
+
+/// Locks the route guard, recovering from poison instead of reading as
+/// healthy for the rest of the run: a panic while holding the lock must
+/// not blind route repair.
+fn lock_routes(routes: &Mutex<LinuxRouteGuard>) -> std::sync::MutexGuard<'_, LinuxRouteGuard> {
+    routes.lock().unwrap_or_else(|poisoned| {
+        warn!("recovering poisoned routes lock; route state may be half-migrated");
+        poisoned.into_inner()
+    })
+}
+
+/// Resolves one gateway detection against the last-known gateways. A
+/// transient detection `Err` keeps `last_gw` (second return `true`) so the
+/// caller wipes nothing and bumps no generation; a legitimate empty
+/// result is `Ok` and reconciles to no-gateway normally.
+fn gateway_after_detection(
+    detected: Result<PhysicalGateways, io::Error>,
+    last_gw: &PhysicalGateways,
+) -> (PhysicalGateways, bool) {
+    match detected {
+        Ok(gw) => (gw, false),
+        Err(_) => (last_gw.clone(), true),
+    }
 }
 
 /// Decides whether a dial-activity notification breaks the wait loop for a
@@ -850,6 +921,27 @@ mod tests {
         DEGRADED_DIAL_FAILURE_STREAK, HEALTHY_PROBE_INTERVAL, IDLE_PROBE_JITTER_MAX_SECS,
         SLEEP_JUMP_THRESHOLD_SECS,
     };
+
+    #[test]
+    fn transient_gateway_detection_failure_preserves_last_gateways() {
+        let last = PhysicalGateways {
+            v4: Some((Some("192.168.1.1".to_owned()), "eth0".to_owned())),
+            v6: None,
+        };
+        // Transient `ip` failure: keep `last_gw` and flag the failure so
+        // the monitor schedules a retry instead of wiping bypass routes
+        // or bumping the network generation.
+        let (gw, failed) = gateway_after_detection(
+            Err(io::Error::new(io::ErrorKind::TimedOut, "ip timed out")),
+            &last,
+        );
+        assert!(failed);
+        assert_eq!(gw, last);
+        // A legitimate "no default route" is `Ok` and reconciles normally.
+        let (gw, failed) = gateway_after_detection(Ok(PhysicalGateways::default()), &last);
+        assert!(!failed);
+        assert_eq!(gw, PhysicalGateways::default());
+    }
 
     #[test]
     fn backoff_is_bounded() {
