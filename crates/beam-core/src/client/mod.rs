@@ -774,6 +774,7 @@ async fn dial_reality_tls_at(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let has_fallback_candidate = ordered
             .iter()
             .any(|addr| !attempted_snapshot.contains(addr));
@@ -1337,6 +1338,7 @@ mod tests {
     use std::os::fd::AsRawFd;
     use std::pin::Pin;
     use std::sync::Arc;
+    #[cfg(unix)]
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Context, Poll};

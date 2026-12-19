@@ -1019,16 +1019,59 @@ fn append_frame(batch: &mut Vec<u8>, frame: &QueuedFrame) -> io::Result<()> {
 }
 
 /// Writes and flushes one complete frame.
+///
+/// Poll-once fast path, mirroring the client mux writer: poll the write
+/// and the flush once without registering a timer. Arm `io_timeout` only
+/// when the sink reports `Pending`, or when a partial first write leaves
+/// a remainder for `write_all`.
 async fn write_frame<W>(writer: &mut W, frame: &[u8], io_timeout: Duration) -> io::Result<()>
 where
     W: AsyncWrite + Unpin,
 {
-    timeout(io_timeout, async {
-        writer.write_all(frame).await?;
-        writer.flush().await
-    })
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "XUDP stream write timed out"))?
+    let timed_out = || io::Error::new(io::ErrorKind::TimedOut, "XUDP stream write timed out");
+    if !frame.is_empty() {
+        let immediate = std::future::poll_fn(|cx| {
+            match std::pin::Pin::new(&mut *writer).poll_write(cx, frame) {
+                std::task::Poll::Ready(result) => std::task::Poll::Ready(Some(result)),
+                std::task::Poll::Pending => std::task::Poll::Ready(None),
+            }
+        })
+        .await;
+        match immediate {
+            Some(Ok(0)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole XUDP frame",
+                ));
+            }
+            Some(Ok(written)) => {
+                let rest = frame.get(written.min(frame.len())..).unwrap_or(&[]);
+                if !rest.is_empty() {
+                    timeout(io_timeout, writer.write_all(rest))
+                        .await
+                        .map_err(|_| timed_out())??;
+                }
+            }
+            Some(Err(error)) => return Err(error),
+            None => {
+                timeout(io_timeout, writer.write_all(frame))
+                    .await
+                    .map_err(|_| timed_out())??;
+            }
+        }
+    }
+    let immediate =
+        std::future::poll_fn(|cx| match std::pin::Pin::new(&mut *writer).poll_flush(cx) {
+            std::task::Poll::Ready(result) => std::task::Poll::Ready(Some(result)),
+            std::task::Poll::Pending => std::task::Poll::Ready(None),
+        })
+        .await;
+    match immediate {
+        Some(result) => result,
+        None => timeout(io_timeout, writer.flush())
+            .await
+            .map_err(|_| timed_out())?,
+    }
 }
 
 /// Reads, parses, and dispatches frames until the stream ends.
@@ -1375,16 +1418,38 @@ async fn send_loop(
         if result.is_err() {
             metrics.record_xudp_send_dropped();
         }
-        if fatal
-            && let Err(error) = failures.try_send(Arc::clone(&datagram.session))
-            && matches!(error, tokio::sync::mpsc::error::TrySendError::Full(_))
-        {
-            // The 16-slot failure channel is full. Do not block healthy
-            // sends behind it: the idle sweep still expires this session.
-            tracing::debug!(
-                session_id = datagram.session.id,
-                "XUDP send-failure channel full; leaving session to idle expiry"
-            );
+        if fatal {
+            match failures.try_send(Arc::clone(&datagram.session)) {
+                Ok(()) => {}
+                Err(tokio::sync::mpsc::error::TrySendError::Full(session)) => {
+                    // The 16-slot failure channel is full. Wait briefly for
+                    // space so this fatal session still closes promptly.
+                    // The wait stays bounded: on timeout the idle sweep
+                    // still expires the session, and healthy sends behind
+                    // this datagram wait at most the bound.
+                    match timeout(Duration::from_millis(100), failures.send(session)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) => {
+                            tracing::debug!(
+                                session_id = datagram.session.id,
+                                "XUDP send-failure channel closed; leaving session to idle expiry"
+                            );
+                        }
+                        Err(_) => {
+                            tracing::debug!(
+                                session_id = datagram.session.id,
+                                "XUDP send-failure channel stayed full; leaving session to idle expiry"
+                            );
+                        }
+                    }
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    tracing::debug!(
+                        session_id = datagram.session.id,
+                        "XUDP send-failure channel closed; leaving session to idle expiry"
+                    );
+                }
+            }
         }
     }
 }
@@ -2182,3 +2247,244 @@ fn lock_table(table: &Mutex<SessionTable>) -> MutexGuard<'_, SessionTable> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod send_failure_fallback_tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    async fn test_session(id: u16, destination: SocketAddr) -> Arc<Session> {
+        Arc::new(Session::new(
+            id,
+            None,
+            Arc::new(
+                UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+                    .await
+                    .expect("bind session socket"),
+            ),
+            SocketFamily::V4,
+            destination,
+            None,
+        ))
+    }
+
+    #[tokio::test]
+    async fn fatal_send_failure_fallback_delivers_after_space_or_times_out_bounded() {
+        // An oversized payload fails `try_send_to` immediately with a fatal
+        // (non-transient) error, so `send_loop` must report the session on
+        // the failure channel.
+        let destination = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+        let filler = test_session(1, destination).await;
+        let fatal = test_session(42, destination).await;
+        let fatal_again = test_session(43, destination).await;
+        let (failures_tx, mut failures_rx) = mpsc::channel(16);
+        for _ in 0..16 {
+            failures_tx
+                .try_send(Arc::clone(&filler))
+                .expect("fill the failure channel");
+        }
+        let metrics = Arc::new(Metrics::default());
+        let (send_tx, send_rx) = mpsc::channel(16);
+        let refill_tx = failures_tx.clone();
+        let task = tokio::spawn(send_loop(send_rx, Arc::clone(&metrics), failures_tx));
+        let oversized = vec![0xabu8; 70_000];
+        send_tx
+            .send(OutboundDatagram {
+                session: Arc::clone(&fatal),
+                destination,
+                payload: oversized.clone(),
+            })
+            .await
+            .expect("queue the fatal datagram");
+        // Let `send_loop` hit the full channel and park in the bounded
+        // fallback, then free one slot well inside the 100 ms bound.
+        sleep(Duration::from_millis(20)).await;
+        let freed = timeout(Duration::from_secs(2), failures_rx.recv())
+            .await
+            .expect("failure channel must not stall")
+            .expect("failure receiver stays open");
+        assert_eq!(freed.id, filler.id);
+        // The fatal session lands behind the remaining fillers (FIFO).
+        let mut delivered = false;
+        while let Ok(Some(session)) = timeout(Duration::from_secs(2), failures_rx.recv()).await {
+            if session.id == fatal.id {
+                delivered = true;
+                break;
+            }
+        }
+        assert!(
+            delivered,
+            "fatal session must be delivered once space opens"
+        );
+
+        // Refill the channel and never drain it: the fallback must expire
+        // after its bound instead of parking `send_loop` forever.
+        for _ in 0..16 {
+            refill_tx
+                .try_send(Arc::clone(&filler))
+                .expect("refill the failure channel");
+        }
+        send_tx
+            .send(OutboundDatagram {
+                session: Arc::clone(&fatal_again),
+                destination,
+                payload: oversized,
+            })
+            .await
+            .expect("queue the second fatal datagram");
+        sleep(Duration::from_millis(300)).await;
+        let mut drained = 0_u32;
+        while let Ok(session) = failures_rx.try_recv() {
+            assert_ne!(session.id, fatal_again.id, "timed-out failure must drop");
+            drained += 1;
+        }
+        assert_eq!(drained, 16, "only the filler failures remain queued");
+        assert!(!task.is_finished(), "send loop must survive the timeout");
+        // A healthy datagram after the dropped fatal still sends, and only
+        // the two fatal datagrams counted as dropped.
+        send_tx
+            .send(OutboundDatagram {
+                session: Arc::clone(&filler),
+                destination,
+                payload: vec![1],
+            })
+            .await
+            .expect("queue a healthy datagram");
+        sleep(Duration::from_millis(20)).await;
+        assert_eq!(metrics.snapshot().xudp_send_dropped, 2);
+        drop(send_tx);
+        timeout(Duration::from_secs(2), task)
+            .await
+            .expect("send loop must finish once its input closes")
+            .expect("send loop task must not panic");
+    }
+}
+
+#[cfg(test)]
+mod write_frame_tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    #[derive(Clone, Copy)]
+    enum WriteStep {
+        Accept(usize),
+        Zero,
+        Pending,
+    }
+
+    #[derive(Clone, Copy)]
+    enum FlushStep {
+        Ready,
+        Pending,
+    }
+
+    /// Scripted sink: each poll consumes one step, defaulting to accepting
+    /// the whole buffer / flushing ready once the script runs out. Pending
+    /// steps wake the waker so the timed fallback can re-poll at once.
+    #[derive(Default)]
+    struct ScriptedWriter {
+        write_steps: VecDeque<WriteStep>,
+        flush_steps: VecDeque<FlushStep>,
+        written: Vec<u8>,
+        flush_polls: usize,
+    }
+
+    impl AsyncWrite for ScriptedWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            match self
+                .write_steps
+                .pop_front()
+                .unwrap_or(WriteStep::Accept(usize::MAX))
+            {
+                WriteStep::Accept(limit) => {
+                    let n = limit.min(buf.len());
+                    self.written.extend_from_slice(&buf[..n]);
+                    Poll::Ready(Ok(n))
+                }
+                WriteStep::Zero => Poll::Ready(Ok(0)),
+                WriteStep::Pending => {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            }
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.flush_polls += 1;
+            match self.flush_steps.pop_front().unwrap_or(FlushStep::Ready) {
+                FlushStep::Ready => Poll::Ready(Ok(())),
+                FlushStep::Pending => {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            }
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn write_frame_completes_partial_write_via_write_all() {
+        let mut writer = ScriptedWriter {
+            write_steps: [WriteStep::Accept(2), WriteStep::Accept(usize::MAX)]
+                .into_iter()
+                .collect(),
+            flush_steps: [FlushStep::Ready].into_iter().collect(),
+            ..Default::default()
+        };
+        write_frame(&mut writer, b"hello", Duration::from_secs(1))
+            .await
+            .expect("partial write completes through write_all");
+        assert_eq!(writer.written, b"hello");
+        assert_eq!(writer.flush_polls, 1);
+    }
+
+    #[tokio::test]
+    async fn write_frame_reports_write_zero_without_flushing() {
+        let mut writer = ScriptedWriter {
+            write_steps: [WriteStep::Zero].into_iter().collect(),
+            ..Default::default()
+        };
+        let error = write_frame(&mut writer, b"hello", Duration::from_secs(1))
+            .await
+            .expect_err("a zero write must fail the frame");
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+        assert!(writer.written.is_empty());
+        assert_eq!(writer.flush_polls, 0, "WriteZero returns before the flush");
+    }
+
+    #[tokio::test]
+    async fn write_frame_awaits_pending_flush() {
+        let mut writer = ScriptedWriter {
+            write_steps: [WriteStep::Accept(usize::MAX)].into_iter().collect(),
+            flush_steps: [FlushStep::Pending, FlushStep::Ready].into_iter().collect(),
+            ..Default::default()
+        };
+        write_frame(&mut writer, b"hello", Duration::from_secs(1))
+            .await
+            .expect("a pending flush falls back to the timed flush");
+        assert_eq!(writer.written, b"hello");
+        assert_eq!(writer.flush_polls, 2, "poll-once Pending, then timed flush");
+    }
+
+    #[tokio::test]
+    async fn write_frame_falls_back_to_write_all_after_pending_write() {
+        let mut writer = ScriptedWriter {
+            write_steps: [WriteStep::Pending, WriteStep::Accept(usize::MAX)]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        write_frame(&mut writer, b"hello", Duration::from_secs(1))
+            .await
+            .expect("a pending write falls back to write_all");
+        assert_eq!(writer.written, b"hello");
+    }
+}

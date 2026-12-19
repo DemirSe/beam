@@ -1140,6 +1140,14 @@ const SPLICE_PROMOTION_RETRY_BYTES: u64 = 1024 * 1024;
 /// this interval passed since the last try and bytes moved since. The
 /// byte stride above remains the primary trigger for bulk flows.
 const SPLICE_PROMOTION_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+/// Consecutive failed raw descriptor duplications before a Vision
+/// direction demotes to the plain async copy for its remainder.
+///
+/// Transient failures (for example a brief `EMFILE`) still recover through
+/// the promotion retry below. Persistent failures stop re-entering that
+/// retry per chunk, which would otherwise churn fd duplication, logging,
+/// and permit acquisition for the life of the direction.
+const MAX_CONSECUTIVE_SPLICE_FD_ERRORS: u32 = 3;
 
 /// Result of one accepted connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4850,7 +4858,9 @@ where
 /// never shuts the writer down on a handover, so the splice takes over
 /// exactly where the copy stopped. A failed descriptor duplication drops
 /// the permit and re-enters the same retry copy, so a later checkpoint can
-/// still promote this direction.
+/// still promote this direction. After
+/// [`MAX_CONSECUTIVE_SPLICE_FD_ERRORS`] consecutive duplications fail, the
+/// direction finishes on the plain async copy instead of retrying forever.
 #[allow(clippy::too_many_arguments)]
 async fn finish_raw_vision_direction<R, W>(
     reader: &mut R,
@@ -4915,12 +4925,25 @@ where
         }
     };
 
+    let mut consecutive_fd_errors: u32 = 0;
     let (source_dup, sink_dup) = loop {
         match clone_splice_fds(source_fd, sink_fd) {
             Ok(descriptors) => break descriptors,
             Err(error) => {
+                consecutive_fd_errors += 1;
                 drop(splice_permit);
                 metrics.record_splice_fd_error();
+                if consecutive_fd_errors >= MAX_CONSECUTIVE_SPLICE_FD_ERRORS {
+                    tracing::debug!(
+                        %error,
+                        copied,
+                        direction,
+                        "could not duplicate raw Vision sockets repeatedly; finishing on the plain async copy"
+                    );
+                    copy_direction(reader, writer, idle_timeout, Some(activity), Some(metrics))
+                        .await?;
+                    return Ok(());
+                }
                 tracing::debug!(
                     %error,
                     copied,
@@ -6049,5 +6072,48 @@ mod relay_shutdown_tests {
         assert!(slot.is_none());
         assert_eq!(written.load(std::sync::atomic::Ordering::SeqCst), total);
         assert_eq!(permits.available_permits(), 0, "the held permit stays held");
+    }
+
+    #[tokio::test]
+    async fn splice_fd_errors_bound_the_retry_and_finish_on_copy() {
+        // An invalid descriptor fails every duplication. Two failures still
+        // recover through the promotion retry; the third demotes the
+        // direction to the plain async copy, which drains the rest.
+        let total = 8 * 1024 * 1024_u64;
+        let permits = Arc::new(Semaphore::new(1));
+        let metrics = Metrics::default();
+        let activity = RelayActivity::new();
+        let written = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut reader = ChunkReader {
+            chunks: std::collections::VecDeque::from([vec![0xabu8; total as usize]]),
+        };
+        let mut writer = CountingWriter {
+            written: Arc::clone(&written),
+        };
+        finish_raw_vision_direction(
+            &mut reader,
+            &mut writer,
+            Duration::from_secs(30),
+            &activity,
+            &metrics,
+            &permits,
+            -1,
+            -1,
+            64 * 1024,
+            0,
+            "test",
+        )
+        .await
+        .expect("repeated fd failures must finish cleanly on the async copy");
+        assert_eq!(written.load(std::sync::atomic::Ordering::SeqCst), total);
+        assert_eq!(
+            metrics.snapshot().splice_fd_error,
+            u64::from(MAX_CONSECUTIVE_SPLICE_FD_ERRORS)
+        );
+        assert_eq!(
+            permits.available_permits(),
+            1,
+            "the demoted direction must not keep the splice permit"
+        );
     }
 }
