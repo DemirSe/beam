@@ -80,10 +80,16 @@ sudo tc qdisc replace dev <iface> root fq
 
 ## Mobile profile
 
-The canonical Android profile is a mode-0600 file under `$HOME/.config/beam/`,
-for example `$HOME/.config/beam/android.json`. It contains the live UUID, the
-REALITY keys, and the DoH path (`https://dns.nextdns.io/<PROFILE_ID>`). Do not
-commit it.
+The primary Android path is the native Android client (`crates/beam-android` +
+`clients/android`, `:vpn` process isolation, Keystore storage, and `vless://`
+link or QR import), documented in
+[`clients/android/README.md`](../clients/android/README.md).
+
+The `sing-box` JSON profile below is a legacy/optional alternative for devices
+running `sing-box` instead of the native Android app. Keep it as a mode-0600
+file under `$HOME/.config/beam/` (for example `$HOME/.config/beam/android.json`).
+It contains the live UUID, the REALITY keys, and the DoH path
+(`https://dns.nextdns.io/<PROFILE_ID>`). Do not commit it.
 
 Each profile pins two resolver addresses instead of resolving the name at run
 time: a nearby address (`203.0.113.10`) and an anycast fallback
@@ -103,10 +109,6 @@ omits the IPv6 DoH bootstrap entries, and rejects IPv6 with the first route rule
 before sniffing with `method: default` and `no_drop: true`. H3 fails fast and
 the client falls back to HTTP/2; H3 is intentionally unavailable in this
 profile. The TCP/REALITY path is unchanged.
-
-The native Android client (`crates/beam-android` + `clients/android`, `:vpn`
-process isolation, Keystore storage, and `VpnService` wiring) is documented in
-[`clients/android/README.md`](../clients/android/README.md).
 
 The native Windows client (`beam-client.exe` Windows Service + unelevated
 `beam-tray.exe` + `%ProgramData%\beam\client.toml`) is documented in
@@ -194,13 +196,16 @@ returns to green `Beam: connected` automatically once the status file reports
 healthy again.
 
 The `drops` value holds `key:value` pairs. The keys are `tun_tx_full`,
-`ip_parse`, `frag`, `route`, `tcp_limit`, `tcp_rx_ovf`, `udp_mux_q`,
-`udp_sess_q`, `udp_pending`, `udp_payload`, `udp_sess_tbl`, `reasm`,
-`reasm_drop`, `reasm_timeout`, and `reasm_full`. `tcp_limit`
-counts new TCP flows that the client resets when it reaches
-`max_tcp_connections`. These resets are not `route` drops. `tcp_rx_ovf` counts
-TCP packets dropped because the stack RX queue was full, and `udp_mux_q`
-counts UDP frames dropped by a full XUDP mux queue (outbound or inbound).
+`ip_parse`, `frag`, `route`, `tcp_limit`, `dial_throttled`, `tcp_rx_ovf`,
+`udp_mux_q`, `udp_sess_q`, `udp_pending`, `udp_payload`, `udp_sess_tbl`,
+`udp_dropped`, `reasm`, `reasm_drop`, `reasm_timeout`, and `reasm_full`.
+`tcp_limit` counts new TCP flows that the client resets when it reaches
+`max_tcp_connections`, and `dial_throttled` counts new TCP flows aborted with
+RST while queued behind too many slow dials. These resets are not `route` drops.
+`tcp_rx_ovf` counts TCP packets dropped because the stack RX queue was full,
+`udp_mux_q` counts UDP frames dropped by a full XUDP mux queue (outbound or
+inbound), and `udp_dropped` counts UDP datagrams lost on reset, mux writer
+timeout, or a dead session (approximate on abort/reset paths).
 `frag` counts a fragmented packet that the reassembly table did not accept,
 such as an IPv6 fragment. `reasm` counts IPv4 datagrams reassembled from
 fragments. `reasm_drop` counts a datagram with an overlapping, duplicate, or

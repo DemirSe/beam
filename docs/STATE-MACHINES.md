@@ -1262,7 +1262,7 @@ own documentation updates.
   - clients: manual Linux (connect/disconnect/cooldown/hung helper) and Windows
     (Start/Stop/Restart/Exit) smoke, since neither has in-repo tests;
   - before commit: run the gate in
-    [AGENTS.md](../AGENTS.md#verification-before-every-commit).
+    [AGENTS.md](../AGENTS.md#verification).
 
 ## Assumptions and limits
 

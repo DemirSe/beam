@@ -162,7 +162,7 @@ reports the state through the `beam` tag.
   CI KVM emulator via `-Pbeam.includeX86_64=true`).
 - Concurrent TCP capacity scales automatically with device RAM (`128` flows on
   devices under 6 GiB RAM, `256` flows on 6 GiB+ devices with halved buffers
-  above 128 flows). Well-known push ports (`5222`, `5223`, `5228`–`5230`,
+  above 128 flows). Well-known push ports (`1883`, `5222`, `5223`, `5228`–`5230`,
   `8883`) are exempt from idle eviction, and the DoH cache holds up to `512`
   entries. `app/src/test/resources/mobile-limits.json` pins these numbers: the
   Kotlin and Rust parity tests read it, so a limit change on either side fails

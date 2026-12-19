@@ -885,7 +885,7 @@ platform-independent core shared with the Android `VpnService` backend.
   the IPv6 minimum MTU of 1280. A later fragment, or a fragmented ICMPv6
   message, stays silent. TCP needs no reply because its MSS is clamped.
 - **Client XUDP sharding:** the native TUN client spreads UDP sessions
-  over lazy XUDP mux shards: 4 on desktop and 2 on mobile, clamped to
+  over lazy XUDP mux shards: 4 on desktop and 4 on mobile, clamped to
   `1..=8`. A session stays pinned to its shard for life. A shard opens only
   under concurrent sessions. Zero muxes exist at idle. An empty shard
   closes while the other shards stay open. Each shard queues at most 64
@@ -955,8 +955,8 @@ platform-independent core shared with the Android `VpnService` backend.
   idle TTL and allows 8 concurrent pooled queries; the Android client builder
   overrides this to 4 idle connections and 16 concurrent pooled queries
   (passive pool, no idle timers or keepalives) to avoid serialized cold-start
-  DNS waves while keeping the same 60 s idle TTL. The desktop profile keeps 4
-  idle connections with a 30 s idle TTL and allows 16 concurrent pooled queries.
+  DNS waves while keeping the same 60 s idle TTL. The desktop profile keeps 8
+  idle connections with a 60 s idle TTL and allows 16 concurrent pooled queries.
   `dns.stale_grace_secs` sets the serve-stale grace (default 300 s, 0
   disables it). Android takes the same setting as `dns_stale_grace_secs`. Android has no pre-VPN local DNS upstream
   for the interceptor, and sets the derived TUN DNS peer from its TUN DNS

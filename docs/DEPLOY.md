@@ -20,7 +20,7 @@ its `.sha256` pin into one directory, or build one from a clean checkout with
    downloaded archive):
 
    ```bash
-   ARCHIVE="beam-0.1.0-0123456789ab-x86_64-unknown-linux-gnu.tar.gz"
+   ARCHIVE="beam-1.0.2-0123456789ab-x86_64-unknown-linux-gnu.tar.gz"
    sha256sum -c "$ARCHIVE.sha256"
    tar -xzf "$ARCHIVE"
    ```
@@ -83,7 +83,7 @@ By default `beam-install.sh` preserves `/etc/beam/config.toml` and stops
 `beam-liveness.timer` while swapping files:
 
 ```bash
-ARCHIVE="beam-0.1.0-0123456789ab-x86_64-unknown-linux-gnu.tar.gz"
+ARCHIVE="beam-1.0.2-0123456789ab-x86_64-unknown-linux-gnu.tar.gz"
 sha256sum -c "$ARCHIVE.sha256"
 tar -xzf "$ARCHIVE" beam-install.sh
 sudo env BEAM_ARTIFACT="$ARCHIVE" bash beam-install.sh update
@@ -261,13 +261,14 @@ net.ipv4.tcp_max_syn_backlog = 8192
 net.core.netdev_max_backlog = 4096
 
 # High-concurrency Vision splice capacity. beam budgets splice permits and pipe
-# buffers from this per-uid soft limit: the default 16,384 pages (~64 MiB at
-# 4 KiB pages) fits 240 splice directions at 256 KiB, while 132,096 pages
-# (~516 MiB) covers 1,024 full-duplex connections at 256 KiB including beam's
-# 1,024-page reserve. Set 0 to disable the soft limit (up to 2x
+# buffers from this per-uid soft limit: at beam's 128 KiB target pipe size
+# (32 pages at 4 KiB), the default 16,384 pages (~64 MiB) fits 480 splice
+# directions (240 full-duplex connections) after beam's 1,024-page reserve,
+# while 66,560 pages (~260 MiB) covers 1,024 full-duplex connections (2,048
+# directions) including the reserve. Set 0 to disable the soft limit (up to 2x
 # max_connections directions with 512 KiB pipes). Above the budget, relay
 # directions fall back to async copy.
-fs.pipe-user-pages-soft = 132096
+fs.pipe-user-pages-soft = 66560
 
 # Bound conntrack for churn while keeping UDP entries alive past idle timeouts.
 net.netfilter.nf_conntrack_max = 65536

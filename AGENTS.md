@@ -12,12 +12,17 @@ Agents write and maintain this repository. These rules keep the repository corre
 
 - For a single-question answer, answer directly.
 - For a one-line text fix, apply the fix directly.
+- For doc-only changes or small non-risky changes (3 files or fewer, with no
+  protocol, security, unsafe, or deploy impact), use the fast path: do the work
+  directly in the parent agent, skip the full `docs/COMPATIBILITY.md` +
+  `docs/STRESS-FINDINGS.md` pre-read and the 3-agent QC swarm, and verify
+  directly with `make verify` (or `make test-scripts` for doc-only changes).
 - Do not start a swarm for small work.
 - Do not require document reading for small work.
 
 ## Read first
 
-- For code work, read `README.md`, `docs/COMPATIBILITY.md`, and `docs/STRESS-FINDINGS.md` before you start.
+- For risky, protocol, or >3-file code work, read `README.md`, `docs/COMPATIBILITY.md`, and `docs/STRESS-FINDINGS.md` before you start.
 
 ## Workflow and reports
 
@@ -45,21 +50,25 @@ Agents write and maintain this repository. These rules keep the repository corre
 - Treat security work, secret work, unsafe work, protocol changes, data deletion, and prod moves as risky work.
 - A worker swarm has three subagents.
 - If a change touches three files or fewer and the change is not risky, the parent agent does the work.
-- If a change touches more than three files or the change is risky, a worker swarm does the work.
+- If a non-doc-only change touches more than three files or the change is risky, a worker swarm does the work.
 - Give a different file set to each worker subagent.
 - Workers must not edit the same file at the same time.
 - If parallel changes overlap, assign one agent to combine the changes.
 
 ## Quality-check rounds
 
-- After the work step, run a quality-check (QC) swarm for every code change.
+- After the work step, run a quality-check (QC) swarm for risky, protocol, or
+  >3-file code changes. Doc-only changes and small non-risky changes (3 files or
+  fewer, with no protocol, security, unsafe, or deploy impact) may skip the QC
+  swarm and verify directly with `make verify` (or `make test-scripts` for
+  doc-only changes).
 - A QC swarm has three subagents.
 - Do not use a worker subagent in a QC swarm.
 - Assign correctness and security checks to the first QC subagent.
 - Assign test checks to the second QC subagent.
 - Assign a complete re-read to the third QC subagent.
 - Fix each defect that a QC check finds.
-- Only when QC checks find no defect and `make verify` passes, call the change clean.
+- For QC-checked changes, only when QC checks find no defect and `make verify` passes, call the change clean.
 - Repeat QC rounds until the change is clean.
 - Run a maximum of four QC rounds.
 - If a change is not clean after four QC rounds, stop the work.
@@ -99,7 +108,7 @@ Agents write and maintain this repository. These rules keep the repository corre
 
 ## Verification
 
-- Run `make verify` before each commit.
+- Run `make verify` (or `make test-scripts` for doc-only changes) before each commit.
 - `make verify` runs the format check, clippy, and all workspace tests.
 - After a hot-path change, compare benchmark results.
 - After a parser change, run the relevant fuzz target.
@@ -120,7 +129,7 @@ CAUTION: A wrong push to prod can stop the production host.
 - Work directly on `main`.
 - Never commit directly on `prod`.
 - Advance `prod` only with a fast-forward push from `main`.
-- Only push `main` after `make verify` passes and the change is clean.
+- Only push `main` after `make verify` (or `make test-scripts` for doc-only changes) passes and the change is clean.
 - Do not push `prod` without a request from the owner.
 - Do not publish without approval from the owner.
 - Dispatch publish manually.

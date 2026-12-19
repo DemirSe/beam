@@ -24,4 +24,4 @@ There is no bug bounty program.
 
 - A misconfigured single-user deployment. beam has one user ID, one inbound,
   and no account system or per-user isolation. See
-  [Security notes](README.md#security-notes).
+  [Security](README.md#security).
