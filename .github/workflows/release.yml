@@ -262,7 +262,7 @@ jobs:
               SIGN_FLAG="-Pbeam.signReleaseWithDebug=true"
             fi
             ./gradlew \
-              -Pbeam.versionName="$version" \
+              -Pbeam.versionName="$version-$commit" \
               $SIGN_FLAG \
               assembleRelease
             MAPPING="app/build/outputs/mapping/release/mapping.txt"

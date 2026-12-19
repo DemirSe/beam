@@ -120,12 +120,15 @@ jobs:
         run: |
           set -euo pipefail
           test -d "$ANDROID_HOME"
+          version="$(awk '/^\[workspace\.package\]/{found=1; next} /^\[/{found=0} found && $1=="version"{gsub(/"/, "", $3); print $3; exit}' Cargo.toml)"
+          commit="$(git rev-parse --short=12 HEAD)"
           cd clients/android
           SIGN_FLAG=""
           if [ -z "${BEAM_KEYSTORE_PATH:-}" ]; then
             SIGN_FLAG="-Pbeam.signReleaseWithDebug=true"
           fi
           ./gradlew \
+            -Pbeam.versionName="$version-$commit" \
             $SIGN_FLAG \
             testDebugUnitTest lintDebug lintRelease assembleDebug assembleRelease
           ls -lh app/build/outputs/apk/debug/*.apk app/build/outputs/apk/release/*.apk
@@ -242,8 +245,14 @@ jobs:
 
       - name: Compile debug, instrumentation, and R8 release APKs
         run: |
+          set -euo pipefail
+          version="$(awk '/^\[workspace\.package\]/{found=1; next} /^\[/{found=0} found && $1=="version"{gsub(/"/, "", $3); print $3; exit}' Cargo.toml)"
+          commit="$(git rev-parse --short=12 HEAD)"
           cd clients/android
-          ./gradlew -Pbeam.includeX86_64=true -Pbeam.signReleaseWithDebug=true \
+          ./gradlew \
+            -Pbeam.versionName="$version-$commit" \
+            -Pbeam.includeX86_64=true \
+            -Pbeam.signReleaseWithDebug=true \
             assembleDebug assembleDebugAndroidTest assembleRelease
 
       - name: Boot emulator, run instrumentation tests, and smoke-test R8 release APK
