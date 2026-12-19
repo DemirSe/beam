@@ -2329,6 +2329,10 @@ async fn relay_s2c<R: AsyncReadExt + Unpin>(
     let mut received_any = false;
     let mut idle_sleep = std::pin::pin!(tokio::time::sleep_until(tokio::time::Instant::now()));
     let mut idle_armed = false;
+    // Outcome of the greedy extra reads after the blocking read below:
+    // buffered bytes flush first, then EOF/error endings apply. Assigned
+    // on every path that reaches the send below; error paths break first.
+    let mut after_flush: S2cCoalesce;
     loop {
         // Read directly into a pooled buffer's uninitialized spare
         // capacity (`read_buf`) and move it into the stack channel so
@@ -2360,10 +2364,17 @@ async fn relay_s2c<R: AsyncReadExt + Unpin>(
                 tun_w.return_buf(buf);
                 break;
             }
-            Ok(Ok(n)) => {
+            Ok(Ok(_n)) => {
                 received_any = true;
                 touch_relay(relay_activity);
-                n
+                // Coalesce immediately-ready upstream records (raw TLS
+                // delivers <=16 KiB per read) into this one pooled buffer
+                // instead of one channel send and engine poll per record.
+                // The extra polls never wait: interactive bytes still
+                // flush at once on Pending.
+                after_flush = coalesce_s2c_extra_reads(&mut up_r, &mut buf).await;
+                touch_relay(relay_activity);
+                buf.len()
             }
             Ok(Err(err)) => {
                 if pooled
@@ -2452,12 +2463,78 @@ async fn relay_s2c<R: AsyncReadExt + Unpin>(
                 }
             }
         }
+        // The coalesced bytes are flushed above; only now apply the EOF
+        // or error ending the greedy reads ran into. `UnexpectedEof`
+        // keeps the clean FIN ending, like the first-read error arm.
+        match after_flush {
+            S2cCoalesce::Pending | S2cCoalesce::Progress => {}
+            S2cCoalesce::Eof => break,
+            S2cCoalesce::Failed(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                break;
+            }
+            S2cCoalesce::Failed(err) => {
+                warn_relay_io(dst, "read", &err);
+                failed = true;
+                break;
+            }
+        }
     }
     if failed {
         tun_w.abort();
     } else {
         tun_w.shutdown();
     }
+}
+
+/// Bounded extra upstream reads allowed per S2C send: at most eight
+/// immediately-ready records coalesce into one pooled buffer before it
+/// must flush, so a fast peer cannot pin the relay task in reads.
+const S2C_COALESCE_MAX_EXTRA_READS: usize = 8;
+
+/// How a greedy S2C coalesce pass stopped. `Pending` (reader not
+/// immediately ready, buffer full, or the bounded read count spent)
+/// means flush now and keep relaying; the other variants flush the
+/// buffered bytes first and then end the relay.
+enum S2cCoalesce {
+    Pending,
+    /// One extra read landed bytes; internal to the coalesce loop
+    /// (the caller only sees it once the bounded count is spent).
+    Progress,
+    Eof,
+    Failed(io::Error),
+}
+
+/// Polls additional non-blocking reads into the partly filled pooled
+/// buffer. Each poll is a single attempt: the `poll_fn` closure maps an
+/// underlying `Pending` to a ready `Pending` outcome, so this never
+/// waits for more data and interactive latency is unchanged. A full
+/// buffer stops the pass before a zero-length read could fake EOF.
+async fn coalesce_s2c_extra_reads<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> S2cCoalesce {
+    for _ in 0..S2C_COALESCE_MAX_EXTRA_READS {
+        if buf.len() >= buf.capacity() {
+            return S2cCoalesce::Pending;
+        }
+        let outcome = std::future::poll_fn(|cx| {
+            let mut fut = std::pin::pin!(reader.read_buf(buf));
+            match fut.as_mut().poll(cx) {
+                std::task::Poll::Ready(Ok(0)) => std::task::Poll::Ready(S2cCoalesce::Eof),
+                std::task::Poll::Ready(Ok(_)) => std::task::Poll::Ready(S2cCoalesce::Progress),
+                std::task::Poll::Ready(Err(err)) => {
+                    std::task::Poll::Ready(S2cCoalesce::Failed(err))
+                }
+                std::task::Poll::Pending => std::task::Poll::Ready(S2cCoalesce::Pending),
+            }
+        })
+        .await;
+        match outcome {
+            S2cCoalesce::Progress => continue,
+            other => return other,
+        }
+    }
+    S2cCoalesce::Pending
 }
 
 /// Sends one bounded upstream half-close, even when several relay exits race.
@@ -3042,6 +3119,13 @@ struct WarmBurstGate {
     /// still grants. `0` = no window yet. Packing both into one atomic
     /// keeps stamp-plus-budget updates race-free with a single CAS.
     last_warm_window_packed: AtomicU64,
+    /// Consecutive speculative warm dial failures, kept separate from
+    /// `TunnelActivity`'s user-dial streak: warm failures suppress only
+    /// further warming (see `warm_outage_suppressed`), never user dials.
+    warm_failure_streak: AtomicU64,
+    /// Elapsed ms + 1 of the last warm failure (`0` = none yet), applying
+    /// the same `FAILURE_STREAK_WINDOW` freshness rule as user dials.
+    warm_last_failure_ms_plus_one: AtomicU64,
     /// Test-only count of warm tasks spawned at the synchronous decision,
     /// incremented before `tokio::spawn`. This counts spawns, not dials:
     /// a burst can spawn several tasks of which at most one stamps the
@@ -3052,6 +3136,12 @@ struct WarmBurstGate {
     /// proves no task exists regardless of scheduling delay.
     #[cfg(test)]
     spawned_warms: AtomicU64,
+    /// Test-only unconditional count of recorded warm failures. Unlike
+    /// `warm_failure_streak`, this never resets or ages out, so a test can
+    /// wait until every spawned warm dial has actually recorded its
+    /// failure (not merely claimed a pool slot).
+    #[cfg(test)]
+    warm_failure_total: AtomicU64,
     engine_start: Instant,
 }
 
@@ -3071,8 +3161,12 @@ impl WarmBurstGate {
             last_dial_ms_plus_one: AtomicU64::new(0),
             recent_dials: AtomicU64::new(0),
             last_warm_window_packed: AtomicU64::new(0),
+            warm_failure_streak: AtomicU64::new(0),
+            warm_last_failure_ms_plus_one: AtomicU64::new(0),
             #[cfg(test)]
             spawned_warms: AtomicU64::new(0),
+            #[cfg(test)]
+            warm_failure_total: AtomicU64::new(0),
             engine_start,
         }
     }
@@ -3169,6 +3263,53 @@ impl WarmBurstGate {
     #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
     fn spawned_warm_count(&self) -> u64 {
         self.spawned_warms.load(Ordering::Relaxed)
+    }
+
+    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+    fn recorded_warm_failure_count(&self) -> u64 {
+        self.warm_failure_total.load(Ordering::Relaxed)
+    }
+
+    /// Records one speculative warm failure in the warm-only streak.
+    /// Deliberately separate from `TunnelActivity::record_dial_failure`:
+    /// a dead server must decay warming to zero without tripping the
+    /// user-dial `DialGate` outage mode (or RSTing user flows that the
+    /// pool or a fresh user dial could still serve).
+    fn record_warm_failure(&self) {
+        #[cfg(test)]
+        self.warm_failure_total.fetch_add(1, Ordering::Relaxed);
+        let now_ms = u64::try_from(self.engine_start.elapsed().as_millis()).unwrap_or(u64::MAX - 1);
+        let previous = self.warm_last_failure_ms_plus_one.load(Ordering::Relaxed);
+        if failure_streak_is_stale(previous, now_ms, FAILURE_STREAK_WINDOW) {
+            self.warm_failure_streak.store(1, Ordering::Relaxed);
+        } else {
+            self.warm_failure_streak.fetch_add(1, Ordering::Relaxed);
+        }
+        self.warm_last_failure_ms_plus_one
+            .store(now_ms.saturating_add(1), Ordering::Release);
+    }
+
+    /// A successful warm clears only the warm streak, never the user one.
+    fn record_warm_success(&self) {
+        self.warm_failure_streak.store(0, Ordering::Relaxed);
+    }
+
+    /// Warm-only recent streak, `0` once the last failure aged out.
+    fn warm_failure_streak_recent(&self) -> u64 {
+        let last = self.warm_last_failure_ms_plus_one.load(Ordering::Relaxed);
+        if last == 0 {
+            return 0;
+        }
+        let now_ms = u64::try_from(self.engine_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if failure_streak_is_stale(last, now_ms, FAILURE_STREAK_WINDOW) {
+            return 0;
+        }
+        self.warm_failure_streak.load(Ordering::Relaxed)
+    }
+
+    /// `true` when warm failures alone have earned a warming pause.
+    fn warm_outage_suppressed(&self) -> bool {
+        self.warm_failure_streak_recent() >= OUTAGE_BACKOFF_STREAK
     }
 }
 
@@ -3307,11 +3448,16 @@ fn maybe_spawn_warm_inner(
             debug!("skipping network-change warm refill: upstream dial failure streak");
             return;
         }
+        if warm_gate.warm_outage_suppressed() {
+            debug!("skipping network-change warm refill: warm dial failure streak");
+            return;
+        }
     }
     if activity.as_deref().is_some_and(|tracker| {
         !tracker.is_interactive()
             || tracker.recent_failure_streak(FAILURE_STREAK_WINDOW) >= OUTAGE_BACKOFF_STREAK
-    }) {
+    }) || warm_gate.warm_outage_suppressed()
+    {
         return;
     }
     // A full pool needs no warm; below target, this trigger tops it up.
@@ -3404,14 +3550,16 @@ fn maybe_spawn_warm_inner(
             }) {
                 return;
             }
-            // Re-check the outage streak inside the task too: failing real (or
-            // warm) dials may have built the streak after the synchronous
-            // check but before this task ran. Without this, a network flap
-            // during a sustained outage spends one full handshake per flap
-            // with no bound on count or duration.
+            // Re-check the outage streaks inside the task too: failing real
+            // dials may have built the user streak, or failing warms the
+            // warm-only streak, after the synchronous check but before
+            // this task ran. Without this, a network flap during a
+            // sustained outage spends one full handshake per flap with no
+            // bound on count or duration.
             if task_activity.as_deref().is_some_and(|tracker| {
                 tracker.recent_failure_streak(FAILURE_STREAK_WINDOW) >= OUTAGE_BACKOFF_STREAK
-            }) {
+            }) || task_gate.warm_outage_suppressed()
+            {
                 return;
             }
             // Stamp the cooldown only now that the claim succeeded, so rejected
@@ -3442,22 +3590,22 @@ fn maybe_spawn_warm_inner(
                     match res {
                         Ok(tls) => {
                             // Deliberately no `record_dial_success`: a speculative
-                            // warm must not clear the failure streak built up by
-                            // real user dials.
+                            // warm must not clear the user-dial failure streak
+                            // built up by real user dials. It clears only the
+                            // warm-only streak.
+                            task_gate.record_warm_success();
                             guard.finish(tls);
                         }
                         Err(err) => {
-                            // Warm failures feed the dial-failure streak (success
-                            // still must not clear it): after OUTAGE_BACKOFF_STREAK
-                            // failures inside the window, both the synchronous
-                            // and in-task gates suppress further warms until the
+                            // Warm failures feed only the warm-only streak,
+                            // never the user-dial streak behind `DialGate`:
+                            // after OUTAGE_BACKOFF_STREAK warm failures inside
+                            // the window, both the synchronous and in-task
+                            // gates suppress further warms until the warm
                             // streak ages out, bounding flap storms during a
-                            // sustained outage to a small renewal rate instead of
-                            // one handshake per cooldown forever.
+                            // sustained outage without RSTing user flows.
                             let failure = DialFailure::from_client_error(&err);
-                            if let Some(tracker) = task_activity.as_ref() {
-                                tracker.record_dial_failure(failure);
-                            }
+                            task_gate.record_warm_failure();
                             debug!(
                                 error = %err,
                                 stage = failure.stage.as_str(),
@@ -6582,11 +6730,12 @@ mod tests {
     }
 
     /// B2 regression: repeated network-change flaps against a dead server
-    /// must decay to zero spawns. Warm dial failures feed the failure
-    /// streak, so after `OUTAGE_BACKOFF_STREAK` failed refills the streak
-    /// gate suppresses further spawns instead of spending one full
-    /// handshake per cooldown forever. The cooldown stamp is reset
-    /// between attempts to simulate flaps arriving after the cooldown.
+    /// must decay to zero spawns. Warm dial failures feed only the
+    /// warm-only streak, so after `OUTAGE_BACKOFF_STREAK` failed refills
+    /// the warm gate suppresses further spawns instead of spending one
+    /// full handshake per cooldown forever, while user dials stay
+    /// admitted. The cooldown stamp is reset between attempts to
+    /// simulate flaps arriving after the cooldown.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[tokio::test]
     async fn network_change_warm_failures_decay_to_zero_spawns() {
@@ -6633,36 +6782,96 @@ mod tests {
                     "each flap must spawn one burst matching pool headroom before the streak engages"
                 );
                 failures_expected += spawned;
+                // Wait until every spawned warm dial has recorded its
+                // failure, not merely claimed a pool slot: `warm_attempted`
+                // increments at claim time, before the dial fails, so
+                // waiting on it lets the next flap race ahead of the streak.
                 timeout(Duration::from_secs(5), async {
                     loop {
-                        if activity.dial_failure_count() >= failures_expected {
+                        if gate.recorded_warm_failure_count() >= failures_expected {
                             return;
                         }
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                 })
                 .await
-                .expect("the warm failures must be recorded in the streak");
+                .expect("the spawned warm dials must record their failures");
             }
             assert!(
                 suppressed,
                 "flap refills must decay to zero spawns once the streak engages"
             );
             assert!(
-                activity.recent_failure_streak(FAILURE_STREAK_WINDOW) >= OUTAGE_BACKOFF_STREAK,
-                "warm failures must build the outage streak"
+                gate.warm_failure_streak_recent() >= OUTAGE_BACKOFF_STREAK,
+                "warm failures must build the warm-only streak"
+            );
+            assert_eq!(
+                activity.recent_failure_streak(FAILURE_STREAK_WINDOW),
+                0,
+                "warm failures must not build the user-dial outage streak"
+            );
+            assert!(
+                matches!(
+                    dial_gate.admit_fresh_dial(Some(&activity)),
+                    DialAdmission::Allowed(None)
+                ),
+                "user dials must stay admitted after warm-only failures"
             );
             assert_eq!(pool.warm_attempted(), failures_expected);
             assert_eq!(pool.idle_len(), 0, "no warm may park against a dead server");
             tokio::time::sleep(Duration::from_millis(300)).await;
             assert_eq!(
-                activity.dial_failure_count(),
+                pool.warm_attempted(),
                 failures_expected,
                 "no further warm dial may run once suppressed"
+            );
+            assert_eq!(
+                activity.dial_failure_count(),
+                0,
+                "warm failures must never record user dial failures"
             );
         })
         .await
         .expect("test timed out");
+    }
+
+    /// Warm-only failures suppress further warming but must never trip
+    /// the user-dial `DialGate` outage mode: admission for a fresh user
+    /// dial stays `Allowed(None)` (no permit, no wait) until real user
+    /// failures build the shared streak.
+    #[test]
+    fn warm_failures_do_not_trip_user_dial_gate_outage() {
+        let gate = WarmBurstGate::new(Instant::now());
+        let activity = TunnelActivity::new();
+        let dial_gate = DialGate::new(4, Instant::now());
+        for _ in 0..OUTAGE_BACKOFF_STREAK + 2 {
+            gate.record_warm_failure();
+        }
+        assert!(gate.warm_outage_suppressed(), "warm streak engages");
+        assert_eq!(activity.dial_failure_count(), 0);
+        assert_eq!(
+            activity.recent_failure_streak(FAILURE_STREAK_WINDOW),
+            0,
+            "warm failures stay out of the user streak"
+        );
+        assert!(
+            matches!(
+                dial_gate.admit_fresh_dial(Some(&activity)),
+                DialAdmission::Allowed(None)
+            ),
+            "user dials bypass outage mode after warm-only failures"
+        );
+        // Contrast: the same count of real user failures does engage it.
+        for _ in 0..OUTAGE_BACKOFF_STREAK {
+            activity.record_dial_failure(test_failure());
+        }
+        assert!(
+            !matches!(
+                dial_gate.admit_fresh_dial(Some(&activity)),
+                DialAdmission::Allowed(None)
+            ),
+            "user failures engage outage mode"
+        );
     }
 
     /// C-26: a non-empty but below-target pool is topped up to capacity;
@@ -7570,6 +7779,232 @@ mod tests {
             !aborted.load(Ordering::Acquire),
             "a clean upstream EOF must keep the FIN ending"
         );
+    }
+
+    /// Reader with several immediately-ready chunks, then `Pending`
+    /// forever (no wake): a coalescing relay must flush the chunks as
+    /// one send on Pending instead of waiting for more data.
+    struct ChunkThenPendingReader {
+        chunks: std::collections::VecDeque<Vec<u8>>,
+    }
+
+    impl tokio::io::AsyncRead for ChunkThenPendingReader {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            let this = self.get_mut();
+            let Some(chunk) = this.chunks.pop_front() else {
+                return std::task::Poll::Pending;
+            };
+            let n = chunk.len().min(buf.remaining());
+            buf.put_slice(&chunk[..n]);
+            if n < chunk.len() {
+                this.chunks.push_front(chunk[n..].to_vec());
+            }
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn s2c_coalesces_ready_chunks_and_flushes_on_pending() {
+        let aborted = Arc::new(AtomicBool::new(false));
+        let (tun_w, mut rx_out) = s2c_test_writer(Arc::clone(&aborted));
+        let c2s_aborted = Notify::new();
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
+        let reader = ChunkThenPendingReader {
+            chunks: [1u8, 2, 3].into_iter().map(|b| vec![b; 4 * 1024]).collect(),
+        };
+        let handle = tokio::spawn(async move {
+            relay_s2c(
+                tun_w,
+                reader,
+                dst,
+                None,
+                None,
+                None,
+                Duration::from_secs(30),
+                &c2s_aborted,
+                false,
+            )
+            .await;
+        });
+        // All three ready chunks arrive as ONE send, delivered while the
+        // reader sits in Pending: the partial data flushed immediately.
+        let chunk = timeout(Duration::from_secs(5), rx_out.recv())
+            .await
+            .expect("coalesced chunk arrives without waiting for more data")
+            .expect("relay channel open");
+        assert_eq!(chunk.len(), 12 * 1024, "three 4 KiB reads coalesce");
+        assert!(chunk[..4096].iter().all(|&b| b == 1));
+        assert!(chunk[4096..8192].iter().all(|&b| b == 2));
+        assert!(chunk[8192..].iter().all(|&b| b == 3));
+        assert!(
+            timeout(Duration::from_millis(100), rx_out.recv())
+                .await
+                .is_err(),
+            "no second send while the reader is pending"
+        );
+        drop(rx_out);
+        timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("relay finishes after receiver drop")
+            .expect("relay task");
+        assert!(!aborted.load(Ordering::Acquire), "clean ending, not RST");
+    }
+
+    /// Reader with several immediately-ready chunks, then a scripted
+    /// ending on every later read: clean EOF (`ending: None`, `Ok(0)`),
+    /// `UnexpectedEof`, or another error kind.
+    struct ChunkThenEndingReader {
+        chunks: std::collections::VecDeque<Vec<u8>>,
+        ending: Option<io::ErrorKind>,
+    }
+
+    impl tokio::io::AsyncRead for ChunkThenEndingReader {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            let this = self.get_mut();
+            if let Some(chunk) = this.chunks.pop_front() {
+                let n = chunk.len().min(buf.remaining());
+                buf.put_slice(&chunk[..n]);
+                if n < chunk.len() {
+                    this.chunks.push_front(chunk[n..].to_vec());
+                }
+                return std::task::Poll::Ready(Ok(()));
+            }
+            match this.ending {
+                Some(kind) => {
+                    std::task::Poll::Ready(Err(io::Error::new(kind, "scripted upstream ending")))
+                }
+                None => std::task::Poll::Ready(Ok(())),
+            }
+        }
+    }
+
+    /// Runs `relay_s2c` over two ready chunks followed by `ending` and
+    /// returns the coalesced chunk the relay sent plus its abort flag.
+    async fn relay_chunk_then_ending(ending: Option<io::ErrorKind>) -> (Vec<u8>, bool) {
+        let aborted = Arc::new(AtomicBool::new(false));
+        let (tun_w, mut rx_out) = s2c_test_writer(Arc::clone(&aborted));
+        let c2s_aborted = Notify::new();
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
+        let reader = ChunkThenEndingReader {
+            chunks: [vec![1u8; 4096], vec![2u8; 4096]].into_iter().collect(),
+            ending,
+        };
+        relay_s2c(
+            tun_w,
+            reader,
+            dst,
+            None,
+            None,
+            None,
+            Duration::from_secs(30),
+            &c2s_aborted,
+            false,
+        )
+        .await;
+        let chunk = timeout(Duration::from_secs(5), rx_out.recv())
+            .await
+            .expect("coalesced chunk arrives")
+            .expect("relay channel open");
+        assert!(
+            timeout(Duration::from_secs(5), rx_out.recv())
+                .await
+                .expect("recv resolves once the relay drops its writer")
+                .is_none(),
+            "the relay ends after sending the coalesced chunk"
+        );
+        (chunk, aborted.load(Ordering::Acquire))
+    }
+
+    fn assert_two_chunk_coalesce(chunk: &[u8]) {
+        assert_eq!(
+            chunk.len(),
+            8192,
+            "both ready chunks coalesce into one send"
+        );
+        assert!(chunk[..4096].iter().all(|&b| b == 1));
+        assert!(chunk[4096..].iter().all(|&b| b == 2));
+    }
+
+    #[tokio::test]
+    async fn s2c_coalesced_chunk_flushes_before_eof_fin() {
+        let (chunk, aborted) = relay_chunk_then_ending(None).await;
+        assert_two_chunk_coalesce(&chunk);
+        assert!(
+            !aborted,
+            "a clean EOF after coalescing keeps the FIN ending"
+        );
+    }
+
+    #[tokio::test]
+    async fn s2c_coalesced_chunk_flushes_before_unexpected_eof_fin() {
+        let (chunk, aborted) = relay_chunk_then_ending(Some(io::ErrorKind::UnexpectedEof)).await;
+        assert_two_chunk_coalesce(&chunk);
+        assert!(
+            !aborted,
+            "UnexpectedEof after coalescing keeps the clean FIN ending"
+        );
+    }
+
+    #[tokio::test]
+    async fn s2c_coalesced_chunk_flushes_before_error_rst() {
+        let (chunk, aborted) = relay_chunk_then_ending(Some(io::ErrorKind::ConnectionReset)).await;
+        assert_two_chunk_coalesce(&chunk);
+        assert!(
+            aborted,
+            "a read error after coalescing flushes the bytes, then aborts (RST)"
+        );
+    }
+
+    #[tokio::test]
+    async fn s2c_coalesce_stops_after_eight_extra_reads() {
+        let mut buf = Vec::with_capacity(64 * 1024);
+        buf.extend_from_slice(&[0u8; 4]);
+        let mut reader = ChunkThenEndingReader {
+            chunks: (1..=12u8).map(|b| vec![b; 4]).collect(),
+            ending: None,
+        };
+        let outcome = coalesce_s2c_extra_reads(&mut reader, &mut buf).await;
+        assert!(
+            matches!(outcome, S2cCoalesce::Pending),
+            "spending the bounded extra reads flushes as Pending"
+        );
+        assert_eq!(buf.len(), 4 + S2C_COALESCE_MAX_EXTRA_READS * 4);
+        assert_eq!(
+            reader.chunks.len(),
+            12 - S2C_COALESCE_MAX_EXTRA_READS,
+            "no read past the cap may be polled"
+        );
+        assert_eq!(reader.chunks.front(), Some(&vec![9u8; 4]));
+    }
+
+    #[tokio::test]
+    async fn s2c_coalesce_stops_at_full_buffer_without_more_reads() {
+        let mut buf = Vec::with_capacity(12);
+        buf.extend_from_slice(&[0u8; 4]);
+        let mut reader = ChunkThenEndingReader {
+            chunks: (1..=4u8).map(|b| vec![b; 4]).collect(),
+            // Polled past the full buffer this would fail the pass; the
+            // full-buffer cap must stop before that read.
+            ending: Some(io::ErrorKind::ConnectionReset),
+        };
+        let outcome = coalesce_s2c_extra_reads(&mut reader, &mut buf).await;
+        assert!(
+            matches!(outcome, S2cCoalesce::Pending),
+            "a full buffer flushes as Pending, never a zero-length fake EOF"
+        );
+        let mut expected = vec![0u8; 4];
+        expected.extend_from_slice(&[1u8; 4]);
+        expected.extend_from_slice(&[2u8; 4]);
+        assert_eq!(buf, expected);
+        assert_eq!(reader.chunks.len(), 2, "no read past the full buffer");
     }
 
     /// Peer closed the TLS stream without `close_notify` (bare TCP FIN):

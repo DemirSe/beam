@@ -520,7 +520,8 @@ with cold-dial fallback.
     has no screen signal. The interactive value stays true on desktop.
     The screen-off gate is Android-only. Callers who pass no activity
     tracker (`activity: None`) disable the interactive gate and the
-    failure-streak gate. Production callers pass a tracker.
+    user failure-streak gate. The warm-only failure-streak gate still
+    applies. Production callers pass a tracker.
   - A successful TCP dial fell within the recent-activity window: 15 s on
     desktop profiles (above 128 flows) and 8 s on mobile profiles (at or
     below 128 flows). At least 3 s elapsed since the previous warm burst
@@ -529,11 +530,13 @@ with cold-dial fallback.
     warms, bounded by pool capacity) per cooldown.
     After a network change invalidates the pool, a refill burst may start
     through the same gates. The refill warm does not need the activity
-    test. The host must be interactive for a refill warm. The dial-failure
-    streak must be healthy for a refill warm. A failed warm dial feeds the
-    failure streak. Five failures inside 30 s suppress refills. The
-    suppression ends when the streak ages out. A later flap then retries
-    from a fresh streak. The retry count stays bounded during an outage.
+    test. The host must be interactive for a refill warm. The user
+    dial-failure streak must be healthy for a refill warm. A failed warm
+    dial feeds only the warm-only failure streak. It never feeds the
+    user dial-failure streak behind `DialGate` backoff. Five warm
+    failures inside 30 s suppress refills. The suppression ends when
+    the streak ages out. A later flap then retries from a fresh streak.
+    The retry count stays bounded during an outage.
   - The dial that triggers the warm succeeded. A failed dial does not start
     a warm. Backoff fast-fails excess dials before the warm path.
     A warm task re-checks the failure streak before it dials.
@@ -610,7 +613,8 @@ with cold-dial fallback.
   superpackets (including ECN-marked `0x80` forms) are split into bounded MTU
   segments and contiguous same-flow TCP egress segments coalesce into a single
   GSO superpacket write (with batch-local plain-write fallback on
-  `EINVAL`/`EMSGSIZE`/`EOPNOTSUPP`).
+  `EINVAL`/`EMSGSIZE`/`EOPNOTSUPP`). After 3 consecutive kernel rejects,
+  GSO is latched off for the device.
 - The inner `beam-tun` proxy TCP stack negotiates `SACK-Permitted` in SYN-ACK
   when offered by the local peer, maintains a bounded 16-range SACK scoreboard
   with an RFC 6675 recovery epoch (`recovery_until_seq`) for selective hole

@@ -2313,11 +2313,23 @@ impl ProxyTcpStack {
         let iss = next_iss();
         let budget = config.global_buf_budget();
         let remaining_budget = budget.saturating_sub(*reserved_budget_bytes);
-        let max_buf = initial_buf_cap_for_flow(config, conns.len(), remaining_budget);
-        let reservation = max_buf.saturating_mul(2);
+        let mut max_buf = initial_buf_cap_for_flow(config, conns.len(), remaining_budget);
+        let mut reservation = max_buf.saturating_mul(2);
         if !reserve_window_budget(reserved_budget_bytes, budget, reservation) {
-            Self::push_syn_reject_rst(ip, seg, tx_out);
-            return (false, evict_examined);
+            // One idle-decay pass before RSTing: grown caps on flows idle
+            // at least IDLE_BUF_SHRINK_AFTER_MS halve back toward their
+            // initial caps and release the delta to the global pool, so
+            // a new SYN reclaims idle reservations instead of dying.
+            for conn in conns.values_mut() {
+                Self::decay_idle_window_caps(reserved_budget_bytes, conn, now_ms);
+            }
+            let remaining_budget = budget.saturating_sub(*reserved_budget_bytes);
+            max_buf = initial_buf_cap_for_flow(config, conns.len(), remaining_budget);
+            reservation = max_buf.saturating_mul(2);
+            if !reserve_window_budget(reserved_budget_bytes, budget, reservation) {
+                Self::push_syn_reject_rst(ip, seg, tx_out);
+                return (false, evict_examined);
+            }
         }
         let mut conn = TcpConn {
             flow,
@@ -4022,5 +4034,109 @@ mod resumable_tests {
         stack.recycle_tx_buf(vec![0u8; 8192]);
         assert_eq!(stack.tx_buf_pool.len(), 1);
         drop(_keep);
+    }
+}
+
+#[cfg(test)]
+mod idle_window_reclaim_tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    const CLIENT: IpAddr = IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1));
+    const SERVER: IpAddr = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+
+    fn syn(src_port: u16, seq: u32) -> Vec<u8> {
+        build_ip_tcp_packet_slices(
+            CLIENT,
+            src_port,
+            SERVER,
+            443,
+            seq,
+            0,
+            TCP_SYN,
+            65_535,
+            &[],
+            &[],
+            &[],
+        )
+        .expect("build SYN")
+    }
+
+    fn rst_for(tx: &[Vec<u8>], dst_port: u16) -> usize {
+        tx.iter()
+            .filter_map(|pkt| parse_tcp(parse_ip(pkt).expect("ip").payload))
+            .filter(|seg| seg.dst_port == dst_port && seg.flags & TCP_RST != 0)
+            .count()
+    }
+
+    /// A SYN that finds the global window budget exhausted by grown caps
+    /// reclaims idle (>=5 s) reservations in `insert_new_conn` and is
+    /// admitted, instead of being RST while idle flows keep the bytes.
+    #[test]
+    fn new_syn_reclaims_idle_grown_window_reservations_instead_of_rst() {
+        let config = TcpStackConfig {
+            max_connections: 8,
+            socket_buffer_bytes: MIN_TCP_BUF,
+            ..TcpStackConfig::default()
+        };
+        let budget = config.global_buf_budget();
+        assert_eq!(budget, 8 * MIN_TCP_BUF * 2);
+        let mut stack = ProxyTcpStack::new(config);
+        let mut tx = Vec::new();
+        let mut accepted = Vec::new();
+        for (port, seq) in [(50_001u16, 1000u32), (50_002u16, 2000u32)] {
+            let _ = stack.push_ip_tcp(&syn(port, seq));
+            stack.poll(100, &mut tx, &mut accepted);
+        }
+        tx.clear();
+        assert_eq!(stack.conns.len(), 2);
+
+        // Grow both directions of both flows to the per-flow cap
+        // (budget/4) through the production growth reservers.
+        let mut reserved = std::mem::take(&mut stack.reserved_budget_bytes);
+        for conn in stack.conns.values_mut() {
+            while ProxyTcpStack::try_grow_snd_buf(&mut reserved, budget, conn) {}
+            while ProxyTcpStack::try_grow_rcv_buf(&mut reserved, budget, conn) {}
+        }
+        stack.reserved_budget_bytes = reserved;
+        for conn in stack.conns.values() {
+            assert_eq!(conn.max_snd_buf, budget / 4, "grown to cap");
+            assert_eq!(conn.max_rcv_buf, budget / 4, "grown to cap");
+        }
+        assert_eq!(stack.reserved_budget_bytes, budget, "budget exhausted");
+
+        // Idle both flows past the 5 s decay threshold. Clear their timer
+        // heap entries so the intervening poll cannot wake and decay them
+        // itself; only the SYN insertion pass below can then reclaim.
+        stack.timers.clear();
+        for conn in stack.conns.values_mut() {
+            conn.last_activity_ms = 100;
+            conn.heap_deadline_ms = None;
+            conn.rto_deadline_ms = None;
+        }
+        let now_ms = 100 + IDLE_BUF_SHRINK_AFTER_MS + 1_000;
+        stack.poll(now_ms, &mut tx, &mut accepted);
+        tx.clear();
+        assert_eq!(
+            stack.reserved_budget_bytes, budget,
+            "poll alone did not reclaim"
+        );
+
+        let _ = stack.push_ip_tcp(&syn(50_003, 3000));
+        stack.poll(now_ms, &mut tx, &mut accepted);
+        let new_flow: FlowKey = (CLIENT, 50_003, SERVER, 443);
+        assert!(
+            stack.conns.contains_key(&new_flow),
+            "new SYN must be admitted after idle reclamation"
+        );
+        assert_eq!(rst_for(&tx, 50_003), 0, "new SYN must not be RST");
+        for port in [50_001u16, 50_002u16] {
+            let old = stack
+                .conns
+                .get(&(CLIENT, port, SERVER, 443))
+                .expect("old flow");
+            assert_eq!(old.max_snd_buf, budget / 8, "idle send cap halved");
+            assert_eq!(old.max_rcv_buf, budget / 8, "idle receive cap halved");
+        }
     }
 }
