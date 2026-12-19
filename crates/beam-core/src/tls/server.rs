@@ -524,7 +524,7 @@ const COVER_LIMIT_ALERT: [u8; 7] = [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x50];
 ///
 /// This is intentionally shorter than the full TLS/VLESS handshake timeout: an
 /// unauthenticated peer should not be able to pin admission capacity for the
-/// deployment's 10 s handshake budget.
+/// deployment's 60 s default handshake budget.
 const PREAUTH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Upper bound on the handshake timeout.
@@ -4796,6 +4796,46 @@ async fn relay_vision(
     }
 }
 
+/// Copies on the async path while retrying splice-permit acquisition at
+/// bounded checkpoints.
+///
+/// Returns the bytes copied by this call, whether a retry checkpoint handed
+/// the direction over, and the permit acquired at that checkpoint (`Some`
+/// exactly when the handover occurred). The caller owns the follow-up: it
+/// either finishes on the async copy or takes the live sockets over for
+/// `splice`. A failed descriptor duplication re-enters this same retry copy
+/// instead of demoting the direction for its whole lifetime.
+async fn copy_direction_with_splice_retry<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    idle_timeout: Duration,
+    activity: &RelayActivity,
+    metrics: &Metrics,
+    splice_permits: &Arc<Semaphore>,
+) -> Result<(u64, bool, Option<OwnedSemaphorePermit>), TlsServerError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut slot: Option<OwnedSemaphorePermit> = None;
+    let (copied, promote) = copy_direction_inner(
+        reader,
+        writer,
+        idle_timeout,
+        Some(activity),
+        RelaySwitch {
+            metrics: Some(metrics),
+            splice_permits: Some(Arc::clone(splice_permits)),
+            permit_slot: Some(&mut slot),
+            promotion_retry_bytes: Some(SPLICE_PROMOTION_RETRY_BYTES),
+            promotion_retry_interval: Some(SPLICE_PROMOTION_RETRY_INTERVAL),
+            ..RelaySwitch::default()
+        },
+    )
+    .await?;
+    Ok((copied, promote, slot))
+}
+
 /// Finishes one raw Vision direction: splice when a permit is held, the
 /// async copy otherwise.
 ///
@@ -4808,7 +4848,9 @@ async fn relay_vision(
 /// a long-lived bulk direction promotes as soon as capacity frees instead
 /// of staying on the copy path for its whole lifetime. The async copy
 /// never shuts the writer down on a handover, so the splice takes over
-/// exactly where the copy stopped.
+/// exactly where the copy stopped. A failed descriptor duplication drops
+/// the permit and re-enters the same retry copy, so a later checkpoint can
+/// still promote this direction.
 #[allow(clippy::too_many_arguments)]
 async fn finish_raw_vision_direction<R, W>(
     reader: &mut R,
@@ -4827,7 +4869,8 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let splice_permit = match Arc::clone(splice_permits).try_acquire_owned() {
+    let mut copied = copied;
+    let mut splice_permit = match Arc::clone(splice_permits).try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => {
             metrics.record_splice_permit_exhausted();
@@ -4836,23 +4879,16 @@ where
                 direction,
                 "Vision splice task limit reached; retrying promotion on the async copy"
             );
-            let mut slot: Option<OwnedSemaphorePermit> = None;
-            let (async_copied, promote) = copy_direction_inner(
+            let (async_copied, promote, slot) = copy_direction_with_splice_retry(
                 reader,
                 writer,
                 idle_timeout,
-                Some(activity),
-                RelaySwitch {
-                    metrics: Some(metrics),
-                    splice_permits: Some(Arc::clone(splice_permits)),
-                    permit_slot: Some(&mut slot),
-                    promotion_retry_bytes: Some(SPLICE_PROMOTION_RETRY_BYTES),
-                    promotion_retry_interval: Some(SPLICE_PROMOTION_RETRY_INTERVAL),
-                    ..RelaySwitch::default()
-                },
+                activity,
+                metrics,
+                splice_permits,
             )
             .await?;
-            let copied = copied.saturating_add(async_copied);
+            copied = copied.saturating_add(async_copied);
             if !promote {
                 tracing::debug!(
                     copied,
@@ -4879,19 +4915,52 @@ where
         }
     };
 
-    let (source_dup, sink_dup) = match clone_splice_fds(source_fd, sink_fd) {
-        Ok(descriptors) => descriptors,
-        Err(error) => {
-            drop(splice_permit);
-            metrics.record_splice_fd_error();
-            tracing::debug!(
-                %error,
-                copied,
-                direction,
-                "could not duplicate raw Vision sockets; using async copy"
-            );
-            copy_direction(reader, writer, idle_timeout, Some(activity), Some(metrics)).await?;
-            return Ok(());
+    let (source_dup, sink_dup) = loop {
+        match clone_splice_fds(source_fd, sink_fd) {
+            Ok(descriptors) => break descriptors,
+            Err(error) => {
+                drop(splice_permit);
+                metrics.record_splice_fd_error();
+                tracing::debug!(
+                    %error,
+                    copied,
+                    direction,
+                    "could not duplicate raw Vision sockets; retrying promotion on the async copy"
+                );
+                let (async_copied, promote, slot) = copy_direction_with_splice_retry(
+                    reader,
+                    writer,
+                    idle_timeout,
+                    activity,
+                    metrics,
+                    splice_permits,
+                )
+                .await?;
+                copied = copied.saturating_add(async_copied);
+                if !promote {
+                    tracing::debug!(
+                        copied,
+                        direction,
+                        "Vision direction finished on the async copy without a splice permit"
+                    );
+                    return Ok(());
+                }
+                splice_permit = match slot {
+                    Some(permit) => permit,
+                    None => {
+                        // A retry handover always carries its permit; without
+                        // one the only safe finish is the plain async copy.
+                        tracing::debug!(
+                            copied,
+                            direction,
+                            "Vision promotion retry handed over without a permit; using async copy"
+                        );
+                        copy_direction(reader, writer, idle_timeout, Some(activity), Some(metrics))
+                            .await?;
+                        return Ok(());
+                    }
+                };
+            }
         }
     };
 

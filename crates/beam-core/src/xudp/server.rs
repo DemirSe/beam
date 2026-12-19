@@ -1375,8 +1375,16 @@ async fn send_loop(
         if result.is_err() {
             metrics.record_xudp_send_dropped();
         }
-        if fatal {
-            let _ = failures.send(Arc::clone(&datagram.session)).await;
+        if fatal
+            && let Err(error) = failures.try_send(Arc::clone(&datagram.session))
+            && matches!(error, tokio::sync::mpsc::error::TrySendError::Full(_))
+        {
+            // The 16-slot failure channel is full. Do not block healthy
+            // sends behind it: the idle sweep still expires this session.
+            tracing::debug!(
+                session_id = datagram.session.id,
+                "XUDP send-failure channel full; leaving session to idle expiry"
+            );
         }
     }
 }

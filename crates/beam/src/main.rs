@@ -314,11 +314,19 @@ fn main() -> anyhow::Result<()> {
     ));
     // A blocking DNS lookup (`getaddrinfo`) cannot be aborted once it has
     // started. The shutdown path drains normal connections briefly; this bound
-    // is the final backstop so systemd can restart the service promptly.
-    runtime.shutdown_timeout(Duration::from_secs(3));
-    result
+    // is the final backstop so systemd can restart the service promptly. A
+    // drain that already hit its deadline skips the extra wait: `async_main`
+    // reports it, and the runtime drops background tasks instead.
+    if matches!(&result, Ok(true)) {
+        runtime.shutdown_background();
+    } else {
+        runtime.shutdown_timeout(Duration::from_secs(3));
+    }
+    result.map(|_| ())
 }
 
+/// Runs the server. Returns `true` only when the shutdown drain hit its
+/// deadline, so `main` can skip the extra bounded-shutdown wait.
 async fn async_main(
     cli: Cli,
     max_blocking_threads: usize,
@@ -326,7 +334,7 @@ async fn async_main(
     worker_threads: usize,
     server_notsent_lowat: Option<u32>,
     notsent_lowat_fallback: Option<NotsentLowatFallback>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     // Install SIGHUP before any blocking startup work so an operator's hangup
     // cannot kill the service mid-start. SIGTERM and SIGINT keep their default
     // disposition until the accept loop can observe them, so a stuck config
@@ -523,7 +531,7 @@ async fn async_main(
                 .context("could not write configuration check result")?;
             }
         }
-        return Ok(());
+        return Ok(false);
     }
 
     let authenticated = Arc::new(Semaphore::new(max_connections));
@@ -551,15 +559,29 @@ async fn async_main(
     let requested_splice_tasks = max_connections.saturating_mul(2);
     let max_splice_tasks = splice_capacity(max_connections, pipe_pages_soft, page_size);
     if max_splice_tasks < requested_splice_tasks {
-        tracing::warn!(
-            soft_pages = pipe_pages_soft,
-            soft_pages_source,
-            page_size,
-            page_size_source,
-            tasks_requested = requested_splice_tasks,
-            tasks_used = max_splice_tasks,
-            "splice task count clamped by pipe budget"
-        );
+        // On a stock sysctl the clamp is expected capacity sizing, not a
+        // fault. Warn only when the budget was unreadable or left no task.
+        if max_splice_tasks > 0 && measured_pipe_pages_soft.is_some() {
+            tracing::info!(
+                soft_pages = pipe_pages_soft,
+                soft_pages_source,
+                page_size,
+                page_size_source,
+                tasks_requested = requested_splice_tasks,
+                tasks_used = max_splice_tasks,
+                "splice task count clamped by pipe budget"
+            );
+        } else {
+            tracing::warn!(
+                soft_pages = pipe_pages_soft,
+                soft_pages_source,
+                page_size,
+                page_size_source,
+                tasks_requested = requested_splice_tasks,
+                tasks_used = max_splice_tasks,
+                "splice task count clamped by pipe budget"
+            );
+        }
     }
     let splice_permits = Arc::new(Semaphore::new(max_splice_tasks));
     let relay_pipe_size =
@@ -801,26 +823,35 @@ async fn async_main(
             || authenticated.available_permits() < max_connections
             || tls_config.cover_inflight() > 0
     };
-    match drain_connections(
+    let drain_deadline = match drain_connections(
         deadline,
         remaining,
         termination_signal(&mut sigterm, &mut sigint),
     )
     .await
     {
-        DrainOutcome::Complete => tracing::info!("shutdown drain complete"),
-        DrainOutcome::Deadline => tracing::warn!(
-            authenticated_remaining = max_connections - authenticated.available_permits(),
-            preauth_remaining = max_pending_handshakes - preauth.available_permits(),
-            cover_remaining = tls_config.cover_inflight(),
-            "shutdown drain deadline reached; starting runtime shutdown"
-        ),
-        DrainOutcome::Signal(signal) => tracing::warn!(
-            signal,
-            "second shutdown signal received; starting runtime shutdown"
-        ),
-    }
-    Ok(())
+        DrainOutcome::Complete => {
+            tracing::info!("shutdown drain complete");
+            false
+        }
+        DrainOutcome::Deadline => {
+            tracing::warn!(
+                authenticated_remaining = max_connections - authenticated.available_permits(),
+                preauth_remaining = max_pending_handshakes - preauth.available_permits(),
+                cover_remaining = tls_config.cover_inflight(),
+                "shutdown drain deadline reached; starting runtime shutdown"
+            );
+            true
+        }
+        DrainOutcome::Signal(signal) => {
+            tracing::warn!(
+                signal,
+                "second shutdown signal received; starting runtime shutdown"
+            );
+            false
+        }
+    };
+    Ok(drain_deadline)
 }
 
 async fn termination_signal(sigterm: &mut Signal, sigint: &mut Signal) -> &'static str {
