@@ -10,4 +10,7 @@ fi
 if [ -z "${CXX:-}" ] && command -v c++ >/dev/null 2>&1; then
     export CXX="$(command -v c++)"
 fi
+if [ -z "${RUSTC_WRAPPER+x}" ] && command -v sccache >/dev/null 2>&1; then
+    export RUSTC_WRAPPER=sccache
+fi
 export CMAKE_GENERATOR="${CMAKE_GENERATOR:-Ninja}"

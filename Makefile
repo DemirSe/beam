@@ -5,7 +5,7 @@ CACHE_DIR ?= $(HOME)/.cache/beam
 # `CARGO_TEST_ARGS=""` for per-test verbose output.
 CARGO_TEST_ARGS ?= -- -q
 
-.PHONY: help doctor check fmt clippy test test-release test-scripts build verify smoke acceptance fuzz-smoke stress soak bench-cache
+.PHONY: help doctor check fmt clippy test test-release test-scripts build verify smoke acceptance fuzz-smoke stress soak bench-cache prune
 
 help:
 	@printf '%s\n' \
@@ -19,7 +19,8 @@ help:
 	  'make fuzz-smoke  short fuzz run with corpus cache' \
 	  'make stress      loopback pre-auth and cover stability probes' \
 	  'make soak        five-hour local data-path soak (SOAK_SECONDS to override)' \
-	  'make bench-cache benchmark into ~/.cache/beam/bench-results'
+	  'make bench-cache benchmark into ~/.cache/beam/bench-results' \
+	  'make prune       prune git refs/worktrees, merged branches, fuzz/h3 targets, __pycache__'
 
 doctor:
 	@set +e; missing=0; \
@@ -70,6 +71,7 @@ test-scripts:
 	python3 tests/tun/test_protocol_report.py
 	python3 tests/preprod/test_preprod_gate.py
 	python3 tests/test_readme_gate.py
+	python3 tests/test_doc_parity.py
 	python3 tests/test_pinned_versions.py
 	python3 tests/deploy/test_deploy_contracts.py
 	python3 tests/deploy/test_liveness_check.py
@@ -104,3 +106,24 @@ soak: build
 
 bench-cache:
 	bash bench/run.sh --out "$(CACHE_DIR)/bench-results/$$(date -u +%Y%m%dT%H%M%SZ)"
+
+# Safely prune stale git refs/worktrees, merged local branches (excluding main,
+# prod, current, and worktree-checked-out branches), fuzz/h3-origin build
+# directories, and __pycache__ dirs. Leaves main target/ intact.
+prune:
+	git fetch --prune
+	git worktree prune
+	@current="$$(git branch --show-current)"; \
+	git branch --merged | while IFS= read -r line; do \
+	  case "$$line" in \
+	    '*'*|'+'*) continue ;; \
+	  esac; \
+	  branch="$${line##* }"; \
+	  [ -z "$$branch" ] && continue; \
+	  case "$$branch" in \
+	    main|prod|"$$current") continue ;; \
+	  esac; \
+	  git branch -d "$$branch"; \
+	done
+	rm -rf fuzz/target tests/tun/h3-origin/target
+	find . -path './.git' -prune -o -path './target' -prune -o -type d -name '__pycache__' -exec rm -rf {} +
