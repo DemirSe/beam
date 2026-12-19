@@ -103,11 +103,6 @@ pub fn bare_probe_tick_decision(rtt_ms: u64) -> (&'static str, &'static str, Opt
 /// Wakes on state-changing transitions only (first authenticated dial, or a
 /// dial-failure streak crossing [`DEGRADED_DIAL_FAILURE_STREAK`]), avoiding
 /// wakeup churn during steady-state traffic.
-///
-/// Only the Windows monitor calls this outside tests (the Linux monitor wakes
-/// on netlink events instead), so it may be dead on targets where neither the
-/// Windows monitor nor the tests are compiled.
-#[cfg_attr(not(windows), allow(dead_code))]
 pub fn activity_should_wake_monitor(
     last_published_state: Option<&str>,
     failure_streak: u64,

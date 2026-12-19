@@ -6,9 +6,11 @@
  */
 
 #define _GNU_SOURCE
+#include <pwd.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <syslog.h>
 #include <unistd.h>
 
@@ -138,6 +140,129 @@ static void write_file(const char *path, const char *text)
     fclose(f);
 }
 
+static int file_contains(const char *path, const char *needle)
+{
+    char buf[4096];
+    FILE *f = fopen(path, "r");
+    size_t n;
+
+    if (!f)
+        return 0;
+    n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    return strstr(buf, needle) != NULL;
+}
+
+static void allow_current_user(void)
+{
+    struct passwd *pw;
+    char text[256];
+
+    if (getuid() == 0)
+        return;
+    pw = getpwuid(getuid());
+    CHECK(pw != NULL);
+    if (!pw)
+        return;
+    snprintf(text, sizeof(text), "%s\n", pw->pw_name);
+    write_file(ALLOWED_USER, text);
+}
+
+/* Run main() in-process with stderr captured to a temp file. */
+static int run_main_capture_stderr(char *argv[], char *buf, size_t bufsize)
+{
+    FILE *cap;
+    int saved;
+    int rc;
+    size_t n = 0;
+
+    if (bufsize)
+        buf[0] = '\0';
+    cap = tmpfile();
+    if (!cap)
+        return -1;
+    saved = dup(STDERR_FILENO);
+    if (saved < 0) {
+        fclose(cap);
+        return -1;
+    }
+    fflush(stderr);
+    if (dup2(fileno(cap), STDERR_FILENO) < 0) {
+        close(saved);
+        fclose(cap);
+        return -1;
+    }
+    rc = beam_helper_main(2, argv);
+    fflush(stderr);
+    if (dup2(saved, STDERR_FILENO) < 0)
+        rc = -1;
+    close(saved);
+    rewind(cap);
+    if (bufsize) {
+        n = fread(buf, 1, bufsize - 1, cap);
+        buf[n] = '\0';
+    }
+    fclose(cap);
+    return rc;
+}
+
+/* Run main() in a child: accepted commands call sanitize(), which would
+ * replace this process's stdio with /dev/null if run in-process. */
+static int run_helper_child(char *argv[])
+{
+    pid_t pid = fork();
+    int status;
+
+    if (pid < 0)
+        return -1;
+    if (pid == 0)
+        _exit(beam_helper_main(2, argv));
+    if (waitpid(pid, &status, 0) < 0)
+        return -1;
+    if (!WIFEXITED(status))
+        return -1;
+    return WEXITSTATUS(status);
+}
+
+static void test_reject_stderr(void)
+{
+    char buf[512];
+    char *bad[] = { "beam-helper", "badcmd", NULL };
+    char *up[] = { "beam-helper", "up", NULL };
+
+    allow_current_user();
+
+    fake_euid = 0;
+    CHECK(run_main_capture_stderr(bad, buf, sizeof(buf)) == 1);
+    CHECK(buf[0] != '\0');
+    CHECK(strstr(buf, "beam-helper:") != NULL);
+    CHECK(strstr(buf, "unknown command") != NULL);
+
+    fake_euid = 1;
+    CHECK(run_main_capture_stderr(up, buf, sizeof(buf)) == 1);
+    CHECK(buf[0] != '\0');
+    CHECK(strstr(buf, "effective uid is not root") != NULL);
+    fake_euid = 0;
+}
+
+static void test_start_stop_aliases(void)
+{
+    char *start[] = { "beam-helper", "start", NULL };
+    char *stop[] = { "beam-helper", "stop", NULL };
+
+    allow_current_user();
+    fake_euid = 0;
+
+    unlink(RELOAD_LOG);
+    CHECK(run_helper_child(start) == 0);
+    CHECK(file_contains(RELOAD_LOG, "start beam-client"));
+
+    unlink(RELOAD_LOG);
+    CHECK(run_helper_child(stop) == 0);
+    CHECK(file_contains(RELOAD_LOG, "stop beam-client"));
+}
+
 static void test_reject_logging(void)
 {
     char *up[] = { "beam-helper", "up", NULL };
@@ -265,6 +390,8 @@ static void test_restore_rename_failure_keeps_saved(void)
 int main(void)
 {
     test_reject_logging();
+    test_reject_stderr();
+    test_start_stop_aliases();
     test_ctrld_cycle();
     test_no_ctrld_is_noop();
     test_ctrld_conflict_keeps_both();

@@ -19,7 +19,8 @@ use crate::config::detect_system_local_dns_excluding;
 use crate::health_shared::{
     DEGRADED_WINDOW, INITIAL_OFFLINE_BACKOFF_SECS, PROBE_TIMEOUT, RECENT_ACTIVITY_WINDOW,
     ROUTE_HEALTH_CHECK_INTERVAL, SLEEP_CHECK_INTERVAL, STATE_CONNECTED, STATE_IDLE,
-    STATE_RECONNECTING, STATE_WAITING_NETWORK, server_has_any_gateway,
+    STATE_RECONNECTING, STATE_WAITING_NETWORK, activity_should_wake_monitor,
+    server_has_any_gateway,
 };
 use crate::linux_tun::{LinuxRouteGuard, PhysicalGateways, detect_physical_gateways_excluding};
 use crate::win_ipc::create_temp_sibling;
@@ -157,6 +158,7 @@ pub fn spawn_network_monitor(
         let mut probe_seq: u64 = u64::from(std::process::id());
         let mut fallback_poll_secs = FALLBACK_POLL_TICK.as_secs();
         let mut bypass_ok = true;
+        let mut last_published_state: Option<LinkState> = None;
 
         loop {
             if *shutdown.borrow() {
@@ -214,7 +216,13 @@ pub fn spawn_network_monitor(
                     if route_periodic_due {
                         guard.sweep_expired_dynamic_bypass();
                     }
-                    !guard.bypass_routes_installed()
+                    let missing = !guard.bypass_routes_installed();
+                    if route_periodic_due {
+                        // A systemd-resolved restart drops per-link DNS with
+                        // no gateway change to trigger a reconcile.
+                        guard.reapply_resolved_link_dns();
+                    }
+                    missing
                 })
                 .await
                 .unwrap_or(false);
@@ -341,6 +349,7 @@ pub fn spawn_network_monitor(
                         next_probe_at = Instant::now() + Duration::from_secs(offline_backoff_secs);
                         offline_backoff_secs = next_offline_backoff(offline_backoff_secs);
                     }
+                    last_published_state = Some(state);
                     write_status_atomic(
                         &status_path,
                         &StatusInfo::new(
@@ -354,6 +363,7 @@ pub fn spawn_network_monitor(
                         Ok(rtt_ms) => {
                             let (state, reason, rtt) = bare_probe_tick_decision(rtt_ms);
                             // A TCP handshake is not an authenticated tunnel dial.
+                            last_published_state = Some(state);
                             write_status_atomic(
                                 &status_path,
                                 &StatusInfo::new(
@@ -367,6 +377,7 @@ pub fn spawn_network_monitor(
                         Err(_err) => {
                             probe_failed = true;
                             debug!(%server_addr, backoff_secs = offline_backoff_secs, "retrying after probe failure");
+                            last_published_state = Some(LinkState::Reconnecting);
                             write_status_atomic(
                                 &status_path,
                                 &StatusInfo::new(
@@ -402,66 +413,117 @@ pub fn spawn_network_monitor(
                 FALLBACK_POLL_TICK.as_secs()
             };
 
-            let wait_dur = {
-                let now = Instant::now();
-                next_wait_duration(
-                    next_probe_at.saturating_duration_since(now),
-                    next_route_check_at.saturating_duration_since(now),
-                    next_route_retry_at
-                        .map(|t| t.saturating_duration_since(now))
-                        .unwrap_or(Duration::MAX),
-                    auto_route,
-                    netlink.is_some(),
-                    Duration::from_secs(fallback_poll_secs),
-                )
-            };
+            // Inner wait loop (mirrors the Windows monitor): a dial-activity
+            // wakeup that is not a state transition stays here instead of
+            // re-running boottime/gateway/route checks on every dial.
+            let mut stop_requested = false;
+            loop {
+                let wait_dur = {
+                    let now = Instant::now();
+                    next_wait_duration(
+                        next_probe_at.saturating_duration_since(now),
+                        next_route_check_at.saturating_duration_since(now),
+                        next_route_retry_at
+                            .map(|t| t.saturating_duration_since(now))
+                            .unwrap_or(Duration::MAX),
+                        auto_route,
+                        netlink.is_some(),
+                        Duration::from_secs(fallback_poll_secs),
+                    )
+                };
 
-            tokio::select! {
-                biased;
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
-                        break;
+                tokio::select! {
+                    biased;
+                    _ = shutdown.changed() => {
+                        if *shutdown.borrow() {
+                            stop_requested = true;
+                            break;
+                        }
                     }
-                }
-                nl_res = async {
-                    match netlink.as_ref() {
-                        Some(fd) => fd.readable().await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    match nl_res {
-                        Ok(mut guard) => {
-                            match drain_netlink_guard(&mut guard) {
-                                Ok(true) => {
-                                    // Coalesce bursts of DHCP/NetworkManager route updates.
-                                    sleep(NETLINK_COALESCE_DELAY).await;
-                                    if let Ok(status) = guard.get_inner().drain_events_status()
-                                        && status.exhausted
-                                    {
-                                        guard.clear_ready();
+                    nl_res = async {
+                        match netlink.as_ref() {
+                            Some(fd) => fd.readable().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        match nl_res {
+                            Ok(mut guard) => {
+                                match drain_netlink_guard(&mut guard) {
+                                    Ok(true) => {
+                                        // Coalesce bursts of DHCP/NetworkManager route updates.
+                                        sleep(NETLINK_COALESCE_DELAY).await;
+                                        if let Ok(status) = guard.get_inner().drain_events_status()
+                                            && status.exhausted
+                                        {
+                                            guard.clear_ready();
+                                        }
+                                        check_routes_now = true;
                                     }
-                                    check_routes_now = true;
-                                }
-                                Ok(false) => {}
-                                Err(err) => {
-                                    drop(guard);
-                                    warn!(error = %err, "netlink watcher error; falling back to polling");
-                                    netlink = None;
-                                    check_routes_now = true;
+                                    Ok(false) => {}
+                                    Err(err) => {
+                                        drop(guard);
+                                        warn!(error = %err, "netlink watcher error; falling back to polling");
+                                        netlink = None;
+                                        check_routes_now = true;
+                                    }
                                 }
                             }
+                            Err(err) => {
+                                warn!(error = %err, "netlink readiness wait failed; falling back to polling");
+                                netlink = None;
+                                check_routes_now = true;
+                            }
                         }
-                        Err(err) => {
-                            warn!(error = %err, "netlink readiness wait failed; falling back to polling");
-                            netlink = None;
-                            check_routes_now = true;
-                        }
+                        break;
                     }
+                    () = activity.notified() => {
+                        let recent_window = match last_reset_at {
+                            Some(reset_at) => RECENT_ACTIVITY_WINDOW
+                                .min(Instant::now().saturating_duration_since(reset_at)),
+                            None => RECENT_ACTIVITY_WINDOW,
+                        };
+                        let degraded_window = recent_window.min(DEGRADED_WINDOW);
+                        let failure_streak = if degraded_window.is_zero() {
+                            0
+                        } else {
+                            activity.recent_failure_streak(degraded_window)
+                        };
+                        let has_recent_rtt = !recent_window.is_zero()
+                            && activity.recent_rtt(recent_window).is_some();
+                        if activity_notified_should_wake(
+                            last_published_state,
+                            failure_streak,
+                            has_recent_rtt,
+                        ) {
+                            next_probe_at = Instant::now();
+                            break;
+                        }
+                        // Non-transition dial activity stays inside the wait
+                        // loop without re-running route checks.
+                    }
+                    () = sleep(wait_dur) => break,
                 }
-                () = sleep(wait_dur) => {}
+            }
+            if stop_requested {
+                break;
             }
         }
     })
+}
+
+/// Decides whether a dial-activity notification breaks the wait loop for a
+/// probe tick, or is swallowed as non-transition activity. Only a
+/// transition away from `last_published_state` wakes the monitor.
+fn activity_notified_should_wake(
+    last_published_state: Option<LinkState>,
+    failure_streak: u64,
+    has_recent_rtt: bool,
+) -> bool {
+    activity_should_wake_monitor(
+        last_published_state.map(|state| state.as_str()),
+        failure_streak,
+        has_recent_rtt,
+    )
 }
 
 /// Decides one probe tick from the live activity tracker and route state.
@@ -944,6 +1006,105 @@ mod tests {
             activity_tick_decision(false, 0, RECENT_ACTIVITY_WINDOW, &activity),
             None
         );
+    }
+
+    #[test]
+    fn activity_wake_tracks_last_published_state_transitions() {
+        // Simulate the Linux monitor's wait-loop + tick state machine: a
+        // notification only breaks the wait (and the following tick only
+        // republishes) on a transition away from `last_published_state`;
+        // non-transition activity neither republishes nor reprobes.
+        let activity = TunnelActivity::new();
+        let mut last_published_state: Option<LinkState> = None;
+        let mut publishes = 0usize;
+        let mut probes = 0usize;
+
+        // Inputs the wait loop recomputes from `TunnelActivity` on each
+        // notification, mirroring `spawn_network_monitor`.
+        let notified_wakes = |last: Option<LinkState>| {
+            activity_notified_should_wake(
+                last,
+                activity.recent_failure_streak(DEGRADED_WINDOW),
+                activity.recent_rtt(RECENT_ACTIVITY_WINDOW).is_some(),
+            )
+        };
+        // One probe tick: live dial activity publishes without a bare probe;
+        // with no dial signal the tick falls back to a reachability probe.
+        let tick = |last: &mut Option<LinkState>, publishes: &mut usize, probes: &mut usize| {
+            let streak = activity.recent_failure_streak(DEGRADED_WINDOW);
+            match activity_tick_decision(false, streak, RECENT_ACTIVITY_WINDOW, &activity) {
+                Some((state, _, _)) => *last = Some(state),
+                None => {
+                    *probes += 1;
+                    let (state, _, _) = bare_probe_tick_decision(12);
+                    *last = Some(state);
+                }
+            }
+            *publishes += 1;
+        };
+
+        // Startup: no dial signal, so a tick probes and publishes `idle`.
+        tick(&mut last_published_state, &mut publishes, &mut probes);
+        assert_eq!(last_published_state, Some(LinkState::Idle));
+        assert_eq!((publishes, probes), (1, 1));
+
+        // First authenticated dial: transition idle -> connected wakes, and
+        // the tick publishes connected without a bare probe.
+        activity.record_dial_success(21);
+        assert!(notified_wakes(last_published_state));
+        tick(&mut last_published_state, &mut publishes, &mut probes);
+        assert_eq!(last_published_state, Some(LinkState::Connected));
+        assert_eq!((publishes, probes), (2, 1));
+
+        // Steady-state dials are not transitions: no wake, so the wait loop
+        // neither republishes nor reprobes.
+        activity.record_dial_success(22);
+        activity.record_dial_success(23);
+        assert!(!notified_wakes(last_published_state));
+        assert_eq!(last_published_state, Some(LinkState::Connected));
+        assert_eq!((publishes, probes), (2, 1));
+
+        // Degraded transition: the failure streak wakes connected ->
+        // reconnecting, and the tick publishes the degraded state.
+        for _ in 0..DEGRADED_DIAL_FAILURE_STREAK {
+            activity.record_dial_failure(beam_tun::DialFailure {
+                stage: beam_tun::DialFailureStage::TcpConnect,
+                kind: beam_tun::DialFailureKind::Refused,
+            });
+        }
+        assert!(notified_wakes(last_published_state));
+        tick(&mut last_published_state, &mut publishes, &mut probes);
+        assert_eq!(last_published_state, Some(LinkState::Reconnecting));
+        assert_eq!((publishes, probes), (3, 1));
+
+        // Further failures while already reconnecting do not wake, so
+        // nothing is republished or reprobed.
+        activity.record_dial_failure(beam_tun::DialFailure {
+            stage: beam_tun::DialFailureStage::TcpConnect,
+            kind: beam_tun::DialFailureKind::Refused,
+        });
+        assert!(!notified_wakes(last_published_state));
+        assert_eq!(last_published_state, Some(LinkState::Reconnecting));
+        assert_eq!((publishes, probes), (3, 1));
+
+        // Recovery: the next success clears the streak, so the transition
+        // reconnecting -> connected wakes and republishes.
+        activity.record_dial_success(9);
+        assert!(notified_wakes(last_published_state));
+        tick(&mut last_published_state, &mut publishes, &mut probes);
+        assert_eq!(last_published_state, Some(LinkState::Connected));
+        assert_eq!((publishes, probes), (4, 1));
+
+        // A fresh client with nothing published wakes on its first dial,
+        // and no dial signal never wakes.
+        let fresh = TunnelActivity::new();
+        fresh.record_dial_success(5);
+        assert!(activity_notified_should_wake(
+            None,
+            fresh.recent_failure_streak(DEGRADED_WINDOW),
+            fresh.recent_rtt(RECENT_ACTIVITY_WINDOW).is_some(),
+        ));
+        assert!(!activity_notified_should_wake(None, 0, false));
     }
 
     #[test]

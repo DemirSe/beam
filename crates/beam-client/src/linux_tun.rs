@@ -40,6 +40,9 @@ const MAX_ROUTES_STATE_BYTES: u64 = 256 * 1024;
 /// (the queue only holds packets the reader has not consumed yet).
 const TUN_TXQUEUELEN: usize = 1000;
 const IP_CHILD_DEADLINE: Duration = Duration::from_millis(500);
+/// `resolvectl` talks to systemd-resolved over D-Bus and can stall far
+/// longer than a local `ip` call, so it gets a longer child deadline.
+const RESOLVECTL_DEADLINE: Duration = Duration::from_secs(2);
 const IP_CHILD_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const MAX_IP_OUTPUT_BYTES: u64 = 64 * 1024;
 /// Keep the whole shutdown/cleanup sequence below `TimeoutStopSec=45s`.
@@ -59,6 +62,11 @@ static ROUTE_CHECK_LOG: LazyLock<RateLimiter> =
 /// At most 1 routes-state write warning per 30 s window.
 static ROUTES_STATE_WRITE_LOG: LazyLock<RateLimiter> =
     LazyLock::new(|| RateLimiter::new(1, Duration::from_secs(30)));
+/// At most 2 `resolvectl` per-link DNS warnings per 10 min window, so periodic
+/// 60 s re-applies never flood the journal when `systemd-resolved` is absent or
+/// unhealthy.
+static RESOLVED_DNS_WARN_LOG: LazyLock<RateLimiter> =
+    LazyLock::new(|| RateLimiter::new(2, Duration::from_secs(600)));
 /// Resolved `ip` (iproute2) path, cached only on success so a package installed
 /// after startup is still picked up on the next call.
 static IP_BINARY: OnceLock<&'static str> = OnceLock::new();
@@ -1113,6 +1121,9 @@ pub struct LinuxRouteGuard {
     /// `server_bypass_preexisting` vecs.
     server_ips: Vec<IpAddr>,
     local_dns_ip: Option<IpAddr>,
+    /// TUN peer re-applied as per-link DNS on every gateway reconcile, so a
+    /// systemd-resolved restart cannot silently drop it.
+    tun_dns_peer: Option<Ipv4Addr>,
     configured_bypass_v4: Vec<String>,
     configured_bypass_v6: Vec<String>,
     dynamic_bypass_v4: VecDeque<(Ipv4Addr, Instant)>,
@@ -1231,6 +1242,7 @@ impl LinuxRouteGuard {
             server_bypass_preexisting: vec![false; server_ips.len()],
             server_ips,
             local_dns_ip,
+            tun_dns_peer,
             configured_bypass_v4,
             configured_bypass_v6,
             dynamic_bypass_v4: VecDeque::new(),
@@ -1291,8 +1303,9 @@ impl LinuxRouteGuard {
             // desktop, point per-link DNS at the TUN peer IP so queries enter
             // `beamtun0` instead of leaking over the LAN router's /24 route.
             // systemd-resolved automatically reverts per-link DNS when the TUN closes.
-            if let Some(peer_ip) = tun_dns_peer {
-                configure_resolved_link_dns(ifname, peer_ip);
+            if tun_dns_peer.is_some() {
+                // `update_bypass_gateway` above applied the per-link DNS and
+                // re-applies it on every later reconcile.
                 // A global systemd-resolved drop-in that sets `DNS=` and
                 // `Domains=~.` is also queried alongside the per-link DNS set
                 // above, and removing it needs root, so name the files instead
@@ -1410,6 +1423,17 @@ impl LinuxRouteGuard {
         self.evict_v6(now, false);
     }
 
+    /// Re-applies the TUN peer as per-link DNS on systemd-resolved.
+    ///
+    /// Idempotent: a systemd-resolved restart drops per-link DNS, and the
+    /// periodic health tick calls this so recovery does not wait for a
+    /// gateway change. No-op when no TUN DNS peer is configured.
+    pub fn reapply_resolved_link_dns(&self) {
+        if let Some(peer) = self.tun_dns_peer {
+            configure_resolved_link_dns(&self.ifname, peer);
+        }
+    }
+
     /// Migrates server, local-DNS, and bypass CIDR/domain routes to `new_gw`
     /// while keeping TUN split routes active (fail-closed kill-switch) and
     /// preserving any pre-existing exact routes in the main table.
@@ -1429,6 +1453,7 @@ impl LinuxRouteGuard {
         if !self.auto_route {
             return true;
         }
+        self.reapply_resolved_link_dns();
         let snapshot = RouteSnapshot::load(new_gw);
         let state = self.bypass_routes_installed_with(new_gw, new_local_dns, |flag, prefix| {
             snapshot.check(flag, prefix)
@@ -1688,7 +1713,7 @@ impl LinuxRouteGuard {
                     }
                     return;
                 };
-                self.evict_v4(now, true);
+                self.evict_v4(now, !was_tracked);
                 let host = format!("{v4}/32");
                 match has_exact_route("-4", &host) {
                     RouteCheck::Absent => {}
@@ -1744,7 +1769,7 @@ impl LinuxRouteGuard {
                     }
                     return;
                 };
-                self.evict_v6(now, true);
+                self.evict_v6(now, !was_tracked);
                 let host = format!("{v6}/128");
                 match has_exact_route("-6", &host) {
                     RouteCheck::Absent => {}
@@ -2333,31 +2358,37 @@ fn resolve_ip_binary(
     Ok(found)
 }
 
-struct BoundedIpOutput {
+struct BoundedChildOutput {
     bytes: Vec<u8>,
     truncated: bool,
 }
 
-fn read_bounded_ip_output<R: io::Read + Send + 'static>(
+fn read_bounded_child_output<R: io::Read + Send + 'static>(
     reader: R,
-) -> std::thread::JoinHandle<BoundedIpOutput> {
+) -> std::thread::JoinHandle<BoundedChildOutput> {
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
         let read = reader.take(MAX_IP_OUTPUT_BYTES + 1).read_to_end(&mut bytes);
-        BoundedIpOutput {
+        BoundedChildOutput {
             truncated: read.is_ok_and(|n| n as u64 > MAX_IP_OUTPUT_BYTES),
             bytes,
         }
     })
 }
 
-/// Spawns one `ip` child, polls it without spinning, and kills and reaps it
+/// Spawns one child, polls it without spinning, and kills and reaps it
 /// when `deadline` passes. Both pipes are drained by bounded reader threads.
-fn spawn_ip_child(bin: &str, args: &[&str], deadline: Instant) -> io::Result<Output> {
+fn spawn_child_with_deadline(bin: &str, args: &[&str], deadline: Instant) -> io::Result<Output> {
+    // Label errors by program name (`ip`, `resolvectl`), not the full path.
+    let program = Path::new(bin)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(bin);
+    let cmd = format!("{program} {}", args.join(" "));
     if Instant::now() >= deadline {
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            format!("`ip {}` deadline exhausted", args.join(" ")),
+            format!("`{cmd}` deadline exhausted"),
         ));
     }
     let mut busy = 0;
@@ -2378,8 +2409,8 @@ fn spawn_ip_child(bin: &str, args: &[&str], deadline: Instant) -> io::Result<Out
             Err(err) => return Err(err),
         }
     };
-    let stdout = child.stdout.take().map(read_bounded_ip_output);
-    let stderr = child.stderr.take().map(read_bounded_ip_output);
+    let stdout = child.stdout.take().map(read_bounded_child_output);
+    let stderr = child.stderr.take().map(read_bounded_child_output);
 
     let status = loop {
         let polled = match child.try_wait() {
@@ -2409,7 +2440,7 @@ fn spawn_ip_child(bin: &str, args: &[&str], deadline: Instant) -> io::Result<Out
                 }
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    format!("`ip {}` timed out", args.join(" ")),
+                    format!("`{cmd}` timed out"),
                 ));
             }
             None => std::thread::sleep(IP_CHILD_POLL_INTERVAL),
@@ -2422,10 +2453,7 @@ fn spawn_ip_child(bin: &str, args: &[&str], deadline: Instant) -> io::Result<Out
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!(
-                "`ip {}` output exceeded {MAX_IP_OUTPUT_BYTES} bytes",
-                args.join(" ")
-            ),
+            format!("`{cmd}` output exceeded {MAX_IP_OUTPUT_BYTES} bytes"),
         ));
     }
     Ok(Output {
@@ -2456,7 +2484,7 @@ fn ip_delete_already_removed(args: &[&str], stderr: &str) -> bool {
 
 fn run_ip_with_deadline(args: &[&str], deadline: Instant) -> io::Result<()> {
     let deadline = child_deadline(deadline);
-    let output = spawn_ip_child(ip_binary()?, args, deadline)?;
+    let output = spawn_child_with_deadline(ip_binary()?, args, deadline)?;
     if output.status.success() {
         return Ok(());
     }
@@ -2561,7 +2589,7 @@ impl RouteSnapshot {
             Ok(bin) => bin,
             Err(err) => return RouteTable::Failed(err.to_string()),
         };
-        let output = match spawn_ip_child(
+        let output = match spawn_child_with_deadline(
             bin,
             &[family_flag, "route", "show"],
             Instant::now() + IP_CHILD_DEADLINE,
@@ -2731,7 +2759,7 @@ fn has_exact_route(family_flag: &str, prefix: &str) -> RouteCheck {
         Err(err) => return route_check_error(prefix, err),
     };
     let args = [family_flag, "route", "show", "exact", prefix];
-    let output = match spawn_ip_child(ip, &args, Instant::now() + IP_CHILD_DEADLINE) {
+    let output = match spawn_child_with_deadline(ip, &args, Instant::now() + IP_CHILD_DEADLINE) {
         Ok(output) => output,
         Err(err) => return route_check_error(prefix, err),
     };
@@ -3006,21 +3034,35 @@ fn configure_resolved_link_dns(ifname: &str, peer_ip: Ipv4Addr) {
     } else if Path::new("/bin/resolvectl").is_file() {
         "/bin/resolvectl"
     } else {
+        if let Some(suppressed) = RESOLVED_DNS_WARN_LOG.allow() {
+            warn!(dev = %ifname, dns = %peer_ip, suppressed, "systemd-resolved per-link DNS skipped: resolvectl not found");
+        }
         return;
     };
     let ip_str = peer_ip.to_string();
-    let dns_ok = Command::new(bin)
-        .args(["dns", ifname, &ip_str])
-        .status()
-        .is_ok_and(|s| s.success());
-    let dom_ok = Command::new(bin)
-        .args(["domain", ifname, "~."])
-        .status()
-        .is_ok_and(|s| s.success());
+    // Per-call outcome: each resolvectl call warns (rate-limited) on its own
+    // failure so a dropped per-link DNS is visible without flooding the journal.
+    let apply = |call: &'static str, args: &[&str]| -> bool {
+        match spawn_child_with_deadline(bin, args, Instant::now() + RESOLVECTL_DEADLINE) {
+            Ok(output) if output.status.success() => true,
+            Ok(output) => {
+                if let Some(suppressed) = RESOLVED_DNS_WARN_LOG.allow() {
+                    warn!(dev = %ifname, dns = %peer_ip, call, status = %output.status, suppressed, "systemd-resolved per-link DNS configuration failed");
+                }
+                false
+            }
+            Err(err) => {
+                if let Some(suppressed) = RESOLVED_DNS_WARN_LOG.allow() {
+                    warn!(dev = %ifname, dns = %peer_ip, call, error = %err, suppressed, "systemd-resolved per-link DNS configuration failed");
+                }
+                false
+            }
+        }
+    };
+    let dns_ok = apply("dns", &["dns", ifname, &ip_str]);
+    let dom_ok = apply("domain", &["domain", ifname, "~."]);
     if dns_ok && dom_ok {
-        info!(dev = %ifname, dns = %peer_ip, "configured systemd-resolved per-link DNS on TUN");
-    } else {
-        debug!(dev = %ifname, "systemd-resolved per-link DNS configuration skipped or unavailable");
+        debug!(dev = %ifname, dns = %peer_ip, "configured systemd-resolved per-link DNS on TUN");
     }
 }
 
@@ -3039,7 +3081,8 @@ fn detect_default_gateway(
 ) -> Option<(Option<String>, String)> {
     let args = [family_flag, "route", "show", "default"];
     let output =
-        spawn_ip_child(ip_binary().ok()?, &args, Instant::now() + IP_CHILD_DEADLINE).ok()?;
+        spawn_child_with_deadline(ip_binary().ok()?, &args, Instant::now() + IP_CHILD_DEADLINE)
+            .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -3157,6 +3200,7 @@ mod tests {
             tun_v4_net: IpNet::parse_cidr("172.19.0.1/30"),
             server_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
             local_dns_ip: None,
+            tun_dns_peer: None,
             configured_bypass_v4: Vec::new(),
             configured_bypass_v6: Vec::new(),
             dynamic_bypass_v4: VecDeque::new(),
@@ -3308,6 +3352,7 @@ default via 192.168.88.1 dev wlan0 proto dhcp metric 600
             tun_v4_net: IpNet::parse_cidr("172.19.0.1/30"),
             server_ips: vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))],
             local_dns_ip: None,
+            tun_dns_peer: None,
             configured_bypass_v4: Vec::new(),
             configured_bypass_v6: Vec::new(),
             dynamic_bypass_v4: VecDeque::new(),
@@ -3340,6 +3385,7 @@ default via 192.168.88.1 dev wlan0 proto dhcp metric 600
             tun_v4_net: IpNet::parse_cidr("172.19.0.1/30"),
             server_ips: vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))],
             local_dns_ip: None,
+            tun_dns_peer: None,
             configured_bypass_v4: vec!["198.51.100.1/32".to_owned()],
             configured_bypass_v6: Vec::new(),
             dynamic_bypass_v4: VecDeque::new(),
@@ -3474,6 +3520,56 @@ default via 192.168.88.1 dev wlan0 proto dhcp metric 600
             "the retry must not duplicate the tracked IP"
         );
         assert_eq!(guard.dynamic_bypass_v4.len(), 1);
+    }
+
+    #[test]
+    fn dynamic_bypass_refresh_at_cap_does_not_evict_another_entry() {
+        let dir = test_dir("dynamic-bypass-cap-refresh");
+        let log = dir.join("ip.log");
+        let _fake = FakeIp::new_in(
+            dir,
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> \"{}\"\n\
+                 exit 0\n",
+                log.display(),
+            ),
+        );
+        let mut guard = route_guard_for_tests();
+        let base = u32::from(Ipv4Addr::new(198, 51, 100, 0));
+        let now = Instant::now();
+        for i in 0..MAX_DYNAMIC_BYPASS_IPS {
+            guard
+                .dynamic_bypass_v4
+                .push_back((Ipv4Addr::from(base + i as u32), now));
+        }
+        assert_eq!(guard.dynamic_bypass_v4.len(), MAX_DYNAMIC_BYPASS_IPS);
+        let oldest = Ipv4Addr::from(base);
+        let refreshed = Ipv4Addr::from(base + (MAX_DYNAMIC_BYPASS_IPS - 1) as u32);
+
+        // Refreshing an already-tracked IP at the cap must not evict `oldest`.
+        guard.install_dynamic_bypass_ip(IpAddr::V4(refreshed));
+        assert_eq!(guard.dynamic_bypass_v4.len(), MAX_DYNAMIC_BYPASS_IPS);
+        assert!(
+            guard.dynamic_bypass_v4.iter().any(|(ip, _)| *ip == oldest),
+            "refresh at cap must keep the oldest valid entry"
+        );
+        assert_eq!(
+            guard
+                .dynamic_bypass_v4
+                .iter()
+                .filter(|(ip, _)| *ip == refreshed)
+                .count(),
+            1,
+            "refresh must not duplicate the tracked IP"
+        );
+
+        // A genuinely new IP at the cap still evicts the oldest entry.
+        let new_ip = Ipv4Addr::from(base + MAX_DYNAMIC_BYPASS_IPS as u32);
+        guard.install_dynamic_bypass_ip(IpAddr::V4(new_ip));
+        assert_eq!(guard.dynamic_bypass_v4.len(), MAX_DYNAMIC_BYPASS_IPS);
+        assert!(!guard.dynamic_bypass_v4.iter().any(|(ip, _)| *ip == oldest));
+        assert!(guard.dynamic_bypass_v4.iter().any(|(ip, _)| *ip == new_ip));
     }
 
     #[test]
@@ -4057,7 +4153,7 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
             ),
         );
         let start = Instant::now();
-        let err = spawn_ip_child(
+        let err = spawn_child_with_deadline(
             ip_binary().expect("fake ip"),
             &["route", "show", "default"],
             Instant::now() + Duration::from_millis(200),

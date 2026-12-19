@@ -1,7 +1,7 @@
 /*
  * beam-helper: tiny fixed-command root helper for the native Linux client.
  *
- * User commands: up, down.
+ * User commands: up/start, down/stop.
  * systemd-only commands: ctrld-off, dns-off, restore-dns.
  *
  * No shell, no user paths, no arbitrary arguments. The process clears its
@@ -123,6 +123,11 @@ static void log_reject(const char *reason, const char *command)
     syslog(LOG_WARNING, "rejected %s: uid=%u user=%s command=%s", reason,
            (unsigned)getuid(), (pw && pw->pw_name) ? pw->pw_name : "unknown",
            shown);
+    /* One-line stderr notice too: every reject path runs before sanitize(),
+     * so stdio is still the caller's here. */
+    fprintf(stderr,
+            "beam-helper: %s: command=%s; usage: beam-helper up|start|down|stop|ctrld-off|dns-off|restore-dns\n",
+            reason, shown);
 }
 
 static void close_extra_fds(void)
@@ -325,7 +330,13 @@ static int do_up(void)
         SYSTEMCTL, "--no-pager", "--no-ask-password", "--quiet",
         "start", SERVICE, NULL
     };
-    return run(argv) == 0 ? 0 : 1;
+    int rc = run(argv);
+
+    if (rc != 0) {
+        syslog(LOG_ERR, "systemctl start %s failed: exit status %d", SERVICE, rc);
+        return 1;
+    }
+    return 0;
 }
 
 static int do_down(void)
@@ -334,7 +345,13 @@ static int do_down(void)
         SYSTEMCTL, "--no-pager", "--no-ask-password", "--quiet",
         "stop", SERVICE, NULL
     };
-    return run(argv) == 0 ? 0 : 1;
+    int rc = run(argv);
+
+    if (rc != 0) {
+        syslog(LOG_ERR, "systemctl stop %s failed: exit status %d", SERVICE, rc);
+        return 1;
+    }
+    return 0;
 }
 
 int main(int argc, char **argv)
@@ -364,16 +381,17 @@ int main(int argc, char **argv)
             log_reject("dns command from non-root", command);
             return 1;
         }
-    } else if (strcmp(command, "up") != 0 && strcmp(command, "down") != 0) {
+    } else if (strcmp(command, "up") != 0 && strcmp(command, "start") != 0 &&
+               strcmp(command, "down") != 0 && strcmp(command, "stop") != 0) {
         log_reject("unknown command", command);
         return 1;
     }
 
     sanitize();
 
-    if (strcmp(command, "up") == 0)
+    if (strcmp(command, "up") == 0 || strcmp(command, "start") == 0)
         return do_up();
-    if (strcmp(command, "down") == 0)
+    if (strcmp(command, "down") == 0 || strcmp(command, "stop") == 0)
         return do_down();
     if (strcmp(command, "ctrld-off") == 0)
         return ctrld_off();
