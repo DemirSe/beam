@@ -647,6 +647,14 @@ impl ClientFileConfig {
         client.server_addrs = server_candidates[1..].to_vec();
         client.handshake_timeout = Duration::from_millis(self.limits.handshake_timeout_ms);
         client.idle_timeout = Duration::from_millis(self.limits.idle_timeout_ms);
+        // Linux desktops get the same 256 KiB initial `TCP_NOTSENT_LOWAT`
+        // as Android, inside the adaptive `TCP_INFO` tracker's 32-256 KiB
+        // clamp. Windows has no `TCP_NOTSENT_LOWAT` / `TCP_INFO`, so it
+        // stays `None`.
+        #[cfg(target_os = "linux")]
+        {
+            client.upstream_tcp_notsent_lowat = Some(256 * 1024);
+        }
 
         let server_ips: Vec<IpAddr> = {
             let mut ips = Vec::with_capacity(server_candidates.len());
@@ -1024,6 +1032,17 @@ mod tests {
         assert!(loaded.is_ok(), "bounded async load must validate");
         // The async race uses the same fixed deadline constant.
         assert_eq!(HOSTNAME_RESOLUTION_DEADLINE, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn linux_desktop_enables_upstream_tcp_notsent_lowat() {
+        let cfg = ClientFileConfig::parse_and_validate(EXAMPLE).expect("example config valid");
+        let expected = if cfg!(target_os = "linux") {
+            Some(256 * 1024)
+        } else {
+            None
+        };
+        assert_eq!(cfg.engine.client.upstream_tcp_notsent_lowat, expected);
     }
 
     #[test]

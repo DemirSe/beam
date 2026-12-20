@@ -1124,7 +1124,7 @@ const RELAY_BUFFER_START: usize = 4_096;
 /// path without consuming a splice permit, kernel pipe, or duplicated
 /// descriptors. Bulk streams promote once they cross this threshold, and
 /// one-way downloads only promote the download direction.
-const SPLICE_PROMOTION_BYTES: u64 = 16 * 1024;
+const SPLICE_PROMOTION_BYTES: u64 = 64 * 1024;
 /// Bytes between splice-permit retries on the async copy after a missed
 /// promotion.
 ///
@@ -6072,6 +6072,53 @@ mod relay_shutdown_tests {
         assert!(slot.is_none());
         assert_eq!(written.load(std::sync::atomic::Ordering::SeqCst), total);
         assert_eq!(permits.available_permits(), 0, "the held permit stays held");
+    }
+
+    #[tokio::test]
+    async fn splice_promotion_boundary_at_threshold() {
+        // One byte below the real threshold stays on the async copy to EOF;
+        // exactly the threshold hands over to splice promotion.
+        let below =
+            usize::try_from(SPLICE_PROMOTION_BYTES - 1).expect("promotion threshold fits in usize");
+        let mut reader = ChunkReader {
+            chunks: std::collections::VecDeque::from([vec![0xab_u8; below]]),
+        };
+        let mut writer = CountingWriter {
+            written: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        };
+        let (relayed, promoted) = copy_direction_bounded(
+            &mut reader,
+            &mut writer,
+            Duration::from_secs(30),
+            None,
+            Some(SPLICE_PROMOTION_BYTES),
+            None,
+        )
+        .await
+        .expect("below-threshold copy must finish cleanly");
+        assert_eq!(relayed, SPLICE_PROMOTION_BYTES - 1);
+        assert!(!promoted, "threshold - 1 bytes must not promote to splice");
+
+        let at =
+            usize::try_from(SPLICE_PROMOTION_BYTES).expect("promotion threshold fits in usize");
+        let mut reader = ChunkReader {
+            chunks: std::collections::VecDeque::from([vec![0xab_u8; at]]),
+        };
+        let mut writer = CountingWriter {
+            written: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        };
+        let (relayed, promoted) = copy_direction_bounded(
+            &mut reader,
+            &mut writer,
+            Duration::from_secs(30),
+            None,
+            Some(SPLICE_PROMOTION_BYTES),
+            None,
+        )
+        .await
+        .expect("at-threshold copy must hand over cleanly");
+        assert_eq!(relayed, SPLICE_PROMOTION_BYTES);
+        assert!(promoted, "threshold bytes must promote to splice");
     }
 
     #[tokio::test]

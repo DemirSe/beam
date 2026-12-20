@@ -524,13 +524,21 @@ with cold-dial fallback.
     applies. Production callers pass a tracker.
   - A successful TCP dial fell within the recent-activity window: 15 s on
     desktop profiles (above 128 flows) and 8 s on mobile profiles (at or
-    below 128 flows). At least 3 s elapsed since the previous warm burst
-    (`WARM_COOLDOWN_MS`). Isolated background syncs and push reconnects do
+    below 128 flows). The `RecentActivity` cooldown is 500 ms on desktop
+    profiles (`max_flows > 128`). It stays 3 s on mobile profiles
+    (`max_flows <= 128`). `NetworkChange` refills also keep the 3 s
+    cooldown (`WARM_COOLDOWN_MS`). Pool size (6), the in-flight cap (4),
+    the 30 s TTL, and the spare-permit and outage gates are unchanged.
+    Isolated background syncs and push reconnects do
     not warm. Regular polling starts at most one burst (up to 4 in-flight
     warms, bounded by pool capacity) per cooldown.
     After a network change invalidates the pool, a refill burst may start
-    through the same gates. The refill warm does not need the activity
-    test. The host must be interactive for a refill warm. The user
+    through the same gates. An interactive false-to-true screen edge
+    (`ACTION_SCREEN_ON`) triggers the same guarded refill path as a
+    network change. The refill starts at most 2 handshakes. It keeps the
+    3 s cooldown. The interactive, failure-streak, spare-permit, and
+    failure-suppression gates apply. The refill warm does not need the
+    activity test. The host must be interactive for a refill warm. The user
     dial-failure streak must be healthy for a refill warm. A failed warm
     dial feeds only the warm-only failure streak. It never feeds the
     user dial-failure streak behind `DialGate` backoff. Five warm
@@ -557,6 +565,9 @@ with cold-dial fallback.
     timeout keep correct fallback behaviour. The client probes parked
     streams at `take()` and falls back to a fresh dial. The fallback
     wastes the warm handshake. The pool counters record the waste.
+- After 60 s with zero active TCP flows, the engine runs a one-shot
+  `clear_spare_pools` reclaim. It reclaims the TX and relay spare buffers.
+  It sends no RST side effects. No periodic idle timer runs.
 - Client upstream dials are capped at 16 concurrent handshakes at `<= 128`
   flows and 32 above 128 flows, also clamped to `max_tcp_connections` itself
   (minimum 1, so `max_tcp_connections = 0` still allows one dial even though
@@ -636,10 +647,13 @@ with cold-dial fallback.
   `BeamClientConfig` (desktop/Windows configured default 30 s, Android
   60 s); when keepalive is enabled the effective value is
   `max(configured, idle + (count - 1) * interval)` (60 s at desktop
-  defaults, 30 s configured floor). Android also
-  disables keepalive and sets `TCP_NOTSENT_LOWAT=64 KiB`; desktop and Windows
-  leave lowat unset. `SO_SNDBUF` is never set. `SO_MAX_PACING_RATE` is off by
-  default (`upstream_tcp_max_pacing_rate_bps = None`); when configured, the
+  defaults, 30 s configured floor). Android disables keepalive. It sets
+  `TCP_NOTSENT_LOWAT` to 256 KiB at first. An adaptive tracker then moves
+  the value between 32 KiB and 256 KiB. Linux desktop sets 256 KiB at
+  first. It uses an adaptive `TCP_INFO` tracker. Windows leaves
+  `TCP_NOTSENT_LOWAT` unset. `SO_SNDBUF` is never set.
+  `SO_MAX_PACING_RATE` is off by default
+  (`upstream_tcp_max_pacing_rate_bps = None`); when configured, the
   bits-per-second value is rounded down to whole bytes per second and applied
   only on Linux/Android. On Linux/Android the first established candidate runs
   a once-per-process `TCP_CONGESTION=bbr` probe: an already-`bbr` socket records
@@ -743,8 +757,9 @@ with cold-dial fallback.
   The advertised receive window therefore cannot reopen merely because the
   relay task read the chunk. Pipelining is released at write acceptance rather
   than waiting for remote TCP ACKs directly; once the upstream send buffer (or
-  Android's 64 KiB `TCP_NOTSENT_LOWAT` cap) fills, write acceptance becomes
-  ACK-coupled, so the window then reflects upstream ACK progress indirectly.
+  Android's adaptive `TCP_NOTSENT_LOWAT` cap (32 KiB to 256 KiB)) fills,
+  write acceptance becomes ACK-coupled, so the window then reflects
+  upstream ACK progress indirectly.
   Intercepted DNS-over-TCP still reads through the pre-split
   `TunTcpStream::poll_read` compatibility path, which releases a chunk's credit
   as it is read rather than at upstream acceptance.

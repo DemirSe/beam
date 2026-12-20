@@ -2525,8 +2525,21 @@ impl NetStack for ProxyTcpStack {
     }
 
     fn clear_spare_pools(&mut self) {
+        // Shrink after clearing so the pool's peak-grown capacity is
+        // actually released instead of being kept for reuse; the next
+        // recycled buffer reallocates on demand. No flow state is
+        // touched, so this emits no RST and is safe with live flows.
         self.tx_buf_pool.clear();
+        self.tx_buf_pool.shrink_to_fit();
         self.relay_pool.clear();
+    }
+
+    fn active_tcp_flow_count(&self) -> usize {
+        self.conns.len()
+    }
+
+    fn has_spare_pool_buffers(&self) -> bool {
+        !self.tx_buf_pool.is_empty() || !self.relay_pool.is_empty()
     }
 
     fn poll(
@@ -3708,6 +3721,12 @@ mod scheduler_tests {
 
         stack.clear_spare_pools();
         assert!(stack.tx_buf_pool.is_empty(), "tx packet pool dropped");
+        assert_eq!(
+            stack.tx_buf_pool.capacity(),
+            0,
+            "tx pool capacity is released, not merely emptied"
+        );
+        assert!(stack.relay_pool.is_empty(), "relay pool dropped");
         assert!(
             stack.relay_pool.take_at_least(1).is_none(),
             "relay pool dropped"

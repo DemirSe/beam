@@ -95,6 +95,13 @@ impl RelayBufPool {
         }
     }
 
+    /// `true` when no buffer is currently pooled. The engine loop polls
+    /// this (with the stack's active-flow count) to time its one-shot
+    /// idle spare-pool reclaim; the stack itself arms no timer for it.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.free.lock().map(|f| f.is_empty()).unwrap_or(true)
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.free.lock().map(|f| f.len()).unwrap_or(0)
@@ -519,6 +526,21 @@ pub trait NetStack: Send + 'static {
     /// off. Event-driven only; implementations must not arm timers for it.
     /// Default no-op for stacks that hold no spare pool.
     fn clear_spare_pools(&mut self) {}
+
+    /// Number of active TCP flows the stack currently tracks. The engine
+    /// loop's one-shot idle spare-pool reclaim requires an exact count,
+    /// so the default is `usize::MAX` (unknown): stacks that do not
+    /// report a count are never reclaimed from under.
+    fn active_tcp_flow_count(&self) -> usize {
+        usize::MAX
+    }
+
+    /// `true` when a spare/recycled buffer pool currently retains any
+    /// buffer worth reclaiming once idle. Default `false`: stacks
+    /// without spare pools (or without reporting) arm no reclaim timer.
+    fn has_spare_pool_buffers(&self) -> bool {
+        false
+    }
 
     /// Shared relay buffer pool, when the stack owns one that callers may
     /// attach for screen-off clearing. Default `None`.

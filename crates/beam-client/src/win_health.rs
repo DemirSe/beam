@@ -19,7 +19,6 @@
 //! reply and the status file, so the tray can never read a state the service
 //! would deny.
 
-#[cfg(windows)]
 use std::io;
 use std::net::Ipv4Addr;
 #[cfg(windows)]
@@ -287,7 +286,13 @@ pub fn spawn_windows_network_monitor(
             }
         };
 
-        let mut last_gw = detect_gateways(tun_luid).await;
+        let mut last_gw = match detect_gateways(tun_luid).await {
+            Ok(gw) => gw,
+            Err(err) => {
+                warn!(error = %err, "physical gateway detection failed at startup; running fail-closed until the monitor retries");
+                PhysicalGateways::default()
+            }
+        };
         let mut last_offset = boottime_offset().ok();
         let mut change_alive = true;
         let mut power_alive = true;
@@ -303,6 +308,7 @@ pub fn spawn_windows_network_monitor(
         let mut last_reset_at: Option<Instant> = None;
         let mut probe_seq: u64 = u64::from(std::process::id());
         let mut last_published_state: Option<&'static str> = None;
+        let mut bypass_ok = true;
 
         loop {
             if *shutdown.borrow() {
@@ -339,39 +345,59 @@ pub fn spawn_windows_network_monitor(
                 next_route_check_at = now_mono + ROUTE_HEALTH_CHECK_INTERVAL;
             }
 
-            let (current_gw, bypass_missing, ran_reconcile) = if should_check_routes {
-                let gateways = detect_gateways(tun_luid).await;
-                let gw_moved = gateways != last_gw;
-                // When a previous reconcile left bypass routes incomplete and
-                // armed `next_route_retry_at`, self-induced `NotifyRouteChange2`
-                // events must not bypass the backoff unless the gateway itself
-                // changed or we woke from suspend.
-                let run_reconcile = gw_moved
-                    || slept_from_suspend
-                    || route_retry_due
-                    || route_periodic_due
-                    || next_route_retry_at.is_none();
-                if run_reconcile {
-                    let installed = reconcile_routes(
-                        Arc::clone(&routes),
-                        &gateways,
-                        tun_luid,
-                        tun_net,
-                        fixed_local_dns,
-                        auto_route,
-                    )
-                    .await;
-                    (gateways, auto_route && !installed, true)
+            let (current_gw, bypass_missing, ran_reconcile, gw_detect_failed) =
+                if should_check_routes {
+                    let detected = detect_gateways(tun_luid).await;
+                    if let Err(err) = &detected {
+                        warn!(error = %err, "physical gateway detection failed; keeping last-known gateways and bypass routes");
+                    }
+                    // Tri-state: a transient IP Helper failure keeps `last_gw`
+                    // so no bypass route is wiped and no generation bump fires;
+                    // the route-retry backoff below re-detects on its own
+                    // schedule. A legitimate "no gateway" stays `Ok` and
+                    // reconciles normally.
+                    let (gateways, detect_failed) = gateway_after_detection(detected, &last_gw);
+                    if detect_failed {
+                        (gateways, false, false, true)
+                    } else {
+                        let gw_moved = gateways != last_gw;
+                        // When a previous reconcile left bypass routes incomplete and
+                        // armed `next_route_retry_at`, self-induced `NotifyRouteChange2`
+                        // events must not bypass the backoff unless the gateway itself
+                        // changed or we woke from suspend.
+                        let run_reconcile = gw_moved
+                            || slept_from_suspend
+                            || route_retry_due
+                            || route_periodic_due
+                            || next_route_retry_at.is_none();
+                        if run_reconcile {
+                            let installed = reconcile_routes(
+                                Arc::clone(&routes),
+                                &gateways,
+                                tun_luid,
+                                tun_net,
+                                fixed_local_dns,
+                                auto_route,
+                            )
+                            .await;
+                            (gateways, auto_route && !installed, true, false)
+                        } else {
+                            (
+                                gateways,
+                                auto_route && next_route_retry_at.is_some(),
+                                false,
+                                false,
+                            )
+                        }
+                    }
                 } else {
-                    (gateways, auto_route && next_route_retry_at.is_some(), false)
-                }
-            } else {
-                (
-                    last_gw.clone(),
-                    auto_route && next_route_retry_at.is_some(),
-                    false,
-                )
-            };
+                    (
+                        last_gw.clone(),
+                        auto_route && next_route_retry_at.is_some(),
+                        false,
+                        false,
+                    )
+                };
 
             let gw_changed = current_gw != last_gw;
             let server_has_gw = server_has_any_gateway(
@@ -421,12 +447,28 @@ pub fn spawn_windows_network_monitor(
                 }
                 offline_backoff_secs = INITIAL_OFFLINE_BACKOFF_SECS;
                 next_probe_at = Instant::now();
-            } else if ran_reconcile && !bypass_missing {
+            } else if ran_reconcile && !bypass_missing && !gw_detect_failed {
                 next_route_retry_at = None;
                 route_retry_backoff_secs = INITIAL_OFFLINE_BACKOFF_SECS;
             }
 
-            let bypass_ok = !bypass_missing;
+            if gw_detect_failed && next_route_retry_at.is_none_or(|due| due <= Instant::now()) {
+                warn!(
+                    backoff_secs = route_retry_backoff_secs,
+                    "gateway detection failed; scheduling retry with last-known gateways kept"
+                );
+                next_route_retry_at =
+                    Some(Instant::now() + Duration::from_secs(route_retry_backoff_secs));
+                route_retry_backoff_secs = next_offline_backoff(route_retry_backoff_secs);
+            }
+
+            // A failed gateway detection skips the route check
+            // (`bypass_missing` stays false); do not latch that as healthy.
+            bypass_ok = latch_bypass_ok(
+                bypass_ok,
+                should_check_routes && !gw_detect_failed,
+                bypass_missing,
+            );
             if Instant::now() >= next_probe_at {
                 let recent_window = match last_reset_at {
                     Some(reset_at) => RECENT_ACTIVITY_WINDOW
@@ -592,24 +634,40 @@ fn publish_state(
     });
 }
 
-/// Reads the physical default gateways, treating a failed query as "none".
+/// Reads the physical default gateways.
 ///
-/// A missing gateway is not an error state for the monitor: it turns into
-/// `waiting_network` or a failed protected probe, and the next notification
-/// re-reads the table.
+/// A failed query is an `Err`, not "no gateway": the caller keeps the
+/// last-known gateways and retries through the route-retry backoff (the
+/// Linux monitor's tri-state). A legitimate empty result stays `Ok`.
 #[cfg(windows)]
-async fn detect_gateways(tun_luid: u64) -> PhysicalGateways {
+async fn detect_gateways(tun_luid: u64) -> Result<PhysicalGateways, io::Error> {
     match tokio::task::spawn_blocking(move || detect_physical_gateways(tun_luid)).await {
-        Ok(Ok(gateways)) => gateways,
-        Ok(Err(err)) => {
-            debug!(error = %err, "physical gateway query failed");
-            PhysicalGateways::default()
-        }
-        Err(err) => {
-            debug!(error = %err, "physical gateway query task failed");
-            PhysicalGateways::default()
-        }
+        Ok(result) => result,
+        Err(err) => Err(io::Error::other(format!(
+            "physical gateway query task failed: {err}"
+        ))),
     }
+}
+
+/// Resolves one gateway detection against the last-known gateways. A
+/// transient detection `Err` keeps `last_gw` (second return `true`) so the
+/// caller wipes nothing, skips the reconcile, and bumps no generation; a
+/// legitimate empty result is `Ok` and reconciles to no-gateway normally.
+///
+/// Generic over the gateway snapshot type so this pure decision is tested
+/// on every host: on Windows the caller passes the IP Helper
+/// `PhysicalGateways`, with the same semantics as the Linux monitor.
+fn gateway_after_detection<T: Clone>(detected: Result<T, io::Error>, last_gw: &T) -> (T, bool) {
+    match detected {
+        Ok(gw) => (gw, false),
+        Err(_) => (last_gw.clone(), true),
+    }
+}
+
+/// `bypass_ok` reports the result of the last route check. A tick that skips
+/// the check keeps that value instead of publishing a false green.
+fn latch_bypass_ok(prev: bool, checked: bool, missing: bool) -> bool {
+    if checked { !missing } else { prev }
 }
 
 /// Moves bypass routes to the current gateway and refreshes the socket binding.
@@ -787,6 +845,53 @@ mod tests {
             Some((STATE_CONNECTED, "dial_activity", Some(10)))
         );
         assert_eq!(probe_tick_decision(false, 0, None), None);
+    }
+
+    #[test]
+    fn transient_gateway_detection_failure_preserves_last_gateways() {
+        // Stand-in snapshot for `PhysicalGateways`: empty means no gateway,
+        // any other value a real gateway. The monitor's `gw_changed` is
+        // `current != last`, and its generation bump is gated on that.
+        let last = "192.168.1.1".to_owned();
+
+        // Transient IP Helper failure: keep `last_gw` and flag the failure so
+        // `gw != last` stays false (no gateway move or reset) and the loop
+        // arms route-retry backoff instead of reconciling against an empty set.
+        let (gw, failed) = gateway_after_detection(
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "ip helper timed out",
+            )),
+            &last,
+        );
+        assert!(failed);
+        assert_eq!(gw, last);
+
+        // A legitimate "no gateway" is `Ok` and reconciles normally.
+        let (gw, failed) = gateway_after_detection(Ok(String::new()), &last);
+        assert!(!failed);
+        assert_eq!(gw, String::new());
+        assert_ne!(gw, last);
+
+        // A real new gateway is `Ok` and marks the change.
+        let (gw, failed) = gateway_after_detection(Ok("10.0.0.1".to_owned()), &last);
+        assert!(!failed);
+        assert_eq!(gw, "10.0.0.1");
+        assert_ne!(gw, last);
+    }
+
+    #[test]
+    fn bypass_ok_latches_across_unchecked_ticks() {
+        // A tick that checked the routes reports the result of that check.
+        assert!(!latch_bypass_ok(true, true, true));
+        assert!(latch_bypass_ok(false, true, false));
+        // A tick that skipped the check (including a failed gateway
+        // detection, where `missing` stays false) keeps the last reported
+        // result instead of publishing a false green.
+        assert!(!latch_bypass_ok(false, false, false));
+        assert!(latch_bypass_ok(true, false, true));
+        // A later checked tick replaces it again.
+        assert!(latch_bypass_ok(false, true, false));
     }
 
     #[test]

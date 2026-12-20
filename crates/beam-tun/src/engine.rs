@@ -1175,9 +1175,9 @@ where
         reality_pool_size(config.max_tcp_connections),
         DEFAULT_POOL_TTL,
     ));
-    let warm_gate = Arc::new(WarmBurstGate::with_activity_window(
+    let warm_gate = Arc::new(WarmBurstGate::with_profile(
         start,
-        warm_activity_window_ms(config.max_tcp_connections),
+        config.max_tcp_connections,
     ));
     let (tun_tx, mut tun_rx) = mpsc::channel::<Vec<u8>>(TUN_TX_CHANNEL_CAP);
     stack.set_drop_counters(Arc::clone(&drops));
@@ -1259,6 +1259,19 @@ where
     let mut interactive_rx = activity
         .as_ref()
         .map(|tracker| tracker.subscribe_interactive());
+    // Previous interactive state for screen-on detection: the engine
+    // loop (not `set_interactive`) turns a false -> true transition into
+    // a guarded warm refill, so duplicate `true` broadcasts cannot
+    // re-trigger it. The off-generation rides along so a transient
+    // off-then-on flap the watch coalesced into a single wakeup still
+    // counts as that transition.
+    let mut last_interactive_state = interactive_rx.as_ref().map(|rx| *rx.borrow());
+    // One-shot idle spare-pool reclaim state (see `IdlePoolReclaim`):
+    // desktop never goes screen-off, so this is the only path that drops
+    // burst-peak spare TX/relay capacity after a burst. The engine loop
+    // drives the deadline through `next_timer_ms`; the stack arms no
+    // timer of its own.
+    let mut idle_pool_reclaim = IdlePoolReclaim::new();
 
     info!(
         mtu = device.mtu(),
@@ -1329,6 +1342,20 @@ where
         }
 
         let after_poll = Instant::now();
+        // One-shot idle spare-pool reclaim: observe this iteration's
+        // idle state (0 active TCP flows, spare pools non-empty) and, at
+        // the 60 s deadline, drop the spare pools exactly once for this
+        // idle epoch. `clear_spare_pools` touches no flow state, so it
+        // emits no RST; the cleared (now empty) pools disarm the timer
+        // until new pool activity opens a fresh epoch.
+        let elapsed_ms = u64::try_from(after_poll.saturating_duration_since(start).as_millis())
+            .unwrap_or(u64::MAX);
+        let active_tcp_flows = stack.active_tcp_flow_count();
+        let has_spare_buffers = active_tcp_flows == 0 && stack.has_spare_pool_buffers();
+        if idle_pool_reclaim.observe(elapsed_ms, active_tcp_flows, has_spare_buffers) {
+            stack.clear_spare_pools();
+        }
+        let idle_reclaim_delay = idle_pool_reclaim.next_delay_ms(elapsed_ms);
         let tcp_delay =
             stack.poll_delay_ms(after_poll.saturating_duration_since(start).as_millis() as i64);
         // Sweep due NAT entries before the biased select: a continuously ready
@@ -1340,7 +1367,7 @@ where
             u64::try_from(deadline.saturating_duration_since(after_poll).as_millis())
                 .unwrap_or(u64::MAX)
         });
-        let next_timer_ms = [tcp_delay, udp_delay, reassembly_delay]
+        let next_timer_ms = [tcp_delay, udp_delay, reassembly_delay, idle_reclaim_delay]
             .into_iter()
             .flatten()
             .min()
@@ -1586,14 +1613,38 @@ where
                 send_tun_packet(&mut device, &reply_pkt, &drops).await?;
                 udp_bridge.recycle_reply_buf(reply_pkt);
             }
-            // Screen-off wake only: the loop top clears the stack TX pool
-            // when the generation advanced. No packet or timer work here.
+            // Interactivity wake: the loop top clears the stack TX pool
+            // when the screen-off generation advanced. A false -> true
+            // transition additionally triggers the guarded network-change
+            // warm refill (screen-on only, healthy streaks, spare permit,
+            // 3 s cooldown stamped inside the tasks), so a host that
+            // woke from screen-off does not pay cold dials for its first
+            // burst. Duplicate `true` broadcasts are filtered by the
+            // previous-state comparison inside the helper.
             Ok(()) = async {
                 match interactive_rx.as_mut() {
                     Some(rx) => rx.changed().await,
                     None => std::future::pending().await,
                 }
-            } => {}
+            } => {
+                if let (Some(rx), Some(previous)) =
+                    (interactive_rx.as_mut(), last_interactive_state)
+                {
+                    let current = *rx.borrow();
+                    maybe_spawn_reality_warm_on_screen_on_transition(
+                        previous,
+                        current,
+                        Arc::clone(&client_config),
+                        Arc::clone(&dial_gate),
+                        Arc::clone(&reality_pool),
+                        Arc::clone(&warm_gate),
+                        activity.clone(),
+                        network_reset.clone(),
+                        shutdown.clone(),
+                    );
+                    last_interactive_state = Some(current);
+                }
+            }
             () = stack_waker.notified() => {}
             () = async {
                 match timer_deadline {
@@ -2158,8 +2209,8 @@ async fn relay_c2s<W: AsyncWriteExt + Unpin>(
     upstream_notsent_lowat: Option<u32>,
     upstream_fd: Option<std::os::raw::c_int>,
 ) {
-    // Adaptive `TCP_NOTSENT_LOWAT` tracking (Android sets the initial
-    // value; desktop profiles keep `None` and pay nothing here). The
+    // Adaptive `TCP_NOTSENT_LOWAT` tracking (Android and Linux desktop set
+    // the initial value; Windows keeps `None` and pays nothing here). The
     // tracker samples `TCP_INFO` once per 1 MiB written from
     // `on_bytes_written`, so there are no timers and no idle syscalls.
     let mut lowat_tracker = upstream_notsent_lowat.map(AdaptiveNotsentLowat::new);
@@ -3073,10 +3124,85 @@ fn warm_activity_window_ms(max_tcp_connections: usize) -> u64 {
     }
 }
 
-/// Minimum gap between two speculative warms. A screen-on app that polls
-/// inside the activity window keeps passing the activity test, so without
-/// this floor each poll would double the upstream handshake rate.
+/// Minimum gap between two speculative warms on mobile profiles
+/// (`<= 128` flows) and for every network-change refill. A screen-on app
+/// that polls inside the activity window keeps passing the activity test,
+/// so without this floor each poll would double the upstream handshake rate.
 const WARM_COOLDOWN_MS: u64 = 3_000;
+
+/// Recent-activity cooldown on desktop profiles (`> 128` flows, matching
+/// [`reality_pool_size`]): sequential desktop HTTPS bursts drain the
+/// initial warms and then dial again well inside 3 s, so the refill cadence
+/// must be short enough to top the pool up between bursts instead of
+/// paying a cold REALITY dial for every dial in the rest of a 3 s window.
+/// Network-change refills keep [`WARM_COOLDOWN_MS`] on every profile, so
+/// network-flap storms stay bounded to one burst per 3 s.
+const WARM_COOLDOWN_DESKTOP_MS: u64 = 500;
+
+/// Profile-aware recent-activity warm cooldown: 500 ms on desktop
+/// (`> 128` flows), [`WARM_COOLDOWN_MS`] on mobile (`<= 128`).
+fn warm_recent_cooldown_ms(max_tcp_connections: usize) -> u64 {
+    if max_tcp_connections <= 128 {
+        WARM_COOLDOWN_MS
+    } else {
+        WARM_COOLDOWN_DESKTOP_MS
+    }
+}
+
+/// One-shot idle spare-pool reclaim delay: when the stack holds no active
+/// TCP flow and its spare TX/relay buffer pools stay non-empty for this
+/// long, the engine loop drops the spare pools once (see
+/// `IdlePoolReclaim`). Desktop never goes screen-off, so without this the
+/// pools would retain burst-peak capacity indefinitely.
+const IDLE_POOL_RECLAIM_AFTER_MS: u64 = 60_000;
+
+/// One-shot-per-idle-epoch spare-pool reclaim state.
+///
+/// The engine loop feeds every iteration's `(now_ms, active_tcp_flows,
+/// has_spare_buffers)` snapshot here. The first idle observation (zero
+/// active flows, spare pools non-empty) opens an epoch; [`Self::observe`]
+/// returns `true` exactly once when the epoch has lasted
+/// [`IDLE_POOL_RECLAIM_AFTER_MS`], and the caller then clears the spare
+/// pools. Clearing empties the pools, so the next observation disarms the
+/// timer: no periodic wakeup is armed after reclaim. A new epoch (and
+/// timer) opens only when pool activity makes a spare pool non-empty
+/// again. Any active flow or empty pools reset the epoch, so a flow that
+/// arrives before the deadline exempts the pools from reclaim and the
+/// full delay must elapse again afterwards.
+#[derive(Debug, Default)]
+struct IdlePoolReclaim {
+    /// Elapsed-ms start of the current idle epoch (`None` = disarmed).
+    idle_since_ms: Option<u64>,
+}
+
+impl IdlePoolReclaim {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records one loop observation; `true` exactly once per idle epoch,
+    /// when the caller must clear the spare pools now.
+    fn observe(&mut self, now_ms: u64, active_tcp_flows: usize, has_spare_buffers: bool) -> bool {
+        if active_tcp_flows > 0 || !has_spare_buffers {
+            self.idle_since_ms = None;
+            return false;
+        }
+        let since = *self.idle_since_ms.get_or_insert(now_ms);
+        if now_ms.saturating_sub(since) >= IDLE_POOL_RECLAIM_AFTER_MS {
+            self.idle_since_ms = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Milliseconds until the reclaim deadline, or `None` when disarmed
+    /// (no idle epoch running, so the engine loop arms no timer for it).
+    fn next_delay_ms(&self, now_ms: u64) -> Option<u64> {
+        self.idle_since_ms
+            .map(|since| IDLE_POOL_RECLAIM_AFTER_MS.saturating_sub(now_ms.saturating_sub(since)))
+    }
+}
 
 /// Max warm tasks one trigger may spawn. The pool itself caps concurrent
 /// in-flight claims (`min(max_idle, DEFAULT_MAX_IN_FLIGHT_WARMS)`), so this
@@ -3100,6 +3226,10 @@ struct WarmBurstGate {
     /// Gap in ms between consecutive successful dials that still counts as
     /// recent activity worth pre-warming for.
     activity_window_ms: u64,
+    /// Recent-activity warm cooldown in ms (profile-aware, see
+    /// [`warm_recent_cooldown_ms`]). Network-change refills ignore this
+    /// and always use [`WARM_COOLDOWN_MS`] (see `cooldown_ms_for`).
+    recent_cooldown_ms: u64,
     /// Elapsed ms since `engine_start` + 1 of the previous successful TCP dial
     /// (`0` = none yet).
     last_dial_ms_plus_one: AtomicU64,
@@ -3146,18 +3276,45 @@ struct WarmBurstGate {
 }
 
 impl WarmBurstGate {
-    /// Test-only constructor defaulting to the desktop activity window.
-    /// Production must use [`Self::with_activity_window`] with the
-    /// profile-aware window, so a mobile caller can never silently get
-    /// the desktop window.
+    /// Test-only constructor defaulting to the desktop profile (15 s
+    /// activity window, 500 ms recent-activity cooldown). Production must
+    /// use [`Self::with_profile`] with the connection cap, so a mobile
+    /// caller can never silently get the desktop window or cooldown.
     #[cfg(test)]
     fn new(engine_start: Instant) -> Self {
-        Self::with_activity_window(engine_start, WARM_ACTIVITY_WINDOW_DESKTOP_MS)
+        Self::with_window_and_cooldown(
+            engine_start,
+            WARM_ACTIVITY_WINDOW_DESKTOP_MS,
+            WARM_COOLDOWN_DESKTOP_MS,
+        )
     }
 
+    /// Production constructor: activity window and recent-activity
+    /// cooldown both derive from the profile's connection cap.
+    fn with_profile(engine_start: Instant, max_tcp_connections: usize) -> Self {
+        Self::with_window_and_cooldown(
+            engine_start,
+            warm_activity_window_ms(max_tcp_connections),
+            warm_recent_cooldown_ms(max_tcp_connections),
+        )
+    }
+
+    /// Explicit-window constructor with the mobile/network cooldown floor.
+    /// Tests use it to pin the `<= 128` profile; production uses
+    /// [`Self::with_profile`].
+    #[cfg(test)]
     fn with_activity_window(engine_start: Instant, activity_window_ms: u64) -> Self {
+        Self::with_window_and_cooldown(engine_start, activity_window_ms, WARM_COOLDOWN_MS)
+    }
+
+    fn with_window_and_cooldown(
+        engine_start: Instant,
+        activity_window_ms: u64,
+        recent_cooldown_ms: u64,
+    ) -> Self {
         Self {
             activity_window_ms,
+            recent_cooldown_ms,
             last_dial_ms_plus_one: AtomicU64::new(0),
             recent_dials: AtomicU64::new(0),
             last_warm_window_packed: AtomicU64::new(0),
@@ -3203,17 +3360,39 @@ impl WarmBurstGate {
         self.recent_dials.swap(0, Ordering::AcqRel)
     }
 
-    /// Returns `true` when no warm was stamped within [`WARM_COOLDOWN_MS`], so
-    /// a new warm may be attempted. Pure check: stamps nothing.
-    fn warm_cooldown_elapsed(&self) -> bool {
-        let now_ms = u64::try_from(self.engine_start.elapsed().as_millis()).unwrap_or(u64::MAX - 1);
-        self.warm_cooldown_elapsed_at(now_ms)
+    /// Cooldown a trigger must wait out: the profile-aware
+    /// recent-activity cooldown for dial-driven warms, and the plain
+    /// [`WARM_COOLDOWN_MS`] floor for network-change refills on every
+    /// profile (flap storms stay at one burst per 3 s even on desktop).
+    fn cooldown_ms_for(&self, trigger: WarmTrigger) -> u64 {
+        match trigger {
+            WarmTrigger::RecentActivity => self.recent_cooldown_ms,
+            WarmTrigger::NetworkChange => WARM_COOLDOWN_MS,
+        }
     }
 
+    /// Returns `true` when no warm was stamped within the trigger's
+    /// cooldown, so a new warm may be attempted. Pure check: stamps
+    /// nothing. The no-time form is the recent-activity trigger.
+    fn warm_cooldown_elapsed(&self) -> bool {
+        self.warm_cooldown_elapsed_for(WarmTrigger::RecentActivity)
+    }
+
+    fn warm_cooldown_elapsed_for(&self, trigger: WarmTrigger) -> bool {
+        let now_ms = u64::try_from(self.engine_start.elapsed().as_millis()).unwrap_or(u64::MAX - 1);
+        self.warm_cooldown_elapsed_for_at(now_ms, trigger)
+    }
+
+    #[cfg(test)]
     fn warm_cooldown_elapsed_at(&self, now_ms: u64) -> bool {
+        self.warm_cooldown_elapsed_for_at(now_ms, WarmTrigger::RecentActivity)
+    }
+
+    fn warm_cooldown_elapsed_for_at(&self, now_ms: u64, trigger: WarmTrigger) -> bool {
         let packed = self.last_warm_window_packed.load(Ordering::Acquire);
         packed == 0
-            || now_ms.saturating_sub((packed >> WARM_BURST_LEFT_SHIFT) - 1) >= WARM_COOLDOWN_MS
+            || now_ms.saturating_sub((packed >> WARM_BURST_LEFT_SHIFT) - 1)
+                >= self.cooldown_ms_for(trigger)
     }
 
     /// Atomically stamps the warm cooldown when it has elapsed. Stamping is
@@ -3223,9 +3402,9 @@ impl WarmBurstGate {
     /// a window grants `burst` dials for that window, so one trigger can
     /// refill several pool slots at once while later triggers still wait
     /// out the cooldown.
-    fn try_stamp_warm_burst(&self, burst: usize) -> bool {
+    fn try_stamp_warm_burst_for(&self, burst: usize, trigger: WarmTrigger) -> bool {
         let now_ms = u64::try_from(self.engine_start.elapsed().as_millis()).unwrap_or(u64::MAX - 1);
-        self.try_stamp_warm_burst_at(now_ms, burst)
+        self.try_stamp_warm_burst_for_at(now_ms, burst, trigger)
     }
 
     #[cfg(test)]
@@ -3233,13 +3412,19 @@ impl WarmBurstGate {
         self.try_stamp_warm_burst_at(now_ms, 1)
     }
 
+    #[cfg(test)]
     fn try_stamp_warm_burst_at(&self, now_ms: u64, burst: usize) -> bool {
+        self.try_stamp_warm_burst_for_at(now_ms, burst, WarmTrigger::RecentActivity)
+    }
+
+    fn try_stamp_warm_burst_for_at(&self, now_ms: u64, burst: usize, trigger: WarmTrigger) -> bool {
         let burst = u64::try_from(burst.clamp(1, 15)).unwrap_or(1);
         let stamp = now_ms.saturating_add(1);
+        let cooldown_ms = self.cooldown_ms_for(trigger);
         loop {
             let packed = self.last_warm_window_packed.load(Ordering::Acquire);
             let window_open = packed == 0
-                || now_ms.saturating_sub((packed >> WARM_BURST_LEFT_SHIFT) - 1) >= WARM_COOLDOWN_MS;
+                || now_ms.saturating_sub((packed >> WARM_BURST_LEFT_SHIFT) - 1) >= cooldown_ms;
             let next = if window_open {
                 // This admission opens the window and spends one of `burst`.
                 pack_warm_window(stamp, burst - 1)
@@ -3398,6 +3583,51 @@ fn maybe_spawn_reality_warm_on_network_change(
     );
 }
 
+/// `true` when `current` is a screen-on transition from `previous`: the
+/// host became interactive. Covers the plain false -> true edge and a
+/// transient off-then-on flap the watch coalesced before the engine loop
+/// next ran (interactive again, but the off-generation advanced). A
+/// duplicate `true` broadcast (interactive already, generation unchanged)
+/// is not a transition and must not re-trigger a refill.
+fn is_screen_on_transition(previous: InteractiveState, current: InteractiveState) -> bool {
+    current.interactive
+        && (!previous.interactive || current.off_generation != previous.off_generation)
+}
+
+/// Screen-on warm refill: on a false -> true interactivity transition,
+/// refill the (screen-off-invalidated) REALITY pool through the exact
+/// guarded network-change path — interactive/screen-on only, healthy
+/// user and warm failure streaks, pool room, spare dial permit, and the
+/// 3 s cooldown stamped inside the tasks, which bounds rapid off/on
+/// flaps to one burst per cooldown window. Called from the engine loop's
+/// interactivity branch only, never from `set_interactive`, so duplicate
+/// broadcasts cannot re-trigger it.
+#[allow(clippy::too_many_arguments)]
+fn maybe_spawn_reality_warm_on_screen_on_transition(
+    previous: InteractiveState,
+    current: InteractiveState,
+    client_config: Arc<BeamClientConfig>,
+    dial_gate: Arc<DialGate>,
+    reality_pool: Arc<RealityPool>,
+    warm_gate: Arc<WarmBurstGate>,
+    activity: Option<Arc<TunnelActivity>>,
+    network_reset: Option<watch::Receiver<u64>>,
+    shutdown: watch::Receiver<bool>,
+) {
+    if !is_screen_on_transition(previous, current) {
+        return;
+    }
+    maybe_spawn_reality_warm_on_network_change(
+        client_config,
+        dial_gate,
+        reality_pool,
+        warm_gate,
+        activity,
+        network_reset,
+        shutdown,
+    );
+}
+
 /// Spawns a burst of background REALITY TLS pre-warms (up to
 /// [`MAX_BURST_WARM_SPAWNS`] tasks, further bounded by the pool's in-flight
 /// claim cap and remaining idle capacity) when the host is interactive,
@@ -3481,7 +3711,7 @@ fn maybe_spawn_warm_inner(
             warm_spawn_target(headroom, trigger, warm_gate.take_recent_dials())
         }
         WarmTrigger::NetworkChange => {
-            if !warm_gate.warm_cooldown_elapsed() {
+            if !warm_gate.warm_cooldown_elapsed_for(WarmTrigger::NetworkChange) {
                 debug!("skipping network-change warm refill: warm cooldown has not elapsed");
                 return;
             }
@@ -3566,7 +3796,7 @@ fn maybe_spawn_warm_inner(
             // attempts above never burned it. The first task of a burst grants
             // the window's burst budget; tasks beyond the budget abort before
             // dialing.
-            if !task_gate.try_stamp_warm_burst(task_burst_budget) {
+            if !task_gate.try_stamp_warm_burst_for(task_burst_budget, trigger) {
                 return;
             }
             tokio::select! {
@@ -5788,9 +6018,17 @@ mod tests {
         assert_eq!(WARM_ACTIVITY_WINDOW_DESKTOP_MS, 15_000);
         assert_eq!(WARM_ACTIVITY_WINDOW_MOBILE_MS, 8_000);
         assert_eq!(WARM_COOLDOWN_MS, 3_000, "cooldown floor stays at 3 s");
+        // Profile-aware recent-activity cooldown: desktop (>128) 500 ms,
+        // mobile (<=128) keeps the 3 s floor.
+        assert_eq!(warm_recent_cooldown_ms(256), WARM_COOLDOWN_DESKTOP_MS);
+        assert_eq!(warm_recent_cooldown_ms(129), WARM_COOLDOWN_DESKTOP_MS);
+        assert_eq!(warm_recent_cooldown_ms(128), WARM_COOLDOWN_MS);
+        assert_eq!(warm_recent_cooldown_ms(64), WARM_COOLDOWN_MS);
+        assert_eq!(WARM_COOLDOWN_DESKTOP_MS, 500);
 
         // First dial only baselines; a dial within the window is recent
-        // activity. The default gate is the desktop 15 s window.
+        // activity. The default gate is the desktop profile (15 s window,
+        // 500 ms recent-activity cooldown).
         // Recording activity alone stamps nothing: an activity sighting whose
         // warm is then rejected (pool full, no spare permit, claim lost)
         // must not burn the cooldown, so stamping at 10_400 right after the
@@ -5801,17 +6039,41 @@ mod tests {
         assert!(gate.try_stamp_warm_at(10_400));
         // A second warm within the cooldown is refused even though the
         // activity test still passes, so polling inside the window cannot
-        // double the upstream handshake rate.
+        // double the upstream handshake rate. On desktop the floor is
+        // 500 ms: 10_899 still blocks, 10_900 admits.
         assert!(!gate.warm_cooldown_elapsed_at(10_400));
         assert!(!gate.try_stamp_warm_at(10_400));
         assert!(gate.record_dial_and_is_recent_activity_at(10_600));
-        assert!(!gate.warm_cooldown_elapsed_at(13_399));
-        assert!(!gate.try_stamp_warm_at(13_399));
-        assert!(gate.warm_cooldown_elapsed_at(13_400));
-        assert!(gate.try_stamp_warm_at(13_400));
-        assert!(gate.record_dial_and_is_recent_activity_at(13_600));
-        assert!(!gate.try_stamp_warm_at(16_399));
-        assert!(gate.try_stamp_warm_at(16_400));
+        assert!(!gate.warm_cooldown_elapsed_at(10_899));
+        assert!(!gate.try_stamp_warm_at(10_899));
+        assert!(gate.warm_cooldown_elapsed_at(10_900));
+        assert!(gate.try_stamp_warm_at(10_900));
+        assert!(gate.record_dial_and_is_recent_activity_at(11_100));
+        assert!(!gate.try_stamp_warm_at(11_399));
+        assert!(gate.try_stamp_warm_at(11_400));
+        // Production `with_profile` wiring: mobile (<=128) keeps the full 3 s
+        // recent-activity floor, while desktop (>128) gets the 500 ms floor.
+        let mobile_cooldown = WarmBurstGate::with_profile(Instant::now(), 128);
+        assert!(mobile_cooldown.try_stamp_warm_at(10_000));
+        assert!(!mobile_cooldown.warm_cooldown_elapsed_at(12_999));
+        assert!(!mobile_cooldown.try_stamp_warm_at(12_999));
+        assert!(mobile_cooldown.warm_cooldown_elapsed_at(13_000));
+        assert!(mobile_cooldown.try_stamp_warm_at(13_000));
+        let desktop_profile = WarmBurstGate::with_profile(Instant::now(), 256);
+        assert!(desktop_profile.try_stamp_warm_at(10_000));
+        assert!(!desktop_profile.warm_cooldown_elapsed_at(10_499));
+        assert!(desktop_profile.warm_cooldown_elapsed_at(10_500));
+        // Network-change refills keep the 3 s floor even on a desktop gate:
+        // a refill stamped at 20_000 still blocks that trigger at +500 ms
+        // (when recent activity would already admit) and admits at +3 s.
+        let desktop_refill = WarmBurstGate::new(Instant::now());
+        assert!(desktop_refill.try_stamp_warm_burst_for_at(20_000, 1, WarmTrigger::NetworkChange));
+        assert!(!desktop_refill.warm_cooldown_elapsed_for_at(20_500, WarmTrigger::NetworkChange));
+        assert!(
+            desktop_refill.warm_cooldown_elapsed_for_at(20_500, WarmTrigger::RecentActivity),
+            "the desktop recent-activity trigger sees its 500 ms floor"
+        );
+        assert!(desktop_refill.warm_cooldown_elapsed_for_at(23_000, WarmTrigger::NetworkChange));
 
         // Desktop boundary: exactly 15 s after the previous dial still
         // counts as recent activity; 15_001 ms does not (and re-baselines).
@@ -5879,21 +6141,104 @@ mod tests {
 
     #[test]
     fn warm_burst_stamp_admits_up_to_burst_per_window() {
+        // Default gate is the desktop profile: 500 ms cooldown windows.
         let gate = WarmBurstGate::new(Instant::now());
         // One window grants exactly `burst` admissions, then refuses.
         assert!(gate.try_stamp_warm_burst_at(10_000, 2));
         assert!(gate.try_stamp_warm_burst_at(10_000, 2));
         assert!(!gate.try_stamp_warm_burst_at(10_000, 2));
-        assert!(!gate.try_stamp_warm_burst_at(12_999, 2));
+        assert!(!gate.try_stamp_warm_burst_at(10_499, 2));
         // The single-stamp form still grants exactly one per window.
-        assert!(gate.try_stamp_warm_burst_at(13_000, 1));
-        assert!(!gate.try_stamp_warm_burst_at(13_000, 1));
+        assert!(gate.try_stamp_warm_burst_at(10_500, 1));
+        assert!(!gate.try_stamp_warm_burst_at(10_500, 1));
         // A later burst reopens with its own budget.
-        assert!(gate.try_stamp_warm_burst_at(16_000, 2));
-        assert!(gate.try_stamp_warm_burst_at(16_000, 2));
-        assert!(!gate.try_stamp_warm_burst_at(16_000, 2));
-        assert!(!gate.warm_cooldown_elapsed_at(18_999));
-        assert!(gate.warm_cooldown_elapsed_at(19_000));
+        assert!(gate.try_stamp_warm_burst_at(11_000, 2));
+        assert!(gate.try_stamp_warm_burst_at(11_000, 2));
+        assert!(!gate.try_stamp_warm_burst_at(11_000, 2));
+        assert!(!gate.warm_cooldown_elapsed_at(11_499));
+        assert!(gate.warm_cooldown_elapsed_at(11_500));
+    }
+
+    #[test]
+    fn idle_pool_reclaim_fires_once_at_sixty_seconds_and_rearms_on_activity() {
+        assert_eq!(IDLE_POOL_RECLAIM_AFTER_MS, 60_000);
+        let mut reclaim = IdlePoolReclaim::new();
+        // Empty pools arm nothing.
+        assert!(!reclaim.observe(0, 0, false));
+        assert_eq!(reclaim.next_delay_ms(0), None);
+        // Pool activity opens the idle epoch; before 60 s the pools are
+        // retained and the deadline stays armed.
+        assert!(!reclaim.observe(1_000, 0, true));
+        assert_eq!(reclaim.next_delay_ms(1_000), Some(60_000));
+        assert!(!reclaim.observe(60_999, 0, true));
+        assert_eq!(reclaim.next_delay_ms(60_999), Some(1));
+        // At 60 s the caller reclaims; the cleared (empty) pools then
+        // disarm the timer, so no periodic wakeup survives the reclaim.
+        assert!(reclaim.observe(61_000, 0, true));
+        assert!(!reclaim.observe(61_000, 0, false));
+        assert_eq!(reclaim.next_delay_ms(61_000), None);
+        assert!(!reclaim.observe(300_000, 0, false));
+        assert_eq!(reclaim.next_delay_ms(300_000), None);
+        // New pool activity re-arms a fresh one-shot epoch.
+        assert!(!reclaim.observe(300_000, 0, true));
+        assert_eq!(reclaim.next_delay_ms(300_000), Some(60_000));
+        assert!(reclaim.observe(360_000, 0, true));
+    }
+
+    #[test]
+    fn idle_pool_reclaim_active_flow_exempts_and_resets_the_epoch() {
+        let mut reclaim = IdlePoolReclaim::new();
+        assert!(!reclaim.observe(0, 0, true));
+        // An active flow before the deadline exempts the pools and
+        // resets the epoch: the full 60 s must elapse again afterwards.
+        assert!(!reclaim.observe(30_000, 1, true));
+        assert_eq!(reclaim.next_delay_ms(30_000), None);
+        assert!(!reclaim.observe(30_000, 0, true));
+        assert!(!reclaim.observe(89_999, 0, true));
+        assert!(reclaim.observe(90_000, 0, true));
+        // Pools draining to empty mid-epoch also reset it.
+        let mut reclaim = IdlePoolReclaim::new();
+        assert!(!reclaim.observe(0, 0, true));
+        assert!(!reclaim.observe(10_000, 0, false));
+        assert_eq!(reclaim.next_delay_ms(10_000), None);
+        assert!(!reclaim.observe(10_000, 0, true));
+        assert!(!reclaim.observe(69_999, 0, true));
+        assert!(reclaim.observe(70_000, 0, true));
+    }
+
+    #[test]
+    fn screen_on_transition_detects_edges_and_coalesced_flaps_only() {
+        let on0 = InteractiveState {
+            interactive: true,
+            off_generation: 0,
+        };
+        let off1 = InteractiveState {
+            interactive: false,
+            off_generation: 1,
+        };
+        let on1 = InteractiveState {
+            interactive: true,
+            off_generation: 1,
+        };
+        let on2 = InteractiveState {
+            interactive: true,
+            off_generation: 2,
+        };
+        let off2 = InteractiveState {
+            interactive: false,
+            off_generation: 2,
+        };
+        // Plain false -> true edge.
+        assert!(is_screen_on_transition(off1, on1));
+        // Off-then-on flap coalesced into one engine wakeup: interactive
+        // again, but the generation advanced past the previous state.
+        assert!(is_screen_on_transition(on0, on2));
+        // Duplicate `true` broadcast: no transition.
+        assert!(!is_screen_on_transition(on0, on0));
+        assert!(!is_screen_on_transition(on1, on1));
+        // Screen-off (or staying off) never triggers a refill.
+        assert!(!is_screen_on_transition(on1, off2));
+        assert!(!is_screen_on_transition(off1, off2));
     }
 
     #[test]
@@ -6625,6 +6970,160 @@ mod tests {
                 "the 3 s cooldown must refuse an immediate second refill"
             );
             assert_no_new_accepts(&harness, 2).await;
+
+            harness.shutdown();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[allow(clippy::too_many_arguments)]
+    fn attempt_screen_on_warm(
+        previous: InteractiveState,
+        current: InteractiveState,
+        client: Arc<BeamClientConfig>,
+        dial_gate: Arc<DialGate>,
+        pool: Arc<RealityPool>,
+        gate: Arc<WarmBurstGate>,
+        activity: Option<Arc<TunnelActivity>>,
+        shutdown: watch::Receiver<bool>,
+    ) {
+        maybe_spawn_reality_warm_on_screen_on_transition(
+            previous, current, client, dial_gate, pool, gate, activity, None, shutdown,
+        );
+    }
+
+    /// Screen-on refill: a false -> true transition spawns the guarded
+    /// burst when healthy with a spare permit; a duplicate `true` spawns
+    /// nothing, and a rapid off/on flap right after stays inside the 3 s
+    /// network-change cooldown.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn screen_on_warm_refill_fires_once_and_flap_stays_in_cooldown() {
+        timeout(WARM_TIMEOUT, async {
+            let harness = WarmHarness::start().await;
+            let client = Arc::new(warm_test_client_config(harness.addr));
+            let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+            let activity = Arc::new(TunnelActivity::new());
+            let rx = activity.subscribe_interactive();
+
+            // Duplicate `true` broadcast (already interactive, generation
+            // unchanged): the transition filter must spawn nothing.
+            let dup_pool = Arc::new(RealityPool::new(2, DEFAULT_POOL_TTL));
+            let dup_gate = Arc::new(WarmBurstGate::new(Instant::now()));
+            let previous = *rx.borrow();
+            activity.set_interactive(true);
+            let current = *rx.borrow();
+            attempt_screen_on_warm(
+                previous,
+                current,
+                Arc::clone(&client),
+                Arc::new(DialGate::new(4, Instant::now())),
+                Arc::clone(&dup_pool),
+                Arc::clone(&dup_gate),
+                Some(Arc::clone(&activity)),
+                shutdown_rx.clone(),
+            );
+            assert_eq!(
+                dup_gate.spawned_warm_count(),
+                0,
+                "a duplicate screen-on broadcast must not refill"
+            );
+            assert_eq!(dup_pool.idle_len(), 0);
+
+            // Healthy false -> true: the guarded refill spawns a burst.
+            let pool = Arc::new(RealityPool::new(2, DEFAULT_POOL_TTL));
+            let gate = Arc::new(WarmBurstGate::new(Instant::now()));
+            activity.set_interactive(false);
+            let previous = *rx.borrow();
+            activity.set_interactive(true);
+            let current = *rx.borrow();
+            attempt_screen_on_warm(
+                previous,
+                current,
+                Arc::clone(&client),
+                Arc::new(DialGate::new(4, Instant::now())),
+                Arc::clone(&pool),
+                Arc::clone(&gate),
+                Some(Arc::clone(&activity)),
+                shutdown_rx.clone(),
+            );
+            assert_eq!(
+                gate.spawned_warm_count(),
+                2,
+                "screen-on with a spare permit must spawn the refill burst"
+            );
+            wait_for_idle(&pool, 2).await;
+            wait_for_accepts(&harness, 2).await;
+
+            // Rapid off/on flap: consume one refill so the pool has room,
+            // then the flap's refill must be refused by the 3 s cooldown
+            // the first burst stamped.
+            assert!(pool.take().is_some(), "consume one screen-on refill");
+            activity.set_interactive(false);
+            let previous = *rx.borrow();
+            activity.set_interactive(true);
+            let current = *rx.borrow();
+            attempt_screen_on_warm(
+                previous,
+                current,
+                client,
+                Arc::new(DialGate::new(4, Instant::now())),
+                pool,
+                Arc::clone(&gate),
+                Some(activity),
+                shutdown_rx,
+            );
+            assert_eq!(
+                gate.spawned_warm_count(),
+                2,
+                "a rapid off/on flap must stay bounded by the cooldown"
+            );
+            assert_no_new_accepts(&harness, 2).await;
+
+            harness.shutdown();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    /// Screen-on during an outage: the false -> true transition fires the
+    /// guarded refill, whose failure-streak gate spawns zero warms.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn screen_on_warm_refill_skips_outage_streak() {
+        timeout(WARM_TIMEOUT, async {
+            let harness = WarmHarness::start().await;
+            let client = Arc::new(warm_test_client_config(harness.addr));
+            let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+            let pool = Arc::new(RealityPool::new(2, DEFAULT_POOL_TTL));
+            let gate = Arc::new(WarmBurstGate::new(Instant::now()));
+            let activity = Arc::new(TunnelActivity::new());
+            for _ in 0..OUTAGE_BACKOFF_STREAK {
+                activity.record_dial_failure(test_failure());
+            }
+            let rx = activity.subscribe_interactive();
+            activity.set_interactive(false);
+            let previous = *rx.borrow();
+            activity.set_interactive(true);
+            let current = *rx.borrow();
+            attempt_screen_on_warm(
+                previous,
+                current,
+                client,
+                Arc::new(DialGate::new(4, Instant::now())),
+                pool,
+                gate.clone(),
+                Some(activity),
+                shutdown_rx,
+            );
+            assert_eq!(
+                gate.spawned_warm_count(),
+                0,
+                "screen-on during an outage must spawn no warm"
+            );
+            assert_no_new_accepts(&harness, 0).await;
 
             harness.shutdown();
         })
