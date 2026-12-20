@@ -250,6 +250,12 @@ fn udp_io_timeout(idle_timeout_ms: u64) -> Duration {
         .max(MIN_UDP_IO_TIMEOUT)
 }
 
+/// Idle heap trim is due only when no handshake, connection, or XUDP
+/// session is active.
+fn idle_trim_due(preauth_active: usize, authenticated_active: usize, xudp_active: usize) -> bool {
+    preauth_active == 0 && authenticated_active == 0 && xudp_active == 0
+}
+
 #[cfg(test)]
 mod udp_io_timeout_tests {
     use super::*;
@@ -739,6 +745,13 @@ async fn async_main(
                 last_authenticated_active = authenticated_active;
                 last_xudp = xudp;
                 last_replay = replay;
+            }
+            // Idle-only: trim freed heap pages to the OS once a minute,
+            // never while handshakes, connections, or XUDP sessions run.
+            if idle_trim_due(preauth_active, authenticated_active, xudp.active)
+                && beam_sys::trim_allocator_heap()
+            {
+                tracing::debug!("trimmed idle allocator heap");
             }
         }
     });
@@ -2252,6 +2265,14 @@ mod tests {
     fn resolve_page_size_distinguishes_sysconf_from_fallback() {
         assert_eq!(resolve_page_size(Some(65_536)), (65_536, "sysconf"));
         assert_eq!(resolve_page_size(None), (DEFAULT_PAGE_SIZE, "fallback"));
+    }
+
+    #[test]
+    fn idle_trim_due_only_when_all_counts_are_zero() {
+        assert!(idle_trim_due(0, 0, 0));
+        assert!(!idle_trim_due(1, 0, 0));
+        assert!(!idle_trim_due(0, 1, 0));
+        assert!(!idle_trim_due(0, 0, 1));
     }
 
     #[tokio::test]
