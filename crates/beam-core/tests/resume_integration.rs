@@ -8,7 +8,7 @@
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use beam_core::address::{Address, NetLocation};
@@ -857,11 +857,12 @@ async fn resumable_stream_survives_path_epoch_bump_mid_echo() {
 /// Small demand thresholds so promotion triggers deterministically
 /// in tests while production keeps the exact 250 ms / 256 KiB-per-1 s
 /// defaults. The 1 ms window plus the explicit sleeps in the tests
-/// make the throughput latch fire on the first bulk ACK afterwards.
+/// make the throughput latch fire on the first bulk delivery afterwards
+/// in either direction (ACKed S->C or accepted C->S).
 fn test_promotion_thresholds() -> PromotionThresholds {
     PromotionThresholds {
         saturation: Duration::from_millis(10),
-        acked_bytes: 1024,
+        delivered_bytes: 1024,
         window: Duration::from_millis(1),
     }
 }
@@ -981,6 +982,50 @@ async fn spawn_tls_echo_target() -> (u16, Arc<AtomicBool>) {
         }
     });
     (port, closed)
+}
+
+/// Target that answers its first read with a TLS 1.3 ServerHello
+/// record (the S->C detector latch) and then discards everything
+/// else, counting total received bytes. It never echoes, so a
+/// bulk upload produces no S->C data beyond the ServerHello.
+async fn spawn_tls_sink_target() -> (u16, Arc<AtomicU64>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind tls sink target");
+    let port = listener.local_addr().expect("tls sink addr").port();
+    let received = Arc::new(AtomicU64::new(0));
+    let counter = Arc::clone(&received);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let counter = Arc::clone(&counter);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16 * 1024];
+                match sock.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(count) => {
+                        counter.fetch_add(count as u64, Ordering::SeqCst);
+                    }
+                }
+                if sock.write_all(&tls_server_hello_record()).await.is_err() {
+                    return;
+                }
+                loop {
+                    match sock.read(&mut buf).await {
+                        Ok(0) => break,
+                        Ok(count) => {
+                            counter.fetch_add(count as u64, Ordering::SeqCst);
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    (port, received)
 }
 
 /// Sends one DATA frame per 16 KiB chunk, tracking the sent offset.
@@ -1230,6 +1275,232 @@ async fn tls_bulk_promotes_to_raw_and_frees_slot() {
     })
     .await
     .expect("tls promotion test timed out");
+}
+
+/// Test 2b (Phase D): an upload-only bulk flow promotes. The
+/// sink target never echoes, so after the ServerHello (about
+/// 88 B, ACKed but far below the test threshold) there are no
+/// further S->C bytes and the S->C ring never saturates; only
+/// delivered C->S bytes can latch demand. Before the fix this
+/// flow stayed framed forever (no PromotePrep within timeout).
+#[tokio::test]
+async fn upload_only_bulk_promotes_to_raw() {
+    timeout(Duration::from_secs(30), async {
+        let cover = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind cover");
+        let cover_port = cover.local_addr().expect("cover addr").port();
+        let (sink_port, sink_received) = spawn_tls_sink_target().await;
+        let config = server_config_with_promotion(
+            cover_port,
+            4,
+            Duration::from_secs(30),
+            test_promotion_thresholds(),
+        );
+        let address = spawn_server(Arc::clone(&config)).await;
+
+        let client_hello = tls_client_hello_record();
+        let mut client = ResumeTestClient::open(address, sink_port, &client_hello).await;
+        let server_hello = tls_server_hello_record();
+        let mut handshake_echo = Vec::new();
+        let prep =
+            read_framed_until_prep(&mut client, &mut handshake_echo, server_hello.len()).await;
+        assert!(!prep, "no promotion before bulk demand");
+        assert_eq!(handshake_echo, server_hello);
+
+        // Let the tiny throughput window elapse so the first bulk
+        // DATA frame deterministically latches demand from
+        // delivered C->S bytes alone.
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        let bulk = tls_app_data_stream(4);
+        send_data_chunks(&mut client, &bulk).await;
+
+        // Absorb server ACKs for delivered C->S DATA until the
+        // prep arrives; the sink never sends DATA back.
+        loop {
+            match next_frame(client.transport()).await {
+                ResumeFrame::Ack {
+                    cumulative_accepted_offset,
+                } => {
+                    assert!(
+                        cumulative_accepted_offset <= client.sent_offset,
+                        "server ACK beyond sent offset"
+                    );
+                }
+                ResumeFrame::PromotePrep => break,
+                other => panic!("unexpected frame during upload-only bulk: {other:?}"),
+            }
+        }
+
+        // Drain handshake: ACK everything received, then wait for
+        // the commit (absorbing server ACKs).
+        client.send_ack().await;
+        loop {
+            match next_frame(client.transport()).await {
+                ResumeFrame::PromoteCommit => break,
+                ResumeFrame::Ack { .. } => {}
+                other => panic!("expected PromoteCommit, got {other:?}"),
+            }
+        }
+
+        // Commit handshake: ACK inside the outer TLS, flush, then
+        // switch this side to raw exactly like the server does.
+        write_client_frame(client.transport(), &ResumeFrame::PromoteAck).await;
+        timeout(IO_TIMEOUT, client.transport().flush())
+            .await
+            .expect("promote ack flush timed out")
+            .expect("promote ack flush");
+        let mut tls = client.tls.take().expect("outer transport present");
+        tls.switch_read_to_raw();
+        tls.switch_write_to_raw();
+        let leftover = tls.take_plaintext().expect("plaintext drain at handoff");
+        assert!(leftover.is_empty(), "no stranded framed plaintext");
+        client.tls = Some(tls);
+
+        // Post-promotion raw bytes reach the sink byte-count exact:
+        // ClientHello + framed bulk + raw post record.
+        let post = tls_app_data_stream(1);
+        timeout(IO_TIMEOUT, client.transport().write_all(&post))
+            .await
+            .expect("post-promotion write timed out")
+            .expect("post-promotion write");
+        let expected = (client_hello.len() + bulk.len() + post.len()) as u64;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if sink_received.load(Ordering::SeqCst) >= expected {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "sink received {} of {expected} bytes",
+                sink_received.load(Ordering::SeqCst)
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(sink_received.load(Ordering::SeqCst), expected);
+
+        // The registry slot is freed while the promoted relay lives.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if config.resume_session_count() == 0 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "promoted session still holds its registry slot"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        timeout(IO_TIMEOUT, client.transport().shutdown())
+            .await
+            .ok();
+        client.abandon();
+    })
+    .await
+    .expect("upload-only promotion test timed out");
+}
+
+/// Test 2c (Phase D): an upload-only trickle below the demand
+/// threshold never promotes. Each 261 B record arrives well
+/// under the per-window delivered-bytes threshold, so no
+/// PromotePrep may appear within the bounded wait, the sink
+/// receives the trickle byte-exact, and the session keeps its
+/// registry slot (still framed and resumable).
+#[tokio::test]
+async fn upload_trickle_stays_framed() {
+    timeout(Duration::from_secs(30), async {
+        let cover = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind cover");
+        let cover_port = cover.local_addr().expect("cover addr").port();
+        let (sink_port, sink_received) = spawn_tls_sink_target().await;
+        let config = server_config_with_promotion(
+            cover_port,
+            4,
+            Duration::from_secs(30),
+            test_promotion_thresholds(),
+        );
+        let address = spawn_server(Arc::clone(&config)).await;
+
+        let client_hello = tls_client_hello_record();
+        let mut client = ResumeTestClient::open(address, sink_port, &client_hello).await;
+        let server_hello = tls_server_hello_record();
+        let mut handshake_echo = Vec::new();
+        let prep =
+            read_framed_until_prep(&mut client, &mut handshake_echo, server_hello.len()).await;
+        assert!(!prep, "no promotion before any trickle");
+        assert_eq!(handshake_echo, server_hello);
+
+        // Let the tiny throughput window elapse, then send three
+        // small complete records slowly enough that no window
+        // reaches the delivered-bytes threshold.
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        let mut trickle = Vec::new();
+        for _ in 0..3 {
+            let record = tls_record(0x17, &vec![0xabu8; 256]);
+            write_client_frame(
+                client.transport(),
+                &ResumeFrame::Data {
+                    payload: record.clone(),
+                },
+            )
+            .await;
+            client.sent_offset += record.len() as u64;
+            trickle.extend_from_slice(&record);
+            match next_frame(client.transport()).await {
+                ResumeFrame::Ack {
+                    cumulative_accepted_offset,
+                } => assert_eq!(
+                    cumulative_accepted_offset, client.sent_offset,
+                    "server ACKs the trickle byte-exact"
+                ),
+                other => panic!("unexpected frame during trickle: {other:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // Bounded wait: any frame here (above all a PromotePrep)
+        // fails the test. Silence means the flow stayed framed.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+        while tokio::time::Instant::now() < deadline {
+            match timeout(Duration::from_millis(50), read_frame(client.transport())).await {
+                Err(_) => {}
+                Ok(Ok(Some(frame))) => panic!("trickle must not promote, got {frame:?}"),
+                Ok(Ok(None)) => panic!("stream closed during trickle wait"),
+                Ok(Err(err)) => panic!("frame read failed during trickle wait: {err:?}"),
+            }
+        }
+
+        // The sink received ClientHello plus the trickle exactly,
+        // and the session still holds its registry slot.
+        let expected = (client_hello.len() + trickle.len()) as u64;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if sink_received.load(Ordering::SeqCst) >= expected {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "sink received {} of {expected} bytes",
+                sink_received.load(Ordering::SeqCst)
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(sink_received.load(Ordering::SeqCst), expected);
+        assert_eq!(
+            config.resume_session_count(),
+            1,
+            "trickle session still holds its registry slot"
+        );
+
+        timeout(IO_TIMEOUT, client.transport().shutdown())
+            .await
+            .ok();
+        client.abandon();
+    })
+    .await
+    .expect("upload trickle test timed out");
 }
 
 /// Test 3 (Phase D): dropping the outer transport during the

@@ -1363,18 +1363,21 @@ type ResumeSenders = Arc<Mutex<HashMap<SessionId, mpsc::Sender<ResumeHandoff>>>>
 /// to raw Vision Direct + `splice(2)`.
 ///
 /// Production defaults are exact: the server-to-client ring saturated
-/// for at least 250 ms, or at least 64 KiB acknowledged within a
-/// ~250 ms window (256 KiB/s sustained rate). Tests override these via
+/// for at least 250 ms, or at least 64 KiB delivered within a
+/// ~250 ms window (256 KiB/s sustained rate). Delivered bytes count
+/// in both directions: ACKed server-to-client bytes plus accepted
+/// client-to-server bytes, so an upload-only bulk flow promotes too.
+/// Tests override these via
 /// [`TlsServerConfig::with_promotion_thresholds`] to trigger promotion
 /// deterministically without waiting or moving huge buffers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PromotionThresholds {
     /// Ring-saturation duration that counts as sustained bulk demand.
     pub saturation: Duration,
-    /// Acknowledged server-to-client bytes per window that count as
+    /// Delivered bytes per window (either direction) that count as
     /// sustained bulk demand.
-    pub acked_bytes: u64,
-    /// Acknowledged-throughput window.
+    pub delivered_bytes: u64,
+    /// Delivered-throughput window.
     pub window: Duration,
 }
 
@@ -1382,7 +1385,7 @@ impl Default for PromotionThresholds {
     fn default() -> Self {
         Self {
             saturation: Duration::from_millis(250),
-            acked_bytes: 64 * 1024,
+            delivered_bytes: 64 * 1024,
             window: Duration::from_millis(250),
         }
     }
@@ -3120,12 +3123,19 @@ impl InnerRecordBoundary {
 }
 
 /// Event-driven sustained-bulk-demand tracker. It arms no timer: it
-/// is only evaluated when ACK or push events arrive, using their
-/// timestamps.
+/// is only evaluated when ACK, push, or delivered client-byte events
+/// arrive, using their timestamps. The throughput window counts
+/// delivered bytes in both directions (ACKed server-to-client plus
+/// accepted client-to-server) against the same thresholds; the
+/// ring-saturation arm stays server-to-client only. This tracker
+/// never sets the TLS 1.3 latch: that still needs a server-to-client
+/// ServerHello observed by the dedicated detector.
 struct PromotionDemand {
     saturated_since: Option<tokio::time::Instant>,
     window_start: tokio::time::Instant,
-    acked_at_window_start: u64,
+    delivered_at_window_start: u64,
+    s2c_acked_offset: u64,
+    c2s_accepted_offset: u64,
     met: bool,
 }
 
@@ -3134,9 +3144,47 @@ impl PromotionDemand {
         Self {
             saturated_since: None,
             window_start: tokio::time::Instant::now(),
-            acked_at_window_start: 0,
+            delivered_at_window_start: 0,
+            s2c_acked_offset: 0,
+            c2s_accepted_offset: 0,
             met: false,
         }
+    }
+
+    /// Latches demand when combined delivered bytes in the current
+    /// window reach the threshold, then re-anchors the window.
+    fn note_window(
+        &mut self,
+        now: tokio::time::Instant,
+        delivered_cumulative: u64,
+        thresholds: &PromotionThresholds,
+    ) {
+        let elapsed = now.duration_since(self.window_start);
+        if !thresholds.window.is_zero() && elapsed >= thresholds.window {
+            if delivered_cumulative.saturating_sub(self.delivered_at_window_start)
+                >= thresholds.delivered_bytes
+            {
+                self.met = true;
+            }
+            self.window_start = now;
+            self.delivered_at_window_start = delivered_cumulative;
+        }
+    }
+
+    /// Feeds client-to-server bytes that were actually written to
+    /// the target (never merely received) into the same throughput
+    /// window `note_ack` uses, with the same thresholds.
+    fn note_client_delivered(
+        &mut self,
+        now: tokio::time::Instant,
+        accepted_cumulative: u64,
+        thresholds: &PromotionThresholds,
+    ) {
+        self.c2s_accepted_offset = accepted_cumulative;
+        let delivered = self
+            .s2c_acked_offset
+            .saturating_add(self.c2s_accepted_offset);
+        self.note_window(now, delivered, thresholds);
     }
 
     fn note_push(&mut self, now: tokio::time::Instant, buffered: usize, capacity: usize) {
@@ -3163,15 +3211,9 @@ impl PromotionDemand {
         } else if self.saturated_since.is_none() {
             self.saturated_since = Some(now);
         }
-        let elapsed = now.duration_since(self.window_start);
-        if !thresholds.window.is_zero() && elapsed >= thresholds.window {
-            if acked_cumulative.saturating_sub(self.acked_at_window_start) >= thresholds.acked_bytes
-            {
-                self.met = true;
-            }
-            self.window_start = now;
-            self.acked_at_window_start = acked_cumulative;
-        }
+        self.s2c_acked_offset = acked_cumulative;
+        let delivered = acked_cumulative.saturating_add(self.c2s_accepted_offset);
+        self.note_window(now, delivered, thresholds);
     }
 }
 
@@ -3306,6 +3348,11 @@ async fn attempt_promotion(
                     Ok(offset) => *server_recv_offset = offset,
                     Err(_) => return PromoteAttempt::Fatal,
                 }
+                demand.note_client_delivered(
+                    tokio::time::Instant::now(),
+                    *server_recv_offset,
+                    thresholds,
+                );
                 let ack = ResumeFrame::Ack {
                     cumulative_accepted_offset: *server_recv_offset,
                 };
@@ -3419,6 +3466,11 @@ async fn attempt_promotion(
                     Ok(offset) => *server_recv_offset = offset,
                     Err(_) => return PromoteAttempt::Fatal,
                 }
+                demand.note_client_delivered(
+                    tokio::time::Instant::now(),
+                    *server_recv_offset,
+                    thresholds,
+                );
                 // Mirror the drain phase: ACK so the client can
                 // drain its C->S replay ring before the raw switch.
                 // A failed ACK write only means the peer may already
@@ -3693,6 +3745,9 @@ async fn run_resume_session(
     // bytes can never spoof the TLS 1.3 latch. `tls13_seen` flips
     // only when a TLS 1.3 ServerHello completes during an S->C
     // inspect. Non-TLS flows never set it and stay framed forever.
+    // Demand is separate: delivered C->S bytes (written to the
+    // target) feed the same throughput window as ACKed S->C bytes,
+    // so upload-only bulk promotes; they never touch the detector.
     let mut s2c_detector = TlsDetector::new();
     let mut tls13_seen = false;
     let mut c2s_boundary = InnerRecordBoundary::default();
@@ -4090,6 +4145,14 @@ async fn run_resume_session(
                             return Ok(outcome);
                         }
                     }
+                    // Bytes are written to the target now, so they
+                    // count as delivered bulk demand in this direction
+                    // too (same window/thresholds as ACKed S->C bytes).
+                    demand.note_client_delivered(
+                        tokio::time::Instant::now(),
+                        server_recv_offset,
+                        &promotion_thresholds,
+                    );
                     if server_recv_offset != last_ack_sent {
                         let ack = ResumeFrame::Ack {
                             cumulative_accepted_offset: server_recv_offset,

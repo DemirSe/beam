@@ -223,7 +223,11 @@ VLESS with `xtls-rprx-vision` is expected to work.
   REALITY dial itself is not cached and does not fall back.
 - Promotion to raw (Phase D): when a resumable flow shows sustained bulk
   demand, the server pauses at a complete inner TLS record boundary and
-  sends `PROMOTE_PREP`. The client pauses new application writes, flushes
+  sends `PROMOTE_PREP`. Promotion demand counts delivered bytes in both
+  directions, ACKed server-to-client plus accepted client-to-server.
+  Upload-only bulk flows now promote where they stayed framed before.
+  The post-ack resumability loss applies equally to those flows. The
+  client pauses new application writes, flushes
   every accepted byte, sends a final `ACK` for all received bytes, and
   waits at most 5 s for `PROMOTE_COMMIT` (the client deadline covers the
   server's 2 s drain plus 2 s commit phases plus margin). After every
