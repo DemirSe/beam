@@ -2538,6 +2538,17 @@ impl NetStack for ProxyTcpStack {
         self.conns.len()
     }
 
+    fn has_tcp_flow_active_within(&self, now_ms: u64, window_ms: u64) -> bool {
+        // A flow counts as active only when its last activity is strictly
+        // inside the window: silent for exactly `window_ms` or longer
+        // already permits the engine's idle reclaim (which touches no
+        // flow state, so the silent flow itself is never disturbed).
+        self.conns.values().any(|conn| {
+            let last_activity_ms = u64::try_from(conn.last_activity_ms).unwrap_or(0);
+            now_ms.saturating_sub(last_activity_ms) < window_ms
+        })
+    }
+
     fn has_spare_pool_buffers(&self) -> bool {
         !self.tx_buf_pool.is_empty() || !self.relay_pool.is_empty()
     }
@@ -3741,6 +3752,36 @@ mod scheduler_tests {
             .take_at_least(8192)
             .expect("relay pool usable after clear");
         assert!(buf.is_empty() && buf.capacity() >= 8192);
+    }
+
+    #[test]
+    fn quiet_flow_gate_uses_last_activity_and_clear_preserves_silent_flow() {
+        let mut stack = ProxyTcpStack::new(TcpStackConfig::default());
+        let _stream = establish(&mut stack, 47_101, 443, 1000, 10);
+        let key = flow_key(47_101, 443);
+        let last = stack.conns[&key].last_activity_ms;
+        let last_u = u64::try_from(last).expect("activity stamp is non-negative");
+        // (b) Active within < 60 s: the flow still blocks reclaim.
+        assert!(stack.has_tcp_flow_active_within(last_u, 60_000));
+        assert!(stack.has_tcp_flow_active_within(last_u + 59_999, 60_000));
+        // (a) Silent for >= 60 s: the flow no longer blocks reclaim,
+        // even though it is still tracked as an active flow.
+        assert!(!stack.has_tcp_flow_active_within(last_u + 60_000, 60_000));
+        assert!(!stack.has_tcp_flow_active_within(last_u + 120_000, 60_000));
+        assert_eq!(stack.active_tcp_flow_count(), 1);
+        // Reclaiming the spare pools touches no flow state: the silent
+        // flow survives with its activity stamp intact (no RST/reset).
+        stack.recycle_tx_buf(vec![0u8; 8192]);
+        assert!(stack.has_spare_pool_buffers());
+        stack.clear_spare_pools();
+        assert!(
+            stack.conns.contains_key(&key),
+            "silent flow must survive spare-pool reclaim"
+        );
+        assert_eq!(stack.conns[&key].last_activity_ms, last);
+        // A stack with no flows at all never counts as active.
+        let empty = ProxyTcpStack::new(TcpStackConfig::default());
+        assert!(!empty.has_tcp_flow_active_within(0, 60_000));
     }
 
     #[test]

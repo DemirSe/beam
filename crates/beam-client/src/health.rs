@@ -19,7 +19,7 @@ use crate::config::detect_system_local_dns_excluding;
 use crate::health_shared::{
     DEGRADED_WINDOW, INITIAL_OFFLINE_BACKOFF_SECS, PROBE_TIMEOUT, RECENT_ACTIVITY_WINDOW,
     ROUTE_HEALTH_CHECK_INTERVAL, SLEEP_CHECK_INTERVAL, STATE_CONNECTED, STATE_IDLE,
-    STATE_RECONNECTING, STATE_WAITING_NETWORK, activity_should_wake_monitor,
+    STATE_RECONNECTING, STATE_WAITING_NETWORK, SameGatewayStall, activity_should_wake_monitor,
     server_has_any_gateway,
 };
 use crate::linux_tun::{
@@ -168,6 +168,7 @@ pub fn spawn_network_monitor(
         let mut generation: u64 = 0;
         let mut check_routes_now = true;
         let mut last_reset_at: Option<Instant> = None;
+        let mut same_gateway_stall = SameGatewayStall::default();
         let mut probe_seq: u64 = u64::from(std::process::id());
         let mut fallback_poll_secs = FALLBACK_POLL_TICK.as_secs();
         let mut bypass_ok = true;
@@ -324,6 +325,7 @@ pub fn spawn_network_monitor(
                     // A dial that completed just before the reset must not be
                     // read as a fresh signal after it.
                     activity.clear_dial_success();
+                    same_gateway_stall.reset();
                 }
                 offline_backoff_secs = INITIAL_OFFLINE_BACKOFF_SECS;
                 next_probe_at = Instant::now();
@@ -371,10 +373,14 @@ pub fn spawn_network_monitor(
                 // `server_has_any_gateway` counts a loopback candidate as
                 // has-gateway, so this keeps the old `!is_loopback` guard.
                 let no_gateway = auto_route && !server_has_gw;
+                let has_gateway = !no_gateway && !gw_detect_failed;
+                let since_last_reset =
+                    last_reset_at.map(|t| Instant::now().saturating_duration_since(t));
                 if let Some((state, reason, rtt_ms)) =
                     activity_tick_decision(no_gateway, failure_streak, recent_window, &activity)
                 {
                     if state == LinkState::Connected {
+                        same_gateway_stall.reset();
                         offline_backoff_secs = INITIAL_OFFLINE_BACKOFF_SECS;
                         probe_seq = probe_seq.wrapping_add(1);
                         next_probe_at = Instant::now() + next_healthy_probe_interval(probe_seq);
@@ -395,6 +401,22 @@ pub fn spawn_network_monitor(
                         }
                         next_probe_at = Instant::now() + Duration::from_secs(offline_backoff_secs);
                         offline_backoff_secs = next_offline_backoff(offline_backoff_secs);
+                        if same_gateway_stall.observe_tick(
+                            false,
+                            failure_streak,
+                            has_gateway,
+                            gw_changed,
+                            since_last_reset,
+                        ) {
+                            generation = generation.wrapping_add(1);
+                            let _ = network_reset_tx.send(generation);
+                            last_reset_at = Some(Instant::now());
+                            activity.clear_dial_success();
+                            warn!(
+                                generation = generation,
+                                "same-gateway stall detected; resetting network generation"
+                            );
+                        }
                     }
                     last_published_state = Some(state);
                     write_status_atomic(
@@ -410,6 +432,7 @@ pub fn spawn_network_monitor(
                         Ok(rtt_ms) => {
                             let (state, reason, rtt) = bare_probe_tick_decision(rtt_ms);
                             // A TCP handshake is not an authenticated tunnel dial.
+                            same_gateway_stall.reset();
                             last_published_state = Some(state);
                             write_status_atomic(
                                 &status_path,
@@ -424,6 +447,24 @@ pub fn spawn_network_monitor(
                         Err(_err) => {
                             probe_failed = true;
                             debug!(%server_addr, backoff_secs = offline_backoff_secs, "retrying after probe failure");
+                            let since_last_reset =
+                                last_reset_at.map(|t| Instant::now().saturating_duration_since(t));
+                            if same_gateway_stall.observe_tick(
+                                true,
+                                failure_streak,
+                                has_gateway,
+                                gw_changed,
+                                since_last_reset,
+                            ) {
+                                generation = generation.wrapping_add(1);
+                                let _ = network_reset_tx.send(generation);
+                                last_reset_at = Some(Instant::now());
+                                activity.clear_dial_success();
+                                warn!(
+                                    generation = generation,
+                                    "same-gateway stall detected; resetting network generation"
+                                );
+                            }
                             last_published_state = Some(LinkState::Reconnecting);
                             write_status_atomic(
                                 &status_path,

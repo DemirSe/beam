@@ -73,8 +73,8 @@ use crate::health_shared::{
 /// Monitor-only shared items (route timers, probe deadline, failure logging).
 #[cfg(windows)]
 use crate::health_shared::{
-    INITIAL_OFFLINE_BACKOFF_SECS, PROBE_TIMEOUT, ROUTE_HEALTH_CHECK_INTERVAL, log_probe_failure,
-    server_has_any_gateway,
+    INITIAL_OFFLINE_BACKOFF_SECS, PROBE_TIMEOUT, ROUTE_HEALTH_CHECK_INTERVAL, SameGatewayStall,
+    log_probe_failure, server_has_any_gateway,
 };
 /// State tokens and the tick decision shared with the Linux monitor; used by
 /// the platform-independent [`activity_tick_decision`] below.
@@ -306,6 +306,7 @@ pub fn spawn_windows_network_monitor(
         let mut offline_backoff_secs = INITIAL_OFFLINE_BACKOFF_SECS;
         let mut generation: u64 = 0;
         let mut last_reset_at: Option<Instant> = None;
+        let mut same_gateway_stall = SameGatewayStall::default();
         let mut probe_seq: u64 = u64::from(std::process::id());
         let mut last_published_state: Option<&'static str> = None;
         let mut bypass_ok = true;
@@ -399,7 +400,7 @@ pub fn spawn_windows_network_monitor(
                     )
                 };
 
-            let gw_changed = current_gw != last_gw;
+            let gw_changed = auto_route && current_gw != last_gw;
             let server_has_gw = server_has_any_gateway(
                 &server_ips,
                 current_gw.v4.is_some(),
@@ -444,6 +445,7 @@ pub fn spawn_windows_network_monitor(
                     // A dial that completed just before the reset must not be
                     // read as a fresh signal after it.
                     activity.clear_dial_success();
+                    same_gateway_stall.reset();
                 }
                 offline_backoff_secs = INITIAL_OFFLINE_BACKOFF_SECS;
                 next_probe_at = Instant::now();
@@ -520,6 +522,25 @@ pub fn spawn_windows_network_monitor(
                     }
                     next_probe_at = Instant::now() + Duration::from_secs(offline_backoff_secs);
                     offline_backoff_secs = next_offline_backoff(offline_backoff_secs);
+                }
+                let has_gateway = !no_gateway && !gw_detect_failed;
+                let since_last_reset =
+                    last_reset_at.map(|t| Instant::now().saturating_duration_since(t));
+                if same_gateway_stall.observe_tick(
+                    reason == "probe_failed",
+                    failure_streak,
+                    has_gateway,
+                    gw_changed,
+                    since_last_reset,
+                ) {
+                    generation = generation.wrapping_add(1);
+                    let _ = network_reset_tx.send(generation);
+                    last_reset_at = Some(Instant::now());
+                    activity.clear_dial_success();
+                    warn!(
+                        generation = generation,
+                        "same-gateway stall detected; resetting network generation"
+                    );
                 }
                 last_published_state = Some(state);
                 publish_state(

@@ -232,6 +232,7 @@ version = "1.0.2"
 dependencies = [
  "aws-lc-rs",
  "beam-core",
+ "beam-sys",
  "rustls",
  "rustls-pki-types",
  "smoltcp",

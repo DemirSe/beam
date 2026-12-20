@@ -524,11 +524,13 @@ with cold-dial fallback.
     applies. Production callers pass a tracker.
   - A successful TCP dial fell within the recent-activity window: 15 s on
     desktop profiles (above 128 flows) and 8 s on mobile profiles (at or
-    below 128 flows). The `RecentActivity` cooldown is 500 ms on desktop
+    below 128 flows). The `RecentActivity` cooldown is 100 ms on desktop
     profiles (`max_flows > 128`). It stays 3 s on mobile profiles
-    (`max_flows <= 128`). `NetworkChange` refills also keep the 3 s
-    cooldown (`WARM_COOLDOWN_MS`). Pool size (6), the in-flight cap (4),
-    the 30 s TTL, and the spare-permit and outage gates are unchanged.
+    (`max_flows <= 128`). Mobile profiles keep 1:1 sizing. Desktop
+    profiles burst to `headroom.min(4)` once >= 2 recent dials are seen.
+    `NetworkChange` refills keep target 2 and the 3 s cooldown
+    (`WARM_COOLDOWN_MS`). Pool cap (6), the in-flight cap (4), the 30 s
+    TTL, and the spare-permit and outage gates are unchanged.
     Isolated background syncs and push reconnects do
     not warm. Regular polling starts at most one burst (up to 4 in-flight
     warms, bounded by pool capacity) per cooldown.
@@ -565,9 +567,13 @@ with cold-dial fallback.
     timeout keep correct fallback behaviour. The client probes parked
     streams at `take()` and falls back to a fresh dial. The fallback
     wastes the warm handshake. The pool counters record the waste.
-- After 60 s with zero active TCP flows, the engine runs a one-shot
-  `clear_spare_pools` reclaim. It reclaims the TX and relay spare buffers.
-  It sends no RST side effects. No periodic idle timer runs.
+- Once no TCP flow has had activity for 60 s (so silent idle flows do not
+  block it), the engine arms a one-shot 60 s reclaim epoch (~60 s after the
+  last flow closes, or ~120 s after a silent live flow's last activity) and
+  runs `clear_spare_pools`. The reclaim drops the TX and relay spare buffers.
+  On Linux with glibc, the reclaim then calls `malloc_trim(0)` once. That
+  call returns freed top-of-heap memory to the OS. It sends no RST side
+  effects. No periodic idle timer runs.
 - Client upstream dials are capped at 16 concurrent handshakes at `<= 128`
   flows and 32 above 128 flows, also clamped to `max_tcp_connections` itself
   (minimum 1, so `max_tcp_connections = 0` still allows one dial even though
@@ -730,6 +736,9 @@ with cold-dial fallback.
   line only. Both feed the `splice_fallback` total on that line.
   `splice_permit_exhausted` counts only the first missed promotion. A
   direction that misses a permit retries acquisition on the async copy.
+  Post-raw fallback async copies (permit-exhausted or fd-demoted) start at
+  4 KiB and grow to 64 KiB once 16 KiB of raw bytes have been relayed in
+  that phase (framed, cover, and generic copies stay capped at 16,645 B).
   The copy retries after every 1 MiB copied. The copy also retries after
   a write when 500 ms passed since the last try and bytes moved since
   that try. A freed permit then promotes the direction to splice in the
@@ -1008,6 +1017,14 @@ platform-independent core shared with the Android `VpnService` backend.
   service), while `ExecStopPost=/usr/local/bin/beam-client --cleanup-routes`
   removes any orphaned bypass routes recorded in `/run/beam-client/routes.state`
   without touching pre-existing host routes.
+- **Generation-bump triggers:** the client bumps the network generation
+  on a same-gateway stall only after 3 consecutive qualifying ticks. At
+  least one tick in that window must have a bare-probe failure. The
+  firing tick must also show a dial-failure streak of at least 3. The
+  bump needs `has_gateway` true and `gw_changed` false. A 60 s cooldown
+  since the last reset rate-limits the bump. The client resets the stall
+  count at once on a healthy tick. It also resets the stall count on
+  `no_gateway` or on a gateway change.
 - **Log level grammar:** `[log] level` accepts a bare level name
   (`off`/`error`/`warn`/`info`/`debug`/`trace`, case-insensitive, or `1`–`5`)
   or a comma-separated list of `target=level` directives whose targets are

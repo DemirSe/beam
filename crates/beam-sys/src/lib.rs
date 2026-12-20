@@ -136,6 +136,27 @@ pub use windows::{
     set_tcp_maxseg, set_tcp_nodelay, set_tcp_notsent_lowat, set_tcp_user_timeout, validate_ifname,
 };
 
+/// Trims freed heap pages back to the OS on Linux/glibc targets.
+///
+/// Returns `true` when glibc released memory to the kernel. On every
+/// other target (Android, musl, Windows) this is a no-op returning
+/// `false`: those allocators expose no safe trim entry point.
+#[must_use]
+pub fn trim_allocator_heap() -> bool {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // SAFETY: `malloc_trim(0)` takes no pointers, operates only on
+        // process-global glibc allocator state, and is thread-safe. A
+        // `pad` of 0 asks glibc to release all completely free top-of-heap
+        // pages; arenas other threads are actively using are skipped by
+        // glibc itself, so no caller-held allocation is affected.
+        if unsafe { libc::malloc_trim(0) } != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Resizes the kernel buffer of a pipe.
 ///
 /// The kernel rounds the request up to a whole number of pages and caps it at
@@ -306,6 +327,13 @@ mod tests {
     use std::fs::File;
     use std::io::{Read, Write};
     use std::os::fd::AsRawFd;
+
+    #[test]
+    fn trim_allocator_heap_links_and_runs_without_panicking() {
+        // One call only proves the symbol links and the call is safe to
+        // make; whether glibc had free pages to release is host-dependent.
+        let _ = trim_allocator_heap();
+    }
 
     #[test]
     fn try_clone_fd_returns_distinct_cloexec_fd_and_keeps_original_usable() {

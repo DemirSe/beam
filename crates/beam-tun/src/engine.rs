@@ -1343,17 +1343,25 @@ where
 
         let after_poll = Instant::now();
         // One-shot idle spare-pool reclaim: observe this iteration's
-        // idle state (0 active TCP flows, spare pools non-empty) and, at
-        // the 60 s deadline, drop the spare pools exactly once for this
-        // idle epoch. `clear_spare_pools` touches no flow state, so it
-        // emits no RST; the cleared (now empty) pools disarm the timer
-        // until new pool activity opens a fresh epoch.
+        // quiet state (no TCP flow active within the reclaim window,
+        // spare pools non-empty) and, at the 60 s deadline, drop the
+        // spare pools exactly once for this idle epoch. The quiet
+        // window (not a raw flow count) keeps silent long-lived flows
+        // from blocking reclaim forever, and `clear_spare_pools`
+        // touches no flow state, so it emits no RST; the cleared (now
+        // empty) pools disarm the timer until new pool activity opens
+        // a fresh epoch.
         let elapsed_ms = u64::try_from(after_poll.saturating_duration_since(start).as_millis())
             .unwrap_or(u64::MAX);
-        let active_tcp_flows = stack.active_tcp_flow_count();
-        let has_spare_buffers = active_tcp_flows == 0 && stack.has_spare_pool_buffers();
-        if idle_pool_reclaim.observe(elapsed_ms, active_tcp_flows, has_spare_buffers) {
+        let blocking_flows = idle_reclaim_blocking_flows(&stack, elapsed_ms);
+        let has_spare_buffers = blocking_flows == 0 && stack.has_spare_pool_buffers();
+        if idle_pool_reclaim.observe(elapsed_ms, blocking_flows, has_spare_buffers) {
             stack.clear_spare_pools();
+            // Trim here, at the one-shot reclaim site only, so the
+            // screen-off and network-reset clears above stay free of
+            // trim latency.
+            let trimmed = beam_sys::trim_allocator_heap();
+            debug!(trimmed, "reclaimed idle spare pools");
         }
         let idle_reclaim_delay = idle_pool_reclaim.next_delay_ms(elapsed_ms);
         let tcp_delay =
@@ -3137,9 +3145,9 @@ const WARM_COOLDOWN_MS: u64 = 3_000;
 /// paying a cold REALITY dial for every dial in the rest of a 3 s window.
 /// Network-change refills keep [`WARM_COOLDOWN_MS`] on every profile, so
 /// network-flap storms stay bounded to one burst per 3 s.
-const WARM_COOLDOWN_DESKTOP_MS: u64 = 500;
+const WARM_COOLDOWN_DESKTOP_MS: u64 = 100;
 
-/// Profile-aware recent-activity warm cooldown: 500 ms on desktop
+/// Profile-aware recent-activity warm cooldown: 100 ms on desktop
 /// (`> 128` flows), [`WARM_COOLDOWN_MS`] on mobile (`<= 128`).
 fn warm_recent_cooldown_ms(max_tcp_connections: usize) -> u64 {
     if max_tcp_connections <= 128 {
@@ -3149,26 +3157,29 @@ fn warm_recent_cooldown_ms(max_tcp_connections: usize) -> u64 {
     }
 }
 
-/// One-shot idle spare-pool reclaim delay: when the stack holds no active
-/// TCP flow and its spare TX/relay buffer pools stay non-empty for this
-/// long, the engine loop drops the spare pools once (see
-/// `IdlePoolReclaim`). Desktop never goes screen-off, so without this the
-/// pools would retain burst-peak capacity indefinitely.
+/// One-shot idle spare-pool reclaim delay: when no TCP flow has been
+/// active within this window and the stack's spare TX/relay buffer
+/// pools stay non-empty for this long, the engine loop drops the spare
+/// pools once (see `IdlePoolReclaim`). Desktop never goes screen-off,
+/// so without this the pools would retain burst-peak capacity
+/// indefinitely.
 const IDLE_POOL_RECLAIM_AFTER_MS: u64 = 60_000;
 
 /// One-shot-per-idle-epoch spare-pool reclaim state.
 ///
-/// The engine loop feeds every iteration's `(now_ms, active_tcp_flows,
-/// has_spare_buffers)` snapshot here. The first idle observation (zero
-/// active flows, spare pools non-empty) opens an epoch; [`Self::observe`]
-/// returns `true` exactly once when the epoch has lasted
-/// [`IDLE_POOL_RECLAIM_AFTER_MS`], and the caller then clears the spare
-/// pools. Clearing empties the pools, so the next observation disarms the
-/// timer: no periodic wakeup is armed after reclaim. A new epoch (and
-/// timer) opens only when pool activity makes a spare pool non-empty
-/// again. Any active flow or empty pools reset the epoch, so a flow that
-/// arrives before the deadline exempts the pools from reclaim and the
-/// full delay must elapse again afterwards.
+/// The engine loop feeds every iteration's `(now_ms, blocking_flows,
+/// has_spare_buffers)` snapshot here (see `idle_reclaim_blocking_flows`
+/// for the quiet-window gate behind `blocking_flows`). The first idle
+/// observation (no blocking flow, spare pools non-empty) opens an
+/// epoch; [`Self::observe`] returns `true` exactly once when the epoch
+/// has lasted [`IDLE_POOL_RECLAIM_AFTER_MS`], and the caller then
+/// clears the spare pools. Clearing empties the pools, so the next
+/// observation disarms the timer: no periodic wakeup is armed after
+/// reclaim. A new epoch (and timer) opens only when pool activity
+/// makes a spare pool non-empty again. Any flow active within the
+/// window or empty pools reset the epoch, so activity before the
+/// deadline exempts the pools from reclaim and the full delay must
+/// elapse again afterwards.
 #[derive(Debug, Default)]
 struct IdlePoolReclaim {
     /// Elapsed-ms start of the current idle epoch (`None` = disarmed).
@@ -3204,6 +3215,18 @@ impl IdlePoolReclaim {
     }
 }
 
+/// Flow count fed to [`IdlePoolReclaim::observe`]: `1` while any TCP
+/// flow was active within [`IDLE_POOL_RECLAIM_AFTER_MS`] of `now_ms`,
+/// else `0`. A long-lived but silent flow (browser keep-alive,
+/// websocket, push) therefore stops blocking spare-pool reclaim after
+/// 60 s of quiet, while a recently active flow still resets the epoch.
+/// Stacks that cannot report per-flow activity keep the conservative
+/// [`NetStack::has_tcp_flow_active_within`] default (any known flow
+/// blocks), so they are never reclaimed from under.
+fn idle_reclaim_blocking_flows<S: NetStack + ?Sized>(stack: &S, now_ms: u64) -> usize {
+    usize::from(stack.has_tcp_flow_active_within(now_ms, IDLE_POOL_RECLAIM_AFTER_MS))
+}
+
 /// Max warm tasks one trigger may spawn. The pool itself caps concurrent
 /// in-flight claims (`min(max_idle, DEFAULT_MAX_IN_FLIGHT_WARMS)`), so this
 /// never over-admits dials; tasks that lose the claim or the cooldown
@@ -3230,6 +3253,14 @@ struct WarmBurstGate {
     /// [`warm_recent_cooldown_ms`]). Network-change refills ignore this
     /// and always use [`WARM_COOLDOWN_MS`] (see `cooldown_ms_for`).
     recent_cooldown_ms: u64,
+    /// Desktop-only (`> 128` flows, see [`Self::with_profile`]): a
+    /// recent-activity burst with at least two dials in the episode
+    /// fills the whole pool headroom (up to [`MAX_BURST_WARM_SPAWNS`])
+    /// instead of sizing 1:1 to the dial count, eliminating the
+    /// cold-dial p95 that sequential desktop bursts used to pay while
+    /// the pool refilled one socket per dial. Mobile profiles keep the
+    /// 1:1 sizing so metered radios never over-warm.
+    burst_to_headroom: bool,
     /// Elapsed ms since `engine_start` + 1 of the previous successful TCP dial
     /// (`0` = none yet).
     last_dial_ms_plus_one: AtomicU64,
@@ -3277,7 +3308,8 @@ struct WarmBurstGate {
 
 impl WarmBurstGate {
     /// Test-only constructor defaulting to the desktop profile (15 s
-    /// activity window, 500 ms recent-activity cooldown). Production must
+    /// activity window, 100 ms recent-activity cooldown, burst to
+    /// headroom). Production must
     /// use [`Self::with_profile`] with the connection cap, so a mobile
     /// caller can never silently get the desktop window or cooldown.
     #[cfg(test)]
@@ -3286,6 +3318,7 @@ impl WarmBurstGate {
             engine_start,
             WARM_ACTIVITY_WINDOW_DESKTOP_MS,
             WARM_COOLDOWN_DESKTOP_MS,
+            true,
         )
     }
 
@@ -3296,6 +3329,7 @@ impl WarmBurstGate {
             engine_start,
             warm_activity_window_ms(max_tcp_connections),
             warm_recent_cooldown_ms(max_tcp_connections),
+            max_tcp_connections > 128,
         )
     }
 
@@ -3304,17 +3338,19 @@ impl WarmBurstGate {
     /// [`Self::with_profile`].
     #[cfg(test)]
     fn with_activity_window(engine_start: Instant, activity_window_ms: u64) -> Self {
-        Self::with_window_and_cooldown(engine_start, activity_window_ms, WARM_COOLDOWN_MS)
+        Self::with_window_and_cooldown(engine_start, activity_window_ms, WARM_COOLDOWN_MS, false)
     }
 
     fn with_window_and_cooldown(
         engine_start: Instant,
         activity_window_ms: u64,
         recent_cooldown_ms: u64,
+        burst_to_headroom: bool,
     ) -> Self {
         Self {
             activity_window_ms,
             recent_cooldown_ms,
+            burst_to_headroom,
             last_dial_ms_plus_one: AtomicU64::new(0),
             recent_dials: AtomicU64::new(0),
             last_warm_window_packed: AtomicU64::new(0),
@@ -3514,10 +3550,24 @@ enum WarmTrigger {
 /// Recent activity sizes to the activity actually seen: an isolated dial
 /// (one dial in the episode) warms a single socket instead of wasting a
 /// full burst of REALITY handshakes on it, and only a genuine
-/// multi-connection burst scales up to [`MAX_BURST_WARM_SPAWNS`]. A
-/// network change always refills two sockets: fast recovery after a
+/// multi-connection burst scales up to [`MAX_BURST_WARM_SPAWNS`]. On
+/// desktop profiles (`burst_to_headroom`) a burst of at least two dials
+/// instead fills the whole headroom at once (see
+/// [`WarmBurstGate::burst_to_headroom`]); mobile keeps the 1:1 sizing.
+/// A network change always refills two sockets: fast recovery after a
 /// handover without over-dialing on flaky Wi-Fi flap storms.
-fn warm_spawn_target(headroom: usize, trigger: WarmTrigger, recent_dials: u64) -> usize {
+fn warm_spawn_target(
+    headroom: usize,
+    trigger: WarmTrigger,
+    recent_dials: u64,
+    burst_to_headroom: bool,
+) -> usize {
+    // Desktop burst-to-headroom: once a genuine multi-dial burst is
+    // seen (at least two dials in the episode), fill the whole pool
+    // headroom at once instead of refilling 1:1 behind the burst.
+    if trigger == WarmTrigger::RecentActivity && burst_to_headroom && recent_dials >= 2 {
+        return headroom.min(MAX_BURST_WARM_SPAWNS);
+    }
     let cap = match trigger {
         WarmTrigger::RecentActivity => usize::try_from(
             recent_dials.clamp(1, u64::try_from(MAX_BURST_WARM_SPAWNS).unwrap_or(1)),
@@ -3708,7 +3758,12 @@ fn maybe_spawn_warm_inner(
             {
                 return;
             }
-            warm_spawn_target(headroom, trigger, warm_gate.take_recent_dials())
+            warm_spawn_target(
+                headroom,
+                trigger,
+                warm_gate.take_recent_dials(),
+                warm_gate.burst_to_headroom,
+            )
         }
         WarmTrigger::NetworkChange => {
             if !warm_gate.warm_cooldown_elapsed_for(WarmTrigger::NetworkChange) {
@@ -3718,7 +3773,7 @@ fn maybe_spawn_warm_inner(
             // The refill is a burst firing: stale pre-handover dials must
             // not size the next recent-activity burst.
             let _ = warm_gate.take_recent_dials();
-            warm_spawn_target(headroom, trigger, 0)
+            warm_spawn_target(headroom, trigger, 0, warm_gate.burst_to_headroom)
         }
     };
     if target_spawns == 0 {
@@ -6018,17 +6073,17 @@ mod tests {
         assert_eq!(WARM_ACTIVITY_WINDOW_DESKTOP_MS, 15_000);
         assert_eq!(WARM_ACTIVITY_WINDOW_MOBILE_MS, 8_000);
         assert_eq!(WARM_COOLDOWN_MS, 3_000, "cooldown floor stays at 3 s");
-        // Profile-aware recent-activity cooldown: desktop (>128) 500 ms,
+        // Profile-aware recent-activity cooldown: desktop (>128) 100 ms,
         // mobile (<=128) keeps the 3 s floor.
         assert_eq!(warm_recent_cooldown_ms(256), WARM_COOLDOWN_DESKTOP_MS);
         assert_eq!(warm_recent_cooldown_ms(129), WARM_COOLDOWN_DESKTOP_MS);
         assert_eq!(warm_recent_cooldown_ms(128), WARM_COOLDOWN_MS);
         assert_eq!(warm_recent_cooldown_ms(64), WARM_COOLDOWN_MS);
-        assert_eq!(WARM_COOLDOWN_DESKTOP_MS, 500);
+        assert_eq!(WARM_COOLDOWN_DESKTOP_MS, 100);
 
         // First dial only baselines; a dial within the window is recent
         // activity. The default gate is the desktop profile (15 s window,
-        // 500 ms recent-activity cooldown).
+        // 100 ms recent-activity cooldown).
         // Recording activity alone stamps nothing: an activity sighting whose
         // warm is then rejected (pool full, no spare permit, claim lost)
         // must not burn the cooldown, so stamping at 10_400 right after the
@@ -6040,19 +6095,19 @@ mod tests {
         // A second warm within the cooldown is refused even though the
         // activity test still passes, so polling inside the window cannot
         // double the upstream handshake rate. On desktop the floor is
-        // 500 ms: 10_899 still blocks, 10_900 admits.
+        // 100 ms: 10_499 still blocks, 10_500 admits.
         assert!(!gate.warm_cooldown_elapsed_at(10_400));
         assert!(!gate.try_stamp_warm_at(10_400));
-        assert!(gate.record_dial_and_is_recent_activity_at(10_600));
-        assert!(!gate.warm_cooldown_elapsed_at(10_899));
-        assert!(!gate.try_stamp_warm_at(10_899));
-        assert!(gate.warm_cooldown_elapsed_at(10_900));
-        assert!(gate.try_stamp_warm_at(10_900));
-        assert!(gate.record_dial_and_is_recent_activity_at(11_100));
-        assert!(!gate.try_stamp_warm_at(11_399));
-        assert!(gate.try_stamp_warm_at(11_400));
+        assert!(gate.record_dial_and_is_recent_activity_at(10_450));
+        assert!(!gate.warm_cooldown_elapsed_at(10_499));
+        assert!(!gate.try_stamp_warm_at(10_499));
+        assert!(gate.warm_cooldown_elapsed_at(10_500));
+        assert!(gate.try_stamp_warm_at(10_500));
+        assert!(gate.record_dial_and_is_recent_activity_at(10_550));
+        assert!(!gate.try_stamp_warm_at(10_599));
+        assert!(gate.try_stamp_warm_at(10_600));
         // Production `with_profile` wiring: mobile (<=128) keeps the full 3 s
-        // recent-activity floor, while desktop (>128) gets the 500 ms floor.
+        // recent-activity floor, while desktop (>128) gets the 100 ms floor.
         let mobile_cooldown = WarmBurstGate::with_profile(Instant::now(), 128);
         assert!(mobile_cooldown.try_stamp_warm_at(10_000));
         assert!(!mobile_cooldown.warm_cooldown_elapsed_at(12_999));
@@ -6061,17 +6116,17 @@ mod tests {
         assert!(mobile_cooldown.try_stamp_warm_at(13_000));
         let desktop_profile = WarmBurstGate::with_profile(Instant::now(), 256);
         assert!(desktop_profile.try_stamp_warm_at(10_000));
-        assert!(!desktop_profile.warm_cooldown_elapsed_at(10_499));
-        assert!(desktop_profile.warm_cooldown_elapsed_at(10_500));
+        assert!(!desktop_profile.warm_cooldown_elapsed_at(10_099));
+        assert!(desktop_profile.warm_cooldown_elapsed_at(10_100));
         // Network-change refills keep the 3 s floor even on a desktop gate:
-        // a refill stamped at 20_000 still blocks that trigger at +500 ms
+        // a refill stamped at 20_000 still blocks that trigger at +100 ms
         // (when recent activity would already admit) and admits at +3 s.
         let desktop_refill = WarmBurstGate::new(Instant::now());
         assert!(desktop_refill.try_stamp_warm_burst_for_at(20_000, 1, WarmTrigger::NetworkChange));
-        assert!(!desktop_refill.warm_cooldown_elapsed_for_at(20_500, WarmTrigger::NetworkChange));
+        assert!(!desktop_refill.warm_cooldown_elapsed_for_at(20_100, WarmTrigger::NetworkChange));
         assert!(
-            desktop_refill.warm_cooldown_elapsed_for_at(20_500, WarmTrigger::RecentActivity),
-            "the desktop recent-activity trigger sees its 500 ms floor"
+            desktop_refill.warm_cooldown_elapsed_for_at(20_100, WarmTrigger::RecentActivity),
+            "the desktop recent-activity trigger sees its 100 ms floor"
         );
         assert!(desktop_refill.warm_cooldown_elapsed_for_at(23_000, WarmTrigger::NetworkChange));
 
@@ -6141,22 +6196,22 @@ mod tests {
 
     #[test]
     fn warm_burst_stamp_admits_up_to_burst_per_window() {
-        // Default gate is the desktop profile: 500 ms cooldown windows.
+        // Default gate is the desktop profile: 100 ms cooldown windows.
         let gate = WarmBurstGate::new(Instant::now());
         // One window grants exactly `burst` admissions, then refuses.
         assert!(gate.try_stamp_warm_burst_at(10_000, 2));
         assert!(gate.try_stamp_warm_burst_at(10_000, 2));
         assert!(!gate.try_stamp_warm_burst_at(10_000, 2));
-        assert!(!gate.try_stamp_warm_burst_at(10_499, 2));
+        assert!(!gate.try_stamp_warm_burst_at(10_099, 2));
         // The single-stamp form still grants exactly one per window.
-        assert!(gate.try_stamp_warm_burst_at(10_500, 1));
-        assert!(!gate.try_stamp_warm_burst_at(10_500, 1));
+        assert!(gate.try_stamp_warm_burst_at(10_100, 1));
+        assert!(!gate.try_stamp_warm_burst_at(10_100, 1));
         // A later burst reopens with its own budget.
         assert!(gate.try_stamp_warm_burst_at(11_000, 2));
         assert!(gate.try_stamp_warm_burst_at(11_000, 2));
         assert!(!gate.try_stamp_warm_burst_at(11_000, 2));
-        assert!(!gate.warm_cooldown_elapsed_at(11_499));
-        assert!(gate.warm_cooldown_elapsed_at(11_500));
+        assert!(!gate.warm_cooldown_elapsed_at(11_099));
+        assert!(gate.warm_cooldown_elapsed_at(11_100));
     }
 
     #[test]
@@ -6206,6 +6261,155 @@ mod tests {
         assert!(reclaim.observe(70_000, 0, true));
     }
 
+    /// Minimal stack for the idle-reclaim quiet gate: reports a fixed
+    /// per-flow activity verdict and spare-pool flag, and counts clears.
+    /// `active_tcp_flow_count` stays at the trait default (`usize::MAX`,
+    /// unknown), so only the quiet-window verdict can drive the gate.
+    struct QuietGateStack {
+        active_within: bool,
+        spare: bool,
+        cleared: Arc<AtomicUsize>,
+        last_window_ms: Arc<AtomicU64>,
+    }
+
+    impl NetStack for QuietGateStack {
+        fn push_ip_tcp(&mut self, _packet: &[u8]) -> bool {
+            false
+        }
+
+        fn poll(
+            &mut self,
+            _now_ms: i64,
+            _tx_out: &mut Vec<Vec<u8>>,
+            _accepted: &mut Vec<AcceptedTcpStream>,
+        ) {
+        }
+
+        fn poll_delay_ms(&mut self, _now_ms: i64) -> Option<u64> {
+            None
+        }
+
+        fn waker(&self) -> Arc<Notify> {
+            Arc::new(Notify::new())
+        }
+
+        fn clear_spare_pools(&mut self) {
+            self.cleared.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn has_tcp_flow_active_within(&self, _now_ms: u64, window_ms: u64) -> bool {
+            self.last_window_ms.store(window_ms, Ordering::Relaxed);
+            self.active_within
+        }
+
+        fn has_spare_pool_buffers(&self) -> bool {
+            self.spare
+        }
+    }
+
+    #[test]
+    fn idle_reclaim_quiet_gate_lets_silent_flows_reclaim_and_fires_once() {
+        // Stacks on the trait default (unknown flow count) stay
+        // conservative: the default quiet verdict counts as active, so
+        // they are never reclaimed from under.
+        let unknown = RecordingNetStack::new(
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(Mutex::new(Vec::new())),
+        );
+        assert_eq!(idle_reclaim_blocking_flows(&unknown, 61_000), 1);
+        let cleared = Arc::new(AtomicUsize::new(0));
+        let last_window_ms = Arc::new(AtomicU64::new(0));
+        let mut stack = QuietGateStack {
+            active_within: false,
+            spare: true,
+            cleared: Arc::clone(&cleared),
+            last_window_ms: Arc::clone(&last_window_ms),
+        };
+        let mut reclaim = IdlePoolReclaim::new();
+        // (a) A live flow silent for >= 60 s no longer blocks reclaim:
+        // the gate feeds 0 blocking flows with the 60 s window.
+        assert_eq!(idle_reclaim_blocking_flows(&stack, 1_000), 0);
+        assert_eq!(
+            last_window_ms.load(Ordering::Relaxed),
+            IDLE_POOL_RECLAIM_AFTER_MS,
+            "the gate must judge activity against the 60 s reclaim window"
+        );
+        assert!(!reclaim.observe(
+            1_000,
+            idle_reclaim_blocking_flows(&stack, 1_000),
+            stack.spare
+        ));
+        assert!(!reclaim.observe(
+            60_999,
+            idle_reclaim_blocking_flows(&stack, 60_999),
+            stack.spare
+        ));
+        assert!(reclaim.observe(
+            61_000,
+            idle_reclaim_blocking_flows(&stack, 61_000),
+            stack.spare
+        ));
+        stack.clear_spare_pools();
+        assert_eq!(cleared.load(Ordering::Relaxed), 1);
+        // (c) One-shot: cleared (empty) pools disarm the timer until new
+        // pool activity re-arms a fresh epoch.
+        stack.spare = false;
+        assert!(!reclaim.observe(
+            61_000,
+            idle_reclaim_blocking_flows(&stack, 61_000),
+            stack.spare
+        ));
+        assert_eq!(reclaim.next_delay_ms(61_000), None);
+        stack.spare = true;
+        assert!(!reclaim.observe(
+            300_000,
+            idle_reclaim_blocking_flows(&stack, 300_000),
+            stack.spare
+        ));
+        assert!(reclaim.observe(
+            360_000,
+            idle_reclaim_blocking_flows(&stack, 360_000),
+            stack.spare
+        ));
+        stack.clear_spare_pools();
+        assert_eq!(cleared.load(Ordering::Relaxed), 2);
+
+        // (b) A flow active within < 60 s blocks reclaim and resets the
+        // epoch: the full delay must elapse again after it goes quiet.
+        let mut stack = QuietGateStack {
+            active_within: false,
+            spare: true,
+            cleared: Arc::clone(&cleared),
+            last_window_ms: Arc::clone(&last_window_ms),
+        };
+        let mut reclaim = IdlePoolReclaim::new();
+        assert!(!reclaim.observe(0, idle_reclaim_blocking_flows(&stack, 0), stack.spare));
+        stack.active_within = true;
+        assert_eq!(idle_reclaim_blocking_flows(&stack, 30_000), 1);
+        assert!(!reclaim.observe(
+            30_000,
+            idle_reclaim_blocking_flows(&stack, 30_000),
+            stack.spare
+        ));
+        assert_eq!(reclaim.next_delay_ms(30_000), None);
+        stack.active_within = false;
+        assert!(!reclaim.observe(
+            30_000,
+            idle_reclaim_blocking_flows(&stack, 30_000),
+            stack.spare
+        ));
+        assert!(!reclaim.observe(
+            89_999,
+            idle_reclaim_blocking_flows(&stack, 89_999),
+            stack.spare
+        ));
+        assert!(reclaim.observe(
+            90_000,
+            idle_reclaim_blocking_flows(&stack, 90_000),
+            stack.spare
+        ));
+    }
+
     #[test]
     fn screen_on_transition_detects_edges_and_coalesced_flaps_only() {
         let on0 = InteractiveState {
@@ -6244,28 +6448,61 @@ mod tests {
     #[test]
     fn warm_spawn_target_scales_with_recent_dials() {
         let max_burst = u64::try_from(MAX_BURST_WARM_SPAWNS).expect("burst cap fits u64");
-        // A single isolated dial warms one socket, not a full burst.
-        assert_eq!(warm_spawn_target(4, WarmTrigger::RecentActivity, 1), 1);
-        assert_eq!(warm_spawn_target(4, WarmTrigger::RecentActivity, 0), 1);
-        // Multi-connection bursts scale up to the burst cap.
-        assert_eq!(warm_spawn_target(4, WarmTrigger::RecentActivity, 2), 2);
+        // Without burst-to-headroom (mobile), a single isolated dial
+        // warms one socket, not a full burst.
         assert_eq!(
-            warm_spawn_target(4, WarmTrigger::RecentActivity, max_burst),
+            warm_spawn_target(4, WarmTrigger::RecentActivity, 1, false),
+            1
+        );
+        assert_eq!(
+            warm_spawn_target(4, WarmTrigger::RecentActivity, 0, false),
+            1
+        );
+        // Multi-connection bursts scale up to the burst cap.
+        assert_eq!(
+            warm_spawn_target(4, WarmTrigger::RecentActivity, 2, false),
+            2
+        );
+        assert_eq!(
+            warm_spawn_target(4, WarmTrigger::RecentActivity, max_burst, false),
             MAX_BURST_WARM_SPAWNS
         );
         assert_eq!(
-            warm_spawn_target(4, WarmTrigger::RecentActivity, 100),
+            warm_spawn_target(4, WarmTrigger::RecentActivity, 100, false),
             MAX_BURST_WARM_SPAWNS,
             "the recent-dial count clamps at the burst cap"
         );
         // Pool headroom always bounds the burst.
-        assert_eq!(warm_spawn_target(2, WarmTrigger::RecentActivity, 100), 2);
-        assert_eq!(warm_spawn_target(0, WarmTrigger::RecentActivity, 100), 0);
-        // Network change refills two sockets regardless of recent dials.
-        assert_eq!(warm_spawn_target(4, WarmTrigger::NetworkChange, 0), 2);
-        assert_eq!(warm_spawn_target(4, WarmTrigger::NetworkChange, 100), 2);
-        assert_eq!(warm_spawn_target(1, WarmTrigger::NetworkChange, 100), 1);
-        assert_eq!(warm_spawn_target(0, WarmTrigger::NetworkChange, 100), 0);
+        assert_eq!(
+            warm_spawn_target(2, WarmTrigger::RecentActivity, 100, false),
+            2
+        );
+        assert_eq!(
+            warm_spawn_target(0, WarmTrigger::RecentActivity, 100, false),
+            0
+        );
+        // Network change refills two sockets regardless of recent dials
+        // or the burst-to-headroom flag.
+        assert_eq!(
+            warm_spawn_target(4, WarmTrigger::NetworkChange, 0, false),
+            2
+        );
+        assert_eq!(
+            warm_spawn_target(4, WarmTrigger::NetworkChange, 100, false),
+            2
+        );
+        assert_eq!(
+            warm_spawn_target(4, WarmTrigger::NetworkChange, 100, true),
+            2
+        );
+        assert_eq!(
+            warm_spawn_target(1, WarmTrigger::NetworkChange, 100, true),
+            1
+        );
+        assert_eq!(
+            warm_spawn_target(0, WarmTrigger::NetworkChange, 100, true),
+            0
+        );
 
         // The episode counter accumulates dials inside the activity window
         // (including dials a running cooldown has not consumed yet), is
@@ -6290,6 +6527,52 @@ mod tests {
             "a dial over the 15 s desktop window past the previous one re-baselines"
         );
         assert_eq!(gate.recent_dials.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn desktop_profile_bursts_to_headroom_while_mobile_stays_one_to_one() {
+        // Desktop (>128 flows): two recent dials already fill the whole
+        // headroom up to the burst cap, instead of refilling 1:1.
+        let desktop = WarmBurstGate::with_profile(Instant::now(), 256);
+        assert!(desktop.burst_to_headroom);
+        assert_eq!(
+            warm_spawn_target(6, WarmTrigger::RecentActivity, 2, desktop.burst_to_headroom),
+            6.min(MAX_BURST_WARM_SPAWNS),
+            "desktop bursts to headroom.min(MAX_BURST_WARM_SPAWNS) at 2 dials"
+        );
+        assert_eq!(MAX_BURST_WARM_SPAWNS, 4);
+        assert_eq!(
+            warm_spawn_target(6, WarmTrigger::RecentActivity, 2, desktop.burst_to_headroom),
+            4
+        );
+        // A single isolated dial still warms only one socket on desktop.
+        assert_eq!(
+            warm_spawn_target(6, WarmTrigger::RecentActivity, 1, desktop.burst_to_headroom),
+            1
+        );
+        // Headroom still bounds the desktop burst.
+        assert_eq!(
+            warm_spawn_target(2, WarmTrigger::RecentActivity, 2, desktop.burst_to_headroom),
+            2
+        );
+        assert_eq!(desktop.recent_cooldown_ms, 100);
+        // The test-only default constructor keeps the desktop defaults.
+        let default_gate = WarmBurstGate::new(Instant::now());
+        assert!(default_gate.burst_to_headroom);
+        assert_eq!(default_gate.recent_cooldown_ms, WARM_COOLDOWN_DESKTOP_MS);
+
+        // Mobile (<=128 flows): 1:1 sizing and the 3 s cooldown floor.
+        let mobile = WarmBurstGate::with_profile(Instant::now(), 128);
+        assert!(!mobile.burst_to_headroom);
+        assert_eq!(
+            warm_spawn_target(6, WarmTrigger::RecentActivity, 2, mobile.burst_to_headroom),
+            2,
+            "mobile keeps 1:1 sizing at 2 dials"
+        );
+        assert_eq!(mobile.recent_cooldown_ms, 3_000);
+        assert!(mobile.try_stamp_warm_at(10_000));
+        assert!(!mobile.warm_cooldown_elapsed_at(12_999));
+        assert!(mobile.warm_cooldown_elapsed_at(13_000));
     }
 
     #[tokio::test]

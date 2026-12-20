@@ -49,6 +49,10 @@ pub const IDLE_PROBE_JITTER_MAX_SECS: u64 = 15;
 pub const INITIAL_OFFLINE_BACKOFF_SECS: u64 = 2;
 /// Largest reconnect backoff.
 pub const MAX_OFFLINE_BACKOFF_SECS: u64 = 10;
+/// Consecutive failing ticks on an unchanged gateway before a stall reset fires.
+pub const SAME_GATEWAY_STALL_TICKS: u64 = 3;
+/// Minimum spacing between stall-triggered resets.
+pub const SAME_GATEWAY_STALL_RESET_COOLDOWN: Duration = Duration::from_secs(60);
 
 /// At most 3 probe-failure warnings per 30 s window.
 static PROBE_LOG: LazyLock<RateLimiter> =
@@ -132,6 +136,57 @@ pub fn next_healthy_probe_interval(seed: u64) -> Duration {
     z ^= z >> 31;
     let jitter_secs = z % (IDLE_PROBE_JITTER_MAX_SECS + 1);
     HEALTHY_PROBE_INTERVAL + Duration::from_secs(jitter_secs)
+}
+
+/// Tracks a silent stall on an unchanged gateway: bare probes failing
+/// while authenticated dials keep failing. A reset fires only on a mixed
+/// stall (a probe failure was seen and the current tick has a degraded dial
+/// streak), so a probe-only or dial-only outage never resets a healthy gateway.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SameGatewayStall {
+    consecutive_failing_ticks: u64,
+    saw_probe_failure: bool,
+}
+
+impl SameGatewayStall {
+    /// Clears the failing-tick count and the probe-failure memory.
+    pub fn reset(&mut self) {
+        self.consecutive_failing_ticks = 0;
+        self.saw_probe_failure = false;
+    }
+
+    /// Records one probe tick; returns `true` when the caller must reset the
+    /// network generation. Gateway changes, a missing gateway, and healthy
+    /// ticks clear the stall. When the reset cooldown has not elapsed the
+    /// count is kept, so the first qualifying tick after it fires at once.
+    pub fn observe_tick(
+        &mut self,
+        bare_probe_failed: bool,
+        dial_failure_streak: u64,
+        has_gateway: bool,
+        gw_changed: bool,
+        since_last_reset: Option<Duration>,
+    ) -> bool {
+        if gw_changed || !has_gateway {
+            self.reset();
+            return false;
+        }
+        if !(bare_probe_failed || dial_failure_streak >= DEGRADED_DIAL_FAILURE_STREAK) {
+            self.reset();
+            return false;
+        }
+        self.consecutive_failing_ticks = self.consecutive_failing_ticks.saturating_add(1);
+        self.saw_probe_failure |= bare_probe_failed;
+        if self.consecutive_failing_ticks >= SAME_GATEWAY_STALL_TICKS
+            && self.saw_probe_failure
+            && dial_failure_streak >= DEGRADED_DIAL_FAILURE_STREAK
+            && since_last_reset.is_none_or(|elapsed| elapsed >= SAME_GATEWAY_STALL_RESET_COOLDOWN)
+        {
+            self.reset();
+            return true;
+        }
+        false
+    }
 }
 
 /// Bounded exponential backoff for offline/reconnecting probes.
@@ -267,5 +322,91 @@ mod tests {
                 "{interval:?}"
             );
         }
+    }
+
+    #[test]
+    fn fires_on_third_consecutive_mixed_tick() {
+        let mut stall = SameGatewayStall::default();
+        let elapsed = Some(Duration::from_secs(120));
+        assert!(!stall.observe_tick(true, 0, true, false, elapsed));
+        assert!(!stall.observe_tick(true, 0, true, false, elapsed));
+        assert!(stall.observe_tick(false, DEGRADED_DIAL_FAILURE_STREAK, true, false, elapsed));
+        assert_eq!(stall, SameGatewayStall::default());
+        // Cleared after firing: one fresh qualifying tick only restarts the count.
+        assert!(!stall.observe_tick(true, DEGRADED_DIAL_FAILURE_STREAK, true, false, elapsed));
+    }
+
+    #[test]
+    fn probe_only_stall_never_fires() {
+        let mut stall = SameGatewayStall::default();
+        for _ in 0..10 {
+            assert!(!stall.observe_tick(true, 0, true, false, None));
+        }
+        assert_eq!(stall.consecutive_failing_ticks, 10);
+        assert!(stall.saw_probe_failure);
+    }
+
+    #[test]
+    fn dial_only_stall_never_fires() {
+        let mut stall = SameGatewayStall::default();
+        for _ in 0..10 {
+            assert!(!stall.observe_tick(false, DEGRADED_DIAL_FAILURE_STREAK, true, false, None));
+        }
+        assert_eq!(stall.consecutive_failing_ticks, 10);
+        assert!(!stall.saw_probe_failure);
+    }
+
+    #[test]
+    fn healthy_tick_resets() {
+        let mut stall = SameGatewayStall::default();
+        assert!(!stall.observe_tick(true, 0, true, false, None));
+        assert!(!stall.observe_tick(true, 0, true, false, None));
+        // One healthy tick clears the count; three fresh ticks are required.
+        assert!(!stall.observe_tick(false, 0, true, false, None));
+        assert_eq!(stall, SameGatewayStall::default());
+        assert!(!stall.observe_tick(true, 0, true, false, None));
+        assert!(!stall.observe_tick(true, 0, true, false, None));
+        assert!(stall.observe_tick(false, DEGRADED_DIAL_FAILURE_STREAK, true, false, None));
+    }
+
+    #[test]
+    fn no_gateway_and_gw_change_reset() {
+        let mut stall = SameGatewayStall::default();
+        assert!(!stall.observe_tick(true, 0, true, false, None));
+        assert!(!stall.observe_tick(true, 0, true, false, None));
+        assert!(!stall.observe_tick(true, DEGRADED_DIAL_FAILURE_STREAK, false, false, None));
+        assert_eq!(stall, SameGatewayStall::default());
+
+        assert!(!stall.observe_tick(true, 0, true, false, None));
+        assert!(!stall.observe_tick(true, 0, true, false, None));
+        assert!(!stall.observe_tick(true, DEGRADED_DIAL_FAILURE_STREAK, true, true, None));
+        assert_eq!(stall, SameGatewayStall::default());
+    }
+
+    #[test]
+    fn cooldown_blocks_then_fires() {
+        let mut stall = SameGatewayStall::default();
+        let blocked = Some(SAME_GATEWAY_STALL_RESET_COOLDOWN - Duration::from_secs(1));
+        assert!(!stall.observe_tick(true, 0, true, false, blocked));
+        assert!(!stall.observe_tick(true, 0, true, false, blocked));
+        assert!(!stall.observe_tick(false, DEGRADED_DIAL_FAILURE_STREAK, true, false, blocked));
+        // The count is kept while blocked, so the first tick at the cooldown fires.
+        assert_eq!(stall.consecutive_failing_ticks, SAME_GATEWAY_STALL_TICKS);
+        assert!(stall.observe_tick(
+            false,
+            DEGRADED_DIAL_FAILURE_STREAK,
+            true,
+            false,
+            Some(SAME_GATEWAY_STALL_RESET_COOLDOWN)
+        ));
+        assert_eq!(stall, SameGatewayStall::default());
+    }
+
+    #[test]
+    fn none_last_reset_is_eligible() {
+        let mut stall = SameGatewayStall::default();
+        assert!(!stall.observe_tick(true, 0, true, false, None));
+        assert!(!stall.observe_tick(true, 0, true, false, None));
+        assert!(stall.observe_tick(false, DEGRADED_DIAL_FAILURE_STREAK, true, false, None));
     }
 }

@@ -535,6 +535,19 @@ pub trait NetStack: Send + 'static {
         usize::MAX
     }
 
+    /// `true` when any tracked TCP flow showed activity within the last
+    /// `window_ms` (relative to `now_ms`, in the stack's own millisecond
+    /// clock). The engine loop's idle spare-pool reclaim uses this
+    /// quiet-window gate instead of a raw flow count, so a long-lived
+    /// flow that stays silent (browser keep-alive, websocket, push)
+    /// does not block reclaim forever. The default falls back to the
+    /// raw count, which for stacks that do not report one (`usize::MAX`)
+    /// conservatively counts as active.
+    fn has_tcp_flow_active_within(&self, now_ms: u64, window_ms: u64) -> bool {
+        let _ = (now_ms, window_ms);
+        self.active_tcp_flow_count() > 0
+    }
+
     /// `true` when a spare/recycled buffer pool currently retains any
     /// buffer worth reclaiming once idle. Default `false`: stacks
     /// without spare pools (or without reporting) arm no reclaim timer.

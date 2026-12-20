@@ -1117,6 +1117,16 @@ const RELAY_BUFFER_LEN: usize = 16_384 + 256 + 5;
 /// buffer) must not pin a bulk direction at the small size, and the small
 /// size must be left behind within the first flight, not after a full record.
 const RELAY_BUFFER_START: usize = 4_096;
+/// Copy buffer for a post-raw Vision direction that stays on the async copy.
+///
+/// The direction grows to this size once after it relays
+/// [`RAW_FALLBACK_GROW_THRESHOLD`] bytes. Tiny flows never grow. The worst
+/// case stays bounded by the connection semaphore: at most two directions
+/// per admitted connection, so two times `max_connections` times 64 KiB.
+const RAW_FALLBACK_RELAY_BUFFER_LEN: usize = 64 * 1024;
+/// Bytes a post-raw fallback direction relays before it grows to
+/// [`RAW_FALLBACK_RELAY_BUFFER_LEN`].
+const RAW_FALLBACK_GROW_THRESHOLD: u64 = 16 * 1024;
 /// Raw post-handoff bytes one Vision direction must transfer before it is
 /// promoted from async copy to an async `splice(2)` loop.
 ///
@@ -4833,6 +4843,7 @@ where
         Some(activity),
         RelaySwitch {
             metrics: Some(metrics),
+            allow_large_raw_buffer: true,
             splice_permits: Some(Arc::clone(splice_permits)),
             permit_slot: Some(&mut slot),
             promotion_retry_bytes: Some(SPLICE_PROMOTION_RETRY_BYTES),
@@ -4842,6 +4853,39 @@ where
     )
     .await?;
     Ok((copied, promote, slot))
+}
+
+/// Copies one demoted post-raw Vision direction to EOF on the async copy.
+///
+/// This runs only inside `finish_raw_vision_direction`, after a splice
+/// promotion fell back to the async copy. It sets
+/// [`RelaySwitch::allow_large_raw_buffer`] so a bulk direction grows to
+/// the 64 KiB fallback buffer. Pre-raw, cover, generic, and resumed-lane
+/// relays keep the flag unset and stay capped at [`RELAY_BUFFER_LEN`].
+async fn copy_direction_raw_fallback<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    idle_timeout: Duration,
+    activity: &RelayActivity,
+    metrics: &Metrics,
+) -> Result<u64, TlsServerError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let (relayed, _) = copy_direction_inner(
+        reader,
+        writer,
+        idle_timeout,
+        Some(activity),
+        RelaySwitch {
+            metrics: Some(metrics),
+            allow_large_raw_buffer: true,
+            ..RelaySwitch::default()
+        },
+    )
+    .await?;
+    Ok(relayed)
 }
 
 /// Finishes one raw Vision direction: splice when a permit is held, the
@@ -4917,7 +4961,7 @@ where
                         direction,
                         "Vision promotion retry handed over without a permit; using async copy"
                     );
-                    copy_direction(reader, writer, idle_timeout, Some(activity), Some(metrics))
+                    copy_direction_raw_fallback(reader, writer, idle_timeout, activity, metrics)
                         .await?;
                     return Ok(());
                 }
@@ -4940,7 +4984,7 @@ where
                         direction,
                         "could not duplicate raw Vision sockets repeatedly; finishing on the plain async copy"
                     );
-                    copy_direction(reader, writer, idle_timeout, Some(activity), Some(metrics))
+                    copy_direction_raw_fallback(reader, writer, idle_timeout, activity, metrics)
                         .await?;
                     return Ok(());
                 }
@@ -4978,8 +5022,14 @@ where
                             direction,
                             "Vision promotion retry handed over without a permit; using async copy"
                         );
-                        copy_direction(reader, writer, idle_timeout, Some(activity), Some(metrics))
-                            .await?;
+                        copy_direction_raw_fallback(
+                            reader,
+                            writer,
+                            idle_timeout,
+                            activity,
+                            metrics,
+                        )
+                        .await?;
                         return Ok(());
                     }
                 };
@@ -5190,6 +5240,12 @@ struct RelaySwitch<'a> {
     /// Sink for the relay-shutdown timeout counter; `None` where no metrics
     /// handle is threaded through (unit-test entry points).
     metrics: Option<&'a Metrics>,
+    /// Grow to the 64 KiB post-raw fallback buffer after 16 KiB relayed.
+    ///
+    /// Set only by the post-raw fallback entries in
+    /// `finish_raw_vision_direction`. Every other relay keeps the
+    /// [`RELAY_BUFFER_LEN`] cap.
+    allow_large_raw_buffer: bool,
 }
 
 impl RelaySwitch<'_> {
@@ -5375,6 +5431,12 @@ where
         // segment-paced bulk directions at the small size by lottery.
         if buffer.len() < RELAY_BUFFER_LEN && relayed >= RELAY_BUFFER_START as u64 {
             buffer.resize(RELAY_BUFFER_LEN, 0);
+        }
+        if switch.allow_large_raw_buffer
+            && buffer.len() < RAW_FALLBACK_RELAY_BUFFER_LEN
+            && relayed >= RAW_FALLBACK_GROW_THRESHOLD
+        {
+            buffer.resize(RAW_FALLBACK_RELAY_BUFFER_LEN, 0);
         }
 
         if switch.handover() {
@@ -5694,6 +5756,58 @@ mod relay_shutdown_tests {
                 }
                 None => Poll::Ready(Ok(())),
             }
+        }
+    }
+
+    /// Reader that records the largest buffer the copy loop offers.
+    struct MaxBufReader {
+        data: Vec<u8>,
+        pos: usize,
+        max_buf: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl AsyncRead for MaxBufReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.max_buf
+                .fetch_max(buf.remaining(), std::sync::atomic::Ordering::SeqCst);
+            if self.pos >= self.data.len() {
+                return Poll::Ready(Ok(()));
+            }
+            let n = (self.data.len() - self.pos).min(buf.remaining());
+            buf.put_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Writer that collects every accepted byte for an exact comparison.
+    struct CollectingWriter {
+        bytes: Arc<std::sync::Mutex<Vec<u8>>>,
+    }
+
+    impl AsyncWrite for CollectingWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.bytes
+                .lock()
+                .expect("collecting writer lock must not be poisoned")
+                .extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
         }
     }
 
@@ -6162,5 +6276,60 @@ mod relay_shutdown_tests {
             1,
             "the demoted direction must not keep the splice permit"
         );
+    }
+
+    #[tokio::test]
+    async fn raw_fallback_buffer_grows_to_64_kib_only_when_flagged() {
+        // The flagged copy grows past RELAY_BUFFER_LEN to 64 KiB once at
+        // least 16 KiB is relayed. The unflagged copy stays capped at
+        // RELAY_BUFFER_LEN. Both relay the same bytes without change.
+        assert_eq!(RAW_FALLBACK_RELAY_BUFFER_LEN, 64 * 1024);
+        assert_eq!(RAW_FALLBACK_GROW_THRESHOLD, 16 * 1024);
+        let data: Vec<u8> = (0..128 * 1024_u32)
+            .map(|i| u8::try_from(i % 251).unwrap_or(0))
+            .collect();
+        for allow_large_raw_buffer in [true, false] {
+            let expected_max = if allow_large_raw_buffer {
+                RAW_FALLBACK_RELAY_BUFFER_LEN
+            } else {
+                RELAY_BUFFER_LEN
+            };
+            let max_buf = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let collected = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut reader = MaxBufReader {
+                data: data.clone(),
+                pos: 0,
+                max_buf: Arc::clone(&max_buf),
+            };
+            let mut writer = CollectingWriter {
+                bytes: Arc::clone(&collected),
+            };
+            let (relayed, handed_over) = copy_direction_inner(
+                &mut reader,
+                &mut writer,
+                Duration::from_secs(30),
+                None,
+                RelaySwitch {
+                    allow_large_raw_buffer,
+                    ..RelaySwitch::default()
+                },
+            )
+            .await
+            .expect("the copy must finish cleanly at EOF");
+            assert_eq!(relayed, data.len() as u64);
+            assert!(!handed_over);
+            assert_eq!(
+                max_buf.load(std::sync::atomic::Ordering::SeqCst),
+                expected_max,
+                "allow_large_raw_buffer={allow_large_raw_buffer} must cap reads at {expected_max}"
+            );
+            assert_eq!(
+                *collected
+                    .lock()
+                    .expect("collecting writer lock must not be poisoned"),
+                data,
+                "allow_large_raw_buffer={allow_large_raw_buffer} must relay byte-exact data"
+            );
+        }
     }
 }
