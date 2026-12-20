@@ -371,6 +371,12 @@ impl AndroidEngine {
         self.telemetry.activity.set_interactive(interactive);
     }
 
+    /// Updates whether Android battery-saver mode is active. While active,
+    /// speculative REALITY pool pre-warming pauses; user dials are unaffected.
+    pub fn set_battery_saver(&self, battery_saver: bool) {
+        self.telemetry.activity.set_battery_saver(battery_saver);
+    }
+
     /// Bumps the network-reset generation so the engine resets TCP flows,
     /// XUDP sessions, and the local DNS cache after a network switch.
     pub fn notify_network_change(&self) {

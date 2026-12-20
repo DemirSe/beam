@@ -526,6 +526,12 @@ with cold-dial fallback.
     tracker (`activity: None`) disable the interactive gate and the
     user failure-streak gate. The warm-only failure-streak gate still
     applies. Production callers pass a tracker.
+  - Battery saver is active. On Android this is
+    `PowerManager.isPowerSaveMode` (initial push plus
+    `ACTION_POWER_SAVE_MODE_CHANGED`). Battery saver stops all
+    speculative warming. It does not stop user dials. The setter only
+    stores the flag. It does not invalidate the pool. It does not
+    change the interactive state.
   - A successful TCP dial fell within the recent-activity window: 15 s on
     desktop profiles (above 128 flows) and 8 s on mobile profiles (at or
     below 128 flows). The `RecentActivity` cooldown is 100 ms on all

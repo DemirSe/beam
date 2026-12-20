@@ -46,6 +46,8 @@ object BeamNativeBridge {
 
     @JvmStatic external fun nativeSetInteractive(handle: Long, interactive: Boolean)
 
+    @JvmStatic external fun nativeSetBatterySaver(handle: Long, batterySaver: Boolean)
+
     @JvmStatic external fun nativeRefreshState(handle: Long): Int
 
     @JvmStatic external fun nativePollTelemetry(handle: Long): String?

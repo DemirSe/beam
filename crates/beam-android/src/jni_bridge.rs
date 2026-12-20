@@ -359,6 +359,31 @@ pub extern "system" fn Java_com_beam_android_vpn_BeamNativeBridge_nativeSetInter
     }
 }
 
+/// Updates whether battery-saver mode is active (`ACTION_POWER_SAVE_MODE_CHANGED`)
+/// so speculative pool pre-warming pauses without disturbing open connections.
+///
+/// # Safety
+///
+/// The JVM calls this with a valid `JNIEnv`. `handle` need not be known.
+// SAFETY: The JVM calls this with a valid `JNIEnv`; `handle` need not be
+// known, and the body only updates the found engine's battery-saver state.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_beam_android_vpn_BeamNativeBridge_nativeSetBatterySaver<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JObject<'local>,
+    handle: jlong,
+    battery_saver: jboolean,
+) {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some(engine) = find(handle) {
+            engine.set_battery_saver(battery_saver != 0);
+        }
+    }));
+    if outcome.is_err() {
+        throw_illegal_state(&mut env, "beam engine panicked on battery saver toggle");
+    }
+}
+
 /// Signals a network switch, so the engine resets flows and DNS state.
 ///
 /// # Safety

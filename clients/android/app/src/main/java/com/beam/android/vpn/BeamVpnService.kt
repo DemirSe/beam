@@ -938,6 +938,18 @@ class BeamVpnService : VpnService() {
                     handleDozeExit(expectedGen, sleepDelta)
                     return
                 }
+                PowerManager.ACTION_POWER_SAVE_MODE_CHANGED -> {
+                    val power = getSystemService(PowerManager::class.java) ?: return
+                    synchronized(interactiveLock) {
+                        val handle = activeEngine
+                            ?.takeIf { it.generation == expectedGen }?.handle
+                            ?: return@synchronized
+                        runCatching {
+                            BeamNativeBridge.nativeSetBatterySaver(handle, power.isPowerSaveMode)
+                        }.onFailure { Log.w(TAG, "nativeSetBatterySaver failed", it) }
+                    }
+                    return
+                }
                 PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {}
                 else -> return
             }
@@ -1070,6 +1082,7 @@ class BeamVpnService : VpnService() {
         lastSleepOffsetMs = currentSleepOffset()
         val filter = IntentFilter().apply {
             addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+            addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
         }
@@ -1110,6 +1123,11 @@ class BeamVpnService : VpnService() {
                 }.getOrDefault(true)
                 runCatching { BeamNativeBridge.nativeSetInteractive(activeHandle, interactive) }
                     .onFailure { Log.w(TAG, "initial nativeSetInteractive failed", it) }
+                val powerSaveMode = runCatching {
+                    getSystemService(PowerManager::class.java)?.isPowerSaveMode ?: false
+                }.getOrDefault(false)
+                runCatching { BeamNativeBridge.nativeSetBatterySaver(activeHandle, powerSaveMode) }
+                    .onFailure { Log.w(TAG, "initial nativeSetBatterySaver failed", it) }
             }
         } else {
             // Fail-safe: without SCREEN_OFF observations the engine must never

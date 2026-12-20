@@ -433,6 +433,12 @@ pub struct TunnelActivity {
     /// `ACTION_SCREEN_OFF` flips this to `false` so speculative REALITY pool
     /// pre-warming pauses while background push flows keep running normally.
     interactive: AtomicBool,
+    /// Whether the host battery-saver mode is active (e.g. Android
+    /// `PowerManager.isPowerSaveMode`). While active, speculative REALITY
+    /// pool pre-warming is suppressed for every trigger; user dials are
+    /// unaffected. Unlike [`Self::interactive`], toggling this never
+    /// invalidates the pool or bumps the screen-off generation.
+    battery_saver: AtomicBool,
     /// Monotonic count of screen-off events. Bumped in
     /// [`Self::set_interactive`] before the pool invalidation, and mirrored
     /// into every [`InteractiveState`] sent on `interactive_tx`, so a
@@ -602,6 +608,7 @@ impl TunnelActivity {
             drops: OnceLock::new(),
             activity_notify: Notify::new(),
             interactive: AtomicBool::new(true),
+            battery_saver: AtomicBool::new(false),
             screen_off_generation: AtomicU64::new(0),
             interactive_tx: watch::channel(InteractiveState {
                 interactive: true,
@@ -674,6 +681,19 @@ impl TunnelActivity {
     /// Returns `true` when the host is interactive (default `true`).
     pub fn is_interactive(&self) -> bool {
         self.interactive.load(Ordering::Acquire)
+    }
+
+    /// Updates whether the host battery-saver mode is active. Only stores
+    /// the flag: it never invalidates the pool and never touches
+    /// interactive state or the screen-off generation, so parked warms
+    /// stay usable and user dials are unaffected.
+    pub fn set_battery_saver(&self, battery_saver: bool) {
+        self.battery_saver.store(battery_saver, Ordering::Release);
+    }
+
+    /// Returns `true` when battery-saver mode is active (default `false`).
+    pub fn is_battery_saver(&self) -> bool {
+        self.battery_saver.load(Ordering::Acquire)
     }
 
     /// Subscribes to interactivity changes for tasks that must cancel promptly
@@ -3754,6 +3774,15 @@ fn maybe_spawn_warm_inner(
     if *shutdown.borrow() {
         return;
     }
+    // Battery saver suppresses all speculative warming. Return before
+    // recording/taking recent dials so no cooldown or dial-episode state
+    // is consumed; user dials are unaffected.
+    if activity
+        .as_deref()
+        .is_some_and(|tracker| tracker.is_battery_saver())
+    {
+        return;
+    }
     // Capture the screen-off generation before every other check, so a
     // transient off-then-on flap landing anywhere before the spawned task
     // runs still cancels it instead of warming for a screen that was off.
@@ -3878,6 +3907,7 @@ fn maybe_spawn_warm_inner(
             // that ended interactive again before this re-check.
             if task_activity.as_deref().is_some_and(|tracker| {
                 !tracker.is_interactive()
+                    || tracker.is_battery_saver()
                     || baseline_off_generation
                         .is_some_and(|baseline| tracker.screen_off_generation() != baseline)
             }) {
@@ -6636,6 +6666,27 @@ mod tests {
     }
 
     #[test]
+    fn battery_saver_flag_defaults_off_and_toggles_alone() {
+        let activity = TunnelActivity::new();
+        assert!(!activity.is_battery_saver());
+        assert!(activity.is_interactive());
+        let generation = activity.screen_off_generation();
+        activity.set_battery_saver(true);
+        assert!(activity.is_battery_saver());
+        assert!(activity.is_interactive());
+        assert_eq!(activity.screen_off_generation(), generation);
+        activity.set_interactive(false);
+        activity.set_battery_saver(false);
+        assert!(!activity.is_battery_saver());
+        assert!(!activity.is_interactive());
+        assert_eq!(
+            activity.screen_off_generation(),
+            generation + 1,
+            "only the screen-off edge bumps the generation"
+        );
+    }
+
+    #[test]
     fn both_profiles_burst_to_headroom_with_mobile_bounds() {
         // Desktop (>128 flows): two recent dials already fill the whole
         // headroom up to the burst cap, instead of refilling 1:1.
@@ -7188,6 +7239,128 @@ mod tests {
             );
             assert_no_new_accepts(&harness, 0).await;
             assert_eq!(pool.idle_len(), 0);
+
+            harness.shutdown();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    /// Battery saver before the burst means no warm is spawned, for
+    /// either trigger, while the host stays interactive.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn speculative_warm_skips_battery_saver() {
+        timeout(WARM_TIMEOUT, async {
+            let harness = WarmHarness::start().await;
+            let client = Arc::new(warm_test_client_config(harness.addr));
+            let pool = Arc::new(RealityPool::new(2, DEFAULT_POOL_TTL));
+            let dial_gate = Arc::new(DialGate::new(4, Instant::now()));
+            let gate = Arc::new(WarmBurstGate::new(Instant::now()));
+            let activity = Arc::new(TunnelActivity::new());
+            activity.set_battery_saver(true);
+            assert!(activity.is_interactive());
+            let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+            let spawns_before = gate.spawned_warm_count();
+
+            for _ in 0..2 {
+                attempt_warm(
+                    Arc::clone(&client),
+                    Arc::clone(&dial_gate),
+                    Arc::clone(&pool),
+                    Arc::clone(&gate),
+                    Some(Arc::clone(&activity)),
+                    shutdown_rx.clone(),
+                );
+            }
+            assert_eq!(
+                gate.spawned_warm_count(),
+                spawns_before,
+                "battery saver must not spawn a recent-activity warm (synchronous proof)"
+            );
+            attempt_network_change_warm(
+                Arc::clone(&client),
+                Arc::clone(&dial_gate),
+                Arc::clone(&pool),
+                Arc::clone(&gate),
+                Some(Arc::clone(&activity)),
+                shutdown_rx.clone(),
+            );
+            assert_eq!(
+                gate.spawned_warm_count(),
+                spawns_before,
+                "battery saver must not spawn a network-change warm (synchronous proof)"
+            );
+            assert_no_new_accepts(&harness, 0).await;
+            assert_eq!(pool.idle_len(), 0);
+
+            harness.shutdown();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    /// Battery saver enabled after a warm spawned but before its task runs
+    /// (current-thread runtime: no task executes between the synchronous
+    /// spawn and the toggle, which have no `.await` between them) must make
+    /// the in-task recheck abort before dialing or stamping. Turning saver
+    /// off again restores warming, and toggling saver never invalidates
+    /// parked warms.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn speculative_warm_skips_battery_saver_enabled_after_spawn() {
+        timeout(WARM_TIMEOUT, async {
+            let harness = WarmHarness::start().await;
+            let client = Arc::new(warm_test_client_config(harness.addr));
+            let pool = Arc::new(RealityPool::new(2, DEFAULT_POOL_TTL));
+            let dial_gate = Arc::new(DialGate::new(4, Instant::now()));
+            let gate = Arc::new(WarmBurstGate::new(Instant::now()));
+            let activity = Arc::new(TunnelActivity::new());
+            activity.attach_reality_pool(&pool);
+            let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+            let accepts_before = harness.accept_count();
+            let spawns_before = gate.spawned_warm_count();
+
+            for _ in 0..2 {
+                attempt_warm(
+                    Arc::clone(&client),
+                    Arc::clone(&dial_gate),
+                    Arc::clone(&pool),
+                    Arc::clone(&gate),
+                    Some(Arc::clone(&activity)),
+                    shutdown_rx.clone(),
+                );
+            }
+            assert!(
+                gate.spawned_warm_count() > spawns_before,
+                "precondition: the burst spawned warm tasks"
+            );
+            activity.set_battery_saver(true);
+            assert_no_new_accepts(&harness, accepts_before).await;
+            assert_eq!(pool.idle_len(), 0, "no saver-raced warm may park");
+
+            // Saver off: warming resumes (the aborted tasks never stamped
+            // the cooldown), and a saver toggle keeps parked warms.
+            activity.set_battery_saver(false);
+            for _ in 0..2 {
+                attempt_warm(
+                    Arc::clone(&client),
+                    Arc::clone(&dial_gate),
+                    Arc::clone(&pool),
+                    Arc::clone(&gate),
+                    Some(Arc::clone(&activity)),
+                    shutdown_rx.clone(),
+                );
+            }
+            // The two back-to-back recovery triggers land inside one 100 ms
+            // burst window, so exactly one of them parks a warm.
+            wait_for_idle(&pool, 1).await;
+            activity.set_battery_saver(true);
+            assert_eq!(
+                pool.idle_len(),
+                1,
+                "battery-saver toggle must not invalidate parked warms"
+            );
 
             harness.shutdown();
         })
