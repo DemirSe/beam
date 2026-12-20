@@ -57,7 +57,8 @@ Beam-side mitigations are now in place: XUDP mux liveness refreshes on inbound
 reads or outbound write progress and the batch writer is progress-aware; proxy
 upload receive-window credit is held until upstream write acceptance with
 prompt window reopen; Android enables mobile upstream socket tuning
-(`TCP_USER_TIMEOUT=60 s`, `TCP_NOTSENT_LOWAT=64 KiB`, no `SO_SNDBUF`, and
+(`TCP_USER_TIMEOUT=60 s`, adaptive `TCP_NOTSENT_LOWAT` (256 KiB initial,
+32–256 KiB range), no `SO_SNDBUF`, and
 `SO_MAX_PACING_RATE` off by default); Linux/Android clients run an opportunistic
 once-per-process `TCP_CONGESTION=bbr` probe with readback (the SM-S721B target
 has no `tcp_bbr`, so there the probe is expected to record `Unavailable` and

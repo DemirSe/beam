@@ -745,6 +745,8 @@ with cold-dial fallback.
   line only. Both feed the `splice_fallback` total on that line.
   `splice_permit_exhausted` counts only the first missed promotion. A
   direction that misses a permit retries acquisition on the async copy.
+  A post-raw direction must carry 64 KiB before it promotes to splice.
+  Short exchanges stay on the async copy and use no splice permit.
   Post-raw fallback async copies (permit-exhausted or fd-demoted) start at
   4 KiB and grow to 64 KiB once 16 KiB of raw bytes have been relayed in
   that phase (framed, cover, and generic copies stay capped at 16,645 B).
@@ -1034,6 +1036,14 @@ platform-independent core shared with the Android `VpnService` backend.
   since the last reset rate-limits the bump. The client resets the stall
   count at once on a healthy tick. It also resets the stall count on
   `no_gateway` or on a gateway change.
+- **Windows gateway detection:** a failed IP Helper detection keeps the
+  last-known gateways and bypass routes. It fires no generation bump.
+  The route-retry backoff re-detects on its own schedule. A legitimate
+  no-gateway result still reconciles normally.
+- **Fleet Linux client update:** `scripts/fleet.sh` captures the restart
+  count before install. After restart it requires growth-free health
+  for five one-second checks. Failure restores the backup binary and
+  restarts it. Prune runs only after the gate passes.
 - **Log level grammar:** `[log] level` accepts a bare level name
   (`off`/`error`/`warn`/`info`/`debug`/`trace`, case-insensitive, or `1`–`5`)
   or a comma-separated list of `target=level` directives whose targets are
