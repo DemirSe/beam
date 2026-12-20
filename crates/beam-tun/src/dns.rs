@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 
 use beam_core::address::{Address, NetLocation};
 use beam_core::client::{
-    BeamClientConfig, BeamTcpStream, RealityPool, SocketProtector, XudpClient, XudpClientConfig,
-    XudpClientError, connect_tcp_vision_pooled, dial_tcp,
+    BeamClientConfig, RealityPool, SocketProtector, XudpClient, XudpClientConfig, XudpClientError,
+    connect_tcp_vision_pooled, dial_tcp,
 };
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
@@ -1972,7 +1972,11 @@ impl DnsCache {
     }
 }
 
-type DohTlsStream = tokio_rustls::client::TlsStream<BeamTcpStream>;
+// Boxed like `TcpDnsStream`: pooled DoH streams are only used through
+// `AsyncRead`/`AsyncWrite`, and boxing keeps the pool type constructible
+// in tests without a live REALITY+TLS handshake. Wire behavior is
+// unchanged (the dial site boxes the completed TLS stream).
+type DohTlsStream = Box<dyn TcpDnsIo>;
 
 /// Logs a rate-limited `error!` when a DNS cache/pool mutex is poisoned.
 ///
@@ -2117,7 +2121,6 @@ impl<S> KeepAlivePool<S> {
         }
     }
 
-    #[cfg(test)]
     fn len(&self) -> usize {
         self.state.lock().map(|s| s.idle.len()).unwrap_or(0)
     }
@@ -2232,7 +2235,6 @@ impl LocalUdpPool {
         }
     }
 
-    #[cfg(test)]
     fn len(&self) -> usize {
         self.state.lock().map(|s| s.idle.len()).unwrap_or(0)
     }
@@ -2797,6 +2799,12 @@ impl DnsInterceptor {
         self.doh_pool.clear();
         self.tcp_pool.clear();
         self.local_udp_pool.clear();
+    }
+
+    /// `true` when any keep-alive pool holds an idle socket worth
+    /// reclaiming on idle (in-flight sockets are not in the pools).
+    pub(crate) fn has_idle_keepalive_pools(&self) -> bool {
+        self.doh_pool.len() > 0 || self.tcp_pool.len() > 0 || self.local_udp_pool.len() > 0
     }
 
     /// Handles one intercepted UDP/53 query packet without blocking the TUN loop.
@@ -4714,7 +4722,7 @@ async fn dial_doh_stream(
                     handle.record_fresh_success(started);
                 }
             }
-            Ok(tls)
+            Ok(Box::new(tls))
         }
         Err(err) => {
             if let Some(handle) = dial_gate {

@@ -2532,6 +2532,31 @@ impl NetStack for ProxyTcpStack {
         self.tx_buf_pool.clear();
         self.tx_buf_pool.shrink_to_fit();
         self.relay_pool.clear();
+        // Shrink only EMPTY flow containers: a non-empty one (silent
+        // long-lived flows, queued packets) keeps its capacity, so this
+        // cannot churn under load; an empty one's peak backing is freed
+        // and regrows on the next burst, as in `reset_all`.
+        if self.conns.is_empty() {
+            self.conns.shrink_to_fit();
+        }
+        if self.timers.is_empty() {
+            self.timers.shrink_to_fit();
+        }
+        if self.pending_tx.is_empty() {
+            self.pending_tx.shrink_to_fit();
+        }
+        if self.poll_batch.is_empty() {
+            self.poll_batch.shrink_to_fit();
+        }
+        if self.poll_scratch_tier0.is_empty() {
+            self.poll_scratch_tier0.shrink_to_fit();
+        }
+        if self.poll_scratch_tier1.is_empty() {
+            self.poll_scratch_tier1.shrink_to_fit();
+        }
+        if self.poll_scratch_tier2.is_empty() {
+            self.poll_scratch_tier2.shrink_to_fit();
+        }
     }
 
     fn active_tcp_flow_count(&self) -> usize {
@@ -3752,6 +3777,27 @@ mod scheduler_tests {
             .take_at_least(8192)
             .expect("relay pool usable after clear");
         assert!(buf.is_empty() && buf.capacity() >= 8192);
+
+        // Empty flow containers release peak capacity on clear and
+        // regrow on demand; non-empty ones are untouched (covered by
+        // `quiet_flow_gate_uses_last_activity_and_clear_preserves_silent_flow`).
+        stack.conns.reserve(512);
+        stack.timers.reserve(512);
+        stack.pending_tx.reserve(512);
+        stack.poll_batch.reserve(512);
+        stack.poll_scratch_tier0.reserve(512);
+        stack.poll_scratch_tier1.reserve(512);
+        stack.poll_scratch_tier2.reserve(512);
+        stack.clear_spare_pools();
+        assert_eq!(stack.conns.capacity(), 0);
+        assert_eq!(stack.timers.capacity(), 0);
+        assert_eq!(stack.pending_tx.capacity(), 0);
+        assert_eq!(stack.poll_batch.capacity(), 0);
+        assert_eq!(stack.poll_scratch_tier0.capacity(), 0);
+        assert_eq!(stack.poll_scratch_tier1.capacity(), 0);
+        assert_eq!(stack.poll_scratch_tier2.capacity(), 0);
+        stack.poll_batch.push(flow_key(47_102, 443));
+        assert_eq!(stack.poll_batch.len(), 1);
     }
 
     #[test]
@@ -3771,9 +3817,51 @@ mod scheduler_tests {
         assert_eq!(stack.active_tcp_flow_count(), 1);
         // Reclaiming the spare pools touches no flow state: the silent
         // flow survives with its activity stamp intact (no RST/reset).
+        // Grow every flow container past baseline and keep each
+        // non-empty: an unconditional `shrink_to_fit` on any of them
+        // would drop its capacity and fail the equality below.
+        stack.conns.reserve(512);
+        stack.timers.reserve(512);
+        stack.timers.push(Reverse((1, key)));
+        stack.pending_tx.reserve(512);
+        stack.pending_tx.push(vec![0u8; 16]);
+        stack.poll_batch.reserve(512);
+        stack.poll_batch.push(key);
+        stack.poll_scratch_tier0.reserve(512);
+        stack.poll_scratch_tier0.push(key);
+        stack.poll_scratch_tier1.reserve(512);
+        stack.poll_scratch_tier1.push(key);
+        stack.poll_scratch_tier2.reserve(512);
+        stack.poll_scratch_tier2.push(key);
+        let capacities_before = (
+            stack.conns.capacity(),
+            stack.timers.capacity(),
+            stack.pending_tx.capacity(),
+            stack.poll_batch.capacity(),
+            stack.poll_scratch_tier0.capacity(),
+            stack.poll_scratch_tier1.capacity(),
+            stack.poll_scratch_tier2.capacity(),
+        );
+        assert!(
+            capacities_before.0 >= 512 && capacities_before.4 >= 512,
+            "containers grew to peak before clear"
+        );
         stack.recycle_tx_buf(vec![0u8; 8192]);
         assert!(stack.has_spare_pool_buffers());
         stack.clear_spare_pools();
+        assert_eq!(
+            (
+                stack.conns.capacity(),
+                stack.timers.capacity(),
+                stack.pending_tx.capacity(),
+                stack.poll_batch.capacity(),
+                stack.poll_scratch_tier0.capacity(),
+                stack.poll_scratch_tier1.capacity(),
+                stack.poll_scratch_tier2.capacity(),
+            ),
+            capacities_before,
+            "non-empty flow containers must keep capacity (no unconditional shrink)"
+        );
         assert!(
             stack.conns.contains_key(&key),
             "silent flow must survive spare-pool reclaim"

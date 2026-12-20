@@ -2965,6 +2965,19 @@ async fn bypass_domain_miss_installs_route_before_reply() {
 #[tokio::test]
 async fn clear_keepalive_pools_drops_idle_tcp_and_local_udp_sockets() {
     let (interceptor, _tun_rx) = test_interceptor(None);
+    // Seed the DoH pool alone first: `has_idle_keepalive_pools` must see
+    // it through the doh clause even with the other pools empty.
+    let (doh_client, _doh_server) = tokio::io::duplex(64);
+    let doh_stream: DohTlsStream = Box::new(doh_client);
+    let doh_generation = interceptor.doh_pool.generation();
+    interceptor
+        .doh_pool
+        .put(doh_stream, doh_generation, Instant::now());
+    assert_eq!(interceptor.doh_pool.len(), 1);
+    assert!(
+        interceptor.has_idle_keepalive_pools(),
+        "doh-only idle pool must count as reclaimable spare"
+    );
     let (client, _server) = tokio::io::duplex(64);
     let stream: TcpDnsStream = Box::new(client);
     let generation = interceptor.tcp_pool.generation();
@@ -2977,11 +2990,19 @@ async fn clear_keepalive_pools_drops_idle_tcp_and_local_udp_sockets() {
     interceptor
         .local_udp_pool
         .put(sock, key, udp_generation, Instant::now());
+    assert_eq!(interceptor.doh_pool.len(), 1);
     assert_eq!(interceptor.tcp_pool.len(), 1);
     assert_eq!(interceptor.local_udp_pool.len(), 1);
+    assert!(interceptor.has_idle_keepalive_pools());
 
     interceptor.clear_keepalive_pools();
+    assert!(!interceptor.has_idle_keepalive_pools());
 
+    assert_eq!(
+        interceptor.doh_pool.len(),
+        0,
+        "screen-off must drop idle DoH sockets"
+    );
     assert_eq!(
         interceptor.tcp_pool.len(),
         0,
@@ -2992,6 +3013,33 @@ async fn clear_keepalive_pools_drops_idle_tcp_and_local_udp_sockets() {
         0,
         "screen-off must drop idle local UDP sockets"
     );
+}
+
+#[tokio::test]
+async fn clear_keepalive_pools_rejects_inflight_doh_put_via_interceptor() {
+    // Path-level twin of the pool-level generation test: the rejection
+    // must fire through `DnsInterceptor::clear_keepalive_pools`, the
+    // API the engine idle-reclaim path calls.
+    let (interceptor, _tun_rx) = test_interceptor(None);
+    let (client, _server) = tokio::io::duplex(64);
+    let stream: DohTlsStream = Box::new(client);
+    let generation = interceptor.doh_pool.generation();
+    interceptor.doh_pool.put(stream, generation, Instant::now());
+    // Checkout simulates an in-flight query holding the stream.
+    let (inflight, inflight_gen) = interceptor.doh_pool.take(Instant::now());
+    let inflight = inflight.expect("seeded doh stream");
+    assert!(!interceptor.has_idle_keepalive_pools());
+
+    interceptor.clear_keepalive_pools();
+    interceptor
+        .doh_pool
+        .put(inflight, inflight_gen, Instant::now());
+    assert_eq!(
+        interceptor.doh_pool.len(),
+        0,
+        "stale put after interceptor clear must be rejected"
+    );
+    assert!(interceptor.doh_pool.take(Instant::now()).0.is_none());
 }
 
 #[tokio::test]

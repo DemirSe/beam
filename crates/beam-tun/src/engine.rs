@@ -1354,9 +1354,10 @@ where
         let elapsed_ms = u64::try_from(after_poll.saturating_duration_since(start).as_millis())
             .unwrap_or(u64::MAX);
         let blocking_flows = idle_reclaim_blocking_flows(&stack, elapsed_ms);
-        let has_spare_buffers = blocking_flows == 0 && stack.has_spare_pool_buffers();
+        let has_spare_buffers = blocking_flows == 0
+            && idle_reclaim_has_spare_buffers(&stack, &udp_bridge, dns_interceptor.as_deref());
         if idle_pool_reclaim.observe(elapsed_ms, blocking_flows, has_spare_buffers) {
-            stack.clear_spare_pools();
+            clear_idle_spare_pools(&mut stack, &udp_bridge, dns_interceptor.as_deref());
             // Trim here, at the one-shot reclaim site only, so the
             // screen-off and network-reset clears above stay free of
             // trim latency.
@@ -3176,14 +3177,20 @@ const IDLE_POOL_RECLAIM_AFTER_MS: u64 = 60_000;
 /// clears the spare pools. Clearing empties the pools, so the next
 /// observation disarms the timer: no periodic wakeup is armed after
 /// reclaim. A new epoch (and timer) opens only when pool activity
-/// makes a spare pool non-empty again. Any flow active within the
-/// window or empty pools reset the epoch, so activity before the
-/// deadline exempts the pools from reclaim and the full delay must
-/// elapse again afterwards.
+/// makes a spare pool non-empty again. A flow active within the
+/// window resets the epoch, so activity before the deadline exempts
+/// the pools from reclaim and the full delay must elapse again
+/// afterwards. Pools draining to empty mid-epoch keep the epoch
+/// running, so the deadline still fires a trim-only reclaim.
 #[derive(Debug, Default)]
 struct IdlePoolReclaim {
     /// Elapsed-ms start of the current idle epoch (`None` = disarmed).
     idle_since_ms: Option<u64>,
+    /// A spare pool held buffers since the last firing. Lets an epoch
+    /// that opened on non-empty pools still fire its (trim-only)
+    /// reclaim after the pools drain mid-epoch, instead of losing
+    /// the trim; cleared at firing so no periodic wakeup survives it.
+    saw_spare_buffers: bool,
 }
 
 impl IdlePoolReclaim {
@@ -3194,13 +3201,19 @@ impl IdlePoolReclaim {
     /// Records one loop observation; `true` exactly once per idle epoch,
     /// when the caller must clear the spare pools now.
     fn observe(&mut self, now_ms: u64, active_tcp_flows: usize, has_spare_buffers: bool) -> bool {
-        if active_tcp_flows > 0 || !has_spare_buffers {
+        if active_tcp_flows > 0 {
             self.idle_since_ms = None;
+            self.saw_spare_buffers = false;
+            return false;
+        }
+        self.saw_spare_buffers |= has_spare_buffers;
+        if !has_spare_buffers && self.idle_since_ms.is_none() && !self.saw_spare_buffers {
             return false;
         }
         let since = *self.idle_since_ms.get_or_insert(now_ms);
         if now_ms.saturating_sub(since) >= IDLE_POOL_RECLAIM_AFTER_MS {
             self.idle_since_ms = None;
+            self.saw_spare_buffers = false;
             true
         } else {
             false
@@ -3225,6 +3238,34 @@ impl IdlePoolReclaim {
 /// blocks), so they are never reclaimed from under.
 fn idle_reclaim_blocking_flows<S: NetStack + ?Sized>(stack: &S, now_ms: u64) -> usize {
     usize::from(stack.has_tcp_flow_active_within(now_ms, IDLE_POOL_RECLAIM_AFTER_MS))
+}
+
+/// Spare-buffer verdict for idle reclaim: any spare pool (TCP stack,
+/// UDP reply pool, idle DNS keep-alive pools) counts, so a
+/// reply-pool-only spare still opens an idle epoch.
+fn idle_reclaim_has_spare_buffers<S: NetStack + ?Sized>(
+    stack: &S,
+    udp_bridge: &UdpNatBridge,
+    dns_interceptor: Option<&DnsInterceptor>,
+) -> bool {
+    stack.has_spare_pool_buffers()
+        || udp_bridge.has_reply_pool_buffers()
+        || dns_interceptor.is_some_and(|dns| dns.has_idle_keepalive_pools())
+}
+
+/// Clears every spare pool at the idle-reclaim deadline. DNS drops only
+/// idle pooled sockets; in-flight queries keep theirs (the pool
+/// generation rejects their return).
+fn clear_idle_spare_pools<S: NetStack + ?Sized>(
+    stack: &mut S,
+    udp_bridge: &UdpNatBridge,
+    dns_interceptor: Option<&DnsInterceptor>,
+) {
+    stack.clear_spare_pools();
+    udp_bridge.clear_reply_pool();
+    if let Some(dns) = dns_interceptor {
+        dns.clear_keepalive_pools();
+    }
 }
 
 /// Max warm tasks one trigger may spawn. The pool itself caps concurrent
@@ -6251,14 +6292,28 @@ mod tests {
         assert!(!reclaim.observe(30_000, 0, true));
         assert!(!reclaim.observe(89_999, 0, true));
         assert!(reclaim.observe(90_000, 0, true));
-        // Pools draining to empty mid-epoch also reset it.
+        // Pools draining to empty mid-epoch keep the epoch running:
+        // the deadline fires a trim-only reclaim, then disarms.
         let mut reclaim = IdlePoolReclaim::new();
         assert!(!reclaim.observe(0, 0, true));
         assert!(!reclaim.observe(10_000, 0, false));
+        assert_eq!(reclaim.next_delay_ms(10_000), Some(50_000));
+        assert!(!reclaim.observe(59_999, 0, false));
+        assert!(reclaim.observe(60_000, 0, false));
+        assert!(!reclaim.observe(60_000, 0, false));
+        assert_eq!(reclaim.next_delay_ms(60_000), None);
+        // Active flow also clears the saw-spare latch: after activity,
+        // pools draining empty must not inherit a phantom epoch that
+        // fires a trim-only reclaim 60 s after the drain.
+        let mut reclaim = IdlePoolReclaim::new();
+        assert!(!reclaim.observe(0, 0, true));
+        assert!(!reclaim.observe(10_000, 1, false));
         assert_eq!(reclaim.next_delay_ms(10_000), None);
-        assert!(!reclaim.observe(10_000, 0, true));
-        assert!(!reclaim.observe(69_999, 0, true));
-        assert!(reclaim.observe(70_000, 0, true));
+        assert!(!reclaim.observe(20_000, 0, false));
+        assert_eq!(reclaim.next_delay_ms(20_000), None);
+        assert!(!reclaim.observe(80_000, 0, false));
+        assert!(!reclaim.observe(1_000_000, 0, false));
+        assert_eq!(reclaim.next_delay_ms(1_000_000), None);
     }
 
     /// Minimal stack for the idle-reclaim quiet gate: reports a fixed
@@ -6408,6 +6463,44 @@ mod tests {
             idle_reclaim_blocking_flows(&stack, 90_000),
             stack.spare
         ));
+    }
+
+    #[test]
+    fn idle_reclaim_reply_pool_only_spare_fires_and_clears_via_engine_helpers() {
+        // Tightest seam without a full engine-loop harness: the same
+        // verdict/clear helpers the loop calls. Deleting the reply-pool
+        // clause or the `clear_reply_pool()` call inside them fails here;
+        // deleting the loop's call to the helper would not.
+        let (bridge, _tun_rx) = test_udp_bridge();
+        bridge.recycle_reply_buf(vec![0u8; 1500]);
+        assert!(bridge.has_reply_pool_buffers());
+        let cleared = Arc::new(AtomicUsize::new(0));
+        let mut stack = QuietGateStack {
+            active_within: false,
+            spare: false,
+            cleared: Arc::clone(&cleared),
+            last_window_ms: Arc::new(AtomicU64::new(0)),
+        };
+        let mut reclaim = IdlePoolReclaim::new();
+        // Reply-pool-only spare (stack spare=false) still counts and
+        // opens an epoch that fires at the deadline.
+        assert!(idle_reclaim_has_spare_buffers(&stack, &bridge, None));
+        assert!(!reclaim.observe(
+            0,
+            idle_reclaim_blocking_flows(&stack, 0),
+            idle_reclaim_has_spare_buffers(&stack, &bridge, None)
+        ));
+        assert!(reclaim.observe(
+            IDLE_POOL_RECLAIM_AFTER_MS,
+            idle_reclaim_blocking_flows(&stack, IDLE_POOL_RECLAIM_AFTER_MS),
+            idle_reclaim_has_spare_buffers(&stack, &bridge, None)
+        ));
+        clear_idle_spare_pools(&mut stack, &bridge, None);
+        assert!(
+            !bridge.has_reply_pool_buffers(),
+            "engine-path clear must drop the reply pool"
+        );
+        assert_eq!(cleared.load(Ordering::Relaxed), 1);
     }
 
     #[test]

@@ -518,6 +518,17 @@ impl UdpNatBridge {
         self.reply_pool.put(buf);
     }
 
+    /// Drops retained reply buffers (idle reclaim; see
+    /// [`ReplyBufPool::clear`]).
+    pub(crate) fn clear_reply_pool(&self) {
+        self.reply_pool.clear();
+    }
+
+    /// `true` when the reply pool retains any buffer worth reclaiming.
+    pub(crate) fn has_reply_pool_buffers(&self) -> bool {
+        !self.reply_pool.is_empty()
+    }
+
     /// Aborts active XUDP mux & NAT sessions and clears reconnect backoff
     /// (called on network/gateway transitions or wake-from-sleep).
     ///
@@ -1315,6 +1326,20 @@ impl ReplyBufPool {
         }
     }
 
+    /// Drops every retained buffer so burst-peak capacity returns to the
+    /// allocator on idle reclaim. The [`REPLY_BUF_POOL_MAX`] bound in
+    /// [`Self::put`] is unchanged; later replies reallocate on demand.
+    pub(crate) fn clear(&self) {
+        if let Ok(mut free) = self.free.lock() {
+            free.clear();
+            free.shrink_to_fit();
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.free.lock().map(|free| free.is_empty()).unwrap_or(true)
+    }
+
     /// Returns `buf` unless it is empty, oversized, or the pool is full.
     pub(crate) fn put(&self, mut buf: Vec<u8>) {
         if buf.capacity() == 0 || buf.capacity() > REPLY_BUF_RETAIN_CAP {
@@ -1673,6 +1698,15 @@ mod tests {
         pool.put(Vec::new());
         pool.put(Vec::with_capacity(REPLY_BUF_RETAIN_CAP + 1));
         assert_eq!(pool.len(), before);
+
+        // Idle reclaim drops every retained buffer; the pool stays usable
+        // and bounded afterwards.
+        pool.clear();
+        assert_eq!(pool.len(), 0, "clear must drop retained buffers");
+        assert!(pool.is_empty());
+        pool.put(Vec::with_capacity(1500));
+        assert_eq!(pool.len(), 1);
+        assert!(pool.take().capacity() >= 1500);
     }
 
     #[test]
