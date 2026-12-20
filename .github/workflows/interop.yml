@@ -95,6 +95,11 @@ jobs:
         run: |
           set -o pipefail
           python3 tests/stress/vless_halfclose.py target/release/beam /usr/local/bin/sing-box
+      - name: Post-auth RST reclaim
+        if: matrix.encoding == 'xudp'
+        run: |
+          set -o pipefail
+          python3 tests/stress/vless_rst_reclaim.py target/release/beam /usr/local/bin/sing-box
       - name: Vision descriptor budget
         if: matrix.encoding == 'xudp'
         run: |
