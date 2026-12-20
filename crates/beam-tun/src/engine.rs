@@ -3133,29 +3133,35 @@ fn warm_activity_window_ms(max_tcp_connections: usize) -> u64 {
     }
 }
 
-/// Minimum gap between two speculative warms on mobile profiles
-/// (`<= 128` flows) and for every network-change refill. A screen-on app
-/// that polls inside the activity window keeps passing the activity test,
-/// so without this floor each poll would double the upstream handshake rate.
+/// Minimum gap between two network-change warm refills, on every
+/// profile. A screen-on app that polls inside the activity window keeps
+/// passing the activity test, so without this floor each poll would
+/// double the upstream handshake rate. Recent-activity refills use the
+/// shorter [`WARM_COOLDOWN_INTERACTIVE_MS`] cadence instead.
 const WARM_COOLDOWN_MS: u64 = 3_000;
 
-/// Recent-activity cooldown on desktop profiles (`> 128` flows, matching
-/// [`reality_pool_size`]): sequential desktop HTTPS bursts drain the
-/// initial warms and then dial again well inside 3 s, so the refill cadence
-/// must be short enough to top the pool up between bursts instead of
-/// paying a cold REALITY dial for every dial in the rest of a 3 s window.
+/// Recent-activity cooldown on every profile: sequential HTTPS bursts
+/// drain the initial warms and then dial again well inside 3 s, so the
+/// refill cadence must be short enough to top the pool up between bursts
+/// instead of paying a cold REALITY dial for every dial in the rest of a
+/// 3 s window. This short cadence is battery-safe because the
+/// recent-activity trigger only fires after a successful user dial
+/// inside the activity window, and every warm still passes the
+/// interactive, spare-permit, outage-streak, and pool-cap gates in
+/// `maybe_spawn_warm_inner`; no timer arms a warm on its own.
 /// Network-change refills keep [`WARM_COOLDOWN_MS`] on every profile, so
 /// network-flap storms stay bounded to one burst per 3 s.
-const WARM_COOLDOWN_DESKTOP_MS: u64 = 100;
+const WARM_COOLDOWN_INTERACTIVE_MS: u64 = 100;
 
-/// Profile-aware recent-activity warm cooldown: 100 ms on desktop
-/// (`> 128` flows), [`WARM_COOLDOWN_MS`] on mobile (`<= 128`).
-fn warm_recent_cooldown_ms(max_tcp_connections: usize) -> u64 {
-    if max_tcp_connections <= 128 {
-        WARM_COOLDOWN_MS
-    } else {
-        WARM_COOLDOWN_DESKTOP_MS
-    }
+/// Profile-aware recent-activity warm cooldown. Both profiles use the
+/// 100 ms interactive cadence ([`WARM_COOLDOWN_INTERACTIVE_MS`]); mobile
+/// keeps its tighter 8 s activity window and smaller pool cap (see
+/// [`warm_activity_window_ms`] and [`reality_pool_size`]) instead of a
+/// longer cooldown, which left sequential mobile bursts cold for a
+/// full 3 s after the pool drained. The profile argument stays so
+/// callers and tests keep one profile-aware entry point.
+fn warm_recent_cooldown_ms(_max_tcp_connections: usize) -> u64 {
+    WARM_COOLDOWN_INTERACTIVE_MS
 }
 
 /// One-shot idle spare-pool reclaim delay: when no TCP flow has been
@@ -3272,7 +3278,7 @@ fn clear_idle_spare_pools<S: NetStack + ?Sized>(
 /// in-flight claims (`min(max_idle, DEFAULT_MAX_IN_FLIGHT_WARMS)`), so this
 /// never over-admits dials; tasks that lose the claim or the cooldown
 /// stamp abort before dialing. Later triggers refill toward the pool
-/// target on the [`WARM_COOLDOWN_MS`] cadence.
+/// target on their trigger cadence (see `WarmBurstGate::cooldown_ms_for`).
 const MAX_BURST_WARM_SPAWNS: usize = DEFAULT_MAX_IN_FLIGHT_WARMS;
 
 /// Bit position of the burst-left counter packed into the warm window
@@ -3294,13 +3300,14 @@ struct WarmBurstGate {
     /// [`warm_recent_cooldown_ms`]). Network-change refills ignore this
     /// and always use [`WARM_COOLDOWN_MS`] (see `cooldown_ms_for`).
     recent_cooldown_ms: u64,
-    /// Desktop-only (`> 128` flows, see [`Self::with_profile`]): a
-    /// recent-activity burst with at least two dials in the episode
+    /// A recent-activity burst with at least two dials in the episode
     /// fills the whole pool headroom (up to [`MAX_BURST_WARM_SPAWNS`])
     /// instead of sizing 1:1 to the dial count, eliminating the
-    /// cold-dial p95 that sequential desktop bursts used to pay while
-    /// the pool refilled one socket per dial. Mobile profiles keep the
-    /// 1:1 sizing so metered radios never over-warm.
+    /// cold-dial p95 that sequential bursts used to pay while the pool
+    /// refilled one socket per dial. Mobile profiles size the same way;
+    /// the mobile pool cap (4, see [`reality_pool_size`]) and the
+    /// spare-permit leave-one rule still bound how many handshakes a
+    /// burst may ever spend.
     burst_to_headroom: bool,
     /// Elapsed ms since `engine_start` + 1 of the previous successful TCP dial
     /// (`0` = none yet).
@@ -3358,7 +3365,7 @@ impl WarmBurstGate {
         Self::with_window_and_cooldown(
             engine_start,
             WARM_ACTIVITY_WINDOW_DESKTOP_MS,
-            WARM_COOLDOWN_DESKTOP_MS,
+            WARM_COOLDOWN_INTERACTIVE_MS,
             true,
         )
     }
@@ -3370,13 +3377,13 @@ impl WarmBurstGate {
             engine_start,
             warm_activity_window_ms(max_tcp_connections),
             warm_recent_cooldown_ms(max_tcp_connections),
-            max_tcp_connections > 128,
+            true,
         )
     }
 
-    /// Explicit-window constructor with the mobile/network cooldown floor.
-    /// Tests use it to pin the `<= 128` profile; production uses
-    /// [`Self::with_profile`].
+    /// Explicit-window constructor with the network cooldown floor and
+    /// 1:1 sizing. Tests use it to pin gate mechanics independently of
+    /// the production profile; production uses [`Self::with_profile`].
     #[cfg(test)]
     fn with_activity_window(engine_start: Instant, activity_window_ms: u64) -> Self {
         Self::with_window_and_cooldown(engine_start, activity_window_ms, WARM_COOLDOWN_MS, false)
@@ -3591,19 +3598,19 @@ enum WarmTrigger {
 /// Recent activity sizes to the activity actually seen: an isolated dial
 /// (one dial in the episode) warms a single socket instead of wasting a
 /// full burst of REALITY handshakes on it, and only a genuine
-/// multi-connection burst scales up to [`MAX_BURST_WARM_SPAWNS`]. On
-/// desktop profiles (`burst_to_headroom`) a burst of at least two dials
-/// instead fills the whole headroom at once (see
-/// [`WarmBurstGate::burst_to_headroom`]); mobile keeps the 1:1 sizing.
-/// A network change always refills two sockets: fast recovery after a
-/// handover without over-dialing on flaky Wi-Fi flap storms.
+/// multi-connection burst scales up to [`MAX_BURST_WARM_SPAWNS`]. With
+/// `burst_to_headroom`, a burst of at least two dials instead fills the
+/// whole headroom at once (see
+/// [`WarmBurstGate::burst_to_headroom`]). A network change always
+/// refills two sockets: fast recovery after a handover without
+/// over-dialing on flaky Wi-Fi flap storms.
 fn warm_spawn_target(
     headroom: usize,
     trigger: WarmTrigger,
     recent_dials: u64,
     burst_to_headroom: bool,
 ) -> usize {
-    // Desktop burst-to-headroom: once a genuine multi-dial burst is
+    // Burst-to-headroom: once a genuine multi-dial burst is
     // seen (at least two dials in the episode), fill the whole pool
     // headroom at once instead of refilling 1:1 behind the burst.
     if trigger == WarmTrigger::RecentActivity && burst_to_headroom && recent_dials >= 2 {
@@ -6113,14 +6120,14 @@ mod tests {
         assert_eq!(warm_activity_window_ms(64), WARM_ACTIVITY_WINDOW_MOBILE_MS);
         assert_eq!(WARM_ACTIVITY_WINDOW_DESKTOP_MS, 15_000);
         assert_eq!(WARM_ACTIVITY_WINDOW_MOBILE_MS, 8_000);
-        assert_eq!(WARM_COOLDOWN_MS, 3_000, "cooldown floor stays at 3 s");
-        // Profile-aware recent-activity cooldown: desktop (>128) 100 ms,
-        // mobile (<=128) keeps the 3 s floor.
-        assert_eq!(warm_recent_cooldown_ms(256), WARM_COOLDOWN_DESKTOP_MS);
-        assert_eq!(warm_recent_cooldown_ms(129), WARM_COOLDOWN_DESKTOP_MS);
-        assert_eq!(warm_recent_cooldown_ms(128), WARM_COOLDOWN_MS);
-        assert_eq!(warm_recent_cooldown_ms(64), WARM_COOLDOWN_MS);
-        assert_eq!(WARM_COOLDOWN_DESKTOP_MS, 100);
+        assert_eq!(WARM_COOLDOWN_MS, 3_000, "network-change floor stays at 3 s");
+        // Recent-activity cooldown: 100 ms on every profile. Mobile
+        // bounds warming with its 8 s window and pool cap 4 instead.
+        assert_eq!(warm_recent_cooldown_ms(256), WARM_COOLDOWN_INTERACTIVE_MS);
+        assert_eq!(warm_recent_cooldown_ms(129), WARM_COOLDOWN_INTERACTIVE_MS);
+        assert_eq!(warm_recent_cooldown_ms(128), WARM_COOLDOWN_INTERACTIVE_MS);
+        assert_eq!(warm_recent_cooldown_ms(64), WARM_COOLDOWN_INTERACTIVE_MS);
+        assert_eq!(WARM_COOLDOWN_INTERACTIVE_MS, 100);
 
         // First dial only baselines; a dial within the window is recent
         // activity. The default gate is the desktop profile (15 s window,
@@ -6147,14 +6154,20 @@ mod tests {
         assert!(gate.record_dial_and_is_recent_activity_at(10_550));
         assert!(!gate.try_stamp_warm_at(10_599));
         assert!(gate.try_stamp_warm_at(10_600));
-        // Production `with_profile` wiring: mobile (<=128) keeps the full 3 s
-        // recent-activity floor, while desktop (>128) gets the 100 ms floor.
+        // Production `with_profile` wiring: mobile (<=128) gets the same
+        // 100 ms recent-activity floor as desktop, while its
+        // network-change refill keeps the full 3 s floor.
         let mobile_cooldown = WarmBurstGate::with_profile(Instant::now(), 128);
         assert!(mobile_cooldown.try_stamp_warm_at(10_000));
-        assert!(!mobile_cooldown.warm_cooldown_elapsed_at(12_999));
-        assert!(!mobile_cooldown.try_stamp_warm_at(12_999));
-        assert!(mobile_cooldown.warm_cooldown_elapsed_at(13_000));
-        assert!(mobile_cooldown.try_stamp_warm_at(13_000));
+        assert!(!mobile_cooldown.warm_cooldown_elapsed_at(10_099));
+        assert!(!mobile_cooldown.try_stamp_warm_at(10_099));
+        assert!(mobile_cooldown.warm_cooldown_elapsed_at(10_100));
+        assert!(mobile_cooldown.try_stamp_warm_at(10_100));
+        let mobile_refill = WarmBurstGate::with_profile(Instant::now(), 128);
+        assert!(mobile_refill.try_stamp_warm_burst_for_at(20_000, 1, WarmTrigger::NetworkChange));
+        assert!(!mobile_refill.warm_cooldown_elapsed_for_at(20_100, WarmTrigger::NetworkChange));
+        assert!(!mobile_refill.warm_cooldown_elapsed_for_at(22_999, WarmTrigger::NetworkChange));
+        assert!(mobile_refill.warm_cooldown_elapsed_for_at(23_000, WarmTrigger::NetworkChange));
         let desktop_profile = WarmBurstGate::with_profile(Instant::now(), 256);
         assert!(desktop_profile.try_stamp_warm_at(10_000));
         assert!(!desktop_profile.warm_cooldown_elapsed_at(10_099));
@@ -6541,7 +6554,7 @@ mod tests {
     #[test]
     fn warm_spawn_target_scales_with_recent_dials() {
         let max_burst = u64::try_from(MAX_BURST_WARM_SPAWNS).expect("burst cap fits u64");
-        // Without burst-to-headroom (mobile), a single isolated dial
+        // Without burst-to-headroom, a single isolated dial
         // warms one socket, not a full burst.
         assert_eq!(
             warm_spawn_target(4, WarmTrigger::RecentActivity, 1, false),
@@ -6623,7 +6636,7 @@ mod tests {
     }
 
     #[test]
-    fn desktop_profile_bursts_to_headroom_while_mobile_stays_one_to_one() {
+    fn both_profiles_burst_to_headroom_with_mobile_bounds() {
         // Desktop (>128 flows): two recent dials already fill the whole
         // headroom up to the burst cap, instead of refilling 1:1.
         let desktop = WarmBurstGate::with_profile(Instant::now(), 256);
@@ -6652,20 +6665,44 @@ mod tests {
         // The test-only default constructor keeps the desktop defaults.
         let default_gate = WarmBurstGate::new(Instant::now());
         assert!(default_gate.burst_to_headroom);
-        assert_eq!(default_gate.recent_cooldown_ms, WARM_COOLDOWN_DESKTOP_MS);
-
-        // Mobile (<=128 flows): 1:1 sizing and the 3 s cooldown floor.
-        let mobile = WarmBurstGate::with_profile(Instant::now(), 128);
-        assert!(!mobile.burst_to_headroom);
         assert_eq!(
-            warm_spawn_target(6, WarmTrigger::RecentActivity, 2, mobile.burst_to_headroom),
-            2,
-            "mobile keeps 1:1 sizing at 2 dials"
+            default_gate.recent_cooldown_ms,
+            WARM_COOLDOWN_INTERACTIVE_MS
         );
-        assert_eq!(mobile.recent_cooldown_ms, 3_000);
+
+        // Mobile (<=128 flows): same burst-to-headroom sizing and 100 ms
+        // recent-activity cooldown as desktop, bounded by the mobile
+        // pool cap (4) in production. An isolated dial still warms one.
+        let mobile = WarmBurstGate::with_profile(Instant::now(), 128);
+        assert!(mobile.burst_to_headroom);
+        assert_eq!(
+            warm_spawn_target(
+                reality_pool_size(128),
+                WarmTrigger::RecentActivity,
+                2,
+                mobile.burst_to_headroom
+            ),
+            4.min(MAX_BURST_WARM_SPAWNS),
+            "mobile bursts to its pool cap at 2 dials"
+        );
+        assert_eq!(
+            warm_spawn_target(
+                reality_pool_size(128),
+                WarmTrigger::RecentActivity,
+                1,
+                mobile.burst_to_headroom
+            ),
+            1,
+            "an isolated mobile dial still warms only one socket"
+        );
+        assert_eq!(mobile.recent_cooldown_ms, 100);
+        assert_eq!(mobile.activity_window_ms, WARM_ACTIVITY_WINDOW_MOBILE_MS);
         assert!(mobile.try_stamp_warm_at(10_000));
-        assert!(!mobile.warm_cooldown_elapsed_at(12_999));
-        assert!(mobile.warm_cooldown_elapsed_at(13_000));
+        assert!(!mobile.warm_cooldown_elapsed_at(10_099));
+        assert!(mobile.warm_cooldown_elapsed_at(10_100));
+        // The network-change trigger keeps the 3 s floor on mobile too.
+        assert!(!mobile.warm_cooldown_elapsed_for_at(12_999, WarmTrigger::NetworkChange));
+        assert!(mobile.warm_cooldown_elapsed_for_at(13_000, WarmTrigger::NetworkChange));
     }
 
     #[tokio::test]

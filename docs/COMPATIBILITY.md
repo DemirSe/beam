@@ -528,10 +528,12 @@ with cold-dial fallback.
     applies. Production callers pass a tracker.
   - A successful TCP dial fell within the recent-activity window: 15 s on
     desktop profiles (above 128 flows) and 8 s on mobile profiles (at or
-    below 128 flows). The `RecentActivity` cooldown is 100 ms on desktop
-    profiles (`max_flows > 128`). It stays 3 s on mobile profiles
-    (`max_flows <= 128`). Mobile profiles keep 1:1 sizing. Desktop
-    profiles burst to `headroom.min(4)` once >= 2 recent dials are seen.
+    below 128 flows). The `RecentActivity` cooldown is 100 ms on all
+    profiles. Mobile profiles keep the tighter 8 s window and the
+    4-slot pool cap. All profiles burst to `headroom.min(4)` once
+    >= 2 recent dials are seen. The short cooldown starts no warm by
+    itself. A warm needs a successful user dial first. The interactive,
+    spare-permit, outage, and pool-cap gates still apply.
     `NetworkChange` refills keep target 2 and the 3 s cooldown
     (`WARM_COOLDOWN_MS`). Pool cap (6), the in-flight cap (4), the 30 s
     TTL, and the spare-permit and outage gates are unchanged.
