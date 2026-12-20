@@ -28,6 +28,8 @@ __pycache__/
 
 # Generated Android native libraries (built from crates/)
 /clients/android/app/src/main/jniLibs/
+/clients/android/app/build/
+/clients/android/.gradle/
 
 # Editor and backup leftovers, never product code
 *.save

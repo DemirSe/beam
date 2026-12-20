@@ -570,10 +570,15 @@ with cold-dial fallback.
 - Once no TCP flow has had activity for 60 s (so silent idle flows do not
   block it), the engine arms a one-shot 60 s reclaim epoch (~60 s after the
   last flow closes, or ~120 s after a silent live flow's last activity) and
-  runs `clear_spare_pools`. The reclaim drops the TX and relay spare buffers.
-  On Linux with glibc, the reclaim then calls `malloc_trim(0)` once. That
-  call returns freed top-of-heap memory to the OS. It sends no RST side
-  effects. No periodic idle timer runs.
+  runs `clear_spare_pools`. The reclaim drops the TX and relay spare buffers,
+  the UDP reply pool buffers, and idle pooled DNS sockets (in-flight DNS
+  queries keep theirs). It also shrinks empty flow containers; non-empty
+  containers keep capacity. On Linux with glibc, the client epoch trim then
+  calls `malloc_trim(0)` once. The server instead checks pre-auth,
+  authenticated, and XUDP counts on its 60 s tick and trims only when all
+  three counts are zero. Each trim returns freed top-of-heap memory to the
+  OS. It sends no RST side effects. No periodic idle timer runs on the
+  client. This is a local memory change only; it makes no wire-behavior change.
 - Client upstream dials are capped at 16 concurrent handshakes at `<= 128`
   flows and 32 above 128 flows, also clamped to `max_tcp_connections` itself
   (minimum 1, so `max_tcp_connections = 0` still allows one dial even though
