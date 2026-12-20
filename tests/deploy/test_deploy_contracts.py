@@ -8,9 +8,14 @@ and `deploy/beam-liveness.timer`, the inbound policy of
 No network, root, or host service is needed.
 """
 
+import hashlib
+import io
+import os
 import re
 import shutil
 import subprocess
+import tarfile
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -638,6 +643,498 @@ class ServerInstallerContractTest(unittest.TestCase):
             "--allow-sample-identity is only valid with install or update",
             installer,
         )
+
+
+class FleetLinuxUpdateTest(unittest.TestCase):
+    """`fleet.sh update_linux` must gate pruning on post-restart health."""
+
+    def test_update_linux_gates_prune_on_health_and_rolls_back(self):
+        fleet = (ROOT / "scripts" / "fleet.sh").read_text()
+        match = re.search(
+            r"^update_linux\(\) \{(.*?)^\}", fleet, re.MULTILINE | re.DOTALL
+        )
+        self.assertIsNotNone(match, "update_linux() not found in fleet.sh")
+        body = match.group(1)
+        tokens = {
+            "backup": "/usr/local/bin/beam-client.bak-$stamp",
+            "install": "install -m 0755",
+            "baseline": 'baseline_nr="$(systemctl show beam-client.service -p NRestarts',
+            "restart": "systemctl restart beam-client.service",
+            "health": '[ "$current_nr" != "$baseline_nr" ]',
+            "prune": "ls -1dt /usr/local/bin/beam-client.bak-*",
+        }
+        for name, token in tokens.items():
+            self.assertIn(token, body, f"missing {name} token: {token}")
+        indices = [body.index(token) for token in tokens.values()]
+        self.assertEqual(
+            indices,
+            sorted(indices),
+            "update_linux order must be "
+            "backup<install<baseline<restart<health<prune",
+        )
+        # Rollback restores the timestamped backup over the live binary.
+        self.assertIn(
+            'mv -f "/usr/local/bin/beam-client.bak-$stamp" '
+            "/usr/local/bin/beam-client",
+            body,
+            "health failure must restore the backup binary",
+        )
+        # Rollback must not swallow restore failures and then claim success,
+        # and the no-backup path must remove the unhealthy new binary.
+        self.assertNotIn(
+            'mv -f "/usr/local/bin/beam-client.bak-$stamp" '
+            "/usr/local/bin/beam-client || true",
+            body,
+            "rollback restore failure must not be swallowed with || true",
+        )
+        self.assertIn("rollback restore failed", body)
+        self.assertIn("rm -f /usr/local/bin/beam-client", body)
+        # The gate runs only when the service was active before the restart,
+        # is a bounded five-try loop, and exits (die) before pruning.
+        self.assertIn("was_active", body)
+        self.assertRegex(body, r"for attempt in 1 2 3 4 5")
+        health_at = body.index(tokens["health"])
+        self.assertLess(
+            body.index("die", health_at),
+            body.index(tokens["prune"]),
+            "health failure must exit before pruning",
+        )
+        self.assertGreater(
+            body.index("--version"), body.index(tokens["prune"])
+        )
+
+    # --- mocked-systemctl functional tests for update_linux ---
+    # The extracted update_linux runs in a sandbox: /usr/local/bin and
+    # /etc/beam/client.toml are rewritten to tmp paths, run_root is the
+    # identity, and systemctl/gh/mv/rm/sleep/date are PATH stubs that log
+    # every call to one shared log. No root and no real systemctl needed.
+    NEW_BINARY = (
+        "#!/bin/sh\n"
+        'case "${1:-}" in\n'
+        "  --check) exit 0 ;;\n"
+        "  --version) echo 'beam-client 9.9.9-new' ;;\n"
+        "  *) exit 2 ;;\n"
+        "esac\n"
+    )
+    OLD_BINARY = "OLD-BINARY\n"
+    FIXED_STAMP = "20260101T000000Z"
+
+    def _fleet_function(self, name):
+        fleet = (ROOT / "scripts" / "fleet.sh").read_text()
+        pattern = "^" + re.escape(name) + r"\(\) \{.*?^\}"
+        match = re.search(pattern, fleet, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(match, f"{name}() not found in fleet.sh")
+        return match.group(0)
+
+    def _write_stub(self, path, content):
+        path.write_text(content)
+        path.chmod(0o755)
+
+    def _run_update_linux(
+        self,
+        *,
+        was_active,
+        nrestarts_before,
+        nrestarts_after=None,
+        nrestarts_after_restore=None,
+        install_existing,
+        mv_fail_rollback=False,
+        old_backups=(),
+    ):
+        if nrestarts_after is None:
+            nrestarts_after = nrestarts_before
+        if nrestarts_after_restore is None:
+            nrestarts_after_restore = nrestarts_after
+        real_mv = shutil.which("mv")
+        real_rm = shutil.which("rm")
+        self.assertIsNotNone(real_mv)
+        self.assertIsNotNone(real_rm)
+
+        systemctl_stub = '''#!/usr/bin/env bash
+state="$BEAM_STUB_STATE"
+printf 'systemctl %s\\n' "$*" >> "$BEAM_CALL_LOG"
+read_state() {
+    if [ -f "$state/$1" ]; then
+        cat "$state/$1"
+    else
+        printf '%s' "$2"
+    fi
+}
+restart_count="$(read_state restart_count 0)"
+case "${1:-}" in
+    is-active)
+        if [ "$restart_count" -ge 2 ] && [ -f "$state/active_after_restore" ]; then
+            active="$(read_state active_after_restore 1)"
+        elif [ "$restart_count" -eq 0 ]; then
+            active="$(read_state was_active 0)"
+        else
+            active="$(read_state active_after_restart 1)"
+        fi
+        quiet=0
+        for arg in "$@"; do
+            if [ "$arg" = "--quiet" ]; then
+                quiet=1
+            fi
+        done
+        if [ "$active" = "1" ]; then
+            if [ "$quiet" -eq 0 ]; then
+                echo active
+            fi
+            exit 0
+        fi
+        if [ "$quiet" -eq 0 ]; then
+            echo inactive
+        fi
+        exit 3
+        ;;
+    show)
+        if [ "$(read_state nrestarts_unavailable 0)" = "1" ]; then
+            exit 1
+        fi
+        if [ "$restart_count" -eq 0 ]; then
+            printf '%s\\n' "$(read_state nrestarts_before 0)"
+        elif [ "$restart_count" -eq 1 ]; then
+            printf '%s\\n' "$(read_state nrestarts_after 0)"
+        else
+            printf '%s\\n' "$(read_state nrestarts_after_restore 0)"
+        fi
+        exit 0
+        ;;
+    restart)
+        next_count=$((restart_count + 1))
+        printf '%s\\n' "$next_count" > "$state/restart_count"
+        exit "$(read_state "restart${next_count}_exit" 0)"
+        ;;
+    *)
+        echo "stub systemctl: unsupported arguments: $*" >&2
+        exit 2
+        ;;
+esac
+'''
+        gh_stub = '''#!/usr/bin/env bash
+printf 'gh %s\\n' "$*" >> "$BEAM_CALL_LOG"
+dir=""
+previous=""
+for arg in "$@"; do
+    if [ "$previous" = "--dir" ]; then
+        dir="$arg"
+    fi
+    previous="$arg"
+done
+if [ -z "$dir" ]; then
+    echo "stub gh: missing --dir" >&2
+    exit 2
+fi
+mkdir -p "$dir"
+cp "$BEAM_GH_FIXTURE_DIR/beam-linux-client-test.tar.gz" "$dir/"
+cp "$BEAM_GH_FIXTURE_DIR/beam-linux-client-test.tar.gz.sha256" "$dir/"
+'''
+        mv_stub = '''#!/usr/bin/env bash
+printf 'mv %s\\n' "$*" >> "$BEAM_CALL_LOG"
+if [ "$(cat "$BEAM_STUB_STATE/mv_fail_rollback" 2>/dev/null || echo 0)" = "1" ]; then
+    for arg in "$@"; do
+        case "$arg" in
+            *.bak-*) exit 1 ;;
+        esac
+    done
+fi
+exec __REAL_MV__ "$@"
+'''.replace("__REAL_MV__", real_mv)
+        rm_stub = '''#!/usr/bin/env bash
+printf 'rm %s\\n' "$*" >> "$BEAM_CALL_LOG"
+exec __REAL_RM__ "$@"
+'''.replace("__REAL_RM__", real_rm)
+
+        with tempfile.TemporaryDirectory(prefix="beam-fleet-test-") as tmp:
+            sandbox = Path(tmp)
+            bin_target = sandbox / "usr" / "local" / "bin"
+            bin_target.mkdir(parents=True)
+            (sandbox / "etc" / "beam").mkdir(parents=True)
+            (sandbox / "etc" / "beam" / "client.toml").write_text(
+                "# sandbox client config\n"
+            )
+            (sandbox / "tmp").mkdir()
+            stub_bin = sandbox / "stub-bin"
+            stub_bin.mkdir()
+            self._write_stub(stub_bin / "systemctl", systemctl_stub)
+            self._write_stub(stub_bin / "gh", gh_stub)
+            self._write_stub(stub_bin / "mv", mv_stub)
+            self._write_stub(stub_bin / "rm", rm_stub)
+            self._write_stub(stub_bin / "sleep", "#!/bin/sh\nexit 0\n")
+            self._write_stub(
+                stub_bin / "date",
+                '#!/bin/sh\nprintf \'%s\\n\' "${BEAM_TEST_STAMP:-20260101T000000Z}"\n',
+            )
+
+            state = sandbox / "stub-state"
+            state.mkdir()
+            (state / "was_active").write_text("1\n" if was_active else "0\n")
+            (state / "nrestarts_before").write_text(f"{nrestarts_before}\n")
+            (state / "nrestarts_after").write_text(f"{nrestarts_after}\n")
+            (state / "nrestarts_after_restore").write_text(
+                f"{nrestarts_after_restore}\n"
+            )
+            (state / "mv_fail_rollback").write_text(
+                "1\n" if mv_fail_rollback else "0\n"
+            )
+            (state / "restart_count").write_text("0\n")
+
+            target = bin_target / "beam-client"
+            if install_existing:
+                target.write_text(self.OLD_BINARY)
+            for index, stamp in enumerate(old_backups):
+                backup = bin_target / f"beam-client.bak-{stamp}"
+                backup.write_text(f"backup-{stamp}\n")
+                mtime = 1_700_000_000 + index * 10
+                os.utime(backup, (mtime, mtime))
+
+            # Release fixture served by the gh stub.
+            fixtures = sandbox / "fixtures"
+            fixtures.mkdir()
+            new_binary = self.NEW_BINARY.encode()
+            sums = (
+                f"{hashlib.sha256(new_binary).hexdigest()}  beam-client\n"
+            ).encode()
+            tarball = fixtures / "beam-linux-client-test.tar.gz"
+            with tarfile.open(tarball, "w:gz") as archive:
+                for name, data, mode in (
+                    ("beam-client", new_binary, 0o755),
+                    ("SHA256SUMS", sums, 0o644),
+                ):
+                    info = tarfile.TarInfo(name)
+                    info.size = len(data)
+                    info.mode = mode
+                    archive.addfile(info, io.BytesIO(data))
+            pin_sha = hashlib.sha256(tarball.read_bytes()).hexdigest()
+            (fixtures / "beam-linux-client-test.tar.gz.sha256").write_text(
+                f"{pin_sha}  beam-linux-client-test.tar.gz\n"
+            )
+
+            update_linux = (
+                self._fleet_function("update_linux")
+                .replace(
+                    "/usr/local/bin/beam-client",
+                    "$BEAM_TEST_SANDBOX/usr/local/bin/beam-client",
+                )
+                .replace(
+                    "/etc/beam/client.toml",
+                    "$BEAM_TEST_SANDBOX/etc/beam/client.toml",
+                )
+            )
+            harness = "\n".join(
+                [
+                    "#!/usr/bin/env bash",
+                    "set -euo pipefail",
+                    'ROOT="$BEAM_TEST_SANDBOX"',
+                    'WORKDIR=""',
+                    "say() { printf 'fleet: %s\\n' \"$*\"; }",
+                    "die() { printf 'fleet: %s\\n' \"$*\" >&2; exit 1; }",
+                    "ensure_workdir() {",
+                    '    if [ -z "$WORKDIR" ]; then',
+                    '        WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/beam-fleet.XXXXXX")"',
+                    "    fi",
+                    "}",
+                    'run_root() { "$@"; }',
+                    self._fleet_function("verify_asset_pin"),
+                    self._fleet_function("gh_cmd"),
+                    update_linux,
+                    'update_linux "${BEAM_TEST_TAG:-v-test}"',
+                    "",
+                ]
+            )
+            harness_path = sandbox / "harness.sh"
+            harness_path.write_text(harness)
+
+            call_log = sandbox / "calls.log"
+            call_log.write_text("")
+            env = dict(os.environ)
+            env.update(
+                {
+                    "PATH": str(stub_bin) + os.pathsep + env.get("PATH", ""),
+                    "BEAM_TEST_SANDBOX": str(sandbox),
+                    "BEAM_STUB_STATE": str(state),
+                    "BEAM_CALL_LOG": str(call_log),
+                    "BEAM_GH_FIXTURE_DIR": str(fixtures),
+                    "BEAM_TEST_STAMP": self.FIXED_STAMP,
+                    "BEAM_TEST_TAG": "v-test",
+                    "TMPDIR": str(sandbox / "tmp"),
+                }
+            )
+            completed = subprocess.run(
+                ["bash", str(harness_path)],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=30,
+            )
+            fixed_backup = bin_target / f"beam-client.bak-{self.FIXED_STAMP}"
+            return {
+                "returncode": completed.returncode,
+                "stdout": completed.stdout,
+                "stderr": completed.stderr,
+                "call_log": call_log.read_text(),
+                "target_text": (
+                    target.read_text() if target.is_file() else None
+                ),
+                "fixed_backup_exists": fixed_backup.is_file(),
+                "old_backups_remaining": {
+                    stamp: (
+                        bin_target / f"beam-client.bak-{stamp}"
+                    ).is_file()
+                    for stamp in old_backups
+                },
+                "restart_count": int((state / "restart_count").read_text()),
+            }
+
+    def test_healthy_update_with_preexisting_nrestarts_passes(self):
+        result = self._run_update_linux(
+            was_active=True,
+            nrestarts_before=2,
+            nrestarts_after=2,
+            install_existing=True,
+            old_backups=(
+                "20250101T000000Z",
+                "20250102T000000Z",
+                "20250103T000000Z",
+            ),
+        )
+        self.assertEqual(result["returncode"], 0, result["stderr"])
+        self.assertEqual(result["restart_count"], 1, result["call_log"])
+        # No rollback consumed the new backup; the new binary is live.
+        self.assertTrue(result["fixed_backup_exists"], result["call_log"])
+        self.assertEqual(result["target_text"], self.NEW_BINARY)
+        rollback_mv = [
+            line
+            for line in result["call_log"].splitlines()
+            if line.startswith("mv ") and ".bak-" in line
+        ]
+        self.assertEqual(rollback_mv, [], result["call_log"])
+        # Prune ran after the gate: newest two backups survive.
+        self.assertFalse(
+            result["old_backups_remaining"]["20250101T000000Z"]
+        )
+        self.assertFalse(
+            result["old_backups_remaining"]["20250102T000000Z"]
+        )
+        self.assertTrue(
+            result["old_backups_remaining"]["20250103T000000Z"]
+        )
+
+    def test_unhealthy_update_rolls_back_before_prune(self):
+        result = self._run_update_linux(
+            was_active=True,
+            nrestarts_before=2,
+            nrestarts_after=3,
+            install_existing=True,
+            old_backups=("20250101T000000Z",),
+        )
+        self.assertNotEqual(result["returncode"], 0, result["stdout"])
+        self.assertIn("and beam-client.service is active", result["stderr"])
+        self.assertEqual(result["restart_count"], 2, result["call_log"])
+        self.assertEqual(result["target_text"], self.OLD_BINARY)
+        self.assertFalse(result["fixed_backup_exists"])
+        lines = result["call_log"].splitlines()
+        rollback_at = next(
+            i
+            for i, line in enumerate(lines)
+            if line.startswith("mv ") and ".bak-" in line
+        )
+        restart_indices = [
+            i
+            for i, line in enumerate(lines)
+            if line == "systemctl restart beam-client.service"
+        ]
+        self.assertEqual(len(restart_indices), 2, result["call_log"])
+        self.assertLess(rollback_at, restart_indices[1], result["call_log"])
+        # Prune never ran: no backup was removed and the old one survives.
+        self.assertFalse(
+            any(
+                line.startswith("rm ") and ".bak-" in line
+                for line in lines
+            ),
+            result["call_log"],
+        )
+        self.assertTrue(
+            result["old_backups_remaining"]["20250101T000000Z"]
+        )
+
+    def test_inactive_service_skips_gate_and_prunes(self):
+        result = self._run_update_linux(
+            was_active=False,
+            nrestarts_before=0,
+            install_existing=False,
+            old_backups=(
+                "20250101T000000Z",
+                "20250102T000000Z",
+                "20250103T000000Z",
+            ),
+        )
+        self.assertEqual(result["returncode"], 0, result["stderr"])
+        self.assertEqual(result["restart_count"], 0, result["call_log"])
+        self.assertNotIn("systemctl show", result["call_log"])
+        self.assertNotIn("systemctl restart", result["call_log"])
+        self.assertEqual(result["target_text"], self.NEW_BINARY)
+        self.assertFalse(
+            result["old_backups_remaining"]["20250101T000000Z"]
+        )
+        self.assertTrue(
+            result["old_backups_remaining"]["20250102T000000Z"]
+        )
+        self.assertTrue(
+            result["old_backups_remaining"]["20250103T000000Z"]
+        )
+
+    def test_no_backup_unhealthy_removes_target(self):
+        result = self._run_update_linux(
+            was_active=True,
+            nrestarts_before=0,
+            nrestarts_after=1,
+            install_existing=False,
+            old_backups=(
+                "20250101T000000Z",
+                "20250102T000000Z",
+                "20250103T000000Z",
+            ),
+        )
+        self.assertNotEqual(result["returncode"], 0, result["stdout"])
+        self.assertIn("removed unhealthy", result["stderr"])
+        self.assertIsNone(result["target_text"], result["call_log"])
+        self.assertFalse(result["fixed_backup_exists"])
+        self.assertEqual(result["restart_count"], 1, result["call_log"])
+        lines = result["call_log"].splitlines()
+        rm_indices = [
+            i
+            for i, line in enumerate(lines)
+            if line.startswith("rm ") and line.rstrip().endswith("/beam-client")
+        ]
+        restart_at = lines.index("systemctl restart beam-client.service")
+        self.assertTrue(rm_indices, result["call_log"])
+        self.assertLess(restart_at, rm_indices[0], result["call_log"])
+        # Prune never ran after the failed gate.
+        self.assertEqual(
+            result["old_backups_remaining"],
+            {
+                "20250101T000000Z": True,
+                "20250102T000000Z": True,
+                "20250103T000000Z": True,
+            },
+        )
+
+    def test_rollback_mv_failure_is_reported_honestly(self):
+        result = self._run_update_linux(
+            was_active=True,
+            nrestarts_before=0,
+            nrestarts_after=1,
+            install_existing=True,
+            mv_fail_rollback=True,
+        )
+        self.assertNotEqual(result["returncode"], 0, result["stdout"])
+        self.assertIn("rollback restore failed", result["stderr"])
+        self.assertIn("may still be live", result["stderr"])
+        # No restore restart was attempted and the bad binary is still live.
+        self.assertEqual(result["restart_count"], 1, result["call_log"])
+        self.assertEqual(result["target_text"], self.NEW_BINARY)
+        self.assertTrue(result["fixed_backup_exists"], result["call_log"])
 
 
 if __name__ == "__main__":

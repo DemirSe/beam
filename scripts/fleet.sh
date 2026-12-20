@@ -299,7 +299,8 @@ update_linux() {
     say "validating /etc/beam/client.toml with new beam-client"
     run_root "$extract/beam-client" --check -c /etc/beam/client.toml
 
-    local stamp
+    local stamp was_active=0 restart_ok=1 healthy=0 attempt
+    local baseline_nr=0 current_nr=0 restore_baseline_nr=0 restore_healthy=0
     stamp="$(date -u +%Y%m%dT%H%M%SZ)"
     if [ -e /usr/local/bin/beam-client ]; then
         run_root cp -p /usr/local/bin/beam-client "/usr/local/bin/beam-client.bak-$stamp"
@@ -309,8 +310,78 @@ update_linux() {
     run_root mv -f /usr/local/bin/beam-client.new /usr/local/bin/beam-client
 
     if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet beam-client.service 2>/dev/null; then
+        was_active=1
+        # Baseline before the restart: the unit may have auto-restarted
+        # earlier this boot, so gate on growth from this value, not zero.
+        # Unavailable NRestarts counts as 0.
+        baseline_nr="$(systemctl show beam-client.service -p NRestarts --value 2>/dev/null || echo 0)"
+        case "$baseline_nr" in
+            ''|*[!0-9]*) baseline_nr=0 ;;
+        esac
         say "restarting beam-client.service"
-        run_root systemctl restart beam-client.service
+        if ! run_root systemctl restart beam-client.service; then
+            restart_ok=0
+        fi
+    fi
+
+    # Gate on post-restart health (mirrors wait_ready in deploy/beam-install.sh)
+    # only when the service was active before the restart; prune runs after.
+    if [ "$was_active" -eq 1 ]; then
+        healthy=1
+        if [ "$restart_ok" -ne 1 ]; then
+            healthy=0
+        else
+            for attempt in 1 2 3 4 5; do
+                current_nr="$(systemctl show beam-client.service -p NRestarts --value 2>/dev/null || echo 0)"
+                case "$current_nr" in
+                    ''|*[!0-9]*) current_nr=0 ;;
+                esac
+                if ! systemctl is-active --quiet beam-client.service 2>/dev/null \
+                    || [ "$current_nr" != "$baseline_nr" ]; then
+                    healthy=0
+                    break
+                fi
+                sleep 1
+            done
+        fi
+        if [ "$healthy" -ne 1 ]; then
+            printf 'fleet: beam-client.service failed post-restart health check; rolling back\n' >&2
+            if [ -e "/usr/local/bin/beam-client.bak-$stamp" ]; then
+                if ! run_root mv -f "/usr/local/bin/beam-client.bak-$stamp" /usr/local/bin/beam-client; then
+                    die "linux client update failed post-restart health check; rollback restore failed: could not restore /usr/local/bin/beam-client.bak-$stamp over /usr/local/bin/beam-client; the unhealthy new binary may still be live"
+                fi
+                restore_baseline_nr="$(systemctl show beam-client.service -p NRestarts --value 2>/dev/null || echo 0)"
+                case "$restore_baseline_nr" in
+                    ''|*[!0-9]*) restore_baseline_nr=0 ;;
+                esac
+                if ! run_root systemctl restart beam-client.service; then
+                    die "linux client update failed post-restart health check; restored /usr/local/bin/beam-client.bak-$stamp but restart of beam-client.service failed"
+                fi
+                restore_healthy=1
+                for attempt in 1 2 3 4 5; do
+                    current_nr="$(systemctl show beam-client.service -p NRestarts --value 2>/dev/null || echo 0)"
+                    case "$current_nr" in
+                        ''|*[!0-9]*) current_nr=0 ;;
+                    esac
+                    if ! systemctl is-active --quiet beam-client.service 2>/dev/null \
+                        || [ "$current_nr" != "$restore_baseline_nr" ]; then
+                        restore_healthy=0
+                        break
+                    fi
+                    sleep 1
+                done
+                if [ "$restore_healthy" -ne 1 ]; then
+                    die "linux client update failed post-restart health check; restored /usr/local/bin/beam-client.bak-$stamp but beam-client.service did not become healthy after restore"
+                fi
+                die "linux client update failed post-restart health check; restored /usr/local/bin/beam-client.bak-$stamp and beam-client.service is active"
+            fi
+            # No backup: remove the unhealthy new binary (mirrors the
+            # no-backup rollback in deploy/beam-install.sh).
+            if ! run_root rm -f /usr/local/bin/beam-client; then
+                die "linux client update failed post-restart health check; no backup to restore and failed to remove unhealthy /usr/local/bin/beam-client; the unhealthy new binary may still be live"
+            fi
+            die "linux client update failed post-restart health check; no backup to restore, removed unhealthy /usr/local/bin/beam-client"
+        fi
     fi
 
     local backups=()
