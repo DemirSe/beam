@@ -372,6 +372,12 @@ pub struct UdpNatBridge {
     /// Shard currently flushing its queued datagrams, excluded from the
     /// empty-shard close in a capacity sweep during that flush (B1).
     flushing_shard: Option<usize>,
+    /// Key for deriving per-flow XUDP `GlobalID`s, generated once at
+    /// construction and kept for the bridge's whole life: a shard reconnect
+    /// after a blip or handover derives the same id for the same local
+    /// `SocketAddr`, so the server reattaches the global session. Never
+    /// logged.
+    global_id_key: [u8; 32],
     /// Optional shared REALITY warm pool; when set, new shard muxes dial via
     /// [`XudpClient::connect_pooled`] with cold fallback.
     reality_pool: Option<Arc<RealityPool>>,
@@ -428,6 +434,7 @@ impl UdpNatBridge {
             tun_tx,
             waker,
             shards: (0..shard_count).map(|_| XudpShard::new()).collect(),
+            global_id_key: XudpClient::generate_global_id_key(),
             polling: false,
             flushing_shard: None,
             reality_pool: None,
@@ -832,7 +839,12 @@ impl UdpNatBridge {
 
         let task_mux = mux.clone();
         let first_dest = socket_to_netloc(dst);
-        let mut session = match mux.open_session(first_dest) {
+        // The `GlobalID` derives from the local source only, so the same
+        // flow keeps the same id across mux reconnects. Datagrams queued in
+        // `pending_initial` already carry `src`, so a queued `New` frame
+        // derives the identical id when its shard finally connects.
+        let global_id = XudpClient::derive_global_id(&self.global_id_key, src);
+        let mut session = match mux.open_session_with_global_id(first_dest, Some(global_id)) {
             Ok(session) => session,
             Err(err) => {
                 debug!(%src, error = %err, "failed to open XUDP session");
@@ -3317,5 +3329,63 @@ mod tests {
         assert_eq!(shard_of(&bridge, src2), Some(0));
         bridge.reset();
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn global_id_is_preserved_across_mux_reconnect_for_same_src() {
+        use beam_core::xudp::{GLOBAL_ID_LEN, SessionStatus, parse_frame};
+
+        let (mut bridge, _tun_rx) = test_bridge(1, 64, Duration::from_secs(60));
+        let src = nat_src(61_000);
+        let expected = XudpClient::derive_global_id(&bridge.global_id_key, src);
+        assert_ne!(expected, [0u8; GLOBAL_ID_LEN]);
+
+        // First mux: the `New` frame carries the derived id.
+        let mut out = install_test_mux(&mut bridge, 0, 16, 16, 16);
+        bridge.handle_datagram(src, nat_dst(), b"first-packet");
+        let frame = recv_frame(&mut out, "first New frame").await;
+        let (parsed, _) = parse_frame(&frame)
+            .expect("parse first")
+            .expect("complete first");
+        assert_eq!(parsed.status, SessionStatus::New);
+        assert_eq!(parsed.global_id, Some(expected));
+        assert_eq!(parsed.payload, &b"first-packet"[..]);
+        drop(parsed);
+
+        // Mux blip: `reset` aborts the session and drops the mux, but the
+        // bridge key survives. The next datagram queues as pending (it
+        // carries `src`) until a reconnected shard flushes it.
+        drop(out);
+        bridge.reset();
+        bridge.handle_datagram(src, nat_dst(), b"queued-while-down");
+        assert_eq!(
+            pending_total(&bridge),
+            1,
+            "datagram must queue until the shard reconnects"
+        );
+        let (client, mut out2) = XudpClient::new_for_test(16, 16, 16);
+        complete_shard_connect(&mut bridge, 0, client);
+        let frame = recv_frame(&mut out2, "reconnect New frame").await;
+        let (parsed, _) = parse_frame(&frame)
+            .expect("parse reconnect")
+            .expect("complete reconnect");
+        assert_eq!(parsed.status, SessionStatus::New);
+        assert_eq!(
+            parsed.global_id,
+            Some(expected),
+            "the same local source must reattach with the same GlobalID"
+        );
+        assert_eq!(parsed.payload, &b"queued-while-down"[..]);
+        drop(parsed);
+
+        // A different local source on the same mux derives a different id.
+        bridge.handle_datagram(nat_src(61_001), nat_dst(), b"other-flow");
+        let frame = recv_frame(&mut out2, "other New frame").await;
+        let (parsed, _) = parse_frame(&frame)
+            .expect("parse other")
+            .expect("complete other");
+        assert_eq!(parsed.status, SessionStatus::New);
+        assert_ne!(parsed.global_id, Some(expected));
+        bridge.reset();
     }
 }

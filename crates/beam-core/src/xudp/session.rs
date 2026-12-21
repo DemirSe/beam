@@ -1,9 +1,12 @@
 //! XUDP session state, sockets, and reply tasks.
 //!
 //! One [`Session`] owns one unconnected UDP socket and one reply task. The
-//! [`SessionTable`] is scoped to a single mux stream: a GlobalID is stored and
-//! retained within that stream, but it is never looked up across mux
-//! connections. Cross-connection continuity is therefore out of scope for v1.
+//! [`SessionTable`] is scoped to a single mux stream and tracks only that
+//! stream's active sessions. A cleanly closed GlobalID socket is instead
+//! parked in the process-wide [`GlobalRetainedPool`] inside
+//! [`XudpSessionLimiter`], so a later mux stream can reattach it. An active
+//! session is never stolen from a live mux: only a parked, already stopped
+//! socket can be taken from the pool.
 //!
 //! # Socket model
 //!
@@ -18,15 +21,19 @@
 //!   any sender and forwards its source, exactly like stock Xray. A future
 //!   option could restrict replies to destinations this session contacted, or
 //!   to the same host, but neither stock Xray nor this version does.
-//! - **GlobalID is per stream.** The identifier is accepted, stored, and used
-//!   only to reattach a socket that was closed within this same stream. It is
-//!   not identity, routing, or policy, and a different authenticated client
-//!   cannot attach to it because the table dies with the stream.
+//! - **GlobalID retention is process-wide, not identity.** The limiter is
+//!   shared by every mux stream of this process, so a socket parked by one
+//!   stream can be reattached by a later stream that presents the same
+//!   identifier and address family within `close_expiry`. The identifier is
+//!   a continuity hint for an already authenticated peer, never a
+//!   credential, and its bytes are never logged.
 //! - **`close_expiry` retains a closed socket.** A cleanly closed session with
-//!   a nonzero GlobalID is kept for [`XudpConfig::close_expiry`] so a later
-//!   `New` with the same identifier can reattach without a new ephemeral port.
-//!   The retention still counts toward the session limit; when the limit is
-//!   reached, the oldest retained socket is evicted before an active session.
+//!   a nonzero GlobalID is parked in the global pool for
+//!   [`XudpConfig::close_expiry`] so a later `New` with the same identifier
+//!   can reattach without a new ephemeral port. Each parked entry holds its
+//!   global session slot, so the pool is bounded by the limiter maximum and
+//!   expiry is lazy. When the limit is reached, the earliest-expiring
+//!   retained socket is evicted before an active session is rejected.
 //! - **One socket family per session.** A `Keep` whose destination has another
 //!   family is dropped; a session does not silently gain a second socket.
 //! - **Domains are resolved off the mux read loop.** A bounded per-mux
@@ -264,6 +271,9 @@ pub struct XudpSessionLimiter {
     /// registry lets a new active session evict that optional state before it
     /// is rejected for a global-limit condition.
     retained_tables: Arc<Mutex<Vec<Weak<Mutex<SessionTable>>>>>,
+    /// Process-wide pool of parked GlobalID sockets. Its lock is a leaf:
+    /// it is never held while a session table or registry lock is taken.
+    global_retained: Arc<GlobalRetainedPool>,
     /// Process-wide byte budget for reply frames waiting on stream writers.
     reply_budget: Arc<Semaphore>,
     /// Process-wide byte budget for frames waiting on domain resolution.
@@ -291,7 +301,7 @@ pub struct XudpStats {
     pub high_water: usize,
     /// Sessions in active tables.
     pub active: usize,
-    /// Sockets retained in active tables.
+    /// Sockets retained in active tables and in the global pool.
     pub retained: usize,
     /// Number of live mux tables with this limiter.
     pub live_tables: usize,
@@ -319,6 +329,7 @@ impl XudpSessionLimiter {
             max,
             permits: Arc::new(Semaphore::new(max)),
             retained_tables: Arc::new(Mutex::new(Vec::new())),
+            global_retained: Arc::new(GlobalRetainedPool::new()),
             reply_budget: Arc::new(Semaphore::new(DEFAULT_REPLY_QUEUE_BUDGET)),
             resolution_budget: Arc::new(Semaphore::new(DEFAULT_RESOLUTION_QUEUE_BUDGET)),
             metrics: Arc::new(Metrics::default()),
@@ -379,6 +390,8 @@ impl XudpSessionLimiter {
             let table = lock(table);
             (a + table.active_len(), r + table.retained_len())
         });
+        // The pool lock is taken only after every table lock was released.
+        let retained = retained + self.global_retained.len();
         let available = self.permits.available_permits();
         let used = self.max.saturating_sub(available);
         XudpStats {
@@ -464,11 +477,79 @@ impl XudpSessionLimiter {
             .ok()
     }
 
-    /// Evicts the globally oldest retained socket from any registered stream.
-    fn evict_one_retained(&self) -> bool {
+    /// Parks a cleanly stopped GlobalID socket in the process-wide pool.
+    ///
+    /// Returns `false` without parking when retention is disabled
+    /// (`close_expiry` is zero) or the identifier is all zero; the caller
+    /// then drops the entry and releases its slot with the session. Parking
+    /// first expires entries whose deadline has passed, then replaces any
+    /// previous entry for the same identifier, dropping the old socket and
+    /// its slot cleanly.
+    pub(crate) fn park_global_retained(
+        &self,
+        global_id: [u8; GLOBAL_ID_LEN],
+        entry: ExpiringSession,
+        close_expiry: Duration,
+    ) -> bool {
+        if close_expiry.is_zero() || global_id.iter().all(|byte| *byte == 0) {
+            return false;
+        }
+        let expired = self.global_retained.expire_retained(Instant::now());
+        if expired > 0 {
+            self.metrics.record_xudp_retained_expired(expired);
+        }
+        let replaced = self.global_retained.park(global_id, entry);
+        self.metrics.record_xudp_retained_inserted();
+        if replaced.is_some() {
+            self.metrics.record_xudp_retained_replaced();
+        }
+        drop(replaced);
+        true
+    }
+
+    /// Atomically removes a parked socket for reattachment.
+    ///
+    /// An entry at or past its deadline is removed and reported expired, so
+    /// its slot is released without a reattach. The caller checks the
+    /// returned family and drops the entry on a mismatch.
+    pub(crate) fn take_global_retained(
+        &self,
+        global_id: [u8; GLOBAL_ID_LEN],
+        now: Instant,
+    ) -> Option<RetainedLookup> {
+        self.global_retained.take(global_id, now)
+    }
+
+    /// Removes a parked socket only when it is `socket`.
+    pub(crate) fn remove_global_retained_if_same(
+        &self,
+        global_id: [u8; GLOBAL_ID_LEN],
+        socket: &Arc<UdpSocket>,
+    ) -> bool {
+        self.global_retained.remove_if_same(global_id, socket)
+    }
+
+    /// Expires every parked socket whose deadline has passed, counting them.
+    pub(crate) fn expire_global_retained(&self, now: Instant) -> usize {
+        let expired = self.global_retained.expire_retained(now);
+        if expired > 0 {
+            self.metrics.record_xudp_retained_expired(expired);
+        }
+        expired
+    }
+
+    /// Evicts the globally earliest-expiring retained socket.
+    ///
+    /// Expired entries expire first because every live deadline is later
+    /// than `now`. The global pool is considered together with any retained
+    /// entry still held by a mux-local table. No lock is held across the
+    /// scan, and the pool lock is a leaf: it is never held while a table or
+    /// registry lock is taken.
+    pub(crate) fn evict_one_retained(&self) -> bool {
         // Retry a few times if a concurrent reattach removes the inspected
-        // entry. The table locks are not held across the selection scan.
+        // entry. The locks are not held across the selection scan.
         for _ in 0..8 {
+            let pool_expiry = self.global_retained.oldest_expiring_at();
             let tables: Vec<Arc<Mutex<SessionTable>>> = {
                 let mut tables = lock(&self.retained_tables);
                 tables.retain(|table| table.strong_count() > 0);
@@ -489,12 +570,32 @@ impl XudpSessionLimiter {
                 }
             }
 
-            let Some((expiry, table)) = victim else {
-                return false;
-            };
-            if lock(&table).evict_oldest_expiring_at(expiry) {
-                self.metrics.record_xudp_retained_evicted();
-                return true;
+            match (pool_expiry, victim) {
+                (None, None) => return false,
+                (Some(expiry), None) => {
+                    if self.global_retained.evict_oldest_expiring_at(expiry) {
+                        self.metrics.record_xudp_retained_evicted();
+                        return true;
+                    }
+                }
+                (None, Some((expiry, table))) => {
+                    if lock(&table).evict_oldest_expiring_at(expiry) {
+                        self.metrics.record_xudp_retained_evicted();
+                        return true;
+                    }
+                }
+                (Some(pool_expiry), Some((local_expiry, table))) if local_expiry < pool_expiry => {
+                    if lock(&table).evict_oldest_expiring_at(local_expiry) {
+                        self.metrics.record_xudp_retained_evicted();
+                        return true;
+                    }
+                }
+                (Some(pool_expiry), Some(_)) => {
+                    if self.global_retained.evict_oldest_expiring_at(pool_expiry) {
+                        self.metrics.record_xudp_retained_evicted();
+                        return true;
+                    }
+                }
             }
             // The selected entry was reattached or replaced; rescan.
         }
@@ -505,6 +606,109 @@ impl XudpSessionLimiter {
 impl Default for XudpSessionLimiter {
     fn default() -> Self {
         Self::new(DEFAULT_MAX_GLOBAL_SESSIONS)
+    }
+}
+
+/// Process-wide pool of cleanly closed GlobalID sockets awaiting reattach.
+///
+/// The pool is bounded by construction: every entry holds its global
+/// session slot, so the pool can never hold more sockets than the limiter
+/// has permits. Its mutex is a leaf lock. Code must never acquire a
+/// [`SessionTable`] lock or the limiter's table registry while holding it;
+/// every method here acquires and releases it on its own. Expiry is lazy:
+/// an entry whose deadline has passed is removed when it is taken, evicted,
+/// swept, or passed by a new park. There is no background task.
+pub(crate) struct GlobalRetainedPool {
+    entries: Mutex<HashMap<[u8; GLOBAL_ID_LEN], ExpiringSession>>,
+}
+
+impl GlobalRetainedPool {
+    fn new() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Parks `entry` under `global_id`, returning any replaced entry.
+    pub(crate) fn park(
+        &self,
+        global_id: [u8; GLOBAL_ID_LEN],
+        entry: ExpiringSession,
+    ) -> Option<ExpiringSession> {
+        lock(&self.entries).insert(global_id, entry)
+    }
+
+    /// Removes the entry for `global_id`, reporting it expired at or past
+    /// its deadline. The boundary matches [`SessionTable::expire_retained`],
+    /// which keeps only `expires_at > now`.
+    pub(crate) fn take(
+        &self,
+        global_id: [u8; GLOBAL_ID_LEN],
+        now: Instant,
+    ) -> Option<RetainedLookup> {
+        let entry = lock(&self.entries).remove(&global_id)?;
+        if now >= entry.expires_at {
+            Some(RetainedLookup::Expired)
+        } else {
+            Some(RetainedLookup::Live(entry))
+        }
+    }
+
+    /// Returns the number of parked sockets.
+    pub(crate) fn len(&self) -> usize {
+        lock(&self.entries).len()
+    }
+
+    /// Returns the earliest parked expiry.
+    pub(crate) fn oldest_expiring_at(&self) -> Option<Instant> {
+        lock(&self.entries)
+            .values()
+            .map(|entry| entry.expires_at)
+            .min()
+    }
+
+    /// Evicts the parked entry that expires first, unless it is younger
+    /// than `expected` (a concurrent reattach already removed it). The
+    /// evicted entry is dropped after the lock is released.
+    pub(crate) fn evict_oldest_expiring_at(&self, expected: Instant) -> bool {
+        let removed = {
+            let mut entries = lock(&self.entries);
+            let Some((global_id, expiry)) = entries
+                .iter()
+                .map(|(global_id, entry)| (*global_id, entry.expires_at))
+                .min_by_key(|(_, expiry)| *expiry)
+            else {
+                return false;
+            };
+            if expiry > expected {
+                return false;
+            }
+            entries.remove(&global_id)
+        };
+        removed.is_some()
+    }
+
+    /// Removes every parked entry whose deadline has passed.
+    pub(crate) fn expire_retained(&self, now: Instant) -> usize {
+        let mut entries = lock(&self.entries);
+        let before = entries.len();
+        entries.retain(|_, entry| entry.expires_at > now);
+        before - entries.len()
+    }
+
+    /// Removes the parked entry for `global_id` only when it is `socket`.
+    pub(crate) fn remove_if_same(
+        &self,
+        global_id: [u8; GLOBAL_ID_LEN],
+        socket: &Arc<UdpSocket>,
+    ) -> bool {
+        let mut entries = lock(&self.entries);
+        match entries.get(&global_id) {
+            Some(entry) if Arc::ptr_eq(&entry.socket, socket) => {
+                entries.remove(&global_id).is_some()
+            }
+            _ => false,
+        }
     }
 }
 
@@ -1023,7 +1227,10 @@ pub(crate) struct ActiveSession {
     pub(crate) reply_task: Option<JoinHandle<()>>,
 }
 
-/// A cleanly closed GlobalID socket waiting for a same-stream reattach.
+/// A cleanly closed GlobalID socket waiting for reattach.
+///
+/// Production parking uses the process-wide [`GlobalRetainedPool`]; a
+/// mux-local table may still hold entries inserted directly by tests.
 pub(crate) struct ExpiringSession {
     /// Retained socket.
     pub(crate) socket: Arc<UdpSocket>,
@@ -1151,6 +1358,7 @@ impl SessionTable {
     }
 
     /// Retains a closed GlobalID socket, returning any previous entry.
+    #[cfg(test)]
     pub(crate) fn insert_expiring(
         &mut self,
         global_id: [u8; GLOBAL_ID_LEN],
@@ -2685,5 +2893,209 @@ mod tests {
             .await
             .expect("reply task must stop")
             .expect("reply task join");
+    }
+
+    async fn global_entry(limiter: &XudpSessionLimiter, expires_at: Instant) -> ExpiringSession {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("test socket"));
+        ExpiringSession {
+            socket,
+            family: SocketFamily::V4,
+            expires_at,
+            permit: GlobalSlot::new(limiter.try_acquire()),
+        }
+    }
+
+    #[tokio::test]
+    async fn global_retained_take_expires_at_the_deadline_and_releases_the_permit() {
+        let limiter = XudpSessionLimiter::new(1);
+        let global_id = [7; 8];
+        let expires_at = Instant::now() + Duration::from_secs(60);
+        let entry = global_entry(&limiter, expires_at).await;
+        assert!(limiter.park_global_retained(global_id, entry, Duration::from_secs(60)));
+        assert_eq!(limiter.stats().available, 0);
+        assert_eq!(limiter.stats().retained, 1);
+
+        // The deadline itself is expired, matching `expire_retained`.
+        let expired = limiter.take_global_retained(global_id, expires_at);
+        assert!(matches!(expired, Some(super::RetainedLookup::Expired)));
+        assert_eq!(limiter.stats().retained, 0);
+        assert_eq!(
+            limiter.stats().available,
+            1,
+            "expiry must release the global permit"
+        );
+
+        let entry = global_entry(&limiter, expires_at).await;
+        let port = entry.socket.local_addr().expect("test address").port();
+        assert!(limiter.park_global_retained(global_id, entry, Duration::from_secs(60)));
+        let live = limiter.take_global_retained(global_id, expires_at - Duration::from_millis(1));
+        match live {
+            Some(super::RetainedLookup::Live(entry)) => {
+                assert_eq!(entry.family, SocketFamily::V4);
+                assert_eq!(
+                    entry.socket.local_addr().expect("test address").port(),
+                    port
+                );
+            }
+            _ => panic!("the parked entry must be live before its deadline"),
+        }
+        assert_eq!(limiter.stats().available, 1);
+    }
+
+    #[tokio::test]
+    async fn global_retained_park_refuses_zero_close_expiry() {
+        let limiter = XudpSessionLimiter::new(1);
+        let entry = global_entry(&limiter, Instant::now() + Duration::from_secs(60)).await;
+        assert!(!limiter.park_global_retained([4; 8], entry, Duration::ZERO));
+        let stats = limiter.stats();
+        assert_eq!(stats.retained, 0);
+        assert_eq!(
+            stats.available, 1,
+            "a refused park must release the global permit"
+        );
+    }
+
+    #[tokio::test]
+    async fn global_retained_park_replaces_the_same_global_id_and_releases_the_old_slot() {
+        let limiter = XudpSessionLimiter::new(2);
+        let global_id = [8; 8];
+        let now = Instant::now();
+        let first = global_entry(&limiter, now + Duration::from_secs(20)).await;
+        let first_port = first.socket.local_addr().expect("test address").port();
+        assert!(limiter.park_global_retained(global_id, first, Duration::from_secs(60)));
+
+        let second = global_entry(&limiter, now + Duration::from_secs(60)).await;
+        let second_port = second.socket.local_addr().expect("test address").port();
+        assert_ne!(first_port, second_port);
+        assert!(limiter.park_global_retained(global_id, second, Duration::from_secs(60)));
+
+        let snapshot = limiter.metrics().snapshot();
+        assert_eq!(snapshot.xudp_retained_inserted, 2);
+        assert_eq!(snapshot.xudp_retained_replaced, 1);
+        let stats = limiter.stats();
+        assert_eq!(stats.retained, 1);
+        assert_eq!(stats.used, 1, "the replaced slot must be released");
+        assert_eq!(stats.available, 1);
+
+        let taken = limiter.take_global_retained(global_id, Instant::now());
+        match taken {
+            Some(super::RetainedLookup::Live(entry)) => {
+                assert_eq!(
+                    entry.socket.local_addr().expect("test address").port(),
+                    second_port
+                );
+            }
+            _ => panic!("the replacement entry must be live"),
+        }
+    }
+
+    #[tokio::test]
+    async fn global_retained_evicts_the_earliest_expiry_under_permit_pressure() {
+        let limiter = XudpSessionLimiter::new(2);
+        let late_id = [1; 8];
+        let early_id = [2; 8];
+        let now = Instant::now();
+        // Park the later deadline first: eviction follows expiry order, not
+        // insertion order, so a parked socket never starves a live session.
+        assert!(limiter.park_global_retained(
+            late_id,
+            global_entry(&limiter, now + Duration::from_secs(60)).await,
+            Duration::from_secs(60)
+        ));
+        assert!(limiter.park_global_retained(
+            early_id,
+            global_entry(&limiter, now + Duration::from_secs(5)).await,
+            Duration::from_secs(60)
+        ));
+        assert_eq!(limiter.stats().available, 0);
+
+        let permit = limiter
+            .try_acquire_or_evict()
+            .expect("eviction must admit a live slot");
+        drop(permit);
+        assert_eq!(limiter.metrics().snapshot().xudp_retained_evicted, 1);
+        assert_eq!(limiter.stats().retained, 1);
+        assert!(
+            limiter
+                .take_global_retained(early_id, Instant::now())
+                .is_none()
+        );
+        let late = limiter.take_global_retained(late_id, Instant::now());
+        assert!(matches!(late, Some(super::RetainedLookup::Live(_))));
+    }
+
+    #[tokio::test]
+    async fn global_retained_stats_invariant_holds_across_park_take_and_expiry() {
+        let limiter = XudpSessionLimiter::new(3);
+        let table = Arc::new(std::sync::Mutex::new(SessionTable::default()));
+        limiter.register_table(&table);
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("test socket"));
+        let address = socket.local_addr().expect("test address");
+        let active = Arc::new(Session::new(
+            1,
+            None,
+            socket,
+            SocketFamily::V4,
+            address,
+            limiter.try_acquire(),
+        ));
+        table.lock().expect("table").insert(super::ActiveSession {
+            session: active,
+            reply_task: None,
+        });
+        let check = |expected: (usize, usize, usize, usize)| {
+            let stats = limiter.stats();
+            assert_eq!(
+                (stats.used, stats.active, stats.retained, stats.unattributed),
+                expected
+            );
+            assert_eq!(
+                stats.used,
+                stats.active + stats.retained + stats.unattributed,
+                "used must equal active + retained + unattributed: {stats:?}"
+            );
+        };
+        check((1, 1, 0, 0));
+
+        let global_id = [6; 8];
+        let entry = global_entry(&limiter, Instant::now() + Duration::from_secs(60)).await;
+        assert!(limiter.park_global_retained(global_id, entry, Duration::from_secs(60)));
+        check((2, 1, 1, 0));
+
+        // A taken entry held outside any table is unattributed, not lost.
+        let taken = limiter.take_global_retained(global_id, Instant::now());
+        let Some(super::RetainedLookup::Live(entry)) = taken else {
+            panic!("the parked entry must be live");
+        };
+        check((2, 1, 0, 1));
+        drop(entry);
+        check((1, 1, 0, 0));
+
+        let expires_at = Instant::now() + Duration::from_secs(60);
+        let entry = global_entry(&limiter, expires_at).await;
+        assert!(limiter.park_global_retained(global_id, entry, Duration::from_secs(60)));
+        check((2, 1, 1, 0));
+        let expired = limiter.take_global_retained(global_id, expires_at);
+        assert!(matches!(expired, Some(super::RetainedLookup::Expired)));
+        check((1, 1, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn global_retained_remove_if_same_only_releases_the_owning_socket() {
+        let limiter = XudpSessionLimiter::new(2);
+        let global_id = [5; 8];
+        let entry = global_entry(&limiter, Instant::now() + Duration::from_secs(60)).await;
+        let parked_socket = Arc::clone(&entry.socket);
+        assert!(limiter.park_global_retained(global_id, entry, Duration::from_secs(60)));
+
+        let other = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("other socket"));
+        assert!(!limiter.remove_global_retained_if_same(global_id, &other));
+        assert_eq!(limiter.stats().retained, 1);
+        assert_eq!(limiter.stats().available, 1);
+
+        assert!(limiter.remove_global_retained_if_same(global_id, &parked_socket));
+        let stats = limiter.stats();
+        assert_eq!((stats.retained, stats.used, stats.unattributed), (0, 0, 0));
+        assert_eq!(stats.available, 2);
     }
 }

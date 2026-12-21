@@ -671,6 +671,41 @@ fn doh_id_zero_is_allowed_and_local_ids_are_verified() {
 }
 
 #[test]
+fn validated_response_ttl_matches_validated_response_meta() {
+    let query_wire = build_query(0x1234, "ttl.example", 1);
+    let query = parse_dns_query(&query_wire).expect("query");
+    let doh = expected_response_tx_id(false, query.tx_id);
+    let local = expected_response_tx_id(true, query.tx_id);
+    let mut good = build_a_response(&query_wire, Ipv4Addr::new(1, 1, 1, 1), 60);
+    good[0..2].copy_from_slice(&0u16.to_be_bytes());
+    let mut truncated = good.clone();
+    truncated[2] |= 0x02; // TC=1
+    let mut ttl_zero = build_a_response(&query_wire, Ipv4Addr::new(1, 1, 1, 1), 0);
+    ttl_zero[0..2].copy_from_slice(&0u16.to_be_bytes());
+    let mut cut = good.clone();
+    cut.truncate(query_wire.len()); // question intact, answer section gone
+    let bad_id = build_a_response(
+        &build_query(0xbeef, "ttl.example", 1),
+        Ipv4Addr::new(1, 1, 1, 1),
+        60,
+    );
+    for (resp, expected) in [
+        (&good, doh),
+        (&truncated, doh),
+        (&ttl_zero, doh),
+        (&cut, doh),
+        (&bad_id, local),
+    ] {
+        assert_eq!(
+            validated_response_ttl(&query, resp, expected),
+            validated_response_meta(&query, resp, expected).map(|(ttl, _ips)| ttl)
+        );
+    }
+    assert_eq!(validated_response_ttl(&query, &good, doh), Some(Some(60)));
+    assert_eq!(validated_response_ttl(&query, &bad_id, local), None);
+}
+
+#[test]
 fn parses_dns_upstreams() {
     assert_eq!(
         DnsUpstream::parse("https://dns.nextdns.io/abc123").expect("doh"),
@@ -2185,6 +2220,29 @@ fn empty_noerror_response_for_aaaa_in_ipv4_only_mode() {
     q_trunc[11] = 1;
     q_trunc.extend_from_slice(&[0x00, 0x00, 0x29]); // truncated OPT
     assert!(query_edns0_bounded(&q_trunc, MAX_DNS_QUERY_BYTES).is_none());
+}
+
+#[test]
+fn ipv4_only_aaaa_expanded_overlong_name_rejected_by_borrowed_parser() {
+    // 63+63+1 bytes of 0xFF: the raw dotted length fits, but the expanded
+    // UTF-8 length is 256 > MAX_DNS_NAME_LEN, so `parse_dns_name` rejects
+    // it. The borrowed parser must agree; otherwise `answer_query` would
+    // take the `ipv4_only` AAAA path below, where building the empty
+    // NOERROR reply fails and the query is dropped uncounted instead of
+    // counted malformed at parse time.
+    let mut q = vec![
+        0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    for label_len in [63usize, 63, 1] {
+        q.push(label_len as u8);
+        q.extend_from_slice(&[0xffu8; 63][..label_len]);
+    }
+    q.push(0);
+    q.extend_from_slice(&28u16.to_be_bytes());
+    q.extend_from_slice(&1u16.to_be_bytes());
+    assert!(parse_dns_query_borrowed_bounded(&q, MAX_DNS_QUERY_BYTES).is_none());
+    assert!(parse_dns_query(&q).is_none());
+    assert!(build_empty_noerror_response_bounded(&q, MAX_DNS_QUERY_BYTES).is_none());
 }
 
 #[tokio::test]

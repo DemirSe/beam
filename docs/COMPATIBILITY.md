@@ -320,8 +320,14 @@ VLESS with `xtls-rprx-vision` is expected to work.
   failure already observed when it closes. An unknown stream ID gets a clean
   End and is discarded.
 - Accept zero GlobalID and per-frame destinations from sing-box. A nonzero
-  GlobalID may reattach a retained socket only within the same mux and user;
-  never use GlobalID as identity or policy.
+  GlobalID may reattach a cleanly stopped retained socket across mux streams
+  of the single configured user via the limiter's bounded `GlobalRetainedPool`
+  (never stealing from a live active mux, never parking on handler abort or
+  panic, and matching the requested address family). Native `beam-tun` clients
+  derive a nonzero 8-byte HMAC-SHA256 `GlobalID` from a per-bridge CSPRNG key
+  and the local `(src_ip, src_port)`, emitting it only on `New` frames while
+  steady-state `Keep` frames stay 8 bytes. Never log raw GlobalID bytes or use
+  GlobalID as identity or policy.
 - XUDP datagram payloads are capped at 8192 bytes. A frame that declares a
   larger payload closes the mux stream; a payload above the configured
   `max_datagram_size` closes that session with an error End. An empty Data
@@ -391,10 +397,14 @@ VLESS with `xtls-rprx-vision` is expected to work.
   expiry is at most 60 seconds even with the 30-minute default
   `idle_timeout_ms` (1800000).
 - A GlobalID socket keeps one global session slot through retention and
-  reattachment. The slot is shared with any queued work that still owns the
-  session, so evicting or expiring the retained entry cannot release a permit
-  while an old datagram still owns the socket, and a reattach cannot count the
-  same socket twice.
+  reattachment (including while parked in the cross-mux `GlobalRetainedPool`
+  and evicted globally earliest-expiry-first under permit pressure, with lazy
+  expiry and zero background timers). The slot is shared with any queued work
+  that still owns the session, so evicting or expiring the retained entry
+  cannot release a permit while an old datagram still owns the socket, and a
+  reattach cannot count the same socket twice. Because parked entries live on
+  the limiter rather than the mux, an empty mux still closes promptly after
+  `session_idle_timeout`.
 - XUDP sockets request `xudp_recv_buffer_bytes` for both `SO_RCVBUF` and
   `SO_SNDBUF`. If a `setsockopt` call fails or the kernel clamps a request
   below the requested size, one warning is logged once per subsystem per

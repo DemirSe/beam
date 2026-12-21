@@ -768,7 +768,10 @@ impl CloseReason {
 /// panic — nothing else stops the reply tasks, so they would keep their
 /// sessions, sockets, and global permits for the life of the process. This guard
 /// is registered for the whole handler lifetime and is idempotent: the normal
-/// teardown drains the table first, so it finds nothing to do.
+/// teardown drains the table first, so it finds nothing to do. It never
+/// parks an active session into the global retained pool: handler abort or
+/// panic drops sessions immediately, while the explicit clean teardown in
+/// [`handle_mux_stream`] is the only mux-end path that may park.
 struct MuxTeardown {
     table: Arc<Mutex<SessionTable>>,
     metrics: Arc<Metrics>,
@@ -823,7 +826,9 @@ struct MuxState {
 /// The function owns the stream for its lifetime and returns when the peer
 /// closes it, a malformed frame arrives, an I/O or timeout error occurs, or an
 /// empty stream has been idle for `session_idle_timeout`. Every session and
-/// reply task is stopped before it returns. A 24-hour read-inactivity backstop
+/// reply task is stopped before it returns. On a clean end, a stopped
+/// GlobalID session is parked in the limiter's global pool for cross-mux
+/// reattach; abort and panic never park. A 24-hour read-inactivity backstop
 /// also bounds a stream that keeps sessions active but never sends a frame.
 ///
 /// `limiter` is process-wide; the per-stream `max_sessions` count does not
@@ -903,11 +908,39 @@ where
     }
     let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
     for entry in active {
+        let mut reply_stopped = true;
         if let Some(mut task) = entry.reply_task {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if timeout(remaining, &mut task).await.is_err() {
                 task.abort();
+                reply_stopped = false;
             }
+        }
+        // Only a clean mux end (EOF or empty-mux idle close, i.e. an `Ok`
+        // read loop) may park a stopped GlobalID session for cross-mux
+        // reattach. Handler abort or panic never reaches this loop: the
+        // `MuxTeardown` guard drops those sessions without parking. A
+        // reply task that timed out and was aborted is not cleanly stopped
+        // and is not parked either, so a retained socket never has two
+        // readers. No table lock is held here; the pool lock is a leaf.
+        if result.is_ok()
+            && reply_stopped
+            && !entry.session.failed()
+            && !config.close_expiry.is_zero()
+            && drain_retained_socket(&entry.session.socket)
+            && let Some(global_id) = entry.session.global_id
+        {
+            let now = Instant::now();
+            state.limiter.park_global_retained(
+                global_id,
+                ExpiringSession {
+                    socket: Arc::clone(&entry.session.socket),
+                    family: entry.session.family,
+                    expires_at: now.checked_add(config.close_expiry).unwrap_or(now),
+                    permit: entry.session.slot(),
+                },
+                config.close_expiry,
+            );
         }
     }
     let cleared = lock_table(&table).clear_expiring();
@@ -1684,28 +1717,23 @@ impl MuxState {
             return self.enqueue_end(id, true);
         }
 
-        // A clean close with a nonzero GlobalID retains its socket. Reattach
-        // only while the retention deadline has not passed; `take_expiring`
-        // removes the entry either way and drops an expired entry (and its
-        // permit) before the slot is requested again. The deadline is sampled
-        // inside the lock so a descheduled caller cannot reattach an entry
-        // whose deadline passed while it waited.
-        let retained = match global_id.and_then(|global_id| {
-            let mut table = lock_table(&self.table);
-            table.take_expiring(global_id, Instant::now())
-        }) {
-            Some(RetainedLookup::Live(entry)) => Some(entry),
-            Some(RetainedLookup::Expired) => {
-                self.limiter.metrics().record_xudp_retained_expired(1);
-                None
-            }
-            None => None,
-        };
-        let reattached = matches!(&retained, Some(entry) if entry.family == family);
+        // A clean close with a nonzero GlobalID retains its socket in the
+        // limiter's global pool, so any later mux stream of this process
+        // can reattach it, not only this stream. Reattach only while the
+        // retention deadline has not passed; the take removes the entry
+        // either way and drops an expired entry (and its permit) before
+        // the slot is requested again. The deadline is sampled inside the
+        // take so a descheduled caller cannot reattach an entry whose
+        // deadline passed while it waited. Only parked sockets are taken:
+        // a live active session on another mux is never stolen, so this
+        // mux binds its own socket in that case.
+        let retained = global_id.and_then(|global_id| self.take_retained(global_id));
+        let reattached = matches!(
+            &retained,
+            Some(entry) if entry.family == family && drain_retained_socket(&entry.socket)
+        );
         let (socket, fresh_permit, retained_slot) = match retained {
-            Some(retained) if retained.family == family => {
-                (retained.socket, None, Some(retained.permit))
-            }
+            Some(retained) if reattached => (retained.socket, None, Some(retained.permit)),
             retained => {
                 // A family change cannot reuse the retained socket; it was
                 // removed from the table and is dropped here. That releases
@@ -1899,6 +1927,35 @@ impl MuxState {
         }
     }
 
+    /// Takes a retained socket for `global_id`, mux-local first, then global.
+    ///
+    /// Production parking is global, so the local table normally misses; the
+    /// local check preserves entries held by a mux-local table. The two
+    /// locks are taken sequentially, never nested: the table lock is
+    /// released before the pool lock is acquired. An expired entry is
+    /// dropped (releasing its slot) and counted either way.
+    fn take_retained(&self, global_id: [u8; GLOBAL_ID_LEN]) -> Option<ExpiringSession> {
+        let local = {
+            let mut table = lock_table(&self.table);
+            table.take_expiring(global_id, Instant::now())
+        };
+        match local {
+            Some(RetainedLookup::Live(entry)) => return Some(entry),
+            Some(RetainedLookup::Expired) => {
+                self.limiter.metrics().record_xudp_retained_expired(1);
+            }
+            None => {}
+        }
+        match self.limiter.take_global_retained(global_id, Instant::now()) {
+            Some(RetainedLookup::Live(entry)) => Some(entry),
+            Some(RetainedLookup::Expired) => {
+                self.limiter.metrics().record_xudp_retained_expired(1);
+                None
+            }
+            None => None,
+        }
+    }
+
     /// Looks up an active session without holding the table lock.
     fn session(&self, id: u16) -> Option<Arc<Session>> {
         lock_table(&self.table)
@@ -2024,6 +2081,7 @@ impl MuxState {
         if reason.retains_socket()
             && reply_stopped
             && !session.failed()
+            && !self.config.close_expiry.is_zero()
             && drain_retained_socket(&session.socket)
             && let Some(global_id) = session.global_id
         {
@@ -2036,12 +2094,22 @@ impl MuxState {
                 expires_at: now.checked_add(self.config.close_expiry).unwrap_or(now),
                 permit: session.slot(),
             };
-            let replaced = lock_table(&self.table).insert_expiring(global_id, retained);
-            self.limiter.metrics().record_xudp_retained_inserted();
-            if replaced.is_some() {
-                self.limiter.metrics().record_xudp_retained_replaced();
+            // Park process-wide, not in this mux's table, so a later mux
+            // stream can reattach the socket. No table lock is held here:
+            // the pool lock is a leaf and is taken on its own. The limiter
+            // counts insertion and replacement; if it refuses the entry
+            // (zero expiry or an all-zero identifier, which the parser
+            // already excludes), dropping `retained` releases the slot
+            // with the session instead.
+            if !self
+                .limiter
+                .park_global_retained(global_id, retained, self.config.close_expiry)
+            {
+                tracing::debug!(
+                    session_id = session.id,
+                    "XUDP retained socket was not parked"
+                );
             }
-            drop(replaced);
         }
 
         Ok(())
@@ -2073,9 +2141,20 @@ impl MuxState {
         match taken {
             Some(active) => self.close_active(active, CloseReason::RelayError).await,
             None => {
-                let retired = session.global_id.is_some_and(|global_id| {
-                    lock_table(&self.table).remove_expiring_if_same(global_id, &session.socket)
-                });
+                // The locks are taken sequentially, never nested: the table
+                // lock is released before the pool lock is acquired.
+                let mut retired = false;
+                if let Some(global_id) = session.global_id {
+                    retired = {
+                        let mut table = lock_table(&self.table);
+                        table.remove_expiring_if_same(global_id, &session.socket)
+                    };
+                    if !retired {
+                        retired = self
+                            .limiter
+                            .remove_global_retained_if_same(global_id, &session.socket);
+                    }
+                }
                 if retired {
                     self.limiter.metrics().record_xudp_retained_discarded();
                 }
@@ -2158,18 +2237,26 @@ impl MuxState {
     #[cold]
     async fn sweep(&self) -> Result<(), MuxError> {
         let now = Instant::now();
-        let idle = {
+        let (idle, local_expired) = {
             let mut table = lock_table(&self.table);
             let idle = table.take_idle(now, self.config.session_idle_timeout);
             let retained = table.expire_retained(now);
-            if retained > 0 {
-                self.limiter
-                    .metrics()
-                    .record_xudp_retained_expired(retained);
-                tracing::trace!(count = retained, "XUDP retained sockets expired");
-            }
-            idle
+            (idle, retained)
         };
+        if local_expired > 0 {
+            self.limiter
+                .metrics()
+                .record_xudp_retained_expired(local_expired);
+        }
+        // The table lock was released above, so the pool lock can be taken
+        // on its own. The sweep only drops already-expired parked sockets;
+        // it starts no background work, and an idle mux still closes on
+        // its own deadline while parked sockets remain in the pool.
+        let global_expired = self.limiter.expire_global_retained(now);
+        let expired = local_expired.saturating_add(global_expired);
+        if expired > 0 {
+            tracing::trace!(count = expired, "XUDP retained sockets expired");
+        }
 
         let mut idle = idle.into_iter();
         while let Some(active) = idle.next() {

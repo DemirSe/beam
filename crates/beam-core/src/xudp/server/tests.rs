@@ -257,7 +257,12 @@ async fn late_send_failure_releases_the_retained_socket() {
         )
         .await
         .expect("clean close");
-    assert_eq!(table.lock().expect("table").retained_len(), 1);
+    assert_eq!(
+        limiter.stats().retained,
+        1,
+        "retained socket moved to the global pool"
+    );
+    assert_eq!(table.lock().expect("table").retained_len(), 0);
     assert_eq!(
         limiter.stats().available,
         1,
@@ -282,7 +287,7 @@ async fn late_send_failure_releases_the_retained_socket() {
         .close_if_same(&other)
         .await
         .expect("unrelated failure");
-    assert_eq!(table.lock().expect("table").retained_len(), 1);
+    assert_eq!(limiter.stats().retained, 1);
 
     // A late failure of the session whose socket is retained reaches the
     // entry: a failed socket must not stay available for a reattach.
@@ -295,7 +300,7 @@ async fn late_send_failure_releases_the_retained_socket() {
         None,
     ));
     state.close_if_same(&stale).await.expect("late failure");
-    assert_eq!(table.lock().expect("table").retained_len(), 0);
+    assert_eq!(limiter.stats().retained, 0);
     assert_eq!(
         limiter.stats().available,
         2,
@@ -387,12 +392,10 @@ async fn retained_slot_survives_eviction_and_expiry_until_queued_work_drops() {
         // Evicting or expiring the optional entry must not release a slot
         // whose socket is still owned by queued work.
         if evict {
-            assert!(table.lock().expect("table").evict_oldest_expiring());
+            assert!(limiter.evict_one_retained());
         } else {
-            let expired = table
-                .lock()
-                .expect("table")
-                .expire_retained(Instant::now() + state.config.close_expiry);
+            let expired =
+                limiter.expire_global_retained(Instant::now() + state.config.close_expiry);
             assert_eq!(expired, 1);
         }
         assert_eq!(
@@ -441,7 +444,8 @@ async fn retain_queued_session(
         )
         .await
         .expect("clean close");
-    assert_eq!(table.lock().expect("table").retained_len(), 1);
+    assert_eq!(limiter.stats().retained, 1);
+    assert_eq!(table.lock().expect("table").retained_len(), 0);
     queued_work
 }
 
@@ -484,11 +488,7 @@ async fn reattach_shares_the_retained_slot_with_queued_work() {
         )
         .await
         .expect("clean close");
-    let entry = match table
-        .lock()
-        .expect("table")
-        .take_expiring(global_id, Instant::now())
-    {
+    let entry = match limiter.take_global_retained(global_id, Instant::now()) {
         Some(RetainedLookup::Live(entry)) => entry,
         _ => panic!("the retained entry must still be live"),
     };
@@ -952,8 +952,13 @@ async fn aborting_the_mux_handler_releases_sessions_and_permits() {
     let limiter = XudpSessionLimiter::new(max);
     let (mut client, task) = start_mux_with_limiter(test_config(), limiter.clone());
 
-    for id in 1..=3u16 {
-        write_frame(&mut client, new_spec(id, &destination, b"hello", None)).await;
+    for (index, id) in (1..=3u16).enumerate() {
+        let tag = u8::try_from(index).expect("three test sessions");
+        write_frame(
+            &mut client,
+            new_spec(id, &destination, b"hello", Some([tag; GLOBAL_ID_LEN])),
+        )
+        .await;
     }
     for _ in 0..200 {
         if limiter.stats().active >= 3 {
@@ -979,6 +984,15 @@ async fn aborting_the_mux_handler_releases_sessions_and_permits() {
     assert_eq!(
         after.active, 0,
         "aborted mux left sessions registered: {after:?}"
+    );
+    assert_eq!(
+        after.retained, 0,
+        "aborted mux must not park GlobalID sockets: {after:?}"
+    );
+    assert_eq!(
+        limiter.metrics().snapshot().xudp_retained_inserted,
+        0,
+        "handler abort must not park into the global retained pool"
     );
     assert_eq!(
         after.available, max,
@@ -1045,8 +1059,13 @@ async fn panicking_in_the_mux_stream_releases_sessions_and_permits() {
     };
     let task = tokio::spawn(handle_mux_stream(stream, test_config(), limiter.clone()));
 
-    for id in 1..=3u16 {
-        write_frame(&mut client, new_spec(id, &destination, b"hello", None)).await;
+    for (index, id) in (1..=3u16).enumerate() {
+        let tag = u8::try_from(index).expect("three test sessions");
+        write_frame(
+            &mut client,
+            new_spec(id, &destination, b"hello", Some([tag; GLOBAL_ID_LEN])),
+        )
+        .await;
     }
     for _ in 0..200 {
         if limiter.stats().active >= 3 {
@@ -1087,6 +1106,15 @@ async fn panicking_in_the_mux_stream_releases_sessions_and_permits() {
     assert_eq!(
         after.active, 0,
         "panicking mux left sessions registered: {after:?}"
+    );
+    assert_eq!(
+        after.retained, 0,
+        "panicking mux must not park GlobalID sockets: {after:?}"
+    );
+    assert_eq!(
+        limiter.metrics().snapshot().xudp_retained_inserted,
+        0,
+        "handler panic must not park into the global retained pool"
     );
     assert_eq!(
         after.available, max,
@@ -1766,10 +1794,11 @@ async fn short_globalid_flow_does_not_wait_for_retention() {
         "mux waited {:?} for close_expiry",
         started.elapsed()
     );
+    let stats = limiter.stats();
     assert_eq!(
-        limiter.stats().available,
-        1,
-        "shutdown must release the retained session permit"
+        (stats.used, stats.active, stats.retained, stats.unattributed),
+        (1, 0, 1, 0),
+        "the retained GlobalID socket must survive in the global pool: {stats:?}"
     );
 }
 
@@ -4697,14 +4726,21 @@ async fn retained_counters_separate_mux_teardown_replacement_and_expiry() {
     let end2 = read_frame(&mut client, &mut buffer).await.expect("end 2");
     assert_eq!(end2.status, SessionStatus::End);
 
-    // Ending the mux while the retained entry is still live must count
-    // `xudp_retained_cleared_mux`, NOT `xudp_retained_expired`.
+    // Ending the mux while the retained entry is still live must neither
+    // count `xudp_retained_cleared_mux` nor `xudp_retained_expired`: the
+    // socket now lives in the process-wide pool and survives this mux.
     finish(client, task).await;
     let snap = metrics.snapshot();
     assert_eq!(snap.xudp_closed_replaced, 1);
     assert_eq!(snap.xudp_closed_end, 1);
     assert_eq!(snap.xudp_retained_inserted, 2);
-    assert_eq!(snap.xudp_retained_cleared_mux, 1);
+    assert_eq!(snap.xudp_retained_cleared_mux, 0);
+    let stats = limiter.stats();
+    assert_eq!(
+        (stats.used, stats.active, stats.retained, stats.unattributed),
+        (1, 0, 1, 0),
+        "the retained socket must survive the mux in the global pool: {stats:?}"
+    );
     assert_eq!(snap.xudp_retained_expired, 0);
     assert_eq!(snap.xudp_retained_replaced, 0);
 
@@ -4890,4 +4926,350 @@ async fn coalesced_valid_burst_after_partial_frame_does_not_trip_frame_too_large
     }
 
     finish(client, task).await;
+}
+
+async fn spawn_port_echo() -> (NetLocation, JoinHandle<()>) {
+    let socket = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .expect("port echo socket must bind");
+    let destination = net_location(socket.local_addr().expect("port echo address"));
+    let task = tokio::spawn(async move {
+        let mut buffer = [0u8; 64];
+        while let Ok((len, peer)) = socket.recv_from(&mut buffer).await {
+            let mut reply = peer.port().to_be_bytes().to_vec();
+            reply.extend_from_slice(&buffer[..len]);
+            let _ = socket.send_to(&reply, peer).await;
+        }
+    });
+    (destination, task)
+}
+
+fn echoed_port(frame: &OwnedFrame) -> u16 {
+    let bytes: [u8; 2] = frame.payload[..2]
+        .try_into()
+        .expect("port echo reply must carry a source port");
+    u16::from_be_bytes(bytes)
+}
+
+#[tokio::test]
+async fn cross_mux_reattach_after_clean_close_reuses_the_same_port() {
+    let (destination, responder) = spawn_port_echo().await;
+    let limiter = XudpSessionLimiter::new(4);
+    let global_id = Some([0xC1; GLOBAL_ID_LEN]);
+
+    let (mut first, first_task) = start_mux_with_limiter(test_config(), limiter.clone());
+    let mut buffer = Vec::new();
+    write_frame(&mut first, new_spec(1, &destination, b"first", global_id)).await;
+    let reply = read_frame(&mut first, &mut buffer)
+        .await
+        .expect("first mux must echo");
+    assert!(reply.payload.ends_with(b"first"));
+    let first_port = echoed_port(&reply);
+
+    write_frame(&mut first, FrameSpec::new(1, SessionStatus::End)).await;
+    let end = read_frame(&mut first, &mut buffer)
+        .await
+        .expect("End must be acknowledged");
+    assert_eq!(end.status, SessionStatus::End);
+    finish(first, first_task).await;
+
+    let stats = limiter.stats();
+    assert_eq!(
+        (stats.used, stats.active, stats.retained, stats.unattributed),
+        (1, 0, 1, 0),
+        "parked socket must count as retained across muxes: {stats:?}"
+    );
+
+    let (mut second, second_task) = start_mux_with_limiter(test_config(), limiter.clone());
+    write_frame(&mut second, new_spec(9, &destination, b"second", global_id)).await;
+    let reply = read_frame(&mut second, &mut buffer)
+        .await
+        .expect("second mux must echo");
+    assert!(reply.payload.ends_with(b"second"));
+    assert_eq!(
+        echoed_port(&reply),
+        first_port,
+        "second mux must reattach the parked socket"
+    );
+    assert_eq!(limiter.metrics().snapshot().xudp_admitted_reattach, 1);
+
+    write_frame(&mut second, FrameSpec::new(9, SessionStatus::End)).await;
+    let _ = read_frame(&mut second, &mut buffer)
+        .await
+        .expect("second End must be acknowledged");
+    finish(second, second_task).await;
+    responder.abort();
+}
+
+#[tokio::test]
+async fn clean_mux_eof_parks_an_active_global_id_session_for_reattach() {
+    let (destination, responder) = spawn_port_echo().await;
+    let limiter = XudpSessionLimiter::new(4);
+    let global_id = Some([0xC2; GLOBAL_ID_LEN]);
+
+    let (mut first, first_task) = start_mux_with_limiter(test_config(), limiter.clone());
+    let mut buffer = Vec::new();
+    write_frame(&mut first, new_spec(1, &destination, b"first", global_id)).await;
+    let reply = read_frame(&mut first, &mut buffer)
+        .await
+        .expect("first session must echo");
+    assert!(reply.payload.ends_with(b"first"));
+    let first_port = echoed_port(&reply);
+
+    // No End frame: the client closes the mux cleanly (EOF) with the
+    // session still active. The reply task stops cleanly, so the socket
+    // is parked instead of dropped for cross-mux reattach.
+    finish(first, first_task).await;
+    let stats = limiter.stats();
+    assert_eq!(
+        (stats.used, stats.active, stats.retained, stats.unattributed),
+        (1, 0, 1, 0),
+        "clean mux EOF must park the active GlobalID socket: {stats:?}"
+    );
+    let snapshot = limiter.metrics().snapshot();
+    assert_eq!(snapshot.xudp_closed_mux, 1);
+    assert_eq!(snapshot.xudp_retained_inserted, 1);
+
+    let (mut second, second_task) = start_mux_with_limiter(test_config(), limiter.clone());
+    write_frame(&mut second, new_spec(2, &destination, b"second", global_id)).await;
+    let reply = read_frame(&mut second, &mut buffer)
+        .await
+        .expect("reattached session must echo");
+    assert_eq!(
+        echoed_port(&reply),
+        first_port,
+        "second mux must reattach the socket parked at mux EOF"
+    );
+
+    write_frame(&mut second, FrameSpec::new(2, SessionStatus::End)).await;
+    let _ = read_frame(&mut second, &mut buffer)
+        .await
+        .expect("End must be acknowledged");
+    finish(second, second_task).await;
+    responder.abort();
+}
+
+#[tokio::test]
+async fn cross_mux_family_mismatch_drops_the_parked_socket_and_binds_fresh() {
+    let Some(v6_echo) = try_spawn_echo(SocketAddr::from((Ipv6Addr::LOCALHOST, 0))).await else {
+        assert!(
+            std::env::var_os("BEAM_REQUIRE_IPV6_TESTS").is_none(),
+            "IPv6 loopback unavailable"
+        );
+        return;
+    };
+    let v4_echo = spawn_ipv4_echo().await;
+    let v4_destination = net_location(v4_echo.address);
+    let v6_destination = net_location(v6_echo.address);
+    let limiter = XudpSessionLimiter::new(4);
+    let global_id = Some([0xC3; GLOBAL_ID_LEN]);
+
+    let (mut first, first_task) = start_mux_with_limiter(test_config(), limiter.clone());
+    let mut buffer = Vec::new();
+    write_frame(&mut first, new_spec(1, &v4_destination, b"v4", global_id)).await;
+    let reply = read_frame(&mut first, &mut buffer)
+        .await
+        .expect("IPv4 session must echo");
+    assert_eq!(reply.payload, b"v4");
+    write_frame(&mut first, FrameSpec::new(1, SessionStatus::End)).await;
+    let _ = read_frame(&mut first, &mut buffer)
+        .await
+        .expect("End must be acknowledged");
+    finish(first, first_task).await;
+    assert_eq!(
+        limiter.stats().retained,
+        1,
+        "the IPv4 socket must be parked"
+    );
+
+    let (mut second, second_task) = start_mux_with_limiter(test_config(), limiter.clone());
+    write_frame(&mut second, new_spec(1, &v6_destination, b"v6", global_id)).await;
+    let reply = read_frame(&mut second, &mut buffer)
+        .await
+        .expect("IPv6 session must echo on a fresh socket");
+    assert_eq!(reply.payload, b"v6");
+    assert_eq!(reply.destination, Some(v6_destination));
+
+    let snapshot = limiter.metrics().snapshot();
+    assert_eq!(snapshot.xudp_retained_discarded, 1);
+    assert_eq!(snapshot.xudp_retained_expired, 0);
+    assert_eq!(snapshot.xudp_admitted_reattach, 0);
+    assert_eq!(snapshot.xudp_admitted_fresh, 2);
+    let stats = limiter.stats();
+    assert_eq!(
+        (stats.used, stats.active, stats.retained, stats.unattributed),
+        (1, 1, 0, 0),
+        "the mismatched parked slot must be released: {stats:?}"
+    );
+
+    write_frame(&mut second, FrameSpec::new(1, SessionStatus::End)).await;
+    let _ = read_frame(&mut second, &mut buffer)
+        .await
+        .expect("End must be acknowledged");
+    finish(second, second_task).await;
+}
+
+#[tokio::test]
+async fn cross_mux_global_id_expires_without_reattach() {
+    let (destination, responder) = spawn_port_echo().await;
+    let config = Arc::new(XudpConfig {
+        session_idle_timeout: Duration::from_secs(30),
+        close_expiry: Duration::from_millis(120),
+        io_timeout: Duration::from_secs(2),
+        ..XudpConfig::default()
+    });
+    let limiter = XudpSessionLimiter::new(4);
+    let global_id = Some([0xC4; GLOBAL_ID_LEN]);
+
+    let (mut first, first_task) = start_mux_with_limiter(Arc::clone(&config), limiter.clone());
+    let mut buffer = Vec::new();
+    write_frame(&mut first, new_spec(1, &destination, b"first", global_id)).await;
+    let reply = read_frame(&mut first, &mut buffer)
+        .await
+        .expect("first session must echo");
+    assert!(reply.payload.ends_with(b"first"));
+    write_frame(&mut first, FrameSpec::new(1, SessionStatus::End)).await;
+    let _ = read_frame(&mut first, &mut buffer)
+        .await
+        .expect("End must be acknowledged");
+    finish(first, first_task).await;
+    sleep(Duration::from_millis(300)).await;
+
+    let (mut second, second_task) = start_mux_with_limiter(config, limiter.clone());
+    write_frame(&mut second, new_spec(1, &destination, b"second", global_id)).await;
+    let reply = read_frame(&mut second, &mut buffer)
+        .await
+        .expect("expired GlobalID must bind a fresh socket and echo");
+    assert!(reply.payload.ends_with(b"second"));
+
+    let snapshot = limiter.metrics().snapshot();
+    assert_eq!(snapshot.xudp_admitted_reattach, 0);
+    assert!(
+        snapshot.xudp_retained_expired >= 1,
+        "the expired parked socket must be counted: {snapshot:?}"
+    );
+    let stats = limiter.stats();
+    assert_eq!(
+        (stats.used, stats.active, stats.retained, stats.unattributed),
+        (1, 1, 0, 0),
+        "the expired parked slot must be released: {stats:?}"
+    );
+
+    write_frame(&mut second, FrameSpec::new(1, SessionStatus::End)).await;
+    let _ = read_frame(&mut second, &mut buffer)
+        .await
+        .expect("End must be acknowledged");
+    finish(second, second_task).await;
+    responder.abort();
+}
+
+#[tokio::test]
+async fn active_global_id_on_one_mux_is_not_stolen_by_another_mux() {
+    let (destination, responder) = spawn_port_echo().await;
+    let limiter = XudpSessionLimiter::new(4);
+    let global_id = Some([0xC5; GLOBAL_ID_LEN]);
+    let (mut first, first_task) = start_mux_with_limiter(test_config(), limiter.clone());
+    let (mut second, second_task) = start_mux_with_limiter(test_config(), limiter.clone());
+    let mut first_buffer = Vec::new();
+    let mut second_buffer = Vec::new();
+
+    write_frame(&mut first, new_spec(1, &destination, b"one", global_id)).await;
+    let reply = read_frame(&mut first, &mut first_buffer)
+        .await
+        .expect("first session must echo");
+    let first_port = echoed_port(&reply);
+
+    write_frame(&mut second, new_spec(1, &destination, b"two", global_id)).await;
+    let reply = read_frame(&mut second, &mut second_buffer)
+        .await
+        .expect("second mux must echo on its own socket");
+    let second_port = echoed_port(&reply);
+    assert_ne!(
+        first_port, second_port,
+        "each live mux must own its own socket"
+    );
+
+    // The first session is untouched: it still echoes on the first mux.
+    write_frame(&mut first, keep_spec(1, None, b"still-one")).await;
+    let reply = read_frame(&mut first, &mut first_buffer)
+        .await
+        .expect("first session must survive");
+    assert!(reply.payload.ends_with(b"still-one"));
+    assert_eq!(limiter.metrics().snapshot().xudp_admitted_reattach, 0);
+    let stats = limiter.stats();
+    assert_eq!(
+        (stats.used, stats.active, stats.retained, stats.unattributed),
+        (2, 2, 0, 0),
+        "both live sessions must stay active: {stats:?}"
+    );
+
+    write_frame(&mut first, FrameSpec::new(1, SessionStatus::End)).await;
+    let _ = read_frame(&mut first, &mut first_buffer)
+        .await
+        .expect("first End must be acknowledged");
+    write_frame(&mut second, FrameSpec::new(1, SessionStatus::End)).await;
+    let _ = read_frame(&mut second, &mut second_buffer)
+        .await
+        .expect("second End must be acknowledged");
+    finish(first, first_task).await;
+    finish(second, second_task).await;
+    responder.abort();
+}
+
+#[tokio::test]
+async fn global_permit_pressure_evicts_a_socket_parked_by_an_ended_mux() {
+    let echo = spawn_ipv4_echo().await;
+    let destination = net_location(echo.address);
+    let config = Arc::new(XudpConfig {
+        max_sessions: 2,
+        session_idle_timeout: Duration::from_secs(30),
+        close_expiry: Duration::from_secs(30),
+        io_timeout: Duration::from_secs(2),
+        ..XudpConfig::default()
+    });
+    let limiter = XudpSessionLimiter::new(1);
+    let (mut first, first_task) = start_mux_with_limiter(Arc::clone(&config), limiter.clone());
+    let mut buffer = Vec::new();
+
+    write_frame(
+        &mut first,
+        new_spec(1, &destination, b"retained", Some([0xC6; GLOBAL_ID_LEN])),
+    )
+    .await;
+    let reply = read_frame(&mut first, &mut buffer)
+        .await
+        .expect("first session must echo");
+    assert_eq!(reply.payload, b"retained");
+    write_frame(&mut first, FrameSpec::new(1, SessionStatus::End)).await;
+    let _ = read_frame(&mut first, &mut buffer)
+        .await
+        .expect("End must be acknowledged");
+    finish(first, first_task).await;
+
+    let stats = limiter.stats();
+    assert_eq!(
+        (stats.used, stats.active, stats.retained, stats.unattributed),
+        (1, 0, 1, 0),
+        "the ended mux must leave its parked socket in the pool: {stats:?}"
+    );
+
+    let (mut second, second_task) = start_mux_with_limiter(config, limiter.clone());
+    write_frame(&mut second, new_spec(2, &destination, b"fresh", None)).await;
+    let reply = read_frame(&mut second, &mut buffer)
+        .await
+        .expect("a parked socket must not starve a live session");
+    assert_eq!(reply.payload, b"fresh");
+    assert_eq!(limiter.metrics().snapshot().xudp_retained_evicted, 1);
+    let stats = limiter.stats();
+    assert_eq!(
+        (stats.used, stats.active, stats.retained, stats.unattributed),
+        (1, 1, 0, 0),
+        "eviction must hand the only slot to the live session: {stats:?}"
+    );
+
+    write_frame(&mut second, FrameSpec::new(2, SessionStatus::End)).await;
+    let _ = read_frame(&mut second, &mut buffer)
+        .await
+        .expect("End must be acknowledged");
+    finish(second, second_task).await;
 }

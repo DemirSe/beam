@@ -25,9 +25,10 @@
 //!   matching stock Xray. A future option could restrict replies to contacted
 //!   destinations, but v1 deliberately does not.
 //! - A GlobalID is accepted and stored, and a cleanly closed session keeps its
-//!   socket for `XudpConfig::close_expiry` so a later `New` in the *same mux
-//!   stream* can reattach. The table is not shared between mux streams, so
-//!   cross-connection (full-cone) continuity is out of scope for v1.
+//!   socket for `XudpConfig::close_expiry` in a process-wide pool inside the
+//!   session limiter, so a later `New` on *any* mux stream of this process
+//!   can reattach it. Active sessions are never taken from a live stream,
+//!   expiry is lazy, and the pool is bounded by the global session limit.
 //! - A `New` for a non-UDP network is rejected with `End + Error`; this module
 //!   only implements the UDP relay that XUDP clients use.
 //! - Domain destinations are resolved by a bounded per-mux resolver instead of

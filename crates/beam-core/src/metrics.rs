@@ -217,7 +217,9 @@ pub struct MetricsSnapshot {
     pub xudp_retained_reattached: u64,
     /// Retained sockets removed because their retention deadline expired.
     pub xudp_retained_expired: u64,
-    /// Retained sockets cleared when the owning mux stream ended or dropped.
+    /// Mux-local retained sockets cleared when the owning mux stream ended
+    /// or dropped. Sockets parked in the process-wide pool are not counted
+    /// here; they expire, are evicted, or are reattached instead.
     pub xudp_retained_cleared_mux: u64,
     /// Retained sockets overwritten by a newer retained socket for the same GlobalID.
     pub xudp_retained_replaced: u64,
@@ -414,7 +416,8 @@ impl Metrics {
             .fetch_add(count as u64, Ordering::Relaxed);
     }
 
-    /// Counts retained sockets cleared during mux teardown.
+    /// Counts mux-local retained sockets cleared during mux teardown.
+    /// Process-wide parked sockets survive mux teardown, not counted here.
     pub fn record_xudp_retained_cleared_mux(&self, count: usize) {
         self.xudp_retained_cleared_mux
             .fetch_add(count as u64, Ordering::Relaxed);

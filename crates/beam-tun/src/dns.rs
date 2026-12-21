@@ -584,14 +584,18 @@ fn parse_dns_query_borrowed_bounded(wire: &[u8], max_len: usize) -> Option<Borro
         let label_start = pos + 1;
         let label_end = label_start.checked_add(len)?;
         let label = wire.get(label_start..label_end)?;
-        // Mirrors `parse_dns_name` exactly: the dot counts toward the limit.
-        // `get_mut` (not indexing) turns an off-by-one into `None`, never a
-        // panic on network input.
+        // Mirrors `parse_dns_name` exactly: the dot counts toward the limit,
+        // and bytes >= 0x80 expand to 2 UTF-8 bytes, so the expanded length
+        // is what the bound measures. `get_mut` (not indexing) turns an
+        // off-by-one into `None`, never a panic on network input.
         if query.len > 0 {
             *query.buf.get_mut(query.len)? = b'.';
             query.len += 1;
         }
-        if query.len.saturating_add(len) > MAX_DNS_NAME_LEN {
+        let expanded = label.iter().fold(0usize, |acc, &ch| {
+            acc.saturating_add(if ch >= 0x80 { 2 } else { 1 })
+        });
+        if query.len.saturating_add(expanded) > MAX_DNS_NAME_LEN {
             return None;
         }
         for &ch in label {
@@ -650,6 +654,7 @@ fn response_question_matches(query: &DnsQuery, resp: &[u8], expected_tx_id: Opti
 }
 
 /// Parses a response only after its transport-scoped ID and question match.
+#[cfg(test)]
 fn validated_response_meta(
     query: &DnsQuery,
     resp: &[u8],
@@ -659,6 +664,24 @@ fn validated_response_meta(
         return None;
     }
     Some(parse_dns_response_meta(resp))
+}
+
+/// Validates a response like `validated_response_meta` but returns only the
+/// cache TTL: `None` rejects the response (ID/question mismatch),
+/// `Some(None)` accepts it as uncacheable, and `Some(Some(ttl))` accepts it
+/// cacheably. It shares [`parse_dns_response_meta_inner`] with
+/// `collect_ips = false`, so no IP list or owner set is built while parsing
+/// the answer/authority/additional sections (only the question name is checked
+/// by `response_question_matches`).
+fn validated_response_ttl(
+    query: &DnsQuery,
+    resp: &[u8],
+    expected_tx_id: Option<u16>,
+) -> Option<Option<u32>> {
+    if !response_question_matches(query, resp, expected_tx_id) {
+        return None;
+    }
+    Some(parse_dns_response_meta_inner(resp, false).0)
 }
 
 /// Parses a domain name at `start` (supporting RFC 1035 compression pointers
@@ -801,6 +824,14 @@ fn is_truncated_response(wire: &[u8]) -> bool {
 /// Extracts `(cache_ttl_secs, resolved_ips)` from an RFC 1035 DNS response.
 /// Never panics on malformed input.
 pub fn parse_dns_response_meta(wire: &[u8]) -> (Option<u32>, Vec<IpAddr>) {
+    parse_dns_response_meta_inner(wire, true)
+}
+
+/// Shared core of [`parse_dns_response_meta`]. With `collect_ips = false` it
+/// computes only the cache TTL: names are skipped instead of built and no
+/// records, owner set, or IP list is allocated, while every bound,
+/// truncation, and RCODE rule (hence every returned TTL) stays identical.
+fn parse_dns_response_meta_inner(wire: &[u8], collect_ips: bool) -> (Option<u32>, Vec<IpAddr>) {
     if wire.len() < 12 || wire.len() > MAX_DOH_RESPONSE_BYTES {
         return (None, Vec::new());
     }
@@ -822,12 +853,24 @@ pub fn parse_dns_response_meta(wire: &[u8]) -> (Option<u32>, Vec<IpAddr>) {
     }
 
     let mut pos = 12usize;
-    let mut qnames: Vec<String> = Vec::with_capacity(qdcount);
+    let mut qnames: Vec<String> = if collect_ips {
+        Vec::with_capacity(qdcount)
+    } else {
+        Vec::new()
+    };
     for _ in 0..qdcount {
-        let Some((qname, next)) = parse_dns_name(wire, pos) else {
-            return (None, Vec::new());
+        let next = if collect_ips {
+            let Some((qname, next)) = parse_dns_name(wire, pos) else {
+                return (None, Vec::new());
+            };
+            qnames.push(qname);
+            next
+        } else {
+            let Some(next) = skip_dns_name(wire, pos) else {
+                return (None, Vec::new());
+            };
+            next
         };
-        qnames.push(qname);
         let Some(after_q) = next.checked_add(4) else {
             return (None, Vec::new());
         };
@@ -839,10 +882,22 @@ pub fn parse_dns_response_meta(wire: &[u8]) -> (Option<u32>, Vec<IpAddr>) {
 
     let mut min_ttl: Option<u32> = None;
     // (owner, type, class, rdata_start, rdata_end) per answer record.
-    let mut records: Vec<(String, u16, u16, usize, usize)> = Vec::with_capacity(ancount);
+    let mut records: Vec<(String, u16, u16, usize, usize)> = if collect_ips {
+        Vec::with_capacity(ancount)
+    } else {
+        Vec::new()
+    };
     for _ in 0..ancount {
-        let Some((owner, next)) = parse_dns_name(wire, pos) else {
-            return (None, Vec::new());
+        let (owner, next) = if collect_ips {
+            let Some((owner, next)) = parse_dns_name(wire, pos) else {
+                return (None, Vec::new());
+            };
+            (Some(owner), next)
+        } else {
+            let Some(next) = skip_dns_name(wire, pos) else {
+                return (None, Vec::new());
+            };
+            (None, next)
         };
         let Some(rd_header_end) = next.checked_add(10) else {
             return (None, Vec::new());
@@ -866,13 +921,29 @@ pub fn parse_dns_response_meta(wire: &[u8]) -> (Option<u32>, Vec<IpAddr>) {
             return (None, Vec::new());
         }
         min_ttl = Some(min_ttl.map_or(ttl, |cur| cur.min(ttl)));
-        records.push((owner, rtype, rclass, rd_header_end, rdata_end));
+        if let Some(owner) = owner {
+            records.push((owner, rtype, rclass, rd_header_end, rdata_end));
+        }
         pos = rdata_end;
     }
 
     // A truncated answer is partial: never cache it and never trust its IPs.
     if truncated {
         return (None, Vec::new());
+    }
+
+    let ttl = match rcode {
+        0 => match min_ttl {
+            // RFC 1035 §3.2.1: a TTL of 0 tells the receiver not to cache.
+            Some(0) => None,
+            Some(t) => Some(t.clamp(MIN_CACHE_TTL_SECS, MAX_CACHE_TTL_SECS)),
+            None => Some(NEGATIVE_CACHE_TTL_SECS), // Cache NOERROR NODATA briefly
+        },
+        3 => Some(NEGATIVE_CACHE_TTL_SECS), // NXDOMAIN
+        _ => None,                          // Do not cache SERVFAIL/REFUSED
+    };
+    if !collect_ips {
+        return (ttl, Vec::new());
     }
 
     // Collect IPs only from records owned by the qname or by a CNAME-chain
@@ -915,16 +986,6 @@ pub fn parse_dns_response_meta(wire: &[u8]) -> (Option<u32>, Vec<IpAddr>) {
         }
     }
 
-    let ttl = match rcode {
-        0 => match min_ttl {
-            // RFC 1035 §3.2.1: a TTL of 0 tells the receiver not to cache.
-            Some(0) => None,
-            Some(t) => Some(t.clamp(MIN_CACHE_TTL_SECS, MAX_CACHE_TTL_SECS)),
-            None => Some(NEGATIVE_CACHE_TTL_SECS), // Cache NOERROR NODATA briefly
-        },
-        3 => Some(NEGATIVE_CACHE_TTL_SECS), // NXDOMAIN
-        _ => None,                          // Do not cache SERVFAIL/REFUSED
-    };
     (ttl, ips)
 }
 
@@ -1036,7 +1097,8 @@ fn build_empty_noerror_response_bounded(query_wire: &[u8], max_len: usize) -> Op
     if query_wire.len() < 12 || query_wire.len() > max_len {
         return None;
     }
-    let (_, next_offset) = parse_dns_name(query_wire, 12)?;
+    // `skip_dns_name` has `parse_dns_name`'s bounds but builds no name.
+    let next_offset = skip_dns_name(query_wire, 12)?;
     let question_end = next_offset.checked_add(4)?;
     if question_end > query_wire.len() {
         return None;
@@ -2784,8 +2846,7 @@ impl DnsInterceptor {
             };
             match result {
                 Ok(mut resp) if resp.len() >= 12 && resp.len() <= MAX_DOH_RESPONSE_BYTES => {
-                    let Some((maybe_ttl, _ips)) =
-                        validated_response_meta(&query, &resp, expected_tx_id)
+                    let Some(maybe_ttl) = validated_response_ttl(&query, &resp, expected_tx_id)
                     else {
                         counters.servfail_mismatch.incr();
                         debug!(
@@ -3278,8 +3339,7 @@ impl DnsInterceptor {
             let mut stale_fallback: Option<CacheHit> = None;
             let reply_wire = match result {
                 Ok(mut resp) if resp.len() >= 12 && resp.len() <= MAX_DOH_RESPONSE_BYTES => {
-                    let Some((maybe_ttl, _ips)) =
-                        validated_response_meta(&query, &resp, expected_tx_id)
+                    let Some(maybe_ttl) = validated_response_ttl(&query, &resp, expected_tx_id)
                     else {
                         counters.servfail_mismatch.incr();
                         debug!(

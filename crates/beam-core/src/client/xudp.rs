@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,8 +17,8 @@ use crate::address::NetLocation;
 use crate::tls::stream::RawTlsHandoff;
 use crate::vless::{Addons, Command};
 use crate::xudp::frame::{
-    FrameOption, FrameSpec, MAX_PAYLOAD_LEN, SessionStatus, TargetNetwork, encode_frame,
-    encode_frame_header, parse_frame,
+    FrameOption, FrameSpec, GLOBAL_ID_LEN, MAX_PAYLOAD_LEN, SessionStatus, TargetNetwork,
+    encode_frame, encode_frame_header, parse_frame,
 };
 
 use super::pool::connect_vless_pooled;
@@ -35,7 +36,9 @@ const WRITE_TOTAL_BUDGET_IDLES: u32 = 8;
 const WRITE_COALESCE_CAP: usize = 64 * 1024;
 /// Header room reserved in a queued datagram so [`XudpSession::send_owned`] can
 /// prepend the frame header without reallocating or copying the payload twice.
-pub const FRAME_HEADER_RESERVE: usize = 32;
+/// 40 bytes covers the largest IP `New` header (IPv6 destination plus an
+/// 8-byte `GlobalID`) with room to spare.
+pub const FRAME_HEADER_RESERVE: usize = 40;
 const CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Minimum idle timeout applied to the shared XUDP mux reader so short
@@ -887,8 +890,97 @@ impl XudpClient {
             && !self.closed.load(Ordering::Acquire)
     }
 
+    /// Generates a fresh 32-byte key for deriving XUDP `GlobalID`s with
+    /// [`Self::derive_global_id`].
+    ///
+    /// Bytes come from the aws-lc-rs system CSPRNG, the same source
+    /// `identity` uses. A failed RNG read falls back to the system clock
+    /// and a counter (mirroring `vision_seed`) instead of panicking: the
+    /// key only makes derived ids unpredictable, so a degraded key must
+    /// never take the client down.
+    pub fn generate_global_id_key() -> [u8; 32] {
+        let mut key = [0u8; 32];
+        let rng = rustls::crypto::aws_lc_rs::default_provider().secure_random;
+        if rng.fill(&mut key).is_ok() {
+            return key;
+        }
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let mut state = now
+            ^ count.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ u64::from(std::process::id()).rotate_left(32);
+        if state == 0 {
+            state = 0x9e37_79b9_7f4a_7c15;
+        }
+        for chunk in key.chunks_mut(8) {
+            // xorshift64*: cheap mixing, only reachable when the CSPRNG failed.
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            let mixed = state.wrapping_mul(0x2545_f491_4f6c_dd1d);
+            chunk.copy_from_slice(&mixed.to_be_bytes()[..chunk.len()]);
+        }
+        key
+    }
+
+    /// Derives the 8-byte XUDP `GlobalID` for one local source address.
+    ///
+    /// HMAC-SHA256 under `key` over a canonical encoding: a 1-byte address
+    /// family tag, the exact IP bytes (4 for IPv4, 16 for IPv6, families
+    /// stay distinct so a v4-mapped v6 address never collides with the
+    /// plain v4 address), and the port in big endian. The tag is truncated
+    /// to [`GLOBAL_ID_LEN`] bytes and forced nonzero, because the wire
+    /// treats an all-zero id as absent. The same `(key, src)` pair always
+    /// derives the same id, so a reconnected mux reattaches the server-side
+    /// global session for the same local flow.
+    pub fn derive_global_id(key: &[u8; 32], src: SocketAddr) -> [u8; GLOBAL_ID_LEN] {
+        let mut message = [0u8; 1 + 16 + 2];
+        let len = match src.ip() {
+            IpAddr::V4(ip) => {
+                message[0] = 4;
+                message[1..5].copy_from_slice(&ip.octets());
+                1 + 4 + 2
+            }
+            IpAddr::V6(ip) => {
+                message[0] = 6;
+                message[1..17].copy_from_slice(&ip.octets());
+                1 + 16 + 2
+            }
+        };
+        message[len - 2..len].copy_from_slice(&src.port().to_be_bytes());
+        let tag = aws_lc_rs::hmac::sign(
+            &aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, key),
+            &message[..len],
+        );
+        let mut global_id = [0u8; GLOBAL_ID_LEN];
+        global_id.copy_from_slice(&tag.as_ref()[..GLOBAL_ID_LEN]);
+        if global_id.iter().all(|&byte| byte == 0) {
+            global_id[0] = 1;
+        }
+        global_id
+    }
+
     /// Opens a new UDP session targeting `destination`.
     pub fn open_session(&self, destination: NetLocation) -> Result<XudpSession, XudpClientError> {
+        self.open_session_with_global_id(destination, None)
+    }
+
+    /// Opens a new UDP session targeting `destination`, attached to a server
+    /// global session when `global_id` is `Some`.
+    ///
+    /// The id is emitted only on the session's first (`New`) frame; later
+    /// `Keep` and `End` frames never carry it. An all-zero id is filtered
+    /// to `None`, matching the wire rule that treats it as absent.
+    pub fn open_session_with_global_id(
+        &self,
+        destination: NetLocation,
+        global_id: Option<[u8; GLOBAL_ID_LEN]>,
+    ) -> Result<XudpSession, XudpClientError> {
+        let global_id = global_id.filter(|id| id.iter().any(|&byte| byte != 0));
         let outbound_tx = self
             .outbound_tx
             .as_ref()
@@ -903,6 +995,7 @@ impl XudpClient {
             session_id,
             last_dest: destination.clone(),
             default_dest: destination,
+            global_id,
             sent_new: false,
             table: Arc::clone(&self.table),
             outbound_tx,
@@ -981,6 +1074,9 @@ pub struct XudpSession {
     /// Steady-state `Keep` frames omit the destination when it matches, which
     /// is resolved by the server from the session id.
     last_dest: NetLocation,
+    /// Server global-session id from `open_session_with_global_id`; emitted
+    /// only on the `New` frame (see `global_id_for`).
+    global_id: Option<[u8; GLOBAL_ID_LEN]>,
     sent_new: bool,
     table: Arc<Mutex<SessionTable>>,
     outbound_tx: mpsc::Sender<Vec<u8>>,
@@ -1035,12 +1131,14 @@ impl XudpSession {
             });
         }
         let status = self.next_status();
+        let global_id = self.global_id_for(status);
         let omit_destination = status == SessionStatus::Keep && destination == self.last_dest;
         let frame = Self::encode_frame_owned(
             &mut self.header_buf,
             self.session_id,
             status,
             (!omit_destination).then_some(&destination),
+            global_id,
             payload,
         )?;
         match timeout(WRITE_TIMEOUT, self.outbound_tx.send(frame)).await {
@@ -1084,6 +1182,7 @@ impl XudpSession {
             Err(mpsc::error::TrySendError::Closed(())) => return Err(XudpClientError::Closed),
         };
         let status = self.next_status();
+        let global_id = self.global_id_for(status);
         let omit_destination = status == SessionStatus::Keep && destination == self.last_dest;
         // A dropped permit returns the reserved slot to the queue.
         let frame = Self::encode_frame_owned(
@@ -1091,6 +1190,7 @@ impl XudpSession {
             self.session_id,
             status,
             (!omit_destination).then_some(&destination),
+            global_id,
             payload,
         )?;
         permit.send(frame);
@@ -1118,18 +1218,30 @@ impl XudpSession {
             });
         }
         let status = self.next_status();
+        let global_id = self.global_id_for(status);
         let omit_destination = status == SessionStatus::Keep && destination == self.last_dest;
         let frame = Self::encode_frame_owned(
             &mut self.header_buf,
             self.session_id,
             status,
             (!omit_destination).then_some(&destination),
+            global_id,
             payload,
         )?;
         if !omit_destination {
             self.last_dest = destination;
         }
         Ok(frame)
+    }
+
+    /// The `GlobalID` to emit for a frame of `status`: only `New` carries
+    /// it, so steady-state `Keep` frames stay 8 bytes shorter and `End`
+    /// frames never repeat it.
+    fn global_id_for(&self, status: SessionStatus) -> Option<[u8; GLOBAL_ID_LEN]> {
+        match status {
+            SessionStatus::New => self.global_id,
+            _ => None,
+        }
     }
 
     fn next_status(&self) -> SessionStatus {
@@ -1150,6 +1262,7 @@ impl XudpSession {
         session_id: u16,
         status: SessionStatus,
         destination: Option<&NetLocation>,
+        global_id: Option<[u8; GLOBAL_ID_LEN]>,
         payload: Vec<u8>,
     ) -> Result<Vec<u8>, XudpClientError> {
         let spec = FrameSpec {
@@ -1158,7 +1271,7 @@ impl XudpSession {
             option: FrameOption::DATA,
             network: destination.map(|_| TargetNetwork::Udp),
             destination,
-            global_id: None,
+            global_id,
             payload: &[],
         };
         header_buf.clear();
@@ -1221,7 +1334,7 @@ impl XudpSession {
             option: FrameOption::DATA,
             network,
             destination: destination_ref,
-            global_id: None,
+            global_id: self.global_id_for(status),
             payload,
         };
         let mut encoded = Vec::with_capacity(64 + payload.len());
@@ -1374,6 +1487,7 @@ mod tests {
                 session_id,
                 last_dest: test_dest(false),
                 default_dest: test_dest(false),
+                global_id: None,
                 sent_new: false,
                 table: Arc::clone(&table),
                 outbound_tx,
@@ -1676,6 +1790,7 @@ mod tests {
             session_id,
             last_dest: test_dest(false),
             default_dest: test_dest(false),
+            global_id: None,
             sent_new: false,
             table,
             outbound_tx,
@@ -2989,5 +3104,144 @@ mod tests {
         );
         drop(session);
         drop(client);
+    }
+
+    /// Parses exactly one queued frame into owned pieces for assertions.
+    fn parse_one_frame(bytes: &[u8]) -> (SessionStatus, Option<[u8; GLOBAL_ID_LEN]>, Vec<u8>) {
+        let (frame, consumed) = parse_frame(bytes)
+            .expect("parse frame")
+            .expect("complete frame");
+        assert_eq!(consumed, bytes.len(), "trailing bytes after the frame");
+        (frame.status, frame.global_id, frame.payload.to_vec())
+    }
+
+    #[test]
+    fn derive_global_id_is_deterministic_nonzero_and_distinct() {
+        let key = [7u8; 32];
+        let src = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(172, 19, 0, 1)), 5000);
+        let id = XudpClient::derive_global_id(&key, src);
+        assert_eq!(
+            id,
+            XudpClient::derive_global_id(&key, src),
+            "same key and src"
+        );
+        assert_ne!(id, [0u8; GLOBAL_ID_LEN], "ids are never all-zero");
+        for port in [0u16, 1, 65_535] {
+            assert_ne!(
+                XudpClient::derive_global_id(&key, SocketAddr::new(src.ip(), port),),
+                [0u8; GLOBAL_ID_LEN],
+                "port {port} must not derive an all-zero id"
+            );
+        }
+        assert_ne!(
+            id,
+            XudpClient::derive_global_id(&[8u8; 32], src),
+            "a different key derives a different id"
+        );
+        assert_ne!(
+            id,
+            XudpClient::derive_global_id(&key, SocketAddr::new(src.ip(), 5001)),
+            "a different port derives a different id"
+        );
+        assert_ne!(
+            id,
+            XudpClient::derive_global_id(
+                &key,
+                SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(172, 19, 0, 2)), 5000),
+            ),
+            "a different IPv4 address derives a different id"
+        );
+        let src_v6 = SocketAddr::new(IpAddr::V6("2001:db8::1".parse().expect("ipv6")), 5000);
+        assert_ne!(
+            id,
+            XudpClient::derive_global_id(&key, src_v6),
+            "an IPv6 source derives a different id"
+        );
+        assert_eq!(
+            XudpClient::derive_global_id(&key, src_v6),
+            XudpClient::derive_global_id(&key, src_v6),
+            "IPv6 derivation is deterministic"
+        );
+        let mapped = SocketAddr::new(
+            IpAddr::V6("::ffff:172.19.0.1".parse().expect("v4-mapped")),
+            5000,
+        );
+        assert_ne!(
+            id,
+            XudpClient::derive_global_id(&key, mapped),
+            "a v4-mapped v6 source stays distinct from the plain v4 source"
+        );
+    }
+
+    #[test]
+    fn generate_global_id_key_returns_fresh_nonzero_bytes() {
+        let first = XudpClient::generate_global_id_key();
+        let second = XudpClient::generate_global_id_key();
+        assert_ne!(first, [0u8; 32], "the key is never all-zero");
+        assert_ne!(first, second, "each key is freshly generated");
+    }
+
+    #[tokio::test]
+    async fn global_id_is_emitted_only_on_the_new_frame() {
+        let (client, mut rx) = XudpClient::new_for_test(4, 4, 16);
+        let global_id = [0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6, 0x07, 0x18];
+        let dest = test_dest(false);
+        let mut session = client
+            .open_session_with_global_id(dest.clone(), Some(global_id))
+            .expect("open session with global id");
+
+        // `New` via the owned path carries the exact id.
+        session
+            .send_owned(dest.clone(), alloc_owned(b"new"))
+            .await
+            .expect("new");
+        let (status, id, payload) = parse_one_frame(&rx.try_recv().expect("new frame"));
+        assert_eq!(status, SessionStatus::New);
+        assert_eq!(id, Some(global_id));
+        assert_eq!(payload, b"new".to_vec());
+
+        // `Keep` via the non-blocking owned path never repeats it.
+        session
+            .try_send_owned(dest.clone(), alloc_owned(b"keep"))
+            .expect("keep");
+        let (status, id, _) = parse_one_frame(&rx.try_recv().expect("keep frame"));
+        assert_eq!(status, SessionStatus::Keep);
+        assert_eq!(id, None);
+
+        // `Keep` via the borrowed path never repeats it either.
+        session.send_to(dest.clone(), b"copy").await.expect("copy");
+        let (status, id, _) = parse_one_frame(&rx.try_recv().expect("copy frame"));
+        assert_eq!(status, SessionStatus::Keep);
+        assert_eq!(id, None);
+
+        // The `End` frame from `close` never carries it.
+        session.close().await.expect("close session");
+        let (status, id, payload) = parse_one_frame(&rx.try_recv().expect("end frame"));
+        assert_eq!(status, SessionStatus::End);
+        assert_eq!(id, None);
+        assert!(payload.is_empty());
+
+        // An all-zero id is filtered to absent on the `New` frame.
+        let mut zero = client
+            .open_session_with_global_id(dest.clone(), Some([0u8; GLOBAL_ID_LEN]))
+            .expect("open session with zero global id");
+        zero.send_owned(dest.clone(), alloc_owned(b"zero"))
+            .await
+            .expect("zero new");
+        let (status, id, _) = parse_one_frame(&rx.try_recv().expect("zero frame"));
+        assert_eq!(status, SessionStatus::New);
+        assert_eq!(id, None);
+
+        // Plain `open_session` stays off the wire, as before.
+        let mut plain = client
+            .open_session(dest.clone())
+            .expect("open plain session");
+        plain
+            .send_owned(dest, alloc_owned(b"plain"))
+            .await
+            .expect("plain new");
+        let (status, id, _) = parse_one_frame(&rx.try_recv().expect("plain frame"));
+        assert_eq!(status, SessionStatus::New);
+        assert_eq!(id, None);
     }
 }
