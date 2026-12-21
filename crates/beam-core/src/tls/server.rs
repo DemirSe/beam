@@ -1134,7 +1134,7 @@ const RAW_FALLBACK_GROW_THRESHOLD: u64 = 16 * 1024;
 /// path without consuming a splice permit, kernel pipe, or duplicated
 /// descriptors. Bulk streams promote once they cross this threshold, and
 /// one-way downloads only promote the download direction.
-const SPLICE_PROMOTION_BYTES: u64 = 64 * 1024;
+const SPLICE_PROMOTION_BYTES: u64 = 16 * 1024;
 /// Bytes between splice-permit retries on the async copy after a missed
 /// promotion.
 ///

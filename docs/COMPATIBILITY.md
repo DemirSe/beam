@@ -753,7 +753,7 @@ with cold-dial fallback.
   line only. Both feed the `splice_fallback` total on that line.
   `splice_permit_exhausted` counts only the first missed promotion. A
   direction that misses a permit retries acquisition on the async copy.
-  A post-raw direction must carry 64 KiB before it promotes to splice.
+  A post-raw direction must carry 16 KiB before it promotes to splice.
   Short exchanges stay on the async copy and use no splice permit.
   Post-raw fallback async copies (permit-exhausted or fd-demoted) start at
   4 KiB and grow to 64 KiB once 16 KiB of raw bytes have been relayed in
