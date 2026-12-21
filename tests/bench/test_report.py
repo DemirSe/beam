@@ -219,6 +219,73 @@ class ReportContractTests(unittest.TestCase):
             summary = report.build(root)
         self.assertAlmostEqual(summary["comparisons"]["tcp-dl-1"]["spread"], 1.0)
 
+    def test_paired_ratio_catches_consistent_per_rep_regression(self):
+        import tempfile
+
+        # Pooled medians say 1.5x, but the candidate loses reps 2-5 paired
+        # against the same-rep baseline: the paired median exposes it.
+        ref = [100e6, 200e6, 100e6, 200e6, 100e6]
+        beam = [150e6, 190e6, 95e6, 190e6, 95e6]
+        results = _results(5)
+        for item in results:
+            if item["scenario"] != "tcp-dl-1":
+                continue
+            values = ref if item["arm"] == "stock" else beam
+            item["metrics"]["throughput_bps"] = values[item["rep"] - 1]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _write(tmp, results, _meta(5))
+            summary = report.build(root)
+        entry = summary["comparisons"]["tcp-dl-1"]
+        self.assertAlmostEqual(entry["ratio"], 1.5)
+        self.assertAlmostEqual(entry["paired_ratio"], 0.95)
+        self.assertEqual(entry["paired_reps"], [1, 2, 3, 4, 5])
+        self.assertEqual(len(entry["paired_ratios"]), 5)
+
+    def test_server_log_gate_and_diagnostics(self):
+        import tempfile
+
+        warn = (
+            "2026-01-01T00:00:00Z  WARN beam: process soft fd limit is below "
+            "the deployment floor actual_fd_limit=1024 deployment_floor=65536\n"
+            "2026-01-01T00:00:00Z  WARN beam: sample identity values are "
+            "unchanged; replace them before deployment fields=user.id\n"
+            "2026-01-01T00:01:00Z  INFO beam: replay_rejected=0 "
+            "connection_limited=0 splice_permit_exhausted=0 splice_fd_error=0\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _write(tmp, _results(2), _meta(2))
+            for rep in (1, 2):
+                (root / "logs" / f"beam-r{rep}-server.log").write_text(warn, encoding="utf-8")
+            (root / "logs" / "baseline-r1-server.log").write_text(
+                warn + "2026-01-01T00:00:01Z ERROR beam: baseline only\n", encoding="utf-8"
+            )
+            (root / "logs" / "baseline-tcp-dl-1-r1-t3.txt").write_text(
+                "ESTAB 0 0 10.10.1.1:443 10.10.1.2:1 cwnd:10 rwnd:100 "
+                "rtt:250.0/1.0 retrans:1/7 rwnd_limited 2048 bytes\n",
+                encoding="utf-8",
+            )
+            clean = report.build(root)
+            self.assertTrue(clean["valid"], clean["invalid_reasons"])
+            self.assertEqual(clean["server_log_gate"]["status"], "pass")
+            self.assertEqual(clean["server_log_gate"]["candidate_files_scanned"], 2)
+            self.assertEqual(clean["diagnostics"]["server_logs"]["baseline"]["hits"]["error"]["count"], 1)
+            self.assertTrue(clean["diagnostics"]["tcp_dl_1"][0]["degraded"])
+            markdown = report.render_markdown(clean)
+            self.assertIn("## Diagnostics", markdown)
+            self.assertIn("rwnd_limited", markdown)
+            (root / "logs" / "beam-r1-server.log").write_text(
+                warn + "2026-01-01T00:02:00Z ERROR beam: boom replay_rejected=3 splice_fd_error=12\n",
+                encoding="utf-8",
+            )
+            dirty = report.build(root)
+        self.assertFalse(dirty["valid"])
+        self.assertEqual(dirty["server_log_gate"]["status"], "fail")
+        hits = dirty["server_log_gate"]["candidate_hits"]
+        self.assertEqual(hits["error"], 1)
+        self.assertEqual(hits["replay_rejected"], 1)
+        self.assertEqual(hits["splice_fd_error"], 1)
+        self.assertTrue(any("server log gate" in r for r in dirty["invalid_reasons"]))
+
     def test_paired_latency_drops_unmatched_repetitions(self):
         import tempfile
 
@@ -361,6 +428,88 @@ class ReportContractTests(unittest.TestCase):
             summary["invalid_reasons"],
         )
 
+        nan_delay = _qdisc(25, 0.0)
+        nan_delay["client"]["delay_ms"] = float("nan")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _write(tmp, _results(2), _meta(2, rtt_ms=25, qdisc=nan_delay))
+            summary = report.build(root)
+        self.assertTrue(
+            any("netem delay" in reason for reason in summary["invalid_reasons"]),
+            summary["invalid_reasons"],
+        )
+
+        huge_delay = _qdisc(25, 0.0)
+        huge_delay["client"]["delay_ms"] = 10**400
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _write(tmp, _results(2), _meta(2, rtt_ms=25, qdisc=huge_delay))
+            summary = report.build(root)
+        self.assertTrue(
+            any("netem delay" in reason for reason in summary["invalid_reasons"]),
+            summary["invalid_reasons"],
+        )
+
+        nan_rtt = _meta(2, rtt_ms=float("nan"), qdisc=_qdisc(250, 0.0))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _write(tmp, _results(2), nan_rtt)
+            summary = report.build(root)
+        self.assertTrue(
+            any("wanted delay" in reason and "invalid" in reason
+                for reason in summary["invalid_reasons"]),
+            summary["invalid_reasons"],
+        )
+
+        nan_loss_meta = _meta(2, loss_pct=float("nan"), qdisc=_qdisc(250, 1.0))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _write(tmp, _results(2), nan_loss_meta)
+            summary = report.build(root)
+        self.assertTrue(
+            any("wanted loss" in reason and "invalid" in reason
+                for reason in summary["invalid_reasons"]),
+            summary["invalid_reasons"],
+        )
+
+        nan_loss_got = _meta(2, loss_pct=1.0, qdisc=_qdisc(250, float("nan")))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _write(tmp, _results(2), nan_loss_got)
+            summary = report.build(root)
+        self.assertTrue(
+            any("netem loss" in reason for reason in summary["invalid_reasons"]),
+            summary["invalid_reasons"],
+        )
+
+        for forged_drops in (-1, "5", 1.5, True):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = _write(
+                    tmp, _results(2), _meta(2, qdisc=_qdisc(250, 0.0, drops=forged_drops))
+                )
+                summary = report.build(root)
+            self.assertTrue(
+                any("netem drops" in reason and "invalid" in reason
+                    for reason in summary["invalid_reasons"]),
+                (forged_drops, summary["invalid_reasons"]),
+            )
+
+        # Invalid wants fail even with no qdisc evidence at all.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _write(tmp, _results(2), _meta(2, rtt_ms=float("nan"), qdisc={}))
+            summary = report.build(root)
+        self.assertTrue(
+            any("wanted delay" in reason and "invalid" in reason
+                for reason in summary["invalid_reasons"]),
+            summary["invalid_reasons"],
+        )
+
+        # want==0 still finite-checks a present got (NaN delay fails).
+        zero_want = _qdisc(0, 0.0)
+        zero_want["client"]["delay_ms"] = float("nan")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _write(tmp, _results(2), _meta(2, rtt_ms=0, qdisc=zero_want))
+            summary = report.build(root)
+        self.assertTrue(
+            any("netem delay" in reason for reason in summary["invalid_reasons"]),
+            summary["invalid_reasons"],
+        )
+
         unavailable = {
             "client": {"source": "unavailable"},
             "server": {"source": "unavailable"},
@@ -372,6 +521,90 @@ class ReportContractTests(unittest.TestCase):
             any("client: netem evidence unavailable" in reason
                 for reason in summary["invalid_reasons"]),
             summary["invalid_reasons"],
+        )
+
+    def test_saturation_unreadable_values_fail_closed(self):
+        import tempfile
+
+        results = _results(2)
+        for row in results:
+            row["cpu"]["client_core_busy_pct"] = float("nan")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _write(tmp, results, _meta(2, qdisc=_qdisc(250, 0.0)))
+            summary = report.build(root)
+        self.assertTrue(
+            any("saturated" in reason for reason in summary["invalid_reasons"]),
+            summary["invalid_reasons"],
+        )
+
+        # One unreadable repetition among readable ones still fails closed.
+        results = _results(2)
+        results[0]["cpu"]["client_core_busy_pct"] = float("nan")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _write(tmp, results, _meta(2, qdisc=_qdisc(250, 0.0)))
+            summary = report.build(root)
+        self.assertTrue(
+            any("saturated" in reason for reason in summary["invalid_reasons"]),
+            summary["invalid_reasons"],
+        )
+
+    def test_rss_bool_values_are_excluded(self):
+        import tempfile
+
+        results = _results(2)
+        for row in results:
+            row["mem"]["rss_after_warmup_kib"] = True
+            row["mem"]["rss_kib"] = True
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _write(tmp, results, _meta(2, qdisc=_qdisc(250, 0.0)))
+            summary = report.build(root)
+        rss = summary["resources"]["rss"]
+        self.assertTrue(rss)
+        for entry in rss.values():
+            self.assertIsNone(entry["after_warmup_median_kib"])
+            self.assertIsNone(entry["peak_max_kib"])
+        self.assertFalse(
+            any("saturated" in reason for reason in summary["invalid_reasons"]),
+            summary["invalid_reasons"],
+        )
+
+    def test_forged_extremes_do_not_crash_build(self):
+        import tempfile
+
+        results = _results(2)
+        for row in results:
+            row["mem"]["rss_after_warmup_kib"] = 10**400
+            row["mem"]["rss_kib"] = 10**400
+            row["cpu"]["client_core_busy_pct"] = "90"
+            row["metrics"]["throughput_bps"] = 10**400
+            row["metrics"]["pps"] = 10**400
+            row["metrics"]["latency_samples_us"] = [10**400, "x", None]
+        # String rep (sort), missing/non-dict containers, failed+huge bps.
+        results[0]["rep"] = "1"
+        del results[0]["cpu"]
+        results[1]["mem"] = "x"
+        results[1]["metrics"] = "x"
+        results[2]["status"] = "failed"
+        results[2]["metrics"]["throughput_bps"] = 10**400
+        results[3]["cpu"] = "x"
+        results[4]["metrics"] = None
+        results[5]["cpu"]["server_memory_peak"] = "9" * 5000
+        results[6]["cpu"]["server_memory_peak"] = 10**400
+        results[7]["arm"] = ["beam"]  # unhashable forged arm
+        results[8]["rep"] = ["x"]  # unhashable forged latency rep
+        results[9]["cpu"]["server_memory_peak"] = "\u00b2"  # non-ASCII digit
+        qdisc = _qdisc(250, 0.0)
+        qdisc["client"] = "x"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _write(tmp, results, _meta(2, qdisc=qdisc))
+            summary = report.build(root)
+        self.assertTrue(summary["invalid_reasons"], summary)
+        self.assertTrue(any("netem drops" in r for r in summary["invalid_reasons"]), summary["invalid_reasons"])
+        self.assertTrue(any("saturated" in r for r in summary["invalid_reasons"]), summary["invalid_reasons"])
+        self.assertTrue(
+            all(entry["after_warmup_median_kib"] is None
+                for entry in summary["resources"]["rss"].values()),
+            summary["resources"]["rss"],
         )
 
     def test_require_complete_rejects_missing_repetitions(self):
@@ -542,9 +775,15 @@ class PreprodTests(unittest.TestCase):
         self.results = _results(len(preprod.REPS), arms=preprod.ARMS)
         for row in self.results:
             row["cpu"]["server_memory_max"] = str(preprod.MEMORY_MAX)
-            row["metrics"].update(
-                sent=2, received=2, attempts=2, latency_sent=2, planned=2, errors=[]
-            )
+            metrics = row["metrics"]
+            if row["scenario"] == "dns-a":
+                metrics.update(planned=200, sent=200, received=200, errors=[],
+                                 latency_samples_us=[250000.0] * 200)
+            elif row["scenario"] == "udp-echo":
+                metrics.update(sent=2500, received=2500, latency_sent=48,
+                                 rtt_samples_us=[250000.0] * 48)
+            elif row["scenario"] == "h3-latency":
+                metrics.update(attempts=10, latency_samples_us=[1000000.0] * 10)
         self.resources = "\n".join(
             f"{arm}\t{rep}\tserver-resources\t-\tmemory_max={preprod.MEMORY_MAX} "
             "memory_peak=1000 oom=0 oom_kill=0"
@@ -552,6 +791,12 @@ class PreprodTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as tmp:
             root = _write(tmp, self.results, _meta(len(preprod.REPS), arms=list(preprod.ARMS)))
+            for rep in preprod.REPS:
+                (root / "logs" / f"beam-r{rep}-server.log").write_text(
+                    "2026-01-01T00:00:00Z  WARN beam: process soft fd limit "
+                    "actual_fd_limit=1024\n",
+                    encoding="utf-8",
+                )
             self.summary = report.build(root, require_complete=True)
 
     def test_complete_paired_evidence_passes(self):
@@ -592,12 +837,356 @@ class PreprodTests(unittest.TestCase):
         self.assertTrue(any("client: no final netem counters" in error for error in errors), errors)
         self.assertTrue(any("server: no final netem counters" in error for error in errors), errors)
 
+    def test_paired_regression_and_server_log_gate_fail(self):
+        self.summary["comparisons"]["tcp-dl-1"]["paired_ratio"] = 0.97
+        self.summary["server_log_gate"] = {
+            "status": "fail", "candidate_files_scanned": 5,
+            "candidate_hits": {"error": 1},
+        }
+        errors = preprod.failures(self.summary, self.results, self.resources)
+        self.assertTrue(any("paired throughput ratio" in e for e in errors), errors)
+        self.assertTrue(any("server log gate" in e for e in errors), errors)
+
+    def test_forged_containers_fail_closed(self):
+        self.summary["comparisons"]["tcp-dl-1"] = 5
+        self.summary["server_log_gate"] = "x"
+        self.summary["meta"]["qdisc"]["client"] = "x"
+        for row in self.results:
+            if row["scenario"] == "tcp-dl-1" and row["arm"] == "beam":
+                row["cpu"] = "x"
+                row["mem"] = "x"
+        errors = preprod.failures(self.summary, self.results, self.resources)
+        self.assertTrue(any("throughput ratio" in e for e in errors), errors)
+        self.assertTrue(any("server log gate" in e for e in errors), errors)
+        self.assertTrue(any("CPU/GiB" in e for e in errors), errors)
+        self.assertTrue(any("rss_after_warmup_kib" in e for e in errors), errors)
+
+    def test_forged_bool_ratios_fail_closed(self):
+        self.summary["comparisons"]["tcp-dl-1"]["ratio"] = True
+        self.summary["comparisons"]["tcp-dl-1"]["paired_ratio"] = True
+        self.summary["comparisons"]["tcp-dl-1"]["paired_reps"] = 5
+        errors = preprod.failures(self.summary, self.results, self.resources)
+        self.assertTrue(any("throughput ratio" in e for e in errors), errors)
+        self.assertTrue(any("paired throughput ratio" in e for e in errors), errors)
+
+    def test_forged_log_hits_and_paired_reps_fail_closed(self):
+        # Status says pass, but hits are present: must fail (mirrors final gate).
+        self.summary["server_log_gate"]["candidate_hits"] = {"error": 1}
+        # Any five ints are not the paired reps 1..5.
+        self.summary["comparisons"]["tcp-dl-1"]["paired_reps"] = [1, 1, 1, 1, 1]
+        errors = preprod.failures(self.summary, self.results, self.resources)
+        self.assertTrue(any("server log gate" in e for e in errors), errors)
+        self.assertTrue(any("paired throughput ratio" in e for e in errors), errors)
+        self.summary["server_log_gate"]["candidate_hits"] = []
+        self.summary["comparisons"]["tcp-dl-1"]["paired_reps"] = list(preprod.REPS)
+        self.summary["comparisons"]["tcp-dl-1"]["paired_ratios"] = [0.0] * len(preprod.REPS)
+        errors = preprod.failures(self.summary, self.results, self.resources)
+        self.assertTrue(any("server log gate" in e for e in errors), errors)
+        self.assertTrue(any("paired throughput ratio" in e for e in errors), errors)
+        self.summary["comparisons"]["tcp-dl-1"]["paired_ratios"] = [float("nan")] * len(preprod.REPS)
+        errors = preprod.failures(self.summary, self.results, self.resources)
+        self.assertTrue(any("paired throughput ratio" in e for e in errors), errors)
+        for row in self.results:
+            if row["scenario"] == "udp-echo" and row["arm"] == "beam":
+                row["metrics"]["received"] = float(row["metrics"]["sent"])
+        errors = preprod.failures(self.summary, self.results, self.resources)
+        self.assertTrue(any("receive a reply" in e for e in errors), errors)
+        # A huge JSON int must fail closed, not overflow float()/isfinite.
+        self.summary["comparisons"]["tcp-dl-1"]["paired_ratios"] = [10**400] * len(preprod.REPS)
+        errors = preprod.failures(self.summary, self.results, self.resources)
+        self.assertTrue(any("paired throughput ratio" in e for e in errors), errors)
+        # Float attempts and bool RSS must fail closed in the preprod gate.
+        for row in self.results:
+            if row["scenario"] == "h3-latency":
+                row["metrics"]["attempts"] = 10.0
+            if row["scenario"] == "tcp-dl-1" and row["arm"] == "baseline":
+                row["mem"]["rss_after_warmup_kib"] = True
+        errors = preprod.failures(self.summary, self.results, self.resources)
+        self.assertTrue(any("retries or incomplete" in e for e in errors), errors)
+        self.assertTrue(any("rss_after_warmup_kib" in e for e in errors), errors)
+        # Forged netem evidence in the summary meta must fail the preprod gate.
+        self.summary["meta"]["qdisc"]["client"]["drops"] = 999
+        self.summary["meta"]["qdisc"]["server"]["delay_ms"] = 1.0
+        errors = preprod.failures(self.summary, self.results, self.resources)
+        self.assertTrue(any("netem counters" in e for e in errors), errors)
+        self.assertTrue(any("netem delay" in e for e in errors), errors)
+        # Loss branches: NaN want fails; want != got (incl. got vs want 0) fails.
+        self.summary["meta"]["loss_pct"] = float("nan")
+        errors = preprod.failures(self.summary, self.results, self.resources)
+        self.assertTrue(any("wanted loss" in e and "invalid" in e for e in errors), errors)
+        self.summary["meta"]["loss_pct"] = 1.0
+        errors = preprod.failures(self.summary, self.results, self.resources)
+        self.assertTrue(any("netem loss" in e for e in errors), errors)
+        self.summary["meta"]["loss_pct"] = 0.0
+        self.summary["meta"]["qdisc"]["client"]["loss_pct"] = 9.9
+        errors = preprod.failures(self.summary, self.results, self.resources)
+        self.assertTrue(any("netem loss" in e for e in errors), errors)
+        # Strict-int paired_reps: bool/float reps must not pass as 1..5.
+        # Reset ratios first so only the reps mutation can trip the message.
+        self.summary["comparisons"]["tcp-dl-1"]["paired_ratios"] = [1.0] * len(preprod.REPS)
+        self.summary["comparisons"]["tcp-dl-1"]["paired_ratio"] = 1.0
+        for forged_reps in ([True, 2, 3, 4, 5], [1.0, 2.0, 3.0, 4.0, 5.0]):
+            self.summary["comparisons"]["tcp-dl-1"]["paired_reps"] = forged_reps
+            errors = preprod.failures(self.summary, self.results, self.resources)
+            self.assertTrue(any("paired throughput ratio" in e for e in errors), (forged_reps, errors))
+
+        # A 5000-digit memory_peak must fail closed, not crash int().
+        huge_resources = self.resources.replace("memory_peak=1000", "memory_peak=" + "9" * 5000, 1)
+        errors = preprod.failures(self.summary, self.results, huge_resources)
+        self.assertTrue(any("memory or OOM" in e for e in errors), errors)
+
+    def test_cpu_per_gib_paired_regression_fails(self):
+        for row in self.results:
+            if row["arm"] == "beam" and row["scenario"] == "tcp-dl-1":
+                row["cpu"]["server_s_per_gib"] = 1.0
+        errors = preprod.failures(self.summary, self.results, self.resources)
+        self.assertTrue(any("CPU/GiB" in e for e in errors), errors)
+
+    def test_count_minimums_fail_closed(self):
+        for row in self.results:
+            if row["scenario"] == "dns-a":
+                row["metrics"].update(planned=100, sent=100, received=100,
+                                        latency_samples_us=[250000.0] * 100)
+            elif row["scenario"] == "udp-echo":
+                row["metrics"].update(sent=100, received=100, latency_sent=10,
+                                        rtt_samples_us=[250000.0] * 10)
+            elif row["scenario"] == "h3-latency":
+                row["metrics"].update(attempts=5,
+                                        latency_samples_us=[1000000.0] * 5)
+        errors = preprod.failures(self.summary, self.results, self.resources)
+        self.assertTrue(any("expected >= 200" in e for e in errors), errors)
+        self.assertTrue(any("expected >= 2500" in e for e in errors), errors)
+        self.assertTrue(any("expected >= 48" in e for e in errors), errors)
+        self.assertTrue(any("expected >= 10" in e for e in errors), errors)
+
     def test_fixed_window_udp_pps_no_longer_gates(self):
         self.summary["comparisons"]["udp"]["pps"]["ratio"] = 0.5
         self.assertEqual(preprod.failures(self.summary, self.results, self.resources), [])
 
 
+class UdpMeasurementTests(unittest.TestCase):
+    def _server(self, reply):
+        import socket
+        import threading
+
+        server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        server.bind(("127.0.0.1", 0))
+        stop = threading.Event()
+
+        def serve():
+            server.settimeout(0.1)
+            while not stop.is_set():
+                try:
+                    data, peer = server.recvfrom(65535)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    return
+                answer = reply(data)
+                if answer is not None:
+                    try:
+                        server.sendto(answer, peer)
+                    except OSError:
+                        return
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        # addCleanup is LIFO: close must be registered first to run last,
+        # after the serve thread has stopped and been joined.
+        self.addCleanup(server.close)
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(stop.set)
+        return server.getsockname()[1]
+
+    def test_pipelined_dns_silent_server_fails_bounded(self):
+        import time
+
+        port = self._server(lambda _data: None)
+        args = argparse.Namespace(dns_server="127.0.0.1", dns_count=8,
+                                  dns_window=4, dns_port=port, timeout=0.3)
+        started = time.monotonic()
+        outcome, _ = measure.run_dns(args)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(outcome["status"], "fail")
+        self.assertEqual(outcome["metrics"]["sent"], 8)
+        self.assertEqual(outcome["metrics"]["received"], 0)
+
+    def test_pipelined_dns_short_flood_fails_bounded(self):
+        import time
+
+        port = self._server(lambda _data: b"x")
+        args = argparse.Namespace(dns_server="127.0.0.1", dns_count=20,
+                                  dns_window=4, dns_port=port, timeout=0.3)
+        started = time.monotonic()
+        outcome, _ = measure.run_dns(args)
+        self.assertLess(time.monotonic() - started, 6)
+        self.assertEqual(outcome["status"], "fail")
+        self.assertEqual(outcome["metrics"]["sent"], 20)
+        self.assertEqual(outcome["metrics"]["received"], 0)
+
+    def test_pipelined_dns_receive_bound_trips_on_flood(self):
+        # The run_dns flood test only reaches per-query deadline expiry: its
+        # 20 replies stay far below max_recvs. This drives _dns_pipelined
+        # directly past the receive bound and checks the bound error itself.
+        import socket
+        import time
+
+        server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        server.bind(("127.0.0.1", 0))
+        port = server.getsockname()[1]
+        import threading
+        stop = threading.Event()
+        def serve():
+            server.settimeout(0.1)
+            burst_done = False
+            while not stop.is_set():
+                try:
+                    data, peer = server.recvfrom(65535)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    return
+                if not burst_done:
+                    burst_done = True
+                    for _ in range(3000):
+                        try:
+                            server.sendto(b"x", peer)
+                        except OSError:
+                            return
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        # addCleanup is LIFO: close must be registered first to run last,
+        # after the serve thread has stopped and been joined.
+        self.addCleanup(server.close)
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(stop.set)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(sock.close)
+        sock.connect(("127.0.0.1", port))
+        args = argparse.Namespace(timeout=5)
+        started = time.monotonic()
+        samples, errors, sent, received = measure._dns_pipelined(args, sock, 20, 4)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertTrue(any("exceeded its bound" in e for e in errors), errors[:5])
+        self.assertEqual(received, 0)
+        self.assertEqual(samples, [])
+
+    def test_pipelined_udp_latency_drop_terminates_bounded(self):
+        import time
+
+        # Echo the 1200-byte window phase; drop the 256-byte latency probes.
+        port = self._server(lambda data: data if len(data) == 1200 else None)
+        args = argparse.Namespace(host="127.0.0.1", port=port, payload=1200,
+                                  packet_count=16, window=4, latency_count=24,
+                                  latency_window=8, timeout=0.3)
+        started = time.monotonic()
+        outcome, _ = measure.run_udp(args)
+        self.assertLess(time.monotonic() - started, 6)
+        metrics = outcome["metrics"]
+        self.assertEqual(metrics["received"], 16)
+        self.assertEqual(metrics["latency_sent"], 24)
+        self.assertEqual(metrics["rtt_samples_us"], [])
+
+    def test_pipelined_latency_matches_by_sequence(self):
+        import socket
+        import threading
+
+        server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        server.bind(("127.0.0.1", 0))
+        port = server.getsockname()[1]
+        stop = threading.Event()
+
+        def serve():
+            server.settimeout(0.2)
+            while not stop.is_set():
+                try:
+                    data, peer = server.recvfrom(65535)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    return
+                server.sendto(data, peer)
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        try:
+            args = argparse.Namespace(host="127.0.0.1", port=port, payload=1200,
+                                      packet_count=16, window=4, latency_count=24,
+                                      latency_window=8, timeout=2)
+            outcome, _ = measure.run_udp(args)
+        finally:
+            stop.set()
+            thread.join(timeout=2)
+            server.close()
+        self.assertEqual(outcome["status"], "ok", outcome)
+        metrics = outcome["metrics"]
+        self.assertEqual(metrics["sent"], 16)
+        self.assertEqual(metrics["received"], 16)
+        self.assertEqual(metrics["latency_sent"], 24)
+        self.assertEqual(metrics["latency_window"], 8)
+        self.assertEqual(len(metrics["rtt_samples_us"]), 24)
+
+    def test_sequential_udp_latency_window_one(self):
+        # latency_window=1 takes the sequential probe path, not pipelined.
+        port = self._server(lambda data: data)
+        args = argparse.Namespace(host="127.0.0.1", port=port, payload=1200,
+                                  packet_count=16, window=4, latency_count=24,
+                                  latency_window=1, timeout=2)
+        outcome, _ = measure.run_udp(args)
+        self.assertEqual(outcome["status"], "ok", outcome)
+        metrics = outcome["metrics"]
+        self.assertEqual(metrics["latency_sent"], 24)
+        self.assertEqual(metrics["latency_window"], 1)
+        self.assertEqual(len(metrics["rtt_samples_us"]), 24)
+        self.assertTrue(all(sample > 0 for sample in metrics["rtt_samples_us"]))
+
+
 class DnsMeasurementTests(unittest.TestCase):
+    def test_pipelined_dns_matches_replies_by_id(self):
+        import socket
+        import threading
+
+        server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        server.bind(("127.0.0.1", 0))
+        port = server.getsockname()[1]
+        stop = threading.Event()
+
+        def serve():
+            server.settimeout(0.2)
+            while not stop.is_set():
+                try:
+                    data, peer = server.recvfrom(65535)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    return
+                qid = struct.unpack("!H", data[:2])[0]
+                reply = (
+                    struct.pack("!HHHHHH", qid, 0x8180, 1, 1, 0, 0)
+                    + data[12:]
+                    + struct.pack("!HHHIH", 0xC00C, 1, 1, 60, 4)
+                    + b"\x0a\x0a\x02\x02"
+                )
+                server.sendto(reply, peer)
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        try:
+            args = argparse.Namespace(dns_server="127.0.0.1", dns_count=40,
+                                      dns_window=8, dns_port=port, timeout=2)
+            outcome, _ = measure.run_dns(args)
+        finally:
+            stop.set()
+            thread.join(timeout=2)
+            server.close()
+        self.assertEqual(outcome["status"], "ok", outcome)
+        metrics = outcome["metrics"]
+        self.assertEqual(metrics["sent"], 40)
+        self.assertEqual(metrics["received"], 40)
+        self.assertEqual(metrics["window"], 8)
+        self.assertEqual(metrics["errors"], [])
+        self.assertEqual(len(metrics["latency_samples_us"]), 40)
+
     def test_truncated_run_fails_even_when_an_answer_arrived(self):
         class FakeSocket:
             def __init__(self, *_args, **_kwargs):

@@ -73,7 +73,8 @@ ARMS="${BENCH_ARMS:-stock,beam}"
 BASELINE_BIN="${BEAM_BASELINE_BIN:-}"
 CLIENT_AB="${BENCH_CLIENT_AB:-0}"
 BEAM_CLIENT_BIN="${BEAM_CLIENT_BIN:-$ROOT/target/release/beam-client}"
-UDP_WINDOW="${BENCH_UDP_WINDOW:-32}"
+UDP_WINDOW="${BENCH_UDP_WINDOW:-64}"
+BASELINE_REF="${BENCH_BASELINE_REF:-}"
 OUT=""
 QUICK=0
 REPS_SET=0
@@ -356,7 +357,7 @@ if [ "$INNER" != "1" ]; then
     BENCH_SERVER_CPU_QUOTA="$SERVER_CPU_QUOTA" \
     BENCH_HTTPS_PARALLEL="$HTTPS_PARALLEL" BENCH_LOG_LEVEL="$LOG_LEVEL" \
     BENCH_SCENARIOS="$SCENARIOS" BENCH_REPORT="$REPORT" \
-    BEAM_BASELINE_BIN="$BASELINE_BIN" BENCH_UDP_WINDOW="$UDP_WINDOW" \
+    BEAM_BASELINE_BIN="$BASELINE_BIN" BENCH_UDP_WINDOW="$UDP_WINDOW" BENCH_BASELINE_REF="$BASELINE_REF" \
     SING_BOX="$SING_BOX" XRAY_BIN="$XRAY_BIN" TEST_CONFIG="$TEST_CONFIG" \
     BENCH_CLIENT_AB="$CLIENT_AB" BEAM_CLIENT_BIN="$BEAM_CLIENT_BIN" \
     IPERF3="$IPERF3" IPERF3_LIB="$IPERF3_LIB" TC="$TC" H3_ORIGIN_BIN="$H3_ORIGIN_BIN" \
@@ -387,10 +388,10 @@ UDP_PORT=9999
 DNS_PORT=53
 
 HTTPS_MIB="${BENCH_HTTPS_MIB:-64}"
-H3_REQUESTS="${BENCH_H3_REQUESTS:-20}"
+H3_REQUESTS="${BENCH_H3_REQUESTS:-10}"
 DNS_COUNT="${BENCH_DNS_COUNT:-200}"
-UDP_COUNT="${BENCH_UDP_COUNT:-5000}"
-UDP_LATENCY_COUNT="${BENCH_UDP_LATENCY_COUNT:-200}"
+UDP_COUNT="${BENCH_UDP_COUNT:-2500}"
+UDP_LATENCY_COUNT="${BENCH_UDP_LATENCY_COUNT:-48}"
 if [ "$QUICK" = "1" ]; then
   HTTPS_MIB="${BENCH_HTTPS_MIB:-16}"
   H3_REQUESTS="${BENCH_H3_REQUESTS:-5}"
@@ -816,6 +817,8 @@ wait_for_port tun-target "$TARGET_HOST" "$IPERF3_PORT" "$IPERF3_PID" 10 \
   echo "duration_s=$DURATION"
   echo "arms=$ARMS"
   echo "udp_window=$UDP_WINDOW"
+  echo "dns_window=16"
+  echo "baseline_ref=${BASELINE_REF:-}"
   [ -n "$BASELINE_BIN" ] && echo "baseline_bin=$BASELINE_BIN"
   echo "server_cpu=$SERVER_CPU client_cpus=$CLIENT_MASK_SPEC target_cpu=$TARGET_CPU driver_cpu=$DRIVER_CPU server_cpu_quota=${SERVER_CPU_QUOTA:-none}"
 echo "rtt_ms=$RTT_MS"
@@ -1081,19 +1084,21 @@ run_warmup() {
       "$IPERF3" -c "$TARGET_HOST" -p "$IPERF3_PORT" -t 2 -P 1 -l 128K -4 \
       > "$base-iperf3.log" 2>&1 || rc=1
   fi
+  # Warm-up only has to open the TLS/Vision path, not move the full payload:
+  # a 1 MiB marker body exercises the same code as large.bin in ~1 s.
   ip netns exec tun-client taskset -c "$DRIVER_CPU" \
     curl --noproxy '*' -k -sS --http1.1 --max-time 60 \
-    -o /dev/null "https://$TARGET_HOST:4443/large.bin" \
+    -o /dev/null "https://$TARGET_HOST:4443/?bytes=1048576" \
     > "$base-https.log" 2>&1 || rc=1
   if [ "$H3_READY" = "1" ]; then
     measure "$arm" "$rep" warmup-h3 h3 "$base-h3.json" --url "https://$TARGET_HOST:4443/" \
-      --count 2 --max-time 10 > "$base-h3.log" 2>&1 || rc=1
+      --count 1 --max-time 10 > "$base-h3.log" 2>&1 || rc=1
   fi
   measure "$arm" "$rep" warmup-udp udp "$base-udp.json" --host "$TARGET_HOST" --port "$UDP_PORT" \
-    --payload 1200 --packet-count 50 --window 8 --latency-count 10 \
+    --payload 1200 --packet-count 24 --window 8 --latency-count 4 \
     --timeout 1 > "$base-udp.log" 2>&1 || rc=1
   measure "$arm" "$rep" warmup-dns dns "$base-dns.json" --dns-server "$TARGET_HOST" \
-    --dns-count 10 --timeout 1 > "$base-dns.log" 2>&1 || rc=1
+    --dns-count 10 --dns-window 10 --timeout 1 > "$base-dns.log" 2>&1 || rc=1
   if [ "$rc" != "0" ]; then
     log "WARNING: warm-up for $arm r$rep had a failure; see $base-*.log"
   fi
@@ -1136,15 +1141,15 @@ run_scenarios() {
     --target-host "$TARGET_HOST" --iperf3-port "$IPERF3_PORT" \
     || die "measure.py failed for tcp-ul-4/$arm"
   measure "$arm" "$rep" https-bulk https "$raw/$arm-https-bulk-r$rep.json" \
-    --url "https://$TARGET_HOST:4443/large.bin" --count 3 --https-parallel "$HTTPS_PARALLEL" \
+    --url "https://$TARGET_HOST:4443/large.bin" --count 2 --https-parallel "$HTTPS_PARALLEL" \
     --expected-size "$HTTPS_BYTES" --max-time 120 \
     || die "measure.py failed for https-bulk/$arm"
   measure "$arm" "$rep" udp-echo udp "$raw/$arm-udp-echo-r$rep.json" \
     --host "$TARGET_HOST" --port "$UDP_PORT" --payload 1200 \
-    --packet-count "$UDP_COUNT" --window "$UDP_WINDOW" --latency-count "$UDP_LATENCY_COUNT" \
+    --packet-count "$UDP_COUNT" --window "$UDP_WINDOW" --latency-count "$UDP_LATENCY_COUNT" --latency-window 8 \
     --timeout 2 || die "measure.py failed for udp-echo/$arm"
   measure "$arm" "$rep" dns-a dns "$raw/$arm-dns-a-r$rep.json" \
-    --dns-server "$TARGET_HOST" --dns-count "$DNS_COUNT" --timeout 2 \
+    --dns-server "$TARGET_HOST" --dns-count "$DNS_COUNT" --dns-window 16 --timeout 2 \
     || die "measure.py failed for dns-a/$arm"
   if [ "$H3_READY" = "1" ]; then
     measure "$arm" "$rep" h3-latency h3 "$raw/$arm-h3-latency-r$rep.json" \
@@ -1241,6 +1246,7 @@ META_ARGS=(
 [ -x "$H3_ORIGIN_BIN" ] && META_ARGS+=(--h3-origin "$H3_ORIGIN_BIN")
 META_ARGS+=(--large-file "$CONFIG_DIR/large.bin")
 [ -n "$H3_BLOCKED" ] && META_ARGS+=(--h3-blocked-reason "$H3_BLOCKED")
+[ -n "$BASELINE_REF" ] && META_ARGS+=(--baseline-commit "$BASELINE_REF")
 META_ARGS+=("${WARNINGS[@]}")
 
 # GIT_OPTIONAL_LOCKS=0 keeps `git status` from refreshing the index: a root-run

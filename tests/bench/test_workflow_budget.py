@@ -64,19 +64,20 @@ class ResolveProfileTests(unittest.TestCase):
 
     def test_lossy_standard_budget_floor_preserves_smoke_and_zero_loss(self) -> None:
         self.assertEqual(self._ok("standard", "2", "1")["BENCH_TIMEOUT"], "3600")
-        self.assertEqual(self._ok("standard", "2", "0.00")["BENCH_TIMEOUT"], "1600")
+        self.assertEqual(self._ok("standard", "2", "0.00")["BENCH_TIMEOUT"], "800")
         self.assertEqual(self._ok("smoke", "2", "1")["BENCH_TIMEOUT"], "900")
 
     def test_standard_budget_scales_only_with_a_reps_override(self) -> None:
-        # Default standard profile is reps=5, so its budget is 800 * 5.
+        # Default standard profile is reps=5, so its budget is 400 * 5: the
+        # pipelined/calibrated cell needs ~120 s per arm-rep plus setup.
         self.assertEqual(self._ok("standard")["REPS"], "5")
-        self.assertEqual(self._ok("standard")["BENCH_TIMEOUT"], "4000")
-        self.assertEqual(self._ok("standard", "3")["BENCH_TIMEOUT"], "2400")
-        self.assertEqual(self._ok("standard", "5")["BENCH_TIMEOUT"], "4000")
-        self.assertEqual(self._ok("standard", "7")["BENCH_TIMEOUT"], "5600")
-        self.assertEqual(self._ok("standard", "10")["BENCH_TIMEOUT"], "6000")
+        self.assertEqual(self._ok("standard")["BENCH_TIMEOUT"], "2000")
+        self.assertEqual(self._ok("standard", "3")["BENCH_TIMEOUT"], "1200")
+        self.assertEqual(self._ok("standard", "5")["BENCH_TIMEOUT"], "2000")
+        self.assertEqual(self._ok("standard", "7")["BENCH_TIMEOUT"], "2800")
+        self.assertEqual(self._ok("standard", "10")["BENCH_TIMEOUT"], "4000")
         self.assertEqual(self._ok("standard", "6000")["BENCH_TIMEOUT"], "6000")
-        self.assertEqual(self._ok("standard", "0005")["BENCH_TIMEOUT"], "4000")
+        self.assertEqual(self._ok("standard", "0005")["BENCH_TIMEOUT"], "2000")
 
     def test_other_measurement_inputs_stay_unchanged(self) -> None:
         values = self._ok("standard", "5")
@@ -104,6 +105,28 @@ class ResolveProfileTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("::error::reps", result.stdout + result.stderr)
                 self.assertNotIn("BENCH_TIMEOUT", values)
+
+
+class BenchRunContractTests(unittest.TestCase):
+    def test_run_sh_pipelining_defaults_and_baseline_plumbing(self) -> None:
+        script = (ROOT / "bench" / "run.sh").read_text(encoding="utf-8")
+        for contract in (
+            'UDP_WINDOW="${BENCH_UDP_WINDOW:-64}"',
+            'UDP_COUNT="${BENCH_UDP_COUNT:-2500}"',
+            'UDP_LATENCY_COUNT="${BENCH_UDP_LATENCY_COUNT:-48}"',
+            'H3_REQUESTS="${BENCH_H3_REQUESTS:-10}"',
+            "--dns-window 16",
+            "--latency-window 8",
+            'BENCH_BASELINE_REF="$BASELINE_REF"',
+            'META_ARGS+=(--baseline-commit "$BASELINE_REF")',
+        ):
+            self.assertIn(contract, script)
+
+    def test_workflow_passes_baseline_ref_and_stages_logs(self) -> None:
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn('BENCH_BASELINE_REF="${{ inputs.baseline_ref }}"', workflow)
+        self.assertIn('cp -a "$out"/logs/. "$stage/run/logs/"', workflow)
+        self.assertIn('cp "$RUNNER_TEMP/bench-out/logs"/beam-r*-server.log "$stage/bench/logs/"', workflow)
 
 
 if __name__ == "__main__":

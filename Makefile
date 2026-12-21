@@ -66,6 +66,7 @@ test-release:
 # target, so the Makefile stays the one list of required checks.
 test-scripts:
 	python3 tests/bench/test_report.py
+	python3 tests/bench/test_diag.py
 	python3 tests/bench/test_meta_provenance.py
 	python3 tests/bench/test_workflow_budget.py
 	python3 tests/tun/test_protocol_report.py

@@ -198,7 +198,7 @@ jobs:
               bench_timeout=900; tun_timeout=300 ;;
             standard)
               rtt=250; quota=50%; loss=0; reps=5; duration=10; quick=0
-              bench_timeout=4000; tun_timeout=600 ;;
+              bench_timeout=2000; tun_timeout=600 ;;
             claim)
               rtt=250; quota=50%; loss=0; reps=10; duration=10; quick=0
               bench_timeout=6000; tun_timeout=600 ;;
@@ -246,7 +246,7 @@ jobs:
           # Only the standard inner cap scales. Claim already uses its upper
           # bound, and smoke keeps its shorter budget.
           if [ "$INPUT_PROFILE" = standard ] && [ -n "$reps_override" ]; then
-            bench_timeout=$((800 * 10#$reps_override))
+            bench_timeout=$((400 * 10#$reps_override))
             [ "$bench_timeout" -le 6000 ] || bench_timeout=6000
           fi
           if [ "$INPUT_PROFILE" = standard ] \
@@ -641,6 +641,7 @@ jobs:
             BENCH_HTTPS_PARALLEL="$BENCH_HTTPS_PARALLEL" \
             BENCH_UDP_COUNT="${BENCH_UDP_COUNT:-}" \
             BENCH_UDP_WINDOW="${BENCH_UDP_WINDOW:-}" \
+            BENCH_BASELINE_REF="${{ inputs.baseline_ref }}" \
             BENCH_PERF="$BENCH_PERF" \
             BENCH_PERF_EVENTS="$BENCH_PERF_EVENTS" \
             BENCH_LOG_LEVEL="${BENCH_LOG_LEVEL:-}" \
@@ -1000,7 +1001,10 @@ jobs:
                  "$RUNNER_TEMP/bench-out/meta.json" \
                  "$RUNNER_TEMP/bench-out/environment.txt" \
                  "$RUNNER_TEMP/bench-out/masks.tsv" \
-                 "$RUNNER_TEMP/bench-run.log" "$stage/bench/" ;;
+                 "$RUNNER_TEMP/bench-run.log" "$stage/bench/"
+              cp -a "$RUNNER_TEMP/bench-out/raw" "$stage/bench/"
+              mkdir -p "$stage/bench/logs"
+              cp "$RUNNER_TEMP/bench-out/logs"/beam-r*-server.log "$stage/bench/logs/" ;;
             stress)
               mkdir -p "$stage/stress"
               cp "$RUNNER_TEMP/stress-out/summary.json" \

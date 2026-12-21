@@ -18,6 +18,7 @@ import argparse
 import importlib.util
 import json
 import math
+import re
 import statistics
 import sys
 from pathlib import Path
@@ -32,6 +33,21 @@ SATURATION_PCT = 85.0
 NOISY_CELL_SPREAD = 1.5
 
 
+def _finite_number(value) -> bool:
+    # A forged huge JSON int overflows math.isfinite/float(); fail closed.
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _subdict(item, key) -> dict:
+    value = item.get(key) if isinstance(item, dict) else None
+    return value if isinstance(value, dict) else {}
+
+
 def _load_perf_module():
     path = Path(__file__).with_name("perf.py")
     spec = importlib.util.spec_from_file_location("bench_perf", path)
@@ -41,6 +57,17 @@ def _load_perf_module():
 
 
 PERF = _load_perf_module()
+
+
+def _load_diag_module():
+    path = Path(__file__).with_name("diag.py")
+    spec = importlib.util.spec_from_file_location("bench_diag", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+DIAG = _load_diag_module()
 
 SCENARIO_META = {
     "tcp-dl-1": {"label": "TCP download, 1 flow", "unit": "Mbit/s"},
@@ -66,17 +93,20 @@ def load_results(run_dir: Path) -> list[dict]:
     for path in sorted((run_dir / "raw").glob("*.json")):
         try:
             result = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
+            # JSONDecodeError, plus int digit-limit ValueError on forged rows.
             continue
-        if result.get("schema") == "beam-bench-run/1":
+        if isinstance(result, dict) and result.get("schema") == "beam-bench-run/1":
             results.append(result)
     return results
 
 
 def stats(values: list[float]) -> dict | None:
+    # Forged strings/huge ints must not crash sorting or median arithmetic.
+    values = [value for value in values if _finite_number(value)]
     if not values:
         return None
-    ordered = sorted(values)
+    ordered = sorted(float(value) for value in values)
     return {
         "n": len(ordered),
         "median": statistics.median(ordered),
@@ -86,9 +116,10 @@ def stats(values: list[float]) -> dict | None:
 
 
 def percentile(values: list[float], pct: float) -> float | None:
+    values = [value for value in values if _finite_number(value)]
     if not values:
         return None
-    ordered = sorted(values)
+    ordered = sorted(float(value) for value in values)
     index = min(len(ordered) - 1, max(0, int(round(pct / 100.0 * (len(ordered) - 1)))))
     return ordered[index]
 
@@ -98,9 +129,13 @@ def by_arm(results: list[dict], scenario: str) -> dict[str, list[dict]]:
     for result in results:
         if result.get("scenario") != scenario:
             continue
-        grouped.setdefault(result.get("arm", "?"), []).append(result)
+        arm = result.get("arm", "?")
+        grouped.setdefault(arm if isinstance(arm, str) else "?", []).append(result)
     for arm in grouped:
-        grouped[arm].sort(key=lambda item: item.get("rep", 0))
+        # Forged non-int reps must not crash sorting (mixed-type TypeError).
+        grouped[arm].sort(
+            key=lambda item: (0, item.get("rep")) if type(item.get("rep")) is int else (1, 0)
+        )
     return grouped
 
 
@@ -113,9 +148,12 @@ def scenario_values(
 ) -> list[float]:
     values: list[float] = []
     for result in ok(by_arm(results, scenario).get(arm, [])):
-        value = extract(result)
-        if value is not None:
-            values.append(value)
+        try:
+            value = extract(result)
+        except (AttributeError, KeyError, TypeError, OverflowError):
+            continue
+        if _finite_number(value):
+            values.append(float(value))
     return values
 
 
@@ -146,8 +184,15 @@ def latency_pairs(
     per_arm: dict[str, dict[int, list[float]]] = {"stock": {}, "beam": {}}
     for role, arm in (("stock", reference), ("beam", candidate)):
         for result in ok(by_arm(results, scenario).get(arm, [])):
-            samples = result.get("metrics", {}).get(key, [])
-            per_arm[role][result.get("rep")] = [float(value) for value in samples]
+            rep = result.get("rep")
+            if type(rep) is not int:
+                continue
+            samples = _subdict(result, "metrics").get(key, [])
+            if not isinstance(samples, list):
+                samples = []
+            per_arm[role][rep] = [
+                float(value) for value in samples if _finite_number(value)
+            ]
     stock_reps = set(per_arm["stock"])
     beam_reps = set(per_arm["beam"])
     paired = sorted(stock_reps & beam_reps)
@@ -203,6 +248,79 @@ def ratio(beam: dict | None, stock: dict | None) -> float | None:
     if not beam or not stock or not stock.get("median"):
         return None
     return beam["median"] / stock["median"]
+
+
+def paired_values(results, scenario, reference, candidate, extract) -> dict:
+    """Per-repetition candidate/reference ratios for reps both arms ran.
+
+    The interleaved A/B order makes same-rep pairs share runner conditions,
+    so the median pair ratio stays near 1 when both arms blip together and
+    drops below 0.98 only when the candidate loses rep after rep.
+    """
+    def by_rep(arm):
+        values = {}
+        for item in ok(by_arm(results, scenario).get(arm, [])):
+            try:
+                value = extract(item)
+            except (AttributeError, KeyError, TypeError, OverflowError):
+                continue
+            if _finite_number(value) and value > 0 and type(item.get("rep")) is int:
+                values[item["rep"]] = float(value)
+        return values
+
+    ref = by_rep(reference)
+    cand = by_rep(candidate)
+    reps = sorted(set(ref) & set(cand))
+    ratios = [cand[rep] / ref[rep] for rep in reps]
+    return {
+        "paired_ratio": statistics.median(ratios) if ratios else None,
+        "paired_ratios": ratios,
+        "paired_reps": reps,
+        "paired_spread": max(ratios) / min(ratios) if len(ratios) >= 2 else None,
+    }
+
+
+# Beam server log lines that must never appear in a measured rep. The two
+# known startup WARNs (fd_limit, sample identity) are WARN level and match
+# none of these; the counters are matched only at a non-zero value because
+# the periodic metrics line prints every counter, mostly zeros.
+SERVER_LOG_PATTERNS = {
+    "error": re.compile(r"\bERROR\b"),
+    "panic": re.compile(r"panic"),
+    "replay_rejected": re.compile(r"replay_rejected=[1-9]\d*"),
+    "connection_limited": re.compile(r"connection_limited=[1-9]\d*"),
+    "splice_permit_exhausted": re.compile(r"splice_permit_exhausted=[1-9]\d*"),
+    "splice_fd_error": re.compile(r"splice_fd_error=[1-9]\d*"),
+}
+
+
+def scan_server_logs(run_dir: Path) -> dict:
+    """Scan the beam-binary server logs (candidate and prod baseline arms).
+
+    Stock Xray logs are named `<arm>-r*-server.log` with a stock arm name and
+    are not scanned: their format has none of these fields.
+    """
+    arms: dict[str, dict] = {}
+    logs = run_dir / "logs"
+    for arm in ("baseline", "beam"):
+        files = sorted(logs.glob(f"{arm}-r*-server.log")) if logs.is_dir() else []
+        hits: dict[str, dict] = {}
+        scanned = 0
+        for path in files:
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            # Only a successfully read file counts as scanned evidence.
+            scanned += 1
+            for name, pattern in SERVER_LOG_PATTERNS.items():
+                # Pattern name + count only: never copy a raw log line into
+                # summary.json, which is staged as shared preprod evidence.
+                found = len(pattern.findall(text))
+                if found:
+                    hits[name] = {"count": hits.get(name, {}).get("count", 0) + found}
+        arms[arm] = {"files_scanned": scanned, "hits": hits}
+    return arms
 
 
 def gate_row(
@@ -263,7 +381,9 @@ def build(
     if meta.get("large_file"):
         mib = meta["large_file"].get("bytes", 0) / 1048576.0
         SCENARIO_META["https-bulk"]["label"] = f"HTTPS Vision Direct, {mib:.0f} MiB"
-    arms_present = sorted({item.get("arm") for item in results if item.get("arm")})
+    arms_present = sorted({
+        item.get("arm") for item in results if isinstance(item.get("arm"), str) and item.get("arm")
+    })
     reference_arm = "baseline" if "baseline" in arms_present else "stock"
     candidate_arm = "beam"
     arms = [arm for arm in (reference_arm, candidate_arm) if arm in arms_present]
@@ -329,11 +449,17 @@ def build(
                 ("target", "target_core_busy_pct"),
                 ("driver", "driver_core_busy_pct"),
             ):
-                values = [
-                    value
-                    for value in (item["cpu"].get(key) for item in samples)
-                    if isinstance(value, (int, float))
-                ]
+                raw_values = [_subdict(item, "cpu").get(key) for item in samples]
+                values = [value for value in raw_values if _finite_number(value)]
+                if any(value is not None and not _finite_number(value) for value in raw_values):
+                    # Present but unreadable (NaN/bool/forged): fail closed,
+                    # even when other repetitions are readable.
+                    saturation.setdefault((scenario, arm), {})[role] = (
+                        float("inf"),
+                        float("inf"),
+                        len(raw_values),
+                    )
+                    continue
                 if not values:
                     continue
                 median = statistics.median(values)
@@ -381,6 +507,8 @@ def build(
             "ratio": current,
             "unit": "Mbit/s",
             "spread": widest,
+            **paired_values(results, scenario, reference_arm, candidate_arm,
+                            lambda item: item["metrics"]["throughput_bps"]),
         }
         scale = lambda value: value / 1e6  # noqa: E731 - local formatting only
         stock_m = stats([scale(value) for value in scenario_values(
@@ -416,6 +544,8 @@ def build(
         "beam": https_beam,
         "ratio": https_ratio,
         "unit": "MiB/s",
+        **paired_values(results, "https-bulk", reference_arm, candidate_arm,
+                        lambda item: item["metrics"].get("mib_per_s")),
     }
     https_invalid = "https-bulk" in invalid_scenarios
     https_row = gate_row(
@@ -487,7 +617,12 @@ def build(
         stock = scenario_stats(results, "udp-echo", reference_arm, extract)
         beam = scenario_stats(results, "udp-echo", candidate_arm, extract)
         current = ratio(beam, stock)
-        udp_comparisons[key] = {"stock": stock, "beam": beam, "ratio": current}
+        udp_comparisons[key] = {
+            "stock": stock,
+            "beam": beam,
+            "ratio": current,
+            **paired_values(results, "udp-echo", reference_arm, candidate_arm, extract),
+        }
         if key == "loss_pct":
             passed = None
             requirement = "informational"
@@ -536,25 +671,36 @@ def build(
             for item in results
             if item.get("arm") == arm and item.get("status") == "ok"
         ]
-        warm = [item["mem"].get("rss_after_warmup_kib") for item in arm_results]
-        warm = [value for value in warm if isinstance(value, int) and value > 0]
-        peak = [item["mem"].get("rss_kib") for item in arm_results]
-        peak = [value for value in peak if isinstance(value, int) and value > 0]
+        warm = [_subdict(item, "mem").get("rss_after_warmup_kib") for item in arm_results]
+        warm = [value for value in warm if _finite_number(value) and value > 0]
+        peak = [_subdict(item, "mem").get("rss_kib") for item in arm_results]
+        peak = [value for value in peak if _finite_number(value) and value > 0]
         rss[role] = {
             "after_warmup_median_kib": statistics.median(warm) if warm else None,
             "after_warmup_max_kib": max(warm) if warm else None,
             "peak_max_kib": max(peak) if peak else None,
             "fds_max": max(
-                (item["mem"].get("fds", -1) for item in arm_results), default=None
+                (
+                    _subdict(item, "mem").get("fds", -1)
+                    for item in arm_results
+                    if _finite_number(_subdict(item, "mem").get("fds", -1))
+                ),
+                default=None,
             ),
             "threads_max": max(
-                (item["mem"].get("threads", -1) for item in arm_results), default=None
+                (
+                    _subdict(item, "mem").get("threads", -1)
+                    for item in arm_results
+                    if _finite_number(_subdict(item, "mem").get("threads", -1))
+                ),
+                default=None,
             ),
             "client_rss_max_kib": max(
                 (
-                    item["mem"].get("client_rss_kib", -1)
+                    _subdict(item, "mem").get("client_rss_kib", -1)
                     for item in arm_results
-                    if item["mem"].get("client_rss_kib", -1) > 0
+                    if _finite_number(_subdict(item, "mem").get("client_rss_kib", -1))
+                    and _subdict(item, "mem").get("client_rss_kib", -1) > 0
                 ),
                 default=None,
             ),
@@ -663,9 +809,9 @@ def build(
         core_stats[slot] = {}
         for role in ("server", "client", "target", "driver"):
             values = [
-                item.get("cpu", {}).get(f"{role}_core_busy_pct")
+                _subdict(item, "cpu").get(f"{role}_core_busy_pct")
                 for item in arm_results
-                if item.get("cpu", {}).get(f"{role}_core_busy_pct") is not None
+                if _subdict(item, "cpu").get(f"{role}_core_busy_pct") is not None
             ]
             core_stats[slot][role] = stats(values)
     meta_roles = meta.get("cpu_roles", {})
@@ -713,7 +859,7 @@ def build(
     quotas = sorted({
         value
         for result in results
-        for value in [result.get("cpu", {}).get("server_cpu_max")]
+        for value in [_subdict(result, "cpu").get("server_cpu_max")]
         if isinstance(value, str)
     })
     if quotas:
@@ -734,17 +880,17 @@ def build(
             int(value)
             for result in results
             if result.get("arm") == arm
-            for value in [str((result.get("cpu") or {}).get("server_memory_peak") or "")]
-            if value.isdigit()
+            for value in [str(_subdict(result, "cpu").get("server_memory_peak") or "")]
+            if value.isascii() and value.isdigit() and len(value) <= 18
         ]
         return f"{max(values) / 1048576:.1f} MiB" if values else "unavailable"
 
     memory_maxes = {
         role: sorted({
-            str((result.get("cpu") or {}).get("server_memory_max"))
+            str(_subdict(result, "cpu").get("server_memory_max"))
             for result in results
             if result.get("arm") == arm
-            and (result.get("cpu") or {}).get("server_memory_max")
+            and _subdict(result, "cpu").get("server_memory_max")
         })
         for role, arm in (("stock", reference_arm), ("beam", candidate_arm))
     }
@@ -927,33 +1073,41 @@ def build(
     # netem evidence: meta.json carries the qdisc state captured right after
     # setup. A cell that requested an impairment must be able to prove it; when
     # the JSON capture failed, meta falls back to `tc` text and says so.
-    loss_pct = float(meta.get("loss_pct") or 0.0)
-    qdisc = meta.get("qdisc") or {}
+    raw_loss = meta.get("loss_pct")
+    loss_pct = float(raw_loss) if _finite_number(raw_loss) else 0.0
+    loss_invalid = raw_loss is not None and not _finite_number(raw_loss)
+    raw_rtt = meta.get("rtt_ms")
+    rtt_invalid = raw_rtt is not None and not _finite_number(raw_rtt)
+    want_delay = float(raw_rtt) / 2 if _finite_number(raw_rtt) else 0.0
+    qdisc = meta.get("qdisc") if isinstance(meta.get("qdisc"), dict) else {}
     qdisc_drops: dict[str, int] = {}
     qdisc_problems: list[str] = []
+    if rtt_invalid:
+        qdisc_problems.append(f"netem wanted delay {raw_rtt!r}ms is invalid")
+    if loss_invalid:
+        qdisc_problems.append(f"netem wanted loss {raw_loss!r}% is invalid")
     if qdisc:
         for role in ("client", "server"):
-            info = qdisc.get(role) or {}
+            info = qdisc.get(role) if isinstance(qdisc.get(role), dict) else {}
             if info.get("source") == "unavailable":
                 if meta.get("rtt_ms") or loss_pct:
                     qdisc_problems.append(f"{role}: netem evidence unavailable")
                 continue
             drops = info.get("drops")
-            if isinstance(drops, int):
+            if type(drops) is int and drops >= 0:
                 qdisc_drops[role] = drops
-            want_delay = (meta.get("rtt_ms") or 0) / 2.0
-            if want_delay:
-                got = info.get("delay_ms")
-                if not isinstance(got, (int, float)) or abs(got - want_delay) > 0.5:
-                    qdisc_problems.append(
-                        f"{role}: netem delay {got}ms, wanted {want_delay:.3f}ms"
-                    )
-            if loss_pct:
-                got = info.get("loss_pct")
-                if not isinstance(got, (int, float)) or abs(got - loss_pct) > 0.05:
-                    qdisc_problems.append(
-                        f"{role}: netem loss {got}%, wanted {loss_pct:.3f}%"
-                    )
+            else:
+                qdisc_problems.append(f"{role}: netem drops {drops!r} invalid")
+            got = info.get("delay_ms")
+            if (want_delay and got is None) or (got is not None and (not _finite_number(got) or abs(got - want_delay) > 0.5)):
+                qdisc_problems.append(
+                    f"{role}: netem delay {got}ms, wanted {want_delay:.3f}ms"
+                )
+            got = info.get("loss_pct")
+            if (loss_pct and got is None) or (got is not None and (not _finite_number(got) or abs(got - loss_pct) > 0.05)):
+                qdisc_problems.append(
+                    f"{role}: netem loss {got}%, wanted {loss_pct:.3f}%"
+                )
     else:
         # Legacy runs have no structured evidence; keep reading their text dump
         # and strip the thousands separators `tc` prints ("dropped 1,234,").
@@ -1012,6 +1166,50 @@ def build(
                 if not ok(by_arm(results, "h3-latency").get(arm, [])):
                     invalid["h3-latency: missing repetitions"] = ""
 
+    # Server-log and socket diagnostics. Only the candidate arm gates: the
+    # prod baseline arm is the reference, and its hits are reported for
+    # context without condemning the candidate for a pre-existing condition.
+    server_logs = scan_server_logs(run_dir)
+    candidate_log = server_logs.get(candidate_arm) or {"files_scanned": 0, "hits": {}}
+    candidate_hits = candidate_log.get("hits") or {}
+    if candidate_hits:
+        detail = ", ".join(
+            f"{name} x{entry['count']}"
+            for name, entry in sorted(candidate_hits.items())
+        )
+        invalid[f"{candidate_arm} server log gate failed"] = detail
+    tcp_dl1_diag = DIAG.summarize(run_dir / "logs")
+    zero_throughput = []
+    for item in results:
+        if item.get("scenario") != "tcp-dl-1":
+            continue
+        bps = _subdict(item, "metrics").get("throughput_bps")
+        if item.get("status") != "ok" or not _finite_number(bps) or bps < 5e6:
+            zero_throughput.append({
+                "arm": item.get("arm"),
+                "rep": item.get("rep"),
+                "status": item.get("status"),
+                "throughput_mbps": round(bps / 1e6, 3) if _finite_number(bps) else None,
+            })
+    diagnostics = {
+        "server_logs": server_logs,
+        "tcp_dl_1": tcp_dl1_diag,
+        "zero_throughput_tcp_dl_1": zero_throughput,
+    }
+    server_log_gate = {
+        "status": (
+            "fail" if candidate_hits
+            else "pass" if candidate_log.get("files_scanned")
+            else "no-evidence"
+        ),
+        "candidate_arm": candidate_arm,
+        "candidate_files_scanned": candidate_log.get("files_scanned", 0),
+        "candidate_hits": {
+            name: entry["count"] for name, entry in sorted(candidate_hits.items())
+        },
+        "baseline_files_scanned": (server_logs.get("baseline") or {}).get("files_scanned", 0),
+    }
+
     invalid_reasons = [
         f"{key} ({detail})" if detail else key for key, detail in invalid.items()
     ]
@@ -1045,10 +1243,10 @@ def build(
                         f"{result['scenario']}/{result['arm']}: non-role CPU busy", []
                     ).append(value)
     noise_values = [
-        result.get("cpu", {}).get("non_role_core_busy_pct_max") for result in results
+        _subdict(result, "cpu").get("non_role_core_busy_pct_max") for result in results
     ]
     observed_noise = [
-        value for value in noise_values if isinstance(value, (int, float))
+        value for value in noise_values if _finite_number(value)
     ]
     noise_coverage = {
         "samples_total": len(noise_values),
@@ -1114,6 +1312,8 @@ def build(
         "blocked": blocked,
         "failed": failed,
         "qdisc_drops": qdisc_drops,
+        "diagnostics": diagnostics,
+        "server_log_gate": server_log_gate,
         "gates": gates,
         "numeric_gates_pass": numeric_pass,
         "numeric_gates_status": numeric_status,
@@ -1401,6 +1601,80 @@ def render_markdown(summary: dict, *, ratio_only: bool = False) -> str:
                 for item in summary["failed"]
             ],
         ))
+    diagnostics = summary.get("diagnostics") or {}
+    server_logs = diagnostics.get("server_logs") or {}
+    diag_rows = diagnostics.get("tcp_dl_1") or []
+    zero_rows = diagnostics.get("zero_throughput_tcp_dl_1") or []
+    if server_logs or diag_rows or zero_rows:
+        lines.append("")
+        lines.append("## Diagnostics")
+        lines.append("")
+        lines.append("### Server logs")
+        lines.append("")
+        for arm in ("baseline", "beam"):
+            entry = server_logs.get(arm)
+            if not entry:
+                continue
+            hits = entry.get("hits") or {}
+            if hits:
+                detail = ", ".join(
+                    f"{name} x{item['count']}"
+                    for name, item in sorted(hits.items())
+                )
+            else:
+                detail = "no ERROR, panic or non-zero replay/connection/splice counter"
+            lines.append(
+                f"- `{arm}`: {entry.get('files_scanned', 0)} log file(s) scanned; {detail}."
+            )
+        paired_rows = []
+        for scenario in (*TCP_SCENARIOS, "https-bulk"):
+            entry = (summary.get("comparisons") or {}).get(scenario) or {}
+            if entry.get("paired_ratios") is None:
+                continue
+            paired_rows.append([
+                scenario,
+                fmt_ratio(entry.get("paired_ratio")),
+                str(len(entry.get("paired_ratios") or [])),
+                fmt_ratio(entry.get("paired_spread")),
+            ])
+        if paired_rows:
+            lines.append("")
+            lines.append("### Paired ratios (median of per-repetition candidate/reference)")
+            lines.append("")
+            lines.append(markdown_table(["Scenario", "Paired median", "Reps", "Spread"], paired_rows))
+        if diag_rows:
+            lines.append("")
+            lines.append("### tcp-dl-1 socket snapshots")
+            lines.append("")
+            lines.append(markdown_table(
+                ["Arm", "Rep", "Tag", "rwnd_limited", "Retrans max", "cwnd min", "Degraded"],
+                [
+                    [
+                        str(row.get("arm")),
+                        str(row.get("rep")),
+                        str(row.get("tag")),
+                        str(row.get("rwnd_limited_hits")),
+                        str(row.get("retrans_max")),
+                        str(row.get("cwnd_min")),
+                        "yes" if row.get("degraded") else "no",
+                    ]
+                    for row in diag_rows
+                ],
+            ))
+        lines.append("")
+        if zero_rows:
+            lines.append("Zero/degraded-throughput tcp-dl-1 intervals (< 5 Mbit/s or not ok):")
+            lines.append("")
+            for row in zero_rows:
+                lines.append(
+                    f"- `{row.get('arm')}` r{row.get('rep')}: "
+                    f"{row.get('status')} "
+                    f"({row.get('throughput_mbps')} Mbit/s)"
+                )
+            lines.append("")
+        else:
+            lines.append("No zero-throughput tcp-dl-1 interval.")
+            lines.append("")
     lines.append("")
     lines.append("## Limitations")
     lines.append("")

@@ -11,6 +11,7 @@ not fail a benchmark run. Output is bounded to MAX_BYTES per snapshot.
 from __future__ import annotations
 
 import argparse
+import re
 import subprocess
 import sys
 import time
@@ -71,6 +72,55 @@ def sampler(log_dir, arm, rep, delays=(3, 6), *, now=time.monotonic,
         if remaining > 0:
             sleep(remaining)
         snapshot(log_dir, arm, rep, f"t{delay:g}", **kwargs)
+
+
+_NAME = re.compile(r"^(?P<arm>.+)-tcp-dl-1-r(?P<rep>\d+)-(?P<tag>.+)\.txt$")
+_RETRANS = re.compile(r"retrans:(\d+)/(\d+)")
+_CWND = re.compile(r"cwnd:(\d+)")
+
+
+def summarize(log_dir) -> list[dict]:
+    """Bounded extraction of stall signals from every snapshot file.
+
+    One row per snapshot: rwnd_limited hits, the worst retrans total and the
+    smallest cwnd seen. A row is degraded when a receiver-window limit or a
+    retransmission appears, which is exactly the tcp-dl-1 stall signature.
+    """
+    rows: list[dict] = []
+    log_dir = Path(log_dir)
+    if not log_dir.is_dir():
+        return rows
+    for path in sorted(log_dir.glob("*-tcp-dl-1-*.txt")):
+        match = _NAME.match(path.name)
+        if match is None:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        try:
+            pairs = [(int(seen), int(total)) for seen, total in _RETRANS.findall(text)]
+            cwnd = [int(value) for value in _CWND.findall(text)]
+            rep = int(match.group("rep"))
+        except ValueError:
+            # Digit strings beyond Python's int conversion limit: skip file.
+            continue
+        rwnd_hits = text.count("rwnd_limited")
+        # ss prints retrans:<seen>/<total>; a healthy socket still shows a
+        # non-zero total, so degradation keys on the seen count only.
+        retrans_seen_max = max((seen for seen, _total in pairs), default=0)
+        retrans_max = max((total for _seen, total in pairs), default=0)
+        rows.append({
+            "arm": match.group("arm"),
+            "rep": rep,
+            "tag": match.group("tag"),
+            "rwnd_limited_hits": rwnd_hits,
+            "retrans_seen_max": retrans_seen_max,
+            "retrans_max": retrans_max,
+            "cwnd_min": min(cwnd) if cwnd else None,
+            "degraded": rwnd_hits > 0 or retrans_seen_max > 0,
+        })
+    return rows
 
 
 def main(argv=None) -> int:

@@ -406,6 +406,74 @@ def _drain(sock: socket.socket) -> None:
         sock.setblocking(True)
 
 
+def _udp_latency_sequential(args, sock, failure):
+    # _drain restores blocking mode, which clears the connect timeout; a
+    # lost echo must time out here instead of hanging the scenario.
+    sock.settimeout(args.timeout)
+    latency_us: list[float] = []
+    latency_sent = 0
+    for seq in range(args.latency_count):
+        payload = _udp_payload(seq, min(args.payload, 256))
+        send_at = time.monotonic_ns()
+        sock.send(payload)
+        latency_sent += 1
+        try:
+            data = sock.recv(65535)
+        except socket.timeout:
+            continue
+        if data == payload:
+            latency_us.append((time.monotonic_ns() - send_at) / 1000.0)
+        else:
+            failure = "UDP echo corrupted the latency payload"
+            break
+    return latency_us, latency_sent, failure
+
+
+def _udp_latency_pipelined(args, sock):
+    latency_us: list[float] = []
+    sent = 0
+    pending: dict[int, tuple[int, bytes]] = {}
+    next_seq = 0
+    failure = None
+    window = int(args.latency_window)
+    timeout_ns = int(args.timeout * 1e9)
+    sock.setblocking(False)
+    while next_seq < args.latency_count or pending:
+        while len(pending) < window and next_seq < args.latency_count:
+            payload = _udp_payload(next_seq, min(args.payload, 256))
+            sock.send(payload)
+            pending[next_seq] = (time.monotonic_ns(), payload)
+            next_seq += 1
+            sent += 1
+        now_ns = time.monotonic_ns()
+        expired = [seq for seq, (ts, _p) in pending.items() if now_ns - ts >= timeout_ns]
+        for seq in expired:
+            pending.pop(seq, None)
+        if expired:
+            continue
+        wait_s = max(0.0, (min(ts for ts, _p in pending.values()) + timeout_ns - now_ns) / 1e9)
+        readable, _, _ = select.select([sock], [], [], wait_s)
+        if not readable:
+            continue
+        try:
+            data = sock.recv(65535)
+        except BlockingIOError:
+            continue
+        except OSError as error:
+            failure = f"UDP receive failed: {error}"
+            break
+        got = _seq(data)
+        entry = pending.pop(got, None) if got is not None else None
+        if entry is None:
+            continue
+        sent_at, payload = entry
+        if data != payload:
+            failure = "UDP echo corrupted the latency payload"
+            break
+        latency_us.append((time.monotonic_ns() - sent_at) / 1000.0)
+    return latency_us, sent, failure
+
+
 def run_udp(args: argparse.Namespace) -> tuple[dict, list[str]]:
     family = socket.AF_INET6 if ":" in args.host else socket.AF_INET
     warnings: list[str] = []
@@ -451,22 +519,17 @@ def run_udp(args: argparse.Namespace) -> tuple[dict, list[str]]:
             received += 1
             finished = time.monotonic_ns()
 
-        # Drain late replies, then measure clean sequential RTTs.
+        # Drain late replies, then measure RTTs. Pipelined latency sends a
+        # small window at once; each sample is still one echo RTT matched by
+        # sequence number, it just overlaps the waits (48 sequential RTTs
+        # cost 12 s at 250 ms, a window of 8 costs ~1.5 s).
         _drain(sock)
-        for seq in range(args.latency_count):
-            payload = _udp_payload(seq, min(args.payload, 256))
-            send_at = time.monotonic_ns()
-            sock.send(payload)
-            latency_sent += 1
-            try:
-                data = sock.recv(65535)
-            except socket.timeout:
-                continue
-            if data == payload:
-                latency_us.append((time.monotonic_ns() - send_at) / 1000.0)
-            else:
-                failure = "UDP echo corrupted the latency payload"
-                break
+        if getattr(args, "latency_window", 1) > 1:
+            latency_us, latency_sent, latency_failure = _udp_latency_pipelined(args, sock)
+            if latency_failure:
+                failure = latency_failure
+        else:
+            latency_us, latency_sent, failure = _udp_latency_sequential(args, sock, failure)
     except OSError as error:
         failure = f"{type(error).__name__}: {error}"
     finally:
@@ -487,6 +550,7 @@ def run_udp(args: argparse.Namespace) -> tuple[dict, list[str]]:
         **{f"rtt_{key}": value for key, value in latency_summary(latency_us).items()},
         "rtt_samples_us": latency_us,
         "latency_sent": latency_sent,
+        "latency_window": getattr(args, "latency_window", 1),
         "window_rtt_samples_us": samples_us,
     }
     if received == 0:
@@ -517,6 +581,81 @@ def _dns_query(qid: int) -> bytes:
     return header + qname + struct.pack("!HH", 1, 1)
 
 
+def _dns_pipelined(args: argparse.Namespace, sock: socket.socket, planned: int, window: int) -> tuple[list[float], list[str], int, int]:
+    """Send up to `window` queries at once and match replies by DNS id.
+
+    Latency per query is still one RTT; pipelining only overlaps the waits
+    (200 sequential queries cost 200 RTTs = 50 s at 250 ms). A quiet window
+    marks every pending query a timeout and drains late replies, so a lost
+    batch cannot poison the next one through a reused id.
+    """
+    samples_us: list[float] = []
+    errors: list[str] = []
+    sent = 0
+    received = 0
+    pending: dict[int, int] = {}
+    next_index = 0
+    timeout_ns = int(args.timeout * 1e9)
+    # Bound total receives so a peer flooding short/spurious packets cannot
+    # spin the loop (or the errors list) forever past the per-query deadline.
+    max_recvs = planned * 4 + 1024
+    recvs = 0
+    def note_error(message: str) -> None:
+        if len(errors) < 4096:
+            errors.append(message)
+    sock.setblocking(False)
+    while next_index < planned or pending:
+        while len(pending) < window and next_index < planned:
+            qid = next_index & 0xFFFF
+            sock.send(_dns_query(qid))
+            pending[qid] = time.monotonic_ns()
+            next_index += 1
+            sent += 1
+        now_ns = time.monotonic_ns()
+        expired = [qid for qid, ts in pending.items() if now_ns - ts >= timeout_ns]
+        if expired:
+            for qid in expired:
+                pending.pop(qid, None)
+                note_error("timeout")
+            _drain(sock)
+            sock.setblocking(False)
+            continue
+        wait_s = max(0.0, (min(pending.values()) + timeout_ns - now_ns) / 1e9)
+        readable, _, _ = select.select([sock], [], [], wait_s)
+        if not readable:
+            continue
+        recvs += 1
+        if recvs > max_recvs:
+            note_error("receive loop exceeded its bound")
+            for _qid in pending:
+                note_error("timeout")
+            pending.clear()
+            break
+        try:
+            data = sock.recv(65535)
+        except BlockingIOError:
+            continue
+        except OSError as error:
+            note_error(f"{type(error).__name__}: {error}")
+            break
+        if len(data) < 12:
+            note_error("short response")
+            continue
+        got_id, flags = struct.unpack("!HH", data[:4])
+        sent_at = pending.pop(got_id, None)
+        if sent_at is None:
+            continue
+        if flags & 0x000F:
+            note_error(f"rcode={flags & 0x000F}")
+            continue
+        if b"\x0a\x0a\x02\x02" not in data:
+            note_error("missing A record")
+            continue
+        received += 1
+        samples_us.append((time.monotonic_ns() - sent_at) / 1000.0)
+    return samples_us, errors, sent, received
+
+
 def run_dns(args: argparse.Namespace) -> tuple[dict, list[str]]:
     family = socket.AF_INET6 if ":" in args.dns_server else socket.AF_INET
     warnings: list[str] = []
@@ -525,10 +664,34 @@ def run_dns(args: argparse.Namespace) -> tuple[dict, list[str]]:
     sock = socket.socket(family, socket.SOCK_DGRAM)
     sock.settimeout(args.timeout)
     planned = args.dns_count
+    window = max(1, getattr(args, "dns_window", 1))
+    port = getattr(args, "dns_port", DNS_PORT)
     sent = 0
     received = 0
     try:
-        sock.connect((args.dns_server, DNS_PORT))
+        sock.connect((args.dns_server, port))
+        if window > 1:
+            samples_us, errors, sent, received = _dns_pipelined(
+                args, sock, planned, window
+            )
+            summary = latency_summary(samples_us)
+            metrics = {
+                "planned": planned,
+                "sent": sent,
+                "received": received,
+                "window": window,
+                "loss_pct": round((sent - received) / sent * 100.0, 3) if sent else None,
+                "errors": errors[:10],
+                "latency_samples_us": samples_us,
+                **{f"rtt_{key}": value for key, value in summary.items()},
+            }
+            if sent != planned:
+                return {"status": "fail", "reason": f"incomplete DNS run: sent {sent}/{planned} queries", "command": ["dns", args.dns_server, "target.test", "A"], "metrics": metrics, "warnings": warnings}, warnings
+            if received == 0:
+                return {"status": "fail", "reason": f"no DNS answers ({', '.join(errors[:3]) or 'timeout'})", "command": ["dns", args.dns_server, "target.test", "A"], "metrics": metrics, "warnings": warnings}, warnings
+            if received < sent:
+                warnings.append(f"DNS loss {metrics['loss_pct']}% ({sent - received}/{sent})")
+            return {"status": "ok", "reason": None, "command": ["dns", args.dns_server, "target.test", "A"], "metrics": metrics, "warnings": warnings}, warnings
         for index in range(args.dns_count):
             qid = index & 0xFFFF
             query = _dns_query(qid)
@@ -565,6 +728,7 @@ def run_dns(args: argparse.Namespace) -> tuple[dict, list[str]]:
         "planned": planned,
         "sent": sent,
         "received": received,
+        "window": window,
         "loss_pct": round((sent - received) / sent * 100.0, 3) if sent else None,
         "errors": errors[:10],
         "latency_samples_us": samples_us,
@@ -752,12 +916,23 @@ def main() -> int:
     parser.add_argument("--packet-count", type=int, default=5000)
     parser.add_argument("--window", type=int, default=32)
     parser.add_argument("--latency-count", type=int, default=200)
+    parser.add_argument("--latency-window", type=int, default=1,
+                        help="latency probes in flight; 1 keeps sequential RTTs")
     parser.add_argument("--dns-server", default="10.10.2.2")
     parser.add_argument("--dns-count", type=int, default=200)
+    parser.add_argument("--dns-window", type=int, default=1,
+                        help="queries in flight for dns-a; 1 keeps the sequential path")
+    parser.add_argument("--dns-port", type=int, default=DNS_PORT)
     parser.add_argument("--timeout", type=float, default=2.0)
     args = parser.parse_args()
     if args.https_parallel < 1:
         parser.error("--https-parallel must be >= 1")
+    if args.latency_window < 1:
+        parser.error("--latency-window must be >= 1")
+    if not 1 <= args.dns_window <= 65536:
+        parser.error("--dns-window must be 1..65536 (DNS id space)")
+    if not 1 <= args.dns_count <= 65536:
+        parser.error("--dns-count must be 1..65536 (DNS id space)")
 
     run: dict = {
         "schema": "beam-bench-run/1",

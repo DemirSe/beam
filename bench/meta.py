@@ -41,6 +41,10 @@ def provenance_gaps(meta: dict) -> tuple[list[str], list[str]]:
     if not binaries.get("beam", {}).get("sha256"):
         gaps.append("binaries.beam.sha256")
     warnings = []
+    if "baseline" in (meta.get("arms") or []) and not (
+        meta.get("baseline_git") or {}
+    ).get("commit"):
+        warnings.append("baseline git commit not recorded")
     # A control arm can be a client binary rather than a file in `binaries`,
     # so a missing hash is reported, not fatal. The candidate always has one.
     for arm in dict.fromkeys(meta.get("arms", [])):
@@ -213,6 +217,8 @@ def main() -> int:
     parser.add_argument("--iperf3", type=Path, default=None)
     parser.add_argument("--h3-origin", type=Path, default=None)
     parser.add_argument("--large-file", type=Path, default=None)
+    parser.add_argument("--baseline-commit", default=None,
+                        help="commit the baseline binary was built from, if any")
     parser.add_argument("--h3-blocked-reason", default=None)
     parser.add_argument("--host-load-before", type=float, default=None)
     parser.add_argument("--host-load-after", type=float, default=None)
@@ -248,6 +254,7 @@ def main() -> int:
         "finished_at": args.finished_at,
         "worktree": str(worktree),
         "git": {"commit": commit, "dirty": bool(status)},
+        "baseline_git": {"commit": args.baseline_commit},
         "kernel": kernel,
         "host": info,
         "cpu_roles": {

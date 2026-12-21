@@ -115,6 +115,32 @@ class DiagTests(unittest.TestCase):
                          now=lambda: clock[0], sleep=fake_sleep)
         self.assertEqual(sleeps, [3])
 
+    def test_summarize_extracts_stall_signals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = diag.snapshot(tmp, "beam", 1, "t3", capture=_fake)
+            stalled = SS_LINE.replace("retrans:0/3", "retrans:2/9") + "rwnd_limited 1234 bytes\n"
+            (Path(tmp) / "beam-tcp-dl-1-r1-t6.txt").write_text(stalled, encoding="utf-8")
+            rows = diag.summarize(tmp)
+            self.assertEqual(diag.summarize(Path(tmp) / "missing"), [])
+        self.assertEqual(out.name, "beam-tcp-dl-1-r1-t3.txt")
+        by_tag = {row["tag"]: row for row in rows}
+        self.assertEqual(by_tag["t3"]["retrans_max"], 3)
+        self.assertFalse(by_tag["t3"]["degraded"])
+        self.assertEqual(by_tag["t6"]["rwnd_limited_hits"], 1)
+        self.assertEqual(by_tag["t6"]["retrans_max"], 9)
+        self.assertEqual(by_tag["t6"]["cwnd_min"], 10)
+        self.assertTrue(by_tag["t6"]["degraded"])
+
+    def test_summarize_skips_overlong_digit_strings(self):
+        # >4300-digit retrans/cwnd values must not crash int() parsing.
+        with tempfile.TemporaryDirectory() as tmp:
+            diag.snapshot(tmp, "beam", 1, "t3", capture=_fake)
+            forged = SS_LINE.replace("retrans:0/3", "retrans:" + "9" * 5000 + "/3")
+            forged = forged.replace("cwnd:10", "cwnd:" + "9" * 5000)
+            (Path(tmp) / "beam-tcp-dl-1-r1-t6.txt").write_text(forged, encoding="utf-8")
+            rows = diag.summarize(tmp)
+        self.assertEqual([row["tag"] for row in rows], ["t3"])
+
     def test_run_sh_wires_sampler_and_final_snapshot(self):
         text = (ROOT / "bench" / "run.sh").read_text(encoding="utf-8")
         self.assertIn("diag.py", text)
