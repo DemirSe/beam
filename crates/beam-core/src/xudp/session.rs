@@ -63,10 +63,10 @@ use crate::xudp::frame::{
     self, FrameOption, FrameSpec, GLOBAL_ID_LEN, MAX_PAYLOAD_LEN, SessionStatus,
 };
 
-/// Default maximum number of sessions (active and retained) per mux stream.
+/// Default maximum number of active sessions per mux stream.
 pub const DEFAULT_MAX_SESSIONS: usize = 2048;
 
-/// Process-wide maximum number of XUDP sessions (active and retained).
+/// Process-wide maximum number of XUDP sessions (active plus globally retained).
 ///
 /// Each session owns one UDP socket. The per-stream limit is not an aggregate
 /// bound because one process can have many mux streams. Keep this below the
@@ -151,7 +151,7 @@ const MAX_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 /// [`crate::xudp::handle_mux_stream`] uses it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct XudpConfig {
-    /// Maximum active plus retained sessions for one mux stream.
+    /// Maximum active sessions for one mux stream.
     pub max_sessions: usize,
     /// Maximum UDP payload in either direction, at most
     /// [`MAX_PAYLOAD_LEN`] (8192).
@@ -266,11 +266,10 @@ pub enum XudpConfigError {
 pub struct XudpSessionLimiter {
     max: usize,
     permits: Arc<Semaphore>,
-    /// Weak references to every mux-stream session table that may retain a
-    /// closed GlobalID socket. Retained sockets hold a global permit; the
-    /// registry lets a new active session evict that optional state before it
-    /// is rejected for a global-limit condition.
-    retained_tables: Arc<Mutex<Vec<Weak<Mutex<SessionTable>>>>>,
+    /// Weak references to every mux-stream session table, used only to
+    /// count active sessions and live tables in [`Self::stats`]. Retained
+    /// sockets live in `global_retained`, not in these tables.
+    active_tables: Arc<Mutex<Vec<Weak<Mutex<SessionTable>>>>>,
     /// Process-wide pool of parked GlobalID sockets. Its lock is a leaf:
     /// it is never held while a session table or registry lock is taken.
     global_retained: Arc<GlobalRetainedPool>,
@@ -301,13 +300,13 @@ pub struct XudpStats {
     pub high_water: usize,
     /// Sessions in active tables.
     pub active: usize,
-    /// Sockets retained in active tables and in the global pool.
+    /// Sockets retained in the global pool.
     pub retained: usize,
     /// Number of live mux tables with this limiter.
     pub live_tables: usize,
     /// Number of live mux handlers.
     pub live_handlers: usize,
-    /// Used permits not represented by active or retained table entries.
+    /// Used permits not represented by active sessions or the global retained pool.
     pub unattributed: usize,
 }
 
@@ -328,7 +327,7 @@ impl XudpSessionLimiter {
         Self {
             max,
             permits: Arc::new(Semaphore::new(max)),
-            retained_tables: Arc::new(Mutex::new(Vec::new())),
+            active_tables: Arc::new(Mutex::new(Vec::new())),
             global_retained: Arc::new(GlobalRetainedPool::new()),
             reply_budget: Arc::new(Semaphore::new(DEFAULT_REPLY_QUEUE_BUDGET)),
             resolution_budget: Arc::new(Semaphore::new(DEFAULT_RESOLUTION_QUEUE_BUDGET)),
@@ -364,9 +363,9 @@ impl XudpSessionLimiter {
         (self.max / 2).max(1)
     }
 
-    /// Registers one mux stream's session table for global retained eviction.
+    /// Registers one mux stream's session table for active-session stats.
     pub(crate) fn register_table(&self, table: &Arc<Mutex<SessionTable>>) {
-        let mut tables = lock(&self.retained_tables);
+        let mut tables = lock(&self.active_tables);
         tables.retain(|table| table.strong_count() > 0);
         tables.push(Arc::downgrade(table));
     }
@@ -382,16 +381,15 @@ impl XudpSessionLimiter {
     /// Returns a point-in-time capacity snapshot.
     pub fn stats(&self) -> XudpStats {
         let tables: Vec<Arc<Mutex<SessionTable>>> = {
-            let mut registry = lock(&self.retained_tables);
+            let mut registry = lock(&self.active_tables);
             registry.retain(|table| table.strong_count() > 0);
             registry.iter().filter_map(Weak::upgrade).collect()
         };
-        let (active, retained) = tables.iter().fold((0usize, 0usize), |(a, r), table| {
-            let table = lock(table);
-            (a + table.active_len(), r + table.retained_len())
-        });
+        let active = tables
+            .iter()
+            .fold(0usize, |count, table| count + lock(table).active_len());
         // The pool lock is taken only after every table lock was released.
-        let retained = retained + self.global_retained.len();
+        let retained = self.global_retained.len();
         let available = self.permits.available_permits();
         let used = self.max.saturating_sub(available);
         XudpStats {
@@ -540,62 +538,18 @@ impl XudpSessionLimiter {
 
     /// Evicts the globally earliest-expiring retained socket.
     ///
-    /// Expired entries expire first because every live deadline is later
-    /// than `now`. The global pool is considered together with any retained
-    /// entry still held by a mux-local table. No lock is held across the
-    /// scan, and the pool lock is a leaf: it is never held while a table or
-    /// registry lock is taken.
+    /// Only the process-wide pool holds retained sockets. The pool lock is
+    /// a leaf: it is never held while a table or registry lock is taken.
     pub(crate) fn evict_one_retained(&self) -> bool {
         // Retry a few times if a concurrent reattach removes the inspected
-        // entry. The locks are not held across the selection scan.
+        // entry. The pool lock is not held across the rescan.
         for _ in 0..8 {
-            let pool_expiry = self.global_retained.oldest_expiring_at();
-            let tables: Vec<Arc<Mutex<SessionTable>>> = {
-                let mut tables = lock(&self.retained_tables);
-                tables.retain(|table| table.strong_count() > 0);
-                tables.iter().filter_map(Weak::upgrade).collect()
+            let Some(expiry) = self.global_retained.oldest_expiring_at() else {
+                return false;
             };
-
-            let mut victim: Option<(Instant, Arc<Mutex<SessionTable>>)> = None;
-            for table in tables {
-                let Some(expiry) = lock(&table).oldest_expiring_at() else {
-                    continue;
-                };
-                let replace = match &victim {
-                    None => true,
-                    Some((best, _)) => expiry < *best,
-                };
-                if replace {
-                    victim = Some((expiry, table));
-                }
-            }
-
-            match (pool_expiry, victim) {
-                (None, None) => return false,
-                (Some(expiry), None) => {
-                    if self.global_retained.evict_oldest_expiring_at(expiry) {
-                        self.metrics.record_xudp_retained_evicted();
-                        return true;
-                    }
-                }
-                (None, Some((expiry, table))) => {
-                    if lock(&table).evict_oldest_expiring_at(expiry) {
-                        self.metrics.record_xudp_retained_evicted();
-                        return true;
-                    }
-                }
-                (Some(pool_expiry), Some((local_expiry, table))) if local_expiry < pool_expiry => {
-                    if lock(&table).evict_oldest_expiring_at(local_expiry) {
-                        self.metrics.record_xudp_retained_evicted();
-                        return true;
-                    }
-                }
-                (Some(pool_expiry), Some(_)) => {
-                    if self.global_retained.evict_oldest_expiring_at(pool_expiry) {
-                        self.metrics.record_xudp_retained_evicted();
-                        return true;
-                    }
-                }
+            if self.global_retained.evict_oldest_expiring_at(expiry) {
+                self.metrics.record_xudp_retained_evicted();
+                return true;
             }
             // The selected entry was reattached or replaced; rescan.
         }
@@ -639,8 +593,7 @@ impl GlobalRetainedPool {
     }
 
     /// Removes the entry for `global_id`, reporting it expired at or past
-    /// its deadline. The boundary matches [`SessionTable::expire_retained`],
-    /// which keeps only `expires_at > now`.
+    /// its deadline. Only an entry with `expires_at > now` is live.
     pub(crate) fn take(
         &self,
         global_id: [u8; GLOBAL_ID_LEN],
@@ -1229,8 +1182,7 @@ pub(crate) struct ActiveSession {
 
 /// A cleanly closed GlobalID socket waiting for reattach.
 ///
-/// Production parking uses the process-wide [`GlobalRetainedPool`]; a
-/// mux-local table may still hold entries inserted directly by tests.
+/// Production parking uses the process-wide [`GlobalRetainedPool`].
 pub(crate) struct ExpiringSession {
     /// Retained socket.
     pub(crate) socket: Arc<UdpSocket>,
@@ -1254,20 +1206,9 @@ pub(crate) enum RetainedLookup {
 #[derive(Default)]
 pub(crate) struct SessionTable {
     active: HashMap<u16, ActiveSession>,
-    expiring: HashMap<[u8; GLOBAL_ID_LEN], ExpiringSession>,
 }
 
 impl SessionTable {
-    /// Returns active plus retained sessions.
-    pub(crate) fn total(&self) -> usize {
-        self.active.len() + self.expiring.len()
-    }
-
-    /// Returns retained sessions.
-    pub(crate) fn retained_len(&self) -> usize {
-        self.expiring.len()
-    }
-
     /// Returns the number of active sessions.
     pub(crate) fn active_len(&self) -> usize {
         self.active.len()
@@ -1319,103 +1260,6 @@ impl SessionTable {
         self.active.insert(active.session.id, active)
     }
 
-    /// Removes a retained GlobalID socket for reattachment.
-    ///
-    /// An entry at or past its deadline is dropped (releasing its permit) and
-    /// reported as [`RetainedLookup::Expired`], so a `New` can never reattach
-    /// a socket the sweep would have expired. The boundary matches
-    /// [`Self::expire_retained`], which keeps only `expires_at > now`.
-    pub(crate) fn take_expiring(
-        &mut self,
-        global_id: [u8; GLOBAL_ID_LEN],
-        now: Instant,
-    ) -> Option<RetainedLookup> {
-        let entry = self.expiring.remove(&global_id)?;
-        if now >= entry.expires_at {
-            Some(RetainedLookup::Expired)
-        } else {
-            Some(RetainedLookup::Live(entry))
-        }
-    }
-
-    /// Removes the retained socket for `global_id` only when it is `socket`.
-    ///
-    /// A late send failure can be reported after the owning session was
-    /// retained. Removing the entry releases its permit exactly once and keeps
-    /// a failed socket from being reattached; the identity check keeps a newer
-    /// attachment of the same GlobalID untouched.
-    pub(crate) fn remove_expiring_if_same(
-        &mut self,
-        global_id: [u8; GLOBAL_ID_LEN],
-        socket: &Arc<UdpSocket>,
-    ) -> bool {
-        match self.expiring.get(&global_id) {
-            Some(entry) if Arc::ptr_eq(&entry.socket, socket) => {
-                self.expiring.remove(&global_id).is_some()
-            }
-            _ => false,
-        }
-    }
-
-    /// Retains a closed GlobalID socket, returning any previous entry.
-    #[cfg(test)]
-    pub(crate) fn insert_expiring(
-        &mut self,
-        global_id: [u8; GLOBAL_ID_LEN],
-        session: ExpiringSession,
-    ) -> Option<ExpiringSession> {
-        self.expiring.insert(global_id, session)
-    }
-
-    /// Removes every retained entry whose deadline has passed.
-    pub(crate) fn expire_retained(&mut self, now: Instant) -> usize {
-        let before = self.expiring.len();
-        self.expiring.retain(|_, entry| entry.expires_at > now);
-        before - self.expiring.len()
-    }
-
-    /// Returns the earliest retained expiry in this table.
-    pub(crate) fn oldest_expiring_at(&self) -> Option<Instant> {
-        self.expiring.values().map(|entry| entry.expires_at).min()
-    }
-
-    /// Evicts the retained entry that expires first.
-    ///
-    /// Retained sockets are optional state; an active session must never be
-    /// rejected while one can be dropped instead.
-    pub(crate) fn evict_oldest_expiring_at(&mut self, expected: Instant) -> bool {
-        let Some((global_id, expiry)) = self
-            .expiring
-            .iter()
-            .map(|(global_id, entry)| (*global_id, entry.expires_at))
-            .min_by_key(|(_, expiry)| *expiry)
-        else {
-            return false;
-        };
-        // A concurrent reattach may have removed the selected entry. Do not
-        // evict a younger entry than the one inspected by the caller.
-        if expiry > expected {
-            return false;
-        }
-        self.expiring.remove(&global_id).is_some()
-    }
-
-    /// Evicts the retained entry that expires first.
-    ///
-    /// Retained sockets are optional state; an active session must never be
-    /// rejected while one can be dropped instead.
-    pub(crate) fn evict_oldest_expiring(&mut self) -> bool {
-        let Some(global_id) = self
-            .expiring
-            .iter()
-            .min_by_key(|(_, entry)| entry.expires_at)
-            .map(|(global_id, _)| *global_id)
-        else {
-            return false;
-        };
-        self.expiring.remove(&global_id).is_some()
-    }
-
     /// Removes every active session idle for at least `idle_timeout`.
     pub(crate) fn take_idle(&mut self, now: Instant, idle_timeout: Duration) -> Vec<ActiveSession> {
         let ids: Vec<u16> = self
@@ -1432,13 +1276,6 @@ impl SessionTable {
     /// Removes and returns every active session.
     pub(crate) fn drain_active(&mut self) -> Vec<ActiveSession> {
         self.active.drain().map(|(_, entry)| entry).collect()
-    }
-
-    /// Drops every retained socket.
-    pub(crate) fn clear_expiring(&mut self) -> usize {
-        let count = self.expiring.len();
-        self.expiring.clear();
-        count
     }
 }
 
@@ -2176,7 +2013,7 @@ mod tests {
             idle.is_empty(),
             "a session touched after the sweep snapshot must not be selected"
         );
-        assert_eq!(table.total(), 1);
+        assert_eq!(table.active_len(), 1);
     }
 
     #[tokio::test]
@@ -2186,9 +2023,8 @@ mod tests {
         let permit = limiter.try_acquire().expect("global session permit");
         assert_eq!(limiter.stats().available, 0);
         let now = tokio::time::Instant::now();
-        let mut table = SessionTable::default();
 
-        table.insert_expiring(
+        assert!(limiter.park_global_retained(
             [9; 8],
             ExpiringSession {
                 socket: Arc::clone(&socket),
@@ -2196,18 +2032,19 @@ mod tests {
                 expires_at: now,
                 permit: GlobalSlot::new(Some(permit)),
             },
-        );
-        // The deadline itself is expired, matching `expire_retained`.
-        let expired = table.take_expiring([9; 8], now);
+            Duration::from_secs(60),
+        ));
+        // The deadline itself is expired.
+        let expired = limiter.take_global_retained([9; 8], now);
         assert!(matches!(expired, Some(super::RetainedLookup::Expired)));
-        assert!(table.retained_len() == 0);
+        assert_eq!(limiter.stats().retained, 0);
         assert_eq!(
             limiter.stats().available,
             1,
             "an expired retained socket must release its global permit"
         );
 
-        table.insert_expiring(
+        assert!(limiter.park_global_retained(
             [9; 8],
             ExpiringSession {
                 socket,
@@ -2215,8 +2052,9 @@ mod tests {
                 expires_at: now + Duration::from_secs(60),
                 permit: GlobalSlot::new(None),
             },
-        );
-        let live = table.take_expiring([9; 8], now + Duration::from_millis(1));
+            Duration::from_secs(60),
+        ));
+        let live = limiter.take_global_retained([9; 8], now + Duration::from_millis(1));
         assert!(matches!(live, Some(super::RetainedLookup::Live(_))));
     }
 
@@ -2525,7 +2363,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn table_counts_active_and_retained_sessions() {
+    async fn table_counts_active_sessions() {
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("test socket"));
         let address = socket.local_addr().expect("test address");
         let session = Arc::new(Session::new(
@@ -2537,28 +2375,13 @@ mod tests {
             None,
         ));
         let mut table = SessionTable::default();
-        assert_eq!(table.total(), 0);
+        assert_eq!(table.active_len(), 0);
 
         table.insert(super::ActiveSession {
             session: Arc::clone(&session),
             reply_task: None,
         });
-        assert_eq!(table.total(), 1);
-        assert!(!table.evict_oldest_expiring());
-
-        let entry = super::ExpiringSession {
-            socket,
-            family: SocketFamily::V4,
-            expires_at: tokio::time::Instant::now() + Duration::from_secs(1),
-            permit: GlobalSlot::new(None),
-        };
-        table.insert_expiring([7; 8], entry);
-        assert_eq!(table.total(), 2);
-        assert!(matches!(
-            table.take_expiring([7; 8], tokio::time::Instant::now()),
-            Some(super::RetainedLookup::Live(_))
-        ));
-        assert_eq!(table.total(), 1);
+        assert_eq!(table.active_len(), 1);
     }
 
     #[tokio::test]
@@ -2611,7 +2434,7 @@ mod tests {
             inbound.try_recv().is_err(),
             "a stale failure End must not follow the replacement"
         );
-        assert_eq!(table.lock().expect("table").total(), 1);
+        assert_eq!(table.lock().expect("table").active_len(), 1);
         assert!(!replacement.is_closed());
         assert_eq!(limiter.metrics().snapshot().xudp_closed_error, 0);
 
@@ -2632,12 +2455,12 @@ mod tests {
         assert_eq!(used, encoded.len());
         assert_eq!(frame.status, SessionStatus::End);
         assert_eq!(frame.option, FrameOption::ERROR);
-        assert_eq!(table.lock().expect("table").total(), 0);
+        assert_eq!(table.lock().expect("table").active_len(), 0);
         assert_eq!(limiter.metrics().snapshot().xudp_closed_error, 1);
     }
 
     #[tokio::test]
-    async fn stats_track_active_retained_tables_and_handlers() {
+    async fn stats_track_active_retained_and_handlers() {
         let limiter = XudpSessionLimiter::new(2);
         let table = Arc::new(std::sync::Mutex::new(SessionTable::default()));
         limiter.register_table(&table);
@@ -2655,7 +2478,7 @@ mod tests {
             session: active,
             reply_task: None,
         });
-        table.lock().expect("table").insert_expiring(
+        assert!(limiter.park_global_retained(
             [9; 8],
             ExpiringSession {
                 socket,
@@ -2663,7 +2486,8 @@ mod tests {
                 expires_at: Instant::now() + Duration::from_secs(10),
                 permit: GlobalSlot::new(limiter.try_acquire()),
             },
-        );
+            Duration::from_secs(10),
+        ));
         let stats = limiter.stats();
         assert_eq!(stats.max, 2);
         assert_eq!(stats.available, 0);
@@ -2678,15 +2502,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn global_eviction_picks_the_oldest_retained_socket_across_streams() {
+    async fn global_eviction_picks_the_oldest_retained_socket() {
         let limiter = XudpSessionLimiter::new(2);
-        let first = Arc::new(std::sync::Mutex::new(SessionTable::default()));
-        let second = Arc::new(std::sync::Mutex::new(SessionTable::default()));
-        limiter.register_table(&first);
-        limiter.register_table(&second);
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("test socket"));
         let now = Instant::now();
-        first.lock().expect("first table").insert_expiring(
+        assert!(limiter.park_global_retained(
             [1; 8],
             ExpiringSession {
                 socket: Arc::clone(&socket),
@@ -2694,8 +2514,9 @@ mod tests {
                 expires_at: now + Duration::from_secs(20),
                 permit: GlobalSlot::new(limiter.try_acquire()),
             },
-        );
-        second.lock().expect("second table").insert_expiring(
+            Duration::from_secs(60),
+        ));
+        assert!(limiter.park_global_retained(
             [2; 8],
             ExpiringSession {
                 socket,
@@ -2703,17 +2524,26 @@ mod tests {
                 expires_at: now + Duration::from_secs(5),
                 permit: GlobalSlot::new(limiter.try_acquire()),
             },
-        );
+            Duration::from_secs(60),
+        ));
         let permit = limiter
             .try_acquire_or_evict()
             .expect("evicting retained state must admit a live slot");
         drop(permit);
-        assert_eq!(first.lock().expect("first table").total(), 1);
-        assert_eq!(second.lock().expect("second table").total(), 0);
+        assert_eq!(limiter.stats().retained, 1);
+        assert!(
+            limiter
+                .take_global_retained([2; 8], Instant::now())
+                .is_none()
+        );
+        assert!(matches!(
+            limiter.take_global_retained([1; 8], Instant::now()),
+            Some(super::RetainedLookup::Live(_))
+        ));
     }
 
     #[tokio::test]
-    async fn idle_and_retained_sessions_expire() {
+    async fn idle_sessions_expire() {
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("test socket"));
         let address = socket.local_addr().expect("test address");
         let session = Arc::new(Session::new(
@@ -2733,17 +2563,7 @@ mod tests {
         let now = tokio::time::Instant::now() + Duration::from_secs(10);
         let idle = table.take_idle(now, Duration::from_secs(5));
         assert_eq!(idle.len(), 1);
-        assert_eq!(table.total(), 0);
-
-        let entry = super::ExpiringSession {
-            socket,
-            family: SocketFamily::V4,
-            expires_at: now,
-            permit: GlobalSlot::new(None),
-        };
-        table.insert_expiring([9; 8], entry);
-        assert_eq!(table.expire_retained(now), 1);
-        assert_eq!(table.total(), 0);
+        assert_eq!(table.active_len(), 0);
     }
 
     #[tokio::test]
@@ -2915,7 +2735,7 @@ mod tests {
         assert_eq!(limiter.stats().available, 0);
         assert_eq!(limiter.stats().retained, 1);
 
-        // The deadline itself is expired, matching `expire_retained`.
+        // The deadline itself is expired.
         let expired = limiter.take_global_retained(global_id, expires_at);
         assert!(matches!(expired, Some(super::RetainedLookup::Expired)));
         assert_eq!(limiter.stats().retained, 0);

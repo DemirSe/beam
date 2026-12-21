@@ -150,7 +150,7 @@ async fn stale_send_failure_does_not_close_the_replacement() {
         let table = table.lock().expect("table");
         let entry = table.active(7).expect("the replacement must stay resident");
         assert!(Arc::ptr_eq(&entry.session, &current));
-        assert_eq!(table.total(), 1);
+        assert_eq!(table.active_len(), 1);
     }
     assert!(
         outbound_rx.try_recv().is_err(),
@@ -262,7 +262,6 @@ async fn late_send_failure_releases_the_retained_socket() {
         1,
         "retained socket moved to the global pool"
     );
-    assert_eq!(table.lock().expect("table").retained_len(), 0);
     assert_eq!(
         limiter.stats().available,
         1,
@@ -418,7 +417,7 @@ async fn retained_slot_survives_eviction_and_expiry_until_queued_work_drops() {
 async fn retain_queued_session(
     state: &MuxState,
     limiter: &XudpSessionLimiter,
-    table: &Arc<Mutex<SessionTable>>,
+    _table: &Arc<Mutex<SessionTable>>,
     id: u16,
 ) -> Arc<Session> {
     let session = Arc::new(Session::new(
@@ -445,7 +444,6 @@ async fn retain_queued_session(
         .await
         .expect("clean close");
     assert_eq!(limiter.stats().retained, 1);
-    assert_eq!(table.lock().expect("table").retained_len(), 0);
     queued_work
 }
 
@@ -1528,7 +1526,7 @@ async fn empty_stream_closes_after_the_idle_timeout() {
 }
 
 #[tokio::test]
-async fn sweep_is_armed_only_for_active_or_retained_sessions() {
+async fn sweep_is_armed_only_for_active_sessions() {
     let config = test_config();
     let table = Arc::new(Mutex::new(SessionTable::default()));
     let (outbound, _outbound_rx) = mpsc::channel(SEND_QUEUE_CAPACITY);
@@ -1565,7 +1563,7 @@ async fn sweep_is_armed_only_for_active_or_retained_sessions() {
             .await
             .expect("retained test socket must bind"),
     );
-    table.lock().expect("test session table").insert_expiring(
+    assert!(state.limiter.park_global_retained(
         [9; GLOBAL_ID_LEN],
         ExpiringSession {
             socket,
@@ -1573,20 +1571,16 @@ async fn sweep_is_armed_only_for_active_or_retained_sessions() {
             expires_at: Instant::now() + Duration::from_secs(60),
             permit: GlobalSlot::new(None),
         },
-    );
-    assert!(
-        state.needs_sweep(),
-        "a retained socket must arm the sweep so it can expire"
-    );
-    let expired = table
-        .lock()
-        .expect("test session table")
-        .expire_retained(Instant::now() + Duration::from_secs(61));
-    assert_eq!(expired, 1);
+        Duration::from_secs(60),
+    ));
     assert!(
         !state.needs_sweep(),
-        "expiring the retained socket must disarm the sweep"
+        "a globally retained socket must not arm this mux sweep; it expires lazily in the pool"
     );
+    let expired = state
+        .limiter
+        .expire_global_retained(Instant::now() + Duration::from_secs(61));
+    assert_eq!(expired, 1);
 }
 
 #[tokio::test]
@@ -2275,7 +2269,7 @@ async fn sweep_with_a_full_queue_does_not_stall_the_mux() {
         "ten idle closes must not each wait for the End deadline"
     );
     assert_eq!(
-        table.lock().expect("test session table").total(),
+        table.lock().expect("test session table").active_len(),
         0,
         "sweep must remove every expired session"
     );
@@ -3988,7 +3982,7 @@ async fn sweep_releases_sessions_when_writer_is_closed() {
         .await
         .expect("a closed writer must not fail the idle sweep");
     assert_eq!(
-        table.lock().expect("test session table").total(),
+        table.lock().expect("test session table").active_len(),
         0,
         "sweep must remove every expired session"
     );
@@ -4066,7 +4060,7 @@ async fn sweep_queues_one_end_for_every_idle_session() {
         "sweep must queue exactly one End per expired session"
     );
     assert_eq!(
-        table.lock().expect("test session table").total(),
+        table.lock().expect("test session table").active_len(),
         0,
         "healthy sweep must remove every expired session"
     );
@@ -4726,15 +4720,14 @@ async fn retained_counters_separate_mux_teardown_replacement_and_expiry() {
     let end2 = read_frame(&mut client, &mut buffer).await.expect("end 2");
     assert_eq!(end2.status, SessionStatus::End);
 
-    // Ending the mux while the retained entry is still live must neither
-    // count `xudp_retained_cleared_mux` nor `xudp_retained_expired`: the
-    // socket now lives in the process-wide pool and survives this mux.
+    // Ending the mux while the retained entry is still live must not
+    // count `xudp_retained_expired`: the socket lives in the process-wide
+    // pool and survives this mux.
     finish(client, task).await;
     let snap = metrics.snapshot();
     assert_eq!(snap.xudp_closed_replaced, 1);
     assert_eq!(snap.xudp_closed_end, 1);
     assert_eq!(snap.xudp_retained_inserted, 2);
-    assert_eq!(snap.xudp_retained_cleared_mux, 0);
     let stats = limiter.stats();
     assert_eq!(
         (stats.used, stats.active, stats.retained, stats.unattributed),

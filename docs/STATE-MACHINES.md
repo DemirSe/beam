@@ -92,7 +92,7 @@ independent variables.
 |13|Relay direction / activity **P1**|implicit|`relay/splice_copy.rs`|`Direction` flags + `RelayActivity`|
 |14|XUDP mux lifecycle **P1**|implicit|`xudp/server.rs`|`empty_since`, task handles, select arms|
 |15|XUDP session lifecycle **P1**|implicit|`xudp/session.rs`, `xudp/server.rs`|table membership + `closed`/`failed`/`stop` + permit + reply task|
-|16|Retained GlobalID reattachment|implicit|`xudp/session.rs`, `xudp/server.rs`|`expiring` map + `expires_at`|
+|16|Retained GlobalID reattachment|implicit|`xudp/session.rs`, `xudp/server.rs`|`GlobalRetainedPool` + `expires_at`|
 |17|XUDP resolution generations|implicit|`xudp/server.rs`|`pending` map + `generation` + owner/suffix|
 |18|Reply/send queue admission|implicit|`xudp/session.rs`, `xudp/server.rs`|`SlotGuard` + mpsc capacity + 2 byte semaphores|
 |19|Legacy UDP / packetaddr|implicit|`udp/legacy.rs`|split stream + decoder cursor + destination set + idle sleep|
@@ -752,41 +752,37 @@ pressure log with the full snapshot. No per-phase gauge.
 `idle_clock_never_wraps_after_a_concurrent_touch` (D2),
 `stale_send_failure_does_not_close_the_replacement` (D3),
 `retained_socket_is_not_reattached_after_expiry` (D4),
-`table_counts_active_and_retained_sessions`, plus the duplicate, migration, and
-limit tests.
+plus the cross-mux, duplicate, migration, and limit tests.
 
 ### 16. Retained GlobalID reattachment
 
 **States.** Active → Retained (`expires_at = now + close_expiry`) →
-Reattached / Expired / Evicted / Discarded. Keyed by 8-byte GlobalID in
-`SessionTable.expiring`; shares the session's global slot and counts toward
-`max_sessions`. The slot is one cloneable handle: the permit is released only
+Reattached / Expired / Evicted / Discarded. Keyed by 8-byte GlobalID in the
+limiter's standalone leaf-locked `GlobalRetainedPool`; shares the session's
+global slot and counts toward `max_sessions` (`SessionTable` tracks active
+sessions only). The slot is one cloneable handle: the permit is released only
 when the last owner (the session, a queued datagram's `Arc<Session>`, or a
 retained entry) drops it. Eviction or expiry therefore cannot free a slot whose
 socket is still owned by queued work, and a reattach shares the same slot
 instead of counting the socket twice.
 
-**Transitions.** `close_active` inserts only on a clean, drained, non-failed
-close with a nonzero GlobalID (`1533-1560`). `handle_new` takes a same-family
-retained socket before asking the global limiter (`1224-1300`); a family
-mismatch discards it. Expiry is sweep-driven; global pressure evicts the entry
-with the earliest `expires_at`.
+**Transitions.** Clean per-session close and clean-`Ok` mux EOF park only a
+cleanly stopped, drained, non-failed session with a nonzero GlobalID (handler
+abort/panic never parks). `handle_new` takes a same-family retained socket from
+`GlobalRetainedPool` before asking the global limiter, draining stale datagrams
+on take; a family mismatch discards it. Expiry is lazy (checked at lookup and
+during eviction/park); global pressure evicts the entry with the earliest
+`expires_at` directly from `GlobalRetainedPool`.
 
-**D4 — expiry is checked at lookup (fixed).** `take_expiring` used to remove by
-key only, and the sweep was what expired entries, so a `New` that arrived after
-`expires_at` but before the next sweep reattached an expired socket. The lookup
-now takes `now` (sampled inside the table lock) and returns
-`RetainedLookup::{Live, Expired}`: an entry at or past its deadline is dropped
-there and then, releasing its permit, and `handle_new` falls through to a fresh
-socket while counting `xudp_retained_expired`
-(`retained_socket_is_not_reattached_after_expiry`). The boundary matches
-`expire_retained`, which keeps only `expires_at > now`.
+**D4 — expiry is checked at lookup (fixed).** Lookup takes `now` (sampled
+inside the pool lock) and returns `RetainedLookup::{Live, Expired}`: an entry
+at or past its deadline is dropped there and then, releasing its permit, and
+`handle_new` falls through to a fresh socket while counting
+`xudp_retained_expired` (`retained_socket_is_not_reattached_after_expiry`).
 
-**Compatibility deviation.** Retention is per mux stream
-(`docs/COMPATIBILITY.md`); upstream Xray uses a process-wide GlobalID
-manager and can migrate across mux workers. Deliberate single-user
-simplification, not byte-for-byte parity; the pinned client matrix has not been
-re-tested for cross-mux migration.
+**Current scope.** Retention is cross-mux within the single configured user
+(`docs/COMPATIBILITY.md`) via `GlobalRetainedPool`, never stealing from a live
+active mux.
 
 **Observability.**
 `xudp_retained_{inserted,reattached,expired,evicted,discarded}`. Tests:
@@ -1096,7 +1092,7 @@ tree; the status column names the test or symbol that enforces it.
 |D1|24 h mux read backstop recreated per `select!` iteration; ineffective with an active session|medium (bound does not hold)|create one deadline outside the loop|fixed (`mux_read_deadline_is_not_extended_by_sweeps`, `read_loop`)|
 |D2|`idle_for` wraps against a pre-lock `now` snapshot; a concurrent `touch()` expires an active session|medium (availability)|saturating compare + stale-snapshot test|fixed (`idle_clock_never_wraps_after_a_concurrent_touch`, `Session::idle_for`)|
 |D3|Queued-send failure closes the current owner of a reused 16-bit id|low-medium|carry `Arc<Session>` identity, close with `take_if_same`|fixed (`stale_send_failure_does_not_close_the_replacement`, `close_if_same`)|
-|D4|`take_expiring` ignores `expires_at`; reattach possible between deadline and sweep|low|check `expires_at` at lookup|fixed (`retained_socket_is_not_reattached_after_expiry`, `RetainedLookup`)|
+|D4|Retained lookup ignored `expires_at`; reattach possible between deadline and sweep|low|check `expires_at` at lookup|fixed (`retained_socket_is_not_reattached_after_expiry`, `RetainedLookup`)|
 |D5|Split ServerHello on the final filter credit is discarded; Direct missed|low|apply the pending record before the budget-0 early return|fixed (`split_server_hello_on_the_last_filter_credit_still_enables_direct`)|
 |D6|Complete oversized ServerHello still reaches `apply_server_hello`|low|hoist the size check above the complete-record branch|fixed (`complete_oversized_server_hello_cannot_enable_direct`)|
 |D7|`insert` drops the in-flight count before the capacity check|low (advisory bound)|release only after a successful or duplicate verdict|fixed (`failed_replay_insert_keeps_the_in_flight_bound`)|

@@ -54,7 +54,6 @@ pub struct Metrics {
     xudp_retained_inserted: AtomicU64,
     xudp_retained_reattached: AtomicU64,
     xudp_retained_expired: AtomicU64,
-    xudp_retained_cleared_mux: AtomicU64,
     xudp_retained_replaced: AtomicU64,
     xudp_retained_discarded: AtomicU64,
 }
@@ -217,10 +216,6 @@ pub struct MetricsSnapshot {
     pub xudp_retained_reattached: u64,
     /// Retained sockets removed because their retention deadline expired.
     pub xudp_retained_expired: u64,
-    /// Mux-local retained sockets cleared when the owning mux stream ended
-    /// or dropped. Sockets parked in the process-wide pool are not counted
-    /// here; they expire, are evicted, or are reattached instead.
-    pub xudp_retained_cleared_mux: u64,
     /// Retained sockets overwritten by a newer retained socket for the same GlobalID.
     pub xudp_retained_replaced: u64,
     /// Retained sockets discarded because the family changed, reattachment
@@ -416,13 +411,6 @@ impl Metrics {
             .fetch_add(count as u64, Ordering::Relaxed);
     }
 
-    /// Counts mux-local retained sockets cleared during mux teardown.
-    /// Process-wide parked sockets survive mux teardown, not counted here.
-    pub fn record_xudp_retained_cleared_mux(&self, count: usize) {
-        self.xudp_retained_cleared_mux
-            .fetch_add(count as u64, Ordering::Relaxed);
-    }
-
     /// Counts one retained socket overwritten by a newer retained entry for the
     /// same GlobalID.
     pub fn record_xudp_retained_replaced(&self) {
@@ -520,7 +508,6 @@ impl Metrics {
             xudp_retained_inserted: self.xudp_retained_inserted.load(Ordering::Relaxed),
             xudp_retained_reattached: self.xudp_retained_reattached.load(Ordering::Relaxed),
             xudp_retained_expired: self.xudp_retained_expired.load(Ordering::Relaxed),
-            xudp_retained_cleared_mux: self.xudp_retained_cleared_mux.load(Ordering::Relaxed),
             xudp_retained_replaced: self.xudp_retained_replaced.load(Ordering::Relaxed),
             xudp_retained_discarded: self.xudp_retained_discarded.load(Ordering::Relaxed),
         }
@@ -567,7 +554,6 @@ mod tests {
         metrics.record_xudp_retained_inserted();
         metrics.record_xudp_retained_reattached();
         metrics.record_xudp_retained_expired(2);
-        metrics.record_xudp_retained_cleared_mux(3);
         metrics.record_xudp_retained_replaced();
         metrics.record_xudp_retained_discarded();
         let snapshot = metrics.snapshot();
@@ -607,7 +593,6 @@ mod tests {
         assert_eq!(snapshot.xudp_retained_inserted, 1);
         assert_eq!(snapshot.xudp_retained_reattached, 1);
         assert_eq!(snapshot.xudp_retained_expired, 2);
-        assert_eq!(snapshot.xudp_retained_cleared_mux, 3);
         assert_eq!(snapshot.xudp_retained_replaced, 1);
         assert_eq!(snapshot.xudp_retained_discarded, 1);
     }

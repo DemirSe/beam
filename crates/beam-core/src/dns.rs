@@ -9,13 +9,11 @@
 //! released only when the blocking job finishes, so one outage is bounded at
 //! [`MAX_CONCURRENT_JOBS`] jobs instead of the blocking-pool size.
 //!
-//! Successful lookups are cached briefly ([`CACHE_TTL`]) in a bounded table
-//! ([`MAX_CACHE_ENTRIES`]) and concurrent cold lookups for the same hostname
-//! are coalesced so a browser's parallel connection burst triggers one
-//! `getaddrinfo` job instead of dozens. Errors and empty results are never
-//! cached.
-
-mod stub;
+//! Successful lookups are cached for a fixed [`DEFAULT_RECORD_TTL`] in a
+//! bounded table ([`MAX_CACHE_ENTRIES`]), and concurrent cold lookups for
+//! the same hostname are coalesced so a browser's parallel connection burst
+//! triggers one `getaddrinfo` job instead of dozens. Errors and empty
+//! results are never cached.
 
 use std::collections::HashMap;
 use std::io;
@@ -34,10 +32,10 @@ use tokio::time::{Instant, timeout_at};
 /// enough for a browser's parallel connection burst.
 const MAX_CONCURRENT_JOBS: usize = 32;
 
-/// How long a positive DNS result is served fresh without background refresh.
+/// Default positive TTL used by test helpers and fallback cache insertions.
 ///
-/// Short enough to follow CDN rotations and DNS failover quickly, while
-/// eliminating repeated `getaddrinfo` calls during page loads and active use.
+/// Production `getaddrinfo` lookups use [`DEFAULT_RECORD_TTL`] (300 s) plus
+/// [`CACHE_STALE_TTL`] (90 s) for stale-while-revalidate refreshes.
 const CACHE_TTL: Duration = Duration::from_secs(30);
 
 /// Additional window after [`CACHE_TTL`] during which a cached entry is served
@@ -68,6 +66,19 @@ const MAX_CACHED_HOST_LEN: usize = 255;
 
 /// Maximum resolved IP addresses stored per cached hostname.
 const MAX_CACHED_ADDRS_PER_HOST: usize = 16;
+
+/// Fixed TTL applied to every `getaddrinfo` result.
+///
+/// The OS resolver does not expose per-record TTLs, so positive results are
+/// cached for this long regardless of the record's own TTL.
+const DEFAULT_RECORD_TTL: Duration = Duration::from_secs(300);
+
+/// Outcome of one resolver job: the resolved addresses and the TTL the
+/// cache must apply to them.
+struct ResolvedIps {
+    addresses: Vec<IpAddr>,
+    ttl: Duration,
+}
 
 type LookupOutcome = Result<Vec<IpAddr>, (io::ErrorKind, String)>;
 type LookupSender = watch::Sender<Option<LookupOutcome>>;
@@ -193,7 +204,7 @@ impl DnsCache {
         resolve: Arc<F>,
     ) where
         F: Fn(String, u16, Instant) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = io::Result<stub::ResolvedIps>> + Send + 'static,
+        Fut: Future<Output = io::Result<ResolvedIps>> + Send + 'static,
     {
         let cache = Arc::clone(self);
         let mut guard = InFlightGuard {
@@ -205,9 +216,10 @@ impl DnsCache {
             let (outcome, ttl): (LookupOutcome, Duration) =
                 match resolve(host_owned, port, deadline).await {
                     Ok(resolved) => {
-                        let mut ips =
-                            Vec::with_capacity(resolved.ips.len().min(MAX_CACHED_ADDRS_PER_HOST));
-                        for ip in resolved.ips {
+                        let mut ips = Vec::with_capacity(
+                            resolved.addresses.len().min(MAX_CACHED_ADDRS_PER_HOST),
+                        );
+                        for ip in resolved.addresses {
                             if ips.len() < MAX_CACHED_ADDRS_PER_HOST && !ips.contains(&ip) {
                                 ips.push(ip);
                             }
@@ -259,7 +271,7 @@ impl DnsCache {
     ) -> Option<Vec<SocketAddr>>
     where
         F: Fn(String, u16, Instant) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = io::Result<stub::ResolvedIps>> + Send + 'static,
+        Fut: Future<Output = io::Result<ResolvedIps>> + Send + 'static,
     {
         if host.len() > MAX_CACHED_HOST_LEN {
             return None;
@@ -339,8 +351,8 @@ impl DnsCache {
             let resolve = Arc::clone(&resolve);
             async move {
                 let addrs = resolve(host, port, deadline).await?;
-                Ok(stub::ResolvedIps {
-                    ips: addrs.into_iter().map(|a| a.ip()).collect(),
+                Ok(ResolvedIps {
+                    addresses: addrs.into_iter().map(|a| a.ip()).collect(),
                     ttl,
                 })
             }
@@ -357,7 +369,7 @@ impl DnsCache {
     ) -> io::Result<Vec<SocketAddr>>
     where
         F: Fn(String, u16, Instant) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = io::Result<stub::ResolvedIps>> + Send + 'static,
+        Fut: Future<Output = io::Result<ResolvedIps>> + Send + 'static,
     {
         if Instant::now() >= deadline {
             return Err(timed_out());
@@ -367,7 +379,7 @@ impl DnsCache {
                 .await
                 .map(|resolved| {
                     resolved
-                        .ips
+                        .addresses
                         .into_iter()
                         .map(|ip| SocketAddr::new(ip, port))
                         .collect()
@@ -464,7 +476,7 @@ impl DnsCache {
                     .await
                     .map(|resolved| {
                         resolved
-                            .ips
+                            .addresses
                             .into_iter()
                             .map(|ip| SocketAddr::new(ip, port))
                             .collect()
@@ -541,61 +553,45 @@ fn cache() -> &'static Arc<DnsCache> {
     })
 }
 
-async fn resolve_domain(
-    host: String,
-    port: u16,
-    deadline: Instant,
-) -> io::Result<stub::ResolvedIps> {
-    if let Some(config) = stub::system_resolv_config() {
-        return admitted_async_lookup(
-            Arc::clone(limiter()),
-            deadline,
-            Box::pin(async move { stub::resolve_with_config(&config, &host, deadline).await }),
-        )
-        .await;
-    }
-
-    // Fallback for platforms without `/etc/resolv.conf` (e.g. Windows/Android)
-    // or hosts with no configured nameservers.
+async fn resolve_domain(host: String, port: u16, deadline: Instant) -> io::Result<ResolvedIps> {
+    // `lookup_host` runs `getaddrinfo` on Tokio's blocking pool; the OS
+    // resolver consults `/etc/hosts` and `/etc/resolv.conf`. The admission
+    // permit is held by the spawned job until `getaddrinfo` returns, even
+    // when the caller stops waiting at `deadline` (`admitted_lookup`).
     let addrs = admitted_lookup(Arc::clone(limiter()), deadline, move || async move {
         lookup_host((host.as_str(), port))
             .await
             .map(|addresses| addresses.collect::<Vec<_>>())
     })
     .await?;
-    Ok(stub::ResolvedIps {
-        ips: addrs.into_iter().map(|addr| addr.ip()).collect(),
-        ttl: stub::DEFAULT_RECORD_TTL,
+    Ok(ResolvedIps {
+        addresses: addrs.into_iter().map(|addr| addr.ip()).collect(),
+        ttl: DEFAULT_RECORD_TTL,
     })
 }
 
 /// Returns cached addresses for `host:port` without blocking or awaiting.
 ///
-/// IP literals and `/etc/hosts` entries return immediately. Fresh and
-/// stale-while-revalidate entries in the unified DNS cache return immediately
-/// (with stale entries triggering a background refresh).
+/// IP literals return immediately. Fresh and stale-while-revalidate entries
+/// in the unified DNS cache return immediately (with stale entries
+/// triggering a background refresh); a miss returns `None` so the caller can
+/// fall back to [`lookup_host_until`].
 pub fn lookup_cached(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
     if let Ok(address) = host.parse::<IpAddr>() {
         return Some(vec![SocketAddr::new(address, port)]);
     }
-    if let Some(ips) = stub::lookup_etc_hosts(host) {
-        return Some(
-            ips.into_iter()
-                .map(|ip| SocketAddr::new(ip, port))
-                .collect(),
-        );
-    }
     cache().lookup_cached_with(host, port, resolve_domain)
 }
 
-/// Resolves `host:port` before `deadline` using the native async DNS stub
-/// resolver (with `/etc/hosts` and `/etc/resolv.conf`) and unified TTL-aware
-/// stale-while-revalidate cache.
+/// Resolves `host:port` before `deadline` using the OS `getaddrinfo` path
+/// and the unified fixed-TTL stale-while-revalidate cache.
 ///
-/// Numeric literals and `/etc/hosts` entries return directly without acquiring
-/// a concurrency permit. Native async stub lookups cancel immediately on
-/// timeout and release their permit without occupying blocking threads. On
-/// platforms without `/etc/resolv.conf`, falls back to bounded `getaddrinfo`.
+/// Numeric literals return directly without acquiring a concurrency permit.
+/// `getaddrinfo` consults `/etc/hosts` and `/etc/resolv.conf` itself. Each
+/// resolver job holds an admission permit (see [`MAX_CONCURRENT_JOBS`])
+/// until the blocking lookup returns, even if the caller times out first,
+/// so a resolver outage cannot exhaust the blocking pool. Concurrent cold
+/// lookups for one hostname coalesce onto a single job.
 pub async fn lookup_host_until(
     host: &str,
     port: u16,
@@ -604,35 +600,9 @@ pub async fn lookup_host_until(
     if let Ok(address) = host.parse::<IpAddr>() {
         return Ok(vec![SocketAddr::new(address, port)]);
     }
-    if let Some(ips) = stub::lookup_etc_hosts(host) {
-        return Ok(ips
-            .into_iter()
-            .map(|ip| SocketAddr::new(ip, port))
-            .collect());
-    }
     cache()
         .lookup_with_ttl(host, port, deadline, resolve_domain)
         .await
-}
-
-/// Runs one cancellable native async resolver job under an admission permit.
-///
-/// Dropping this future on timeout or caller cancellation drops the underlying
-/// sockets and releases the semaphore permit immediately, avoiding permit
-/// starvation during resolver outages.
-async fn admitted_async_lookup<Fut>(
-    limiter: Arc<Semaphore>,
-    deadline: Instant,
-    job: Fut,
-) -> io::Result<stub::ResolvedIps>
-where
-    Fut: Future<Output = io::Result<stub::ResolvedIps>>,
-{
-    let _permit = timeout_at(deadline, limiter.acquire_owned())
-        .await
-        .map_err(|_| timed_out())?
-        .map_err(|_| io::Error::other("DNS admission limiter closed"))?;
-    timeout_at(deadline, job).await.map_err(|_| timed_out())?
 }
 
 /// Runs one resolver job under an admission permit.
@@ -1480,102 +1450,6 @@ mod tests {
         assert_eq!(updated, vec![SocketAddr::from(([192, 0, 2, 2], 443))]);
     }
 
-    /// Offset just past the question section (name + qtype + qclass).
-    ///
-    /// Stub queries end with an EDNS0 OPT record after the question, so
-    /// fixtures must not read the qtype from the packet tail or echo the
-    /// whole query tail as the question.
-    fn query_question_end(query: &[u8]) -> usize {
-        let mut offset = 12;
-        loop {
-            let len = usize::from(*query.get(offset).expect("query name label"));
-            offset += 1;
-            if len == 0 {
-                break;
-            }
-            offset += len;
-        }
-        offset + 4
-    }
-
-    fn query_qtype(query: &[u8]) -> u16 {
-        let end = query_question_end(query);
-        u16::from_be_bytes([query[end - 4], query[end - 3]])
-    }
-
-    fn build_dns_answer(query: &[u8], flags: u16, answers: &[(u16, u32, &[u8])]) -> Vec<u8> {
-        let mut resp = Vec::new();
-        // Echo transaction ID from query.
-        resp.extend_from_slice(&query[..2]);
-        resp.extend_from_slice(&flags.to_be_bytes());
-        resp.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
-        resp.extend_from_slice(&(answers.len() as u16).to_be_bytes()); // ANCOUNT
-        resp.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
-        resp.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
-        // Echo original question section (not the trailing EDNS0 OPT).
-        resp.extend_from_slice(&query[12..query_question_end(query)]);
-        for &(rtype, ttl, rdata) in answers {
-            // Compression pointer to QNAME at offset 12 (0xc00c).
-            resp.extend_from_slice(&[0xc0, 0x0c]);
-            resp.extend_from_slice(&rtype.to_be_bytes());
-            resp.extend_from_slice(&1u16.to_be_bytes()); // CLASS IN
-            resp.extend_from_slice(&ttl.to_be_bytes());
-            resp.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
-            resp.extend_from_slice(rdata);
-        }
-        resp
-    }
-
-    #[tokio::test]
-    async fn native_async_lookup_releases_permit_immediately_on_timeout_and_cancel() {
-        // Bind a blackhole UDP socket that never replies.
-        let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0")
-            .await
-            .expect("bind blackhole");
-        let ns_addr = blackhole.local_addr().expect("blackhole addr");
-        let cfg = stub::ResolvConfig {
-            nameservers: vec![ns_addr],
-            search: Vec::new(),
-            ndots: 1,
-            timeout: Duration::from_secs(5),
-            attempts: 1,
-        };
-
-        let limiter = Arc::new(Semaphore::new(1));
-        let deadline = Instant::now() + Duration::from_millis(30);
-        let cfg_clone = cfg.clone();
-        let err = admitted_async_lookup(Arc::clone(&limiter), deadline, async move {
-            stub::resolve_with_config(&cfg_clone, "stalled.example", deadline).await
-        })
-        .await
-        .expect_err("stalled UDP resolver must time out");
-        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-        assert_eq!(
-            limiter.available_permits(),
-            1,
-            "native async timeout must immediately release its permit with zero starvation"
-        );
-
-        // Caller cancellation must also release the permit immediately.
-        let limiter_cancel = Arc::clone(&limiter);
-        let handle = tokio::spawn(async move {
-            let dl = Instant::now() + Duration::from_secs(30);
-            admitted_async_lookup(limiter_cancel, dl, async move {
-                stub::resolve_with_config(&cfg, "stalled.example", dl).await
-            })
-            .await
-        });
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(limiter.available_permits(), 0);
-        handle.abort();
-        let _ = handle.await;
-        assert_eq!(
-            limiter.available_permits(),
-            1,
-            "aborting a native async lookup must release its permit immediately"
-        );
-    }
-
     #[tokio::test(start_paused = true)]
     async fn cache_honors_per_record_dns_ttl() {
         let cache = Arc::new(DnsCache::new(Duration::from_secs(30), 16));
@@ -1593,8 +1467,13 @@ mod tests {
                         let calls = Arc::clone(&calls);
                         async move {
                             let n = calls.fetch_add(1, Ordering::SeqCst);
-                            Ok(stub::ResolvedIps {
-                                ips: vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, (n + 1) as u8))],
+                            Ok(ResolvedIps {
+                                addresses: vec![IpAddr::V4(Ipv4Addr::new(
+                                    192,
+                                    0,
+                                    2,
+                                    (n + 1) as u8,
+                                ))],
                                 ttl: Duration::from_secs(10),
                             })
                         }
@@ -1612,8 +1491,8 @@ mod tests {
                 443,
                 Instant::now() + Duration::from_secs(2),
                 move |_, _, _| async move {
-                    Ok(stub::ResolvedIps {
-                        ips: vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))],
+                    Ok(ResolvedIps {
+                        addresses: vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))],
                         ttl: Duration::from_secs(120),
                     })
                 },
@@ -1634,8 +1513,13 @@ mod tests {
                         let calls = Arc::clone(&calls);
                         async move {
                             let n = calls.fetch_add(1, Ordering::SeqCst);
-                            Ok(stub::ResolvedIps {
-                                ips: vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, (n + 1) as u8))],
+                            Ok(ResolvedIps {
+                                addresses: vec![IpAddr::V4(Ipv4Addr::new(
+                                    192,
+                                    0,
+                                    2,
+                                    (n + 1) as u8,
+                                ))],
                                 ttl: Duration::from_secs(10),
                             })
                         }
@@ -1662,255 +1546,6 @@ mod tests {
         assert_eq!(
             long_cached,
             vec![SocketAddr::from(([198, 51, 100, 1], 443))]
-        );
-    }
-
-    #[tokio::test]
-    async fn stub_resolves_a_and_aaaa_with_min_ttl_and_tcp_truncation_fallback() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        // Bind UDP + TCP on the same loopback port so TC=1 falls back to TCP.
-        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0")
-            .await
-            .expect("bind udp");
-        let addr = udp.local_addr().expect("udp addr");
-        let tcp = tokio::net::TcpListener::bind(addr)
-            .await
-            .expect("bind tcp on same port");
-
-        let udp_task = tokio::spawn(async move {
-            let mut buf = [0u8; 512];
-            for _ in 0..2 {
-                let (n, peer) = udp.recv_from(&mut buf).await.expect("udp recv");
-                let qtype = query_qtype(&buf[..n]);
-                let resp = if qtype == 1 {
-                    // Return TC=1 (truncated) for A query so stub must retry over TCP.
-                    build_dns_answer(&buf[..n], 0x8380, &[])
-                } else {
-                    // Return AAAA over UDP with TTL=90.
-                    build_dns_answer(
-                        &buf[..n],
-                        0x8180,
-                        &[(28, 90, &Ipv6Addr::LOCALHOST.octets())],
-                    )
-                };
-                udp.send_to(&resp, peer).await.expect("udp send");
-            }
-        });
-
-        let tcp_task = tokio::spawn(async move {
-            let (mut stream, _) = tcp.accept().await.expect("tcp accept");
-            let mut len_buf = [0u8; 2];
-            stream.read_exact(&mut len_buf).await.expect("tcp len");
-            let qlen = usize::from(u16::from_be_bytes(len_buf));
-            let mut query = vec![0u8; qlen];
-            stream.read_exact(&mut query).await.expect("tcp query");
-            // Return A over TCP with TTL=42.
-            let resp = build_dns_answer(&query, 0x8180, &[(1, 42, &[203, 0, 113, 7])]);
-            let rlen = (resp.len() as u16).to_be_bytes();
-            stream.write_all(&rlen).await.expect("tcp write len");
-            stream.write_all(&resp).await.expect("tcp write resp");
-        });
-
-        let cfg = stub::ResolvConfig {
-            nameservers: vec![addr],
-            search: Vec::new(),
-            ndots: 1,
-            timeout: Duration::from_secs(2),
-            attempts: 1,
-        };
-        let resolved = stub::resolve_with_config(
-            &cfg,
-            "dual.example",
-            Instant::now() + Duration::from_secs(3),
-        )
-        .await
-        .expect("stub must resolve A over TCP fallback and AAAA over UDP");
-
-        assert_eq!(
-            resolved.ips,
-            vec![
-                IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)),
-                IpAddr::V6(Ipv6Addr::LOCALHOST),
-            ]
-        );
-        assert_eq!(
-            resolved.ttl,
-            Duration::from_secs(42),
-            "effective TTL must be the minimum across A (42s) and AAAA (90s)"
-        );
-
-        udp_task.await.expect("udp task");
-        tcp_task.await.expect("tcp task");
-    }
-
-    #[tokio::test]
-    async fn stub_fails_over_from_servfail_nameserver_to_healthy_secondary() {
-        let bad_ns = tokio::net::UdpSocket::bind("127.0.0.1:0")
-            .await
-            .expect("bind bad ns");
-        let good_ns = tokio::net::UdpSocket::bind("127.0.0.1:0")
-            .await
-            .expect("bind good ns");
-        let bad_addr = bad_ns.local_addr().expect("bad addr");
-        let good_addr = good_ns.local_addr().expect("good addr");
-
-        let bad_task = tokio::spawn(async move {
-            let mut buf = [0u8; 512];
-            for _ in 0..2 {
-                let (n, peer) = bad_ns.recv_from(&mut buf).await.expect("bad recv");
-                // RCODE=2 (SERVFAIL)
-                let resp = build_dns_answer(&buf[..n], 0x8182, &[]);
-                bad_ns.send_to(&resp, peer).await.expect("bad send");
-            }
-        });
-        let good_task = tokio::spawn(async move {
-            let mut buf = [0u8; 512];
-            for _ in 0..2 {
-                let (n, peer) = good_ns.recv_from(&mut buf).await.expect("good recv");
-                let qtype = query_qtype(&buf[..n]);
-                let resp = if qtype == 1 {
-                    build_dns_answer(&buf[..n], 0x8180, &[(1, 1, &[198, 51, 100, 9])])
-                } else {
-                    build_dns_answer(&buf[..n], 0x8180, &[])
-                };
-                good_ns.send_to(&resp, peer).await.expect("good send");
-            }
-        });
-
-        let cfg = stub::ResolvConfig {
-            nameservers: vec![bad_addr, good_addr],
-            search: Vec::new(),
-            ndots: 1,
-            timeout: Duration::from_secs(2),
-            attempts: 1,
-        };
-        let resolved = stub::resolve_with_config(
-            &cfg,
-            "failover.example",
-            Instant::now() + Duration::from_secs(3),
-        )
-        .await
-        .expect("must fail over to second nameserver");
-        assert_eq!(
-            resolved.ips,
-            vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9))]
-        );
-        assert_eq!(
-            resolved.ttl,
-            stub::MIN_RECORD_TTL,
-            "1s record TTL must be clamped to MIN_RECORD_TTL"
-        );
-
-        bad_task.await.expect("bad task");
-        good_task.await.expect("good task");
-    }
-
-    #[tokio::test]
-    async fn stub_rejects_answer_with_mismatched_question() {
-        // Server echoes the id/flags but answers for `other.example` with a
-        // large TTL. The stub must not accept it for `victim.example`.
-        let server = tokio::net::UdpSocket::bind("127.0.0.1:0")
-            .await
-            .expect("bind server");
-        let addr = server.local_addr().expect("server addr");
-        let server_task = tokio::spawn(async move {
-            let mut buf = [0u8; 512];
-            for _ in 0..2 {
-                let (n, peer) = server.recv_from(&mut buf).await.expect("recv query");
-                let query = &buf[..n];
-                let qtype = query_qtype(query);
-                let mut resp = Vec::new();
-                resp.extend_from_slice(&query[..2]);
-                resp.extend_from_slice(&0x8180u16.to_be_bytes());
-                resp.extend_from_slice(&1u16.to_be_bytes());
-                resp.extend_from_slice(&1u16.to_be_bytes());
-                resp.extend_from_slice(&0u16.to_be_bytes());
-                resp.extend_from_slice(&0u16.to_be_bytes());
-                for label in ["other", "example"] {
-                    resp.push(label.len() as u8);
-                    resp.extend_from_slice(label.as_bytes());
-                }
-                resp.push(0);
-                resp.extend_from_slice(&qtype.to_be_bytes());
-                resp.extend_from_slice(&1u16.to_be_bytes());
-                resp.extend_from_slice(&[0xc0, 0x0c]);
-                resp.extend_from_slice(&qtype.to_be_bytes());
-                resp.extend_from_slice(&1u16.to_be_bytes());
-                resp.extend_from_slice(&300u32.to_be_bytes());
-                if qtype == 1 {
-                    resp.extend_from_slice(&4u16.to_be_bytes());
-                    resp.extend_from_slice(&[6, 6, 6, 6]);
-                } else {
-                    resp.extend_from_slice(&16u16.to_be_bytes());
-                    resp.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
-                }
-                server.send_to(&resp, peer).await.expect("send answer");
-            }
-        });
-        let cfg = stub::ResolvConfig {
-            nameservers: vec![addr],
-            search: Vec::new(),
-            ndots: 1,
-            timeout: Duration::from_secs(2),
-            attempts: 1,
-        };
-        let result = stub::resolve_with_config(
-            &cfg,
-            "victim.example",
-            Instant::now() + Duration::from_secs(3),
-        )
-        .await;
-        server_task.await.expect("server task");
-        assert!(
-            result.is_err(),
-            "mismatched-question answer must be rejected, got {result:?}"
-        );
-    }
-
-    #[test]
-    fn stub_parsers_reject_malformed_and_cyclic_dns_packets_without_panicking() {
-        // Truncated header.
-        assert!(stub::parse_response(&[0, 1, 2], 1, "example.com", 1).is_err());
-        // Transaction ID mismatch.
-        assert!(
-            stub::parse_response(
-                &[0, 2, 0x81, 0x80, 0, 0, 0, 0, 0, 0, 0, 0],
-                1,
-                "example.com",
-                1
-            )
-            .is_err()
-        );
-        // Self-referential compression pointer loop at offset 12 (0xc0 0x0c).
-        let cyclic = [
-            0x00, 0x01, 0x81, 0x80, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x0c,
-            0x00, 0x01, 0x00, 0x01,
-        ];
-        assert!(stub::parse_response(&cyclic, 1, "example.com", 1).is_err());
-
-        // resolv.conf and hosts parsing.
-        let cfg = stub::parse_resolv_conf(
-            "# comment\nnameserver 1.1.1.1\nnameserver 2606:4700:4700::1111\nsearch corp.local\noptions ndots:2 timeout:3 attempts:2\n",
-        );
-        assert_eq!(cfg.nameservers.len(), 2);
-        assert_eq!(cfg.search, vec!["corp.local"]);
-        assert_eq!(cfg.ndots, 2);
-        assert_eq!(cfg.timeout, Duration::from_secs(3));
-        assert_eq!(cfg.attempts, 2);
-
-        let hosts =
-            stub::parse_etc_hosts("127.0.0.1 localhost mybox.local # inline\n::1 localhost\n");
-        assert_eq!(
-            hosts.get("localhost"),
-            Some(&vec![
-                IpAddr::V4(Ipv4Addr::LOCALHOST),
-                IpAddr::V6(Ipv6Addr::LOCALHOST)
-            ])
-        );
-        assert_eq!(
-            hosts.get("mybox.local"),
-            Some(&vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
         );
     }
 

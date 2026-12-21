@@ -307,25 +307,12 @@ silent drop, so Android's opportunistic Private DNS probe fails over promptly.
 Port 853 to any other private destination still drops silently, and other
 ports to the peer keep normal destination policy.
 
-The stub resolver binds a response to its query before it trusts flags or
-records. `QDCOUNT` must be 1. The question name (case-insensitive), qtype, and
-qclass (`IN`) must equal the query. A mismatch is rejected before `TC` or rcode
-handling; it does not become a truncated or error answer. `ANCOUNT` above 64
-is clamped to the first 64 answer records (records past the bound are ignored;
-a malformed record within the bound still fails the response).
-
-Stub queries carry one EDNS0 OPT record. The OPT record advertises a
-1232-byte UDP payload. A response OPT record in the additional section does
-not affect answer parsing.
-
-The stub resolver races the A and AAAA queries for one name. The first family
-with a non-empty answer starts a 25 ms grace window. If the other family
-answers inside the window, the stub merges both families in A-then-AAAA
-order. Otherwise the stub drops the pending family query. An empty,
-NXDOMAIN, or error result from the first family does not start the window.
-Each attempt also races all configured nameservers, at most 4, against one
-shared deadline. The first validated answer wins. A forged or mismatched
-packet fails only its own lane and never wins the race.
+The server resolves target and cover hostnames through the OS `getaddrinfo`
+resolver inside the bounded 32-job DNS admission semaphore (blocking permits
+stay held past the caller deadline so a resolver outage cannot grow the
+blocking pool), with in-flight coalescing, a 300 s fixed positive cache TTL
+plus a 90 s stale-while-revalidate window (errors and empty answers are never
+cached). The custom async DNS stub resolver has been removed.
 
 The TUN DNS cache rejects a response with more than 128 records in any
 section. It does not clamp the response to 128 records. A `TC=1` response is
