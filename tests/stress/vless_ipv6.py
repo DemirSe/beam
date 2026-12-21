@@ -80,7 +80,7 @@ def main() -> int:
     template = repo / "config.example.toml"
     priv = next(l.split('"')[1] for l in template.read_text().splitlines() if l.startswith("private_key"))
     pubkey = reality_public_key(priv)
-    for encoding in ("xudp", "packetaddr"):
+    for encoding in ("xudp",):
         out = Path(tempfile.mkdtemp(prefix=f"ipv6-{encoding}-"))
         cover_port = free_port()
         cover = socket.socket(); cover.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

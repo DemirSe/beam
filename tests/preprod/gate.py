@@ -18,7 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMA = "beam-preprod-evidence/1"
 PHASES = ("tun", "protocols", "bench", "stress")
-MODES = ("xudp", "legacy", "packetaddr")
+MODES = ("xudp",)
 PROBES = (
     "tcp-http-v4", "tcp-http-v6", "udp-echo", "udp-echo-v6",
     "dns-udp", "dns-udp-v6", "quic-udp", "https-direct",

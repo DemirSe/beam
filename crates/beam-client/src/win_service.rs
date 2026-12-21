@@ -22,14 +22,13 @@
 //! WindowsRouteGuard::setup(tun_luid, tun_cidr, mtu, auto_route, strict_kill_switch,
 //!                          server_ips, initial_local_dns, tun_dns_peer, bypass_cidrs,
 //!                          active_if, state_path) -> io::Result<Self>
-//! WindowsRouteGuard::install_dynamic_bypass_ip(&mut self, ip: IpAddr)
 //! WindowsRouteGuard::update_bypass_gateway(&mut self, gw: &PhysicalGateways,
 //!                                          local_dns: Option<IpAddr>) -> bool
 //! WindowsRouteGuard::bypass_routes_installed(&self) -> bool
 //! win_routes::cleanup_persisted_routes(path: &Path) -> io::Result<usize>
 //! ```
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -587,7 +586,7 @@ async fn supervise(
 }
 
 /// Opens WinTun, installs routes and leak protection, wires the socket
-/// protectors and the DNS bypass callback, and starts the monitor and engine.
+/// protectors, and starts the monitor and engine.
 async fn start_tunnel(
     shared: &Shared,
     power_resume_rx: watch::Receiver<u64>,
@@ -662,21 +661,6 @@ async fn start_tunnel(
         config.engine.client.socket_protector_v6 = Some(active_if.make_socket_protector(true));
     }
     if let Some(dns) = config.engine.dns.as_mut() {
-        let routes_callback = Arc::clone(&routes);
-        dns.on_bypass_ips = Some(Arc::new(move |ips: Vec<IpAddr>| {
-            let routes_background = Arc::clone(&routes_callback);
-            tokio::task::spawn_blocking(move || {
-                let mut slot = routes_background.lock().unwrap_or_else(|poisoned| {
-                    warn!("recovering poisoned routes lock; route state may be half-migrated");
-                    poisoned.into_inner()
-                });
-                if let Some(guard) = slot.as_mut() {
-                    for ip in ips {
-                        guard.install_dynamic_bypass_ip(ip);
-                    }
-                }
-            })
-        }));
         if auto_route {
             let local_upstream = dns.local_upstream;
             dns.local_socket_protector = Some(local_dns_protector(&active_if, local_upstream));
@@ -734,9 +718,9 @@ async fn start_tunnel(
 ///
 /// The engine stops first so the adapter closes before the route guard removes
 /// split routes and WFP filters. Taking the guard out of `routes` synchronously
-/// inside a blocking task guarantees that a late-finishing detached
-/// `on_bypass_ips` task cannot drop the previous session's guard after a
-/// subsequent `start_tunnel` has begun.
+/// inside a blocking task guarantees that a late-finishing detached task
+/// cannot drop the previous session's guard after a subsequent
+/// `start_tunnel` has begun.
 async fn stop_tunnel(mut tunnel: Running, engine_exited: bool, monitor_exited: bool) {
     let ifname = tunnel.ifname;
     let _ = tunnel.shutdown.send(true);

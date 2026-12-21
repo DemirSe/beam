@@ -36,8 +36,7 @@
 #   TUN_OUT         run directory (default: ~/.cache/beam/tun/<timestamp>)
 #   SKIP_BUILD=1    reuse target/<profile>/beam and the H3 origin binary
 #   H3_ORIGIN_BIN   use a prebuilt h3-origin binary instead of building it
-#   UDP_MODE        sing-box packet_encoding: xudp, packetaddr, or legacy
-#                   (default xudp; legacy renders packet_encoding "")
+#   UDP_MODE        sing-box packet_encoding: xudp (default xudp)
 #   TUN_RTT_MS      round-trip delay to apply to the client/server veth with
 #                   netem, split evenly across both sides (default 0)
 #   TUN_LOSS_PCT    packet loss percent to apply on both veth sides (default 0)
@@ -201,7 +200,7 @@ while [ $# -gt 0 ]; do
 done
 
 case "$UDP_MODE" in
-  xudp|packetaddr|legacy) ;;
+  xudp) ;;
   *) echo "tun-harness: unknown UDP mode: $UDP_MODE" >&2; exit 2 ;;
 esac
 case "$SUITE" in

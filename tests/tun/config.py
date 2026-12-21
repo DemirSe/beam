@@ -129,9 +129,9 @@ def main() -> int:
     )
     parser.add_argument(
         "--packet-encoding",
-        choices=("xudp", "packetaddr", "legacy"),
+        choices=("xudp",),
         default="xudp",
-        help="sing-box UDP mode: xudp, packetaddr, or legacy (empty string)",
+        help="sing-box UDP mode: xudp",
     )
     parser.add_argument(
         "--log-level",
@@ -185,9 +185,7 @@ def main() -> int:
                     "server_port": int(args.listen.rsplit(":", 1)[1]),
                     "uuid": user_id,
                     "flow": flow,
-                    "packet_encoding": (
-                        "" if args.packet_encoding == "legacy" else args.packet_encoding
-                    ),
+                    "packet_encoding": args.packet_encoding,
                     "tls": {
                         "enabled": True,
                         "server_name": server_names[0],

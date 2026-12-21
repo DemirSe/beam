@@ -390,7 +390,7 @@ impl TlsStream {
     /// reads (`32 KiB` per `read(2)`).
     ///
     /// Call only when Vision Direct handoff is impossible (for example, XUDP,
-    /// legacy UDP, non-Vision TCP, or after Vision `Command::End`), because
+    /// non-Vision TCP, or after Vision `Command::End`), because
     /// bulk reads may pull multiple TLS records in a single socket read.
     pub fn enable_bulk_reads(&mut self) {
         if self.read_raw || self.bulk_reads {

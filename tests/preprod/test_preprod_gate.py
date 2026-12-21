@@ -207,11 +207,11 @@ class GateTests(unittest.TestCase):
         problems = self._check()
         self.assertTrue(any("stress: failed checks" in item for item in problems))
 
-        path = self.root / "tun" / "legacy" / "results-beam.tsv"
+        path = self.root / "tun" / "xudp" / "results-beam.tsv"
         rows = path.read_text(encoding="utf-8")
         path.write_text(rows.replace(f"{gate.PROBES[0]}\tPASS", f"{gate.PROBES[0]}\tFAIL"), encoding="utf-8")
         problems = self._check()
-        self.assertTrue(any(f"tun/legacy: {gate.PROBES[0]}" in item for item in problems))
+        self.assertTrue(any(f"tun/xudp: {gate.PROBES[0]}" in item for item in problems))
 
     def test_a_missing_beam_client_row_fails(self) -> None:
         # The inner-datagram sizes are decided only by the beam-client arm, so

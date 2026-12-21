@@ -1,7 +1,7 @@
 name: interop
 
 # Authenticated end-to-end path: socks5 -> pinned sing-box -> VLESS/REALITY ->
-# beam, covering both datagram encodings, plus `beam generate` through pinned
+# beam, covering the XUDP datagram encoding, plus `beam generate` through pinned
 # sing-box and Xray clients.
 on:
   push:
@@ -27,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        encoding: [xudp, packetaddr]
+        encoding: [xudp]
     steps:
       - uses: actions/checkout@v4
       - name: Load pinned tool versions
@@ -65,21 +65,19 @@ jobs:
           fi
           sing-box version
 
-          if [ "${{ matrix.encoding }}" = "packetaddr" ]; then
-            if [ -x "$cache_dir/xray-${XRAY_VERSION}" ]; then
-              sudo install -m 0755 "$cache_dir/xray-${XRAY_VERSION}" /usr/local/bin/xray
-            else
-              curl -fsSL -o /tmp/xray.zip \
-                "https://github.com/XTLS/Xray-core/releases/download/v${XRAY_VERSION}/Xray-linux-64.zip"
-              echo "${XRAY_SHA256}  /tmp/xray.zip" | sha256sum -c -
-              rm -rf /tmp/xray
-              mkdir -p /tmp/xray
-              unzip -q -o /tmp/xray.zip -d /tmp/xray
-              sudo install -m 0755 /tmp/xray/xray /usr/local/bin/xray
-              install -m 0755 /tmp/xray/xray "$cache_dir/xray-${XRAY_VERSION}"
-            fi
-            xray version | head -2
+          if [ -x "$cache_dir/xray-${XRAY_VERSION}" ]; then
+            sudo install -m 0755 "$cache_dir/xray-${XRAY_VERSION}" /usr/local/bin/xray
+          else
+            curl -fsSL -o /tmp/xray.zip \
+              "https://github.com/XTLS/Xray-core/releases/download/v${XRAY_VERSION}/Xray-linux-64.zip"
+            echo "${XRAY_SHA256}  /tmp/xray.zip" | sha256sum -c -
+            rm -rf /tmp/xray
+            mkdir -p /tmp/xray
+            unzip -q -o /tmp/xray.zip -d /tmp/xray
+            sudo install -m 0755 /tmp/xray/xray /usr/local/bin/xray
+            install -m 0755 /tmp/xray/xray "$cache_dir/xray-${XRAY_VERSION}"
           fi
+          xray version | head -2
       - name: HTTPS through the tunnel
         if: matrix.encoding == 'xudp'
         run: |
@@ -118,7 +116,7 @@ jobs:
           python3 tests/stress/vless_interop.py --beam target/release/beam \
             --sing-box /usr/local/bin/sing-box --repo . --encoding ${{ matrix.encoding }}
       - name: Generated identity through stock clients
-        if: matrix.encoding == 'packetaddr' && !cancelled() && steps.build.outcome == 'success' && steps.install.outcome == 'success'
+        if: matrix.encoding == 'xudp' && !cancelled() && steps.build.outcome == 'success' && steps.install.outcome == 'success'
         run: |
           set -o pipefail
           python3 tests/stress/vless_generated.py --beam target/release/beam \

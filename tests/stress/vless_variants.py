@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Transport variants: Vision vs plain flow, xudp/packetaddr vs legacy VLESS UDP."""
+"""Transport variants: Vision vs plain flow, over XUDP."""
 from __future__ import annotations
 import hashlib, socket, subprocess, sys, tempfile, threading, time
 from pathlib import Path
@@ -102,7 +102,7 @@ def run_variant(label, beam, sing_box, repo, flow, encoding, template, pubkey):
             if udp_payload(reply)[1:] == body:
                 good += 1
         udp.close(); control.close()
-        check(f"{label}_udp", good == 40, f"echoed={good}/40 encoding={encoding or 'legacy'}")
+        check(f"{label}_udp", good == 40, f"echoed={good}/40 encoding={encoding}")
         check(f"{label}_alive", server.poll() is None, "running")
         return server, client, tcp_echo, udp_echo, cover, sl, cl
     except Exception:
@@ -120,9 +120,7 @@ def main() -> int:
     pubkey = reality_public_key(priv)
     for label, flow, encoding in (
         ("vision_xudp", "xtls-rprx-vision", "xudp"),
-        ("vision_legacy", "xtls-rprx-vision", None),
         ("plain_xudp", "", "xudp"),
-        ("plain_legacy", "", None),
     ):
         handles = None
         try:

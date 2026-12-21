@@ -154,13 +154,12 @@ pub use imp::*;
 
 #[cfg(windows)]
 mod imp {
-    use std::collections::VecDeque;
     use std::io;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, LazyLock};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use beam_core::client::SocketProtector;
     use beam_sys::bind_socket_to_interface_v4;
@@ -193,17 +192,9 @@ mod imp {
     /// win against the automatic metric of the physical adapters.
     const ROUTE_METRIC: u32 = 5;
 
-    /// Dynamic `bypass.domains` entries kept per address family.
-    const MAX_DYNAMIC_BYPASS_IPS: usize = 256;
-    /// Lifetime of a dynamic `bypass.domains` entry.
-    const DYNAMIC_BYPASS_TTL: Duration = Duration::from_secs(3600);
-
     /// At most 3 route-lookup warnings per 60 s window.
     static ROUTE_CHECK_LOG: LazyLock<RateLimiter> =
         LazyLock::new(|| RateLimiter::new(3, Duration::from_secs(60)));
-    /// At most 3 dynamic-bypass cap warnings per 600 s window.
-    static DYNAMIC_BYPASS_CAP_LOG: LazyLock<RateLimiter> =
-        LazyLock::new(|| RateLimiter::new(3, Duration::from_secs(600)));
     /// At most 1 routes-state write warning per 30 s window.
     static ROUTES_STATE_WRITE_LOG: LazyLock<RateLimiter> =
         LazyLock::new(|| RateLimiter::new(1, Duration::from_secs(30)));
@@ -294,8 +285,6 @@ mod imp {
         active_if: ActivePhysicalInterface,
         current_gw: PhysicalGateways,
         static_bypass: Vec<(IpAddr, u8)>,
-        dynamic_bypass_v4: VecDeque<(IpAddr, Instant)>,
-        dynamic_bypass_v6: VecDeque<(IpAddr, Instant)>,
         split_routes: Vec<InterfaceRoute>,
         server_routes: Vec<Option<InterfaceRoute>>,
         dns_route: Option<InterfaceRoute>,
@@ -355,8 +344,6 @@ mod imp {
                 active_if,
                 current_gw: PhysicalGateways::default(),
                 static_bypass,
-                dynamic_bypass_v4: VecDeque::new(),
-                dynamic_bypass_v6: VecDeque::new(),
                 split_routes: Vec::new(),
                 dns_route: None,
                 extra_routes: Vec::new(),
@@ -526,14 +513,9 @@ mod imp {
         }
 
         /// Destinations that stay reachable outside the tunnel: the server, the
-        /// local DNS upstream, and every configured or resolved bypass address.
+        /// local DNS upstream, and every configured bypass address.
         fn permit_cidrs(&self) -> Vec<(IpAddr, u8)> {
-            let mut out = Vec::with_capacity(
-                self.static_bypass.len()
-                    + self.dynamic_bypass_v4.len()
-                    + self.dynamic_bypass_v6.len()
-                    + 2,
-            );
+            let mut out = Vec::with_capacity(self.static_bypass.len() + 2);
             for ip in &self.server_ips {
                 if !ip.is_loopback() {
                     out.push((*ip, host_prefix(*ip)));
@@ -553,16 +535,6 @@ mod imp {
                 out.push((dns_ip, host_prefix(dns_ip)));
             }
             out.extend(self.static_bypass.iter().copied());
-            out.extend(
-                self.dynamic_bypass_v4
-                    .iter()
-                    .map(|(ip, _)| (*ip, host_prefix(*ip))),
-            );
-            out.extend(
-                self.dynamic_bypass_v6
-                    .iter()
-                    .map(|(ip, _)| (*ip, host_prefix(*ip))),
-            );
             out.sort_unstable();
             out.dedup();
             out
@@ -629,8 +601,7 @@ mod imp {
         ///
         /// Keeps each server route in place when it already targets the
         /// current gateway and is still present in the routing table,
-        /// avoiding a live traffic drop window during dynamic-bypass or
-        /// local-DNS updates.
+        /// avoiding a live traffic drop window during local-DNS updates.
         fn apply_bypass_routes(&mut self) {
             // Per-candidate keep flags aligned with `server_ips` /
             // `server_routes`.
@@ -713,18 +684,6 @@ mod imp {
                     self.extra_routes.push(route);
                 }
             }
-            let dynamic: Vec<IpAddr> = self
-                .dynamic_bypass_v4
-                .iter()
-                .chain(self.dynamic_bypass_v6.iter())
-                .map(|(ip, _)| *ip)
-                .collect();
-            for ip in dynamic {
-                if let Some(route) = self.install_bypass(ip) {
-                    info!(ip = %ip, "installed dynamic bypass.domains route");
-                    self.extra_routes.push(route);
-                }
-            }
             // Park each failed removal that the reinstall did not already
             // track under the exact same tuple, so it stays persisted.
             for route in failed {
@@ -781,96 +740,6 @@ mod imp {
             }
         }
 
-        /// Installs a host route for an IP resolved from a `bypass.domains`
-        /// entry, bounded to [`MAX_DYNAMIC_BYPASS_IPS`] per family with FIFO
-        /// eviction and a [`DYNAMIC_BYPASS_TTL`] lifetime.
-        pub fn install_dynamic_bypass_ip(&mut self, ip: IpAddr) {
-            if !self.auto_route
-                || ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || self.server_ips.contains(&ip)
-                || self.is_in_tun_subnet(ip)
-            {
-                return;
-            }
-            match ip {
-                IpAddr::V4(v4) if v4.is_link_local() || v4.is_broadcast() => return,
-                IpAddr::V6(v6) if v6.is_unicast_link_local() => return,
-                _ => {}
-            }
-
-            let now = Instant::now();
-            let queue = match ip {
-                IpAddr::V4(_) => &mut self.dynamic_bypass_v4,
-                IpAddr::V6(_) => &mut self.dynamic_bypass_v6,
-            };
-            // A repeated resolution only refreshes the entry, which keeps it
-            // newest without touching the routing table.
-            if let Some(position) = queue.iter().position(|(known, _)| *known == ip) {
-                queue.remove(position);
-                queue.push_back((ip, now));
-                return;
-            }
-            let mut evicted = Vec::new();
-            while let Some((oldest, added_at)) = queue.front().copied() {
-                let at_cap = queue.len() >= MAX_DYNAMIC_BYPASS_IPS;
-                let expired = now.saturating_duration_since(added_at) >= DYNAMIC_BYPASS_TTL;
-                if !at_cap && !expired {
-                    break;
-                }
-                if at_cap && let Some(suppressed) = DYNAMIC_BYPASS_CAP_LOG.allow() {
-                    warn!(
-                        cap = MAX_DYNAMIC_BYPASS_IPS,
-                        suppressed,
-                        "dynamic bypass.domains table is full; evicting the oldest route"
-                    );
-                }
-                queue.pop_front();
-                evicted.push(oldest);
-            }
-
-            let mut changed = false;
-            for oldest in evicted {
-                let prefix_len = host_prefix(oldest);
-                // Never remove a route that is also explicitly configured in
-                // `static_bypass`.
-                if self.static_bypass.contains(&(oldest, prefix_len)) {
-                    continue;
-                }
-                let position = self.extra_routes.iter().position(|route| {
-                    route.destination == oldest && route.prefix_len == prefix_len
-                });
-                if let Some(position) = position {
-                    let route = self.extra_routes[position].clone();
-                    // Keep the entry tracked when the delete fails so
-                    // `persist_routes_state` and `Drop` retry it.
-                    if remove_route(&route) {
-                        let _ = self.extra_routes.remove(position);
-                    }
-                    changed = true;
-                }
-            }
-
-            // Only record `ip` in the dynamic bypass table after the OS route
-            // install succeeds, so a failed install can be retried and never
-            // leaks into WFP permits.
-            if let Some(route) = self.install_bypass(ip) {
-                let queue = match ip {
-                    IpAddr::V4(_) => &mut self.dynamic_bypass_v4,
-                    IpAddr::V6(_) => &mut self.dynamic_bypass_v6,
-                };
-                queue.push_back((ip, now));
-                info!(ip = %ip, "installed dynamic bypass.domains route");
-                self.extra_routes.push(route);
-                changed = true;
-            }
-            if changed {
-                self.sync_wfp_permits();
-                self.persist_routes_state();
-            }
-        }
-
         /// Migrates every bypass route to `new_gateways`, keeping the tunnel
         /// split routes fail-closed.
         ///
@@ -887,19 +756,9 @@ mod imp {
             if !self.auto_route {
                 return true;
             }
-            let now = Instant::now();
-            let before = self.dynamic_bypass_v4.len() + self.dynamic_bypass_v6.len();
-            self.dynamic_bypass_v4.retain(|(_, added_at)| {
-                now.saturating_duration_since(*added_at) < DYNAMIC_BYPASS_TTL
-            });
-            self.dynamic_bypass_v6.retain(|(_, added_at)| {
-                now.saturating_duration_since(*added_at) < DYNAMIC_BYPASS_TTL
-            });
-            let expired = self.dynamic_bypass_v4.len() + self.dynamic_bypass_v6.len() != before;
             // Nothing to migrate: keep the installed routes instead of tearing
             // down and re-adding them on every monitor cycle.
-            if !expired
-                && *new_gateways == self.current_gw
+            if *new_gateways == self.current_gw
                 && new_local_dns == self.local_dns_ip
                 && self.bypass_routes_installed()
             {
@@ -1209,8 +1068,6 @@ mod imp {
                 active_if: ActivePhysicalInterface::new(),
                 current_gw: PhysicalGateways::default(),
                 static_bypass: Vec::new(),
-                dynamic_bypass_v4: VecDeque::new(),
-                dynamic_bypass_v6: VecDeque::new(),
                 split_routes: Vec::new(),
                 server_routes: vec![Some(route(v4, 32)), Some(route(v6, 128))],
                 dns_route: None,

@@ -25,11 +25,9 @@ use tracing::{debug, info, warn};
 /// orphaned routes after a `SIGKILL`/OOM crash.
 pub const DEFAULT_ROUTES_STATE_PATH: &str = "/run/beam-client/routes.state";
 
-const MAX_DYNAMIC_BYPASS_IPS: usize = 256;
 /// Bounded `EINTR` retries for TUN reads/writes: the 17th interrupted
 /// attempt surfaces an error instead of spinning on one packet forever.
 const MAX_INTERRUPTED: u32 = 16;
-const DYNAMIC_BYPASS_TTL: Duration = Duration::from_secs(3600);
 const MAX_PERSISTED_ROUTES: usize = 1024;
 /// Maximum `routes.state` size read during cleanup: 256 KiB, matching
 /// `beam_core::bounded_read`. Real state files are far below it.
@@ -47,15 +45,6 @@ const IP_CHILD_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const MAX_IP_OUTPUT_BYTES: u64 = 64 * 1024;
 /// Keep the whole shutdown/cleanup sequence below `TimeoutStopSec=45s`.
 const SHUTDOWN_IP_BUDGET: Duration = Duration::from_secs(30);
-/// At most one `warn!` for a full dynamic-bypass table per interval and address
-/// family, so a busy host with `bypass.domains` cannot flood the journal and an
-/// IPv4 warning does not silence IPv6.
-const DYNAMIC_BYPASS_CAP_WARN_INTERVAL: Duration = Duration::from_secs(600);
-static DYNAMIC_BYPASS_CAP_WARNED_V4_AT: std::sync::Mutex<Option<Instant>> =
-    std::sync::Mutex::new(None);
-static DYNAMIC_BYPASS_CAP_WARNED_V6_AT: std::sync::Mutex<Option<Instant>> =
-    std::sync::Mutex::new(None);
-
 /// At most 3 exact-route lookup warnings per 60 s window.
 static ROUTE_CHECK_LOG: LazyLock<RateLimiter> =
     LazyLock::new(|| RateLimiter::new(3, Duration::from_secs(60)));
@@ -77,46 +66,6 @@ static IP_BINARY: OnceLock<&'static str> = OnceLock::new();
 #[cfg(test)]
 std::thread_local! {
     static TEST_IP_BINARY: Cell<Option<&'static str>> = const { Cell::new(None) };
-}
-
-/// Returns `true` when the cap warning is due, so it fires once per interval.
-fn cap_warn_due(last: Option<Instant>, now: Instant) -> bool {
-    last.is_none_or(|t| now.saturating_duration_since(t) >= DYNAMIC_BYPASS_CAP_WARN_INTERVAL)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum IpFamily {
-    V4,
-    V6,
-}
-
-impl IpFamily {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::V4 => "ipv4",
-            Self::V6 => "ipv6",
-        }
-    }
-}
-
-fn warn_dynamic_bypass_cap(family: IpFamily) {
-    let now = Instant::now();
-    let slot = match family {
-        IpFamily::V4 => &DYNAMIC_BYPASS_CAP_WARNED_V4_AT,
-        IpFamily::V6 => &DYNAMIC_BYPASS_CAP_WARNED_V6_AT,
-    };
-    let Ok(mut last) = slot.lock() else {
-        return;
-    };
-    if !cap_warn_due(*last, now) {
-        return;
-    }
-    *last = Some(now);
-    warn!(
-        family = family.as_str(),
-        cap = MAX_DYNAMIC_BYPASS_IPS,
-        "dynamic bypass.domains route table is full; evicting the oldest route"
-    );
 }
 
 /// Detected physical IPv4 and IPv6 default gateways `(optional_gw_ip, dev)`.
@@ -1157,7 +1106,7 @@ impl AsyncLinuxTun {
 
 /// Configures IP address, MTU, link UP, optional default split-routes
 /// (`0.0.0.0/1`, `128.0.0.0/1`, IPv6 `::/1`, `8000::/1`), bypass routes for
-/// the `beam` server, local DNS upstream, and `[bypass]` CIDRs/domains on Linux.
+/// the `beam` server, local DNS upstream, and `[bypass]` CIDRs on Linux.
 ///
 /// Tracks every route it installs so both partial `setup()` failures and clean
 /// shutdowns roll back **only** the routes installed by this guard.
@@ -1176,8 +1125,6 @@ pub struct LinuxRouteGuard {
     tun_dns_peer: Option<Ipv4Addr>,
     configured_bypass_v4: Vec<String>,
     configured_bypass_v6: Vec<String>,
-    dynamic_bypass_v4: VecDeque<(Ipv4Addr, Instant)>,
-    dynamic_bypass_v6: VecDeque<(Ipv6Addr, Instant)>,
     current_gw: PhysicalGateways,
     installed_v4_low: bool,
     installed_v4_high: bool,
@@ -1295,8 +1242,6 @@ impl LinuxRouteGuard {
             tun_dns_peer,
             configured_bypass_v4,
             configured_bypass_v6,
-            dynamic_bypass_v4: VecDeque::new(),
-            dynamic_bypass_v6: VecDeque::new(),
             current_gw: PhysicalGateways::default(),
             installed_v4_low: false,
             installed_v4_high: false,
@@ -1459,29 +1404,13 @@ impl LinuxRouteGuard {
             for cidr in &self.configured_bypass_v4 {
                 state = state.merge(checked("-4", cidr).into());
             }
-            for &(ip, _) in &self.dynamic_bypass_v4 {
-                let prefix = format!("{ip}/32");
-                state = state.merge(checked("-4", &prefix).into());
-            }
         }
         if gw.v6.is_some() {
             for cidr in &self.configured_bypass_v6 {
                 state = state.merge(checked("-6", cidr).into());
             }
-            for &(ip, _) in &self.dynamic_bypass_v6 {
-                let prefix = format!("{ip}/128");
-                state = state.merge(checked("-6", &prefix).into());
-            }
         }
         state
-    }
-
-    /// Expires tracked dynamic bypass routes on a quiet host. DNS hits still
-    /// re-stamp their timestamp; this only applies the same bounded TTL eviction.
-    pub fn sweep_expired_dynamic_bypass(&mut self) {
-        let now = Instant::now();
-        self.evict_v4(now, false);
-        self.evict_v6(now, false);
     }
 
     /// Re-applies the TUN peer as per-link DNS on systemd-resolved.
@@ -1503,7 +1432,7 @@ impl LinuxRouteGuard {
         self.tun_dns_peer.map(|peer| (self.ifname.clone(), peer))
     }
 
-    /// Migrates server, local-DNS, and bypass CIDR/domain routes to `new_gw`
+    /// Migrates server, local-DNS, and bypass CIDR routes to `new_gw`
     /// while keeping TUN split routes active (fail-closed kill-switch) and
     /// preserving any pre-existing exact routes in the main table.
     ///
@@ -1539,28 +1468,16 @@ impl LinuxRouteGuard {
         }
 
         let old_local_dns = self.local_dns_ip;
-        let now = Instant::now();
-        self.dynamic_bypass_v4
-            .retain(|(_, ts)| now.saturating_duration_since(*ts) < DYNAMIC_BYPASS_TTL);
-        self.dynamic_bypass_v6
-            .retain(|(_, ts)| now.saturating_duration_since(*ts) < DYNAMIC_BYPASS_TTL);
-
         let mut complete = true;
         let mut recheck: Option<RouteSnapshot> = None;
 
-        // Tracked extras whose prefix is no longer required (expired dynamic
-        // route, or a family that lost its gateway) are removed by their
+        // Tracked extras whose prefix is no longer required (a family that
+        // lost its gateway) are removed by their
         // tracked tuple. A failed removal keeps the entry tracked so
         // `persist_routes_state` and `Drop` retry it instead of orphaning it
         // behind a stale `routes.state`.
         let required_v4: Vec<String> = if new_gw.v4.is_some() {
-            let mut required = self.configured_bypass_v4.clone();
-            required.extend(
-                self.dynamic_bypass_v4
-                    .iter()
-                    .map(|(ip, _)| format!("{ip}/32")),
-            );
-            required
+            self.configured_bypass_v4.clone()
         } else {
             Vec::new()
         };
@@ -1575,13 +1492,7 @@ impl LinuxRouteGuard {
         }
         self.extra_bypass_v4 = kept_v4;
         let required_v6: Vec<String> = if new_gw.v6.is_some() {
-            let mut required = self.configured_bypass_v6.clone();
-            required.extend(
-                self.dynamic_bypass_v6
-                    .iter()
-                    .map(|(ip, _)| format!("{ip}/128")),
-            );
-            required
+            self.configured_bypass_v6.clone()
         } else {
             Vec::new()
         };
@@ -1755,12 +1666,7 @@ impl LinuxRouteGuard {
         }
 
         if let Some((maybe_gw, dev)) = new_gw.v4.as_ref() {
-            let mut prefixes: Vec<String> = self.configured_bypass_v4.clone();
-            prefixes.extend(
-                self.dynamic_bypass_v4
-                    .iter()
-                    .map(|(ip, _)| format!("{ip}/32")),
-            );
+            let prefixes: Vec<String> = self.configured_bypass_v4.clone();
             for prefix in &prefixes {
                 let tracked = self
                     .extra_bypass_v4
@@ -1807,12 +1713,7 @@ impl LinuxRouteGuard {
         }
 
         if let Some((maybe_gw, dev)) = new_gw.v6.as_ref() {
-            let mut prefixes: Vec<String> = self.configured_bypass_v6.clone();
-            prefixes.extend(
-                self.dynamic_bypass_v6
-                    .iter()
-                    .map(|(ip, _)| format!("{ip}/128")),
-            );
+            let prefixes: Vec<String> = self.configured_bypass_v6.clone();
             for prefix in &prefixes {
                 let tracked = self
                     .extra_bypass_v6
@@ -1867,235 +1768,6 @@ impl LinuxRouteGuard {
         }
         self.persist_routes_state();
         complete
-    }
-
-    /// Dynamically installs a `/32` or `/128` bypass route for an IP resolved
-    /// from a configured `bypass.domains` entry (TTL-bounded and capped at
-    /// [`MAX_DYNAMIC_BYPASS_IPS`] with FIFO eviction; preserves any pre-existing
-    /// exact route and logs every installed route at `info` level for auditability).
-    pub fn install_dynamic_bypass_ip(&mut self, ip: IpAddr) {
-        if !self.auto_route
-            || ip.is_loopback()
-            || ip.is_unspecified()
-            || ip.is_multicast()
-            || self.server_ips.contains(&ip)
-            || self.is_in_tun_subnet(ip)
-        {
-            return;
-        }
-        let now = Instant::now();
-        match ip {
-            IpAddr::V4(v4) => {
-                if v4.is_link_local() || v4.is_broadcast() {
-                    return;
-                }
-                let was_tracked =
-                    if let Some(pos) = self.dynamic_bypass_v4.iter().position(|(a, _)| *a == v4) {
-                        self.dynamic_bypass_v4.remove(pos);
-                        self.dynamic_bypass_v4.push_back((v4, now));
-                        true
-                    } else {
-                        false
-                    };
-                // Private RFC1918 destinations are only dynamically bypassed
-                // when an active physical IPv4 gateway exists (and pre-existing
-                // exact routes are never overwritten).
-                let Some((maybe_gw, dev)) = self.current_gw.v4.clone() else {
-                    if v4.is_private() {
-                        debug!(%v4, "skipping private dynamic bypass.domains IP without IPv4 gateway");
-                        return;
-                    }
-                    if !was_tracked {
-                        self.evict_v4(now, true);
-                        self.dynamic_bypass_v4.push_back((v4, now));
-                    }
-                    return;
-                };
-                self.evict_v4(now, !was_tracked);
-                let host = format!("{v4}/32");
-                match has_exact_route("-4", &host) {
-                    RouteCheck::Absent => {}
-                    RouteCheck::Present | RouteCheck::Unusable => {
-                        debug!(prefix = %host, "preserving pre-existing exact route for bypass.domains IP");
-                        return;
-                    }
-                    RouteCheck::Error(_) => {
-                        debug!(prefix = %host, "route state unknown; deferring bypass.domains install to the retry path");
-                        if !was_tracked {
-                            self.dynamic_bypass_v4.push_back((v4, now));
-                        }
-                        return;
-                    }
-                }
-                match install_v4_bypass(&host, maybe_gw.as_deref(), &dev) {
-                    Ok(()) => {
-                        info!(prefix = %host, via = ?maybe_gw, dev = %dev, "installed dynamic bypass.domains route");
-                        if !was_tracked {
-                            self.dynamic_bypass_v4.push_back((v4, now));
-                        }
-                        // A kept failed-eviction entry for this prefix must
-                        // not duplicate or shadow the fresh install.
-                        self.extra_bypass_v4.retain(|(p, _, _)| p != &host);
-                        self.extra_bypass_v4.push((host, maybe_gw, dev));
-                        self.persist_routes_state();
-                    }
-                    Err(err) => {
-                        warn!(prefix = %host, dev = %dev, error = %err, "failed to install dynamic bypass.domains route");
-                    }
-                }
-            }
-            IpAddr::V6(v6) => {
-                if v6.is_unicast_link_local() {
-                    return;
-                }
-                let was_tracked =
-                    if let Some(pos) = self.dynamic_bypass_v6.iter().position(|(a, _)| *a == v6) {
-                        self.dynamic_bypass_v6.remove(pos);
-                        self.dynamic_bypass_v6.push_back((v6, now));
-                        true
-                    } else {
-                        false
-                    };
-                let Some((maybe_gw, dev)) = self.current_gw.v6.clone() else {
-                    if v6.is_unique_local() {
-                        debug!(%v6, "skipping ULA dynamic bypass.domains IP without IPv6 gateway");
-                        return;
-                    }
-                    if !was_tracked {
-                        self.evict_v6(now, true);
-                        self.dynamic_bypass_v6.push_back((v6, now));
-                    }
-                    return;
-                };
-                self.evict_v6(now, !was_tracked);
-                let host = format!("{v6}/128");
-                match has_exact_route("-6", &host) {
-                    RouteCheck::Absent => {}
-                    RouteCheck::Present | RouteCheck::Unusable => {
-                        debug!(prefix = %host, "preserving pre-existing exact route for bypass.domains IP");
-                        return;
-                    }
-                    RouteCheck::Error(_) => {
-                        debug!(prefix = %host, "route state unknown; deferring bypass.domains install to the retry path");
-                        if !was_tracked {
-                            self.dynamic_bypass_v6.push_back((v6, now));
-                        }
-                        return;
-                    }
-                }
-                match install_v6_bypass(&host, maybe_gw.as_deref(), &dev) {
-                    Ok(()) => {
-                        info!(prefix = %host, via = ?maybe_gw, dev = %dev, "installed dynamic bypass.domains route");
-                        if !was_tracked {
-                            self.dynamic_bypass_v6.push_back((v6, now));
-                        }
-                        self.extra_bypass_v6.retain(|(p, _, _)| p != &host);
-                        self.extra_bypass_v6.push((host, maybe_gw, dev));
-                        self.persist_routes_state();
-                    }
-                    Err(err) => {
-                        warn!(prefix = %host, dev = %dev, error = %err, "failed to install dynamic bypass.domains route");
-                    }
-                }
-            }
-        }
-    }
-
-    fn evict_v4(&mut self, now: Instant, enforce_cap: bool) {
-        // Retry retained extras whose dynamic entry was already popped by
-        // an earlier eviction whose delete failed. Without this they would
-        // only be retried by a full gateway drain or `Drop`.
-        let dynamic_prefixes: Vec<String> = self
-            .dynamic_bypass_v4
-            .iter()
-            .map(|(ip, _)| format!("{ip}/32"))
-            .collect();
-        let configured = &self.configured_bypass_v4;
-        let mut retried_orphan = false;
-        self.extra_bypass_v4.retain(|(prefix, maybe_gw, dev)| {
-            if configured.contains(prefix) || dynamic_prefixes.contains(prefix) {
-                return true;
-            }
-            retried_orphan = true;
-            remove_v4_bypass(prefix, maybe_gw.as_deref(), dev).is_err()
-        });
-        if retried_orphan {
-            self.persist_routes_state();
-        }
-        let mut evicted_prefixes = Vec::new();
-        while let Some(&(ip, ts)) = self.dynamic_bypass_v4.front() {
-            let evict_at_cap =
-                enforce_cap && self.dynamic_bypass_v4.len() >= MAX_DYNAMIC_BYPASS_IPS;
-            if evict_at_cap {
-                warn_dynamic_bypass_cap(IpFamily::V4);
-            }
-            if now.saturating_duration_since(ts) >= DYNAMIC_BYPASS_TTL || evict_at_cap {
-                self.dynamic_bypass_v4.pop_front();
-                evicted_prefixes.push(format!("{ip}/32"));
-            } else {
-                break;
-            }
-        }
-        if !evicted_prefixes.is_empty() {
-            let configured = &self.configured_bypass_v4;
-            self.extra_bypass_v4.retain(|(prefix, maybe_gw, dev)| {
-                if evicted_prefixes.contains(prefix) && !configured.contains(prefix) {
-                    // Keep the entry tracked when the delete fails, so
-                    // `persist_routes_state` and `Drop` retry it.
-                    remove_v4_bypass(prefix, maybe_gw.as_deref(), dev).is_err()
-                } else {
-                    true
-                }
-            });
-            self.persist_routes_state();
-        }
-    }
-
-    fn evict_v6(&mut self, now: Instant, enforce_cap: bool) {
-        // Retry retained extras whose dynamic entry was already popped by
-        // an earlier eviction whose delete failed (see `evict_v4`).
-        let dynamic_prefixes: Vec<String> = self
-            .dynamic_bypass_v6
-            .iter()
-            .map(|(ip, _)| format!("{ip}/128"))
-            .collect();
-        let configured = &self.configured_bypass_v6;
-        let mut retried_orphan = false;
-        self.extra_bypass_v6.retain(|(prefix, maybe_gw, dev)| {
-            if configured.contains(prefix) || dynamic_prefixes.contains(prefix) {
-                return true;
-            }
-            retried_orphan = true;
-            remove_v6_bypass(prefix, maybe_gw.as_deref(), dev).is_err()
-        });
-        if retried_orphan {
-            self.persist_routes_state();
-        }
-        let mut evicted_prefixes = Vec::new();
-        while let Some(&(ip, ts)) = self.dynamic_bypass_v6.front() {
-            let evict_at_cap =
-                enforce_cap && self.dynamic_bypass_v6.len() >= MAX_DYNAMIC_BYPASS_IPS;
-            if evict_at_cap {
-                warn_dynamic_bypass_cap(IpFamily::V6);
-            }
-            if now.saturating_duration_since(ts) >= DYNAMIC_BYPASS_TTL || evict_at_cap {
-                self.dynamic_bypass_v6.pop_front();
-                evicted_prefixes.push(format!("{ip}/128"));
-            } else {
-                break;
-            }
-        }
-        if !evicted_prefixes.is_empty() {
-            let configured = &self.configured_bypass_v6;
-            self.extra_bypass_v6.retain(|(prefix, maybe_gw, dev)| {
-                if evicted_prefixes.contains(prefix) && !configured.contains(prefix) {
-                    remove_v6_bypass(prefix, maybe_gw.as_deref(), dev).is_err()
-                } else {
-                    true
-                }
-            });
-            self.persist_routes_state();
-        }
     }
 
     fn collect_persisted_routes(&self) -> Vec<PersistedRoute> {
@@ -3738,8 +3410,6 @@ mod tests {
             tun_dns_peer: None,
             configured_bypass_v4: Vec::new(),
             configured_bypass_v6: Vec::new(),
-            dynamic_bypass_v4: VecDeque::new(),
-            dynamic_bypass_v6: VecDeque::new(),
             current_gw: PhysicalGateways {
                 v4: Some((Some("192.168.1.1".to_owned()), "eth0".to_owned())),
                 v6: None,
@@ -4134,8 +3804,6 @@ default via 192.168.88.1 dev wlan0 proto dhcp metric 600
             tun_dns_peer: None,
             configured_bypass_v4: Vec::new(),
             configured_bypass_v6: Vec::new(),
-            dynamic_bypass_v4: VecDeque::new(),
-            dynamic_bypass_v6: VecDeque::new(),
             // IPv6-only host with an IPv4 server: no matching v4 gateway exists.
             current_gw: PhysicalGateways {
                 v4: None,
@@ -4153,202 +3821,6 @@ default via 192.168.88.1 dev wlan0 proto dhcp metric 600
             extra_bypass_v6: Vec::new(),
         };
         assert!(guard.bypass_routes_installed());
-    }
-
-    #[test]
-    fn dynamic_bypass_refresh_preserves_lru_order_and_static_cidrs() {
-        let mut guard = LinuxRouteGuard {
-            ifname: "beamtun0".to_owned(),
-            auto_route: true,
-            routes_state_path: PathBuf::from("/nonexistent/routes.state"),
-            tun_v4_net: IpNet::parse_cidr("172.19.0.1/30"),
-            server_ips: vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))],
-            local_dns_ip: None,
-            tun_dns_peer: None,
-            configured_bypass_v4: vec!["198.51.100.1/32".to_owned()],
-            configured_bypass_v6: Vec::new(),
-            dynamic_bypass_v4: VecDeque::new(),
-            dynamic_bypass_v6: VecDeque::new(),
-            current_gw: PhysicalGateways::default(),
-            installed_v4_low: false,
-            installed_v4_high: false,
-            installed_v6_low: false,
-            installed_v6_high: false,
-            server_bypass_routes: vec![None],
-            server_bypass_preexisting: vec![false],
-            local_dns_bypass_route: None,
-            local_dns_bypass_preexisting: false,
-            extra_bypass_v4: vec![(
-                "198.51.100.1/32".to_owned(),
-                Some("192.168.1.1".to_owned()),
-                "eth0".to_owned(),
-            )],
-            extra_bypass_v6: Vec::new(),
-        };
-
-        let a = Ipv4Addr::new(198, 51, 100, 1);
-        let b = Ipv4Addr::new(198, 51, 100, 2);
-        let now = Instant::now();
-        let old = now
-            .checked_sub(DYNAMIC_BYPASS_TTL + Duration::from_secs(10))
-            .unwrap_or(now);
-
-        // Insert `a` first, then `b`, then refresh `a` so `b` is now oldest.
-        guard.dynamic_bypass_v4.push_back((a, old));
-        guard.dynamic_bypass_v4.push_back((b, old));
-        guard.install_dynamic_bypass_ip(IpAddr::V4(a));
-
-        assert_eq!(guard.dynamic_bypass_v4.front().map(|(ip, _)| *ip), Some(b));
-        assert_eq!(guard.dynamic_bypass_v4.back().map(|(ip, _)| *ip), Some(a));
-
-        // Evicting at `now` removes expired `b`, keeps fresh `a`.
-        guard.evict_v4(now, true);
-        assert_eq!(guard.dynamic_bypass_v4.len(), 1);
-        assert_eq!(guard.dynamic_bypass_v4.front().map(|(ip, _)| *ip), Some(a));
-
-        // Even when `a` expires later, static `configured_bypass_v4` entry in
-        // `extra_bypass_v4` is NOT removed by dynamic eviction.
-        guard.dynamic_bypass_v4[0].1 = old;
-        guard.evict_v4(now, true);
-        assert!(guard.dynamic_bypass_v4.is_empty());
-        assert_eq!(guard.extra_bypass_v4.len(), 1);
-        assert_eq!(guard.extra_bypass_v4[0].0, "198.51.100.1/32");
-    }
-
-    #[test]
-    fn dynamic_bypass_lookup_error_defers_install() {
-        let dir = test_dir("dynamic-lookup-error");
-        let log = dir.join("ip.log");
-        let fake = FakeIp::new_in(
-            dir,
-            &format!(
-                "#!/bin/sh\n\
-                 printf '%s\\n' \"$*\" >> \"{}\"\n\
-                 case \"$*\" in\n\
-                   *\"route show exact\"*) echo transient >&2; exit 2 ;;\n\
-                 esac\n\
-                 exit 0\n",
-                log.display(),
-            ),
-        );
-        let mut guard = route_guard_for_tests();
-        let ip = Ipv4Addr::new(203, 0, 113, 77);
-
-        guard.install_dynamic_bypass_ip(IpAddr::V4(ip));
-
-        let log = read_fake_ip_log(&fake.log_path());
-        assert!(
-            !log.contains("route replace"),
-            "an unknown route state must not be overwritten: {log}"
-        );
-        assert!(
-            guard.dynamic_bypass_v4.iter().any(|(a, _)| *a == ip),
-            "the unresolved IP must stay tracked for the retry path"
-        );
-        assert!(guard.extra_bypass_v4.is_empty());
-    }
-
-    #[test]
-    fn dynamic_bypass_refresh_retries_deferred_install() {
-        let dir = test_dir("dynamic-lookup-retry");
-        let log = dir.join("ip.log");
-        let error = dir.join("error");
-        let fake = FakeIp::new_in(
-            dir,
-            &format!(
-                "#!/bin/sh\n\
-                 printf '%s\\n' \"$*\" >> \"{}\"\n\
-                 case \"$*\" in\n\
-                   *\"route show exact\"*) [ -f \"{}\" ] && {{ echo transient >&2; exit 2; }}; exit 0 ;;\n\
-                 esac\n\
-                 exit 0\n",
-                log.display(),
-                error.display(),
-            ),
-        );
-        std::fs::write(&error, b"1").expect("mark lookup errors");
-        let mut guard = route_guard_for_tests();
-        let ip = Ipv4Addr::new(203, 0, 113, 77);
-
-        guard.install_dynamic_bypass_ip(IpAddr::V4(ip));
-        assert_eq!(
-            guard
-                .dynamic_bypass_v4
-                .iter()
-                .filter(|(a, _)| *a == ip)
-                .count(),
-            1,
-            "the unresolved IP must stay tracked once"
-        );
-
-        std::fs::remove_file(&error).expect("clear lookup error");
-        guard.install_dynamic_bypass_ip(IpAddr::V4(ip));
-
-        let log = read_fake_ip_log(&fake.log_path());
-        assert!(
-            log.contains("route replace 203.0.113.77/32"),
-            "a DNS refresh must retry the deferred install: {log}"
-        );
-        assert_eq!(
-            guard
-                .dynamic_bypass_v4
-                .iter()
-                .filter(|(a, _)| *a == ip)
-                .count(),
-            1,
-            "the retry must not duplicate the tracked IP"
-        );
-        assert_eq!(guard.dynamic_bypass_v4.len(), 1);
-    }
-
-    #[test]
-    fn dynamic_bypass_refresh_at_cap_does_not_evict_another_entry() {
-        let dir = test_dir("dynamic-bypass-cap-refresh");
-        let log = dir.join("ip.log");
-        let _fake = FakeIp::new_in(
-            dir,
-            &format!(
-                "#!/bin/sh\n\
-                 printf '%s\\n' \"$*\" >> \"{}\"\n\
-                 exit 0\n",
-                log.display(),
-            ),
-        );
-        let mut guard = route_guard_for_tests();
-        let base = u32::from(Ipv4Addr::new(198, 51, 100, 0));
-        let now = Instant::now();
-        for i in 0..MAX_DYNAMIC_BYPASS_IPS {
-            guard
-                .dynamic_bypass_v4
-                .push_back((Ipv4Addr::from(base + i as u32), now));
-        }
-        assert_eq!(guard.dynamic_bypass_v4.len(), MAX_DYNAMIC_BYPASS_IPS);
-        let oldest = Ipv4Addr::from(base);
-        let refreshed = Ipv4Addr::from(base + (MAX_DYNAMIC_BYPASS_IPS - 1) as u32);
-
-        // Refreshing an already-tracked IP at the cap must not evict `oldest`.
-        guard.install_dynamic_bypass_ip(IpAddr::V4(refreshed));
-        assert_eq!(guard.dynamic_bypass_v4.len(), MAX_DYNAMIC_BYPASS_IPS);
-        assert!(
-            guard.dynamic_bypass_v4.iter().any(|(ip, _)| *ip == oldest),
-            "refresh at cap must keep the oldest valid entry"
-        );
-        assert_eq!(
-            guard
-                .dynamic_bypass_v4
-                .iter()
-                .filter(|(ip, _)| *ip == refreshed)
-                .count(),
-            1,
-            "refresh must not duplicate the tracked IP"
-        );
-
-        // A genuinely new IP at the cap still evicts the oldest entry.
-        let new_ip = Ipv4Addr::from(base + MAX_DYNAMIC_BYPASS_IPS as u32);
-        guard.install_dynamic_bypass_ip(IpAddr::V4(new_ip));
-        assert_eq!(guard.dynamic_bypass_v4.len(), MAX_DYNAMIC_BYPASS_IPS);
-        assert!(!guard.dynamic_bypass_v4.iter().any(|(ip, _)| *ip == oldest));
-        assert!(guard.dynamic_bypass_v4.iter().any(|(ip, _)| *ip == new_ip));
     }
 
     #[test]
@@ -4811,22 +4283,6 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
     }
 
     #[test]
-    fn fresh_route_at_cap_survives_quiet_sweep() {
-        let mut guard = route_guard_for_tests();
-        for i in 0..MAX_DYNAMIC_BYPASS_IPS {
-            guard
-                .dynamic_bypass_v4
-                .push_back((Ipv4Addr::new(198, 18, 0, i as u8), Instant::now()));
-        }
-        guard.sweep_expired_dynamic_bypass();
-        assert_eq!(
-            guard.dynamic_bypass_v4.len(),
-            MAX_DYNAMIC_BYPASS_IPS,
-            "a quiet sweep must not evict a fresh route just because the table is full"
-        );
-    }
-
-    #[test]
     fn esrch_delete_counts_as_removed() {
         let dir = test_dir("esrch-delete");
         let state = dir.join("routes.state");
@@ -4853,71 +4309,6 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
             "ESRCH is the desired end state, so routes.state must not be retained"
         );
         drop(fake);
-    }
-
-    #[test]
-    fn quiet_sweep_removes_only_expired_daemon_dynamic_routes() {
-        let dir = test_dir("sweep");
-        let log = dir.join("ip.log");
-        let fake = FakeIp::new_in(
-            dir,
-            &format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nexit 0\n",
-                log.display()
-            ),
-        );
-        let mut guard = route_guard_for_tests();
-        let now = Instant::now();
-        let old = now
-            .checked_sub(DYNAMIC_BYPASS_TTL + Duration::from_secs(10))
-            .unwrap_or(now);
-        let expired = Ipv4Addr::new(198, 51, 100, 9);
-        let fresh = Ipv4Addr::new(198, 51, 100, 10);
-        let configured = "203.0.113.0/24".to_owned();
-        guard.configured_bypass_v4.push(configured.clone());
-        guard.dynamic_bypass_v4.push_back((expired, old));
-        guard.dynamic_bypass_v4.push_back((fresh, now));
-        guard.extra_bypass_v4 = vec![
-            ("198.51.100.9/32".to_owned(), None, "eth0".to_owned()),
-            (
-                configured.clone(),
-                Some("192.168.1.1".to_owned()),
-                "eth0".to_owned(),
-            ),
-        ];
-        guard.server_bypass_routes = vec![Some((
-            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)),
-            Some("192.168.1.1".to_owned()),
-            "eth0".to_owned(),
-        ))];
-        assert!(
-            ip_binary().expect("fake ip").contains("beam-fake-ip"),
-            "test must use the fake ip binary"
-        );
-
-        guard.sweep_expired_dynamic_bypass();
-
-        assert_eq!(
-            guard
-                .dynamic_bypass_v4
-                .iter()
-                .map(|(ip, _)| *ip)
-                .collect::<Vec<_>>(),
-            vec![fresh]
-        );
-        assert_eq!(
-            guard
-                .extra_bypass_v4
-                .iter()
-                .map(|(prefix, _, _)| prefix.as_str())
-                .collect::<Vec<_>>(),
-            vec![configured.as_str()]
-        );
-        let log = read_fake_ip_log(&fake.log_path());
-        assert!(log.contains("route del 198.51.100.9/32"), "{log}");
-        assert!(!log.contains("route del 203.0.113.0/24"), "{log}");
-        assert!(!log.contains("route del 198.51.100.10/32"), "{log}");
-        assert!(!log.contains("route del 203.0.113.1/32"), "{log}");
     }
 
     #[test]
@@ -4990,166 +4381,6 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
         let state = std::fs::read_to_string(&guard.routes_state_path)
             .expect("routes.state after failed del");
         assert!(state.contains(cidr), "routes.state lost the route: {state}");
-        drop(fake);
-    }
-
-    #[test]
-    fn failed_del_in_evict_keeps_tracked_bypass_route() {
-        let dir = test_dir("failed-del-evict");
-        let log = dir.join("ip.log");
-        let fake = FakeIp::new_in(
-            dir.clone(),
-            &format!(
-                "#!/bin/sh\n\
-                 printf '%s\\n' \"$*\" >> \"{}\"\n\
-                 case \"$*\" in\n\
-                   *\"route del\"*) echo 'RTNETLINK answers: Operation not permitted' >&2; exit 2 ;;\n\
-                 esac\n\
-                 exit 0\n",
-                log.display(),
-            ),
-        );
-        let mut guard = route_guard_for_tests();
-        guard.routes_state_path = dir.join("routes.state");
-        let now = Instant::now();
-        let old = now
-            .checked_sub(DYNAMIC_BYPASS_TTL + Duration::from_secs(10))
-            .unwrap_or(now);
-        guard
-            .dynamic_bypass_v4
-            .push_back((Ipv4Addr::new(198, 51, 100, 9), old));
-        guard.extra_bypass_v4.push((
-            "198.51.100.9/32".to_owned(),
-            Some("192.168.1.1".to_owned()),
-            "eth0".to_owned(),
-        ));
-        guard.sweep_expired_dynamic_bypass();
-        assert_eq!(
-            guard.extra_bypass_v4.len(),
-            1,
-            "a failed eviction del must keep the route tracked"
-        );
-        drop(fake);
-    }
-
-    #[test]
-    fn failed_del_in_evict_is_retried_on_next_sweep() {
-        let dir = test_dir("failed-del-evict-retry");
-        let log = dir.join("ip.log");
-        let fail = dir.join("fail-del");
-        let fake = FakeIp::new_in(
-            dir.clone(),
-            &format!(
-                "#!/bin/sh\n\
-                 printf '%s\\n' \"$*\" >> \"{}\"\n\
-                 case \"$*\" in\n\
-                   *\"route del\"*) [ -f \"{}\" ] && {{ echo 'RTNETLINK answers: Operation not permitted' >&2; exit 2; }} ;;\n\
-                 esac\n\
-                 exit 0\n",
-                log.display(),
-                fail.display(),
-            ),
-        );
-        std::fs::write(&fail, b"1").expect("mark del failures");
-        let mut guard = route_guard_for_tests();
-        guard.routes_state_path = dir.join("routes.state");
-        let now = Instant::now();
-        let old = now
-            .checked_sub(DYNAMIC_BYPASS_TTL + Duration::from_secs(10))
-            .unwrap_or(now);
-        guard
-            .dynamic_bypass_v4
-            .push_back((Ipv4Addr::new(198, 51, 100, 9), old));
-        guard.extra_bypass_v4.push((
-            "198.51.100.9/32".to_owned(),
-            Some("192.168.1.1".to_owned()),
-            "eth0".to_owned(),
-        ));
-        guard.sweep_expired_dynamic_bypass();
-        assert_eq!(
-            guard.extra_bypass_v4.len(),
-            1,
-            "failed del keeps the route tracked"
-        );
-        assert!(
-            guard.dynamic_bypass_v4.is_empty(),
-            "dynamic entry is popped"
-        );
-
-        std::fs::remove_file(&fail).expect("clear del failures");
-        guard.sweep_expired_dynamic_bypass();
-        assert!(
-            guard.extra_bypass_v4.is_empty(),
-            "the next sweep must retry the retained orphaned route"
-        );
-        let log = read_fake_ip_log(&fake.log_path());
-        assert!(
-            log.matches("route del 198.51.100.9/32").count() >= 2,
-            "both sweeps must attempt the delete: {log}"
-        );
-        drop(fake);
-    }
-
-    #[test]
-    fn reinstall_after_failed_evict_dedupes_extra_entry() {
-        let dir = test_dir("failed-del-evict-reinstall");
-        let log = dir.join("ip.log");
-        let fail = dir.join("fail-del");
-        let fake = FakeIp::new_in(
-            dir.clone(),
-            &format!(
-                "#!/bin/sh\n\
-                 printf '%s\\n' \"$*\" >> \"{}\"\n\
-                 case \"$*\" in\n\
-                   *\"route del\"*) [ -f \"{}\" ] && {{ echo 'RTNETLINK answers: Operation not permitted' >&2; exit 2; }} ;;\n\
-                 esac\n\
-                 exit 0\n",
-                log.display(),
-                fail.display(),
-            ),
-        );
-        std::fs::write(&fail, b"1").expect("mark del failures");
-        let mut guard = route_guard_for_tests();
-        guard.routes_state_path = dir.join("routes.state");
-        let now = Instant::now();
-        let old = now
-            .checked_sub(DYNAMIC_BYPASS_TTL + Duration::from_secs(10))
-            .unwrap_or(now);
-        guard
-            .dynamic_bypass_v4
-            .push_back((Ipv4Addr::new(198, 51, 100, 9), old));
-        guard.extra_bypass_v4.push((
-            "198.51.100.9/32".to_owned(),
-            Some("192.168.1.1".to_owned()),
-            "eth0".to_owned(),
-        ));
-        guard.sweep_expired_dynamic_bypass();
-        assert_eq!(guard.extra_bypass_v4.len(), 1);
-        assert!(guard.dynamic_bypass_v4.is_empty());
-
-        // The delete still fails, but the route check reports the route
-        // absent (externally removed), so the reinstall must replace the
-        // kept tuple instead of duplicating it.
-        guard.install_dynamic_bypass_ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)));
-        assert_eq!(
-            guard
-                .extra_bypass_v4
-                .iter()
-                .filter(|(p, _, _)| p == "198.51.100.9/32")
-                .count(),
-            1,
-            "reinstall must not duplicate the extra entry"
-        );
-        assert_eq!(guard.extra_bypass_v4.len(), 1);
-        assert_eq!(
-            guard
-                .dynamic_bypass_v4
-                .iter()
-                .filter(|(a, _)| *a == Ipv4Addr::new(198, 51, 100, 9))
-                .count(),
-            1,
-            "the reinstalled IP must be tracked once"
-        );
         drop(fake);
     }
 
@@ -5313,17 +4544,6 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
             resolve_ip_binary(&cache, &["/nonexistent/beam/other"]).expect("cached"),
             "/bin/sh"
         );
-    }
-
-    #[test]
-    fn dynamic_bypass_cap_warning_is_rate_limited() {
-        let now = Instant::now();
-        assert!(cap_warn_due(None, now));
-        assert!(!cap_warn_due(Some(now), now + Duration::from_secs(1)));
-        assert!(cap_warn_due(
-            Some(now),
-            now + DYNAMIC_BYPASS_CAP_WARN_INTERVAL
-        ));
     }
 
     /// One fresh drop-in directory per case under a shared temp root, so a test

@@ -2,7 +2,7 @@
 """Authenticated interop campaign: real sing-box client through a real beam server.
 
 Measures the properties the unit tests cannot: byte integrity through Vision
-framing, XUDP datagram integrity, the legacy packetaddr UDP path, descriptor
+framing, XUDP datagram integrity, descriptor
 behaviour under connection churn, and teardown when the client goes away.
 """
 
@@ -139,7 +139,7 @@ def run_campaign(
             f"before={churn_start} after={settled}",
         )
 
-        # 3. Datagram integrity through the negotiated encoding (xudp or packetaddr).
+        # 3. Datagram integrity through the negotiated encoding (xudp).
         control, (udp, relay) = socks5_udp_associate(proxy)
         ok_count = 0
         total = 120
@@ -214,7 +214,7 @@ def main() -> int:
     ap.add_argument("--beam", required=True, type=Path)
     ap.add_argument("--sing-box", required=True, type=Path)
     ap.add_argument("--repo", default=".", type=Path)
-    ap.add_argument("--encoding", default="xudp", choices=("xudp", "packetaddr"))
+    ap.add_argument("--encoding", default="xudp", choices=("xudp",))
     ap.add_argument("--seed", default=20261111, type=int)
     args = ap.parse_args()
     run_campaign("xudp", args.beam, args.sing_box, args.repo.resolve(), args.encoding, args.seed)

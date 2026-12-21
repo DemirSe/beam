@@ -1318,20 +1318,6 @@ fn a_cover_shutdown_timeout_keeps_its_stage() {
     );
 }
 
-#[test]
-fn idle_udp_close_is_a_normal_outcome() {
-    assert_eq!(
-        udp_outcome(UdpClose::Idle),
-        ConnectionOutcome::IdleClosed { path: "udp" }
-    );
-    assert_eq!(
-        udp_outcome(UdpClose::PeerClosed),
-        ConnectionOutcome::Authenticated {
-            command: Command::Udp
-        }
-    );
-}
-
 #[tokio::test]
 async fn bidirectional_relay_keeps_a_one_way_transfer_alive() {
     let (left, mut left_peer) = tokio::io::duplex(1024);
@@ -2861,16 +2847,6 @@ fn account_id_ignores_vless_route_bytes() {
 fn relay_idle_timeout_can_be_overridden() {
     let config = test_config().with_relay_idle_timeout(Duration::from_secs(7));
     assert_eq!(config.relay_idle_timeout, Duration::from_secs(7));
-}
-
-#[test]
-fn udp_config_can_be_overridden() {
-    let udp = LegacyUdpConfig {
-        max_packetaddr_destinations: 7,
-        ..LegacyUdpConfig::default()
-    };
-    let config = test_config().with_udp(udp.clone());
-    assert_eq!(config.udp, udp);
 }
 
 #[test]

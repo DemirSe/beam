@@ -1,5 +1,5 @@
 //! Bounded DNS lookups with a short-lived positive cache and in-flight
-//! coalescing, shared by the TCP dial, XUDP, and legacy UDP paths.
+//! coalescing, shared by the TCP dial and XUDP paths.
 //!
 //! `tokio::net::lookup_host` runs `getaddrinfo` on the blocking pool. A caller
 //! timeout cancels only the caller's wait: the blocking job keeps running
@@ -29,7 +29,7 @@ use tokio::time::{Instant, timeout_at};
 
 /// Blocking resolver jobs allowed to run at the same time process-wide.
 ///
-/// The TCP dial, XUDP, and legacy UDP share this budget. It is small enough
+/// The TCP dial and XUDP share this budget. It is small enough
 /// that a resolver outage leaves blocking threads for relay work, and large
 /// enough for a browser's parallel connection burst.
 const MAX_CONCURRENT_JOBS: usize = 32;

@@ -9,9 +9,9 @@
 # listening TCP port, and the ICMP/ICMPv6 types the path needs (PMTU, NDP, MLD,
 # echo).
 #
-# There is deliberately no `udp dport 32768-60999 accept`. The legacy UDP relay
-# accepts a reply from any source and does not filter the reply source (stock
-# Xray parity, see crates/beam-core/src/udp/legacy.rs), so a rule that admits
+# There is deliberately no `udp dport 32768-60999 accept`. XUDP session sockets
+# stay unconnected and accept a reply from any source (stock Xray full-cone
+# parity, see crates/beam-core/src/xudp/session.rs), so a rule that admits
 # inbound datagrams to the ephemeral range lets a third party inject into a
 # live client flow (#261). A client datagram makes the host send first, so each
 # reply matches the conntrack entry that send created and passes rule 2.

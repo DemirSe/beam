@@ -246,10 +246,7 @@ pub fn spawn_network_monitor(
                                 reapply_resolved_link_dns_for(&dns_ifname, peer);
                             }
                         }
-                        let mut guard = lock_routes(&routes_chk);
-                        if route_periodic_due {
-                            guard.sweep_expired_dynamic_bypass();
-                        }
+                        let guard = lock_routes(&routes_chk);
                         !guard.bypass_routes_installed()
                     })
                     .await

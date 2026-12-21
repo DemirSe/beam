@@ -33,24 +33,6 @@ const MAX_DNS_LABEL_LEN: usize = 63;
 /// budget are rejected instead of passing --check and later OOMing.
 const MAX_XUDP_SOCKET_BUDGET: u64 = 512 * 1024 * 1024;
 
-/// Conservative estimate for one `HashSet<SocketAddr>` entry: the address,
-/// hash-table control bytes, bucket and allocator overhead. It is an estimate,
-/// not a measured resident size.
-const PACKETADDR_DESTINATION_ENTRY_BYTES: u64 = 128;
-
-/// Worst-case memory for every destination table in the legacy UDP pool.
-/// The pool has `max_xudp_sessions` streams, each with at most
-/// `max_udp_destinations` entries.
-const MAX_PACKETADDR_TABLE_BUDGET: u64 = 512 * 1024 * 1024;
-
-/// Combined ceiling for the XUDP socket buffers and the packetaddr tables.
-/// Each component has its own 512 MiB cap above, so without this bound an
-/// accepted config can reserve 1 GiB. 640 MiB keeps the documented
-/// `max_udp_destinations = 16384` and `tests/stress/config_matrix.py`
-/// `packetaddr-budget` cases valid. Like the two caps, it is an estimate,
-/// not a measured resident size.
-const MAX_COMBINED_UDP_MEMORY_BUDGET: u64 = 640 * 1024 * 1024;
-
 /// Errors produced while loading a configuration file.
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -166,53 +148,19 @@ pub enum ValidationError {
         /// Supported budget.
         max: u64,
     },
-
-    /// The aggregate packetaddr destination tables cannot fit the memory budget.
-    #[error(
-        "limits.max_udp_destinations * limits.max_xudp_sessions needs about {bytes} bytes for {entries} packetaddr destinations, above the {max}-byte budget"
-    )]
-    PacketaddrTableBudget {
-        /// Product of the two configured limits.
-        entries: u64,
-        /// Estimated table bytes at `PACKETADDR_DESTINATION_ENTRY_BYTES` per entry.
-        bytes: u64,
-        /// Supported budget.
-        max: u64,
-    },
-
-    /// The XUDP socket buffers and packetaddr tables together exceed the budget.
-    #[error(
-        "limits.max_xudp_sessions * limits.xudp_recv_buffer_bytes and limits.max_udp_destinations * limits.max_xudp_sessions need about {bytes} bytes together ({xudp_bytes} + {packetaddr_bytes}), above the {max}-byte combined budget"
-    )]
-    CombinedUdpBudget {
-        /// Estimated XUDP kernel buffer bytes.
-        xudp_bytes: u64,
-        /// Estimated packetaddr table bytes.
-        packetaddr_bytes: u64,
-        /// Sum of the two estimates.
-        bytes: u64,
-        /// Supported combined budget.
-        max: u64,
-    },
 }
 
 impl Config {
     /// Checks derived descriptor demand against the service's soft limit.
     ///
     /// The estimate is intentionally conservative: a Vision Direct relay can
-    /// own several duplicated descriptors, XUDP keeps a socket per active
-    /// session, and a legacy/packetaddr UDP stream keeps one or two relay
-    /// sockets (`beam::legacy_udp_stream_limit` sizes that pool from
-    /// `max_xudp_sessions`). This catches configurations that pass scalar
-    /// validation but would hit EMFILE under the service's `LimitNOFILE`.
+    /// own several duplicated descriptors, and XUDP keeps a socket per active
+    /// session. This catches configurations that pass scalar validation but
+    /// would hit EMFILE under the service's `LimitNOFILE`.
     pub fn validate_fd_budget(&self, fd_limit: u64) -> Result<(), ValidationError> {
         let estimated = u64::from(self.limits.max_connections)
             .saturating_mul(12)
             // XUDP session sockets.
-            .saturating_add(u64::from(self.limits.max_xudp_sessions).saturating_mul(2))
-            // Legacy/packetaddr relay sockets: the pool holds
-            // `max_xudp_sessions` streams, and packetaddr binds one socket per
-            // address family.
             .saturating_add(u64::from(self.limits.max_xudp_sessions).saturating_mul(2))
             .saturating_add(128);
         let safe = fd_limit.saturating_sub(fd_limit / 4).max(1);
@@ -599,28 +547,6 @@ fn validate_limits(raw: RawLimits) -> Result<LimitsConfig, ValidationError> {
         return Err(ValidationError::XudpBufferBudget {
             bytes: xudp_socket_budget,
             max: MAX_XUDP_SOCKET_BUDGET,
-        });
-    }
-    let packetaddr_entries =
-        u64::from(raw.max_udp_destinations).saturating_mul(u64::from(raw.max_xudp_sessions));
-    let packetaddr_table_bytes =
-        packetaddr_entries.saturating_mul(PACKETADDR_DESTINATION_ENTRY_BYTES);
-    if packetaddr_table_bytes > MAX_PACKETADDR_TABLE_BUDGET {
-        return Err(ValidationError::PacketaddrTableBudget {
-            entries: packetaddr_entries,
-            bytes: packetaddr_table_bytes,
-            max: MAX_PACKETADDR_TABLE_BUDGET,
-        });
-    }
-    // Both components pass on their own; the sum is what an accepted config
-    // can reserve, so it needs its own bound.
-    let combined_udp_budget = xudp_socket_budget.saturating_add(packetaddr_table_bytes);
-    if combined_udp_budget > MAX_COMBINED_UDP_MEMORY_BUDGET {
-        return Err(ValidationError::CombinedUdpBudget {
-            xudp_bytes: xudp_socket_budget,
-            packetaddr_bytes: packetaddr_table_bytes,
-            bytes: combined_udp_budget,
-            max: MAX_COMBINED_UDP_MEMORY_BUDGET,
         });
     }
     if raw.listen_backlog == 0 {
@@ -1386,75 +1312,6 @@ idle_timeout_ms = 300000
                 max: 536_870_912
             })
         ));
-    }
-
-    #[test]
-    fn packetaddr_destination_table_budget_boundary() {
-        let key = private_key();
-        // 16,384 destinations at the default 256 sessions is exactly the
-        // 512 MiB table cap, which is the largest table a valid config can ask
-        // for; with the default 64 MiB of XUDP buffers it also stays under the
-        // combined budget, so only the component cap decides.
-        let at_budget = config_toml(&key).replace(
-            "max_udp_destinations = 2048",
-            "max_udp_destinations = 16384",
-        );
-        assert!(Config::from_toml_str(&at_budget).is_ok());
-
-        // Above the component cap the packetaddr check still fires first, so
-        // the error type and order are unchanged.
-        let over_budget = config_toml(&key).replace(
-            "max_udp_destinations = 2048",
-            "max_udp_destinations = 16385",
-        );
-        let error = Config::from_toml_str(&over_budget).unwrap_err();
-        assert!(
-            matches!(
-                error,
-                ConfigError::Validation(ValidationError::PacketaddrTableBudget {
-                    entries: 4_194_560,
-                    bytes: 536_903_680,
-                    max: 536_870_912
-                })
-            ),
-            "unexpected error: {error:?}"
-        );
-    }
-
-    #[test]
-    fn combined_xudp_packetaddr_budget_boundary() {
-        let key = private_key();
-        // 268,435,456 bytes of XUDP buffers plus 402,653,184 bytes of
-        // packetaddr tables is exactly the 640 MiB combined budget.
-        let at_budget = config_toml(&key)
-            .replace(
-                "max_xudp_sessions = 256",
-                "max_xudp_sessions = 1024\nxudp_recv_buffer_bytes = 131072",
-            )
-            .replace("max_udp_destinations = 2048", "max_udp_destinations = 3072");
-        assert!(
-            Config::from_toml_str(&at_budget).is_ok(),
-            "a config at the combined budget must validate"
-        );
-
-        // One more destination adds 1024 * 128 bytes, the smallest step above
-        // the cap for this shape; each component stays under its own cap, so
-        // only the combined check can reject it.
-        let over_budget =
-            at_budget.replace("max_udp_destinations = 3072", "max_udp_destinations = 3073");
-        let error = Config::from_toml_str(&over_budget).unwrap_err();
-        let message = error.to_string();
-        // The message must name both components, the aggregate, and the cap.
-        for expected in ["268435456", "402784256", "671219712", "671088640"] {
-            assert!(
-                message.contains(expected),
-                "combined budget error omits {expected}: {message}"
-            );
-        }
-        assert!(
-            message.contains("combined budget"),
-            "combined budget error is not named: {message}"
-        );
     }
 
     #[test]

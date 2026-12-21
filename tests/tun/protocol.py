@@ -1239,15 +1239,15 @@ def case_udp_alt_source(args) -> int:
 def case_udp_idle_resume(args) -> int:
     """Send, stay silent past the server's UDP idle clock, then resume.
 
-    The server caps a legacy/packetaddr UDP stream at its UDP idle clock (60 s
-    by default, `MAX_UDP_IDLE_TIMEOUT` in `crates/beam/src/main.rs`). A client
-    keeps its own NAT mapping for longer, so the first datagram after a long
-    silence can land in a stream the server already closed. The contract is
-    recovery, not zero loss: one lost datagram is a WARN, and no echo inside the
-    retry budget is a FAIL.
+    The server caps an XUDP session at its UDP idle clock (60 s by default,
+    `MAX_UDP_IDLE_TIMEOUT` in `crates/beam/src/main.rs`). A client keeps its
+    own NAT mapping for longer, so the first datagram after a long silence can
+    land in a session the server already closed. The contract is recovery,
+    not zero loss: one lost datagram is a WARN, and no echo inside the retry
+    budget is a FAIL.
 
-    With `udp_mode=packetaddr` this exercises the legacy permit path; with XUDP
-    it covers the XUDP session clock. The 70 s case sits just past the 60 s
+    With XUDP this covers the XUDP session clock. The 70 s case sits just
+    past the 60 s
     clock; the 600 s case covers a long quiet tunnel, where the client has kept
     no state for minutes. A cap raised above the idle window makes a case pass
     vacuously, so keep them in step.

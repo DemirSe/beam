@@ -20,8 +20,7 @@ reject_ipv6 = false
 
 [dns]
 enabled = true
-# Supports DoH ("https://1.1.1.1/dns-query" or "https://dns.nextdns.io/<id>"),
-# plain TCP ("tcp://1.1.1.1:53"), or plain UDP ("1.1.1.1:53").
+# DoH only ("https://1.1.1.1/dns-query" or "https://dns.nextdns.io/<id>").
 upstream = "https://1.1.1.1/dns-query"
 # Omit local_upstream to auto-detect the host's pre-VPN local DNS.
 # local_upstream = "192.168.1.1:53"
@@ -37,10 +36,8 @@ stale_grace_secs = 300
 ipv4_only = false
 
 [bypass]
-# Extra IPv4/IPv6 CIDRs or domain suffixes kept outside the tunnel.
-# domains needs dns.enabled = true: only the built-in resolver applies the split.
+# Extra IPv4/IPv6 CIDRs kept outside the tunnel.
 cidrs = []
-domains = []
 
 [limits]
 max_tcp_connections = 256

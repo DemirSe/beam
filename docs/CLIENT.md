@@ -151,8 +151,8 @@ under the same bound. It fails when resolution times out or fails.
 Set `stale_grace_secs` in `[dns]` to control serve-stale for tunneled
 answers. The default is 300 s. An expired answer can serve with TTL 0 inside
 the grace while one background refresh runs. Set the value to 0 to disable
-serve-stale. The client accepts values up to 86400. Negative, local, and
-bypass answers never serve stale.
+serve-stale. The client accepts values up to 86400. Negative and local
+answers never serve stale.
 
 ## beam-client diagnostics
 

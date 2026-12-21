@@ -22,9 +22,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 DEPLOY = ROOT / "deploy"
 FIREWALL = DEPLOY / "beam-hardening.nft"
-# Kernel default ephemeral range. beam's legacy UDP relay does not filter the
-# reply source, so admitting this range inbound lets a third party inject into
-# a live client flow (#261).
+# Kernel default ephemeral range. beam's XUDP session sockets do not filter
+# the reply source (full-cone parity), so admitting this range inbound lets a
+# third party inject into a live client flow (#261).
 EPHEMERAL = (32768, 60999)
 CLIENT_DOC = ROOT / "docs" / "CLIENT.md"
 TRAY_README = ROOT / "clients" / "linux-tray" / "README.md"
@@ -471,9 +471,10 @@ class NativeClientUnitTest(unittest.TestCase):
         memory_max_mib = int(unit[("Service", "MemoryMax")].rstrip("M"))
         self.assertLessEqual(budget_mib, memory_max_mib)
 
-    def test_bypass_domains_requirement_is_documented_in_the_example(self):
+    def test_bypass_domains_are_not_in_the_example(self):
         text = CLIENT_CONFIG.read_text()
-        self.assertIn("dns.enabled", text)
+        self.assertNotIn("bypass.domains", text)
+        self.assertNotIn("domains = []", text)
 
 
 class ClientInstallPathTest(unittest.TestCase):

@@ -147,10 +147,10 @@ VLESS with `xtls-rprx-vision` is expected to work.
   only.
 - Unknown Vision commands, overlong lengths, and malformed state transitions
   are rejected rather than passed through and desynchronized.
-- A TCP destination with port 0 is rejected before any lookup or dial. Port 0
-  stays valid only for the legacy UDP packetaddr sentinel
-  (`sp.packet-addr.v2fly.arpa`), which selects packetaddr framing; a fixed UDP
-  destination with port 0 is rejected before a socket is bound.
+- A TCP destination with port 0 is rejected before any lookup or dial. On
+  `Command::Udp`, the wire parser still accepts the legacy `packetaddr`
+  sentinel (`sp.packet-addr.v2fly.arpa`) with port 0, and the server writes
+  `00 00` and closes without serving it.
 
 ### `beam-resume-v1` selective resumable lane
 
@@ -284,7 +284,12 @@ VLESS with `xtls-rprx-vision` is expected to work.
   stream with an I/O error (never a clean EOF), so the TUN layer aborts
   the local flow with RST instead of presenting truncation as FIN.
 
-## XUDP, legacy UDP, and packetaddr
+## XUDP
+
+- Legacy VLESS UDP (`Command::Udp`) and `packetaddr`
+  (`sp.packet-addr.v2fly.arpa`) are not served: the wire parser still decodes
+  `Command::Udp`, and the server writes `00 00` and closes cleanly (mirroring
+  `Command::Rvs`). All UDP runs over VLESS `Command::Mux` (XUDP).
 
 - XUDP is carried in VLESS Mux frames: metadata length, stream ID, status,
   option, optional destination, optional GlobalID, payload length, payload.
@@ -320,25 +325,7 @@ VLESS with `xtls-rprx-vision` is expected to work.
 - XUDP datagram payloads are capped at 8192 bytes. A frame that declares a
   larger payload closes the mux stream; a payload above the configured
   `max_datagram_size` closes that session with an error End. An empty Data
-  payload is not forwarded; payload-less control frames are still sent. Legacy
-  UDP is capped at 8190 bytes. packetaddr uses
-  the magic `sp.packet-addr.v2fly.arpa` destination and carries an inner
-  address per datagram. A new packetaddr destination occupies a table slot
-  after its first successful send. A 100 ms send timeout or a transient send error
-  (`WouldBlock`, `TimedOut`, `Interrupted`) on the fixed-destination legacy
-  path drops only that datagram; other send errors close the association.
-  A transient receive error (`WouldBlock`, `TimedOut`, `Interrupted`) retries
-  after a 1 ms backoff while the idle deadline still bounds the session; other
-  receive errors close the association. An idle expiry is a normal close, not
-  a failure: like a peer EOF it runs one bounded shutdown that flushes the
-  buffered reply and sends `close_notify` before FIN, and a shutdown that fails
-  keeps the close normal. An association that ends at a failed stage is
-  dropped without writing, because its stream state is unknown. The failing
-  stage (`stream read`, `stream write`, `UDP send`, `UDP receive`, `socket
-  bind`, `destination resolution`, `stream shutdown`) is named in the error. A packetaddr reply is admitted only when
-  `2 + source header (7 bytes for IPv4, 19 for IPv6) + payload` fits the
-  datagram cap; a v4-mapped source uses the 7-byte header, and a larger reply is
-  dropped without refreshing idle time.
+  payload is not forwarded; payload-less control frames are still sent.
 - Session sockets remain unconnected and accept replies from arbitrary UDP
   sources. This preserves stock XUDP/full-cone behavior (STUN, WebRTC, P2P).
   Only a valid, non-empty reply that passes size/frame/queue/byte-budget checks
@@ -360,8 +347,7 @@ VLESS with `xtls-rprx-vision` is expected to work.
   most four concurrent lookups; the resolver permit is held until the result
   is queued, so a full result channel backpressures the request queue instead
   of spawning unbounded tasks. Pending payload has a process-wide 4 MiB budget
-  plus bounded metadata, XUDP queued sends are capped at 5 ms, and legacy UDP
-  send/close waits are capped at 100 ms. The
+  plus bounded metadata, and XUDP queued sends are capped at 5 ms. The
   cache key is the domain, port, and requested address family, so a
   family-constrained lookup never answers an unconstrained one. Only a later
   `New` that would itself be accepted (UDP target, usable destination, payload
@@ -409,24 +395,10 @@ VLESS with `xtls-rprx-vision` is expected to work.
   session, so evicting or expiring the retained entry cannot release a permit
   while an old datagram still owns the socket, and a reattach cannot count the
   same socket twice.
-- Legacy/packetaddr UDP holds one stream permit per VLESS `Command::Udp`
-  connection, and the pool equals `max_xudp_sessions` (256 with the example
-  config); a stream owns one relay socket, or up to two in packetaddr mode when
-  both address families bind. The legacy idle clock is capped at 60 seconds
-  like the XUDP one, so with the 30-minute default `idle_timeout_ms` an idle
-  flow releases its permit 30 times sooner than the TCP relay would; a send
-  or an admitted reply resets the clock. The effective clock is
-  `min(idle_timeout_ms, 60 s)`, so a smaller configured value shortens UDP
-  flows too. Legacy relay sockets request 128 KiB for both `SO_RCVBUF`
-  and `SO_SNDBUF`; XUDP requests `xudp_recv_buffer_bytes` for both. If
-  a `setsockopt` call fails or the kernel clamps a request below the
-  requested size, one warning is logged once per subsystem per direction
-  and the socket is still used. A stub
-  resolver opens one UDP
-  socket per query, so a DNS burst is a burst of streams: it is admitted from
-  this pool and, at the cap, refused as `TlsServerError::LegacyUdpLimited` and
-  counted in `legacy_udp_limited`. `max_xudp_sessions` also sizes the XUDP
-  kernel buffer budget, so lowering it to save memory lowers this pool as well.
+- XUDP sockets request `xudp_recv_buffer_bytes` for both `SO_RCVBUF` and
+  `SO_SNDBUF`. If a `setsockopt` call fails or the kernel clamps a request
+  below the requested size, one warning is logged once per subsystem per
+  direction and the socket is still used.
 - UDP bind, resolve, stream-write, and shutdown waits use their own deadline,
   `min(idle_timeout_ms, 30 s)` with a 1 s floor, instead of the TLS
   `handshake_timeout_ms`. Retuning the handshake deadline therefore does not
@@ -479,9 +451,7 @@ packet fails only its own lane and never wins the race.
 
 The TUN DNS cache rejects a response with more than 128 records in any
 section. It does not clamp the response to 128 records. A `TC=1` response is
-never cached. Its addresses are not trusted for bypass routes. Only `IN`
-`A`/`AAAA` records owned by the qname, or by an `IN` CNAME chain from the
-qname, give bypass addresses. A non-`IN` CNAME does not extend the chain. The
+never cached. The
 cache key includes the `CD` bit. A `CD=1` answer does not serve a `CD=0`
 stub, and the reverse also holds. The cache is bounded by entry count and by
 bytes (entry cap times 4096). Eviction by bytes can remove an entry before
@@ -489,16 +459,15 @@ the entry cap is reached.
 
 The TUN cache serves a stale answer for up to `dns.stale_grace_secs` past its
 TTL. The default grace is 300 s. The value 0 disables serve-stale. The cache
-patches the stale TTL to 0. Negative and local answers never serve stale. A
-bypass-domain name never serves stale either. One background refresh runs
-per stale key, and positive tunneled entries also schedule a singleflight
-proactive refresh-ahead once remaining TTL drops to `<= 25%` of original TTL.
-A failed refresh sleeps for 5 s before the next attempt. Only a positive
-tunneled answer with records and without `TC` can serve stale. The default
-cache entry cap is 4096 and the desktop DoH/TCP DNS idle pool holds up to 8
-keep-alive connections. Tunneled DNS dials (DoH, DNS-over-TCP, and the UDP DNS
-XUDP mux) and `UdpNatBridge` XUDP shards draw from the shared `RealityPool`
-with cold-dial fallback.
+patches the stale TTL to 0. Negative and local answers never serve stale. One
+background refresh runs per stale key, and positive tunneled entries also
+schedule a singleflight proactive refresh-ahead once remaining TTL drops to
+`<= 25%` of original TTL. A failed refresh sleeps for 5 s before the next
+attempt. Only a positive tunneled answer with records and without `TC` can
+serve stale. The default cache entry cap is 4096 and the desktop DoH DNS idle
+pool holds up to 8 keep-alive connections. Tunneled DoH DNS dials and
+`UdpNatBridge` XUDP shards draw from the shared `RealityPool` with cold-dial
+fallback.
 
 ## TLS stack, cover, and MTU
 
@@ -991,18 +960,20 @@ platform-independent core shared with the Android `VpnService` backend.
   `bypass.cidrs`; to send them through the tunnel, set
   `drop_private_destinations = false`.
 - **Built-in DNS & bypass:** optional `[dns]` interceptor supporting DoH
-  (`https://1.1.1.1/dns-query`) and plain DNS (`tcp://` / `udp://`) through the
-  tunnel with a bounded LRU TTL cache, automatic `.lan`/`.local`/`.internal` + `[bypass]`
-  (`cidrs` and `domains`) split to the pre-VPN local DNS, and `reject_quic = true`
-  by default (immediate ICMP/ICMPv6 Port Unreachable on UDP/443 so browsers
-  fall back cleanly to TCP/HTTPS + Vision Direct). The derived TUN DNS peer
+  (`https://1.1.1.1/dns-query`) only through the tunnel (plain `tcp://`,
+  `udp://`, and bare `ip:port` upstreams are rejected) with a bounded LRU TTL
+  cache, automatic `.lan`/`.local`/`.internal` split to the pre-VPN local DNS,
+  static `[bypass] cidrs` exclusions (domain-based `bypass.domains` dynamic
+  route injection has been removed; an empty `domains = []` is still accepted
+  for upgrade compatibility, while non-empty `bypass.domains` is rejected), and
+  `reject_quic = true` by default
+  (immediate ICMP/ICMPv6 Port Unreachable on UDP/443 so browsers fall back
+  cleanly to TCP/HTTPS + Vision Direct). The derived TUN DNS peer
   also serves RFC 1035 DNS-over-TCP on port 53 from the same resolver. It
-  bounds each framed query to 16 KiB and serves queries in order. With a TCP
-  or DoH upstream, it returns the full upstream response and keeps EDNS0 DO
-  for queries up to 16 KiB. A tunneled UDP-only upstream accepts queries up
-  to 1232 bytes and returns SERVFAIL for a larger one. Local-name truncation
-  and TCP/53 handling are described in Compatibility § DNS. The
-  `DnsConfig::mobile()` default keeps 2 idle DoH/TCP connections with a 60 s
+  bounds each framed query to 16 KiB and serves queries in order, returning the
+  full DoH upstream response and keeping EDNS0 DO for queries up to 16 KiB.
+  Local-name truncation and TCP/53 handling are described in Compatibility § DNS.
+  The `DnsConfig::mobile()` default keeps 2 idle DoH connections with a 60 s
   idle TTL and allows 8 concurrent pooled queries; the Android client builder
   overrides this to 4 idle connections and 16 concurrent pooled queries
   (passive pool, no idle timers or keepalives) to avoid serialized cold-start
@@ -1017,14 +988,7 @@ platform-independent core shared with the Android `VpnService` backend.
   Android Private DNS probe does not stall on the private-destination drop.
   Its profile sets `single_label_local = false`,
   so dotless names use the tunneled resolver. Other clients keep the local
-  resolver default for dotless names. Note the LAN DNS trust
-  boundary for `bypass.domains`: those names are resolved via the unauthenticated
-  local LAN resolver (`dns.local_upstream` or auto-detected system DNS), and
-  resolved IPs receive temporary, bounded, `info`-logged `/32` or `/128` host
-  bypass routes (preserving any pre-existing exact routes); on untrusted LANs,
-  prefer static `bypass.cidrs` or leave `bypass.domains` empty. Non-empty
-  `bypass.domains` is rejected unless `dns.enabled = true`, because only the
-  built-in resolver applies that split.
+  resolver default for dotless names.
 - **Always-on resilience & crash contract:** fail-closed kill-switch split
   routes (`0.0.0.0/1`, `128.0.0.0/1`, `::/1`, `8000::/1`), automatic physical
   gateway & wake-from-sleep detection that migrates bypass routes, sends

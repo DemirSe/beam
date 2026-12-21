@@ -1105,13 +1105,16 @@ async fn concurrent_duplicates_test() {
 }
 
 #[tokio::test]
-async fn legacy_udp_limiter_rejects_when_pool_is_exhausted() {
-    timeout(Duration::from_secs(10), legacy_udp_limiter_rejection_test())
-        .await
-        .expect("legacy UDP limiter test timed out");
+async fn authenticated_legacy_udp_is_answered_and_closed() {
+    timeout(
+        Duration::from_secs(10),
+        authenticated_legacy_udp_contract_test(),
+    )
+    .await
+    .expect("legacy UDP contract test timed out");
 }
 
-async fn legacy_udp_limiter_rejection_test() {
+async fn authenticated_legacy_udp_contract_test() {
     let capture = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .expect("capture listener");
@@ -1121,14 +1124,7 @@ async fn legacy_udp_limiter_rejection_test() {
         .await
         .expect("cover listener");
     let cover_port = cover.local_addr().expect("cover address").port();
-    let config = Arc::new(
-        reality_server_config(cover_port)
-            .with_legacy_udp_limiter(Arc::new(tokio::sync::Semaphore::new(1))),
-    );
-    let _held = config
-        .legacy_udp_limiter()
-        .try_acquire_owned()
-        .expect("initial legacy UDP permit");
+    let config = Arc::new(reality_server_config(cover_port));
 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
@@ -1154,15 +1150,25 @@ async fn legacy_udp_limiter_rejection_test() {
     udp_request.extend_from_slice(&Ipv4Addr::LOCALHOST.octets());
     client.send(&udp_request).await.expect("VLESS UDP request");
 
+    // Legacy VLESS UDP is unsupported: the server answers the documented
+    // response header and closes, like an authenticated Rvs request.
+    let response = client.read_to_close().await.expect("legacy UDP response");
+    assert_eq!(
+        response,
+        [0x00, 0x00],
+        "an authenticated legacy UDP request must get the documented response before the close"
+    );
     let outcome = timeout(Duration::from_secs(5), server)
         .await
         .expect("handler did not finish")
-        .expect("handler task");
-    assert!(
-        matches!(outcome, Err(TlsServerError::LegacyUdpLimited)),
-        "exhausted legacy UDP pool must reject with LegacyUdpLimited: {outcome:?}"
+        .expect("handler task")
+        .expect("handler");
+    assert_eq!(
+        outcome,
+        ConnectionOutcome::Authenticated {
+            command: Command::Udp
+        }
     );
-    assert_eq!(config.metrics().snapshot().legacy_udp_limited, 1);
     drop(client);
     drop(cover);
 }

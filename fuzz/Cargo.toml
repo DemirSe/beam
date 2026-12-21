@@ -50,13 +50,6 @@ doc = false
 bench = false
 
 [[bin]]
-name = "legacy_udp"
-path = "fuzz_targets/legacy_udp.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
 name = "config"
 path = "fuzz_targets/config.rs"
 test = false

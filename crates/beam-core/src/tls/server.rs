@@ -6,9 +6,8 @@
 //! Unauthenticated connections are forwarded byte-for-byte to the configured
 //! cover. The adapter implements the TLS handshake, a minimal TCP VLESS path,
 //! and XTLS Vision framing, including the raw inner-TLS handoff on Vision
-//! Direct. XUDP mux streams are relayed through [`crate::xudp`], legacy VLESS
-//! UDP and packetaddr through [`crate::udp`], and reverse streams remain out
-//! of scope.
+//! Direct. XUDP mux streams are relayed through [`crate::xudp`], and reverse
+//! streams remain out of scope.
 
 use std::cmp::Reverse;
 use std::collections::hash_map::RandomState;
@@ -57,7 +56,6 @@ use crate::tls::{
     ClientHello, MAX_CLIENT_HELLO_RECORDS, MAX_RECORD_LEN, TLS_HANDSHAKE_HEADER_LEN,
     TLS_RECORD_HEADER_LEN, client_hello_message_len,
 };
-use crate::udp::{LegacyUdpConfig, UdpClose, UdpError, handle_udp_stream};
 use crate::vision::{TlsDetector, VisionStream};
 use crate::vless::{Command, MAX_REQUEST_HEADER_LEN, RequestHeader, ResponseHeader, VlessError};
 use crate::xudp::{
@@ -1181,11 +1179,10 @@ pub enum ConnectionOutcome {
     },
     /// The relay reached its inactivity deadline and closed normally.
     ///
-    /// This is not a failure: a legacy UDP flow that stops sending, and an
-    /// unauthenticated cover probe that says nothing, are expected to end this
-    /// way.
+    /// This is not a failure: an unauthenticated cover probe that says
+    /// nothing is expected to end this way.
     IdleClosed {
-        /// Relay path that expired: `"cover"` or `"udp"`.
+        /// Relay path that expired: `"cover"`.
         path: &'static str,
     },
 }
@@ -1254,18 +1251,6 @@ pub enum TlsServerError {
     #[error("VLESS request error: {0}")]
     Vless(#[from] VlessError),
 
-    /// The legacy UDP or packetaddr stream failed.
-    #[error("VLESS UDP error: {0}")]
-    Udp(#[from] UdpError),
-
-    /// The process-wide legacy UDP stream limit is already in use.
-    #[error("legacy VLESS UDP stream limit reached")]
-    LegacyUdpLimited,
-
-    /// A Vision request asked for legacy UDP.
-    #[error("VLESS UDP with the Vision flow is not supported; clients must use XUDP")]
-    VisionUdpUnsupported,
-
     /// The XUDP mux stream failed.
     #[error("XUDP mux error: {0}")]
     Xudp(#[from] MuxError),
@@ -1302,8 +1287,6 @@ pub struct TlsServerConfig {
     pub xudp: XudpConfig,
     /// Process-wide XUDP session limiter shared by every mux stream.
     xudp_limiter: XudpSessionLimiter,
-    /// Legacy VLESS UDP and packetaddr limits.
-    pub udp: LegacyUdpConfig,
     provider: Arc<CryptoProvider>,
     session_storage: Arc<dyn rustls::server::StoresServerSessions>,
     certificate: TemporaryCertificate,
@@ -1318,8 +1301,6 @@ pub struct TlsServerConfig {
     /// forwarding. Keep a reserve for cover relays and DNS, and fall back to
     /// the async copy path when this cap is reached.
     splice_permits: Arc<Semaphore>,
-    /// Global cap on legacy VLESS UDP / packetaddr streams.
-    legacy_udp_permits: Arc<Semaphore>,
     /// Global and per-source cap on unauthenticated cover relays.
     cover_limiter: Arc<IpLimiter>,
     /// Process-wide admission counters.
@@ -1570,13 +1551,11 @@ impl TlsServerConfig {
             user_id,
             xudp: XudpConfig::default(),
             xudp_limiter: XudpSessionLimiter::new(DEFAULT_MAX_GLOBAL_SESSIONS),
-            udp: LegacyUdpConfig::default(),
             provider: Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
             session_storage: Arc::new(rustls::server::NoServerSessionStorage {}),
             certificate: TemporaryCertificate::generate()?,
             connection_permits: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)),
             splice_permits: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)),
-            legacy_udp_permits: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)),
             cover_limiter: Arc::new(IpLimiter::new(COVER_MAX_CONCURRENCY, COVER_MAX_PER_IP)),
             metrics: Arc::new(Metrics::default()),
             replay_cache: ReplayCache::with_capacity(max_time_diff, REPLAY_CACHE_CAPACITY),
@@ -1631,30 +1610,10 @@ impl TlsServerConfig {
         self
     }
 
-    /// Overrides the process-wide legacy UDP stream limit.
-    #[must_use]
-    pub fn with_legacy_udp_limiter(mut self, permits: Arc<Semaphore>) -> Self {
-        self.legacy_udp_permits = permits;
-        self
-    }
-
-    /// Returns the shared process-wide legacy UDP stream limiter.
-    #[must_use]
-    pub fn legacy_udp_limiter(&self) -> Arc<Semaphore> {
-        Arc::clone(&self.legacy_udp_permits)
-    }
-
     /// Overrides the process-wide XUDP session limiter.
     #[must_use]
     pub fn with_xudp_limiter(mut self, limiter: XudpSessionLimiter) -> Self {
         self.xudp_limiter = limiter;
-        self
-    }
-
-    /// Overrides the legacy UDP limits used for `Command::Udp` connections.
-    #[must_use]
-    pub fn with_udp(mut self, udp: LegacyUdpConfig) -> Self {
-        self.udp = udp;
         self
     }
 
@@ -1834,14 +1793,9 @@ impl fmt::Debug for TlsServerConfig {
             .field("max_client_hello_bytes", &self.max_client_hello_bytes)
             .field("xudp", &self.xudp)
             .field("xudp_limiter", &self.xudp_limiter)
-            .field("udp", &self.udp)
             .field("cover_max_concurrency", &COVER_MAX_CONCURRENCY)
             .field("cover_max_per_ip", &COVER_MAX_PER_IP)
             .field("splice_available", &self.splice_permits.available_permits())
-            .field(
-                "legacy_udp_available",
-                &self.legacy_udp_permits.available_permits(),
-            )
             .field("resume_sessions", &self.resume_session_count())
             .field("promotion_thresholds", &self.promotion_thresholds)
             .finish()
@@ -2644,36 +2598,21 @@ async fn handle_authenticated(
             })
         }
         Command::Udp => {
-            // Stock rejects Vision UDP before writing a response. Clients that
-            // select the Vision flow convert UDP to XUDP instead.
-            if request.vision {
-                return Err(TlsServerError::VisionUdpUnsupported);
-            }
-            // Legacy UDP/packetaddr binds one or two sockets per VLESS stream
-            // and is outside the XUDP session limiter. Bound it separately so
-            // compatibility mode cannot consume the whole memory budget.
-            let _legacy_permit = match Arc::clone(&config.legacy_udp_permits).try_acquire_owned() {
-                Ok(permit) => permit,
-                Err(_) => {
-                    config.metrics.record_legacy_udp_limit();
-                    return Err(TlsServerError::LegacyUdpLimited);
-                }
-            };
-            let destination = request
-                .destination
-                .ok_or(TlsServerError::MissingDestination)?;
-
+            // Legacy VLESS UDP (`Command::Udp`, including packetaddr) is no
+            // longer served. Like `Command::Rvs` below, answer the documented
+            // response and close instead of leaving the peer to time out on a
+            // missing reply; clients use XUDP mux streams for UDP.
             timeout_at(deadline, tls.write_all(&ResponseHeader::new().to_bytes()))
                 .await
                 .map_err(|_| TlsServerError::Timeout {
                     stage: "VLESS response write",
                 })??;
-
-            tls.enable_bulk_reads();
-            let stream = PrependStream::new(tls, request.body);
-            Ok(udp_outcome(
-                handle_udp_stream(stream, destination, &config.udp).await?,
-            ))
+            tracing::debug!(
+                "authenticated VLESS UDP (legacy) is unsupported; answered and closing"
+            );
+            Ok(ConnectionOutcome::Authenticated {
+                command: Command::Udp,
+            })
         }
         Command::Mux => {
             timeout_at(deadline, tls.write_all(&ResponseHeader::new().to_bytes()))
@@ -4357,19 +4296,6 @@ async fn forward_to_cover(
     .await
 }
 
-/// Maps a finished legacy UDP relay to a connection outcome.
-///
-/// An idle expiry is a normal close; a peer half-close keeps the
-/// `Authenticated` outcome it already had.
-fn udp_outcome(close: UdpClose) -> ConnectionOutcome {
-    match close {
-        UdpClose::PeerClosed => ConnectionOutcome::Authenticated {
-            command: Command::Udp,
-        },
-        UdpClose::Idle => ConnectionOutcome::IdleClosed { path: "udp" },
-    }
-}
-
 struct OwnedRequest {
     user_id: [u8; 16],
     command: Command,
@@ -4427,9 +4353,7 @@ async fn dial(
     destination: &NetLocation,
     dial_timeout: Duration,
 ) -> Result<TcpStream, TlsServerError> {
-    // Port zero is not a routable TCP destination. The legacy UDP path keeps
-    // port zero for the packetaddr sentinel and rejects it in `resolve_fixed`,
-    // so only a dial needs this check.
+    // Port zero is not a routable TCP destination.
     if destination.port == 0 {
         return Err(TlsServerError::InvalidDestination {
             reason: "port must be non-zero",

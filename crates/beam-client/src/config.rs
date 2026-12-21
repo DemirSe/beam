@@ -173,6 +173,9 @@ impl Default for DnsSection {
 pub struct BypassSection {
     #[serde(default)]
     pub cidrs: Vec<String>,
+    /// Deprecated and removed; kept only so old configs with `domains = []`
+    /// still parse while non-empty lists fail loudly instead of silently
+    /// tunneling traffic the operator expected to bypass.
     #[serde(default)]
     pub domains: Vec<String>,
 }
@@ -534,21 +537,14 @@ impl ClientFileConfig {
         let reality = RealityClientConfig::new(public_key, &self.server.short_id, &self.server.sni)
             .map_err(|e| ConfigError::Invalid(e.to_string()))?;
 
+        if !self.bypass.domains.is_empty() {
+            return Err(ConfigError::Invalid(
+                "bypass.domains has been removed; use bypass.cidrs instead".into(),
+            ));
+        }
         if self.bypass.cidrs.len() > 256 {
             return Err(ConfigError::Invalid(
                 "bypass.cidrs must contain at most 256 entries".into(),
-            ));
-        }
-        if self.bypass.domains.len() > 256 {
-            return Err(ConfigError::Invalid(
-                "bypass.domains must contain at most 256 entries".into(),
-            ));
-        }
-        if !self.bypass.domains.is_empty() && !self.dns.enabled {
-            return Err(ConfigError::Invalid(
-                "bypass.domains requires dns.enabled = true; the split is only applied by the \
-                 built-in DNS interceptor"
-                    .into(),
             ));
         }
         let mut parsed_bypass_cidrs = Vec::with_capacity(self.bypass.cidrs.len());
@@ -613,7 +609,6 @@ impl ClientFileConfig {
             }
             cfg.single_label_local = self.dns.single_label_local;
             cfg.local_suffixes = self.dns.local_suffixes;
-            cfg.bypass_domains = self.bypass.domains;
             cfg.cache_size = self.dns.cache_size;
             cfg.query_timeout = Duration::from_millis(self.dns.query_timeout_ms);
             cfg.stale_grace = Duration::from_secs(self.dns.stale_grace_secs);
@@ -1272,21 +1267,15 @@ mod tests {
 
     #[test]
     fn parses_dns_and_bypass_sections() {
-        let with_bypass = EXAMPLE
-            .replace(
-                "cidrs = []",
-                "cidrs = [\"198.51.100.0/24\", \"2001:db8::/32\"]",
-            )
-            .replace("domains = []", "domains = [\"corp.example\"]");
+        let with_bypass = EXAMPLE.replace(
+            "cidrs = []",
+            "cidrs = [\"198.51.100.0/24\", \"2001:db8::/32\"]",
+        );
         let cfg = ClientFileConfig::parse_and_validate(&with_bypass).expect("valid config");
         assert!(cfg.engine.dns.is_some());
         assert!(cfg.engine.route.intercept_dns);
         assert_eq!(cfg.bypass_cidrs.len(), 2);
         assert_eq!(cfg.engine.route.bypass_cidrs.len(), 2);
-        assert_eq!(
-            cfg.engine.dns.as_ref().expect("dns").bypass_domains,
-            vec!["corp.example".to_owned()]
-        );
 
         let bad_cidr = EXAMPLE.replace("cidrs = []", "cidrs = [\"not-a-cidr\"]");
         assert!(ClientFileConfig::parse_and_validate(&bad_cidr).is_err());
@@ -1563,20 +1552,19 @@ mod tests {
     }
 
     #[test]
-    fn rejects_bypass_domains_without_dns() {
-        let with_domains = EXAMPLE.replace("domains = []", "domains = [\"corp.example\"]");
-        assert!(ClientFileConfig::parse_and_validate(&with_domains).is_ok());
-
-        let dns_disabled = with_domains.replace("enabled = true", "enabled = false");
-        let err = ClientFileConfig::parse_and_validate(&dns_disabled)
-            .expect_err("bypass.domains without dns must fail");
+    fn deprecated_bypass_domains_accepts_empty_and_rejects_entries() {
+        let empty = EXAMPLE.replace("cidrs = []", "cidrs = []\ndomains = []");
         assert!(
-            err.to_string()
-                .contains("bypass.domains requires dns.enabled"),
-            "{err}"
+            ClientFileConfig::parse_and_validate(&empty).is_ok(),
+            "empty deprecated bypass.domains must stay accepted for upgrades"
         );
 
-        let no_domains = EXAMPLE.replace("enabled = true", "enabled = false");
-        assert!(ClientFileConfig::parse_and_validate(&no_domains).is_ok());
+        let populated = EXAMPLE.replace("cidrs = []", "cidrs = []\ndomains = [\"example.com\"]");
+        let err = ClientFileConfig::parse_and_validate(&populated)
+            .expect_err("non-empty bypass.domains must be rejected loudly");
+        assert!(
+            err.to_string().contains("bypass.domains has been removed"),
+            "unexpected error: {err}"
+        );
     }
 }

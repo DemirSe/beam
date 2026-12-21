@@ -454,8 +454,8 @@ pub struct TunnelActivity {
     /// idle TLS sockets release their FDs on screen-off instead of waiting for
     /// the pool TTL.
     screen_off_pool: ScreenOffPool,
-    /// DNS interceptor whose idle keep-alive pools (DoH / DNS-over-TCP /
-    /// local UDP) are cleared on screen-off, so idle outer TLS sockets do
+    /// DNS interceptor whose idle keep-alive pools (DoH / local UDP)
+    /// are cleared on screen-off, so idle outer TLS sockets do
     /// not sit in RAM overnight.
     screen_off_dns: ScreenOffDns,
     /// Relay buffer pool whose spare buffers screen-off drops, so retained

@@ -36,7 +36,6 @@ pub struct Metrics {
     auth_unknown_short_id: AtomicU64,
     auth_other_failed: AtomicU64,
     xudp_end_dropped: AtomicU64,
-    legacy_udp_limited: AtomicU64,
     splice_permit_exhausted: AtomicU64,
     splice_fd_error: AtomicU64,
     relay_shutdown_timeout: AtomicU64,
@@ -157,8 +156,6 @@ pub struct MetricsSnapshot {
     pub auth_other_failed: u64,
     /// XUDP `End` frames that could not be queued before their deadline.
     pub xudp_end_dropped: u64,
-    /// Legacy UDP / packetaddr streams rejected by their separate cap.
-    pub legacy_udp_limited: u64,
     /// Vision relays that used the async copy path instead of `splice`; the
     /// sum of `splice_permit_exhausted` and `splice_fd_error`.
     pub splice_fallback: u64,
@@ -319,11 +316,6 @@ impl Metrics {
     /// Counts one XUDP request datagram dropped by the send path.
     pub fn record_xudp_send_dropped(&self) {
         self.xudp_send_dropped.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Counts one legacy UDP / packetaddr limit rejection.
-    pub fn record_legacy_udp_limit(&self) {
-        self.legacy_udp_limited.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Counts one Vision relay async fallback because no splice permit was
@@ -506,7 +498,6 @@ impl Metrics {
             auth_unknown_short_id,
             auth_other_failed,
             xudp_end_dropped: self.xudp_end_dropped.load(Ordering::Relaxed),
-            legacy_udp_limited: self.legacy_udp_limited.load(Ordering::Relaxed),
             splice_fallback: splice_permit_exhausted.saturating_add(splice_fd_error),
             splice_permit_exhausted,
             splice_fd_error,
@@ -554,7 +545,6 @@ mod tests {
         metrics.record_xudp_reply_dropped();
         metrics.record_xudp_send_dropped();
         metrics.record_xudp_end_dropped();
-        metrics.record_legacy_udp_limit();
         metrics.record_replay_rejected();
         metrics.record_replay_cache_full();
         metrics.record_splice_permit_exhausted();
@@ -593,7 +583,6 @@ mod tests {
         assert_eq!(snapshot.xudp_replies_dropped, 1);
         assert_eq!(snapshot.xudp_send_dropped, 1);
         assert_eq!(snapshot.xudp_end_dropped, 1);
-        assert_eq!(snapshot.legacy_udp_limited, 1);
         assert_eq!(snapshot.replay_rejected, 1);
         assert_eq!(snapshot.replay_cache_full, 1);
         assert_eq!(snapshot.splice_fallback, 2);

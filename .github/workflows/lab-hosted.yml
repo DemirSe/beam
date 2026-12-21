@@ -43,7 +43,7 @@ on:
         required: true
         default: xudp
         type: choice
-        options: [xudp, packetaddr, legacy]
+        options: [xudp]
       scenarios:
         description: "Optional scenario subset (comma list; empty = all)"
         required: false
@@ -544,7 +544,7 @@ jobs:
         timeout-minutes: 36
         run: |
           set -euo pipefail
-          for mode in xudp legacy packetaddr; do
+          for mode in xudp; do
             out="$RUNNER_TEMP/preprod-tun/$mode"
             sudo -n unshare --mount --propagation private --net --fork env \
               PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
@@ -704,7 +704,7 @@ jobs:
             || [ "${{ inputs.suite }}" = "stress" ] || [ "${{ inputs.suite }}" = "protocols" ]; then
             echo "TUN: skipped (suite=${{ inputs.suite }})." >> "$GITHUB_STEP_SUMMARY"
           elif [ "${{ inputs.suite }}" = preprod ]; then
-            echo "TUN: see separate XUDP, legacy and packetaddr matrices in the evidence artifact." >> "$GITHUB_STEP_SUMMARY"
+            echo "TUN: see the separate XUDP matrix in the evidence artifact." >> "$GITHUB_STEP_SUMMARY"
             echo "Production baseline: \`${BASELINE_REF:-unavailable}\`." >> "$GITHUB_STEP_SUMMARY"
           elif [ -f "$RUNNER_TEMP/tun-out/results-beam.tsv" ]; then
             {
@@ -898,7 +898,7 @@ jobs:
           set -euo pipefail
           results=("$RUNNER_TEMP/tun-out/results-beam.tsv")
           if [ "${{ inputs.suite }}" = preprod ]; then
-            results=("$RUNNER_TEMP"/preprod-tun/{xudp,legacy,packetaddr}/results-beam.tsv)
+            results=("$RUNNER_TEMP"/preprod-tun/xudp/results-beam.tsv)
           fi
           python3 - "${results[@]}" <<'PY'
           import sys
@@ -983,7 +983,7 @@ jobs:
             --commit "$GITHUB_SHA" --baseline "$BASELINE_REF" --run-id "$GITHUB_RUN_ID"
           case "$phase" in
             tun)
-              for mode in xudp legacy packetaddr; do
+              for mode in xudp; do
                 mkdir -p "$stage/tun/$mode"
                 cp "$RUNNER_TEMP/preprod-tun/$mode/environment.txt" \
                    "$RUNNER_TEMP/preprod-tun/$mode/results-beam.tsv" \

@@ -1,7 +1,6 @@
 //! Built-in DNS interceptor for `beam-tun`:
-//! - Resolves regular queries through the `beam` tunnel via DoH (HTTPS/POST)
-//!   or plain DNS (TCP/53 or XUDP UDP/53).
-//! - Routes `.lan`, `.local`, `.internal`, and user-configured `bypass_domains`
+//! - Resolves regular queries through the `beam` tunnel via DoH (HTTPS/POST).
+//! - Routes `.lan`, `.local`, `.internal`, and user-configured `local_suffixes`
 //!   directly to the pre-VPN local DNS upstream (outside the tunnel).
 //! - Caches answers in a bounded LRU TTL cache with instant `tx_id` rewriting.
 //! - Zero panics / zero `unwrap` on network input.
@@ -19,8 +18,7 @@ use std::time::{Duration, Instant};
 
 use beam_core::address::{Address, NetLocation};
 use beam_core::client::{
-    BeamClientConfig, RealityPool, SocketProtector, XudpClient, XudpClientConfig, XudpClientError,
-    connect_tcp_vision_pooled, dial_tcp,
+    BeamClientConfig, RealityPool, SocketProtector, connect_tcp_vision_pooled, dial_tcp,
 };
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
@@ -31,16 +29,14 @@ use tokio::time::{Instant as TokioInstant, timeout, timeout_at};
 use tokio_rustls::TlsConnector;
 use tracing::{debug, error, info, warn};
 
-use crate::engine::{
-    DialAdmission, DialFailure, DialFailureKind, DialFailureStage, DialGate, TunnelActivity,
-};
+use crate::engine::{DialAdmission, DialFailure, DialFailureStage, DialGate, TunnelActivity};
 use crate::packet::{PayloadPatch, build_ip_udp_packet_patched};
 use crate::ratelimit::RateLimiter;
 use crate::stack::TunTcpStream;
 use crate::stats::{DnsCounters, DnsSnapshot};
 
 const MAX_DNS_QUERY_BYTES: usize = 1232;
-/// Maximum DNS response size accepted from DoH or DNS-over-TCP upstreams
+/// Maximum DNS response size accepted from DoH upstreams
 /// (e.g. large TXT, DNSSEC, or SVCB responses).
 const MAX_DOH_RESPONSE_BYTES: usize = 16_384;
 /// Maximum DNS response size delivered over UDP back to the local TUN stub
@@ -58,8 +54,8 @@ const MIN_CACHE_TTL_SECS: u32 = 5;
 const MAX_CACHE_TTL_SECS: u32 = 3600;
 const NEGATIVE_CACHE_TTL_SECS: u32 = 15;
 const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(4);
-/// Shared cap and idle TTL for the DoH and DNS-over-TCP keep-alive pools
-/// ([`KeepAlivePool`]): both carry at most 8 idle streams on desktop and
+/// Shared cap and idle TTL for the DoH keep-alive pool
+/// ([`KeepAlivePool`]): it carries at most 8 idle streams on desktop and
 /// expire entries passively after 30 s. Idle size and query concurrency are
 /// separate budgets: idle sockets are the standing RAM/radio cost, while
 /// concurrency only exists transiently during a burst.
@@ -125,18 +121,6 @@ const MOBILE_DNS_POOL_SIZE: usize = 2;
 const MOBILE_DNS_POOL_IDLE_TTL: Duration = Duration::from_secs(60);
 /// Stale replies discarded while waiting for the reply to the current query.
 const MAX_LOCAL_UDP_STALE_REPLIES: usize = 8;
-/// Bound on the cache-miss bypass route install await: a hung `ip` command
-/// can neither stall the DNS reply nor exhaust `MAX_INFLIGHT_DNS_QUERIES`.
-const BYPASS_ROUTE_TIMEOUT: Duration = Duration::from_millis(500);
-/// Max concurrent bypass route installs shared by the cache-miss and
-/// cache-hit paths (each may fork `ip`). A hung `ip` call holds its permit
-/// until the blocking install finishes, even after `BYPASS_ROUTE_TIMEOUT`,
-/// so hung installs cannot grow blocking tasks unboundedly.
-const MAX_BYPASS_REFIRE_INFLIGHT: usize = 4;
-/// Max cache-hit bypass re-fires per [`BYPASS_REFIRE_WINDOW`].
-const MAX_BYPASS_REFIRE_PER_WINDOW: u32 = 4;
-const BYPASS_REFIRE_WINDOW: Duration = Duration::from_secs(5);
-const DNS_XUDP_REPLY_QUEUE: usize = 8;
 const MAX_DNS_NAME_LEN: usize = 255;
 const MAX_DNS_LABELS: usize = 128;
 const MAX_POINTER_HOPS: usize = 16;
@@ -149,9 +133,6 @@ static DNS_UPSTREAM_LOG: LazyLock<RateLimiter> =
 /// At most 2 concurrency-limit SERVFAIL warnings per 30 s window.
 static DNS_BUSY_LOG: LazyLock<RateLimiter> =
     LazyLock::new(|| RateLimiter::new(2, Duration::from_secs(30)));
-/// At most 2 bypass-route timeout warnings per 30 s window.
-static DNS_BYPASS_LOG: LazyLock<RateLimiter> =
-    LazyLock::new(|| RateLimiter::new(2, Duration::from_secs(30)));
 /// At most 1 cache/pool mutex-poison error per 30 s window.
 static DNS_POISON_LOG: LazyLock<RateLimiter> =
     LazyLock::new(|| RateLimiter::new(1, Duration::from_secs(30)));
@@ -160,7 +141,8 @@ const EDNS0_OPT_RR: [u8; 11] = [
     0x00, 0x00, 0x29, 0x04, 0xd0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
-/// Upstream DNS transport used for tunneled queries.
+/// Upstream DNS transport used for tunneled queries. Only DNS-over-HTTPS
+/// is supported; plain TCP/UDP upstreams are rejected by [`DnsUpstream::parse`].
 #[derive(Clone, PartialEq, Eq)]
 pub enum DnsUpstream {
     /// DNS-over-HTTPS (`POST /path`, `application/dns-message`) over `beam`.
@@ -169,26 +151,19 @@ pub enum DnsUpstream {
         port: u16,
         path: String,
     },
-    /// RFC 1035 DNS-over-TCP (2-byte length prefix) over `beam`.
-    PlainTcp(SocketAddr),
-    /// Plain DNS-over-UDP over `beam` XUDP.
-    PlainUdp(SocketAddr),
 }
 
 impl DnsUpstream {
-    /// Short transport name used in structured logs (`doh`, `tcp`, `udp`).
+    /// Short transport name used in structured logs (`doh`).
     pub const fn kind(&self) -> &'static str {
         match self {
             Self::Doh { .. } => "doh",
-            Self::PlainTcp(_) => "tcp",
-            Self::PlainUdp(_) => "udp",
         }
     }
 
-    /// Parses a DNS upstream URI or address:
-    /// - `https://host[:port]/path` -> [`DnsUpstream::Doh`]
-    /// - `tcp://ip:port` -> [`DnsUpstream::PlainTcp`]
-    /// - `udp://ip:port` or bare `ip:port` -> [`DnsUpstream::PlainUdp`]
+    /// Parses a DNS upstream URI. Only `https://host[:port]/path`
+    /// ([`DnsUpstream::Doh`]) is supported; `tcp://`, `udp://`, and bare
+    /// `ip:port` upstreams are rejected.
     pub fn parse(raw: &str) -> Result<Self, String> {
         let s = raw.trim();
         if s.is_empty() {
@@ -221,31 +196,9 @@ impl DnsUpstream {
                 path: path.to_owned(),
             });
         }
-        if let Some(rest) = s.strip_prefix("tcp://") {
-            let addr: SocketAddr = rest
-                .parse()
-                .map_err(|_| format!("invalid tcp:// DNS address: {rest}"))?;
-            if addr.port() == 0 {
-                return Err("tcp:// DNS port must be non-zero".into());
-            }
-            return Ok(Self::PlainTcp(addr));
-        }
-        if let Some(rest) = s.strip_prefix("udp://") {
-            let addr: SocketAddr = rest
-                .parse()
-                .map_err(|_| format!("invalid udp:// DNS address: {rest}"))?;
-            if addr.port() == 0 {
-                return Err("udp:// DNS port must be non-zero".into());
-            }
-            return Ok(Self::PlainUdp(addr));
-        }
-        let addr: SocketAddr = s
-            .parse()
-            .map_err(|_| format!("invalid DNS upstream (use https://, tcp://, or ip:port): {s}"))?;
-        if addr.port() == 0 {
-            return Err("DNS upstream port must be non-zero".into());
-        }
-        Ok(Self::PlainUdp(addr))
+        Err(format!(
+            "unsupported DNS upstream (only https:// DoH upstreams are supported): {s}"
+        ))
     }
 }
 
@@ -255,8 +208,6 @@ impl std::fmt::Display for DnsUpstream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Doh { host, port, .. } => write!(f, "https://{host}:{port}"),
-            Self::PlainTcp(addr) => write!(f, "tcp://{addr}"),
-            Self::PlainUdp(addr) => write!(f, "udp://{addr}"),
         }
     }
 }
@@ -272,8 +223,6 @@ impl std::fmt::Debug for DnsUpstream {
                 .field("port", port)
                 .field("path", &"<redacted>")
                 .finish(),
-            Self::PlainTcp(addr) => f.debug_tuple("PlainTcp").field(addr).finish(),
-            Self::PlainUdp(addr) => f.debug_tuple("PlainUdp").field(addr).finish(),
         }
     }
 }
@@ -314,19 +263,6 @@ fn split_host_port(authority: &str, default_port: u16) -> Result<(&str, u16), St
     Ok((authority, default_port))
 }
 
-/// Callback invoked when a `bypass_domains` query resolves to one or more IPs.
-///
-/// On cache misses the interceptor `.await`s the returned handle **before**
-/// sending the DNS reply to the TUN device (bounded by a 500 ms timeout), so
-/// the dynamic `/32`/`/128` bypass route is installed first and the follow-up
-/// TCP SYN takes the physical gateway instead of re-entering the tunnel
-/// (first-packet race). On cache hits the re-fire is best-effort and
-/// rate-limited (at most 2 concurrent installs, 4 per 5 s); the cached reply
-/// is sent immediately without waiting. The callback itself must dispatch
-/// blocking route installation to Tokio's blocking pool and return
-/// immediately without blocking a worker thread.
-pub type BypassIpCallback = Arc<dyn Fn(Vec<IpAddr>) -> tokio::task::JoinHandle<()> + Send + Sync>;
-
 /// Optional callback invoked on network transitions to refresh the local DNS server.
 pub type LocalDnsRefresh = Arc<dyn Fn() -> Option<SocketAddr> + Send + Sync>;
 
@@ -336,7 +272,7 @@ pub struct DnsConfig {
     /// Upstream resolver reached through the `beam` tunnel.
     pub upstream: DnsUpstream,
     /// Optional local DNS server reached directly (outside the tunnel) for
-    /// `local_suffixes` and `bypass_domains`.
+    /// `local_suffixes`.
     pub local_upstream: Option<SocketAddr>,
     /// Derived TUN peer address advertised as the interface DNS server.
     /// Only this peer's TCP/53 traffic is served locally.
@@ -353,13 +289,11 @@ pub struct DnsConfig {
     pub single_label_local: bool,
     /// Local-only suffixes (e.g. `["lan", "local", "internal"]`).
     pub local_suffixes: Vec<String>,
-    /// Additional user-configured bypass domain suffixes.
-    pub bypass_domains: Vec<String>,
     /// Maximum cached DNS responses (`0` disables caching).
     pub cache_size: usize,
-    /// Maximum idle DoH / DNS-over-TCP / local-UDP pool entries.
+    /// Maximum idle DoH / local-UDP pool entries.
     pub pool_max_size: usize,
-    /// Concurrent pooled DoH / DNS-over-TCP queries (one permit per query).
+    /// Concurrent pooled DoH queries (one permit per query).
     pub pool_max_concurrent: usize,
     /// Idle lifetime after which a pooled connection is discarded passively.
     pub pool_idle_ttl: Duration,
@@ -370,7 +304,7 @@ pub struct DnsConfig {
     /// answer is served immediately with TTL 0 and refreshed in the
     /// background; on upstream error it is served instead of SERVFAIL.
     /// `Duration::ZERO` disables serve-stale. Never applies to negative
-    /// (NXDOMAIN/NODATA) or local/bypass answers.
+    /// (NXDOMAIN/NODATA) or local answers.
     pub stale_grace: Duration,
     /// When `true`, immediately answer tunneled `AAAA` (IPv6) queries with an
     /// empty `NOERROR` response so IPv4-only upstream servers never cause
@@ -378,8 +312,6 @@ pub struct DnsConfig {
     pub ipv4_only: bool,
     /// Optional extra trust anchors for DoH TLS verification (used in tests).
     pub custom_root_certs: Vec<CertificateDer<'static>>,
-    /// Optional callback notified with resolved IPs for `bypass_domains`.
-    pub on_bypass_ips: Option<BypassIpCallback>,
 }
 
 impl std::fmt::Debug for DnsConfig {
@@ -390,7 +322,6 @@ impl std::fmt::Debug for DnsConfig {
             .field("tun_dns_peer", &self.tun_dns_peer)
             .field("single_label_local", &self.single_label_local)
             .field("local_suffixes", &self.local_suffixes)
-            .field("bypass_domains", &self.bypass_domains)
             .field("cache_size", &self.cache_size)
             .field("pool_max_size", &self.pool_max_size)
             .field("pool_max_concurrent", &self.pool_max_concurrent)
@@ -424,7 +355,6 @@ impl DnsConfig {
             local_socket_protector: None,
             single_label_local: true,
             local_suffixes: Self::default_local_suffixes(),
-            bypass_domains: Vec::new(),
             cache_size: DEFAULT_CACHE_SIZE,
             pool_max_size: MAX_DNS_POOL_SIZE,
             pool_max_concurrent: MAX_DNS_POOL_CONCURRENT,
@@ -433,11 +363,10 @@ impl DnsConfig {
             stale_grace: DEFAULT_STALE_GRACE,
             ipv4_only: false,
             custom_root_certs: Vec::new(),
-            on_bypass_ips: None,
         }
     }
 
-    /// Low-RAM always-on profile for Android `VpnService`: two idle DoH/TCP
+    /// Low-RAM always-on profile for Android `VpnService`: two idle DoH
     /// connections with a 60 s idle TTL and 8 concurrent pooled queries
     /// (idle sockets are the standing cost; concurrency is transient),
     /// dotless names kept on the tunneled resolver (no local resolver
@@ -681,18 +610,10 @@ fn parse_dns_query_borrowed_bounded(wire: &[u8], max_len: usize) -> Option<Borro
     }
 }
 
-/// Transaction ID expected from a response. Plain UDP/TCP and the local
-/// resolver must echo the client ID; DoH uses ID 0 per RFC 8484.
-fn expected_response_tx_id(
-    upstream: &DnsUpstream,
-    use_local: bool,
-    query_tx_id: u16,
-) -> Option<u16> {
-    if use_local || !matches!(upstream, DnsUpstream::Doh { .. }) {
-        Some(query_tx_id)
-    } else {
-        None
-    }
+/// Transaction ID expected from a response. The local resolver must echo
+/// the client ID; DoH uses ID 0 per RFC 8484.
+fn expected_response_tx_id(use_local: bool, query_tx_id: u16) -> Option<u16> {
+    if use_local { Some(query_tx_id) } else { None }
 }
 
 /// Returns `true` when the response has `QR=1`, `QDCOUNT=1`, and its question
@@ -949,15 +870,14 @@ pub fn parse_dns_response_meta(wire: &[u8]) -> (Option<u32>, Vec<IpAddr>) {
         pos = rdata_end;
     }
 
-    // A truncated answer is partial: never cache it and never trust its IPs
-    // for bypass routes.
+    // A truncated answer is partial: never cache it and never trust its IPs.
     if truncated {
         return (None, Vec::new());
     }
 
     // Collect IPs only from records owned by the qname or by a CNAME-chain
     // target reachable from it, so a wrong-owner record cannot poison the
-    // bypass route or the cache entry.
+    // cache entry.
     let mut allowed: HashSet<String> = qnames.into_iter().collect();
     loop {
         let mut changed = false;
@@ -1320,7 +1240,7 @@ fn build_synthetic_dns_response(
     Some(resp)
 }
 
-/// Precomputed domain-suffix matcher for `local_suffixes` / `bypass_domains`.
+/// Precomputed domain-suffix matcher for `local_suffixes`.
 ///
 /// A linear suffix scan is O(suffixes) per query on the cache-hit fast path.
 /// This set normalizes the suffixes
@@ -1899,7 +1819,7 @@ impl DnsCache {
         // original TTL remains, so hot domains are refreshed before expiry.
         let refresh_ahead_at = expires_at.checked_sub(ttl / 4).unwrap_or(now);
         // Only positive, non-local tunneled answers may be served stale:
-        // local/bypass answers keep `stale_until == expires_at`, and the
+        // local answers keep `stale_until == expires_at`, and the
         // wire check excludes NXDOMAIN (rcode 3) and NODATA/NXDOMAIN-shaped
         // NOERROR answers with no answer records. Stale additionally needs
         // patchable TTL fields (a truncated NS/AR tail yields none) and a
@@ -1972,7 +1892,7 @@ impl DnsCache {
     }
 }
 
-// Boxed like `TcpDnsStream`: pooled DoH streams are only used through
+// Pooled DoH streams are only used through
 // `AsyncRead`/`AsyncWrite`, and boxing keeps the pool type constructible
 // in tests without a live REALITY+TLS handshake. Wire behavior is
 // unchanged (the dial site boxes the completed TLS stream).
@@ -1996,8 +1916,7 @@ struct PooledConn<S> {
     last_used: Instant,
 }
 
-/// Passive, bounded keep-alive pool shared by DoH (HTTP/1.1) and RFC 1035
-/// DNS-over-TCP connections.
+/// Passive, bounded keep-alive pool for DoH (HTTP/1.1) connections.
 ///
 /// Uses zero background timers or reaper tasks so idle battery consumption is
 /// strictly zero; stale entries are discarded passively on borrow or cleared
@@ -2134,18 +2053,6 @@ impl<S> KeepAlivePool<S> {
 trait TcpDnsIo: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> TcpDnsIo for T {}
 
-type TcpDnsStream = Box<dyn TcpDnsIo>;
-
-trait MuxHealth {
-    fn is_open(&self) -> bool;
-}
-
-impl MuxHealth for XudpClient {
-    fn is_open(&self) -> bool {
-        XudpClient::is_open(self)
-    }
-}
-
 struct PooledLocalUdp {
     sock: UdpSocket,
     key: SocketAddr,
@@ -2237,103 +2144,6 @@ impl LocalUdpPool {
 
     fn len(&self) -> usize {
         self.state.lock().map(|s| s.idle.len()).unwrap_or(0)
-    }
-}
-
-struct UdpDnsMuxSlot<C> {
-    mux: Option<Arc<C>>,
-    generation: u64,
-}
-
-/// Lazily-connected shared XUDP mux pool for `PlainUdp` DNS queries.
-///
-/// Concurrent queries reuse one open [`XudpClient`] mux; reconnects are
-/// serialized so a burst on a cold or stale mux performs at most one dial.
-/// [`Self::clear`] immediately drops any cached mux and bumps the generation
-/// so an in-flight dial from before a network transition is not cached.
-struct UdpDnsMuxPool<C = XudpClient> {
-    slot: Mutex<UdpDnsMuxSlot<C>>,
-    connect_lock: tokio::sync::Mutex<()>,
-}
-
-impl<C: MuxHealth> UdpDnsMuxPool<C> {
-    fn new() -> Self {
-        Self {
-            slot: Mutex::new(UdpDnsMuxSlot {
-                mux: None,
-                generation: 0,
-            }),
-            connect_lock: tokio::sync::Mutex::new(()),
-        }
-    }
-
-    async fn get_or_connect<F, Fut>(&self, connect: F) -> io::Result<(Arc<C>, bool)>
-    where
-        F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = io::Result<C>>,
-    {
-        if let Ok(guard) = self.slot.lock()
-            && let Some(existing) = guard.mux.as_ref()
-            && existing.is_open()
-        {
-            return Ok((Arc::clone(existing), true));
-        }
-
-        let _connect_guard = self.connect_lock.lock().await;
-        let generation = {
-            let Ok(mut guard) = self.slot.lock() else {
-                log_pool_poisoned("udp_mux_pool");
-                return Err(io::Error::other("DNS XUDP mux slot poisoned"));
-            };
-            if let Some(existing) = guard.mux.as_ref() {
-                if existing.is_open() {
-                    return Ok((Arc::clone(existing), true));
-                }
-                guard.mux = None;
-            }
-            guard.generation
-        };
-
-        let fresh = Arc::new(connect().await?);
-        if let Ok(mut guard) = self.slot.lock()
-            && guard.generation == generation
-        {
-            guard.mux = Some(Arc::clone(&fresh));
-        }
-        Ok((fresh, false))
-    }
-
-    fn invalidate(&self, stale: &Arc<C>) {
-        match self.slot.lock() {
-            Ok(mut guard) => {
-                if guard
-                    .mux
-                    .as_ref()
-                    .is_some_and(|cur| Arc::ptr_eq(cur, stale))
-                {
-                    guard.mux = None;
-                }
-            }
-            Err(_) => log_pool_poisoned("udp_mux_pool"),
-        }
-    }
-
-    fn clear(&self) {
-        match self.slot.lock() {
-            Ok(mut guard) => {
-                guard.generation = guard.generation.wrapping_add(1);
-                guard.mux = None;
-            }
-            Err(_) => log_pool_poisoned("udp_mux_pool"),
-        }
-    }
-}
-
-fn dns_xudp_config() -> XudpClientConfig {
-    XudpClientConfig {
-        max_sessions: MAX_INFLIGHT_DNS_QUERIES,
-        outbound_queue: MAX_INFLIGHT_DNS_QUERIES * 2,
-        reply_queue: DNS_XUDP_REPLY_QUEUE,
     }
 }
 
@@ -2473,14 +2283,13 @@ async fn wait_coalesced_reply(
 
 /// Shared engine outage gate for fresh tunneled DNS dials.
 ///
-/// Cloned into every spawned query so `dial_doh_stream`,
-/// `dial_dns_tcp_stream`, and `connect_dns_xudp` admit through the same
+/// Cloned into every spawned query so `dial_doh_stream` admits through the same
 /// [`DialGate`] the TCP relay uses: during a sustained outage only one
 /// probe per backoff interval dials, every other fresh DNS dial fails
 /// fast, and a fresh-handshake success clears the outage while a failure
 /// rebuilds the [`TunnelActivity`] streak that keeps the gate closed.
-/// Warm keep-alive reuse (DoH/TCP pools, the XUDP mux pool, and cache
-/// hits) never reaches a dial function, so it is never gated.
+/// Warm keep-alive reuse (the DoH pool and cache hits) never reaches a
+/// dial function, so it is never gated.
 #[derive(Clone)]
 struct DialGateHandle {
     gate: Arc<DialGate>,
@@ -2534,24 +2343,20 @@ impl DialGateHandle {
 /// Non-blocking DNS interceptor embedded in `beam-tun`'s engine loop.
 pub struct DnsInterceptor {
     // `Arc`-shared so a cache miss clones two pointers instead of copying up
-    // to 512 `String`s (`local_suffixes` + `bypass_domains`) and the whole
-    // `BeamClientConfig` on every miss.
+    // to 512 `String`s (`local_suffixes`) and the whole `BeamClientConfig`
+    // on every miss.
     client_config: Arc<BeamClientConfig>,
     dns_config: Arc<DnsConfig>,
-    /// Pre-formatted static DoH request prefix (`None` for non-DoH upstreams).
+    /// Pre-formatted static DoH request prefix.
     /// Embeds the secret DoH path, so [`DohPrefix`] cannot be printed.
     doh_prefix: Option<DohPrefix>,
     /// `local_suffixes` as an O(labels) matcher (see [`SuffixSet`]).
     local_suffixes: SuffixSet,
-    /// `bypass_domains` as an O(labels) matcher (see [`SuffixSet`]).
-    bypass_domains: SuffixSet,
     local_upstream: Arc<Mutex<Option<SocketAddr>>>,
     tls_config: Arc<ClientConfig>,
     doh_pool: Arc<KeepAlivePool<DohTlsStream>>,
-    tcp_pool: Arc<KeepAlivePool<TcpDnsStream>>,
-    udp_mux_pool: Arc<UdpDnsMuxPool>,
-    /// Optional shared REALITY warm pool used for DoH, DNS-over-TCP, and
-    /// XUDP DNS dials with cold fallback on pool miss/error.
+    /// Optional shared REALITY warm pool used for DoH dials with cold
+    /// fallback on pool miss/error.
     reality_pool: Option<Arc<RealityPool>>,
     /// Optional shared engine outage gate for fresh tunneled DNS dials
     /// (`None` in standalone use, so behavior is unchanged there).
@@ -2567,11 +2372,6 @@ pub struct DnsInterceptor {
     /// this separate semaphore so identical bursts coalesce instead of
     /// burning leader permits.
     inflight_followers: Arc<Semaphore>,
-    /// Bounds concurrent `on_bypass_ips` route installs shared by the
-    /// cache-miss path and cache-hit re-fires (each may fork `ip`).
-    bypass_permits: Arc<Semaphore>,
-    /// Rate-budget for cache-hit `on_bypass_ips` re-fires (fork-storm guard).
-    bypass_refire_limit: Arc<RateLimiter>,
     tun_tx: mpsc::Sender<Vec<u8>>,
     local_udp_pool: Arc<LocalUdpPool>,
     counters: Arc<DnsCounters>,
@@ -2600,7 +2400,6 @@ impl DnsInterceptor {
             cache_size = interceptor.dns_config.cache_size,
             ipv4_only = interceptor.dns_config.ipv4_only,
             local_suffixes = interceptor.dns_config.local_suffixes.len(),
-            bypass_domains = interceptor.dns_config.bypass_domains.len(),
             "DNS interceptor configured"
         );
         interceptor
@@ -2622,16 +2421,15 @@ impl DnsInterceptor {
             cache_size = interceptor.dns_config.cache_size,
             ipv4_only = interceptor.dns_config.ipv4_only,
             local_suffixes = interceptor.dns_config.local_suffixes.len(),
-            bypass_domains = interceptor.dns_config.bypass_domains.len(),
             "DNS interceptor configured"
         );
         interceptor
     }
 
-    /// Builder: route tunneled DoH, DNS-over-TCP, and DNS-over-UDP (XUDP mux)
-    /// dials through `pool`, reusing warmed REALITY streams and falling back
-    /// to a fresh dial on a pool miss or failed pooled open. Existing behavior
-    /// is unchanged when this builder is not called.
+    /// Builder: route tunneled DoH dials through `pool`, reusing warmed
+    /// REALITY streams and falling back to a fresh dial on a pool miss or
+    /// failed pooled open. Existing behavior is unchanged when this builder
+    /// is not called.
     pub fn with_reality_pool(mut self, pool: Arc<RealityPool>) -> Self {
         self.reality_pool = Some(pool);
         self
@@ -2682,7 +2480,6 @@ impl DnsInterceptor {
                 let host_header = format_http_host_header(host, *port);
                 Some(build_doh_request_prefix(path, &host_header))
             }
-            _ => None,
         };
         let cache = Arc::new(Mutex::new(DnsCache::with_stale_grace(
             dns_config.cache_size,
@@ -2703,7 +2500,6 @@ impl DnsInterceptor {
         );
         Self {
             local_suffixes: SuffixSet::new(dns_config.local_suffixes.iter()),
-            bypass_domains: SuffixSet::new(dns_config.bypass_domains.iter()),
             client_config: Arc::new(client_config),
             dns_config: Arc::new(dns_config),
             doh_prefix,
@@ -2715,13 +2511,6 @@ impl DnsInterceptor {
                 pool_max_concurrent,
                 pool_idle_ttl,
             )),
-            tcp_pool: Arc::new(KeepAlivePool::new(
-                "tcp_dns_pool",
-                pool_max_size,
-                pool_max_concurrent,
-                pool_idle_ttl,
-            )),
-            udp_mux_pool: Arc::new(UdpDnsMuxPool::new()),
             reality_pool: None,
             dial_gate: None,
             dial_activity: None,
@@ -2729,11 +2518,6 @@ impl DnsInterceptor {
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             inflight: Arc::new(Semaphore::new(MAX_INFLIGHT_DNS_QUERIES)),
             inflight_followers: Arc::new(Semaphore::new(MAX_INFLIGHT_DNS_QUERIES)),
-            bypass_permits: Arc::new(Semaphore::new(MAX_BYPASS_REFIRE_INFLIGHT)),
-            bypass_refire_limit: Arc::new(RateLimiter::new(
-                MAX_BYPASS_REFIRE_PER_WINDOW,
-                BYPASS_REFIRE_WINDOW,
-            )),
             tun_tx,
             local_udp_pool: Arc::new(LocalUdpPool::new(pool_max_size, pool_idle_ttl)),
             counters,
@@ -2762,7 +2546,7 @@ impl DnsInterceptor {
         self.counters.stale_refresh_spawned.get()
     }
 
-    /// Clears local-only cache entries, drops pooled DoH/TCP/UDP connections,
+    /// Clears local-only cache entries, drops pooled DoH connections,
     /// and refreshes auto-detected local DNS upstream on network transitions.
     pub fn on_network_change(&self) {
         // Bump the generation first: every spawned query selects on this watch
@@ -2778,9 +2562,7 @@ impl DnsInterceptor {
             Err(_) => log_pool_poisoned("dns_in_flight"),
         }
         self.doh_pool.clear();
-        self.tcp_pool.clear();
         self.local_udp_pool.clear();
-        self.udp_mux_pool.clear();
         if let Some(refresher) = self.dns_config.refresh_local_upstream.as_ref() {
             let refreshed = refresher();
             match self.local_upstream.lock() {
@@ -2790,21 +2572,20 @@ impl DnsInterceptor {
         }
     }
 
-    /// Drops every idle keep-alive pool entry (DoH, DNS-over-TCP, local UDP)
+    /// Drops every idle keep-alive pool entry (DoH, local UDP)
     /// without touching the cache, in-flight map, or network generation, so
     /// screen-off releases the outer TLS/UDP sockets instead of pinning them
     /// in RAM overnight. In-flight queries keep their sockets; the pool
     /// generation bump rejects their return to the pool.
     pub(crate) fn clear_keepalive_pools(&self) {
         self.doh_pool.clear();
-        self.tcp_pool.clear();
         self.local_udp_pool.clear();
     }
 
     /// `true` when any keep-alive pool holds an idle socket worth
     /// reclaiming on idle (in-flight sockets are not in the pools).
     pub(crate) fn has_idle_keepalive_pools(&self) -> bool {
-        self.doh_pool.len() > 0 || self.tcp_pool.len() > 0 || self.local_udp_pool.len() > 0
+        self.doh_pool.len() > 0 || self.local_udp_pool.len() > 0
     }
 
     /// Handles one intercepted UDP/53 query packet without blocking the TUN loop.
@@ -2835,9 +2616,7 @@ impl DnsInterceptor {
     ) {
         debug!(peer = %src, dst = %dst, "serving DNS over TCP on TUN peer");
         let frame_timeout = self.dns_config.query_timeout;
-        let wait_timeout = frame_timeout
-            .saturating_add(BYPASS_ROUTE_TIMEOUT)
-            .saturating_add(Duration::from_millis(100));
+        let wait_timeout = frame_timeout.saturating_add(Duration::from_millis(100));
         loop {
             let mut len_buf = [0u8; 2];
             let query_len = match timeout(frame_timeout, stream.read_exact(&mut len_buf)).await {
@@ -2958,13 +2737,11 @@ impl DnsInterceptor {
         let doh_prefix = self.doh_prefix.clone();
         let tls_cfg = Arc::clone(&self.tls_config);
         let doh_pool = Arc::clone(&self.doh_pool);
-        let tcp_pool = Arc::clone(&self.tcp_pool);
-        let udp_mux_pool = Arc::clone(&self.udp_mux_pool);
         let reality_pool = self.reality_pool.clone();
         let dial_gate = self.dial_gate_handle();
         let cache = Arc::clone(&self.cache);
         let counters = Arc::clone(&self.counters);
-        let expected_tx_id = expected_response_tx_id(&dns_cfg.upstream, false, query.tx_id);
+        let expected_tx_id = expected_response_tx_id(false, query.tx_id);
         let wire_owned = wire.to_vec();
         let mut net_gen_rx = self.net_gen.subscribe();
         tokio::spawn(async move {
@@ -2977,11 +2754,8 @@ impl DnsInterceptor {
                     &dns_cfg.upstream,
                     &tls_cfg,
                     &doh_pool,
-                    &tcp_pool,
-                    &udp_mux_pool,
                     reality_pool.as_deref(),
                     dial_gate.as_ref(),
-                    counters.as_ref(),
                     &wire_owned,
                     dns_cfg.query_timeout,
                     doh_prefix.as_deref(),
@@ -3057,14 +2831,6 @@ impl DnsInterceptor {
                     snooze(&cache);
                     notify(&mut guard, &tx, CoalescedReply::Servfail);
                 }
-                Err(err)
-                    if err
-                        .get_ref()
-                        .is_some_and(|source| source.is::<CountedMismatch>()) =>
-                {
-                    snooze(&cache);
-                    notify(&mut guard, &tx, CoalescedReply::Servfail);
-                }
                 Err(err) => {
                     counters.servfail_upstream.incr();
                     if err.kind() == io::ErrorKind::TimedOut {
@@ -3121,14 +2887,13 @@ impl DnsInterceptor {
             }
         };
         let is_local = self.local_suffixes.matches(fast.qname());
-        let is_bypass_domain = self.bypass_domains.matches(fast.qname());
         let is_single_label = self.dns_config.single_label_local
             && !fast.qname().is_empty()
             && !fast.qname().contains('.');
-        let must_use_local = is_local || is_bypass_domain || is_single_label;
+        let must_use_local = is_local || is_single_label;
         let use_local = must_use_local && current_local.is_some();
 
-        // A local/bypass name has no safe answer without the local resolver.
+        // A local name has no safe answer without the local resolver.
         // Sending it to the public upstream leaks the name and can cache a
         // misleading NXDOMAIN, so fail closed before any lookup or cache hit.
         if must_use_local && current_local.is_none() {
@@ -3146,8 +2911,8 @@ impl DnsInterceptor {
             return;
         }
 
-        // Loop guard: if a local/bypass query destined for `local_upstream`
-        // itself re-entered the TUN (e.g. bypass route vanished mid-transition),
+        // Loop guard: if a local query destined for `local_upstream`
+        // itself re-entered the TUN (e.g. the route vanished mid-transition),
         // refuse to recurse into `resolve_local_udp` so we can never self-DoS.
         if use_local && current_local.is_some_and(|local| local.ip() == dst.ip()) {
             self.counters.loop_guard.incr();
@@ -3195,15 +2960,14 @@ impl DnsInterceptor {
         };
         if let Some(cached) = cached {
             // Serve-stale (RFC 8767) applies only to tunneled positive
-            // answers: a stale hit for a local/bypass name falls through
-            // to the synchronous miss path below instead of being served,
-            // so stale data can never keep a bypass route alive.
-            if !cached.is_stale || (!use_local && !is_bypass_domain) {
+            // answers: a stale hit for a local name falls through
+            // to the synchronous miss path below instead of being served.
+            if !cached.is_stale || !use_local {
                 self.counters.hits.incr();
-                // Reply first: everything below (answer parse, limiter, task
-                // spawn) is best-effort bypass bookkeeping that must not delay
-                // the already-cached answer. It reads only `cached`, so running
-                // it after the send is semantically identical.
+                // Reply first: everything below is best-effort bookkeeping
+                // that must not delay the already-cached answer. It reads
+                // only `cached`, so running it after the send is semantically
+                // identical.
                 // On UDP (wires <= 1232 B), `fast.udp_limit` matches
                 // `udp_dns_response_limit`; TCP ignores `fit_for_udp`.
                 let fits_udp = cached.wire.len() <= fast.udp_limit;
@@ -3228,65 +2992,14 @@ impl DnsInterceptor {
                 // Refresh-ahead keeps hot domains fresh before expiry; stale
                 // hits revalidate inside the serve-stale grace. Both share
                 // the same singleflight coalescing (at most one leader per
-                // key). Local/bypass answers are never refreshed through the
+                // key). Local answers are never refreshed through the
                 // tunneled upstream.
-                if !use_local && !is_bypass_domain && (cached.is_stale || cached.refresh_ahead) {
+                if !use_local && (cached.is_stale || cached.refresh_ahead) {
                     self.maybe_spawn_background_refresh(wire, &fast, start_gen);
-                }
-                // Re-fire `on_bypass_ips` on bypass-domain cache hits so a
-                // previously failed route install (e.g. no gateway at first
-                // lookup) recovers without waiting for TTL expiry. The spawn
-                // keeps the TUN loop non-blocking; the reply above is already
-                // queued from the cached answer.
-                if is_bypass_domain
-                && self.dns_config.on_bypass_ips.is_some()
-                && let Ok(permit) = self.bypass_permits.clone().try_acquire_owned()
-                // Best-effort re-fire: the shared `bypass_permits` semaphore
-                // bounds concurrent installs across the miss and hit paths,
-                // and `MAX_BYPASS_REFIRE_PER_WINDOW` per window stops a flood
-                // of cached bypass queries from fork-storming `ip`. The
-                // limiter is checked before parsing so a suppressed window
-                // pays no answer-parse allocation. The initial await is
-                // bounded by `BYPASS_ROUTE_TIMEOUT`; a still-running install
-                // keeps its permit until it finishes.
-                && self.bypass_refire_limit.allow().is_some()
-                && let Some(cb) = self.dns_config.on_bypass_ips.clone()
-                {
-                    // Parse the cached reply only once a re-fire can actually run.
-                    let (_, refire_ips) = parse_dns_response_meta(&cached.wire);
-                    if !refire_ips.is_empty() {
-                        // Only the rare re-fire allocates: every plain hit stays
-                        // allocation-free.
-                        let qname = fast.qname().to_owned();
-                        tokio::spawn(async move {
-                            let mut handle = cb(refire_ips);
-                            let outcome = timeout(BYPASS_ROUTE_TIMEOUT, &mut handle).await;
-                            let still_running = outcome.is_err();
-                            if !matches!(&outcome, Ok(Ok(())))
-                                && let Some(suppressed) = DNS_BYPASS_LOG.allow()
-                            {
-                                warn!(
-                                    qname = %qname,
-                                    stage = "bypass_refire_timeout",
-                                    suppressed,
-                                    "cache-hit bypass route install did not finish cleanly"
-                                );
-                            }
-                            if still_running {
-                                // `abort()` cannot stop a running `spawn_blocking`
-                                // task, so the new owner waits and releases the
-                                // permit only when the install actually ends.
-                                tokio::spawn(async move {
-                                    let _permit = permit;
-                                    let _ = handle.await;
-                                });
-                            }
-                        });
-                    }
                 }
                 return;
             }
-            // Stale local/bypass hit: fall through to the miss path.
+            // Stale local hit: fall through to the miss path.
         }
 
         // Cache miss: build the owned query once for the slow path (in-flight
@@ -3461,10 +3174,8 @@ impl DnsInterceptor {
                     Some(CoalescedReply::Servfail) | None => {
                         // Serve-stale-on-error: a follower that joined a
                         // failing leader still gets the stale answer when
-                        // one is inside its grace (never for local/bypass).
-                        if let Some(hit) =
-                            stale_fallback_hit(&cache, &query, use_local, is_bypass_domain)
-                        {
+                        // one is inside its grace (never for local).
+                        if let Some(hit) = stale_fallback_hit(&cache, &query, use_local) {
                             counters.stale_hits.incr();
                             let fits_udp = hit.wire.len() <= fast.udp_limit;
                             target.send(
@@ -3504,21 +3215,18 @@ impl DnsInterceptor {
         let doh_prefix = self.doh_prefix.clone();
         let tls_cfg = Arc::clone(&self.tls_config);
         let doh_pool = Arc::clone(&self.doh_pool);
-        let tcp_pool = Arc::clone(&self.tcp_pool);
-        let udp_mux_pool = Arc::clone(&self.udp_mux_pool);
         let reality_pool = self.reality_pool.clone();
         let dial_gate = self.dial_gate_handle();
         let local_udp_pool = Arc::clone(&self.local_udp_pool);
         let cache = Arc::clone(&self.cache);
         let counters = Arc::clone(&self.counters);
         let stale_udp_limit = fast.udp_limit;
-        let bypass_permits = Arc::clone(&self.bypass_permits);
         let upstream_kind = if use_local {
             "local_udp"
         } else {
             dns_cfg.upstream.kind()
         };
-        let expected_tx_id = expected_response_tx_id(&dns_cfg.upstream, use_local, query.tx_id);
+        let expected_tx_id = expected_response_tx_id(use_local, query.tx_id);
 
         tokio::spawn(async move {
             let _permit = permit;
@@ -3551,11 +3259,8 @@ impl DnsInterceptor {
                             &dns_cfg.upstream,
                             &tls_cfg,
                             &doh_pool,
-                            &tcp_pool,
-                            &udp_mux_pool,
                             reality_pool.as_deref(),
                             dial_gate.as_ref(),
-                            counters.as_ref(),
                             &wire_owned,
                             dns_cfg.query_timeout,
                             doh_prefix.as_deref(),
@@ -3573,7 +3278,7 @@ impl DnsInterceptor {
             let mut stale_fallback: Option<CacheHit> = None;
             let reply_wire = match result {
                 Ok(mut resp) if resp.len() >= 12 && resp.len() <= MAX_DOH_RESPONSE_BYTES => {
-                    let Some((maybe_ttl, ips)) =
+                    let Some((maybe_ttl, _ips)) =
                         validated_response_meta(&query, &resp, expected_tx_id)
                     else {
                         counters.servfail_mismatch.incr();
@@ -3609,60 +3314,11 @@ impl DnsInterceptor {
                         }
                         return;
                     };
-                    // Rewrite tx_id to match the client query. Plain UDP/TCP
-                    // IDs were verified above; DoH keeps ID 0 on the wire.
+                    // Rewrite tx_id to match the client query. Local IDs
+                    // were verified above; DoH keeps ID 0 on the wire.
                     let id = query.tx_id.to_be_bytes();
                     resp[0] = id[0];
                     resp[1] = id[1];
-                    // Install the dynamic bypass route BEFORE the reply is
-                    // sent so the follow-up SYN cannot race the route into
-                    // the tunnel. The callback runs the blocking `ip`
-                    // install on the blocking pool; awaiting its handle
-                    // yields the worker thread instead of blocking it.
-                    // The shared `bypass_permits` semaphore bounds hung
-                    // `ip` calls across the miss and hit paths so they
-                    // cannot grow blocking tasks unboundedly; this await
-                    // is bounded by `BYPASS_ROUTE_TIMEOUT`, but a still
-                    // running install keeps its permit until it ends.
-                    if is_bypass_domain
-                        && !ips.is_empty()
-                        && let Some(cb) = dns_cfg.on_bypass_ips.as_ref()
-                    {
-                        if let Ok(bypass_permit) = bypass_permits.clone().try_acquire_owned() {
-                            let ip_count = ips.len();
-                            let mut handle = cb(ips);
-                            let outcome = timeout(BYPASS_ROUTE_TIMEOUT, &mut handle).await;
-                            let still_running = outcome.is_err();
-                            if !matches!(&outcome, Ok(Ok(())))
-                                && let Some(suppressed) = DNS_BYPASS_LOG.allow()
-                            {
-                                warn!(
-                                    ip_count,
-                                    stage = "bypass_route_timeout",
-                                    suppressed,
-                                    "bypass route install did not finish cleanly; replying without waiting"
-                                );
-                            }
-                            if still_running {
-                                tokio::spawn(async move {
-                                    let _permit = bypass_permit;
-                                    let _ = handle.await;
-                                });
-                            }
-                        } else if let Some(suppressed) = DNS_BYPASS_LOG.allow() {
-                            warn!(
-                                ip_count = ips.len(),
-                                stage = "bypass_route_saturated",
-                                suppressed,
-                                "bypass route install skipped because all permits are busy"
-                            );
-                        }
-                    }
-                    // Re-check after awaiting bypass route installation so a
-                    // handover during that await cannot repopulate the cache.
-                    if *net_gen_rx.borrow() != start_gen {
-                        return;
-                    }
                     let shared_wire: Arc<[u8]> = Arc::from(resp.as_slice());
                     if let Some(ttl) = maybe_ttl {
                         match cache.lock() {
@@ -3692,9 +3348,7 @@ impl DnsInterceptor {
                 Ok(_) => {
                     // Serve-stale-on-error for an entry that expired while
                     // this leader was in flight (RFC 8767).
-                    if let Some(hit) =
-                        stale_fallback_hit(&cache, &query, use_local, is_bypass_domain)
-                    {
+                    if let Some(hit) = stale_fallback_hit(&cache, &query, use_local) {
                         counters.stale_hits.incr();
                         debug!(
                             qname = %query.qname,
@@ -3709,20 +3363,11 @@ impl DnsInterceptor {
                         build_servfail_response_bounded(&wire_owned, max_query_bytes)
                     }
                 }
-                Err(err)
-                    if err
-                        .get_ref()
-                        .is_some_and(|source| source.is::<CountedMismatch>()) =>
-                {
-                    build_servfail_response_bounded(&wire_owned, max_query_bytes)
-                }
                 Err(err) => {
                     // Serve-stale-on-error: timeout or transport failure
                     // while a stale entry is still inside its grace serves
                     // that entry (TTL patched to 0 at send) not SERVFAIL.
-                    if let Some(hit) =
-                        stale_fallback_hit(&cache, &query, use_local, is_bypass_domain)
-                    {
+                    if let Some(hit) = stale_fallback_hit(&cache, &query, use_local) {
                         if err.kind() == io::ErrorKind::TimedOut {
                             counters.timeout.incr();
                         }
@@ -3818,14 +3463,13 @@ fn snooze_stale_entry(cache: &Arc<Mutex<DnsCache>>, query: &DnsQuery) {
 
 /// Stale entry available to serve after an upstream failure (RFC 8767
 /// serve-stale-on-error), or `None` when no entry is inside its grace.
-/// Local and bypass answers are never served stale from here either.
+/// Local answers are never served stale from here either.
 fn stale_fallback_hit(
     cache: &Arc<Mutex<DnsCache>>,
     query: &DnsQuery,
     use_local: bool,
-    is_bypass_domain: bool,
 ) -> Option<CacheHit> {
-    if use_local || is_bypass_domain {
+    if use_local {
         return None;
     }
     match cache.lock() {
@@ -4113,115 +3757,37 @@ async fn resolve_local_tcp(
     Ok(resp)
 }
 
-/// Ungated tunneled resolve for direct test callers with no shared
-/// outage gate: fresh dials proceed unconditionally, exactly as before
-/// the gate existed. Production paths use [`resolve_tunneled_gated`].
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-async fn resolve_tunneled(
-    client_cfg: &BeamClientConfig,
-    upstream: &DnsUpstream,
-    tls_cfg: &Arc<ClientConfig>,
-    doh_pool: &Arc<KeepAlivePool<DohTlsStream>>,
-    tcp_pool: &Arc<KeepAlivePool<TcpDnsStream>>,
-    udp_mux_pool: &Arc<UdpDnsMuxPool>,
-    reality_pool: Option<&RealityPool>,
-    counters: &DnsCounters,
-    query: &[u8],
-    query_timeout: Duration,
-    doh_prefix: Option<&[u8]>,
-    slot_wait: Option<Duration>,
-) -> io::Result<Vec<u8>> {
-    resolve_tunneled_gated(
-        client_cfg,
-        upstream,
-        tls_cfg,
-        doh_pool,
-        tcp_pool,
-        udp_mux_pool,
-        reality_pool,
-        None,
-        counters,
-        query,
-        query_timeout,
-        doh_prefix,
-        slot_wait,
-    )
-    .await
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn resolve_tunneled_gated(
     client_cfg: &BeamClientConfig,
     upstream: &DnsUpstream,
     tls_cfg: &Arc<ClientConfig>,
     doh_pool: &Arc<KeepAlivePool<DohTlsStream>>,
-    tcp_pool: &Arc<KeepAlivePool<TcpDnsStream>>,
-    udp_mux_pool: &Arc<UdpDnsMuxPool>,
     reality_pool: Option<&RealityPool>,
     dial_gate: Option<&DialGateHandle>,
-    counters: &DnsCounters,
     query: &[u8],
     query_timeout: Duration,
     doh_prefix: Option<&[u8]>,
     slot_wait: Option<Duration>,
 ) -> io::Result<Vec<u8>> {
-    if matches!(upstream, DnsUpstream::PlainUdp(_)) && query.len() > MAX_DNS_QUERY_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "DNS query too large for a UDP-only upstream",
-        ));
-    }
-    // DoH/TCP acquire a pool slot with their own bounded wait, then get a
-    // fresh `query_timeout` for I/O (`run_io_after_bounded_slot`). The
-    // UDP/XUDP path has no pool slot, so its whole exchange keeps the
-    // single `query_timeout`.
-    match upstream {
-        DnsUpstream::Doh { host, port, path } => {
-            resolve_doh_over_beam(
-                client_cfg,
-                tls_cfg,
-                doh_pool,
-                reality_pool,
-                dial_gate,
-                host,
-                *port,
-                path,
-                doh_prefix,
-                query,
-                slot_wait,
-                query_timeout,
-            )
-            .await
-        }
-        DnsUpstream::PlainTcp(addr) => {
-            resolve_tcp_over_beam(
-                client_cfg,
-                tcp_pool,
-                reality_pool,
-                dial_gate,
-                *addr,
-                counters,
-                query,
-                slot_wait,
-                query_timeout,
-            )
-            .await
-        }
-        DnsUpstream::PlainUdp(addr) => timeout(
-            query_timeout,
-            resolve_udp_over_beam(
-                client_cfg,
-                udp_mux_pool,
-                reality_pool,
-                dial_gate,
-                *addr,
-                query,
-            ),
-        )
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tunneled DNS query timed out"))?,
-    }
+    let DnsUpstream::Doh { host, port, path } = upstream;
+    // DoH acquires a pool slot with its own bounded wait, then gets a
+    // fresh `query_timeout` for I/O (`run_io_after_bounded_slot`).
+    resolve_doh_over_beam(
+        client_cfg,
+        tls_cfg,
+        doh_pool,
+        reality_pool,
+        dial_gate,
+        host,
+        *port,
+        path,
+        doh_prefix,
+        query,
+        slot_wait,
+        query_timeout,
+    )
+    .await
 }
 
 /// Acquires one pool slot with a bounded wait, then runs `io` under a
@@ -4250,327 +3816,6 @@ where
     timeout(query_timeout, io)
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tunneled DNS query timed out"))?
-}
-
-/// Marks a response mismatch whose `servfail_mismatch` was counted at rejection.
-#[derive(Debug)]
-struct CountedMismatch;
-
-impl std::fmt::Display for CountedMismatch {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("DNS response mismatch")
-    }
-}
-
-impl std::error::Error for CountedMismatch {}
-
-fn counted_mismatch_error() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, CountedMismatch)
-}
-
-fn validate_tcp_dns_response(query: &[u8], resp: &[u8], counters: &DnsCounters) -> io::Result<()> {
-    let Some(parsed) = parse_dns_query_bounded(query, MAX_DOH_RESPONSE_BYTES) else {
-        counters.servfail_mismatch.incr();
-        return Err(counted_mismatch_error());
-    };
-    if !response_question_matches(&parsed, resp, Some(parsed.tx_id)) {
-        counters.servfail_mismatch.incr();
-        debug!(
-            qname = %parsed.qname,
-            "DNS-over-TCP response ID or question mismatch; dropping stream"
-        );
-        return Err(counted_mismatch_error());
-    }
-    Ok(())
-}
-
-async fn send_tcp_dns_request<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
-    stream: &mut S,
-    query: &[u8],
-) -> io::Result<Vec<u8>> {
-    let len_u16 = u16::try_from(query.len())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "DNS query too large"))?;
-    stream.write_all(&len_u16.to_be_bytes()).await?;
-    stream.write_all(query).await?;
-    stream.flush().await?;
-
-    let mut len_buf = [0u8; 2];
-    stream.read_exact(&mut len_buf).await?;
-    let resp_len = usize::from(u16::from_be_bytes(len_buf));
-    if !(12..=MAX_DOH_RESPONSE_BYTES).contains(&resp_len) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid DNS-over-TCP response length",
-        ));
-    }
-    let mut resp = vec![0u8; resp_len];
-    stream.read_exact(&mut resp).await?;
-    Ok(resp)
-}
-
-/// Builds the tunneled destination for a plain-TCP DNS upstream address.
-fn tcp_dns_dest(addr: SocketAddr) -> NetLocation {
-    NetLocation {
-        address: match addr.ip() {
-            IpAddr::V4(ip) => Address::Ipv4(ip),
-            IpAddr::V6(ip) => Address::Ipv6(ip),
-        },
-        port: addr.port(),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn resolve_tcp_over_beam(
-    client_cfg: &BeamClientConfig,
-    tcp_pool: &Arc<KeepAlivePool<TcpDnsStream>>,
-    reality_pool: Option<&RealityPool>,
-    dial_gate: Option<&DialGateHandle>,
-    addr: SocketAddr,
-    counters: &DnsCounters,
-    query: &[u8],
-    slot_wait: Option<Duration>,
-    query_timeout: Duration,
-) -> io::Result<Vec<u8>> {
-    // Bounded slot held across `take -> (dial if empty) -> request I/O ->
-    // put`: at most `pool_max_concurrent` concurrent REALITY handshakes,
-    // up to that many queries run I/O in parallel, and `put()` happens
-    // before the permit is released so waiters reuse warm connections.
-    // The slot wait is bounded separately; I/O gets a fresh timeout.
-    run_io_after_bounded_slot(
-        tcp_pool,
-        slot_wait,
-        query_timeout,
-        resolve_tcp_with_slot(
-            client_cfg,
-            tcp_pool,
-            reality_pool,
-            dial_gate,
-            addr,
-            counters,
-            query,
-        ),
-    )
-    .await
-}
-
-async fn resolve_tcp_with_slot(
-    client_cfg: &BeamClientConfig,
-    tcp_pool: &Arc<KeepAlivePool<TcpDnsStream>>,
-    reality_pool: Option<&RealityPool>,
-    dial_gate: Option<&DialGateHandle>,
-    addr: SocketAddr,
-    counters: &DnsCounters,
-    query: &[u8],
-) -> io::Result<Vec<u8>> {
-    let dest = tcp_dns_dest(addr);
-    let (pooled, pool_gen) = tcp_pool.take(Instant::now());
-    let (mut stream, stream_gen, from_pool) = match pooled {
-        Some(stream) => (stream, pool_gen, true),
-        None => {
-            let fresh_gen = tcp_pool.generation();
-            let stream = dial_dns_tcp_stream(client_cfg, &dest, reality_pool, dial_gate).await?;
-            (stream, fresh_gen, false)
-        }
-    };
-    match send_tcp_dns_request(&mut stream, query).await {
-        Ok(resp) => {
-            validate_tcp_dns_response(query, &resp, counters)?;
-            tcp_pool.put(stream, stream_gen, Instant::now());
-            Ok(resp)
-        }
-        Err(err) if from_pool => {
-            debug!(error = %err, "pooled TCP DNS connection stale; taking once more before fresh dial");
-            // Stale-pool retry: take once more so a warm connection
-            // returned concurrently is reused instead of dialing.
-            let (pooled2, gen2) = tcp_pool.take(Instant::now());
-            if let Some(mut retry) = pooled2 {
-                match send_tcp_dns_request(&mut retry, query).await {
-                    Ok(resp) => {
-                        validate_tcp_dns_response(query, &resp, counters)?;
-                        tcp_pool.put(retry, gen2, Instant::now());
-                        return Ok(resp);
-                    }
-                    Err(retry_err) => {
-                        debug!(error = %retry_err, "retry pooled TCP DNS connection stale; dialing fresh");
-                    }
-                }
-            }
-            let fresh_gen = tcp_pool.generation();
-            let mut fresh = dial_dns_tcp_stream(client_cfg, &dest, reality_pool, dial_gate).await?;
-            let resp = send_tcp_dns_request(&mut fresh, query).await?;
-            validate_tcp_dns_response(query, &resp, counters)?;
-            tcp_pool.put(fresh, fresh_gen, Instant::now());
-            Ok(resp)
-        }
-        Err(err) => Err(err),
-    }
-}
-
-/// Dials one VLESS TCP relay stream for a DNS-over-TCP upstream, reusing a
-/// warmed REALITY stream from `reality_pool` when present (the helper falls
-/// back to a fresh dial on a pool miss or failed pooled open).
-///
-/// When `dial_gate` is attached the dial is admitted through the shared
-/// outage gate first (fast-fail during cooldown, no dial attempted); a
-/// fresh handshake success clears the outage, a pooled reuse does not,
-/// and a failure feeds the activity streak. The probe permit is held
-/// only for the dial itself, never for the DNS exchange on top of it.
-async fn dial_dns_tcp_stream(
-    client_cfg: &BeamClientConfig,
-    dest: &NetLocation,
-    reality_pool: Option<&RealityPool>,
-    dial_gate: Option<&DialGateHandle>,
-) -> io::Result<TcpDnsStream> {
-    let _probe_permit = match dial_gate {
-        Some(handle) => handle.admit()?,
-        None => None,
-    };
-    let started = Instant::now();
-    let result = match reality_pool {
-        Some(pool) => connect_tcp_vision_pooled(client_cfg, dest.clone(), pool).await,
-        None => dial_tcp(client_cfg, dest.clone())
-            .await
-            .map(|stream| (stream, false)),
-    };
-    match result {
-        Ok((stream, used_pool)) => {
-            if let Some(handle) = dial_gate {
-                if used_pool {
-                    handle.record_pooled_success();
-                } else {
-                    handle.record_fresh_success(started);
-                }
-            }
-            Ok(Box::new(stream) as TcpDnsStream)
-        }
-        Err(err) => {
-            if let Some(handle) = dial_gate {
-                handle.record_failure(DialFailure::from_client_error(&err));
-            }
-            Err(io::Error::other(err.to_string()))
-        }
-    }
-}
-
-async fn run_udp_dns_query(
-    mux: &XudpClient,
-    dest: NetLocation,
-    query: &[u8],
-) -> io::Result<Vec<u8>> {
-    let mut session = mux
-        .open_session(dest.clone())
-        .map_err(|e| io::Error::other(e.to_string()))?;
-    if let Err(err) = session.send_to(dest, query).await {
-        let _ = session.close().await;
-        return Err(io::Error::other(err.to_string()));
-    }
-    let reply = match session.recv().await {
-        Some(reply) => reply,
-        None => {
-            let _ = session.close().await;
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "XUDP closed before DNS reply",
-            ));
-        }
-    };
-    let _ = session.close().await;
-    Ok(reply.payload)
-}
-
-async fn resolve_udp_over_beam(
-    client_cfg: &BeamClientConfig,
-    udp_mux_pool: &Arc<UdpDnsMuxPool>,
-    reality_pool: Option<&RealityPool>,
-    dial_gate: Option<&DialGateHandle>,
-    addr: SocketAddr,
-    query: &[u8],
-) -> io::Result<Vec<u8>> {
-    let dest = NetLocation {
-        address: match addr.ip() {
-            IpAddr::V4(ip) => Address::Ipv4(ip),
-            IpAddr::V6(ip) => Address::Ipv6(ip),
-        },
-        port: addr.port(),
-    };
-
-    let (mux, reused) = udp_mux_pool
-        .get_or_connect(|| connect_dns_xudp(client_cfg, reality_pool, dial_gate))
-        .await?;
-
-    match run_udp_dns_query(&mux, dest.clone(), query).await {
-        Ok(payload) => Ok(payload),
-        Err(err) if reused && !mux.is_open() => {
-            debug!(error = %err, "shared DNS XUDP mux closed; retrying with fresh mux");
-            udp_mux_pool.invalidate(&mux);
-            let (fresh_mux, _) = udp_mux_pool
-                .get_or_connect(|| connect_dns_xudp(client_cfg, reality_pool, dial_gate))
-                .await?;
-            match run_udp_dns_query(&fresh_mux, dest, query).await {
-                Ok(payload) => Ok(payload),
-                Err(retry_err) => {
-                    if !fresh_mux.is_open() {
-                        udp_mux_pool.invalidate(&fresh_mux);
-                    }
-                    Err(retry_err)
-                }
-            }
-        }
-        Err(err) => {
-            if !mux.is_open() {
-                udp_mux_pool.invalidate(&mux);
-            }
-            Err(err)
-        }
-    }
-}
-
-/// Connects the shared DNS XUDP mux over a warmed REALITY stream when
-/// `reality_pool` is present, falling back to a fresh dial on pool miss/error.
-///
-/// When `dial_gate` is attached the connect is admitted through the
-/// shared outage gate first; this only runs on a mux-pool miss, never
-/// for a reused mux. `connect_pooled` does not report whether its
-/// REALITY stream was pooled, so a successful mux open is recorded as a
-/// fresh success (the VLESS mux open itself just succeeded); a failure
-/// feeds the activity streak.
-async fn connect_dns_xudp(
-    client_cfg: &BeamClientConfig,
-    reality_pool: Option<&RealityPool>,
-    dial_gate: Option<&DialGateHandle>,
-) -> io::Result<XudpClient> {
-    let _probe_permit = match dial_gate {
-        Some(handle) => handle.admit()?,
-        None => None,
-    };
-    let started = Instant::now();
-    let result = match reality_pool {
-        Some(pool) => XudpClient::connect_pooled(client_cfg, dns_xudp_config(), pool).await,
-        None => XudpClient::connect(client_cfg, dns_xudp_config()).await,
-    };
-    match result {
-        Ok(client) => {
-            if let Some(handle) = dial_gate {
-                handle.record_fresh_success(started);
-            }
-            Ok(client)
-        }
-        Err(err) => {
-            if let Some(handle) = dial_gate {
-                let failure = match &err {
-                    XudpClientError::Connect(client_err) => {
-                        DialFailure::from_client_error(client_err)
-                    }
-                    _ => DialFailure {
-                        stage: DialFailureStage::Upstream,
-                        kind: DialFailureKind::Other,
-                    },
-                };
-                handle.record_failure(failure);
-            }
-            Err(io::Error::other(err.to_string()))
-        }
-    }
 }
 
 /// Trailing half of a DoH HTTP/1.1 request after the `Content-Length` value.
@@ -4669,8 +3914,8 @@ async fn send_doh_http_request<S: tokio::io::AsyncRead + tokio::io::AsyncWrite +
 /// When `dial_gate` is attached the whole dial (REALITY + DoH TLS) is
 /// admitted through the shared outage gate first and holds the probe
 /// permit until the TLS handshake settles. A fresh REALITY success
-/// clears the outage (the pooled-reuse and TLS-failure cases follow
-/// `dial_dns_tcp_stream`); a failure feeds the activity streak.
+/// clears the outage; a pooled reuse only refreshes the success stamp;
+/// a failure feeds the activity streak.
 #[allow(clippy::too_many_arguments)]
 async fn dial_doh_stream(
     client_cfg: &BeamClientConfig,
@@ -5108,7 +4353,11 @@ mod pool_concurrency_tests {
 
     fn mobile_pool() -> KeepAlivePool<()> {
         let cfg = DnsConfig::mobile(
-            DnsUpstream::PlainUdp(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53)),
+            DnsUpstream::Doh {
+                host: "1.1.1.1".to_owned(),
+                port: 443,
+                path: "/dns-query".to_owned(),
+            },
             None,
         );
         // Mirrors how `DnsInterceptor::new` wires the pool from the config.
@@ -5200,6 +4449,7 @@ mod pool_concurrency_tests {
 #[cfg(test)]
 mod dial_gate_tests {
     use super::*;
+    use crate::engine::DialFailureKind;
 
     fn refused_failure() -> DialFailure {
         DialFailure {
@@ -5224,8 +4474,12 @@ mod dial_gate_tests {
         )
     }
 
-    fn dest() -> NetLocation {
-        tcp_dns_dest(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53))
+    fn doh_upstream() -> DnsUpstream {
+        DnsUpstream::Doh {
+            host: "dns.example".to_owned(),
+            port: 443,
+            path: "/dns-query".to_owned(),
+        }
     }
 
     fn gated_interceptor(
@@ -5233,12 +4487,13 @@ mod dial_gate_tests {
         activity: Arc<TunnelActivity>,
     ) -> (DnsInterceptor, Arc<BeamClientConfig>) {
         let client_cfg = dummy_client_cfg();
-        let upstream =
-            DnsUpstream::PlainTcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53));
         let (tun_tx, _tun_rx) = mpsc::channel(8);
-        let interceptor =
-            DnsInterceptor::new(client_cfg.clone(), DnsConfig::new(upstream, None), tun_tx)
-                .with_dial_gate(gate, Some(activity));
+        let interceptor = DnsInterceptor::new(
+            client_cfg.clone(),
+            DnsConfig::new(doh_upstream(), None),
+            tun_tx,
+        )
+        .with_dial_gate(gate, Some(activity));
         (interceptor, Arc::new(client_cfg))
     }
 
@@ -5256,7 +4511,14 @@ mod dial_gate_tests {
         // refused loopback port fails it, and the failure is recorded.
         let probe_err = timeout(
             Duration::from_secs(5),
-            dial_dns_tcp_stream(&client_cfg, &dest(), None, Some(&handle)),
+            dial_doh_stream(
+                &client_cfg,
+                &interceptor.tls_config,
+                None,
+                Some(&handle),
+                "dns.example",
+                443,
+            ),
         )
         .await
         .expect("probe dial is bounded")
@@ -5272,24 +4534,10 @@ mod dial_gate_tests {
             "probe failure recorded"
         );
 
-        // Cooldown: every fresh tunneled dial path fast-fails at once,
-        // without dialing and without recording a new failure.
+        // Cooldown: fresh tunneled dials fast-fail at once, without
+        // dialing and without recording a new failure.
         let failures_before = activity.dial_failure_count();
         let started = Instant::now();
-        let tcp_err = timeout(
-            Duration::from_secs(2),
-            dial_dns_tcp_stream(&client_cfg, &dest(), None, Some(&handle)),
-        )
-        .await
-        .expect("gated TCP dial is bounded")
-        .map(|_| ())
-        .expect_err("gated TCP dial fails fast");
-        assert_gate_error(&tcp_err);
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "gate rejection is immediate, took {:?}",
-            started.elapsed()
-        );
         let doh_err = timeout(
             Duration::from_secs(2),
             dial_doh_stream(
@@ -5306,15 +4554,11 @@ mod dial_gate_tests {
         .map(|_| ())
         .expect_err("gated DoH dial fails fast");
         assert_gate_error(&doh_err);
-        let xudp_err = timeout(
-            Duration::from_secs(2),
-            connect_dns_xudp(&client_cfg, None, Some(&handle)),
-        )
-        .await
-        .expect("gated XUDP connect is bounded")
-        .map(|_| ())
-        .expect_err("gated XUDP connect fails fast");
-        assert_gate_error(&xudp_err);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "gate rejection is immediate, took {:?}",
+            started.elapsed()
+        );
         assert_eq!(
             activity.dial_failure_count(),
             failures_before,
@@ -5327,7 +4571,14 @@ mod dial_gate_tests {
         assert_eq!(activity.consecutive_failure_count(), 0);
         let after_err = timeout(
             Duration::from_secs(5),
-            dial_dns_tcp_stream(&client_cfg, &dest(), None, Some(&handle)),
+            dial_doh_stream(
+                &client_cfg,
+                &interceptor.tls_config,
+                None,
+                Some(&handle),
+                "dns.example",
+                443,
+            ),
         )
         .await
         .expect("recovered dial is bounded")
@@ -5358,7 +4609,14 @@ mod dial_gate_tests {
         for _ in 0..2 {
             let err = timeout(
                 Duration::from_secs(5),
-                dial_dns_tcp_stream(&client_cfg, &dest(), None, Some(&handle)),
+                dial_doh_stream(
+                    &client_cfg,
+                    &interceptor.tls_config,
+                    None,
+                    Some(&handle),
+                    "dns.example",
+                    443,
+                ),
             )
             .await
             .expect("healthy dial is bounded")
@@ -5373,17 +4631,22 @@ mod dial_gate_tests {
 
         // Standalone interceptor (no gate attached): unchanged behavior.
         let client_cfg = dummy_client_cfg();
-        let upstream = DnsUpstream::PlainTcp(dest_addr());
         let (tun_tx, _tun_rx) = mpsc::channel(8);
-        let plain = DnsInterceptor::new(client_cfg.clone(), DnsConfig::new(upstream, None), tun_tx);
+        let plain = DnsInterceptor::new(
+            client_cfg.clone(),
+            DnsConfig::new(doh_upstream(), None),
+            tun_tx,
+        );
         assert!(plain.dial_gate_handle().is_none());
         let err = timeout(
             Duration::from_secs(5),
-            dial_dns_tcp_stream(
+            dial_doh_stream(
                 &client_cfg,
-                &dest(),
+                &plain.tls_config,
                 None,
                 plain.dial_gate_handle().as_ref(),
+                "dns.example",
+                443,
             ),
         )
         .await
@@ -5391,9 +4654,5 @@ mod dial_gate_tests {
         .map(|_| ())
         .expect_err("ungated dial reaches the refused port");
         assert!(!err.to_string().contains("outage backoff"));
-    }
-
-    fn dest_addr() -> SocketAddr {
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53)
     }
 }

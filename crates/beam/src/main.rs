@@ -19,7 +19,6 @@ use beam_core::tls::server::COVER_MAX_CONCURRENCY;
 use beam_core::tls::{
     MAX_RECORD_LEN, TLS_RECORD_HEADER_LEN, TlsServerConfig, handle_connection_admitted,
 };
-use beam_core::udp::LegacyUdpConfig;
 use beam_core::xudp::{XudpConfig, XudpSessionLimiter};
 
 use clap::{Parser, Subcommand};
@@ -41,7 +40,7 @@ const REPLAY_CAPACITY_MAX: usize = 131_072;
 const ACCEPT_BACKOFF_START: Duration = Duration::from_millis(10);
 const ACCEPT_BACKOFF_LIMIT: Duration = Duration::from_secs(1);
 
-/// Upper bound for the UDP idle clock on both the XUDP and legacy paths.
+/// Upper bound for the UDP idle clock on the XUDP path.
 ///
 /// Xray/sing-box clients close a UDP flow with the TCP stream, not with an `End`
 /// frame, so they keep the stream open for their own UDP NAT timeout (sing-box:
@@ -219,19 +218,6 @@ fn replay_capacity(max_connections: u32) -> usize {
         .unwrap_or(usize::MAX)
         .saturating_mul(REPLAY_CAPACITY_PER_CONNECTION)
         .clamp(REPLAY_CAPACITY_MIN, REPLAY_CAPACITY_MAX)
-}
-
-/// Bounds the legacy/packetaddr VLESS UDP stream pool.
-///
-/// A stub resolver opens one UDP socket per query, and each socket costs one
-/// VLESS stream plus one or two relay sockets, so a burst of short DNS flows is
-/// ordinary traffic on this path. Size the pool from the configured UDP socket
-/// budget (`max_xudp_sessions`) instead of a literal, so compatibility mode is
-/// not refused while the XUDP path is idle.
-fn legacy_udp_stream_limit(max_xudp_sessions: u32) -> usize {
-    usize::try_from(max_xudp_sessions)
-        .unwrap_or(usize::MAX)
-        .max(1)
 }
 
 /// Caps the UDP idle clock without changing the TCP relay idle timeout.
@@ -468,8 +454,8 @@ async fn async_main(
 
     if cli.check {
         // `validate_limits` covers syntax and scalar bounds; constructing the
-        // same runtime configuration catches derived failures (XUDP/legacy
-        // limits, TLS material) before systemd's ExecStartPre says OK and the
+        // same runtime configuration catches derived failures (XUDP limits,
+        // TLS material) before systemd's ExecStartPre says OK and the
         // real start crash-loops. This performs no bind or network I/O.
         build_tls_config(&config)
             .with_context(|| format!("invalid runtime configuration in `{config_path}`"))?;
@@ -623,7 +609,6 @@ async fn async_main(
         max_xudp_sessions = config.limits.max_xudp_sessions,
         xudp_per_mux_limit,
         xudp_per_mux_binding,
-        max_legacy_udp_streams = legacy_udp_stream_limit(config.limits.max_xudp_sessions),
         listen_backlog_requested = config.limits.listen_backlog,
         listen_backlog_host_cap = ?host_somaxconn,
         shutdown_drain_ms = config.limits.shutdown_drain_ms,
@@ -688,7 +673,6 @@ async fn async_main(
                     xudp_replies_dropped = current.xudp_replies_dropped,
                     xudp_send_dropped = current.xudp_send_dropped,
                     xudp_end_dropped = current.xudp_end_dropped,
-                    legacy_udp_limited = current.legacy_udp_limited,
                     replay_rejected = current.replay_rejected,
                     replay_cache_full = current.replay_cache_full,
                     auth_failures = current.auth_failures,
@@ -1227,7 +1211,6 @@ struct PressureCounters {
     xudp_end_dropped: u64,
     xudp_replies_dropped: u64,
     xudp_send_dropped: u64,
-    legacy_udp_limited: u64,
     replay_rejected: u64,
     replay_cache_full: u64,
     xudp_resolution_rejected: u64,
@@ -1249,7 +1232,6 @@ impl PressureCounters {
             xudp_end_dropped: snapshot.xudp_end_dropped,
             xudp_replies_dropped: snapshot.xudp_replies_dropped,
             xudp_send_dropped: snapshot.xudp_send_dropped,
-            legacy_udp_limited: snapshot.legacy_udp_limited,
             replay_rejected: snapshot.replay_rejected,
             replay_cache_full: snapshot.replay_cache_full,
             xudp_resolution_rejected: snapshot.xudp_resolution_rejected,
@@ -1293,9 +1275,6 @@ impl PressureCounters {
             xudp_send_dropped: self
                 .xudp_send_dropped
                 .saturating_sub(previous.xudp_send_dropped),
-            legacy_udp_limited: self
-                .legacy_udp_limited
-                .saturating_sub(previous.legacy_udp_limited),
             replay_rejected: self
                 .replay_rejected
                 .saturating_sub(previous.replay_rejected),
@@ -1339,7 +1318,6 @@ fn emit_pressure_warning(
         xudp_end_dropped = delta.xudp_end_dropped,
         xudp_replies_dropped = delta.xudp_replies_dropped,
         xudp_send_dropped = delta.xudp_send_dropped,
-        legacy_udp_limited = delta.legacy_udp_limited,
         replay_rejected = delta.replay_rejected,
         replay_cache_full = delta.replay_cache_full,
         xudp_resolution_rejected = delta.xudp_resolution_rejected,
@@ -1418,19 +1396,6 @@ fn build_tls_config(config: &Config) -> anyhow::Result<TlsServerConfig> {
     };
     xudp.validate().context("invalid XUDP limits")?;
 
-    let max_packetaddr_destinations = usize::try_from(config.limits.max_udp_destinations)
-        .unwrap_or(usize::MAX)
-        .clamp(1, 65_536);
-    let udp = LegacyUdpConfig {
-        io_timeout: udp_io,
-        // Same reasoning as XUDP: a retained idle flow must release its stream
-        // permit long before the 300 s TCP idle timeout.
-        idle_timeout: udp_idle_clock(config.limits.idle_timeout_ms),
-        max_packetaddr_destinations,
-        ..LegacyUdpConfig::default()
-    };
-    udp.validate().context("invalid legacy UDP limits")?;
-
     let tls = TlsServerConfig::new(
         *config.reality.private_key,
         config.reality.short_ids.clone(),
@@ -1446,10 +1411,6 @@ fn build_tls_config(config: &Config) -> anyhow::Result<TlsServerConfig> {
     .context("failed to build the TLS server configuration")?;
     let metrics = tls.metrics();
 
-    let legacy_udp_permits = Arc::new(Semaphore::new(legacy_udp_stream_limit(
-        config.limits.max_xudp_sessions,
-    )));
-
     let tls = tls
         .with_replay_capacity(replay_capacity(config.limits.max_connections))
         .with_xudp(xudp)
@@ -1459,8 +1420,6 @@ fn build_tls_config(config: &Config) -> anyhow::Result<TlsServerConfig> {
             )
             .with_metrics(metrics),
         )
-        .with_udp(udp)
-        .with_legacy_udp_limiter(legacy_udp_permits)
         .with_relay_idle_timeout(Duration::from_millis(config.limits.idle_timeout_ms));
     // The resumable lane stays off unless configured: with it disabled the
     // registry is never built and stock flows are byte-for-byte unchanged.
@@ -1937,53 +1896,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_udp_streams_follow_the_udp_socket_budget() {
-        assert_eq!(legacy_udp_stream_limit(1024), 1024);
-        assert_eq!(legacy_udp_stream_limit(256), 256);
-        assert_eq!(legacy_udp_stream_limit(0), 1);
-    }
-
-    #[test]
-    fn legacy_pool_admits_the_p1_burst_shape_through_production_wiring() {
-        // P1 regression: 200 short packetaddr flows (10 sequential plus 190
-        // across 16 workers) were refused at 142/200 by the old literal pool
-        // of 64 permits. Exercise `build_tls_config` directly so a missing or
-        // mis-sized legacy UDP limiter wiring fails this test.
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config.example.toml");
-        for budget in [256_u32, 1024_u32] {
-            let mut config = Config::from_path(path).expect("the example config must load");
-            config.limits.max_xudp_sessions = budget;
-            let tls = build_tls_config(&config).expect("production TLS config must build");
-            let pool = tls.legacy_udp_limiter();
-            assert_eq!(pool.available_permits(), budget as usize);
-
-            let mut held = Vec::with_capacity(200);
-            for _ in 0..200 {
-                held.push(
-                    Arc::clone(&pool)
-                        .try_acquire_owned()
-                        .expect("P1 burst must fit"),
-                );
-            }
-            assert_eq!(pool.available_permits(), budget as usize - 200);
-        }
-
-        // Verify a small configured budget actually caps acquisitions at its exact size.
-        let mut small = Config::from_path(path).expect("the example config must load");
-        small.limits.max_xudp_sessions = 2;
-        let tls = build_tls_config(&small).expect("small budget config must build");
-        let pool = tls.legacy_udp_limiter();
-        let _first = Arc::clone(&pool).try_acquire_owned().expect("first permit");
-        let _second = Arc::clone(&pool)
-            .try_acquire_owned()
-            .expect("second permit");
-        assert!(
-            Arc::clone(&pool).try_acquire_owned().is_err(),
-            "third permit must be rejected at the configured cap"
-        );
-    }
-
-    #[test]
     fn udp_idle_clock_is_capped_below_the_tcp_timeout() {
         assert_eq!(udp_idle_clock(300_000), MAX_UDP_IDLE_TIMEOUT);
         assert_eq!(udp_idle_clock(1_000), Duration::from_secs(1));
@@ -1994,7 +1906,7 @@ mod tests {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config.example.toml");
         let config = Config::from_path(path).expect("the example config must load");
         let tls = build_tls_config(&config).expect("the example config must build");
-        assert_eq!(tls.udp.idle_timeout, MAX_UDP_IDLE_TIMEOUT);
+        assert_eq!(tls.xudp.session_idle_timeout, MAX_UDP_IDLE_TIMEOUT);
         assert_eq!(
             tls.relay_idle_timeout,
             Duration::from_millis(config.limits.idle_timeout_ms)
@@ -2078,7 +1990,6 @@ mod tests {
             xudp_end_dropped: 10,
             xudp_replies_dropped: 11,
             xudp_send_dropped: 12,
-            legacy_udp_limited: 13,
             replay_rejected: 14,
             replay_cache_full: 15,
             xudp_resolution_rejected: 16,
@@ -2100,7 +2011,6 @@ mod tests {
             xudp_end_dropped: 10 + 53,
             xudp_replies_dropped: 11 + 59,
             xudp_send_dropped: 12 + 61,
-            legacy_udp_limited: 13 + 67,
             replay_rejected: 14 + 71,
             replay_cache_full: 15 + 73,
             xudp_resolution_rejected: 16 + 79,
@@ -2128,7 +2038,6 @@ mod tests {
                 xudp_end_dropped: 53,
                 xudp_replies_dropped: 59,
                 xudp_send_dropped: 61,
-                legacy_udp_limited: 67,
                 replay_rejected: 71,
                 replay_cache_full: 73,
                 xudp_resolution_rejected: 79,
@@ -2170,7 +2079,6 @@ mod tests {
             "xudp_end_dropped=53",
             "xudp_replies_dropped=59",
             "xudp_send_dropped=61",
-            "legacy_udp_limited=67",
             "replay_rejected=71",
             "replay_cache_full=73",
             "xudp_resolution_rejected=79",

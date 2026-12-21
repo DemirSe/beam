@@ -21,8 +21,7 @@ wire-compatible with standard Xray and sing-box clients.
 
 - Multi-user access, teams, reselling, panels, or billing (single UUID, single
   inbound).
-- Per-app split tunneling (full-TUN only; LAN/CIDR and optional domain bypass
-  are supported).
+- Per-app split tunneling (full-TUN only; LAN/CIDR bypass is supported).
 - macOS or iOS clients, or Windows/macOS as the server.
 - Protecting against an adversary who observes both ends, host-provider
   logging, or a misconfigured host/cover site.
@@ -80,7 +79,7 @@ also works.
 | Path | Role |
 |---|---|
 | `crates/beam` | Linux server binary: CLI, config loading, signals, listener. |
-| `crates/beam-core` | Protocol engine: REALITY, TLS records, VLESS, Vision, XUDP, legacy UDP, packetaddr, relay. |
+| `crates/beam-core` | Protocol engine: REALITY, TLS records, VLESS, Vision, XUDP, relay. |
 | `crates/beam-sys` | Low-level OS primitives (`splice`, WinTun, WFP, IP Helper, sockets). Only crate with general `unsafe`. |
 | `crates/beam-tun` | Native full-TUN packet engine, custom proxy TCP/IP stack, DNS interceptor, routing. |
 | `crates/beam-client` | Native Linux & Windows client daemon/service and IPC. |

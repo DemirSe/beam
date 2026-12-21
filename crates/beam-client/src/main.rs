@@ -29,7 +29,6 @@ mod win_service;
 mod win_tun;
 
 #[cfg(target_os = "linux")]
-use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 #[cfg(target_os = "linux")]
@@ -307,7 +306,7 @@ fn main() -> ExitCode {
 fn describe_dns(dns: &Option<beam_tun::DnsConfig>) -> String {
     match dns {
         Some(cfg) => format!(
-            "DNS: enabled (upstream={} kind={}, local_upstream={}, cache_size={}, ipv4_only={}, local_suffixes={}, bypass_domains={})",
+            "DNS: enabled (upstream={} kind={}, local_upstream={}, cache_size={}, ipv4_only={}, local_suffixes={})",
             cfg.upstream,
             cfg.upstream.kind(),
             cfg.local_upstream
@@ -315,8 +314,7 @@ fn describe_dns(dns: &Option<beam_tun::DnsConfig>) -> String {
                 .unwrap_or_else(|| "none".to_owned()),
             cfg.cache_size,
             cfg.ipv4_only,
-            cfg.local_suffixes.len(),
-            cfg.bypass_domains.len()
+            cfg.local_suffixes.len()
         ),
         None => "DNS: disabled".to_owned(),
     }
@@ -526,26 +524,6 @@ async fn run_client(mut cfg: ValidatedConfig) -> Result<(), Box<dyn std::error::
         cfg.tun_dns_peer,
         &cfg.bypass_cidrs,
     )?));
-
-    // Wire dynamic bypass route installation for resolved `bypass.domains` IPs.
-    // The interceptor `.await`s the returned handle before sending the DNS
-    // reply, so the blocking `ip` install runs on the blocking pool without
-    // stalling the TUN loop or a Tokio worker thread (first-packet race).
-    if let Some(dns_cfg) = cfg.engine.dns.as_mut() {
-        let routes_cb = Arc::clone(&routes);
-        dns_cfg.on_bypass_ips = Some(Arc::new(move |ips: Vec<IpAddr>| {
-            let routes_bg = Arc::clone(&routes_cb);
-            tokio::task::spawn_blocking(move || {
-                let mut guard = routes_bg.lock().unwrap_or_else(|poisoned| {
-                    warn!("recovering poisoned routes lock; route state may be half-migrated");
-                    poisoned.into_inner()
-                });
-                for ip in ips {
-                    guard.install_dynamic_bypass_ip(ip);
-                }
-            })
-        }));
-    }
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (network_reset_tx, network_reset_rx) = watch::channel(0u64);

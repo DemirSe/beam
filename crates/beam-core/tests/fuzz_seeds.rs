@@ -20,9 +20,11 @@ use beam_core::resume::frame::{
     RESUME_VERSION, ResumeFrame, decode_frame, encode_frame as encode_resume_frame,
 };
 use beam_core::tls::ClientHello;
-use beam_core::udp::is_packetaddr_destination;
-use beam_core::udp::legacy::PACKETADDR_MAGIC_DOMAIN;
 use beam_core::vless::{Command, RequestHeader, VISION_ADDONS};
+
+/// Legacy packetaddr sentinel domain. The wire parser still accepts it as a
+/// `Command::Udp` destination even though the server no longer relays it.
+const PACKETADDR_MAGIC_DOMAIN: &str = "sp.packet-addr.v2fly.arpa";
 use beam_core::xudp::{
     FrameOption, FrameSpec, GLOBAL_ID_LEN, SessionStatus, TargetNetwork, encode_frame, parse_frame,
 };
@@ -308,9 +310,10 @@ fn vless_seeds_are_valid_synthetic_requests() {
                 assert_eq!(header.command, Command::Udp);
                 let destination = header.destination.expect("UDP carries a destination");
                 assert_eq!(destination.port, 0, "the sentinel keeps port zero");
-                assert!(
-                    is_packetaddr_destination(&destination),
-                    "the sentinel must select packetaddr framing"
+                assert_eq!(
+                    destination.address,
+                    Address::Domain(PACKETADDR_MAGIC_DOMAIN.to_owned()),
+                    "the sentinel domain must survive parsing"
                 );
                 assert_eq!(body.first(), Some(&1), "inner IPv4 address type");
             }

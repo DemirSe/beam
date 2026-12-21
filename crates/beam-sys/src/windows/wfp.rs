@@ -165,7 +165,7 @@ pub struct WfpConfig {
     /// [`WfpConfig::permit_cidrs`].
     pub strict_kill_switch: bool,
     /// Destinations that stay reachable outside the tunnel, such as the tunnel
-    /// server or an IP form of a `bypass.domains` entry.
+    /// server or a configured `bypass.cidrs` entry.
     pub permit_cidrs: Vec<(IpAddr, u8)>,
 }
 

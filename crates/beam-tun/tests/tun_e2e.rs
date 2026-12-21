@@ -411,7 +411,7 @@ fn build_dns_a_reply(query: &[u8], ip: Ipv4Addr) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn tun_dns_split_and_tunneled_tcp_dns_end_to_end() {
+async fn tun_dns_split_local_end_to_end() {
     timeout(Duration::from_secs(10), async {
         // 1. Local mock UDP DNS server (must receive `.lan` queries directly).
         let local_dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
@@ -423,24 +423,6 @@ async fn tun_dns_split_and_tunneled_tcp_dns_end_to_end() {
             let (n, peer) = local_dns.recv_from(&mut buf).await.expect("local recv");
             let reply = build_dns_a_reply(&buf[..n], Ipv4Addr::new(192, 168, 1, 77));
             local_dns.send_to(&reply, peer).await.expect("local send");
-        });
-
-        // 2. Remote mock TCP DNS server (must receive public queries via `beam`).
-        let remote_dns = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .expect("bind remote dns");
-        let remote_dns_addr = remote_dns.local_addr().expect("remote dns addr");
-        let remote_task = tokio::spawn(async move {
-            let (mut sock, _) = remote_dns.accept().await.expect("accept remote dns");
-            let mut len_buf = [0u8; 2];
-            sock.read_exact(&mut len_buf).await.expect("read len");
-            let qlen = usize::from(u16::from_be_bytes(len_buf));
-            let mut q = vec![0u8; qlen];
-            sock.read_exact(&mut q).await.expect("read query");
-            let reply = build_dns_a_reply(&q, Ipv4Addr::new(93, 184, 216, 34));
-            let rlen = (reply.len() as u16).to_be_bytes();
-            sock.write_all(&rlen).await.expect("write rlen");
-            sock.write_all(&reply).await.expect("write reply");
         });
 
         // 3. Real `beam` server
@@ -462,7 +444,11 @@ async fn tun_dns_split_and_tunneled_tcp_dns_end_to_end() {
         let (engine_tun, mut host_tun) = MemoryTun::pair(1500, 128);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let dns_cfg = beam_tun::DnsConfig::new(
-            beam_tun::DnsUpstream::PlainTcp(remote_dns_addr),
+            beam_tun::DnsUpstream::Doh {
+                host: "1.1.1.1".to_owned(),
+                port: 443,
+                path: "/dns-query".to_owned(),
+            },
             Some(local_dns_addr),
         );
         let engine_cfg = TunEngineConfig {
@@ -507,35 +493,15 @@ async fn tun_dns_split_and_tunneled_tcp_dns_end_to_end() {
             vec![std::net::IpAddr::V4(Ipv4Addr::new(192, 168, 1, 77))]
         );
 
-        // 4b. Public domain -> tunneled via `beam` to remote mock TCP DNS
-        let pub_q = build_dns_query(0x1002, "example.com");
-        let pub_pkt = build_ipv4_udp_packet(
-            Ipv4Addr::new(172, 19, 0, 1),
-            54_002,
-            Ipv4Addr::new(172, 19, 0, 2),
-            53,
-            &pub_q,
-        )
-        .expect("pub pkt");
-        host_tun.send(&pub_pkt).await.expect("send pub dns");
-        let n = host_tun.recv(&mut buf).await.expect("recv pub dns");
-        let pub_udp = parse_udp(parse_ipv4(&buf[..n]).expect("ip").payload).expect("udp");
-        let (_, pub_ips) = beam_tun::dns::parse_dns_response_meta(pub_udp.payload);
-        assert_eq!(
-            pub_ips,
-            vec![std::net::IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]
-        );
-
         let _ = shutdown_tx.send(true);
         let _ = engine_task.await;
         drop(host_tun);
         let _ = timeout(Duration::from_secs(3), local_task).await;
-        let _ = timeout(Duration::from_secs(3), remote_task).await;
         let _ = timeout(Duration::from_secs(3), server_task).await;
         drop(cover_listener);
     })
     .await
-    .expect("tun_dns_split_and_tunneled_tcp_dns_end_to_end timed out");
+    .expect("tun_dns_split_local_end_to_end timed out");
 }
 
 #[tokio::test]
