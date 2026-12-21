@@ -21,7 +21,7 @@
 #   bash bench/run.sh [--reps N] [--duration SEC] [--arms stock,beam]
 #                     [--out DIR] [--quick] [--no-build]
 #
-# Defaults: 3 repetitions, 10 s per bulk scenario, both arms, release beam
+# Defaults: 5 repetitions, 10 s per bulk scenario, both arms, release beam
 # build, results under bench/results/<UTC timestamp>/.
 #
 # Environment:
@@ -67,7 +67,7 @@ ORIGINAL_ARGS=("$@")
     exit 1
 }
 
-REPS="${BENCH_REPS:-3}"
+REPS="${BENCH_REPS:-5}"
 DURATION="${BENCH_DURATION:-10}"
 ARMS="${BENCH_ARMS:-stock,beam}"
 BASELINE_BIN="${BEAM_BASELINE_BIN:-}"
@@ -1104,10 +1104,25 @@ run_scenarios() {
   local arm=$1 rep=$2
   local raw="$RAW_DIR"
   log "measuring $arm r$rep"
+  # Outer-socket diagnostics for the intermittent tcp-dl-1 stall: sample
+  # `ss -tin` at ~3 s and ~6 s during the flow, then once at completion.
+  # Best-effort only (diag.py never fails the run); see bench/diag.py.
+  local diag_pid="" dl1_rc=0
+  if scenario_enabled "tcp-dl-1"; then
+    "$PYTHON" "$HERE/diag.py" --log-dir "$LOG_DIR" --arm "$arm" --rep "$rep" \
+      --mode sampler --tc "$TC" >/dev/null 2>&1 &
+    diag_pid=$!
+  fi
   measure "$arm" "$rep" tcp-dl-1 iperf3 "$raw/$arm-tcp-dl-1-r$rep.json" \
     --direction download --flows 1 --duration "$DURATION" \
-    --target-host "$TARGET_HOST" --iperf3-port "$IPERF3_PORT" \
-    || die "measure.py failed for tcp-dl-1/$arm"
+    --target-host "$TARGET_HOST" --iperf3-port "$IPERF3_PORT" || dl1_rc=$?
+  if [ -n "$diag_pid" ]; then
+    kill "$diag_pid" 2>/dev/null || true
+    wait "$diag_pid" 2>/dev/null || true
+    "$PYTHON" "$HERE/diag.py" --log-dir "$LOG_DIR" --arm "$arm" --rep "$rep" \
+      --mode snapshot --tag final --tc "$TC" >/dev/null 2>&1 || true
+  fi
+  [ "$dl1_rc" = "0" ] || die "measure.py failed for tcp-dl-1/$arm"
   measure "$arm" "$rep" tcp-dl-4 iperf3 "$raw/$arm-tcp-dl-4-r$rep.json" \
     --direction download --flows 4 --duration "$DURATION" \
     --target-host "$TARGET_HOST" --iperf3-port "$IPERF3_PORT" \

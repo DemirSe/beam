@@ -68,7 +68,9 @@ class ResolveProfileTests(unittest.TestCase):
         self.assertEqual(self._ok("smoke", "2", "1")["BENCH_TIMEOUT"], "900")
 
     def test_standard_budget_scales_only_with_a_reps_override(self) -> None:
-        self.assertEqual(self._ok("standard")["BENCH_TIMEOUT"], "2400")
+        # Default standard profile is reps=5, so its budget is 800 * 5.
+        self.assertEqual(self._ok("standard")["REPS"], "5")
+        self.assertEqual(self._ok("standard")["BENCH_TIMEOUT"], "4000")
         self.assertEqual(self._ok("standard", "3")["BENCH_TIMEOUT"], "2400")
         self.assertEqual(self._ok("standard", "5")["BENCH_TIMEOUT"], "4000")
         self.assertEqual(self._ok("standard", "7")["BENCH_TIMEOUT"], "5600")

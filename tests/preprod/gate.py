@@ -28,6 +28,7 @@ PROBES = (
 # the sing-box arm and it reports SKIP there.
 CLIENT_PROBES = ("udp-inner-size",)
 SHA = re.compile(r"^[0-9a-f]{40}$")
+BENCH_REPS = 5
 
 
 def _protocol_cases() -> list[str]:
@@ -147,8 +148,8 @@ def _bench(root: Path, commit: str, problems: list[str]) -> None:
     if meta is not None:
         if (meta.get("git") or {}).get("commit") != commit:
             problems.append("bench: meta.json does not name the candidate commit")
-        if meta.get("arms") != ["baseline", "beam"] or meta.get("reps") != 3:
-            problems.append("bench: meta.json does not name the three-repetition baseline cell")
+        if meta.get("arms") != ["baseline", "beam"] or meta.get("reps") != BENCH_REPS:
+            problems.append(f"bench: meta.json does not name the {BENCH_REPS}-repetition baseline cell")
     summary = _json(root / "bench" / "summary.json", problems)
     if summary is not None:
         if summary.get("valid") is not True or summary.get("headline_eligible") is not True:

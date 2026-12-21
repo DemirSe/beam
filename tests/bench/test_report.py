@@ -535,8 +535,11 @@ class ReportContractTests(unittest.TestCase):
 
 
 class PreprodTests(unittest.TestCase):
+    def test_preprod_requires_five_repetitions(self):
+        self.assertEqual(preprod.REPS, (1, 2, 3, 4, 5))
+
     def setUp(self):
-        self.results = _results(3, arms=preprod.ARMS)
+        self.results = _results(len(preprod.REPS), arms=preprod.ARMS)
         for row in self.results:
             row["cpu"]["server_memory_max"] = str(preprod.MEMORY_MAX)
             row["metrics"].update(
@@ -548,7 +551,7 @@ class PreprodTests(unittest.TestCase):
             for arm in preprod.ARMS for rep in preprod.REPS
         )
         with tempfile.TemporaryDirectory() as tmp:
-            root = _write(tmp, self.results, _meta(3, arms=list(preprod.ARMS)))
+            root = _write(tmp, self.results, _meta(len(preprod.REPS), arms=list(preprod.ARMS)))
             self.summary = report.build(root, require_complete=True)
 
     def test_complete_paired_evidence_passes(self):

@@ -11,7 +11,7 @@ from pathlib import Path
 from report import REQUIRED, TCP_SCENARIOS, load_results
 
 ARMS = ("baseline", "beam")
-REPS = (1, 2, 3)
+REPS = (1, 2, 3, 4, 5)
 MEMORY_MAX = 768 * 1024 * 1024
 CPU_MAX = "50000 100000"
 
@@ -24,7 +24,7 @@ def failures(summary: dict, results: list[dict], resource_rows: str) -> list[str
     if (summary.get("reference_arm"), summary.get("candidate_arm")) != ARMS:
         problems.append("benchmark arms must be baseline and beam")
     if summary.get("meta", {}).get("reps") != len(REPS):
-        problems.append("benchmark requires three repetitions")
+        problems.append(f"benchmark requires {len(REPS)} repetitions")
 
     comparisons = summary.get("comparisons", {})
     throughput = {

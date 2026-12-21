@@ -71,7 +71,7 @@ class GateTests(unittest.TestCase):
         bench = self.root / "bench"
         bench.mkdir()
         (bench / "meta.json").write_text(json.dumps({
-            "git": {"commit": COMMIT}, "arms": ["baseline", "beam"], "reps": 3,
+            "git": {"commit": COMMIT}, "arms": ["baseline", "beam"], "reps": gate.BENCH_REPS,
         }), encoding="utf-8")
         (bench / "summary.json").write_text(json.dumps({
             "valid": True, "headline_eligible": True,
@@ -98,6 +98,18 @@ class GateTests(unittest.TestCase):
     def test_complete_evidence_passes(self) -> None:
         self._good()
         self.assertEqual(self._check(), [])
+
+    def test_bench_reps_pinned_to_five(self) -> None:
+        self.assertEqual(gate.BENCH_REPS, 5)
+        self._good()
+        path = self.root / "bench" / "meta.json"
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload["reps"] = 3
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        problems = self._check()
+        self.assertTrue(
+            any("5-repetition baseline cell" in item for item in problems), problems
+        )
 
     def test_missing_phase_or_cancelled_matrix_fails(self) -> None:
         self._good()
