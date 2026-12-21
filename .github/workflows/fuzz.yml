@@ -47,7 +47,5 @@ jobs:
         run: cargo fuzz run reality_cert -- -max_total_time=60 -timeout=10
       - name: Run tun_packet
         run: cargo fuzz run tun_packet -- -max_total_time=60 -timeout=10
-      - name: Run resume_frame
-        run: cargo fuzz run resume_frame -- -max_total_time=60 -timeout=10
       - name: Run client_link
         run: cargo fuzz run client_link -- -max_total_time=60 -timeout=10

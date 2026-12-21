@@ -16,9 +16,6 @@ use aws_lc_rs::{aead, agreement, hkdf};
 use beam_core::address::{Address, NetLocation};
 use beam_core::config::Config;
 use beam_core::reality::{AuthError, RealityAuthConfig, authenticate};
-use beam_core::resume::frame::{
-    RESUME_VERSION, ResumeFrame, decode_frame, encode_frame as encode_resume_frame,
-};
 use beam_core::tls::ClientHello;
 use beam_core::vless::{Command, RequestHeader, VISION_ADDONS};
 
@@ -185,90 +182,6 @@ fn xudp_seeds() -> Vec<(&'static str, Vec<u8>)> {
         encode_frame(&mut bytes, frame).expect("test frame encodes");
     }
     vec![("new_keep_end_sequence", bytes)]
-}
-
-fn resume_frame_seeds() -> Vec<(&'static str, Vec<u8>)> {
-    // Each seed is one frame encoded by the real encoder, so libFuzzer starts
-    // from a decode-accepted input instead of random bytes. Payloads are
-    // synthetic patterns only; no token-bearing frame type is seeded.
-    let frames: [(&str, ResumeFrame); 5] = [
-        // Smallest legal frame: header only, empty payload.
-        ("promote_prep_empty", ResumeFrame::PromotePrep),
-        // Smallest OPEN: version + window, no coalesced initial data.
-        (
-            "open_empty_initial_data",
-            ResumeFrame::Open {
-                version: RESUME_VERSION,
-                requested_window: 65_536,
-                initial_data: Vec::new(),
-            },
-        ),
-        // Smallest legal DATA: one synthetic pattern byte (empty is rejected).
-        (
-            "data_single_byte",
-            ResumeFrame::Data {
-                payload: vec![0x5a],
-            },
-        ),
-        (
-            "ack_zero_offset",
-            ResumeFrame::Ack {
-                cumulative_accepted_offset: 0,
-            },
-        ),
-        // FIN carries only a synthetic final offset; no token fields.
-        ("fin_zero_offset", ResumeFrame::Fin { final_offset: 0 }),
-    ];
-    frames
-        .into_iter()
-        .map(|(name, frame)| {
-            let mut bytes = Vec::new();
-            encode_resume_frame(&frame, &mut bytes).expect("seed frame encodes");
-            (name, bytes)
-        })
-        .collect()
-}
-
-#[test]
-fn resume_frame_seeds_are_valid_frames() {
-    for (name, bytes) in resume_frame_seeds() {
-        check_seed(&seeds_dir().join("resume_frame").join(name), &bytes);
-        let (frame, consumed) = decode_frame(&bytes).expect("seed must decode as a resume frame");
-        assert_eq!(consumed, bytes.len(), "the seed is exactly one frame");
-        let mut reencoded = Vec::new();
-        encode_resume_frame(&frame, &mut reencoded).expect("decoded seed re-encodes");
-        assert_eq!(reencoded, bytes, "seed must survive the fuzz round-trip");
-        match (name, &frame) {
-            ("promote_prep_empty", ResumeFrame::PromotePrep) => {}
-            (
-                "open_empty_initial_data",
-                ResumeFrame::Open {
-                    version,
-                    requested_window,
-                    initial_data,
-                },
-            ) => {
-                assert_eq!(*version, RESUME_VERSION);
-                assert_eq!(*requested_window, 65_536);
-                assert!(initial_data.is_empty());
-            }
-            ("data_single_byte", ResumeFrame::Data { payload }) => {
-                assert_eq!(payload, &[0x5a]);
-            }
-            (
-                "ack_zero_offset",
-                ResumeFrame::Ack {
-                    cumulative_accepted_offset,
-                },
-            ) => {
-                assert_eq!(*cumulative_accepted_offset, 0);
-            }
-            ("fin_zero_offset", ResumeFrame::Fin { final_offset }) => {
-                assert_eq!(*final_offset, 0);
-            }
-            other => panic!("unexpected resume_frame seed {:?}", other.0),
-        }
-    }
 }
 
 fn check_seed(path: &Path, bytes: &[u8]) {

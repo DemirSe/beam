@@ -1421,21 +1421,6 @@ fn build_tls_config(config: &Config) -> anyhow::Result<TlsServerConfig> {
             .with_metrics(metrics),
         )
         .with_relay_idle_timeout(Duration::from_millis(config.limits.idle_timeout_ms));
-    // The resumable lane stays off unless configured: with it disabled the
-    // registry is never built and stock flows are byte-for-byte unchanged.
-    let tls = if config.limits.enable_resume {
-        let resume_config = beam_core::resume::ResumeConfig::new(
-            config.limits.max_resumable_sessions,
-            beam_core::resume::DEFAULT_WINDOW_BYTES,
-            Duration::from_secs(config.limits.resume_orphan_grace_secs),
-        )
-        .context("invalid resume limits")?;
-        tls.with_resume_registry(Arc::new(beam_core::resume::ResumeRegistry::new(
-            resume_config,
-        )))
-    } else {
-        tls
-    };
     Ok(tls)
 }
 

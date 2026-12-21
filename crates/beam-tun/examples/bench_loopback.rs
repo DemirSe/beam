@@ -217,8 +217,6 @@ mod linux_example {
             udp: UdpBridgeConfig::default(),
             dns: None,
             network_reset: None,
-            enable_resume: false,
-            resume_extra_ports: Vec::new(),
         };
         let stack = ProxyTcpStack::new(TcpStackConfig::default());
         let engine_task = tokio::spawn(run_tun_engine(engine_tun, stack, engine_cfg, shutdown_rx));

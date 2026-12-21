@@ -688,8 +688,6 @@ impl ClientFileConfig {
             },
             dns: dns_cfg,
             network_reset: None,
-            enable_resume: false,
-            resume_extra_ports: Vec::new(),
         };
 
         let tcp_stack = TcpStackConfig {

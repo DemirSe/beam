@@ -171,17 +171,6 @@ pub(crate) const fn is_protected_push_port(dst_port: u16) -> bool {
     matches!(dst_port, 5222 | 5223 | 5228 | 5229 | 5230 | 8883 | 1883)
 }
 
-/// Default resumable destination ports for seamless mobility: protected
-/// push ports plus SSH. Bulk ports (e.g. `443`) stay non-resumable here.
-pub fn is_default_resumable_port(port: u16) -> bool {
-    port == 22 || is_protected_push_port(port)
-}
-
-/// `true` when `port` is a default resumable port or an operator-added
-/// extra resumable port from configuration.
-pub fn is_resumable_port(port: u16, extra_ports: &[u16]) -> bool {
-    is_default_resumable_port(port) || extra_ports.contains(&port)
-}
 /// Idle floor for protected push ports: 4 hours instead of the profile's
 /// 30-minute mobile idle timeout, so a silent WhatsApp/FCM/MQTT socket is
 /// never reaped locally while server keepalives and CGNAT mappings live.
@@ -413,19 +402,10 @@ struct TcpConn {
     relay_pending: Option<(Vec<u8>, usize)>,
     relay_eof: bool,
     aborted: Arc<AtomicBool>,
-    /// Set only via the accepted stream handle once resume `OPEN_OK`
-    /// succeeds; cleared on Vision fallback/failure. Preserved by
-    /// `reset_non_resumable` so the relay can resume after a handover.
-    resumable: Arc<AtomicBool>,
     relay_pool: Arc<RelayBufPool>,
 }
 
 impl TcpConn {
-    /// `true` while the relay marked this flow actively resumable.
-    fn is_resumable(&self) -> bool {
-        self.resumable.load(Ordering::Acquire)
-    }
-
     /// Interactive-first scheduler tier, computed once per dirty flow per
     /// `poll()`: Tier 0 immediate (push port, control-only state, or a pure
     /// ACK with no unsent payload), Tier 1 interactive (under 64 KiB
@@ -1972,15 +1952,6 @@ pub struct ProxyTcpStack {
 }
 
 impl ProxyTcpStack {
-    /// RSTs every non-resumable flow (identical to `reset_all` for them)
-    /// and leaves resumable flows untouched: local TCP state stays intact
-    /// so the relay can pause, dial `RESUME_REQ` on the new network, and
-    /// resume without the app seeing a disconnect. Later resume failure
-    /// still aborts cleanly via the stream's `abort()` RST path.
-    pub fn reset_non_resumable(&mut self, tx_out: &mut Vec<Vec<u8>>) {
-        <Self as NetStack>::reset_non_resumable(self, tx_out);
-    }
-
     /// Creates a new custom proxy TCP stack.
     pub fn new(config: TcpStackConfig) -> Self {
         let global_buf_budget = config.global_buf_budget();
@@ -2391,7 +2362,6 @@ impl ProxyTcpStack {
             relay_pending: None,
             relay_eof: false,
             aborted: Arc::new(AtomicBool::new(false)),
-            resumable: Arc::new(AtomicBool::new(false)),
             relay_pool: Arc::clone(relay_pool),
         };
         conn.send_syn_ack(now_ms, tx_out);
@@ -2726,8 +2696,7 @@ impl NetStack for ProxyTcpStack {
                             Some(Arc::clone(&conn.in_flight_relay)),
                             Some(Arc::clone(&conn.aborted)),
                             Arc::clone(&self.relay_pool),
-                        )
-                        .with_resumable_handle(Arc::clone(&conn.resumable)),
+                        ),
                     });
                 }
 
@@ -2947,26 +2916,6 @@ impl NetStack for ProxyTcpStack {
 
     fn waker(&self) -> Arc<Notify> {
         Arc::clone(&self.dirty.waker)
-    }
-
-    fn reset_non_resumable(&mut self, tx_out: &mut Vec<Vec<u8>>) {
-        let mut to_reset: Vec<FlowKey> = Vec::new();
-        for (&flow, conn) in &self.conns {
-            if !conn.is_resumable() {
-                to_reset.push(flow);
-            }
-        }
-        for flow in to_reset {
-            if let Some(mut conn) = self.conns.remove(&flow) {
-                let reservation = conn.max_snd_buf.saturating_add(conn.max_rcv_buf);
-                conn.send_rst(conn.snd_nxt, tx_out);
-                release_window_budget(&mut self.reserved_budget_bytes, reservation);
-                // Dropping `conn` closes relay channels, waking any relay
-                // task attached to the reset flow (as in `reset_all`).
-                drop(conn);
-            }
-        }
-        self.reclaim_spare_capacity();
     }
 
     fn reset_all(&mut self, tx_out: &mut Vec<Vec<u8>>) {
@@ -3902,7 +3851,7 @@ mod scheduler_tests {
 }
 
 #[cfg(test)]
-mod resumable_tests {
+mod reset_all_tests {
     use super::*;
     use std::net::Ipv4Addr;
 
@@ -3976,118 +3925,6 @@ mod resumable_tests {
             .filter_map(|pkt| parse_tcp(parse_ip(pkt).expect("ip").payload))
             .filter(|segment| segment.dst_port == src_port && segment.flags & TCP_RST != 0)
             .count()
-    }
-
-    fn payload_for(tx: &[Vec<u8>], src_port: u16) -> Vec<u8> {
-        let mut out = Vec::new();
-        for pkt in tx {
-            let segment = parse_tcp(parse_ip(pkt).expect("ip").payload).expect("tcp");
-            if segment.dst_port == src_port {
-                out.extend_from_slice(segment.payload);
-            }
-        }
-        out
-    }
-
-    #[test]
-    fn default_resumable_ports_are_push_ports_plus_ssh() {
-        for port in [5222_u16, 5223, 5228, 5229, 5230, 8883, 1883, 22] {
-            assert!(
-                is_default_resumable_port(port),
-                "port {port} must be resumable"
-            );
-            assert!(
-                is_resumable_port(port, &[]),
-                "port {port} must be resumable"
-            );
-        }
-        for port in [443_u16, 80, 53] {
-            assert!(
-                !is_default_resumable_port(port),
-                "port {port} must not default"
-            );
-            assert!(
-                !is_resumable_port(port, &[]),
-                "port {port} must not be resumable"
-            );
-        }
-        assert!(is_resumable_port(8443, &[8443]), "extra allowlist port");
-        assert!(!is_resumable_port(8443, &[]), "8443 needs the allowlist");
-        assert!(
-            !is_resumable_port(443, &[8443]),
-            "allowlist must not widen 443"
-        );
-    }
-
-    #[test]
-    fn reset_non_resumable_preserves_marked_flow_and_abort_still_rsts() {
-        let mut stack = ProxyTcpStack::new(TcpStackConfig::mobile());
-        let (bulk, _srv_bulk) = establish(&mut stack, 43_001, 443, 1000, 10);
-        let (push, srv_push) = establish(&mut stack, 43_002, 5222, 5000, 30);
-        assert!(!push.is_resumable(), "new flows start non-resumable");
-        push.mark_resumable();
-        assert!(push.is_resumable());
-        assert!(stack.conns[&flow_key(43_002, 5222)].is_resumable());
-
-        let (mut reader, mut writer) = push.stream.into_split();
-        assert!(
-            writer.is_resumable(),
-            "split halves share the resumable flag"
-        );
-
-        let mut tx = Vec::new();
-        stack.reset_non_resumable(&mut tx);
-        assert_eq!(rst_count(&tx, 43_001), 1, "non-resumable 443 must RST");
-        assert_eq!(rst_count(&tx, 43_002), 0, "resumable 5222 must survive");
-        assert!(!stack.conns.contains_key(&flow_key(43_001, 443)));
-        assert!(stack.conns.contains_key(&flow_key(43_002, 5222)));
-        assert_eq!(stack.conns.len(), 1);
-
-        // Peer-to-proxy data still flows on the preserved connection.
-        let _ = stack.push_ip_tcp(&seg(
-            43_002,
-            5222,
-            5001,
-            srv_push.wrapping_add(1),
-            TCP_ACK | TCP_PSH,
-            b"hello",
-        ));
-        let mut accepted = Vec::new();
-        stack.poll(100, &mut tx, &mut accepted);
-        let mut chunk = reader.try_recv_chunk().expect("preserved flow delivers");
-        assert_eq!(chunk.data(), b"hello");
-        assert_eq!(chunk.accept(5), 5);
-
-        // Proxy-to-peer data still flows too.
-        tx.clear();
-        assert!(writer.try_send_chunk(b"pong".to_vec()).is_ok());
-        stack.poll(110, &mut tx, &mut accepted);
-        assert_eq!(payload_for(&tx, 43_002), b"pong");
-
-        // Clearing the mark makes the next selective reset RST the flow.
-        writer.clear_resumable();
-        assert!(!writer.is_resumable());
-        tx.clear();
-        stack.reset_non_resumable(&mut tx);
-        assert_eq!(rst_count(&tx, 43_002), 1, "cleared flow must RST");
-        assert!(stack.conns.is_empty());
-        drop(reader);
-        drop(writer);
-
-        // `abort()` on a still-resumable flow emits RST on the next poll.
-        let (ssh, _srv_ssh) = establish(&mut stack, 43_003, 22, 9000, 200);
-        ssh.mark_resumable();
-        let (_ssh_reader, mut ssh_writer) = ssh.stream.into_split();
-        ssh_writer.abort();
-        tx.clear();
-        stack.poll(300, &mut tx, &mut accepted);
-        assert_eq!(
-            rst_count(&tx, 43_003),
-            1,
-            "abort must RST the resumable flow"
-        );
-        assert!(!stack.conns.contains_key(&flow_key(43_003, 22)));
-        drop(bulk);
     }
 
     #[test]

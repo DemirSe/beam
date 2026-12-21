@@ -97,8 +97,6 @@ fn offline_config() -> TunEngineConfig {
         udp: UdpBridgeConfig::default(),
         dns: None,
         network_reset: None,
-        enable_resume: false,
-        resume_extra_ports: Vec::new(),
     }
 }
 

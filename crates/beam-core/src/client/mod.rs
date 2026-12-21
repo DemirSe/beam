@@ -7,7 +7,6 @@
 
 pub mod link;
 pub mod pool;
-pub mod resume;
 mod upstream_tcp;
 pub mod xudp;
 
@@ -45,10 +44,6 @@ pub use link::{ClientLinkError, ParsedClientLink, parse_client_link};
 pub use pool::{
     RealityPool, WarmGuard, connect_tcp_vision_pooled, connect_tcp_vision_pooled_with_initial,
     connect_vless_pooled,
-};
-pub use resume::{
-    PROMOTE_TIMEOUT, ResumableTcpStream, ResumeCapabilityCache, connect_tcp_resumable_or_vision,
-    connect_tcp_resumable_or_vision_with_promote_hook,
 };
 pub use upstream_tcp::{
     ADAPTIVE_LOWAT_MAX, ADAPTIVE_LOWAT_MIN, ADAPTIVE_LOWAT_SAMPLE_BYTES,
@@ -319,54 +314,35 @@ pub enum ClientError {
     Vless(#[from] VlessError),
 }
 
-/// A proxied TCP stream over a REALITY TLS connection: either the
-/// stock Vision-framed stream, or a `beam-resume-v1` resumable stream
-/// whose single-owner driver survives outer-transport loss.
+/// A proxied TCP stream over a REALITY TLS connection: the stock
+/// Vision-framed stream.
 pub enum BeamTcpStream {
-    /// Stock `xtls-rprx-vision` stream (bulk and fallback flows).
+    /// Stock `xtls-rprx-vision` stream.
     Vision(Box<VisionStream<VlessClientStream<TlsStream>>>),
-    /// Selective `beam-resume-v1` stream (push/SSH-class flows).
-    Resumable(Box<ResumableTcpStream>),
 }
 
 impl BeamTcpStream {
-    /// Returns `true` when this is a resumable (`beam-resume-v1`)
-    /// stream whose local flow state survives a network handover.
-    pub const fn is_resumable(&self) -> bool {
-        matches!(self, Self::Resumable(_))
-    }
-
     /// Returns `true` when the Vision read side switched to raw Direct.
-    /// Resumable streams never switch (framing stays until promotion).
     pub fn read_is_raw(&self) -> bool {
-        match self {
-            Self::Vision(stream) => stream.read_is_raw(),
-            Self::Resumable(_) => false,
-        }
+        let Self::Vision(stream) = self;
+        stream.read_is_raw()
     }
 
     /// Returns `true` when the Vision write side switched to raw Direct.
-    /// Resumable streams never switch (framing stays until promotion).
     pub fn write_is_raw(&self) -> bool {
-        match self {
-            Self::Vision(stream) => stream.write_is_raw(),
-            Self::Resumable(_) => false,
-        }
+        let Self::Vision(stream) = self;
+        stream.write_is_raw()
     }
 
     /// Returns the underlying TCP socket descriptor on Unix.
     ///
     /// Valid only while this stream is alive; the relay tasks that use it
-    /// join before the stream drops in the same scope. Returns `None`
-    /// for [`BeamTcpStream::Resumable`] (the driver owns a changing
-    /// outer transport, so no single descriptor is stable) and on
+    /// join before the stream drops in the same scope. Returns `None` on
     /// non-Unix targets, which have no `RawFd` socket layer here.
     #[cfg(unix)]
     pub fn raw_fd(&self) -> Option<RawFd> {
-        match self {
-            Self::Vision(stream) => Some(AsRawFd::as_raw_fd(stream.as_ref())),
-            Self::Resumable(_) => None,
-        }
+        let Self::Vision(stream) = self;
+        Some(AsRawFd::as_raw_fd(stream.as_ref()))
     }
 
     /// Returns the underlying TCP socket descriptor on Unix.
@@ -390,10 +366,8 @@ impl AsyncRead for BeamTcpStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        match &mut *self {
-            Self::Vision(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
-            Self::Resumable(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
-        }
+        let Self::Vision(stream) = &mut *self;
+        Pin::new(stream.as_mut()).poll_read(cx, buf)
     }
 }
 
@@ -403,24 +377,18 @@ impl AsyncWrite for BeamTcpStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        match &mut *self {
-            Self::Vision(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
-            Self::Resumable(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
-        }
+        let Self::Vision(stream) = &mut *self;
+        Pin::new(stream.as_mut()).poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match &mut *self {
-            Self::Vision(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
-            Self::Resumable(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
-        }
+        let Self::Vision(stream) = &mut *self;
+        Pin::new(stream.as_mut()).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match &mut *self {
-            Self::Vision(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
-            Self::Resumable(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
-        }
+        let Self::Vision(stream) = &mut *self;
+        Pin::new(stream.as_mut()).poll_shutdown(cx)
     }
 }
 

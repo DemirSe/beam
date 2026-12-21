@@ -177,14 +177,6 @@ pub struct LimitsConfig {
     pub handshake_timeout_ms: u64,
     /// Idle timeout in milliseconds.
     pub idle_timeout_ms: u64,
-    /// Opt-in seamless-mobility resume (`beam-resume-v1`). Default `false`
-    /// keeps stock configurations byte-for-byte unchanged.
-    pub enable_resume: bool,
-    /// Maximum concurrent resumable sessions. Validated only when
-    /// `enable_resume` is set: `1..=(max_connections / 4).max(1)`.
-    pub max_resumable_sessions: usize,
-    /// Seconds a suspended resumable session is retained before cleanup.
-    pub resume_orphan_grace_secs: u64,
 }
 
 #[derive(Deserialize)]
@@ -243,12 +235,6 @@ pub(crate) struct RawLimits {
     pub(crate) shutdown_drain_ms: u64,
     pub(crate) handshake_timeout_ms: u64,
     pub(crate) idle_timeout_ms: u64,
-    #[serde(default)]
-    pub(crate) enable_resume: bool,
-    #[serde(default = "default_max_resumable_sessions")]
-    pub(crate) max_resumable_sessions: usize,
-    #[serde(default = "default_resume_orphan_grace_secs")]
-    pub(crate) resume_orphan_grace_secs: u64,
 }
 
 fn default_max_preauth_per_ip() -> u32 {
@@ -269,14 +255,6 @@ fn default_listen_backlog() -> u32 {
 
 fn default_shutdown_drain_ms() -> u64 {
     2_000
-}
-
-fn default_max_resumable_sessions() -> usize {
-    64
-}
-
-fn default_resume_orphan_grace_secs() -> u64 {
-    60
 }
 
 fn deserialize_secret<'de, D>(deserializer: D) -> Result<Zeroizing<String>, D::Error>

@@ -1,6 +1,6 @@
 # Fuzz targets
 
-The `fuzz/` crate has ten targets. Each target is a binary in
+The `fuzz/` crate has nine targets. Each target is a binary in
 `fuzz/fuzz_targets/`:
 
 - `client_hello`
@@ -12,10 +12,9 @@ The `fuzz/` crate has ten targets. Each target is a binary in
 - `reality_cert`
 - `tun_packet`
 - `client_link`
-- `resume_frame`
 
-`fuzz/Cargo.toml` names the same ten binaries. `scripts/fuzz-smoke.sh` and
-`.github/workflows/fuzz.yml` both run all ten targets by default; set
+`fuzz/Cargo.toml` names the same nine binaries. `scripts/fuzz-smoke.sh` and
+`.github/workflows/fuzz.yml` both run all nine targets by default; set
 `BEAM_FUZZ_TARGETS` to run a subset locally.
 
 ## Run one target

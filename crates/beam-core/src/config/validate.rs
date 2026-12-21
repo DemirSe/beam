@@ -620,32 +620,6 @@ fn validate_limits(raw: RawLimits) -> Result<LimitsConfig, ValidationError> {
         });
     }
 
-    // Resume orphan grace is always `5..=120` s (the 60 s default always
-    // passes, so stock configs stay valid). The session cap is bounded only
-    // when resume is enabled: the 64 default must not reject small stock
-    // configs (`max_connections = 64` allows only 16 resumable sessions).
-    if !(5..=120).contains(&raw.resume_orphan_grace_secs) {
-        return Err(ValidationError::LimitOutOfRange {
-            name: "resume_orphan_grace_secs",
-            min: 5,
-            max: 120,
-        });
-    }
-    if raw.enable_resume {
-        if raw.max_resumable_sessions == 0 {
-            return Err(ValidationError::ZeroLimit {
-                name: "max_resumable_sessions",
-            });
-        }
-        let max_resumable_allowed = (raw.max_connections as usize / 4).max(1);
-        if raw.max_resumable_sessions > max_resumable_allowed {
-            return Err(ValidationError::LimitTooLarge {
-                name: "max_resumable_sessions",
-                max: u32::try_from(max_resumable_allowed).unwrap_or(u32::MAX),
-            });
-        }
-    }
-
     Ok(LimitsConfig {
         max_connections: raw.max_connections,
         max_udp_destinations: raw.max_udp_destinations,
@@ -656,9 +630,6 @@ fn validate_limits(raw: RawLimits) -> Result<LimitsConfig, ValidationError> {
         shutdown_drain_ms: raw.shutdown_drain_ms,
         handshake_timeout_ms: raw.handshake_timeout_ms,
         idle_timeout_ms: raw.idle_timeout_ms,
-        enable_resume: raw.enable_resume,
-        max_resumable_sessions: raw.max_resumable_sessions,
-        resume_orphan_grace_secs: raw.resume_orphan_grace_secs,
     })
 }
 
@@ -729,134 +700,6 @@ idle_timeout_ms = 300000
         assert_eq!(config.limits.shutdown_drain_ms, 2_000);
         assert_eq!(config.limits.handshake_timeout_ms, 60_000);
         assert_eq!(config.limits.idle_timeout_ms, 300_000);
-        assert!(!config.limits.enable_resume);
-        assert_eq!(config.limits.max_resumable_sessions, 64);
-        assert_eq!(config.limits.resume_orphan_grace_secs, 60);
-    }
-
-    #[test]
-    fn resume_defaults_keep_stock_config_valid_and_disabled() {
-        // The stock fixture omits all resume fields; a small
-        // `max_connections` must also stay valid because the 64-session
-        // default is only bounded once resume is explicitly enabled.
-        let small =
-            config_toml(&private_key()).replace("max_connections = 1024", "max_connections = 64");
-        let config = Config::from_toml_str(&small).expect("small stock config must stay valid");
-        assert!(!config.limits.enable_resume);
-        assert_eq!(config.limits.max_resumable_sessions, 64);
-        assert_eq!(config.limits.resume_orphan_grace_secs, 60);
-    }
-
-    #[test]
-    fn resume_bounds_accepted_at_edges_when_enabled() {
-        let key = private_key();
-        // `max_connections = 1024` allows at most 256 resumable sessions.
-        for (sessions, grace) in [(1usize, 5u64), (256, 120), (64, 60)] {
-            let input = config_toml(&key).replace(
-                "idle_timeout_ms = 300000",
-                &format!(
-                    "idle_timeout_ms = 300000\nenable_resume = true\nmax_resumable_sessions = {sessions}\nresume_orphan_grace_secs = {grace}"
-                ),
-            );
-            let config = Config::from_toml_str(&input).unwrap_or_else(|error| {
-                panic!("sessions={sessions} grace={grace} must pass: {error}")
-            });
-            assert!(config.limits.enable_resume);
-            assert_eq!(config.limits.max_resumable_sessions, sessions);
-            assert_eq!(config.limits.resume_orphan_grace_secs, grace);
-        }
-    }
-
-    #[test]
-    fn resume_rejects_zero_and_over_quarter_sessions_when_enabled() {
-        let key = private_key();
-        let zero = config_toml(&key).replace(
-            "idle_timeout_ms = 300000",
-            "idle_timeout_ms = 300000\nenable_resume = true\nmax_resumable_sessions = 0",
-        );
-        let error = Config::from_toml_str(&zero).unwrap_err();
-        assert!(
-            matches!(
-                error,
-                ConfigError::Validation(ValidationError::ZeroLimit {
-                    name: "max_resumable_sessions"
-                })
-            ),
-            "{error}"
-        );
-
-        for sessions in [257usize, 4096] {
-            let input = config_toml(&key).replace(
-                "idle_timeout_ms = 300000",
-                &format!(
-                    "idle_timeout_ms = 300000\nenable_resume = true\nmax_resumable_sessions = {sessions}"
-                ),
-            );
-            let error = Config::from_toml_str(&input).unwrap_err();
-            assert!(
-                matches!(
-                    error,
-                    ConfigError::Validation(ValidationError::LimitTooLarge {
-                        name: "max_resumable_sessions",
-                        max: 256
-                    })
-                ),
-                "sessions={sessions}: {error}"
-            );
-        }
-
-        // Enabling with the 64 default on a 64-connection config exceeds 64/4.
-        let small = config_toml(&key)
-            .replace("max_connections = 1024", "max_connections = 64")
-            .replace(
-                "idle_timeout_ms = 300000",
-                "idle_timeout_ms = 300000\nenable_resume = true",
-            );
-        let error = Config::from_toml_str(&small).unwrap_err();
-        assert!(
-            matches!(
-                error,
-                ConfigError::Validation(ValidationError::LimitTooLarge {
-                    name: "max_resumable_sessions",
-                    max: 16
-                })
-            ),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn resume_session_cap_not_bounded_while_disabled() {
-        let input = config_toml(&private_key()).replace(
-            "idle_timeout_ms = 300000",
-            "idle_timeout_ms = 300000\nmax_resumable_sessions = 4096",
-        );
-        let config = Config::from_toml_str(&input).expect("disabled resume must not bind the cap");
-        assert!(!config.limits.enable_resume);
-        assert_eq!(config.limits.max_resumable_sessions, 4096);
-    }
-
-    #[test]
-    fn resume_rejects_grace_outside_5_to_120_secs() {
-        let key = private_key();
-        for grace in [0u64, 4, 121, 3600] {
-            let input = config_toml(&key).replace(
-                "idle_timeout_ms = 300000",
-                &format!("idle_timeout_ms = 300000\nresume_orphan_grace_secs = {grace}"),
-            );
-            let error = Config::from_toml_str(&input).unwrap_err();
-            assert!(
-                matches!(
-                    error,
-                    ConfigError::Validation(ValidationError::LimitOutOfRange {
-                        name: "resume_orphan_grace_secs",
-                        min: 5,
-                        max: 120
-                    })
-                ),
-                "grace={grace}: {error}"
-            );
-        }
     }
 
     #[test]

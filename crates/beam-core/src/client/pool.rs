@@ -622,7 +622,7 @@ pub async fn connect_tcp_vision_pooled_with_initial(
 }
 
 /// Like [`connect_tcp_vision_pooled_with_initial`], bounded by a caller-supplied
-/// deadline so a resume-to-Vision fallback shares one handshake budget.
+/// deadline so the caller's handshake budget is shared, not reset.
 pub(crate) async fn connect_tcp_vision_pooled_with_initial_at(
     config: &BeamClientConfig,
     destination: NetLocation,
