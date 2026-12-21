@@ -3358,7 +3358,9 @@ async fn attempt_promotion(
                 };
                 let mut failed = true;
                 if let Some(outer_stream) = outer.as_mut() {
-                    failed = resume_write_outer(outer_stream, &ack, outer_write_timeout)
+                    let ack_timeout = outer_write_timeout
+                        .min(drain_deadline.saturating_duration_since(tokio::time::Instant::now()));
+                    failed = resume_write_outer(outer_stream, &ack, ack_timeout)
                         .await
                         .is_err();
                 }
@@ -3480,12 +3482,25 @@ async fn attempt_promotion(
                 };
                 let mut failed = true;
                 if let Some(outer_stream) = outer.as_mut() {
-                    failed = resume_write_outer(outer_stream, &ack, outer_write_timeout)
+                    let ack_timeout = outer_write_timeout.min(
+                        commit_deadline.saturating_duration_since(tokio::time::Instant::now()),
+                    );
+                    failed = resume_write_outer(outer_stream, &ack, ack_timeout)
                         .await
                         .is_err();
                 }
                 if !failed {
                     *last_ack_sent = *server_recv_offset;
+                }
+            }
+            CommitEvent::Frame(Ok(Some(ResumeFrame::Fin { final_offset }))) => {
+                if final_offset != *server_recv_offset || *client_fin {
+                    return PromoteAttempt::Fatal;
+                }
+                *client_fin = true;
+                match timeout_at(commit_deadline, target_write.shutdown()).await {
+                    Ok(Ok(())) => {}
+                    _ => return PromoteAttempt::Fatal,
                 }
             }
             CommitEvent::Frame(Ok(Some(_))) => return PromoteAttempt::Fatal,
@@ -3496,16 +3511,21 @@ async fn attempt_promotion(
     // and forward any decrypted-but-unread trailing bytes to the
     // target first so byte order is preserved across the boundary.
     let flush_failed = match outer.as_mut() {
-        Some(outer_stream) => timeout(outer_write_timeout, outer_stream.flush())
-            .await
-            .map(|result| result.is_err())
-            .unwrap_or(true),
+        Some(outer_stream) => {
+            let flush_timeout = outer_write_timeout
+                .min(commit_deadline.saturating_duration_since(tokio::time::Instant::now()));
+            timeout(flush_timeout, outer_stream.flush())
+                .await
+                .map(|result| result.is_err())
+                .unwrap_or(true)
+        }
         None => true,
     };
     if flush_failed {
-        *outer = None;
-        let _ = session.suspend();
-        return PromoteAttempt::Suspended;
+        // The client has already sent PROMOTE_ACK, switched to raw,
+        // and zeroized its token; suspending here would pin the slot
+        // for the full orphan grace with no possible resume.
+        return PromoteAttempt::Fatal;
     }
     let Some(taken) = outer.take() else {
         return PromoteAttempt::Fatal;
@@ -3553,12 +3573,16 @@ async fn relay_promoted_raw(
     pipe_size: usize,
     splice_permits: Arc<Semaphore>,
     metrics: Arc<Metrics>,
+    client_fin: bool,
 ) -> Result<(), TlsServerError> {
     let activity = Arc::new(RelayActivity::new());
     let client_fd = client.as_raw_fd();
     let (mut client_read, mut client_write) = tokio::io::split(client);
     let result = {
         let up = async {
+            if client_fin {
+                return Ok(());
+            }
             let mut stop_guard = RelayStopGuard::new(activity.as_ref());
             let result: Result<(), TlsServerError> = async {
                 let (copied_up, promote_up) = copy_direction_bounded(
@@ -3650,16 +3674,23 @@ async fn relay_promoted_raw(
     _pipe_size: usize,
     _splice_permits: Arc<Semaphore>,
     metrics: Arc<Metrics>,
+    client_fin: bool,
 ) -> Result<(), TlsServerError> {
     let activity = Arc::new(RelayActivity::new());
     let (mut client_read, mut client_write) = tokio::io::split(client);
-    let up = copy_direction(
-        &mut client_read,
-        &mut target_write,
-        idle_timeout,
-        Some(activity.as_ref()),
-        Some(metrics.as_ref()),
-    );
+    let up = async {
+        if client_fin {
+            return Ok(());
+        }
+        copy_direction(
+            &mut client_read,
+            &mut target_write,
+            idle_timeout,
+            Some(activity.as_ref()),
+            Some(metrics.as_ref()),
+        )
+        .await
+    };
     let down = copy_direction(
         &mut target_read,
         &mut client_write,
@@ -3910,6 +3941,7 @@ async fn run_resume_session(
                         relay_pipe_size,
                         splice_permits,
                         metrics,
+                        client_fin,
                     )
                     .await
                     {

@@ -65,11 +65,99 @@ use super::{
 };
 use crate::address::NetLocation;
 use crate::resume::{
-    DEFAULT_ORPHAN_GRACE, MAX_PAYLOAD_LEN, RESUME_VERSION, ReplayRing, ResumeFrame, ResumeIoError,
-    encode_frame_to_vec, read_frame, write_frame,
+    DEFAULT_ORPHAN_GRACE, FrameReader, MAX_PAYLOAD_LEN, RESUME_VERSION, ReplayRing, ResumeFrame,
+    ResumeIoError, encode_frame_to_vec, read_frame, write_frame,
 };
+use crate::tls::TLS_RECORD_HEADER_LEN;
 use crate::tls::stream::{RawTlsHandoff, TlsStream};
 use crate::vless::{Addons, Command};
+
+/// Byte offset after which client-to-server `DATA` frames align to inner
+/// TLS record boundaries (matching the server's default 64 KiB bulk
+/// promotion threshold). Short interactive uploads keep unsplit frames,
+/// while sustained TLS 1.3 uploads (16,406 B records > 16,384 B frame
+/// cap) land cleanly on `c2s_boundary.at_boundary()` so Phase D
+/// promotion can fire instead of stalling for ~128 MiB.
+const C2S_ALIGN_AFTER_BYTES: u64 = 64 * 1024;
+
+/// Tracks whether the client-to-server inner byte stream sits on a TLS
+/// record boundary, mirroring the server's `InnerRecordBoundary`. Any
+/// non-TLS byte pattern marks the stream invalid forever, so plaintext
+/// and SSH flows are never split.
+#[derive(Clone, Copy, Debug)]
+struct InnerRecordBoundary {
+    header: [u8; TLS_RECORD_HEADER_LEN],
+    header_have: usize,
+    body_remaining: usize,
+    valid: bool,
+}
+
+impl Default for InnerRecordBoundary {
+    fn default() -> Self {
+        Self {
+            header: [0u8; TLS_RECORD_HEADER_LEN],
+            header_have: 0,
+            body_remaining: 0,
+            valid: true,
+        }
+    }
+}
+
+impl InnerRecordBoundary {
+    const MAX_BODY: usize = 16_640;
+
+    fn feed(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() && self.valid {
+            if self.body_remaining == 0 {
+                let take = (TLS_RECORD_HEADER_LEN - self.header_have).min(bytes.len());
+                self.header[self.header_have..self.header_have + take]
+                    .copy_from_slice(&bytes[..take]);
+                self.header_have += take;
+                bytes = &bytes[take..];
+                if self.header_have == TLS_RECORD_HEADER_LEN {
+                    let len = usize::from(u16::from_be_bytes([self.header[3], self.header[4]]));
+                    let plausible = matches!(self.header[0], 20..=23)
+                        && self.header[1] == 0x03
+                        && len <= Self::MAX_BODY;
+                    if !plausible {
+                        self.valid = false;
+                        return;
+                    }
+                    if len == 0 {
+                        self.header_have = 0;
+                    } else {
+                        self.body_remaining = len;
+                    }
+                }
+            } else {
+                let take = self.body_remaining.min(bytes.len());
+                self.body_remaining -= take;
+                bytes = &bytes[take..];
+                if self.body_remaining == 0 {
+                    self.header_have = 0;
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    const fn at_boundary(&self) -> bool {
+        self.valid && self.header_have == 0
+    }
+
+    const fn bytes_to_boundary(&self) -> Option<usize> {
+        if !self.valid || self.header_have == 0 {
+            return None;
+        }
+        if self.header_have < TLS_RECORD_HEADER_LEN {
+            Some(TLS_RECORD_HEADER_LEN - self.header_have)
+        } else if self.body_remaining > 0 {
+            Some(self.body_remaining)
+        } else {
+            None
+        }
+    }
+}
 
 /// Window requested from the server in every `OPEN` (32 KiB).
 pub const REQUESTED_WINDOW: u32 = 32_768;
@@ -563,6 +651,7 @@ struct DriverSeed {
     granted_window: u32,
     ring: ReplayRing,
     client_recv_offset: u64,
+    c2s_boundary: InnerRecordBoundary,
     queued: Vec<u8>,
     /// Fired once after a successful promotion to raw forwarding, so
     /// the caller can clear its resumable marking for this flow.
@@ -582,6 +671,7 @@ where
     epoch: u32,
     client_recv_offset: u64,
     ring: ReplayRing,
+    c2s_boundary: InnerRecordBoundary,
     granted_window: u64,
     factory: F,
     _fut: PhantomData<Fut>,
@@ -685,18 +775,29 @@ where
     /// handshake timeout. A timeout cancels the write mid-frame, so
     /// the transport is wedged/desynchronized: suspend it (dropping
     /// both halves) and renegotiate instead of blocking forever.
-    async fn write_transport_frame(&mut self, frame: &ResumeFrame) -> Result<(), Stop> {
+    async fn write_transport_frame_until(
+        &mut self,
+        frame: &ResumeFrame,
+        deadline: Option<Instant>,
+    ) -> Result<(), Stop> {
+        let wait = match deadline {
+            Some(dl) => self
+                .cfg
+                .handshake_timeout
+                .min(dl.saturating_duration_since(Instant::now())),
+            None => self.cfg.handshake_timeout,
+        };
         match self.write_half.as_mut() {
-            Some(half) => {
-                match tokio::time::timeout(self.cfg.handshake_timeout, write_frame(half, frame))
-                    .await
-                {
-                    Ok(Ok(())) => Ok(()),
-                    Ok(Err(_)) | Err(_) => Err(Stop::Suspend),
-                }
-            }
+            Some(half) => match tokio::time::timeout(wait, write_frame(half, frame)).await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(_)) | Err(_) => Err(Stop::Suspend),
+            },
             None => Err(Stop::Suspend),
         }
+    }
+
+    async fn write_transport_frame(&mut self, frame: &ResumeFrame) -> Result<(), Stop> {
+        self.write_transport_frame_until(frame, None).await
     }
 
     fn app_pending_cap(&self) -> usize {
@@ -739,9 +840,46 @@ where
         }
     }
 
+    /// Drains any buffered app data (plus EOF behind it) and returns
+    /// `Stop::Exit` once mutual `FIN` has already completed.
+    async fn drain_app_data_for_exit(
+        &mut self,
+        deadline: Instant,
+        path_rx: &mut Option<watch::Receiver<u64>>,
+    ) -> Result<S, Stop> {
+        self.queue_eof_once();
+        let data_tx = self.data_tx.clone();
+        while let Some(item) = self.pending_app_data.pop_front() {
+            if let AppData::Data(bytes) = &item {
+                self.pending_app_bytes = self.pending_app_bytes.saturating_sub(bytes.len());
+            }
+            tokio::select! {
+                biased;
+                path_res = async {
+                    match path_rx.as_mut() {
+                        Some(rx) => Some(rx.changed().await),
+                        None => None,
+                    }
+                }, if path_rx.is_some() => {
+                    match path_res {
+                        Some(Ok(())) => return Err(Stop::Exit),
+                        Some(Err(_)) => *path_rx = None,
+                        None => {}
+                    }
+                }
+                () = tokio::time::sleep_until(deadline) => return Err(Stop::Exit),
+                flush = data_tx.reserve() => match flush {
+                    Ok(permit) => permit.send(item),
+                    Err(_) => return Err(Stop::Exit),
+                },
+            }
+        }
+        Err(Stop::Exit)
+    }
+
     /// Pushes queued application bytes into the ring (bounded by the
     /// granted window) and writes them as `DATA` frames.
-    async fn drain_pending(&mut self) -> Result<(), Stop> {
+    async fn drain_pending_until(&mut self, deadline: Option<Instant>) -> Result<(), Stop> {
         while self.pending_off < self.pending.len() {
             let sendable = self
                 .granted_window
@@ -750,24 +888,35 @@ where
                 break;
             }
             let remaining = self.pending.len() - self.pending_off;
-            let n = (sendable as usize)
+            let mut n = (sendable as usize)
                 .min(MAX_PAYLOAD_LEN)
                 .min(remaining)
                 .max(1)
                 .min(remaining);
+            if self.ring.end_offset() >= C2S_ALIGN_AFTER_BYTES
+                && let Some(rem) = self.c2s_boundary.bytes_to_boundary()
+                && rem < n
+            {
+                n = rem;
+            }
             let chunk = self.pending[self.pending_off..self.pending_off + n].to_vec();
             self.ring
                 .push(&chunk)
                 .map_err(|_| Stop::Terminal(io::ErrorKind::ConnectionReset, "resume ring error"))?;
+            self.c2s_boundary.feed(&chunk);
             self.pending_off += n;
             if self.pending_off >= self.pending.len() {
                 self.pending.clear();
                 self.pending_off = 0;
             }
-            self.write_transport_frame(&ResumeFrame::Data { payload: chunk })
+            self.write_transport_frame_until(&ResumeFrame::Data { payload: chunk }, deadline)
                 .await?;
         }
         Ok(())
+    }
+
+    async fn drain_pending(&mut self) -> Result<(), Stop> {
+        self.drain_pending_until(None).await
     }
 
     async fn handle_frame(&mut self, frame: ResumeFrame) -> Result<(), Stop> {
@@ -860,21 +1009,22 @@ where
         })
         .await?;
         let deadline = Instant::now() + self.cfg.promote_timeout;
+        const MAX_POST_COMMIT_ACK_DELAY: Duration = Duration::from_millis(1_700);
         let mut commit_received_at: Option<Instant> = None;
         loop {
-            if commit_received_at.is_some()
-                && self.pending_off == self.pending.len()
-                && self.ring.is_empty()
-            {
+            if self.fin_sent && self.peer_fin {
+                return self.drain_app_data_for_exit(deadline, path_rx).await;
+            }
+            if commit_received_at.is_some() {
                 break;
             }
             let has_pending_app = !self.pending_app_data.is_empty();
-            // Same bound as `active_inner`: a flooding peer must not
-            // grow `pending_app_data` unboundedly during promotion;
-            // the frame channel and reader task apply backpressure.
-            let can_recv_frame = frame_rx.is_some()
-                && !self.frame_rx_closed
-                && self.pending_app_bytes < self.app_pending_cap();
+            // Do not gate frame reads on `pending_app_bytes` during
+            // promotion: ACKs and PROMOTE_COMMIT must never be starved
+            // by a saturated app reader. Incoming DATA frames still
+            // enforce the cap below (suspending losslessly before
+            // advancing `client_recv_offset` or ACKing).
+            let can_recv_frame = frame_rx.is_some() && !self.frame_rx_closed;
             let data_tx = self.data_tx.clone();
             tokio::select! {
                 biased;
@@ -913,11 +1063,6 @@ where
                 }, if can_recv_frame => {
                     match frame {
                         Some(ResumeFrame::PromoteCommit) => {
-                            // Do not ack promotion yet while bytes are
-                            // still unacknowledged: the loop-top check
-                            // breaks only once `pending` is drained and
-                            // the ring is empty, so an early commit
-                            // keeps waiting for ACKs until the deadline.
                             commit_received_at.get_or_insert_with(Instant::now);
                             self.drain_pending().await?;
                         }
@@ -935,6 +1080,9 @@ where
                             self.drain_pending().await?;
                         }
                         Some(ResumeFrame::Data { payload }) => {
+                            if self.pending_app_bytes >= self.app_pending_cap() {
+                                return Err(Stop::Suspend);
+                            }
                             let len =
                                 u64::try_from(payload.len()).map_err(|_| Stop::Suspend)?;
                             self.client_recv_offset = self
@@ -956,71 +1104,158 @@ where
                             }
                             self.peer_fin = true;
                             self.queue_eof_once();
+                            if self.fin_sent {
+                                return self.drain_app_data_for_exit(deadline, path_rx).await;
+                            }
                         }
                         Some(ResumeFrame::PromotePrep) => {}
                         Some(_) => return Err(Stop::Suspend),
                         None => {
                             self.frame_rx_closed = true;
-                            if commit_received_at.is_none() {
-                                return Err(Stop::Suspend);
-                            }
-                            // The reader exited after forwarding the
-                            // commit, so no further frames can arrive
-                            // on this channel (any ACKs ahead of the
-                            // commit were already processed in wire
-                            // order). If bytes are still unacknowledged,
-                            // keep waiting until the deadline instead of
-                            // suspending prematurely; the sleep arm then
-                            // suspends pre-ack with `pending` intact.
+                            return Err(Stop::Suspend);
                         }
                     }
                 }
             }
         }
-        // Send `PROMOTE_ACK` only with nothing stranded: no accepted
-        // bytes left in `pending`, and the ring fully ACKed. The loop
-        // breaks only on that condition; this re-check is defense in
-        // depth. Pre-ack, suspending is safe (session intact).
-        if self.pending_off != self.pending.len() || !self.ring.is_empty() {
-            return Err(Stop::Suspend);
-        }
         // Guard against the server's 2 s Phase-2 `PROMOTE_COMMIT_TIMEOUT`:
         // if draining took too long after `PromoteCommit` arrived, the server
         // may already have aborted back to framed mode. Suspending pre-ack is
         // lossless, whereas sending a late `PROMOTE_ACK` would close the flow.
-        const MAX_POST_COMMIT_ACK_DELAY: Duration = Duration::from_millis(1_700);
-        if commit_received_at.is_none_or(|at| at.elapsed() >= MAX_POST_COMMIT_ACK_DELAY) {
+        let Some(commit_at) = commit_received_at else {
             return Err(Stop::Suspend);
-        }
-        // Collect the reader half, reunite the halves, and extract /
-        // validate any plaintext the TLS stack already decrypted
-        // BEFORE sending `PROMOTE_ACK`: the server sits idle in its
-        // commit wait, so this is race-free, and any failure here
-        // still leaves the server session intact, making
-        // `Stop::Suspend` safe. Clone the reader's abort handle
-        // before taking the join handle: a timeout drops the join
-        // handle and detaches the task, and the clone guarantees the
-        // task (and its file descriptor) can never leak.
+        };
+        let post_commit_deadline = (commit_at + MAX_POST_COMMIT_ACK_DELAY).min(deadline);
+        // Collect the reader half BEFORE sending `PROMOTE_ACK`: the reader
+        // exited right after forwarding `PROMOTE_COMMIT`. Clone the abort
+        // handle first so a timeout can never detach and leak the task.
         let Some(reader) = self.reader_handle.take() else {
             return Err(Stop::Suspend);
         };
         let reader_abort = reader.abort_handle();
-        let read_half = match tokio::time::timeout_at(deadline, reader).await {
+        let mut read_half = match tokio::time::timeout_at(post_commit_deadline, reader).await {
             Ok(Ok(Some(half))) => half,
             _ => {
                 reader_abort.abort();
                 return Err(Stop::Suspend);
             }
         };
-        // If any frame arrived after our final ACK (e.g. the server timed out
-        // Phase 2 at 2 s and resumed framed DATA/FIN), abort pre-ack to
-        // `Suspend` instead of dropping that frame or writing `PROMOTE_ACK`
-        // into a framed server loop.
+        // If any frame arrived after `PROMOTE_COMMIT` in the channel, abort
+        // pre-ack to `Suspend` instead of dropping it.
         if frame_rx.as_mut().is_some_and(|rx| rx.try_recv().is_ok()) {
             return Err(Stop::Suspend);
         }
+        // The server's Phase 2 keeps receiving in-flight `DATA` frames and
+        // sends their `ACK`s *after* `PROMOTE_COMMIT`. Because the reader task
+        // stopped on `PROMOTE_COMMIT`, read those post-commit `ACK`s directly
+        // here via a cancellation-safe `FrameReader` while draining `pending`
+        // and `ring` until nothing remains unacknowledged.
+        if self.pending_off < self.pending.len() || !self.ring.is_empty() {
+            let mut frame_reader = FrameReader::new(read_half);
+            while self.pending_off < self.pending.len() || !self.ring.is_empty() {
+                if self.fin_sent && self.peer_fin {
+                    return self
+                        .drain_app_data_for_exit(post_commit_deadline, path_rx)
+                        .await;
+                }
+                let has_pending_app = !self.pending_app_data.is_empty();
+                let data_tx = self.data_tx.clone();
+                tokio::select! {
+                    biased;
+                    path_res = async {
+                        match path_rx.as_mut() {
+                            Some(rx) => Some(rx.changed().await),
+                            None => None,
+                        }
+                    }, if path_rx.is_some() => {
+                        match path_res {
+                            Some(Ok(())) => return Err(Stop::Suspend),
+                            Some(Err(_)) => *path_rx = None,
+                            None => {}
+                        }
+                    }
+                    () = tokio::time::sleep_until(post_commit_deadline) => {
+                        return Err(Stop::Suspend);
+                    }
+                    flush = data_tx.reserve(), if has_pending_app => {
+                        match flush {
+                            Ok(permit) => {
+                                if let Some(item) = self.pending_app_data.pop_front() {
+                                    if let AppData::Data(bytes) = &item {
+                                        self.pending_app_bytes =
+                                            self.pending_app_bytes.saturating_sub(bytes.len());
+                                    }
+                                    permit.send(item);
+                                }
+                            }
+                            Err(_) => return Err(Stop::Exit),
+                        }
+                    }
+                    frame = std::future::poll_fn(|cx| frame_reader.poll_next_frame(cx)) => {
+                        match frame {
+                            Ok(Some(ResumeFrame::Ack { cumulative_accepted_offset })) => {
+                                if cumulative_accepted_offset >= self.ring.base_offset()
+                                    && self.ring.ack(cumulative_accepted_offset).is_err()
+                                {
+                                    return Err(Stop::Suspend);
+                                }
+                                self.drain_pending_until(Some(post_commit_deadline)).await?;
+                            }
+                            Ok(Some(ResumeFrame::Data { payload })) => {
+                                if self.pending_app_bytes >= self.app_pending_cap() {
+                                    return Err(Stop::Suspend);
+                                }
+                                let len =
+                                    u64::try_from(payload.len()).map_err(|_| Stop::Suspend)?;
+                                self.client_recv_offset = self
+                                    .client_recv_offset
+                                    .checked_add(len)
+                                    .ok_or(Stop::Suspend)?;
+                                self.queue_app_data(payload);
+                                self.write_transport_frame_until(
+                                    &ResumeFrame::Ack {
+                                        cumulative_accepted_offset: self.client_recv_offset,
+                                    },
+                                    Some(post_commit_deadline),
+                                )
+                                .await?;
+                            }
+                            Ok(Some(ResumeFrame::Fin { final_offset })) => {
+                                if final_offset != self.client_recv_offset {
+                                    return Err(Stop::Terminal(
+                                        io::ErrorKind::ConnectionReset,
+                                        "resume FIN offset mismatch",
+                                    ));
+                                }
+                                self.peer_fin = true;
+                                self.queue_eof_once();
+                                if self.fin_sent {
+                                    return self
+                                        .drain_app_data_for_exit(post_commit_deadline, path_rx)
+                                        .await;
+                                }
+                            }
+                            Ok(Some(_)) | Ok(None) | Err(_) => return Err(Stop::Suspend),
+                        }
+                    }
+                }
+            }
+            read_half = frame_reader.into_inner();
+        }
+        if self.fin_sent && self.peer_fin {
+            return self
+                .drain_app_data_for_exit(post_commit_deadline, path_rx)
+                .await;
+        }
+        // Send `PROMOTE_ACK` only with nothing stranded: no accepted
+        // bytes left in `pending`, and the ring fully ACKed.
+        if self.pending_off != self.pending.len() || !self.ring.is_empty() {
+            return Err(Stop::Suspend);
+        }
+        if commit_at.elapsed() >= MAX_POST_COMMIT_ACK_DELAY {
+            return Err(Stop::Suspend);
+        }
         let Some(write_half) = self.write_half.take() else {
-            reader_abort.abort();
             return Err(Stop::Suspend);
         };
         let mut transport = read_half.unsplit(write_half);
@@ -1179,6 +1414,7 @@ where
                 cmd = self.cmd_rx.recv(), if !terminal => {
                     match cmd {
                         Some(AppCommand::Write(bytes)) => {
+                            self.wake_writer();
                             let written = tokio::time::timeout(
                                 self.cfg.handshake_timeout,
                                 write_half.write_all(&bytes),
@@ -1565,6 +1801,7 @@ where
         epoch: seed.epoch,
         client_recv_offset: seed.client_recv_offset,
         ring: seed.ring,
+        c2s_boundary: seed.c2s_boundary,
         granted_window,
         factory,
         _fut: PhantomData,
@@ -1838,6 +2075,8 @@ pub async fn connect_tcp_resumable_or_vision_with_promote_hook(
             // `initial_sent_len` is bounded by the OPEN payload cap,
             // far below the 32 KiB ring capacity.
             let _ = ring.push(&initial[..opened.initial_sent_len]);
+            let mut c2s_boundary = InnerRecordBoundary::default();
+            c2s_boundary.feed(&initial[..opened.initial_sent_len]);
             let queued = initial[opened.initial_sent_len..].to_vec();
             let factory_config = config.clone();
             let factory_destination = destination.clone();
@@ -1855,6 +2094,7 @@ pub async fn connect_tcp_resumable_or_vision_with_promote_hook(
                     granted_window: opened.granted_window,
                     ring,
                     client_recv_offset: 0,
+                    c2s_boundary,
                     queued,
                     on_promoted,
                 },
@@ -1924,6 +2164,7 @@ mod tests {
             granted_window: REQUESTED_WINDOW,
             ring: ReplayRing::new(),
             client_recv_offset: 0,
+            c2s_boundary: InnerRecordBoundary::default(),
             queued: Vec::new(),
             on_promoted: None,
         }
@@ -2795,6 +3036,204 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn promote_does_not_starve_acks_when_app_pending_buffer_full() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let promoted = Arc::new(AtomicBool::new(false));
+        let hook_flag = Arc::clone(&promoted);
+        let mut seed = test_seed();
+        seed.on_promoted = Some(Arc::new(move || {
+            hook_flag.store(true, Ordering::SeqCst);
+        }));
+        let window = usize::try_from(REQUESTED_WINDOW).expect("window fits usize");
+        let (client1, mut server1) = tokio::io::duplex(256 * 1024);
+        let queue: FakeFactory = Arc::new(Mutex::new(VecDeque::new()));
+        let mut app = spawn_resumable_driver(
+            client1,
+            seed,
+            fake_factory(queue),
+            None,
+            test_config(Duration::from_secs(30)),
+        );
+
+        // Client has an unacked upload chunk in the ring so post-commit
+        // MUST receive the server's ACK before sending PROMOTE_ACK.
+        let upload = b"hello-upload";
+        app.write_all(upload).await.expect("app write upload");
+        assert_eq!(
+            next_server_frame(&mut server1).await,
+            ResumeFrame::Data {
+                payload: upload.to_vec()
+            }
+        );
+
+        // Enter `promote()` first while `pending_app_data` is empty (just
+        // like in production: `active_inner` stops pulling frames once
+        // the backlog hits `app_pending_cap()`).
+        server_write_frame(&mut server1, &ResumeFrame::PromotePrep)
+            .await
+            .expect("server prep");
+        assert_eq!(
+            next_server_frame(&mut server1).await,
+            ResumeFrame::Ack {
+                cumulative_accepted_offset: 0
+            }
+        );
+
+        // Now, inside `promote()`, fill `data_tx` (DATA_CHANNEL_CAP = 8)
+        // without reading from `app`.
+        let mut expected_down = Vec::new();
+        for i in 0..DATA_CHANNEL_CAP {
+            let b = [u8::try_from(i).expect("small index")];
+            expected_down.extend_from_slice(&b);
+            server_write_frame(
+                &mut server1,
+                &ResumeFrame::Data {
+                    payload: b.to_vec(),
+                },
+            )
+            .await
+            .expect("fill data_tx");
+        }
+        let mut recv_offset = u64::try_from(DATA_CHANNEL_CAP).expect("cap fits u64");
+        // Fill `pending_app_data` up to `app_pending_cap()` (granted_window).
+        let chunk_a = vec![0xA1u8; 16 * 1024];
+        let chunk_b = vec![0xB2u8; window - chunk_a.len()];
+        expected_down.extend_from_slice(&chunk_a);
+        expected_down.extend_from_slice(&chunk_b);
+        server_write_frame(&mut server1, &ResumeFrame::Data { payload: chunk_a })
+            .await
+            .expect("fill pending chunk a");
+        server_write_frame(&mut server1, &ResumeFrame::Data { payload: chunk_b })
+            .await
+            .expect("fill pending chunk b");
+        recv_offset += u64::try_from(window).expect("window fits u64");
+
+        // Wait until the driver has ACKed all server DATA (meaning
+        // `pending_app_bytes == app_pending_cap()`).
+        loop {
+            match next_server_frame(&mut server1).await {
+                ResumeFrame::Ack {
+                    cumulative_accepted_offset,
+                } if cumulative_accepted_offset == recv_offset => break,
+                ResumeFrame::Ack { .. } => {}
+                other => panic!("expected ACK while filling pending, got {other:?}"),
+            }
+        }
+
+        // Neither pre-commit `PROMOTE_COMMIT` nor post-commit delayed `ACK`
+        // may be starved by the full `pending_app_data` buffer.
+        let start = Instant::now();
+        server_write_frame(&mut server1, &ResumeFrame::PromoteCommit)
+            .await
+            .expect("server commit");
+        // Delayed ACK arrives after the reader task handed off to FrameReader.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        server_write_frame(
+            &mut server1,
+            &ResumeFrame::Ack {
+                cumulative_accepted_offset: u64::try_from(upload.len()).expect("len fits u64"),
+            },
+        )
+        .await
+        .expect("server delayed ack");
+
+        // Promotion must finish promptly (well under the 1.7 s post-commit limit).
+        let ack = tokio::time::timeout(Duration::from_secs(1), read_frame(&mut server1))
+            .await
+            .expect("PROMOTE_ACK starved by full pending_app_data")
+            .expect("frame read io")
+            .expect("PROMOTE_ACK present");
+        assert_eq!(ack, ResumeFrame::PromoteAck);
+        assert!(
+            start.elapsed() < Duration::from_millis(1_000),
+            "promotion took too long: {:?}",
+            start.elapsed()
+        );
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !promoted.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("on_promoted fired");
+
+        // Every buffered byte must still arrive in exact order once app reads.
+        read_app(&mut app, &expected_down).await;
+    }
+
+    #[tokio::test]
+    async fn promote_exits_cleanly_on_mutual_fin_and_drains_buffered_data() {
+        let (client1, mut server1) = tokio::io::duplex(64 * 1024);
+        let queue: FakeFactory = Arc::new(Mutex::new(VecDeque::new()));
+        let queue_check = Arc::clone(&queue);
+        let mut cfg = test_config(Duration::from_secs(30));
+        cfg.promote_timeout = Duration::from_secs(30);
+        let mut app = spawn_resumable_driver(client1, test_seed(), fake_factory(queue), None, cfg);
+
+        let reply = b"final-reply-during-mutual-fin";
+        server_write_frame(
+            &mut server1,
+            &ResumeFrame::Data {
+                payload: reply.to_vec(),
+            },
+        )
+        .await
+        .expect("server data");
+        assert_eq!(
+            next_server_frame(&mut server1).await,
+            ResumeFrame::Ack {
+                cumulative_accepted_offset: u64::try_from(reply.len()).expect("len fits u64"),
+            }
+        );
+
+        // App shuts down write half -> client sends FIN (`self.fin_sent = true`).
+        app.shutdown().await.expect("app shutdown");
+        assert_eq!(
+            next_server_frame(&mut server1).await,
+            ResumeFrame::Fin { final_offset: 0 }
+        );
+
+        // Server sends PROMOTE_PREP, then FIN (mutual FIN inside promote()).
+        let start = Instant::now();
+        server_write_frame(&mut server1, &ResumeFrame::PromotePrep)
+            .await
+            .expect("server prep");
+        assert_eq!(
+            next_server_frame(&mut server1).await,
+            ResumeFrame::Ack {
+                cumulative_accepted_offset: u64::try_from(reply.len()).expect("len fits u64"),
+            }
+        );
+        server_write_frame(
+            &mut server1,
+            &ResumeFrame::Fin {
+                final_offset: u64::try_from(reply.len()).expect("len fits u64"),
+            },
+        )
+        .await
+        .expect("server fin");
+
+        // Buffered reply + clean EOF must arrive promptly without waiting for
+        // `promote_timeout` (30 s) or attempting a RESUME_REQ.
+        read_app(&mut app, reply).await;
+        let mut eof = [0u8; 1];
+        let n = tokio::time::timeout(Duration::from_secs(1), app.read(&mut eof))
+            .await
+            .expect("EOF after mutual FIN timed out")
+            .expect("EOF read ok");
+        assert_eq!(n, 0, "expected clean EOF after mutual FIN");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "driver stalled in promote(): {:?}",
+            start.elapsed()
+        );
+        assert!(
+            queue_check.lock().expect("queue lock").is_empty(),
+            "must not attempt RESUME_REQ after mutual FIN"
+        );
+    }
+
+    #[tokio::test]
     async fn sessions_full_denied_fallback_does_not_poison_negative_cache() {
         let (mut client, mut server) = tokio::io::duplex(64 * 1024);
         server_write_frame(
@@ -2834,6 +3273,117 @@ mod tests {
         }));
         assert!(fallback_should_cache_negative(&OpenResponse::Reject));
         assert!(!fallback_should_cache_negative(&OpenResponse::Transient));
+    }
+
+    #[tokio::test]
+    async fn drain_pending_aligns_tls_records_after_64kib_and_never_splits_plaintext() {
+        fn tls_app_record(body_len: usize) -> Vec<u8> {
+            let mut rec = Vec::with_capacity(TLS_RECORD_HEADER_LEN + body_len);
+            rec.push(0x17);
+            rec.extend_from_slice(&[0x03, 0x03]);
+            rec.extend_from_slice(&(body_len as u16).to_be_bytes());
+            rec.resize(TLS_RECORD_HEADER_LEN + body_len, 0x42);
+            rec
+        }
+
+        async fn collect_frame_sizes(stream_bytes: &[u8]) -> (Vec<usize>, bool) {
+            let (client_io, mut peer_io) = tokio::io::duplex(64 * 1024);
+            let (read_half, write_half) = tokio::io::split(client_io);
+            let (_cmd_tx, cmd_rx) = mpsc::channel(CMD_CHANNEL_CAP);
+            let (data_tx, _data_rx) = mpsc::channel(DATA_CHANNEL_CAP);
+            let mut driver = ResumeDriver {
+                session_id: SESSION,
+                token: Zeroizing::new(TOKEN),
+                epoch: 0,
+                client_recv_offset: 0,
+                ring: ReplayRing::new(),
+                c2s_boundary: InnerRecordBoundary::default(),
+                granted_window: u64::from(REQUESTED_WINDOW),
+                factory: || async { Err::<tokio::io::DuplexStream, _>(io::Error::other("unused")) },
+                _fut: PhantomData,
+                cfg: test_config(Duration::from_secs(2)),
+                cmd_rx,
+                data_tx,
+                write_waker: Arc::new(Mutex::new(None)),
+                path_rx: None,
+                initial_transport: None,
+                write_half: Some(write_half),
+                frame_rx: None,
+                reader_handle: None,
+                on_promoted: None,
+                pending: stream_bytes.to_vec(),
+                pending_off: 0,
+                pending_app_data: VecDeque::new(),
+                pending_app_bytes: 0,
+                app_write_closed: false,
+                fin_sent: false,
+                peer_fin: false,
+                eof_sent: false,
+                frame_rx_closed: false,
+            };
+            drop(read_half);
+
+            let mut sizes = Vec::new();
+            let mut tracker = InnerRecordBoundary::default();
+            let mut saw_aligned_after_64k = false;
+            while driver.pending_off < driver.pending.len() {
+                assert!(driver.drain_pending().await.is_ok(), "drain_pending failed");
+                // Read every DATA frame written by this drain step and ACK it.
+                while !driver.ring.is_empty() {
+                    match read_frame(&mut peer_io).await.expect("read frame") {
+                        Some(ResumeFrame::Data { payload }) => {
+                            let len = payload.len();
+                            sizes.push(len);
+                            tracker.feed(&payload);
+                            if driver.ring.base_offset() + (len as u64) >= C2S_ALIGN_AFTER_BYTES
+                                && tracker.at_boundary()
+                            {
+                                saw_aligned_after_64k = true;
+                            }
+                            let next_ack = driver.ring.base_offset() + len as u64;
+                            driver.ring.ack(next_ack).expect("ack");
+                        }
+                        other => panic!("unexpected frame: {other:?}"),
+                    }
+                }
+            }
+            (sizes, saw_aligned_after_64k)
+        }
+
+        // 1. Short multi-record TLS upload (< 64 KiB): never split at record edges.
+        let mut short_tls = Vec::new();
+        for _ in 0..4 {
+            short_tls.extend_from_slice(&tls_app_record(1_000));
+        }
+        let (short_sizes, _) = collect_frame_sizes(&short_tls).await;
+        assert_eq!(short_sizes, vec![short_tls.len()]);
+
+        // 2. Sustained 16,406 B TLS 1.3 records: unaligned below 64 KiB,
+        //    then aligned to exact record boundaries past 64 KiB.
+        let mut bulk_tls = Vec::new();
+        for _ in 0..8 {
+            bulk_tls.extend_from_slice(&tls_app_record(16_384 + 17));
+        }
+        let (bulk_sizes, saw_aligned) = collect_frame_sizes(&bulk_tls).await;
+        assert!(
+            saw_aligned,
+            "bulk TLS 1.3 frames must align to record boundaries after 64 KiB: {bulk_sizes:?}"
+        );
+        assert_eq!(&bulk_sizes[..4], &[16_384, 16_384, 16_384, 16_384]);
+        // Frame 5 finishes record 4 (88 B remaining), then record 5 aligns as
+        // (16_384, 22), and record 6 fills the 32 KiB window as (16_274, 132)
+        // because 88 + 16_384 + 22 + 16_274 == 32_768.
+        assert_eq!(bulk_sizes[4], 88);
+        assert_eq!(&bulk_sizes[5..9], &[16_384, 22, 16_274, 132]);
+        assert_eq!(bulk_sizes.iter().sum::<usize>(), bulk_tls.len());
+
+        // 3. Plaintext stream: never splits below MAX_PAYLOAD_LEN.
+        let plaintext = vec![b'A'; 128 * 1024];
+        let (plain_sizes, _) = collect_frame_sizes(&plaintext).await;
+        assert!(
+            plain_sizes.iter().all(|&s| s == MAX_PAYLOAD_LEN),
+            "plaintext must not split below MAX_PAYLOAD_LEN: {plain_sizes:?}"
+        );
     }
 }
 

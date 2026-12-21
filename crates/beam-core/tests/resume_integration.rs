@@ -1944,3 +1944,300 @@ async fn split_frame_survives_target_arm_winning_mid_frame() {
     .await
     .expect("split-frame resume test timed out");
 }
+
+/// Regression: a continuous upload-only TLS 1.3 flow through the real
+/// `ResumableTcpStream` driver must still land on a C->S TLS record
+/// boundary and promote to raw forwarding. Real TLS 1.3 ApplicationData
+/// records are 16,406 B (larger than `MAX_PAYLOAD_LEN = 16,384`), so
+/// unaligned 16 KiB `DATA` frames straddle every record for up to
+/// ~128 MiB and leave `c2s_boundary.at_boundary()` permanently false
+/// until the upload stops.
+/// Capturing variant of [`spawn_tls_sink_target`] that stores every
+/// received byte (up to `max_bytes`) so tests can assert byte-for-byte
+/// equality and order across the framed-to-raw transition.
+async fn spawn_capturing_tls_sink_target(
+    max_bytes: usize,
+) -> (u16, Arc<tokio::sync::Mutex<Vec<u8>>>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind capturing tls sink target");
+    let port = listener.local_addr().expect("capturing sink addr").port();
+    let captured = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let store = Arc::clone(&captured);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let store = Arc::clone(&store);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16 * 1024];
+                match sock.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(count) => {
+                        let mut guard = store.lock().await;
+                        let room = max_bytes.saturating_sub(guard.len());
+                        guard.extend_from_slice(&buf[..count.min(room)]);
+                    }
+                }
+                if sock.write_all(&tls_server_hello_record()).await.is_err() {
+                    return;
+                }
+                loop {
+                    match sock.read(&mut buf).await {
+                        Ok(0) => break,
+                        Ok(count) => {
+                            let mut guard = store.lock().await;
+                            let room = max_bytes.saturating_sub(guard.len());
+                            guard.extend_from_slice(&buf[..count.min(room)]);
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    (port, captured)
+}
+
+#[tokio::test]
+async fn continuous_upload_only_tls_promotes_via_resumable_stream() {
+    timeout(Duration::from_secs(30), async {
+        let cover = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind cover");
+        let cover_port = cover.local_addr().expect("cover addr").port();
+        let client_hello = tls_client_hello_record();
+        let mut upload = tls_app_data_stream(24);
+        let tail = tls_app_data_stream(1);
+        assert_eq!(tail.len(), 16_406);
+        upload.extend_from_slice(&tail[..100]);
+        // >256 KiB post-promotion chunk sent *after* `promoted` flips true
+        // so `run_raw()`'s `wake_writer()` path is always exercised.
+        let post_promote_upload = tls_app_data_stream(17);
+        assert!(post_promote_upload.len() > 256 * 1024);
+
+        let mut expected =
+            Vec::with_capacity(client_hello.len() + upload.len() + post_promote_upload.len());
+        expected.extend_from_slice(&client_hello);
+        expected.extend_from_slice(&upload);
+        expected.extend_from_slice(&post_promote_upload);
+
+        let (sink_port, sink_captured) = spawn_capturing_tls_sink_target(expected.len() + 1).await;
+        let config = server_config_with_promotion(
+            cover_port,
+            4,
+            Duration::from_secs(30),
+            test_promotion_thresholds(),
+        );
+        let address = spawn_server(Arc::clone(&config)).await;
+
+        let promoted = Arc::new(AtomicBool::new(false));
+        let hook_flag = Arc::clone(&promoted);
+        let on_promoted = Arc::new(move || {
+            hook_flag.store(true, Ordering::SeqCst);
+        });
+        let destination = NetLocation {
+            address: Address::Ipv4(Ipv4Addr::LOCALHOST),
+            port: sink_port,
+        };
+        let pool = RealityPool::new(2, Duration::from_secs(30));
+        let (mut stream, _pooled) = timeout(
+            Duration::from_secs(10),
+            connect_tcp_resumable_or_vision_with_promote_hook(
+                &client_config(address),
+                destination,
+                &pool,
+                &client_hello,
+                None,
+                Some(on_promoted),
+            ),
+        )
+        .await
+        .expect("resumable connect timed out")
+        .expect("resumable connect");
+        assert!(
+            stream.is_resumable(),
+            "expected the beam-resume-v1 lane, got a Vision fallback"
+        );
+
+        let server_hello = tls_server_hello_record();
+        let mut hello_echo = vec![0u8; server_hello.len()];
+        timeout(IO_TIMEOUT, stream.read_exact(&mut hello_echo))
+            .await
+            .expect("server hello read timed out")
+            .expect("server hello read");
+        assert_eq!(hello_echo, server_hello);
+
+        // Let the test demand window elapse so sustained upload bytes
+        // latch `demand.met` immediately.
+        tokio::time::sleep(Duration::from_millis(70)).await;
+
+        // Continuously upload 24 real 16,406 B TLS 1.3 records (~394 KiB)
+        // plus a 100 B prefix of record 25 as one unpaused stream so
+        // `c2s_boundary.at_boundary()` is false both during the 16 KiB
+        // slices AND after the stream pauses. Without client-side record
+        // boundary alignment, promotion can never fire here.
+        timeout(IO_TIMEOUT, stream.write_all(&upload))
+            .await
+            .expect("upload write timed out")
+            .expect("upload write");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !promoted.load(Ordering::SeqCst) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "continuous TLS 1.3 upload through ResumableTcpStream never promoted"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Write >256 KiB *after* promotion to deterministically exercise
+        // raw upload forwarding and `wake_writer()` in `run_raw()`.
+        timeout(IO_TIMEOUT, stream.write_all(&post_promote_upload))
+            .await
+            .expect("post-promote upload write timed out")
+            .expect("post-promote upload write");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while config.resume_session_count() != 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "promoted upload session still holds its registry slot"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        timeout(IO_TIMEOUT, stream.shutdown())
+            .await
+            .expect("upload shutdown timed out")
+            .expect("upload shutdown");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let len = sink_captured.lock().await.len();
+            if len >= expected.len() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "sink received {len} of {} bytes",
+                expected.len()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let actual = sink_captured.lock().await;
+        assert_eq!(
+            actual.len(),
+            expected.len(),
+            "byte count mismatch across framed-to-raw transition"
+        );
+        assert_eq!(
+            *actual, expected,
+            "byte-for-byte mismatch across framed-to-raw transition"
+        );
+    })
+    .await
+    .expect("continuous upload promotion test timed out");
+}
+
+#[tokio::test]
+async fn fin_in_promotion_phase2_forwards_half_close_and_delivers_post_eof_reply() {
+    // Regression: a `ResumeFrame::Fin` arriving in `attempt_promotion()`
+    // Phase 2 (after `PROMOTE_COMMIT` and before `PROMOTE_ACK`) must
+    // half-close `target_write` and still complete promotion cleanly so
+    // the target's post-EOF reply arrives intact instead of returning Fatal.
+    timeout(Duration::from_secs(20), async {
+        let cover = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind cover");
+        let cover_port = cover.local_addr().expect("cover addr").port();
+
+        let post_eof_reply = b"post-eof-reply-ok".to_vec();
+        let reply_for_task = post_eof_reply.clone();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind post-eof target");
+        let target_port = listener.local_addr().expect("target addr").port();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 16 * 1024];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                if sock.write_all(&tls_server_hello_record()).await.is_err() {
+                    return;
+                }
+                // Wait for client half-close (EOF) before sending reply.
+                loop {
+                    match sock.read(&mut buf).await {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(_) => return,
+                    }
+                }
+                let _ = sock.write_all(&reply_for_task).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let config = server_config_with_promotion(
+            cover_port,
+            4,
+            Duration::from_secs(30),
+            test_promotion_thresholds(),
+        );
+        let address = spawn_server(Arc::clone(&config)).await;
+
+        let client_hello = tls_client_hello_record();
+        let mut client = ResumeTestClient::open(address, target_port, &client_hello).await;
+        let server_hello = tls_server_hello_record();
+        let got_sh = client.read_echo(server_hello.len()).await;
+        assert_eq!(got_sh, server_hello);
+        client.send_ack().await;
+
+        // Satisfy the demand window and trigger PROMOTE_PREP -> PROMOTE_COMMIT.
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        let bulk = tls_app_data_stream(4);
+        send_data_chunks(&mut client, &bulk).await;
+
+        let mut saw_commit = false;
+        while !saw_commit {
+            match next_frame(client.transport()).await {
+                ResumeFrame::Ack { .. } => {}
+                ResumeFrame::PromotePrep => {}
+                ResumeFrame::PromoteCommit => saw_commit = true,
+                other => panic!("unexpected frame waiting for PromoteCommit: {other:?}"),
+            }
+        }
+
+        // Send FIN *during Phase 2* (after PromoteCommit, before PromoteAck).
+        let final_offset = client.sent_offset;
+        write_client_frame(client.transport(), &ResumeFrame::Fin { final_offset }).await;
+        write_client_frame(client.transport(), &ResumeFrame::PromoteAck).await;
+        client.transport().flush().await.expect("flush promote ack");
+        client.transport().switch_read_to_raw();
+        client.transport().switch_write_to_raw();
+
+        let mut got_reply = vec![0u8; post_eof_reply.len()];
+        timeout(IO_TIMEOUT, client.transport().read_exact(&mut got_reply))
+            .await
+            .expect("post-EOF reply read timed out")
+            .expect("post-EOF reply read");
+        assert_eq!(got_reply, post_eof_reply);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while config.resume_session_count() != 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "session slot not freed after Phase-2 FIN promotion"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("phase-2 FIN promotion test timed out");
+}
