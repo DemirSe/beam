@@ -101,7 +101,7 @@ make verify
 `make smoke` builds release binaries, checks `config.example.toml`, and syntax-checks
 tracked shell scripts.
 
-Root, TUN, netem, protocol, benchmark, and soak campaigns run in GitHub
+Root, TUN, netem, protocol, and benchmark campaigns run in GitHub
 Actions via
 [`.github/workflows/lab-hosted.yml`](.github/workflows/lab-hosted.yml) (preprod
 gate: `suite=preprod`, `profile=standard`, `baseline_ref=<prod-sha>`).

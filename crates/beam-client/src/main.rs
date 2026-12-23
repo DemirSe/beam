@@ -514,7 +514,6 @@ async fn run_client(mut cfg: ValidatedConfig) -> Result<(), Box<dyn std::error::
         cfg.mtu,
         cfg.auto_route,
         cfg.server_ips.clone(),
-        cfg.initial_local_dns,
         cfg.tun_dns_peer,
     )?));
 
@@ -526,7 +525,6 @@ async fn run_client(mut cfg: ValidatedConfig) -> Result<(), Box<dyn std::error::
 
     let mut monitor_handle = spawn_network_monitor(
         actual_name.clone(),
-        cfg.tun_net,
         cfg.engine.client.resolved_server_addrs(),
         cfg.auto_route,
         Arc::clone(&routes),

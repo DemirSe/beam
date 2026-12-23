@@ -168,7 +168,7 @@ async fn stale_send_failure_does_not_close_the_replacement() {
     current.mark_failed();
     current.mark_closed();
     state
-        .close_active(active, super::CloseReason::ClientEnd)
+        .close_active(active, super::CloseReason::ClientEnd, true)
         .await
         .expect("the current owner closes");
     assert!(table.lock().expect("table").active(7).is_none());
@@ -254,6 +254,7 @@ async fn late_send_failure_releases_the_retained_socket() {
                 reply_task: None,
             },
             super::CloseReason::ClientEnd,
+            true,
         )
         .await
         .expect("clean close");
@@ -346,6 +347,7 @@ async fn permit_is_released_with_the_socket_after_a_non_retaining_close() {
                 reply_task: None,
             },
             super::CloseReason::RelayError,
+            true,
         )
         .await
         .expect("failed close");
@@ -440,6 +442,7 @@ async fn retain_queued_session(
                 reply_task: None,
             },
             super::CloseReason::ClientEnd,
+            true,
         )
         .await
         .expect("clean close");
@@ -483,6 +486,7 @@ async fn reattach_shares_the_retained_slot_with_queued_work() {
                 reply_task: None,
             },
             super::CloseReason::ClientEnd,
+            true,
         )
         .await
         .expect("clean close");
@@ -861,6 +865,55 @@ async fn new_with_zero_global_id_is_rejected() {
         "mux must reject a zero GlobalID: {result:?}"
     );
     first_task.abort();
+}
+
+#[tokio::test]
+async fn new_without_global_id_is_rejected() {
+    let echo = spawn_ipv4_echo().await;
+    let destination = net_location(echo.address);
+    let limiter = XudpSessionLimiter::default();
+    let metrics = limiter.metrics();
+    let (mut client, task) = start_mux_with_limiter(test_config(), limiter);
+    let mut buffer = Vec::new();
+
+    // Without the Data option the parser never assigns a GlobalID, so this
+    // New reaches `handle_new` with none: it must be rejected, not open an
+    // unkeyed session that a later Keep could use.
+    write_frame(
+        &mut client,
+        FrameSpec {
+            session_id: 7,
+            status: SessionStatus::New,
+            option: FrameOption::new(0),
+            network: Some(TargetNetwork::Udp),
+            destination: Some(&destination),
+            global_id: None,
+            payload: b"",
+        },
+    )
+    .await;
+    let end = read_frame(&mut client, &mut buffer)
+        .await
+        .expect("a New without a GlobalID must be rejected");
+    assert_eq!(end.session_id, 7);
+    assert_eq!(end.status, SessionStatus::End);
+    assert!(end.option.has_error());
+
+    // No session was created: a Keep on the id gets the clean unknown-id End
+    // instead of an echo.
+    write_frame(&mut client, keep_spec(7, None, b"stale")).await;
+    let stale_end = read_frame(&mut client, &mut buffer)
+        .await
+        .expect("an unknown id must get a clean End");
+    assert_eq!(stale_end.session_id, 7);
+    assert_eq!(stale_end.status, SessionStatus::End);
+    assert!(!stale_end.option.has_error());
+
+    let snapshot = metrics.snapshot();
+    assert_eq!(snapshot.xudp_new_frames, 1);
+    assert_eq!(snapshot.xudp_new_failed, 1);
+    assert_eq!(snapshot.xudp_admitted_fresh, 0);
+    finish(client, task).await;
 }
 
 #[tokio::test]
@@ -1523,7 +1576,7 @@ async fn full_queue_end_does_not_starve_a_live_session() {
         .expect("victim session");
     let started = Instant::now();
     state
-        .close_active(active, super::CloseReason::ClientEnd)
+        .close_active(active, super::CloseReason::ClientEnd, true)
         .await
         .expect("victim close");
     assert!(
@@ -2558,7 +2611,7 @@ async fn coalesced_waiters_keep_their_arrival_order() {
         option: FrameOption::DATA,
         network: Some(TargetNetwork::Udp),
         destination: Some(destination.clone()),
-        global_id: None,
+        global_id: Some([0xab; GLOBAL_ID_LEN]),
         payload: b"x".to_vec(),
     };
     let make_frames = |resolutions: &ResolutionState| {
@@ -4688,6 +4741,56 @@ async fn duplicate_session_id_with_another_global_id_is_rejected() {
     );
 
     finish(client, task).await;
+}
+
+#[tokio::test]
+async fn same_id_same_global_id_retarget_does_not_end_the_session() {
+    let (first_addr, first_task) = tagged_echo(b'A').await;
+    let (second_addr, second_task) = tagged_echo(b'B').await;
+    let (mut client, task) = start_mux(test_config());
+    let mut buffer = Vec::new();
+    let global_id = Some([0x66; GLOBAL_ID_LEN]);
+    let (first_loc, second_loc) = (net_location(first_addr), net_location(second_addr));
+
+    write_frame(&mut client, new_spec(7, &first_loc, b"hello", global_id)).await;
+    let first = read_frame(&mut client, &mut buffer)
+        .await
+        .expect("first session must echo");
+    assert_eq!(first.session_id, 7);
+    assert_eq!(first.payload, b"Ahello", "session starts on A");
+
+    // A fresh New with the same id and GlobalID retargets the session. The
+    // old attachment closes without an End: the client would treat one as
+    // terminal for the id the replacement is about to reuse.
+    write_frame(&mut client, new_spec(7, &second_loc, b"world", global_id)).await;
+    let retargeted = read_frame(&mut client, &mut buffer)
+        .await
+        .expect("retargeted session must echo");
+    assert_eq!(retargeted.session_id, 7);
+    assert_eq!(
+        retargeted.status,
+        SessionStatus::Keep,
+        "a same-id retarget must not queue an End for the id"
+    );
+    assert_eq!(retargeted.payload, b"Bworld", "session now targets B");
+
+    write_frame(&mut client, keep_spec(7, None, b"again")).await;
+    let again = read_frame(&mut client, &mut buffer)
+        .await
+        .expect("retargeted session must keep answering");
+    assert_eq!(again.status, SessionStatus::Keep);
+    assert_eq!(again.payload, b"Bagain");
+
+    write_frame(&mut client, FrameSpec::new(7, SessionStatus::End)).await;
+    let end = read_frame(&mut client, &mut buffer)
+        .await
+        .expect("End must be acknowledged");
+    assert_eq!(end.status, SessionStatus::End);
+    assert!(!end.option.has_error());
+
+    finish(client, task).await;
+    first_task.abort();
+    second_task.abort();
 }
 
 #[tokio::test]

@@ -8,14 +8,13 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use beam_sys::{NetlinkRouteWatcher, boottime_offset};
-use beam_tun::{DropSnapshot, IpNet, RateLimiter, TunnelActivity};
+use beam_tun::{DropSnapshot, RateLimiter, TunnelActivity};
 use tokio::io::unix::{AsyncFd, AsyncFdReadyGuard};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 use tracing::{debug, info, warn};
 
-use crate::config::detect_system_local_dns_excluding;
 use crate::health_shared::{
     DEGRADED_WINDOW, INITIAL_OFFLINE_BACKOFF_SECS, PROBE_TIMEOUT, RECENT_ACTIVITY_WINDOW,
     ROUTE_HEALTH_CHECK_INTERVAL, SLEEP_CHECK_INTERVAL, STATE_CONNECTED, STATE_IDLE,
@@ -94,7 +93,6 @@ impl Drop for StatusFileGuard {
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_network_monitor(
     ifname: String,
-    tun_net: IpNet,
     server_candidates: Vec<SocketAddr>,
     auto_route: bool,
     routes: Arc<Mutex<LinuxRouteGuard>>,
@@ -278,8 +276,6 @@ pub fn spawn_network_monitor(
                     let routes_upd = Arc::clone(&routes);
                     let gw_clone = current_gw.clone();
                     let installed = tokio::task::spawn_blocking(move || {
-                        let local_dns =
-                            detect_system_local_dns_excluding(Some(tun_net)).map(|s| s.ip());
                         // `resolvectl` runs before the guard lock is taken
                         // for route work: copy the immutable target under a
                         // brief lock, drop it, re-apply, then lock.
@@ -290,7 +286,7 @@ pub fn spawn_network_monitor(
                         let mut guard = lock_routes(&routes_upd);
                         // The reconcile reports excluded installation itself;
                         // no second route snapshot is needed here.
-                        guard.update_excluded_gateway(&gw_clone, local_dns)
+                        guard.update_excluded_gateway(&gw_clone)
                     })
                     .await
                     .unwrap_or(false);

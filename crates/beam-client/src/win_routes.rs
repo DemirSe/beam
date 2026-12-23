@@ -51,6 +51,8 @@ pub fn format_routes_state(routes: &[PersistedWinRoute]) -> String {
 /// Parses persisted routes from state file text.
 ///
 /// Malformed lines are skipped; output is bounded to [`MAX_PERSISTED_ROUTES`].
+/// Rows are destination-agnostic, so a legacy row for a former resolver
+/// route parses unchanged and cleanup deletes it like any other row.
 pub fn parse_routes_state(text: &str) -> Vec<PersistedWinRoute> {
     let mut routes = Vec::new();
     for line in text.lines() {
@@ -170,7 +172,7 @@ mod imp {
         set_interface_dns, set_interface_mtu_and_metric, set_interface_unicast_ip,
     };
     use beam_sys::windows::wfp::{WfpConfig, WfpGuard};
-    use beam_tun::{IpNet, RateLimiter, TUN_V6_NET};
+    use beam_tun::RateLimiter;
     use tracing::{debug, info, warn};
 
     use super::{
@@ -277,16 +279,13 @@ mod imp {
         tun_index: u32,
         auto_route: bool,
         routes_state_path: PathBuf,
-        tun_net: Option<IpNet>,
         /// Every server candidate IP; routed in parallel with the
         /// `server_routes` slots.
         server_ips: Vec<IpAddr>,
-        local_dns_ip: Option<IpAddr>,
         active_if: ActivePhysicalInterface,
         current_gw: PhysicalGateways,
         split_routes: Vec<InterfaceRoute>,
         server_routes: Vec<Option<InterfaceRoute>>,
-        dns_route: Option<InterfaceRoute>,
         extra_routes: Vec<InterfaceRoute>,
         wfp: Option<WfpGuard>,
     }
@@ -294,8 +293,7 @@ mod imp {
     impl WindowsRouteGuard {
         /// Brings the tunnel interface up and, when `auto_route` is set,
         /// installs the fail-closed split routes, the excluded routes for the
-        /// server and local DNS, per-interface DNS, and the WFP
-        /// leak guard.
+        /// server, per-interface DNS, and the WFP leak guard.
         ///
         /// Any error rolls the partially installed state back before it is
         /// returned.
@@ -307,7 +305,6 @@ mod imp {
             auto_route: bool,
             strict_kill_switch: bool,
             server_ips: Vec<IpAddr>,
-            initial_local_dns: Option<IpAddr>,
             tun_dns_peer: Option<Ipv4Addr>,
             active_if: ActivePhysicalInterface,
             state_path: PathBuf,
@@ -323,14 +320,11 @@ mod imp {
                 tun_index: luid_to_index(tun_luid)?,
                 auto_route,
                 routes_state_path: state_path,
-                tun_net: IpNet::parse_cidr(tun_cidr),
                 server_routes: vec![None; server_ips.len()],
                 server_ips,
-                local_dns_ip: initial_local_dns,
                 active_if,
                 current_gw: PhysicalGateways::default(),
                 split_routes: Vec::new(),
-                dns_route: None,
                 extra_routes: Vec::new(),
                 wfp: None,
             };
@@ -497,27 +491,15 @@ mod imp {
             Ok(())
         }
 
-        /// Destinations that stay reachable outside the tunnel: the server, the
-        /// local DNS upstream.
+        /// Destinations that stay reachable outside the tunnel: the server
+        /// candidates only. The physical resolver is deliberately absent:
+        /// system queries to it enter the tunnel and hit UDP/53 interception.
         fn permit_cidrs(&self) -> Vec<(IpAddr, u8)> {
-            let mut out = Vec::with_capacity(self.server_ips.len() + 1);
+            let mut out = Vec::with_capacity(self.server_ips.len());
             for ip in &self.server_ips {
                 if !ip.is_loopback() {
                     out.push((*ip, host_prefix(*ip)));
                 }
-            }
-            // The physical resolver stays permitted machine-wide under
-            // strict_kill_switch (the default): Windows DNS Client
-            // (Dnscache/SMHNR) queries that address directly, and scoping the
-            // permit to this executable stalled `Resolve-DnsName` for ~12 s
-            // (b76fb45). Closing this needs a fail-fast DNS block (for example
-            // a catch-all NRPT rule) plus a Windows-lab run, not a WFP-only
-            // change.
-            if let Some(dns_ip) = self
-                .local_dns_ip
-                .filter(|ip| !ip.is_loopback() && !self.is_in_tun_subnet(*ip))
-            {
-                out.push((dns_ip, host_prefix(dns_ip)));
             }
             out.sort_unstable();
             out.dedup();
@@ -545,11 +527,6 @@ mod imp {
             ipv6_is_mandatory(&self.server_ips)
         }
 
-        /// Returns `true` when `ip` lies inside the tunnel IPv4 or IPv6 subnet.
-        fn is_in_tun_subnet(&self, ip: IpAddr) -> bool {
-            self.tun_net.is_some_and(|net| net.contains(ip)) || TUN_V6_NET.contains(ip)
-        }
-
         /// Removes every excluded route this guard installed, keeping the split
         /// routes in place so the tunnel stays fail-closed.
         ///
@@ -566,12 +543,6 @@ mod imp {
                     *slot = Some(route);
                 }
             }
-            if let Some(route) = self.dns_route.take()
-                && !remove_route(&route)
-            {
-                all_removed = false;
-                self.dns_route = Some(route);
-            }
             for route in std::mem::take(&mut self.extra_routes) {
                 if !remove_route(&route) {
                     all_removed = false;
@@ -585,7 +556,7 @@ mod imp {
         ///
         /// Keeps each server route in place when it already targets the
         /// current gateway and is still present in the routing table,
-        /// avoiding a live traffic drop window during local-DNS updates.
+        /// avoiding a live traffic drop window during updates.
         fn apply_excluded_routes(&mut self) {
             // Per-candidate keep flags aligned with `server_ips` /
             // `server_routes`.
@@ -621,11 +592,6 @@ mod imp {
                     failed.push(route);
                 }
             }
-            if let Some(route) = self.dns_route.take()
-                && !remove_route(&route)
-            {
-                failed.push(route);
-            }
             for route in std::mem::take(&mut self.extra_routes) {
                 if !remove_route(&route) {
                     failed.push(route);
@@ -657,17 +623,10 @@ mod imp {
                     *slot = route;
                 }
             }
-            let dns_ip = self.local_dns_ip.filter(|ip| {
-                !ip.is_loopback() && !self.server_ips.contains(ip) && !self.is_in_tun_subnet(*ip)
-            });
-            if let Some(dns_ip) = dns_ip {
-                self.dns_route = self.install_excluded(dns_ip);
-            }
             // Park each failed removal that the reinstall did not already
             // track under the exact same tuple, so it stays persisted.
             for route in failed {
                 let tracked = self.server_routes.iter().flatten().any(|r| r == &route)
-                    || self.dns_route.as_ref() == Some(&route)
                     || self.extra_routes.contains(&route);
                 if !tracked {
                     self.extra_routes.push(route);
@@ -724,11 +683,7 @@ mod imp {
         ///
         /// Returns `true` when the reconcile ran; IP Helper failures are logged
         /// per route and retried by the next monitor cycle.
-        pub fn update_excluded_gateway(
-            &mut self,
-            new_gateways: &PhysicalGateways,
-            new_local_dns: Option<IpAddr>,
-        ) -> bool {
+        pub fn update_excluded_gateway(&mut self, new_gateways: &PhysicalGateways) -> bool {
             // The socket protectors follow the physical interfaces of both
             // modes, so this update must never be skipped.
             self.active_if.update(new_gateways);
@@ -737,22 +692,18 @@ mod imp {
             }
             // Nothing to migrate: keep the installed routes instead of tearing
             // down and re-adding them on every monitor cycle.
-            if *new_gateways == self.current_gw
-                && new_local_dns == self.local_dns_ip
-                && self.excluded_routes_installed()
-            {
+            if *new_gateways == self.current_gw && self.excluded_routes_installed() {
                 return true;
             }
             self.current_gw = new_gateways.clone();
-            self.local_dns_ip = new_local_dns;
             self.apply_excluded_routes();
             self.sync_wfp_permits();
             self.persist_routes_state();
             true
         }
 
-        /// Reports whether the server excluded route and every tracked DNS and
-        /// static excluded route are still present in the routing table, loading
+        /// Reports whether the server excluded routes and every tracked static
+        /// excluded route are still present in the routing table, loading
         /// `GetIpForwardTable2` once for the entire check.
         ///
         /// A deleted route is detected so the next monitor cycle reinstalls it.
@@ -784,13 +735,7 @@ mod imp {
                 };
                 queries.push((*ip, host_prefix(*ip), gateway.interface_luid));
             }
-            if let Some(dns_ip) = self.local_dns_ip.filter(|ip| {
-                !ip.is_loopback() && !self.server_ips.contains(ip) && !self.is_in_tun_subnet(*ip)
-            }) && let Some(gateway) = gateway_for_ip(&self.current_gw, dns_ip)
-            {
-                queries.push((dns_ip, host_prefix(dns_ip), gateway.interface_luid));
-            }
-            for route in self.dns_route.iter().chain(self.extra_routes.iter()) {
+            for route in &self.extra_routes {
                 let entry = (route.destination, route.prefix_len, route.interface_luid);
                 if !queries.contains(&entry) {
                     queries.push(entry);
@@ -819,7 +764,6 @@ mod imp {
                 .server_routes
                 .iter()
                 .flatten()
-                .chain(self.dns_route.iter())
                 .chain(self.extra_routes.iter())
             {
                 if out.len() >= MAX_PERSISTED_ROUTES {
@@ -1036,14 +980,11 @@ mod imp {
                 tun_index: 0,
                 auto_route: true,
                 routes_state_path: PathBuf::new(),
-                tun_net: None,
                 server_ips: vec![v4, v6],
-                local_dns_ip: None,
                 active_if: ActivePhysicalInterface::new(),
                 current_gw: PhysicalGateways::default(),
                 split_routes: Vec::new(),
                 server_routes: vec![Some(route(v4, 32)), Some(route(v6, 128))],
-                dns_route: None,
                 extra_routes: Vec::new(),
                 wfp: None,
             };
@@ -1056,6 +997,8 @@ mod imp {
                 permits.contains(&(v6, 128)),
                 "v6 permit missing: {permits:?}"
             );
+            // Server candidates only: no resolver permit is added.
+            assert_eq!(permits.len(), 2, "{permits:?}");
             let persisted: Vec<String> = guard
                 .collect_persisted_routes()
                 .iter()

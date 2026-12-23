@@ -20,9 +20,8 @@
 //! would deny.
 
 use std::io;
-use std::net::Ipv4Addr;
 #[cfg(windows)]
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 #[cfg(windows)]
 use std::os::windows::io::AsRawSocket;
 #[cfg(windows)]
@@ -40,11 +39,10 @@ use beam_sys::boottime_offset;
 #[cfg(windows)]
 use beam_sys::windows::iphelper::{
     NetworkChangeWatcher, PhysicalGateways, detect_physical_gateways,
-    detect_system_local_dns_for_luid,
 };
 #[cfg(windows)]
 use beam_tun::RateLimiter;
-use beam_tun::{IpNet, TunnelActivity};
+use beam_tun::TunnelActivity;
 #[cfg(windows)]
 use tokio::net::TcpSocket;
 #[cfg(windows)]
@@ -245,7 +243,6 @@ pub fn format_status_file(status: &IpcStatus) -> String {
 pub fn spawn_windows_network_monitor(
     ifname: String,
     tun_luid: u64,
-    tun_net: IpNet,
     server_candidates: Vec<SocketAddr>,
     auto_route: bool,
     routes: Arc<Mutex<Option<WindowsRouteGuard>>>,
@@ -369,14 +366,8 @@ pub fn spawn_windows_network_monitor(
                             || route_periodic_due
                             || next_route_retry_at.is_none();
                         if run_reconcile {
-                            let installed = reconcile_routes(
-                                Arc::clone(&routes),
-                                &gateways,
-                                tun_luid,
-                                tun_net,
-                                auto_route,
-                            )
-                            .await;
+                            let installed =
+                                reconcile_routes(Arc::clone(&routes), &gateways, auto_route).await;
                             (gateways, auto_route && !installed, true, false)
                         } else {
                             (
@@ -679,29 +670,17 @@ fn gateway_after_detection<T: Clone>(detected: Result<T, io::Error>, last_gw: &T
 async fn reconcile_routes(
     routes: Arc<Mutex<Option<WindowsRouteGuard>>>,
     gateways: &PhysicalGateways,
-    tun_luid: u64,
-    tun_net: IpNet,
     auto_route: bool,
 ) -> bool {
     let gateways = gateways.clone();
     tokio::task::spawn_blocking(move || {
-        let preferred_luid = gateways
-            .v4
-            .as_ref()
-            .or(gateways.v6.as_ref())
-            .map(|gw| gw.interface_luid);
-        let local_dns =
-            detect_system_local_dns_for_luid(tun_luid, preferred_luid, tun_v4_exclusion(tun_net))
-                .ok()
-                .flatten()
-                .map(|server| server.ip());
         let mut slot = routes.lock().unwrap_or_else(|poisoned| {
             warn!("recovering poisoned routes lock; route state may be half-migrated");
             poisoned.into_inner()
         });
         match slot.as_mut() {
             Some(guard) => {
-                let reconciled = guard.update_excluded_gateway(&gateways, local_dns);
+                let reconciled = guard.update_excluded_gateway(&gateways);
                 !auto_route || (reconciled && guard.excluded_routes_installed())
             }
             None => !auto_route,
@@ -709,15 +688,6 @@ async fn reconcile_routes(
     })
     .await
     .unwrap_or(false)
-}
-
-/// Converts the TUN IPv4 subnet into the exclusion pair the IP Helper DNS scan
-/// takes, matching what the Linux monitor excludes.
-fn tun_v4_exclusion(tun_net: IpNet) -> Option<(Ipv4Addr, u8)> {
-    match tun_net {
-        IpNet::V4 { net, mask } => Some((Ipv4Addr::from(net), mask.count_ones() as u8)),
-        IpNet::V6 { .. } => None,
-    }
 }
 
 /// Decides one probe tick from the live activity tracker and route state.

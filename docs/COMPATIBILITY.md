@@ -149,10 +149,10 @@ section depends on them.
   are rejected rather than passed through and desynchronized.
 - A TCP destination with port 0 is rejected before any lookup or dial. On
   `Command::Udp`, a port-0 destination (including the legacy `packetaddr`
-  sentinel, `sp.packet-addr.v2fly.arpa`) is rejected the same way, before
-  any lookup or dial, and the server writes `00 00` and closes without
-  serving it. A `Command::Udp` destination with a valid port is likewise
-  not served: the server writes `00 00` and closes.
+  sentinel, `sp.packet-addr.v2fly.arpa`) is rejected at header parse
+  (`InvalidAddress`) and the connection closes without a response. A
+  `Command::Udp` destination with a valid port is likewise not served:
+  the server writes `00 00` and closes.
 
 ## XUDP
 

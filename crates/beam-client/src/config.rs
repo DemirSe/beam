@@ -11,7 +11,7 @@ use base64::Engine as _;
 use beam_core::client::BeamClientConfig;
 use beam_core::reality::RealityClientConfig;
 use beam_tun::{
-    DEFAULT_XUDP_SHARDS, DnsConfig, DnsUpstream, IpNet, RoutePolicy, TUN_V6_NET, TcpStackConfig,
+    DEFAULT_XUDP_SHARDS, DnsConfig, DnsUpstream, IpNet, RoutePolicy, TcpStackConfig,
     TunEngineConfig, UdpBridgeConfig,
 };
 use serde::Deserialize;
@@ -330,7 +330,6 @@ where
 pub struct ValidatedConfig {
     pub tun_name: String,
     pub tun_cidr: String,
-    pub tun_net: IpNet,
     pub tun_dns_peer: Option<Ipv4Addr>,
     pub mtu: usize,
     pub auto_route: bool,
@@ -344,7 +343,6 @@ pub struct ValidatedConfig {
     /// install one OS host exclusion route per entry so no candidate's SYN
     /// can enter the TUN and be dropped as excluded.
     pub server_ips: Vec<IpAddr>,
-    pub initial_local_dns: Option<IpAddr>,
     pub engine: TunEngineConfig,
     pub tcp_stack: TcpStackConfig,
 }
@@ -503,9 +501,8 @@ impl ClientFileConfig {
         let reality = RealityClientConfig::new(public_key, &self.server.short_id, &self.server.sni)
             .map_err(|e| ConfigError::Invalid(e.to_string()))?;
 
-        let tun_net = IpNet::parse_cidr(&self.tun.address)
+        IpNet::parse_cidr(&self.tun.address)
             .ok_or_else(|| ConfigError::Invalid("tun.address must be valid IPv4 CIDR".into()))?;
-        let mut initial_local_dns = None;
         let tun_dns_peer = if self.dns.enabled {
             // Without a peer address the resolver has no tunnel address to
             // answer on, and DNS would stay in the clear while appearing routed.
@@ -536,7 +533,6 @@ impl ClientFileConfig {
             }
             let upstream = DnsUpstream::parse(&self.dns.upstream)
                 .map_err(|e| ConfigError::Invalid(format!("dns.upstream: {e}")))?;
-            initial_local_dns = detect_system_local_dns_excluding(Some(tun_net)).map(|s| s.ip());
             let mut cfg = DnsConfig::new(upstream);
             cfg.cache_size = self.dns.cache_size;
             cfg.query_timeout = Duration::from_millis(self.dns.query_timeout_ms);
@@ -627,7 +623,6 @@ impl ClientFileConfig {
         Ok(ValidatedConfig {
             tun_name: self.tun.name,
             tun_cidr: self.tun.address,
-            tun_net,
             tun_dns_peer,
             mtu: self.tun.mtu,
             auto_route: self.tun.auto_route,
@@ -635,7 +630,6 @@ impl ClientFileConfig {
             auto_connect: self.tun.auto_connect,
             log_level: self.log.level,
             server_ips,
-            initial_local_dns,
             engine,
             tcp_stack,
         })
@@ -734,69 +728,6 @@ fn resolve_server_candidates(address: &str) -> Result<Vec<SocketAddr>, ConfigErr
     beam_core::happy_eyeballs::resolve_candidates_blocking(host, port).map_err(|_| {
         ConfigError::Invalid("server.address hostname does not resolve to a usable address".into())
     })
-}
-
-/// Auto-detects the host's pre-VPN local DNS server, skipping loopback stubs and
-/// any address inside `exclude_tun_net` (or the IPv6 TUN subnet `fd00:be:a::/126`)
-/// so the TUN's own DNS is never mistaken for the host resolver.
-///
-/// Linux reads systemd-resolved's upstream resolv.conf or `/etc/resolv.conf`.
-#[cfg(not(windows))]
-pub fn detect_system_local_dns_excluding(exclude_tun_net: Option<IpNet>) -> Option<SocketAddr> {
-    for path in ["/run/systemd/resolve/resolv.conf", "/etc/resolv.conf"] {
-        if let Ok(content) = std::fs::read_to_string(path)
-            && let Some(addr) = parse_resolv_conf_nameserver(&content, exclude_tun_net)
-        {
-            return Some(addr);
-        }
-    }
-    None
-}
-
-/// Windows asks the IP Helper API for the first usable adapter DNS server.
-/// `exclude_luid = 0` matches no real adapter LUID, so every up adapter counts.
-#[cfg(windows)]
-pub fn detect_system_local_dns_excluding(exclude_tun_net: Option<IpNet>) -> Option<SocketAddr> {
-    let exclude_v4_net = match exclude_tun_net {
-        Some(IpNet::V4 { net, mask }) => Some((Ipv4Addr::from(net), mask.leading_ones() as u8)),
-        _ => None,
-    };
-    beam_sys::windows::iphelper::detect_system_local_dns(0, exclude_v4_net)
-        .ok()
-        .flatten()
-}
-
-#[cfg_attr(windows, allow(dead_code))]
-fn is_tun_ipv6(ip: IpAddr) -> bool {
-    TUN_V6_NET.contains(ip)
-}
-
-#[cfg_attr(windows, allow(dead_code))]
-fn parse_resolv_conf_nameserver(
-    content: &str,
-    exclude_tun_net: Option<IpNet>,
-) -> Option<SocketAddr> {
-    for line in content.lines() {
-        let trimmed = line.trim();
-        let Some(rest) = trimmed.strip_prefix("nameserver") else {
-            continue;
-        };
-        let Some(ip_str) = rest.split_whitespace().next() else {
-            continue;
-        };
-        let Ok(ip) = ip_str.parse::<IpAddr>() else {
-            continue;
-        };
-        if ip.is_loopback()
-            || ip.is_unspecified()
-            || is_tun_ipv6(ip)
-            || exclude_tun_net.is_some_and(|net| net.contains(ip))
-        {
-            continue;
-        }
-        return Some(SocketAddr::new(ip, 53));
-    }
-    None
 }
 
 fn derive_tun_peer_ipv4(cidr: &str) -> Option<Ipv4Addr> {
@@ -1193,25 +1124,7 @@ mod tests {
     }
 
     #[test]
-    fn resolv_conf_parser_skips_loopback_and_tun_subnet() {
-        let tun_net = IpNet::parse_cidr("172.19.0.1/30").expect("tun cidr");
-        let text =
-            "# comment\nnameserver 127.0.0.53\nnameserver 172.19.0.2\nnameserver 192.168.1.1\n";
-        assert_eq!(
-            parse_resolv_conf_nameserver(text, Some(tun_net)),
-            Some(SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
-                53
-            ))
-        );
-        assert_eq!(
-            parse_resolv_conf_nameserver(
-                "nameserver 127.0.0.1\nnameserver 172.19.0.2\n",
-                Some(tun_net)
-            ),
-            None
-        );
-
+    fn tun_dns_peer_never_returns_subnet_broadcast() {
         // derive_tun_peer_ipv4 must never return the subnet broadcast address.
         assert_eq!(
             derive_tun_peer_ipv4("172.19.0.1/30"),

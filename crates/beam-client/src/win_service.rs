@@ -20,10 +20,9 @@
 //! ActivePhysicalInterface::make_socket_protector(&self, family_v6: bool) -> SocketProtector
 //!
 //! WindowsRouteGuard::setup(tun_luid, tun_cidr, mtu, auto_route, strict_kill_switch,
-//!                          server_ips, initial_local_dns, tun_dns_peer,
-//!                          active_if, state_path) -> io::Result<Self>
-//! WindowsRouteGuard::update_excluded_gateway(&mut self, gw: &PhysicalGateways,
-//!                                          local_dns: Option<IpAddr>) -> bool
+//!                          server_ips, tun_dns_peer, active_if, state_path)
+//!                          -> io::Result<Self>
+//! WindowsRouteGuard::update_excluded_gateway(&mut self, gw: &PhysicalGateways) -> bool
 //! WindowsRouteGuard::excluded_routes_installed(&self) -> bool
 //! win_routes::cleanup_persisted_routes(path: &Path) -> io::Result<usize>
 //! ```
@@ -594,12 +593,10 @@ async fn start_tunnel(
 ) -> Result<Running, String> {
     let mut config = load_config_async(&shared.config_path).await?;
     let server_addr = config.engine.client.server_addr;
-    let tun_net = config.tun_net;
     let auto_route = config.auto_route;
     let mtu = config.mtu;
     let strict_kill_switch = config.strict_kill_switch;
     let tun_dns_peer = config.tun_dns_peer;
-    let initial_local_dns = config.initial_local_dns;
     let server_ips = config.server_ips.clone();
     let tun_cidr = config.tun_cidr.clone();
     let routes_path = shared.routes_path.clone();
@@ -635,7 +632,6 @@ async fn start_tunnel(
                 auto_route,
                 strict_kill_switch,
                 server_ips,
-                initial_local_dns,
                 tun_dns_peer,
                 active_if,
                 routes_path,
@@ -675,7 +671,6 @@ async fn start_tunnel(
     let monitor = spawn_windows_network_monitor(
         ifname.clone(),
         tun_luid,
-        tun_net,
         config.engine.client.resolved_server_addrs(),
         auto_route,
         Arc::clone(&routes),

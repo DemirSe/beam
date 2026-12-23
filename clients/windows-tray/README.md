@@ -66,33 +66,25 @@ resolved, then run `uninstall.cmd` again.
   the WinTun adapter while connected, preventing Windows Smart Multi-Homed Name
   Resolution (SMHNR) from leaking DNS queries onto physical interfaces.
 
-- **Pre-VPN resolver exception:** while connected, plaintext UDP/TCP port 53
-  is blocked for every destination except the pre-VPN resolver, which the
-  client needs for `.lan`, `.local`, and `.internal`. With
-  the default `strict_kill_switch = true`, the machine-wide CIDR permit covers
-  that resolver (along with the server and bypass addresses) above the DNS
-  block, so other programs on this PC can still query it on port 53. With
-  `strict_kill_switch = false`, only `beam-client.exe` is permitted and the DNS
-  block applies to other programs. The client itself uses the address only for
-  local-name lookups. Scoping the permit to `beam-client.exe` alone
-  was tried and reverted: ordinary Windows resolver lookups stalled for about
-  12 s (run 46065050437), because Windows waits out its blocked parallel
-  queries instead of falling back to the tunnel resolver. Scoping needs a
-  fail-fast DNS block (for example a catch-all NRPT rule) first.
+- **No resolver exception:** there is no local-resolver split. Queries to
+  the physical resolver enter the tunnel through the split routes and are
+  answered by the tunneled DoH interceptor. The WFP permit list contains
+  only the server addresses (machine-wide with
+  `strict_kill_switch = true`, the default; scoped to `beam-client.exe`
+  otherwise). Plaintext DNS egress outside the WinTun adapter stays blocked.
 - **Resolver latency:** a name resolved through the tunnel resolver answers in
   under 1 ms. `Resolve-DnsName` also reports about 18 ms because Windows races
   every adapter's resolver; that time is the Windows resolver, not the tunnel.
-  The live comparison reports both `dns_ms` and `dns_direct_ms` for this reason.
 
 ## Live verification
 
 `windows-live-e2e` (manual dispatch) installs the packaged client on a Windows
 runner, connects to a real VPS, and proves six checks: `route_fail_closed`,
 `dns_leak`, `ipv6_egress`, `service_restart`, `hang_recovery`, and
-`crash_recovery`. The same run compares `beam-client` with `sing-box` over three
-interleaved rounds of a 100 MiB download.
+`crash_recovery`.
 
-Last measurement (run 46066033000, median of three rounds):
+Last comparative measurement (historical, run 46066033000, median of three
+rounds; the comparison harness has since been removed):
 
 | Metric | beam-client | sing-box |
 |---|---|---|

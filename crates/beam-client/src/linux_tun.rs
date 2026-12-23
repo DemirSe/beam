@@ -16,7 +16,7 @@ use beam_sys::tun::{
     VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_ECN, VIRTIO_NET_HDR_GSO_NONE,
     VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_HDR_GSO_TCPV6, VIRTIO_NET_HDR_LEN, VirtioNetHdr,
 };
-use beam_tun::{IpNet, RateLimiter, TUN_TX_WRITABLE_TIMEOUT, TUN_V6_NET, TunDevice};
+use beam_tun::{IpNet, RateLimiter, TUN_TX_WRITABLE_TIMEOUT, TunDevice};
 use tokio::io::unix::AsyncFd;
 use tracing::{debug, info, warn};
 
@@ -1105,8 +1105,8 @@ impl AsyncLinuxTun {
 }
 
 /// Configures IP address, MTU, link UP, optional default split-routes
-/// (`0.0.0.0/1`, `128.0.0.0/1`, IPv6 `::/1`, `8000::/1`), exclusion routes
-/// for the `beam` server and the local DNS upstream on Linux.
+/// (`0.0.0.0/1`, `128.0.0.0/1`, IPv6 `::/1`, `8000::/1`) and exclusion routes
+/// for the `beam` server on Linux.
 ///
 /// Tracks every route it installs so both partial `setup()` failures and clean
 /// shutdowns roll back **only** the routes installed by this guard.
@@ -1114,12 +1114,10 @@ pub struct LinuxRouteGuard {
     ifname: String,
     auto_route: bool,
     routes_state_path: PathBuf,
-    tun_v4_net: Option<IpNet>,
     /// Every server candidate IP; one host excluded route is tracked per
     /// entry in the parallel `server_excluded_routes` /
     /// `server_excluded_preexisting` vecs.
     server_ips: Vec<IpAddr>,
-    local_dns_ip: Option<IpAddr>,
     /// TUN peer re-applied as per-link DNS on every gateway reconcile, so a
     /// systemd-resolved restart cannot silently drop it.
     tun_dns_peer: Option<Ipv4Addr>,
@@ -1130,8 +1128,6 @@ pub struct LinuxRouteGuard {
     installed_v6_high: bool,
     server_excluded_routes: Vec<Option<(IpAddr, Option<String>, String)>>,
     server_excluded_preexisting: Vec<bool>,
-    local_dns_excluded_route: Option<(IpAddr, Option<String>, String)>,
-    local_dns_excluded_preexisting: bool,
 }
 
 /// A single excluded route persisted to `/run/beam-client/routes.state` for
@@ -1162,7 +1158,6 @@ impl LinuxRouteGuard {
         mtu: usize,
         auto_route: bool,
         server_ips: Vec<IpAddr>,
-        local_dns_ip: Option<IpAddr>,
         tun_dns_peer: Option<Ipv4Addr>,
     ) -> io::Result<Self> {
         Self::setup_with_state(
@@ -1171,7 +1166,6 @@ impl LinuxRouteGuard {
             mtu,
             auto_route,
             server_ips,
-            local_dns_ip,
             tun_dns_peer,
             PathBuf::from(DEFAULT_ROUTES_STATE_PATH),
         )
@@ -1186,7 +1180,6 @@ impl LinuxRouteGuard {
         mtu: usize,
         auto_route: bool,
         server_ips: Vec<IpAddr>,
-        local_dns_ip: Option<IpAddr>,
         tun_dns_peer: Option<Ipv4Addr>,
         routes_state_path: PathBuf,
     ) -> io::Result<Self> {
@@ -1216,19 +1209,15 @@ impl LinuxRouteGuard {
             ifname: ifname.to_owned(),
             auto_route,
             routes_state_path,
-            tun_v4_net: IpNet::parse_cidr(cidr),
             server_excluded_routes: vec![None; server_ips.len()],
             server_excluded_preexisting: vec![false; server_ips.len()],
             server_ips,
-            local_dns_ip,
             tun_dns_peer,
             current_gw: PhysicalGateways::default(),
             installed_v4_low: false,
             installed_v4_high: false,
             installed_v6_low: false,
             installed_v6_high: false,
-            local_dns_excluded_route: None,
-            local_dns_excluded_preexisting: false,
         };
 
         if auto_route {
@@ -1251,7 +1240,7 @@ impl LinuxRouteGuard {
             // `update_excluded_gateway` takes its route decisions, so the
             // monitor can do the same before locking the guard.
             guard.reapply_resolved_link_dns();
-            if !guard.update_excluded_gateway(&detected_gw, local_dns_ip) {
+            if !guard.update_excluded_gateway(&detected_gw) {
                 warn!(
                     "initial excluded route reconcile incomplete due to ip lookup error; TUN split routes stay installed and monitor will retry"
                 );
@@ -1303,11 +1292,6 @@ impl LinuxRouteGuard {
         Ok(guard)
     }
 
-    /// Returns `true` if `ip` lies inside the TUN IPv4 or IPv6 subnet.
-    fn is_in_tun_subnet(&self, ip: IpAddr) -> bool {
-        self.tun_v4_net.is_some_and(|net| net.contains(ip)) || TUN_V6_NET.contains(ip)
-    }
-
     /// Returns `true` if every tracked excluded route is installed (or
     /// preserved as a pre-existing host route) and present in the kernel
     /// routing table.
@@ -1320,7 +1304,7 @@ impl LinuxRouteGuard {
             return true;
         }
         let snapshot = RouteSnapshot::load(&self.current_gw);
-        self.excluded_routes_installed_with(&self.current_gw, self.local_dns_ip, |flag, prefix| {
+        self.excluded_routes_installed_with(&self.current_gw, |flag, prefix| {
             snapshot.check(flag, prefix)
         })
         .is_installed()
@@ -1329,7 +1313,6 @@ impl LinuxRouteGuard {
     fn excluded_routes_installed_with<F>(
         &self,
         gw: &PhysicalGateways,
-        local_dns: Option<IpAddr>,
         mut check: F,
     ) -> ExcludedRouteState
     where
@@ -1365,19 +1348,6 @@ impl LinuxRouteGuard {
                 }
             }
         }
-        if let Some(dns_ip) = local_dns
-            && !dns_ip.is_loopback()
-            && !self.server_ips.contains(&dns_ip)
-            && !self.is_in_tun_subnet(dns_ip)
-            && gateway_for_ip(gw, dns_ip).is_some()
-        {
-            if self.local_dns_excluded_route.is_none() && !self.local_dns_excluded_preexisting {
-                state = state.merge(ExcludedRouteState::Absent);
-            } else {
-                let (flag, prefix) = host_route_args(dns_ip);
-                state = state.merge(checked(flag, &prefix).into());
-            }
-        }
         state
     }
 
@@ -1400,7 +1370,7 @@ impl LinuxRouteGuard {
         self.tun_dns_peer.map(|peer| (self.ifname.clone(), peer))
     }
 
-    /// Migrates server and local-DNS exclusion routes to `new_gw`
+    /// Migrates server exclusion routes to `new_gw`
     /// while keeping TUN split routes active (fail-closed kill-switch) and
     /// preserving any pre-existing exact routes in the main table.
     ///
@@ -1417,25 +1387,19 @@ impl LinuxRouteGuard {
     /// Returns whether every required excluded route is installed after this
     /// reconcile, computed from the reconcile outcome itself (no second
     /// snapshot), so callers schedule their retry from this value alone.
-    pub fn update_excluded_gateway(
-        &mut self,
-        new_gw: &PhysicalGateways,
-        new_local_dns: Option<IpAddr>,
-    ) -> bool {
+    pub fn update_excluded_gateway(&mut self, new_gw: &PhysicalGateways) -> bool {
         if !self.auto_route {
             return true;
         }
         let snapshot = RouteSnapshot::load(new_gw);
-        let state = self.excluded_routes_installed_with(new_gw, new_local_dns, |flag, prefix| {
-            snapshot.check(flag, prefix)
-        });
+        let state = self
+            .excluded_routes_installed_with(new_gw, |flag, prefix| snapshot.check(flag, prefix));
         // A genuine miss authorizes the reinstall. When any route is an error
         // or unusable, keep the last-known routes and let the caller retry.
         if state == ExcludedRouteState::Error {
             return false;
         }
 
-        let old_local_dns = self.local_dns_ip;
         let mut complete = true;
         let mut recheck: Option<RouteSnapshot> = None;
 
@@ -1502,109 +1466,7 @@ impl LinuxRouteGuard {
             }
         }
 
-        // A tracked local-DNS route for a superseded DNS address is stale:
-        // remove it by its own tuple before reconciling the new address.
-        // Peek before `take()`: taking unconditionally dropped the tracked
-        // route on every unchanged-DNS reconcile.
-        let mut superseded_dns_removal_pending = false;
-        if self
-            .local_dns_excluded_route
-            .as_ref()
-            .is_some_and(|route| Some(route.0) != new_local_dns)
-            && let Some(route) = self.local_dns_excluded_route.take()
-        {
-            if remove_host_excluded(route.0, route.1.as_deref(), &route.2).is_err() {
-                complete = false;
-                self.local_dns_excluded_route = Some(route);
-                superseded_dns_removal_pending = true;
-            } else {
-                self.local_dns_excluded_preexisting = false;
-            }
-        }
-
-        // Unchanged local DNS with no gateway for its family: drop the
-        // tracked route by its own tuple (mirrors the server branch) so a
-        // dead-gateway route does not persist.
-        if old_local_dns == new_local_dns
-            && let Some(dns_ip) = new_local_dns
-            && !dns_ip.is_loopback()
-            && !self.server_ips.contains(&dns_ip)
-            && !self.is_in_tun_subnet(dns_ip)
-            && gateway_for_ip(new_gw, dns_ip).is_none()
-            && let Some(route) = self.local_dns_excluded_route.take()
-        {
-            if remove_host_excluded(route.0, route.1.as_deref(), &route.2).is_err() {
-                complete = false;
-                self.local_dns_excluded_route = Some(route);
-            } else {
-                self.local_dns_excluded_preexisting = false;
-            }
-        }
-
-        // A failed superseded-DNS removal restores the old tracked route;
-        // reconciling the new address now would overwrite or drop that
-        // tracked slot and orphan the old kernel route. Skip until a later
-        // reconcile removes the superseded route cleanly.
-        if !superseded_dns_removal_pending
-            && let Some(dns_ip) = new_local_dns
-            && !dns_ip.is_loopback()
-            && !self.server_ips.contains(&dns_ip)
-            && !self.is_in_tun_subnet(dns_ip)
-            && let Some((maybe_gw, dev)) = gateway_for_ip(new_gw, dns_ip)
-        {
-            // Only a tracked route for this very address may classify as
-            // tracked-stale; a restored superseded route's tuple must not
-            // match (and replace) a foreign route on the new prefix.
-            let tracked = self
-                .local_dns_excluded_route
-                .as_ref()
-                .filter(|(route_ip, _, _)| *route_ip == dns_ip)
-                .map(|(_, tracked_gw, tracked_dev)| (tracked_gw.clone(), tracked_dev.clone()));
-            let (flag, prefix) = host_route_args(dns_ip);
-            let outcome = reconcile_excluded_route(
-                flag,
-                &prefix,
-                maybe_gw.as_deref(),
-                dev,
-                tracked.as_ref(),
-                &snapshot,
-                &mut recheck,
-                new_gw,
-            );
-            match outcome {
-                ReconcileOutcome::DesiredExisting => {
-                    if self.local_dns_excluded_route.is_some() {
-                        self.local_dns_excluded_route =
-                            Some((dns_ip, maybe_gw.clone(), dev.clone()));
-                    } else {
-                        self.local_dns_excluded_preexisting = true;
-                    }
-                }
-                ReconcileOutcome::Installed => {
-                    self.local_dns_excluded_preexisting = false;
-                    self.local_dns_excluded_route = Some((dns_ip, maybe_gw.clone(), dev.clone()));
-                }
-                ReconcileOutcome::Preserved => {
-                    debug!(ip = %dns_ip, "preserving pre-existing exact route for local DNS");
-                    self.local_dns_excluded_route = None;
-                    self.local_dns_excluded_preexisting = true;
-                }
-                ReconcileOutcome::FailedKeep => complete = false,
-                ReconcileOutcome::FailedRemoved => {
-                    complete = false;
-                    self.local_dns_excluded_route = None;
-                    self.local_dns_excluded_preexisting = false;
-                }
-            }
-        }
-
         self.current_gw = new_gw.clone();
-        // Do not advance past a pending superseded-DNS removal: the next
-        // reconcile retries it (the tracked IP still differs from the new
-        // DNS address) before installing the new address.
-        if !superseded_dns_removal_pending {
-            self.local_dns_ip = new_local_dns;
-        }
         self.persist_routes_state();
         complete
     }
@@ -1613,9 +1475,6 @@ impl LinuxRouteGuard {
         let mut out = Vec::new();
         for route in self.server_excluded_routes.iter().flatten() {
             let (ip, maybe_gw, dev) = route;
-            out.push(host_persisted_route(*ip, maybe_gw.clone(), dev.clone()));
-        }
-        if let Some((ip, maybe_gw, dev)) = self.local_dns_excluded_route.as_ref() {
             out.push(host_persisted_route(*ip, maybe_gw.clone(), dev.clone()));
         }
         out
@@ -1673,11 +1532,6 @@ impl Drop for LinuxRouteGuard {
             {
                 complete = false;
             }
-        }
-        if let Some((ip, maybe_gw, dev)) = self.local_dns_excluded_route.as_ref()
-            && remove_host_excluded_with_deadline(*ip, maybe_gw.as_deref(), dev, deadline).is_err()
-        {
-            complete = false;
         }
         for route in self.server_excluded_routes.iter().flatten() {
             let (ip, maybe_gw, dev) = route;
@@ -3194,9 +3048,7 @@ mod tests {
             ifname: "beamtun0".to_owned(),
             auto_route: true,
             routes_state_path: PathBuf::from("/nonexistent/routes.state"),
-            tun_v4_net: IpNet::parse_cidr("172.19.0.1/30"),
             server_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
-            local_dns_ip: None,
             tun_dns_peer: None,
             current_gw: PhysicalGateways {
                 v4: Some((Some("192.168.1.1".to_owned()), "eth0".to_owned())),
@@ -3208,8 +3060,6 @@ mod tests {
             installed_v6_high: false,
             server_excluded_routes: vec![None],
             server_excluded_preexisting: vec![false],
-            local_dns_excluded_route: None,
-            local_dns_excluded_preexisting: false,
         }
     }
 
@@ -3279,7 +3129,7 @@ default via 192.168.88.1 dev wlan0 proto dhcp metric 600
             "a linkdown route is not a usable excluded route"
         );
         assert!(
-            !guard.update_excluded_gateway(&gw, None),
+            !guard.update_excluded_gateway(&gw),
             "a host-owned linkdown route must stop the reconcile"
         );
         let log = read_fake_ip_log(&_fake.log_path());
@@ -3319,7 +3169,7 @@ default via 192.168.88.1 dev wlan0 proto dhcp metric 600
         let gw = guard.current_gw.clone();
 
         assert!(
-            guard.update_excluded_gateway(&gw, None),
+            guard.update_excluded_gateway(&gw),
             "unchanged gateways with the desired route in place are installed"
         );
         let log = read_fake_ip_log(&fake.log_path());
@@ -3338,78 +3188,49 @@ default via 192.168.88.1 dev wlan0 proto dhcp metric 600
     }
 
     #[test]
-    fn local_dns_route_survives_unchanged_reconcile_and_failed_supersede_retries() {
-        let dir = test_dir("local-dns-superseded-retry");
+    fn gateway_only_reconcile_installs_server_route_only() {
+        // With only a physical gateway (no DNS argument anymore), the
+        // reconcile installs the server host route and touches no LAN DNS
+        // address: queries to the resolver must enter the TUN instead.
+        let dir = test_dir("gateway-only-server-route");
         let log = dir.join("ip.log");
-        let fail_del = dir.join("fail-del");
         let fake = FakeIp::new_in(
             dir.clone(),
             &format!(
                 "#!/bin/sh\n\
                  printf '%s\\n' \"$*\" >> \"{}\"\n\
-                 case \"$*\" in\n\
-                   *\"route show\"*) printf '%s\\n' '192.168.1.53 via 192.168.1.1 dev eth0 proto static metric 100' '192.168.1.54 via 192.168.1.1 dev eth0 proto static metric 100' ;;\n\
-                   *\"route del\"*) if [ -e \"{}\" ]; then echo del-failed >&2; exit 2; fi ;;\n\
-                 esac\n\
                  exit 0\n",
                 log.display(),
-                fail_del.display(),
             ),
         );
-        let old_dns = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 53));
-        let new_dns = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 54));
-        let tracked_old = (old_dns, Some("192.168.1.1".to_owned()), "eth0".to_owned());
+        let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
         let mut guard = route_guard_for_tests();
-        guard.local_dns_ip = Some(old_dns);
-        guard.local_dns_excluded_route = Some(tracked_old.clone());
+        guard.routes_state_path = dir.join("routes.state");
+        guard.server_ips = vec![ip];
+        guard.server_excluded_routes = vec![None];
+        guard.server_excluded_preexisting = vec![false];
         let gw = guard.current_gw.clone();
 
-        // (a) Unchanged DNS: the tracked route must survive the reconcile
-        // untouched (no take-and-drop, no `route del`).
-        assert!(guard.update_excluded_gateway(&gw, Some(old_dns)));
-        assert_eq!(guard.local_dns_excluded_route, Some(tracked_old.clone()));
-        assert_eq!(guard.local_dns_ip, Some(old_dns));
+        assert!(guard.update_excluded_gateway(&gw));
         let log = read_fake_ip_log(&fake.log_path());
         assert!(
-            !log.contains("route del 192.168.1.53/32"),
-            "unchanged DNS must not delete the tracked route: {log}"
+            log.contains("route replace 203.0.113.10/32 via 192.168.1.1 dev eth0"),
+            "server host route must be installed for the gateway: {log}"
         );
-
-        // (b) Superseded DNS with a failing removal: the old tracked route
-        // is retained, the new DNS address is not reconciled over it, and
-        // `local_dns_ip` does not advance past the pending removal.
-        std::fs::write(&fail_del, "").expect("write fail-del flag");
-        assert!(!guard.update_excluded_gateway(&gw, Some(new_dns)));
-        assert_eq!(guard.local_dns_excluded_route, Some(tracked_old));
-        assert_eq!(guard.local_dns_ip, Some(old_dns));
-        let log = read_fake_ip_log(&fake.log_path());
+        assert!(
+            !log.contains("192.168.1.53"),
+            "no route may be installed for a LAN DNS address: {log}"
+        );
+        let state = std::fs::read_to_string(&guard.routes_state_path)
+            .expect("routes.state after reconcile");
         assert_eq!(
-            log.matches("route del 192.168.1.53/32 via 192.168.1.1 dev eth0")
-                .count(),
+            state.lines().count(),
             1,
-            "superseded removal attempted once: {log}"
+            "only the server route persists: {state}"
         );
         assert!(
-            !log.contains("route replace 192.168.1.54/32"),
-            "new DNS must not be installed over the pending removal: {log}"
-        );
-
-        // The next reconcile retries the superseded removal (tracked IP
-        // still differs from the new DNS) and only then advances.
-        std::fs::remove_file(&fail_del).expect("clear fail-del flag");
-        assert!(guard.update_excluded_gateway(&gw, Some(new_dns)));
-        assert_eq!(guard.local_dns_ip, Some(new_dns));
-        assert_ne!(
-            guard.local_dns_excluded_route.as_ref().map(|route| route.0),
-            Some(old_dns),
-            "old tracked route must be gone after the retry"
-        );
-        let log = read_fake_ip_log(&fake.log_path());
-        assert_eq!(
-            log.matches("route del 192.168.1.53/32 via 192.168.1.1 dev eth0")
-                .count(),
-            2,
-            "superseded removal retried on the next reconcile: {log}"
+            state.contains("203.0.113.10/32"),
+            "server route lost: {state}"
         );
     }
 
@@ -3442,7 +3263,7 @@ default via 192.168.88.1 dev wlan0 proto dhcp metric 600
         guard.server_excluded_preexisting = vec![false];
         let gw = guard.current_gw.clone();
 
-        assert!(guard.update_excluded_gateway(&gw, None));
+        assert!(guard.update_excluded_gateway(&gw));
         let log = read_fake_ip_log(&fake.log_path());
         assert!(!log.contains("route del"), "foreign route deleted: {log}");
         assert!(
@@ -3483,7 +3304,7 @@ default via 192.168.88.1 dev wlan0 proto dhcp metric 600
         // the desired gateway is the guard's current one (192.168.1.1).
         let gw = guard.current_gw.clone();
 
-        assert!(guard.update_excluded_gateway(&gw, None));
+        assert!(guard.update_excluded_gateway(&gw));
         let log = read_fake_ip_log(&fake.log_path());
         assert!(
             log.contains("route replace 203.0.113.10/32 via 192.168.1.1 dev eth0"),
@@ -3585,9 +3406,7 @@ default via 192.168.88.1 dev wlan0 proto dhcp metric 600
             ifname: "beamtun0".to_owned(),
             auto_route: true,
             routes_state_path: PathBuf::from("/nonexistent/routes.state"),
-            tun_v4_net: IpNet::parse_cidr("172.19.0.1/30"),
             server_ips: vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))],
-            local_dns_ip: None,
             tun_dns_peer: None,
             // IPv6-only host with an IPv4 server: no matching v4 gateway exists.
             current_gw: PhysicalGateways {
@@ -3600,8 +3419,6 @@ default via 192.168.88.1 dev wlan0 proto dhcp metric 600
             installed_v6_high: false,
             server_excluded_routes: vec![None],
             server_excluded_preexisting: vec![false],
-            local_dns_excluded_route: None,
-            local_dns_excluded_preexisting: false,
         };
         assert!(guard.excluded_routes_installed());
     }
@@ -3642,7 +3459,7 @@ default via 192.168.88.1 dev wlan0 proto dhcp metric 600
             "error is not a real miss"
         );
         assert!(
-            !guard.update_excluded_gateway(&gw, None),
+            !guard.update_excluded_gateway(&gw),
             "an all-error tick must leave the retry pending"
         );
         let first = read_fake_ip_log(&fake.log_path());
@@ -3661,7 +3478,7 @@ default via 192.168.88.1 dev wlan0 proto dhcp metric 600
             !guard.excluded_routes_installed(),
             "an empty snapshot is a real miss"
         );
-        assert!(guard.update_excluded_gateway(&gw, None));
+        assert!(guard.update_excluded_gateway(&gw));
         let all = read_fake_ip_log(&fake.log_path());
         let reinstall = &all[first.len().min(all.len())..];
         assert!(
@@ -3962,7 +3779,7 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
         let gw = guard.current_gw.clone();
 
         assert!(
-            !guard.update_excluded_gateway(&gw, None),
+            !guard.update_excluded_gateway(&gw),
             "an IPv6 error must survive an IPv4 miss"
         );
         let log = read_fake_ip_log(&fake.log_path());
@@ -4001,7 +3818,7 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
         let gw = guard.current_gw.clone();
 
         assert!(
-            !guard.update_excluded_gateway(&gw, None),
+            !guard.update_excluded_gateway(&gw),
             "an unresolved recheck must keep the retry pending"
         );
         let log = read_fake_ip_log(&fake.log_path());
@@ -4043,7 +3860,7 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
         let gw = guard.current_gw.clone();
 
         assert!(
-            !guard.update_excluded_gateway(&gw, None),
+            !guard.update_excluded_gateway(&gw),
             "a failed recheck after drain must leave the retry pending"
         );
         let log = read_fake_ip_log(&fake.log_path());
@@ -4150,7 +3967,7 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
         ))];
         guard.server_excluded_preexisting = vec![false];
         let gw = guard.current_gw.clone();
-        assert!(guard.update_excluded_gateway(&gw, None));
+        assert!(guard.update_excluded_gateway(&gw));
         assert!(
             guard.server_excluded_routes[0].is_some(),
             "the tracked route must stay tracked for persist and Drop"
@@ -4585,7 +4402,6 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
                 IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)),
                 IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
             ],
-            None,
             None,
             state_path.clone(),
         );

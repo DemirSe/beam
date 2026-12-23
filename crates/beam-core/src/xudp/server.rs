@@ -1658,7 +1658,20 @@ impl MuxState {
             }
         };
         let family = SocketFamily::of(resolved);
-        let global_id = parsed.global_id;
+        // Frame validation only requires a GlobalID on New+Data+UDP, so a
+        // New with any other option can arrive without one and `parsed`
+        // carries `None` there. Every session is keyed by its GlobalID for
+        // retention and reattach, so reject instead of opening an unkeyed
+        // session that a later Keep could use.
+        let Some(global_id) = parsed
+            .global_id
+            .filter(|id| id.iter().any(|&byte| byte != 0))
+        else {
+            self.limiter.metrics().record_xudp_new_failed();
+            tracing::debug!(session_id = id, "XUDP New without a GlobalID; rejecting");
+            self.try_send_reject_end(id, true);
+            return Ok(());
+        };
 
         match self.duplicate_status(id, global_id) {
             DuplicateStatus::DifferentGlobalId => {
@@ -1677,19 +1690,23 @@ impl MuxState {
             DuplicateStatus::SameGlobalId => {
                 let taken = { lock_table(&self.table).take(id) };
                 if let Some(active) = taken {
-                    self.close_active(active, CloseReason::Replaced).await?;
+                    // Same id and GlobalID: the replacement below reuses
+                    // this id, so no End may be queued for it. The client
+                    // treats any End for its id as terminal and would drop
+                    // the retargeted session.
+                    self.close_active(active, CloseReason::Replaced, false)
+                        .await?;
                 }
             }
             DuplicateStatus::None => {}
         }
 
         // Stock migrates a GlobalID to a new mux session id instead of leaving
-        // two active attachments for one logical UDP flow.
-        if let Some(global_id) = global_id {
-            let old = { lock_table(&self.table).take_by_global_id(global_id) };
-            if let Some(old) = old {
-                self.close_active(old, CloseReason::Replaced).await?;
-            }
+        // two active attachments for one logical UDP flow. The old id is
+        // different from the new one, so its End is still queued.
+        let old = { lock_table(&self.table).take_by_global_id(global_id) };
+        if let Some(old) = old {
+            self.close_active(old, CloseReason::Replaced, true).await?;
         }
 
         // Every transition from retained to active must respect the same
@@ -1718,7 +1735,7 @@ impl MuxState {
         // deadline passed while it waited. Only parked sockets are taken:
         // a live active session on another mux is never stolen, so this
         // mux binds its own socket in that case.
-        let retained = global_id.and_then(|global_id| self.take_retained(global_id));
+        let retained = self.take_retained(global_id);
         let reattached = matches!(
             &retained,
             Some(entry) if entry.family == family && drain_retained_socket(&entry.socket)
@@ -1800,8 +1817,8 @@ impl MuxState {
         let session = Arc::new(match retained_slot {
             // A reattach shares the retained socket's global slot: the permit
             // stays used while any queued work still owns the old session.
-            Some(slot) => Session::reattached(id, global_id, socket, family, resolved, slot),
-            None => Session::new(id, global_id, socket, family, resolved, fresh_permit),
+            Some(slot) => Session::reattached(id, Some(global_id), socket, family, resolved, slot),
+            None => Session::new(id, Some(global_id), socket, family, resolved, fresh_permit),
         });
         let session_handle = Arc::clone(&session);
         let reply_task = spawn_reply_task(
@@ -1883,7 +1900,8 @@ impl MuxState {
         self.limiter.metrics().record_xudp_end();
         let taken = { lock_table(&self.table).take(id) };
         if let Some(active) = taken {
-            self.close_active(active, CloseReason::ClientEnd).await
+            self.close_active(active, CloseReason::ClientEnd, true)
+                .await
         } else {
             Ok(())
         }
@@ -1926,10 +1944,12 @@ impl MuxState {
     }
 
     /// Returns the duplicate-ID classification for a `New`.
-    fn duplicate_status(&self, id: u16, global_id: Option<[u8; GLOBAL_ID_LEN]>) -> DuplicateStatus {
+    fn duplicate_status(&self, id: u16, global_id: [u8; GLOBAL_ID_LEN]) -> DuplicateStatus {
         match lock_table(&self.table).active(id) {
             None => DuplicateStatus::None,
-            Some(entry) if entry.session.global_id == global_id => DuplicateStatus::SameGlobalId,
+            Some(entry) if entry.session.global_id == Some(global_id) => {
+                DuplicateStatus::SameGlobalId
+            }
             Some(_) => DuplicateStatus::DifferentGlobalId,
         }
     }
@@ -1949,16 +1969,20 @@ impl MuxState {
         lock_table(&self.table).active_len() < active_limit
     }
 
-    /// Closes a session and sends `End`.
+    /// Closes a session and sends `End` unless `notify_peer` is false.
     ///
     /// Close marks the session closed, fences the reply-enqueue gate, waits at
     /// most [`CLOSE_JOIN_TIMEOUT`] for the reply task, and aborts on timeout.
     /// A socket is retained only when the old reader stopped, so no data can
     /// follow the End and no second reader can share a retained socket.
+    /// `notify_peer` is false only when a replacement attachment immediately
+    /// reuses the same session id: an End for that id would be terminal to
+    /// the peer and would kill the replacement.
     async fn close_active(
         &self,
         active: ActiveSession,
         reason: CloseReason,
+        notify_peer: bool,
     ) -> Result<(), MuxError> {
         let ActiveSession {
             session,
@@ -1996,14 +2020,16 @@ impl MuxState {
                 self.limiter.metrics().record_xudp_closed_end();
             }
         }
-        if reason == CloseReason::Idle {
-            // A sweep can expire many sessions at once. Waiting for each idle
-            // End would block the mux read loop when the peer is not reading.
-            // Idle End is best-effort: the client learns the flow is gone on
-            // its next Keep, while a full queue already signals pressure.
-            self.try_send_end(session.id, error);
-        } else {
-            self.enqueue_end(session.id, error)?;
+        if notify_peer {
+            if reason == CloseReason::Idle {
+                // A sweep can expire many sessions at once. Waiting for each idle
+                // End would block the mux read loop when the peer is not reading.
+                // Idle End is best-effort: the client learns the flow is gone on
+                // its next Keep, while a full queue already signals pressure.
+                self.try_send_end(session.id, error);
+            } else {
+                self.enqueue_end(session.id, error)?;
+            }
         }
 
         // The permit moves with the socket. A clean close with a GlobalID and
@@ -2054,7 +2080,8 @@ impl MuxState {
     async fn close_with_error(&self, id: u16) -> Result<(), MuxError> {
         let taken = { lock_table(&self.table).take(id) };
         if let Some(active) = taken {
-            self.close_active(active, CloseReason::RelayError).await
+            self.close_active(active, CloseReason::RelayError, true)
+                .await
         } else {
             self.enqueue_end(id, true)
         }
@@ -2074,7 +2101,10 @@ impl MuxState {
     async fn close_if_same(&self, session: &Arc<Session>) -> Result<(), MuxError> {
         let taken = { lock_table(&self.table).take_if_same(session.id, session) };
         match taken {
-            Some(active) => self.close_active(active, CloseReason::RelayError).await,
+            Some(active) => {
+                self.close_active(active, CloseReason::RelayError, true)
+                    .await
+            }
             None => {
                 let mut retired = false;
                 if let Some(global_id) = session.global_id {
@@ -2176,7 +2206,7 @@ impl MuxState {
         let mut idle = idle.into_iter();
         while let Some(active) = idle.next() {
             tracing::debug!(session_id = active.session.id, "XUDP session expired");
-            if let Err(error) = self.close_active(active, CloseReason::Idle).await {
+            if let Err(error) = self.close_active(active, CloseReason::Idle, true).await {
                 // The table no longer owns these sessions, so an early return
                 // would detach their reply tasks and leak the sockets and
                 // global permits. Stop and abort every remaining task before
