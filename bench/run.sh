@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Local performance benchmark: stock Xray v26.3.27 vs beam.
+# Local performance benchmark: baseline beam vs beam.
 #
 # Topology (one private user + mount + network namespace):
 #
 #   client ns                         server ns                     target ns
 #   10.10.1.2/24 -- vc | sc -- 10.10.1.1
 #                                     10.10.2.1/24 -- vs | ts -- 10.10.2.2/24
-#   sing-box TUN 198.18.0.1/15        VLESS+REALITY+Vision :443   HTTP :8080
+#   beam-client TUN 198.18.0.1/15     VLESS+REALITY+Vision :443   HTTP :8080
 #   routes 10.10.2.0/24 to tun0                                   HTTPS :4443
 #                                                                 UDP echo :9999
 #                                                                 DNS :53
@@ -15,18 +15,16 @@
 #
 # The measured path never leaves the host. The client config, target services,
 # REALITY fixture, payload and CPU masks are identical for both arms; only the
-# server binary and its semantically equivalent config change.
+# server binary changes (baseline build vs candidate build).
 #
 # Usage:
-#   bash bench/run.sh [--reps N] [--duration SEC] [--arms stock,beam]
+#   bash bench/run.sh [--reps N] [--duration SEC] [--arms baseline,beam]
 #                     [--out DIR] [--quick] [--no-build]
 #
 # Defaults: 5 repetitions, 10 s per bulk scenario, both arms, release beam
 # build, results under bench/results/<UTC timestamp>/.
 #
 # Environment:
-#   SING_BOX      sing-box binary (default: sing-box from PATH)
-#   XRAY_BIN      stock Xray (default: xray from PATH)
 #   IPERF3        iperf3 binary (default: iperf3 from PATH)
 #   IPERF3_LIB    optional LD_LIBRARY_PATH for iperf3
 #   TEST_CONFIG   REALITY fixture (default: config.example.toml)
@@ -69,9 +67,8 @@ ORIGINAL_ARGS=("$@")
 
 REPS="${BENCH_REPS:-5}"
 DURATION="${BENCH_DURATION:-10}"
-ARMS="${BENCH_ARMS:-stock,beam}"
+ARMS="${BENCH_ARMS:-baseline,beam}"
 BASELINE_BIN="${BEAM_BASELINE_BIN:-}"
-CLIENT_AB="${BENCH_CLIENT_AB:-0}"
 BEAM_CLIENT_BIN="${BEAM_CLIENT_BIN:-$ROOT/target/release/beam-client}"
 UDP_WINDOW="${BENCH_UDP_WINDOW:-64}"
 BASELINE_REF="${BENCH_BASELINE_REF:-}"
@@ -104,8 +101,6 @@ REPORT="${BENCH_REPORT:-1}"
 
 PYTHON="${PYTHON:-python3}"
 CACHE_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}/beam"
-SING_BOX="${SING_BOX:-sing-box}"
-XRAY_BIN="${XRAY_BIN:-xray}"
 TEST_CONFIG="${TEST_CONFIG:-$ROOT/config.example.toml}"
 IPERF3="${IPERF3:-iperf3}"
 IPERF3_LIB="${IPERF3_LIB:-}"
@@ -113,7 +108,7 @@ TC="${TC:-tc}"
 H3_ORIGIN_BIN="${H3_ORIGIN_BIN:-${BENCH_H3_BIN:-$HERE/../tests/tun/h3-origin/target/debug/h3-origin}}"
 
 usage() {
-  sed -n '2,45p' "$SELF" | sed 's/^# \{0,1\}//'
+  sed -n '2,51p' "$SELF" | sed 's/^# \{0,1\}//'
 }
 
 while [ $# -gt 0 ]; do
@@ -286,8 +281,8 @@ CLIENT_MASK_SPEC="$(IFS=','; echo "${CLIENT_CPU_LIST[*]}")"
 IFS=',' read -r -a ARM_LIST <<< "$ARMS"
 for arm in "${ARM_LIST[@]}"; do
   case "$arm" in
-    stock|beam|baseline) ;;
-    *) echo "bench: unknown arm '$arm' (use stock,beam,baseline)" >&2; exit 2 ;;
+    beam|baseline) ;;
+    *) echo "bench: unknown arm '$arm' (use baseline,beam)" >&2; exit 2 ;;
   esac
 done
 case "$UDP_WINDOW" in
@@ -313,10 +308,7 @@ if [ "$INNER" != "1" ]; then
 
   if [ "$SKIP_BUILD" != "1" ]; then
     echo "bench: building beam release" >&2
-    local_pkgs=(-p beam)
-    if [ "$CLIENT_AB" = "1" ]; then
-      local_pkgs+=(-p beam-client)
-    fi
+    local_pkgs=(-p beam -p beam-client)
     if ! (cd "$ROOT" && cargo build --locked --release "${local_pkgs[@]}") > "$BUILD_LOG" 2>&1; then
       echo "bench: cargo build failed; see $BUILD_LOG" >&2
       tail -n 20 "$BUILD_LOG" >&2 || true
@@ -358,8 +350,8 @@ if [ "$INNER" != "1" ]; then
     BENCH_HTTPS_PARALLEL="$HTTPS_PARALLEL" BENCH_LOG_LEVEL="$LOG_LEVEL" \
     BENCH_SCENARIOS="$SCENARIOS" BENCH_REPORT="$REPORT" \
     BEAM_BASELINE_BIN="$BASELINE_BIN" BENCH_UDP_WINDOW="$UDP_WINDOW" BENCH_BASELINE_REF="$BASELINE_REF" \
-    SING_BOX="$SING_BOX" XRAY_BIN="$XRAY_BIN" TEST_CONFIG="$TEST_CONFIG" \
-    BENCH_CLIENT_AB="$CLIENT_AB" BEAM_CLIENT_BIN="$BEAM_CLIENT_BIN" \
+    TEST_CONFIG="$TEST_CONFIG" \
+    BEAM_CLIENT_BIN="$BEAM_CLIENT_BIN" \
     IPERF3="$IPERF3" IPERF3_LIB="$IPERF3_LIB" TC="$TC" H3_ORIGIN_BIN="$H3_ORIGIN_BIN" \
     bash "$SELF" "${ORIGINAL_ARGS[@]}"
 fi
@@ -457,7 +449,6 @@ for command in "$PYTHON" ip curl taskset timeout sha256sum; do
   command -v "$command" >/dev/null 2>&1 || die "required command not found: $command"
 done
 [ -f "$TEST_CONFIG" ] || die "REALITY fixture not found: $TEST_CONFIG (set TEST_CONFIG)"
-SING_BOX="$(resolve_bin "$SING_BOX")" || die "sing-box not found: $SING_BOX (set SING_BOX)"
 [ -c /dev/net/tun ] || die "/dev/net/tun is unavailable"
 IPERF3="$(resolve_bin "$IPERF3")" || die "iperf3 not found: $IPERF3 (set IPERF3)"
 if [ "$RTT_MS" != "0" ]; then
@@ -465,13 +456,9 @@ if [ "$RTT_MS" != "0" ]; then
 fi
 export LD_LIBRARY_PATH="$IPERF3_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 "$IPERF3" --version >/dev/null 2>&1 || die "iperf3 cannot run (check IPERF3_LIB)"
-if [[ " ${ARM_LIST[*]} " == *" stock "* ]]; then
-  XRAY_BIN="$(resolve_bin "$XRAY_BIN")" || die "stock Xray not found: $XRAY_BIN (set XRAY_BIN)"
-fi
-if [ "$CLIENT_AB" = "1" ]; then
-  BEAM_CLIENT_BIN="$(resolve_bin "$BEAM_CLIENT_BIN")" \
-    || die "beam-client not found: $BEAM_CLIENT_BIN (set BEAM_CLIENT_BIN)"
-elif [[ " ${ARM_LIST[*]} " == *" baseline "* ]]; then
+BEAM_CLIENT_BIN="$(resolve_bin "$BEAM_CLIENT_BIN")" \
+  || die "beam-client not found: $BEAM_CLIENT_BIN (set BEAM_CLIENT_BIN)"
+if [[ " ${ARM_LIST[*]} " == *" baseline "* ]]; then
   [ -n "$BASELINE_BIN" ] || die "baseline arm needs BEAM_BASELINE_BIN"
   BASELINE_BIN="$(resolve_bin "$BASELINE_BIN")" \
     || die "baseline beam not found: $BASELINE_BIN (set BEAM_BASELINE_BIN)"
@@ -502,7 +489,7 @@ if [ -n "$H3_BUILD_LOG" ] && [ -s "$H3_BUILD_LOG" ]; then
   cp "$H3_BUILD_LOG" "$LOG_DIR/h3-origin-build.log" 2>/dev/null || true
 fi
 
-SINGBOX_PID=""
+CLIENT_PID=""
 SERVER_PID=""
 SERVICES_PID=""
 IPERF3_PID=""
@@ -536,7 +523,7 @@ cleanup() {
   local status=$?
   trap - EXIT INT TERM
   set +e
-  stop_pid "$SINGBOX_PID"
+  stop_pid "$CLIENT_PID"
   stop_pid "$SERVER_PID"
   stop_pid "$H3_PID"
   stop_pid "$IPERF3_PID"
@@ -713,38 +700,20 @@ fi
 # ---------------------------------------------------------------------------
 
 log "generating the test certificate"
-"$SING_BOX" generate tls-keypair "$TARGET_HOST" > "$CONFIG_DIR/tls.pem" 2> "$LOG_DIR/keygen.err" \
-  || die "sing-box could not generate a TLS test key pair"
-"$PYTHON" - "$CONFIG_DIR/tls.pem" "$CONFIG_DIR/target.key" "$CONFIG_DIR/target.crt" <<'PY'
-import re
-import sys
+openssl req -x509 -newkey rsa:2048 -nodes \
+  -keyout "$CONFIG_DIR/target.key" -out "$CONFIG_DIR/target.crt" \
+  -days 2 -subj "/CN=$TARGET_HOST" -addext "subjectAltName=IP:$TARGET_HOST" \
+  > "$LOG_DIR/keygen.log" 2> "$LOG_DIR/keygen.err" \
+  || die "openssl could not generate a TLS test key pair"
 
-text = open(sys.argv[1], encoding="utf-8").read()
-blocks = re.findall(r"-----BEGIN [A-Z ]+-----.*?-----END [A-Z ]+-----", text, re.S)
-if len(blocks) < 2 or "PRIVATE KEY" not in blocks[0] or "CERTIFICATE" not in blocks[1]:
-    raise SystemExit("unexpected tls-keypair output")
-open(sys.argv[2], "w", encoding="utf-8").write(blocks[0].strip() + "\n")
-open(sys.argv[3], "w", encoding="utf-8").write(blocks[1].strip() + "\n")
-PY
-
-XRAY_FLAG=()
-if [[ " ${ARM_LIST[*]} " == *" stock "* ]]; then
-  XRAY_FLAG=(--xray)
-fi
-CLIENT_FLAG=()
-if [ "$CLIENT_AB" = "1" ]; then
-  CLIENT_FLAG=(--beam-client)
-fi
 "$PYTHON" "$HERE/../tests/tun/config.py" \
   --test-config "$TEST_CONFIG" \
   --out-dir "$CONFIG_DIR" \
   --listen "$BEAM_ADDR" \
   --cover "$COVER" \
-  --singbox \
-  "${CLIENT_FLAG[@]}" \
-  "${XRAY_FLAG[@]}" \
+  --beam-client \
   --log-level "$LOG_LEVEL" \
-  || die "could not render the beam/sing-box/Xray configs"
+  || die "could not render the beam configs"
 
 log "generating $HTTPS_MIB MiB HTTPS payload"
 dd if=/dev/urandom of="$CONFIG_DIR/large.bin" bs=1M count="$HTTPS_MIB" status=none \
@@ -822,8 +791,7 @@ wait_for_port tun-target "$TARGET_HOST" "$IPERF3_PORT" "$IPERF3_PID" 10 \
   [ -n "$BASELINE_BIN" ] && echo "baseline_bin=$BASELINE_BIN"
   echo "server_cpu=$SERVER_CPU client_cpus=$CLIENT_MASK_SPEC target_cpu=$TARGET_CPU driver_cpu=$DRIVER_CPU server_cpu_quota=${SERVER_CPU_QUOTA:-none}"
 echo "rtt_ms=$RTT_MS"
-  echo "singbox=$SING_BOX"
-  echo "xray=$XRAY_BIN"
+  echo "beam_client=$BEAM_CLIENT_BIN"
   echo "beam=$ROOT/target/release/beam"
   echo "iperf3=$IPERF3"
   echo "iperf3_lib=$IPERF3_LIB"
@@ -851,20 +819,12 @@ start_arm() {
   : > "$client_log"
 
   local -a server_cmd
-  if [ "$CLIENT_AB" = "1" ]; then
-    # Client A/B mode: both arms use the exact same `beam` server;
-    # `baseline` uses sing-box as the TUN client, `beam` uses `beam-client`.
-    server_cmd=(ip netns exec tun-server taskset -c "$SERVER_CPU" \
-      "$ROOT/target/release/beam" --config "$CONFIG_DIR/beam.toml")
-  elif [ "$arm" = "baseline" ]; then
+  if [ "$arm" = "baseline" ]; then
     server_cmd=(ip netns exec tun-server taskset -c "$SERVER_CPU" \
       "$BASELINE_BIN" --config "$CONFIG_DIR/beam.toml")
-  elif [ "$arm" = "beam" ]; then
-    server_cmd=(ip netns exec tun-server taskset -c "$SERVER_CPU" \
-      "$ROOT/target/release/beam" --config "$CONFIG_DIR/beam.toml")
   else
     server_cmd=(ip netns exec tun-server taskset -c "$SERVER_CPU" \
-      env GOMAXPROCS=1 "$XRAY_BIN" run -c "$CONFIG_DIR/xray-server.json")
+      "$ROOT/target/release/beam" --config "$CONFIG_DIR/beam.toml")
   fi
   SERVER_SCOPE=""
   SERVER_CPU_MAX=""
@@ -941,28 +901,22 @@ WRAPPER
     die "$arm did not start listening on $BEAM_ADDR"
   fi
   SERVER_MASK="$(mask_of "$SERVER_PID")"
-  if [ "$CLIENT_AB" = "1" ] && [ "$arm" = "beam" ]; then
-    taskset -c "$CLIENT_MASK_SPEC" ip netns exec tun-client \
-      "$BEAM_CLIENT_BIN" -c "$CONFIG_DIR/beam-client.toml" \
-      > "$client_log" 2>&1 &
-  else
-    taskset -c "$CLIENT_MASK_SPEC" ip netns exec tun-client \
-      env GOMAXPROCS="$GOMAXPROCS_CLIENT" "$SING_BOX" run -c "$CONFIG_DIR/singbox.json" \
-      > "$client_log" 2>&1 &
-  fi
-  SINGBOX_PID=$!
+  taskset -c "$CLIENT_MASK_SPEC" ip netns exec tun-client \
+    "$BEAM_CLIENT_BIN" -c "$CONFIG_DIR/beam-client.toml" \
+    > "$client_log" 2>&1 &
+  CLIENT_PID=$!
   local ready=0
   for _ in $(seq 1 200); do
     if ip netns exec tun-client ip link show tun0 >/dev/null 2>&1; then
       ready=1
       break
     fi
-    kill -0 "$SINGBOX_PID" 2>/dev/null || break
+    kill -0 "$CLIENT_PID" 2>/dev/null || break
     sleep 0.1
   done
   if [ "$ready" != "1" ]; then
     tail -n 60 "$client_log" >&2 || true
-    die "sing-box did not create tun0"
+    die "beam-client did not create tun0"
   fi
   ip netns exec tun-client ip link set tun0 up 2>/dev/null || true
   ip netns exec tun-client ip link set tun0 txqueuelen 10000 2>/dev/null || true
@@ -974,7 +928,7 @@ WRAPPER
   if ! ip netns exec tun-client ip route get "$TARGET_HOST" 2>/dev/null | grep -q 'dev tun0'; then
     die "$TARGET_HOST does not resolve to tun0"
   fi
-  CLIENT_MASK="$(mask_of "$SINGBOX_PID")"
+  CLIENT_MASK="$(mask_of "$CLIENT_PID")"
   TARGET_MASK="$(mask_of "$SERVICES_PID")"
   printf '%s\t%s\tserver\t%s\t%s\n' "$arm" "$rep" "$SERVER_CPU" "$SERVER_MASK" >> "$RUN_DIR/masks.tsv"
   printf '%s\t%s\tclient\t%s\t%s\n' "$arm" "$rep" "$CLIENT_CPU" "$CLIENT_MASK" >> "$RUN_DIR/masks.tsv"
@@ -984,8 +938,8 @@ WRAPPER
 
 stop_arm() {
   local arm=$1 rep=$2
-  stop_pid "$SINGBOX_PID"
-  SINGBOX_PID=""
+  stop_pid "$CLIENT_PID"
+  CLIENT_PID=""
   # Read the server cgroup before the process is reaped: /proc/$pid/cgroup and
   # the scope's memory.peak both vanish with the last process in the scope.
   # Unavailable is recorded as `unavailable`, never as a fake zero.
@@ -1054,7 +1008,7 @@ measure() {
       --run-id "$RUN_ID" --arm "$arm" --rep "$rep" \
       --scenario "$scenario" --kind "$kind" \
       --out "$out" \
-      --server-pid "$SERVER_PID" --client-pid "$SINGBOX_PID" \
+      --server-pid "$SERVER_PID" --client-pid "$CLIENT_PID" \
       --target-pid "$target_pid" \
       --server-core "$SERVER_CPU" --client-core "$CLIENT_CPU" \
       --target-core "$TARGET_CPU" --driver-core "$DRIVER_CPU" \
@@ -1235,12 +1189,10 @@ META_ARGS=(
   --client-mask "$CLIENT_MASK"
   --target-mask "$TARGET_MASK"
   --beam-bin "$ROOT/target/release/beam"
-  --singbox "$SING_BOX"
   --iperf3 "$IPERF3"
   --host-load-before "$LOAD_BEFORE"
   --host-load-after "$LOAD_AFTER"
 )
-[ -x "$XRAY_BIN" ] && META_ARGS+=(--stock-bin "$XRAY_BIN")
 [ -n "$BASELINE_BIN" ] && [ -x "$BASELINE_BIN" ] \
   && META_ARGS+=(--baseline-bin "$BASELINE_BIN")
 [ -x "$H3_ORIGIN_BIN" ] && META_ARGS+=(--h3-origin "$H3_ORIGIN_BIN")

@@ -86,7 +86,7 @@ class ResolveProfileTests(unittest.TestCase):
         self.assertEqual(values["RTT_MS"], "250")
         self.assertEqual(values["LOSS"], "0")
         self.assertEqual(values["BENCH_SCENARIOS"], "all")
-        self.assertEqual(values["BENCH_ARMS"], "stock,beam")
+        self.assertEqual(values["BENCH_ARMS"], "baseline,beam")
         self.assertEqual(values["BENCH_REQUIRE_COMPLETE"], "1")
         self.assertEqual(values["QUICK"], "0")
         self.assertEqual(values["TUN_TIMEOUT"], "600")

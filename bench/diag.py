@@ -126,7 +126,7 @@ def summarize(log_dir) -> list[dict]:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--log-dir", required=True, type=Path)
-    parser.add_argument("--arm", required=True, choices=("stock", "beam", "baseline"))
+    parser.add_argument("--arm", required=True, choices=("beam", "baseline"))
     parser.add_argument("--rep", required=True, type=int)
     parser.add_argument("--mode", choices=("snapshot", "sampler"), default="snapshot")
     parser.add_argument("--tag", default="final")

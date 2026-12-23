@@ -10,7 +10,7 @@ origin accounting) and the run environment into one report:
 ``validate`` enforces the report contract: schema, completeness, the exact
 required case manifest, one row per case, no FAIL/BLOCKED, the declared metrics
 and the ``require_all`` completion rule. It exits 0 only for a valid report and
-prints the WARN/INFO rows plus the beam/Xray attribution table.
+prints the WARN/INFO rows plus the beam attribution table.
 
 This is test-only code; it never touches the network.
 """
@@ -368,28 +368,19 @@ def _status_of(report: dict | None, name: str) -> str:
     return "MISSING"
 
 
-def attribution(beam: dict, control: dict | None) -> list[tuple[str, str, str, str]]:
-    rows: list[tuple[str, str, str, str]] = []
+def attribution(beam: dict) -> list[tuple[str, str, str]]:
+    rows: list[tuple[str, str, str]] = []
     for name in REQUIRED_CASES:
         beam_status = _status_of(beam, name)
-        control_status = _status_of(control, name) if control else "-"
-        if beam_status == "PASS" and control_status in ("PASS", "-"):
+        if beam_status == "PASS":
             continue
-        if beam_status == "FAIL" and control_status != "FAIL":
+        if beam_status == "FAIL":
             owner = "beam"
-        elif beam_status == "FAIL" and control_status == "FAIL":
-            owner = "target/harness first"
-        elif beam_status in ("WARN", "INFO") and control_status == "PASS":
-            owner = "beam (quality)"
-        elif beam_status in ("WARN", "INFO") and control_status == "FAIL":
-            owner = "xray/control"
         elif beam_status in ("WARN", "INFO"):
-            owner = "shared/client"
-        elif beam_status == "PASS" and control_status != "PASS":
-            owner = "xray/control"
+            owner = "beam (quality)"
         else:
             owner = "inspect"
-        rows.append((name, beam_status, control_status, owner))
+        rows.append((name, beam_status, owner))
     return rows
 
 
@@ -494,25 +485,17 @@ def validate(args) -> int:
     except (OSError, ValueError) as error:
         print(f"::error::protocol report unreadable: {args.report}: {error}")
         return 1
-    control = None
-    if args.control:
-        try:
-            control = json.loads(Path(args.control).read_text(encoding="utf-8"))
-        except (OSError, ValueError) as error:
-            print(f"::warning::control report unreadable: {args.control}: {error}")
     problems = check_report(report, args.require_arm)
     if args.preprod_commit:
         problems.extend(preprod_problems(report, args.preprod_commit))
     print_rows(report)
-    if control is None:
-        print("\n::warning::no control (Xray) report; beam-only attribution")
-    rows = attribution(report, control)
+    rows = attribution(report)
     print("\n== attribution ==")
-    print(f"{'CASE':<26} {'BEAM':<8} {'XRAY':<8} ATTRIBUTION")
-    for name, beam_status, control_status, owner in rows:
-        print(f"{name:<26} {beam_status:<8} {control_status:<8} {owner}")
+    print(f"{'CASE':<26} {'BEAM':<8} ATTRIBUTION")
+    for name, beam_status, owner in rows:
+        print(f"{name:<26} {beam_status:<8} {owner}")
     if not rows:
-        print("(all beam and control rows PASS)")
+        print("(all beam rows PASS)")
 
     if problems:
         for problem in problems:
@@ -555,7 +538,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     item = sub.add_parser("validate", help="enforce the report contract")
     item.add_argument("--report", required=True)
-    item.add_argument("--control", default="", help="optional Xray arm report")
     item.add_argument("--require-arm", default="beam")
     item.add_argument("--preprod-commit", default="")
     item.set_defaults(handler=validate)
