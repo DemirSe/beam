@@ -1,0 +1,1105 @@
+{
+  "schema": "beam-bench-summary/1",
+  "run_dir": "/home/runner/work/_temp/bench-out",
+  "meta": {
+    "schema": "beam-bench-meta/1",
+    "run_id": "20261223T155453Z-5940",
+    "started_at": "2026-12-23T15:54:53Z",
+    "finished_at": "2026-12-23T15:58:59Z",
+    "worktree": "/home/runner/work/beam/beam",
+    "git": {
+      "commit": "a9fb13be6f75fd79dc89367e8de07f5ad9e0a8b4",
+      "dirty": false
+    },
+    "baseline_git": {
+      "commit": null
+    },
+    "kernel": "Linux 7.0.0-1018-aws x86_64 GNU/Linux",
+    "host": {
+      "model": "Intel(R) Xeon(R) 6975P-C",
+      "logical_cpus": 4,
+      "thread_siblings": {
+        "0": "0,2",
+        "1": "1,3",
+        "2": "0,2",
+        "3": "1,3"
+      },
+      "loadavg": [
+        "0.05",
+        "0.47",
+        "0.30"
+      ]
+    },
+    "cpu_roles": {
+      "server": 2,
+      "client": 1,
+      "client_cores": [
+        0,
+        1
+      ],
+      "target": 3,
+      "driver": 0,
+      "free": [],
+      "masks": {
+        "server": "2",
+        "client": "0,1",
+        "target": "3"
+      }
+    },
+    "arms": [
+      "baseline",
+      "beam"
+    ],
+    "reps": 2,
+    "duration_s": 5,
+    "rtt_ms": 250,
+    "loss_pct": 0.0,
+    "bench_max_load": 4.0,
+    "qdisc": {
+      "client": {
+        "source": "json",
+        "kind": "netem",
+        "delay_ms": 125.0,
+        "loss_pct": null,
+        "drops": 0,
+        "overlimits": 0,
+        "qlen": 1,
+        "backlog": 54,
+        "final": true
+      },
+      "server": {
+        "source": "json",
+        "kind": "netem",
+        "delay_ms": 125.0,
+        "loss_pct": null,
+        "drops": 0,
+        "overlimits": 0,
+        "qlen": 14,
+        "backlog": 1188,
+        "final": true
+      }
+    },
+    "host_load1_before": 2.47,
+    "host_load1_after": 0.05,
+    "binaries": {
+      "beam": {
+        "path": "/home/runner/work/beam/beam/target/release/beam",
+        "sha256": "4f2a88c7108577b6057842bd33feb42364733fb0e89f0f797c11dc7235f1acba"
+      },
+      "baseline": {
+        "path": "/home/runner/work/_temp/beam-baseline",
+        "sha256": "8c107353c045ca7d0acfea4de5ccebae6f2e925844f2f5f9ff74bfb92a1b69c5"
+      },
+      "iperf3": {
+        "path": "/usr/bin/iperf3",
+        "sha256": "39ac8bc6433ea04531966469abea406c6992818dea14c801cdfb044a749cc4f0"
+      },
+      "h3_origin": {
+        "path": "/home/runner/work/beam/beam/tests/tun/h3-origin/target/debug/h3-origin",
+        "sha256": "24b118e747fd2298e4493de2ef85d2191eb9e42926cdcfcd97f6e39b871509f3"
+      }
+    },
+    "versions": {
+      "rustc": null,
+      "cargo": null,
+      "go": "go version go1.26.11 linux/amd64",
+      "python": "3.12.3",
+      "iperf3": "iperf 3.16 (cJSON 1.7.15)\nLinux ip-10-0-139-34 7.0.0-1018-aws #19~24.04.1-Ubuntu SMP PREEMPT Thu Nov 12 17:17:32 UTC 2026 x86_64\nOptional features available: CPU affinity setting, IPv6 flow label, SCTP, TCP congestion algorithm setting, sendfile / zerocopy, socket pacing, authentication, bind to device, support IPv4 don't fragment, POSIX threads",
+      "curl": "curl 8.23.0 (x86_64-pc-linux-gnu) libcurl/8.23.0 OpenSSL/4.0.3 zlib/1.3.1.zlib-ng brotli/1.2.1 zstd/1.5.7 c-ares/1.34.9 libidn2/2.3.8 libpsl/0.23.3 libssh2/1.11.1 nghttp2/1.70.0 ngtcp2/1.25.0 nghttp3/1.18.0\nRelease-Date: 2026-10-14\nProtocols: dict file ftp ftps gopher gophers http https imap imaps ipfs ipns mqtt mqtts pop3 pop3s rtsp scp sftp smtp smtps telnet tftp ws wss\nFeatures: alt-svc asyn-rr AsynchDNS brotli CAcert ECH HSTS HTTP2 HTTP3 HTTPS-proxy HTTPSIG HTTPSRR IDN IPv6 Largefile libz NTLM proxy-HTTP3 PSL SSL SSLS-EXPORT threadsafe UnixSockets zstd"
+    },
+    "large_file": {
+      "path": "/home/runner/work/_temp/bench-out/config/large.bin",
+      "bytes": 16777216,
+      "sha256": "8f0a54d402baa8184a1fe697bd2d87e6cff6a5a66217fc3747d6c4fce9bf2b26"
+    },
+    "h3": {
+      "available": true,
+      "blocked_reason": null
+    },
+    "warnings": []
+  },
+  "arms": [
+    "baseline",
+    "beam"
+  ],
+  "reference_arm": "baseline",
+  "candidate_arm": "beam",
+  "perf_present": false,
+  "counters": {},
+  "valid": true,
+  "headline_eligible": true,
+  "invalid_reasons": [],
+  "host_noise": [],
+  "noise_coverage": {
+    "samples_total": 32,
+    "samples_with_observable_cores": 0,
+    "max_pct": null
+  },
+  "blocked": [],
+  "failed": [],
+  "qdisc_drops": {
+    "client": 0,
+    "server": 0
+  },
+  "diagnostics": {
+    "server_logs": {
+      "baseline": {
+        "files_scanned": 2,
+        "hits": {}
+      },
+      "beam": {
+        "files_scanned": 2,
+        "hits": {}
+      }
+    },
+    "tcp_dl_1": [
+      {
+        "arm": "baseline",
+        "rep": 1,
+        "tag": "final",
+        "rwnd_limited_hits": 1,
+        "retrans_seen_max": 0,
+        "retrans_max": 0,
+        "cwnd_min": 10,
+        "degraded": true
+      },
+      {
+        "arm": "baseline",
+        "rep": 1,
+        "tag": "t3",
+        "rwnd_limited_hits": 2,
+        "retrans_seen_max": 0,
+        "retrans_max": 2,
+        "cwnd_min": 10,
+        "degraded": true
+      },
+      {
+        "arm": "baseline",
+        "rep": 1,
+        "tag": "t6",
+        "rwnd_limited_hits": 2,
+        "retrans_seen_max": 0,
+        "retrans_max": 8,
+        "cwnd_min": 10,
+        "degraded": true
+      },
+      {
+        "arm": "baseline",
+        "rep": 2,
+        "tag": "final",
+        "rwnd_limited_hits": 1,
+        "retrans_seen_max": 0,
+        "retrans_max": 0,
+        "cwnd_min": 10,
+        "degraded": true
+      },
+      {
+        "arm": "baseline",
+        "rep": 2,
+        "tag": "t3",
+        "rwnd_limited_hits": 2,
+        "retrans_seen_max": 0,
+        "retrans_max": 3,
+        "cwnd_min": 10,
+        "degraded": true
+      },
+      {
+        "arm": "baseline",
+        "rep": 2,
+        "tag": "t6",
+        "rwnd_limited_hits": 2,
+        "retrans_seen_max": 0,
+        "retrans_max": 5,
+        "cwnd_min": 10,
+        "degraded": true
+      },
+      {
+        "arm": "beam",
+        "rep": 1,
+        "tag": "final",
+        "rwnd_limited_hits": 1,
+        "retrans_seen_max": 0,
+        "retrans_max": 0,
+        "cwnd_min": 10,
+        "degraded": true
+      },
+      {
+        "arm": "beam",
+        "rep": 1,
+        "tag": "t3",
+        "rwnd_limited_hits": 2,
+        "retrans_seen_max": 0,
+        "retrans_max": 3,
+        "cwnd_min": 10,
+        "degraded": true
+      },
+      {
+        "arm": "beam",
+        "rep": 1,
+        "tag": "t6",
+        "rwnd_limited_hits": 2,
+        "retrans_seen_max": 0,
+        "retrans_max": 5,
+        "cwnd_min": 10,
+        "degraded": true
+      },
+      {
+        "arm": "beam",
+        "rep": 2,
+        "tag": "final",
+        "rwnd_limited_hits": 1,
+        "retrans_seen_max": 0,
+        "retrans_max": 0,
+        "cwnd_min": 10,
+        "degraded": true
+      },
+      {
+        "arm": "beam",
+        "rep": 2,
+        "tag": "t3",
+        "rwnd_limited_hits": 2,
+        "retrans_seen_max": 0,
+        "retrans_max": 0,
+        "cwnd_min": 10,
+        "degraded": true
+      },
+      {
+        "arm": "beam",
+        "rep": 2,
+        "tag": "t6",
+        "rwnd_limited_hits": 2,
+        "retrans_seen_max": 0,
+        "retrans_max": 2,
+        "cwnd_min": 10,
+        "degraded": true
+      }
+    ],
+    "zero_throughput_tcp_dl_1": []
+  },
+  "server_log_gate": {
+    "status": "pass",
+    "candidate_arm": "beam",
+    "candidate_files_scanned": 2,
+    "candidate_hits": {},
+    "baseline_files_scanned": 2
+  },
+  "gates": {
+    "single_flow_throughput": {
+      "requirement": "informational (baseline comparison)",
+      "pass": null,
+      "status": "INFORMATIONAL",
+      "ratios": [
+        1.1131632983057465,
+        0.9965409354380724
+      ]
+    },
+    "multi_flow_throughput": {
+      "requirement": "informational (baseline comparison)",
+      "pass": null,
+      "status": "INFORMATIONAL",
+      "ratios": [
+        0.9809039823596735,
+        0.9996269915225551
+      ]
+    },
+    "p99_latency": {
+      "requirement": "informational (baseline comparison)",
+      "pass": null,
+      "status": "INFORMATIONAL",
+      "ratios": {
+        "dns-a": 1.3334237558982087,
+        "h3-latency": 0.9992639693476082
+      }
+    },
+    "rss_after_warmup": {
+      "requirement": "informational (baseline comparison)",
+      "pass": null,
+      "status": "INFORMATIONAL",
+      "ratio": 0.9910294745835113
+    },
+    "cpu_per_gib": {
+      "requirement": "informational (baseline comparison)",
+      "pass": null,
+      "status": "INFORMATIONAL",
+      "ratios": {
+        "tcp-dl-1": 1.026038349961084,
+        "tcp-dl-4": 1.1535065499022945,
+        "tcp-ul-1": 1.0866499621234194,
+        "tcp-ul-4": 1.0650004495190146
+      }
+    },
+    "aggregate_throughput": {
+      "requirement": "informational (baseline comparison)",
+      "pass": null,
+      "status": "INFORMATIONAL",
+      "geomean": 1.021244248152201
+    },
+    "no_regression": {
+      "requirement": "informational (baseline comparison)",
+      "pass": null,
+      "status": "INFORMATIONAL"
+    }
+  },
+  "numeric_gates_pass": null,
+  "numeric_gates_status": "INFORMATIONAL",
+  "hard_requirements": {
+    "aggregate_throughput": null,
+    "no_regression": null,
+    "valid": true,
+    "headline_eligible": true
+  },
+  "hard_requirements_pass": null,
+  "hard_requirements_status": "INFORMATIONAL",
+  "comparisons": {
+    "tcp-dl-1": {
+      "stock": {
+        "n": 2,
+        "median": 63949704.88462056,
+        "min": 54514471.25235426,
+        "max": 73384938.51688686
+      },
+      "beam": {
+        "n": 2,
+        "median": 71186464.41504332,
+        "min": 68352937.7889399,
+        "max": 74019991.04114674
+      },
+      "ratio": 1.1131632983057465,
+      "unit": "Mbit/s",
+      "spread": 1.3461551920255974,
+      "paired_ratio": 1.131251565317618,
+      "paired_ratios": [
+        1.0086537174670214,
+        1.2538494131682147
+      ],
+      "paired_reps": [
+        1,
+        2
+      ],
+      "paired_spread": 1.2430920458182024
+    },
+    "tcp-dl-4": {
+      "stock": {
+        "n": 2,
+        "median": 274672111.69880337,
+        "min": 265233710.64031276,
+        "max": 284110512.757294
+      },
+      "beam": {
+        "n": 2,
+        "median": 269426968.2084973,
+        "min": 258313743.9333007,
+        "max": 280540192.4836939
+      },
+      "ratio": 0.9809039823596735,
+      "unit": "Mbit/s",
+      "spread": 1.0860443900969214,
+      "paired_ratio": 0.9834555263141069,
+      "paired_ratios": [
+        0.909201639271861,
+        1.057709413356353
+      ],
+      "paired_reps": [
+        1,
+        2
+      ],
+      "paired_spread": 1.163338656322073
+    },
+    "tcp-ul-1": {
+      "stock": {
+        "n": 2,
+        "median": 57202923.67222191,
+        "min": 57105914.13758841,
+        "max": 57299933.2068554
+      },
+      "beam": {
+        "n": 2,
+        "median": 57005055.066108674,
+        "min": 56907077.50501244,
+        "max": 57103032.6272049
+      },
+      "ratio": 0.9965409354380724,
+      "unit": "Mbit/s",
+      "spread": 1.0034434226950981,
+      "paired_ratio": 0.9965467062516773,
+      "paired_ratios": [
+        0.9931438715569748,
+        0.9999495409463797
+      ],
+      "paired_reps": [
+        1,
+        2
+      ],
+      "paired_spread": 1.006852652052049
+    },
+    "tcp-ul-4": {
+      "stock": {
+        "n": 2,
+        "median": 227911752.84995514,
+        "min": 227620204.62987858,
+        "max": 228203301.0700317
+      },
+      "beam": {
+        "n": 2,
+        "median": 227826739.83403277,
+        "min": 227431840.89019105,
+        "max": 228221638.7778745
+      },
+      "ratio": 0.9996269915225551,
+      "unit": "Mbit/s",
+      "spread": 1.0034726794831899,
+      "paired_ratio": 0.9996264108277679,
+      "paired_ratios": [
+        0.9991724647643041,
+        1.0000803568912318
+      ],
+      "paired_reps": [
+        1,
+        2
+      ],
+      "paired_spread": 1.0009086440619055
+    },
+    "https-bulk": {
+      "stock": {
+        "n": 2,
+        "median": 4.404,
+        "min": 4.403,
+        "max": 4.405
+      },
+      "beam": {
+        "n": 2,
+        "median": 4.819,
+        "min": 4.728,
+        "max": 4.91
+      },
+      "ratio": 1.0942325158946413,
+      "unit": "MiB/s",
+      "paired_ratio": 1.0942278804333956,
+      "paired_ratios": [
+        1.1146424517593643,
+        1.073813309107427
+      ],
+      "paired_reps": [
+        1,
+        2
+      ],
+      "paired_spread": 1.03802257087489
+    },
+    "latency": {
+      "dns-a": {
+        "stock": {
+          "n": 100,
+          "p50": 250.752107,
+          "p95": 752.994373,
+          "p99": 753.0089429999999,
+          "min": 250.32927600000002,
+          "max": 1003.0025919999999,
+          "unit": "ms"
+        },
+        "beam": {
+          "n": 100,
+          "p50": 250.874248,
+          "p95": 753.952756,
+          "p99": 1004.080013,
+          "min": 250.39279000000002,
+          "max": 1004.1298889999999,
+          "unit": "ms"
+        },
+        "samples": {
+          "stock": 100,
+          "beam": 100
+        },
+        "repetitions": {
+          "paired_repetitions": 2,
+          "stock_repetitions": 2,
+          "beam_repetitions": 2,
+          "dropped_repetitions": []
+        },
+        "p50_ratio": 1.0004870985989363,
+        "p95_ratio": 1.0012727624991165,
+        "p99_ratio": 1.3334237558982087
+      },
+      "h3-latency": {
+        "stock": {
+          "n": 10,
+          "p50": 511.31899999999996,
+          "p95": 1050.228,
+          "p99": 1050.228,
+          "min": 505.18700000000007,
+          "max": 1050.228,
+          "unit": "ms"
+        },
+        "beam": {
+          "n": 10,
+          "p50": 507.18399999999997,
+          "p95": 1049.455,
+          "p99": 1049.455,
+          "min": 504.9630000000001,
+          "max": 1049.455,
+          "unit": "ms"
+        },
+        "samples": {
+          "stock": 10,
+          "beam": 10
+        },
+        "repetitions": {
+          "paired_repetitions": 2,
+          "stock_repetitions": 2,
+          "beam_repetitions": 2,
+          "dropped_repetitions": []
+        },
+        "p50_ratio": 0.9919130718788076,
+        "p95_ratio": 0.9992639693476082,
+        "p99_ratio": 0.9992639693476082
+      },
+      "udp-echo": {
+        "stock": {
+          "n": 100,
+          "p50": 251.168916,
+          "p95": 251.69518,
+          "p99": 253.005119,
+          "min": 250.577738,
+          "max": 253.00622399999997,
+          "unit": "ms"
+        },
+        "beam": {
+          "n": 100,
+          "p50": 251.258612,
+          "p95": 251.584125,
+          "p99": 252.631664,
+          "min": 250.343638,
+          "max": 252.632168,
+          "unit": "ms"
+        },
+        "samples": {
+          "stock": 100,
+          "beam": 100
+        },
+        "repetitions": {
+          "paired_repetitions": 2,
+          "stock_repetitions": 2,
+          "beam_repetitions": 2,
+          "dropped_repetitions": []
+        },
+        "p50_ratio": 1.00035711425374,
+        "p95_ratio": 0.9995587718445781,
+        "p99_ratio": 0.9985239231463929
+      }
+    },
+    "udp": {
+      "pps": {
+        "stock": {
+          "n": 2,
+          "median": 0.11825,
+          "min": 0.1149,
+          "max": 0.1216
+        },
+        "beam": {
+          "n": 2,
+          "median": 0.137,
+          "min": 0.1201,
+          "max": 0.1539
+        },
+        "ratio": 1.1585623678646937,
+        "paired_ratio": 1.1635450305757868,
+        "paired_ratios": [
+          0.9876644736842105,
+          1.339425587467363
+        ],
+        "paired_reps": [
+          1,
+          2
+        ],
+        "paired_spread": 1.356154466578113
+      },
+      "mbps": {
+        "stock": {
+          "n": 2,
+          "median": 1.135,
+          "min": 1.103,
+          "max": 1.167
+        },
+        "beam": {
+          "n": 2,
+          "median": 1.3155000000000001,
+          "min": 1.153,
+          "max": 1.478
+        },
+        "ratio": 1.1590308370044053,
+        "paired_ratio": 1.1639926476129214,
+        "paired_ratios": [
+          0.9880034275921166,
+          1.3399818676337263
+        ],
+        "paired_reps": [
+          1,
+          2
+        ],
+        "paired_spread": 1.3562522459050812
+      },
+      "loss_pct": {
+        "stock": {
+          "n": 2,
+          "median": 3.1,
+          "min": 3.0,
+          "max": 3.2
+        },
+        "beam": {
+          "n": 2,
+          "median": 2.55,
+          "min": 2.0,
+          "max": 3.1
+        },
+        "ratio": 0.8225806451612903,
+        "paired_ratio": 0.8291666666666667,
+        "paired_ratios": [
+          1.0333333333333334,
+          0.625
+        ],
+        "paired_reps": [
+          1,
+          2
+        ],
+        "paired_spread": 1.6533333333333335
+      }
+    }
+  },
+  "latency_repetitions": {
+    "dns-a": {
+      "paired_repetitions": 2,
+      "stock_repetitions": 2,
+      "beam_repetitions": 2,
+      "dropped_repetitions": []
+    },
+    "h3-latency": {
+      "paired_repetitions": 2,
+      "stock_repetitions": 2,
+      "beam_repetitions": 2,
+      "dropped_repetitions": []
+    },
+    "udp-echo": {
+      "paired_repetitions": 2,
+      "stock_repetitions": 2,
+      "beam_repetitions": 2,
+      "dropped_repetitions": []
+    }
+  },
+  "resources": {
+    "rss": {
+      "stock": {
+        "after_warmup_median_kib": 9192.0,
+        "after_warmup_max_kib": 9364,
+        "peak_max_kib": 9376,
+        "fds_max": 27,
+        "threads_max": 2,
+        "client_rss_max_kib": 22632
+      },
+      "beam": {
+        "after_warmup_median_kib": 8952.0,
+        "after_warmup_max_kib": 9280,
+        "peak_max_kib": 9352,
+        "fds_max": 27,
+        "threads_max": 2,
+        "client_rss_max_kib": 22816
+      }
+    },
+    "cores": {
+      "stock": {
+        "server": {
+          "n": 8,
+          "median": 1.8599999999999999,
+          "min": 0.81,
+          "max": 3.86
+        },
+        "client": {
+          "n": 8,
+          "median": 1.4100000000000001,
+          "min": 0.64,
+          "max": 2.56
+        },
+        "target": {
+          "n": 8,
+          "median": 0.615,
+          "min": 0.44,
+          "max": 1.29
+        },
+        "driver": {
+          "n": 8,
+          "median": 1.4100000000000001,
+          "min": 0.64,
+          "max": 2.55
+        }
+      },
+      "beam": {
+        "server": {
+          "n": 8,
+          "median": 2.135,
+          "min": 1.04,
+          "max": 3.7
+        },
+        "client": {
+          "n": 8,
+          "median": 1.335,
+          "min": 0.48,
+          "max": 2.56
+        },
+        "target": {
+          "n": 8,
+          "median": 0.59,
+          "min": 0.32,
+          "max": 1.29
+        },
+        "driver": {
+          "n": 8,
+          "median": 1.335,
+          "min": 0.48,
+          "max": 2.56
+        }
+      }
+    },
+    "cpu_per_gib_ratios": {
+      "tcp-dl-1": 1.026038349961084,
+      "tcp-dl-4": 1.1535065499022945,
+      "tcp-ul-1": 1.0866499621234194,
+      "tcp-ul-4": 1.0650004495190146
+    },
+    "client_cpu_per_gib_median": {
+      "stock": 1.4508500000000002,
+      "beam": 1.27945
+    }
+  },
+  "scenario_meta": {
+    "tcp-dl-1": {
+      "label": "TCP download, 1 flow",
+      "unit": "Mbit/s"
+    },
+    "tcp-dl-4": {
+      "label": "TCP download, 4 flows",
+      "unit": "Mbit/s"
+    },
+    "tcp-ul-1": {
+      "label": "TCP upload, 1 flow",
+      "unit": "Mbit/s"
+    },
+    "tcp-ul-4": {
+      "label": "TCP upload, 4 flows",
+      "unit": "Mbit/s"
+    },
+    "https-bulk": {
+      "label": "HTTPS Vision Direct, 16 MiB",
+      "unit": "MiB/s"
+    },
+    "udp-echo": {
+      "label": "UDP echo",
+      "unit": "kpps"
+    },
+    "dns-a": {
+      "label": "DNS A over UDP",
+      "unit": "ms"
+    },
+    "h3-latency": {
+      "label": "QUIC/HTTP3 requests",
+      "unit": "ms"
+    }
+  },
+  "table_rows": {
+    "throughput": [
+      {
+        "label": "TCP download, 1 flow",
+        "stock": "63.9 Mbit/s (54.51\u201373.38)",
+        "beam": "71.2 Mbit/s (68.35\u201374.02)",
+        "ratio": "1.113x",
+        "requirement": ">= 1.15x",
+        "pass": false,
+        "invalid": false
+      },
+      {
+        "label": "TCP download, 4 flows",
+        "stock": "274.7 Mbit/s (265.23\u2013284.11)",
+        "beam": "269.4 Mbit/s (258.31\u2013280.54)",
+        "ratio": "0.981x",
+        "requirement": ">= 1.10x",
+        "pass": false,
+        "invalid": false
+      },
+      {
+        "label": "TCP upload, 1 flow",
+        "stock": "57.2 Mbit/s (57.11\u201357.30)",
+        "beam": "57.0 Mbit/s (56.91\u201357.10)",
+        "ratio": "0.997x",
+        "requirement": ">= 1.15x",
+        "pass": false,
+        "invalid": false
+      },
+      {
+        "label": "TCP upload, 4 flows",
+        "stock": "227.9 Mbit/s (227.62\u2013228.20)",
+        "beam": "227.8 Mbit/s (227.43\u2013228.22)",
+        "ratio": "1.000x",
+        "requirement": ">= 1.10x",
+        "pass": false,
+        "invalid": false
+      },
+      {
+        "label": "HTTPS Vision Direct, 16 MiB",
+        "stock": "4.4 MiB/s (4.40\u20134.41)",
+        "beam": "4.8 MiB/s (4.73\u20134.91)",
+        "ratio": "1.094x",
+        "requirement": ">= 0.98x (no regression)",
+        "pass": true,
+        "invalid": false
+      }
+    ],
+    "latency": [
+      {
+        "label": "DNS A over UDP p50",
+        "stock": "250.752 ms",
+        "beam": "250.874 ms",
+        "ratio": "1.000x",
+        "requirement": "informational",
+        "pass": null,
+        "informational": true
+      },
+      {
+        "label": "DNS A over UDP p95",
+        "stock": "752.994 ms",
+        "beam": "753.953 ms",
+        "ratio": "1.001x",
+        "requirement": "informational",
+        "pass": null,
+        "informational": true
+      },
+      {
+        "label": "DNS A over UDP p99",
+        "stock": "753.009 ms",
+        "beam": "1,004.080 ms",
+        "ratio": "1.333x",
+        "requirement": "<= 1.00x",
+        "pass": false,
+        "informational": false
+      },
+      {
+        "label": "QUIC/HTTP3 requests p50",
+        "stock": "511.319 ms",
+        "beam": "507.184 ms",
+        "ratio": "0.992x",
+        "requirement": "informational",
+        "pass": null,
+        "informational": true
+      },
+      {
+        "label": "QUIC/HTTP3 requests p95",
+        "stock": "1,050.228 ms",
+        "beam": "1,049.455 ms",
+        "ratio": "0.999x",
+        "requirement": "informational",
+        "pass": null,
+        "informational": true
+      },
+      {
+        "label": "QUIC/HTTP3 requests p99",
+        "stock": "1,050.228 ms",
+        "beam": "1,049.455 ms",
+        "ratio": "0.999x",
+        "requirement": "<= 1.00x",
+        "pass": true,
+        "informational": false
+      },
+      {
+        "label": "UDP echo p50",
+        "stock": "251.169 ms",
+        "beam": "251.259 ms",
+        "ratio": "1.000x",
+        "requirement": "informational",
+        "pass": null,
+        "informational": true
+      },
+      {
+        "label": "UDP echo p95",
+        "stock": "251.695 ms",
+        "beam": "251.584 ms",
+        "ratio": "1.000x",
+        "requirement": "informational",
+        "pass": null,
+        "informational": true
+      },
+      {
+        "label": "UDP echo p99",
+        "stock": "253.005 ms",
+        "beam": "252.632 ms",
+        "ratio": "0.999x",
+        "requirement": "informational",
+        "pass": null,
+        "informational": true
+      }
+    ],
+    "udp": [
+      {
+        "label": "UDP echo packet rate",
+        "stock": "0.12 kpps (0.11\u20130.12)",
+        "beam": "0.14 kpps (0.12\u20130.15)",
+        "ratio": "1.159x",
+        "requirement": ">= 0.98x (no regression)",
+        "pass": true,
+        "informational": false
+      },
+      {
+        "label": "UDP echo throughput",
+        "stock": "1.1 Mbit/s (1.10\u20131.17)",
+        "beam": "1.3 Mbit/s (1.15\u20131.48)",
+        "ratio": "1.159x",
+        "requirement": ">= 0.98x (no regression)",
+        "pass": true,
+        "informational": false
+      },
+      {
+        "label": "UDP echo loss",
+        "stock": "3.10% (3.00\u20133.20)",
+        "beam": "2.55% (2.00\u20133.10)",
+        "ratio": "0.823x",
+        "requirement": "informational",
+        "pass": null,
+        "informational": true
+      }
+    ],
+    "resources": [
+      {
+        "label": "Server CPU per GiB, TCP download, 1 flow",
+        "stock": "0.707 s/GiB (0.47\u20130.95)",
+        "beam": "0.725 s/GiB (0.70\u20130.75)",
+        "ratio": "1.026x",
+        "requirement": "< 1.00x",
+        "pass": false
+      },
+      {
+        "label": "Server CPU per GiB, TCP download, 4 flows",
+        "stock": "0.691 s/GiB (0.60\u20130.78)",
+        "beam": "0.797 s/GiB (0.80\u20130.80)",
+        "ratio": "1.154x",
+        "requirement": "< 1.00x",
+        "pass": false
+      },
+      {
+        "label": "Server CPU per GiB, TCP upload, 1 flow",
+        "stock": "1.716 s/GiB (1.43\u20132.00)",
+        "beam": "1.865 s/GiB (1.72\u20132.00)",
+        "ratio": "1.087x",
+        "requirement": "< 1.00x",
+        "pass": false
+      },
+      {
+        "label": "Server CPU per GiB, TCP upload, 4 flows",
+        "stock": "1.112 s/GiB (1.08\u20131.15)",
+        "beam": "1.185 s/GiB (1.15\u20131.22)",
+        "ratio": "1.065x",
+        "requirement": "< 1.00x",
+        "pass": false
+      },
+      {
+        "label": "Server CPU per GiB, HTTPS Vision Direct",
+        "stock": "0.480 s/GiB (0.32\u20130.64)",
+        "beam": "0.160 s/GiB (0.00\u20130.32)",
+        "ratio": "0.333x",
+        "requirement": "informational",
+        "pass": null,
+        "informational": true
+      },
+      {
+        "label": "Client proxy CPU per GiB (TCP median)",
+        "stock": "1.451 s/GiB",
+        "beam": "1.279 s/GiB",
+        "ratio": "0.882x",
+        "requirement": "informational",
+        "pass": null,
+        "informational": true
+      },
+      {
+        "label": "Server RSS after warm-up (peak)",
+        "stock": "9.1 MiB",
+        "beam": "9.1 MiB",
+        "ratio": "0.991x",
+        "requirement": "<= 0.50x",
+        "pass": false
+      },
+      {
+        "label": "Server file descriptors (max)",
+        "stock": "27",
+        "beam": "27",
+        "ratio": "n/a",
+        "requirement": "no leak",
+        "pass": null,
+        "informational": true
+      },
+      {
+        "label": "Server threads (max)",
+        "stock": "2",
+        "beam": "2",
+        "ratio": "n/a",
+        "requirement": "no leak",
+        "pass": null,
+        "informational": true
+      },
+      {
+        "label": "Client + driver core busy (TCP scenarios)",
+        "stock": "1.41% (0.64\u20132.56)",
+        "beam": "1.33% (0.48\u20132.56)",
+        "ratio": "n/a",
+        "requirement": "< 85% (median)",
+        "pass": true
+      },
+      {
+        "label": "Target core busy (TCP scenarios)",
+        "stock": "0.61% (0.44\u20131.29)",
+        "beam": "0.59% (0.32\u20131.29)",
+        "ratio": "n/a",
+        "requirement": "< 85% (median)",
+        "pass": true
+      },
+      {
+        "label": "Server cgroup CPU ceiling (cpu.max)",
+        "stock": "50000 100000",
+        "beam": "50000 100000",
+        "ratio": "n/a",
+        "requirement": "informational",
+        "pass": null,
+        "informational": true
+      },
+      {
+        "label": "Server cgroup memory ceiling (memory.max)",
+        "stock": "1073741824",
+        "beam": "1073741824",
+        "ratio": "n/a",
+        "requirement": "informational",
+        "pass": null,
+        "informational": true
+      },
+      {
+        "label": "Server memory peak (memory.peak)",
+        "stock": "unavailable",
+        "beam": "20.6 MiB",
+        "ratio": "n/a",
+        "requirement": "informational",
+        "pass": null,
+        "informational": true
+      },
+      {
+        "label": "Server OOM kills (memory.events)",
+        "stock": "unavailable",
+        "beam": "0",
+        "ratio": "n/a",
+        "requirement": "informational",
+        "pass": null,
+        "informational": true
+      },
+      {
+        "label": "Server core busy (TCP scenarios)",
+        "stock": "1.86% (0.81\u20133.86)",
+        "beam": "2.13% (1.04\u20133.70)",
+        "ratio": "n/a",
+        "requirement": "1-vCPU model",
+        "pass": null,
+        "informational": true
+      }
+    ]
+  }
+}

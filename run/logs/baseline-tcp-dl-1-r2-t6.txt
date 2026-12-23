@@ -1,0 +1,62 @@
+arm=baseline rep=2 tag=t6
+captured_at=2026-12-23T15:58:14Z
+== tun-client: ss -tin ==
+State Recv-Q Send-Q Local Address:Port  Peer Address:PortProcess                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  
+ESTAB 0      0         198.18.0.1:59164    10.10.2.2:5201
+	 cubic wscale:7,10 rto:201 rtt:0.257/0.117 ato:40 mss:1460 pmtu:1500 rcvmss:536 advmss:1460 cwnd:10 bytes_sent:179 bytes_acked:180 bytes_received:4 segs_out:9 segs_in:8 data_segs_out:3 data_segs_in:3 send 454474708bps lastsnd:5236 lastrcv:4734 lastack:4734 pacing_rate 907625056bps delivery_rate 348656712bps delivered:4 app_limited busy:1ms rcv_space:14600 rcv_ssthresh:64076 minrtt:0.062 snd_wnd:262144                                                                                                   
+ESTAB 0      0         198.18.0.1:59172    10.10.2.2:5201
+	 cubic wscale:7,10 rto:201 rtt:0.111/0.043 ato:40 mss:1460 pmtu:1500 rcvmss:1460 advmss:1460 cwnd:10 bytes_sent:37 bytes_acked:38 bytes_received:30213099 segs_out:528 segs_in:587 data_segs_out:1 data_segs_in:584 send 1052252252bps lastsnd:4985 lastrcv:223 lastack:223 pacing_rate 2097418624bps delivery_rate 109158872bps delivered:2 app_limited rcv_rtt:250.19 rcv_space:3999540 rcv_ssthresh:27124503 minrtt:0.107 snd_wnd:262144                                                                            
+ESTAB 0      0          10.10.1.2:40516    10.10.1.1:443 
+	 bbr wscale:10,10 rto:465 rtt:250.909/0.895 ato:40 mss:1448 pmtu:1500 rcvmss:1238 advmss:1448 cwnd:28 bytes_sent:37647 bytes_acked:37648 bytes_received:34456 segs_out:53 segs_in:50 data_segs_out:37 data_segs_in:33 bbr:(bw:322440bps,mrtt:250.045,pacing_gain:2.88672,cwnd_gain:2.88672) send 1292708bps lastsnd:7599 lastrcv:7348 lastack:7348 pacing_rate 1322064bps delivery_rate 322688bps delivered:38 app_limited busy:3201ms rcv_space:14480 rcv_ssthresh:82657 minrtt:250.045 snd_wnd:94208                 
+ESTAB 0      0          10.10.1.2:44818    10.10.1.1:443 
+	 bbr wscale:10,10 rto:696 rtt:250.305/53.19 ato:40 mss:1448 pmtu:1500 rcvmss:565 advmss:1448 cwnd:16 bytes_sent:750 bytes_acked:751 bytes_received:1397 segs_out:10 segs_in:13 data_segs_out:6 data_segs_in:11 bbr:(bw:229232bps,mrtt:250.033,pacing_gain:2.88672,cwnd_gain:2.88672) send 740473bps lastsnd:6798 lastrcv:6546 lastack:6546 pacing_rate 1322064bps delivery_rate 229776bps delivered:7 app_limited busy:502ms rcv_space:14480 rcv_ssthresh:64088 minrtt:250.033 snd_wnd:65536                           
+ESTAB 0      0          10.10.1.2:44826    10.10.1.1:443 
+	 bbr wscale:10,10 rto:638 rtt:250.191/52.835 ato:40 mss:1448 pmtu:1500 rcvmss:565 advmss:1448 cwnd:15 bytes_sent:806 bytes_acked:807 bytes_received:1051 segs_out:11 segs_in:8 data_segs_out:5 data_segs_in:5 bbr:(bw:138776bps,mrtt:250.055,pacing_gain:2.88672,cwnd_gain:2.88672) send 694509bps lastsnd:5237 lastrcv:4735 lastack:4735 pacing_rate 1322064bps delivery_rate 138880bps delivered:6 app_limited busy:751ms rcv_space:14480 rcv_ssthresh:64088 minrtt:250.055 snd_wnd:65536                            
+ESTAB 0      0          10.10.1.2:44842    10.10.1.1:443 
+	 bbr wscale:10,10 rto:696 rtt:250.09/52.805 ato:40 mss:1448 pmtu:1500 rcvmss:1448 advmss:1448 cwnd:14 bytes_sent:542 bytes_acked:543 bytes_received:30293739 segs_out:827 segs_in:21609 data_segs_out:4 data_segs_in:21606 bbr:(bw:138088bps,mrtt:250.048,pacing_gain:2.88672,cwnd_gain:2.88672) send 648471bps lastsnd:4986 lastrcv:224 lastack:224 pacing_rate 1322064bps delivery_rate 138608bps delivered:5 app_limited busy:500ms rcv_rtt:250 rcv_space:3962572 rcv_ssthresh:20650029 minrtt:250.048 snd_wnd:65536
+ESTAB 0      0          10.10.1.2:44848    10.10.1.1:443 
+	 bbr wscale:10,10 rto:696 rtt:250.057/70.359 ato:40 mss:1448 pmtu:1500 rcvmss:565 advmss:1448 cwnd:13 bytes_sent:279 bytes_acked:280 bytes_received:565 segs_out:6 segs_in:4 data_segs_out:3 data_segs_in:1 bbr:(bw:92520bps,mrtt:250.039,pacing_gain:2.88672,cwnd_gain:2.88672) send 602231bps lastsnd:4485 lastrcv:4485 lastack:4235 pacing_rate 1322064bps delivery_rate 92608bps delivered:4 app_limited busy:500ms rcv_space:14480 rcv_ssthresh:64088 minrtt:250.039 snd_wnd:65536
+== tun-server: ss -tin ==
+State Recv-Q Send-Q  Local Address:Port  Peer Address:Port Process                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           
+ESTAB 0      0           10.10.1.1:443      10.10.1.2:44848
+	 cubic wscale:10,10 rto:751 rtt:250.077/93.789 ato:40 mss:1448 pmtu:1500 rcvmss:536 advmss:1448 cwnd:10 bytes_sent:565 bytes_acked:565 bytes_received:279 segs_out:3 segs_in:6 data_segs_out:1 data_segs_in:3 send 463217bps lastsnd:4615 lastrcv:4365 lastack:4365 pacing_rate 926424bps delivery_rate 46320bps delivered:2 app_limited busy:250ms rcv_space:14480 rcv_ssthresh:64088 minrtt:250.049 snd_wnd:64512                                                                             
+ESTAB 0      0           10.10.1.1:443      10.10.1.2:40516
+	 cubic wscale:10,10 rto:478 rtt:258.949/15.409 ato:40 mss:1448 pmtu:1500 rcvmss:1230 advmss:1448 cwnd:15 bytes_sent:34456 bytes_acked:34456 bytes_received:37647 segs_out:49 segs_in:53 data_segs_out:33 data_segs_in:37 send 671020bps lastsnd:7478 lastrcv:7479 lastack:7187 pacing_rate 1342032bps delivery_rate 283848bps delivered:34 app_limited busy:2950ms rcv_rtt:279 rcv_space:14480 rcv_ssthresh:93312 minrtt:250.056 snd_wnd:82944                                                  
+ESTAB 0      3971982     10.10.1.1:443      10.10.1.2:44842
+	 cubic wscale:10,10 rto:452 rtt:250.089/0.044 ato:40 mss:1448 pmtu:1500 rcvmss:536 advmss:1448 cwnd:5729 bytes_sent:34265721 bytes_acked:30293739 bytes_received:542 segs_out:24464 segs_in:827 data_segs_out:24462 data_segs_in:4 send 265364474bps lastsnd:104 lastrcv:4867 lastack:105 pacing_rate 530728680bps delivery_rate 131885272bps delivered:21607 app_limited busy:5118ms rwnd_limited:2000ms(39.1%) unacked:2856 rcv_space:14480 rcv_ssthresh:64088 minrtt:250.012 snd_wnd:20200448
+ESTAB 0      0           10.10.1.1:443      10.10.1.2:44826
+	 cubic wscale:10,10 rto:652 rtt:254.62/48.545 ato:40 mss:1448 pmtu:1500 rcvmss:536 advmss:1448 cwnd:10 bytes_sent:1051 bytes_acked:1051 bytes_received:806 segs_out:7 segs_in:11 data_segs_out:5 data_segs_in:5 send 454952bps lastsnd:4866 lastrcv:5118 lastack:4616 pacing_rate 909896bps delivery_rate 92600bps delivered:6 app_limited busy:1001ms rcv_space:14480 rcv_ssthresh:64088 minrtt:250.04 snd_wnd:64512                                                                           
+ESTAB 0      0           10.10.1.1:443      10.10.1.2:44818
+	 cubic wscale:10,10 rto:697 rtt:250.35/70.829 ato:40 mss:1448 pmtu:1500 rcvmss:536 advmss:1448 cwnd:20 bytes_sent:1397 bytes_acked:1397 bytes_received:750 segs_out:12 segs_in:10 data_segs_out:11 data_segs_in:6 send 925424bps lastsnd:6677 lastrcv:6679 lastack:6427 pacing_rate 1850840bps delivery_rate 459768bps delivered:12 app_limited busy:502ms rcv_space:14480 rcv_ssthresh:64088 minrtt:250.025 snd_wnd:64512                                                                      
+ESTAB 0      0           10.10.2.1:43494    10.10.2.2:5201 
+	 cubic wscale:10,10 rto:201 rtt:0.044/0.049 ato:40 mss:1388 pmtu:1500 rcvmss:536 advmss:1388 cwnd:10 bytes_sent:179 bytes_acked:180 bytes_received:4 segs_out:8 segs_in:6 data_segs_out:2 data_segs_in:4 send 2523636364bps lastsnd:5118 lastrcv:4866 lastack:4866 pacing_rate 5018757056bps delivery_rate 2220800000bps delivered:3 app_limited busy:1ms rcv_space:13880 rcv_ssthresh:64148 minrtt:0.005 snd_wnd:65536                                                                         
+ESTAB 140702 0           10.10.2.1:43502    10.10.2.2:5201 
+	 cubic wscale:10,10 rto:201 rtt:0.027/0.015 ato:40 mss:1388 pmtu:1500 rcvmss:1388 advmss:1388 cwnd:10 bytes_sent:37 bytes_acked:38 bytes_received:34331956 segs_out:568 segs_in:24900 data_segs_out:1 data_segs_in:24886 send 4112592593bps lastsnd:4867 lastrcv:104 lastack:104 pacing_rate 8075636360bps delivery_rate 3701333328bps delivered:2 app_limited rcv_rtt:0.008 rcv_space:216096 rcv_ssthresh:358594 minrtt:0.003 snd_wnd:65536
+== tun-target: ss -tin ==
+State Recv-Q Send-Q       Local Address:Port       Peer Address:Port Process                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             
+ESTAB 0      2277620 [::ffff:10.10.2.2]:5201 [::ffff:10.10.2.1]:43502
+	 cubic wscale:10,10 rto:201 rtt:0.017/0.005 ato:40 mss:1388 pmtu:1500 rcvmss:536 advmss:1448 cwnd:372 ssthresh:372 bytes_sent:34335404 bytes_retrans:3448 bytes_acked:34331956 bytes_received:37 segs_out:24899 segs_in:568 data_segs_out:24886 data_segs_in:1 send 242981647059bps lastsnd:112 lastrcv:4875 lastack:112 pacing_rate 289449670072bps delivery_rate 43109647056bps delivered:24887 busy:4874ms rwnd_limited:4873ms(100.0%) retrans:0/5 dsack_dups:5 rcv_space:14480 rcv_ssthresh:64088 notsent:2277620 minrtt:0.003
+ESTAB 0      0       [::ffff:10.10.2.2]:5201 [::ffff:10.10.2.1]:43494
+	 cubic wscale:10,10 rto:201 rtt:0.019/0.009 ato:40 mss:1388 pmtu:1500 rcvmss:536 advmss:1448 cwnd:10 bytes_sent:4 bytes_acked:4 bytes_received:179 segs_out:5 segs_in:8 data_segs_out:4 data_segs_in:2 send 5844210526bps lastsnd:4874 lastrcv:5126 lastack:4874 pacing_rate 11612026136bps delivery_rate 3701333328bps delivered:5 app_limited rcv_space:14480 rcv_ssthresh:64088 minrtt:0.003 snd_wnd:64512
+== tun-client: tc -s qdisc show ==
+qdisc noqueue 0: dev lo root refcnt 2 
+ Sent 0 bytes 0 pkt (dropped 0, overlimits 0 requeues 0) 
+ backlog 0b 0p requeues 0
+qdisc netem 8002: dev vc root refcnt 5 limit 20000 delay 125ms
+ Sent 655139263 bytes 460186 pkt (dropped 0, overlimits 0 requeues 0) 
+ backlog 0b 0p requeues 0
+qdisc fq_codel 0: dev tun0 root refcnt 2 limit 10240p flows 1024 quantum 1500 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+ Sent 7765003 bytes 5801 pkt (dropped 0, overlimits 0 requeues 0) 
+ backlog 0b 0p requeues 0
+  maxpacket 0 drop_overlimit 0 new_flow_count 0 ecn_mark 0
+  new_flows_len 0 old_flows_len 0
+== tun-server: tc -s qdisc show ==
+qdisc noqueue 0: dev lo root refcnt 2 
+ Sent 0 bytes 0 pkt (dropped 0, overlimits 0 requeues 0) 
+ backlog 0b 0p requeues 0
+qdisc netem 8003: dev sc root refcnt 5 limit 20000 delay 125ms
+ Sent 935440180 bytes 676055 pkt (dropped 0, overlimits 0 requeues 0) 
+ backlog 4160478b 238p requeues 0
+qdisc noqueue 0: dev vs root refcnt 2 
+ Sent 0 bytes 0 pkt (dropped 0, overlimits 0 requeues 0) 
+ backlog 0b 0p requeues 0

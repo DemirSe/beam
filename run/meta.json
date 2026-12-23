@@ -1,0 +1,117 @@
+{
+  "schema": "beam-bench-meta/1",
+  "run_id": "20261223T155453Z-5940",
+  "started_at": "2026-12-23T15:54:53Z",
+  "finished_at": "2026-12-23T15:58:59Z",
+  "worktree": "/home/runner/work/beam/beam",
+  "git": {
+    "commit": "a9fb13be6f75fd79dc89367e8de07f5ad9e0a8b4",
+    "dirty": false
+  },
+  "baseline_git": {
+    "commit": null
+  },
+  "kernel": "Linux 7.0.0-1018-aws x86_64 GNU/Linux",
+  "host": {
+    "model": "Intel(R) Xeon(R) 6975P-C",
+    "logical_cpus": 4,
+    "thread_siblings": {
+      "0": "0,2",
+      "1": "1,3",
+      "2": "0,2",
+      "3": "1,3"
+    },
+    "loadavg": [
+      "0.05",
+      "0.47",
+      "0.30"
+    ]
+  },
+  "cpu_roles": {
+    "server": 2,
+    "client": 1,
+    "client_cores": [
+      0,
+      1
+    ],
+    "target": 3,
+    "driver": 0,
+    "free": [],
+    "masks": {
+      "server": "2",
+      "client": "0,1",
+      "target": "3"
+    }
+  },
+  "arms": [
+    "baseline",
+    "beam"
+  ],
+  "reps": 2,
+  "duration_s": 5,
+  "rtt_ms": 250,
+  "loss_pct": 0.0,
+  "bench_max_load": 4.0,
+  "qdisc": {
+    "client": {
+      "source": "json",
+      "kind": "netem",
+      "delay_ms": 125.0,
+      "loss_pct": null,
+      "drops": 0,
+      "overlimits": 0,
+      "qlen": 1,
+      "backlog": 54,
+      "final": true
+    },
+    "server": {
+      "source": "json",
+      "kind": "netem",
+      "delay_ms": 125.0,
+      "loss_pct": null,
+      "drops": 0,
+      "overlimits": 0,
+      "qlen": 14,
+      "backlog": 1188,
+      "final": true
+    }
+  },
+  "host_load1_before": 2.47,
+  "host_load1_after": 0.05,
+  "binaries": {
+    "beam": {
+      "path": "/home/runner/work/beam/beam/target/release/beam",
+      "sha256": "4f2a88c7108577b6057842bd33feb42364733fb0e89f0f797c11dc7235f1acba"
+    },
+    "baseline": {
+      "path": "/home/runner/work/_temp/beam-baseline",
+      "sha256": "8c107353c045ca7d0acfea4de5ccebae6f2e925844f2f5f9ff74bfb92a1b69c5"
+    },
+    "iperf3": {
+      "path": "/usr/bin/iperf3",
+      "sha256": "39ac8bc6433ea04531966469abea406c6992818dea14c801cdfb044a749cc4f0"
+    },
+    "h3_origin": {
+      "path": "/home/runner/work/beam/beam/tests/tun/h3-origin/target/debug/h3-origin",
+      "sha256": "24b118e747fd2298e4493de2ef85d2191eb9e42926cdcfcd97f6e39b871509f3"
+    }
+  },
+  "versions": {
+    "rustc": null,
+    "cargo": null,
+    "go": "go version go1.26.11 linux/amd64",
+    "python": "3.12.3",
+    "iperf3": "iperf 3.16 (cJSON 1.7.15)\nLinux ip-10-0-139-34 7.0.0-1018-aws #19~24.04.1-Ubuntu SMP PREEMPT Thu Nov 12 17:17:32 UTC 2026 x86_64\nOptional features available: CPU affinity setting, IPv6 flow label, SCTP, TCP congestion algorithm setting, sendfile / zerocopy, socket pacing, authentication, bind to device, support IPv4 don't fragment, POSIX threads",
+    "curl": "curl 8.23.0 (x86_64-pc-linux-gnu) libcurl/8.23.0 OpenSSL/4.0.3 zlib/1.3.1.zlib-ng brotli/1.2.1 zstd/1.5.7 c-ares/1.34.9 libidn2/2.3.8 libpsl/0.23.3 libssh2/1.11.1 nghttp2/1.70.0 ngtcp2/1.25.0 nghttp3/1.18.0\nRelease-Date: 2026-10-14\nProtocols: dict file ftp ftps gopher gophers http https imap imaps ipfs ipns mqtt mqtts pop3 pop3s rtsp scp sftp smtp smtps telnet tftp ws wss\nFeatures: alt-svc asyn-rr AsynchDNS brotli CAcert ECH HSTS HTTP2 HTTP3 HTTPS-proxy HTTPSIG HTTPSRR IDN IPv6 Largefile libz NTLM proxy-HTTP3 PSL SSL SSLS-EXPORT threadsafe UnixSockets zstd"
+  },
+  "large_file": {
+    "path": "/home/runner/work/_temp/bench-out/config/large.bin",
+    "bytes": 16777216,
+    "sha256": "8f0a54d402baa8184a1fe697bd2d87e6cff6a5a66217fc3747d6c4fce9bf2b26"
+  },
+  "h3": {
+    "available": true,
+    "blocked_reason": null
+  },
+  "warnings": []
+}
