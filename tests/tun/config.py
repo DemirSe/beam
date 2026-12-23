@@ -5,8 +5,7 @@ This script is test-only. It reads the throwaway REALITY fixture from
 ``TEST_CONFIG``, derives the matching X25519 public key, and writes:
 
 * ``beam.toml``          -- beam server config for the lab topology
-* ``singbox.json``       -- sing-box full-TUN client config
-* ``xray-server.json``   -- optional stock-Xray control server config
+* ``beam-client.toml``   -- optional beam-client full-TUN client config
 
 No value is printed; the caller only needs the file paths.
 """
@@ -15,7 +14,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-import json
 import os
 import re
 import sys
@@ -115,23 +113,10 @@ def main() -> int:
     parser.add_argument("--out-dir", required=True, type=Path)
     parser.add_argument("--listen", required=True, help="beam listen address, e.g. 10.10.1.1:443")
     parser.add_argument("--cover", required=True, help="REALITY cover address")
-    parser.add_argument("--singbox", action="store_true", help="also render singbox.json")
     parser.add_argument(
         "--beam-client",
         action="store_true",
         help="also render beam-client.toml (TUN client config for lab A/B)",
-    )
-    parser.add_argument("--xray", action="store_true", help="also render xray-server.json")
-    parser.add_argument(
-        "--xray-client",
-        action="store_true",
-        help="also render xray-client.json (SOCKS inbound, no TUN)",
-    )
-    parser.add_argument(
-        "--packet-encoding",
-        choices=("xudp",),
-        default="xudp",
-        help="sing-box UDP mode: xudp",
     )
     parser.add_argument(
         "--log-level",
@@ -162,49 +147,6 @@ def main() -> int:
     out.mkdir(parents=True, exist_ok=True)
     _render_beam(source, args.listen, args.cover, args.log_level, out / "beam.toml")
 
-    if args.singbox:
-        singbox = {
-            "log": {"level": args.log_level, "timestamp": True},
-            "inbounds": [
-                {
-                    "type": "tun",
-                    "tag": "tun-in",
-                    "interface_name": "tun0",
-                    "address": ["198.18.0.1/15", "fd00:1::1/64"],
-                    "mtu": int(os.environ.get("TUN_MTU", "1500")),
-                    "auto_route": False,
-                    "strict_route": False,
-                    "stack": os.environ.get("TUN_STACK", "system"),
-                }
-            ],
-            "outbounds": [
-                {
-                    "type": "vless",
-                    "tag": "proxy",
-                    "server": args.listen.rsplit(":", 1)[0],
-                    "server_port": int(args.listen.rsplit(":", 1)[1]),
-                    "uuid": user_id,
-                    "flow": flow,
-                    "packet_encoding": args.packet_encoding,
-                    "tls": {
-                        "enabled": True,
-                        "server_name": server_names[0],
-                        "utls": {"enabled": True, "fingerprint": "chrome"},
-                        "reality": {
-                            "enabled": True,
-                            "public_key": public_key,
-                            "short_id": short_ids[0],
-                        },
-                    },
-                }
-            ],
-            "route": {"auto_detect_interface": False, "final": "proxy"},
-        }
-        (out / "singbox.json").write_text(
-            json.dumps(singbox, indent=2) + "\n", encoding="utf-8"
-        )
-        (out / "singbox.json").chmod(0o600)
-
     if args.beam_client:
         tun_mtu = int(os.environ.get("TUN_MTU", "1500"))
         beam_client_toml = (
@@ -234,87 +176,6 @@ def main() -> int:
         )
         (out / "beam-client.toml").write_text(beam_client_toml, encoding="utf-8")
         (out / "beam-client.toml").chmod(0o600)
-
-    if args.xray:
-        xray_level = "warning" if args.log_level == "warn" else args.log_level
-        xray = {
-            "log": {"loglevel": xray_level},
-            "inbounds": [
-                {
-                    "listen": args.listen.rsplit(":", 1)[0],
-                    "port": int(args.listen.rsplit(":", 1)[1]),
-                    "protocol": "vless",
-                    "settings": {
-                        "clients": [{"id": user_id, "flow": flow}],
-                        "decryption": "none",
-                    },
-                    "streamSettings": {
-                        "network": "tcp",
-                        "security": "reality",
-                        "realitySettings": {
-                            "dest": args.cover,
-                            "serverNames": [server_names[0]],
-                            "privateKey": private_key,
-                            "shortIds": [short_ids[0]],
-                        },
-                    },
-                }
-            ],
-            "outbounds": [{"protocol": "freedom", "tag": "direct"}],
-        }
-        (out / "xray-server.json").write_text(
-            json.dumps(xray, indent=2) + "\n", encoding="utf-8"
-        )
-        (out / "xray-server.json").chmod(0o600)
-
-    if args.xray_client:
-        host, port = args.listen.rsplit(":", 1)
-        client = {
-            "log": {"loglevel": "warning" if args.log_level == "warn" else args.log_level},
-            "inbounds": [
-                {
-                    "listen": "127.0.0.1",
-                    "port": 11080,
-                    "protocol": "socks",
-                    "settings": {"udp": True},
-                }
-            ],
-            "outbounds": [
-                {
-                    "protocol": "vless",
-                    "settings": {
-                        "vnext": [
-                            {
-                                "address": host,
-                                "port": int(port),
-                                "users": [
-                                    {
-                                        "id": user_id,
-                                        "encryption": "none",
-                                        "flow": flow,
-                                    }
-                                ],
-                            }
-                        ]
-                    },
-                    "streamSettings": {
-                        "network": "tcp",
-                        "security": "reality",
-                        "realitySettings": {
-                            "serverName": server_names[0],
-                            "fingerprint": "chrome",
-                            "publicKey": public_key,
-                            "shortId": short_ids[0],
-                            "spiderX": "/",
-                        },
-                    },
-                }
-            ],
-        }
-        (out / "xray-client.json").write_text(
-            json.dumps(client, indent=2) + "\n", encoding="utf-8"
-        )
-        (out / "xray-client.json").chmod(0o600)
 
     return 0
 

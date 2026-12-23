@@ -2,14 +2,14 @@
 
 This document is the single source of truth for `beam` wire behavior,
 resource bounds, and client TUN/DNS semantics. Update it and add a test
-whenever wire behavior changes. The server must stay compatible with stock
-clients that use the same UUID, public key, short ID, SNI, and flow.
-That compatibility is the supported path, and the TUN interop workflow proves
-it end to end against pinned sing-box 1.14.4 and Xray 26.3.27.
+whenever wire behavior changes. Only the native `beam` clients are
+supported. Clients that are not native `beam` clients are not supported,
+and the server may reject their frames. The server requires the strict
+frame rules in this document, including a nonzero GlobalID on XUDP `New`
+frames and no per-frame destination on XUDP `Keep` frames.
 
 The tray clients in `clients/` are optional convenience. Nothing in this
-section depends on them, and any standard Xray or sing-box client that speaks
-VLESS with `xtls-rprx-vision` is expected to work.
+section depends on them.
 
 ## REALITY
 
@@ -43,7 +43,7 @@ VLESS with `xtls-rprx-vision` is expected to work.
   IPv4-like values and allowing non-IP hostnames such as `node.123`.
 - Short IDs are validated and decoded at startup into fixed 8-byte values;
   comparisons are constant-time.
-- Stock has no replay cache. beam reserves in-flight handshakes before TLS and
+- The server reserves in-flight handshakes before TLS and
   inserts the first Finished handshake into a bounded exact-replay cache.
   Capacity scales with `max_connections` (128x, clamped to 4096..131072) and is
   wired to `limits.max_connections`. Each entry is retained until its
@@ -124,7 +124,7 @@ VLESS with `xtls-rprx-vision` is expected to work.
   target address. Commands: TCP, UDP, Mux, Rvs. The response is always
   `00 00`; unknown or malformed commands are rejected. Rvs is recognised but
   not served: the server writes `00 00` and closes, because reverse streams
-  are server-side in stock Xray and stay out of scope here.
+  stay out of scope here.
 - Vision first block per direction carries the raw 16-byte UUID. Blocks carry
   command, content length, padding length, content, and zero padding. Padding
   follows the stock long/short rules, is clamped to the frame bound, and is
@@ -148,9 +148,11 @@ VLESS with `xtls-rprx-vision` is expected to work.
 - Unknown Vision commands, overlong lengths, and malformed state transitions
   are rejected rather than passed through and desynchronized.
 - A TCP destination with port 0 is rejected before any lookup or dial. On
-  `Command::Udp`, the wire parser still accepts the legacy `packetaddr`
-  sentinel (`sp.packet-addr.v2fly.arpa`) with port 0, and the server writes
-  `00 00` and closes without serving it.
+  `Command::Udp`, a port-0 destination (including the legacy `packetaddr`
+  sentinel, `sp.packet-addr.v2fly.arpa`) is rejected the same way, before
+  any lookup or dial, and the server writes `00 00` and closes without
+  serving it. A `Command::Udp` destination with a valid port is likewise
+  not served: the server writes `00 00` and closes.
 
 ## XUDP
 
@@ -163,18 +165,15 @@ VLESS with `xtls-rprx-vision` is expected to work.
   option, optional destination, optional GlobalID, payload length, payload.
   Statuses are New, Keep, End, KeepAlive; options are Data and Error.
 - Clients generally send New/Keep and close the flow with TCP FIN; do not
-  require an End. Keep frames may carry a per-datagram destination; empty or
-  non-Data Keeps do not update the session destination, and address-less Keeps
-  reuse the last destination accepted from `New` or a non-empty Data Keep.
-  The native beam client omits the destination on a Keep when it matches the
-  last destination sent for that session (the New destination or a previous
-  retargeting Keep), reducing steady-state per-datagram overhead to the
+  require an End. A Keep frame must not carry a per-datagram destination; a
+  Keep that carries one is rejected. Empty or non-Data Keeps do not update
+  the session destination, and address-less Keeps reuse the last destination
+  accepted from `New`. The native beam client omits the destination on
+  every Keep frame, reducing steady-state per-datagram overhead to the
   8-byte header (2 metadata length, 2 session id, 1 status, 1 option, 2
-  payload length) instead of 16 bytes for IPv4 or 28 bytes for IPv6. A Keep
-  with a different destination still carries the address and retargets the
-  session, so per-datagram routing and full-cone replies are preserved; the
+  payload length) instead of 16 bytes for IPv4 or 28 bytes for IPv6. The
   server resolves address-less Keeps from the session's remembered
-  destination as described above.
+  destination as described above, so full-cone replies are preserved.
   Replies are Keep with Data, plus End on closure (Error only when relay
   failed). The empty-mux timer pauses while an accepted DNS lookup is pending.
   Only requests accepted by the UDP socket or send queue refresh session idle
@@ -187,7 +186,8 @@ VLESS with `xtls-rprx-vision` is expected to work.
   Removing a live session owns its terminal report, including a reply
   failure already observed when it closes. An unknown stream ID gets a clean
   End and is discarded.
-- Accept zero GlobalID and per-frame destinations from sing-box. A nonzero
+- Require a nonzero GlobalID on `New` frames: a `New` frame with a zero
+  or missing GlobalID is rejected. A nonzero
   GlobalID may reattach a cleanly stopped retained socket across mux streams
   of the single configured user via the limiter's bounded `GlobalRetainedPool`
   (never stealing from a live active mux, never parking on handler abort or
@@ -201,7 +201,7 @@ VLESS with `xtls-rprx-vision` is expected to work.
   `max_datagram_size` closes that session with an error End. An empty Data
   payload is not forwarded; payload-less control frames are still sent.
 - Session sockets remain unconnected and accept replies from arbitrary UDP
-  sources. This preserves stock XUDP/full-cone behavior (STUN, WebRTC, P2P).
+  sources. This preserves full-cone behavior (STUN, WebRTC, P2P).
   Only a valid, non-empty reply that passes size/frame/queue/byte-budget checks
   and is handed to the writer refreshes the idle clock. Zero-length, oversize,
   encoding-drop, queue-drop, and budget-drop datagrams do **not** refresh it.
@@ -679,7 +679,7 @@ fallback.
 
 `beam-client` is a lightweight, single-purpose Rust TUN client for `beam`
 (`crates/beam-client` + `crates/beam-tun`), designed as a low-CPU, always-on
-replacement for `sing-box`. It natively supports both **Linux** (`/dev/net/tun`
+TUN client for `beam`. It natively supports both **Linux** (`/dev/net/tun`
 + `iproute2` + `systemd`) and **Windows** (`WinTun` + IP Helper + dynamic WFP +
 `BeamClient` Windows Service + unelevated `beam-tray.exe`), alongside the
 platform-independent core shared with the Android `VpnService` backend.

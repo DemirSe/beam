@@ -1,7 +1,7 @@
 //! XUDP mux frame codec.
 //!
-//! XUDP is the mux frame format used by Xray and sing-box for UDP over a VLESS
-//! stream (`v1.mux.cool`). The wire layout is:
+//! XUDP is the mux frame format for UDP over a VLESS stream
+//! (`v1.mux.cool`). The wire layout is:
 //!
 //! ```text
 //! meta_len(2 BE) | session_id(2 BE) | status(1) | option(1)
@@ -12,13 +12,17 @@
 //! ```
 //!
 //! The address is present on every `New` frame. A `Keep` frame may carry an
-//! address, but stock implementations only do so for a UDP source, so a
-//! network byte other than UDP in a `Keep` frame is treated as padding.
+//! address with the UDP network; a network byte other than UDP in a `Keep`
+//! frame is treated as padding. The codec carries the address because server
+//! replies stamp their source there; the mux server rejects a destination on
+//! a received `Keep` frame.
 //!
 //! The payload length and payload are present only when the data option is
 //! set. Frames with only the error option (normally an `End` frame) and
-//! `KeepAlive` frames end after their metadata. This matches Xray's mux reader
-//! and writer.
+//! `KeepAlive` frames end after their metadata.
+//!
+//! A `New + Data + UDP` frame must carry a nonzero GlobalID. An absent or
+//! all-zero GlobalID is rejected by both the parser and the encoder.
 //!
 //! Metadata is limited to [`MAX_METADATA_LEN`] bytes and a payload to
 //! [`MAX_PAYLOAD_LEN`] bytes. Every length is checked before use. Trailing
@@ -174,7 +178,7 @@ pub struct Frame<'a> {
     pub network: Option<TargetNetwork>,
     /// Target or reply source address, when the frame carries one.
     pub destination: Option<NetLocation>,
-    /// Global session id. An all-zero id on the wire is reported as `None`.
+    /// Global session id, present only on a `New + Data + UDP` frame.
     pub global_id: Option<[u8; GLOBAL_ID_LEN]>,
     /// Payload bytes. Empty when the data option is not set.
     pub payload: &'a [u8],
@@ -199,8 +203,8 @@ impl fmt::Debug for Frame<'_> {
 /// Values needed to encode one XUDP frame.
 ///
 /// `destination` borrows the address so a server can encode each reply without
-/// cloning the source. A destination requires a network; for `Keep` frames the
-/// network must be UDP, because that is the only address form stock peers send.
+/// cloning the source. A destination requires a network; for `Keep` frames a
+/// destination requires the UDP network.
 #[derive(Clone, Copy)]
 pub struct FrameSpec<'a> {
     /// Mux session id.
@@ -282,6 +286,9 @@ pub enum XudpError {
     /// A global id was supplied on a frame other than New+Data+UDP.
     #[error("a GlobalID is only valid on a New+Data+UDP XUDP frame")]
     UnexpectedGlobalId,
+    /// A New+Data+UDP frame has no GlobalID or an all-zero GlobalID.
+    #[error("a New+Data+UDP XUDP frame requires a nonzero GlobalID")]
+    InvalidGlobalId,
     /// Payload bytes were supplied without the data option.
     #[error("an XUDP frame without the Data option cannot carry a payload")]
     PayloadWithoutData,
@@ -337,8 +344,8 @@ pub fn parse_frame(input: &[u8]) -> Result<Option<(Frame<'_>, usize)>, XudpError
             rest = remaining;
         }
         SessionStatus::Keep => {
-            // Stock peers only attach an address to a Keep when its network
-            // byte is UDP. Anything else is padding.
+            // A Keep frame carries an address only when its network byte is
+            // UDP. Anything else is padding.
             if let Some((&first, _)) = rest.split_first()
                 && first == TargetNetwork::Udp.as_byte()
             {
@@ -354,10 +361,15 @@ pub fn parse_frame(input: &[u8]) -> Result<Option<(Frame<'_>, usize)>, XudpError
     let global_id =
         if status == SessionStatus::New && option.has_data() && network == Some(TargetNetwork::Udp)
         {
-            match rest.split_first_chunk::<GLOBAL_ID_LEN>() {
-                Some((bytes, _)) if bytes.iter().any(|&byte| byte != 0) => Some(*bytes),
-                _ => None,
+            // Native clients always send a nonzero GlobalID on this frame.
+            // A short, absent, or all-zero id is malformed, not "no retention".
+            let (bytes, _) = rest
+                .split_first_chunk::<GLOBAL_ID_LEN>()
+                .ok_or(XudpError::Truncated { field: "global id" })?;
+            if bytes.iter().all(|&byte| byte == 0) {
+                return Err(XudpError::InvalidGlobalId);
             }
+            Some(*bytes)
         } else {
             None
         };
@@ -413,10 +425,9 @@ fn parse_target(input: &[u8]) -> Result<(TargetNetwork, NetLocation, &[u8]), Xud
 /// The payload length field is written only when [`FrameSpec::option`] has the
 /// data bit set.
 ///
-/// A `New` frame requires a destination and network. A `Keep` frame may carry
-/// a destination, but only with the UDP network. `End` and `KeepAlive` frames
-/// carry neither. A nonzero global id is accepted only on a `New+Data+UDP`
-/// frame, matching Xray.
+/// A `New` frame requires a destination and network, plus a nonzero global
+/// id on a `New+Data+UDP` frame. A `Keep` frame may carry a destination, but
+/// only with the UDP network. `End` and `KeepAlive` frames carry neither.
 pub fn encode_frame(out: &mut Vec<u8>, spec: FrameSpec<'_>) -> Result<(), XudpError> {
     let start = out.len();
     let result = encode_frame_inner(out, spec);
@@ -495,6 +506,14 @@ fn encode_frame_metadata(
             && spec.network == Some(TargetNetwork::Udp))
     {
         return Err(XudpError::UnexpectedGlobalId);
+    }
+
+    if spec.status == SessionStatus::New
+        && spec.option.has_data()
+        && spec.network == Some(TargetNetwork::Udp)
+        && global_id.is_none()
+    {
+        return Err(XudpError::InvalidGlobalId);
     }
 
     if !spec.option.has_data() && payload_len != 0 {
@@ -643,7 +662,7 @@ mod tests {
             option: FrameOption::DATA,
             network: Some(TargetNetwork::Udp),
             destination: Some(&destination),
-            global_id: None,
+            global_id: Some(TEST_GLOBAL_ID),
             payload: b"hello",
         });
 
@@ -655,7 +674,7 @@ mod tests {
         assert_eq!(frame.option, FrameOption::DATA);
         assert_eq!(frame.network, Some(TargetNetwork::Udp));
         assert_eq!(frame.destination.as_ref(), Some(&destination));
-        assert_eq!(frame.global_id, None);
+        assert_eq!(frame.global_id, Some(TEST_GLOBAL_ID));
         assert_eq!(frame.payload, b"hello");
     }
 
@@ -850,8 +869,8 @@ mod tests {
         let (frame, _) = parsed(&with_id);
         assert_eq!(frame.global_id, Some(TEST_GLOBAL_ID));
 
-        // A zero id means no global session. Build it by hand because the
-        // encoder omits all-zero ids.
+        // An all-zero id on the wire is rejected, not treated as absent.
+        // Build it by hand because the encoder refuses all-zero ids.
         let mut zero_id = vec![0, 0];
         zero_id.extend_from_slice(&[0x00, 0x01]); // session id
         zero_id.extend_from_slice(&[0x01, 0x01]); // New + Data
@@ -862,10 +881,22 @@ mod tests {
         zero_id.extend_from_slice(&[0; GLOBAL_ID_LEN]);
         patch_metadata_len(&mut zero_id);
         zero_id.extend_from_slice(&0_u16.to_be_bytes());
-        let (frame, used) = parsed(&zero_id);
-        assert_eq!(used, zero_id.len());
-        assert_eq!(frame.global_id, None);
-        assert_eq!(frame.destination.as_ref(), Some(&destination));
+        assert_eq!(parse_frame(&zero_id), Err(XudpError::InvalidGlobalId));
+
+        // A missing id (metadata ends after the destination) is rejected too.
+        let mut absent_id = vec![0, 0];
+        absent_id.extend_from_slice(&[0x00, 0x01]); // session id
+        absent_id.extend_from_slice(&[0x01, 0x01]); // New + Data
+        absent_id.push(TargetNetwork::Udp.as_byte());
+        absent_id.extend_from_slice(&53_u16.to_be_bytes());
+        absent_id.push(0x01);
+        absent_id.extend_from_slice(&[192, 0, 2, 1]);
+        patch_metadata_len(&mut absent_id);
+        absent_id.extend_from_slice(&0_u16.to_be_bytes());
+        assert_eq!(
+            parse_frame(&absent_id),
+            Err(XudpError::Truncated { field: "global id" })
+        );
 
         // Without the Data option, trailing bytes are padding, not a GlobalID.
         let mut no_data = vec![0, 0];
@@ -1225,6 +1256,30 @@ mod tests {
             ),
             (
                 FrameSpec {
+                    session_id: 1,
+                    status: SessionStatus::New,
+                    option: FrameOption::DATA,
+                    network: Some(TargetNetwork::Udp),
+                    destination: Some(&destination),
+                    global_id: None,
+                    payload: b"x",
+                },
+                XudpError::InvalidGlobalId,
+            ),
+            (
+                FrameSpec {
+                    session_id: 1,
+                    status: SessionStatus::New,
+                    option: FrameOption::DATA,
+                    network: Some(TargetNetwork::Udp),
+                    destination: Some(&destination),
+                    global_id: Some([0; GLOBAL_ID_LEN]),
+                    payload: b"x",
+                },
+                XudpError::InvalidGlobalId,
+            ),
+            (
+                FrameSpec {
                     payload: b"x",
                     ..FrameSpec::new(1, SessionStatus::End)
                 },
@@ -1255,7 +1310,7 @@ mod tests {
                     option: FrameOption::DATA,
                     network: Some(TargetNetwork::Udp),
                     destination: Some(&destination),
-                    global_id: None,
+                    global_id: Some(TEST_GLOBAL_ID),
                     payload: b"x",
                 }
             ),

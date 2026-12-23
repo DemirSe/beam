@@ -1,7 +1,7 @@
 //! Generation of REALITY and VLESS identity material.
 //!
 //! The module produces the values a new deployment needs: a VLESS user id, a
-//! REALITY X25519 keypair, a short id, and an Xray-compatible client link.
+//! REALITY X25519 keypair, a short id, and a VLESS client link.
 //! Random bytes come from the aws-lc-rs source that rustls already uses, so
 //! generation adds no dependency and no second RNG.
 //!
@@ -87,8 +87,8 @@ pub fn generate_uuid() -> Result<Uuid, IdentityError> {
 
 /// Generates a REALITY short id: 8 random bytes as 16 hex characters.
 ///
-/// Xray and beam accept an even number of 2 to 16 hex characters (1 to 8
-/// bytes). Eight bytes is the largest value, and it is the length the README
+/// Beam accepts an even number of 2 to 16 hex characters (1 to 8 bytes).
+/// Eight bytes is the largest value, and it is the length the README
 /// documents.
 pub fn generate_short_id() -> Result<String, IdentityError> {
     let mut bytes = Zeroizing::new([0u8; SHORT_ID_LEN]);
@@ -96,7 +96,7 @@ pub fn generate_short_id() -> Result<String, IdentityError> {
     Ok(hex::encode(bytes.as_slice()))
 }
 
-/// The values of a stock VLESS share link.
+/// The values of a VLESS share link.
 pub struct ClientLink<'a> {
     /// VLESS user id.
     pub user_id: Uuid,
@@ -114,10 +114,8 @@ pub struct ClientLink<'a> {
     pub remark: &'a str,
 }
 
-/// Renders a `vless://` link that stock Xray and sing-box accept.
-///
-/// The parameters match a REALITY + Vision TCP outbound. `spx` is absent
-/// because both clients default it to `/`.
+/// Renders a `vless://` link for a REALITY + Vision TCP outbound,
+/// without the optional `spx` parameter.
 pub fn client_link(link: &ClientLink<'_>) -> String {
     let host = match link.host {
         host if host.contains(':') && !host.starts_with('[') => format!("[{host}]"),
@@ -274,7 +272,7 @@ idle_timeout_ms = 300000
     }
 
     #[test]
-    fn client_link_matches_the_stock_xray_format() {
+    fn client_link_matches_the_share_link_format() {
         let user_id = Uuid::parse_str("b831381d-6324-4d53-ad4f-8cda48b30811").expect("test uuid");
         let link = client_link(&ClientLink {
             user_id,

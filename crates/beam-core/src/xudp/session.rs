@@ -12,15 +12,14 @@
 //!
 //! A session socket is bound to `0.0.0.0:0` or `[::]:0` at `New`, based on the
 //! first destination. It stays unconnected: every request uses `send_to` and
-//! every reply is stamped with the actual `recv_from` source. This matches
-//! stock Xray's freedom outbound.
+//! every reply is stamped with the actual `recv_from` source.
 //!
 //! # Deliberate trade-offs
 //!
 //! - **No source allowlist.** The unconnected socket accepts a datagram from
-//!   any sender and forwards its source, exactly like stock Xray. A future
-//!   option could restrict replies to destinations this session contacted, or
-//!   to the same host, but neither stock Xray nor this version does.
+//!   any sender and forwards its source. A future option could restrict
+//!   replies to destinations this session contacted, or to the same host,
+//!   but this version deliberately does not.
 //! - **GlobalID retention is process-wide, not identity.** The limiter is
 //!   shared by every mux stream of this process, so a socket parked by one
 //!   stream can be reattached by a later stream that presents the same
@@ -34,8 +33,9 @@
 //!   global session slot, so the pool is bounded by the limiter maximum and
 //!   expiry is lazy. When the limit is reached, the earliest-expiring
 //!   retained socket is evicted before an active session is rejected.
-//! - **One socket family per session.** A `Keep` whose destination has another
-//!   family is dropped; a session does not silently gain a second socket.
+//! - **One socket family per session.** A session does not silently gain a
+//!   second socket; received `Keep` frames carry no destination, and the
+//!   session destination comes from the `New` frame.
 //! - **Domains are resolved off the mux read loop.** A bounded per-mux
 //!   resolver queues the owning frame and its suffix by session id, caches
 //!   resolved domains for a short TTL, and drains the suffix in order. IP
@@ -478,18 +478,19 @@ impl XudpSessionLimiter {
     /// Parks a cleanly stopped GlobalID socket in the process-wide pool.
     ///
     /// Returns `false` without parking when retention is disabled
-    /// (`close_expiry` is zero) or the identifier is all zero; the caller
-    /// then drops the entry and releases its slot with the session. Parking
-    /// first expires entries whose deadline has passed, then replaces any
-    /// previous entry for the same identifier, dropping the old socket and
-    /// its slot cleanly.
+    /// (`close_expiry` is zero); the caller then drops the entry and releases
+    /// its slot with the session. Callers pass a GlobalID from a validated
+    /// `New + Data + UDP` frame, which frame validation guarantees is
+    /// nonzero, so there is no all-zero branch here. Parking first expires
+    /// entries whose deadline has passed, then replaces any previous entry
+    /// for the same identifier, dropping the old socket and its slot cleanly.
     pub(crate) fn park_global_retained(
         &self,
         global_id: [u8; GLOBAL_ID_LEN],
         entry: ExpiringSession,
         close_expiry: Duration,
     ) -> bool {
-        if close_expiry.is_zero() || global_id.iter().all(|byte| *byte == 0) {
+        if close_expiry.is_zero() {
             return false;
         }
         let expired = self.global_retained.expire_retained(Instant::now());
@@ -1131,11 +1132,6 @@ impl Session {
         *lock(&self.destination)
     }
 
-    /// Records the last destination used for a datagram.
-    pub(crate) fn set_destination(&self, destination: SocketAddr) {
-        *lock(&self.destination) = destination;
-    }
-
     /// Stops the reply task. Sending is idempotent.
     ///
     /// `send_replace` stores the value even when the reply task has not yet
@@ -1226,8 +1222,8 @@ impl SessionTable {
 
     /// Removes and returns the active session attached to `global_id`.
     ///
-    /// Xray treats a GlobalID as one logical UDP flow and migrates it when a
-    /// new `New` arrives on another session id. Keeping both attachments would
+    /// A GlobalID is one logical UDP flow and migrates when a new `New`
+    /// arrives on another session id. Keeping both attachments would
     /// duplicate replies and leak a socket.
     pub(crate) fn take_by_global_id(
         &mut self,

@@ -291,7 +291,7 @@ static void test_reject_logging(void)
           strstr(syslog_last, "unknown command") != NULL);
     CHECK(strchr(syslog_last, '\n') == NULL);
 
-    /* Ensure legacy sing-box dns-on command is rejected. */
+    /* Ensure the legacy dns-on command is rejected. */
     write_file(ALLOWED_USER, "nobody\n");
     if (getuid() == 0) {
         CHECK(beam_helper_main(2, legacy) == 1);

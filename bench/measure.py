@@ -3,7 +3,7 @@
 
 The script runs inside the client network namespace (and on the client CPU
 core) and measures exactly one scenario. It snapshots the server process,
-the sing-box client process, the target process and ``/proc/stat`` before and
+the beam-client process, the target process and ``/proc/stat`` before and
 after the timed window, so the resulting JSON has:
 
 * application metrics (throughput, pps, latency percentiles, loss),
@@ -873,7 +873,7 @@ def run_h3(args: argparse.Namespace) -> tuple[dict, list[str]]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--arm", required=True, choices=("stock", "beam", "baseline"))
+    parser.add_argument("--arm", required=True, choices=("beam", "baseline"))
     parser.add_argument("--scenario", required=True)
     parser.add_argument("--rep", required=True, type=int)
     parser.add_argument("--run-id", required=True)

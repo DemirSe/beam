@@ -297,8 +297,8 @@ SERVER_LOG_PATTERNS = {
 def scan_server_logs(run_dir: Path) -> dict:
     """Scan the beam-binary server logs (candidate and prod baseline arms).
 
-    Stock Xray logs are named `<arm>-r*-server.log` with a stock arm name and
-    are not scanned: their format has none of these fields.
+    Only the baseline and beam arms run beam server binaries, so only their
+    logs carry these fields.
     """
     arms: dict[str, dict] = {}
     logs = run_dir / "logs"
@@ -1352,7 +1352,7 @@ def render_markdown(summary: dict, *, ratio_only: bool = False) -> str:
     host = meta.get("host", {})
     roles = meta.get("cpu_roles", {})
     lines: list[str] = []
-    lines.append("# Local benchmark: stock Xray v26.3.27 vs beam")
+    lines.append("# Local benchmark: baseline vs beam")
     lines.append("")
     lines.append(f"Run: `{meta.get('run_id', 'unknown')}`  ")
     lines.append(f"Generated: {meta.get('finished_at', 'unknown')}  ")
@@ -1407,11 +1407,11 @@ def render_markdown(summary: dict, *, ratio_only: bool = False) -> str:
         "(1-minute average)."
     )
     lines.append(
-        "- Client: sing-box v1.14.3 full TUN, utls chrome, "
+        "- Client: beam-client full TUN, "
         "VLESS + REALITY + Vision, XUDP; byte-identical config for both arms."
     )
     binaries = meta.get("binaries", {})
-    for name in ("beam", "stock", "singbox", "iperf3", "h3_origin"):
+    for name in ("beam", "baseline", "iperf3", "h3_origin"):
         item = binaries.get(name) or {}
         if item.get("sha256"):
             lines.append(f"- {name}: `{item['path']}` sha256 `{item['sha256'][:16]}…`")
@@ -1453,7 +1453,7 @@ def render_markdown(summary: dict, *, ratio_only: bool = False) -> str:
     lines.append("")
     lines.append(
         markdown_table(
-            ["Metric", "stock Xray", "beam", "ratio (beam/stock)", "Gate", "Result"],
+            ["Metric", "baseline", "beam", "ratio (beam/baseline)", "Gate", "Result"],
             [
                 [
                     row["label"],
@@ -1473,7 +1473,7 @@ def render_markdown(summary: dict, *, ratio_only: bool = False) -> str:
     lines.append("")
     lines.append(
         markdown_table(
-            ["Metric", "stock Xray", "beam", "ratio (beam/stock)", "Requirement", "Result"],
+            ["Metric", "baseline", "beam", "ratio (beam/baseline)", "Requirement", "Result"],
             [
                 [
                     row["label"],
@@ -1512,7 +1512,7 @@ def render_markdown(summary: dict, *, ratio_only: bool = False) -> str:
         lines.append("")
     lines.append(
         markdown_table(
-            ["Metric", "stock Xray", "beam", "ratio (beam/stock)", "Requirement", "Result"],
+            ["Metric", "baseline", "beam", "ratio (beam/baseline)", "Requirement", "Result"],
             [
                 [
                     row["label"],
@@ -1532,7 +1532,7 @@ def render_markdown(summary: dict, *, ratio_only: bool = False) -> str:
     lines.append("")
     lines.append(
         markdown_table(
-            ["Metric", "stock Xray", "beam", "ratio", "Requirement", "Result"],
+            ["Metric", "baseline", "beam", "ratio", "Requirement", "Result"],
             [
                 [
                     row["label"],

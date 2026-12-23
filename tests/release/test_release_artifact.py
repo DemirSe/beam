@@ -692,7 +692,6 @@ class ReleaseWorkflowTest(unittest.TestCase):
             self.assertIn(token, self.code)
         self.assertIn("needs: [build-windows, build-android]", self.code)
         self.assertNotIn("mingw-w64", self.code)
-        self.assertNotIn("sing-box.exe", self.code)
 
     def test_publishing_needs_a_manual_dispatch(self):
         self.assertIn("workflow_dispatch:", self.code)
@@ -1026,7 +1025,6 @@ class ReleasePublishStepTest(unittest.TestCase):
         self.assertIn("wintun.dll", notes)
         self.assertIn("install.cmd", notes)
         self.assertIn(f"{ANDROID_NAME}.apk", notes)
-        self.assertNotIn("sing-box.exe", notes)
 
     def test_refuses_an_existing_release(self):
         result = self.run_publish(GH_HAVE_RELEASE="1")

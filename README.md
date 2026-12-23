@@ -4,9 +4,9 @@
 minimal Linux server (`beam`) paired with native full-TUN clients for **Linux**,
 **Windows**, and **Android**.
 
-It replaces stock Xray on the server and sing-box on your devices with one
-small, auditable codebase with explicit resource bounds — while staying
-wire-compatible with standard Xray and sing-box clients.
+One small, auditable codebase with explicit resource bounds provides the
+server and the native clients for your devices. Only the native `beam`
+clients are supported; other clients are not supported.
 
 ## Scope
 
@@ -65,8 +65,7 @@ Key server environment overrides: `RUST_LOG` (overrides `[log] level`),
 
 All three clients run the native Rust `beam-core` + `beam-tun` engine (custom
 TCP/IP stack, built-in DoH/DNS cache, kill-switch, and automatic network
-recovery). Any stock Xray or sing-box client speaking VLESS + `xtls-rprx-vision`
-also works.
+recovery). Only these native clients are supported.
 
 | Platform | Components | Setup |
 |---|---|---|
@@ -102,8 +101,8 @@ make verify
 `make smoke` builds release binaries, checks `config.example.toml`, and syntax-checks
 tracked shell scripts.
 
-Root, TUN, netem, protocol interop (against pinned sing-box and Xray),
-benchmark, and soak campaigns run in GitHub Actions via
+Root, TUN, netem, protocol, benchmark, and soak campaigns run in GitHub
+Actions via
 [`.github/workflows/lab-hosted.yml`](.github/workflows/lab-hosted.yml) (preprod
 gate: `suite=preprod`, `profile=standard`, `baseline_ref=<prod-sha>`).
 

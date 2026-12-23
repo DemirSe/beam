@@ -933,8 +933,8 @@ impl XudpClient {
     /// family tag, the exact IP bytes (4 for IPv4, 16 for IPv6, families
     /// stay distinct so a v4-mapped v6 address never collides with the
     /// plain v4 address), and the port in big endian. The tag is truncated
-    /// to [`GLOBAL_ID_LEN`] bytes and forced nonzero, because the wire
-    /// treats an all-zero id as absent. The same `(key, src)` pair always
+    /// to [`GLOBAL_ID_LEN`] bytes and forced nonzero, because frame
+    /// validation rejects an all-zero id. The same `(key, src)` pair always
     /// derives the same id, so a reconnected mux reattaches the server-side
     /// global session for the same local flow.
     pub fn derive_global_id(key: &[u8; 32], src: SocketAddr) -> [u8; GLOBAL_ID_LEN] {
@@ -965,8 +965,24 @@ impl XudpClient {
     }
 
     /// Opens a new UDP session targeting `destination`.
+    ///
+    /// The session gets a fresh random nonzero GlobalID: frame validation
+    /// rejects a `New + Data + UDP` frame whose GlobalID is absent or zero,
+    /// so a session must always carry one. Unlike a derived id, this id
+    /// identifies only this session object, not a reconnected local flow.
     pub fn open_session(&self, destination: NetLocation) -> Result<XudpSession, XudpClientError> {
-        self.open_session_with_global_id(destination, None)
+        self.open_session_with_global_id(destination, Some(Self::fresh_global_id()))
+    }
+
+    /// Returns a fresh random nonzero GlobalID for [`Self::open_session`].
+    fn fresh_global_id() -> [u8; GLOBAL_ID_LEN] {
+        let key = Self::generate_global_id_key();
+        let mut global_id = [0u8; GLOBAL_ID_LEN];
+        global_id.copy_from_slice(&key[..GLOBAL_ID_LEN]);
+        if global_id.iter().all(|&byte| byte == 0) {
+            global_id[0] = 1;
+        }
+        global_id
     }
 
     /// Opens a new UDP session targeting `destination`, attached to a server
@@ -974,7 +990,8 @@ impl XudpClient {
     ///
     /// The id is emitted only on the session's first (`New`) frame; later
     /// `Keep` and `End` frames never carry it. An all-zero id is filtered
-    /// to `None`, matching the wire rule that treats it as absent.
+    /// to `None`; sending then fails frame encoding, because a
+    /// `New + Data + UDP` frame requires a nonzero GlobalID.
     pub fn open_session_with_global_id(
         &self,
         destination: NetLocation,
@@ -1070,7 +1087,8 @@ impl Drop for XudpClient {
 pub struct XudpSession {
     session_id: u16,
     default_dest: NetLocation,
-    /// Last destination sent to the server (`New` or a retargeting `Keep`).
+    /// Last destination sent to the server (every `New` carries it;
+    /// retargeting re-sends a `New` because `Keep` destinations are rejected).
     /// Steady-state `Keep` frames omit the destination when it matches, which
     /// is resolved by the server from the session id.
     last_dest: NetLocation,
@@ -1100,7 +1118,8 @@ impl XudpSession {
         self.send_inner(dest, payload).await
     }
 
-    /// Sends a UDP datagram to an explicit destination (XUDP per-frame retargeting).
+    /// Sends a UDP datagram to an explicit destination. A changed
+    /// destination retargets the session with a fresh `New` frame.
     pub async fn send_to(
         &mut self,
         destination: NetLocation,
@@ -1130,7 +1149,7 @@ impl XudpSession {
                 max: MAX_PAYLOAD_LEN,
             });
         }
-        let status = self.next_status();
+        let status = self.next_status_for(Some(&destination));
         let global_id = self.global_id_for(status);
         let omit_destination = status == SessionStatus::Keep && destination == self.last_dest;
         let frame = Self::encode_frame_owned(
@@ -1181,7 +1200,7 @@ impl XudpSession {
             }
             Err(mpsc::error::TrySendError::Closed(())) => return Err(XudpClientError::Closed),
         };
-        let status = self.next_status();
+        let status = self.next_status_for(Some(&destination));
         let global_id = self.global_id_for(status);
         let omit_destination = status == SessionStatus::Keep && destination == self.last_dest;
         // A dropped permit returns the reserved slot to the queue.
@@ -1217,7 +1236,7 @@ impl XudpSession {
                 max: MAX_PAYLOAD_LEN,
             });
         }
-        let status = self.next_status();
+        let status = self.next_status_for(Some(&destination));
         let global_id = self.global_id_for(status);
         let omit_destination = status == SessionStatus::Keep && destination == self.last_dest;
         let frame = Self::encode_frame_owned(
@@ -1244,11 +1263,13 @@ impl XudpSession {
         }
     }
 
-    fn next_status(&self) -> SessionStatus {
-        if self.sent_new {
-            SessionStatus::Keep
-        } else {
-            SessionStatus::New
+    /// `New` for the first frame and for retargets (the server rejects a
+    /// destination on `Keep`); `Keep` only when the destination is unchanged.
+    fn next_status_for(&self, destination: Option<&NetLocation>) -> SessionStatus {
+        match destination {
+            Some(dest) if self.sent_new && *dest == self.last_dest => SessionStatus::Keep,
+            None if self.sent_new => SessionStatus::Keep,
+            _ => SessionStatus::New,
         }
     }
 
@@ -1317,7 +1338,7 @@ impl XudpSession {
                 max: MAX_PAYLOAD_LEN,
             });
         }
-        let status = self.next_status();
+        let status = self.next_status_for(destination.as_ref());
         let include_destination = match destination.as_ref() {
             Some(dest) => !(status == SessionStatus::Keep && *dest == self.last_dest),
             None => false,
@@ -1440,7 +1461,7 @@ mod tests {
             option: FrameOption::DATA,
             network: (status == SessionStatus::New).then_some(TargetNetwork::Udp),
             destination: (status == SessionStatus::New).then_some(&dest),
-            global_id: None,
+            global_id: (status == SessionStatus::New).then_some([0x77; GLOBAL_ID_LEN]),
             payload,
         };
         let mut out = Vec::new();
@@ -1487,7 +1508,7 @@ mod tests {
                 session_id,
                 last_dest: test_dest(false),
                 default_dest: test_dest(false),
-                global_id: None,
+                global_id: Some([0x5a; GLOBAL_ID_LEN]),
                 sent_new: false,
                 table: Arc::clone(&table),
                 outbound_tx,
@@ -1525,7 +1546,7 @@ mod tests {
             option: FrameOption::DATA,
             network: dest.map(|_| TargetNetwork::Udp),
             destination: dest,
-            global_id: None,
+            global_id: (status == SessionStatus::New).then_some([0x5a; GLOBAL_ID_LEN]),
             payload,
         };
         let mut out = Vec::new();
@@ -1643,7 +1664,8 @@ mod tests {
             assert_eq!(parsed.destination, None);
             assert_eq!(parsed.payload, b"keep");
 
-            // A Keep to a new destination carries it and retargets the session.
+            // A changed destination retargets with a fresh New (Keep
+            // destinations are rejected by the server).
             session
                 .send_owned(other.clone(), alloc_owned(b"move"))
                 .await
@@ -1652,6 +1674,7 @@ mod tests {
             let (parsed, _) = parse_frame(&retarget)
                 .expect("parse retarget")
                 .expect("complete retarget");
+            assert_eq!(parsed.status, SessionStatus::New);
             assert_eq!(parsed.destination.as_ref(), Some(&other));
 
             // Later Keeps to the retargeted destination omit it again.
@@ -1790,7 +1813,7 @@ mod tests {
             session_id,
             last_dest: test_dest(false),
             default_dest: test_dest(false),
-            global_id: None,
+            global_id: Some([0x5a; GLOBAL_ID_LEN]),
             sent_new: false,
             table,
             outbound_tx,
@@ -1949,7 +1972,8 @@ mod tests {
         let dest4 = test_dest(false);
         let dest6 = test_dest(true);
 
-        // First frame on the session is `New`; later ones are `Keep`.
+        // First frame on the session is `New`; a changed destination
+        // retargets with another `New`.
         let new_frame = session
             .encode_owned(dest4.clone(), alloc_owned(b"new"))
             .expect("encode New frame");
@@ -1981,7 +2005,7 @@ mod tests {
         );
         assert_eq!(
             keep_frame,
-            expected_data_frame(SessionStatus::Keep, Some(&dest6), b"keep")
+            expected_data_frame(SessionStatus::New, Some(&dest6), b"keep")
         );
         let decoded_new = decode_all_frames(&new_frame);
         assert_eq!(decoded_new, vec![(session.session_id, b"new".to_vec())]);
@@ -3221,18 +3245,27 @@ mod tests {
         assert_eq!(id, None);
         assert!(payload.is_empty());
 
-        // An all-zero id is filtered to absent on the `New` frame.
+        // An all-zero id is filtered out, and the `New` frame then fails
+        // encoding instead of going on the wire without an id.
         let mut zero = client
             .open_session_with_global_id(dest.clone(), Some([0u8; GLOBAL_ID_LEN]))
             .expect("open session with zero global id");
-        zero.send_owned(dest.clone(), alloc_owned(b"zero"))
-            .await
-            .expect("zero new");
-        let (status, id, _) = parse_one_frame(&rx.try_recv().expect("zero frame"));
-        assert_eq!(status, SessionStatus::New);
-        assert_eq!(id, None);
+        let zero_send = zero.send_owned(dest.clone(), alloc_owned(b"zero")).await;
+        assert!(
+            matches!(
+                zero_send,
+                Err(XudpClientError::Frame(
+                    crate::xudp::XudpError::InvalidGlobalId
+                ))
+            ),
+            "an all-zero GlobalID must fail encoding: {zero_send:?}"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "no frame may be queued for a zero id"
+        );
 
-        // Plain `open_session` stays off the wire, as before.
+        // Plain `open_session` attaches a fresh random nonzero id.
         let mut plain = client
             .open_session(dest.clone())
             .expect("open plain session");
@@ -3242,6 +3275,9 @@ mod tests {
             .expect("plain new");
         let (status, id, _) = parse_one_frame(&rx.try_recv().expect("plain frame"));
         assert_eq!(status, SessionStatus::New);
-        assert_eq!(id, None);
+        assert!(
+            id.is_some_and(|id| id.iter().any(|&byte| byte != 0)),
+            "open_session must send a nonzero GlobalID, got {id:?}"
+        );
     }
 }

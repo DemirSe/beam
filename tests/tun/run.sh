@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Local full-TUN interoperability harness for beam.
+# Local full-TUN harness for beam.
 #
 # Topology (all inside one private user + mount + network namespace):
 #
@@ -7,15 +7,12 @@
 #   10.10.1.2/24 -- vc | sc -- 10.10.1.1
 #                                     10.10.2.1/24 -- vs | ts -- 10.10.2.2/24
 #                                     fd00:2::1/64                 fd00:2::2/64
-#   sing-box TUN 198.18.0.1/15 + fd00:1::1/64
+#   beam-client TUN 198.18.0.1/15 + fd00:be:a::1/126
 #   routes 10.10.2.0/24 and fd00:2::/64 to tun0
 #
-# The real sing-box v1.14.3 client uses a VLESS+REALITY+Vision outbound with
-# packet_encoding=xudp and utls=chrome. Probes cover TCP, UDP, DNS, QUIC and
-# IPv6. That client cannot show beam's IPv4 reassembly: sing-tun drops every
-# IPv4 fragment, so the udp-inner-size row is SKIP (not applicable) there. A
-# separate arm replaces it with beam-client, the only lab client that uses
-# crates/beam-tun, and runs the same probe up to a 3000-byte inner datagram.
+# The beam-client uses a VLESS+REALITY+Vision outbound with XUDP. Probes
+# cover TCP, UDP, DNS, QUIC and IPv6, including the udp-inner-size row up to
+# a 3000-byte inner datagram, which only beam's own TUN stack can show.
 # Known unimplemented server paths are reported as BLOCKED with the exact beam
 # log line; they do not make the run fail.
 #
@@ -23,24 +20,20 @@
 # built outside the beam workspace before the network namespace is entered.
 #
 # Usage:
-#   bash tests/tun/run.sh [--release] [--control] [--no-build] [--out DIR]
+#   bash tests/tun/run.sh [--release] [--no-build] [--out DIR]
 #                         [--suite tun|protocols]
 #   sudo TUN_ALLOW_ROOT=1 bash tests/tun/run.sh --release --no-build ...
 #
 # Environment:
-#   SING_BOX        sing-box binary (default: sing-box from PATH)
-#   XRAY_BIN        stock Xray binary (default: xray from PATH)
-#   BEAM_CLIENT_BIN beam-client binary for the TUN reassembly arm
-#                   (default: target/<profile>/beam-client)
+#   BEAM_CLIENT_BIN beam-client binary (default: target/<profile>/beam-client)
 #   TEST_CONFIG     beam REALITY fixture (default: config.example.toml)
 #   TUN_OUT         run directory (default: ~/.cache/beam/tun/<timestamp>)
 #   SKIP_BUILD=1    reuse target/<profile>/beam and the H3 origin binary
 #   H3_ORIGIN_BIN   use a prebuilt h3-origin binary instead of building it
-#   UDP_MODE        sing-box packet_encoding: xudp (default xudp)
 #   TUN_RTT_MS      round-trip delay to apply to the client/server veth with
 #                   netem, split evenly across both sides (default 0)
 #   TUN_LOSS_PCT    packet loss percent to apply on both veth sides (default 0)
-#   TUN_MTU         sing-box TUN MTU recorded in the environment (default 1500)
+#   TUN_MTU         TUN MTU recorded in the environment (default 1500)
 #   ALLOW_TUN_BLOCKED=1
 #                   accept a run whose matrix contains BLOCKED rows; without it
 #                   a blocked matrix exits 2
@@ -51,12 +44,11 @@
 #                   inside the private network namespace, so binaries must be
 #                   prebuilt. This is the GitHub-hosted runner path.
 #
-# --suite tun runs the nine functional probes; the udp-inner-size row comes
-# from the beam-client arm. --suite protocols runs the real-protocol
-# campaign (HTTP/1.1, HTTP/2, HTTP/3, UDP, DNS, TCP, mixed load, idle and
-# restart) through the same sing-box -> beam path and writes a validated
-# report per arm. The protocol suite also applies netem when TUN_RTT_MS or
-# TUN_LOSS_PCT is non-zero and records the qdisc evidence.
+# --suite tun runs the nine functional probes. --suite protocols runs the
+# real-protocol campaign (HTTP/1.1, HTTP/2, HTTP/3, UDP, DNS, TCP, mixed
+# load, idle and restart) through the beam-client -> beam path and writes a
+# validated report. The protocol suite also applies netem when TUN_RTT_MS
+# or TUN_LOSS_PCT is non-zero and records the qdisc evidence.
 #
 # This is a local lab harness. It never reaches an external network in the
 # measured path; only the one-time dependency/build step runs outside it.
@@ -140,13 +132,9 @@ SELF="${TUN_HARNESS_SELF:-$SELF}"
 source "$ROOT/scripts/dev-env.sh"
 
 PYTHON="${PYTHON:-python3}"
-SING_BOX="${SING_BOX:-sing-box}"
-XRAY_BIN="${XRAY_BIN:-xray}"
 TEST_CONFIG="${TEST_CONFIG:-$ROOT/config.example.toml}"
 SKIP_BUILD="${SKIP_BUILD:-0}"
-UDP_MODE="${UDP_MODE:-xudp}"
 PROFILE="debug"
-CONTROL=0
 SUITE="tun"
 OUT="${TUN_OUT:-}"
 TUN_RTT_MS="${TUN_RTT_MS:-0}"
@@ -170,17 +158,11 @@ H3_BUILD_LOG="${TUN_H3_BUILD_LOG:-}"
 while [ $# -gt 0 ]; do
   case "$1" in
     --release) PROFILE="release" ;;
-    --control) CONTROL=1 ;;
     --no-build) SKIP_BUILD=1 ;;
     --out)
       shift
       [ $# -gt 0 ] || { echo "tun-harness: --out needs a directory" >&2; exit 2; }
       OUT="$1"
-      ;;
-    --udp-mode)
-      shift
-      [ $# -gt 0 ] || { echo "tun-harness: --udp-mode needs a value" >&2; exit 2; }
-      UDP_MODE="$1"
       ;;
     --suite)
       shift
@@ -188,7 +170,7 @@ while [ $# -gt 0 ]; do
       SUITE="$1"
       ;;
     --help|-h)
-      sed -n '2,62p' "$SELF" | sed 's/^# \{0,1\}//'
+      sed -n '2,54p' "$SELF" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -199,10 +181,6 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-case "$UDP_MODE" in
-  xudp) ;;
-  *) echo "tun-harness: unknown UDP mode: $UDP_MODE" >&2; exit 2 ;;
-esac
 case "$SUITE" in
   tun|protocols) ;;
   *) echo "tun-harness: unknown suite: $SUITE" >&2; exit 2 ;;
@@ -218,15 +196,6 @@ if [ ! -f "$TEST_CONFIG" ]; then
   echo "tun-harness: test config not found: $TEST_CONFIG" >&2
   exit 1
 fi
-if [ ! -x "$SING_BOX" ]; then
-  resolved="$(command -v sing-box || true)"
-  if [ -n "$resolved" ]; then
-    SING_BOX="$resolved"
-  else
-    echo "tun-harness: sing-box not found (set SING_BOX)" >&2
-    exit 1
-  fi
-fi
 for command in "$PYTHON" ip curl dig tc ping; do
   if ! command -v "$command" >/dev/null 2>&1; then
     echo "tun-harness: required command not found: $command" >&2
@@ -236,16 +205,6 @@ done
 if [ "${SKIP_BUILD:-0}" != "1" ] && ! command -v cargo >/dev/null 2>&1; then
   echo "tun-harness: required command not found: cargo" >&2
   exit 1
-fi
-if [ "$CONTROL" = "1" ]; then
-  if [ -x "$XRAY_BIN" ]; then
-    :
-  elif command -v "$XRAY_BIN" >/dev/null 2>&1; then
-    XRAY_BIN="$(command -v "$XRAY_BIN")"
-  else
-    echo "tun-harness: --control requested but Xray was not found: $XRAY_BIN" >&2
-    exit 1
-  fi
 fi
 CURL_HTTP3=0
 if curl --version 2>/dev/null | grep -qi 'HTTP3'; then
@@ -266,41 +225,28 @@ LOG_DIR="$RUN_DIR/logs"
 CONFIG_DIR="$RUN_DIR/config"
 PROBE_DIR="$RUN_DIR/probes"
 BEAM_LOG="$LOG_DIR/beam.log"
-SINGBOX_LOG="$LOG_DIR/singbox.log"
 TARGET_LOG="$LOG_DIR/target.log"
 H3_LOG="$LOG_DIR/h3-origin.log"
-XRAY_LOG="$LOG_DIR/xray.log"
 BEAM_TSV="$RUN_DIR/results-beam.tsv"
-XRAY_TSV="$RUN_DIR/results-xray.tsv"
 PROTO_DIR="$PROBE_DIR/protocol"
 PROTO_BEAM_TSV="$RUN_DIR/protocol-results-beam.tsv"
-PROTO_XRAY_TSV="$RUN_DIR/protocol-results-xray.tsv"
 PROTO_BEAM_REPORT="$RUN_DIR/protocol-report-beam.json"
-PROTO_XRAY_REPORT="$RUN_DIR/protocol-report-xray.json"
 PROTO_HARNESS_OK=1
 RESTART_KILLED_MS=""
 : > "$BEAM_LOG"
-: > "$XRAY_LOG"
 : > "$BEAM_TSV"
-: > "$XRAY_TSV"
 : > "$PROTO_BEAM_TSV"
-: > "$PROTO_XRAY_TSV"
 if [ -n "$H3_BUILD_LOG" ] && [ -f "$H3_BUILD_LOG" ]; then
   cp "$H3_BUILD_LOG" "$LOG_DIR/h3-origin-build.log" 2>/dev/null || true
 fi
 
 BEAM_PID=""
-SINGBOX_PID=""
 BEAM_CLIENT_PID=""
-# Which process owns tun0 in the client namespace. probe_udp_sizes reads it:
-# only beam-client has a stack that makes the >MTU inner datagram observable.
-TUN_CLIENT="sing-box"
 SERVICES_PID=""
 H3_ORIGIN_PID=""
 H3_READY=0
-XRAY_PID=""
 # The active server under test: the protocol suite restarts it, so the harness
-# tracks whichever arm (beam or stock Xray) owns the listening process.
+# tracks the listening process.
 SERVER_PID=""
 SERVER_LOG=""
 SERVER_KIND=""
@@ -348,7 +294,6 @@ cleanup() {
   local status=$?
   trap - EXIT INT TERM
   set +e
-  stop_pid "$SINGBOX_PID"
   stop_pid "$BEAM_CLIENT_PID"
   server_stop
   stop_pid "$H3_ORIGIN_PID"
@@ -615,7 +560,7 @@ stop_server_scope() {
   fi
 }
 
-# server_start beam|xray [mark]: none/stopped -> starting -> running|failed.
+# server_start beam [mark]: none/stopped -> starting -> running|failed.
 # A byte mark makes readiness mean "a listening line after this offset", so a
 # restarted process cannot pass on the previous process's message.
 server_start() {
@@ -642,15 +587,6 @@ server_start() {
       SERVER_STATE=running
       return 0
     fi
-  else
-    SERVER_LOG=$XRAY_LOG
-    launch_server xray "$XRAY_BIN" run -c "$CONFIG_DIR/xray-server.json" || return 1
-    XRAY_PID=$SERVER_PID
-    if wait_for_command "$XRAY_PID" 20 \
-      ip netns exec tun-server "$PYTHON" -c 'import socket; socket.create_connection(("10.10.1.1", 443), 0.2).close()'; then
-      SERVER_STATE=running
-      return 0
-    fi
   fi
   SERVER_STATE=failed
   SERVER_PID=""
@@ -663,13 +599,8 @@ server_stop() {
     none|stopped) return 0 ;;
   esac
   SERVER_STATE=stopping
-  if [ "$SERVER_KIND" = "beam" ]; then
-    stop_pid "$BEAM_PID"
-    BEAM_PID=""
-  else
-    stop_pid "$XRAY_PID"
-    XRAY_PID=""
-  fi
+  stop_pid "$BEAM_PID"
+  BEAM_PID=""
   SERVER_PID=""
   stop_server_scope
   SERVER_STATE=stopped
@@ -781,11 +712,10 @@ write_environment() {
   {
     echo "run_dir=$RUN_DIR"
     echo "beam=$BEAM_BIN"
-    echo "sing-box=$SING_BOX"
     echo "profile=$PROFILE"
-    echo "control=$CONTROL"
     echo "suite=$SUITE"
-    echo "udp_mode=$UDP_MODE"
+    # beam-client always uses XUDP for UDP; recorded for the preprod gate.
+    echo "udp_mode=xudp"
     echo "commit=${GIT_COMMIT:-local}"
     echo "rtt_ms=$TUN_RTT_MS"
     echo "loss_pct=$TUN_LOSS_PCT"
@@ -793,17 +723,13 @@ write_environment() {
     echo "log_level=$TUN_LOG_LEVEL"
     echo "baseline_rtt_ms=$BASELINE_RTT_MS"
     echo "baseline_target_rtt_ms=$BASELINE_TARGET_RTT_MS"
-    echo "client=$("$SING_BOX" version 2>/dev/null | head -n 1 || echo unknown)"
+    echo "client=beam-client"
     echo "beam_client=$BEAM_CLIENT_BIN $("$BEAM_CLIENT_BIN" --version 2>/dev/null || echo unavailable)"
     echo "curl=$(curl --version 2>/dev/null | head -n 1 || echo unknown)"
     # sudo drops the runner's environment, so the workflow passes IMAGE_OS
     # and GIT_COMMIT explicitly; both fall back to the local values.
     echo "runner=${IMAGE_OS:-${ImageOS:-local}}"
   } > "$RUN_DIR/environment.txt"
-  "$SING_BOX" version > "$RUN_DIR/singbox-version.txt" 2>&1 || true
-  if [ -x "$XRAY_BIN" ]; then
-    "$XRAY_BIN" version > "$RUN_DIR/xray-version.txt" 2>&1 || true
-  fi
 }
 
 print_summary() {
@@ -820,20 +746,6 @@ print_summary() {
   print_table "$BEAM_TSV" "beam (server $BEAM_ADDR)"
   printf '\nsummary: %s passed, %s skipped, %s blocked, %s failed\n' \
     "$beam_pass" "$beam_skipped" "$beam_blocked" "$beam_failed"
-  if [ -s "$RUN_DIR/results-beam-client.tsv" ]; then
-    print_table "$RUN_DIR/results-beam-client.tsv" "beam-client TUN arm (same server and targets)"
-    printf '\nsummary: %s passed, %s failed\n' \
-      "$(count_status "$RUN_DIR/results-beam-client.tsv" PASS)" \
-      "$(count_status "$RUN_DIR/results-beam-client.tsv" FAIL)"
-  fi
-  if [ "$CONTROL" = "1" ] && [ -s "$XRAY_TSV" ]; then
-    local control_pass control_blocked control_failed
-    control_pass=$(count_status "$XRAY_TSV" PASS)
-    control_blocked=$(count_status "$XRAY_TSV" BLOCKED)
-    control_failed=$(count_status "$XRAY_TSV" FAIL)
-    print_table "$XRAY_TSV" "stock Xray control (same client and targets)"
-    printf '\nsummary: %s passed, %s blocked, %s failed\n' "$control_pass" "$control_blocked" "$control_failed"
-  fi
   write_environment
 }
 
@@ -1026,7 +938,7 @@ PREFLIGHTS
 
 protocol_summary() {
   local arm tsv
-  for arm in beam xray; do
+  for arm in beam; do
     tsv="$RUN_DIR/protocol-results-$arm.tsv"
     [ -s "$tsv" ] || continue
     print_table "$tsv" "$arm protocol cases"
@@ -1061,9 +973,6 @@ COMPLETE
     fi
   else
     fail_harness "no beam protocol report was produced"
-  fi
-  if [ "$CONTROL" = "1" ] && [ ! -f "$PROTO_XRAY_REPORT" ]; then
-    log "no Xray protocol report was produced (diagnostic arm only)"
   fi
 }
 
@@ -1189,8 +1098,6 @@ RESOURCES
 
 log "worktree $ROOT"
 log "run directory $RUN_DIR"
-log "sing-box UDP mode $UDP_MODE"
-log "sing-box $("$SING_BOX" version 2>/dev/null | head -n 1 || echo unknown)"
 
 if [ "$SKIP_BUILD" != "1" ]; then
   log "building beam and beam-client ($PROFILE)"
@@ -1331,35 +1238,20 @@ log "baseline RTT: client->server ${BASELINE_RTT_MS}ms, server->target ${BASELIN
 # ---------------------------------------------------------------------------
 
 log "generating the HTTPS test certificate"
-"$SING_BOX" generate tls-keypair 10.10.2.2 > "$CONFIG_DIR/tls.pem" 2> "$LOG_DIR/keygen.err" \
-  || { fail_harness "sing-box could not generate a TLS test key pair"; cat "$LOG_DIR/keygen.err" >&2; exit 1; }
-"$PYTHON" - "$CONFIG_DIR/tls.pem" "$CONFIG_DIR/target.key" "$CONFIG_DIR/target.crt" <<'PY'
-import re
-import sys
+openssl req -x509 -newkey rsa:2048 -nodes \
+  -keyout "$CONFIG_DIR/target.key" -out "$CONFIG_DIR/target.crt" \
+  -days 2 -subj "/CN=10.10.2.2" -addext "subjectAltName=IP:10.10.2.2" \
+  > "$LOG_DIR/keygen.log" 2> "$LOG_DIR/keygen.err" \
+  || { fail_harness "openssl could not generate a TLS test key pair"; cat "$LOG_DIR/keygen.err" >&2; exit 1; }
 
-text = open(sys.argv[1], encoding="utf-8").read()
-blocks = re.findall(r"-----BEGIN [A-Z ]+-----.*?-----END [A-Z ]+-----", text, re.S)
-if len(blocks) < 2 or "PRIVATE KEY" not in blocks[0] or "CERTIFICATE" not in blocks[1]:
-    raise SystemExit("unexpected tls-keypair output")
-open(sys.argv[2], "w", encoding="utf-8").write(blocks[0].strip() + "\n")
-open(sys.argv[3], "w", encoding="utf-8").write(blocks[1].strip() + "\n")
-PY
-
-XRAY_FLAG=()
-if [ "$CONTROL" = "1" ]; then
-  XRAY_FLAG=(--xray)
-fi
 export TUN_MTU
 "$PYTHON" "$HERE/config.py" \
   --test-config "$TEST_CONFIG" \
   --out-dir "$CONFIG_DIR" \
   --listen "$BEAM_ADDR" \
   --cover "$COVER" \
-  --singbox \
   --beam-client \
-  --packet-encoding "$UDP_MODE" \
-  "${XRAY_FLAG[@]}" \
-  || { fail_harness "could not render the beam/sing-box/Xray configs"; exit 1; }
+  || { fail_harness "could not render the beam configs"; exit 1; }
 
 # ---------------------------------------------------------------------------
 # Processes
@@ -1460,13 +1352,13 @@ if ! server_start beam; then
   exit 1
 fi
 
-log "starting sing-box full-TUN client"
-ip netns exec tun-client "$SING_BOX" run -c "$CONFIG_DIR/singbox.json" \
-  > "$SINGBOX_LOG" 2>&1 &
-SINGBOX_PID=$!
-if ! wait_for_command "$SINGBOX_PID" 20 ip netns exec tun-client ip link show tun0; then
-  fail_harness "sing-box did not create tun0"
-  tail -n 60 "$SINGBOX_LOG" >&2 || true
+log "starting beam-client full-TUN client"
+ip netns exec tun-client "$BEAM_CLIENT_BIN" -c "$CONFIG_DIR/beam-client.toml" \
+  > "$LOG_DIR/beam-client.log" 2>&1 &
+BEAM_CLIENT_PID=$!
+if ! wait_for_command "$BEAM_CLIENT_PID" 20 ip netns exec tun-client ip link show tun0; then
+  fail_harness "beam-client did not create tun0"
+  tail -n 60 "$LOG_DIR/beam-client.log" >&2 || true
   exit 1
 fi
 if ! ip netns exec tun-client ip link set tun0 up 2>/dev/null; then
@@ -1487,12 +1379,15 @@ if ! ip netns exec tun-client ip route get 10.10.2.2 2>/dev/null | grep -q 'dev 
   exit 1
 fi
 if [ "$IPV6_AVAILABLE" = "1" ]; then
-  # sing-box adds fd00:1::1 and the route just before this check. Duplicate
-  # address detection can briefly make the source address unusable and
-  # `ip -6 route get` fail, so retry instead of silently disabling IPv6.
+  # beam-client runs with auto_route=false here, so the harness installs the
+  # IPv6 TUN address itself (the address its router expects as the TUN-side
+  # source). Duplicate address detection can briefly make the source address
+  # unusable and `ip -6 route get` fail, so retry instead of silently
+  # disabling IPv6.
+  ip netns exec tun-client ip -6 addr replace fd00:be:a::1/126 dev tun0 2>/dev/null || true
   tun6_ready=0
   for _ in $(seq 1 30); do
-    if ip netns exec tun-client ip -6 addr show dev tun0 2>/dev/null | grep -q 'inet6 fd00:1::1' \
+    if ip netns exec tun-client ip -6 addr show dev tun0 2>/dev/null | grep -q 'inet6 fd00:be:a::1' \
       && ip netns exec tun-client ip -6 route get fd00:2::2 2>/dev/null | grep -q 'dev tun0'; then
       tun6_ready=1
       break
@@ -1573,13 +1468,6 @@ probe_udp_sizes() {
   local log="$PROBE_DIR/$arm/udp-inner-size.log"
   local out="$PROBE_DIR/$arm/udp-inner-size.json"
   local rc=0 detail
-  if [ "$TUN_CLIENT" != "beam-client" ]; then
-    # Not a pass and not a failure: sing-tun drops every IPv4 fragment, so the
-    # sizes above the MTU never reach the tunnel and the row proves nothing.
-    record "$RUN_DIR/results-$arm.tsv" "udp-inner-size" SKIP \
-      "not applicable: TUN client sing-box uses sing-tun, which drops IPv4 fragments (ipv4: fragment dropped), so the 1473/2000/3000 B inner datagrams are unobservable; beam reassembly is covered by the beam-client arm"
-    return
-  fi
   # One datagram per size across the 1500-byte MTU, each asserted byte for
   # byte; the sizes live in probe.py. The local UDP echo accepts any size, so
   # a missing reply here is the tunnel's, not a public peer's.
@@ -1727,67 +1615,10 @@ run_suite() {
   probe_https_curl "$arm"
 }
 
-# The reassembly arm: the only lab client with beam's own TUN stack, so the
-# only place where an inner datagram above the MTU proves anything. It reuses
-# the client namespace, and installs the same IPv4 route the sing-box client
-# used (its TUN config renders no IPv6 address).
-run_beam_client_arm() {
-  TUN_CLIENT="beam-client"
-  mkdir -p "$PROBE_DIR/beam-client"
-  : > "$RUN_DIR/results-beam-client.tsv"
-  printf '\n-- beam-client arm --\n'
-  log "replacing the sing-box client with beam-client"
-  stop_pid "$SINGBOX_PID"
-  SINGBOX_PID=""
-  ip netns exec tun-client "$BEAM_CLIENT_BIN" -c "$CONFIG_DIR/beam-client.toml" \
-    > "$LOG_DIR/beam-client.log" 2>&1 &
-  BEAM_CLIENT_PID=$!
-  if ! wait_for_command "$BEAM_CLIENT_PID" 20 ip netns exec tun-client ip link show tun0; then
-    fail_harness "beam-client did not create tun0"
-    tail -n 60 "$LOG_DIR/beam-client.log" >&2 || true
-    return
-  fi
-  if ! ip netns exec tun-client ip link set tun0 up 2>/dev/null; then
-    log "tun0 was already up"
-  fi
-  if ! ip netns exec tun-client ip route replace 10.10.2.0/24 dev tun0; then
-    fail_harness "could not route 10.10.2.0/24 into the beam-client tun0"
-    return
-  fi
-  if ! ip netns exec tun-client ip route get 10.10.2.2 2>/dev/null | grep -q 'dev tun0'; then
-    fail_harness "10.10.2.2 does not resolve to the beam-client tun0"
-    return
-  fi
-  probe_udp_sizes beam-client
-}
-
 if [ "$SUITE" = "protocols" ]; then
   run_protocol_suite beam
 else
   run_suite beam
-  if [ "$CONTROL" = "1" ]; then
-    # The control arm reuses the sing-box client, so the reassembly arm waits
-    # for a run without --control.
-    log "beam-client arm skipped: --control keeps sing-box for the Xray arm"
-  else
-    run_beam_client_arm
-  fi
-fi
-
-if [ "$CONTROL" = "1" ]; then
-  verify_server_scope
-  log "stopping the server under test and starting the stock Xray control"
-  server_stop
-  if ! server_start xray; then
-    fail_harness "stock Xray control did not accept connections on $BEAM_ADDR"
-    tail -n 40 "$XRAY_LOG" >&2 || true
-    exit 1
-  fi
-  if [ "$SUITE" = "protocols" ]; then
-    run_protocol_suite xray
-  else
-    run_suite xray
-  fi
 fi
 
 verify_server_scope

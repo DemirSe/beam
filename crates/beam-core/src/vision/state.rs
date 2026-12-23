@@ -66,7 +66,7 @@ impl TlsObservation {
 /// Shared TLS detector for both directions of one Vision connection.
 ///
 /// The detector spends filter credits when inspecting new signatures, even for
-/// buffers that contain no TLS signature, matching the stock writer. An already
+/// buffers that contain no TLS signature. An already
 /// buffered ServerHello may finish after those credits are exhausted; its
 /// record remains capped at [`MAX_TLS_RECORD_LEN`]. Without a pending
 /// ServerHello, exhausted-budget calls are no-ops.
@@ -107,7 +107,7 @@ impl Default for TlsDetector {
 }
 
 impl TlsDetector {
-    /// Creates a detector with the stock eight-buffer budget.
+    /// Creates a detector with the eight-buffer budget.
     pub const fn new() -> Self {
         Self {
             filter_budget: DEFAULT_FILTER_BUDGET,
@@ -260,8 +260,8 @@ impl TlsDetector {
             self.enable_xtls = true;
         }
 
-        // A valid ServerHello is conclusive: stock stops filtering even when
-        // it turns out to be TLS 1.2, too short for XTLS, or an unknown cipher.
+        // A valid ServerHello is conclusive: filtering stops even when it
+        // turns out to be TLS 1.2, too short for XTLS, or an unknown cipher.
         self.filter_budget = 0;
     }
 }
@@ -292,7 +292,7 @@ struct ServerHelloInfo {
 /// Parses the fixed ServerHello prefix and its extension block.
 ///
 /// Returns `None` for a truncated or structurally invalid record. The cipher
-/// is read from `43 + session_id_len + 1`, as in stock Xray.
+/// is read from `43 + session_id_len + 1`.
 fn parse_server_hello(record: &[u8]) -> Option<ServerHelloInfo> {
     let record_len =
         usize::from(u16::from_be_bytes([*record.get(3)?, *record.get(4)?])) + TLS_RECORD_HEADER_LEN;
@@ -365,14 +365,14 @@ fn parse_supported_versions(mut extensions: &[u8]) -> bool {
     false
 }
 
-/// Returns `true` for the TLS 1.3 cipher suites known to stock Xray.
+/// Returns `true` for a TLS 1.3 cipher suite.
 const fn is_tls13_cipher(cipher: u16) -> bool {
     matches!(cipher, 0x1301..=0x1305)
 }
 
 /// Padding lengths used while Vision framing is active.
 ///
-/// Defaults match stock Xray: `seed = {900, 500, 900, 256}`.
+/// Defaults: `seed = {900, 500, 900, 256}`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PaddingPolicy {
     seed: [u32; 4],
@@ -493,7 +493,7 @@ impl Default for VisionWriterState {
 }
 
 impl VisionWriterState {
-    /// Creates a writer with the stock detector and padding policy.
+    /// Creates a writer with the default detector and padding policy.
     pub fn new() -> Self {
         Self::with_detector(TlsDetector::new(), PaddingPolicy::default())
     }
@@ -604,7 +604,7 @@ impl VisionWriterState {
             plan.blocks.reserve(chunks.len() - plan.blocks.len());
         }
 
-        // Inspect the whole write before shaping it, like the stock writer.
+        // Inspect the whole write before shaping it.
         // Remember which buffer consumed the last filter credit so End lands on
         // the eighth inspected buffer rather than on the first one.
         let budget_at_entry = self.detector.filter_budget();
@@ -938,7 +938,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_cipher_at_the_stock_offset() {
+    fn parses_cipher_at_the_server_hello_offset() {
         for (session_id_len, padding) in [(0, 30), (8, 20), (32, 0)] {
             let hello = server_hello(0x1302, session_id_len, true, padding);
             assert!(hello.len() >= 79);
@@ -1186,7 +1186,7 @@ mod tests {
     }
 
     #[test]
-    fn long_padding_stays_in_the_stock_range() {
+    fn long_padding_stays_in_the_padding_range() {
         let policy = PaddingPolicy::default();
         for content_len in [0, 1, 100, 899] {
             for seed in 0..64 {
@@ -1205,7 +1205,7 @@ mod tests {
     }
 
     #[test]
-    fn short_padding_and_clamp_match_the_stock_rule() {
+    fn short_padding_and_clamp_match_the_clamp_rule() {
         let policy = PaddingPolicy::default();
 
         for content_len in [0, 1, 899, 900, 4096, MAX_PAYLOAD_LEN - 10] {
@@ -1358,7 +1358,7 @@ mod tests {
     #[test]
     fn observations_from_the_other_direction_cannot_enable_direct() {
         // The detector is shared by both directions of one connection, matching
-        // the stock per-connection `TrafficState`. A buffer seen on the upload
+        // the per-connection `TrafficState`. A buffer seen on the upload
         // path can mark TLS, but Direct still requires a parsed TLS 1.3
         // ServerHello and a complete application-data write.
         let mut writer = VisionWriterState::new();

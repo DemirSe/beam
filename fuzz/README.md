@@ -36,8 +36,8 @@ seed directory `fuzz/seeds/<target>/` to `cargo +nightly fuzz run`, and sets
 `fuzz/seeds/<target>/` holds synthetic seed inputs. They are pattern data only:
 a placeholder UUID, synthetic test keys, and documentation address ranges, never
 real credentials or captured traffic. `vless` seeds cover a plain TCP request, a
-Vision mux request, and a legacy UDP packetaddr-sentinel request (parsed by
-the wire parser, no longer relayed); `xudp` holds a
+Vision mux request, and a legacy UDP port-zero request (rejected by the
+header parser); `xudp` holds a
 multi-frame New/Keep/End/KeepAlive sequence; `config` holds a minimal valid
 synthetic configuration (exercising `Config::from_toml_str` semantic/derived
 checks plus `validate_fd_budget` inside the fuzz harness); and `reality_auth`

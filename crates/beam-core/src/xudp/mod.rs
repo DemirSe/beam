@@ -21,9 +21,12 @@
 //! # Scope and trade-offs
 //!
 //! - A UDP socket is unconnected and has no source allowlist. Any sender can
-//!   deliver a datagram to the session socket and have its source forwarded,
-//!   matching stock Xray. A future option could restrict replies to contacted
-//!   destinations, but v1 deliberately does not.
+//!   deliver a datagram to the session socket and have its source forwarded.
+//!   A future option could restrict replies to contacted destinations, but
+//!   v1 deliberately does not.
+//! - A `New + Data + UDP` frame must carry a nonzero GlobalID, and a received
+//!   `Keep` frame must not carry a destination. The session destination
+//!   comes from `New` and never retargets.
 //! - A GlobalID is accepted and stored, and a cleanly closed session keeps its
 //!   socket for `XudpConfig::close_expiry` in a process-wide pool inside the
 //!   session limiter, so a later `New` on *any* mux stream of this process

@@ -650,8 +650,7 @@ the empty-mux timer never closes the stream either. `read_loop` now arms one
 nonzero read, and returns `MuxError::Timeout { stage: "mux stream read" }` when
 it fires (`mux_read_deadline_is_not_extended_by_sweeps`). The semantics are "24 h
 since the last byte read from the peer", so a peer that trickles any byte more
-often than that still extends the stream; that is the documented deviation from
-stock Xray.
+often than that still extends the stream; that is the documented semantics.
 
 **D8e — teardown survives cancellation (fixed).** The drain/stop/join block
 still runs when `read_loop` returns. For every other ending — runtime shutdown,
@@ -690,14 +689,14 @@ phase gauge or empty-timer gauge.
 Closed. `closed` (first-close claim), `failed` (relay error), `stop` (task
 stop), table membership, and permit ownership all participate.
 
-**Transitions.** `New` create/reattach (`handle_new`); a `New` for an
+**Transitions.** `New` create/reattach (`handle_new`); a `New` with a zero
+or missing GlobalID is rejected. A `New` for an
 id whose live session carries a different GlobalID is dropped without an
 `End`, so the live session keeps the id until its own close path ends it.
-`Keep` may append a non-empty Data datagram and update its destination after
-address/family validation. Empty and non-Data Keeps do not retarget the session or refresh
+`Keep` may append a non-empty Data datagram. A `Keep` that carries a
+per-frame destination is rejected. Empty and non-Data Keeps do not refresh
 session activity; address-less Keeps reuse the last destination accepted from
-`New` or a non-empty Data Keep. Domain destinations may still undergo resolution
-before this guard. `End` remove; sweep removes idle
+`New`. `End` remove; sweep removes idle
 sessions; reply errors queue an error End. `close_active` is the shared
 close helper — claim → stop → fence enqueue → join ≤100 ms → End → maybe retain
 — but it is not the only close path: reply errors go through
@@ -898,10 +897,13 @@ expiry with a partially received datagram is `UdpError::Truncated`, so a
 mid-frame stall is never reported as a clean close and never sends
 `close_notify`.
 
-**Port zero.** The packetaddr sentinel is the only destination allowed to carry
-port zero: `RequestHeader` parses it, `is_packetaddr_destination` selects the
-packetaddr path, and `resolve_fixed` rejects a fixed destination with port zero
-(`fixed_udp_rejects_a_zero_port`). A TCP destination with port zero is rejected
+**Port zero.** The packetaddr sentinel carries port zero, but it is not
+allowed: `RequestHeader` parses it, and the server rejects a port-0
+destination before any lookup or dial, including the packetaddr sentinel
+on `Command::Udp`, and `resolve_fixed` rejects a fixed destination with
+port zero (`fixed_udp_rejects_a_zero_port`). A `Command::Udp` destination
+with a valid port is also not served (it gets `00 00` and a close; see
+`docs/COMPATIBILITY.md`). A TCP destination with port zero is rejected
 by `dial` before any lookup (`dial_rejects_a_zero_port_without_a_lookup`), where
 it used to fail at `connect`.
 

@@ -16,7 +16,7 @@ use crate::xudp::session::{
 };
 use std::collections::VecDeque;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
@@ -794,7 +794,7 @@ async fn tagged_echo(tag: u8) -> (SocketAddr, JoinHandle<()>) {
 }
 
 #[tokio::test]
-async fn keep_destination_is_applied_when_the_payload_is_not_empty() {
+async fn keep_with_destination_is_rejected() {
     let (first_addr, first_task) = tagged_echo(b'A').await;
     let (second_addr, second_task) = tagged_echo(b'B').await;
     let (mut client, task) = start_mux(test_config());
@@ -807,66 +807,90 @@ async fn keep_destination_is_applied_when_the_payload_is_not_empty() {
         .expect("first reply");
     assert_eq!(first.payload, b"Ahello", "session starts on A");
 
-    // A Data Keep with a destination retargets the session.
+    // A Data Keep carrying a destination is rejected and closes the mux;
+    // the session destination comes from New only and never retargets.
     write_frame(&mut client, keep_spec(7, Some(&second_loc), b"x")).await;
-    let retargeted = read_frame(&mut client, &mut buffer)
-        .await
-        .expect("retarget reply");
-    assert_eq!(retargeted.payload, b"Bx");
-
-    // Address-less Keeps reuse the destination the retarget accepted.
-    write_frame(&mut client, keep_spec(7, None, b"next")).await;
-    let second = read_frame(&mut client, &mut buffer)
-        .await
-        .expect("second reply");
-    assert_eq!(second.payload, b"Bnext");
-
-    finish(client, task).await;
-    first_task.abort();
-    second_task.abort();
-}
-
-#[tokio::test]
-async fn empty_keep_does_not_retarget_the_session() {
-    let (first_addr, first_task) = tagged_echo(b'A').await;
-    let (second_addr, second_task) = tagged_echo(b'B').await;
-    let (mut client, task) = start_mux(test_config());
-    let mut buffer = Vec::new();
-    let (first_loc, second_loc) = (net_location(first_addr), net_location(second_addr));
-
-    write_frame(&mut client, new_spec(7, &first_loc, b"hello", None)).await;
-    let first = read_frame(&mut client, &mut buffer)
-        .await
-        .expect("first reply");
-    assert_eq!(first.payload, b"Ahello", "session starts on A");
-
-    // Documented rule: a Data Keep with an empty payload is dropped and does
-    // not update the remembered destination.
-    write_frame(&mut client, keep_spec(7, Some(&second_loc), b"")).await;
-
-    write_frame(&mut client, keep_spec(7, None, b"next")).await;
-    let still_first = read_frame(&mut client, &mut buffer)
-        .await
-        .expect("address-less reply");
     assert_eq!(
-        still_first.payload, b"Anext",
-        "an empty Keep must not retarget the session"
+        read_frame(&mut client, &mut buffer).await,
+        None,
+        "a Keep with a destination must close the mux"
     );
-
-    // A later Data Keep with a payload still retargets it.
-    write_frame(&mut client, keep_spec(7, Some(&second_loc), b"x")).await;
-    let retargeted = read_frame(&mut client, &mut buffer)
-        .await
-        .expect("retarget reply");
-    assert_eq!(retargeted.payload, b"Bx");
-
-    finish(client, task).await;
+    finish_with_frame_error(client, task).await;
     first_task.abort();
     second_task.abort();
 }
 
 #[tokio::test]
-async fn non_data_keep_does_not_retarget_the_session() {
+async fn new_with_zero_global_id_is_rejected() {
+    let (first_addr, first_task) = tagged_echo(b'A').await;
+    let (mut client, task) = start_mux(test_config());
+    let mut buffer = Vec::new();
+
+    // Hand-built because the encoder refuses an all-zero GlobalID: a
+    // New+Data+UDP frame whose GlobalID is all zero is malformed and
+    // closes the mux instead of opening a session without retention.
+    let mut bytes = vec![0, 0];
+    bytes.extend_from_slice(&7_u16.to_be_bytes());
+    bytes.push(0x01); // New
+    bytes.push(0x01); // Data
+    bytes.push(0x02); // UDP
+    bytes.extend_from_slice(&first_addr.port().to_be_bytes());
+    bytes.push(0x01); // IPv4
+    bytes.extend_from_slice(&Ipv4Addr::LOCALHOST.octets());
+    bytes.extend_from_slice(&[0; GLOBAL_ID_LEN]);
+    let metadata_len = u16::try_from(bytes.len() - 2).expect("metadata length fits");
+    bytes[..2].copy_from_slice(&metadata_len.to_be_bytes());
+    bytes.extend_from_slice(&0_u16.to_be_bytes());
+    client
+        .write_all(&bytes)
+        .await
+        .expect("write zero-GlobalID New");
+
+    assert_eq!(
+        read_frame(&mut client, &mut buffer).await,
+        None,
+        "a zero GlobalID must close the mux"
+    );
+    drop(client);
+    let result = timeout(TEST_TIMEOUT, task)
+        .await
+        .expect("mux handler did not finish")
+        .expect("mux handler panicked");
+    assert!(
+        matches!(result, Err(MuxError::Frame(XudpError::InvalidGlobalId))),
+        "mux must reject a zero GlobalID: {result:?}"
+    );
+    first_task.abort();
+}
+
+#[tokio::test]
+async fn empty_keep_with_destination_is_rejected() {
+    let (first_addr, first_task) = tagged_echo(b'A').await;
+    let (second_addr, second_task) = tagged_echo(b'B').await;
+    let (mut client, task) = start_mux(test_config());
+    let mut buffer = Vec::new();
+    let (first_loc, second_loc) = (net_location(first_addr), net_location(second_addr));
+
+    write_frame(&mut client, new_spec(7, &first_loc, b"hello", None)).await;
+    let first = read_frame(&mut client, &mut buffer)
+        .await
+        .expect("first reply");
+    assert_eq!(first.payload, b"Ahello", "session starts on A");
+
+    // Even an empty-payload Data Keep carrying a destination is rejected.
+    write_frame(&mut client, keep_spec(7, Some(&second_loc), b"")).await;
+    assert_eq!(
+        read_frame(&mut client, &mut buffer).await,
+        None,
+        "an empty Keep with a destination must close the mux"
+    );
+    finish_with_frame_error(client, task).await;
+    first_task.abort();
+    second_task.abort();
+}
+
+#[tokio::test]
+async fn non_data_keep_with_destination_is_rejected() {
     let (first_addr, first_task) = tagged_echo(b'A').await;
     let (second_addr, second_task) = tagged_echo(b'B').await;
     let (mut client, task) = start_mux(test_config());
@@ -879,8 +903,8 @@ async fn non_data_keep_does_not_retarget_the_session() {
         .expect("first reply");
     assert_eq!(first.payload, b"Ahello");
 
-    // A control-only Keep (no Data option) carrying a destination updates
-    // nothing, matching the documented rule.
+    // A control-only Keep (no Data option) carrying a destination is
+    // rejected like any other Keep with a destination.
     let control_only = FrameSpec {
         session_id: 7,
         status: SessionStatus::Keep,
@@ -892,22 +916,18 @@ async fn non_data_keep_does_not_retarget_the_session() {
     };
     write_frame(&mut client, control_only).await;
 
-    write_frame(&mut client, keep_spec(7, None, b"next")).await;
-    let still_first = read_frame(&mut client, &mut buffer)
-        .await
-        .expect("address-less reply");
     assert_eq!(
-        still_first.payload, b"Anext",
-        "a non-Data Keep must not retarget the session"
+        read_frame(&mut client, &mut buffer).await,
+        None,
+        "a non-Data Keep with a destination must close the mux"
     );
-
-    finish(client, task).await;
+    finish_with_frame_error(client, task).await;
     first_task.abort();
     second_task.abort();
 }
 
 #[tokio::test]
-async fn empty_keep_with_an_unusable_family_keeps_the_session() {
+async fn empty_keep_with_an_unusable_family_destination_is_rejected() {
     let (first_addr, first_task) = tagged_echo(b'A').await;
     let (mut client, task) = start_mux(test_config());
     let mut buffer = Vec::new();
@@ -923,17 +943,16 @@ async fn empty_keep_with_an_unusable_family_keeps_the_session() {
         .expect("first reply");
     assert_eq!(first.payload, b"Ahello");
 
-    // The frame cannot be used by this V4 socket, but an empty payload means
-    // nothing is sent, nothing is resolved, and the session survives.
+    // A destination on a received Keep is rejected before any family or
+    // payload check, so the mux closes instead of keeping the session.
     write_frame(&mut client, keep_spec(7, Some(&ipv6_loc), b"")).await;
 
-    write_frame(&mut client, keep_spec(7, None, b"next")).await;
-    let still_first = read_frame(&mut client, &mut buffer)
-        .await
-        .expect("session must survive an unusable empty Keep");
-    assert_eq!(still_first.payload, b"Anext");
-
-    finish(client, task).await;
+    assert_eq!(
+        read_frame(&mut client, &mut buffer).await,
+        None,
+        "an empty Keep with a destination must close the mux"
+    );
+    finish_with_frame_error(client, task).await;
     first_task.abort();
 }
 
@@ -951,7 +970,7 @@ async fn aborting_the_mux_handler_releases_sessions_and_permits() {
     let (mut client, task) = start_mux_with_limiter(test_config(), limiter.clone());
 
     for (index, id) in (1..=3u16).enumerate() {
-        let tag = u8::try_from(index).expect("three test sessions");
+        let tag = u8::try_from(index + 1).expect("three test sessions");
         write_frame(
             &mut client,
             new_spec(id, &destination, b"hello", Some([tag; GLOBAL_ID_LEN])),
@@ -1058,7 +1077,7 @@ async fn panicking_in_the_mux_stream_releases_sessions_and_permits() {
     let task = tokio::spawn(handle_mux_stream(stream, test_config(), limiter.clone()));
 
     for (index, id) in (1..=3u16).enumerate() {
-        let tag = u8::try_from(index).expect("three test sessions");
+        let tag = u8::try_from(index + 1).expect("three test sessions");
         write_frame(
             &mut client,
             new_spec(id, &destination, b"hello", Some([tag; GLOBAL_ID_LEN])),
@@ -1296,9 +1315,21 @@ fn new_spec<'a>(
         option: FrameOption::DATA,
         network: Some(TargetNetwork::Udp),
         destination: Some(destination),
-        global_id,
+        // Frame validation requires a nonzero GlobalID on New+Data+UDP, so
+        // a `None` here means "some unique test id", never "no id". Each
+        // call gets a fresh id so unrelated sessions cannot migrate into or
+        // reattach each other.
+        global_id: global_id.or_else(|| Some(unique_test_global_id())),
         payload,
     }
+}
+
+fn unique_test_global_id() -> [u8; GLOBAL_ID_LEN] {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let value = NEXT.fetch_add(1, Ordering::Relaxed) + 1;
+    let mut id = [0u8; GLOBAL_ID_LEN];
+    id.copy_from_slice(&value.to_be_bytes());
+    id
 }
 
 fn keep_spec<'a>(
@@ -1373,6 +1404,24 @@ async fn finish(client: DuplexStream, task: JoinHandle<Result<(), MuxError>>) {
         .expect("mux handler did not finish")
         .expect("mux handler panicked");
     assert!(result.is_ok(), "mux handler failed: {result:?}");
+}
+
+/// Asserts the mux handler ended by rejecting a frame, not cleanly.
+async fn finish_with_frame_error(client: DuplexStream, task: JoinHandle<Result<(), MuxError>>) {
+    drop(client);
+    let result = timeout(TEST_TIMEOUT, task)
+        .await
+        .expect("mux handler did not finish")
+        .expect("mux handler panicked");
+    assert!(
+        matches!(
+            result,
+            Err(MuxError::Frame(XudpError::UnexpectedDestination(
+                SessionStatus::Keep
+            )))
+        ),
+        "mux must reject a Keep destination: {result:?}"
+    );
 }
 
 #[tokio::test]
@@ -1889,7 +1938,13 @@ async fn shutdown_releases_a_session_whose_reply_task_has_not_run() {
     // value and the reply task would keep the socket and global permit
     // forever. Use a one-slot limiter so a leaked permit is visible.
     let limiter = XudpSessionLimiter::new(1);
-    let (mut client, task) = start_mux_with_limiter(test_config(), limiter.clone());
+    // Retention expires almost immediately: the clean teardown parks the
+    // socket, so expire it before checking the permit came back.
+    let config = Arc::new(XudpConfig {
+        close_expiry: Duration::from_millis(1),
+        ..test_config().as_ref().clone()
+    });
+    let (mut client, task) = start_mux_with_limiter(config, limiter.clone());
     let destination = NetLocation {
         address: Address::Ipv4(Ipv4Addr::new(192, 0, 2, 1)),
         port: 9,
@@ -1906,6 +1961,7 @@ async fn shutdown_releases_a_session_whose_reply_task_has_not_run() {
         .expect("mux handler panicked");
     assert!(result.is_ok(), "mux handler failed: {result:?}");
     sleep(Duration::from_millis(20)).await;
+    limiter.expire_global_retained(Instant::now());
     assert!(
         limiter.try_acquire().is_some(),
         "shutdown leaked the session's global permit"
@@ -2012,9 +2068,15 @@ async fn burst_of_short_muxes_releases_every_global_permit() {
     let echo = spawn_ipv4_echo().await;
     let destination = net_location(echo.address);
     let limiter = XudpSessionLimiter::new(64);
+    // Retention expires almost immediately: a clean mux EOF otherwise
+    // parks each socket (and its permit) in the global pool for reattach.
+    let config = Arc::new(XudpConfig {
+        close_expiry: Duration::from_millis(1),
+        ..test_config().as_ref().clone()
+    });
 
     for _ in 0..16 {
-        let (mut client, task) = start_mux_with_limiter(test_config(), limiter.clone());
+        let (mut client, task) = start_mux_with_limiter(config.clone(), limiter.clone());
         let mut buffer = Vec::new();
         write_frame(&mut client, new_spec(1, &destination, b"q", None)).await;
         let reply = read_frame(&mut client, &mut buffer)
@@ -2025,6 +2087,9 @@ async fn burst_of_short_muxes_releases_every_global_permit() {
         finish(client, task).await;
     }
 
+    // Expire the retained sockets the clean EOFs parked, then nothing may
+    // be left accounting against the global limit.
+    limiter.expire_global_retained(Instant::now() + Duration::from_secs(1));
     let stats = limiter.stats();
     assert_eq!(
         (stats.used, stats.active, stats.retained, stats.unattributed),
@@ -2349,6 +2414,7 @@ async fn new_failures_are_counted_and_account_for_every_new_frame() {
         &mut client,
         FrameSpec {
             network: Some(TargetNetwork::Tcp),
+            global_id: None,
             ..new_spec(1, &destination, b"tcp", None)
         },
     )
@@ -2762,7 +2828,7 @@ async fn domain_new_and_keep_are_applied_in_order() {
     let mut buffer = Vec::new();
 
     write_frame(&mut client, new_spec(9, &destination, b"first", None)).await;
-    write_frame(&mut client, keep_spec(9, Some(&destination), b"second")).await;
+    write_frame(&mut client, keep_spec(9, None, b"second")).await;
     let first = read_frame(&mut client, &mut buffer)
         .await
         .expect("New must echo after domain resolution");
@@ -2822,7 +2888,7 @@ async fn slow_domain_does_not_block_an_unrelated_session() {
 }
 
 #[tokio::test]
-async fn failed_domain_keep_does_not_drop_later_frames() {
+async fn failed_domain_new_does_not_drop_later_frames() {
     let echo = spawn_ipv4_echo().await;
     let destination = net_location(echo.address);
     let bad = NetLocation {
@@ -2838,7 +2904,16 @@ async fn failed_domain_keep_does_not_drop_later_frames() {
         .expect("seed echo");
     assert_eq!(seed.payload, b"seed");
 
-    write_frame(&mut client, keep_spec(1, Some(&bad), b"bad")).await;
+    // A New to an unresolvable domain is rejected on its own session; the
+    // unrelated live session keeps working afterwards.
+    write_frame(&mut client, new_spec(2, &bad, b"bad", None)).await;
+    let rejected = read_frame(&mut client, &mut buffer)
+        .await
+        .expect("failed domain New must be answered");
+    assert_eq!(rejected.session_id, 2);
+    assert_eq!(rejected.status, SessionStatus::End);
+    assert!(rejected.option.has_error());
+
     write_frame(&mut client, keep_spec(1, None, b"after")).await;
     let reply = read_frame(&mut client, &mut buffer)
         .await
@@ -2917,6 +2992,7 @@ async fn rejected_replacement_new_does_not_supersede_a_pending_new() {
         &mut client,
         FrameSpec {
             network: Some(TargetNetwork::Tcp),
+            global_id: None,
             ..new_spec(1, &slow, b"reject", None)
         },
     )
@@ -3066,69 +3142,6 @@ async fn multiple_queued_replacements_do_not_end_the_final_attachment() {
     check_queued_replacements(3).await;
 }
 
-#[tokio::test]
-async fn queued_replacements_preserve_only_the_live_attachments_end() {
-    let echo = spawn_ipv4_echo().await;
-    let destination = net_location(echo.address);
-    let slow = NetLocation {
-        address: Address::Domain("slow-ok.test".to_owned()),
-        port: echo.address.port(),
-    };
-    let (mut client, task) = start_mux(test_config());
-    let mut buffer = Vec::new();
-    write_frame(&mut client, new_spec(1, &destination, b"seed", None)).await;
-    assert_eq!(
-        read_frame(&mut client, &mut buffer)
-            .await
-            .expect("seed reply")
-            .payload,
-        b"seed"
-    );
-    write_frame(&mut client, keep_spec(1, Some(&slow), b"live")).await;
-    for _ in 0..2 {
-        write_frame(
-            &mut client,
-            new_spec(1, &destination, b"intermediate", None),
-        )
-        .await;
-        write_frame(&mut client, keep_spec(1, None, b"stale")).await;
-        write_frame(&mut client, FrameSpec::new(1, SessionStatus::End)).await;
-    }
-    write_frame(&mut client, new_spec(1, &destination, b"final", None)).await;
-    let mut ends = 0;
-    loop {
-        let frame = read_frame(&mut client, &mut buffer)
-            .await
-            .expect("replacement reply");
-        assert_eq!(frame.session_id, 1);
-        if frame.status == SessionStatus::End {
-            ends += 1;
-            assert_eq!(ends, 1, "only the already live attachment may end");
-            assert!(!frame.option.has_error());
-        } else {
-            assert_eq!(frame.status, SessionStatus::Keep);
-            if frame.payload == b"final" {
-                assert_eq!(
-                    ends, 1,
-                    "the live attachment must close before its replacement"
-                );
-                break;
-            }
-            assert_eq!(
-                frame.payload, b"live",
-                "an intermediate attachment leaked data"
-            );
-        }
-    }
-    write_frame(&mut client, FrameSpec::new(1, SessionStatus::End)).await;
-    let end = read_frame(&mut client, &mut buffer)
-        .await
-        .expect("final close");
-    assert_eq!(end.status, SessionStatus::End);
-    assert!(!end.option.has_error());
-    finish(client, task).await;
-}
-
 async fn check_queued_replacements(replacements: usize) {
     let echo = spawn_ipv4_echo().await;
     let destination = net_location(echo.address);
@@ -3148,6 +3161,7 @@ async fn check_queued_replacements(replacements: usize) {
         &mut client,
         FrameSpec {
             network: Some(TargetNetwork::Tcp),
+            global_id: None,
             ..new_spec(1, &destination, b"reject", None)
         },
     )
@@ -3319,7 +3333,7 @@ async fn newer_global_id_attachment_removes_a_queued_older_new() {
         .expect("seed echo");
     assert_eq!(seed.payload, b"seed");
 
-    write_frame(&mut client, keep_spec(1, Some(&slow), b"pending")).await;
+    write_frame(&mut client, new_spec(1, &slow, b"pending", None)).await;
     write_frame(&mut client, FrameSpec::new(1, SessionStatus::End)).await;
     write_frame(&mut client, new_spec(1, &destination, b"old", Some(global))).await;
     write_frame(&mut client, new_spec(2, &destination, b"new", Some(global))).await;
@@ -3433,12 +3447,8 @@ async fn unknown_domain_keep_does_not_wait_on_resolution() {
         session_idle_timeout: Duration::from_millis(200),
         ..test_config().as_ref().clone()
     });
-    let destination = NetLocation {
-        address: Address::Domain("slow-ok.test".to_owned()),
-        port: 9,
-    };
     let (mut client, task) = start_mux(config);
-    write_frame(&mut client, keep_spec(1, Some(&destination), b"late")).await;
+    write_frame(&mut client, keep_spec(1, None, b"late")).await;
 
     let reply = timeout(
         Duration::from_millis(100),
@@ -3490,6 +3500,7 @@ async fn rejected_tcp_new_does_not_start_a_lookup() {
     let (mut client, task) = start_mux(config);
     let rejected = FrameSpec {
         network: Some(TargetNetwork::Tcp),
+        global_id: None,
         ..new_spec(1, &destination, b"stream", None)
     };
     write_frame(&mut client, rejected).await;
@@ -3733,7 +3744,7 @@ async fn new_ipv6_destination() {
 }
 
 #[tokio::test]
-async fn multiple_destinations_from_one_session() {
+async fn multiple_destinations_use_separate_sessions() {
     let first = spawn_ipv4_echo().await;
     let second = spawn_ipv4_echo().await;
     let first_destination = net_location(first.address);
@@ -3748,21 +3759,28 @@ async fn multiple_destinations_from_one_session() {
     assert_eq!(reply.payload, b"one");
     assert_eq!(reply.destination, Some(first_destination.clone()));
 
-    write_frame(&mut client, keep_spec(4, Some(&second_destination), b"two")).await;
+    // A session never retargets: a second destination needs its own New.
+    write_frame(&mut client, new_spec(5, &second_destination, b"two", None)).await;
     let reply = read_frame(&mut client, &mut buffer)
         .await
         .expect("second destination must echo");
+    assert_eq!(reply.session_id, 5);
     assert_eq!(reply.payload, b"two");
     assert_eq!(reply.destination, Some(second_destination.clone()));
 
-    // Without an address the session reuses its most recent destination.
+    // Without an address a session reuses the destination from its New.
     write_frame(&mut client, keep_spec(4, None, b"three")).await;
     let reply = read_frame(&mut client, &mut buffer)
         .await
-        .expect("last destination must echo");
+        .expect("first destination must still echo");
+    assert_eq!(reply.session_id, 4);
     assert_eq!(reply.payload, b"three");
-    assert_eq!(reply.destination, Some(second_destination));
+    assert_eq!(reply.destination, Some(first_destination));
 
+    write_frame(&mut client, FrameSpec::new(5, SessionStatus::End)).await;
+    let _ = read_frame(&mut client, &mut buffer)
+        .await
+        .expect("second End must be acknowledged");
     write_frame(&mut client, FrameSpec::new(4, SessionStatus::End)).await;
     let end = read_frame(&mut client, &mut buffer)
         .await
@@ -4493,7 +4511,7 @@ async fn new_send_failure_reports_an_error_end_and_keeps_the_stream() {
 }
 
 #[tokio::test]
-async fn keep_with_another_family_is_dropped_without_closing_the_session() {
+async fn keep_with_another_family_destination_is_rejected() {
     let echo = spawn_ipv4_echo().await;
     let destination = net_location(echo.address);
     let other_family = NetLocation {
@@ -4509,23 +4527,16 @@ async fn keep_with_another_family_is_dropped_without_closing_the_session() {
         .expect("IPv4 session must echo");
     assert_eq!(reply.payload, b"v4");
 
-    // The IPv6 destination cannot use the IPv4 socket; it is discarded
-    // and produces no frame.
+    // A Keep frame must not carry a destination at all, so the mux closes
+    // instead of dropping just this datagram.
     write_frame(&mut client, keep_spec(19, Some(&other_family), b"v6")).await;
-    write_frame(&mut client, keep_spec(19, None, b"still-v4")).await;
 
-    let reply = read_frame(&mut client, &mut buffer)
-        .await
-        .expect("the session must survive a family-mismatched Keep");
-    assert_eq!(reply.payload, b"still-v4");
-    assert_eq!(reply.destination, Some(destination));
-
-    write_frame(&mut client, FrameSpec::new(19, SessionStatus::End)).await;
-    let _ = read_frame(&mut client, &mut buffer)
-        .await
-        .expect("End must be acknowledged");
-
-    finish(client, task).await;
+    assert_eq!(
+        read_frame(&mut client, &mut buffer).await,
+        None,
+        "a family-mismatched Keep destination must close the mux"
+    );
+    finish_with_frame_error(client, task).await;
 }
 
 #[tokio::test]
@@ -4840,10 +4851,9 @@ async fn cached_domain_dispatch_reuses_entry_without_repeating_lookup() {
     assert_eq!(warm_new.payload, b"warm-new");
     assert_eq!(test_resolve_calls(), after_cold);
 
-    // With the unified process-wide DNS cache storing all IPs for a hostname,
-    // family-constrained `Keep` (`Some(V4)`) also hits the same cached entry
-    // without triggering a second lookup.
-    write_frame(&mut client, keep_spec(2, Some(&destination), b"keep-prime")).await;
+    // An address-less Keep reuses the session destination, so it also
+    // needs no second lookup.
+    write_frame(&mut client, keep_spec(2, None, b"keep-prime")).await;
     let keep_prime = read_frame(&mut client, &mut buffer)
         .await
         .expect("first Keep echo");
@@ -4852,7 +4862,7 @@ async fn cached_domain_dispatch_reuses_entry_without_repeating_lookup() {
     let after_keep_prime = test_resolve_calls();
     assert_eq!(after_keep_prime, after_cold);
 
-    write_frame(&mut client, keep_spec(2, Some(&destination), b"warm-keep")).await;
+    write_frame(&mut client, keep_spec(2, None, b"warm-keep")).await;
     let warm_keep = read_frame(&mut client, &mut buffer)
         .await
         .expect("warm Keep echo");

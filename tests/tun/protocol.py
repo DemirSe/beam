@@ -1077,9 +1077,9 @@ def case_udp_multidest(args) -> int:
 
     Phase one sends to the echo ports and verifies every echo. Phase two sends
     to the alternate-source port, whose replies come from a different port than
-    the one addressed. Both arms (beam and stock Xray) stop delivering replies
-    once an alternate-source reply arrives in a shared association, so the alt
-    phase is a WARN-shaped observation: correctness only covers the echo ports.
+    the one addressed. The beam client stops delivering replies once an
+    alternate-source reply arrives in a shared association, so the alt phase
+    is a WARN-shaped observation: correctness only covers the echo ports.
     """
     started = time.time()
     host, _ = split_addr(args.udp)
@@ -1113,11 +1113,11 @@ def case_udp_multidest(args) -> int:
             peers[port].add(peer[1])
 
     def destination(port: int, drain_seconds: float) -> None:
-        # One burst per destination, then a drain: sing-box drops the tail of a
-        # burst when the association retargets several destinations within one
-        # RTT (both arms behave identically), so the destinations are separated
-        # by their own reply window. The association, socket and server are
-        # shared for the whole case.
+        # One burst per destination, then a drain: the client drops the tail
+        # of a burst when the association retargets several destinations
+        # within one RTT, so the destinations are separated by their own
+        # reply window. The association, socket and server are shared for
+        # the whole case.
         for index in range(args.packets):
             payload = f"multidest-{port}-{index}-".encode() * 3
             sock.sendto(payload, (host, port))

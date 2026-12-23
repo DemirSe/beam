@@ -50,11 +50,9 @@ class GateTests(unittest.TestCase):
                 f"commit={COMMIT}\nudp_mode={mode}\nrtt_ms=250\nloss_pct=0\n", encoding="utf-8"
             )
             (base / "results-beam.tsv").write_text(
-                "".join(f"{probe}\tPASS\tdetail\n" for probe in gate.PROBES), encoding="utf-8"
-            )
-            (base / "results-beam-client.tsv").write_text(
                 "".join(
-                    f"{probe}\tPASS\tdetail\n" for probe in gate.CLIENT_PROBES
+                    f"{probe}\tPASS\tdetail\n"
+                    for probe in (*gate.PROBES, *gate.CLIENT_PROBES)
                 ),
                 encoding="utf-8",
             )
@@ -214,16 +212,24 @@ class GateTests(unittest.TestCase):
         self.assertTrue(any(f"tun/xudp: {gate.PROBES[0]}" in item for item in problems))
 
     def test_a_missing_beam_client_row_fails(self) -> None:
-        # The inner-datagram sizes are decided only by the beam-client arm, so
-        # a run without that evidence must not pass.
+        # The inner-datagram sizes are decided only by beam's own TUN stack,
+        # so a SKIP or a missing udp-inner-size row must not pass.
         self._good()
-        path = self.root / "tun" / "xudp" / "results-beam-client.tsv"
-        path.write_text("udp-inner-size\tSKIP\tnot applicable\n", encoding="utf-8")
+        path = self.root / "tun" / "xudp" / "results-beam.tsv"
+        rows = path.read_text(encoding="utf-8")
+        path.write_text(
+            rows.replace("udp-inner-size\tPASS", "udp-inner-size\tSKIP"),
+            encoding="utf-8",
+        )
         problems = self._check()
-        self.assertTrue(any("beam-client" in item for item in problems))
-        path.unlink()
+        self.assertTrue(any("udp-inner-size" in item for item in problems))
+        rows = "".join(
+            line for line in rows.splitlines(keepends=True)
+            if not line.startswith("udp-inner-size\t")
+        )
+        path.write_text(rows, encoding="utf-8")
         problems = self._check()
-        self.assertTrue(any("beam-client" in item for item in problems))
+        self.assertTrue(any("udp-inner-size" in item for item in problems))
 
     def test_dirty_stale_baseline_or_log_gate_fails(self) -> None:
         self._good()
@@ -518,7 +524,8 @@ class WorkflowTests(unittest.TestCase):
         # the stress suite and preprod stress phase, which need neither.
         self.assertEqual(lab.count("if: inputs.suite != 'stress' && matrix.phase != 'stress'"), 3)
         self.assertIn("name: Restore pinned lab tools", lab)
-        self.assertIn("inputs.baseline_ref != '' && (inputs.suite != 'preprod' || matrix.phase == 'bench')", lab)
+        self.assertIn("(inputs.suite != 'preprod' || matrix.phase == 'bench')", lab)
+        self.assertIn("inputs.suite == 'both' || inputs.suite == 'bench'", lab)
         self.assertIn("name: preprod-gate-${{ github.run_id }}-${{ matrix.phase }}", lab)
         self.assertIn("if: always() && inputs.publish && inputs.suite != 'preprod'", lab)
 

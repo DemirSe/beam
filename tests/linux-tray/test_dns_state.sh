@@ -13,9 +13,9 @@ mkdir -p "$DNS_DIR" "$BIN_DIR"
 
 INSTALL="$HERE/../../clients/linux-tray/install.sh"
 
-# 1. Syntax check and zero sing-box / legacy leftovers in install.sh.
+# 1. Syntax check and zero legacy leftovers in install.sh.
 bash -n "$INSTALL"
-for forbidden in sing-box libcronet sbtun0 config-policy 99-beam.conf config.json; do
+for forbidden in libcronet sbtun0 config-policy 99-beam.conf config.json; do
     if grep -qF "$forbidden" "$INSTALL"; then
         echo "install.sh: unexpected legacy reference: $forbidden" >&2
         exit 1

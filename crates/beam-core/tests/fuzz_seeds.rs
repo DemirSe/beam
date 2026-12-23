@@ -13,15 +13,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use aws_lc_rs::{aead, agreement, hkdf};
+use beam_core::address::AddressError;
 use beam_core::address::{Address, NetLocation};
 use beam_core::config::Config;
 use beam_core::reality::{AuthError, RealityAuthConfig, authenticate};
 use beam_core::tls::ClientHello;
-use beam_core::vless::{Command, RequestHeader, VISION_ADDONS};
-
-/// Legacy packetaddr sentinel domain. The wire parser still accepts it as a
-/// `Command::Udp` destination even though the server no longer relays it.
-const PACKETADDR_MAGIC_DOMAIN: &str = "sp.packet-addr.v2fly.arpa";
+use beam_core::vless::{Command, RequestHeader, VISION_ADDONS, VlessError};
 use beam_core::xudp::{
     FrameOption, FrameSpec, GLOBAL_ID_LEN, SessionStatus, TargetNetwork, encode_frame, parse_frame,
 };
@@ -109,30 +106,30 @@ fn vless_seeds() -> Vec<(&'static str, Vec<u8>)> {
         Some(&ipv4([192, 0, 2, 1], 443)),
         b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n",
     );
-    // A mux request carrying the stock Vision addons and a body prefix.
+    // A mux request carrying the Vision addons and a body prefix.
     let mux = request(Command::Mux, VISION_ADDONS, None, b"\x00\x01hello");
-    // A legacy UDP request for the packetaddr sentinel: port zero is part of
-    // the sentinel, and the body carries the inner address.
-    let mut packetaddr_body = vec![1];
-    packetaddr_body.extend_from_slice(&[192, 0, 2, 53]);
-    packetaddr_body.extend_from_slice(&53_u16.to_be_bytes());
-    packetaddr_body.extend_from_slice(b"query");
-    let packetaddr = request(
+    // A legacy UDP request with a zero port. Native clients never send a
+    // zero port, and the header parser rejects it as an invalid destination
+    // before command dispatch, so this seed exercises the rejection path.
+    let mut port_zero_body = vec![1];
+    port_zero_body.extend_from_slice(&[192, 0, 2, 53]);
+    port_zero_body.extend_from_slice(&53_u16.to_be_bytes());
+    port_zero_body.extend_from_slice(b"query");
+    let port_zero = request(
         Command::Udp,
         &[],
-        Some(&domain(PACKETADDR_MAGIC_DOMAIN, 0)),
-        &packetaddr_body,
+        Some(&domain("example.com", 0)),
+        &port_zero_body,
     );
     vec![
         ("tcp_ipv4_request", tcp),
         ("mux_vision_request", mux),
-        ("udp_packetaddr_request", packetaddr),
+        ("udp_port_zero_request", port_zero),
     ]
 }
 
 fn xudp_seeds() -> Vec<(&'static str, Vec<u8>)> {
     let first = ipv4([192, 0, 2, 1], 53);
-    let second = ipv4([198, 51, 100, 7], 443);
     let global_id = [0x3c; GLOBAL_ID_LEN];
     let mut bytes = Vec::new();
     let frames = [
@@ -142,15 +139,17 @@ fn xudp_seeds() -> Vec<(&'static str, Vec<u8>)> {
             option: FrameOption::DATA,
             network: Some(TargetNetwork::Udp),
             destination: Some(&first),
-            global_id: None,
+            global_id: Some(global_id),
             payload: b"\x00\x01query",
         },
         FrameSpec {
             session_id: 1,
             status: SessionStatus::Keep,
             option: FrameOption::DATA,
-            network: Some(TargetNetwork::Udp),
-            destination: Some(&second),
+            // A received Keep carries no destination; the session keeps the
+            // destination from its New frame.
+            network: None,
+            destination: None,
             global_id: None,
             payload: b"\x00\x02answer",
         },
@@ -205,6 +204,15 @@ fn check_seed(path: &Path, bytes: &[u8]) {
 fn vless_seeds_are_valid_synthetic_requests() {
     for (name, bytes) in vless_seeds() {
         check_seed(&seeds_dir().join("vless").join(name), &bytes);
+        if name == "udp_port_zero_request" {
+            // The zero-port destination is rejected at parse time; there is
+            // no header or body to assert on.
+            assert_eq!(
+                RequestHeader::parse(&bytes),
+                Err(VlessError::Address(AddressError::InvalidAddress))
+            );
+            continue;
+        }
         let (header, body) = RequestHeader::parse(&bytes).expect("seed must parse");
         match name {
             "tcp_ipv4_request" => {
@@ -218,17 +226,6 @@ fn vless_seeds_are_valid_synthetic_requests() {
                 assert!(header.addons.is_vision());
                 assert_eq!(header.destination, None);
                 assert_eq!(body, b"\x00\x01hello");
-            }
-            "udp_packetaddr_request" => {
-                assert_eq!(header.command, Command::Udp);
-                let destination = header.destination.expect("UDP carries a destination");
-                assert_eq!(destination.port, 0, "the sentinel keeps port zero");
-                assert_eq!(
-                    destination.address,
-                    Address::Domain(PACKETADDR_MAGIC_DOMAIN.to_owned()),
-                    "the sentinel domain must survive parsing"
-                );
-                assert_eq!(body.first(), Some(&1), "inner IPv4 address type");
             }
             other => panic!("unexpected vless seed {other}"),
         }

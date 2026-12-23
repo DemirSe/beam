@@ -18,21 +18,6 @@ on:
         required: false
         default: false
         type: boolean
-      rounds:
-        description: 'Comparison rounds (1-3, clamped)'
-        required: false
-        default: '3'
-        type: string
-      compare_singbox:
-        description: 'Run head-to-head comparison against sing-box.exe'
-        required: false
-        default: true
-        type: boolean
-      multi_flow:
-        description: 'Measure 4-flow concurrent download (multi4_mbps) in head-to-head comparison'
-        required: false
-        default: false
-        type: boolean
 
 permissions:
   contents: read
@@ -149,60 +134,13 @@ jobs:
           }
           Write-Host 'Live secret is present; starting the live end-to-end run.'
 
-      - name: Download and verify pinned sing-box (Windows amd64)
-        if: inputs.compare_singbox
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          # Load pins from tests/stress/pinned_versions.env (shared with Linux workflows).
-          $pins = @{}
-          foreach ($raw in Get-Content 'tests/stress/pinned_versions.env') {
-            if (-not $raw -or $raw.StartsWith('#')) { continue }
-            if ($raw -cmatch '^([A-Z0-9_]+)="([^"]+)"$') {
-              $pins[$matches[1]] = $matches[2]
-            } else {
-              throw "Malformed line in tests/stress/pinned_versions.env: $raw"
-            }
-          }
-          $version = $pins['SING_BOX_VERSION']
-          $expectedZipSha256 = $pins['SING_BOX_WIN_SHA256']
-          if (-not $version -or -not $expectedZipSha256) {
-            throw 'Missing SING_BOX_VERSION or SING_BOX_WIN_SHA256 in tests/stress/pinned_versions.env'
-          }
-          $sbZip = Join-Path $env:RUNNER_TEMP 'sing-box-windows-amd64.zip'
-          $sbDir = Join-Path $env:RUNNER_TEMP 'sing-box-extracted'
-          Invoke-WebRequest -Uri "https://github.com/SagerNet/sing-box/releases/download/v$version/sing-box-$version-windows-amd64.zip" -OutFile $sbZip
-          $actual = (Get-FileHash -Path $sbZip -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($actual -ne $expectedZipSha256) {
-            throw "sing-box zip SHA-256 mismatch: got $actual, expected $expectedZipSha256"
-          }
-          Write-Host "Verified sing-box zip SHA-256: $actual"
-          if (Test-Path $sbDir) { Remove-Item -Recurse -Force $sbDir }
-          Expand-Archive -Path $sbZip -DestinationPath $sbDir -Force
-          $exe = Get-ChildItem -Path $sbDir -Filter 'sing-box.exe' -Recurse |
-            Select-Object -First 1 -ExpandProperty FullName
-          if (-not $exe) { throw 'sing-box.exe not found in the release zip' }
-          Add-Content -Path $env:GITHUB_ENV -Value "SINGBOX_EXE=$exe"
-
       - name: Live end-to-end run (disconnects and uninstalls even on failure)
-        if: ${{ !inputs.compare_singbox }}
         shell: pwsh
         env:
           BEAM_LIVE_VLESS_LINK: ${{ secrets.BEAM_LIVE_VLESS_LINK }}
         run: |
           $extracted = Join-Path $env:RUNNER_TEMP 'windows-live-e2e\extracted'
           pwsh -NoProfile -File scripts/windows-live-e2e.ps1 -PackageDir $extracted
-
-      - name: Live head-to-head run (beam-client vs sing-box, sequential)
-        if: inputs.compare_singbox
-        shell: pwsh
-        env:
-          BEAM_LIVE_VLESS_LINK: ${{ secrets.BEAM_LIVE_VLESS_LINK }}
-        run: |
-          $extracted = Join-Path $env:RUNNER_TEMP 'windows-live-e2e\extracted'
-          $vsArgs = @('-PackageDir', $extracted, '-SingboxExe', $env:SINGBOX_EXE, '-CompareSingbox', '-Rounds', '${{ inputs.rounds }}')
-          if ('${{ inputs.multi_flow }}' -eq 'true') { $vsArgs += '-MultiFlow' }
-          pwsh -NoProfile -File scripts/windows-vs-singbox.ps1 @vsArgs
 
       - name: Live behavioral checks (routes, DNS, IPv6, restart, crash recovery, hang recovery)
         if: inputs.run_behavior_checks && !cancelled()

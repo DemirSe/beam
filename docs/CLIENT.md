@@ -1,8 +1,7 @@
 # Client setup
 
 `beam` ships native Rust TUN clients for Linux, Windows, and Android (`clients/`).
-Any standard Xray or sing-box client that speaks VLESS with `xtls-rprx-vision`
-also works against the `beam` server.
+Only these native clients are supported.
 
 The server runbook is in [`DEPLOY.md`](DEPLOY.md).
 
@@ -84,31 +83,6 @@ The primary Android path is the native Android client (`crates/beam-android` +
 `clients/android`, `:vpn` process isolation, Keystore storage, and `vless://`
 link or QR import), documented in
 [`clients/android/README.md`](../clients/android/README.md).
-
-The `sing-box` JSON profile below is a legacy/optional alternative for devices
-running `sing-box` instead of the native Android app. Keep it as a mode-0600
-file under `$HOME/.config/beam/` (for example `$HOME/.config/beam/android.json`).
-It contains the live UUID, the REALITY keys, and the DoH path
-(`https://dns.nextdns.io/<PROFILE_ID>`). Do not commit it.
-
-Each profile pins two resolver addresses instead of resolving the name at run
-time: a nearby address (`203.0.113.10`) and an anycast fallback
-(`198.51.100.20`). These are documentation addresses. Replace them with current
-addresses from the provider and update every client profile together. A
-documentation IPv6 address such as `2001:db8::1` must never be configured,
-because the mobile profile is IPv4-only.
-
-The repository root holds no live profile. If a device needs a copy in the
-repository, place it as `mobile-singbox.json` and confirm that Git ignores it.
-The file is ignored by `.gitignore`, but the check is manual.
-
-The profile is IPv4-only on every profile, with no option to change that: it
-carries no IPv6 TUN address, omits the IPv6 DoH bootstrap entries, and rejects
-IPv6 with the first route rule `{"ip_version": 6, "action": "reject"}`. It
-uses `stack: system`, MTU 1500, `auto_route` on, and no generic mux. Like the Linux profile, it rejects UDP/443
-before sniffing with `method: default` and `no_drop: true`. H3 fails fast and
-the client falls back to HTTP/2; H3 is intentionally unavailable in this
-profile. The TCP/REALITY path is unchanged.
 
 The native Windows client (`beam-client.exe` Windows Service + unelevated
 `beam-tray.exe` + `%ProgramData%\beam\client.toml`) is documented in

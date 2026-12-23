@@ -29,7 +29,7 @@ pub const VLESS_VERSION: u8 = 0;
 ///
 /// A maximally sized addons field (255 bytes) combined with a maximally sized
 /// domain destination (259 bytes) would exceed this limit and is rejected. In
-/// practice stock clients use empty or 18-byte addons and short domain names.
+/// practice clients use empty or 18-byte addons and short domain names.
 pub const MAX_REQUEST_HEADER_LEN: usize = 512;
 
 /// Maximum addons length allowed by the one-byte wire field.
@@ -38,10 +38,10 @@ pub const MAX_ADDONS_LEN: usize = u8::MAX as usize;
 /// Flow value used by XTLS Vision.
 pub const VISION_FLOW: &str = "xtls-rprx-vision";
 
-/// Wire length of the stock Vision addons protobuf message.
+/// Wire length of the Vision addons protobuf message.
 pub const VISION_ADDONS_LEN: u8 = 0x12;
 
-/// Protobuf bytes stock Xray sends for the Vision flow.
+/// Protobuf bytes for the Vision flow.
 ///
 /// This is field 1 (`0x0a`), length 16 (`0x10`), followed by
 /// [`VISION_FLOW`].
@@ -192,7 +192,7 @@ impl<'a> Addons<'a> {
         Self::EMPTY
     }
 
-    /// Returns the stock XTLS Vision addons.
+    /// Returns the XTLS Vision addons.
     pub const fn vision() -> Self {
         Self {
             flow: Some(VISION_FLOW),
@@ -276,8 +276,9 @@ pub struct RequestHeader<'a> {
     pub version: u8,
     /// The raw 16-byte user id sent by the client.
     ///
-    /// Xray authenticates after zeroing bytes 6 and 7 but retains these raw
-    /// bytes for the Vision prefix, so the parser preserves them unchanged.
+    /// Authentication zeroes bytes 6 and 7 before account matching but
+    /// retains these raw bytes for the Vision prefix, so the parser
+    /// preserves them unchanged.
     pub user_id: [u8; 16],
     /// The parsed addons.
     pub addons: Addons<'a>,
@@ -310,6 +311,12 @@ impl<'a> RequestHeader<'a> {
 
         let (destination, body) = if command.has_destination() {
             let (destination, body) = NetLocation::parse_port_address(reader.remaining())?;
+            // Port zero is not a routable destination. Native clients never
+            // send it, so reject it here like any other invalid destination
+            // instead of letting it reach command dispatch.
+            if destination.port == 0 {
+                return Err(VlessError::Address(AddressError::InvalidAddress));
+            }
             (Some(destination), body)
         } else {
             (None, reader.remaining())
@@ -374,8 +381,8 @@ impl<'a> RequestHeader<'a> {
 
 /// The VLESS response header.
 ///
-/// Xray always sends `00 00`, does not echo the requested flow, and carries no
-/// other fields. This type therefore has no state.
+/// The response is always `00 00`: it does not echo the requested flow and
+/// carries no other fields. This type therefore has no state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ResponseHeader;
 
@@ -411,7 +418,7 @@ impl ResponseHeader {
     }
 }
 
-/// Appends the stock VLESS response header to `out`.
+/// Appends the VLESS response header to `out`.
 pub fn encode_response(out: &mut Vec<u8>) {
     ResponseHeader::new().encode(out);
 }
@@ -668,6 +675,20 @@ mod tests {
             })
         );
         assert_eq!(body, b"datagram");
+    }
+
+    #[test]
+    fn rejects_zero_port_destination() {
+        // A zero port is never a routable destination, for TCP or UDP.
+        for command in [Command::Tcp, Command::Udp] {
+            let destination = ipv4_destination(0);
+            let input = request(&[], command, Some(&destination), b"payload");
+            assert_eq!(
+                RequestHeader::parse(&input),
+                Err(VlessError::Address(AddressError::InvalidAddress)),
+                "{command:?} with port zero must be rejected"
+            );
+        }
     }
 
     #[test]

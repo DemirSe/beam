@@ -5,7 +5,7 @@ CACHE_DIR ?= $(HOME)/.cache/beam
 # `CARGO_TEST_ARGS=""` for per-test verbose output.
 CARGO_TEST_ARGS ?= -- -q
 
-.PHONY: help doctor check fmt clippy test test-release test-scripts build verify smoke acceptance fuzz-smoke stress soak bench-cache prune
+.PHONY: help doctor check fmt clippy test test-release test-scripts build verify smoke acceptance fuzz-smoke stress bench-cache prune
 
 help:
 	@printf '%s\n' \
@@ -18,7 +18,6 @@ help:
 	  'make acceptance  verify + smoke' \
 	  'make fuzz-smoke  short fuzz run with corpus cache' \
 	  'make stress      loopback pre-auth and cover stability probes' \
-	  'make soak        five-hour local data-path soak (SOAK_SECONDS to override)' \
 	  'make bench-cache benchmark into ~/.cache/beam/bench-results' \
 	  'make prune       prune git refs/worktrees, merged branches, fuzz/h3 targets, __pycache__'
 
@@ -30,7 +29,7 @@ doctor:
 	  else printf 'MISS %s\n' "$$tool"; missing=1; fi; \
 	done; \
 	printf '%s\n' '=== optional benchmark tools ==='; \
-	for tool in sing-box xray iperf3 tc; do \
+	for tool in iperf3 tc; do \
 	  if command -v "$$tool" >/dev/null 2>&1; then printf 'OK   %s\n' "$$tool"; \
 	  else printf 'MISS %s (bench only)\n' "$$tool"; fi; \
 	done; \
@@ -102,8 +101,6 @@ stress: build
 	python3 tests/stress/loopback.py --beam target/release/beam \
 	  --out "$(CACHE_DIR)/stress-results/$$(date -u +%Y%m%dT%H%M%SZ)"
 
-soak: build
-	XRAY_BIN="$${XRAY_BIN:-xray}" python3 bench/soak.py
 
 bench-cache:
 	bash bench/run.sh --out "$(CACHE_DIR)/bench-results/$$(date -u +%Y%m%dT%H%M%SZ)"

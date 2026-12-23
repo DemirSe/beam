@@ -1,7 +1,7 @@
 name: lab-hosted
 
 # Pre-release lab on one GitHub-hosted ubuntu-24.04 runner: the functional
-# full-TUN matrix and the stock-vs-beam A/B, both as host root inside a private
+# full-TUN matrix and the baseline-vs-beam A/B, both as host root inside a private
 # mount+net namespace (the runner blocks unprivileged user namespaces), plus
 # loopback stress probes that need no root or namespace; the capability gate
 # and tool install are skipped for suite=stress.
@@ -12,8 +12,7 @@ name: lab-hosted
 # unsaturated" for diagnostic suites. The preprod suite compares the
 # candidate with the pinned prod SHA and enforces functional and numeric gates.
 # suite=protocols runs the real-protocol campaign through the full-TUN path
-# under netem and gates on the validated protocol report for the beam arm; the
-# stock Xray arm is a diagnostic control, not a gate.
+# under netem and gates on the validated protocol report.
 #
 # For suite=preprod, four independent lab jobs run the tun, protocols, bench
 # and stress phases on separate runners. Each job uploads evidence under a
@@ -38,12 +37,6 @@ on:
         default: both
         type: choice
         options: [both, bench, tun, stress, protocols, preprod, client-bench]
-      udp_mode:
-        description: "sing-box packet encoding for the TUN suite"
-        required: true
-        default: xudp
-        type: choice
-        options: [xudp]
       scenarios:
         description: "Optional scenario subset (comma list; empty = all)"
         required: false
@@ -302,13 +295,7 @@ jobs:
               && [ "$perf_flag" = false ] \
               || { echo "::error::preprod uses the standard measurement profile without overrides"; exit 1; }
           fi
-          arms=stock,beam
-          [ -z "$baseline_ref" ] || arms=baseline,beam
-          client_ab=0
-          if [ "$INPUT_SUITE" = "client-bench" ]; then
-            arms=baseline,beam
-            client_ab=1
-          fi
+          arms=baseline,beam
           if [ "$perf_flag" = "true" ]; then perf_value=1; else perf_value=0; fi
           {
             echo "RTT_MS=$rtt"
@@ -326,7 +313,6 @@ jobs:
             echo "BENCH_REQUIRE_COMPLETE=$require_complete"
             echo "BASELINE_REF=$baseline_ref"
             echo "BENCH_ARMS=$arms"
-            echo "BENCH_CLIENT_AB=$client_ab"
             echo "BENCH_PERF=$perf_value"
             echo "BENCH_PERF_EVENTS=$perf_events"
             [ -z "$udp_count_override" ] || echo "BENCH_UDP_COUNT=$udp_count_override"
@@ -379,7 +365,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/beam-lab-tools
-          key: lab-tools-${{ env.SING_BOX_VERSION }}-${{ env.XRAY_VERSION }}-${{ env.CURL_VERSION }}-iperf3-${{ env.IPERF3_VERSION }}-${{ env.SING_BOX_SHA256 }}-${{ env.XRAY_SHA256 }}-${{ env.CURL_SHA256 }}-${{ env.IPERF3_SHA256 }}
+          key: lab-tools-${{ env.CURL_VERSION }}-iperf3-${{ env.IPERF3_VERSION }}-${{ env.CURL_SHA256 }}-${{ env.IPERF3_SHA256 }}
 
       - name: Install tools
         if: inputs.suite != 'stress' && matrix.phase != 'stress'
@@ -413,31 +399,6 @@ jobs:
             command -v "$tool" >/dev/null || { echo "::error::missing $tool"; exit 1; }
           done
 
-          tools="$RUNNER_TEMP/tools"
-          mkdir -p "$tools"
-
-          if [ -x "$tools_cache/sing-box-${SING_BOX_VERSION}" ]; then
-            install -m 0755 "$tools_cache/sing-box-${SING_BOX_VERSION}" "$tools/sing-box"
-          else
-            sing_url="https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/sing-box-${SING_BOX_VERSION}-linux-amd64-glibc.tar.gz"
-            curl -fsSL -o "$RUNNER_TEMP/sing-box.tgz" "$sing_url"
-            echo "${SING_BOX_SHA256}  $RUNNER_TEMP/sing-box.tgz" | sha256sum -c -
-            tar -xzf "$RUNNER_TEMP/sing-box.tgz" -C "$tools"
-            install -m 0755 "$tools/sing-box-${SING_BOX_VERSION}-linux-amd64-glibc/sing-box" "$tools/sing-box"
-            install -m 0755 "$tools/sing-box" "$tools_cache/sing-box-${SING_BOX_VERSION}"
-          fi
-
-          if [ -x "$tools_cache/xray-${XRAY_VERSION}" ]; then
-            install -m 0755 "$tools_cache/xray-${XRAY_VERSION}" "$tools/xray-bin"
-          else
-            xray_url="https://github.com/XTLS/Xray-core/releases/download/v${XRAY_VERSION}/Xray-linux-64.zip"
-            curl -fsSL -o "$RUNNER_TEMP/xray.zip" "$xray_url"
-            echo "${XRAY_SHA256}  $RUNNER_TEMP/xray.zip" | sha256sum -c -
-            unzip -q -o "$RUNNER_TEMP/xray.zip" -d "$tools/xray"
-            install -m 0755 "$tools/xray/xray" "$tools/xray-bin"
-            install -m 0755 "$tools/xray-bin" "$tools_cache/xray-${XRAY_VERSION}"
-          fi
-
           # The runner image's curl has no HTTP/3, which would turn quic-udp into
           # a permanent BLOCKED row. A pinned static build is installed instead;
           # if it ever loses HTTP/3 the job fails closed.
@@ -457,8 +418,6 @@ jobs:
           /usr/local/bin/curl --version | grep -qi HTTP3 \
             || { echo "::error::the static curl has no HTTP/3 support"; exit 1; }
 
-          "$tools/sing-box" version
-          "$tools/xray-bin" version | head -2
           /usr/local/bin/curl --version | head -1
 
           if [ "$BENCH_PERF" = "1" ]; then
@@ -483,13 +442,11 @@ jobs:
           rustc --version
           cargo build --locked --release -p beam
           ls -l target/release/beam
-          # The TUN, protocols, and client-bench suites need beam-client; stress
-          # needs only beam, and bench needs beam plus h3-origin.
+          # Every suite but stress needs beam-client as the TUN client; bench
+          # also needs beam plus the h3-origin helper.
           if [ "${{ inputs.suite }}" != "stress" ] && [ "${{ matrix.phase }}" != "stress" ]; then
-            if [ "${{ inputs.suite }}" != "bench" ] && [ "${{ matrix.phase }}" != "bench" ]; then
-              cargo build --locked --release -p beam-client
-              ls -l target/release/beam-client
-            fi
+            cargo build --locked --release -p beam-client
+            ls -l target/release/beam-client
             cargo build --locked --manifest-path tests/tun/h3-origin/Cargo.toml
             ls -l tests/tun/h3-origin/target/debug/h3-origin \
                   tests/tun/h3-origin/target/debug/h2-client
@@ -506,14 +463,17 @@ jobs:
           python3 tests/stress/config_matrix.py target/release/beam
 
       - name: Build baseline
-        if: inputs.baseline_ref != '' && (inputs.suite != 'preprod' || matrix.phase == 'bench')
+        if: (inputs.baseline_ref != '' || inputs.suite == 'both' || inputs.suite == 'bench' || inputs.suite == 'client-bench') && (inputs.suite != 'preprod' || matrix.phase == 'bench')
         timeout-minutes: 20
         run: |
           set -euo pipefail
           source scripts/dev-env.sh
+          # Without an explicit baseline_ref the paired cell compares against
+          # the current prod tip, the same default the preprod gate enforces.
+          baseline_sha="${BASELINE_REF:-$(git rev-parse --verify refs/remotes/origin/prod)}"
           base="$RUNNER_TEMP/beam-base"
           rm -rf "$base"
-          git worktree add --detach "$base" "$BASELINE_REF"
+          git worktree add --detach "$base" "$baseline_sha"
           cargo build --locked --manifest-path "$base/Cargo.toml" --release -p beam
           install -m 0755 "$base/target/release/beam" "$RUNNER_TEMP/beam-baseline"
           git worktree remove --force "$base"
@@ -529,14 +489,12 @@ jobs:
           sudo -n unshare --mount --propagation private --net --fork env \
             PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
             TUN_ALLOW_ROOT=1 TUN_OUT="$out" \
-            SING_BOX="$RUNNER_TEMP/tools/sing-box" \
-            XRAY_BIN="$RUNNER_TEMP/tools/xray-bin" \
             BEAM_CLIENT_BIN="$GITHUB_WORKSPACE/target/release/beam-client" \
             TEST_CONFIG="$GITHUB_WORKSPACE/config.example.toml" \
             H3_ORIGIN_BIN="$GITHUB_WORKSPACE/tests/tun/h3-origin/target/debug/h3-origin" \
             timeout -s INT --kill-after=120 "$TUN_TIMEOUT" \
             bash "$GITHUB_WORKSPACE/tests/tun/run.sh" --release --no-build \
-              --udp-mode "${{ inputs.udp_mode }}" --out "$out" \
+              --out "$out" \
             2>&1 | tee "$RUNNER_TEMP/tun-run.log"
 
       - name: Preprod TUN matrix (root, bounded server)
@@ -550,14 +508,12 @@ jobs:
               PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
               TUN_ALLOW_ROOT=1 TUN_OUT="$out" TUN_SERVER_BOUNDED=1 \
               IMAGE_OS="${ImageOS:-local}" GIT_COMMIT="$GITHUB_SHA" \
-              SING_BOX="$RUNNER_TEMP/tools/sing-box" \
-              XRAY_BIN="$RUNNER_TEMP/tools/xray-bin" \
               BEAM_CLIENT_BIN="$GITHUB_WORKSPACE/target/release/beam-client" \
               TEST_CONFIG="$GITHUB_WORKSPACE/config.example.toml" \
               H3_ORIGIN_BIN="$GITHUB_WORKSPACE/tests/tun/h3-origin/target/debug/h3-origin" \
               timeout -s INT --kill-after=120 "$TUN_TIMEOUT" \
               bash "$GITHUB_WORKSPACE/tests/tun/run.sh" --release --no-build \
-                --udp-mode "$mode" --out "$out" \
+                --out "$out" \
               2>&1 | tee "$RUNNER_TEMP/preprod-tun-$mode.log"
             # The matrix output is root-owned 0700 until the ownership step, so
             # read the provenance with the same privileges that wrote it.
@@ -571,14 +527,8 @@ jobs:
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/protocol-out"
-          udp_mode="${{ inputs.udp_mode }}"
           bounded=0
-          control=()
-          # The stock Xray arm is a diagnostic control. A preprod candidate
-          # must not be blocked by that arm's start, restart, scope or timeout.
-          if [ "${{ inputs.suite }}" = protocols ]; then control+=(--control); fi
           if [ "${{ inputs.suite }}" = preprod ]; then
-            udp_mode=xudp
             bounded=1
           fi
           # Half the matrix is unreachable without both HTTP/2 and HTTP/3 in the
@@ -594,15 +544,12 @@ jobs:
             TUN_RTT_MS="${RTT_MS:-250}" TUN_LOSS_PCT="${LOSS:-0}" \
             TUN_UPLOAD_PPS="${UPLOAD_PPS:-}" \
             IMAGE_OS="${ImageOS:-local}" GIT_COMMIT="$GITHUB_SHA" \
-            SING_BOX="$RUNNER_TEMP/tools/sing-box" \
-            XRAY_BIN="$RUNNER_TEMP/tools/xray-bin" \
             TEST_CONFIG="$GITHUB_WORKSPACE/config.example.toml" \
             H3_ORIGIN_BIN="$GITHUB_WORKSPACE/tests/tun/h3-origin/target/debug/h3-origin" \
             H2_CLIENT_BIN="$GITHUB_WORKSPACE/tests/tun/h3-origin/target/debug/h2-client" \
             timeout -s INT --kill-after=120 2400 \
             bash "$GITHUB_WORKSPACE/tests/tun/run.sh" --release --no-build \
-              --suite protocols "${control[@]}" \
-              --udp-mode "$udp_mode" --out "$out" \
+              --suite protocols --out "$out" \
             2>&1 | tee "$RUNNER_TEMP/protocol-run.log"
 
       - name: Benchmark (root, private namespaces)
@@ -646,13 +593,10 @@ jobs:
             BENCH_PERF_EVENTS="$BENCH_PERF_EVENTS" \
             BENCH_LOG_LEVEL="${BENCH_LOG_LEVEL:-}" \
             BEAM_BASELINE_BIN="$RUNNER_TEMP/beam-baseline" \
-            BENCH_CLIENT_AB="${BENCH_CLIENT_AB:-0}" \
             BEAM_CLIENT_BIN="$GITHUB_WORKSPACE/target/release/beam-client" \
             BENCH_REPORT=1 \
             BENCH_RATIO_ONLY=1 \
             BENCH_REQUIRE_COMPLETE="$BENCH_REQUIRE_COMPLETE" \
-            SING_BOX="$RUNNER_TEMP/tools/sing-box" \
-            XRAY_BIN="$RUNNER_TEMP/tools/xray-bin" \
             IPERF3="$iperf3_bin" \
             TEST_CONFIG="$GITHUB_WORKSPACE/config.example.toml" \
             H3_ORIGIN_BIN="$GITHUB_WORKSPACE/tests/tun/h3-origin/target/debug/h3-origin" \
@@ -714,13 +658,6 @@ jobs:
               echo "|---|---|---|"
               awk -F'\t' '{printf "| %s | %s | %s |\n", $1, $2, substr($3, 1, 70)}' \
                 "$RUNNER_TEMP/tun-out/results-beam.tsv"
-              if [ -f "$RUNNER_TEMP/tun-out/results-beam-client.tsv" ]; then
-                echo ""
-                echo "| Test (beam-client TUN arm) | Result | Detail |"
-                echo "|---|---|---|"
-                awk -F'\t' '{printf "| %s | %s | %s |\n", $1, $2, substr($3, 1, 70)}' \
-                  "$RUNNER_TEMP/tun-out/results-beam-client.tsv"
-              fi
             } >> "$GITHUB_STEP_SUMMARY"
           else
             echo "TUN: no results-beam.tsv produced." >> "$GITHUB_STEP_SUMMARY"
@@ -779,16 +716,11 @@ jobs:
             ${{ runner.temp }}/bench-out/raw
             ${{ runner.temp }}/bench-out/logs
             ${{ runner.temp }}/tun-out/results-beam.tsv
-            ${{ runner.temp }}/tun-out/results-beam-client.tsv
-            ${{ runner.temp }}/tun-out/results-xray.tsv
             ${{ runner.temp }}/tun-out/environment.txt
             ${{ runner.temp }}/tun-out/network.txt
-            ${{ runner.temp }}/tun-out/singbox-version.txt
-            ${{ runner.temp }}/tun-out/xray-version.txt
             ${{ runner.temp }}/tun-out/logs
             ${{ runner.temp }}/tun-out/probes
             ${{ runner.temp }}/preprod-tun/*/results-beam.tsv
-            ${{ runner.temp }}/preprod-tun/*/results-beam-client.tsv
             ${{ runner.temp }}/preprod-tun/*/environment.txt
             ${{ runner.temp }}/preprod-tun/*/network.txt
             ${{ runner.temp }}/preprod-tun/*/logs
@@ -816,8 +748,7 @@ jobs:
           cp -a "$out/raw" "$stage/run/raw" 2>/dev/null || true
           cp -a "$out"/logs/. "$stage/run/logs/" 2>/dev/null || true
           tun="$RUNNER_TEMP/tun-out"
-          cp -a "$tun/results-beam.tsv" "$tun/results-beam-client.tsv" \
-                "$tun/results-xray.tsv" \
+          cp -a "$tun/results-beam.tsv" \
                 "$tun/environment.txt" "$tun/network.txt" \
                 "$stage/run/tun/" 2>/dev/null || true
           cp -a "$RUNNER_TEMP/bench-run.log" "$stage/run/" 2>/dev/null || true
@@ -872,7 +803,7 @@ jobs:
               value = comparison.get("ratio")
               if isinstance(value, (int, float)) and not 0.95 <= value <= 1.05:
                   print(f"::warning::{name}: ratio {value:.4f} outside [0.95, 1.05]")
-          reference = summary.get("reference_arm", "stock")
+          reference = summary.get("reference_arm", "baseline")
           candidate = summary.get("candidate_arm", "beam")
           if reference == "baseline":
               for scenario, events in (summary.get("counters") or {}).items():
@@ -938,8 +869,6 @@ jobs:
           args=()
           if [ "${{ inputs.suite }}" = preprod ]; then
             args+=(--preprod-commit "$GITHUB_SHA")
-          else
-            args+=(--control "$out/protocol-report-xray.json")
           fi
           python3 "$GITHUB_WORKSPACE/tests/tun/protocol_report.py" validate \
             --report "$out/protocol-report-beam.json" \
@@ -987,7 +916,6 @@ jobs:
                 mkdir -p "$stage/tun/$mode"
                 cp "$RUNNER_TEMP/preprod-tun/$mode/environment.txt" \
                    "$RUNNER_TEMP/preprod-tun/$mode/results-beam.tsv" \
-                   "$RUNNER_TEMP/preprod-tun/$mode/results-beam-client.tsv" \
                    "$RUNNER_TEMP/preprod-tun-$mode.log" "$stage/tun/$mode/"
               done ;;
             protocols)

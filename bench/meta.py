@@ -212,8 +212,6 @@ def main() -> int:
     parser.add_argument("--target-mask", default=None)
     parser.add_argument("--beam-bin", type=Path, default=None)
     parser.add_argument("--baseline-bin", type=Path, default=None)
-    parser.add_argument("--stock-bin", type=Path, default=None)
-    parser.add_argument("--singbox", type=Path, default=None)
     parser.add_argument("--iperf3", type=Path, default=None)
     parser.add_argument("--h3-origin", type=Path, default=None)
     parser.add_argument("--large-file", type=Path, default=None)
@@ -242,8 +240,6 @@ def main() -> int:
         "cargo": command_output(["cargo", "--version"]),
         "go": command_output(["go", "version"]),
         "python": platform.python_version(),
-        "singbox": command_output([str(args.singbox), "version"]) if args.singbox else None,
-        "stock": command_output([str(args.stock_bin), "version"]) if args.stock_bin else None,
         "iperf3": command_output([str(args.iperf3), "--version"]) if args.iperf3 else None,
         "curl": command_output(["curl", "--version"]),
     }
@@ -305,14 +301,6 @@ def main() -> int:
             "baseline": {
                 "path": str(args.baseline_bin) if args.baseline_bin else None,
                 "sha256": sha256(args.baseline_bin) if args.baseline_bin else None,
-            },
-            "stock": {
-                "path": str(args.stock_bin) if args.stock_bin else None,
-                "sha256": sha256(args.stock_bin) if args.stock_bin else None,
-            },
-            "singbox": {
-                "path": str(args.singbox) if args.singbox else None,
-                "sha256": sha256(args.singbox) if args.singbox else None,
             },
             "iperf3": {
                 "path": str(args.iperf3) if args.iperf3 else None,

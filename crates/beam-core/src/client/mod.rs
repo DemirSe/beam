@@ -1,6 +1,6 @@
 //! Client-side VLESS + REALITY + Vision + XUDP connector.
 //!
-//! Connects to a `beam` (or stock Xray) server over REALITY/TLS 1.3 and
+//! Connects to a `beam` server over REALITY/TLS 1.3 and
 //! provides:
 //! - [`dial_tcp`]: Vision-framed TCP streams with raw Direct handoff.
 //! - [`XudpClient`]: multiplexed UDP sessions over VLESS `Command::Mux`.
@@ -314,10 +314,10 @@ pub enum ClientError {
     Vless(#[from] VlessError),
 }
 
-/// A proxied TCP stream over a REALITY TLS connection: the stock
+/// A proxied TCP stream over a REALITY TLS connection: the
 /// Vision-framed stream.
 pub enum BeamTcpStream {
-    /// Stock `xtls-rprx-vision` stream.
+    /// `xtls-rprx-vision` stream.
     Vision(Box<VisionStream<VlessClientStream<TlsStream>>>),
 }
 

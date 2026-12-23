@@ -66,10 +66,10 @@ class DiagTests(unittest.TestCase):
             raise FileNotFoundError("ss")
 
         with tempfile.TemporaryDirectory() as tmp:
-            out = diag.snapshot(tmp, "stock", 1, "final", capture=missing)
+            out = diag.snapshot(tmp, "baseline", 1, "final", capture=missing)
             text = out.read_text(encoding="utf-8")
             self.assertEqual(diag.main([
-                "--log-dir", tmp, "--arm", "stock", "--rep", "1",
+                "--log-dir", tmp, "--arm", "baseline", "--rep", "1",
                 "--mode", "snapshot", "--tag", "final",
             ]), 0)
         self.assertIn("[unavailable:", text)

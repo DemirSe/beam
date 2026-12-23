@@ -92,11 +92,11 @@ class ValidatorTests(unittest.TestCase):
             path.write_text(json.dumps(payload), encoding="utf-8")
         return str(path)
 
-    def _validate(self, path: str, control: str = "", *, preprod_commit: str = "") -> tuple[int, str]:
+    def _validate(self, path: str, *, preprod_commit: str = "") -> tuple[int, str]:
         buffer = io.StringIO()
         with contextlib.redirect_stdout(buffer), contextlib.redirect_stderr(buffer):
             code = report.validate(
-                _namespace(report=path, control=control, require_arm="beam", preprod_commit=preprod_commit)
+                _namespace(report=path, require_arm="beam", preprod_commit=preprod_commit)
             )
         return code, buffer.getvalue()
 
@@ -279,25 +279,14 @@ class ValidatorTests(unittest.TestCase):
         self.assertIn("required manifest does not match the contract", output)
 
     def test_wrong_arm_fails(self) -> None:
-        code, output = self._validate(
-            self._write(_valid_report(arm="xray")), control=""
-        )
+        code, output = self._validate(self._write(_valid_report(arm="foreign")))
         self.assertEqual(code, 1)
-        self.assertIn("arm 'xray' != required 'beam'", output)
+        self.assertIn("arm 'foreign' != required 'beam'", output)
 
-    def test_missing_control_is_a_warning_only(self) -> None:
-        path = self._write(_valid_report())
-        code, output = self._validate(path, control=str(self.dir / "absent.json"))
-        self.assertEqual(code, 0, output)
-        self.assertIn("no control (Xray) report", output)
-
-    def test_control_report_adds_attribution(self) -> None:
+    def test_attribution_lists_non_pass_beam_rows(self) -> None:
         beam = _valid_report()
         beam["cases"][3] = _case("h2-bulk-8m", status="FAIL", detail="hash differed")
-        control = _valid_report(arm="xray")
-        control_path = self.dir / "protocol-report-xray.json"
-        control_path.write_text(json.dumps(control), encoding="utf-8")
-        code, output = self._validate(self._write(beam), control=str(control_path))
+        code, output = self._validate(self._write(beam))
         self.assertEqual(code, 1)
         self.assertIn("h2-bulk-8m", output)
         self.assertIn("beam", output)

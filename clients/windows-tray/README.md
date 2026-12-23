@@ -2,8 +2,8 @@
 
 `clients/windows-tray/` packages the native Windows client for `beam`: the Rust
 `beam-client.exe` Windows Service, the unelevated `beam-tray.exe` system tray
-UI, and the signed `wintun.dll` driver — with **zero `sing-box.exe`
-dependency**.
+UI, and the signed `wintun.dll` driver — with **no external
+proxy-core dependency**.
 
 ## Architecture
 

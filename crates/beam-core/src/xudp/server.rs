@@ -67,8 +67,8 @@ const MAX_CONCURRENT_RESOLUTIONS: usize = 4;
 ///
 /// Sessions expire independently, so this is only a backstop for a stream
 /// whose peer never sends another frame. A stream with no sessions is closed
-/// sooner by the idle sweeper. Stock Xray keeps an active mux stream alive
-/// indefinitely; this bound is a deliberate resource-safety deviation.
+/// sooner by the idle sweeper. This bound is a deliberate
+/// resource-safety limit on an otherwise idle stream.
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Bound on the whole stream teardown.
@@ -673,13 +673,8 @@ pub fn fuzz_frame_sequence(data: &[u8]) {
                 }
             }
             SessionStatus::Keep => {
-                if let Some(current) = sessions.get_mut(&frame.session_id)
-                    && frame.option.has_data()
-                    && !frame.payload.is_empty()
-                    && let Some(destination) = frame.destination
-                {
-                    *current = destination.clone();
-                }
+                // Received Keep frames carry no destination; the session
+                // destination comes from New and never retargets.
             }
             SessionStatus::End => {
                 sessions.remove(&frame.session_id);
@@ -1137,6 +1132,17 @@ where
         loop {
             match frame::parse_frame(&buffer[consumed..]) {
                 Ok(Some((parsed, used))) => {
+                    // A received Keep frame must not carry a destination:
+                    // native clients send the destination only on New and
+                    // reuse it for the session. Reject the frame (and the
+                    // stream) instead of retargeting or dropping one
+                    // datagram. The codec still parses Keep destinations
+                    // because server replies carry their source there.
+                    if parsed.status == SessionStatus::Keep && parsed.destination.is_some() {
+                        return Err(MuxError::Frame(XudpError::UnexpectedDestination(
+                            SessionStatus::Keep,
+                        )));
+                    }
                     let id = parsed.session_id;
                     if parsed.status == SessionStatus::New
                         && let Some(global_id) = parsed.global_id
@@ -1506,9 +1512,6 @@ impl MuxState {
         }
         let family = match frame.status {
             SessionStatus::New if frame.network == Some(TargetNetwork::Udp) => None,
-            SessionStatus::Keep if frame.option.has_data() && !frame.payload.is_empty() => {
-                Some(self.session(frame.session_id)?.family)
-            }
             _ => return None,
         };
         Some((destination, family))
@@ -1858,35 +1861,10 @@ impl MuxState {
             return Ok(());
         }
 
-        let destination = match parsed.destination.as_ref() {
-            Some(location) => {
-                match resolve_destination(
-                    location,
-                    Some(session.family),
-                    self.config.io_timeout.min(RESOLVE_TIMEOUT),
-                )
-                .await
-                {
-                    Ok(address) => {
-                        session.set_destination(address);
-                        address
-                    }
-                    Err(error) => {
-                        // A per-datagram destination that cannot be used by
-                        // this socket family is dropped, like a bad UDP route.
-                        tracing::debug!(
-                            session_id = id,
-                            %error,
-                            "XUDP Keep destination rejected; dropping the datagram"
-                        );
-                        return Ok(());
-                    }
-                }
-            }
-            // Xray clients omit the address on later frames. Fall back to the
-            // last destination this session used.
-            None => session.destination(),
-        };
+        // Received Keep frames carry no destination (the read loop rejects
+        // one before dispatch), so the session destination from New is the
+        // only target a session ever uses.
+        let destination = session.destination();
 
         if let Err(error) = self.dispatch_datagram(&session, parsed.payload, destination) {
             tracing::debug!(session_id = id, %error, "XUDP relay send failed");
@@ -1900,7 +1878,7 @@ impl MuxState {
         }
     }
 
-    /// Handles `End`: close a session. Unknown ids are ignored, like stock.
+    /// Handles `End`: close a session. Unknown ids are ignored.
     async fn handle_end(&self, id: u16) -> Result<(), MuxError> {
         self.limiter.metrics().record_xudp_end();
         let taken = { lock_table(&self.table).take(id) };

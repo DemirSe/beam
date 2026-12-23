@@ -45,7 +45,7 @@ manifest = Path("clients/windows-tray/app.manifest").read_text(encoding="utf-8")
 assert "asInvoker" in manifest, "app.manifest must specify asInvoker"
 assert "requireAdministrator" not in manifest, "app.manifest must not specify requireAdministrator"
 
-# 3. Verify legacy sing-box config.example.json is removed.
+# 3. Verify the legacy config.example.json is removed.
 legacy_cfg = Path("clients/windows-tray/config.example.json")
 assert not legacy_cfg.exists(), "legacy clients/windows-tray/config.example.json must be removed"
 
@@ -69,8 +69,6 @@ for required in (
     '"--stop"',
 ):
     assert required in install_ps1, f"install.ps1 missing required contract token: {required}"
-
-assert "sing-box.exe" not in install_ps1, "install.ps1 must not reference or launch sing-box.exe"
 
 # 5. A failed route cleanup must stop the uninstall before the service is
 #    deleted, and must not grow a force switch that skips the cleanup.

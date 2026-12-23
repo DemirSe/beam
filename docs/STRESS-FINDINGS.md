@@ -146,7 +146,7 @@ oversize, encoding-drop, queue-drop, and budget-drop datagrams do not refresh
 the idle clock. The regression test
 `xudp::session::tests::dropped_replies_do_not_refresh_idle_clock` verifies both
 dropped paths and a valid reply. The socket remains unconnected to preserve
-stock full-cone UDP behavior; source validation was rejected because it would
+full-cone UDP behavior; source validation was rejected because it would
 break STUN/WebRTC/P2P.
 
 Lab verification (temporary `idle_timeout_ms=10000`):
@@ -298,8 +298,8 @@ REALITY timestamp window plus one second (601 s by default) and scales with
 `max_connections` (128x, clamped to 4096..131072, wired in `build_tls_config`).
 A full cache rejects a new handshake instead of evicting a live id, so a
 captured ClientHello cannot become reusable because its entry was evicted.
-Stock Xray has no cache, so this remains a deliberate security tradeoff rather
-than an interop feature.
+The cache remains a deliberate security tradeoff rather than an
+interoperability feature.
 
 ### 9. [RESOLVED] Short GlobalID flows can pin a mux/connection for about 120 s — MEDIUM, code-confirmed
 

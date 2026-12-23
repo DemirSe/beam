@@ -1570,10 +1570,10 @@ impl TlsServerConfig {
 
 /// Ed25519 signing key that ignores the client's `signature_algorithms` list.
 ///
-/// The stock Xray Chrome fingerprint does not offer Ed25519, but REALITY still
-/// sends an Ed25519 temporary certificate and the stock client accepts its
-/// CertificateVerify signature. Rustls normally rejects this with
-/// `NoSignatureSchemesInCommon`, so force the scheme to match stock behavior.
+/// The native client fingerprint does not offer Ed25519, but REALITY still
+/// sends an Ed25519 temporary certificate and accepts its CertificateVerify
+/// signature. Rustls normally rejects this with
+/// `NoSignatureSchemesInCommon`, so force the scheme.
 #[derive(Debug)]
 struct RealitySigningKey {
     inner: Arc<dyn SigningKey>,
@@ -2256,9 +2256,9 @@ fn is_supported_flow(flow: Option<&str>) -> bool {
 
 /// Returns the account UUID used for lookup.
 ///
-/// Stock Xray zeroes bytes 6-7 of the wire UUID before matching the account;
-/// those bytes carry `vlessRoute` and are not part of the identity. The raw
-/// bytes are still used as the Vision request prefix.
+/// Bytes 6-7 of the wire UUID carry `vlessRoute` and are zeroed before
+/// matching the account; they are not part of the identity. The raw bytes
+/// are still used as the Vision request prefix.
 fn account_id(user_id: &[u8; 16]) -> [u8; 16] {
     let mut account = *user_id;
     account[6] = 0;
@@ -2388,10 +2388,12 @@ async fn handle_authenticated(
             })
         }
         Command::Udp => {
-            // Legacy VLESS UDP (`Command::Udp`, including packetaddr) is no
-            // longer served. Like `Command::Rvs` below, answer the documented
-            // response and close instead of leaving the peer to time out on a
-            // missing reply; clients use XUDP mux streams for UDP.
+            // Legacy VLESS UDP (`Command::Udp`) is not served. A zero-port
+            // destination never reaches this arm: the header parser rejects
+            // it as an invalid destination. Like `Command::Rvs` below,
+            // answer the documented response and close instead of leaving
+            // the peer to time out on a missing reply; clients use XUDP mux
+            // streams for UDP.
             timeout_at(deadline, tls.write_all(&ResponseHeader::new().to_bytes()))
                 .await
                 .map_err(|_| TlsServerError::Timeout {

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Rootless contract tests for pinned stock-client and lab tool versions.
+"""Rootless contract tests for pinned lab tool versions.
 
-Every workflow that downloads sing-box, Xray-core, static-curl, or iperf3 must
-read its version and SHA-256 digest from `tests/stress/pinned_versions.env`
-rather than hardcoding literals that can drift across workflows.
+Every workflow that downloads static-curl or iperf3 must read its version and
+SHA-256 digest from `tests/stress/pinned_versions.env` rather than hardcoding
+literals that can drift across workflows.
 """
 
 from __future__ import annotations
@@ -17,48 +17,23 @@ PINS_FILE = ROOT / "tests" / "stress" / "pinned_versions.env"
 WORKFLOWS_DIR = ROOT / ".github" / "workflows"
 
 REQUIRED_KEYS = (
-    "SING_BOX_VERSION",
-    "SING_BOX_SHA256",
-    "SING_BOX_WIN_SHA256",
-    "XRAY_VERSION",
-    "XRAY_SHA256",
     "CURL_VERSION",
     "CURL_SHA256",
     "IPERF3_VERSION",
     "IPERF3_SHA256",
 )
 
-# Per-workflow required and forbidden pin variables to catch both unused pins
-# and accidental Linux/Windows digest swaps.
+# Per-workflow required pin variables, so an unused pin or a workflow that
+# stops consuming its pin fails here instead of drifting silently.
 WORKFLOW_EXPECTATIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
-    "interop.yml": (
-        ("SING_BOX_VERSION", "SING_BOX_SHA256", "XRAY_VERSION", "XRAY_SHA256"),
-        ("SING_BOX_WIN_SHA256",),
-    ),
-    "pressure.yml": (
-        ("SING_BOX_VERSION", "SING_BOX_SHA256"),
-        ("SING_BOX_WIN_SHA256",),
-    ),
-    "soak.yml": (
-        ("SING_BOX_VERSION", "SING_BOX_SHA256"),
-        ("SING_BOX_WIN_SHA256",),
-    ),
     "lab-hosted.yml": (
         (
-            "SING_BOX_VERSION",
-            "SING_BOX_SHA256",
-            "XRAY_VERSION",
-            "XRAY_SHA256",
             "CURL_VERSION",
             "CURL_SHA256",
             "IPERF3_VERSION",
             "IPERF3_SHA256",
         ),
-        ("SING_BOX_WIN_SHA256",),
-    ),
-    "windows-live-e2e.yml": (
-        ("SING_BOX_VERSION", "SING_BOX_WIN_SHA256"),
-        ("SING_BOX_SHA256",),
+        (),
     ),
 }
 

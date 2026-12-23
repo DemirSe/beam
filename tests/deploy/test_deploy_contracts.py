@@ -480,7 +480,7 @@ class NativeClientUnitTest(unittest.TestCase):
 class ClientInstallPathTest(unittest.TestCase):
     """The Linux tray installer must use the single native beam-client unit."""
 
-    def test_installer_uses_native_unit_and_has_no_sing_box_legacy(self):
+    def test_installer_uses_native_unit_and_has_no_legacy(self):
         native = unit_settings_all(DEPLOY / "beam-client.service")
         exec_start = native[("Service", "ExecStart")]
         self.assertEqual(len(exec_start), 1)
@@ -489,14 +489,14 @@ class ClientInstallPathTest(unittest.TestCase):
         self.assertIn("deploy/beam-client.service", installer)
         self.assertIn("/etc/systemd/system/beam-client.service", installer)
         self.assertIn("/etc/beam/client.toml", installer)
-        for legacy in ("sing-box", "libcronet.so", "sbtun0", "99-beam.conf", "config.json"):
+        for legacy in ("libcronet.so", "sbtun0", "99-beam.conf", "config.json"):
             self.assertNotIn(legacy, installer, f"legacy token left in install.sh: {legacy}")
 
     def test_tray_docs_describe_native_install_only(self):
         tray = " ".join(TRAY_README.read_text().split()).lower()
         for token in ("beamtun0", "client.toml", "beam-client", "--uninstall"):
             self.assertIn(token, tray, token)
-        for legacy in ("sbtun0", "sing-box", "config-policy.py", "99-beam.conf"):
+        for legacy in ("sbtun0", "config-policy.py", "99-beam.conf"):
             self.assertNotIn(legacy, tray, f"legacy token left in linux-tray/README.md: {legacy}")
 
 

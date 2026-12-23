@@ -507,15 +507,44 @@ mod tests {
 
     use crate::tls::ClientHello;
 
-    const STOCK_CLIENT_HELLO: &[u8] = include_bytes!("../../tests/fixtures/stock-client-hello.bin");
-
-    // Test-only credentials from the local stock Xray baseline. Never use
-    // these keys outside tests.
+    // Test-only credentials. Never use these keys outside tests.
     const TEST_PRIVATE_KEY_B64: &str = "YLxrYleugiQ4iDDvCtbKHw3SNGAlEHJO6PR-BN6ypH4";
     const TEST_SHORT_ID_HEX: &str = "0123456789abcdef";
     const TEST_SHORT_ID: [u8; 8] = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef];
     const TEST_SERVER_NAME: &str = "whatsapp.net";
     const TEST_CLIENT_VERSION: [u8; 3] = [26, 3, 27];
+    const TEST_TIMESTAMP: u32 = 1_700_000_000;
+
+    /// Builds one ClientHello sealed for the test server key, with the
+    /// fixed client private key, random, version, timestamp, and short id
+    /// above. The bytes are built once and shared by the tests below.
+    fn test_client_hello() -> &'static [u8] {
+        static HELLO: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        HELLO
+            .get_or_init(|| {
+                let server_private = test_private_key();
+                let client_private = [0x22; 32];
+                let client_public = client_public(client_private);
+                let random = test_random();
+                let mut record = build_client_hello(
+                    &random,
+                    &[0u8; SESSION_ID_LEN],
+                    &[(X25519_GROUP, &client_public)],
+                    true,
+                );
+                seal_envelope(
+                    &mut record,
+                    &random,
+                    client_private,
+                    &server_private,
+                    TEST_CLIENT_VERSION,
+                    TEST_TIMESTAMP,
+                    TEST_SHORT_ID,
+                );
+                record
+            })
+            .as_slice()
+    }
 
     struct TestConfig {
         static_key: agreement::PrivateKey,
@@ -619,7 +648,7 @@ mod tests {
 
     #[test]
     fn rejects_server_name_case_mismatch() {
-        let hello = ClientHello::parse(STOCK_CLIENT_HELLO).expect("fixture must parse");
+        let hello = ClientHello::parse(test_client_hello()).expect("sealed hello must parse");
         let mut config = TestConfig::new();
         config.server_names = vec!["WhatsApp.net".to_string()];
 
@@ -630,31 +659,24 @@ mod tests {
     }
 
     #[test]
-    fn authenticates_stock_xray_client_hello() {
-        let hello = ClientHello::parse(STOCK_CLIENT_HELLO).expect("fixture must parse");
+    fn authenticates_client_hello_envelope() {
+        let hello = ClientHello::parse(test_client_hello()).expect("sealed hello must parse");
         let mut config = TestConfig::new();
         config.min_client_version = TEST_CLIENT_VERSION;
         config.max_client_version = TEST_CLIENT_VERSION;
 
-        let auth = authenticate(&hello, &config.auth_config())
-            .expect("stock Xray envelope must authenticate");
+        let auth =
+            authenticate(&hello, &config.auth_config()).expect("sealed envelope must authenticate");
 
         assert_eq!(auth.client_version, TEST_CLIENT_VERSION);
         assert_eq!(auth.short_id, TEST_SHORT_ID);
-        // Frozen at the pre-migration HEAD with the old crates. The stock
-        // Xray hello is the external oracle: any byte change in DH, HKDF,
-        // or AES-GCM open breaks this value.
-        assert_eq!(auth.timestamp, 1_792_623_868);
-        assert_eq!(
-            hex::encode(&auth.auth_key[..]),
-            "36bc8db6ad7ede6b565c43625710fb861b183a9fe4bc29057ce3d76d01565b01"
-        );
+        assert_eq!(auth.timestamp, TEST_TIMESTAMP);
         assert_ne!(&auth.auth_key[..], &[0u8; 32][..]);
     }
 
     #[test]
     fn rejects_wrong_private_key() {
-        let hello = ClientHello::parse(STOCK_CLIENT_HELLO).expect("fixture must parse");
+        let hello = ClientHello::parse(test_client_hello()).expect("sealed hello must parse");
         let mut config = TestConfig::new();
         config.set_private_key([0x42; 32]);
 
@@ -666,7 +688,7 @@ mod tests {
 
     #[test]
     fn rejects_wrong_server_name() {
-        let hello = ClientHello::parse(STOCK_CLIENT_HELLO).expect("fixture must parse");
+        let hello = ClientHello::parse(test_client_hello()).expect("sealed hello must parse");
         let mut config = TestConfig::new();
         config.server_names = vec!["example.com".to_string()];
 
@@ -678,7 +700,7 @@ mod tests {
 
     #[test]
     fn rejects_out_of_range_client_version() {
-        let hello = ClientHello::parse(STOCK_CLIENT_HELLO).expect("fixture must parse");
+        let hello = ClientHello::parse(test_client_hello()).expect("sealed hello must parse");
         let mut config = TestConfig::new();
         config.min_client_version = [99, 0, 0];
         config.max_client_version = [99, 0, 0];
@@ -696,7 +718,7 @@ mod tests {
         assert!(config_debug.contains("private_key: \"<redacted>\""));
         assert!(config_debug.contains("short_ids: \"<redacted>\""));
 
-        let hello = ClientHello::parse(STOCK_CLIENT_HELLO).expect("fixture must parse");
+        let hello = ClientHello::parse(test_client_hello()).expect("sealed hello must parse");
         let auth =
             authenticate(&hello, &config.auth_config()).expect("test envelope must authenticate");
         let auth_debug = format!("{auth:?}");
@@ -706,7 +728,7 @@ mod tests {
 
     #[test]
     fn rejects_unknown_short_id_after_aead() {
-        let hello = ClientHello::parse(STOCK_CLIENT_HELLO).expect("fixture must parse");
+        let hello = ClientHello::parse(test_client_hello()).expect("sealed hello must parse");
         let mut config = TestConfig::new();
         config.short_ids = vec![[0xde, 0xad, 0xbe, 0xef, 0, 0, 0, 0]];
 
@@ -1207,12 +1229,13 @@ mod tests {
     }
 
     #[test]
-    fn mutated_stock_fixture_never_panics() {
+    fn mutated_client_hello_never_panics() {
         let config = TestConfig::new();
         let auth_config = config.auth_config();
+        let hello_bytes = test_client_hello();
 
-        for index in 0..STOCK_CLIENT_HELLO.len() {
-            let mut mutated = STOCK_CLIENT_HELLO.to_vec();
+        for index in 0..hello_bytes.len() {
+            let mut mutated = hello_bytes.to_vec();
             mutated[index] ^= 0xff;
             if let Ok(hello) = ClientHello::parse(&mutated) {
                 let _ = authenticate(&hello, &auth_config);

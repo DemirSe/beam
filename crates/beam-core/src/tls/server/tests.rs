@@ -38,19 +38,19 @@ fn cover_timeout_is_capped_like_an_authenticated_dial() {
 
 #[tokio::test]
 async fn reassembles_a_client_hello_split_across_records() {
-    const HELLO: &[u8] = include_bytes!("../../../tests/fixtures/stock-client-hello.bin");
-    let body = &HELLO[TLS_RECORD_HEADER_LEN..];
+    let hello: &[u8] = sealed_test_hello();
+    let body = &hello[TLS_RECORD_HEADER_LEN..];
     let split = 100;
     assert!(split > 4 && split < body.len());
 
     let mut first = Vec::new();
-    first.extend_from_slice(&HELLO[..3]);
+    first.extend_from_slice(&hello[..3]);
     first.extend_from_slice(&(split as u16).to_be_bytes());
     first.extend_from_slice(&body[..split]);
 
     let rest = &body[split..];
     let mut second = Vec::new();
-    second.extend_from_slice(&HELLO[..3]);
+    second.extend_from_slice(&hello[..3]);
     second.extend_from_slice(&(rest.len() as u16).to_be_bytes());
     second.extend_from_slice(rest);
 
@@ -71,12 +71,12 @@ async fn reassembles_a_client_hello_split_across_records() {
         panic!("fragmented ClientHello must be reassembled");
     };
     assert_eq!(
-        record, HELLO,
+        record, hello,
         "normalized record must match the single-record form"
     );
     assert_eq!(
         wire.len(),
-        HELLO.len() + TLS_RECORD_HEADER_LEN,
+        hello.len() + TLS_RECORD_HEADER_LEN,
         "both original records must be preserved for cover fallback"
     );
     let hello = ClientHello::parse(&record).expect("reassembled ClientHello must parse");
@@ -85,19 +85,19 @@ async fn reassembles_a_client_hello_split_across_records() {
 
 #[tokio::test]
 async fn reassembles_a_client_hello_split_inside_the_handshake_header() {
-    const HELLO: &[u8] = include_bytes!("../../../tests/fixtures/stock-client-hello.bin");
-    let body = &HELLO[TLS_RECORD_HEADER_LEN..];
+    let hello: &[u8] = sealed_test_hello();
+    let body = &hello[TLS_RECORD_HEADER_LEN..];
     let split = 2;
     assert!(split < 4 && split < body.len());
 
     let mut first = Vec::new();
-    first.extend_from_slice(&HELLO[..3]);
+    first.extend_from_slice(&hello[..3]);
     first.extend_from_slice(&(split as u16).to_be_bytes());
     first.extend_from_slice(&body[..split]);
 
     let rest = &body[split..];
     let mut second = Vec::new();
-    second.extend_from_slice(&HELLO[..3]);
+    second.extend_from_slice(&hello[..3]);
     second.extend_from_slice(&(rest.len() as u16).to_be_bytes());
     second.extend_from_slice(rest);
 
@@ -116,8 +116,8 @@ async fn reassembles_a_client_hello_split_inside_the_handshake_header() {
     let ClientHelloRead::Complete { record, wire } = read else {
         panic!("header-split ClientHello must be reassembled");
     };
-    assert_eq!(record, HELLO);
-    assert_eq!(wire.len(), HELLO.len() + TLS_RECORD_HEADER_LEN);
+    assert_eq!(record, hello);
+    assert_eq!(wire.len(), hello.len() + TLS_RECORD_HEADER_LEN);
     ClientHello::parse(&record).expect("reassembled header must parse");
 }
 
@@ -205,16 +205,16 @@ async fn client_hello_read_times_out_on_a_stalled_body() {
 async fn fragmented_client_hello_authenticates_like_a_single_record() {
     use base64::Engine as _;
 
-    const HELLO: &[u8] = include_bytes!("../../../tests/fixtures/stock-client-hello.bin");
-    let body = &HELLO[TLS_RECORD_HEADER_LEN..];
+    let hello: &[u8] = sealed_test_hello();
+    let body = &hello[TLS_RECORD_HEADER_LEN..];
     let split = 100;
     let mut first = Vec::new();
-    first.extend_from_slice(&HELLO[..3]);
+    first.extend_from_slice(&hello[..3]);
     first.extend_from_slice(&(split as u16).to_be_bytes());
     first.extend_from_slice(&body[..split]);
     let rest = &body[split..];
     let mut second = Vec::new();
-    second.extend_from_slice(&HELLO[..3]);
+    second.extend_from_slice(&hello[..3]);
     second.extend_from_slice(&(rest.len() as u16).to_be_bytes());
     second.extend_from_slice(rest);
 
@@ -250,7 +250,7 @@ async fn fragmented_client_hello_authenticates_like_a_single_record() {
         max_time_diff: None,
     };
 
-    let single = ClientHello::parse(HELLO).expect("single ClientHello");
+    let single = ClientHello::parse(hello).expect("single ClientHello");
     let fragmented = ClientHello::parse(&record).expect("fragmented ClientHello");
     let single_auth = authenticate(&single, &config).expect("single authentication");
     let fragmented_auth = authenticate(&fragmented, &config).expect("fragmented authentication");
@@ -612,6 +612,158 @@ async fn bare_fin_is_a_half_close_not_a_fatal_relay_error() {
         .await
         .expect("bare FIN must be a clean half-close");
     assert_eq!(copied, 0);
+}
+
+/// Builds one ClientHello sealed for the test server key below, with a
+/// fixed client private key, random, version, timestamp, and short id.
+/// The bytes are built once and shared by the tests that need a complete,
+/// authenticating ClientHello record.
+fn sealed_test_hello() -> &'static [u8] {
+    static HELLO: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    HELLO.get_or_init(build_sealed_test_hello).as_slice()
+}
+
+fn build_sealed_test_hello() -> Vec<u8> {
+    use aws_lc_rs::{aead, agreement, hkdf};
+    use base64::Engine as _;
+
+    let server_private: [u8; 32] = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode("YLxrYleugiQ4iDDvCtbKHw3SNGAlEHJO6PR-BN6ypH4")
+        .expect("test server key")
+        .try_into()
+        .expect("32-byte test server key");
+    let client_private = [0x22; 32];
+    let client_secret =
+        agreement::PrivateKey::from_private_key(&agreement::X25519, &client_private)
+            .expect("test client key");
+    let client_public = client_secret
+        .compute_public_key()
+        .expect("test client public key")
+        .as_ref()
+        .to_vec();
+    let server_secret =
+        agreement::PrivateKey::from_private_key(&agreement::X25519, &server_private)
+            .expect("test server key parses");
+    let server_public = server_secret
+        .compute_public_key()
+        .expect("test server public key")
+        .as_ref()
+        .to_vec();
+
+    let mut random = [0u8; 32];
+    for (index, byte) in random.iter_mut().enumerate() {
+        *byte = index as u8;
+    }
+
+    let mut extensions = Vec::new();
+    let name = b"whatsapp.net";
+    let mut sni_data = Vec::new();
+    sni_data.extend_from_slice(&((name.len() + 3) as u16).to_be_bytes());
+    sni_data.push(0);
+    sni_data.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    sni_data.extend_from_slice(name);
+    extensions.extend_from_slice(&0x0000_u16.to_be_bytes());
+    extensions.extend_from_slice(&(sni_data.len() as u16).to_be_bytes());
+    extensions.extend_from_slice(&sni_data);
+
+    extensions.extend_from_slice(&0x002b_u16.to_be_bytes());
+    extensions.extend_from_slice(&3_u16.to_be_bytes());
+    extensions.extend_from_slice(&[2, 0x03, 0x04]);
+
+    // supported_groups (0x000a): x25519, secp256r1, secp384r1.
+    extensions.extend_from_slice(&0x000a_u16.to_be_bytes());
+    extensions.extend_from_slice(&8_u16.to_be_bytes());
+    extensions.extend_from_slice(&6_u16.to_be_bytes());
+    extensions.extend_from_slice(&[0x00, 0x1d, 0x00, 0x17, 0x00, 0x18]);
+
+    // ec_point_formats (0x000b): uncompressed.
+    extensions.extend_from_slice(&0x000b_u16.to_be_bytes());
+    extensions.extend_from_slice(&2_u16.to_be_bytes());
+    extensions.extend_from_slice(&[1, 0]);
+
+    // signature_algorithms (0x000d).
+    extensions.extend_from_slice(&0x000d_u16.to_be_bytes());
+    let signature_schemes: [u16; 4] = [0x0403, 0x0804, 0x0401, 0x0501];
+    extensions.extend_from_slice(&10_u16.to_be_bytes());
+    extensions.extend_from_slice(&8_u16.to_be_bytes());
+    for scheme in signature_schemes {
+        extensions.extend_from_slice(&scheme.to_be_bytes());
+    }
+
+    let mut ks_data = Vec::new();
+    ks_data.extend_from_slice(&((4 + client_public.len()) as u16).to_be_bytes());
+    ks_data.extend_from_slice(&0x001d_u16.to_be_bytes());
+    ks_data.extend_from_slice(&(client_public.len() as u16).to_be_bytes());
+    ks_data.extend_from_slice(&client_public);
+    extensions.extend_from_slice(&0x0033_u16.to_be_bytes());
+    extensions.extend_from_slice(&(ks_data.len() as u16).to_be_bytes());
+    extensions.extend_from_slice(&ks_data);
+
+    let mut body = Vec::new();
+    body.extend_from_slice(&0x0303_u16.to_be_bytes());
+    body.extend_from_slice(&random);
+    body.push(32);
+    body.extend_from_slice(&[0u8; 32]);
+    let cipher_suites = [0x1301_u16, 0x1302, 0x1303];
+    body.extend_from_slice(&((cipher_suites.len() * 2) as u16).to_be_bytes());
+    for suite in cipher_suites {
+        body.extend_from_slice(&suite.to_be_bytes());
+    }
+    body.push(1);
+    body.push(0);
+    body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+    body.extend_from_slice(&extensions);
+
+    let mut handshake = Vec::new();
+    handshake.push(0x01);
+    handshake.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..4]);
+    handshake.extend_from_slice(&body);
+
+    let mut record = Vec::new();
+    record.push(0x16);
+    record.extend_from_slice(&0x0301_u16.to_be_bytes());
+    record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
+    record.extend_from_slice(&handshake);
+
+    let mut shared_secret = [0u8; 32];
+    agreement::agree(
+        &client_secret,
+        agreement::UnparsedPublicKey::new(&agreement::X25519, &server_public),
+        (),
+        |value| {
+            shared_secret.copy_from_slice(value);
+            Ok(())
+        },
+    )
+    .expect("test key agreement");
+
+    let mut auth_key = [0u8; 32];
+    hkdf::Salt::new(hkdf::HKDF_SHA256, &random[..20])
+        .extract(&shared_secret)
+        .expand(&[b"REALITY"], hkdf::HKDF_SHA256.hmac_algorithm())
+        .expect("HKDF expansion")
+        .fill(&mut auth_key)
+        .expect("HKDF fill");
+
+    let mut plaintext = [0u8; 16];
+    plaintext[..3].copy_from_slice(&[26, 3, 27]);
+    plaintext[4..8].copy_from_slice(&1_700_000_000_u32.to_be_bytes());
+    plaintext[8..].copy_from_slice(&[0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]);
+
+    let cipher = aead::LessSafeKey::new(
+        aead::UnboundKey::new(&aead::AES_256_GCM, &auth_key).expect("AES key"),
+    );
+    let nonce = aead::Nonce::try_assume_unique_for_key(&random[20..32]).expect("AES nonce");
+    let mut sealed = plaintext.to_vec();
+    cipher
+        .seal_in_place_append_tag(nonce, aead::Aad::from(&record[5..]), &mut sealed)
+        .expect("AES-GCM seal");
+    // Record header (5) + handshake header (4) + legacy version (2) +
+    // random (32) + session-id length (1).
+    let session_id_offset = 5 + 4 + 2 + 32 + 1;
+    assert_eq!(record[session_id_offset - 1], 32);
+    record[session_id_offset..session_id_offset + 32].copy_from_slice(&sealed);
+    record
 }
 
 fn test_config() -> TlsServerConfig {
@@ -2294,14 +2446,14 @@ async fn unauthenticated_client_hello_gets_the_alert_only_when_the_pool_is_full(
     // The end-to-end path: a wrong-key ClientHello goes to the cover, and
     // only capacity changes the answer. That is the no-oracle property the
     // alert must keep.
-    const HELLO: &[u8] = include_bytes!("../../../tests/fixtures/stock-client-hello.bin");
+    let hello: &[u8] = sealed_test_hello();
     let cover_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .expect("cover listener");
     let cover_port = cover_listener.local_addr().expect("cover address").port();
     let cover_task = tokio::spawn(async move {
         let (mut cover, _) = cover_listener.accept().await.expect("cover accept");
-        let mut buffer = vec![0u8; HELLO.len()];
+        let mut buffer = vec![0u8; hello.len()];
         cover.read_exact(&mut buffer).await.expect("cover read");
         cover.write_all(b"served").await.expect("cover write");
         cover.shutdown().await.expect("cover shutdown");
@@ -2334,7 +2486,7 @@ async fn unauthenticated_client_hello_gets_the_alert_only_when_the_pool_is_full(
         let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, front_port))
             .await
             .expect("rejected client connect");
-        client.write_all(HELLO).await.expect("send ClientHello");
+        client.write_all(hello).await.expect("send ClientHello");
         client
     });
     let (server, _) = front_listener.accept().await.expect("front accept");
@@ -2361,7 +2513,7 @@ async fn unauthenticated_client_hello_gets_the_alert_only_when_the_pool_is_full(
         let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, front_port))
             .await
             .expect("forwarded client connect");
-        client.write_all(HELLO).await.expect("send ClientHello");
+        client.write_all(hello).await.expect("send ClientHello");
         client
     });
     let (server, _) = front_listener.accept().await.expect("front accept");
@@ -2391,16 +2543,16 @@ async fn fragmented_complete_client_hello_with_trailing_byte_gets_the_cover_limi
     // after the handshake message in the later record, is still a complete
     // ClientHello. Under a full cover pool it must get the same alert as
     // the single-record form; a truncated hello must still get silence.
-    const HELLO: &[u8] = include_bytes!("../../../tests/fixtures/stock-client-hello.bin");
-    let body = &HELLO[TLS_RECORD_HEADER_LEN..];
+    let hello: &[u8] = sealed_test_hello();
+    let body = &hello[TLS_RECORD_HEADER_LEN..];
     let split = 100;
     let mut first = Vec::new();
-    first.extend_from_slice(&HELLO[..3]);
+    first.extend_from_slice(&hello[..3]);
     first.extend_from_slice(&(split as u16).to_be_bytes());
     first.extend_from_slice(&body[..split]);
     let rest = &body[split..];
     let mut wire = first.clone();
-    wire.extend_from_slice(&HELLO[..3]);
+    wire.extend_from_slice(&hello[..3]);
     wire.extend_from_slice(&((rest.len() + 1) as u16).to_be_bytes());
     wire.extend_from_slice(rest);
     wire.push(0x00);
@@ -2594,7 +2746,7 @@ async fn cover_slot_is_reusable_immediately_after_a_rejected_burst() {
 async fn authenticated_connection_is_admitted_while_the_cover_pool_is_full() {
     use base64::Engine as _;
 
-    const HELLO: &[u8] = include_bytes!("../../../tests/fixtures/stock-client-hello.bin");
+    let hello: &[u8] = sealed_test_hello();
     let key: [u8; 32] = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode("YLxrYleugiQ4iDDvCtbKHw3SNGAlEHJO6PR-BN6ypH4")
         .expect("test key")
@@ -2644,7 +2796,7 @@ async fn authenticated_connection_is_admitted_while_the_cover_pool_is_full() {
         let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, front_port))
             .await
             .expect("authenticated client connect");
-        client.write_all(HELLO).await.expect("send ClientHello");
+        client.write_all(hello).await.expect("send ClientHello");
         client
     });
     let (server, _) = front_listener.accept().await.expect("front accept");
@@ -2667,7 +2819,7 @@ async fn authenticated_connection_is_admitted_while_the_cover_pool_is_full() {
     assert_eq!(config.cover_inflight(), COVER_MAX_CONCURRENCY);
     assert_eq!(config.metrics().snapshot().cover_limited, 0);
 
-    // The fixture has no client flight, so the handshake cannot finish;
+    // The sealed hello has no client flight, so the handshake cannot finish;
     // the outcome must still be a handshake failure, never `CoverLimited`.
     client.shutdown().await.expect("client shutdown");
     drop(client);
@@ -2817,7 +2969,7 @@ fn reality_signing_key_forces_ed25519() {
         .certificate
         .signing_key
         .choose_scheme(&[])
-        .expect("the stock Chrome fingerprint offers no Ed25519 scheme");
+        .expect("the Chrome fingerprint offers no Ed25519 scheme");
     assert_eq!(signer.scheme(), SignatureScheme::ED25519);
 }
 
@@ -3098,10 +3250,10 @@ fn rejects_fractional_timestamp_window() {
 
 #[tokio::test]
 async fn single_record_client_hello_uses_zero_copy_variant() {
-    const HELLO: &[u8] = include_bytes!("../../../tests/fixtures/stock-client-hello.bin");
+    let hello: &[u8] = sealed_test_hello();
     let (mut writer, mut reader) = tokio::io::duplex(4096);
     let write = async move {
-        writer.write_all(HELLO).await.expect("write single record");
+        writer.write_all(hello).await.expect("write single record");
         writer.shutdown().await.expect("shutdown");
     };
     let read = async {
@@ -3111,7 +3263,7 @@ async fn single_record_client_hello_uses_zero_copy_variant() {
     };
     let (_, read) = tokio::join!(write, read);
     match read {
-        ClientHelloRead::SingleRecord(record) => assert_eq!(record, HELLO),
+        ClientHelloRead::SingleRecord(record) => assert_eq!(record, hello),
         _ => panic!("single-record ClientHello must avoid cloning into Complete"),
     }
 }
@@ -3120,7 +3272,7 @@ async fn single_record_client_hello_uses_zero_copy_variant() {
 async fn admitted_tls_replay_lifecycle_stays_consistent_across_outcomes() {
     use base64::Engine as _;
 
-    const HELLO: &[u8] = include_bytes!("../../../tests/fixtures/stock-client-hello.bin");
+    let hello: &[u8] = sealed_test_hello();
     let key: [u8; 32] = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode("YLxrYleugiQ4iDDvCtbKHw3SNGAlEHJO6PR-BN6ypH4")
         .expect("test key")
@@ -3169,8 +3321,9 @@ async fn admitted_tls_replay_lifecycle_stays_consistent_across_outcomes() {
         .with_connection_limiter(Arc::clone(&conn_permits)),
     );
 
-    let hello = ClientHello::parse(HELLO).expect("fixture parses");
-    let auth = authenticate(&hello, &config.reality_config()).expect("fixture authenticates");
+    let parsed_hello = ClientHello::parse(hello).expect("sealed hello must parse");
+    let auth = authenticate(&parsed_hello, &config.reality_config())
+        .expect("sealed hello must authenticate");
 
     // 1. Aborted TLS handshake before Finished must release its in-flight
     //    replay reservation and permits without settling the id.
@@ -3178,7 +3331,7 @@ async fn admitted_tls_replay_lifecycle_stays_consistent_across_outcomes() {
         let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, front_port))
             .await
             .expect("client connect");
-        client.write_all(HELLO).await.expect("send ClientHello");
+        client.write_all(hello).await.expect("send ClientHello");
         client.shutdown().await.expect("close before Finished");
     });
     let (server, _) = front_listener.accept().await.expect("accept");
@@ -3209,7 +3362,7 @@ async fn admitted_tls_replay_lifecycle_stays_consistent_across_outcomes() {
             let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, front_port))
                 .await
                 .expect("stalled client connect");
-            client.write_all(HELLO).await.expect("send ClientHello");
+            client.write_all(hello).await.expect("send ClientHello");
             client
         });
         let (server, _) = front_listener.accept().await.expect("accept stalled");
@@ -3239,7 +3392,7 @@ async fn admitted_tls_replay_lifecycle_stays_consistent_across_outcomes() {
             .await
             .expect("overflow client connect");
         client
-            .write_all(HELLO)
+            .write_all(hello)
             .await
             .expect("send overflow ClientHello");
         client.shutdown().await.expect("shutdown overflow client");
@@ -3286,7 +3439,7 @@ async fn admitted_tls_replay_lifecycle_stays_consistent_across_outcomes() {
             .await
             .expect("replay client connect");
         client
-            .write_all(HELLO)
+            .write_all(hello)
             .await
             .expect("send replayed ClientHello");
         client.shutdown().await.expect("shutdown replay client");
