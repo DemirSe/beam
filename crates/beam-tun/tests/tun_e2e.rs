@@ -170,10 +170,8 @@ async fn tun_tcp_through_beam_server() {
             client: make_client_config(beam_addr),
             route: RoutePolicy {
                 reject_quic: true,
-                reject_ipv6: false,
                 drop_private_destinations: false,
                 exclude_ips: Default::default(),
-                bypass_cidrs: Default::default(),
                 intercept_dns: false,
             },
             max_tcp_connections: 16,
@@ -314,10 +312,8 @@ async fn tun_udp_and_reject_quic_work_end_to_end() {
             client: make_client_config(beam_addr),
             route: RoutePolicy {
                 reject_quic: true,
-                reject_ipv6: false,
                 drop_private_destinations: false,
                 exclude_ips: Default::default(),
-                bypass_cidrs: Default::default(),
                 intercept_dns: false,
             },
             max_tcp_connections: 16,
@@ -395,33 +391,12 @@ fn build_dns_query(tx_id: u16, name: &str) -> Vec<u8> {
     out
 }
 
-fn build_dns_a_reply(query: &[u8], ip: Ipv4Addr) -> Vec<u8> {
-    let mut out = query.to_vec();
-    out[2] = 0x81;
-    out[3] = 0x80;
-    out[6] = 0;
-    out[7] = 1;
-    out.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
-    out.extend_from_slice(&ip.octets());
-    out
-}
-
 #[tokio::test]
-async fn tun_dns_split_local_end_to_end() {
-    timeout(Duration::from_secs(10), async {
-        // 1. Local mock UDP DNS server (must receive `.lan` queries directly).
-        let local_dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .expect("bind local dns");
-        let local_dns_addr = local_dns.local_addr().expect("local dns addr");
-        let local_task = tokio::spawn(async move {
-            let mut buf = [0u8; 512];
-            let (n, peer) = local_dns.recv_from(&mut buf).await.expect("local recv");
-            let reply = build_dns_a_reply(&buf[..n], Ipv4Addr::new(192, 168, 1, 77));
-            local_dns.send_to(&reply, peer).await.expect("local send");
-        });
-
-        // 3. Real `beam` server
+async fn tun_dns_lan_name_uses_tunnel_end_to_end() {
+    timeout(Duration::from_secs(15), async {
+        // Real `beam` server (accepts the tunneled DoH dial, then cannot
+        // complete a DoH exchange to 1.1.1.1 in this sandbox, so the
+        // interceptor must answer SERVFAIL rather than any local answer).
         let cover_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .expect("bind cover");
@@ -436,25 +411,20 @@ async fn tun_dns_split_local_end_to_end() {
             handle_connection(sock, srv_cfg).await
         });
 
-        // 4. `beam-tun` engine with built-in DNS split enabled
         let (engine_tun, mut host_tun) = MemoryTun::pair(1500, 128);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let dns_cfg = beam_tun::DnsConfig::new(
-            beam_tun::DnsUpstream::Doh {
-                host: "1.1.1.1".to_owned(),
-                port: 443,
-                path: "/dns-query".to_owned(),
-            },
-            Some(local_dns_addr),
-        );
+        let mut dns_cfg = beam_tun::DnsConfig::new(beam_tun::DnsUpstream::Doh {
+            host: "1.1.1.1".to_owned(),
+            port: 443,
+            path: "/dns-query".to_owned(),
+        });
+        dns_cfg.query_timeout = Duration::from_millis(500);
         let engine_cfg = TunEngineConfig {
             client: make_client_config(beam_addr),
             route: RoutePolicy {
                 reject_quic: true,
-                reject_ipv6: false,
                 drop_private_destinations: true,
                 exclude_ips: Default::default(),
-                bypass_cidrs: Default::default(),
                 intercept_dns: true,
             },
             max_tcp_connections: 16,
@@ -468,7 +438,8 @@ async fn tun_dns_split_local_end_to_end() {
 
         let mut buf = vec![0u8; 2048];
 
-        // 4a. `.lan` query -> bypassed to local mock DNS
+        // `.lan` queries now go to the tunneled DoH upstream like any
+        // other name: the fake upstream cannot answer, so SERVFAIL.
         let lan_q = build_dns_query(0x1001, "printer.lan");
         let lan_pkt = build_ipv4_udp_packet(
             Ipv4Addr::new(172, 19, 0, 1),
@@ -479,23 +450,25 @@ async fn tun_dns_split_local_end_to_end() {
         )
         .expect("lan pkt");
         host_tun.send(&lan_pkt).await.expect("send lan dns");
-        let n = host_tun.recv(&mut buf).await.expect("recv lan dns");
+        let n = timeout(Duration::from_secs(5), host_tun.recv(&mut buf))
+            .await
+            .expect("recv lan dns timed out")
+            .expect("recv lan dns");
         let lan_udp = parse_udp(parse_ipv4(&buf[..n]).expect("ip").payload).expect("udp");
-        let (_, lan_ips) = beam_tun::dns::parse_dns_response_meta(lan_udp.payload);
-        assert_eq!(
-            lan_ips,
-            vec![std::net::IpAddr::V4(Ipv4Addr::new(192, 168, 1, 77))]
+        assert!(
+            matches!(lan_udp.payload[3] & 0x0f, 2 | 3),
+            ".lan name must be forwarded to the tunneled upstream (SERVFAIL or NXDOMAIN), got rcode {}",
+            lan_udp.payload[3] & 0x0f
         );
 
         let _ = shutdown_tx.send(true);
         let _ = engine_task.await;
         drop(host_tun);
-        let _ = timeout(Duration::from_secs(3), local_task).await;
         let _ = timeout(Duration::from_secs(3), server_task).await;
         drop(cover_listener);
     })
     .await
-    .expect("tun_dns_split_local_end_to_end timed out");
+    .expect("tun_dns_lan_name_uses_tunnel_end_to_end timed out");
 }
 
 #[tokio::test]
@@ -510,10 +483,8 @@ async fn tun_ipv6_quic_reject_end_to_end() {
             client: make_client_config(SocketAddr::from((Ipv4Addr::LOCALHOST, 1))),
             route: RoutePolicy {
                 reject_quic: true,
-                reject_ipv6: false,
                 drop_private_destinations: false,
                 exclude_ips: Default::default(),
-                bypass_cidrs: Default::default(),
                 intercept_dns: false,
             },
             max_tcp_connections: 16,
@@ -611,10 +582,8 @@ async fn tun_tcp_recovers_after_network_reset() {
             client: make_client_config(beam_addr),
             route: RoutePolicy {
                 reject_quic: true,
-                reject_ipv6: false,
                 drop_private_destinations: false,
                 exclude_ips: Default::default(),
-                bypass_cidrs: Default::default(),
                 intercept_dns: false,
             },
             max_tcp_connections: 16,
@@ -747,56 +716,22 @@ async fn tun_tcp_recovers_after_network_reset() {
 }
 
 #[tokio::test]
-async fn tun_ipv6_tcp_and_udp_loopback_end_to_end() {
+async fn tun_ipv6_destinations_rejected_end_to_end() {
     use beam_tun::packet::{
-        IP_PROTO_TCP, TCP_ACK, TCP_PSH, TCP_SYN, build_ip_tcp_packet_slices, build_ip_udp_packet,
-        parse_ip, parse_tcp,
+        IP_PROTO_ICMPV6, IP_PROTO_TCP, TCP_RST, TCP_SYN, build_ip_tcp_packet_slices,
+        build_ip_udp_packet, parse_ip, parse_tcp,
     };
     use std::net::{IpAddr, Ipv6Addr};
 
-    // A host without ::1 cannot run this test. Fail only when the environment
-    // says IPv6 must be present.
-    if std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_err() {
-        assert!(
-            std::env::var_os("BEAM_REQUIRE_IPV6_TESTS").is_none(),
-            "IPv6 loopback unavailable"
-        );
-        eprintln!("tun_e2e: no ::1 loopback; skipping the IPv6 test");
-        return;
-    }
-
     timeout(Duration::from_secs(10), async {
-        let cover_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .expect("bind cover");
-        let cover_port = cover_listener.local_addr().expect("cover addr").port();
-        let beam_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .expect("bind beam");
-        let beam_addr = beam_listener.local_addr().expect("beam addr");
-        let srv_cfg = make_server_config(cover_port);
-        let server_task = tokio::spawn(async move {
-            loop {
-                let Ok((sock, _)) = beam_listener.accept().await else {
-                    break;
-                };
-                let cfg = Arc::clone(&srv_cfg);
-                tokio::spawn(async move {
-                    let _ = handle_connection(sock, cfg).await;
-                });
-            }
-        });
-
         let (engine_tun, mut host_tun) = MemoryTun::pair(1500, 128);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let engine_cfg = TunEngineConfig {
-            client: make_client_config(beam_addr),
+            client: make_client_config(SocketAddr::from((Ipv4Addr::LOCALHOST, 1))),
             route: RoutePolicy {
                 reject_quic: true,
-                reject_ipv6: false,
                 drop_private_destinations: false,
                 exclude_ips: Default::default(),
-                bypass_cidrs: Default::default(),
                 intercept_dns: false,
             },
             max_tcp_connections: 16,
@@ -812,52 +747,24 @@ async fn tun_ipv6_tcp_and_udp_loopback_end_to_end() {
         let dst_v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
         let mut buf = vec![0u8; 2048];
 
-        let tcp_target = TcpListener::bind((Ipv6Addr::LOCALHOST, 0))
-            .await
-            .expect("bind v6 tcp");
-        let udp_target = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0))
-            .await
-            .expect("bind v6 udp");
-        let tcp_target_port = tcp_target.local_addr().expect("v6 tcp addr").port();
-        let udp_target_port = udp_target.local_addr().expect("v6 udp addr").port();
-
-        let tcp_task = tokio::spawn(async move {
-            let (mut sock, _) = tcp_target.accept().await.expect("accept v6 tcp");
-            let mut buf = [0u8; 1024];
-            let n = sock.read(&mut buf).await.expect("v6 tcp read");
-            sock.write_all(&buf[..n]).await.expect("v6 tcp write");
-            let _ = sock.shutdown().await;
-        });
-
-        let udp_task = tokio::spawn(async move {
-            let mut buf = [0u8; 1024];
-            let (n, peer) = udp_target.recv_from(&mut buf).await.expect("v6 udp recv");
-            udp_target
-                .send_to(&buf[..n], peer)
-                .await
-                .expect("v6 udp send");
-        });
-
-        // 1. IPv6 UDP echo through XUDP
-        let udp_v6 = build_ip_udp_packet(src_v6, 52_222, dst_v6, udp_target_port, b"v6-udp-ok")
-            .expect("udp v6");
+        // Genuine IPv6 UDP is fast-rejected with ICMPv6 Port Unreachable.
+        let udp_v6 = build_ip_udp_packet(src_v6, 52_222, dst_v6, 53, b"v6-udp").expect("udp v6");
         host_tun.send(&udp_v6).await.expect("send udp v6");
         let n = timeout(Duration::from_secs(2), host_tun.recv(&mut buf))
             .await
-            .expect("v6 udp timed out")
-            .expect("recv udp v6");
-        let reply_ip = parse_ip(&buf[..n]).expect("parse v6 udp reply");
-        assert_eq!(reply_ip.protocol, IP_PROTO_UDP);
-        assert_eq!(reply_ip.src_ip, dst_v6);
-        let reply_udp = parse_udp(reply_ip.payload).expect("v6 udp");
-        assert_eq!(reply_udp.payload, b"v6-udp-ok");
+            .expect("v6 udp reject timed out")
+            .expect("recv v6 udp reject");
+        let icmp6_ip = parse_ip(&buf[..n]).expect("parse v6 udp reject");
+        assert_eq!(icmp6_ip.protocol, IP_PROTO_ICMPV6);
+        assert_eq!(icmp6_ip.payload[0], 1, "ICMPv6 Destination Unreachable");
+        assert_eq!(icmp6_ip.payload[1], 4, "ICMPv6 Port Unreachable");
 
-        // 2. IPv6 TCP handshake + data echo through ProxyTcpStack -> beam server
+        // Genuine IPv6 TCP SYN is fast-rejected with RST.
         let syn = build_ip_tcp_packet_slices(
             src_v6,
             45_678,
             dst_v6,
-            tcp_target_port,
+            443,
             1000,
             0,
             TCP_SYN,
@@ -868,59 +775,21 @@ async fn tun_ipv6_tcp_and_udp_loopback_end_to_end() {
         )
         .expect("v6 syn");
         host_tun.send(&syn).await.expect("send v6 syn");
-
         let n = timeout(Duration::from_secs(2), host_tun.recv(&mut buf))
             .await
-            .expect("v6 syn-ack timed out")
-            .expect("recv v6 syn-ack");
-        let syn_ack_ip = parse_ip(&buf[..n]).expect("v6 syn-ack ip");
-        assert_eq!(syn_ack_ip.protocol, IP_PROTO_TCP);
-        let syn_ack = parse_tcp(syn_ack_ip.payload).expect("v6 syn-ack");
-        assert_eq!(syn_ack.flags, TCP_SYN | TCP_ACK);
-
-        let payload = b"ipv6-tcp-echo-works";
-        let ack_data = build_ip_tcp_packet_slices(
-            src_v6,
-            45_678,
-            dst_v6,
-            tcp_target_port,
-            1001,
-            syn_ack.seq.wrapping_add(1),
-            TCP_ACK | TCP_PSH,
-            65535,
-            &[],
-            payload,
-            &[],
-        )
-        .expect("v6 data");
-        host_tun.send(&ack_data).await.expect("send v6 data");
-
-        let mut echoed = Vec::new();
-        while echoed.len() < payload.len() {
-            let n = timeout(Duration::from_secs(2), host_tun.recv(&mut buf))
-                .await
-                .expect("v6 tcp data timed out")
-                .expect("recv v6 tcp");
-            let ip = parse_ip(&buf[..n]).expect("v6 tcp ip");
-            if ip.protocol == IP_PROTO_TCP
-                && let Some(seg) = parse_tcp(ip.payload)
-                && !seg.payload.is_empty()
-            {
-                echoed.extend_from_slice(seg.payload);
-            }
-        }
-        assert_eq!(echoed, payload);
+            .expect("v6 tcp reject timed out")
+            .expect("recv v6 tcp reject");
+        let rst_ip = parse_ip(&buf[..n]).expect("parse v6 tcp reject ip");
+        assert_eq!(rst_ip.protocol, IP_PROTO_TCP);
+        let rst = parse_tcp(rst_ip.payload).expect("v6 rst");
+        assert_ne!(rst.flags & TCP_RST, 0, "IPv6 TCP must get RST");
+        assert_eq!(rst.flags & TCP_SYN, 0, "IPv6 TCP must not get SYN-ACK");
 
         let _ = shutdown_tx.send(true);
         let _ = engine_task.await;
-        drop(host_tun);
-        let _ = timeout(Duration::from_secs(3), tcp_task).await;
-        let _ = timeout(Duration::from_secs(3), udp_task).await;
-        server_task.abort();
-        drop(cover_listener);
     })
     .await
-    .expect("tun_ipv6_tcp_and_udp_loopback_end_to_end timed out");
+    .expect("tun_ipv6_destinations_rejected_end_to_end timed out");
 }
 
 /// #260: a datagram that the reassembly table cannot hold is still answered
@@ -938,10 +807,8 @@ async fn tun_unreassemblable_udp_fragment_gets_one_frag_needed_reply() {
             client: make_client_config(SocketAddr::from((Ipv4Addr::LOCALHOST, 9))),
             route: RoutePolicy {
                 reject_quic: false,
-                reject_ipv6: false,
                 drop_private_destinations: false,
                 exclude_ips: Default::default(),
-                bypass_cidrs: Default::default(),
                 intercept_dns: false,
             },
             max_tcp_connections: 4,

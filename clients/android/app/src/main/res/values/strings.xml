@@ -78,8 +78,6 @@
     <string name="doh_custom_hint">https://example.com/dns-query</string>
     <string name="settings_doh_invalid">Enter a valid https:// DNS over HTTPS URL.</string>
     <string name="settings_leak_title">Leak protection</string>
-    <string name="settings_ipv4_title">IPv4 only</string>
-    <string name="settings_ipv4_summary">Blocks IPv6 traffic so it cannot leak outside the tunnel. Recommended.</string>
     <string name="settings_quic_title">Reject QUIC (UDP/443)</string>
     <string name="settings_quic_summary">Forces browsers to fall back to TCP inside the tunnel. Recommended on mobile networks.</string>
     <string name="settings_unmetered_title">Treat VPN as unmetered</string>

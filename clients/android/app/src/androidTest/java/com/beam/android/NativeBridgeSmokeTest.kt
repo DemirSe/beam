@@ -115,7 +115,6 @@ class NativeBridgeSmokeTest {
         val previous = store.load()
         val changed = previous.copy(
             dohUrl = AppSettings.DOH_NEXTDNS,
-            ipv4Only = false,
             rejectQuic = false,
             bypassCidrs = listOf("10.0.0.0/8", "192.168.0.0/16"),
             startOnBoot = true,

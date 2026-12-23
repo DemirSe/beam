@@ -5,7 +5,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{self, Read as _};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{LazyLock, OnceLock};
@@ -20,7 +20,7 @@ use beam_tun::{IpNet, RateLimiter, TUN_TX_WRITABLE_TIMEOUT, TUN_V6_NET, TunDevic
 use tokio::io::unix::AsyncFd;
 use tracing::{debug, info, warn};
 
-/// Default runtime state file tracking bypass routes installed by this daemon
+/// Default runtime state file tracking excluded routes installed by this daemon
 /// so `ExecStopPost=/usr/local/bin/beam-client --cleanup-routes` can remove
 /// orphaned routes after a `SIGKILL`/OOM crash.
 pub const DEFAULT_ROUTES_STATE_PATH: &str = "/run/beam-client/routes.state";
@@ -1105,8 +1105,8 @@ impl AsyncLinuxTun {
 }
 
 /// Configures IP address, MTU, link UP, optional default split-routes
-/// (`0.0.0.0/1`, `128.0.0.0/1`, IPv6 `::/1`, `8000::/1`), bypass routes for
-/// the `beam` server, local DNS upstream, and `[bypass]` CIDRs on Linux.
+/// (`0.0.0.0/1`, `128.0.0.0/1`, IPv6 `::/1`, `8000::/1`), exclusion routes
+/// for the `beam` server and the local DNS upstream on Linux.
 ///
 /// Tracks every route it installs so both partial `setup()` failures and clean
 /// shutdowns roll back **only** the routes installed by this guard.
@@ -1115,30 +1115,26 @@ pub struct LinuxRouteGuard {
     auto_route: bool,
     routes_state_path: PathBuf,
     tun_v4_net: Option<IpNet>,
-    /// Every server candidate IP; one host bypass route is tracked per
-    /// entry in the parallel `server_bypass_routes` /
-    /// `server_bypass_preexisting` vecs.
+    /// Every server candidate IP; one host excluded route is tracked per
+    /// entry in the parallel `server_excluded_routes` /
+    /// `server_excluded_preexisting` vecs.
     server_ips: Vec<IpAddr>,
     local_dns_ip: Option<IpAddr>,
     /// TUN peer re-applied as per-link DNS on every gateway reconcile, so a
     /// systemd-resolved restart cannot silently drop it.
     tun_dns_peer: Option<Ipv4Addr>,
-    configured_bypass_v4: Vec<String>,
-    configured_bypass_v6: Vec<String>,
     current_gw: PhysicalGateways,
     installed_v4_low: bool,
     installed_v4_high: bool,
     installed_v6_low: bool,
     installed_v6_high: bool,
-    server_bypass_routes: Vec<Option<(IpAddr, Option<String>, String)>>,
-    server_bypass_preexisting: Vec<bool>,
-    local_dns_bypass_route: Option<(IpAddr, Option<String>, String)>,
-    local_dns_bypass_preexisting: bool,
-    extra_bypass_v4: Vec<(String, Option<String>, String)>,
-    extra_bypass_v6: Vec<(String, Option<String>, String)>,
+    server_excluded_routes: Vec<Option<(IpAddr, Option<String>, String)>>,
+    server_excluded_preexisting: Vec<bool>,
+    local_dns_excluded_route: Option<(IpAddr, Option<String>, String)>,
+    local_dns_excluded_preexisting: bool,
 }
 
-/// A single bypass route persisted to `/run/beam-client/routes.state` for
+/// A single excluded route persisted to `/run/beam-client/routes.state` for
 /// crash-recovery cleanup (`--cleanup-routes`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PersistedRoute {
@@ -1154,7 +1150,7 @@ pub struct PersistedRoute {
 
 impl LinuxRouteGuard {
     /// Brings up `ifname` with `cidr` and `mtu`. When `auto_route` is `true`,
-    /// installs bypass routes first, then routes IPv4 (`0.0.0.0/1`, `128.0.0.0/1`)
+    /// installs exclusion routes first, then routes IPv4 (`0.0.0.0/1`, `128.0.0.0/1`)
     /// and IPv6 (`::/1`, `8000::/1`) through `ifname`.
     ///
     /// Fail-closed: if no physical default gateway exists at startup, TUN split
@@ -1168,7 +1164,6 @@ impl LinuxRouteGuard {
         server_ips: Vec<IpAddr>,
         local_dns_ip: Option<IpAddr>,
         tun_dns_peer: Option<Ipv4Addr>,
-        bypass_cidrs: &[String],
     ) -> io::Result<Self> {
         Self::setup_with_state(
             ifname,
@@ -1178,7 +1173,6 @@ impl LinuxRouteGuard {
             server_ips,
             local_dns_ip,
             tun_dns_peer,
-            bypass_cidrs,
             PathBuf::from(DEFAULT_ROUTES_STATE_PATH),
         )
     }
@@ -1194,7 +1188,6 @@ impl LinuxRouteGuard {
         server_ips: Vec<IpAddr>,
         local_dns_ip: Option<IpAddr>,
         tun_dns_peer: Option<Ipv4Addr>,
-        bypass_cidrs: &[String],
         routes_state_path: PathBuf,
     ) -> io::Result<Self> {
         run_ip(&["addr", "replace", cidr, "dev", ifname])?;
@@ -1219,42 +1212,27 @@ impl LinuxRouteGuard {
             );
         }
 
-        let configured_bypass_v4: Vec<String> = bypass_cidrs
-            .iter()
-            .filter(|c| is_ipv4_cidr(c))
-            .map(|c| canonical_cidr(c).unwrap_or_else(|| c.clone()))
-            .collect();
-        let configured_bypass_v6: Vec<String> = bypass_cidrs
-            .iter()
-            .filter(|c| is_ipv6_cidr(c))
-            .map(|c| canonical_cidr(c).unwrap_or_else(|| c.clone()))
-            .collect();
-
         let mut guard = Self {
             ifname: ifname.to_owned(),
             auto_route,
             routes_state_path,
             tun_v4_net: IpNet::parse_cidr(cidr),
-            server_bypass_routes: vec![None; server_ips.len()],
-            server_bypass_preexisting: vec![false; server_ips.len()],
+            server_excluded_routes: vec![None; server_ips.len()],
+            server_excluded_preexisting: vec![false; server_ips.len()],
             server_ips,
             local_dns_ip,
             tun_dns_peer,
-            configured_bypass_v4,
-            configured_bypass_v6,
             current_gw: PhysicalGateways::default(),
             installed_v4_low: false,
             installed_v4_high: false,
             installed_v6_low: false,
             installed_v6_high: false,
-            local_dns_bypass_route: None,
-            local_dns_bypass_preexisting: false,
-            extra_bypass_v4: Vec::new(),
-            extra_bypass_v6: Vec::new(),
+            local_dns_excluded_route: None,
+            local_dns_excluded_preexisting: false,
         };
 
         if auto_route {
-            // Reclaim any orphaned bypass routes left behind by an unclean exit
+            // Reclaim any orphaned excluded routes left behind by an unclean exit
             // outside systemd before probing pre-existing routes.
             let _ = cleanup_persisted_routes(&guard.routes_state_path);
             let detected_gw = match detect_physical_gateways_excluding(ifname) {
@@ -1270,12 +1248,12 @@ impl LinuxRouteGuard {
                 );
             }
             // Re-apply is part of every reconcile; it runs here, before
-            // `update_bypass_gateway` takes its route decisions, so the
+            // `update_excluded_gateway` takes its route decisions, so the
             // monitor can do the same before locking the guard.
             guard.reapply_resolved_link_dns();
-            if !guard.update_bypass_gateway(&detected_gw, local_dns_ip) {
+            if !guard.update_excluded_gateway(&detected_gw, local_dns_ip) {
                 warn!(
-                    "initial bypass route reconcile incomplete due to ip lookup error; TUN split routes stay installed and monitor will retry"
+                    "initial excluded route reconcile incomplete due to ip lookup error; TUN split routes stay installed and monitor will retry"
                 );
             }
 
@@ -1330,57 +1308,57 @@ impl LinuxRouteGuard {
         self.tun_v4_net.is_some_and(|net| net.contains(ip)) || TUN_V6_NET.contains(ip)
     }
 
-    /// Returns `true` if every tracked bypass route is installed (or
+    /// Returns `true` if every tracked excluded route is installed (or
     /// preserved as a pre-existing host route) and present in the kernel
     /// routing table.
     ///
     /// A lookup that cannot be completed ([`RouteCheck::Error`]) counts as
     /// missing (fail-closed): the monitor keeps retrying, while the rate-limited
     /// warning from the route snapshot carries the reason once per window.
-    pub fn bypass_routes_installed(&self) -> bool {
+    pub fn excluded_routes_installed(&self) -> bool {
         if !self.auto_route {
             return true;
         }
         let snapshot = RouteSnapshot::load(&self.current_gw);
-        self.bypass_routes_installed_with(&self.current_gw, self.local_dns_ip, |flag, prefix| {
+        self.excluded_routes_installed_with(&self.current_gw, self.local_dns_ip, |flag, prefix| {
             snapshot.check(flag, prefix)
         })
         .is_installed()
     }
 
-    fn bypass_routes_installed_with<F>(
+    fn excluded_routes_installed_with<F>(
         &self,
         gw: &PhysicalGateways,
         local_dns: Option<IpAddr>,
         mut check: F,
-    ) -> BypassRouteState
+    ) -> ExcludedRouteState
     where
         F: FnMut(&str, &str) -> RouteCheck,
     {
         if !self.auto_route {
-            return BypassRouteState::Installed;
+            return ExcludedRouteState::Installed;
         }
-        let mut state = BypassRouteState::Installed;
+        let mut state = ExcludedRouteState::Installed;
         let mut checked = |flag: &str, prefix: &str| {
             let result = check(flag, prefix);
             if let Some(err) = result.error() {
-                debug!(prefix = %prefix, error = %err, "bypass route lookup unresolved");
+                debug!(prefix = %prefix, error = %err, "excluded route lookup unresolved");
             }
             result
         };
         for (idx, ip) in self.server_ips.iter().enumerate() {
             if !ip.is_loopback() && gateway_for_ip(gw, *ip).is_some() {
                 let tracked = self
-                    .server_bypass_routes
+                    .server_excluded_routes
                     .get(idx)
                     .is_some_and(|route| route.is_some());
                 let preexisting = self
-                    .server_bypass_preexisting
+                    .server_excluded_preexisting
                     .get(idx)
                     .copied()
                     .unwrap_or(false);
                 if !tracked && !preexisting {
-                    state = state.merge(BypassRouteState::Absent);
+                    state = state.merge(ExcludedRouteState::Absent);
                 } else {
                     let (flag, prefix) = host_route_args(*ip);
                     state = state.merge(checked(flag, &prefix).into());
@@ -1393,21 +1371,11 @@ impl LinuxRouteGuard {
             && !self.is_in_tun_subnet(dns_ip)
             && gateway_for_ip(gw, dns_ip).is_some()
         {
-            if self.local_dns_bypass_route.is_none() && !self.local_dns_bypass_preexisting {
-                state = state.merge(BypassRouteState::Absent);
+            if self.local_dns_excluded_route.is_none() && !self.local_dns_excluded_preexisting {
+                state = state.merge(ExcludedRouteState::Absent);
             } else {
                 let (flag, prefix) = host_route_args(dns_ip);
                 state = state.merge(checked(flag, &prefix).into());
-            }
-        }
-        if gw.v4.is_some() {
-            for cidr in &self.configured_bypass_v4 {
-                state = state.merge(checked("-4", cidr).into());
-            }
-        }
-        if gw.v6.is_some() {
-            for cidr in &self.configured_bypass_v6 {
-                state = state.merge(checked("-6", cidr).into());
             }
         }
         state
@@ -1432,7 +1400,7 @@ impl LinuxRouteGuard {
         self.tun_dns_peer.map(|peer| (self.ifname.clone(), peer))
     }
 
-    /// Migrates server, local-DNS, and bypass CIDR routes to `new_gw`
+    /// Migrates server and local-DNS exclusion routes to `new_gw`
     /// while keeping TUN split routes active (fail-closed kill-switch) and
     /// preserving any pre-existing exact routes in the main table.
     ///
@@ -1446,10 +1414,10 @@ impl LinuxRouteGuard {
     /// a `linkdown` route) is never treated as "route absent": that route
     /// keeps its last-known tracked state.
     ///
-    /// Returns whether every required bypass route is installed after this
+    /// Returns whether every required excluded route is installed after this
     /// reconcile, computed from the reconcile outcome itself (no second
     /// snapshot), so callers schedule their retry from this value alone.
-    pub fn update_bypass_gateway(
+    pub fn update_excluded_gateway(
         &mut self,
         new_gw: &PhysicalGateways,
         new_local_dns: Option<IpAddr>,
@@ -1458,12 +1426,12 @@ impl LinuxRouteGuard {
             return true;
         }
         let snapshot = RouteSnapshot::load(new_gw);
-        let state = self.bypass_routes_installed_with(new_gw, new_local_dns, |flag, prefix| {
+        let state = self.excluded_routes_installed_with(new_gw, new_local_dns, |flag, prefix| {
             snapshot.check(flag, prefix)
         });
         // A genuine miss authorizes the reinstall. When any route is an error
         // or unusable, keep the last-known routes and let the caller retry.
-        if state == BypassRouteState::Error {
+        if state == ExcludedRouteState::Error {
             return false;
         }
 
@@ -1471,50 +1439,14 @@ impl LinuxRouteGuard {
         let mut complete = true;
         let mut recheck: Option<RouteSnapshot> = None;
 
-        // Tracked extras whose prefix is no longer required (a family that
-        // lost its gateway) are removed by their
-        // tracked tuple. A failed removal keeps the entry tracked so
-        // `persist_routes_state` and `Drop` retry it instead of orphaning it
-        // behind a stale `routes.state`.
-        let required_v4: Vec<String> = if new_gw.v4.is_some() {
-            self.configured_bypass_v4.clone()
-        } else {
-            Vec::new()
-        };
-        let mut kept_v4 = Vec::new();
-        for entry in self.extra_bypass_v4.drain(..) {
-            if required_v4.contains(&entry.0) {
-                kept_v4.push(entry);
-            } else if remove_v4_bypass(&entry.0, entry.1.as_deref(), &entry.2).is_err() {
-                complete = false;
-                kept_v4.push(entry);
-            }
-        }
-        self.extra_bypass_v4 = kept_v4;
-        let required_v6: Vec<String> = if new_gw.v6.is_some() {
-            self.configured_bypass_v6.clone()
-        } else {
-            Vec::new()
-        };
-        let mut kept_v6 = Vec::new();
-        for entry in self.extra_bypass_v6.drain(..) {
-            if required_v6.contains(&entry.0) {
-                kept_v6.push(entry);
-            } else if remove_v6_bypass(&entry.0, entry.1.as_deref(), &entry.2).is_err() {
-                complete = false;
-                kept_v6.push(entry);
-            }
-        }
-        self.extra_bypass_v6 = kept_v6;
-
         // Zip the candidate with its parallel slots: a desynced vector
         // truncates instead of panicking a route-monitor tick.
         for ((ip, slot), preexisting) in self
             .server_ips
             .clone()
             .into_iter()
-            .zip(self.server_bypass_routes.iter_mut())
-            .zip(self.server_bypass_preexisting.iter_mut())
+            .zip(self.server_excluded_routes.iter_mut())
+            .zip(self.server_excluded_preexisting.iter_mut())
         {
             if ip.is_loopback() {
                 continue;
@@ -1523,7 +1455,7 @@ impl LinuxRouteGuard {
                 // No gateway for this family: drop our tracked route by its
                 // own tuple; a foreign route is never matched by that del.
                 if let Some(route) = slot.take()
-                    && remove_host_bypass(route.0, route.1.as_deref(), &route.2).is_err()
+                    && remove_host_excluded(route.0, route.1.as_deref(), &route.2).is_err()
                 {
                     complete = false;
                     *slot = Some(route);
@@ -1534,7 +1466,7 @@ impl LinuxRouteGuard {
                 .as_ref()
                 .map(|(_, tracked_gw, tracked_dev)| (tracked_gw.clone(), tracked_dev.clone()));
             let (flag, prefix) = host_route_args(ip);
-            let outcome = reconcile_bypass_route(
+            let outcome = reconcile_excluded_route(
                 flag,
                 &prefix,
                 maybe_gw.as_deref(),
@@ -1576,17 +1508,17 @@ impl LinuxRouteGuard {
         // route on every unchanged-DNS reconcile.
         let mut superseded_dns_removal_pending = false;
         if self
-            .local_dns_bypass_route
+            .local_dns_excluded_route
             .as_ref()
             .is_some_and(|route| Some(route.0) != new_local_dns)
-            && let Some(route) = self.local_dns_bypass_route.take()
+            && let Some(route) = self.local_dns_excluded_route.take()
         {
-            if remove_host_bypass(route.0, route.1.as_deref(), &route.2).is_err() {
+            if remove_host_excluded(route.0, route.1.as_deref(), &route.2).is_err() {
                 complete = false;
-                self.local_dns_bypass_route = Some(route);
+                self.local_dns_excluded_route = Some(route);
                 superseded_dns_removal_pending = true;
             } else {
-                self.local_dns_bypass_preexisting = false;
+                self.local_dns_excluded_preexisting = false;
             }
         }
 
@@ -1599,13 +1531,13 @@ impl LinuxRouteGuard {
             && !self.server_ips.contains(&dns_ip)
             && !self.is_in_tun_subnet(dns_ip)
             && gateway_for_ip(new_gw, dns_ip).is_none()
-            && let Some(route) = self.local_dns_bypass_route.take()
+            && let Some(route) = self.local_dns_excluded_route.take()
         {
-            if remove_host_bypass(route.0, route.1.as_deref(), &route.2).is_err() {
+            if remove_host_excluded(route.0, route.1.as_deref(), &route.2).is_err() {
                 complete = false;
-                self.local_dns_bypass_route = Some(route);
+                self.local_dns_excluded_route = Some(route);
             } else {
-                self.local_dns_bypass_preexisting = false;
+                self.local_dns_excluded_preexisting = false;
             }
         }
 
@@ -1624,12 +1556,12 @@ impl LinuxRouteGuard {
             // tracked-stale; a restored superseded route's tuple must not
             // match (and replace) a foreign route on the new prefix.
             let tracked = self
-                .local_dns_bypass_route
+                .local_dns_excluded_route
                 .as_ref()
                 .filter(|(route_ip, _, _)| *route_ip == dns_ip)
                 .map(|(_, tracked_gw, tracked_dev)| (tracked_gw.clone(), tracked_dev.clone()));
             let (flag, prefix) = host_route_args(dns_ip);
-            let outcome = reconcile_bypass_route(
+            let outcome = reconcile_excluded_route(
                 flag,
                 &prefix,
                 maybe_gw.as_deref(),
@@ -1641,120 +1573,27 @@ impl LinuxRouteGuard {
             );
             match outcome {
                 ReconcileOutcome::DesiredExisting => {
-                    if self.local_dns_bypass_route.is_some() {
-                        self.local_dns_bypass_route = Some((dns_ip, maybe_gw.clone(), dev.clone()));
+                    if self.local_dns_excluded_route.is_some() {
+                        self.local_dns_excluded_route =
+                            Some((dns_ip, maybe_gw.clone(), dev.clone()));
                     } else {
-                        self.local_dns_bypass_preexisting = true;
+                        self.local_dns_excluded_preexisting = true;
                     }
                 }
                 ReconcileOutcome::Installed => {
-                    self.local_dns_bypass_preexisting = false;
-                    self.local_dns_bypass_route = Some((dns_ip, maybe_gw.clone(), dev.clone()));
+                    self.local_dns_excluded_preexisting = false;
+                    self.local_dns_excluded_route = Some((dns_ip, maybe_gw.clone(), dev.clone()));
                 }
                 ReconcileOutcome::Preserved => {
                     debug!(ip = %dns_ip, "preserving pre-existing exact route for local DNS");
-                    self.local_dns_bypass_route = None;
-                    self.local_dns_bypass_preexisting = true;
+                    self.local_dns_excluded_route = None;
+                    self.local_dns_excluded_preexisting = true;
                 }
                 ReconcileOutcome::FailedKeep => complete = false,
                 ReconcileOutcome::FailedRemoved => {
                     complete = false;
-                    self.local_dns_bypass_route = None;
-                    self.local_dns_bypass_preexisting = false;
-                }
-            }
-        }
-
-        if let Some((maybe_gw, dev)) = new_gw.v4.as_ref() {
-            let prefixes: Vec<String> = self.configured_bypass_v4.clone();
-            for prefix in &prefixes {
-                let tracked = self
-                    .extra_bypass_v4
-                    .iter()
-                    .find(|(p, _, _)| p == prefix)
-                    .map(|(_, tracked_gw, tracked_dev)| (tracked_gw.clone(), tracked_dev.clone()));
-                let outcome = reconcile_bypass_route(
-                    "-4",
-                    prefix,
-                    maybe_gw.as_deref(),
-                    dev,
-                    tracked.as_ref(),
-                    &snapshot,
-                    &mut recheck,
-                    new_gw,
-                );
-                match outcome {
-                    ReconcileOutcome::DesiredExisting => {
-                        if let Some(entry) = self
-                            .extra_bypass_v4
-                            .iter_mut()
-                            .find(|(p, _, _)| p == prefix)
-                        {
-                            entry.1 = maybe_gw.clone();
-                            entry.2 = dev.clone();
-                        }
-                    }
-                    ReconcileOutcome::Installed => {
-                        self.extra_bypass_v4.retain(|(p, _, _)| p != prefix);
-                        self.extra_bypass_v4
-                            .push((prefix.clone(), maybe_gw.clone(), dev.clone()));
-                    }
-                    ReconcileOutcome::Preserved => {
-                        debug!(cidr = %prefix, "preserving pre-existing exact IPv4 route");
-                        self.extra_bypass_v4.retain(|(p, _, _)| p != prefix);
-                    }
-                    ReconcileOutcome::FailedKeep => complete = false,
-                    ReconcileOutcome::FailedRemoved => {
-                        complete = false;
-                        self.extra_bypass_v4.retain(|(p, _, _)| p != prefix);
-                    }
-                }
-            }
-        }
-
-        if let Some((maybe_gw, dev)) = new_gw.v6.as_ref() {
-            let prefixes: Vec<String> = self.configured_bypass_v6.clone();
-            for prefix in &prefixes {
-                let tracked = self
-                    .extra_bypass_v6
-                    .iter()
-                    .find(|(p, _, _)| p == prefix)
-                    .map(|(_, tracked_gw, tracked_dev)| (tracked_gw.clone(), tracked_dev.clone()));
-                let outcome = reconcile_bypass_route(
-                    "-6",
-                    prefix,
-                    maybe_gw.as_deref(),
-                    dev,
-                    tracked.as_ref(),
-                    &snapshot,
-                    &mut recheck,
-                    new_gw,
-                );
-                match outcome {
-                    ReconcileOutcome::DesiredExisting => {
-                        if let Some(entry) = self
-                            .extra_bypass_v6
-                            .iter_mut()
-                            .find(|(p, _, _)| p == prefix)
-                        {
-                            entry.1 = maybe_gw.clone();
-                            entry.2 = dev.clone();
-                        }
-                    }
-                    ReconcileOutcome::Installed => {
-                        self.extra_bypass_v6.retain(|(p, _, _)| p != prefix);
-                        self.extra_bypass_v6
-                            .push((prefix.clone(), maybe_gw.clone(), dev.clone()));
-                    }
-                    ReconcileOutcome::Preserved => {
-                        debug!(cidr = %prefix, "preserving pre-existing exact IPv6 route");
-                        self.extra_bypass_v6.retain(|(p, _, _)| p != prefix);
-                    }
-                    ReconcileOutcome::FailedKeep => complete = false,
-                    ReconcileOutcome::FailedRemoved => {
-                        complete = false;
-                        self.extra_bypass_v6.retain(|(p, _, _)| p != prefix);
-                    }
+                    self.local_dns_excluded_route = None;
+                    self.local_dns_excluded_preexisting = false;
                 }
             }
         }
@@ -1772,28 +1611,12 @@ impl LinuxRouteGuard {
 
     fn collect_persisted_routes(&self) -> Vec<PersistedRoute> {
         let mut out = Vec::new();
-        for route in self.server_bypass_routes.iter().flatten() {
+        for route in self.server_excluded_routes.iter().flatten() {
             let (ip, maybe_gw, dev) = route;
             out.push(host_persisted_route(*ip, maybe_gw.clone(), dev.clone()));
         }
-        if let Some((ip, maybe_gw, dev)) = self.local_dns_bypass_route.as_ref() {
+        if let Some((ip, maybe_gw, dev)) = self.local_dns_excluded_route.as_ref() {
             out.push(host_persisted_route(*ip, maybe_gw.clone(), dev.clone()));
-        }
-        for (prefix, maybe_gw, dev) in &self.extra_bypass_v4 {
-            out.push(PersistedRoute {
-                family: 4,
-                prefix: prefix.clone(),
-                gateway: maybe_gw.clone(),
-                dev: dev.clone(),
-            });
-        }
-        for (prefix, maybe_gw, dev) in &self.extra_bypass_v6 {
-            out.push(PersistedRoute {
-                family: 6,
-                prefix: prefix.clone(),
-                gateway: maybe_gw.clone(),
-                dev: dev.clone(),
-            });
         }
         out
     }
@@ -1851,31 +1674,17 @@ impl Drop for LinuxRouteGuard {
                 complete = false;
             }
         }
-        for (cidr_entry, maybe_gw, dev) in &self.extra_bypass_v4 {
-            if remove_v4_bypass_with_deadline(cidr_entry, maybe_gw.as_deref(), dev, deadline)
-                .is_err()
-            {
-                complete = false;
-            }
-        }
-        for (cidr_entry, maybe_gw, dev) in &self.extra_bypass_v6 {
-            if remove_v6_bypass_with_deadline(cidr_entry, maybe_gw.as_deref(), dev, deadline)
-                .is_err()
-            {
-                complete = false;
-            }
-        }
-        if let Some((ip, maybe_gw, dev)) = self.local_dns_bypass_route.as_ref()
-            && remove_host_bypass_with_deadline(*ip, maybe_gw.as_deref(), dev, deadline).is_err()
+        if let Some((ip, maybe_gw, dev)) = self.local_dns_excluded_route.as_ref()
+            && remove_host_excluded_with_deadline(*ip, maybe_gw.as_deref(), dev, deadline).is_err()
         {
             complete = false;
         }
-        for route in self.server_bypass_routes.iter().flatten() {
+        for route in self.server_excluded_routes.iter().flatten() {
             let (ip, maybe_gw, dev) = route;
             if let Err(err) =
-                remove_host_bypass_with_deadline(*ip, maybe_gw.as_deref(), dev, deadline)
+                remove_host_excluded_with_deadline(*ip, maybe_gw.as_deref(), dev, deadline)
             {
-                warn!(%ip, error = %err, "failed to remove server bypass route on shutdown");
+                warn!(%ip, error = %err, "failed to remove server excluded route on shutdown");
                 complete = false;
             }
         }
@@ -1907,7 +1716,7 @@ fn host_persisted_route(ip: IpAddr, gateway: Option<String>, dev: String) -> Per
     }
 }
 
-/// Formats persisted bypass routes as tab-separated lines
+/// Formats persisted excluded routes as tab-separated lines
 /// (`<4|6>\t<prefix>\t<gw_or_dash>\t<dev>`).
 pub fn format_routes_state(routes: &[PersistedRoute]) -> String {
     let mut out = String::new();
@@ -1921,7 +1730,7 @@ pub fn format_routes_state(routes: &[PersistedRoute]) -> String {
     out
 }
 
-/// Parses and strictly validates persisted bypass routes from state file text.
+/// Parses and strictly validates persisted excluded routes from state file text.
 /// Malformed lines are skipped; output is bounded to [`MAX_PERSISTED_ROUTES`].
 pub fn parse_routes_state(text: &str) -> Vec<PersistedRoute> {
     let mut routes = Vec::new();
@@ -2017,7 +1826,7 @@ pub fn write_routes_state_atomic(path: &Path, routes: &[PersistedRoute]) {
     }
 }
 
-/// Reads `path` (if present), removes any persisted bypass routes best-effort,
+/// Reads `path` (if present), removes any persisted excluded routes best-effort,
 /// and keeps a bounded state file for routes that still need removal. Used by
 /// `beam-client --cleanup-routes` in `ExecStopPost` after a `SIGKILL`/OOM crash.
 pub fn cleanup_persisted_routes(path: &Path) -> io::Result<usize> {
@@ -2037,14 +1846,14 @@ pub fn cleanup_persisted_routes(path: &Path) -> io::Result<usize> {
     let mut first_err: Option<io::Error> = None;
     for route in &routes {
         let res = if route.family == 4 {
-            remove_v4_bypass_with_deadline(
+            remove_v4_excluded_with_deadline(
                 &route.prefix,
                 route.gateway.as_deref(),
                 &route.dev,
                 deadline,
             )
         } else {
-            remove_v6_bypass_with_deadline(
+            remove_v6_excluded_with_deadline(
                 &route.prefix,
                 route.gateway.as_deref(),
                 &route.dev,
@@ -2066,7 +1875,7 @@ pub fn cleanup_persisted_routes(path: &Path) -> io::Result<usize> {
     } else {
         warn!(
             remaining = remaining.len(),
-            "kept unreached bypass routes in routes.state for retry"
+            "kept unreached excluded routes in routes.state for retry"
         );
         write_routes_state_atomic(path, &remaining);
     }
@@ -2085,26 +1894,7 @@ fn gateway_for_ip(gw: &PhysicalGateways, ip: IpAddr) -> Option<&(Option<String>,
     }
 }
 
-/// Canonicalizes a CIDR so it can be compared word-for-word with the kernel
-/// routing table, which prints lowercase and compressed IPv6 prefixes.
-fn canonical_cidr(cidr: &str) -> Option<String> {
-    Some(match IpNet::parse_cidr(cidr)? {
-        IpNet::V4 { net, mask } => format!("{}/{}", Ipv4Addr::from(net), mask.count_ones()),
-        IpNet::V6 { net, mask } => format!("{}/{}", Ipv6Addr::from(net), mask.count_ones()),
-    })
-}
-
-fn is_ipv4_cidr(cidr: &str) -> bool {
-    cidr.split_once('/')
-        .is_some_and(|(ip, _)| ip.parse::<Ipv4Addr>().is_ok())
-}
-
-fn is_ipv6_cidr(cidr: &str) -> bool {
-    cidr.split_once('/')
-        .is_some_and(|(ip, _)| ip.parse::<Ipv6Addr>().is_ok())
-}
-
-/// Outcome of reconciling one bypass prefix against the snapshot.
+/// Outcome of reconciling one excluded prefix against the snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReconcileOutcome {
     /// The kernel route already was the desired route.
@@ -2120,29 +1910,29 @@ enum ReconcileOutcome {
     FailedRemoved,
 }
 
-fn install_bypass_prefix(
+fn install_excluded_prefix(
     family_flag: &str,
     prefix: &str,
     gw: Option<&str>,
     dev: &str,
 ) -> io::Result<()> {
     if family_flag == "-6" {
-        install_v6_bypass(prefix, gw, dev)
+        install_v6_excluded(prefix, gw, dev)
     } else {
-        install_v4_bypass(prefix, gw, dev)
+        install_v4_excluded(prefix, gw, dev)
     }
 }
 
-fn remove_bypass_prefix(
+fn remove_excluded_prefix(
     family_flag: &str,
     prefix: &str,
     gw: Option<&str>,
     dev: &str,
 ) -> io::Result<()> {
     if family_flag == "-6" {
-        remove_v6_bypass(prefix, gw, dev)
+        remove_v6_excluded(prefix, gw, dev)
     } else {
-        remove_v4_bypass(prefix, gw, dev)
+        remove_v4_excluded(prefix, gw, dev)
     }
 }
 
@@ -2152,7 +1942,7 @@ fn remove_bypass_prefix(
 /// a tracked-tuple delete plus one lazily loaded recheck snapshot, which
 /// keeps a route that appeared (or a failed recheck) from being overwritten.
 #[allow(clippy::too_many_arguments)]
-fn reconcile_bypass_route(
+fn reconcile_excluded_route(
     family_flag: &str,
     prefix: &str,
     desired_gw: Option<&str>,
@@ -2172,13 +1962,13 @@ fn reconcile_bypass_route(
             match classify_route_tuples(&tuples, desired_gw, desired_dev, tracked) {
                 TupleRelation::Desired => ReconcileOutcome::DesiredExisting,
                 TupleRelation::TrackedStale => {
-                    match install_bypass_prefix(family_flag, prefix, desired_gw, desired_dev) {
+                    match install_excluded_prefix(family_flag, prefix, desired_gw, desired_dev) {
                         Ok(()) => {
-                            info!(prefix = %prefix, via = ?desired_gw, dev = %desired_dev, "installed bypass route via atomic replace");
+                            info!(prefix = %prefix, via = ?desired_gw, dev = %desired_dev, "installed excluded route via atomic replace");
                             ReconcileOutcome::Installed
                         }
                         Err(err) => {
-                            warn!(prefix = %prefix, dev = %desired_dev, error = %err, "failed to install bypass route");
+                            warn!(prefix = %prefix, dev = %desired_dev, error = %err, "failed to install excluded route");
                             ReconcileOutcome::FailedKeep
                         }
                     }
@@ -2189,7 +1979,7 @@ fn reconcile_bypass_route(
         RouteTupleCheck::Absent => {
             let mut del_failed = false;
             if let Some((tracked_gw, tracked_dev)) = tracked
-                && remove_bypass_prefix(family_flag, prefix, tracked_gw.as_deref(), tracked_dev)
+                && remove_excluded_prefix(family_flag, prefix, tracked_gw.as_deref(), tracked_dev)
                     .is_err()
             {
                 del_failed = true;
@@ -2204,13 +1994,13 @@ fn reconcile_bypass_route(
                     }
                 }
                 RouteTupleCheck::Absent => {
-                    match install_bypass_prefix(family_flag, prefix, desired_gw, desired_dev) {
+                    match install_excluded_prefix(family_flag, prefix, desired_gw, desired_dev) {
                         Ok(()) => {
-                            info!(prefix = %prefix, via = ?desired_gw, dev = %desired_dev, "installed bypass route");
+                            info!(prefix = %prefix, via = ?desired_gw, dev = %desired_dev, "installed excluded route");
                             ReconcileOutcome::Installed
                         }
                         Err(err) => {
-                            warn!(prefix = %prefix, dev = %desired_dev, error = %err, "failed to install bypass route");
+                            warn!(prefix = %prefix, dev = %desired_dev, error = %err, "failed to install excluded route");
                             if del_failed {
                                 ReconcileOutcome::FailedKeep
                             } else {
@@ -2231,23 +2021,23 @@ fn reconcile_bypass_route(
     }
 }
 
-fn remove_host_bypass(ip: IpAddr, gw: Option<&str>, dev: &str) -> io::Result<()> {
-    remove_host_bypass_with_deadline(ip, gw, dev, Instant::now() + IP_CHILD_DEADLINE)
+fn remove_host_excluded(ip: IpAddr, gw: Option<&str>, dev: &str) -> io::Result<()> {
+    remove_host_excluded_with_deadline(ip, gw, dev, Instant::now() + IP_CHILD_DEADLINE)
 }
 
-fn remove_host_bypass_with_deadline(
+fn remove_host_excluded_with_deadline(
     ip: IpAddr,
     gw: Option<&str>,
     dev: &str,
     deadline: Instant,
 ) -> io::Result<()> {
     match ip {
-        IpAddr::V4(v4) => remove_v4_bypass_with_deadline(&format!("{v4}/32"), gw, dev, deadline),
-        IpAddr::V6(v6) => remove_v6_bypass_with_deadline(&format!("{v6}/128"), gw, dev, deadline),
+        IpAddr::V4(v4) => remove_v4_excluded_with_deadline(&format!("{v4}/32"), gw, dev, deadline),
+        IpAddr::V6(v6) => remove_v6_excluded_with_deadline(&format!("{v6}/128"), gw, dev, deadline),
     }
 }
 
-fn install_v4_bypass(prefix: &str, gw: Option<&str>, dev: &str) -> io::Result<()> {
+fn install_v4_excluded(prefix: &str, gw: Option<&str>, dev: &str) -> io::Result<()> {
     if let Some(gw) = gw {
         run_ip(&["-4", "route", "replace", prefix, "via", gw, "dev", dev])
     } else {
@@ -2255,11 +2045,11 @@ fn install_v4_bypass(prefix: &str, gw: Option<&str>, dev: &str) -> io::Result<()
     }
 }
 
-fn remove_v4_bypass(prefix: &str, gw: Option<&str>, dev: &str) -> io::Result<()> {
-    remove_v4_bypass_with_deadline(prefix, gw, dev, Instant::now() + IP_CHILD_DEADLINE)
+fn remove_v4_excluded(prefix: &str, gw: Option<&str>, dev: &str) -> io::Result<()> {
+    remove_v4_excluded_with_deadline(prefix, gw, dev, Instant::now() + IP_CHILD_DEADLINE)
 }
 
-fn remove_v4_bypass_with_deadline(
+fn remove_v4_excluded_with_deadline(
     prefix: &str,
     gw: Option<&str>,
     dev: &str,
@@ -2275,7 +2065,7 @@ fn remove_v4_bypass_with_deadline(
     }
 }
 
-fn install_v6_bypass(prefix: &str, gw: Option<&str>, dev: &str) -> io::Result<()> {
+fn install_v6_excluded(prefix: &str, gw: Option<&str>, dev: &str) -> io::Result<()> {
     if let Some(gw) = gw {
         run_ip(&["-6", "route", "replace", prefix, "via", gw, "dev", dev])
     } else {
@@ -2283,11 +2073,11 @@ fn install_v6_bypass(prefix: &str, gw: Option<&str>, dev: &str) -> io::Result<()
     }
 }
 
-fn remove_v6_bypass(prefix: &str, gw: Option<&str>, dev: &str) -> io::Result<()> {
-    remove_v6_bypass_with_deadline(prefix, gw, dev, Instant::now() + IP_CHILD_DEADLINE)
+fn remove_v6_excluded(prefix: &str, gw: Option<&str>, dev: &str) -> io::Result<()> {
+    remove_v6_excluded_with_deadline(prefix, gw, dev, Instant::now() + IP_CHILD_DEADLINE)
 }
 
-fn remove_v6_bypass_with_deadline(
+fn remove_v6_excluded_with_deadline(
     prefix: &str,
     gw: Option<&str>,
     dev: &str,
@@ -2507,23 +2297,23 @@ fn host_route_args(ip: IpAddr) -> (&'static str, String) {
     }
 }
 
-/// Distinguishes a known missing bypass route from an unresolved lookup, so a
+/// Distinguishes a known missing excluded route from an unresolved lookup, so a
 /// transient `ip` failure cannot be mistaken for a real miss.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BypassRouteState {
+enum ExcludedRouteState {
     Installed,
     Absent,
     Error,
 }
 
-impl BypassRouteState {
+impl ExcludedRouteState {
     fn is_installed(self) -> bool {
         matches!(self, Self::Installed)
     }
 
     /// An unresolved lookup wins over a known miss; otherwise a miss wins.
     fn merge(self, other: Self) -> Self {
-        use BypassRouteState as State;
+        use ExcludedRouteState as State;
         match (self, other) {
             (State::Error, _) | (_, State::Error) => State::Error,
             (State::Absent, _) | (_, State::Absent) => State::Absent,
@@ -2532,7 +2322,7 @@ impl BypassRouteState {
     }
 }
 
-impl From<RouteCheck> for BypassRouteState {
+impl From<RouteCheck> for ExcludedRouteState {
     fn from(check: RouteCheck) -> Self {
         match check {
             RouteCheck::Present => Self::Installed,
@@ -2544,7 +2334,7 @@ impl From<RouteCheck> for BypassRouteState {
     }
 }
 
-/// One `ip route show` snapshot per family, used for all bypass checks in a
+/// One `ip route show` snapshot per family, used for all excluded checks in a
 /// reconcile pass so the number of `ip` calls does not grow with table size.
 enum RouteTable {
     Loaded(String),
@@ -2892,7 +2682,7 @@ fn route_line_has_linkdown(line: &str) -> bool {
     line.split_whitespace().any(|word| word == "linkdown")
 }
 
-/// Non-unicast routes exist but cannot carry bypass traffic.
+/// Non-unicast routes exist but cannot carry excluded traffic.
 fn route_line_is_unusable(line: &str) -> bool {
     line.split_whitespace()
         .next()
@@ -3408,8 +3198,6 @@ mod tests {
             server_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
             local_dns_ip: None,
             tun_dns_peer: None,
-            configured_bypass_v4: Vec::new(),
-            configured_bypass_v6: Vec::new(),
             current_gw: PhysicalGateways {
                 v4: Some((Some("192.168.1.1".to_owned()), "eth0".to_owned())),
                 v6: None,
@@ -3418,12 +3206,10 @@ mod tests {
             installed_v4_high: false,
             installed_v6_low: false,
             installed_v6_high: false,
-            server_bypass_routes: vec![None],
-            server_bypass_preexisting: vec![false],
-            local_dns_bypass_route: None,
-            local_dns_bypass_preexisting: false,
-            extra_bypass_v4: Vec::new(),
-            extra_bypass_v6: Vec::new(),
+            server_excluded_routes: vec![None],
+            server_excluded_preexisting: vec![false],
+            local_dns_excluded_route: None,
+            local_dns_excluded_preexisting: false,
         }
     }
 
@@ -3471,28 +3257,29 @@ default via 192.168.88.1 dev wlan0 proto dhcp metric 600
                 "#!/bin/sh\n\
                  printf '%s\\n' \"$*\" >> \"{}\"\n\
                  case \"$*\" in\n\
-                   *\"route show\"*) printf '%s\\n' '172.17.0.0/16 dev docker0 proto kernel scope link src 172.17.0.1 linkdown' ;;\n\
+                   *\"route show\"*) printf '%s\\n' '203.0.113.10 dev eth0 proto kernel scope link src 192.168.1.17 linkdown' ;;\n\
                  esac\n\
                  exit 0\n",
                 log.display(),
             ),
         );
-        let cidr = "172.17.0.0/16";
+        let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
         let mut guard = route_guard_for_tests();
-        guard.configured_bypass_v4.push(cidr.to_owned());
-        guard.extra_bypass_v4.push((
-            cidr.to_owned(),
+        guard.server_ips = vec![ip];
+        guard.server_excluded_routes = vec![Some((
+            ip,
             Some("192.168.1.1".to_owned()),
             "eth0".to_owned(),
-        ));
+        ))];
+        guard.server_excluded_preexisting = vec![false];
         let gw = guard.current_gw.clone();
 
         assert!(
-            !guard.bypass_routes_installed(),
-            "a linkdown route is not a usable bypass route"
+            !guard.excluded_routes_installed(),
+            "a linkdown route is not a usable excluded route"
         );
         assert!(
-            !guard.update_bypass_gateway(&gw, None),
+            !guard.update_excluded_gateway(&gw, None),
             "a host-owned linkdown route must stop the reconcile"
         );
         let log = read_fake_ip_log(&_fake.log_path());
@@ -3501,7 +3288,7 @@ default via 192.168.88.1 dev wlan0 proto dhcp metric 600
             !log.contains("route replace"),
             "linkdown route overwritten: {log}"
         );
-        assert_eq!(guard.extra_bypass_v4.len(), 1);
+        assert!(guard.server_excluded_routes[0].is_some());
     }
 
     #[test]
@@ -3523,16 +3310,16 @@ default via 192.168.88.1 dev wlan0 proto dhcp metric 600
         let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
         let mut guard = route_guard_for_tests();
         guard.server_ips = vec![ip];
-        guard.server_bypass_routes = vec![Some((
+        guard.server_excluded_routes = vec![Some((
             ip,
             Some("192.168.1.1".to_owned()),
             "eth0".to_owned(),
         ))];
-        guard.server_bypass_preexisting = vec![false];
+        guard.server_excluded_preexisting = vec![false];
         let gw = guard.current_gw.clone();
 
         assert!(
-            guard.update_bypass_gateway(&gw, None),
+            guard.update_excluded_gateway(&gw, None),
             "unchanged gateways with the desired route in place are installed"
         );
         let log = read_fake_ip_log(&fake.log_path());
@@ -3545,7 +3332,7 @@ default via 192.168.88.1 dev wlan0 proto dhcp metric 600
             "already-desired route must not be reinstalled: {log}"
         );
         assert_eq!(
-            guard.server_bypass_routes[0],
+            guard.server_excluded_routes[0],
             Some((ip, Some("192.168.1.1".to_owned()), "eth0".to_owned()))
         );
     }
@@ -3574,13 +3361,13 @@ default via 192.168.88.1 dev wlan0 proto dhcp metric 600
         let tracked_old = (old_dns, Some("192.168.1.1".to_owned()), "eth0".to_owned());
         let mut guard = route_guard_for_tests();
         guard.local_dns_ip = Some(old_dns);
-        guard.local_dns_bypass_route = Some(tracked_old.clone());
+        guard.local_dns_excluded_route = Some(tracked_old.clone());
         let gw = guard.current_gw.clone();
 
         // (a) Unchanged DNS: the tracked route must survive the reconcile
         // untouched (no take-and-drop, no `route del`).
-        assert!(guard.update_bypass_gateway(&gw, Some(old_dns)));
-        assert_eq!(guard.local_dns_bypass_route, Some(tracked_old.clone()));
+        assert!(guard.update_excluded_gateway(&gw, Some(old_dns)));
+        assert_eq!(guard.local_dns_excluded_route, Some(tracked_old.clone()));
         assert_eq!(guard.local_dns_ip, Some(old_dns));
         let log = read_fake_ip_log(&fake.log_path());
         assert!(
@@ -3592,8 +3379,8 @@ default via 192.168.88.1 dev wlan0 proto dhcp metric 600
         // is retained, the new DNS address is not reconciled over it, and
         // `local_dns_ip` does not advance past the pending removal.
         std::fs::write(&fail_del, "").expect("write fail-del flag");
-        assert!(!guard.update_bypass_gateway(&gw, Some(new_dns)));
-        assert_eq!(guard.local_dns_bypass_route, Some(tracked_old));
+        assert!(!guard.update_excluded_gateway(&gw, Some(new_dns)));
+        assert_eq!(guard.local_dns_excluded_route, Some(tracked_old));
         assert_eq!(guard.local_dns_ip, Some(old_dns));
         let log = read_fake_ip_log(&fake.log_path());
         assert_eq!(
@@ -3610,10 +3397,10 @@ default via 192.168.88.1 dev wlan0 proto dhcp metric 600
         // The next reconcile retries the superseded removal (tracked IP
         // still differs from the new DNS) and only then advances.
         std::fs::remove_file(&fail_del).expect("clear fail-del flag");
-        assert!(guard.update_bypass_gateway(&gw, Some(new_dns)));
+        assert!(guard.update_excluded_gateway(&gw, Some(new_dns)));
         assert_eq!(guard.local_dns_ip, Some(new_dns));
         assert_ne!(
-            guard.local_dns_bypass_route.as_ref().map(|route| route.0),
+            guard.local_dns_excluded_route.as_ref().map(|route| route.0),
             Some(old_dns),
             "old tracked route must be gone after the retry"
         );
@@ -3647,23 +3434,23 @@ default via 192.168.88.1 dev wlan0 proto dhcp metric 600
         guard.server_ips = vec![ip];
         // The tracked tuple is our old route; the kernel route matches
         // neither it nor the desired gateway, so it is foreign.
-        guard.server_bypass_routes = vec![Some((
+        guard.server_excluded_routes = vec![Some((
             ip,
             Some("192.168.1.254".to_owned()),
             "eth0".to_owned(),
         ))];
-        guard.server_bypass_preexisting = vec![false];
+        guard.server_excluded_preexisting = vec![false];
         let gw = guard.current_gw.clone();
 
-        assert!(guard.update_bypass_gateway(&gw, None));
+        assert!(guard.update_excluded_gateway(&gw, None));
         let log = read_fake_ip_log(&fake.log_path());
         assert!(!log.contains("route del"), "foreign route deleted: {log}");
         assert!(
             !log.contains("route replace"),
             "foreign route replaced: {log}"
         );
-        assert_eq!(guard.server_bypass_routes[0], None);
-        assert!(guard.server_bypass_preexisting[0]);
+        assert_eq!(guard.server_excluded_routes[0], None);
+        assert!(guard.server_excluded_preexisting[0]);
     }
 
     #[test]
@@ -3686,17 +3473,17 @@ default via 192.168.88.1 dev wlan0 proto dhcp metric 600
         let mut guard = route_guard_for_tests();
         guard.routes_state_path = dir.join("routes.state");
         guard.server_ips = vec![ip];
-        guard.server_bypass_routes = vec![Some((
+        guard.server_excluded_routes = vec![Some((
             ip,
             Some("192.168.1.254".to_owned()),
             "eth0".to_owned(),
         ))];
-        guard.server_bypass_preexisting = vec![false];
+        guard.server_excluded_preexisting = vec![false];
         // Kernel still carries the tracked route via the old gateway;
         // the desired gateway is the guard's current one (192.168.1.1).
         let gw = guard.current_gw.clone();
 
-        assert!(guard.update_bypass_gateway(&gw, None));
+        assert!(guard.update_excluded_gateway(&gw, None));
         let log = read_fake_ip_log(&fake.log_path());
         assert!(
             log.contains("route replace 203.0.113.10/32 via 192.168.1.1 dev eth0"),
@@ -3707,7 +3494,7 @@ default via 192.168.88.1 dev wlan0 proto dhcp metric 600
             "a moved gateway must not delete first (blackhole window): {log}"
         );
         assert_eq!(
-            guard.server_bypass_routes[0],
+            guard.server_excluded_routes[0],
             Some((ip, Some("192.168.1.1".to_owned()), "eth0".to_owned()))
         );
     }
@@ -3793,7 +3580,7 @@ default via 192.168.88.1 dev wlan0 proto dhcp metric 600
     }
 
     #[test]
-    fn bypass_routes_installed_ignores_missing_gateway_family() {
+    fn excluded_routes_installed_ignores_missing_gateway_family() {
         let guard = LinuxRouteGuard {
             ifname: "beamtun0".to_owned(),
             auto_route: true,
@@ -3802,8 +3589,6 @@ default via 192.168.88.1 dev wlan0 proto dhcp metric 600
             server_ips: vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))],
             local_dns_ip: None,
             tun_dns_peer: None,
-            configured_bypass_v4: Vec::new(),
-            configured_bypass_v6: Vec::new(),
             // IPv6-only host with an IPv4 server: no matching v4 gateway exists.
             current_gw: PhysicalGateways {
                 v4: None,
@@ -3813,14 +3598,12 @@ default via 192.168.88.1 dev wlan0 proto dhcp metric 600
             installed_v4_high: false,
             installed_v6_low: false,
             installed_v6_high: false,
-            server_bypass_routes: vec![None],
-            server_bypass_preexisting: vec![false],
-            local_dns_bypass_route: None,
-            local_dns_bypass_preexisting: false,
-            extra_bypass_v4: Vec::new(),
-            extra_bypass_v6: Vec::new(),
+            server_excluded_routes: vec![None],
+            server_excluded_preexisting: vec![false],
+            local_dns_excluded_route: None,
+            local_dns_excluded_preexisting: false,
         };
-        assert!(guard.bypass_routes_installed());
+        assert!(guard.excluded_routes_installed());
     }
 
     #[test]
@@ -3843,24 +3626,23 @@ default via 192.168.88.1 dev wlan0 proto dhcp metric 600
         );
         std::fs::write(&error, b"1").expect("mark lookup errors");
 
-        let cidr = "198.51.100.0/24";
+        let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
         let mut guard = route_guard_for_tests();
-        guard.configured_bypass_v4.push(cidr.to_owned());
-        guard.extra_bypass_v4.push((
-            cidr.to_owned(),
-            Some("192.168.1.1".to_owned()),
-            "eth0".to_owned(),
-        ));
-        guard.server_bypass_routes = vec![Some((
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        guard.server_ips = vec![ip];
+        guard.server_excluded_routes = vec![Some((
+            ip,
             Some("192.168.1.1".to_owned()),
             "eth0".to_owned(),
         ))];
+        guard.server_excluded_preexisting = vec![false];
         let gw = guard.current_gw.clone();
 
-        assert!(!guard.bypass_routes_installed(), "error is not a real miss");
         assert!(
-            !guard.update_bypass_gateway(&gw, None),
+            !guard.excluded_routes_installed(),
+            "error is not a real miss"
+        );
+        assert!(
+            !guard.update_excluded_gateway(&gw, None),
             "an all-error tick must leave the retry pending"
         );
         let first = read_fake_ip_log(&fake.log_path());
@@ -3869,46 +3651,38 @@ default via 192.168.88.1 dev wlan0 proto dhcp metric 600
             "all-error tick drained: {first}"
         );
         assert!(
-            !first.contains("route replace 198.51.100.0/24"),
+            !first.contains("route replace 203.0.113.10/32"),
             "all-error tick reinstalled: {first}"
         );
-        assert_eq!(guard.extra_bypass_v4.len(), 1);
-        assert!(guard.server_bypass_routes.iter().any(Option::is_some));
+        assert!(guard.server_excluded_routes.iter().any(Option::is_some));
 
         std::fs::remove_file(&error).expect("clear lookup error");
         assert!(
-            !guard.bypass_routes_installed(),
+            !guard.excluded_routes_installed(),
             "an empty snapshot is a real miss"
         );
-        assert!(guard.update_bypass_gateway(&gw, None));
+        assert!(guard.update_excluded_gateway(&gw, None));
         let all = read_fake_ip_log(&fake.log_path());
         let reinstall = &all[first.len().min(all.len())..];
         assert!(
-            reinstall.contains("route del 198.51.100.0/24"),
+            reinstall.contains("route del 203.0.113.10/32"),
             "a real miss must drain the tracked route: {reinstall}"
         );
         assert!(
-            reinstall.contains("route replace 198.51.100.0/24"),
+            reinstall.contains("route replace 203.0.113.10/32"),
             "a real miss must reinstall: {reinstall}"
         );
         assert!(
             guard
-                .extra_bypass_v4
+                .server_excluded_routes
                 .iter()
-                .any(|(prefix, _, _)| prefix == cidr)
+                .flatten()
+                .any(|route| route.0 == ip)
         );
     }
 
     #[test]
-    fn route_snapshot_matches_canonical_prefixes() {
-        assert_eq!(
-            canonical_cidr("2001:0DB8:0001::/64").as_deref(),
-            Some("2001:db8:1::/64")
-        );
-        assert_eq!(
-            canonical_cidr("10.20.0.0/16").as_deref(),
-            Some("10.20.0.0/16")
-        );
+    fn route_snapshot_matches_prefixes() {
         let table = "2001:db8:1::/64 dev eth0 proto static metric 100\n\
                      198.18.0.0/24 via 10.0.0.1 dev eth0";
         assert!(route_snapshot_check(table, "2001:db8:1::/64").is_present());
@@ -3929,20 +3703,24 @@ default via 192.168.88.1 dev wlan0 proto dhcp metric 600
         );
         let mut guard = route_guard_for_tests();
         guard.current_gw.v6 = Some((Some("fe80::1".to_owned()), "eth0".to_owned()));
-        for i in 0..256 {
-            guard.configured_bypass_v4.push(format!("198.18.{i}.0/24"));
-            guard
-                .configured_bypass_v6
-                .push(format!("2001:db8:{i:x}::/64"));
-        }
+        guard.server_ips = (0..256u32)
+            .map(|i| IpAddr::V4(Ipv4Addr::new(198, 18, 0, i as u8)))
+            .chain((0..256u32).map(|i| {
+                IpAddr::V6(std::net::Ipv6Addr::new(
+                    0x2001, 0x0db8, i as u16, 0, 0, 0, 0, 1,
+                ))
+            }))
+            .collect();
+        guard.server_excluded_routes = vec![None; guard.server_ips.len()];
+        guard.server_excluded_preexisting = vec![false; guard.server_ips.len()];
 
-        assert!(!guard.bypass_routes_installed());
+        assert!(!guard.excluded_routes_installed());
         let log = read_fake_ip_log(&fake.log_path());
         let shows = log
             .lines()
             .filter(|line| line.contains("route show"))
             .count();
-        assert_eq!(shows, 2, "one snapshot per family, not per CIDR: {log}");
+        assert_eq!(shows, 2, "one snapshot per family, not per route: {log}");
     }
 
     #[test]
@@ -4149,12 +3927,12 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
     #[test]
     fn error_state_blocks_reconcile_when_other_family_misses() {
         assert_eq!(
-            BypassRouteState::Absent.merge(BypassRouteState::Error),
-            BypassRouteState::Error
+            ExcludedRouteState::Absent.merge(ExcludedRouteState::Error),
+            ExcludedRouteState::Error
         );
         assert_eq!(
-            BypassRouteState::Error.merge(BypassRouteState::Absent),
-            BypassRouteState::Error
+            ExcludedRouteState::Error.merge(ExcludedRouteState::Absent),
+            ExcludedRouteState::Error
         );
 
         let dir = test_dir("mixed-family-error");
@@ -4172,29 +3950,24 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
             ),
         );
         let mut guard = route_guard_for_tests();
-        let v6_cidr = "2001:db8:1::/64".to_owned();
+        let v4 = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
+        let v6 = IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1));
         guard.current_gw.v6 = Some((Some("fe80::1".to_owned()), "eth0".to_owned()));
-        guard.configured_bypass_v6.push(v6_cidr.clone());
-        guard.extra_bypass_v4.push((
-            "198.51.100.0/24".to_owned(),
-            Some("192.168.1.1".to_owned()),
-            "eth0".to_owned(),
-        ));
-        guard.extra_bypass_v6.push((
-            v6_cidr.clone(),
-            Some("fe80::1".to_owned()),
-            "eth0".to_owned(),
-        ));
+        guard.server_ips = vec![v4, v6];
+        guard.server_excluded_routes = vec![
+            Some((v4, Some("192.168.1.1".to_owned()), "eth0".to_owned())),
+            Some((v6, Some("fe80::1".to_owned()), "eth0".to_owned())),
+        ];
+        guard.server_excluded_preexisting = vec![false, false];
         let gw = guard.current_gw.clone();
 
         assert!(
-            !guard.update_bypass_gateway(&gw, None),
+            !guard.update_excluded_gateway(&gw, None),
             "an IPv6 error must survive an IPv4 miss"
         );
         let log = read_fake_ip_log(&fake.log_path());
         assert!(!log.contains("route del"), "an error drained routes: {log}");
-        assert_eq!(guard.extra_bypass_v4.len(), 1);
-        assert_eq!(guard.extra_bypass_v6.len(), 1);
+        assert!(guard.server_excluded_routes.iter().all(Option::is_some));
     }
 
     #[test]
@@ -4216,18 +3989,19 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
                 checked.display(),
             ),
         );
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
         let mut guard = route_guard_for_tests();
-        let cidr = "198.51.100.0/24".to_owned();
-        guard.configured_bypass_v4.push(cidr.clone());
-        guard.extra_bypass_v4.push((
-            cidr.clone(),
+        guard.server_ips = vec![ip];
+        guard.server_excluded_routes = vec![Some((
+            ip,
             Some("192.168.1.1".to_owned()),
             "eth0".to_owned(),
-        ));
+        ))];
+        guard.server_excluded_preexisting = vec![false];
         let gw = guard.current_gw.clone();
 
         assert!(
-            !guard.update_bypass_gateway(&gw, None),
+            !guard.update_excluded_gateway(&gw, None),
             "an unresolved recheck must keep the retry pending"
         );
         let log = read_fake_ip_log(&fake.log_path());
@@ -4256,18 +4030,20 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
                 checked.display(),
             ),
         );
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+        let cidr = "198.51.100.10/32";
         let mut guard = route_guard_for_tests();
-        let cidr = "198.51.100.0/24".to_owned();
-        guard.configured_bypass_v4.push(cidr.clone());
-        guard.extra_bypass_v4.push((
-            cidr.clone(),
+        guard.server_ips = vec![ip];
+        guard.server_excluded_routes = vec![Some((
+            ip,
             Some("192.168.1.1".to_owned()),
             "eth0".to_owned(),
-        ));
+        ))];
+        guard.server_excluded_preexisting = vec![false];
         let gw = guard.current_gw.clone();
 
         assert!(
-            !guard.update_bypass_gateway(&gw, None),
+            !guard.update_excluded_gateway(&gw, None),
             "a failed recheck after drain must leave the retry pending"
         );
         let log = read_fake_ip_log(&fake.log_path());
@@ -4279,7 +4055,7 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
             !log.contains(&format!("route replace {cidr}")),
             "an unresolved recheck must not reinstall: {log}"
         );
-        assert!(guard.extra_bypass_v4.is_empty());
+        assert!(guard.server_excluded_routes[0].is_none());
     }
 
     #[test]
@@ -4346,7 +4122,7 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
     }
 
     #[test]
-    fn failed_del_in_reconcile_keeps_tracked_bypass_route() {
+    fn failed_del_in_reconcile_keeps_tracked_excluded_route() {
         let dir = test_dir("failed-del-reconcile");
         let log = dir.join("ip.log");
         let fake = FakeIp::new_in(
@@ -4355,28 +4131,29 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
                 "#!/bin/sh\n\
                  printf '%s\\n' \"$*\" >> \"{}\"\n\
                  case \"$*\" in\n\
-                   *\"route show\"*) printf '%s\\n' '198.51.100.0/24 via 192.168.1.1 dev eth0' ;;\n\
+                   *\"route show\"*) printf '%s\\n' '198.51.100.10 via 192.168.1.1 dev eth0 proto static metric 100' ;;\n\
                    *\"route del\"*) echo 'RTNETLINK answers: Operation not permitted' >&2; exit 2 ;;\n\
                  esac\n\
                  exit 0\n",
                 log.display(),
             ),
         );
-        let cidr = "198.51.100.0/24";
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+        let cidr = "198.51.100.10/32";
         let mut guard = route_guard_for_tests();
         guard.routes_state_path = dir.join("routes.state");
-        guard.configured_bypass_v4.push(cidr.to_owned());
-        guard.extra_bypass_v4.push((
-            cidr.to_owned(),
+        guard.server_ips = vec![ip];
+        guard.server_excluded_routes = vec![Some((
+            ip,
             Some("192.168.1.1".to_owned()),
             "eth0".to_owned(),
-        ));
+        ))];
+        guard.server_excluded_preexisting = vec![false];
         let gw = guard.current_gw.clone();
-        assert!(guard.update_bypass_gateway(&gw, None));
-        assert_eq!(
-            guard.extra_bypass_v4.len(),
-            1,
-            "a failed route del must keep the route tracked for persist and Drop"
+        assert!(guard.update_excluded_gateway(&gw, None));
+        assert!(
+            guard.server_excluded_routes[0].is_some(),
+            "the tracked route must stay tracked for persist and Drop"
         );
         let state = std::fs::read_to_string(&guard.routes_state_path)
             .expect("routes.state after failed del");
@@ -4810,7 +4587,6 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
             ],
             None,
             None,
-            &["198.18.0.0/15".to_owned()],
             state_path.clone(),
         );
         assert!(result.is_err(), "a failed split route must fail setup");
@@ -4826,19 +4602,15 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
         );
         assert!(
             log.contains("route del 203.0.113.10/32"),
-            "first server bypass route survived: {log}"
+            "first server excluded route survived: {log}"
         );
         assert!(
             log.contains("route del 198.51.100.20/32"),
-            "second server bypass route survived: {log}"
+            "second server excluded route survived: {log}"
         );
         assert!(
             log.contains("route replace 198.51.100.20/32"),
-            "second candidate never got its own host bypass: {log}"
-        );
-        assert!(
-            log.contains("route del 198.18.0.0/15"),
-            "bypass CIDR route survived: {log}"
+            "second candidate never got its own host excluded: {log}"
         );
         assert!(
             !log.contains("route del 128.0.0.0/1"),
@@ -5233,7 +5005,7 @@ broadcast 192.168.1.255/32 dev eth0 proto kernel scope link src 192.168.1.10\n\
         pkt[4..6].copy_from_slice(&((20 + payload.len()) as u16).to_be_bytes());
         pkt[6] = 6;
         pkt[7] = 64;
-        pkt[8..24].copy_from_slice(&Ipv6Addr::LOCALHOST.octets());
+        pkt[8..24].copy_from_slice(&std::net::Ipv6Addr::LOCALHOST.octets());
         pkt[24..40].copy_from_slice(&[0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
         pkt[40..42].copy_from_slice(&12345u16.to_be_bytes());
         pkt[42..44].copy_from_slice(&443u16.to_be_bytes());

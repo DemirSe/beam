@@ -23,7 +23,7 @@ dependency**.
 | Icon | State | Meaning |
 |---|---|---|
 | Gray (`-`) | Disconnected / Unavailable | Tunnel is stopped, or `BeamClient` is unreachable. |
-| Amber (`...`) | Idle / Connecting / Reconnecting / WaitingNetwork / Stopping / Degraded | Tunnel is idle (probe succeeded, awaiting verified dial), starting, recovering, waiting for network, stopping, or degraded (for example, missing bypass or dial failures). |
+| Amber (`...`) | Idle / Connecting / Reconnecting / WaitingNetwork / Stopping / Degraded | Tunnel is idle (probe succeeded, awaiting verified dial), starting, recovering, waiting for network, stopping, or degraded (for example, dial failures). |
 | Green (`✓`) | Connected | Tunnel is up and healthy; tooltip shows live RTT. |
 | Red (`!`) | Error / Access denied | The service reported a fatal or configuration error, or the tray user cannot open the service pipe because `allowed-user.sid` is missing, is invalid, or names a different user. Reinstall from the tray user's account to restore the file. |
 

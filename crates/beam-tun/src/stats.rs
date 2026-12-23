@@ -47,7 +47,7 @@ pub struct DropCounters {
     pub reassembly_timeout: Counter,
     /// Fragment refused by the reassembly table or byte budget.
     pub reassembly_table_full: Counter,
-    /// Packet dropped by routing policy (excluded IP, bypass CIDR, private).
+    /// Packet dropped by routing policy (excluded IP, private).
     pub route: Counter,
     /// New TCP flow aborted with RST because `max_tcp_connections` was reached.
     pub tcp_limit: Counter,
@@ -164,8 +164,6 @@ pub struct DnsCounters {
     pub servfail_mismatch: Counter,
     /// Upstream responses or queries that exceeded `query_timeout`.
     pub timeout: Counter,
-    /// Queries refused by the local-upstream loop guard.
-    pub loop_guard: Counter,
     /// Queries answered from serve-stale grace (TTL patched to 0).
     pub stale_hits: Counter,
     /// Background stale-refresh leaders spawned (one per coalesced refresh).
@@ -185,7 +183,6 @@ pub struct DnsSnapshot {
     pub servfail_upstream: u64,
     pub servfail_mismatch: u64,
     pub timeout: u64,
-    pub loop_guard: u64,
     pub stale_hits: u64,
     pub stale_refresh_spawned: u64,
     pub tun_tx_dropped: u64,
@@ -202,7 +199,6 @@ impl DnsCounters {
             servfail_upstream: self.servfail_upstream.get(),
             servfail_mismatch: self.servfail_mismatch.get(),
             timeout: self.timeout.get(),
-            loop_guard: self.loop_guard.get(),
             stale_hits: self.stale_hits.get(),
             stale_refresh_spawned: self.stale_refresh_spawned.get(),
             tun_tx_dropped: self.tun_tx_dropped.get(),

@@ -86,10 +86,8 @@ fn offline_config() -> TunEngineConfig {
         client: make_client_config(SocketAddr::from((Ipv4Addr::LOCALHOST, 9))),
         route: RoutePolicy {
             reject_quic: false,
-            reject_ipv6: false,
             drop_private_destinations: false,
             exclude_ips: Default::default(),
-            bypass_cidrs: Default::default(),
             intercept_dns: false,
         },
         max_tcp_connections: 4,

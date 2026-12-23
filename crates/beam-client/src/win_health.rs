@@ -208,11 +208,10 @@ pub fn format_status_file(status: &IpcStatus) -> String {
     let pid = std::process::id();
     let reason = wire_token(&status.reason, MAX_KEY_CHARS);
     let generation = status.generation;
-    let bypass_ok = u8::from(status.bypass_ok);
     let dial_failures = status.dial_failures;
     let mut out = format!(
         "state={state}\nifname={ifname}\nts={ts}\npid={pid}\nreason={reason}\n\
-         generation={generation}\nbypass_ok={bypass_ok}\ndial_failures={dial_failures}\n"
+         generation={generation}\ndial_failures={dial_failures}\n"
     );
     if let Some(server) = status.server {
         out.push_str(&format!("server={server}\n"));
@@ -233,7 +232,7 @@ pub fn format_status_file(status: &IpcStatus) -> String {
 
 /// Spawns the always-on Windows network monitor that:
 /// 1. Watches physical gateway and interface changes and wake-from-sleep jumps.
-/// 2. Reconciles bypass routes while keeping the tunnel fail-closed, and keeps
+/// 2. Reconciles excluded routes while keeping the tunnel fail-closed, and keeps
 ///    [`ActivePhysicalInterface`] current so upstream sockets stay bound to the
 ///    physical adapter.
 /// 3. Bumps `network_reset_tx` so `beam-tun` sends immediate TCP RSTs, resets
@@ -249,7 +248,6 @@ pub fn spawn_windows_network_monitor(
     tun_net: IpNet,
     server_candidates: Vec<SocketAddr>,
     auto_route: bool,
-    fixed_local_dns: Option<IpAddr>,
     routes: Arc<Mutex<Option<WindowsRouteGuard>>>,
     active_if: ActivePhysicalInterface,
     activity: Arc<TunnelActivity>,
@@ -309,7 +307,6 @@ pub fn spawn_windows_network_monitor(
         let mut same_gateway_stall = SameGatewayStall::default();
         let mut probe_seq: u64 = u64::from(std::process::id());
         let mut last_published_state: Option<&'static str> = None;
-        let mut bypass_ok = true;
 
         loop {
             if *shutdown.borrow() {
@@ -346,14 +343,14 @@ pub fn spawn_windows_network_monitor(
                 next_route_check_at = now_mono + ROUTE_HEALTH_CHECK_INTERVAL;
             }
 
-            let (current_gw, bypass_missing, ran_reconcile, gw_detect_failed) =
+            let (current_gw, excluded_missing, ran_reconcile, gw_detect_failed) =
                 if should_check_routes {
                     let detected = detect_gateways(tun_luid).await;
                     if let Err(err) = &detected {
-                        warn!(error = %err, "physical gateway detection failed; keeping last-known gateways and bypass routes");
+                        warn!(error = %err, "physical gateway detection failed; keeping last-known gateways and excluded routes");
                     }
                     // Tri-state: a transient IP Helper failure keeps `last_gw`
-                    // so no bypass route is wiped and no generation bump fires;
+                    // so no excluded route is wiped and no generation bump fires;
                     // the route-retry backoff below re-detects on its own
                     // schedule. A legitimate "no gateway" stays `Ok` and
                     // reconciles normally.
@@ -362,9 +359,9 @@ pub fn spawn_windows_network_monitor(
                         (gateways, false, false, true)
                     } else {
                         let gw_moved = gateways != last_gw;
-                        // When a previous reconcile left bypass routes incomplete and
+                        // When a previous reconcile left excluded routes incomplete and
                         // armed `next_route_retry_at`, self-induced `NotifyRouteChange2`
-                        // events must not bypass the backoff unless the gateway itself
+                        // events must not excluded the backoff unless the gateway itself
                         // changed or we woke from suspend.
                         let run_reconcile = gw_moved
                             || slept_from_suspend
@@ -377,7 +374,6 @@ pub fn spawn_windows_network_monitor(
                                 &gateways,
                                 tun_luid,
                                 tun_net,
-                                fixed_local_dns,
                                 auto_route,
                             )
                             .await;
@@ -410,29 +406,29 @@ pub fn spawn_windows_network_monitor(
 
             if gw_changed
                 || slept_from_suspend
-                || (ran_reconcile && any_gw && (bypass_missing || route_retry_due))
+                || (ran_reconcile && any_gw && (excluded_missing || route_retry_due))
             {
                 info!(
                     ifname = %ifname,
                     gw_changed,
                     slept_from_suspend,
-                    bypass_missing,
+                    excluded_missing,
                     route_retry_due,
                     old_gw = ?last_gw,
                     new_gw = ?current_gw,
-                    "network transition, resume, or missing bypass route detected"
+                    "network transition, resume, or missing excluded route detected"
                 );
                 // Advance `last_gw` once the reconcile ran for `current_gw`, so
                 // the reset fires once per real gateway transition while an
-                // incomplete bypass set is still retried through the backoff.
+                // incomplete excluded set is still retried through the backoff.
                 last_gw = current_gw.clone();
-                if installed_or_idle(bypass_missing, any_gw) {
+                if installed_or_idle(excluded_missing, any_gw) {
                     next_route_retry_at = None;
                     route_retry_backoff_secs = INITIAL_OFFLINE_BACKOFF_SECS;
                 } else {
                     warn!(
                         backoff_secs = route_retry_backoff_secs,
-                        "bypass routes incomplete after reconcile; scheduling retry"
+                        "excluded routes incomplete after reconcile; scheduling retry"
                     );
                     next_route_retry_at =
                         Some(Instant::now() + Duration::from_secs(route_retry_backoff_secs));
@@ -449,7 +445,7 @@ pub fn spawn_windows_network_monitor(
                 }
                 offline_backoff_secs = INITIAL_OFFLINE_BACKOFF_SECS;
                 next_probe_at = Instant::now();
-            } else if ran_reconcile && !bypass_missing && !gw_detect_failed {
+            } else if ran_reconcile && !excluded_missing && !gw_detect_failed {
                 next_route_retry_at = None;
                 route_retry_backoff_secs = INITIAL_OFFLINE_BACKOFF_SECS;
             }
@@ -464,13 +460,6 @@ pub fn spawn_windows_network_monitor(
                 route_retry_backoff_secs = next_offline_backoff(route_retry_backoff_secs);
             }
 
-            // A failed gateway detection skips the route check
-            // (`bypass_missing` stays false); do not latch that as healthy.
-            bypass_ok = latch_bypass_ok(
-                bypass_ok,
-                should_check_routes && !gw_detect_failed,
-                bypass_missing,
-            );
             if Instant::now() >= next_probe_at {
                 let recent_window = match last_reset_at {
                     Some(reset_at) => RECENT_ACTIVITY_WINDOW
@@ -543,9 +532,7 @@ pub fn spawn_windows_network_monitor(
                     );
                 }
                 last_published_state = Some(state);
-                publish_state(
-                    &status, state, reason, rtt_ms, generation, bypass_ok, &activity,
-                );
+                publish_state(&status, state, reason, rtt_ms, generation, &activity);
             }
 
             let mut stop_requested = false;
@@ -635,7 +622,6 @@ fn publish_state(
     reason: &'static str,
     rtt_ms: Option<u64>,
     generation: u64,
-    bypass_ok: bool,
     activity: &TunnelActivity,
 ) {
     let drops = activity.drop_snapshot();
@@ -649,7 +635,6 @@ fn publish_state(
         current.reason = reason.to_owned();
         current.rtt_ms = rtt_ms;
         current.generation = generation;
-        current.bypass_ok = bypass_ok;
         current.dial_failures = activity.dial_failure_count();
         current.drops = drops;
     });
@@ -685,15 +670,9 @@ fn gateway_after_detection<T: Clone>(detected: Result<T, io::Error>, last_gw: &T
     }
 }
 
-/// `bypass_ok` reports the result of the last route check. A tick that skips
-/// the check keeps that value instead of publishing a false green.
-fn latch_bypass_ok(prev: bool, checked: bool, missing: bool) -> bool {
-    if checked { !missing } else { prev }
-}
-
-/// Moves bypass routes to the current gateway and refreshes the socket binding.
+/// Moves excluded routes to the current gateway and refreshes the socket binding.
 ///
-/// Returns whether the required bypass routes are installed afterwards. With
+/// Returns whether the required excluded routes are installed afterwards. With
 /// `auto_route = false` no route is required, so the answer is always true and
 /// only the physical interface binding is refreshed.
 #[cfg(windows)]
@@ -702,7 +681,6 @@ async fn reconcile_routes(
     gateways: &PhysicalGateways,
     tun_luid: u64,
     tun_net: IpNet,
-    fixed_local_dns: Option<IpAddr>,
     auto_route: bool,
 ) -> bool {
     let gateways = gateways.clone();
@@ -712,20 +690,19 @@ async fn reconcile_routes(
             .as_ref()
             .or(gateways.v6.as_ref())
             .map(|gw| gw.interface_luid);
-        let local_dns = fixed_local_dns.or_else(|| {
+        let local_dns =
             detect_system_local_dns_for_luid(tun_luid, preferred_luid, tun_v4_exclusion(tun_net))
                 .ok()
                 .flatten()
-                .map(|server| server.ip())
-        });
+                .map(|server| server.ip());
         let mut slot = routes.lock().unwrap_or_else(|poisoned| {
             warn!("recovering poisoned routes lock; route state may be half-migrated");
             poisoned.into_inner()
         });
         match slot.as_mut() {
             Some(guard) => {
-                let reconciled = guard.update_bypass_gateway(&gateways, local_dns);
-                !auto_route || (reconciled && guard.bypass_routes_installed())
+                let reconciled = guard.update_excluded_gateway(&gateways, local_dns);
+                !auto_route || (reconciled && guard.excluded_routes_installed())
             }
             None => !auto_route,
         }
@@ -765,8 +742,8 @@ fn activity_tick_decision(
 
 /// Whether a reconcile left the routes in an acceptable state: installed, or
 /// nothing to install because the host has no gateway at all.
-fn installed_or_idle(bypass_missing: bool, any_gw: bool) -> bool {
-    !bypass_missing || !any_gw
+fn installed_or_idle(excluded_missing: bool, any_gw: bool) -> bool {
+    !excluded_missing || !any_gw
 }
 
 /// Computes one monitor sleep: the earliest probe, route check, or route retry,
@@ -899,20 +876,6 @@ mod tests {
         assert!(!failed);
         assert_eq!(gw, "10.0.0.1");
         assert_ne!(gw, last);
-    }
-
-    #[test]
-    fn bypass_ok_latches_across_unchecked_ticks() {
-        // A tick that checked the routes reports the result of that check.
-        assert!(!latch_bypass_ok(true, true, true));
-        assert!(latch_bypass_ok(false, true, false));
-        // A tick that skipped the check (including a failed gateway
-        // detection, where `missing` stays false) keeps the last reported
-        // result instead of publishing a false green.
-        assert!(!latch_bypass_ok(false, false, false));
-        assert!(latch_bypass_ok(true, false, true));
-        // A later checked tick replaces it again.
-        assert!(latch_bypass_ok(false, true, false));
     }
 
     #[test]
@@ -1073,7 +1036,6 @@ mod tests {
         status.ifname = "Beam".to_owned();
         status.reason = "dial_activity".to_owned();
         status.rtt_ms = Some(42);
-        status.bypass_ok = true;
         status.dial_failures = 2;
         status.generation = 5;
         let text = format_status_file(&status);
@@ -1084,7 +1046,6 @@ mod tests {
             "pid=",
             "reason=dial_activity",
             "generation=5",
-            "bypass_ok=1",
             "dial_failures=2",
             "server=203.0.113.10:443",
             "rtt_ms=42",

@@ -37,7 +37,6 @@ class SettingsStore(context: Context) {
 
         private fun parse(o: JSONObject) = AppSettings(
             dohUrl = o.optString("doh_url", AppSettings.DEFAULT_DOH_URL),
-            ipv4Only = o.optBoolean("ipv4_only", true),
             rejectQuic = o.optBoolean("reject_quic", true),
             bypassCidrs = o.optJSONArray("bypass_cidrs")?.let { arr ->
                 List(arr.length()) { i -> arr.optString(i) }.filter { it.isNotBlank() }
@@ -92,7 +91,6 @@ class SettingsStore(context: Context) {
     fun save(settings: AppSettings) = withFileLock(lockFile) {
         val json = JSONObject()
             .put("doh_url", settings.dohUrl)
-            .put("ipv4_only", settings.ipv4Only)
             .put("reject_quic", settings.rejectQuic)
             .put("bypass_cidrs", JSONArray(settings.bypassCidrs))
             .put("start_on_boot", settings.startOnBoot)

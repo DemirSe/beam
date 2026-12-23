@@ -20,73 +20,6 @@ fn build_query(tx_id: u16, name: &str, qtype: u16) -> Vec<u8> {
     out
 }
 
-/// Polls until `followers` coalesced followers hold follower permits.
-/// Replaces fixed sleeps: on a loaded runner a spawned task may register
-/// after any fixed window, and a late arrival would become a second leader
-/// and flake the upstream-hit assertion.
-async fn wait_for_followers(interceptor: &DnsInterceptor, followers: usize) {
-    let expected = MAX_INFLIGHT_DNS_QUERIES - followers;
-    timeout(Duration::from_secs(5), async {
-        while interceptor.inflight_followers.available_permits() != expected {
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-    })
-    .await
-    .expect("followers must all register within 5 s");
-}
-
-/// Returns `true` if `qname` equals `suffix` or is a subdomain of `suffix`
-/// (test oracle for [`SuffixSet`]; production matching lives there only).
-fn matches_domain_suffix(qname: &str, suffix: &str) -> bool {
-    let q = qname.trim_matches('.');
-    let s = suffix.trim_matches('.');
-    if q.is_empty() || s.is_empty() {
-        return false;
-    }
-    if q.len() == s.len() {
-        return q.eq_ignore_ascii_case(s);
-    }
-    if q.len() <= s.len() {
-        return false;
-    }
-    let split = q.len() - s.len();
-    q.as_bytes()[split - 1] == b'.' && q[split..].eq_ignore_ascii_case(s)
-}
-
-#[test]
-fn suffix_set_matches_along_label_boundaries() {
-    let set = SuffixSet::new(["Lan", ".local.", "", "corp.example"]);
-    assert_eq!(set.len(), 3, "empty suffixes are dropped");
-    assert!(set.matches("nas.lan"));
-    assert!(set.matches("lan"), "an exact suffix matches");
-    assert!(set.matches("host.corp.example"));
-    assert!(set.matches("corp.example"));
-    assert!(!set.matches("notlan.com"));
-    assert!(!set.matches("mylan"));
-    assert!(!set.matches("example"));
-    assert!(!set.matches(""));
-    assert!(!SuffixSet::new(Vec::<String>::new()).matches("nas.lan"));
-
-    // The matcher must accept exactly what the linear scan accepted.
-    let suffixes = ["lan", "local", "corp.example.com"];
-    let set = SuffixSet::new(suffixes);
-    for name in [
-        "nas.lan",
-        "lan",
-        "a.b.corp.example.com",
-        "x.local",
-        "corp.example.com",
-        "public.example.com",
-        "notlan.com",
-        "mylan",
-        "lan.invalid",
-        "",
-    ] {
-        let expected = suffixes.iter().any(|s| matches_domain_suffix(name, s));
-        assert_eq!(set.matches(name), expected, "{name}");
-    }
-}
-
 #[test]
 fn mobile_profile_uses_a_smaller_pool_and_shorter_ttl() {
     let upstream = DnsUpstream::Doh {
@@ -94,7 +27,7 @@ fn mobile_profile_uses_a_smaller_pool_and_shorter_ttl() {
         port: 443,
         path: "/dns-query".to_owned(),
     };
-    let desktop = DnsConfig::new(upstream.clone(), None);
+    let desktop = DnsConfig::new(upstream.clone());
     assert_eq!(desktop.pool_max_size, MAX_DNS_POOL_SIZE);
     assert_eq!(desktop.pool_max_size, 8);
     assert_eq!(desktop.cache_size, 4096);
@@ -106,7 +39,7 @@ fn mobile_profile_uses_a_smaller_pool_and_shorter_ttl() {
     assert_eq!(desktop.pool_max_concurrent, MAX_DNS_POOL_CONCURRENT);
     assert_eq!(desktop.stale_grace, Duration::from_secs(300));
 
-    let mobile = DnsConfig::mobile(upstream, None);
+    let mobile = DnsConfig::mobile(upstream);
     assert_eq!(mobile.pool_max_size, MOBILE_DNS_POOL_SIZE);
     assert_eq!(mobile.pool_idle_ttl, MOBILE_DNS_POOL_IDLE_TTL);
     assert_eq!(mobile.pool_max_concurrent, MOBILE_DNS_POOL_CONCURRENT);
@@ -121,14 +54,11 @@ fn mobile_profile_uses_a_smaller_pool_and_shorter_ttl() {
         "mobile keeps the desktop serve-stale grace"
     );
     assert_eq!(
-        DnsConfig::new(
-            DnsUpstream::Doh {
-                host: "1.1.1.1".to_owned(),
-                port: 443,
-                path: "/dns-query".to_owned(),
-            },
-            None,
-        )
+        DnsConfig::new(DnsUpstream::Doh {
+            host: "1.1.1.1".to_owned(),
+            port: 443,
+            path: "/dns-query".to_owned(),
+        })
         .with_stale_grace(Duration::ZERO)
         .stale_grace,
         Duration::ZERO,
@@ -142,7 +72,6 @@ fn mobile_profile_uses_a_smaller_pool_and_shorter_ttl() {
         mobile.pool_idle_ttl <= desktop.pool_idle_ttl,
         "mobile must not hold warm DNS sockets longer than desktop"
     );
-    assert!(!mobile.single_label_local);
     assert_eq!(
         mobile.cache_size, desktop.cache_size,
         "the response cache stays at the desktop default"
@@ -153,7 +82,6 @@ fn mobile_profile_uses_a_smaller_pool_and_shorter_ttl() {
 async fn mobile_interceptor_pools_enforce_idle_concurrent_and_ttl_limits() {
     // C-31: exercise the real `DnsInterceptor::new(DnsConfig::mobile(..))`
     // wiring, not just the config values.
-    let local_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53);
     let upstream = DnsUpstream::Doh {
         host: "1.1.1.1".to_owned(),
         port: 443,
@@ -168,11 +96,7 @@ async fn mobile_interceptor_pools_enforce_idle_concurrent_and_ttl_limits() {
         [2u8; 16],
     );
     let (tun_tx, _tun_rx) = mpsc::channel(8);
-    let interceptor = DnsInterceptor::new(
-        client_cfg,
-        DnsConfig::mobile(upstream, Some(local_addr)),
-        tun_tx,
-    );
+    let interceptor = DnsInterceptor::new(client_cfg, DnsConfig::mobile(upstream), tun_tx);
 
     assert_eq!(interceptor.doh_pool.max_idle, 2, "doh idle budget");
     assert_eq!(
@@ -184,57 +108,6 @@ async fn mobile_interceptor_pools_enforce_idle_concurrent_and_ttl_limits() {
         interceptor.doh_pool.idle_ttl,
         Duration::from_secs(60),
         "doh idle TTL"
-    );
-    assert_eq!(
-        interceptor.local_udp_pool.max_idle, 2,
-        "local UDP idle budget"
-    );
-    assert_eq!(
-        interceptor.local_udp_pool.idle_ttl,
-        Duration::from_secs(60),
-        "local UDP idle TTL"
-    );
-
-    // Local UDP pool, functionally: a fresh socket is reusable inside the
-    // TTL, a socket idle for the full TTL is dropped, and at most two
-    // idle sockets are retained.
-    let t0 = Instant::now();
-    let (_, generation) = interceptor.local_udp_pool.take(local_addr, t0);
-    let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("bind");
-    interceptor
-        .local_udp_pool
-        .put(sock, local_addr, generation, t0);
-    let (fresh, _) = interceptor
-        .local_udp_pool
-        .take(local_addr, t0 + Duration::from_secs(59));
-    assert!(fresh.is_some(), "socket inside the TTL must be reusable");
-    let sock = fresh.expect("fresh socket");
-    interceptor
-        .local_udp_pool
-        .put(sock, local_addr, generation, t0 + Duration::from_secs(59));
-    let (stale, _) = interceptor
-        .local_udp_pool
-        .take(local_addr, t0 + Duration::from_secs(119));
-    assert!(stale.is_none(), "socket idle for the TTL must expire");
-    assert_eq!(
-        interceptor.local_udp_pool.len(),
-        0,
-        "expired local sockets are dropped passively"
-    );
-
-    for i in 0..3u16 {
-        let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .expect("bind");
-        let key = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41_000 + i);
-        interceptor.local_udp_pool.put(sock, key, generation, t0);
-    }
-    assert_eq!(
-        interceptor.local_udp_pool.len(),
-        2,
-        "mobile local UDP pool must keep at most two idle sockets"
     );
 }
 
@@ -259,7 +132,7 @@ fn interceptor_pool_budgets_are_clamped_so_semaphore_never_panics() {
             dummy_reality,
             [2u8; 16],
         );
-        let mut dns_cfg = DnsConfig::new(upstream.clone(), None);
+        let mut dns_cfg = DnsConfig::new(upstream.clone());
         dns_cfg.pool_max_size = pool_max_size;
         dns_cfg.pool_max_concurrent = pool_max_concurrent;
         let (tun_tx, _tun_rx) = mpsc::channel(8);
@@ -272,7 +145,6 @@ fn interceptor_pool_budgets_are_clamped_so_semaphore_never_panics() {
         maxed.doh_pool.available_permits(),
         DNS_POOL_BUDGET_UPPER_LIMIT
     );
-    assert_eq!(maxed.local_udp_pool.max_idle, DNS_POOL_BUDGET_UPPER_LIMIT);
 
     // Direct pool construction is clamped too, independent of the interceptor.
     let pool: KeepAlivePool<()> = KeepAlivePool::new(
@@ -287,36 +159,15 @@ fn interceptor_pool_budgets_are_clamped_so_semaphore_never_panics() {
     let zeroed = make_interceptor(0, 0);
     assert_eq!(zeroed.doh_pool.max_idle, 1);
     assert_eq!(zeroed.doh_pool.available_permits(), 1);
-    assert_eq!(zeroed.local_udp_pool.max_idle, 1);
 }
 
 #[tokio::test]
 async fn network_change_clears_idle_pools_eagerly() {
-    let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53);
-    let (interceptor, _tun_rx) = test_interceptor(Some(local));
-
-    let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("bind");
-    let key = sock.local_addr().expect("addr");
-    let (_, generation) = interceptor.local_udp_pool.take(key, Instant::now());
-    interceptor
-        .local_udp_pool
-        .put(sock, key, generation, Instant::now());
-    assert_eq!(
-        interceptor.local_udp_pool.len(),
-        1,
-        "one idle socket pooled"
-    );
+    let (interceptor, _tun_rx) = test_interceptor();
     let doh_generation = interceptor.doh_pool.generation();
 
     interceptor.on_network_change();
 
-    assert_eq!(
-        interceptor.local_udp_pool.len(),
-        0,
-        "a network change drops idle local DNS sockets at once"
-    );
     assert_ne!(
         interceptor.doh_pool.generation(),
         doh_generation,
@@ -385,15 +236,6 @@ fn extracts_response_ttl_and_ips() {
 }
 
 #[test]
-fn suffix_matching_handles_boundaries() {
-    assert!(matches_domain_suffix("router.lan", "lan"));
-    assert!(matches_domain_suffix("printer.local.", ".local"));
-    assert!(matches_domain_suffix("lan", "lan"));
-    assert!(!matches_domain_suffix("notlan.com", "lan"));
-    assert!(!matches_domain_suffix("mylan", "lan"));
-}
-
-#[test]
 fn cache_hit_shares_wire_and_evicts_lru() {
     let mut cache = DnsCache::new(2);
     let t0 = Instant::now();
@@ -417,8 +259,8 @@ fn cache_hit_shares_wire_and_evicts_lru() {
         30,
     );
 
-    cache.insert(&q1, Arc::from(r1), 30, false, t0);
-    cache.insert(&q2, Arc::from(r2), 30, true, t0);
+    cache.insert(&q1, Arc::from(r1), 30, t0);
+    cache.insert(&q2, Arc::from(r2), 30, t0);
 
     // A hit shares the cached wire buffer and refreshes LRU; the cached
     // buffer keeps its original `tx_id` because the reply path patches it.
@@ -432,7 +274,7 @@ fn cache_hit_shares_wire_and_evicts_lru() {
     assert_eq!(u16::from_be_bytes([hit[0], hit[1]]), 0x1111);
 
     // Insert q3 -> evicts LRU (q2).
-    cache.insert(&q3, Arc::from(r3), 30, false, t0 + Duration::from_secs(6));
+    cache.insert(&q3, Arc::from(r3), 30, t0 + Duration::from_secs(6));
     assert!(cache.get(&q2, t0 + Duration::from_secs(7)).is_none());
     assert!(cache.get(&q1, t0 + Duration::from_secs(7)).is_some());
 
@@ -450,7 +292,7 @@ fn cache_never_exceeds_max_entries_for_unique_names() {
         let wire = build_query(0x1234, &name, 1);
         let query = parse_dns_query(&wire).expect("query");
         let resp = build_a_response(&wire, Ipv4Addr::new(9, 9, 9, 9), 30);
-        cache.insert(&query, Arc::from(resp), 30, false, t0);
+        cache.insert(&query, Arc::from(resp), 30, t0);
         let total: usize = cache.entries.values().map(HashMap::len).sum();
         assert!(total <= MAX, "{total} entries cached for a {MAX} bound");
     }
@@ -495,7 +337,6 @@ fn cache_separates_dnssec_ok_from_plain_queries() {
             60,
         )),
         60,
-        false,
         now,
     );
     cache.insert(
@@ -506,7 +347,6 @@ fn cache_separates_dnssec_ok_from_plain_queries() {
             60,
         )),
         60,
-        false,
         now,
     );
 
@@ -627,26 +467,20 @@ fn rejects_response_question_mismatch() {
 }
 
 #[test]
-fn doh_id_zero_is_allowed_and_local_ids_are_verified() {
+fn doh_id_zero_is_allowed_and_wrong_id_rejected() {
     let query_wire = build_query(0x1234, "id.example", 1);
     let query = parse_dns_query(&query_wire).expect("query");
-    assert_eq!(expected_response_tx_id(false, query.tx_id), None);
-    assert_eq!(
-        expected_response_tx_id(true, query.tx_id),
-        Some(query.tx_id),
-        "local replies are plain DNS even with a DoH tunnel upstream"
-    );
-    // A cacheable answer with the wrong ID is rejected as a local reply.
+    // A cacheable answer with a non-zero wrong ID is rejected.
     let bad = build_a_response(
         &build_query(0xbeef, "id.example", 1),
         Ipv4Addr::new(203, 0, 113, 9),
         60,
     );
     assert!(
-        validated_response_meta(&query, &bad, expected_response_tx_id(true, query.tx_id)).is_none(),
-        "wrong-ID local reply must be rejected before caching"
+        validated_response_meta(&query, &bad, Some(query.tx_id)).is_none(),
+        "wrong-ID reply must be rejected before caching"
     );
-    let (interceptor, _) = test_interceptor(None);
+    let (interceptor, _) = test_interceptor();
     assert!(
         interceptor
             .cache
@@ -660,12 +494,7 @@ fn doh_id_zero_is_allowed_and_local_ids_are_verified() {
     // RFC 8484 DoH answers carry ID 0 while the client query keeps its ID.
     let mut doh_resp = build_a_response(&query_wire, Ipv4Addr::new(1, 1, 1, 1), 60);
     doh_resp[0..2].copy_from_slice(&0u16.to_be_bytes());
-    let (ttl, ips) = validated_response_meta(
-        &query,
-        &doh_resp,
-        expected_response_tx_id(false, query.tx_id),
-    )
-    .expect("DoH ID 0 accepted");
+    let (ttl, ips) = validated_response_meta(&query, &doh_resp, None).expect("DoH ID 0 accepted");
     assert_eq!(ttl, Some(60));
     assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))]);
 }
@@ -674,8 +503,8 @@ fn doh_id_zero_is_allowed_and_local_ids_are_verified() {
 fn validated_response_ttl_matches_validated_response_meta() {
     let query_wire = build_query(0x1234, "ttl.example", 1);
     let query = parse_dns_query(&query_wire).expect("query");
-    let doh = expected_response_tx_id(false, query.tx_id);
-    let local = expected_response_tx_id(true, query.tx_id);
+    let doh: Option<u16> = None;
+    let local = Some(query.tx_id);
     let mut good = build_a_response(&query_wire, Ipv4Addr::new(1, 1, 1, 1), 60);
     good[0..2].copy_from_slice(&0u16.to_be_bytes());
     let mut truncated = good.clone();
@@ -740,7 +569,7 @@ fn parses_dns_upstreams() {
 
 #[tokio::test]
 async fn oversized_udp_query_gets_immediate_servfail_with_matching_id() {
-    let (interceptor, mut tun_rx) = test_interceptor(None);
+    let (interceptor, mut tun_rx) = test_interceptor();
     let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_001);
     let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
     let mut wire = build_query(0xbeef, "big.example", 1);
@@ -947,193 +776,78 @@ fn skip_dns_name_matches_parse_dns_name_offsets_and_errors() {
 }
 
 #[tokio::test]
-async fn local_suffix_bypasses_tunnel_and_caches_reply() {
-    let local_dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+async fn lan_and_dotless_names_forward_to_tunnel() {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
-        .expect("bind");
-    let local_addr = local_dns.local_addr().expect("addr");
-    let server_task = tokio::spawn(async move {
-        let mut buf = [0u8; 512];
-        let (n, peer) = local_dns.recv_from(&mut buf).await.expect("recv");
-        let resp = build_a_response(&buf[..n], Ipv4Addr::new(192, 168, 1, 99), 60);
-        local_dns.send_to(&resp, peer).await.expect("send");
-    });
-
-    let (tun_tx, mut tun_rx) = mpsc::channel(8);
-    let dummy_reality =
-        beam_core::reality::RealityClientConfig::new([1u8; 32], "0123456789abcdef", "whatsapp.net")
-            .expect("reality");
-    let client_cfg = BeamClientConfig::new(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 1),
-        dummy_reality,
-        [2u8; 16],
-    );
-    let dns_cfg = DnsConfig::new(
-        DnsUpstream::Doh {
-            host: "1.1.1.1".to_owned(),
-            port: 443,
-            path: "/dns-query".to_owned(),
-        },
-        Some(local_addr),
-    );
-    let interceptor = DnsInterceptor::new(client_cfg, dns_cfg, tun_tx);
-
-    let q1 = build_query(0x7001, "nas.lan", 1);
-    let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54000);
+        .expect("bind fake tunnel server");
+    let tunnel_addr = listener.local_addr().expect("addr");
+    let (interceptor, mut tun_rx) = test_interceptor_with_server(tunnel_addr);
+    let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_000);
     let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
-    interceptor.handle_query(src, dst, &q1);
 
-    let reply_pkt = timeout(Duration::from_secs(2), tun_rx.recv())
-        .await
-        .expect("timeout")
-        .expect("reply pkt");
-    let ip = crate::packet::parse_ip(&reply_pkt).expect("ip");
-    let udp = crate::packet::parse_udp(ip.payload).expect("udp");
-    let (ttl, ips) = parse_dns_response_meta(udp.payload);
-    assert_eq!(ttl, Some(60));
-    assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 99))]);
-    server_task.await.expect("server done");
-
-    // Second query with different tx_id must hit cache (mock server already exited!).
-    let q2 = build_query(0x7002, "nas.lan", 1);
-    interceptor.handle_query(src, dst, &q2);
-    let cached_pkt = tun_rx.try_recv().expect("sync cache hit");
-    let udp2 = crate::packet::parse_udp(crate::packet::parse_ip(&cached_pkt).expect("ip").payload)
-        .expect("udp");
-    assert_eq!(
-        u16::from_be_bytes([udp2.payload[0], udp2.payload[1]]),
-        0x7002
-    );
-    // One upstream miss, one cache hit, no SERVFAIL.
-    let stats = interceptor.stats();
-    assert_eq!(stats.hits, 1);
-    assert_eq!(stats.misses, 1);
-    assert_eq!(stats.servfail_upstream, 0);
-    assert_eq!(stats.servfail_mismatch, 0);
-}
-
-#[tokio::test]
-async fn dotless_names_use_local_upstream_by_default() {
-    let local_dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("bind");
-    let local_addr = local_dns.local_addr().expect("addr");
-    let server_task = tokio::spawn(async move {
-        let mut buf = [0u8; 512];
-        for expected_ip in [Ipv4Addr::new(192, 168, 1, 77), Ipv4Addr::new(127, 0, 0, 1)] {
-            let (n, peer) = local_dns.recv_from(&mut buf).await.expect("recv");
-            let resp = build_a_response(&buf[..n], expected_ip, 60);
-            local_dns.send_to(&resp, peer).await.expect("send");
-        }
-    });
-
-    let (interceptor, mut tun_rx) = test_interceptor(Some(local_addr));
-    let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_001);
-    let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
-    for (tx_id, name, ip) in [
-        (0xa101u16, "router", Ipv4Addr::new(192, 168, 1, 77)),
-        (0xa102u16, "localhost", Ipv4Addr::new(127, 0, 0, 1)),
-    ] {
+    for (tx_id, name) in [(0x7001u16, "nas.lan"), (0x7002, "router")] {
         interceptor.handle_query(src, dst, &build_query(tx_id, name, 1));
+        // The tunneled resolver must be dialed (no local split any more);
+        // dropping the stream makes the DoH exchange fail -> SERVFAIL.
+        let (stream, _) = timeout(Duration::from_secs(1), listener.accept())
+            .await
+            .expect("the tunneled resolver must be dialed")
+            .expect("accept");
+        drop(stream);
         let pkt = timeout(Duration::from_secs(2), tun_rx.recv())
             .await
             .expect("reply timeout")
             .expect("reply pkt");
         let udp = crate::packet::parse_udp(crate::packet::parse_ip(&pkt).expect("ip").payload)
             .expect("udp");
-        let (ttl, ips) = parse_dns_response_meta(udp.payload);
-        assert_eq!(ttl, Some(60), "{name}");
-        assert_eq!(ips, vec![IpAddr::V4(ip)], "{name}");
+        assert_eq!(
+            udp.payload[3] & 0x0f,
+            2,
+            "{name}: fake tunnel cannot answer"
+        );
     }
-    server_task.await.expect("local server done");
-    assert_eq!(interceptor.stats().servfail_upstream, 0);
+    assert_eq!(interceptor.stats().misses, 2);
 }
 
 #[tokio::test]
-async fn root_uses_the_tunnel_and_trailing_dot_router_uses_local_dns() {
+async fn root_and_trailing_dot_names_forward_to_tunnel() {
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .expect("bind fake tunnel server");
-    let tunnel_addr = listener.local_addr().expect("tunnel address");
-    let local_dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("bind local DNS");
-    let local_addr = local_dns.local_addr().expect("local DNS address");
-    let (seen_tx, mut seen_rx) = mpsc::channel(4);
-    let local_server = tokio::spawn(async move {
-        let mut buf = [0u8; 512];
-        loop {
-            let Ok((n, peer)) = local_dns.recv_from(&mut buf).await else {
-                return;
-            };
-            if let Some(query) = parse_dns_query(&buf[..n]) {
-                let _ = seen_tx.send(query.qname).await;
-            }
-            let resp = build_a_response(&buf[..n], Ipv4Addr::new(192, 168, 1, 9), 60);
-            let _ = local_dns.send_to(&resp, peer).await;
-        }
-    });
-
-    let (interceptor, mut tun_rx) = test_interceptor_with_server(tunnel_addr, Some(local_addr));
+    let tunnel_addr = listener.local_addr().expect("addr");
+    let (interceptor, mut tun_rx) = test_interceptor_with_server(tunnel_addr);
     let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_010);
     let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
 
-    interceptor.handle_query(src, dst, &build_dot_query(0xd101, ".", 1));
-    let root_pkt = timeout(Duration::from_secs(2), tun_rx.recv())
-        .await
-        .expect("root reply")
-        .expect("root packet");
-    let root_udp =
-        crate::packet::parse_udp(crate::packet::parse_ip(&root_pkt).expect("ip").payload)
+    for (tx_id, name) in [(0xd101u16, "."), (0xd102, "router.")] {
+        interceptor.handle_query(src, dst, &build_dot_query(tx_id, name, 1));
+        let (stream, _) = timeout(Duration::from_secs(1), listener.accept())
+            .await
+            .expect("the tunneled resolver must be dialed")
+            .expect("accept");
+        drop(stream);
+        let pkt = timeout(Duration::from_secs(2), tun_rx.recv())
+            .await
+            .expect("reply timeout")
+            .expect("reply pkt");
+        let udp = crate::packet::parse_udp(crate::packet::parse_ip(&pkt).expect("ip").payload)
             .expect("udp");
-    assert_eq!(root_udp.payload[3] & 0x0f, 2, "root must use the tunnel");
-    assert!(
-        seen_rx.try_recv().is_err(),
-        "root must not use the local resolver"
-    );
-
-    interceptor.handle_query(src, dst, &build_dot_query(0xd102, "router.", 1));
-    let local_pkt = timeout(Duration::from_secs(2), tun_rx.recv())
-        .await
-        .expect("local reply")
-        .expect("local packet");
-    let local_udp =
-        crate::packet::parse_udp(crate::packet::parse_ip(&local_pkt).expect("ip").payload)
-            .expect("udp");
-    assert_eq!(
-        parse_dns_response_meta(local_udp.payload).1,
-        vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 9))]
-    );
-    assert_eq!(seen_rx.recv().await.expect("local query"), "router");
-    local_server.abort();
+        assert_eq!(
+            udp.payload[3] & 0x0f,
+            2,
+            "{name}: fake tunnel cannot answer"
+        );
+    }
 }
 
 #[tokio::test]
-async fn dotted_global_and_escape_hatch_forward_to_tunnel() {
-    for (single_label_local, name) in [(true, "example.com"), (false, "router")] {
+async fn dotted_and_dotless_names_forward_to_tunnel() {
+    for name in ["example.com", "router"] {
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .expect("bind fake tunnel server");
         let tunnel_addr = listener.local_addr().expect("addr");
-        let (tun_tx, mut tun_rx) = mpsc::channel(8);
-        let dummy_reality = beam_core::reality::RealityClientConfig::new(
-            [1u8; 32],
-            "0123456789abcdef",
-            "whatsapp.net",
-        )
-        .expect("reality");
-        let client_cfg = BeamClientConfig::new(tunnel_addr, dummy_reality, [2u8; 16]);
-        let mut dns_cfg = DnsConfig::new(
-            DnsUpstream::Doh {
-                host: "1.1.1.1".to_owned(),
-                port: 443,
-                path: "/dns-query".to_owned(),
-            },
-            None,
-        );
-        dns_cfg.single_label_local = single_label_local;
-        dns_cfg.query_timeout = Duration::from_millis(200);
-        let interceptor = DnsInterceptor::new(client_cfg, dns_cfg, tun_tx);
+        let (interceptor, mut tun_rx) = test_interceptor_with_server(tunnel_addr);
 
         let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_002);
         let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
@@ -1158,33 +872,23 @@ async fn dotted_global_and_escape_hatch_forward_to_tunnel() {
         assert_eq!(interceptor.stats().misses, 1, "{name}");
     }
 }
-
-fn test_interceptor(
-    local_upstream: Option<SocketAddr>,
-) -> (DnsInterceptor, mpsc::Receiver<Vec<u8>>) {
-    test_interceptor_with_server(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 1),
-        local_upstream,
-    )
+fn test_interceptor() -> (DnsInterceptor, mpsc::Receiver<Vec<u8>>) {
+    test_interceptor_with_server(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 1))
 }
 
 fn test_interceptor_with_server(
     server_addr: SocketAddr,
-    local_upstream: Option<SocketAddr>,
 ) -> (DnsInterceptor, mpsc::Receiver<Vec<u8>>) {
     let (tun_tx, tun_rx) = mpsc::channel(8);
     let dummy_reality =
         beam_core::reality::RealityClientConfig::new([1u8; 32], "0123456789abcdef", "whatsapp.net")
             .expect("reality");
     let client_cfg = BeamClientConfig::new(server_addr, dummy_reality, [2u8; 16]);
-    let mut dns_cfg = DnsConfig::new(
-        DnsUpstream::Doh {
-            host: "1.1.1.1".to_owned(),
-            port: 443,
-            path: "/dns-query".to_owned(),
-        },
-        local_upstream,
-    );
+    let mut dns_cfg = DnsConfig::new(DnsUpstream::Doh {
+        host: "1.1.1.1".to_owned(),
+        port: 443,
+        path: "/dns-query".to_owned(),
+    });
     dns_cfg.query_timeout = Duration::from_millis(300);
     (DnsInterceptor::new(client_cfg, dns_cfg, tun_tx), tun_rx)
 }
@@ -1241,53 +945,9 @@ fn build_large_response(query: &[u8], txt_records: usize) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn tcp_dns_returns_the_full_answer_above_the_udp_limit() {
-    let local = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("bind local DNS");
-    let local_addr = local.local_addr().expect("local DNS addr");
-    let server = tokio::spawn(async move {
-        let mut buf = [0u8; MAX_DNS_QUERY_BYTES];
-        let (n, peer) = local.recv_from(&mut buf).await.expect("query");
-        let resp = build_large_response(&buf[..n], 8);
-        assert!(resp.len() > MAX_UDP_DNS_RESPONSE_BYTES);
-        local.send_to(&resp, peer).await.expect("reply");
-    });
-
-    let (interceptor, _tun_rx) = test_interceptor(Some(local_addr));
-    let (stream, in_tx, mut out_rx) = tcp_stream_pair();
-    let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_001);
-    let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
-    let query = build_query(0x5A5A, "large.lan", 16);
-    in_tx.send(tcp_frame(&query)).await.expect("queue query");
-
-    let serve = tokio::spawn(async move {
-        interceptor.serve_tcp_stream(src, dst, stream).await;
-    });
-    let resp = timeout(Duration::from_secs(2), read_tcp_frame(&mut out_rx))
-        .await
-        .expect("framed reply")
-        .expect("reply bytes");
-    assert!(
-        resp.len() > MAX_UDP_DNS_RESPONSE_BYTES,
-        "full answer required"
-    );
-    assert_eq!(u16::from_be_bytes([resp[0], resp[1]]), 0x5A5A);
-    assert_eq!(resp[2] & 0x02, 0, "TCP answer must not set TC");
-    assert_eq!(resp[3] & 0x0f, 0);
-
-    drop(in_tx);
-    timeout(Duration::from_secs(1), serve)
-        .await
-        .expect("stream task ends on EOF")
-        .expect("stream task joined");
-    server.await.expect("local DNS server done");
-}
-
-#[tokio::test]
 async fn tcp_dns_rejects_zero_and_oversized_length_prefixes() {
     for prefix in [0u16, u16::MAX] {
-        let (interceptor, _tun_rx) = test_interceptor(None);
+        let (interceptor, _tun_rx) = test_interceptor();
         let (stream, in_tx, mut out_rx) = tcp_stream_pair();
         let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_002);
         let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
@@ -1315,7 +975,7 @@ async fn tcp_dns_drops_malformed_queries_without_a_reply() {
     qdcount[4..6].copy_from_slice(&0u16.to_be_bytes());
 
     for wire in [qr, qdcount] {
-        let (interceptor, _tun_rx) = test_interceptor(None);
+        let (interceptor, _tun_rx) = test_interceptor();
         let counters = Arc::clone(&interceptor.counters);
         let (stream, in_tx, mut out_rx) = tcp_stream_pair();
         let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_006);
@@ -1339,38 +999,27 @@ async fn tcp_dns_drops_malformed_queries_without_a_reply() {
 
 #[tokio::test]
 async fn tcp_dns_serves_two_pipelined_queries_sequentially() {
-    let local = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("bind local DNS");
-    let local_addr = local.local_addr().expect("local DNS addr");
-    let server = tokio::spawn(async move {
-        let mut buf = [0u8; MAX_DNS_QUERY_BYTES];
-        for ip in [Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 2)] {
-            let (n, peer) = local.recv_from(&mut buf).await.expect("query");
-            let resp = build_a_response(&buf[..n], ip, 60);
-            local.send_to(&resp, peer).await.expect("reply");
-        }
-    });
-
-    let (interceptor, _tun_rx) = test_interceptor(Some(local_addr));
+    let (interceptor, _tun_rx) = test_interceptor();
     let (stream, in_tx, mut out_rx) = tcp_stream_pair();
     let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_003);
     let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
-    let first = build_query(0x1111, "one.lan", 1);
-    let second = build_query(0x2222, "two.lan", 1);
+    let first = build_query(0x1111, "one.example", 1);
+    let second = build_query(0x2222, "two.example", 1);
     in_tx.send(tcp_frame(&first)).await.expect("queue first");
     in_tx.send(tcp_frame(&second)).await.expect("queue second");
 
     let serve = tokio::spawn(async move {
         interceptor.serve_tcp_stream(src, dst, stream).await;
     });
+    // The closed-loopback tunnel upstream fails both queries; the stream
+    // must still answer them sequentially, in order, with SERVFAIL.
     for expected in [0x1111u16, 0x2222] {
-        let resp = timeout(Duration::from_secs(2), read_tcp_frame(&mut out_rx))
+        let resp = timeout(Duration::from_secs(3), read_tcp_frame(&mut out_rx))
             .await
             .expect("pipelined reply")
             .expect("reply bytes");
         assert_eq!(u16::from_be_bytes([resp[0], resp[1]]), expected);
-        assert_eq!(resp[3] & 0x0f, 0);
+        assert_eq!(resp[3] & 0x0f, 2);
     }
 
     drop(in_tx);
@@ -1378,12 +1027,11 @@ async fn tcp_dns_serves_two_pipelined_queries_sequentially() {
         .await
         .expect("stream task ends on EOF")
         .expect("stream task joined");
-    server.await.expect("local DNS server done");
 }
 
 #[tokio::test]
 async fn tcp_dns_overload_returns_servfail_with_the_query_tx_id() {
-    let (interceptor, _tun_rx) = test_interceptor(None);
+    let (interceptor, _tun_rx) = test_interceptor();
     let held = interceptor
         .inflight
         .clone()
@@ -1415,18 +1063,14 @@ async fn tcp_dns_overload_returns_servfail_with_the_query_tx_id() {
 }
 
 #[tokio::test]
-async fn tcp_dns_timeout_returns_servfail_without_caching_it() {
-    let silent = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("bind silent local DNS");
-    let silent_addr = silent.local_addr().expect("silent DNS addr");
-    let (interceptor, _tun_rx) = test_interceptor(Some(silent_addr));
+async fn tcp_dns_upstream_failure_returns_servfail_without_caching_it() {
+    let (interceptor, _tun_rx) = test_interceptor();
     let counters = Arc::clone(&interceptor.counters);
     let cache = Arc::clone(&interceptor.cache);
     let (stream, in_tx, mut out_rx) = tcp_stream_pair();
     let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_005);
     let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
-    let query = build_query(0xCAFE, "slow.lan", 1);
+    let query = build_query(0xCAFE, "slow.example", 1);
     in_tx.send(tcp_frame(&query)).await.expect("queue query");
 
     let serve = tokio::spawn(async move {
@@ -1434,7 +1078,7 @@ async fn tcp_dns_timeout_returns_servfail_without_caching_it() {
     });
     let resp = timeout(Duration::from_secs(2), read_tcp_frame(&mut out_rx))
         .await
-        .expect("SERVFAIL after timeout")
+        .expect("SERVFAIL after upstream failure")
         .expect("reply bytes");
     assert_eq!(u16::from_be_bytes([resp[0], resp[1]]), 0xCAFE);
     assert_eq!(resp[3] & 0x0f, 2);
@@ -1451,290 +1095,36 @@ async fn tcp_dns_timeout_returns_servfail_without_caching_it() {
 }
 
 #[tokio::test]
-async fn local_tcp_retry_answers_truncated_over_tcp() {
-    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("bind local TCP DNS");
-    let local_addr = listener.local_addr().expect("local TCP addr");
-    let udp = UdpSocket::bind(local_addr)
-        .await
-        .expect("bind local UDP DNS on the same port");
-    let udp_server = tokio::spawn(async move {
-        let mut buf = [0u8; MAX_DNS_QUERY_BYTES];
-        let (n, peer) = timeout(Duration::from_secs(2), udp.recv_from(&mut buf))
-            .await
-            .expect("UDP leg receives the query")
-            .expect("UDP recv");
-        let resp = build_truncated_response(&buf[..n]).expect("truncated response");
-        udp.send_to(&resp, peer).await.expect("send truncated UDP");
-    });
-    let tcp_server = tokio::spawn(async move {
-        let (mut stream, _) = timeout(Duration::from_secs(2), listener.accept())
-            .await
-            .expect("TCP retry connects")
-            .expect("TCP accept");
-        let mut len_buf = [0u8; 2];
-        timeout(Duration::from_secs(2), stream.read_exact(&mut len_buf))
-            .await
-            .expect("TCP length read")
-            .expect("TCP length");
-        let len = usize::from(u16::from_be_bytes(len_buf));
-        let mut query = vec![0u8; len];
-        timeout(Duration::from_secs(2), stream.read_exact(&mut query))
-            .await
-            .expect("TCP query read")
-            .expect("TCP query");
-        let resp = build_a_response(&query, Ipv4Addr::new(203, 0, 113, 9), 120);
-        timeout(Duration::from_secs(2), stream.write_all(&tcp_frame(&resp)))
-            .await
-            .expect("TCP reply write")
-            .expect("TCP write");
-    });
-
-    let (interceptor, _tun_rx) = test_interceptor(Some(local_addr));
-    let cache = Arc::clone(&interceptor.cache);
-    let (stream, in_tx, mut out_rx) = tcp_stream_pair();
-    let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_008);
-    let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
-    let query = build_query(0xAB01, "nas.lan", 1);
-    in_tx.send(tcp_frame(&query)).await.expect("queue query");
-
-    let serve = tokio::spawn(async move {
-        interceptor.serve_tcp_stream(src, dst, stream).await;
-    });
-    let resp = timeout(Duration::from_secs(2), read_tcp_frame(&mut out_rx))
-        .await
-        .expect("full TCP reply")
-        .expect("reply bytes");
-    assert_eq!(u16::from_be_bytes([resp[0], resp[1]]), 0xAB01);
-    assert_eq!(resp[2] & 0x02, 0, "TCP clients must not receive TC=1");
-    assert_eq!(
-        parse_dns_response_meta(&resp).1,
-        vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9))],
-        "the full TCP answer must be delivered"
-    );
-    assert_eq!(
-        cache.lock().expect("cache lock").entries.len(),
-        1,
-        "the retried answer is cached like any other local answer"
-    );
-
-    udp_server.await.expect("UDP leg done");
-    tcp_server.await.expect("TCP leg done");
-    drop(in_tx);
-    timeout(Duration::from_secs(1), serve)
-        .await
-        .expect("stream task ends on EOF")
-        .expect("stream task joined");
-}
-
-#[tokio::test]
-async fn oversized_tcp_query_to_local_name_uses_local_tcp() {
-    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("bind local TCP DNS");
-    let local_addr = listener.local_addr().expect("local TCP addr");
-    let udp = UdpSocket::bind(local_addr)
-        .await
-        .expect("bind local UDP DNS on the same port");
-    let tcp_server = tokio::spawn(async move {
-        let (mut stream, _) = timeout(Duration::from_secs(2), listener.accept())
-            .await
-            .expect("oversized query uses TCP")
-            .expect("TCP accept");
-        let mut len_buf = [0u8; 2];
-        timeout(Duration::from_secs(2), stream.read_exact(&mut len_buf))
-            .await
-            .expect("TCP length read")
-            .expect("TCP length");
-        let len = usize::from(u16::from_be_bytes(len_buf));
-        assert_eq!(len, 2048);
-        let mut query = vec![0u8; len];
-        timeout(Duration::from_secs(2), stream.read_exact(&mut query))
-            .await
-            .expect("TCP query read")
-            .expect("TCP query");
-        // A real resolver answers the question, not the caller's padding.
-        let resp = build_a_response(
-            &build_query(0xAB02, "big.lan", 1),
-            Ipv4Addr::new(203, 0, 113, 10),
-            120,
-        );
-        timeout(Duration::from_secs(2), stream.write_all(&tcp_frame(&resp)))
-            .await
-            .expect("TCP reply write")
-            .expect("TCP write");
-    });
-
-    let (interceptor, _tun_rx) = test_interceptor(Some(local_addr));
-    let pool = Arc::clone(&interceptor.local_udp_pool);
-    let (stream, in_tx, mut out_rx) = tcp_stream_pair();
-    let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_009);
-    let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
-    let mut query = build_query(0xAB02, "big.lan", 1);
-    query.resize(2048, 0);
-    in_tx.send(tcp_frame(&query)).await.expect("queue query");
-
-    let serve = tokio::spawn(async move {
-        interceptor.serve_tcp_stream(src, dst, stream).await;
-    });
-    let resp = timeout(Duration::from_secs(2), read_tcp_frame(&mut out_rx))
-        .await
-        .expect("full TCP reply")
-        .expect("reply bytes");
-    assert_eq!(u16::from_be_bytes([resp[0], resp[1]]), 0xAB02);
-    assert_eq!(resp[2] & 0x02, 0);
-    assert_eq!(
-        parse_dns_response_meta(&resp).1,
-        vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))],
-        "an oversized local query must get the full TCP answer"
-    );
-    assert_eq!(
-        pool.len(),
-        0,
-        "the oversized query must not build a UDP socket"
-    );
-
-    let mut buf = [0u8; MAX_LOCAL_UDP_RECV_BYTES];
-    assert!(
-        timeout(Duration::from_millis(200), udp.recv_from(&mut buf))
-            .await
-            .is_err(),
-        "the oversized query must go straight to TCP"
-    );
-    tcp_server.await.expect("TCP leg done");
-    drop(in_tx);
-    timeout(Duration::from_secs(1), serve)
-        .await
-        .expect("stream task ends on EOF")
-        .expect("stream task joined");
-}
-
-#[tokio::test]
-async fn oversized_tcp_query_to_local_name_never_sends_udp() {
-    let local = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("bind local DNS");
-    let local_addr = local.local_addr().expect("local DNS addr");
-    let (interceptor, _tun_rx) = test_interceptor(Some(local_addr));
-    let counters = Arc::clone(&interceptor.counters);
-    let cache = Arc::clone(&interceptor.cache);
-    let (stream, in_tx, mut out_rx) = tcp_stream_pair();
-    let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_007);
-    let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
-    let mut query = build_query(0xABCD, "big.lan", 1);
-    query.resize(2048, 0);
-    assert!(query.len() > MAX_DNS_QUERY_BYTES);
-    in_tx.send(tcp_frame(&query)).await.expect("queue query");
-
-    let serve = tokio::spawn(async move {
-        interceptor.serve_tcp_stream(src, dst, stream).await;
-    });
-    let resp = timeout(Duration::from_secs(2), read_tcp_frame(&mut out_rx))
-        .await
-        .expect("SERVFAIL reply")
-        .expect("reply bytes");
-    assert_eq!(u16::from_be_bytes([resp[0], resp[1]]), 0xABCD);
-    assert_eq!(resp[3] & 0x0f, 2, "oversized local query must SERVFAIL");
-
-    let mut buf = [0u8; MAX_LOCAL_UDP_RECV_BYTES];
-    assert!(
-        timeout(Duration::from_millis(100), local.recv_from(&mut buf))
-            .await
-            .is_err(),
-        "oversized query must not be sent to the UDP-only local upstream"
-    );
-    let stats = counters.snapshot();
-    assert_eq!(stats.servfail_upstream, 1);
-    assert_eq!(stats.servfail_mismatch, 0);
-    // Windows can report a closed local TCP port as a timeout instead of
-    // a refusal; both take the same SERVFAIL path.
-    assert!(
-        stats.timeout <= 1,
-        "unexpected timeout count {}",
-        stats.timeout
-    );
-    assert!(cache.lock().expect("cache lock").entries.is_empty());
-
-    drop(in_tx);
-    timeout(Duration::from_secs(1), serve)
-        .await
-        .expect("stream task ends on EOF")
-        .expect("stream task joined");
-}
-
-#[tokio::test]
-async fn local_names_fail_closed_without_local_upstream() {
-    // A connection here would prove that the tunneled resolver ran.
-    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("bind fake tunnel server");
-    let server_addr = listener.local_addr().expect("addr");
-    let (tun_tx, mut tun_rx) = mpsc::channel(8);
-    let dummy_reality =
-        beam_core::reality::RealityClientConfig::new([1u8; 32], "0123456789abcdef", "whatsapp.net")
-            .expect("reality");
-    let client_cfg = BeamClientConfig::new(server_addr, dummy_reality, [2u8; 16]);
-    let mut dns_cfg = DnsConfig::new(
-        DnsUpstream::Doh {
-            host: "1.1.1.1".to_owned(),
-            port: 443,
-            path: "/dns-query".to_owned(),
-        },
-        None,
-    );
-    dns_cfg.query_timeout = Duration::from_millis(200);
-    let interceptor = DnsInterceptor::new(client_cfg, dns_cfg, tun_tx);
-
-    let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 55_020);
-    let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
-    for (tx_id, name) in [(0xa001u16, "router.lan"), (0xa003u16, "router")] {
-        let wire = build_query(tx_id, name, 1);
-        interceptor.handle_query(src, dst, &wire);
-        let pkt = tun_rx.try_recv().expect("immediate SERVFAIL");
-        let udp = crate::packet::parse_udp(crate::packet::parse_ip(&pkt).expect("ip").payload)
-            .expect("udp");
-        assert_eq!(u16::from_be_bytes([udp.payload[0], udp.payload[1]]), tx_id);
-        assert_eq!(udp.payload[3] & 0x0f, 2, "must be SERVFAIL");
-    }
-
-    assert_eq!(interceptor.stats().misses, 0, "no tunneled lookup started");
-    assert_eq!(interceptor.stats().hits, 0, "no cached answer was used");
-    assert_eq!(interceptor.cache.lock().expect("cache").len, 0);
-    assert!(
-        timeout(Duration::from_millis(100), listener.accept())
-            .await
-            .is_err(),
-        "the tunneled resolver must never connect"
-    );
-}
-
-#[tokio::test]
 async fn network_change_cancels_inflight_query_without_reply_or_cache_entry() {
-    // A local upstream that binds but never answers, so the query can only
-    // finish by reaching `query_timeout`.
-    let silent = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+    // A tunnel endpoint that accepts TCP but never speaks, so the query
+    // can only finish by reaching `query_timeout` or cancellation.
+    let silent_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .expect("bind silent upstream");
-    let silent_addr = silent.local_addr().expect("addr");
+    let silent_addr = silent_listener.local_addr().expect("addr");
+    let _silent_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = silent_listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut stream = stream;
+                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut [0u8; 1]).await;
+                std::future::pending::<()>().await;
+            });
+        }
+    });
 
     let (tun_tx, mut tun_rx) = mpsc::channel(8);
     let dummy_reality =
         beam_core::reality::RealityClientConfig::new([1u8; 32], "0123456789abcdef", "whatsapp.net")
             .expect("reality");
-    let client_cfg = BeamClientConfig::new(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 1),
-        dummy_reality,
-        [2u8; 16],
-    );
-    let mut dns_cfg = DnsConfig::new(
-        DnsUpstream::Doh {
-            host: "1.1.1.1".to_owned(),
-            port: 443,
-            path: "/dns-query".to_owned(),
-        },
-        Some(silent_addr),
-    );
+    let client_cfg = BeamClientConfig::new(silent_addr, dummy_reality, [2u8; 16]);
+    let mut dns_cfg = DnsConfig::new(DnsUpstream::Doh {
+        host: "1.1.1.1".to_owned(),
+        port: 443,
+        path: "/dns-query".to_owned(),
+    });
     // Far longer than the deadline below, so only cancellation can finish
     // the query in time.
     dns_cfg.query_timeout = Duration::from_secs(30);
@@ -1772,12 +1162,11 @@ async fn network_change_cancels_inflight_query_without_reply_or_cache_entry() {
     );
     assert_eq!(stats.misses, 2);
     assert_eq!(stats.servfail_upstream, 0);
-    drop(silent);
 }
 
 #[tokio::test]
 async fn counters_track_concurrency_limit_servfail() {
-    let (interceptor, mut tun_rx) = test_interceptor(None);
+    let (interceptor, mut tun_rx) = test_interceptor();
     // Hold every inflight permit so the next query hits the limit.
     let permits = interceptor
         .inflight
@@ -1800,26 +1189,12 @@ async fn counters_track_concurrency_limit_servfail() {
 }
 
 #[tokio::test]
-async fn counters_track_loop_guard_and_upstream_failures() {
-    // A local upstream whose address equals the query destination triggers
-    // the loop guard before any packet leaves the process.
-    let (interceptor, mut tun_rx) = test_interceptor(Some(SocketAddr::new(
-        IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)),
-        53,
-    )));
-    let wire = build_query(0x8101, "nas.lan", 1);
-    let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 55_002);
-    let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
-    interceptor.handle_query(src, dst, &wire);
-    let reply = tun_rx.recv().await.expect("loop-guard servfail");
-    let udp = crate::packet::parse_udp(crate::packet::parse_ip(&reply).expect("ip").payload)
-        .expect("udp");
-    assert_eq!(udp.payload[3] & 0x0f, 2);
-    assert_eq!(interceptor.stats().loop_guard, 1);
-
+async fn counters_track_upstream_failures() {
     // A tunneled upstream that cannot be reached fails fast and counts an
     // upstream SERVFAIL (the client config points at a closed loopback port).
-    let (failing, mut failing_rx) = test_interceptor(None);
+    let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 55_002);
+    let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
+    let (failing, mut failing_rx) = test_interceptor();
     let wire = build_query(0x8202, "example.com", 1);
     failing.handle_query(src, dst, &wire);
     let reply = timeout(Duration::from_secs(3), failing_rx.recv())
@@ -1834,7 +1209,6 @@ async fn counters_track_loop_guard_and_upstream_failures() {
     assert_eq!(stats.servfail_upstream, 1);
     assert_eq!(stats.hits, 0);
 }
-
 #[tokio::test]
 async fn cache_hits_count_tun_tx_full_drops() {
     // A 1-slot reply channel: the second cached hit cannot be queued.
@@ -1847,14 +1221,11 @@ async fn cache_hits_count_tun_tx_full_drops() {
         dummy_reality,
         [2u8; 16],
     );
-    let mut dns_cfg = DnsConfig::new(
-        DnsUpstream::Doh {
-            host: "1.1.1.1".to_owned(),
-            port: 443,
-            path: "/dns-query".to_owned(),
-        },
-        None,
-    );
+    let mut dns_cfg = DnsConfig::new(DnsUpstream::Doh {
+        host: "1.1.1.1".to_owned(),
+        port: 443,
+        path: "/dns-query".to_owned(),
+    });
     dns_cfg.cache_size = 8;
     let interceptor = DnsInterceptor::new(client_cfg, dns_cfg, tun_tx);
 
@@ -1867,7 +1238,6 @@ async fn cache_hits_count_tun_tx_full_drops() {
             60,
         )),
         60,
-        false,
         Instant::now(),
     );
 
@@ -1882,290 +1252,6 @@ async fn cache_hits_count_tun_tx_full_drops() {
     assert_eq!(stats.hits, 4);
     assert_eq!(stats.tun_tx_dropped, 3);
     assert_eq!(tun_rx.len(), 1);
-}
-
-#[tokio::test]
-async fn counters_track_question_mismatch() {
-    // The local server answers with a different question, so the reply is
-    // rejected before it can be cached or delivered.
-    let local_dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("bind");
-    let local_addr = local_dns.local_addr().expect("addr");
-    let server = tokio::spawn(async move {
-        let mut buf = [0u8; 512];
-        let (n, peer) = local_dns.recv_from(&mut buf).await.expect("recv");
-        assert_eq!(n, build_query(0x8301, "nas.lan", 1).len());
-        // Same tx_id, wrong question name: the socket-level check passes and
-        // the question check is what must reject it.
-        let evil = build_query(0x8301, "evil.example", 1);
-        let resp = build_a_response(&evil, Ipv4Addr::new(6, 6, 6, 6), 60);
-        local_dns.send_to(&resp, peer).await.expect("send");
-    });
-
-    let (interceptor, mut tun_rx) = test_interceptor(Some(local_addr));
-    let wire = build_query(0x8301, "nas.lan", 1);
-    let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 55_003);
-    let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
-    interceptor.handle_query(src, dst, &wire);
-    let reply = timeout(Duration::from_secs(2), tun_rx.recv())
-        .await
-        .expect("reply")
-        .expect("packet");
-    let udp = crate::packet::parse_udp(crate::packet::parse_ip(&reply).expect("ip").payload)
-        .expect("udp");
-    assert_eq!(u16::from_be_bytes([udp.payload[0], udp.payload[1]]), 0x8301);
-    assert_eq!(
-        udp.payload[3] & 0x0f,
-        2,
-        "mismatched replies become SERVFAIL"
-    );
-    assert_eq!(interceptor.stats().servfail_mismatch, 1);
-    server.await.expect("server done");
-}
-
-#[tokio::test]
-async fn local_udp_pool_reuses_sockets_and_evicts_stale_ones() {
-    let local_dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("bind");
-    let local_addr = local_dns.local_addr().expect("addr");
-    let peers = Arc::new(Mutex::new(Vec::new()));
-    let peers_srv = Arc::clone(&peers);
-    let server = tokio::spawn(async move {
-        for _ in 0..3 {
-            let mut buf = [0u8; 512];
-            let (n, peer) = local_dns.recv_from(&mut buf).await.expect("recv");
-            peers_srv.lock().expect("lock").push(peer);
-            let resp = build_a_response(&buf[..n], Ipv4Addr::new(192, 168, 1, 7), 60);
-            local_dns.send_to(&resp, peer).await.expect("send");
-        }
-    });
-
-    let pool = LocalUdpPool::default();
-    let q1 = build_query(0x9001, "nas.lan", 1);
-    resolve_local_udp(&pool, local_addr, &q1, 0x9001, Duration::from_secs(2), None)
-        .await
-        .expect("first resolve");
-    assert_eq!(
-        pool.len(),
-        1,
-        "successful exchange returns the socket to the pool"
-    );
-
-    let q2 = build_query(0x9002, "nas.lan", 1);
-    resolve_local_udp(&pool, local_addr, &q2, 0x9002, Duration::from_secs(2), None)
-        .await
-        .expect("second resolve");
-    let used = peers.lock().expect("lock").clone();
-    assert_eq!(used.len(), 2);
-    assert_eq!(
-        used[0], used[1],
-        "the pooled socket must be reused (same source port)"
-    );
-
-    // A generation bump on network change invalidates the pooled socket.
-    pool.clear();
-    assert_eq!(pool.len(), 0);
-    let stale_generation = 0u64;
-    let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("bind");
-    pool.put(sock, local_addr, stale_generation, Instant::now());
-    assert_eq!(
-        pool.len(),
-        0,
-        "a socket dialed before the network change must not be pooled"
-    );
-
-    // A `tx_id` mismatch must drop the socket instead of pooling it.
-    let q3 = build_query(0x9003, "nas.lan", 1);
-    assert!(
-        resolve_local_udp(&pool, local_addr, &q3, 0xffff, Duration::from_secs(2), None)
-            .await
-            .is_err()
-    );
-    assert_eq!(pool.len(), 0, "mismatched replies must not poison the pool");
-    server.await.expect("server done");
-}
-
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn local_socket_protector_runs_after_bind_before_connect() {
-    let local_dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("bind");
-    let local_addr = local_dns.local_addr().expect("addr");
-    let server = tokio::spawn(async move {
-        let mut buf = [0u8; 512];
-        let (n, peer) = local_dns.recv_from(&mut buf).await.expect("recv");
-        let resp = build_a_response(&buf[..n], Ipv4Addr::new(192, 168, 1, 7), 60);
-        local_dns.send_to(&resp, peer).await.expect("send");
-    });
-
-    // Success path: the protector sees the bound socket's fd exactly once.
-    let seen: Arc<Mutex<Vec<std::os::fd::RawFd>>> = Arc::new(Mutex::new(Vec::new()));
-    let seen_cb = Arc::clone(&seen);
-    let protector: SocketProtector = Arc::new(move |fd| {
-        // The fd must already name a socket when the protector runs.
-        let link = std::fs::read_link(format!("/proc/self/fd/{fd}"))
-            .map_err(|err| io::Error::new(err.kind(), "protector cannot inspect fd"))?;
-        if !link.to_string_lossy().starts_with("socket:") {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "protector got a non-socket fd",
-            ));
-        }
-        seen_cb.lock().expect("lock").push(fd);
-        Ok(())
-    });
-    let pool = LocalUdpPool::default();
-    let query = build_query(0xa001, "nas.lan", 1);
-    let reply = resolve_local_udp(
-        &pool,
-        local_addr,
-        &query,
-        0xa001,
-        Duration::from_secs(2),
-        Some(protector),
-    )
-    .await
-    .expect("protected resolve succeeds");
-    assert_eq!(u16::from_be_bytes([reply[0], reply[1]]), 0xa001);
-    assert_eq!(seen.lock().expect("lock").len(), 1);
-    server.await.expect("server done");
-
-    // Error path: a fresh socket fails before `connect`, so no packet can
-    // leave and the refused socket never reaches the pool.
-    let failing: SocketProtector = Arc::new(|_| Err(io::Error::other("VpnService.protect denied")));
-    let pool = LocalUdpPool::default();
-    let err = resolve_local_udp(
-        &pool,
-        local_addr,
-        &query,
-        0xa001,
-        Duration::from_secs(2),
-        Some(failing),
-    )
-    .await
-    .expect_err("a protector error must fail the resolve");
-    assert_eq!(err.kind(), io::ErrorKind::Other);
-    assert_eq!(pool.len(), 0, "a refused socket must not be pooled");
-}
-
-#[tokio::test]
-async fn local_udp_pool_evicts_idle_sockets_and_stays_bounded() {
-    let pool = LocalUdpPool::default();
-    let key = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53);
-
-    // The pool is capped: extra sockets are dropped instead of queued.
-    for _ in 0..(MAX_DNS_POOL_SIZE + 2) {
-        let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .expect("bind");
-        pool.put(sock, key, 0, Instant::now());
-    }
-    assert_eq!(pool.len(), MAX_DNS_POOL_SIZE);
-
-    // A socket past the idle TTL is evicted on the next borrow, never handed out.
-    {
-        let mut state = pool.state.lock().expect("pool state");
-        let stale = Instant::now()
-            .checked_sub(DNS_POOL_IDLE_TTL + Duration::from_secs(1))
-            .expect("monotonic clock");
-        for entry in state.idle.iter_mut() {
-            entry.last_used = stale;
-        }
-    }
-    let (taken, _) = pool.take(key, Instant::now());
-    assert!(taken.is_none(), "an expired socket must not be reused");
-    assert_eq!(pool.len(), 0);
-
-    // A fresh entry is handed out exactly once.
-    let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("bind");
-    pool.put(sock, key, 0, Instant::now());
-    assert!(pool.take(key, Instant::now()).0.is_some());
-    assert_eq!(pool.len(), 0);
-}
-
-#[tokio::test]
-async fn stale_local_udp_reply_is_discarded_and_never_repooled() {
-    let local_dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("bind");
-    let local_addr = local_dns.local_addr().expect("addr");
-    let server = tokio::spawn(async move {
-        let mut buf = [0u8; 512];
-        let (n, peer) = local_dns.recv_from(&mut buf).await.expect("recv");
-        // A short/corrupt datagram and a late duplicate from an earlier query.
-        local_dns
-            .send_to(b"\x00\x01", peer)
-            .await
-            .expect("send short");
-        let stale = build_a_response(
-            &build_query(0x7001, "nas.lan", 1),
-            Ipv4Addr::new(1, 1, 1, 1),
-            60,
-        );
-        local_dns.send_to(&stale, peer).await.expect("send stale");
-        let resp = build_a_response(&buf[..n], Ipv4Addr::new(192, 168, 1, 9), 60);
-        local_dns.send_to(&resp, peer).await.expect("send valid");
-    });
-
-    let pool = LocalUdpPool::default();
-    let query = build_query(0x7002, "nas.lan", 1);
-    let reply = resolve_local_udp(
-        &pool,
-        local_addr,
-        &query,
-        0x7002,
-        Duration::from_secs(2),
-        None,
-    )
-    .await
-    .expect("the stale reply must be skipped, not failed on");
-    assert_eq!(u16::from_be_bytes([reply[0], reply[1]]), 0x7002);
-    assert_eq!(
-        pool.len(),
-        0,
-        "a socket that saw a stale reply must not return to the pool"
-    );
-    server.await.expect("server done");
-
-    // The discard loop is bounded: a flood of stale replies still fails.
-    let local_dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("bind");
-    let local_addr = local_dns.local_addr().expect("addr");
-    let flood = tokio::spawn(async move {
-        let mut buf = [0u8; 512];
-        let (_n, peer) = local_dns.recv_from(&mut buf).await.expect("recv");
-        let stale = build_a_response(
-            &build_query(0x7003, "nas.lan", 1),
-            Ipv4Addr::new(1, 1, 1, 1),
-            60,
-        );
-        for _ in 0..=MAX_LOCAL_UDP_STALE_REPLIES {
-            local_dns.send_to(&stale, peer).await.expect("send stale");
-        }
-    });
-    let pool = LocalUdpPool::default();
-    assert!(
-        resolve_local_udp(
-            &pool,
-            local_addr,
-            &query,
-            0x7002,
-            Duration::from_secs(2),
-            None
-        )
-        .await
-        .is_err(),
-        "a stale-reply flood must give up instead of looping forever"
-    );
-    flood.await.expect("flood done");
 }
 
 #[tokio::test]
@@ -2190,7 +1276,7 @@ async fn unframeable_dns_reply_counts_as_a_tun_tx_drop() {
 }
 
 #[test]
-fn empty_noerror_response_for_aaaa_in_ipv4_only_mode() {
+fn empty_noerror_response_for_aaaa_unconditionally() {
     let q = build_query(0xabcd, "example.com", 28);
     let resp = build_empty_noerror_response(&q).expect("noerror");
     assert_eq!(&resp[0..2], &[0xab, 0xcd]);
@@ -2223,11 +1309,11 @@ fn empty_noerror_response_for_aaaa_in_ipv4_only_mode() {
 }
 
 #[test]
-fn ipv4_only_aaaa_expanded_overlong_name_rejected_by_borrowed_parser() {
+fn aaaa_expanded_overlong_name_rejected_by_borrowed_parser() {
     // 63+63+1 bytes of 0xFF: the raw dotted length fits, but the expanded
     // UTF-8 length is 256 > MAX_DNS_NAME_LEN, so `parse_dns_name` rejects
     // it. The borrowed parser must agree; otherwise `answer_query` would
-    // take the `ipv4_only` AAAA path below, where building the empty
+    // take the AAAA suppression path below, where building the empty
     // NOERROR reply fails and the query is dropped uncounted instead of
     // counted malformed at parse time.
     let mut q = vec![
@@ -2357,14 +1443,11 @@ async fn concurrency_limit_full_replies_with_servfail() {
         dummy_reality,
         [2u8; 16],
     );
-    let dns_cfg = DnsConfig::new(
-        DnsUpstream::Doh {
-            host: "1.1.1.1".to_owned(),
-            port: 443,
-            path: "/dns-query".to_owned(),
-        },
-        None,
-    );
+    let dns_cfg = DnsConfig::new(DnsUpstream::Doh {
+        host: "1.1.1.1".to_owned(),
+        port: 443,
+        path: "/dns-query".to_owned(),
+    });
     let interceptor = DnsInterceptor::new(client_cfg, dns_cfg, tun_tx);
 
     // Exhaust all inflight DNS query permits.
@@ -2607,14 +1690,11 @@ fn malformed_queries_count_as_dropped_malformed() {
         dummy_reality,
         [2u8; 16],
     );
-    let dns_cfg = DnsConfig::new(
-        DnsUpstream::Doh {
-            host: "1.1.1.1".to_owned(),
-            port: 443,
-            path: "/dns-query".to_owned(),
-        },
-        None,
-    );
+    let dns_cfg = DnsConfig::new(DnsUpstream::Doh {
+        host: "1.1.1.1".to_owned(),
+        port: 443,
+        path: "/dns-query".to_owned(),
+    });
     let interceptor = DnsInterceptor::new(client_cfg, dns_cfg, tun_tx);
     let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_123);
     let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
@@ -2636,8 +1716,8 @@ fn malformed_queries_count_as_dropped_malformed() {
 }
 
 #[tokio::test]
-async fn clear_keepalive_pools_drops_idle_doh_and_local_udp_sockets() {
-    let (interceptor, _tun_rx) = test_interceptor(None);
+async fn clear_keepalive_pools_drops_idle_doh_sockets() {
+    let (interceptor, _tun_rx) = test_interceptor();
     // Seed the DoH pool alone first: `has_idle_keepalive_pools` must see
     // it through the doh clause even with the other pools empty.
     let (doh_client, _doh_server) = tokio::io::duplex(64);
@@ -2651,18 +1731,6 @@ async fn clear_keepalive_pools_drops_idle_doh_and_local_udp_sockets() {
         interceptor.has_idle_keepalive_pools(),
         "doh-only idle pool must count as reclaimable spare"
     );
-    let key = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53);
-    let (_, udp_generation) = interceptor.local_udp_pool.take(key, Instant::now());
-    let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("bind");
-    interceptor
-        .local_udp_pool
-        .put(sock, key, udp_generation, Instant::now());
-    assert_eq!(interceptor.doh_pool.len(), 1);
-    assert_eq!(interceptor.local_udp_pool.len(), 1);
-    assert!(interceptor.has_idle_keepalive_pools());
-
     interceptor.clear_keepalive_pools();
     assert!(!interceptor.has_idle_keepalive_pools());
 
@@ -2671,11 +1739,6 @@ async fn clear_keepalive_pools_drops_idle_doh_and_local_udp_sockets() {
         0,
         "screen-off must drop idle DoH sockets"
     );
-    assert_eq!(
-        interceptor.local_udp_pool.len(),
-        0,
-        "screen-off must drop idle local UDP sockets"
-    );
 }
 
 #[tokio::test]
@@ -2683,7 +1746,7 @@ async fn clear_keepalive_pools_rejects_inflight_doh_put_via_interceptor() {
     // Path-level twin of the pool-level generation test: the rejection
     // must fire through `DnsInterceptor::clear_keepalive_pools`, the
     // API the engine idle-reclaim path calls.
-    let (interceptor, _tun_rx) = test_interceptor(None);
+    let (interceptor, _tun_rx) = test_interceptor();
     let (client, _server) = tokio::io::duplex(64);
     let stream: DohTlsStream = Box::new(client);
     let generation = interceptor.doh_pool.generation();
@@ -2720,7 +1783,6 @@ fn borrowed_cache_lookup_has_hit_miss_eviction_parity() {
             30,
         )),
         30,
-        false,
         t0,
     );
     cache.insert(
@@ -2731,7 +1793,6 @@ fn borrowed_cache_lookup_has_hit_miss_eviction_parity() {
             30,
         )),
         30,
-        false,
         t0,
     );
     // Same name but different type/class/DO bit are distinct entries.
@@ -2753,7 +1814,6 @@ fn borrowed_cache_lookup_has_hit_miss_eviction_parity() {
             30,
         )),
         30,
-        false,
         t0,
     );
     assert!(cache.get(&q_a, t0).is_none());
@@ -2835,7 +1895,7 @@ fn build_padded_edns0_query(tx_id: u16, qtype: u16, len: usize) -> Vec<u8> {
     q
 }
 
-fn test_ipv4_only_interceptor() -> (DnsInterceptor, mpsc::Receiver<Vec<u8>>) {
+fn test_aaaa_suppression_interceptor() -> (DnsInterceptor, mpsc::Receiver<Vec<u8>>) {
     let (tun_tx, tun_rx) = mpsc::channel(8);
     let dummy_reality =
         beam_core::reality::RealityClientConfig::new([1u8; 32], "0123456789abcdef", "whatsapp.net")
@@ -2845,16 +1905,12 @@ fn test_ipv4_only_interceptor() -> (DnsInterceptor, mpsc::Receiver<Vec<u8>>) {
         dummy_reality,
         [2u8; 16],
     );
-    let mut dns_cfg = DnsConfig::new(
-        DnsUpstream::Doh {
-            host: "1.1.1.1".to_owned(),
-            port: 443,
-            path: "/dns-query".to_owned(),
-        },
-        None,
-    );
+    let mut dns_cfg = DnsConfig::new(DnsUpstream::Doh {
+        host: "1.1.1.1".to_owned(),
+        port: 443,
+        path: "/dns-query".to_owned(),
+    });
     dns_cfg.query_timeout = Duration::from_millis(300);
-    dns_cfg.ipv4_only = true;
     (DnsInterceptor::new(client_cfg, dns_cfg, tun_tx), tun_rx)
 }
 
@@ -2895,7 +1951,7 @@ fn fold_checksum(mut sum: u64) -> u16 {
 
 #[tokio::test]
 async fn cached_answer_serves_the_remaining_ttl() {
-    let (interceptor, mut tun_rx) = test_interceptor(None);
+    let (interceptor, mut tun_rx) = test_interceptor();
     let query = build_query(0x2323, "ttl.example", 1);
 
     // AN A 300, NS 200, AR A 100, AR OPT (its TTL word is flags, not a TTL).
@@ -2917,7 +1973,6 @@ async fn cached_answer_serves_the_remaining_ttl() {
         &parsed,
         Arc::from(resp.as_slice()),
         300,
-        false,
         Instant::now() - Duration::from_secs(7),
     );
 
@@ -2998,7 +2053,6 @@ async fn cached_answer_serves_the_remaining_ttl() {
         &parsed2,
         Arc::from(resp2.as_slice()),
         240,
-        false,
         Instant::now(),
     );
     interceptor.handle_query(src, dst, &query2);
@@ -3046,9 +2100,9 @@ async fn tcp_synthetic_answers_keep_the_client_opt_above_the_udp_limit() {
         "UDP/53 stays pinned at 1232"
     );
 
-    // The `ipv4_only` AAAA suppression on TCP/53 keeps it too.
+    // The unconditional AAAA suppression on TCP/53 keeps it too.
     let (stream, in_tx, mut out_rx) = tcp_stream_pair();
-    let (interceptor, _tun_rx) = test_ipv4_only_interceptor();
+    let (interceptor, _tun_rx) = test_aaaa_suppression_interceptor();
     let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_001);
     let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
     in_tx.send(tcp_frame(&query)).await.expect("queue query");
@@ -3064,7 +2118,7 @@ async fn tcp_synthetic_answers_keep_the_client_opt_above_the_udp_limit() {
     assert_eq!(
         u16::from_be_bytes([reply[10], reply[11]]),
         1,
-        "the ipv4_only synthetic answer must keep the client's OPT"
+        "the synthetic AAAA answer must keep the client's OPT"
     );
     assert_eq!(&reply[reply.len() - opt_len..], &EDNS0_OPT_RR[..]);
 
@@ -3092,425 +2146,6 @@ async fn tcp_synthetic_answers_keep_the_client_opt_above_the_udp_limit() {
     assert!(parse_dns_query_bounded(&query, MAX_DNS_QUERY_BYTES).is_none());
     let oversized = build_padded_edns0_query(0x4345, 28, MAX_DOH_RESPONSE_BYTES + 1);
     assert!(build_servfail_response_bounded(&oversized, MAX_DOH_RESPONSE_BYTES).is_none());
-}
-
-#[tokio::test]
-async fn local_query_advertises_no_more_than_the_local_receive_buffer() {
-    let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("bind");
-    let server_addr = server.local_addr().expect("addr");
-    let seen = tokio::spawn(async move {
-        let mut buf = [0u8; 2048];
-        let (n, peer) = server.recv_from(&mut buf).await.expect("query");
-        let forwarded = buf[..n].to_vec();
-        server.send_to(&forwarded, peer).await.expect("echo reply");
-        forwarded
-    });
-
-    // A client-controlled OPT that advertises 65535 bytes.
-    let mut query = build_query(0x5454, "nas.lan", 1);
-    query[10..12].copy_from_slice(&1u16.to_be_bytes()); // ARCOUNT=1
-    let opt_class = query.len() + 3; // root owner, type, then the CLASS field
-    query.extend_from_slice(&[
-        0x00, 0x00, 0x29, 0xff, 0xff, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00,
-    ]);
-
-    let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("bind client");
-    client.connect(server_addr).await.expect("connect");
-    exchange_local_udp(&client, &query, 0x5454, Duration::from_secs(1))
-        .await
-        .expect("local exchange");
-    let forwarded = seen.await.expect("server task");
-
-    assert_eq!(
-        forwarded.len(),
-        query.len(),
-        "the forwarded query keeps its size"
-    );
-    assert_eq!(
-        &forwarded[..opt_class],
-        &query[..opt_class],
-        "everything before the OPT CLASS is unchanged"
-    );
-    assert_eq!(
-        &forwarded[opt_class + 2..],
-        &query[opt_class + 2..],
-        "OPT type, TTL flags and options are unchanged"
-    );
-    assert_eq!(
-        u16::from_be_bytes([forwarded[opt_class], forwarded[opt_class + 1]]),
-        u16::try_from(MAX_LOCAL_UDP_RECV_BYTES).expect("4096 fits u16"),
-        "a local query must not advertise more than the 4096-byte receive buffer"
-    );
-
-    // The clamp is fail-safe and idempotent.
-    assert_eq!(
-        query_edns0_bounded(&forwarded, MAX_DNS_QUERY_BYTES),
-        Some((MAX_LOCAL_UDP_RECV_BYTES, true)),
-        "the DO bit and every other OPT byte must survive the clamp"
-    );
-    assert!(
-        matches!(clamped_local_query(&forwarded), Cow::Borrowed(_)),
-        "clamping a clamped query is a no-op"
-    );
-    let no_opt = build_query(0x5455, "nas.lan", 1);
-    assert!(
-        matches!(clamped_local_query(&no_opt), Cow::Borrowed(_)),
-        "a query without OPT is forwarded unchanged"
-    );
-    let small = build_padded_edns0_query(0x5456, 1, 70);
-    assert!(
-        matches!(clamped_local_query(&small), Cow::Borrowed(_)),
-        "an advertisement of 1232 fits the receive buffer"
-    );
-    let mut malformed = query.clone();
-    malformed.truncate(query.len() - 1);
-    assert!(
-        matches!(clamped_local_query(&malformed), Cow::Borrowed(_)),
-        "a malformed OPT is forwarded unchanged"
-    );
-}
-
-#[tokio::test]
-async fn concurrent_identical_queries_coalesce_to_single_upstream_lookup() {
-    use std::collections::HashSet;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    const BURST: u16 = 16;
-
-    let local_dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("bind local dns");
-    let local_addr = local_dns.local_addr().expect("local dns addr");
-    let upstream_hits = Arc::new(AtomicUsize::new(0));
-    let upstream_hits_srv = Arc::clone(&upstream_hits);
-    let release = Arc::new(tokio::sync::Notify::new());
-    let release_srv = Arc::clone(&release);
-
-    let server_task = tokio::spawn(async move {
-        let mut buf = [0u8; 512];
-        // Wait for the first query, hold until the test signals that all
-        // concurrent queries have been submitted, then answer any received.
-        let (len, peer) = local_dns.recv_from(&mut buf).await.expect("recv first");
-        upstream_hits_srv.fetch_add(1, Ordering::SeqCst);
-        let first_req = buf[..len].to_vec();
-        release_srv.notified().await;
-        let first_resp = build_a_response(&first_req, Ipv4Addr::new(192, 168, 1, 42), 60);
-        local_dns
-            .send_to(&first_resp, peer)
-            .await
-            .expect("send first");
-
-        // Drain any duplicate queries that should NOT have been sent.
-        // All followers registered before release (see
-        // `wait_for_followers`), so any duplicate is already queued in
-        // this socket and a short bounded check suffices.
-        while let Ok(Ok((len, peer))) =
-            timeout(Duration::from_millis(10), local_dns.recv_from(&mut buf)).await
-        {
-            upstream_hits_srv.fetch_add(1, Ordering::SeqCst);
-            let resp = build_a_response(&buf[..len], Ipv4Addr::new(192, 168, 1, 42), 60);
-            let _ = local_dns.send_to(&resp, peer).await;
-        }
-    });
-
-    let (tun_tx, mut tun_rx) = mpsc::channel(64);
-    let dummy_reality =
-        beam_core::reality::RealityClientConfig::new([1u8; 32], "aabb", "example.com")
-            .expect("reality");
-    let client_cfg = BeamClientConfig::new(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 1),
-        dummy_reality,
-        [2u8; 16],
-    );
-    let dns_cfg = DnsConfig::new(
-        DnsUpstream::Doh {
-            host: "1.1.1.1".to_owned(),
-            port: 443,
-            path: "/dns-query".to_owned(),
-        },
-        Some(local_addr),
-    );
-    let interceptor = DnsInterceptor::new(client_cfg, dns_cfg, tun_tx);
-
-    let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_200);
-    let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
-    for i in 0..BURST {
-        let wire = build_query(0x4000 + i, "burst.lan", 1);
-        interceptor.handle_query(src, dst, &wire);
-    }
-
-    // Wait until every non-leader task has registered as a follower, so
-    // no late arrival can become a second leader after release.
-    wait_for_followers(&interceptor, (BURST - 1) as usize).await;
-    release.notify_one();
-
-    let mut seen_tx_ids = HashSet::with_capacity(usize::from(BURST));
-    for _ in 0..BURST {
-        let pkt = timeout(Duration::from_secs(2), tun_rx.recv())
-            .await
-            .expect("reply timeout")
-            .expect("reply pkt");
-        let ip = crate::packet::parse_ip(&pkt).expect("ip");
-        let udp = crate::packet::parse_udp(ip.payload).expect("udp");
-        let tx_id = u16::from_be_bytes([udp.payload[0], udp.payload[1]]);
-        let (ttl, ips) = parse_dns_response_meta(udp.payload);
-        assert_eq!(ttl, Some(60));
-        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42))]);
-        assert!(
-            seen_tx_ids.insert(tx_id),
-            "duplicate tx_id {tx_id:#x} received"
-        );
-    }
-    assert_eq!(seen_tx_ids.len(), usize::from(BURST));
-    server_task.await.expect("server task");
-
-    let hits = upstream_hits.load(Ordering::SeqCst);
-    eprintln!("[dns-coalesce] burst={BURST}  upstream_queries={hits}");
-    assert_eq!(
-        hits, 1,
-        "16 concurrent identical queries must coalesce into 1 upstream lookup (got {hits})"
-    );
-}
-
-#[tokio::test]
-async fn coalesced_upstream_failure_sends_servfail_to_all_waiters_and_clears_inflight() {
-    use std::collections::HashSet;
-
-    const WAITERS: u16 = 4;
-
-    // Bind a UDP socket that ignores the first wave (causing timeout), then
-    // answers the follow-up query to prove the in-flight slot was cleared.
-    let local_dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("bind local dns");
-    let local_addr = local_dns.local_addr().expect("local dns addr");
-    let answer_now = Arc::new(tokio::sync::Notify::new());
-    let answer_now_srv = Arc::clone(&answer_now);
-
-    let server_task = tokio::spawn(async move {
-        let mut buf = [0u8; 512];
-        // Read and drop the leader query so the wave times out.
-        let _ = local_dns.recv_from(&mut buf).await;
-        answer_now_srv.notified().await;
-        // Now answer the retry query.
-        let (len, peer) = local_dns.recv_from(&mut buf).await.expect("recv retry");
-        let resp = build_a_response(&buf[..len], Ipv4Addr::new(192, 168, 1, 77), 30);
-        local_dns.send_to(&resp, peer).await.expect("send retry");
-    });
-
-    let (tun_tx, mut tun_rx) = mpsc::channel(32);
-    let dummy_reality =
-        beam_core::reality::RealityClientConfig::new([1u8; 32], "aabb", "example.com")
-            .expect("reality");
-    let client_cfg = BeamClientConfig::new(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 1),
-        dummy_reality,
-        [2u8; 16],
-    );
-    let mut dns_cfg = DnsConfig::new(
-        DnsUpstream::Doh {
-            host: "1.1.1.1".to_owned(),
-            port: 443,
-            path: "/dns-query".to_owned(),
-        },
-        Some(local_addr),
-    );
-    dns_cfg.query_timeout = Duration::from_millis(80);
-    let interceptor = DnsInterceptor::new(client_cfg, dns_cfg, tun_tx);
-
-    let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_201);
-    let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
-    for i in 0..WAITERS {
-        let wire = build_query(0x5000 + i, "timeout-wave.lan", 1);
-        interceptor.handle_query(src, dst, &wire);
-    }
-
-    let mut seen = HashSet::new();
-    for _ in 0..WAITERS {
-        let pkt = timeout(Duration::from_secs(2), tun_rx.recv())
-            .await
-            .expect("servfail timeout")
-            .expect("servfail pkt");
-        let ip = crate::packet::parse_ip(&pkt).expect("ip");
-        let udp = crate::packet::parse_udp(ip.payload).expect("udp");
-        let tx_id = u16::from_be_bytes([udp.payload[0], udp.payload[1]]);
-        let rcode = udp.payload[3] & 0x0f;
-        assert_eq!(rcode, 2, "failed coalesced wave must return SERVFAIL");
-        seen.insert(tx_id);
-    }
-    assert_eq!(seen.len(), usize::from(WAITERS));
-
-    // Subsequent query must succeed (not stuck on a stale in-flight entry).
-    answer_now.notify_one();
-    let retry = build_query(0x5099, "timeout-wave.lan", 1);
-    interceptor.handle_query(src, dst, &retry);
-    let ok_pkt = timeout(Duration::from_secs(2), tun_rx.recv())
-        .await
-        .expect("retry timeout")
-        .expect("retry pkt");
-    let ip = crate::packet::parse_ip(&ok_pkt).expect("ip");
-    let udp = crate::packet::parse_udp(ip.payload).expect("udp");
-    assert_eq!(u16::from_be_bytes([udp.payload[0], udp.payload[1]]), 0x5099);
-    let (_, ips) = parse_dns_response_meta(udp.payload);
-    assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 77))]);
-    server_task.await.expect("server task");
-}
-
-#[tokio::test]
-async fn mixed_edns0_and_classic_udp_queries_do_not_cross_contaminate_tc() {
-    let local_dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("bind local dns");
-    let local_addr = local_dns.local_addr().expect("local dns addr");
-
-    // Upstream returns TC=1 to classic no-EDNS0 queries and a full A answer
-    // to EDNS0 queries, holding the first reply briefly so both overlap.
-    let server_task = tokio::spawn(async move {
-        let mut buf = [0u8; 512];
-        let mut pending = Vec::new();
-        for _ in 0..2 {
-            let (len, peer) = local_dns.recv_from(&mut buf).await.expect("recv query");
-            pending.push((buf[..len].to_vec(), peer));
-        }
-        for (req, peer) in pending {
-            let has_opt = query_edns0_bounded(&req, MAX_DNS_QUERY_BYTES).is_some();
-            let resp = if has_opt {
-                let tx_id = u16::from_be_bytes([req[0], req[1]]);
-                let base = build_query(tx_id, "mixed-edns.lan", 1);
-                build_a_response(&base, Ipv4Addr::new(192, 168, 1, 88), 60)
-            } else {
-                build_truncated_response_with_rcode(&req, 0, MAX_DNS_QUERY_BYTES)
-                    .expect("tc response")
-            };
-            local_dns.send_to(&resp, peer).await.expect("send reply");
-        }
-    });
-
-    let (tun_tx, mut tun_rx) = mpsc::channel(16);
-    let dummy_reality =
-        beam_core::reality::RealityClientConfig::new([1u8; 32], "aabb", "example.com")
-            .expect("reality");
-    let client_cfg = BeamClientConfig::new(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 1),
-        dummy_reality,
-        [2u8; 16],
-    );
-    let dns_cfg = DnsConfig::new(
-        DnsUpstream::Doh {
-            host: "1.1.1.1".to_owned(),
-            port: 443,
-            path: "/dns-query".to_owned(),
-        },
-        Some(local_addr),
-    );
-    let interceptor = DnsInterceptor::new(client_cfg, dns_cfg, tun_tx);
-
-    let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_202);
-    let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
-
-    // Classic 512 B query (no OPT) first, followed immediately by EDNS0 1232 B query.
-    let classic = build_query(0x6101, "mixed-edns.lan", 1);
-    let mut edns = build_query(0x6102, "mixed-edns.lan", 1);
-    edns[10..12].copy_from_slice(&1u16.to_be_bytes());
-    edns.extend_from_slice(&EDNS0_OPT_RR);
-
-    interceptor.handle_query(src, dst, &classic);
-    interceptor.handle_query(src, dst, &edns);
-
-    let mut got_classic = false;
-    let mut got_edns = false;
-    for _ in 0..2 {
-        let pkt = timeout(Duration::from_secs(2), tun_rx.recv())
-            .await
-            .expect("reply timeout")
-            .expect("reply pkt");
-        let ip = crate::packet::parse_ip(&pkt).expect("ip");
-        let udp = crate::packet::parse_udp(ip.payload).expect("udp");
-        let tx_id = u16::from_be_bytes([udp.payload[0], udp.payload[1]]);
-        let tc = (udp.payload[2] & 0x02) != 0;
-        if tx_id == 0x6101 {
-            assert!(tc, "classic query must preserve its TC=1 response");
-            got_classic = true;
-        } else if tx_id == 0x6102 {
-            assert!(!tc, "EDNS0 follower must not receive classic leader's TC=1");
-            let (_, ips) = parse_dns_response_meta(udp.payload);
-            assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 88))]);
-            got_edns = true;
-        } else {
-            panic!("unexpected tx_id {tx_id:#x}");
-        }
-    }
-    assert!(got_classic && got_edns);
-    server_task.await.expect("server task");
-}
-
-#[tokio::test]
-async fn network_change_cancels_coalesced_followers_without_reply() {
-    let local_dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("bind local dns");
-    let local_addr = local_dns.local_addr().expect("local dns addr");
-
-    // Upstream never replies, keeping leader + followers suspended until handover.
-    let (tun_tx, mut tun_rx) = mpsc::channel(16);
-    let dummy_reality =
-        beam_core::reality::RealityClientConfig::new([1u8; 32], "aabb", "example.com")
-            .expect("reality");
-    let client_cfg = BeamClientConfig::new(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 1),
-        dummy_reality,
-        [2u8; 16],
-    );
-    let dns_cfg = DnsConfig::new(
-        DnsUpstream::Doh {
-            host: "1.1.1.1".to_owned(),
-            port: 443,
-            path: "/dns-query".to_owned(),
-        },
-        Some(local_addr),
-    );
-    let interceptor = DnsInterceptor::new(client_cfg, dns_cfg, tun_tx);
-
-    let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_203);
-    let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
-    for i in 0..4u16 {
-        let wire = build_query(0x6200 + i, "handover-coalesce.lan", 1);
-        interceptor.handle_query(src, dst, &wire);
-    }
-
-    // Wait until the leader query reaches the upstream socket, then trigger handover.
-    let mut buf = [0u8; 512];
-    timeout(Duration::from_secs(1), local_dns.recv_from(&mut buf))
-        .await
-        .expect("leader recv timeout")
-        .expect("leader recv");
-
-    interceptor.on_network_change();
-    // Wait briefly: all 4 inflight permits must be released and zero replies emitted.
-    let mut released = false;
-    for _ in 0..50 {
-        if interceptor.inflight.available_permits() == MAX_INFLIGHT_DNS_QUERIES {
-            released = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(
-        released,
-        "on_network_change must release leader and follower inflight permits"
-    );
-    assert!(
-        tun_rx.try_recv().is_err(),
-        "handover-cancelled coalesced queries must not emit stale replies"
-    );
-    assert!(
-        interceptor.in_flight.lock().expect("lock").is_empty(),
-        "in_flight map must be empty after handover"
-    );
 }
 
 #[test]
@@ -3625,7 +2260,7 @@ fn borrowed_cache_lookup_serves_the_same_hit_as_owned() {
     let response = build_a_response(&wire, Ipv4Addr::new(203, 0, 113, 7), 300);
     let now = Instant::now();
     let mut cache = DnsCache::new(8);
-    cache.insert(&owned, Arc::from(response.as_slice()), 300, false, now);
+    cache.insert(&owned, Arc::from(response.as_slice()), 300, now);
     let borrowed = parse_dns_query_borrowed(&wire).expect("borrowed");
     let via_owned = cache.get_hit(&owned, now).expect("owned hit");
     let via_borrowed = cache
@@ -3671,15 +2306,6 @@ fn borrowed_udp_limit_matches_the_standalone_cap() {
         assert_eq!(borrowed.udp_limit, expected, "advertised {advertised}");
         assert_eq!(borrowed.udp_limit, udp_dns_response_limit(&q));
     }
-}
-
-#[test]
-fn suffix_set_matches_ascii_case_insensitively() {
-    let set = SuffixSet::new(["lan", "corp.example"]);
-    assert!(set.matches("printer.LAN"));
-    assert!(set.matches("APP.Corp.Example."));
-    assert!(set.matches("LAN"));
-    assert!(!set.matches("NOTLAN"));
 }
 
 fn encode_dns_name(out: &mut Vec<u8>, name: &str) {
@@ -3804,8 +2430,8 @@ fn cache_evicts_by_bytes_not_only_entry_count() {
     };
     let q1 = parse_dns_query(&build_query(0x1111, "one.example", 1)).expect("q1");
     let q2 = parse_dns_query(&build_query(0x2222, "two.example", 1)).expect("q2");
-    cache.insert(&q1, Arc::from(padded("one.example")), 60, false, now);
-    cache.insert(&q2, Arc::from(padded("two.example")), 60, false, now);
+    cache.insert(&q1, Arc::from(padded("one.example")), 60, now);
+    cache.insert(&q2, Arc::from(padded("two.example")), 60, now);
     assert!(cache.get(&q1, now).is_none(), "byte cap must evict LRU");
     assert!(cache.get(&q2, now).is_some());
 }
@@ -3832,14 +2458,12 @@ fn cd_bit_enters_both_parsers_and_the_cache_key() {
         &owned_plain,
         Arc::from(build_a_response(&plain_wire, Ipv4Addr::new(1, 1, 1, 1), 60)),
         60,
-        false,
         now,
     );
     cache.insert(
         &owned_cd,
         Arc::from(build_a_response(&cd_wire, Ipv4Addr::new(2, 2, 2, 2), 60)),
         60,
-        false,
         now,
     );
     assert_eq!(
@@ -3852,156 +2476,6 @@ fn cd_bit_enters_both_parsers_and_the_cache_key() {
     );
 }
 
-#[tokio::test]
-async fn identical_burst_of_129_coalesces_without_burning_leader_permits() {
-    use std::collections::HashSet;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    const BURST: u16 = 129;
-    let local_dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("bind");
-    let local_addr = local_dns.local_addr().expect("addr");
-    let hits = Arc::new(AtomicUsize::new(0));
-    let hits_srv = Arc::clone(&hits);
-    let release = Arc::new(tokio::sync::Notify::new());
-    let release_srv = Arc::clone(&release);
-    let server = tokio::spawn(async move {
-        let mut buf = [0u8; 512];
-        let (len, peer) = local_dns.recv_from(&mut buf).await.expect("recv first");
-        hits_srv.fetch_add(1, Ordering::SeqCst);
-        let first = buf[..len].to_vec();
-        release_srv.notified().await;
-        let resp = build_a_response(&first, Ipv4Addr::new(192, 168, 1, 42), 60);
-        local_dns.send_to(&resp, peer).await.expect("send");
-        // Duplicates, if any, were queued before release; a short bounded
-        // check suffices (all followers registered beforehand).
-        while let Ok(Ok((len, peer))) =
-            timeout(Duration::from_millis(10), local_dns.recv_from(&mut buf)).await
-        {
-            hits_srv.fetch_add(1, Ordering::SeqCst);
-            let resp = build_a_response(&buf[..len], Ipv4Addr::new(192, 168, 1, 42), 60);
-            let _ = local_dns.send_to(&resp, peer).await;
-        }
-    });
-    let (tun_tx, mut tun_rx) = mpsc::channel(256);
-    let dummy_reality =
-        beam_core::reality::RealityClientConfig::new([1u8; 32], "aabb", "example.com")
-            .expect("reality");
-    let client_cfg = BeamClientConfig::new(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 1),
-        dummy_reality,
-        [2u8; 16],
-    );
-    let dns_cfg = DnsConfig::new(
-        DnsUpstream::Doh {
-            host: "1.1.1.1".to_owned(),
-            port: 443,
-            path: "/dns-query".to_owned(),
-        },
-        Some(local_addr),
-    );
-    let interceptor = DnsInterceptor::new(client_cfg, dns_cfg, tun_tx);
-    let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_300);
-    let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
-    for i in 0..BURST {
-        interceptor.handle_query(src, dst, &build_query(0x3000 + i, "burst129.lan", 1));
-    }
-    wait_for_followers(&interceptor, (BURST - 1) as usize).await;
-    release.notify_one();
-    let mut seen = HashSet::new();
-    for _ in 0..BURST {
-        let pkt = timeout(Duration::from_secs(5), tun_rx.recv())
-            .await
-            .expect("reply timeout")
-            .expect("pkt");
-        let ip = crate::packet::parse_ip(&pkt).expect("ip");
-        let udp = crate::packet::parse_udp(ip.payload).expect("udp");
-        assert_eq!(
-            udp.payload[3] & 0x0f,
-            0,
-            "every burst query must be answered"
-        );
-        let (_, ips) = parse_dns_response_meta(udp.payload);
-        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42))]);
-        seen.insert(u16::from_be_bytes([udp.payload[0], udp.payload[1]]));
-    }
-    assert_eq!(seen.len(), usize::from(BURST));
-    timeout(Duration::from_secs(5), server)
-        .await
-        .expect("server timeout")
-        .expect("server");
-    assert_eq!(hits.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn local_answer_blocked_on_cache_lock_after_network_change_is_not_cached() {
-    let local_dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("bind");
-    let local_addr = local_dns.local_addr().expect("addr");
-    let release = Arc::new(tokio::sync::Notify::new());
-    let release_srv = Arc::clone(&release);
-    let server = tokio::spawn(async move {
-        let mut buf = [0u8; 512];
-        let (len, peer) = local_dns.recv_from(&mut buf).await.expect("recv");
-        let req = buf[..len].to_vec();
-        release_srv.notified().await;
-        let resp = build_a_response(&req, Ipv4Addr::new(192, 168, 1, 88), 60);
-        local_dns.send_to(&resp, peer).await.expect("send");
-    });
-    let (interceptor, mut tun_rx) = test_interceptor(Some(local_addr));
-    let wire = build_query(0x6464, "race.lan", 1);
-    let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_301);
-    let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
-    interceptor.handle_query(src, dst, &wire);
-    // A holder OS thread owns the cache lock (leader is still awaiting the
-    // server) and clears local entries under it only after release, exactly
-    // like on_network_change after its generation bump. All waiting while the
-    // mutex is held stays on the OS thread (never Tokio timers) so a resolver
-    // worker blocking on cache.lock() cannot starve the timer that releases it.
-    let (acq_tx, acq_rx) = std::sync::mpsc::channel::<()>();
-    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
-    let cache_arc = Arc::clone(&interceptor.cache);
-    let net_gen = interceptor.net_gen.clone();
-    let holder = std::thread::spawn(move || {
-        let mut guard = cache_arc.lock().expect("cache lock");
-        let _ = acq_tx.send(());
-        go_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("holder go signal");
-        std::thread::sleep(Duration::from_millis(150));
-        net_gen.send_modify(|g| *g = g.wrapping_add(1));
-        guard.clear_local();
-        drop(guard);
-    });
-    acq_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("holder acquires cache lock");
-    release.notify_one();
-    let _ = go_tx.send(());
-    tokio::task::spawn_blocking(move || holder.join().expect("holder thread"))
-        .await
-        .expect("holder join");
-    let _pkt = timeout(Duration::from_secs(5), tun_rx.recv())
-        .await
-        .expect("reply timeout")
-        .expect("reply pkt");
-    timeout(Duration::from_secs(5), server)
-        .await
-        .expect("server timeout")
-        .expect("server");
-    let query = parse_dns_query(&wire).expect("query");
-    let cached = interceptor
-        .cache
-        .lock()
-        .expect("cache")
-        .get(&query, Instant::now());
-    assert!(
-        cached.is_none(),
-        "stale local answer must not re-enter cache"
-    );
-}
-
 #[test]
 fn dns_stale_cache_hit_serves_ttl_zero_inside_grace_and_misses_after_it() {
     let mut cache = DnsCache::with_stale_grace(8, Duration::from_secs(300));
@@ -4011,7 +2485,7 @@ fn dns_stale_cache_hit_serves_ttl_zero_inside_grace_and_misses_after_it() {
     let wire = build_a_response(&query_wire, Ipv4Addr::new(203, 0, 113, 9), 2);
     let fields = response_ttl_fields(&wire).expect("ttl fields");
     assert!(!fields.is_empty());
-    cache.insert(&query, Arc::from(wire.as_slice()), 2, false, t0);
+    cache.insert(&query, Arc::from(wire.as_slice()), 2, t0);
 
     // Fresh hit before expiry; the stale-only peek refuses fresh entries.
     let fresh = cache
@@ -4171,7 +2645,7 @@ fn dns_stale_refresh_snooze_backs_off_exponentially_and_resets_on_insert() {
     let query = parse_dns_query(&query_wire).expect("query");
     let wire: Arc<[u8]> =
         Arc::from(build_a_response(&query_wire, Ipv4Addr::new(203, 0, 113, 10), 2).as_slice());
-    cache.insert(&query, Arc::clone(&wire), 2, false, t0);
+    cache.insert(&query, Arc::clone(&wire), 2, t0);
     let due = |cache: &DnsCache, at: Instant| {
         cache.stale_refresh_due("backoff.example", 1, 1, false, false, at)
     };
@@ -4201,13 +2675,7 @@ fn dns_stale_refresh_snooze_backs_off_exponentially_and_resets_on_insert() {
 
     // A successful refresh inserts a fresh entry: the failure count resets,
     // so the next failure snoozes by the 5 s base again, not the 60 s cap.
-    cache.insert(
-        &query,
-        Arc::clone(&wire),
-        2,
-        false,
-        t0 + Duration::from_secs(138),
-    );
+    cache.insert(&query, Arc::clone(&wire), 2, t0 + Duration::from_secs(138));
     snooze(&mut cache, t0 + Duration::from_secs(140));
     assert!(
         !due(&cache, t0 + Duration::from_secs(144)),
@@ -4219,7 +2687,7 @@ fn dns_stale_refresh_snooze_backs_off_exponentially_and_resets_on_insert() {
 #[tokio::test]
 async fn dns_background_refresh_skips_when_foreground_leader_in_flight() {
     let (interceptor, mut tun_rx) =
-        test_interceptor_with_server(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1), None);
+        test_interceptor_with_server(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1));
     let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 57_002);
     let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
 
@@ -4231,7 +2699,6 @@ async fn dns_background_refresh_skips_when_foreground_leader_in_flight() {
         &query,
         Arc::from(resp.as_slice()),
         60,
-        false,
         Instant::now() - Duration::from_secs(70),
     );
 
@@ -4243,7 +2710,6 @@ async fn dns_background_refresh_skips_when_foreground_leader_in_flight() {
         qclass: 1,
         dnssec_ok: false,
         checking_disabled: false,
-        use_local: false,
         is_tcp: true,
         udp_payload_limit: 0,
         net_gen: *interceptor.net_gen.borrow(),
@@ -4286,7 +2752,7 @@ async fn dns_background_refresh_skips_when_foreground_leader_in_flight() {
 }
 
 #[test]
-fn dns_negative_and_local_answers_never_serve_stale() {
+fn dns_negative_answers_never_serve_stale() {
     let t0 = Instant::now();
     let mut cache = DnsCache::with_stale_grace(8, Duration::from_secs(300));
 
@@ -4296,7 +2762,7 @@ fn dns_negative_and_local_answers_never_serve_stale() {
     let mut nx_wire = nx_query_wire.clone();
     nx_wire[2] = 0x81;
     nx_wire[3] = 0x83; // QR + RA + NXDOMAIN, no answers
-    cache.insert(&nx_query, Arc::from(nx_wire.as_slice()), 15, false, t0);
+    cache.insert(&nx_query, Arc::from(nx_wire.as_slice()), 15, t0);
     assert!(
         cache
             .get_hit_borrowed_cd(
@@ -4330,7 +2796,7 @@ fn dns_negative_and_local_answers_never_serve_stale() {
     let mut nd_wire = nd_query_wire.clone();
     nd_wire[2] = 0x81;
     nd_wire[3] = 0x80; // QR + RA + NOERROR, ANCOUNT stays 0
-    cache.insert(&nd_query, Arc::from(nd_wire.as_slice()), 15, false, t0);
+    cache.insert(&nd_query, Arc::from(nd_wire.as_slice()), 15, t0);
     assert!(
         cache
             .get_hit_borrowed_cd(
@@ -4357,36 +2823,12 @@ fn dns_negative_and_local_answers_never_serve_stale() {
         "NODATA must never be served stale"
     );
 
-    // Local positive answer: fresh hit only, expires synchronously.
-    let local_query_wire = build_query(0x2224, "host.lan", 1);
-    let local_query = parse_dns_query(&local_query_wire).expect("local query");
-    let local_wire = build_a_response(&local_query_wire, Ipv4Addr::new(192, 168, 1, 50), 2);
-    cache.insert(&local_query, Arc::from(local_wire.as_slice()), 2, true, t0);
-    assert!(
-        cache
-            .get_hit_borrowed_cd("host.lan", 1, 1, false, false, t0 + Duration::from_secs(1))
-            .is_some(),
-        "local answer serves while fresh"
-    );
-    assert!(
-        cache
-            .get_hit_borrowed_cd("host.lan", 1, 1, false, false, t0 + Duration::from_secs(3))
-            .is_none(),
-        "local answers must never be served stale"
-    );
-    assert!(
-        cache
-            .get_stale_hit_borrowed_cd("host.lan", 1, 1, false, false, t0 + Duration::from_secs(3))
-            .is_none(),
-        "serve-stale-on-error must never return local answers"
-    );
-
     // Grace disabled (zero): positive tunneled answers expire as before.
     let mut no_grace = DnsCache::new(8);
     let q_wire = build_query(0x2225, "plain.example", 1);
     let q = parse_dns_query(&q_wire).expect("query");
     let w = build_a_response(&q_wire, Ipv4Addr::new(203, 0, 113, 10), 2);
-    no_grace.insert(&q, Arc::from(w.as_slice()), 2, false, t0);
+    no_grace.insert(&q, Arc::from(w.as_slice()), 2, t0);
     assert!(
         no_grace
             .get_hit_borrowed_cd(
@@ -4416,14 +2858,11 @@ async fn dns_stale_hit_returns_immediately_spawns_one_refresh_and_cooldown_bound
         dummy_reality,
         [2u8; 16],
     );
-    let mut dns_cfg = DnsConfig::new(
-        DnsUpstream::Doh {
-            host: "1.1.1.1".to_owned(),
-            port: 443,
-            path: "/dns-query".to_owned(),
-        },
-        None,
-    );
+    let mut dns_cfg = DnsConfig::new(DnsUpstream::Doh {
+        host: "1.1.1.1".to_owned(),
+        port: 443,
+        path: "/dns-query".to_owned(),
+    });
     dns_cfg.query_timeout = Duration::from_millis(300);
     let interceptor = DnsInterceptor::new(client_cfg, dns_cfg, tun_tx);
     assert_eq!(interceptor.dns_config.stale_grace, Duration::from_secs(300));
@@ -4437,7 +2876,6 @@ async fn dns_stale_hit_returns_immediately_spawns_one_refresh_and_cooldown_bound
         &seed_query,
         Arc::from(seed_resp.as_slice()),
         2,
-        false,
         Instant::now() - Duration::from_secs(3),
     );
 
@@ -4543,7 +2981,7 @@ async fn dns_stale_hit_returns_immediately_spawns_one_refresh_and_cooldown_bound
 #[tokio::test]
 async fn dns_past_stale_grace_blocks_on_upstream_and_servfails() {
     let (interceptor, mut tun_rx) =
-        test_interceptor_with_server(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1), None);
+        test_interceptor_with_server(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1));
     // Stored 400 s ago with a 2 s TTL: past expiry + 300 s grace.
     let seed_wire = build_query(0x3111, "old.example", 1);
     let seed_query = parse_dns_query(&seed_wire).expect("seed query");
@@ -4552,7 +2990,6 @@ async fn dns_past_stale_grace_blocks_on_upstream_and_servfails() {
         &seed_query,
         Arc::from(seed_resp.as_slice()),
         2,
-        false,
         Instant::now() - Duration::from_secs(400),
     );
 
@@ -4579,52 +3016,6 @@ async fn dns_past_stale_grace_blocks_on_upstream_and_servfails() {
     assert_eq!(interceptor.stale_refresh_spawned(), 0);
     assert_eq!(interceptor.stats().hits, 0);
     assert_eq!(interceptor.stats().misses, 1);
-}
-
-#[tokio::test]
-async fn dns_local_answer_never_served_stale_on_upstream_failure() {
-    // Local upstream socket exists but never answers (binding only).
-    let local_dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("bind local dns");
-    let local_addr = local_dns.local_addr().expect("local addr");
-    let (interceptor, mut tun_rx) = test_interceptor_with_server(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1),
-        Some(local_addr),
-    );
-    // Expired local positive entry, seeded as a local miss would store it.
-    let seed_wire = build_query(0x4111, "host.lan", 1);
-    let seed_query = parse_dns_query(&seed_wire).expect("seed query");
-    let seed_resp = build_a_response(&seed_wire, Ipv4Addr::new(192, 168, 1, 60), 2);
-    interceptor.cache.lock().expect("cache").insert(
-        &seed_query,
-        Arc::from(seed_resp.as_slice()),
-        2,
-        true,
-        Instant::now() - Duration::from_secs(3),
-    );
-
-    let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 55_102);
-    let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
-    interceptor.handle_query(src, dst, &build_query(0x4101, "host.lan", 1));
-    assert!(
-        tun_rx.try_recv().is_err(),
-        "expired local answer must wait on the local upstream"
-    );
-    let pkt = timeout(Duration::from_secs(2), tun_rx.recv())
-        .await
-        .expect("reply timeout")
-        .expect("reply packet");
-    let payload = crate::packet::parse_udp(crate::packet::parse_ip(&pkt).expect("ip").payload)
-        .expect("udp")
-        .payload;
-    assert_eq!(
-        payload[3] & 0x0f,
-        2,
-        "local upstream failure must SERVFAIL, never serve the expired local answer"
-    );
-    assert_eq!(interceptor.stale_hits(), 0);
-    assert_eq!(interceptor.stale_refresh_spawned(), 0);
 }
 
 #[tokio::test]
@@ -4713,7 +3104,7 @@ async fn dns_stale_hit_zeroes_every_ttl_with_heterogeneous_rr_ttls() {
     // B1 regression: expiry tracks the minimum TTL (60 s), so aging alone
     // would serve the 3600 s RR at 3539 s. A stale reply must zero both.
     let (interceptor, mut tun_rx) =
-        test_interceptor_with_server(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1), None);
+        test_interceptor_with_server(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1));
     let seed_wire = build_query(0x5151, "multi.example", 1);
     let seed_query = parse_dns_query(&seed_wire).expect("seed query");
     let seed_resp = build_many_a_response(&seed_wire, &[60, 3600]);
@@ -4721,7 +3112,6 @@ async fn dns_stale_hit_zeroes_every_ttl_with_heterogeneous_rr_ttls() {
         &seed_query,
         Arc::from(seed_resp.as_slice()),
         60,
-        false,
         Instant::now() - Duration::from_secs(61),
     );
     let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 55_110);
@@ -4761,7 +3151,7 @@ fn dns_stale_eligibility_requires_patchable_owned_answer() {
         parse_dns_response_meta(&wire).0.is_some(),
         "meta ignores AR, so this wire reaches the cache"
     );
-    cache.insert(&query, Arc::from(wire.as_slice()), 2, false, t0);
+    cache.insert(&query, Arc::from(wire.as_slice()), 2, t0);
     assert!(
         cache
             .get_hit_borrowed_cd(
@@ -4809,7 +3199,7 @@ fn dns_stale_eligibility_requires_patchable_owned_answer() {
     opt_wire[3] = 0x80;
     opt_wire[6..8].copy_from_slice(&1u16.to_be_bytes()); // ANCOUNT=1
     opt_wire.extend_from_slice(&[0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 0]);
-    cache.insert(&opt_query, Arc::from(opt_wire.as_slice()), 60, false, t0);
+    cache.insert(&opt_query, Arc::from(opt_wire.as_slice()), 60, t0);
     assert!(
         cache
             .get_hit_borrowed_cd(
@@ -4829,7 +3219,7 @@ fn dns_stale_eligibility_requires_patchable_owned_answer() {
     let mine_query = parse_dns_query(&mine_q).expect("mine query");
     let wrong = build_owned_a_response(&mine_q, "evil.example", Ipv4Addr::new(203, 0, 113, 22));
     assert!(parse_dns_response_meta(&wrong).1.is_empty());
-    cache.insert(&mine_query, Arc::from(wrong.as_slice()), 60, false, t0);
+    cache.insert(&mine_query, Arc::from(wrong.as_slice()), 60, t0);
     assert!(
         cache
             .get_hit_borrowed_cd(
@@ -4882,7 +3272,7 @@ fn dns_cache_byte_cap_counts_ttl_fields() {
     let wire_len = wire.len();
     let fields = response_ttl_fields(&wire).expect("ttl fields").len();
     assert_eq!(fields, 19);
-    cache.insert(&query, Arc::from(wire.as_slice()), 120, false, t0);
+    cache.insert(&query, Arc::from(wire.as_slice()), 120, t0);
     assert_eq!(cache.bytes, wire_len + fields * 8);
 
     // Evicting it for a one-entry replacement must subtract the same total.
@@ -4890,7 +3280,7 @@ fn dns_cache_byte_cap_counts_ttl_fields() {
     let small_query = parse_dns_query(&small_q).expect("small query");
     let small = build_a_response(&small_q, Ipv4Addr::new(203, 0, 113, 31), 60);
     let small_len = small.len();
-    cache.insert(&small_query, Arc::from(small.as_slice()), 60, false, t0);
+    cache.insert(&small_query, Arc::from(small.as_slice()), 60, t0);
     assert_eq!(cache.len, 1);
     assert_eq!(cache.bytes, small_len + 8);
 }
@@ -4931,7 +3321,7 @@ fn dns_refresh_ahead_flags_last_quarter_and_respects_cooldown() {
     let wire = build_query(0x5151, "hot.example", 1);
     let query = parse_dns_query(&wire).expect("query");
     let resp = build_a_response(&wire, Ipv4Addr::new(203, 0, 113, 77), 60);
-    cache.insert(&query, Arc::from(resp.as_slice()), 60, false, t0);
+    cache.insert(&query, Arc::from(resp.as_slice()), 60, t0);
 
     let early = cache
         .get_hit_borrowed_cd(
@@ -5009,7 +3399,7 @@ fn dns_refresh_ahead_flags_last_quarter_and_respects_cooldown() {
 #[tokio::test]
 async fn dns_refresh_ahead_serves_fresh_hit_and_spawns_one_refresh() {
     let (interceptor, mut tun_rx) =
-        test_interceptor_with_server(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1), None);
+        test_interceptor_with_server(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1));
     let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 57_001);
     let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
     let reply_payload = |rx: &mut mpsc::Receiver<Vec<u8>>| {
@@ -5028,7 +3418,6 @@ async fn dns_refresh_ahead_serves_fresh_hit_and_spawns_one_refresh() {
         &cool_query,
         Arc::from(cool_resp.as_slice()),
         60,
-        false,
         Instant::now(),
     );
     interceptor.handle_query(src, dst, &build_query(0x5210, "cool.example", 1));
@@ -5050,7 +3439,6 @@ async fn dns_refresh_ahead_serves_fresh_hit_and_spawns_one_refresh() {
         &hot_query,
         Arc::from(hot_resp.as_slice()),
         60,
-        false,
         Instant::now() - Duration::from_secs(50),
     );
     for i in 0..8u16 {
@@ -5456,14 +3844,11 @@ async fn mock_doh_interceptor(
     let mut client_cfg = BeamClientConfig::new(reality_addr, reality, MOCK_DOH_USER_ID);
     client_cfg.handshake_timeout = Duration::from_secs(5);
     let (tun_tx, tun_rx) = mpsc::channel(8);
-    let mut dns_cfg = DnsConfig::new(
-        DnsUpstream::Doh {
-            host: "127.0.0.1".to_owned(),
-            port: doh.addr.port(),
-            path: "/dns-query".to_owned(),
-        },
-        None,
-    );
+    let mut dns_cfg = DnsConfig::new(DnsUpstream::Doh {
+        host: "127.0.0.1".to_owned(),
+        port: doh.addr.port(),
+        path: "/dns-query".to_owned(),
+    });
     dns_cfg.custom_root_certs = vec![cert];
     dns_cfg.query_timeout = Duration::from_secs(3);
     (
@@ -5608,7 +3993,6 @@ async fn mock_doh_serve_stale_cooldown_on_servfail() {
         &seed_query,
         Arc::from(stale_wire.as_slice()),
         300,
-        false,
         Instant::now() - Duration::from_secs(310),
     );
 

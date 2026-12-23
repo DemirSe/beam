@@ -8,10 +8,10 @@
 //! source and the bridge module.
 
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 
 use beam_android::config::{
-    AndroidEngineConfig, DEFAULT_MTU, MAX_BYPASS_CIDRS, MAX_MOBILE_TCP_CONNECTIONS, MAX_MTU,
+    AndroidEngineConfig, DEFAULT_MTU, MAX_MOBILE_TCP_CONNECTIONS, MAX_MTU,
     MIN_MOBILE_TCP_CONNECTIONS, MIN_MTU, MOBILE_DNS_CACHE_SIZE, MOBILE_IDLE_TIMEOUT,
 };
 use beam_android::engine::{
@@ -40,7 +40,6 @@ const VPN_CONFIG_BUILDER_KT: &str = include_str!(
 struct Corpus {
     doh: Vec<DohCase>,
     cidr: Vec<CidrCase>,
-    bypass: Vec<BypassCase>,
 }
 
 #[derive(Deserialize)]
@@ -60,15 +59,8 @@ struct DohCase {
 #[derive(Deserialize)]
 struct CidrCase {
     input: String,
-    accept_ipv4_only: bool,
+    accept_v4_only: bool,
     accept_ipv6: bool,
-}
-
-#[derive(Deserialize)]
-struct BypassCase {
-    input: String,
-    kept: bool,
-    parses: bool,
 }
 
 #[derive(Deserialize)]
@@ -81,7 +73,6 @@ struct Limits {
     dns_cache_entries: usize,
     udp_shards: usize,
     idle_timeout_seconds: u64,
-    max_bypass_cidrs: usize,
     min_mobile_tcp_connections: usize,
     max_mobile_tcp_connections: usize,
 }
@@ -306,39 +297,11 @@ fn cidr_cases_match_the_kotlin_parser() {
         assert_eq!(case.accept_ipv6, parses, "CIDR input {:?}", case.input);
         // `allowIpv6 = false` keeps exactly the parsable IPv4 prefixes.
         assert_eq!(
-            case.accept_ipv4_only,
+            case.accept_v4_only,
             parses && !case.input.contains(':'),
             "IPv4-only CIDR input {:?}",
             case.input
         );
-    }
-}
-
-/// True when `net` covers any address of the TUN subnet `198.19.0.0/30`.
-fn covers_tun_subnet(net: IpNet) -> bool {
-    (0..4).any(|host| net.contains(IpAddr::V4(Ipv4Addr::new(198, 19, 0, host))))
-}
-
-/// True for a `/0` prefix, which Kotlin drops so it cannot capture all traffic.
-fn is_zero_prefix(net: IpNet) -> bool {
-    matches!(net, IpNet::V4 { mask: 0, .. } | IpNet::V6 { mask: 0, .. })
-}
-
-#[test]
-fn bypass_cases_match_the_kotlin_sanitizer() {
-    for case in corpus().bypass {
-        let parsed = IpNet::parse_cidr(&case.input);
-        assert_eq!(
-            case.parses,
-            parsed.is_some(),
-            "bypass input {:?}",
-            case.input
-        );
-        // Kotlin keeps a prefix only when it parses, is not `/0`, and does not
-        // cover the TUN /30. Repeating the three-part rule here compares the
-        // actual verdict instead of only the parse result.
-        let kept = parsed.is_some_and(|net| !is_zero_prefix(net) && !covers_tun_subnet(net));
-        assert_eq!(case.kept, kept, "bypass verdict {:?}", case.input);
     }
 }
 
@@ -364,7 +327,6 @@ fn constants_match_the_limits_table() {
         "the mobile UDP bridge must pin sessions to the table's shard count"
     );
     assert_eq!(limits.idle_timeout_seconds, MOBILE_IDLE_TIMEOUT.as_secs());
-    assert_eq!(limits.max_bypass_cidrs, MAX_BYPASS_CIDRS);
     assert_eq!(
         limits.min_mobile_tcp_connections,
         MIN_MOBILE_TCP_CONNECTIONS
@@ -380,30 +342,24 @@ fn constants_match_the_limits_table() {
 #[test]
 fn validate_accepts_the_limits_and_rejects_one_step_past_them() {
     let limits = limits();
-    let config = |mtu: usize, max_tcp: Option<usize>, bypass: usize| AndroidEngineConfig {
+    let config = |mtu: usize, max_tcp: Option<usize>| AndroidEngineConfig {
         mtu,
         max_tcp_connections: max_tcp,
-        bypass_cidrs: vec!["192.168.0.0/16".to_owned(); bypass],
         ..AndroidEngineConfig::default()
     };
 
-    config(
-        limits.min_mtu,
-        Some(limits.min_mobile_tcp_connections),
-        limits.max_bypass_cidrs,
-    )
-    .validate()
-    .expect("lower limits must validate");
-    config(limits.max_mtu, Some(limits.max_mobile_tcp_connections), 0)
+    config(limits.min_mtu, Some(limits.min_mobile_tcp_connections))
+        .validate()
+        .expect("lower limits must validate");
+    config(limits.max_mtu, Some(limits.max_mobile_tcp_connections))
         .validate()
         .expect("upper limits must validate");
 
     for cfg in [
-        config(limits.min_mtu - 1, None, 0),
-        config(limits.max_mtu + 1, None, 0),
-        config(limits.mtu, Some(limits.min_mobile_tcp_connections - 1), 0),
-        config(limits.mtu, Some(limits.max_mobile_tcp_connections + 1), 0),
-        config(limits.mtu, None, limits.max_bypass_cidrs + 1),
+        config(limits.min_mtu - 1, None),
+        config(limits.max_mtu + 1, None),
+        config(limits.mtu, Some(limits.min_mobile_tcp_connections - 1)),
+        config(limits.mtu, Some(limits.max_mobile_tcp_connections + 1)),
     ] {
         assert!(cfg.validate().is_err(), "{cfg:?} must be rejected");
     }

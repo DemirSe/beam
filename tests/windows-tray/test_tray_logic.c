@@ -16,15 +16,15 @@
 /* Exact wire lines produced by crates/beam-client/src/win_ipc.rs. */
 static const char STATUS_CONNECTED[] =
     "OK state=connected ifname=Beam server=203.0.113.10:443 rtt_ms=42 "
-    "reason=dial_activity bypass_ok=1 dial_failures=3 generation=7 "
+    "reason=dial_activity dial_failures=3 generation=7 "
     "drops=route:1,ip_parse:2";
 static const char STATUS_IDLE[] =
     "OK state=idle ifname=Beam server=203.0.113.10:443 rtt_ms=42 "
-    "reason=probe_ok bypass_ok=1 dial_failures=3 generation=7 "
+    "reason=probe_ok dial_failures=3 generation=7 "
     "drops=route:1,ip_parse:2";
 static const char STATUS_DISCONNECTED[] =
     "OK state=disconnected ifname=none server=none rtt_ms=none "
-    "reason=not_connected bypass_ok=1 dial_failures=0 generation=0 drops=none";
+    "reason=not_connected dial_failures=0 generation=0 drops=none";
 
 static BeamIpcStatus parse_or_die(const char *line)
 {
@@ -47,7 +47,6 @@ static void test_parse_status_fields(void)
     assert(strcmp(st.server, "203.0.113.10:443") == 0);
     assert(st.has_rtt && st.rtt_ms == 42ULL);
     assert(strcmp(st.reason, "dial_activity") == 0);
-    assert(st.bypass_ok);
     assert(st.dial_failures == 3ULL);
     assert(st.generation == 7ULL);
     assert(strcmp(st.drops, "route:1,ip_parse:2") == 0);
@@ -60,7 +59,6 @@ static void test_parse_status_fields(void)
     assert(st.server[0] == '\0');
     assert(!st.has_rtt);
     assert(strcmp(st.reason, "not_connected") == 0);
-    assert(st.bypass_ok);
     assert(st.drops[0] == '\0');
 
     /* A bare TCP probe keeps its neutral state and reason token. */
@@ -95,11 +93,8 @@ static void test_parse_status_forward_compatibility(void)
         "rtt_ms=none reason=x bypass_ok=1 tail=zzz");
     assert(strcmp(st.state, "connected") == 0);
     assert(strcmp(st.reason, "x") == 0);
-    assert(st.bypass_ok);
 
-    /* An absent bypass_ok means "no known bypass problem". */
     st = parse_or_die("OK state=connected");
-    assert(st.bypass_ok);
     assert(!st.has_rtt);
 }
 
@@ -132,11 +127,11 @@ static void test_parse_status_numbers(void)
         assert(st.rtt_ms == 0ULL);
     }
 
-    /* bypass_ok only accepts the two wire values. */
-    assert(!parse_or_die("OK state=connected bypass_ok=0").bypass_ok);
-    assert(parse_or_die("OK state=connected bypass_ok=1").bypass_ok);
-    assert(parse_or_die("OK state=connected bypass_ok=2").bypass_ok);
-    assert(parse_or_die("OK state=connected bypass_ok=").bypass_ok);
+    /* Removed keys (e.g. bypass_ok) are ignored like unknown ones. */
+    assert(strcmp(parse_or_die("OK state=connected bypass_ok=0").state,
+                  "connected") == 0);
+    assert(strcmp(parse_or_die("OK state=connected bypass_ok=1").state,
+                  "connected") == 0);
 }
 
 static void test_parse_status_err(void)
@@ -339,7 +334,6 @@ static void test_derive_tray_state(void)
     BeamIpcStatus st;
 
     memset(&st, 0, sizeof(st));
-    st.bypass_ok = true;
 
     assert(beam_ipc_derive_tray_state(NULL) == TRAY_STATE_UNAVAILABLE);
 
@@ -350,29 +344,20 @@ static void test_derive_tray_state(void)
     st.is_err = false;
 
     assert(beam_ipc_derive_tray_state(&st) == TRAY_STATE_CONNECTED);
-    st.bypass_ok = false;
-    assert(beam_ipc_derive_tray_state(&st) == TRAY_STATE_DEGRADED);
 
     strcpy(st.state, "idle");
     strcpy(st.reason, "probe_ok");
-    st.bypass_ok = true;
     assert(beam_ipc_derive_tray_state(&st) == TRAY_STATE_IDLE);
-    st.bypass_ok = false;
-    assert(beam_ipc_derive_tray_state(&st) == TRAY_STATE_DEGRADED);
-    st.bypass_ok = true;
 
     strcpy(st.state, "reconnecting");
     strcpy(st.reason, "network_change");
     assert(beam_ipc_derive_tray_state(&st) == TRAY_STATE_RECONNECTING);
     strcpy(st.reason, "dial_failures");
     assert(beam_ipc_derive_tray_state(&st) == TRAY_STATE_DEGRADED);
-    st.bypass_ok = true;
-    assert(beam_ipc_derive_tray_state(&st) == TRAY_STATE_DEGRADED);
 
     /* The lifetime counter does not degrade a healthy reconnect. */
     strcpy(st.reason, "network_change");
     st.dial_failures = 99;
-    st.bypass_ok = true;
     assert(beam_ipc_derive_tray_state(&st) == TRAY_STATE_RECONNECTING);
 
     strcpy(st.state, "waiting_network");
@@ -450,7 +435,6 @@ static void test_format_status_text(void)
     char text[128];
 
     memset(&st, 0, sizeof(st));
-    st.bypass_ok = true;
 
     st.has_rtt = true;
     st.rtt_ms = 42;
@@ -461,23 +445,12 @@ static void test_format_status_text(void)
     beam_ipc_format_status_text(&st, TRAY_STATE_CONNECTED, text, sizeof(text));
     assert(strcmp(text, "beam: Connected") == 0);
 
-    /* Degraded: dial failures, bypass, or both. */
-    st.bypass_ok = false;
-    st.reason[0] = '\0';
-    beam_ipc_format_status_text(&st, TRAY_STATE_DEGRADED, text, sizeof(text));
-    assert(strcmp(text, "beam: Degraded (bypass missing)") == 0);
-
-    st.bypass_ok = true;
+    /* Degraded: dial failures or plain. */
     strcpy(st.reason, "dial_failures");
     beam_ipc_format_status_text(&st, TRAY_STATE_DEGRADED, text, sizeof(text));
     assert(strcmp(text, "beam: Degraded (dial failures)") == 0);
 
-    st.bypass_ok = false;
-    beam_ipc_format_status_text(&st, TRAY_STATE_DEGRADED, text, sizeof(text));
-    assert(strcmp(text, "beam: Degraded (dial failures, bypass missing)") == 0);
-
     st.reason[0] = '\0';
-    st.bypass_ok = true;
     beam_ipc_format_status_text(&st, TRAY_STATE_DEGRADED, text, sizeof(text));
     assert(strcmp(text, "beam: Degraded") == 0);
 

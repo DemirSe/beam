@@ -1329,7 +1329,7 @@ impl TcpConn {
             // when the ACK advanced snd_una all the way to snd_nxt,
             // tx_buf holds unsent new data, and emitting its head here
             // would duplicate flush_tx's new-data segment (which this
-            // does not advance past) while bypassing the send window.
+            // does not advance past) while skipping the send window.
             // The same clamp applies to a partial final segment: the
             // length is bounded by the in-flight remainder, never by
             // tx_buf alone, or never-sent tail bytes ride along.

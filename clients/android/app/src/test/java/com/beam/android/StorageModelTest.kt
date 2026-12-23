@@ -11,7 +11,6 @@ class AppSettingsTest {
         val s = AppSettings()
         assertEquals(AppSettings.DEFAULT_DOH_URL, s.dohUrl)
         assertEquals(AppSettings.DOH_CLOUDFLARE, s.dohUrl)
-        assertTrue(s.ipv4Only)
         assertTrue(s.rejectQuic)
     }
 

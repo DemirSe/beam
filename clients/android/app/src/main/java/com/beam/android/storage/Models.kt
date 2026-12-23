@@ -11,7 +11,6 @@ data class VlessProfile(
 
 data class AppSettings(
     val dohUrl: String = DEFAULT_DOH_URL,
-    val ipv4Only: Boolean = true,
     val rejectQuic: Boolean = true,
     val bypassCidrs: List<String> = DEFAULT_BYPASS_CIDRS,
     val startOnBoot: Boolean = false,

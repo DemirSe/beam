@@ -115,21 +115,6 @@
                     android:textAppearance="@style/TextAppearance.Material3.TitleMedium" />
 
                 <com.google.android.material.materialswitch.MaterialSwitch
-                    android:id="@+id/switchIpv4Only"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
-                    android:text="@string/settings_ipv4_title"
-                    android:textAppearance="@style/TextAppearance.Material3.BodyLarge" />
-
-                <TextView
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:text="@string/settings_ipv4_summary"
-                    android:textAppearance="@style/TextAppearance.Material3.BodySmall"
-                    android:textColor="?attr/colorOnSurfaceVariant" />
-
-                <com.google.android.material.materialswitch.MaterialSwitch
                     android:id="@+id/switchQuic"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"

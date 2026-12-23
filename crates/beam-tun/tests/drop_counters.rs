@@ -13,9 +13,8 @@ use beam_core::client::BeamClientConfig;
 use beam_core::reality::RealityClientConfig;
 use beam_tun::device::{MemoryTun, TunDevice};
 use beam_tun::{
-    AcceptedTcpStream, BypassCidrs, DropCounters, ExcludeIps, IpNet, NetStack, ProxyTcpStack,
-    RoutePolicy, TcpStackConfig, TunEngineConfig, TunnelActivity, UdpBridgeConfig,
-    run_tun_engine_with_activity,
+    AcceptedTcpStream, DropCounters, ExcludeIps, NetStack, ProxyTcpStack, RoutePolicy,
+    TcpStackConfig, TunEngineConfig, TunnelActivity, UdpBridgeConfig, run_tun_engine_with_activity,
 };
 use tokio::sync::{Notify, watch};
 use tokio::time::timeout;
@@ -40,12 +39,8 @@ fn engine_config() -> TunEngineConfig {
         client: client_config(),
         route: RoutePolicy {
             reject_quic: false,
-            reject_ipv6: false,
             drop_private_destinations: true,
             exclude_ips: ExcludeIps::from(vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 77))]),
-            bypass_cidrs: BypassCidrs::from(vec![
-                IpNet::parse_cidr("198.51.100.0/24").expect("cidr"),
-            ]),
             intercept_dns: false,
         },
         max_tcp_connections: 4,
@@ -88,16 +83,16 @@ async fn engine_counts_parse_fragment_and_route_drops() {
     host_tun_send(&mut host_tun, &[0x45; 8]).await;
     // A fragmented IPv6 packet.
     host_tun_send(&mut host_tun, &fragment_packet()).await;
-    // A UDP/9999 packet inside a configured bypass CIDR.
-    let bypassed = beam_tun::packet::build_ip_udp_packet(
+    // A UDP/9999 packet to a documentation-range (non-global) destination.
+    let undocumented = beam_tun::packet::build_ip_udp_packet(
         IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)),
         40_001,
         IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)),
         9999,
         b"x",
     )
-    .expect("bypassed udp");
-    host_tun_send(&mut host_tun, &bypassed).await;
+    .expect("non-global udp");
+    host_tun_send(&mut host_tun, &undocumented).await;
     // An explicitly excluded IP.
     let excluded = beam_tun::packet::build_ip_udp_packet(
         IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)),
@@ -136,7 +131,7 @@ async fn engine_counts_parse_fragment_and_route_drops() {
     assert_eq!(snapshot.fragment, 1, "fragmented packet");
     assert_eq!(
         snapshot.route, 3,
-        "bypass CIDR, excluded IP, and private destination"
+        "non-global destination, excluded IP, and private destination"
     );
     assert!(!snapshot.is_empty());
 

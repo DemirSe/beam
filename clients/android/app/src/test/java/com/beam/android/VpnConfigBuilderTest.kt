@@ -2,7 +2,6 @@ package com.beam.android.vpn
 
 import com.beam.android.storage.AppSettings
 import com.beam.android.storage.SettingsValidator
-import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -17,9 +16,7 @@ class VpnConfigBuilderTest {
         val json = VpnConfigBuilder.buildConfigJson(
             vlessUri = "vless://uuid@example.com:443?security=reality#t",
             dohUrl = "https://cloudflare-dns.com/dns-query",
-            ipv4Only = true,
             rejectQuic = true,
-            bypassCidrs = listOf("10.0.0.0/8"),
             serverIp = "203.0.113.10",
         )
         val o = JSONObject(json)
@@ -29,12 +26,7 @@ class VpnConfigBuilderTest {
         assertEquals("198.19.0.1", o.getString("tun_ipv4"))
         assertEquals("198.19.0.2", o.getString("tun_dns_ipv4"))
         assertEquals("https://cloudflare-dns.com/dns-query", o.getString("doh_url"))
-        assertTrue(o.getBoolean("ipv4_only"))
-        assertTrue(o.getBoolean("reject_ipv6"))
         assertTrue(o.getBoolean("reject_quic"))
-        val cidrs: JSONArray = o.getJSONArray("bypass_cidrs")
-        assertEquals(1, cidrs.length())
-        assertEquals("10.0.0.0/8", cidrs.getString(0))
         assertEquals("203.0.113.10", o.getString("server_ip"))
         assertEquals("info", o.getString("log_level"))
         assertEquals(300, o.getInt("dns_stale_grace_secs"))
@@ -49,9 +41,7 @@ class VpnConfigBuilderTest {
             VpnConfigBuilder.buildConfigJson(
                 vlessUri = "vless://x",
                 dohUrl = "https://dns.nextdns.io",
-                ipv4Only = false,
                 rejectQuic = false,
-                bypassCidrs = emptyList(),
                 serverIp = joined,
             ),
         )
@@ -63,9 +53,7 @@ class VpnConfigBuilderTest {
         fun build(grace: Int) = VpnConfigBuilder.buildConfigJson(
             vlessUri = "vless://x",
             dohUrl = "https://dns.nextdns.io",
-            ipv4Only = true,
             rejectQuic = false,
-            bypassCidrs = emptyList(),
             dnsStaleGraceSecs = grace,
         )
         // Both boundaries are accepted by the Rust validator.
@@ -83,9 +71,7 @@ class VpnConfigBuilderTest {
             VpnConfigBuilder.buildConfigJson(
                 vlessUri = "vless://x",
                 dohUrl = "https://dns.nextdns.io",
-                ipv4Only = true,
                 rejectQuic = false,
-                bypassCidrs = emptyList(),
                 dnsStaleGraceSecs = 0,
             ),
         )
@@ -98,23 +84,10 @@ class VpnConfigBuilderTest {
             VpnConfigBuilder.buildConfigJson(
                 vlessUri = "vless://x",
                 dohUrl = "https://dns.nextdns.io",
-                ipv4Only = true,
                 rejectQuic = false,
-                bypassCidrs = emptyList(),
             ),
         )
         assertFalse(o.has("server_ip"))
-    }
-
-    @Test
-    fun `ipv4Only false leaves ipv6 path open`() {
-        val o = JSONObject(
-            VpnConfigBuilder.buildConfigJson(
-                "vless://x", "https://dns.nextdns.io", false, false, emptyList(),
-            ),
-        )
-        assertEquals(false, o.getBoolean("ipv4_only"))
-        assertEquals(false, o.getBoolean("reject_ipv6"))
     }
 
     @Test
@@ -189,9 +162,7 @@ class VpnConfigBuilderTest {
         val json = VpnConfigBuilder.buildConfigJson(
             vlessUri = "vless://example",
             dohUrl = AppSettings.DEFAULT_DOH_URL,
-            ipv4Only = true,
             rejectQuic = true,
-            bypassCidrs = emptyList(),
             maxTcpConnections = 256,
         )
         assertEquals(256, org.json.JSONObject(json).getInt("max_tcp_connections"))

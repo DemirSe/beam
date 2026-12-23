@@ -18,7 +18,7 @@
 //!
 //! ```text
 //! OK state=<state> ifname=<name|none> server=<host:port|none> rtt_ms=<ms|none> \
-//!    reason=<token> bypass_ok=<0|1> dial_failures=<n> generation=<n> drops=<drops|none>
+//!    reason=<token> dial_failures=<n> generation=<n> drops=<drops|none>
 //! OK <key>=<value> ...
 //! ERR code=<code> msg=<text>
 //! ```
@@ -67,14 +67,12 @@ address = "172.19.0.1/30"
 mtu = 1500
 auto_route = true
 reject_quic = true
-reject_ipv6 = true
 strict_kill_switch = true
 auto_connect = true
 
 [dns]
 enabled = true
 upstream = "https://1.1.1.1/dns-query"
-ipv4_only = true
 
 [log]
 level = "info"
@@ -112,8 +110,6 @@ pub struct IpcStatus {
     pub rtt_ms: Option<u64>,
     /// Short machine-readable reason for `state`.
     pub reason: String,
-    /// Whether every required bypass route is installed.
-    pub bypass_ok: bool,
     /// Total failed authenticated upstream dials since the tunnel started.
     pub dial_failures: u64,
     /// Network generation counter (incremented on gateway changes and resume).
@@ -131,7 +127,6 @@ impl IpcStatus {
             server,
             rtt_ms: None,
             reason: "not_connected".to_owned(),
-            bypass_ok: true,
             dial_failures: 0,
             generation: 0,
             drops: None,
@@ -228,7 +223,6 @@ pub fn format_status_reply(status: &IpcStatus) -> String {
         None => "none".to_owned(),
     };
     let reason = token_or_none(&status.reason, MAX_KEY_CHARS);
-    let bypass = u8::from(status.bypass_ok);
     let dial_failures = status.dial_failures;
     let generation = status.generation;
     let drops = match status.drops.as_deref() {
@@ -243,7 +237,7 @@ pub fn format_status_reply(status: &IpcStatus) -> String {
 
     let mut reply = format!(
         "OK state={state} ifname={ifname} server={server} rtt_ms={rtt} reason={reason} \
-         bypass_ok={bypass} dial_failures={dial_failures} generation={generation} drops={drops}"
+         dial_failures={dial_failures} generation={generation} drops={drops}"
     );
     truncate_bytes(&mut reply, MAX_REPLY_BYTES);
     reply
@@ -738,7 +732,6 @@ mod tests {
             server: Some("203.0.113.10:443".parse().expect("test address")),
             rtt_ms: Some(42),
             reason: "dial_activity".to_owned(),
-            bypass_ok: true,
             dial_failures: 3,
             generation: 7,
             drops: Some("route:1,ip_parse:2".to_owned()),
@@ -798,7 +791,7 @@ mod tests {
         assert_eq!(
             format_status_reply(&status()),
             "OK state=connected ifname=Beam server=203.0.113.10:443 rtt_ms=42 \
-             reason=dial_activity bypass_ok=1 dial_failures=3 generation=7 \
+             reason=dial_activity dial_failures=3 generation=7 \
              drops=route:1,ip_parse:2"
         );
     }
@@ -821,7 +814,7 @@ mod tests {
         assert_eq!(
             reply,
             "OK state=disconnected ifname=none server=none rtt_ms=none \
-             reason=not_connected bypass_ok=1 dial_failures=0 generation=0 drops=none"
+             reason=not_connected dial_failures=0 generation=0 drops=none"
         );
     }
 
@@ -886,17 +879,6 @@ mod tests {
         assert!(cfg.auto_route);
         assert!(cfg.strict_kill_switch);
         assert!(cfg.auto_connect);
-        // IPv4-only upstream egress (mirrors sing-box `strategy: ipv4_only`):
-        // AAAA answers are suppressed and IPv6 SYNs fail fast with RST so
-        // dual-stack downloads use IPv4 instead of stalling on IPv6 dials.
-        assert!(cfg.engine.route.reject_ipv6);
-        assert!(
-            cfg.engine
-                .dns
-                .as_ref()
-                .expect("windows default enables dns")
-                .ipv4_only
-        );
         assert!(cfg.engine.dns.is_some());
         assert!(
             text.contains("user_id"),
@@ -933,9 +915,6 @@ auto_route = false
 enabled = false
 upstream = "https://9.9.9.9/dns-query"
 
-[bypass]
-cidrs = ["192.168.0.0/16"]
-
 [limits]
 max_tcp_connections = 64
 
@@ -952,7 +931,6 @@ level = "debug"
         assert_eq!(cfg.mtu, 1280);
         assert!(!cfg.auto_route);
         assert!(cfg.engine.dns.is_none());
-        assert_eq!(cfg.bypass_cidrs, vec!["192.168.0.0/16".to_owned()]);
         assert_eq!(cfg.log_level, "debug");
     }
 

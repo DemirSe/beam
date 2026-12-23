@@ -84,7 +84,7 @@ impl Drop for StatusFileGuard {
 /// Spawns the always-on network monitor that:
 /// 1. Watches physical IPv4/IPv6 default gateway changes and wake-from-sleep
 ///    jumps (running `ip` commands off Tokio worker threads via `spawn_blocking`).
-/// 2. Reconciles bypass routes (including after same-Wi-Fi suspend/resume or
+/// 2. Reconciles excluded routes (including after same-Wi-Fi suspend/resume or
 ///    brief `<2s` link flaps) while keeping the TUN fail-closed.
 /// 3. Increments `network_reset_tx` so `beam-tun` sends immediate TCP RSTs,
 ///    resets XUDP mux, and refreshes local DNS cache/upstream.
@@ -97,7 +97,6 @@ pub fn spawn_network_monitor(
     tun_net: IpNet,
     server_candidates: Vec<SocketAddr>,
     auto_route: bool,
-    fixed_local_dns: Option<IpAddr>,
     routes: Arc<Mutex<LinuxRouteGuard>>,
     activity: Arc<TunnelActivity>,
     network_reset_tx: watch::Sender<u64>,
@@ -171,7 +170,6 @@ pub fn spawn_network_monitor(
         let mut same_gateway_stall = SameGatewayStall::default();
         let mut probe_seq: u64 = u64::from(std::process::id());
         let mut fallback_poll_secs = FALLBACK_POLL_TICK.as_secs();
-        let mut bypass_ok = true;
         let mut last_published_state: Option<LinkState> = None;
 
         loop {
@@ -189,9 +187,9 @@ pub fn spawn_network_monitor(
                 last_boottime_offset = now_boottime_offset;
             }
 
-            // Only fork `ip` to inspect gateways/bypass routes when:
+            // Only fork `ip` to inspect gateways/excluded routes when:
             // - initial startup or netlink reported a route/link change,
-            // - a previous bypass route install failed and its backoff expired,
+            // - a previous excluded route install failed and its backoff expired,
             // - the slow periodic route-health tick elapsed,
             // - the host woke from suspend,
             // - we are currently missing a gateway for the server, or
@@ -212,7 +210,7 @@ pub fn spawn_network_monitor(
                 next_route_check_at = now_mono + ROUTE_HEALTH_CHECK_INTERVAL;
             }
 
-            let (current_gw, mut bypass_missing, gw_detect_failed) = if should_check_routes {
+            let (current_gw, mut excluded_missing, gw_detect_failed) = if should_check_routes {
                 let name = ifname.clone();
                 let detected =
                     tokio::task::spawn_blocking(move || detect_physical_gateways_excluding(&name))
@@ -224,13 +222,13 @@ pub fn spawn_network_monitor(
                     ))),
                 };
                 // Tri-state: a transient `ip` failure keeps `last_gw` so no
-                // bypass route is wiped and no generation bump fires; the
+                // excluded route is wiped and no generation bump fires; the
                 // route-retry backoff below re-detects on its own schedule.
                 // A legitimate "no default route" stays `Ok` and reconciles.
                 let (gw, failed) = gateway_after_detection(detected, &last_gw);
                 if failed {
                     warn!(
-                        "physical gateway detection failed; keeping last-known gateways and bypass routes"
+                        "physical gateway detection failed; keeping last-known gateways and excluded routes"
                     );
                     (gw, false, true)
                 } else {
@@ -247,7 +245,7 @@ pub fn spawn_network_monitor(
                             }
                         }
                         let guard = lock_routes(&routes_chk);
-                        !guard.bypass_routes_installed()
+                        !guard.excluded_routes_installed()
                     })
                     .await
                     .unwrap_or(false);
@@ -265,23 +263,23 @@ pub fn spawn_network_monitor(
             );
             let any_gw = current_gw.v4.is_some() || current_gw.v6.is_some();
 
-            if gw_changed || slept_from_suspend || (any_gw && (bypass_missing || route_retry_due)) {
+            if gw_changed || slept_from_suspend || (any_gw && (excluded_missing || route_retry_due))
+            {
                 info!(
                     gw_changed,
                     slept_from_suspend,
-                    bypass_missing,
+                    excluded_missing,
                     route_retry_due,
                     old_gw = ?last_gw,
                     new_gw = ?current_gw,
-                    "network transition, resume, or missing bypass route detected"
+                    "network transition, resume, or missing excluded route detected"
                 );
                 if auto_route {
                     let routes_upd = Arc::clone(&routes);
                     let gw_clone = current_gw.clone();
                     let installed = tokio::task::spawn_blocking(move || {
-                        let local_dns = fixed_local_dns.or_else(|| {
-                            detect_system_local_dns_excluding(Some(tun_net)).map(|s| s.ip())
-                        });
+                        let local_dns =
+                            detect_system_local_dns_excluding(Some(tun_net)).map(|s| s.ip());
                         // `resolvectl` runs before the guard lock is taken
                         // for route work: copy the immutable target under a
                         // brief lock, drop it, re-apply, then lock.
@@ -290,25 +288,25 @@ pub fn spawn_network_monitor(
                             reapply_resolved_link_dns_for(&dns_ifname, peer);
                         }
                         let mut guard = lock_routes(&routes_upd);
-                        // The reconcile reports bypass installation itself;
+                        // The reconcile reports excluded installation itself;
                         // no second route snapshot is needed here.
-                        guard.update_bypass_gateway(&gw_clone, local_dns)
+                        guard.update_excluded_gateway(&gw_clone, local_dns)
                     })
                     .await
                     .unwrap_or(false);
                     // Advance `last_gw` once we have reconciled for `current_gw` so
                     // `gw_changed` / `network_reset_tx` fires once per actual gateway
-                    // transition; incomplete bypass routes are still retried via
+                    // transition; incomplete excluded routes are still retried via
                     // `next_route_retry_at`.
                     last_gw = current_gw.clone();
-                    bypass_missing = !installed && any_gw;
+                    excluded_missing = !installed && any_gw;
                     if installed || !any_gw {
                         next_route_retry_at = None;
                         route_retry_backoff_secs = INITIAL_OFFLINE_BACKOFF_SECS;
                     } else {
                         warn!(
                             backoff_secs = route_retry_backoff_secs,
-                            "bypass routes incomplete after reconcile; scheduling retry"
+                            "excluded routes incomplete after reconcile; scheduling retry"
                         );
                         next_route_retry_at =
                             Some(Instant::now() + Duration::from_secs(route_retry_backoff_secs));
@@ -326,7 +324,7 @@ pub fn spawn_network_monitor(
                 }
                 offline_backoff_secs = INITIAL_OFFLINE_BACKOFF_SECS;
                 next_probe_at = Instant::now();
-            } else if should_check_routes && !bypass_missing && !gw_detect_failed {
+            } else if should_check_routes && !excluded_missing && !gw_detect_failed {
                 next_route_retry_at = None;
                 route_retry_backoff_secs = INITIAL_OFFLINE_BACKOFF_SECS;
             }
@@ -341,13 +339,6 @@ pub fn spawn_network_monitor(
                 route_retry_backoff_secs = next_offline_backoff(route_retry_backoff_secs);
             }
 
-            // A failed gateway detection skips the route check
-            // (`bypass_missing` stays false); do not latch that as healthy.
-            bypass_ok = latch_bypass_ok(
-                bypass_ok,
-                should_check_routes && !gw_detect_failed,
-                bypass_missing,
-            );
             let mut probe_failed = false;
             if Instant::now() >= next_probe_at {
                 let recent_window = match last_reset_at {
@@ -418,9 +409,7 @@ pub fn spawn_network_monitor(
                     last_published_state = Some(state);
                     write_status_atomic(
                         &status_path,
-                        &StatusInfo::new(
-                            &ifname, state, rtt_ms, reason, generation, bypass_ok, &activity,
-                        ),
+                        &StatusInfo::new(&ifname, state, rtt_ms, reason, generation, &activity),
                     );
                 } else {
                     // No live dial signal: fall back to a bounded reachability
@@ -434,7 +423,7 @@ pub fn spawn_network_monitor(
                             write_status_atomic(
                                 &status_path,
                                 &StatusInfo::new(
-                                    &ifname, state, rtt, reason, generation, bypass_ok, &activity,
+                                    &ifname, state, rtt, reason, generation, &activity,
                                 ),
                             );
                             offline_backoff_secs = INITIAL_OFFLINE_BACKOFF_SECS;
@@ -471,7 +460,6 @@ pub fn spawn_network_monitor(
                                     None,
                                     "probe_failed",
                                     generation,
-                                    bypass_ok,
                                     &activity,
                                 ),
                             );
@@ -483,14 +471,14 @@ pub fn spawn_network_monitor(
                 }
             }
 
-            // Grow the no-netlink fallback poll while gateways, bypass routes, and
+            // Grow the no-netlink fallback poll while gateways, excluded routes, and
             // probes stay stable; snap back to 2 s on any instability, and reset it
             // as soon as the netlink watcher drives wakeups again.
             fallback_poll_secs = if auto_route && netlink.is_none() {
                 let stable = fallback_poll_stable(
                     gw_changed,
                     slept_from_suspend,
-                    bypass_missing,
+                    excluded_missing,
                     probe_failed,
                 );
                 next_fallback_poll(fallback_poll_secs, stable)
@@ -697,16 +685,10 @@ fn bare_probe_tick_decision(rtt_ms: u64) -> (LinkState, &'static str, Option<u64
 fn fallback_poll_stable(
     gw_changed: bool,
     slept_from_suspend: bool,
-    bypass_missing: bool,
+    excluded_missing: bool,
     probe_failed: bool,
 ) -> bool {
-    !gw_changed && !slept_from_suspend && !bypass_missing && !probe_failed
-}
-
-/// `bypass_ok` reports the result of the last route check. A tick that skips
-/// the check keeps that value instead of publishing a false green.
-fn latch_bypass_ok(prev: bool, checked: bool, missing: bool) -> bool {
-    if checked { !missing } else { prev }
+    !gw_changed && !slept_from_suspend && !excluded_missing && !probe_failed
 }
 
 /// Computes one monitor sleep. With `auto_route` and no netlink watcher the
@@ -805,7 +787,7 @@ pub use crate::health_shared::next_offline_backoff;
 
 /// Backs off the no-netlink fallback poll interval while routes stay stable and
 /// snaps back to [`FALLBACK_POLL_TICK`] on any instability (gateway change,
-/// missing bypass route, probe failure).
+/// missing excluded route, probe failure).
 pub fn next_fallback_poll(current_secs: u64, stable: bool) -> u64 {
     if !stable {
         return FALLBACK_POLL_TICK.as_secs();
@@ -830,8 +812,6 @@ pub struct StatusInfo<'a> {
     pub reason: &'static str,
     /// Network generation counter (incremented on gateway changes and resume).
     pub generation: u64,
-    /// Whether every required bypass route is installed.
-    pub bypass_ok: bool,
     /// Total failed authenticated upstream dials since start.
     pub dial_failures: u64,
     /// Packet drop counters, when the engine has published them.
@@ -846,7 +826,6 @@ impl<'a> StatusInfo<'a> {
         rtt_ms: Option<u64>,
         reason: &'static str,
         generation: u64,
-        bypass_ok: bool,
         activity: &TunnelActivity,
     ) -> Self {
         Self {
@@ -855,7 +834,6 @@ impl<'a> StatusInfo<'a> {
             ifname,
             reason,
             generation,
-            bypass_ok,
             dial_failures: activity.dial_failure_count(),
             drops: Some(activity.drop_snapshot()),
         }
@@ -866,8 +844,8 @@ impl<'a> StatusInfo<'a> {
 /// so the tray ignores stale files after a crash).
 ///
 /// `beam-tray` matches single keys and ignores unknown ones, so the trailing
-/// diagnostic keys (`reason`, `generation`, `bypass_ok`, `dial_failures`,
-/// `drops`) are backward compatible with older trays.
+/// diagnostic keys (`reason`, `generation`, `dial_failures`, `drops`) are
+/// backward compatible with older trays.
 pub fn format_status(info: &StatusInfo<'_>) -> String {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -875,12 +853,11 @@ pub fn format_status(info: &StatusInfo<'_>) -> String {
         .unwrap_or(0);
     let pid = std::process::id();
     let mut out = format!(
-        "state={}\nifname={}\nts={ts}\npid={pid}\nreason={}\ngeneration={}\nbypass_ok={}\ndial_failures={}\n",
+        "state={}\nifname={}\nts={ts}\npid={pid}\nreason={}\ngeneration={}\ndial_failures={}\n",
         info.state.as_str(),
         info.ifname,
         info.reason,
         info.generation,
-        u8::from(info.bypass_ok),
         info.dial_failures
     );
     if let Some(rtt) = info.rtt_ms {
@@ -967,7 +944,7 @@ mod tests {
             v6: None,
         };
         // Transient `ip` failure: keep `last_gw` and flag the failure so
-        // the monitor schedules a retry instead of wiping bypass routes
+        // the monitor schedules a retry instead of wiping excluded routes
         // or bumping the network generation.
         let (gw, failed) = gateway_after_detection(
             Err(io::Error::new(io::ErrorKind::TimedOut, "ip timed out")),
@@ -1081,7 +1058,7 @@ mod tests {
         }
         assert_eq!(seen, vec![2, 4, 8, 16, 30, 30, 30]);
 
-        // Any instability (gateway change, missing bypass route, probe
+        // Any instability (gateway change, missing excluded route, probe
         // failure) snaps straight back to the 2 s fallback.
         for current in [4, 16, FALLBACK_POLL_MAX_SECS] {
             assert_eq!(next_fallback_poll(current, false), 2);
@@ -1321,7 +1298,7 @@ mod tests {
         let streak = activity.recent_failure_streak(DEGRADED_WINDOW);
         let (state, reason, rtt) = probe_tick_decision(false, streak, Some(12)).expect("decision");
         let text = format_status(&StatusInfo::new(
-            "beamtun0", state, rtt, reason, 7, true, &activity,
+            "beamtun0", state, rtt, reason, 7, &activity,
         ));
         assert!(text.contains("state=reconnecting\n"));
         assert!(text.contains("reason=dial_failures\n"));
@@ -1332,7 +1309,7 @@ mod tests {
         let streak = activity.recent_failure_streak(DEGRADED_WINDOW);
         let (state, reason, rtt) = probe_tick_decision(false, streak, Some(9)).expect("decision");
         let text = format_status(&StatusInfo::new(
-            "beamtun0", state, rtt, reason, 7, true, &activity,
+            "beamtun0", state, rtt, reason, 7, &activity,
         ));
         assert!(text.contains("state=connected\n"));
         assert!(text.contains("reason=dial_activity\n"));
@@ -1357,19 +1334,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn bypass_ok_latches_across_unchecked_ticks() {
-        // A tick that checked the routes reports the result of that check.
-        assert!(!latch_bypass_ok(true, true, true));
-        assert!(latch_bypass_ok(false, true, false));
-        // A tick that skipped the check keeps the last reported result instead
-        // of publishing a false green.
-        assert!(!latch_bypass_ok(false, false, false));
-        assert!(latch_bypass_ok(true, false, true));
-        // A later checked tick replaces it again.
-        assert!(latch_bypass_ok(false, true, false));
-    }
-
     #[tokio::test]
     async fn health_states_distinguish_probe_only_dial_verified_and_failed_links() {
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
@@ -1390,7 +1354,7 @@ mod tests {
         let (state, reason, rtt_ms) = bare_probe_tick_decision(rtt);
         assert_eq!(state, LinkState::Idle);
         let text = format_status(&StatusInfo::new(
-            "beamtun0", state, rtt_ms, reason, 0, true, &activity,
+            "beamtun0", state, rtt_ms, reason, 0, &activity,
         ));
         assert!(text.contains("state=idle\n"));
         assert!(text.contains("reason=probe_ok\n"));
@@ -1408,7 +1372,7 @@ mod tests {
                 .expect("dial activity");
         assert_eq!(state, LinkState::Connected);
         let text = format_status(&StatusInfo::new(
-            "beamtun0", state, rtt_ms, reason, 0, true, &activity,
+            "beamtun0", state, rtt_ms, reason, 0, &activity,
         ));
         assert!(text.contains("state=connected\n"));
         assert!(text.contains("reason=dial_activity\n"));
@@ -1429,7 +1393,7 @@ mod tests {
         .expect("dial failures");
         assert_eq!(state, LinkState::Reconnecting);
         let text = format_status(&StatusInfo::new(
-            "beamtun0", state, rtt_ms, reason, 0, true, &activity,
+            "beamtun0", state, rtt_ms, reason, 0, &activity,
         ));
         assert!(text.contains("state=reconnecting\n"));
         assert!(text.contains("reason=dial_failures\n"));
@@ -1519,7 +1483,6 @@ mod tests {
             Some(37),
             "dial_activity",
             4,
-            true,
             &activity,
         );
         write_status_atomic(&path, &info);
@@ -1533,7 +1496,6 @@ mod tests {
         // New diagnostic keys (ignored by older trays).
         assert!(text.contains("reason=dial_activity\n"));
         assert!(text.contains("generation=4\n"));
-        assert!(text.contains("bypass_ok=1\n"));
         assert!(text.contains("dial_failures=1\n"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1549,7 +1511,6 @@ mod tests {
             None,
             "probe_failed",
             0,
-            false,
             &TunnelActivity::new(),
         );
         let (stage, err) = write_status_file(&path, &info).expect_err("missing dir");
@@ -1578,57 +1539,5 @@ mod tests {
             }
         }
         panic!("AsyncFd<NetlinkRouteWatcher> remained permanently ready after draining");
-    }
-
-    fn read_bypass_ok(path: &Path) -> Option<u8> {
-        let text = std::fs::read_to_string(path).ok()?;
-        text.lines()
-            .find_map(|line| line.strip_prefix("bypass_ok="))
-            .and_then(|value| value.parse().ok())
-    }
-
-    #[test]
-    fn published_bypass_ok_survives_an_unchecked_tick() {
-        let dir = std::env::temp_dir().join(format!("beam-bypass-test-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("status");
-        let activity = TunnelActivity::new();
-        let publish = |bypass_ok: bool| {
-            write_status_atomic(
-                &path,
-                &StatusInfo::new(
-                    "beamtun0",
-                    LinkState::Idle,
-                    None,
-                    "probe_ok",
-                    0,
-                    bypass_ok,
-                    &activity,
-                ),
-            );
-            read_bypass_ok(&path)
-        };
-
-        // A checked tick publishes the state it just read.
-        let checked = latch_bypass_ok(true, true, true);
-        assert_eq!(
-            publish(checked),
-            Some(0),
-            "a checked tick must report the missing route"
-        );
-
-        // The next tick skips the route check, so it must keep that value.
-        let unchecked = latch_bypass_ok(checked, false, false);
-        assert_eq!(
-            publish(unchecked),
-            Some(0),
-            "an unchecked tick published a green bypass state over a known missing route"
-        );
-
-        // The same latch keeps a known-good state from flipping red.
-        let unchecked_ok = latch_bypass_ok(true, false, false);
-        assert_eq!(publish(unchecked_ok), Some(1));
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -449,7 +449,7 @@ class NativeClientUnitTest(unittest.TestCase):
         self.assertEqual(tun_name, "beamtun0")
         self.assertTrue(unit[("Service", "ExecStart")].endswith("/beam-client -c /etc/beam/client.toml"))
 
-        for section in ("server", "tun", "dns", "bypass", "limits", "log"):
+        for section in ("server", "tun", "dns", "limits", "log"):
             self.assertTrue(
                 any(name == section for name, _ in cfg),
                 f"{section} section missing from the example config",

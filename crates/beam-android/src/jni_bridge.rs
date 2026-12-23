@@ -30,7 +30,7 @@ static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
 /// plus 1 active), so 16 leaves bounded headroom above that maximum.
 const MAX_LIVE_ENGINES: usize = 16;
 /// Longest accepted `nativeStart` config JSON. The server config cap is
-/// 256 KiB; a mobile config (link, bypass list, scalars) fits in a few
+/// 256 KiB; a mobile config (link and scalars) fits in a few
 /// KiB, so the same cap bounds the serde allocation before parsing.
 const MAX_CONFIG_JSON_BYTES: usize = 256 * 1024;
 

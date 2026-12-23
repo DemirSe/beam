@@ -43,7 +43,7 @@ class ConfigParityTest {
             val input = case.getString("input")
             assertEquals(
                 input,
-                case.getBoolean("accept_ipv4_only"),
+                case.getBoolean("accept_v4_only"),
                 Ipv4RouteCalculator.isValidCidr(input, allowIpv6 = false),
             )
             assertEquals(

@@ -20,21 +20,19 @@
 //! ActivePhysicalInterface::make_socket_protector(&self, family_v6: bool) -> SocketProtector
 //!
 //! WindowsRouteGuard::setup(tun_luid, tun_cidr, mtu, auto_route, strict_kill_switch,
-//!                          server_ips, initial_local_dns, tun_dns_peer, bypass_cidrs,
+//!                          server_ips, initial_local_dns, tun_dns_peer,
 //!                          active_if, state_path) -> io::Result<Self>
-//! WindowsRouteGuard::update_bypass_gateway(&mut self, gw: &PhysicalGateways,
+//! WindowsRouteGuard::update_excluded_gateway(&mut self, gw: &PhysicalGateways,
 //!                                          local_dns: Option<IpAddr>) -> bool
-//! WindowsRouteGuard::bypass_routes_installed(&self) -> bool
+//! WindowsRouteGuard::excluded_routes_installed(&self) -> bool
 //! win_routes::cleanup_persisted_routes(path: &Path) -> io::Result<usize>
 //! ```
 
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use beam_core::client::SocketProtector;
 use beam_sys::windows::pipe::{CancelEvent, DEFAULT_PIPE_NAME};
 use beam_sys::windows::service::{ServiceEvent, ServiceState, ServiceStatusHandle, run_service};
 use beam_tun::{ProxyTcpStack, TunnelActivity, run_tun_engine_with_activity};
@@ -148,8 +146,11 @@ impl Agent {
         // this run installs any route of its own.
         match cleanup_persisted_routes(&routes_state_path(data_dir)) {
             Ok(0) => {}
-            Ok(count) => info!(count, "removed orphaned bypass routes from a previous run"),
-            Err(err) => warn!(error = %err, "failed to remove orphaned bypass routes"),
+            Ok(count) => info!(
+                count,
+                "removed orphaned exclusion routes from a previous run"
+            ),
+            Err(err) => warn!(error = %err, "failed to remove orphaned exclusion routes"),
         }
 
         let publisher = Arc::new(StatusPublisher::new(status_path(data_dir)));
@@ -595,14 +596,12 @@ async fn start_tunnel(
     let server_addr = config.engine.client.server_addr;
     let tun_net = config.tun_net;
     let auto_route = config.auto_route;
-    let fixed_local_dns = config.fixed_local_dns;
     let mtu = config.mtu;
     let strict_kill_switch = config.strict_kill_switch;
     let tun_dns_peer = config.tun_dns_peer;
     let initial_local_dns = config.initial_local_dns;
     let server_ips = config.server_ips.clone();
     let tun_cidr = config.tun_cidr.clone();
-    let bypass_cidrs = config.bypass_cidrs.clone();
     let routes_path = shared.routes_path.clone();
 
     // Publish `connecting` before opening WinTun or installing routes so a
@@ -638,7 +637,6 @@ async fn start_tunnel(
                 server_ips,
                 initial_local_dns,
                 tun_dns_peer,
-                &bypass_cidrs,
                 active_if,
                 routes_path,
             )
@@ -649,10 +647,10 @@ async fn start_tunnel(
     };
     let routes = Arc::new(Mutex::new(Some(guard)));
 
-    // Both upstream dials and local-DNS queries must leave through the physical
-    // adapter, or they loop back into the tunnel they serve. With
-    // `tun.auto_route = false` the host keeps its own default route, so nothing
-    // needs protecting and a loopback or gateway-less setup still works.
+    // Upstream dials must leave through the physical adapter, or they loop
+    // back into the tunnel they serve. With `tun.auto_route = false` the host
+    // keeps its own default route, so nothing needs protecting and a loopback
+    // or gateway-less setup still works.
     if auto_route {
         // Per-family protectors: Happy Eyeballs may race a candidate of
         // either family, and each family's bind option only accepts its
@@ -660,13 +658,6 @@ async fn start_tunnel(
         config.engine.client.socket_protector = Some(active_if.make_socket_protector(false));
         config.engine.client.socket_protector_v6 = Some(active_if.make_socket_protector(true));
     }
-    if let Some(dns) = config.engine.dns.as_mut() {
-        if auto_route {
-            let local_upstream = dns.local_upstream;
-            dns.local_socket_protector = Some(local_dns_protector(&active_if, local_upstream));
-        }
-    }
-
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (network_reset_tx, network_reset_rx) = watch::channel(0_u64);
     config.engine.network_reset = Some(network_reset_rx);
@@ -687,7 +678,6 @@ async fn start_tunnel(
         tun_net,
         config.engine.client.resolved_server_addrs(),
         auto_route,
-        fixed_local_dns,
         Arc::clone(&routes),
         active_if,
         Arc::clone(&activity),
@@ -772,40 +762,6 @@ async fn stop_tunnel(mut tunnel: Running, engine_exited: bool, monitor_exited: b
     }
 }
 
-/// Protector for the local resolver socket.
-///
-/// A configured local resolver names its own address family, so the socket is
-/// bound right on the first attempt. Only a dynamically detected resolver has
-/// no family at build time, and [`dual_family_protector`] covers that case.
-fn local_dns_protector(
-    active_if: &ActivePhysicalInterface,
-    local_upstream: Option<SocketAddr>,
-) -> SocketProtector {
-    match local_upstream {
-        Some(server) => active_if.make_socket_protector(server.is_ipv6()),
-        None => dual_family_protector(active_if),
-    }
-}
-
-/// Protector that tries both address families, for a resolver with no known
-/// family at build time.
-///
-/// It tries the IPv4 binding first and the IPv6 binding second: the OS rejects
-/// a family mismatch, which makes the second attempt the intended one. When
-/// both fail, the first error is reported, because it names the socket's own
-/// family.
-fn dual_family_protector(active_if: &ActivePhysicalInterface) -> SocketProtector {
-    let v4 = active_if.make_socket_protector(false);
-    let v6 = active_if.make_socket_protector(true);
-    Arc::new(move |socket| match v4(socket) {
-        Ok(()) => Ok(()),
-        Err(v4_err) => match v6(socket) {
-            Ok(()) => Ok(()),
-            Err(_) => Err(v4_err),
-        },
-    })
-}
-
 /// Handles one parsed request on the IPC thread.
 fn handle_request(
     shared: &Shared,
@@ -886,7 +842,6 @@ fn publish_idle(shared: &Shared, state: &str, reason: &str) {
         status.reason = reason.to_owned();
         status.ifname.clear();
         status.rtt_ms = None;
-        status.bypass_ok = true;
         status.drops = None;
     });
 }

@@ -144,7 +144,6 @@ class BeamVpnService : VpnService() {
     private val interactiveLock = Any()
     /** Elapsed-realtime ms of the last native state observation (callback or refresh). */
     @Volatile private var lastStateRefreshAtMs: Long = 0L
-    @Volatile private var activeIpv4Only: Boolean = true
     @Volatile private var activeEngine: ActiveEngine? = null
     /** Grows while the device sleeps; a long gap means the engine's flows are stale. */
     @Volatile private var lastSleepOffsetMs: Long = currentSleepOffset()
@@ -521,7 +520,7 @@ class BeamVpnService : VpnService() {
                 profile.serverHost.trim().removePrefix("[").removeSuffix("]")
             } else {
                 withTimeoutOrNull(RESOLVE_TIMEOUT_MS) {
-                    ServerResolver.resolveAll(profile.serverHost, settings.ipv4Only)
+                    ServerResolver.resolveAll(profile.serverHost, ipv4Only = true)
                         ?.joinToString(",")
                 }?.takeIf { it.isNotEmpty() }
                     ?: throw DnsResolutionException("server host could not be resolved")
@@ -544,9 +543,7 @@ class BeamVpnService : VpnService() {
             val configJson = VpnConfigBuilder.buildConfigJson(
                 vlessUri = profile.uri,
                 dohUrl = dohUrl,
-                ipv4Only = settings.ipv4Only,
                 rejectQuic = settings.rejectQuic,
-                bypassCidrs = bypass,
                 serverIp = serverIp,
                 maxTcpConnections = recommendedMaxTcpConnections(),
             )
@@ -622,7 +619,6 @@ class BeamVpnService : VpnService() {
                     activeProfileId = profileId
                     activeServerHost = profile.serverHost
                     activeServerIp = serverIp
-                    activeIpv4Only = settings.ipv4Only
                     connectedSinceMs = SystemClock.elapsedRealtime()
                     pendingProfileId = null
                 }
@@ -1291,7 +1287,7 @@ class BeamVpnService : VpnService() {
         // list: applyResolvedServerIp compares it opaquely and the native
         // side parses every entry into its Happy Eyeballs candidate set.
         val firstIp = withTimeoutOrNull(RESOLVE_TIMEOUT_MS) {
-            ServerResolver.resolveAll(host, activeIpv4Only, network)?.joinToString(",")
+            ServerResolver.resolveAll(host, ipv4Only = true, network = network)?.joinToString(",")
         }?.takeIf { it.isNotEmpty() }
         if (connectGeneration.get() != expectedGen || networkSwitchGeneration.get() != expectedSwitchGen) {
             return
@@ -1312,7 +1308,7 @@ class BeamVpnService : VpnService() {
                 return
             }
             val retriedIp = withTimeoutOrNull(RESOLVE_TIMEOUT_MS) {
-                ServerResolver.resolveAll(host, activeIpv4Only, network)?.joinToString(",")
+                ServerResolver.resolveAll(host, ipv4Only = true, network = network)?.joinToString(",")
             }?.takeIf { it.isNotEmpty() }
             if (connectGeneration.get() != expectedGen ||
                 networkSwitchGeneration.get() != expectedSwitchGen

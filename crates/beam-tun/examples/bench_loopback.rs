@@ -206,10 +206,8 @@ mod linux_example {
             client: make_client_config(beam_addr),
             route: RoutePolicy {
                 reject_quic: true,
-                reject_ipv6: false,
                 drop_private_destinations: false,
                 exclude_ips: Default::default(),
-                bypass_cidrs: Default::default(),
                 intercept_dns: false,
             },
             max_tcp_connections: 32,

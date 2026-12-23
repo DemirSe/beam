@@ -284,18 +284,14 @@ VLESS with `xtls-rprx-vision` is expected to work.
 
 ## DNS
 
-A TCP/53 query for a local name is retried over TCP to the local resolver when
-the UDP answer is truncated, and a local query above 1232 bytes uses that TCP
-path. A failed retry returns SERVFAIL, never `TC=1`. UDP/53 clients keep the
+There is no local-resolver split: every name uses the tunneled DoH resolver,
+including dotless and `.lan`/`.local` names. UDP/53 clients keep the
 `TC=1` fallback, while a UDP/53 query above 1232 bytes receives an immediate
 minimal SERVFAIL instead of a silent drop: a 12-byte header copies the
 transaction ID and RD bit, sets QR=1, RA=1, and RCODE=2 (SERVFAIL), and zeroes
 every section count. The oversized query is still counted in
-`dropped_malformed`, and a packet with QR=1 is never answered. The tunneled
-resolver is unchanged. A query sent to the
-local resolver carries an EDNS0 UDP payload of at most 4096 bytes, the size of
-the receive buffer, so the resolver cannot answer with a datagram that this
-socket would truncate. A synthetic answer to a TCP/53 query keeps the client's
+`dropped_malformed`, and a packet with QR=1 is never answered. A synthetic
+answer to a TCP/53 query keeps the client's
 EDNS0 OPT for queries up to 16 384 bytes; a UDP/53 answer stays bounded at 1232
 bytes. A cache hit serves every answer, authority, and additional record with
 its remaining TTL, `original - elapsed`; the OPT TTL word is never changed, and
@@ -324,7 +320,7 @@ the entry cap is reached.
 
 The TUN cache serves a stale answer for up to `dns.stale_grace_secs` past its
 TTL. The default grace is 300 s. The value 0 disables serve-stale. The cache
-patches the stale TTL to 0. Negative and local answers never serve stale. One
+patches the stale TTL to 0. Negative answers never serve stale. One
 background refresh runs per stale key, and positive tunneled entries also
 schedule a singleflight proactive refresh-ahead once remaining TTL drops to
 `<= 25%` of original TTL. A failed refresh sleeps for 5 s before the next
@@ -647,7 +643,7 @@ fallback.
   receive window closed until the dial succeeds is therefore not part of this
   proxy semantic.
 - IPv4-compatible IPv6 destinations (`::a.b.c.d`, RFC 4291) follow IPv4 policy:
-  they are mapped to the embedded IPv4 for the exclude, bypass, and
+  they are mapped to the embedded IPv4 for the exclude and
   private-destination checks, as `::ffff:a.b.c.d` already is. `::1`, `::`, and
   genuine IPv6 destinations keep their own policy. The dial target is
   unchanged: a proxied destination is still sent as the address from the
@@ -703,7 +699,7 @@ platform-independent core shared with the Android `VpnService` backend.
   candidate whose TCP connect was already attempted and aborted. If the
   first 4 attempts stall, later candidates stay unattempted in that dial;
   a fresh dial repeats the race. Every candidate IP goes into
-  `exclude_ips`, and the desktop route guards install one OS host bypass
+  `exclude_ips`, and the desktop route guards install one OS host excluded
   route per candidate IP, so no candidate SYN enters the TUN. On Windows,
   the service installs one socket protector per address family and the
   dial selects by candidate family. On Android, a network change
@@ -815,22 +811,19 @@ platform-independent core shared with the Android `VpnService` backend.
   (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`), reserved
   (`240.0.0.0/4`), ULA, link-local, multicast, and loopback. IPv6
   documentation (`2001:db8::/32`, `3fff::/20`), discard-only (`100::/64`), and
-  benchmarking (`2001:2::/48`) are also non-global. With `reject_ipv6`, a
-  non-bypass IPv6 destination gets a TCP RST (TCP) or an ICMP/ICMPv6 Port
+  benchmarking (`2001:2::/48`) are also non-global. Genuine IPv6 destinations
+  always get a TCP RST (TCP) or an ICMP/ICMPv6 Port
   Unreachable (UDP) instead of a silent drop. Other protocols stay silent.
-  Bypass CIDR destinations stay silent, except UDP/53 DNS interception,
-  which runs first by design. To reach
-  Tailscale/CGNAT or private endpoints directly over the LAN, add them to
-  `bypass.cidrs`; to send them through the tunnel, set
-  `drop_private_destinations = false`.
-- **Built-in DNS & bypass:** optional `[dns]` interceptor supporting DoH
+  There is no user bypass list: private destinations drop silently unless
+  `drop_private_destinations = false`, except UDP/53 DNS interception,
+  which runs first by design.
+- **Built-in DNS:** optional `[dns]` interceptor supporting DoH
   (`https://1.1.1.1/dns-query`) only through the tunnel (plain `tcp://`,
   `udp://`, and bare `ip:port` upstreams are rejected) with a bounded LRU TTL
-  cache, automatic `.lan`/`.local`/`.internal` split to the pre-VPN local DNS,
-  static `[bypass] cidrs` exclusions (domain-based `bypass.domains` dynamic
-  route injection has been removed; an empty `domains = []` is still accepted
-  for upgrade compatibility, while non-empty `bypass.domains` is rejected), and
-  `reject_quic = true` by default
+  cache. Every name uses the tunneled resolver; there is no local-resolver
+  split and no `[bypass]` section (removed keys fail closed at load).
+  AAAA queries always get an immediate empty NOERROR answer: IPv4-only is
+  unconditional. `reject_quic = true` by default
   (immediate ICMP/ICMPv6 Port Unreachable on UDP/443 so browsers fall back
   cleanly to TCP/HTTPS + Vision Direct). The derived TUN DNS peer
   also serves RFC 1035 DNS-over-TCP on port 53 from the same resolver. It
@@ -844,25 +837,22 @@ platform-independent core shared with the Android `VpnService` backend.
   DNS waves while keeping the same 60 s idle TTL. The desktop profile keeps 8
   idle connections with a 60 s idle TTL and allows 16 concurrent pooled queries.
   `dns.stale_grace_secs` sets the serve-stale grace (default 300 s, 0
-  disables it). Android takes the same setting as `dns_stale_grace_secs`. Android has no pre-VPN local DNS upstream
-  for the interceptor, and sets the derived TUN DNS peer from its TUN DNS
+  disables it). Android takes the same setting as `dns_stale_grace_secs`. Android sets the derived TUN DNS peer from its TUN DNS
   address (default `198.19.0.2`) whenever the interceptor is enabled, so
   TCP/53 to that peer is served by the local interceptor on Android too
   rather than proxied; TCP/853 to that peer is fast-rejected with RST so the
   Android Private DNS probe does not stall on the private-destination drop.
-  Its profile sets `single_label_local = false`,
-  so dotless names use the tunneled resolver. Other clients keep the local
-  resolver default for dotless names.
+  Dotless names use the tunneled resolver on every client.
 - **Always-on resilience & crash contract:** fail-closed kill-switch split
   routes (`0.0.0.0/1`, `128.0.0.0/1`, `::/1`, `8000::/1`), automatic physical
-  gateway & wake-from-sleep detection that migrates bypass routes, sends
-  immediate `TCP RST` to dead flows, resets XUDP/local DNS, and publishes live
+  gateway & wake-from-sleep detection that migrates excluded routes, sends
+  immediate `TCP RST` to dead flows, resets XUDP/DNS, and publishes live
   state + RTT to `/run/beam-client/status` for `clients/linux-tray/tray.c`.
   Because the TUN interface is process-scoped (non-persistent), an abrupt
   crash (`SIGKILL`/OOM) causes the kernel to tear down `beamtun0` and its split
   routes automatically (ending the TUN kill-switch until systemd restarts the
   service), while `ExecStopPost=/usr/local/bin/beam-client --cleanup-routes`
-  removes any orphaned bypass routes recorded in `/run/beam-client/routes.state`
+  removes any orphaned excluded routes recorded in `/run/beam-client/routes.state`
   without touching pre-existing host routes.
 - **Generation-bump triggers:** the client bumps the network generation
   on a same-gateway stall only after 3 consecutive qualifying ticks. At
@@ -873,7 +863,7 @@ platform-independent core shared with the Android `VpnService` backend.
   count at once on a healthy tick. It also resets the stall count on
   `no_gateway` or on a gateway change.
 - **Windows gateway detection:** a failed IP Helper detection keeps the
-  last-known gateways and bypass routes. It fires no generation bump.
+  last-known gateways and excluded routes. It fires no generation bump.
   The route-retry backoff re-detects on its own schedule. A legitimate
   no-gateway result still reconciles normally.
 - **Fleet Linux client update:** `scripts/fleet.sh` captures the restart

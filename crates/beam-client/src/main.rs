@@ -28,7 +28,6 @@ mod win_service;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod win_tun;
 
-#[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 #[cfg(target_os = "linux")]
@@ -92,7 +91,7 @@ fn default_config_path() -> PathBuf {
     PathBuf::from(DEFAULT_CONFIG_PATH)
 }
 
-/// Bypass-route state file removed by `--cleanup-routes`.
+/// Exclusion-route state file removed by `--cleanup-routes`.
 #[cfg(target_os = "linux")]
 fn routes_state_path() -> PathBuf {
     PathBuf::from(crate::linux_tun::DEFAULT_ROUTES_STATE_PATH)
@@ -205,7 +204,7 @@ fn print_help() {
          Options:\n  \
            -c, --config PATH  Path to client TOML config (default: {DEFAULT_CONFIG_PATH})\n  \
            --check            Validate config and exit without opening TUN\n  \
-           --cleanup-routes   Remove any orphaned bypass routes recorded in {}\n  \
+           --cleanup-routes   Remove any orphaned exclusion routes recorded in {}\n  \
            -V, --version      Print version and exit",
         routes_state_path().display()
     );
@@ -220,7 +219,7 @@ fn print_help() {
            --service          Run as the BeamClient Windows service (logs to beam-client.log)\n  \
            --import-link      Read one vless:// link from stdin and update the config\n  \
            --check            Validate config and exit without opening the tunnel\n  \
-           --cleanup-routes   Remove any orphaned bypass routes recorded in {}\n  \
+           --cleanup-routes   Remove any orphaned exclusion routes recorded in {}\n  \
            -V, --version      Print version and exit",
         default_config_path().display(),
         routes_state_path().display()
@@ -306,15 +305,10 @@ fn main() -> ExitCode {
 fn describe_dns(dns: &Option<beam_tun::DnsConfig>) -> String {
     match dns {
         Some(cfg) => format!(
-            "DNS: enabled (upstream={} kind={}, local_upstream={}, cache_size={}, ipv4_only={}, local_suffixes={})",
+            "DNS: enabled (upstream={} kind={}, cache_size={})",
             cfg.upstream,
             cfg.upstream.kind(),
-            cfg.local_upstream
-                .map(|addr| addr.to_string())
-                .unwrap_or_else(|| "none".to_owned()),
-            cfg.cache_size,
-            cfg.ipv4_only,
-            cfg.local_suffixes.len()
+            cfg.cache_size
         ),
         None => "DNS: disabled".to_owned(),
     }
@@ -522,7 +516,6 @@ async fn run_client(mut cfg: ValidatedConfig) -> Result<(), Box<dyn std::error::
         cfg.server_ips.clone(),
         cfg.initial_local_dns,
         cfg.tun_dns_peer,
-        &cfg.bypass_cidrs,
     )?));
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -536,7 +529,6 @@ async fn run_client(mut cfg: ValidatedConfig) -> Result<(), Box<dyn std::error::
         cfg.tun_net,
         cfg.engine.client.resolved_server_addrs(),
         cfg.auto_route,
-        cfg.fixed_local_dns,
         Arc::clone(&routes),
         Arc::clone(&activity),
         network_reset_tx,

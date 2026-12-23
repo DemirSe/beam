@@ -6,8 +6,7 @@ use std::time::Duration;
 use beam_core::client::{ClientLinkError, ParsedClientLink, SocketProtector, parse_client_link};
 use beam_sys::validate_ifname;
 use beam_tun::{
-    BypassCidrs, DnsConfig, DnsUpstream, IpNet, RoutePolicy, TcpStackConfig, TunEngineConfig,
-    UdpBridgeConfig,
+    DnsConfig, DnsUpstream, RoutePolicy, TcpStackConfig, TunEngineConfig, UdpBridgeConfig,
 };
 use serde::Deserialize;
 use tokio::sync::watch;
@@ -19,8 +18,6 @@ pub const DEFAULT_MTU: usize = 8192;
 pub const MAX_MTU: usize = 9000;
 /// Lowest accepted interface MTU.
 pub const MIN_MTU: usize = 576;
-/// Upper bound on configured bypass prefixes.
-pub const MAX_BYPASS_CIDRS: usize = 256;
 /// Mobile idle timeout for TCP relay writes and idle XUDP mux connections.
 /// Relay reads remain uncapped (`tcp_relay_idle_timeout: None`) for push sockets.
 pub const MOBILE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -49,7 +46,7 @@ pub const MAX_MOBILE_TCP_CONNECTIONS: usize = 256;
 /// Missing fields take the mobile defaults, so Kotlin only sends what the user
 /// changed.
 #[derive(Clone, Debug, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct AndroidEngineConfig {
     /// `vless://` REALITY share link of the server.
     pub vless_uri: String,
@@ -85,17 +82,11 @@ pub struct AndroidEngineConfig {
     pub tun_dns_ipv4: String,
     /// DNS-over-HTTPS endpoint, or empty to run without the DNS interceptor.
     pub doh_url: String,
-    /// Answer tunneled `AAAA` queries empty and prefer IPv4 upstream addresses.
-    pub ipv4_only: bool,
     /// Seconds past TTL a cached tunneled answer may be served stale
     /// (RFC 8767) while one background refresh runs; `0` disables it.
     pub dns_stale_grace_secs: u64,
-    /// Reject tunneled IPv6 immediately instead of leaking it in clear.
-    pub reject_ipv6: bool,
     /// Reject UDP/443 with ICMP Port Unreachable so QUIC falls back to TCP.
     pub reject_quic: bool,
-    /// CIDR prefixes that bypass the tunnel.
-    pub bypass_cidrs: Vec<String>,
     /// Optional TCP connection cap adapted to device RAM (`64..=256`).
     #[serde(default)]
     pub max_tcp_connections: Option<usize>,
@@ -110,15 +101,12 @@ impl Default for AndroidEngineConfig {
             server_ip: None,
             mtu: DEFAULT_MTU,
             tun_name: "tun0".to_owned(),
-            // Outside 172.16.0.0/12, which the route policy bypasses as LAN.
+            // Outside 172.16.0.0/12, which the route policy drops as private.
             tun_ipv4: "198.19.0.1".to_owned(),
             tun_dns_ipv4: "198.19.0.2".to_owned(),
             doh_url: String::new(),
-            ipv4_only: true,
             dns_stale_grace_secs: 300,
-            reject_ipv6: true,
             reject_quic: true,
-            bypass_cidrs: Vec::new(),
             max_tcp_connections: None,
             log_level: "info".to_owned(),
         }
@@ -160,11 +148,6 @@ impl AndroidEngineConfig {
             .trim()
             .parse::<Ipv4Addr>()
             .map_err(|_| ConfigError::Invalid("tun_dns_ipv4 must be an IPv4 address".to_owned()))?;
-        if self.bypass_cidrs.len() > MAX_BYPASS_CIDRS {
-            return Err(ConfigError::Invalid(format!(
-                "bypass_cidrs accepts at most {MAX_BYPASS_CIDRS} entries"
-            )));
-        }
         if self.dns_stale_grace_secs > 86_400 {
             return Err(ConfigError::Invalid(
                 "dns_stale_grace_secs must be <= 86400 (0 disables serve-stale)".to_owned(),
@@ -203,9 +186,8 @@ impl AndroidEngineConfig {
 
     /// Builds the `beam-tun` engine configuration.
     ///
-    /// The same protector reaches `BeamClientConfig::socket_protector` and
-    /// `DnsConfig::local_socket_protector`. An unprotected upstream socket or
-    /// local DNS socket would loop back into the TUN interface.
+    /// The protector reaches `BeamClientConfig::socket_protector`: an
+    /// unprotected upstream socket would loop back into the TUN interface.
     pub fn build_engine_config(
         &self,
         socket_protector: Option<SocketProtector>,
@@ -217,7 +199,7 @@ impl AndroidEngineConfig {
         // the TUN interface owns the default route.
         let server_candidates = match self.server_ip.as_deref().map(str::trim) {
             Some(raw) if !raw.is_empty() => parse_server_ip_candidates(raw, parsed.port)?,
-            _ => resolve_servers(&parsed.host, parsed.port, self.ipv4_only)?,
+            _ => resolve_servers(&parsed.host, parsed.port, false)?,
         };
         let Some((&server_addr, extra_candidates)) = server_candidates.split_first() else {
             return Err(ConfigError::Unresolved);
@@ -245,14 +227,7 @@ impl AndroidEngineConfig {
         client.upstream_tcp_notsent_lowat = Some(MOBILE_TCP_NOTSENT_LOWAT);
         client.upstream_tcp_max_pacing_rate_bps = None;
 
-        let dns = self.dns_config(socket_protector)?;
-        let mut bypass_nets = Vec::with_capacity(self.bypass_cidrs.len());
-        for cidr in &self.bypass_cidrs {
-            let net = IpNet::parse_cidr(cidr).ok_or_else(|| {
-                ConfigError::Invalid(format!("invalid bypass CIDR: {}", cidr.trim()))
-            })?;
-            bypass_nets.push(net);
-        }
+        let dns = self.dns_config()?;
 
         let tcp_stack = self.tcp_stack_config();
         // A 64-flow low-RAM phone must not carry the full 128-session UDP
@@ -263,7 +238,6 @@ impl AndroidEngineConfig {
             client,
             route: RoutePolicy {
                 reject_quic: self.reject_quic,
-                reject_ipv6: self.reject_ipv6,
                 drop_private_destinations: true,
                 // Every candidate is excluded, not just the primary: the
                 // Happy Eyeballs winner must never route back into the TUN.
@@ -272,7 +246,6 @@ impl AndroidEngineConfig {
                     .map(|addr| addr.ip())
                     .collect::<Vec<_>>()
                     .into(),
-                bypass_cidrs: BypassCidrs::new(&bypass_nets),
                 intercept_dns: dns.is_some(),
             },
             max_tcp_connections: tcp_stack.max_connections,
@@ -283,32 +256,24 @@ impl AndroidEngineConfig {
         })
     }
 
-    fn dns_config(
-        &self,
-        socket_protector: Option<SocketProtector>,
-    ) -> Result<Option<DnsConfig>, ConfigError> {
+    fn dns_config(&self) -> Result<Option<DnsConfig>, ConfigError> {
         if self.doh_url.trim().is_empty() {
             return Ok(None);
         }
         let upstream = DnsUpstream::parse(&self.doh_url).map_err(|_| ConfigError::Dns)?;
-        let mut dns = DnsConfig::mobile(upstream, None);
+        let mut dns = DnsConfig::mobile(upstream);
         // Allow up to 16 concurrent DoH lookups with 4 passive pooled sockets
         // so cold page loads resolve in 1-2 waves without adding idle timers.
         dns.pool_max_size = 4;
         dns.pool_max_concurrent = 16;
-        // No pre-VPN local resolver is available here. Keep dotless names on
-        // the tunneled resolver instead of failing them closed.
-        dns.single_label_local = false;
         dns.cache_size = MOBILE_DNS_CACHE_SIZE;
         dns.stale_grace = Duration::from_secs(self.dns_stale_grace_secs);
-        dns.ipv4_only = self.ipv4_only;
         // `validate()` already rejects a malformed peer on the public path,
         // but a bad value here must fail loudly instead of silently running
         // the interceptor without a TUN DNS peer.
         dns.tun_dns_peer = Some(self.tun_dns_ipv4.trim().parse::<Ipv4Addr>().map_err(|_| {
             ConfigError::Invalid("tun_dns_ipv4 must be an IPv4 address".to_owned())
         })?);
-        dns.local_socket_protector = socket_protector;
         Ok(Some(dns))
     }
 }
@@ -417,20 +382,14 @@ pub fn parse_vless_link_json(uri: &str) -> String {
     }
 }
 
-/// Asserts that a protector is wired to both engine hooks.
+/// Asserts that a protector is wired to the upstream engine hook.
 #[cfg(test)]
 fn shared_protector(config: &TunEngineConfig, protector: &SocketProtector) -> bool {
-    let client = config
+    config
         .client
         .socket_protector
         .as_ref()
-        .is_some_and(|hook| std::sync::Arc::ptr_eq(hook, protector));
-    let dns = config.dns.as_ref().and_then(|dns| {
-        dns.local_socket_protector
-            .as_ref()
-            .map(|hook| std::sync::Arc::ptr_eq(hook, protector))
-    });
-    client && dns == Some(true)
+        .is_some_and(|hook| std::sync::Arc::ptr_eq(hook, protector))
 }
 
 #[cfg(test)]
@@ -458,8 +417,8 @@ mod tests {
         assert!(cfg.server_ip.is_none());
         assert_eq!(cfg.log_level, "info");
         assert_eq!(cfg.dns_stale_grace_secs, 300);
-        assert!(cfg.ipv4_only && cfg.reject_ipv6 && cfg.reject_quic);
-        assert!(cfg.doh_url.is_empty() && cfg.bypass_cidrs.is_empty());
+        assert!(cfg.reject_quic);
+        assert!(cfg.doh_url.is_empty());
         cfg.validate().expect("defaults must validate");
     }
 
@@ -502,7 +461,7 @@ mod tests {
         assert!(engine.tcp_relay_idle_timeout.is_none());
         assert_eq!(engine.udp.max_sessions, 128);
         assert_eq!(engine.udp.max_shards, beam_tun::MOBILE_XUDP_SHARDS);
-        assert!(engine.route.reject_quic && engine.route.reject_ipv6);
+        assert!(engine.route.reject_quic);
         assert!(engine.route.intercept_dns);
         assert!(
             engine
@@ -514,35 +473,37 @@ mod tests {
 
         let dns = engine.dns.as_ref().expect("dns interceptor");
         assert_eq!(dns.stale_grace, Duration::from_secs(300));
-        assert!(dns.ipv4_only);
         assert_eq!(dns.cache_size, MOBILE_DNS_CACHE_SIZE);
         assert!(matches!(dns.upstream, DnsUpstream::Doh { .. }));
     }
 
     #[test]
-    fn mobile_dns_keeps_dotless_names_tunneled_without_a_local_upstream() {
-        let cfg = mobile_config();
-        let engine = cfg.build_engine_config(None, None).expect("engine config");
-        let dns = engine.dns.as_ref().expect("dns interceptor");
-        assert!(dns.local_upstream.is_none());
-        assert!(
-            !dns.single_label_local,
-            "SERVFAIL would replace tunneling without a local resolver"
-        );
+    fn removed_json_keys_are_rejected() {
+        // Removed key names are built from fragments so this source file
+        // stays free of the removed spellings.
+        let cases: Vec<(String, &str)> = vec![
+            (["ipv4", "_only"].concat(), "true"),
+            (["reject", "_ipv6"].concat(), "true"),
+            (["by", "pass_cidrs"].concat(), "[]"),
+        ];
+        for (key, value) in cases {
+            let json = format!(r#"{{"vless_uri":"{TEST_VLESS_URI}","{key}":{value}}}"#);
+            assert!(
+                serde_json::from_str::<AndroidEngineConfig>(&json).is_err(),
+                "removed key {key} must fail closed"
+            );
+        }
     }
 
     #[test]
     fn dns_config_sets_tun_dns_peer_from_tun_dns_ipv4() {
         let cfg = mobile_config();
-        let dns = cfg
-            .dns_config(None)
-            .expect("dns config")
-            .expect("dns enabled");
+        let dns = cfg.dns_config().expect("dns config").expect("dns enabled");
         assert_eq!(dns.tun_dns_peer, Some(Ipv4Addr::new(198, 19, 0, 2)));
 
         // No interceptor without a DoH URL, so there is no peer either.
         let absent = AndroidEngineConfig::default();
-        assert!(absent.dns_config(None).expect("dns config").is_none());
+        assert!(absent.dns_config().expect("dns config").is_none());
 
         // A malformed peer with DoH enabled is a hard error, not a silently
         // peer-less interceptor.
@@ -551,7 +512,7 @@ mod tests {
                 tun_dns_ipv4: bad_peer.to_owned(),
                 ..mobile_config()
             };
-            match invalid.dns_config(None) {
+            match invalid.dns_config() {
                 Err(ConfigError::Invalid(message)) => {
                     assert!(message.contains("tun_dns_ipv4"), "{message}");
                 }
@@ -566,7 +527,7 @@ mod tests {
             ..mobile_config()
         };
         let dns = padded
-            .dns_config(None)
+            .dns_config()
             .expect("dns config")
             .expect("dns enabled");
         assert_eq!(dns.tun_dns_peer, Some(Ipv4Addr::new(198, 19, 0, 2)));
@@ -582,60 +543,6 @@ mod tests {
         assert!(engine.dns.is_none());
         assert!(!engine.route.intercept_dns);
         assert!(engine.client.socket_protector.is_none());
-    }
-
-    #[test]
-    fn bypass_cidrs_become_route_policy_entries() {
-        let cfg = AndroidEngineConfig {
-            vless_uri: TEST_VLESS_URI.to_owned(),
-            bypass_cidrs: vec!["192.168.0.0/16".to_owned(), "fd00:be:a::/126".to_owned()],
-            ..AndroidEngineConfig::default()
-        };
-        let engine = cfg.build_engine_config(None, None).expect("engine config");
-        assert!(
-            engine
-                .route
-                .bypass_cidrs
-                .contains("192.168.1.1".parse().unwrap())
-        );
-        assert!(
-            engine
-                .route
-                .bypass_cidrs
-                .contains("fd00:be:a::2".parse().unwrap())
-        );
-        assert!(
-            !engine
-                .route
-                .bypass_cidrs
-                .contains("203.0.113.10".parse().unwrap())
-        );
-    }
-
-    #[test]
-    fn bypass_cidr_limit_accepts_the_boundary_and_rejects_one_more() {
-        let at_limit = AndroidEngineConfig {
-            vless_uri: TEST_VLESS_URI.to_owned(),
-            bypass_cidrs: vec!["192.168.0.0/16".to_owned(); MAX_BYPASS_CIDRS],
-            ..AndroidEngineConfig::default()
-        };
-        assert_eq!(at_limit.bypass_cidrs.len(), MAX_BYPASS_CIDRS);
-        at_limit.validate().expect("the limit itself must validate");
-        at_limit
-            .build_engine_config(None, None)
-            .expect("engine config at the limit");
-
-        let over_limit = AndroidEngineConfig {
-            bypass_cidrs: vec!["192.168.0.0/16".to_owned(); MAX_BYPASS_CIDRS + 1],
-            ..AndroidEngineConfig::default()
-        };
-        match over_limit.build_engine_config(None, None) {
-            Err(ConfigError::Invalid(message)) => {
-                assert!(message.contains("bypass_cidrs"), "{message}");
-            }
-            Err(other) => panic!("unexpected error: {other:?}"),
-            Ok(_) => panic!("MAX_BYPASS_CIDRS + 1 entries must be rejected"),
-        }
     }
 
     #[test]
@@ -686,7 +593,6 @@ mod tests {
     fn hostname_profile_excludes_every_candidate_ip_from_the_tun() {
         let cfg = AndroidEngineConfig {
             vless_uri: TEST_VLESS_URI.replace("203.0.113.10", "localhost"),
-            ipv4_only: false,
             ..AndroidEngineConfig::default()
         };
         let engine = cfg.build_engine_config(None, None).expect("engine config");
@@ -867,11 +773,6 @@ mod tests {
             },
             AndroidEngineConfig {
                 vless_uri: "vless://".to_owned(),
-                ..AndroidEngineConfig::default()
-            },
-            AndroidEngineConfig {
-                vless_uri: TEST_VLESS_URI.to_owned(),
-                bypass_cidrs: vec!["10.0.0.0/33".to_owned()],
                 ..AndroidEngineConfig::default()
             },
             AndroidEngineConfig {

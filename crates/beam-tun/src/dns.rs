@@ -1,31 +1,21 @@
 //! Built-in DNS interceptor for `beam-tun`:
 //! - Resolves regular queries through the `beam` tunnel via DoH (HTTPS/POST).
-//! - Routes `.lan`, `.local`, `.internal`, and user-configured `local_suffixes`
-//!   directly to the pre-VPN local DNS upstream (outside the tunnel).
 //! - Caches answers in a bounded LRU TTL cache with instant `tx_id` rewriting.
 //! - Zero panics / zero `unwrap` on network input.
 
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-#[cfg(unix)]
-use std::os::fd::AsRawFd;
-#[cfg(windows)]
-use std::os::windows::io::AsRawSocket;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use beam_core::address::{Address, NetLocation};
-use beam_core::client::{
-    BeamClientConfig, RealityPool, SocketProtector, connect_tcp_vision_pooled, dial_tcp,
-};
+use beam_core::client::{BeamClientConfig, RealityPool, connect_tcp_vision_pooled, dial_tcp};
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpSocket, UdpSocket};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
-use tokio::time::{Instant as TokioInstant, timeout, timeout_at};
+use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use tracing::{debug, error, info, warn};
 
@@ -44,8 +34,6 @@ const MAX_DOH_RESPONSE_BYTES: usize = 16_384;
 const MAX_UDP_DNS_RESPONSE_BYTES: usize = 1232;
 /// Classic RFC 1035 UDP DNS payload limit when the client query omits EDNS0 OPT.
 const CLASSIC_UDP_DNS_RESPONSE_BYTES: usize = 512;
-/// Receive buffer size for local UDP DNS upstream replies.
-const MAX_LOCAL_UDP_RECV_BYTES: usize = 4096;
 const MAX_HTTP_HEADER_BYTES: usize = 8192;
 const MAX_INFLIGHT_DNS_QUERIES: usize = 128;
 const DEFAULT_CACHE_SIZE: usize = 4096;
@@ -120,7 +108,6 @@ const DNS_POOL_BUDGET_UPPER_LIMIT: usize = 64;
 const MOBILE_DNS_POOL_SIZE: usize = 2;
 const MOBILE_DNS_POOL_IDLE_TTL: Duration = Duration::from_secs(60);
 /// Stale replies discarded while waiting for the reply to the current query.
-const MAX_LOCAL_UDP_STALE_REPLIES: usize = 8;
 const MAX_DNS_NAME_LEN: usize = 255;
 const MAX_DNS_LABELS: usize = 128;
 const MAX_POINTER_HOPS: usize = 16;
@@ -263,35 +250,17 @@ fn split_host_port(authority: &str, default_port: u16) -> Result<(&str, u16), St
     Ok((authority, default_port))
 }
 
-/// Optional callback invoked on network transitions to refresh the local DNS server.
-pub type LocalDnsRefresh = Arc<dyn Fn() -> Option<SocketAddr> + Send + Sync>;
-
 /// Configuration for the built-in [`DnsInterceptor`].
 #[derive(Clone)]
 pub struct DnsConfig {
     /// Upstream resolver reached through the `beam` tunnel.
     pub upstream: DnsUpstream,
-    /// Optional local DNS server reached directly (outside the tunnel) for
-    /// `local_suffixes`.
-    pub local_upstream: Option<SocketAddr>,
     /// Derived TUN peer address advertised as the interface DNS server.
     /// Only this peer's TCP/53 traffic is served locally.
     pub tun_dns_peer: Option<Ipv4Addr>,
-    /// Optional callback invoked on network transitions to re-detect the
-    /// host's local DNS server when `local_upstream` was auto-detected.
-    pub refresh_local_upstream: Option<LocalDnsRefresh>,
-    /// Optional [`SocketProtector`] hook (`VpnService.protect(fd)`), the same
-    /// type the upstream dial path takes, called after `bind` and before
-    /// `connect` on every freshly bound local-DNS socket. A reused pooled socket
-    /// skips the hook. Omitted from `Debug` like the other callbacks.
-    pub local_socket_protector: Option<SocketProtector>,
-    /// When `true`, a query name with no dot uses the local resolver.
-    pub single_label_local: bool,
-    /// Local-only suffixes (e.g. `["lan", "local", "internal"]`).
-    pub local_suffixes: Vec<String>,
     /// Maximum cached DNS responses (`0` disables caching).
     pub cache_size: usize,
-    /// Maximum idle DoH / local-UDP pool entries.
+    /// Maximum idle DoH pool entries.
     pub pool_max_size: usize,
     /// Concurrent pooled DoH queries (one permit per query).
     pub pool_max_concurrent: usize,
@@ -304,12 +273,8 @@ pub struct DnsConfig {
     /// answer is served immediately with TTL 0 and refreshed in the
     /// background; on upstream error it is served instead of SERVFAIL.
     /// `Duration::ZERO` disables serve-stale. Never applies to negative
-    /// (NXDOMAIN/NODATA) or local answers.
+    /// (NXDOMAIN/NODATA) answers.
     pub stale_grace: Duration,
-    /// When `true`, immediately answer tunneled `AAAA` (IPv6) queries with an
-    /// empty `NOERROR` response so IPv4-only upstream servers never cause
-    /// dual-stack clients to stall or close on unreachable IPv6 destinations.
-    pub ipv4_only: bool,
     /// Optional extra trust anchors for DoH TLS verification (used in tests).
     pub custom_root_certs: Vec<CertificateDer<'static>>,
 }
@@ -318,50 +283,30 @@ impl std::fmt::Debug for DnsConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DnsConfig")
             .field("upstream", &self.upstream)
-            .field("local_upstream", &self.local_upstream)
             .field("tun_dns_peer", &self.tun_dns_peer)
-            .field("single_label_local", &self.single_label_local)
-            .field("local_suffixes", &self.local_suffixes)
             .field("cache_size", &self.cache_size)
             .field("pool_max_size", &self.pool_max_size)
             .field("pool_max_concurrent", &self.pool_max_concurrent)
             .field("pool_idle_ttl", &self.pool_idle_ttl)
             .field("query_timeout", &self.query_timeout)
             .field("stale_grace", &self.stale_grace)
-            .field("ipv4_only", &self.ipv4_only)
             .field("custom_root_certs_len", &self.custom_root_certs.len())
             .finish()
     }
 }
 
 impl DnsConfig {
-    /// Returns the local-socket protector, if any.
-    pub(crate) fn local_protector(&self) -> Option<SocketProtector> {
-        self.local_socket_protector.clone()
-    }
-
-    /// Returns the default local-only suffixes (`.lan`, `.local`, `.internal`).
-    pub fn default_local_suffixes() -> Vec<String> {
-        vec!["lan".to_owned(), "local".to_owned(), "internal".to_owned()]
-    }
-
     /// Creates a new [`DnsConfig`] with sensible defaults.
-    pub fn new(upstream: DnsUpstream, local_upstream: Option<SocketAddr>) -> Self {
+    pub fn new(upstream: DnsUpstream) -> Self {
         Self {
             upstream,
-            local_upstream,
             tun_dns_peer: None,
-            refresh_local_upstream: None,
-            local_socket_protector: None,
-            single_label_local: true,
-            local_suffixes: Self::default_local_suffixes(),
             cache_size: DEFAULT_CACHE_SIZE,
             pool_max_size: MAX_DNS_POOL_SIZE,
             pool_max_concurrent: MAX_DNS_POOL_CONCURRENT,
             pool_idle_ttl: DNS_POOL_IDLE_TTL,
             query_timeout: DEFAULT_QUERY_TIMEOUT,
             stale_grace: DEFAULT_STALE_GRACE,
-            ipv4_only: false,
             custom_root_certs: Vec::new(),
         }
     }
@@ -369,16 +314,13 @@ impl DnsConfig {
     /// Low-RAM always-on profile for Android `VpnService`: two idle DoH
     /// connections with a 60 s idle TTL and 8 concurrent pooled queries
     /// (idle sockets are the standing cost; concurrency is transient),
-    /// dotless names kept on the tunneled resolver (no local resolver
-    /// exists before the VPN), and the desktop cache, timeout, and
-    /// serve-stale defaults.
-    pub fn mobile(upstream: DnsUpstream, local_upstream: Option<SocketAddr>) -> Self {
+    /// and the desktop cache, timeout, and serve-stale defaults.
+    pub fn mobile(upstream: DnsUpstream) -> Self {
         Self {
-            single_label_local: false,
             pool_max_size: MOBILE_DNS_POOL_SIZE,
             pool_max_concurrent: MOBILE_DNS_POOL_CONCURRENT,
             pool_idle_ttl: MOBILE_DNS_POOL_IDLE_TTL,
-            ..Self::new(upstream, local_upstream)
+            ..Self::new(upstream)
         }
     }
 
@@ -612,12 +554,6 @@ fn parse_dns_query_borrowed_bounded(wire: &[u8], max_len: usize) -> Option<Borro
         }
         pos = label_end;
     }
-}
-
-/// Transaction ID expected from a response. The local resolver must echo
-/// the client ID; DoH uses ID 0 per RFC 8484.
-fn expected_response_tx_id(use_local: bool, query_tx_id: u16) -> Option<u16> {
-    if use_local { Some(query_tx_id) } else { None }
 }
 
 /// Returns `true` when the response has `QR=1`, `QDCOUNT=1`, and its question
@@ -1088,7 +1024,7 @@ fn build_oversized_servfail_response(query_wire: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Builds a minimal `NOERROR` (0 answers) response matching `query_wire`'s
-/// `tx_id` and question (used to suppress `AAAA` records in `ipv4_only` mode).
+/// `tx_id` and question (used to suppress `AAAA` records).
 pub fn build_empty_noerror_response(query_wire: &[u8]) -> Option<Vec<u8>> {
     build_empty_noerror_response_bounded(query_wire, MAX_DNS_QUERY_BYTES)
 }
@@ -1224,28 +1160,6 @@ fn edns0_opt_offset(query_wire: &[u8], max_len: usize) -> Option<usize> {
     None
 }
 
-/// Returns `query` with the EDNS0 advertised UDP payload clamped to
-/// [`MAX_LOCAL_UDP_RECV_BYTES`], the buffer that receives the local upstream's
-/// answer, so a client cannot ask for a datagram this socket cannot hold.
-/// Every other byte is preserved; no OPT, a smaller advertisement, or a
-/// malformed option leaves the query borrowed and unchanged.
-pub fn clamped_local_query(query: &[u8]) -> Cow<'_, [u8]> {
-    let Some(next) = edns0_opt_offset(query, MAX_DNS_QUERY_BYTES) else {
-        return Cow::Borrowed(query);
-    };
-    let Some(class) = query.get(next + 2..next + 4) else {
-        return Cow::Borrowed(query);
-    };
-    let advertised = usize::from(u16::from_be_bytes([class[0], class[1]]));
-    if advertised <= MAX_LOCAL_UDP_RECV_BYTES {
-        return Cow::Borrowed(query);
-    }
-    let mut clamped = query.to_vec();
-    let clamp = u16::try_from(MAX_LOCAL_UDP_RECV_BYTES).unwrap_or(u16::MAX);
-    clamped[next + 2..next + 4].copy_from_slice(&clamp.to_be_bytes());
-    Cow::Owned(clamped)
-}
-
 /// Computes the safe UDP DNS reply size limit for `query_wire`, respecting the
 /// client's EDNS0 UDP payload size (or classic 512 bytes when EDNS0 is absent)
 /// while never exceeding [`MAX_UDP_DNS_RESPONSE_BYTES`] for MTU safety.
@@ -1302,67 +1216,6 @@ fn build_synthetic_dns_response(
     Some(resp)
 }
 
-/// Precomputed domain-suffix matcher for `local_suffixes`.
-///
-/// A linear suffix scan is O(suffixes) per query on the cache-hit fast path.
-/// This set normalizes the suffixes
-/// once and matches with one hash lookup per QNAME label boundary, so a query
-/// costs O(labels) whatever the configuration size.
-#[derive(Debug, Default, Clone)]
-pub(crate) struct SuffixSet {
-    suffixes: HashSet<String>,
-}
-
-impl SuffixSet {
-    /// Builds the matcher from configured suffixes (case and dots normalized).
-    pub(crate) fn new<I, S>(suffixes: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        let mut set = HashSet::new();
-        for suffix in suffixes {
-            let normalized = suffix.as_ref().trim_matches('.').to_ascii_lowercase();
-            if !normalized.is_empty() {
-                set.insert(normalized);
-            }
-        }
-        Self { suffixes: set }
-    }
-
-    /// Returns `true` when `qname` equals a suffix or is a subdomain of one
-    /// (ASCII case-insensitive; zero-allocation fast path when already lowercase).
-    pub(crate) fn matches(&self, qname: &str) -> bool {
-        if self.suffixes.is_empty() {
-            return false;
-        }
-        let lowered: std::borrow::Cow<'_, str> = if qname.bytes().any(|b| b.is_ascii_uppercase()) {
-            std::borrow::Cow::Owned(qname.to_ascii_lowercase())
-        } else {
-            std::borrow::Cow::Borrowed(qname)
-        };
-        let mut rest = lowered.trim_matches('.');
-        if rest.is_empty() {
-            return false;
-        }
-        // The whole name, then every parent suffix: one lookup per label.
-        loop {
-            if self.suffixes.contains(rest) {
-                return true;
-            }
-            let Some((_, parent)) = rest.split_once('.') else {
-                return false;
-            };
-            rest = parent;
-        }
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.suffixes.len()
-    }
-}
-
 /// Non-name part of a [`DnsCache`] key: the `qname` lives in the outer
 /// `HashMap<String, _>` so lookups borrow it as `&str` with zero allocation,
 /// while this `Copy` remainder keys the small inner map by value.
@@ -1409,7 +1262,6 @@ struct CacheEntry {
     /// the entry through [`DnsCache::insert`].
     refresh_failures: u32,
     last_used: u64,
-    is_local: bool,
 }
 
 /// One cache hit: the shared answer, its ageable TTL fields, and the whole
@@ -1431,11 +1283,11 @@ pub struct CacheHit {
 }
 
 /// `true` when `wire` may be served stale: a positive (NOERROR, at least
-/// one answer record) answer stored for a non-local (tunneled) query.
+/// one answer record) tunneled answer.
 /// NXDOMAIN, NODATA, error rcodes, truncated or malformed wires are never
 /// stale-eligible, so they keep expiring synchronously as before.
-fn stale_eligible(wire: &[u8], is_local: bool) -> bool {
-    if is_local || wire.len() < 12 {
+fn stale_eligible(wire: &[u8]) -> bool {
+    if wire.len() < 12 {
         return false;
     }
     let flags = u16::from_be_bytes([wire[2], wire[3]]);
@@ -1788,14 +1640,7 @@ impl DnsCache {
 
     /// Inserts a DNS response with `ttl_secs`, evicting expired or LRU entries
     /// if the cache is full.
-    pub fn insert(
-        &mut self,
-        query: &DnsQuery,
-        wire: Arc<[u8]>,
-        ttl_secs: u32,
-        is_local: bool,
-        now: Instant,
-    ) {
+    pub fn insert(&mut self, query: &DnsQuery, wire: Arc<[u8]>, ttl_secs: u32, now: Instant) {
         if self.max_entries == 0
             || wire.len() < 12
             || wire.len() > MAX_DOH_RESPONSE_BYTES
@@ -1880,14 +1725,13 @@ impl DnsCache {
         // Proactive refresh-ahead starts once only the last quarter of the
         // original TTL remains, so hot domains are refreshed before expiry.
         let refresh_ahead_at = expires_at.checked_sub(ttl / 4).unwrap_or(now);
-        // Only positive, non-local tunneled answers may be served stale:
-        // local answers keep `stale_until == expires_at`, and the
+        // Only positive tunneled answers may be served stale, and the
         // wire check excludes NXDOMAIN (rcode 3) and NODATA/NXDOMAIN-shaped
         // NOERROR answers with no answer records. Stale additionally needs
         // patchable TTL fields (a truncated NS/AR tail yields none) and a
         // real answer RR: one owned by the qname, or a CNAME-chain address
         // answer (`parse_dns_response_meta` IPs are owner-filtered).
-        let stale_until = if stale_eligible(&wire, is_local)
+        let stale_until = if stale_eligible(&wire)
             && ttl_fields.as_ref().is_some_and(|f| !f.is_empty())
             && (stale_answer_present(&wire, &query.qname)
                 || !parse_dns_response_meta(&wire).1.is_empty())
@@ -1909,7 +1753,6 @@ impl DnsCache {
             // failure count (and with it the exponential cooldown) resets.
             refresh_failures: 0,
             last_used: self.seq,
-            is_local,
         };
         // Update a known name through `get_mut`: only the first entry of a name
         // allocates an owned key, and a new qtype under a known name allocates
@@ -1922,26 +1765,6 @@ impl DnsCache {
         }
         self.len += 1;
         self.bytes = self.bytes.saturating_add(entry_len);
-        self.debug_check_len();
-    }
-
-    /// Evicts local-network DNS entries (called on network/gateway switches).
-    pub fn clear_local(&mut self) {
-        let (mut survivors, mut survivor_bytes) = (0usize, 0usize);
-        self.entries.retain(|_, inner| {
-            inner.retain(|_, v| {
-                if !v.is_local {
-                    survivors += 1;
-                    survivor_bytes = survivor_bytes.saturating_add(entry_bytes(v));
-                    true
-                } else {
-                    false
-                }
-            });
-            !inner.is_empty()
-        });
-        self.len = survivors;
-        self.bytes = survivor_bytes;
         self.debug_check_len();
     }
 
@@ -2115,100 +1938,6 @@ impl<S> KeepAlivePool<S> {
 trait TcpDnsIo: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> TcpDnsIo for T {}
 
-struct PooledLocalUdp {
-    sock: UdpSocket,
-    key: SocketAddr,
-    last_used: Instant,
-}
-
-#[derive(Default)]
-struct LocalUdpPoolState {
-    idle: Vec<PooledLocalUdp>,
-    generation: u64,
-}
-
-/// Passive, bounded pool of connected local DNS `UdpSocket`s keyed by
-/// `local_upstream`.
-///
-/// Reusing the connected socket removes a `bind`/`connect` pair (and its port
-/// churn) from every `.lan` query. There are zero background timers: stale
-/// entries are dropped passively on borrow, and a generation counter bumped by
-/// [`Self::clear`] on network transitions rejects sockets dialed before the
-/// change. A socket is only returned to the pool after a fully successful
-/// exchange, so a late reply can never poison a pooled socket.
-struct LocalUdpPool {
-    state: Mutex<LocalUdpPoolState>,
-    max_idle: usize,
-    idle_ttl: Duration,
-}
-
-impl Default for LocalUdpPool {
-    fn default() -> Self {
-        Self::new(MAX_DNS_POOL_SIZE, DNS_POOL_IDLE_TTL)
-    }
-}
-
-impl LocalUdpPool {
-    fn new(max_idle: usize, idle_ttl: Duration) -> Self {
-        Self {
-            state: Mutex::new(LocalUdpPoolState::default()),
-            max_idle: max_idle.clamp(1, DNS_POOL_BUDGET_UPPER_LIMIT),
-            idle_ttl,
-        }
-    }
-
-    fn take(&self, key: SocketAddr, now: Instant) -> (Option<UdpSocket>, u64) {
-        let Ok(mut state) = self.state.lock() else {
-            log_pool_poisoned("local_udp_pool");
-            return (None, 0);
-        };
-        let generation = state.generation;
-        state
-            .idle
-            .retain(|entry| now.saturating_duration_since(entry.last_used) < self.idle_ttl);
-        let found = state
-            .idle
-            .iter()
-            .position(|entry| entry.key == key)
-            .map(|idx| state.idle.swap_remove(idx));
-        (found.map(|entry| entry.sock), generation)
-    }
-
-    fn put(&self, sock: UdpSocket, key: SocketAddr, expected_generation: u64, now: Instant) {
-        let Ok(mut state) = self.state.lock() else {
-            log_pool_poisoned("local_udp_pool");
-            return;
-        };
-        if state.generation != expected_generation {
-            return;
-        }
-        state
-            .idle
-            .retain(|entry| now.saturating_duration_since(entry.last_used) < self.idle_ttl);
-        if state.idle.len() < self.max_idle {
-            state.idle.push(PooledLocalUdp {
-                sock,
-                key,
-                last_used: now,
-            });
-        }
-    }
-
-    fn clear(&self) {
-        match self.state.lock() {
-            Ok(mut state) => {
-                state.generation = state.generation.wrapping_add(1);
-                state.idle.clear();
-            }
-            Err(_) => log_pool_poisoned("local_udp_pool"),
-        }
-    }
-
-    fn len(&self) -> usize {
-        self.state.lock().map(|s| s.idle.len()).unwrap_or(0)
-    }
-}
-
 /// Delivery target for one resolved DNS response.
 ///
 /// UDP keeps the existing size fit and zero-copy tx_id patch; TCP sends the
@@ -2265,7 +1994,6 @@ struct InFlightKey {
     qclass: u16,
     dnssec_ok: bool,
     checking_disabled: bool,
-    use_local: bool,
     is_tcp: bool,
     /// Effective UDP response ceiling (`0` for TCP), so a 512 B no-EDNS0
     /// leader's `TC=1` reply is never broadcast to an EDNS0 follower.
@@ -2277,7 +2005,7 @@ struct InFlightKey {
 /// `is_tcp` false and the [`STALE_REFRESH_KEY_UDP_LIMIT`] ceiling, so a
 /// foreground miss on either transport can join the refresh (and a
 /// foreground registration can find it) instead of dialing a duplicate
-/// leader per transport switch. Local queries never use it.
+/// leader per transport switch.
 fn transport_neutral_in_flight_key(query: &DnsQuery, net_gen: u64) -> InFlightKey {
     InFlightKey {
         qname: query.qname.clone(),
@@ -2285,7 +2013,6 @@ fn transport_neutral_in_flight_key(query: &DnsQuery, net_gen: u64) -> InFlightKe
         qclass: query.qclass,
         dnssec_ok: query.dnssec_ok,
         checking_disabled: query.checking_disabled,
-        use_local: false,
         is_tcp: false,
         udp_payload_limit: STALE_REFRESH_KEY_UDP_LIMIT,
         net_gen,
@@ -2404,17 +2131,13 @@ impl DialGateHandle {
 
 /// Non-blocking DNS interceptor embedded in `beam-tun`'s engine loop.
 pub struct DnsInterceptor {
-    // `Arc`-shared so a cache miss clones two pointers instead of copying up
-    // to 512 `String`s (`local_suffixes`) and the whole `BeamClientConfig`
-    // on every miss.
+    // `Arc`-shared so a cache miss clones two pointers instead of copying
+    // the whole `BeamClientConfig` on every miss.
     client_config: Arc<BeamClientConfig>,
     dns_config: Arc<DnsConfig>,
     /// Pre-formatted static DoH request prefix.
     /// Embeds the secret DoH path, so [`DohPrefix`] cannot be printed.
     doh_prefix: Option<DohPrefix>,
-    /// `local_suffixes` as an O(labels) matcher (see [`SuffixSet`]).
-    local_suffixes: SuffixSet,
-    local_upstream: Arc<Mutex<Option<SocketAddr>>>,
     tls_config: Arc<ClientConfig>,
     doh_pool: Arc<KeepAlivePool<DohTlsStream>>,
     /// Optional shared REALITY warm pool used for DoH dials with cold
@@ -2435,7 +2158,6 @@ pub struct DnsInterceptor {
     /// burning leader permits.
     inflight_followers: Arc<Semaphore>,
     tun_tx: mpsc::Sender<Vec<u8>>,
-    local_udp_pool: Arc<LocalUdpPool>,
     counters: Arc<DnsCounters>,
     /// Bumped by [`DnsInterceptor::on_network_change`] so every in-flight query
     /// aborts at once and releases its pool and inflight permits.
@@ -2458,10 +2180,7 @@ impl DnsInterceptor {
         info!(
             upstream = %interceptor.dns_config.upstream,
             upstream_kind = interceptor.dns_config.upstream.kind(),
-            local_upstream = ?interceptor.dns_config.local_upstream,
             cache_size = interceptor.dns_config.cache_size,
-            ipv4_only = interceptor.dns_config.ipv4_only,
-            local_suffixes = interceptor.dns_config.local_suffixes.len(),
             "DNS interceptor configured"
         );
         interceptor
@@ -2479,10 +2198,7 @@ impl DnsInterceptor {
         info!(
             upstream = %interceptor.dns_config.upstream,
             upstream_kind = interceptor.dns_config.upstream.kind(),
-            local_upstream = ?interceptor.dns_config.local_upstream,
             cache_size = interceptor.dns_config.cache_size,
-            ipv4_only = interceptor.dns_config.ipv4_only,
-            local_suffixes = interceptor.dns_config.local_suffixes.len(),
             "DNS interceptor configured"
         );
         interceptor
@@ -2547,7 +2263,6 @@ impl DnsInterceptor {
             dns_config.cache_size,
             dns_config.stale_grace,
         )));
-        let local_upstream = Arc::new(Mutex::new(dns_config.local_upstream));
         // Copied before `dns_config` moves into the `Arc` below, and
         // upper-clamped so an embedder-supplied `usize::MAX` budget can
         // neither panic `Semaphore::new` nor pin unbounded idle sockets.
@@ -2561,11 +2276,9 @@ impl DnsInterceptor {
             dns_config.pool_idle_ttl,
         );
         Self {
-            local_suffixes: SuffixSet::new(dns_config.local_suffixes.iter()),
             client_config: Arc::new(client_config),
             dns_config: Arc::new(dns_config),
             doh_prefix,
-            local_upstream,
             tls_config,
             doh_pool: Arc::new(KeepAlivePool::new(
                 "doh_pool",
@@ -2581,7 +2294,6 @@ impl DnsInterceptor {
             inflight: Arc::new(Semaphore::new(MAX_INFLIGHT_DNS_QUERIES)),
             inflight_followers: Arc::new(Semaphore::new(MAX_INFLIGHT_DNS_QUERIES)),
             tun_tx,
-            local_udp_pool: Arc::new(LocalUdpPool::new(pool_max_size, pool_idle_ttl)),
             counters,
             net_gen: watch::channel(0u64).0,
         }
@@ -2608,46 +2320,33 @@ impl DnsInterceptor {
         self.counters.stale_refresh_spawned.get()
     }
 
-    /// Clears local-only cache entries, drops pooled DoH connections,
-    /// and refreshes auto-detected local DNS upstream on network transitions.
+    /// Drops pooled DoH connections and aborts in-flight queries on
+    /// network transitions. Tunneled cache entries are kept.
     pub fn on_network_change(&self) {
         // Bump the generation first: every spawned query selects on this watch
         // channel, so it aborts at once instead of holding its pool socket and
         // inflight permit until `query_timeout` expires.
         self.net_gen.send_modify(|g| *g = g.wrapping_add(1));
-        match self.cache.lock() {
-            Ok(mut cache) => cache.clear_local(),
-            Err(_) => log_pool_poisoned("dns_cache"),
-        }
         match self.in_flight.lock() {
             Ok(mut map) => map.clear(),
             Err(_) => log_pool_poisoned("dns_in_flight"),
         }
         self.doh_pool.clear();
-        self.local_udp_pool.clear();
-        if let Some(refresher) = self.dns_config.refresh_local_upstream.as_ref() {
-            let refreshed = refresher();
-            match self.local_upstream.lock() {
-                Ok(mut guard) => *guard = refreshed,
-                Err(_) => log_pool_poisoned("local_upstream"),
-            }
-        }
     }
 
-    /// Drops every idle keep-alive pool entry (DoH, local UDP)
+    /// Drops every idle keep-alive pool entry (DoH)
     /// without touching the cache, in-flight map, or network generation, so
     /// screen-off releases the outer TLS/UDP sockets instead of pinning them
     /// in RAM overnight. In-flight queries keep their sockets; the pool
     /// generation bump rejects their return to the pool.
     pub(crate) fn clear_keepalive_pools(&self) {
         self.doh_pool.clear();
-        self.local_udp_pool.clear();
     }
 
     /// `true` when any keep-alive pool holds an idle socket worth
     /// reclaiming on idle (in-flight sockets are not in the pools).
     pub(crate) fn has_idle_keepalive_pools(&self) -> bool {
-        self.doh_pool.len() > 0 || self.local_udp_pool.len() > 0
+        self.doh_pool.len() > 0
     }
 
     /// Handles one intercepted UDP/53 query packet without blocking the TUN loop.
@@ -2771,13 +2470,12 @@ impl DnsInterceptor {
                 return;
             };
             // A foreground leader registers under its transport-specific
-            // key, not this neutral one, so scan for any non-local leader
+            // key, not this neutral one, so scan for any leader
             // for the same question on this network generation (the
             // neutral key itself matches too): whichever side registers
             // second must not spawn a duplicate leader.
             let leader_in_flight = map.keys().any(|existing| {
-                !existing.use_local
-                    && existing.net_gen == key.net_gen
+                existing.net_gen == key.net_gen
                     && existing.qname == key.qname
                     && existing.qtype == key.qtype
                     && existing.qclass == key.qclass
@@ -2803,7 +2501,7 @@ impl DnsInterceptor {
         let dial_gate = self.dial_gate_handle();
         let cache = Arc::clone(&self.cache);
         let counters = Arc::clone(&self.counters);
-        let expected_tx_id = expected_response_tx_id(false, query.tx_id);
+        let expected_tx_id = None;
         let wire_owned = wire.to_vec();
         let mut net_gen_rx = self.net_gen.subscribe();
         tokio::spawn(async move {
@@ -2870,7 +2568,6 @@ impl DnsInterceptor {
                                         &query,
                                         Arc::clone(&shared_wire),
                                         ttl,
-                                        false,
                                         Instant::now(),
                                     );
                                 }
@@ -2912,7 +2609,7 @@ impl DnsInterceptor {
 
     fn answer_query(
         &self,
-        dst: SocketAddr,
+        _dst: SocketAddr,
         wire: &[u8],
         mut target: DnsReplySink,
         max_query_bytes: usize,
@@ -2935,67 +2632,14 @@ impl DnsInterceptor {
             return;
         };
 
-        // Subscribe before reading `local_upstream` so a handover during
-        // config snapshotting or before task start still cancels the query.
+        // Subscribe so a handover before task start still cancels the query.
         let mut net_gen_rx = self.net_gen.subscribe();
         let start_gen = *net_gen_rx.borrow();
 
-        let current_local = match self.local_upstream.lock() {
-            Ok(guard) => *guard,
-            Err(_) => {
-                log_pool_poisoned("local_upstream");
-                None
-            }
-        };
-        let is_local = self.local_suffixes.matches(fast.qname());
-        let is_single_label = self.dns_config.single_label_local
-            && !fast.qname().is_empty()
-            && !fast.qname().contains('.');
-        let must_use_local = is_local || is_single_label;
-        let use_local = must_use_local && current_local.is_some();
-
-        // A local name has no safe answer without the local resolver.
-        // Sending it to the public upstream leaks the name and can cache a
-        // misleading NXDOMAIN, so fail closed before any lookup or cache hit.
-        if must_use_local && current_local.is_none() {
-            if let Some(suppressed) = DNS_UPSTREAM_LOG.allow() {
-                warn!(
-                    qtype = fast.qtype,
-                    stage = "no_local_upstream",
-                    suppressed,
-                    "local DNS name has no local upstream; replying with SERVFAIL"
-                );
-            }
-            if let Some(sf) = build_servfail_response_bounded(wire, max_query_bytes) {
-                target.send(wire, &sf, PayloadPatch::default(), false, &self.counters);
-            }
-            return;
-        }
-
-        // Loop guard: if a local query destined for `local_upstream`
-        // itself re-entered the TUN (e.g. the route vanished mid-transition),
-        // refuse to recurse into `resolve_local_udp` so we can never self-DoS.
-        if use_local && current_local.is_some_and(|local| local.ip() == dst.ip()) {
-            self.counters.loop_guard.incr();
-            if let Some(suppressed) = DNS_UPSTREAM_LOG.allow() {
-                warn!(
-                    qtype = fast.qtype,
-                    local = true,
-                    stage = "loop_guard",
-                    suppressed,
-                    "local DNS query re-entered the tunnel; replying with SERVFAIL"
-                );
-            }
-            if let Some(sf) = build_servfail_response_bounded(wire, max_query_bytes) {
-                target.send(wire, &sf, PayloadPatch::default(), false, &self.counters);
-            }
-            return;
-        }
-
-        // In `ipv4_only` mode, immediately answer tunneled `AAAA` (type 28)
-        // queries with an empty `NOERROR` response so IPv4-only upstream
-        // servers never cause dual-stack apps to stall or fail on IPv6.
-        if self.dns_config.ipv4_only && !use_local && fast.qtype == 28 {
+        // Immediately answer tunneled `AAAA` (type 28) queries with an
+        // empty `NOERROR` response: this client is IPv4-only, so IPv6
+        // answers would only stall dual-stack apps on unreachable IPv6.
+        if fast.qtype == 28 {
             if let Some(empty) = build_empty_noerror_response_bounded(wire, max_query_bytes) {
                 target.send(wire, &empty, PayloadPatch::default(), false, &self.counters);
             }
@@ -3020,47 +2664,40 @@ impl DnsInterceptor {
             }
         };
         if let Some(cached) = cached {
-            // Serve-stale (RFC 8767) applies only to tunneled positive
-            // answers: a stale hit for a local name falls through
-            // to the synchronous miss path below instead of being served.
-            if !cached.is_stale || !use_local {
-                self.counters.hits.incr();
-                // Reply first: everything below is best-effort bookkeeping
-                // that must not delay the already-cached answer. It reads
-                // only `cached`, so running it after the send is semantically
-                // identical.
-                // On UDP (wires <= 1232 B), `fast.udp_limit` matches
-                // `udp_dns_response_limit`; TCP ignores `fit_for_udp`.
-                let fits_udp = cached.wire.len() <= fast.udp_limit;
-                target.send(
-                    wire,
-                    &cached.wire,
-                    PayloadPatch {
-                        tx_id: Some(fast.tx_id),
-                        ttl_fields: &cached.ttl_fields,
-                        elapsed_secs: cached.elapsed_secs,
-                        zero_ttl: cached.is_stale,
-                    },
-                    !fits_udp,
-                    &self.counters,
-                );
-                if cached.is_stale {
-                    // Stale-while-revalidate: the caller already has the
-                    // answer (TTL patched to 0 above); refresh in the
-                    // background, coalesced to one leader per key.
-                    self.counters.stale_hits.incr();
-                }
-                // Refresh-ahead keeps hot domains fresh before expiry; stale
-                // hits revalidate inside the serve-stale grace. Both share
-                // the same singleflight coalescing (at most one leader per
-                // key). Local answers are never refreshed through the
-                // tunneled upstream.
-                if !use_local && (cached.is_stale || cached.refresh_ahead) {
-                    self.maybe_spawn_background_refresh(wire, &fast, start_gen);
-                }
-                return;
+            self.counters.hits.incr();
+            // Reply first: everything below is best-effort bookkeeping
+            // that must not delay the already-cached answer. It reads
+            // only `cached`, so running it after the send is semantically
+            // identical.
+            // On UDP (wires <= 1232 B), `fast.udp_limit` matches
+            // `udp_dns_response_limit`; TCP ignores `fit_for_udp`.
+            let fits_udp = cached.wire.len() <= fast.udp_limit;
+            target.send(
+                wire,
+                &cached.wire,
+                PayloadPatch {
+                    tx_id: Some(fast.tx_id),
+                    ttl_fields: &cached.ttl_fields,
+                    elapsed_secs: cached.elapsed_secs,
+                    zero_ttl: cached.is_stale,
+                },
+                !fits_udp,
+                &self.counters,
+            );
+            if cached.is_stale {
+                // Stale-while-revalidate: the caller already has the
+                // answer (TTL patched to 0 above); refresh in the
+                // background, coalesced to one leader per key.
+                self.counters.stale_hits.incr();
             }
-            // Stale local hit: fall through to the miss path.
+            // Refresh-ahead keeps hot domains fresh before expiry; stale
+            // hits revalidate inside the serve-stale grace. Both share
+            // the same singleflight coalescing (at most one leader per
+            // key).
+            if cached.is_stale || cached.refresh_ahead {
+                self.maybe_spawn_background_refresh(wire, &fast, start_gen);
+            }
+            return;
         }
 
         // Cache miss: build the owned query once for the slow path (in-flight
@@ -3089,7 +2726,6 @@ impl DnsInterceptor {
             qclass: query.qclass,
             dnssec_ok: query.dnssec_ok,
             checking_disabled: query.checking_disabled,
-            use_local,
             is_tcp,
             udp_payload_limit,
             net_gen: start_gen,
@@ -3108,8 +2744,8 @@ impl DnsInterceptor {
         }
         // A background stale refresh runs under the transport-neutral key,
         // so a miss on the other transport joins it instead of dialing a
-        // duplicate leader. Local misses never join: refreshes are tunneled.
-        if coalescible && follower_rx.is_none() && !use_local {
+        // duplicate leader.
+        if coalescible && follower_rx.is_none() {
             let neutral_key = transport_neutral_in_flight_key(&query, start_gen);
             match self.in_flight.lock() {
                 Ok(map) => follower_rx = map.get(&neutral_key).cloned(),
@@ -3127,7 +2763,6 @@ impl DnsInterceptor {
             if let Some(suppressed) = DNS_BUSY_LOG.allow() {
                 warn!(
                     qtype = query.qtype,
-                    local = use_local,
                     inflight_limit = MAX_INFLIGHT_DNS_QUERIES,
                     stage = "concurrency_limit",
                     suppressed,
@@ -3152,12 +2787,9 @@ impl DnsInterceptor {
                     // refresh registered in between: check both before
                     // registering as a leader, or the foreground query
                     // dials a duplicate of the running refresh.
-                    let neutral_rx = if use_local {
-                        None
-                    } else {
-                        map.get(&transport_neutral_in_flight_key(&query, start_gen))
-                            .cloned()
-                    };
+                    let neutral_rx = map
+                        .get(&transport_neutral_in_flight_key(&query, start_gen))
+                        .cloned();
                     if let Some(rx) = map.get(&in_flight_key).cloned().or(neutral_rx) {
                         follower_rx = Some(rx);
                         race_loser = true;
@@ -3189,7 +2821,6 @@ impl DnsInterceptor {
                     if let Some(suppressed) = DNS_BUSY_LOG.allow() {
                         warn!(
                             qtype = query.qtype,
-                            local = use_local,
                             inflight_limit = MAX_INFLIGHT_DNS_QUERIES,
                             stage = "concurrency_limit",
                             suppressed,
@@ -3235,8 +2866,8 @@ impl DnsInterceptor {
                     Some(CoalescedReply::Servfail) | None => {
                         // Serve-stale-on-error: a follower that joined a
                         // failing leader still gets the stale answer when
-                        // one is inside its grace (never for local).
-                        if let Some(hit) = stale_fallback_hit(&cache, &query, use_local) {
+                        // one is inside its grace.
+                        if let Some(hit) = stale_fallback_hit(&cache, &query) {
                             counters.stale_hits.incr();
                             let fits_udp = hit.wire.len() <= fast.udp_limit;
                             target.send(
@@ -3278,16 +2909,11 @@ impl DnsInterceptor {
         let doh_pool = Arc::clone(&self.doh_pool);
         let reality_pool = self.reality_pool.clone();
         let dial_gate = self.dial_gate_handle();
-        let local_udp_pool = Arc::clone(&self.local_udp_pool);
         let cache = Arc::clone(&self.cache);
         let counters = Arc::clone(&self.counters);
         let stale_udp_limit = fast.udp_limit;
-        let upstream_kind = if use_local {
-            "local_udp"
-        } else {
-            dns_cfg.upstream.kind()
-        };
-        let expected_tx_id = expected_response_tx_id(use_local, query.tx_id);
+        let upstream_kind = dns_cfg.upstream.kind();
+        let expected_tx_id = None;
 
         tokio::spawn(async move {
             let _permit = permit;
@@ -3296,40 +2922,18 @@ impl DnsInterceptor {
                 biased;
                 // A network change cancels the in-flight query immediately.
                 _ = net_gen_rx.changed() => return,
-                res = async {
-                    if use_local {
-                        match current_local {
-                            Some(local_addr) => {
-                                let is_tcp = matches!(&target, DnsReplySink::Tcp(_));
-                                resolve_local(
-                                    &local_udp_pool,
-                                    local_addr,
-                                    &wire_owned,
-                                    query.tx_id,
-                                    is_tcp,
-                                    dns_cfg.query_timeout,
-                                    dns_cfg.local_protector(),
-                                )
-                                .await
-                            }
-                            None => Err(io::Error::other("no local DNS upstream configured")),
-                        }
-                    } else {
-                        resolve_tunneled_gated(
-                            &client_cfg,
-                            &dns_cfg.upstream,
-                            &tls_cfg,
-                            &doh_pool,
-                            reality_pool.as_deref(),
-                            dial_gate.as_ref(),
-                            &wire_owned,
-                            dns_cfg.query_timeout,
-                            doh_prefix.as_deref(),
-                            None,
-                        )
-                        .await
-                    }
-                } => res,
+                res = resolve_tunneled_gated(
+                    &client_cfg,
+                    &dns_cfg.upstream,
+                    &tls_cfg,
+                    &doh_pool,
+                    reality_pool.as_deref(),
+                    dial_gate.as_ref(),
+                    &wire_owned,
+                    dns_cfg.query_timeout,
+                    doh_prefix.as_deref(),
+                    None,
+                ) => res,
             };
             // Never deliver or cache an answer that a handover has superseded.
             if *net_gen_rx.borrow() != start_gen {
@@ -3344,14 +2948,12 @@ impl DnsInterceptor {
                         counters.servfail_mismatch.incr();
                         debug!(
                             qname = %query.qname,
-                            local = use_local,
                             "DNS response ID or question does not match the query; replying with SERVFAIL"
                         );
                         if let Some(suppressed) = DNS_UPSTREAM_LOG.allow() {
                             warn!(
                                 qtype = query.qtype,
                                 upstream_kind,
-                                local = use_local,
                                 stage = "response_mismatch",
                                 suppressed,
                                 "DNS response rejected; replying with SERVFAIL"
@@ -3374,8 +2976,8 @@ impl DnsInterceptor {
                         }
                         return;
                     };
-                    // Rewrite tx_id to match the client query. Local IDs
-                    // were verified above; DoH keeps ID 0 on the wire.
+                    // Rewrite tx_id to match the client query (DoH keeps
+                    // ID 0 on the wire).
                     let id = query.tx_id.to_be_bytes();
                     resp[0] = id[0];
                     resp[1] = id[1];
@@ -3391,7 +2993,6 @@ impl DnsInterceptor {
                                         &query,
                                         Arc::clone(&shared_wire),
                                         ttl,
-                                        use_local,
                                         Instant::now(),
                                     );
                                 }
@@ -3408,7 +3009,7 @@ impl DnsInterceptor {
                 Ok(_) => {
                     // Serve-stale-on-error for an entry that expired while
                     // this leader was in flight (RFC 8767).
-                    if let Some(hit) = stale_fallback_hit(&cache, &query, use_local) {
+                    if let Some(hit) = stale_fallback_hit(&cache, &query) {
                         counters.stale_hits.incr();
                         debug!(
                             qname = %query.qname,
@@ -3427,14 +3028,13 @@ impl DnsInterceptor {
                     // Serve-stale-on-error: timeout or transport failure
                     // while a stale entry is still inside its grace serves
                     // that entry (TTL patched to 0 at send) not SERVFAIL.
-                    if let Some(hit) = stale_fallback_hit(&cache, &query, use_local) {
+                    if let Some(hit) = stale_fallback_hit(&cache, &query) {
                         if err.kind() == io::ErrorKind::TimedOut {
                             counters.timeout.incr();
                         }
                         counters.stale_hits.incr();
                         debug!(
                             qname = %query.qname,
-                            local = use_local,
                             stage = "stale_on_error",
                             error = %err,
                             "DNS resolution failed; serving stale answer instead of SERVFAIL"
@@ -3447,14 +3047,11 @@ impl DnsInterceptor {
                         let stage = if err.kind() == io::ErrorKind::TimedOut {
                             counters.timeout.incr();
                             "timeout"
-                        } else if use_local {
-                            "local_upstream"
                         } else {
                             upstream_kind
                         };
                         debug!(
                             qname = %query.qname,
-                            local = use_local,
                             stage,
                             error = %err,
                             kind = ?err.kind(),
@@ -3464,7 +3061,6 @@ impl DnsInterceptor {
                             warn!(
                                 qtype = query.qtype,
                                 upstream_kind,
-                                local = use_local,
                                 stage,
                                 error = %err,
                                 kind = ?err.kind(),
@@ -3523,15 +3119,7 @@ fn snooze_stale_entry(cache: &Arc<Mutex<DnsCache>>, query: &DnsQuery) {
 
 /// Stale entry available to serve after an upstream failure (RFC 8767
 /// serve-stale-on-error), or `None` when no entry is inside its grace.
-/// Local answers are never served stale from here either.
-fn stale_fallback_hit(
-    cache: &Arc<Mutex<DnsCache>>,
-    query: &DnsQuery,
-    use_local: bool,
-) -> Option<CacheHit> {
-    if use_local {
-        return None;
-    }
+fn stale_fallback_hit(cache: &Arc<Mutex<DnsCache>>, query: &DnsQuery) -> Option<CacheHit> {
     match cache.lock() {
         Ok(mut locked) => locked.get_stale_hit_borrowed_cd(
             &query.qname,
@@ -3618,205 +3206,6 @@ async fn write_tcp_reply(stream: &mut TunTcpStream, reply: &[u8], deadline: Dura
     .await
     .is_ok_and(|result| result.is_ok())
 }
-
-async fn resolve_local_udp(
-    pool: &LocalUdpPool,
-    local_upstream: SocketAddr,
-    query: &[u8],
-    expected_tx_id: u16,
-    query_timeout: Duration,
-    protector: Option<SocketProtector>,
-) -> io::Result<Vec<u8>> {
-    if query.len() > MAX_DNS_QUERY_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "DNS query too large for a UDP-only local upstream",
-        ));
-    }
-    let (pooled, generation) = pool.take(local_upstream, Instant::now());
-    let sock = match pooled {
-        Some(sock) => sock,
-        None => {
-            let bind_addr: SocketAddr = match local_upstream {
-                SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-                SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
-            };
-            let sock = UdpSocket::bind(bind_addr).await?;
-            // The Android protector runs here: after `bind`, before `connect`,
-            // so a protector error fails the query before any packet is sent.
-            if let Some(protect) = protector.as_ref() {
-                #[cfg(unix)]
-                protect(sock.as_raw_fd())?;
-                #[cfg(windows)]
-                protect(sock.as_raw_socket())?;
-            }
-            sock.connect(local_upstream).await?;
-            sock
-        }
-    };
-
-    // Any timeout, I/O error, or `tx_id` mismatch drops the socket instead of
-    // returning it, so a late reply can never be delivered to a later query.
-    match exchange_local_udp(&sock, query, expected_tx_id, query_timeout).await {
-        Ok((reply, clean)) => {
-            if clean {
-                pool.put(sock, local_upstream, generation, Instant::now());
-            }
-            Ok(reply)
-        }
-        Err(err) => Err(err),
-    }
-}
-
-/// Exchanges one query on `sock`, dropping stale replies that belong to an
-/// earlier query served by the same pooled socket.
-///
-/// Returns the reply and whether the exchange was clean (no stale reply and no
-/// discarded datagram), so only a clean socket goes back to the pool.
-async fn exchange_local_udp(
-    sock: &UdpSocket,
-    query: &[u8],
-    expected_tx_id: u16,
-    query_timeout: Duration,
-) -> io::Result<(Vec<u8>, bool)> {
-    let deadline = TokioInstant::now() + query_timeout;
-    // A local upstream that honors the client's advertised payload size can
-    // otherwise answer above `MAX_LOCAL_UDP_RECV_BYTES`, and `recv` would keep
-    // the prefix and drop the tail.
-    let query = clamped_local_query(query);
-    timeout_at(deadline, sock.send(&query))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "local DNS send timed out"))??;
-    let mut buf = vec![0u8; MAX_LOCAL_UDP_RECV_BYTES];
-    let mut clean = true;
-    for _ in 0..=MAX_LOCAL_UDP_STALE_REPLIES {
-        let n = timeout_at(deadline, sock.recv(&mut buf))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "local DNS recv timed out"))??;
-        if n < 12 {
-            clean = false;
-            continue;
-        }
-        if u16::from_be_bytes([buf[0], buf[1]]) == expected_tx_id {
-            buf.truncate(n);
-            return Ok((buf, clean));
-        }
-        clean = false;
-    }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidData,
-        "local DNS reply tx_id mismatch",
-    ))
-}
-
-/// Resolves a local name, using the TCP upstream when the client arrived over
-/// TCP and either needs a larger query or got a truncated UDP answer.
-/// Both legs share one deadline so the caller's wait bound still holds.
-async fn resolve_local(
-    pool: &LocalUdpPool,
-    local_upstream: SocketAddr,
-    query: &[u8],
-    expected_tx_id: u16,
-    allow_tcp_retry: bool,
-    query_timeout: Duration,
-    protector: Option<SocketProtector>,
-) -> io::Result<Vec<u8>> {
-    let deadline = TokioInstant::now() + query_timeout;
-    if allow_tcp_retry && query.len() > MAX_DNS_QUERY_BYTES {
-        return resolve_local_tcp(local_upstream, query, expected_tx_id, deadline, protector).await;
-    }
-    let resp = match timeout_at(
-        deadline,
-        resolve_local_udp(
-            pool,
-            local_upstream,
-            query,
-            expected_tx_id,
-            query_timeout,
-            protector.clone(),
-        ),
-    )
-    .await
-    {
-        Ok(result) => result?,
-        Err(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "local DNS UDP timed out",
-            ));
-        }
-    };
-    if !allow_tcp_retry || !is_truncated_response(&resp) {
-        return Ok(resp);
-    }
-    resolve_local_tcp(local_upstream, query, expected_tx_id, deadline, protector).await
-}
-
-/// Sends one length-prefixed query to the local resolver over TCP and returns
-/// the full reply. A reply that is still truncated is an error: a TCP client
-/// must never receive `TC=1` after its retry.
-async fn resolve_local_tcp(
-    local_upstream: SocketAddr,
-    query: &[u8],
-    expected_tx_id: u16,
-    deadline: TokioInstant,
-    protector: Option<SocketProtector>,
-) -> io::Result<Vec<u8>> {
-    let sock = match local_upstream {
-        SocketAddr::V4(_) => TcpSocket::new_v4()?,
-        SocketAddr::V6(_) => TcpSocket::new_v6()?,
-    };
-    if let Some(protect) = protector.as_ref() {
-        #[cfg(unix)]
-        protect(sock.as_raw_fd())?;
-        #[cfg(windows)]
-        protect(sock.as_raw_socket())?;
-    }
-    let mut stream = timeout_at(deadline, sock.connect(local_upstream))
-        .await
-        .map_err(|_| {
-            io::Error::new(io::ErrorKind::TimedOut, "local DNS TCP connect timed out")
-        })??;
-    let query_len = u16::try_from(query.len())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "local DNS query too large"))?;
-    timeout_at(deadline, async {
-        stream.write_all(&query_len.to_be_bytes()).await?;
-        stream.write_all(query).await?;
-        stream.flush().await
-    })
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "local DNS TCP write timed out"))??;
-
-    let mut len_buf = [0u8; 2];
-    timeout_at(deadline, stream.read_exact(&mut len_buf))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "local DNS TCP read timed out"))??;
-    let len = usize::from(u16::from_be_bytes(len_buf));
-    if !(12..=MAX_DOH_RESPONSE_BYTES).contains(&len) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid local DNS TCP reply length",
-        ));
-    }
-    let mut resp = vec![0u8; len];
-    timeout_at(deadline, stream.read_exact(&mut resp))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "local DNS TCP read timed out"))??;
-    if u16::from_be_bytes([resp[0], resp[1]]) != expected_tx_id {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "local DNS TCP reply tx_id mismatch",
-        ));
-    }
-    if is_truncated_response(&resp) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "local DNS TCP reply is still truncated",
-        ));
-    }
-    Ok(resp)
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn resolve_tunneled_gated(
     client_cfg: &BeamClientConfig,
@@ -4412,14 +3801,11 @@ mod pool_concurrency_tests {
     use super::*;
 
     fn mobile_pool() -> KeepAlivePool<()> {
-        let cfg = DnsConfig::mobile(
-            DnsUpstream::Doh {
-                host: "1.1.1.1".to_owned(),
-                port: 443,
-                path: "/dns-query".to_owned(),
-            },
-            None,
-        );
+        let cfg = DnsConfig::mobile(DnsUpstream::Doh {
+            host: "1.1.1.1".to_owned(),
+            port: 443,
+            path: "/dns-query".to_owned(),
+        });
         // Mirrors how `DnsInterceptor::new` wires the pool from the config.
         KeepAlivePool::new(
             "concurrency_test_pool",
@@ -4548,12 +3934,9 @@ mod dial_gate_tests {
     ) -> (DnsInterceptor, Arc<BeamClientConfig>) {
         let client_cfg = dummy_client_cfg();
         let (tun_tx, _tun_rx) = mpsc::channel(8);
-        let interceptor = DnsInterceptor::new(
-            client_cfg.clone(),
-            DnsConfig::new(doh_upstream(), None),
-            tun_tx,
-        )
-        .with_dial_gate(gate, Some(activity));
+        let interceptor =
+            DnsInterceptor::new(client_cfg.clone(), DnsConfig::new(doh_upstream()), tun_tx)
+                .with_dial_gate(gate, Some(activity));
         (interceptor, Arc::new(client_cfg))
     }
 
@@ -4692,11 +4075,7 @@ mod dial_gate_tests {
         // Standalone interceptor (no gate attached): unchanged behavior.
         let client_cfg = dummy_client_cfg();
         let (tun_tx, _tun_rx) = mpsc::channel(8);
-        let plain = DnsInterceptor::new(
-            client_cfg.clone(),
-            DnsConfig::new(doh_upstream(), None),
-            tun_tx,
-        );
+        let plain = DnsInterceptor::new(client_cfg.clone(), DnsConfig::new(doh_upstream()), tun_tx);
         assert!(plain.dial_gate_handle().is_none());
         let err = timeout(
             Duration::from_secs(5),

@@ -23,7 +23,7 @@ internal object TunBuilder {
         builder
             .setMtu(VpnConfigBuilder.MTU)
             .addAddress(VpnConfigBuilder.TUN_IPV4, VpnConfigBuilder.TUN_PREFIX)
-            // Capture IPv6 so reject_ipv6=true prevents clear IPv6 leaks.
+            // Capture IPv6 so the engine fast-rejects it instead of leaking it clear.
             .addAddress("fd00:be:a::1", 126)
             .addRoute("::", 0)
             .addDnsServer(VpnConfigBuilder.TUN_DNS_IPV4)

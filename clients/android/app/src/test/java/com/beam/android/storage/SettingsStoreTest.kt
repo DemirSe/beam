@@ -17,13 +17,12 @@ class SettingsStoreTest {
     fun `valid settings file is parsed in place`() {
         val file = tmp.newFile("settings.json")
         file.writeText(
-            """{"doh_url":"https://dns.nextdns.io","ipv4_only":false,"start_on_boot":true}""",
+            """{"doh_url":"https://dns.nextdns.io","start_on_boot":true}""",
         )
 
         val settings = SettingsStore.loadFile(file)
 
         assertEquals(AppSettings.DOH_NEXTDNS, settings.dohUrl)
-        assertFalse(settings.ipv4Only)
         assertTrue(settings.startOnBoot)
         assertTrue(file.exists())
     }

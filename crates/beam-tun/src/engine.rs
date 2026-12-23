@@ -144,7 +144,7 @@ impl IcmpFragLimit {
 pub struct TunEngineConfig {
     /// Upstream `beam` server client configuration.
     pub client: BeamClientConfig,
-    /// Packet routing policy (LAN bypass, `reject_quic`, excluded server IP).
+    /// Packet routing policy (`reject_quic`, excluded server IP).
     pub route: RoutePolicy,
     /// Maximum concurrent proxied TCP connections.
     pub max_tcp_connections: usize,
@@ -7853,7 +7853,7 @@ mod tests {
                 dial_gate.admit_fresh_dial(Some(&activity)),
                 DialAdmission::Allowed(None)
             ),
-            "user dials bypass outage mode after warm-only failures"
+            "user dials in fallback outage mode after warm-only failures"
         );
         // Contrast: the same count of real user failures does engage it.
         for _ in 0..OUTAGE_BACKOFF_STREAK {
@@ -9631,10 +9631,8 @@ mod tests {
             client,
             route: RoutePolicy {
                 reject_quic: false,
-                reject_ipv6: false,
                 drop_private_destinations: false,
                 exclude_ips: ExcludeIps::new(&[old_ip]),
-                bypass_cidrs: Default::default(),
                 intercept_dns: false,
             },
             max_tcp_connections: 8,

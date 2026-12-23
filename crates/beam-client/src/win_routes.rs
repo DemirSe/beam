@@ -1,4 +1,4 @@
-//! Windows route management: bypass routes, fail-closed split routes, WFP
+//! Windows route management: excluded routes, fail-closed split routes, WFP
 //! leak protection, and the `routes.state` crash-recovery file.
 //!
 //! The `routes.state` format and its validators are platform independent, so
@@ -117,21 +117,21 @@ fn split_cidr(raw: &str) -> Option<(IpAddr, u8)> {
 ///
 /// Mandatory only when every candidate is IPv6, i.e. there is no usable
 /// IPv4 fallback: a mixed candidate set must not refuse the whole tunnel
-/// (or report bypass incomplete forever) just because the host cannot
+/// (or report excluded incomplete forever) just because the host cannot
 /// bring IPv6 up, when the IPv4 candidate is dialable. That is the case
 /// Happy Eyeballs exists for.
 pub fn ipv6_is_mandatory(server_ips: &[IpAddr]) -> bool {
     !server_ips.is_empty() && server_ips.iter().all(|ip| ip.is_ipv6())
 }
 
-/// Whether at least one non-loopback candidate can carry a bypass route
+/// Whether at least one non-loopback candidate can carry a excluded route
 /// under the given gateway presence, or there is nothing to route.
 ///
 /// A candidate whose family has no gateway does not make the set
 /// unsatisfiable when another non-loopback candidate has one (mirrors the
 /// Linux guard, which skips gateway-less families); the set is
 /// unsatisfiable only when every non-loopback candidate lacks a gateway.
-pub fn candidate_bypass_satisfiable(
+pub fn candidate_excluded_satisfiable(
     server_ips: &[IpAddr],
     has_v4_gateway: bool,
     has_v6_gateway: bool,
@@ -175,7 +175,7 @@ mod imp {
 
     use super::{
         MAX_PERSISTED_ROUTES, MAX_ROUTES_STATE_BYTES, PersistedWinRoute,
-        candidate_bypass_satisfiable, format_routes_state, ipv6_is_mandatory, parse_routes_state,
+        candidate_excluded_satisfiable, format_routes_state, ipv6_is_mandatory, parse_routes_state,
         split_cidr,
     };
     use beam_core::bounded_read::read_bounded_text;
@@ -186,9 +186,9 @@ mod imp {
     /// Prefix length of [`TUN_V6_ADDR`].
     const TUN_V6_PREFIX_LEN: u8 = 126;
 
-    /// Interface and route metric of the tunnel and of its bypass routes.
+    /// Interface and route metric of the tunnel and of its excluded routes.
     ///
-    /// A low fixed metric makes the tunnel and its more specific bypass routes
+    /// A low fixed metric makes the tunnel and its more specific excluded routes
     /// win against the automatic metric of the physical adapters.
     const ROUTE_METRIC: u32 = 5;
 
@@ -262,12 +262,12 @@ mod imp {
         }
     }
 
-    /// Bypass and split routes, DNS, and WFP policy of one connected session.
+    /// Excluded and split routes, DNS, and WFP policy of one connected session.
     ///
     /// Every route this guard installs is tracked, so both a partial [`setup`]
     /// failure and a normal shutdown roll back exactly those routes. [`Drop`]
-    /// removes the WFP session, the bypass and split routes, and the tunnel DNS
-    /// server; it removes `routes.state` only once every bypass delete
+    /// removes the WFP session, the excluded and split routes, and the tunnel DNS
+    /// server; it removes `routes.state` only once every excluded delete
     /// succeeded, otherwise it rewrites the failed routes for a later cleanup.
     /// Closing the WinTun adapter removes the interface addresses.
     ///
@@ -284,7 +284,6 @@ mod imp {
         local_dns_ip: Option<IpAddr>,
         active_if: ActivePhysicalInterface,
         current_gw: PhysicalGateways,
-        static_bypass: Vec<(IpAddr, u8)>,
         split_routes: Vec<InterfaceRoute>,
         server_routes: Vec<Option<InterfaceRoute>>,
         dns_route: Option<InterfaceRoute>,
@@ -294,8 +293,8 @@ mod imp {
 
     impl WindowsRouteGuard {
         /// Brings the tunnel interface up and, when `auto_route` is set,
-        /// installs the fail-closed split routes, the bypass routes for the
-        /// server, local DNS, and `bypass.cidrs`, per-interface DNS, and the WFP
+        /// installs the fail-closed split routes, the excluded routes for the
+        /// server and local DNS, per-interface DNS, and the WFP
         /// leak guard.
         ///
         /// Any error rolls the partially installed state back before it is
@@ -310,7 +309,6 @@ mod imp {
             server_ips: Vec<IpAddr>,
             initial_local_dns: Option<IpAddr>,
             tun_dns_peer: Option<Ipv4Addr>,
-            bypass_cidrs: &[String],
             active_if: ActivePhysicalInterface,
             state_path: PathBuf,
         ) -> io::Result<Self> {
@@ -320,18 +318,6 @@ mod imp {
                     format!("tunnel address {tun_cidr:?} is not a CIDR"),
                 )
             })?;
-            let mut static_bypass =
-                Vec::with_capacity(bypass_cidrs.len().min(MAX_PERSISTED_ROUTES));
-            for raw in bypass_cidrs.iter().take(MAX_PERSISTED_ROUTES) {
-                let entry = split_cidr(raw.trim()).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("bypass CIDR {raw:?} is not a CIDR"),
-                    )
-                })?;
-                static_bypass.push(entry);
-            }
-
             let mut guard = Self {
                 tun_luid,
                 tun_index: luid_to_index(tun_luid)?,
@@ -343,7 +329,6 @@ mod imp {
                 local_dns_ip: initial_local_dns,
                 active_if,
                 current_gw: PhysicalGateways::default(),
-                static_bypass,
                 split_routes: Vec::new(),
                 dns_route: None,
                 extra_routes: Vec::new(),
@@ -364,7 +349,7 @@ mod imp {
             Ok(guard)
         }
 
-        /// Installs the address, MTU, and (when routing is enabled) the bypass
+        /// Installs the address, MTU, and (when routing is enabled) the excluded
         /// routes, split routes, DNS, and WFP policy.
         fn bring_up(
             &mut self,
@@ -402,7 +387,7 @@ mod imp {
                     "IPv6 TUN MTU/metric setup failed (IPv6 may be disabled on host); continuing IPv4-only"
                 );
             }
-            // Reclaim bypass routes left behind by an unclean exit, whether or
+            // Reclaim excluded routes left behind by an unclean exit, whether or
             // not this session routes through the tunnel.
             let _ = cleanup_persisted_routes(&self.routes_state_path);
             // The socket protectors need the physical interface index even when
@@ -426,7 +411,7 @@ mod imp {
                 );
             }
             self.current_gw = gateways;
-            self.apply_bypass_routes();
+            self.apply_excluded_routes();
             self.persist_routes_state();
             self.install_split_routes()?;
             if let Some(peer) = tun_dns_peer {
@@ -438,7 +423,7 @@ mod imp {
 
         /// Routes `0.0.0.0/1`, `128.0.0.0/1`, `::/1`, and `8000::/1` into the
         /// tunnel, which covers every global destination without replacing the
-        /// physical default routes the bypass routes still need.
+        /// physical default routes the excluded routes still need.
         fn install_split_routes(&mut self) -> io::Result<()> {
             let v4_splits = [
                 tun_route(
@@ -513,9 +498,9 @@ mod imp {
         }
 
         /// Destinations that stay reachable outside the tunnel: the server, the
-        /// local DNS upstream, and every configured bypass address.
+        /// local DNS upstream.
         fn permit_cidrs(&self) -> Vec<(IpAddr, u8)> {
-            let mut out = Vec::with_capacity(self.static_bypass.len() + 2);
+            let mut out = Vec::with_capacity(self.server_ips.len() + 1);
             for ip in &self.server_ips {
                 if !ip.is_loopback() {
                     out.push((*ip, host_prefix(*ip)));
@@ -534,7 +519,6 @@ mod imp {
             {
                 out.push((dns_ip, host_prefix(dns_ip)));
             }
-            out.extend(self.static_bypass.iter().copied());
             out.sort_unstable();
             out.dedup();
             out
@@ -566,13 +550,13 @@ mod imp {
             self.tun_net.is_some_and(|net| net.contains(ip)) || TUN_V6_NET.contains(ip)
         }
 
-        /// Removes every bypass route this guard installed, keeping the split
+        /// Removes every excluded route this guard installed, keeping the split
         /// routes in place so the tunnel stays fail-closed.
         ///
         /// Returns `false` when a delete failed; the failed routes stay in
         /// their tracked fields so `Drop` can write them back to
         /// `routes.state` for a later cleanup instead of losing them.
-        fn clear_bypass_routes(&mut self) -> bool {
+        fn clear_excluded_routes(&mut self) -> bool {
             let mut all_removed = true;
             for slot in &mut self.server_routes {
                 if let Some(route) = slot.take()
@@ -597,12 +581,12 @@ mod imp {
             all_removed
         }
 
-        /// Reconciles the bypass routes for the current gateways.
+        /// Reconciles the excluded routes for the current gateways.
         ///
         /// Keeps each server route in place when it already targets the
         /// current gateway and is still present in the routing table,
         /// avoiding a live traffic drop window during local-DNS updates.
-        fn apply_bypass_routes(&mut self) {
+        fn apply_excluded_routes(&mut self) {
             // Per-candidate keep flags aligned with `server_ips` /
             // `server_routes`.
             let mut keep_server: Vec<bool> = Vec::with_capacity(self.server_ips.len());
@@ -657,7 +641,7 @@ mod imp {
                 .zip(keep_server.iter())
                 .map(|(ip, keep)| {
                     if !*keep && !ip.is_loopback() {
-                        self.install_bypass(*ip)
+                        self.install_excluded(*ip)
                     } else {
                         None
                     }
@@ -677,12 +661,7 @@ mod imp {
                 !ip.is_loopback() && !self.server_ips.contains(ip) && !self.is_in_tun_subnet(*ip)
             });
             if let Some(dns_ip) = dns_ip {
-                self.dns_route = self.install_bypass(dns_ip);
-            }
-            for (destination, prefix_len) in self.static_bypass.clone() {
-                if let Some(route) = self.install_bypass_with_prefix(destination, prefix_len) {
-                    self.extra_routes.push(route);
-                }
+                self.dns_route = self.install_excluded(dns_ip);
             }
             // Park each failed removal that the reinstall did not already
             // track under the exact same tuple, so it stays persisted.
@@ -697,13 +676,13 @@ mod imp {
         }
 
         /// Installs the host route for `destination` on its family's gateway.
-        fn install_bypass(&mut self, destination: IpAddr) -> Option<InterfaceRoute> {
-            self.install_bypass_with_prefix(destination, host_prefix(destination))
+        fn install_excluded(&mut self, destination: IpAddr) -> Option<InterfaceRoute> {
+            self.install_excluded_with_prefix(destination, host_prefix(destination))
         }
 
         /// Installs a route for `destination/prefix_len` on its family's
         /// gateway, returning it only when the row was added.
-        fn install_bypass_with_prefix(
+        fn install_excluded_with_prefix(
             &mut self,
             destination: IpAddr,
             prefix_len: u8,
@@ -723,7 +702,7 @@ mod imp {
                         destination = %destination,
                         prefix_len,
                         next_hop = %gateway.next_hop,
-                        "installed bypass route"
+                        "installed excluded route"
                     );
                     Some(route)
                 }
@@ -733,19 +712,19 @@ mod imp {
                         prefix_len,
                         next_hop = %gateway.next_hop,
                         error = %err,
-                        "failed to install bypass route"
+                        "failed to install excluded route"
                     );
                     None
                 }
             }
         }
 
-        /// Migrates every bypass route to `new_gateways`, keeping the tunnel
+        /// Migrates every excluded route to `new_gateways`, keeping the tunnel
         /// split routes fail-closed.
         ///
         /// Returns `true` when the reconcile ran; IP Helper failures are logged
         /// per route and retried by the next monitor cycle.
-        pub fn update_bypass_gateway(
+        pub fn update_excluded_gateway(
             &mut self,
             new_gateways: &PhysicalGateways,
             new_local_dns: Option<IpAddr>,
@@ -760,33 +739,33 @@ mod imp {
             // down and re-adding them on every monitor cycle.
             if *new_gateways == self.current_gw
                 && new_local_dns == self.local_dns_ip
-                && self.bypass_routes_installed()
+                && self.excluded_routes_installed()
             {
                 return true;
             }
             self.current_gw = new_gateways.clone();
             self.local_dns_ip = new_local_dns;
-            self.apply_bypass_routes();
+            self.apply_excluded_routes();
             self.sync_wfp_permits();
             self.persist_routes_state();
             true
         }
 
-        /// Reports whether the server bypass route and every tracked DNS and
-        /// static bypass route are still present in the routing table, loading
+        /// Reports whether the server excluded route and every tracked DNS and
+        /// static excluded route are still present in the routing table, loading
         /// `GetIpForwardTable2` once for the entire check.
         ///
         /// A deleted route is detected so the next monitor cycle reinstalls it.
         /// A failed lookup counts as missing (fail-closed).
-        pub fn bypass_routes_installed(&self) -> bool {
+        pub fn excluded_routes_installed(&self) -> bool {
             if !self.auto_route {
                 return true;
             }
             // Fail-closed only when *no* non-loopback candidate has a
             // gateway: a gateway-less family alongside a routed candidate
-            // must not report bypass incomplete forever, because Happy
+            // must not report excluded incomplete forever, because Happy
             // Eyeballs can still win on the routed family.
-            if !candidate_bypass_satisfiable(
+            if !candidate_excluded_satisfiable(
                 &self.server_ips,
                 self.current_gw.v4.is_some(),
                 self.current_gw.v6.is_some(),
@@ -800,7 +779,7 @@ mod imp {
                 }
                 let Some(gateway) = gateway_for_ip(&self.current_gw, *ip) else {
                     // No gateway for this family: skip it; a sibling
-                    // candidate carries the bypass (checked above).
+                    // candidate carries the excluded (checked above).
                     continue;
                 };
                 queries.push((*ip, host_prefix(*ip), gateway.interface_luid));
@@ -810,11 +789,6 @@ mod imp {
             }) && let Some(gateway) = gateway_for_ip(&self.current_gw, dns_ip)
             {
                 queries.push((dns_ip, host_prefix(dns_ip), gateway.interface_luid));
-            }
-            for &(destination, prefix_len) in &self.static_bypass {
-                if let Some(gateway) = gateway_for_ip(&self.current_gw, destination) {
-                    queries.push((destination, prefix_len, gateway.interface_luid));
-                }
             }
             for route in self.dns_route.iter().chain(self.extra_routes.iter()) {
                 let entry = (route.destination, route.prefix_len, route.interface_luid);
@@ -830,7 +804,7 @@ mod imp {
                             count = queries.len(),
                             error = %err,
                             suppressed,
-                            "bypass route table lookup failed; treating routes as missing"
+                            "excluded route table lookup failed; treating routes as missing"
                         );
                     }
                     false
@@ -838,7 +812,7 @@ mod imp {
             }
         }
 
-        /// Snapshots the bypass routes this guard installed for crash recovery.
+        /// Snapshots the excluded routes this guard installed for crash recovery.
         fn collect_persisted_routes(&self) -> Vec<PersistedWinRoute> {
             let mut out = Vec::new();
             for route in self
@@ -862,7 +836,7 @@ mod imp {
             out
         }
 
-        /// Writes the current bypass routes to `routes.state`.
+        /// Writes the current excluded routes to `routes.state`.
         fn persist_routes_state(&self) {
             write_routes_state_atomic(&self.routes_state_path, &self.collect_persisted_routes());
         }
@@ -873,7 +847,7 @@ mod imp {
             // Drop the dynamic WFP session first, so no filter can outlive the
             // routes it permits.
             self.wfp = None;
-            let bypass_removed = self.clear_bypass_routes();
+            let excluded_removed = self.clear_excluded_routes();
             for route in self.split_routes.drain(..) {
                 remove_route(&route);
             }
@@ -883,7 +857,7 @@ mod imp {
             if let Err(err) = flush_dns_cache() {
                 debug!(error = %err, "failed to flush the DNS cache on shutdown");
             }
-            if bypass_removed {
+            if excluded_removed {
                 let _ = std::fs::remove_file(&self.routes_state_path);
             } else {
                 // A failed delete leaves the route in the table; write the
@@ -1021,7 +995,7 @@ mod imp {
                     warn!(
                         prefix = %route.prefix,
                         error = %err,
-                        "failed to remove persisted bypass route"
+                        "failed to remove persisted excluded route"
                     );
                     if first_err.is_none() {
                         first_err = Some(err);
@@ -1054,7 +1028,7 @@ mod imp {
         }
 
         #[test]
-        fn permits_and_persists_one_bypass_per_candidate() {
+        fn permits_and_persists_one_excluded_per_candidate() {
             let v4: IpAddr = Ipv4Addr::new(203, 0, 113, 10).into();
             let v6: IpAddr = Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1).into();
             let guard = WindowsRouteGuard {
@@ -1067,7 +1041,6 @@ mod imp {
                 local_dns_ip: None,
                 active_if: ActivePhysicalInterface::new(),
                 current_gw: PhysicalGateways::default(),
-                static_bypass: Vec::new(),
                 split_routes: Vec::new(),
                 server_routes: vec![Some(route(v4, 32)), Some(route(v6, 128))],
                 dns_route: None,
@@ -1105,8 +1078,8 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     use super::{
-        MAX_PERSISTED_ROUTES, PersistedWinRoute, candidate_bypass_satisfiable, format_routes_state,
-        ipv6_is_mandatory, parse_routes_state, split_cidr,
+        MAX_PERSISTED_ROUTES, PersistedWinRoute, candidate_excluded_satisfiable,
+        format_routes_state, ipv6_is_mandatory, parse_routes_state, split_cidr,
     };
 
     fn samples() -> Vec<PersistedWinRoute> {
@@ -1193,22 +1166,22 @@ mod tests {
     }
 
     #[test]
-    fn candidate_bypass_satisfiable_requires_one_routed_non_loopback() {
+    fn candidate_excluded_satisfiable_requires_one_routed_non_loopback() {
         let v4: IpAddr = Ipv4Addr::new(203, 0, 113, 10).into();
         let v6: IpAddr = Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1).into();
         let loop4: IpAddr = Ipv4Addr::LOCALHOST.into();
         // Nothing to route is vacuously satisfiable.
-        assert!(candidate_bypass_satisfiable(&[], false, false));
-        assert!(candidate_bypass_satisfiable(&[loop4], false, false));
+        assert!(candidate_excluded_satisfiable(&[], false, false));
+        assert!(candidate_excluded_satisfiable(&[loop4], false, false));
         // Single candidate without its family gateway: fail closed.
-        assert!(!candidate_bypass_satisfiable(&[v4], false, true));
-        assert!(!candidate_bypass_satisfiable(&[v6], true, false));
-        assert!(!candidate_bypass_satisfiable(&[v4, v6], false, false));
+        assert!(!candidate_excluded_satisfiable(&[v4], false, true));
+        assert!(!candidate_excluded_satisfiable(&[v6], true, false));
+        assert!(!candidate_excluded_satisfiable(&[v4, v6], false, false));
         // One routed sibling carries a gateway-less family.
-        assert!(candidate_bypass_satisfiable(&[v4, v6], true, false));
-        assert!(candidate_bypass_satisfiable(&[v4, v6], false, true));
-        assert!(candidate_bypass_satisfiable(&[loop4, v6], false, true));
-        assert!(!candidate_bypass_satisfiable(&[loop4, v6], true, false));
+        assert!(candidate_excluded_satisfiable(&[v4, v6], true, false));
+        assert!(candidate_excluded_satisfiable(&[v4, v6], false, true));
+        assert!(candidate_excluded_satisfiable(&[loop4, v6], false, true));
+        assert!(!candidate_excluded_satisfiable(&[loop4, v6], true, false));
     }
 
     #[test]

@@ -75,99 +75,6 @@ impl IpNet {
     }
 }
 
-/// Sorted, merged, disjoint IPv4/IPv6 prefix index for bypass CIDRs.
-///
-/// Overlapping prefixes are normalized into sorted disjoint inclusive
-/// `(start, end)` ranges at construction time, so a lookup is one binary search
-/// per address family instead of a linear scan over every configured CIDR.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct BypassCidrs {
-    v4: Vec<(u32, u32)>,
-    v6: Vec<(u128, u128)>,
-}
-
-impl BypassCidrs {
-    /// Builds the index from raw CIDR prefixes.
-    pub fn new(nets: &[IpNet]) -> Self {
-        let mut v4: Vec<(u32, u32)> = Vec::new();
-        let mut v6: Vec<(u128, u128)> = Vec::new();
-        for net in nets {
-            match *net {
-                IpNet::V4 { net, mask } => {
-                    let net = net & mask;
-                    v4.push((net, net | !mask));
-                }
-                IpNet::V6 { net, mask } => {
-                    let net = net & mask;
-                    v6.push((net, net | !mask));
-                }
-            }
-        }
-        Self {
-            v4: merge_ranges(v4),
-            v6: merge_ranges(v6),
-        }
-    }
-
-    /// Returns `true` when no CIDR is configured (the hot-path fast case).
-    pub fn is_empty(&self) -> bool {
-        self.v4.is_empty() && self.v6.is_empty()
-    }
-
-    /// Number of indexed prefixes after normalization (both families).
-    pub fn len(&self) -> usize {
-        self.v4.len() + self.v6.len()
-    }
-
-    /// Returns `true` when `ip` is inside any indexed prefix.
-    pub fn contains(&self, ip: IpAddr) -> bool {
-        match ip {
-            IpAddr::V4(v4) => {
-                let value = u32::from(v4);
-                contains_range(&self.v4, value)
-            }
-            IpAddr::V6(v6) => {
-                let value = u128::from(v6);
-                contains_range(&self.v6, value)
-            }
-        }
-    }
-}
-
-impl From<Vec<IpNet>> for BypassCidrs {
-    fn from(nets: Vec<IpNet>) -> Self {
-        Self::new(&nets)
-    }
-}
-
-impl From<&[IpNet]> for BypassCidrs {
-    fn from(nets: &[IpNet]) -> Self {
-        Self::new(nets)
-    }
-}
-
-/// Sorts and merges overlapping inclusive ranges into sorted disjoint ranges.
-fn merge_ranges<T: Ord + Copy>(mut ranges: Vec<(T, T)>) -> Vec<(T, T)> {
-    ranges.sort_unstable();
-    let mut out: Vec<(T, T)> = Vec::with_capacity(ranges.len());
-    for (start, end) in ranges {
-        match out.last_mut() {
-            Some(last) if start <= last.1 => {
-                if end > last.1 {
-                    last.1 = end;
-                }
-            }
-            _ => out.push((start, end)),
-        }
-    }
-    out
-}
-
-fn contains_range<T: Ord + Copy>(ranges: &[(T, T)], value: T) -> bool {
-    let idx = ranges.partition_point(|(start, _)| *start <= value);
-    idx > 0 && value <= ranges[idx - 1].1
-}
-
 /// Explicit IP exclusions (the `beam` server IP and user entries).
 ///
 /// A short list is scanned inline (cheaper than hashing for the typical one or
@@ -278,10 +185,6 @@ pub struct RoutePolicy {
     /// Emit immediate ICMP/ICMPv6 Port Unreachable for UDP/443 so browsers
     /// fall back to HTTP/2 instead of stalling on QUIC-over-TCP.
     pub reject_quic: bool,
-    /// Immediately reject IPv6 traffic (`TCP RST` for TCP, ICMPv6 Port
-    /// Unreachable for UDP) while keeping IPv6 TUN split routes active to
-    /// prevent leaks on IPv4-only upstream servers.
-    pub reject_ipv6: bool,
     /// Drop packets destined for non-global addresses (RFC 1918, CGNAT,
     /// documentation/benchmarking/reserved IPv4 ranges, ULA, link-local,
     /// multicast, loopback) so they never enter the tunnel.
@@ -289,9 +192,6 @@ pub struct RoutePolicy {
     /// Explicit IP addresses excluded from tunneling (always includes the
     /// `beam` server IP to prevent routing loops).
     pub exclude_ips: ExcludeIps,
-    /// Explicit user-configured CIDR prefixes excluded from tunneling,
-    /// pre-indexed for O(log N) lookup.
-    pub bypass_cidrs: BypassCidrs,
     /// Intercept UDP/53 packets in the built-in DNS resolver (including
     /// queries addressed to private/TUN DNS IPs).
     pub intercept_dns: bool,
@@ -301,10 +201,8 @@ impl Default for RoutePolicy {
     fn default() -> Self {
         Self {
             reject_quic: true,
-            reject_ipv6: false,
             drop_private_destinations: true,
             exclude_ips: ExcludeIps::default(),
-            bypass_cidrs: BypassCidrs::default(),
             intercept_dns: false,
         }
     }
@@ -317,7 +215,7 @@ pub enum RouteDecision {
     ProxyTcp,
     /// Forward through the XUDP NAT bridge to `beam`.
     ProxyUdp,
-    /// Intercept UDP/53 in the built-in DNS resolver (DoH / plain / local split).
+    /// Intercept UDP/53 in the built-in DNS resolver (tunneled DoH).
     InterceptDns,
     /// Reply immediately with a TCP `RST` (or `RST|ACK`) so Happy Eyeballs
     /// fails over without waiting for an upstream dial.
@@ -330,8 +228,8 @@ pub enum RouteDecision {
 
 impl RoutePolicy {
     /// Returns `true` when policy suppresses a packet to `dst_ip` for exclusion
-    /// or privacy, where the tunnel must stay silent: an excluded address, a
-    /// bypass CIDR, or (with `drop_private_destinations`) a non-global address.
+    /// or privacy, where the tunnel must stay silent: an excluded address,
+    /// or (with `drop_private_destinations`) a non-global address.
     ///
     /// The engine uses this to keep a fragmentation-needed reply silent for a
     /// destination it would never forward; the reply itself still goes back to
@@ -339,7 +237,6 @@ impl RoutePolicy {
     pub fn is_silently_dropped_destination(&self, dst_ip: IpAddr) -> bool {
         let dst_ip = normalize_destination(dst_ip);
         self.exclude_ips.contains_normalized(dst_ip)
-            || (!self.bypass_cidrs.is_empty() && self.bypass_cidrs.contains(dst_ip))
             || (self.drop_private_destinations && is_non_global_ip_normalized(dst_ip))
     }
 
@@ -360,15 +257,11 @@ impl RoutePolicy {
         {
             return RouteDecision::InterceptDns;
         }
-        // Bypass CIDRs drop silently. `dst_ip` is already normalized, so
-        // this skips a second normalization and scan.
-        if !self.bypass_cidrs.is_empty() && self.bypass_cidrs.contains(dst_ip) {
-            return RouteDecision::Drop;
-        }
-        // Fast-reject IPv6 (on the normalized destination, so mapped and
-        // compatible IPv4 forms keep IPv4 semantics) before the private-drop
-        // check, so a private IPv6 destination does not stall to timeout.
-        if self.reject_ipv6 && dst_ip.is_ipv6() {
+        // Fast-reject genuine IPv6 (on the normalized destination, so
+        // mapped and compatible IPv4 forms keep IPv4 semantics) before the
+        // private-drop check, so a private IPv6 destination does not stall
+        // to timeout.
+        if dst_ip.is_ipv6() {
             return match pkt.protocol {
                 IP_PROTO_TCP => RouteDecision::RejectTcpRst,
                 IP_PROTO_UDP => RouteDecision::RejectIcmpUnreachable,
@@ -548,7 +441,7 @@ mod tests {
     }
 
     #[test]
-    fn bypass_cidrs_and_dns_interception_work() {
+    fn cidr_parsing_and_dns_interception_work() {
         let net4 = IpNet::parse_cidr("198.51.100.0/24").expect("v4 cidr");
         assert!(net4.contains(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42))));
         assert!(!net4.contains(IpAddr::V4(Ipv4Addr::new(198, 51, 101, 1))));
@@ -558,25 +451,10 @@ mod tests {
 
         let policy = RoutePolicy {
             reject_quic: true,
-            reject_ipv6: false,
             drop_private_destinations: true,
             exclude_ips: ExcludeIps::default(),
-            bypass_cidrs: BypassCidrs::from(vec![net4]),
             intercept_dns: true,
         };
-        let bypassed = build_ipv4_udp_packet(
-            Ipv4Addr::new(172, 19, 0, 1),
-            55555,
-            Ipv4Addr::new(198, 51, 100, 10),
-            9999,
-            b"x",
-        )
-        .expect("udp");
-        assert_eq!(
-            policy.classify(&parse_ip(&bypassed).expect("ip")),
-            RouteDecision::Drop
-        );
-
         let dns_priv = build_ipv4_udp_packet(
             Ipv4Addr::new(172, 19, 0, 1),
             55555,
@@ -679,13 +557,14 @@ mod tests {
                 },
                 "LAN TCP with drop_private={drop_private}"
             );
+            // Genuine IPv6 is always rejected, whatever the toggle.
             assert_eq!(
                 policy.classify(&parse_ip(&ula_udp).expect("ip")),
-                expected,
+                RouteDecision::RejectIcmpUnreachable,
                 "ULA UDP with drop_private={drop_private}"
             );
 
-            // The global IPv6 twin of the ULA case is unaffected by the toggle.
+            // The global IPv6 twin is rejected too.
             let pub_udp6 = crate::packet::build_ip_udp_packet(
                 IpAddr::V6(src_v6),
                 40005,
@@ -696,18 +575,15 @@ mod tests {
             .expect("public udp6");
             assert_eq!(
                 policy.classify(&parse_ip(&pub_udp6).expect("ip")),
-                RouteDecision::ProxyUdp,
-                "global IPv6 UDP must tunnel with drop_private={drop_private}"
+                RouteDecision::RejectIcmpUnreachable,
+                "global IPv6 UDP must be rejected with drop_private={drop_private}"
             );
         }
     }
 
     #[test]
-    fn reject_ipv6_emits_rst_for_tcp_and_icmp_for_udp() {
-        let policy = RoutePolicy {
-            reject_ipv6: true,
-            ..RoutePolicy::default()
-        };
+    fn genuine_ipv6_rejected_rst_for_tcp_and_icmp_for_udp() {
+        let policy = RoutePolicy::default();
         let src6 = IpAddr::V6("fd00:be:a::1".parse().expect("v6"));
         let dst6 = IpAddr::V6("2001:4860:4860::8888".parse().expect("v6"));
         let syn = crate::packet::build_ip_tcp_packet_slices(
@@ -743,47 +619,51 @@ mod tests {
         let loopback: IpAddr = "::1".parse().expect("loopback");
         let default = RoutePolicy::default();
 
-        for dst in [compatible_private, mapped_private, loopback] {
+        for dst in [compatible_private, mapped_private] {
             let pkt =
                 crate::packet::build_ip_udp_packet(src6, 40000, dst, 8080, b"x").expect("ipv6 udp");
             assert_eq!(
                 default.classify(&parse_ip(&pkt).expect("ip")),
                 RouteDecision::Drop,
-                "{dst} must follow the private/loopback policy"
+                "{dst} must follow the private policy"
             );
         }
+        // `::1` is genuine IPv6 (not an IPv4 form): fast-rejected.
+        let pkt = crate::packet::build_ip_udp_packet(src6, 40000, loopback, 8080, b"x")
+            .expect("ipv6 udp");
+        assert_eq!(
+            default.classify(&parse_ip(&pkt).expect("ip")),
+            RouteDecision::RejectIcmpUnreachable,
+            "{loopback} must be fast-rejected as genuine IPv6"
+        );
 
-        let bypassed = IpNet::parse_cidr("1.1.1.0/24").expect("bypass cidr");
         let policy = RoutePolicy {
             drop_private_destinations: false,
-            bypass_cidrs: BypassCidrs::from(vec![bypassed]),
             ..RoutePolicy::default()
         };
         for dst in [
-            "::1.1.1.1".parse::<IpAddr>().expect("compatible bypass"),
-            "::ffff:1.1.1.1".parse::<IpAddr>().expect("mapped bypass"),
+            "::1.1.1.1".parse::<IpAddr>().expect("compatible public"),
+            "::ffff:1.1.1.1".parse::<IpAddr>().expect("mapped public"),
+            "::8.8.8.8".parse::<IpAddr>().expect("compatible public"),
+            "::ffff:8.8.8.8".parse::<IpAddr>().expect("mapped public"),
         ] {
             let pkt =
                 crate::packet::build_ip_udp_packet(src6, 40001, dst, 8080, b"x").expect("ipv6 udp");
             assert_eq!(
                 policy.classify(&parse_ip(&pkt).expect("ip")),
-                RouteDecision::Drop,
-                "{dst} must match the IPv4 bypass CIDR"
-            );
-        }
-        for dst in [
-            "::8.8.8.8".parse::<IpAddr>().expect("compatible public"),
-            "::ffff:8.8.8.8".parse::<IpAddr>().expect("mapped public"),
-            "2001:4860:4860::8888".parse::<IpAddr>().expect("global v6"),
-        ] {
-            let pkt =
-                crate::packet::build_ip_udp_packet(src6, 40002, dst, 8080, b"x").expect("ipv6 udp");
-            assert_eq!(
-                policy.classify(&parse_ip(&pkt).expect("ip")),
                 RouteDecision::ProxyUdp,
-                "{dst} must still tunnel"
+                "{dst} must tunnel under IPv4 policy"
             );
         }
+        // Genuine IPv6 stays rejected even with private-drop off.
+        let genuine: IpAddr = "2001:4860:4860::8888".parse().expect("global v6");
+        let pkt =
+            crate::packet::build_ip_udp_packet(src6, 40002, genuine, 8080, b"x").expect("ipv6 udp");
+        assert_eq!(
+            policy.classify(&parse_ip(&pkt).expect("ip")),
+            RouteDecision::RejectIcmpUnreachable,
+            "{genuine} must be fast-rejected"
+        );
     }
 
     #[test]
@@ -861,13 +741,10 @@ mod tests {
     }
 
     #[test]
-    fn reject_ipv6_fires_for_private_ipv6_but_bypass_stays_silent() {
+    fn genuine_ipv6_rejected_for_private_too_and_mapped_keeps_ipv4_policy() {
         let src6: IpAddr = "fd00:be:a::1".parse().expect("v6");
         let ula: IpAddr = "fd00::42".parse().expect("ula");
-        let policy = RoutePolicy {
-            reject_ipv6: true,
-            ..RoutePolicy::default()
-        };
+        let policy = RoutePolicy::default();
         let udp = crate::packet::build_ip_udp_packet(src6, 40000, ula, 5353, b"x").expect("udp6");
         assert_eq!(
             policy.classify(&parse_ip(&udp).expect("ip")),
@@ -891,17 +768,6 @@ mod tests {
             policy.classify(&parse_ip(&syn).expect("ip")),
             RouteDecision::RejectTcpRst
         );
-        // Bypass CIDRs keep dropping silently even with reject_ipv6 on.
-        let bypass_net = IpNet::parse_cidr("fd00::/8").expect("bypass cidr");
-        let bypass_policy = RoutePolicy {
-            reject_ipv6: true,
-            bypass_cidrs: BypassCidrs::from(vec![bypass_net]),
-            ..RoutePolicy::default()
-        };
-        assert_eq!(
-            bypass_policy.classify(&parse_ip(&udp).expect("ip")),
-            RouteDecision::Drop
-        );
         // Mapped IPv4 keeps IPv4 semantics: no IPv6 rejection.
         let mapped: IpAddr = "::ffff:8.8.8.8".parse().expect("mapped");
         let mapped_pkt =
@@ -910,119 +776,6 @@ mod tests {
             policy.classify(&parse_ip(&mapped_pkt).expect("ip")),
             RouteDecision::ProxyUdp
         );
-    }
-
-    #[test]
-    fn indexed_bypass_cidrs_match_a_linear_scan() {
-        let mut nets = Vec::new();
-        for cidr in [
-            "10.0.0.0/8",
-            "10.1.0.0/16",
-            "10.1.2.0/24",
-            "0.0.0.0/1",
-            "100.64.0.0/10",
-            "192.168.0.0/16",
-            "198.51.100.0/24",
-            "203.0.113.0/24",
-            "1.1.1.1/32",
-            "172.16.0.0/12",
-            "128.0.0.0/2",
-            "2001:db8::/32",
-            "2001:db8:1::/48",
-            "fd00::/8",
-            "2606:4700::/32",
-            "::1/128",
-            "fe80::/10",
-        ] {
-            nets.push(IpNet::parse_cidr(cidr).expect("cidr"));
-        }
-        let index = BypassCidrs::new(&nets);
-        assert!(!index.is_empty());
-        assert!(
-            index.len() <= nets.len(),
-            "overlapping prefixes must be merged, not duplicated"
-        );
-
-        let mut samples = Vec::new();
-        for raw in [
-            "0.0.0.0",
-            "1.1.1.1",
-            "1.1.1.2",
-            "9.255.255.255",
-            "10.0.0.1",
-            "10.1.0.1",
-            "10.1.2.3",
-            "10.2.3.4",
-            "100.64.0.1",
-            "100.128.0.1",
-            "128.0.0.1",
-            "172.16.0.1",
-            "172.31.255.255",
-            "192.168.1.1",
-            "198.51.100.42",
-            "203.0.113.9",
-            "223.255.255.255",
-            "255.255.255.255",
-        ] {
-            samples.push(IpAddr::V4(raw.parse().expect("v4")));
-        }
-        for raw in [
-            "::1",
-            "::2",
-            "2001:db8::1",
-            "2001:db8:1::1",
-            "2001:db8:2::1",
-            "2606:4700::1111",
-            "fd00::1",
-            "fe80::1",
-            "2600::1",
-        ] {
-            samples.push(IpAddr::V6(raw.parse().expect("v6")));
-        }
-
-        for ip in samples {
-            let expected = nets.iter().any(|net| net.contains(ip));
-            assert_eq!(index.contains(ip), expected, "mismatch for {ip}");
-        }
-
-        // A zero prefix matches every address of its family.
-        assert!(
-            IpNet::parse_cidr("0.0.0.0/0")
-                .expect("v4 /0")
-                .contains(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)))
-        );
-        assert!(
-            !IpNet::parse_cidr("0.0.0.0/0")
-                .expect("v4 /0")
-                .contains(IpAddr::V6("2001:db8::1".parse().expect("v6")))
-        );
-        let default_v4 = BypassCidrs::new(&[IpNet::parse_cidr("0.0.0.0/0").expect("v4 /0")]);
-        assert!(default_v4.contains(IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255))));
-        assert!(default_v4.contains(IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
-        let default_v6 = BypassCidrs::new(&[IpNet::parse_cidr("::/0").expect("v6 /0")]);
-        assert!(default_v6.contains(IpAddr::V6(Ipv6Addr::from([0xff; 16]))));
-        assert!(!default_v6.contains(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
-
-        // A raw (unmasked) network value is normalized at construction time.
-        let unmasked = BypassCidrs::new(&[
-            IpNet::V4 {
-                net: u32::from(Ipv4Addr::new(10, 1, 2, 3)),
-                mask: 0xffff_0000,
-            },
-            IpNet::V6 {
-                net: u128::from("2001:db8:1234::5".parse::<Ipv6Addr>().expect("v6")),
-                mask: u128::MAX << 96,
-            },
-        ]);
-        assert!(unmasked.contains(IpAddr::V4(Ipv4Addr::new(10, 1, 200, 200))));
-        assert!(!unmasked.contains(IpAddr::V4(Ipv4Addr::new(10, 2, 0, 1))));
-        assert!(unmasked.contains(IpAddr::V6("2001:db8:ffff::1".parse().expect("v6"))));
-        assert!(!unmasked.contains(IpAddr::V6("2001:db9::1".parse().expect("v6"))));
-
-        // The empty index is the hot-path fast case.
-        let empty = BypassCidrs::default();
-        assert!(empty.is_empty());
-        assert!(!empty.contains(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
     }
 
     #[test]
@@ -1239,9 +992,8 @@ mod tests {
     }
 
     #[test]
-    fn dns_interception_wins_over_a_bypass_cidr_for_udp_53() {
+    fn dns_interception_wins_for_udp_53() {
         let policy = RoutePolicy {
-            bypass_cidrs: BypassCidrs::from(vec![IpNet::parse_cidr("1.1.1.0/24").expect("cidr")]),
             intercept_dns: true,
             ..RoutePolicy::default()
         };
@@ -1258,7 +1010,7 @@ mod tests {
             RouteDecision::InterceptDns
         );
 
-        // The same bypass CIDR still drops non-DNS traffic.
+        // Non-DNS traffic to the same public IPv4 still tunnels.
         let other = build_ipv4_udp_packet(
             Ipv4Addr::new(172, 19, 0, 1),
             55555,
@@ -1269,7 +1021,7 @@ mod tests {
         .expect("udp");
         assert_eq!(
             policy.classify(&parse_ip(&other).expect("ip")),
-            RouteDecision::Drop
+            RouteDecision::ProxyUdp
         );
     }
 

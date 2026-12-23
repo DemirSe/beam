@@ -2,14 +2,15 @@ package com.beam.android.vpn
 
 import com.beam.android.storage.AppSettings
 import com.beam.android.storage.SettingsValidator
-import org.json.JSONArray
 import org.json.JSONObject
 
 /**
  * Builds the JSON config consumed by the Rust AndroidEngineConfig.
- * Schema: vless_uri, mtu, tun_ipv4, tun_dns_ipv4, doh_url, ipv4_only,
- * reject_ipv6, reject_quic, bypass_cidrs, server_ip, log_level,
- * dns_stale_grace_secs (serve-stale grace in seconds; 0 disables it).
+ * Schema: vless_uri, mtu, tun_ipv4, tun_dns_ipv4, doh_url, reject_quic,
+ * server_ip, log_level, dns_stale_grace_secs (serve-stale grace in
+ * seconds; 0 disables it). IPv6 handling and bypass routes are not sent:
+ * the engine always rejects IPv6 fast, and bypass CIDRs are applied as
+ * `VpnService` route exclusions by `TunBuilder` instead.
  *
  * The interface name is not sent: `VpnService.Builder` fixes the kernel name
  * before `detachFd()`.
@@ -82,9 +83,7 @@ object VpnConfigBuilder {
     fun buildConfigJson(
         vlessUri: String,
         dohUrl: String,
-        ipv4Only: Boolean,
         rejectQuic: Boolean,
-        bypassCidrs: List<String>,
         serverIp: String? = null,
         logLevel: String = "info",
         maxTcpConnections: Int? = null,
@@ -99,10 +98,7 @@ object VpnConfigBuilder {
             .put("tun_ipv4", TUN_IPV4)
             .put("tun_dns_ipv4", TUN_DNS_IPV4)
             .put("doh_url", dohUrl)
-            .put("ipv4_only", ipv4Only)
-            .put("reject_ipv6", ipv4Only)
             .put("reject_quic", rejectQuic)
-            .put("bypass_cidrs", JSONArray(bypassCidrs))
             .put("dns_stale_grace_secs", dnsStaleGraceSecs)
             .put("log_level", logLevel)
         // Pre-resolved before the TUN exists; omitted when resolution failed.

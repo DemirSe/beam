@@ -10,7 +10,7 @@
  *
  *   requests:  STATUS | CONNECT | DISCONNECT | RESTART | IMPORT_LINK <vless://...>
  *   replies :  OK state=<s> ifname=<n|none> server=<host:port|none>
- *                 rtt_ms=<ms|none> reason=<tok> bypass_ok=<0|1>
+ *                 rtt_ms=<ms|none> reason=<tok>
  *                 dial_failures=<n> generation=<n> drops=<drops|none>
  *              OK <key>=<value> ...        (command replies: state= or server=)
  *              ERR code=<tok> msg=<single line text>
@@ -58,7 +58,6 @@ typedef struct {
     bool has_rtt;
     unsigned long long rtt_ms;
     char reason[64];
-    bool bypass_ok;
     unsigned long long dial_failures;
     unsigned long long generation;
     char drops[256];
@@ -149,11 +148,6 @@ static inline void beam_ipc_set_field(BeamIpcStatus *st, const char *key, size_t
     } else if (klen == 6 && memcmp(key, "reason", 6) == 0) {
         if (!none)
             beam_ipc_store(st->reason, sizeof(st->reason), value, vlen);
-    } else if (klen == 9 && memcmp(key, "bypass_ok", 9) == 0) {
-        if (vlen == 1 && value[0] == '1')
-            st->bypass_ok = true;
-        else if (vlen == 1 && value[0] == '0')
-            st->bypass_ok = false;
     } else if (klen == 13 && memcmp(key, "dial_failures", 13) == 0) {
         if (beam_ipc_parse_u64(value, vlen, &num))
             st->dial_failures = num;
@@ -243,7 +237,6 @@ static inline bool beam_ipc_parse_line(const char *line, size_t len, BeamIpcStat
     if (!line || !out)
         return false;
     memset(out, 0, sizeof(*out));
-    out->bypass_ok = true; /* an absent key means "no known bypass problem" */
 
     if (!beam_ipc_strip_line(line, len, &n) || n < 2)
         return false;
@@ -312,7 +305,7 @@ static inline bool beam_ipc_parse_command_reply(const char *line, size_t len, bo
 /*
  * Maps a parsed status to the tray state. Mirrors the Linux beam-tray rules:
  * `reason` (not the lifetime `dial_failures` counter) decides the degraded
- * dial case, and a connected link without every bypass route is degraded.
+ * dial case.
  */
 static inline TrayState beam_ipc_derive_tray_state(const BeamIpcStatus *st)
 {
@@ -321,9 +314,9 @@ static inline TrayState beam_ipc_derive_tray_state(const BeamIpcStatus *st)
     if (st->is_err)
         return TRAY_STATE_ERROR;
     if (strcmp(st->state, "connected") == 0)
-        return st->bypass_ok ? TRAY_STATE_CONNECTED : TRAY_STATE_DEGRADED;
+        return TRAY_STATE_CONNECTED;
     if (strcmp(st->state, "idle") == 0)
-        return st->bypass_ok ? TRAY_STATE_IDLE : TRAY_STATE_DEGRADED;
+        return TRAY_STATE_IDLE;
     if (strcmp(st->state, "reconnecting") == 0)
         return strcmp(st->reason, "dial_failures") == 0 ? TRAY_STATE_DEGRADED
                                                         : TRAY_STATE_RECONNECTING;
@@ -392,14 +385,9 @@ static inline void beam_ipc_format_status_text(const BeamIpcStatus *st, TrayStat
         break;
     case TRAY_STATE_DEGRADED: {
         bool dial = st && strcmp(st->reason, "dial_failures") == 0;
-        bool bypass = st && !st->bypass_ok;
 
-        if (dial && bypass)
-            beam_ipc_copy(out, out_cap, "beam: Degraded (dial failures, bypass missing)");
-        else if (dial)
+        if (dial)
             beam_ipc_copy(out, out_cap, "beam: Degraded (dial failures)");
-        else if (bypass)
-            beam_ipc_copy(out, out_cap, "beam: Degraded (bypass missing)");
         else
             beam_ipc_copy(out, out_cap, "beam: Degraded");
         break;

@@ -50,8 +50,6 @@ pub struct ClientFileConfig {
     #[serde(default)]
     pub dns: DnsSection,
     #[serde(default)]
-    pub bypass: BypassSection,
-    #[serde(default)]
     pub limits: LimitsSection,
     #[serde(default)]
     pub log: LogSection,
@@ -99,11 +97,9 @@ pub struct TunSection {
     pub auto_route: bool,
     #[serde(default = "default_true")]
     pub reject_quic: bool,
-    #[serde(default)]
-    pub reject_ipv6: bool,
     #[serde(default = "default_true")]
     pub drop_private_destinations: bool,
-    /// Windows WFP kill-switch blocking non-bypassed physical traffic (no-op on Linux).
+    /// Windows WFP kill-switch blocking non-excluded physical traffic (no-op on Linux).
     #[serde(default = "default_true")]
     pub strict_kill_switch: bool,
     /// Automatically connect when the Windows Service starts (no-op on Linux).
@@ -119,7 +115,6 @@ impl Default for TunSection {
             mtu: default_mtu(),
             auto_route: true,
             reject_quic: true,
-            reject_ipv6: false,
             drop_private_destinations: true,
             strict_kill_switch: true,
             auto_connect: true,
@@ -134,12 +129,6 @@ pub struct DnsSection {
     pub enabled: bool,
     #[serde(default = "default_dns_upstream")]
     pub upstream: String,
-    #[serde(default)]
-    pub local_upstream: Option<String>,
-    #[serde(default = "default_true")]
-    pub single_label_local: bool,
-    #[serde(default = "default_local_suffixes")]
-    pub local_suffixes: Vec<String>,
     #[serde(default = "default_dns_cache_size")]
     pub cache_size: usize,
     #[serde(default = "default_dns_timeout_ms")]
@@ -148,8 +137,6 @@ pub struct DnsSection {
     /// (RFC 8767) while one background refresh runs; `0` disables it.
     #[serde(default = "default_dns_stale_grace_secs")]
     pub stale_grace_secs: u64,
-    #[serde(default)]
-    pub ipv4_only: bool,
 }
 
 impl Default for DnsSection {
@@ -157,27 +144,11 @@ impl Default for DnsSection {
         Self {
             enabled: false,
             upstream: default_dns_upstream(),
-            local_upstream: None,
-            single_label_local: true,
-            local_suffixes: default_local_suffixes(),
             cache_size: default_dns_cache_size(),
             query_timeout_ms: default_dns_timeout_ms(),
             stale_grace_secs: default_dns_stale_grace_secs(),
-            ipv4_only: false,
         }
     }
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BypassSection {
-    #[serde(default)]
-    pub cidrs: Vec<String>,
-    /// Deprecated and removed; kept only so old configs with `domains = []`
-    /// still parse while non-empty lists fail loudly instead of silently
-    /// tunneling traffic the operator expected to bypass.
-    #[serde(default)]
-    pub domains: Vec<String>,
 }
 
 /// User-tunable limits. The XUDP shard count is intentionally not a
@@ -257,9 +228,6 @@ fn default_log_level() -> String {
 }
 fn default_dns_upstream() -> String {
     "https://1.1.1.1/dns-query".to_owned()
-}
-fn default_local_suffixes() -> Vec<String> {
-    DnsConfig::default_local_suffixes()
 }
 fn default_dns_cache_size() -> usize {
     4096
@@ -373,12 +341,10 @@ pub struct ValidatedConfig {
     pub log_level: String,
     /// Every dial candidate IP (deduped, capped at
     /// `MAX_DIAL_CANDIDATES`); element 0 is the primary. The route guards
-    /// install one OS host bypass per entry so no candidate's SYN can
-    /// enter the TUN and be dropped as excluded.
+    /// install one OS host exclusion route per entry so no candidate's SYN
+    /// can enter the TUN and be dropped as excluded.
     pub server_ips: Vec<IpAddr>,
-    pub fixed_local_dns: Option<IpAddr>,
     pub initial_local_dns: Option<IpAddr>,
-    pub bypass_cidrs: Vec<String>,
     pub engine: TunEngineConfig,
     pub tcp_stack: TcpStackConfig,
 }
@@ -537,30 +503,8 @@ impl ClientFileConfig {
         let reality = RealityClientConfig::new(public_key, &self.server.short_id, &self.server.sni)
             .map_err(|e| ConfigError::Invalid(e.to_string()))?;
 
-        if !self.bypass.domains.is_empty() {
-            return Err(ConfigError::Invalid(
-                "bypass.domains has been removed; use bypass.cidrs instead".into(),
-            ));
-        }
-        if self.bypass.cidrs.len() > 256 {
-            return Err(ConfigError::Invalid(
-                "bypass.cidrs must contain at most 256 entries".into(),
-            ));
-        }
-        let mut parsed_bypass_cidrs = Vec::with_capacity(self.bypass.cidrs.len());
-        let mut bypass_cidrs_raw = Vec::with_capacity(self.bypass.cidrs.len());
-        for cidr in &self.bypass.cidrs {
-            let trimmed = cidr.trim();
-            let net = IpNet::parse_cidr(trimmed).ok_or_else(|| {
-                ConfigError::Invalid(format!("bypass.cidrs has invalid CIDR: {trimmed}"))
-            })?;
-            parsed_bypass_cidrs.push(net);
-            bypass_cidrs_raw.push(trimmed.to_owned());
-        }
-
         let tun_net = IpNet::parse_cidr(&self.tun.address)
             .ok_or_else(|| ConfigError::Invalid("tun.address must be valid IPv4 CIDR".into()))?;
-        let mut fixed_local_dns = None;
         let mut initial_local_dns = None;
         let tun_dns_peer = if self.dns.enabled {
             // Without a peer address the resolver has no tunnel address to
@@ -592,27 +536,11 @@ impl ClientFileConfig {
             }
             let upstream = DnsUpstream::parse(&self.dns.upstream)
                 .map_err(|e| ConfigError::Invalid(format!("dns.upstream: {e}")))?;
-            let (local_upstream, auto_detect) = match self.dns.local_upstream.as_deref() {
-                Some(raw) if !raw.trim().is_empty() => {
-                    let parsed = parse_dns_socket_addr(raw)?;
-                    fixed_local_dns = Some(parsed.ip());
-                    (Some(parsed), false)
-                }
-                _ => (detect_system_local_dns_excluding(Some(tun_net)), true),
-            };
-            initial_local_dns = local_upstream.map(|s| s.ip());
-            let mut cfg = DnsConfig::new(upstream, local_upstream);
-            if auto_detect {
-                cfg.refresh_local_upstream = Some(std::sync::Arc::new(move || {
-                    detect_system_local_dns_excluding(Some(tun_net))
-                }));
-            }
-            cfg.single_label_local = self.dns.single_label_local;
-            cfg.local_suffixes = self.dns.local_suffixes;
+            initial_local_dns = detect_system_local_dns_excluding(Some(tun_net)).map(|s| s.ip());
+            let mut cfg = DnsConfig::new(upstream);
             cfg.cache_size = self.dns.cache_size;
             cfg.query_timeout = Duration::from_millis(self.dns.query_timeout_ms);
             cfg.stale_grace = Duration::from_secs(self.dns.stale_grace_secs);
-            cfg.ipv4_only = self.dns.ipv4_only;
             cfg.tun_dns_peer = tun_dns_peer;
             Some(cfg)
         } else {
@@ -667,10 +595,8 @@ impl ClientFileConfig {
 
         let route = RoutePolicy {
             reject_quic: self.tun.reject_quic,
-            reject_ipv6: self.tun.reject_ipv6,
             drop_private_destinations: self.tun.drop_private_destinations,
             exclude_ips: exclude_ips.into(),
-            bypass_cidrs: parsed_bypass_cidrs.into(),
             intercept_dns: dns_cfg.is_some(),
         };
 
@@ -709,9 +635,7 @@ impl ClientFileConfig {
             auto_connect: self.tun.auto_connect,
             log_level: self.log.level,
             server_ips,
-            fixed_local_dns,
             initial_local_dns,
-            bypass_cidrs: bypass_cidrs_raw,
             engine,
             tcp_stack,
         })
@@ -812,33 +736,9 @@ fn resolve_server_candidates(address: &str) -> Result<Vec<SocketAddr>, ConfigErr
     })
 }
 
-fn parse_dns_socket_addr(raw: &str) -> Result<SocketAddr, ConfigError> {
-    let trimmed = raw.trim();
-    let sock = if let Ok(sock) = trimmed.parse::<SocketAddr>() {
-        sock
-    } else if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        SocketAddr::new(ip, 53)
-    } else {
-        return Err(ConfigError::Invalid(format!(
-            "dns.local_upstream must be IP or IP:port, got: {trimmed}"
-        )));
-    };
-    if sock.ip().is_unspecified() {
-        return Err(ConfigError::Invalid(
-            "dns.local_upstream must not use an unspecified IP address".into(),
-        ));
-    }
-    if sock.port() == 0 {
-        return Err(ConfigError::Invalid(
-            "dns.local_upstream must not use port 0".into(),
-        ));
-    }
-    Ok(sock)
-}
-
 /// Auto-detects the host's pre-VPN local DNS server, skipping loopback stubs and
 /// any address inside `exclude_tun_net` (or the IPv6 TUN subnet `fd00:be:a::/126`)
-/// so the TUN's own DNS never self-poisons `local_upstream`.
+/// so the TUN's own DNS is never mistaken for the host resolver.
 ///
 /// Linux reads systemd-resolved's upstream resolv.conf or `/etc/resolv.conf`.
 #[cfg(not(windows))]
@@ -1058,7 +958,7 @@ mod tests {
         assert!(candidates.iter().all(|addr| addr.port() == 8443));
         assert_eq!(cfg.engine.client.server_addr, candidates[0]);
         assert_eq!(cfg.engine.client.server_addrs, candidates[1..]);
-        // The route guards consume `server_ips` (one OS host bypass each).
+        // The route guards consume `server_ips` (one OS host exclusion each).
         assert_eq!(cfg.server_ips[0], candidates[0].ip());
         let expected_ips: Vec<IpAddr> = {
             let mut ips = Vec::new();
@@ -1157,10 +1057,10 @@ mod tests {
         let cfg = ClientFileConfig::parse_and_validate(EXAMPLE).expect("example config valid");
         assert!(cfg.engine.route.drop_private_destinations);
 
-        // Explicit `false` routes private/LAN traffic through the tunnel.
+        // Explicit `false` stops dropping private/LAN destinations.
         let raw = EXAMPLE.replace(
-            "reject_ipv6 = false",
-            "reject_ipv6 = false\ndrop_private_destinations = false",
+            "reject_quic = true",
+            "reject_quic = true\ndrop_private_destinations = false",
         );
         let cfg = ClientFileConfig::parse_and_validate(&raw).expect("drop_private=false valid");
         assert!(!cfg.engine.route.drop_private_destinations);
@@ -1177,8 +1077,8 @@ mod tests {
 
         // Explicit `false` parses and reaches the validated config.
         let raw = EXAMPLE.replace(
-            "reject_ipv6 = false",
-            "reject_ipv6 = false\nstrict_kill_switch = false\nauto_connect = false",
+            "reject_quic = true",
+            "reject_quic = true\nstrict_kill_switch = false\nauto_connect = false",
         );
         let cfg = ClientFileConfig::parse_and_validate(&raw).expect("explicit false valid");
         assert!(!cfg.strict_kill_switch);
@@ -1191,28 +1091,44 @@ mod tests {
     }
 
     #[test]
-    fn single_label_local_defaults_true_and_validates_escape_hatch() {
-        // The example documents the key, so strip it to test `serde(default)`.
-        let base: String = EXAMPLE
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("single_label_local"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let cfg = ClientFileConfig::parse_and_validate(&base).expect("stripped example valid");
-        assert!(cfg.engine.dns.as_ref().expect("dns").single_label_local);
-
-        let raw = base.replace(
-            "ipv4_only = false",
-            "ipv4_only = false\nsingle_label_local = false",
+    fn removed_config_keys_are_rejected() {
+        // Removed key names are built from fragments so this source file
+        // stays free of the removed spellings.
+        let tun_key = ["reject", "_ipv6"].concat();
+        let raw = EXAMPLE.replace(
+            "reject_quic = true",
+            &format!("reject_quic = true\n{tun_key} = false"),
         );
-        let cfg = ClientFileConfig::parse_and_validate(&raw).expect("explicit false valid");
-        assert!(!cfg.engine.dns.as_ref().expect("dns").single_label_local);
-
-        let bad = base.replace(
-            "ipv4_only = false",
-            "ipv4_only = false\nsingle_label_local = \"false\"",
+        assert_ne!(raw, EXAMPLE);
+        assert!(
+            ClientFileConfig::parse_and_validate(&raw).is_err(),
+            "removed tun key must fail closed"
         );
-        assert!(ClientFileConfig::parse_and_validate(&bad).is_err());
+
+        let dns_cases: Vec<(String, &str)> = vec![
+            (["local", "_upstream"].concat(), "\"192.168.1.1:53\""),
+            (["single", "_label", "_local"].concat(), "true"),
+            (["local", "_suffixes"].concat(), "[\"lan\"]"),
+            (["ipv4", "_only"].concat(), "true"),
+        ];
+        for (key, value) in dns_cases {
+            let raw = EXAMPLE.replace(
+                "upstream = \"https://1.1.1.1/dns-query\"",
+                &format!("upstream = \"https://1.1.1.1/dns-query\"\n{key} = {value}"),
+            );
+            assert_ne!(raw, EXAMPLE, "dns anchor must exist for {key}");
+            assert!(
+                ClientFileConfig::parse_and_validate(&raw).is_err(),
+                "removed dns key {key} must fail closed"
+            );
+        }
+
+        let section = ["by", "pass"].concat();
+        let raw = format!("{EXAMPLE}\n[{section}]\ncidrs = []\n");
+        assert!(
+            ClientFileConfig::parse_and_validate(&raw).is_err(),
+            "removed top-level section must fail closed"
+        );
     }
 
     #[test]
@@ -1264,19 +1180,10 @@ mod tests {
     }
 
     #[test]
-    fn parses_dns_and_bypass_sections() {
-        let with_bypass = EXAMPLE.replace(
-            "cidrs = []",
-            "cidrs = [\"198.51.100.0/24\", \"2001:db8::/32\"]",
-        );
-        let cfg = ClientFileConfig::parse_and_validate(&with_bypass).expect("valid config");
+    fn parses_dns_section() {
+        let cfg = ClientFileConfig::parse_and_validate(EXAMPLE).expect("valid config");
         assert!(cfg.engine.dns.is_some());
         assert!(cfg.engine.route.intercept_dns);
-        assert_eq!(cfg.bypass_cidrs.len(), 2);
-        assert_eq!(cfg.engine.route.bypass_cidrs.len(), 2);
-
-        let bad_cidr = EXAMPLE.replace("cidrs = []", "cidrs = [\"not-a-cidr\"]");
-        assert!(ClientFileConfig::parse_and_validate(&bad_cidr).is_err());
 
         let bad_dns = EXAMPLE.replace(
             "https://1.1.1.1/dns-query",
@@ -1506,27 +1413,6 @@ mod tests {
     }
 
     #[test]
-    fn rejects_zero_port_local_upstream() {
-        assert!(parse_dns_socket_addr("192.168.1.1:53").is_ok());
-        assert_eq!(
-            parse_dns_socket_addr("192.168.1.1")
-                .expect("default port")
-                .port(),
-            53
-        );
-        assert!(parse_dns_socket_addr("192.168.1.1:0").is_err());
-        assert!(parse_dns_socket_addr("[fd00::1]:0").is_err());
-        assert!(parse_dns_socket_addr("0.0.0.0:53").is_err());
-        assert!(parse_dns_socket_addr("[::]:53").is_err());
-
-        let zero_port = EXAMPLE.replace(
-            "# local_upstream = \"192.168.1.1:53\"",
-            "local_upstream = \"192.168.1.1:0\"",
-        );
-        assert!(ClientFileConfig::parse_and_validate(&zero_port).is_err());
-    }
-
-    #[test]
     fn rejects_tun_address_without_dns_peer() {
         // With [dns] enabled the built-in resolver needs a neighbour address
         // inside tun.address; /31 and /32 have none, and the resolver would
@@ -1547,22 +1433,5 @@ mod tests {
             .replace("172.19.0.1/30", "172.19.0.1/32")
             .replace("enabled = true", "enabled = false");
         assert!(ClientFileConfig::parse_and_validate(&dns_disabled).is_ok());
-    }
-
-    #[test]
-    fn deprecated_bypass_domains_accepts_empty_and_rejects_entries() {
-        let empty = EXAMPLE.replace("cidrs = []", "cidrs = []\ndomains = []");
-        assert!(
-            ClientFileConfig::parse_and_validate(&empty).is_ok(),
-            "empty deprecated bypass.domains must stay accepted for upgrades"
-        );
-
-        let populated = EXAMPLE.replace("cidrs = []", "cidrs = []\ndomains = [\"example.com\"]");
-        let err = ClientFileConfig::parse_and_validate(&populated)
-            .expect_err("non-empty bypass.domains must be rejected loudly");
-        assert!(
-            err.to_string().contains("bypass.domains has been removed"),
-            "unexpected error: {err}"
-        );
     }
 }

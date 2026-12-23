@@ -120,7 +120,6 @@ class SettingsFragment : Fragment() {
                 binding.inputDohCustom.setText(settings.dohUrl)
             }
         }
-        binding.switchIpv4Only.isChecked = settings.ipv4Only
         binding.switchQuic.isChecked = settings.rejectQuic
         binding.switchUnmetered.isChecked = settings.treatAsUnmetered
         binding.switchStartOnBoot.isChecked = settings.startOnBoot
@@ -206,7 +205,6 @@ class SettingsFragment : Fragment() {
 
         val settings = AppSettings(
             dohUrl = dohUrl,
-            ipv4Only = binding.switchIpv4Only.isChecked,
             rejectQuic = binding.switchQuic.isChecked,
             bypassCidrs = normalizedCidrs,
             startOnBoot = binding.switchStartOnBoot.isChecked,

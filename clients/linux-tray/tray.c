@@ -4,8 +4,7 @@
  * The tray is deliberately small: it reports whether beamtun0 is present and
  * calls the fixed-command root helper to bring the tunnel up or down. It also
  * surfaces the beam-client status file (`/run/beam-client/status`), including
- * degraded states when bypass routes are missing or authenticated dials keep
- * failing.
+ * degraded states when authenticated dials keep failing.
  */
 
 #define _GNU_SOURCE
@@ -204,7 +203,7 @@ static int tunnel_present(void)
 }
 
 static int read_client_status(char *state_out, size_t state_cap, long *rtt_out,
-                              int *bypass_ok_out, char *reason_out, size_t reason_cap)
+                              char *reason_out, size_t reason_cap)
 {
     FILE *fp;
     /* Wide enough for the longest status line (`drops=...`) without splitting it
@@ -216,8 +215,6 @@ static int read_client_status(char *state_out, size_t state_cap, long *rtt_out,
 
     state_out[0] = '\0';
     *rtt_out = -1;
-    /* Unknown/absent keys mean healthy so older status files keep working. */
-    *bypass_ok_out = 1;
     if (reason_cap > 0)
         reason_out[0] = '\0';
 
@@ -255,12 +252,6 @@ static int read_client_status(char *state_out, size_t state_cap, long *rtt_out,
             if (errno == 0 && end != line + 4 && *end == '\0' && val > 0 &&
                 (long long)(pid_t)val == val)
                 pid = (pid_t)val;
-        } else if (strncmp(line, "bypass_ok=", 10) == 0) {
-            char *end = NULL;
-            errno = 0;
-            long val = strtol(line + 10, &end, 10);
-            if (errno == 0 && end != line + 10 && *end == '\0' && (val == 0 || val == 1))
-                *bypass_ok_out = (int)val;
         } else if (strncmp(line, "reason=", 7) == 0) {
             size_t copy_len = strlen(line + 7);
             if (reason_cap > 0) {
@@ -291,7 +282,6 @@ static void update_ui(void)
     char reason[32];
     char label[96];
     long rtt_ms = -1;
-    int bypass_ok = 1;
     const char *icon = connected ? "network-vpn-symbolic" : "network-vpn-disconnected-symbolic";
     const char *desc = connected ? "Interface up" : "Disconnected";
 
@@ -308,8 +298,8 @@ static void update_ui(void)
     if (g_failed_intent) {
         set_status_label("Beam: error");
     } else if (connected && read_client_status(state, sizeof(state), &rtt_ms,
-                                               &bypass_ok, reason, sizeof(reason))) {
-        if (strcmp(state, "connected") == 0 && bypass_ok) {
+                                               reason, sizeof(reason))) {
+        if (strcmp(state, "connected") == 0) {
             if (rtt_ms >= 0)
                 snprintf(label, sizeof(label), "Beam: connected (%ld ms)", rtt_ms);
             else
@@ -321,13 +311,8 @@ static void update_ui(void)
             icon = "network-vpn-acquiring-symbolic";
             desc = "Waiting for network";
         } else if (strcmp(state, "idle") == 0) {
-            if (!bypass_ok) {
-                snprintf(label, sizeof(label), "Beam: degraded (bypass missing)");
-                desc = "Degraded";
-            } else {
-                snprintf(label, sizeof(label), "Beam: idle");
-                desc = "Idle (unverified)";
-            }
+            snprintf(label, sizeof(label), "Beam: idle");
+            desc = "Idle (unverified)";
             icon = "network-vpn-acquiring-symbolic";
         } else if (strcmp(state, "connected") == 0 || strcmp(state, "reconnecting") == 0) {
             /*
@@ -339,16 +324,12 @@ static void update_ui(void)
              * never emits `state=degraded`.
              */
             int dial_degraded = strcmp(reason, "dial_failures") == 0;
-            if (!bypass_ok && dial_degraded)
-                snprintf(label, sizeof(label), "Beam: degraded (bypass missing, dial failures)");
-            else if (!bypass_ok)
-                snprintf(label, sizeof(label), "Beam: degraded (bypass missing)");
-            else if (dial_degraded)
+            if (dial_degraded)
                 snprintf(label, sizeof(label), "Beam: degraded (dial failures)");
             else
                 snprintf(label, sizeof(label), "Beam: reconnecting...");
             icon = "network-vpn-acquiring-symbolic";
-            desc = (dial_degraded || !bypass_ok) ? "Degraded" : "Reconnecting";
+            desc = dial_degraded ? "Degraded" : "Reconnecting";
         } else {
             snprintf(label, sizeof(label), "Beam: reconnecting...");
             icon = "network-vpn-acquiring-symbolic";

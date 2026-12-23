@@ -14,30 +14,19 @@ address = "172.19.0.1/30"
 mtu = 1500
 auto_route = true
 reject_quic = true
-# Set reject_ipv6 = true (with dns.ipv4_only = true) when the upstream server
-# has IPv4-only egress so IPv6 fails fast while split routes prevent leaks.
-reject_ipv6 = false
+# IPv6 traffic is always rejected fast (RST/ICMP); there is no option for it.
 
 [dns]
 enabled = true
 # DoH only ("https://1.1.1.1/dns-query" or "https://dns.nextdns.io/<id>").
 upstream = "https://1.1.1.1/dns-query"
-# Omit local_upstream to auto-detect the host's pre-VPN local DNS.
-# local_upstream = "192.168.1.1:53"
-local_suffixes = ["lan", "local", "internal"]
-# Dotless names ("router", "nas") use the local resolver by default; set
-# false to forward them to the tunnel.
-single_label_local = true
+# Every name, including dotless ones ("router", "nas"), goes to this
+# upstream through the tunnel. There is no local-resolver split.
 cache_size = 1024
 query_timeout_ms = 4000
 # Serve an expired tunneled answer (TTL 0) for this long past its TTL while
 # one background refresh runs (RFC 8767). 0 disables serve-stale.
 stale_grace_secs = 300
-ipv4_only = false
-
-[bypass]
-# Extra IPv4/IPv6 CIDRs kept outside the tunnel.
-cidrs = []
 
 [limits]
 max_tcp_connections = 256

@@ -102,10 +102,10 @@ The repository root holds no live profile. If a device needs a copy in the
 repository, place it as `mobile-singbox.json` and confirm that Git ignores it.
 The file is ignored by `.gitignore`, but the check is manual.
 
-The profile sets `dns.strategy` to `ipv4_only`, carries no IPv6 TUN address,
-omits the IPv6 DoH bootstrap entries, and rejects IPv6 with the first route rule
-`{"ip_version": 6, "action": "reject"}`. It uses `stack: system`, MTU 1500,
-`auto_route` on, and no generic mux. Like the Linux profile, it rejects UDP/443
+The profile is IPv4-only on every profile, with no option to change that: it
+carries no IPv6 TUN address, omits the IPv6 DoH bootstrap entries, and rejects
+IPv6 with the first route rule `{"ip_version": 6, "action": "reject"}`. It
+uses `stack: system`, MTU 1500, `auto_route` on, and no generic mux. Like the Linux profile, it rejects UDP/443
 before sniffing with `method: default` and `no_drop: true`. H3 fails fast and
 the client falls back to HTTP/2; H3 is intentionally unavailable in this
 profile. The TCP/REALITY path is unchanged.
@@ -116,16 +116,10 @@ The native Windows client (`beam-client.exe` Windows Service + unelevated
 
 ## Native client DNS names
 
-The native `beam-client` resolver treats a name without a dot as local. This
-includes `router`, `nas`, and `localhost`. The resolver sends these names to
-`dns.local_upstream` or the detected local resolver. It does not send them
-through the tunnel. If no local resolver is available, the resolver returns
-SERVFAIL. Dotted names keep the configured upstream.
-
-Set `single_label_local = false` in `[dns]` only when single-label names on
-your host are public. This restores forwarding for dotless names. The default
-value is `true`. The client rejects a value that is not a boolean. This key
-does not create a rule for one name.
+The native `beam-client` resolver sends every name to the configured DoH
+upstream through the tunnel. This includes dotless names such as `router`,
+`nas`, and `localhost`. It does not send any name to a local resolver. There
+is no suffix list and no per-name exception.
 
 ## Desktop server address
 
@@ -151,24 +145,21 @@ under the same bound. It fails when resolution times out or fails.
 Set `stale_grace_secs` in `[dns]` to control serve-stale for tunneled
 answers. The default is 300 s. An expired answer can serve with TTL 0 inside
 the grace while one background refresh runs. Set the value to 0 to disable
-serve-stale. The client accepts values up to 86400. Negative and local
-answers never serve stale.
+serve-stale. The client accepts values up to 86400. Negative answers never
+serve stale.
 
 ## beam-client diagnostics
 
 `beam-client --check` prints the validated TUN and server policy, then one DNS
-summary line: upstream kind and target, the detected or configured
-`local_upstream`, `cache_size`, `ipv4_only`, and the configured suffix counts.
-The DoH target shows the host and port only. The client omits the path because
-it can contain a provider profile ID or token.
+summary line: upstream kind and target and `cache_size`. The DoH target shows
+the host and port only. The client omits the path because it can contain a
+provider profile ID or token.
 
 The client publishes `/run/beam-client/status` as `key=value` lines for
 `beam-tray`: `state`, `ifname`, `ts`, `pid`, `rtt_ms`, `reason`, `generation`,
-`bypass_ok`, `dial_failures`, and, when non-zero, `drops`. DNS outcome counters
-stay internal/API-level and are not published in the status file. The tray ignores keys
-it does not know, so this list can grow without breaking an older tray.
-`bypass_ok` reports the result of the last route check, not only that of the
-current poll tick. A
+`dial_failures`, and, when non-zero, `drops`. DNS outcome counters stay
+internal/API-level and are not published in the status file. The tray ignores
+keys it does not know, so this list can grow without breaking an older tray. A
 `reason` of `dial_failures` means authenticated upstream dials keep failing, so
 a bare TCP connect to the server no longer reports the link as connected. The
 client reports this state while a new dial failure is no more than 20 s old, and
@@ -183,13 +174,10 @@ states: `state=connected` with `reason=dial_activity` after a verified dial;
 with `reason=dial_failures` while fresh dial failures degrade the link; and
 `state=waiting_network` when no gateway is available. They never emit
 `state=degraded`. The tray shows green `Beam: connected` (with RTT when
-reported) only for `state=connected` with `bypass_ok != 0`. It shows
-`Beam: idle` for `state=idle` with `bypass_ok != 0`. The Windows tray shows
-`beam: Idle` for the same state. A missing bypass route still shows the
-degraded bypass text. It shows a degraded warning for `state=connected` with
-`bypass_ok=0` (`Beam: degraded (bypass missing)`), for `state=reconnecting`
-with `reason=dial_failures` (`Beam: degraded (dial failures)`, combined with
-the bypass text when both apply), and plain `Beam: reconnecting...` or
+reported) for `state=connected`. It shows `Beam: idle` for `state=idle`. The
+Windows tray shows `beam: Idle` for the same state. It shows a degraded
+warning for `state=reconnecting` with `reason=dial_failures`
+(`Beam: degraded (dial failures)`), and plain `Beam: reconnecting...` or
 `Beam: waiting for network...` otherwise. The `dial_failures` count is a
 lifetime counter, so the tray matches on `reason`, not on the count. The tray
 returns to green `Beam: connected` automatically once the status file reports

@@ -87,13 +87,7 @@ fn main() {
     let dst: SocketAddr = "172.19.0.2:53".parse().expect("dst");
 
     let mut cache = DnsCache::new(64);
-    cache.insert(
-        &parsed,
-        Arc::from(response.as_slice()),
-        300,
-        false,
-        Instant::now(),
-    );
+    cache.insert(&parsed, Arc::from(response.as_slice()), 300, Instant::now());
 
     // Old path: clone the whole cached wire buffer, patch tx_id, build packet.
     let start = Instant::now();
