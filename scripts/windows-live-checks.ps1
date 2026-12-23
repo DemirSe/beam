@@ -495,10 +495,11 @@ function Test-DnsLeak {
             return
         }
         Ensure-BoundDnsType
-        # The client deliberately permits plaintext DNS to the pre-VPN resolver
-        # (`permit_cidrs` includes `local_dns_ip`) so bypass suffixes still
-        # resolve, so that server is not a leak signal. Any *other* port-53
-        # destination must be blocked, which is what this check asserts.
+        # There is no physical-resolver permit: its on-link route keeps
+        # queries out of the tunnel and the WFP DNS block stops them, so
+        # the physical resolver answering is neither expected nor a leak
+        # signal either way. Any port-53 destination reached over the
+        # physical NIC must fail, which is what this check asserts.
         $publicTargets = @('1.1.1.1', '8.8.8.8')
         $deadline = [DateTime]::UtcNow.AddSeconds($script:CheckTimeoutSec)
         $leaked = $false
@@ -506,13 +507,14 @@ function Test-DnsLeak {
         $blocked = 0
         $probeErrors = 0
         $controlled = 0
-        $localPermitAnswered = $false
+        $physicalDnsAnswered = $false
         foreach ($entry in $plan) {
             if ([DateTime]::UtcNow -ge $deadline) { break }
             try {
-                # Informational: the permitted resolver should still answer.
+                # Informational: record whether the physical resolver still
+                # answers when bound to its own NIC (expected: blocked).
                 $rcPermit = [BeamBoundDns]::TryBoundQuery([string]$entry['Server'], [int]$entry['IfIndex'], [string]$entry['LocalIp'], $DualStackName, 3000)
-                if ($rcPermit -eq 1) { $localPermitAnswered = $true }
+                if ($rcPermit -eq 1) { $physicalDnsAnswered = $true }
             } catch {
             }
             foreach ($target in $publicTargets) {
@@ -537,7 +539,7 @@ function Test-DnsLeak {
             }
             if ($leaked) { break }
         }
-        Write-Host ('local_dns_permit_answered=' + $localPermitAnswered.ToString().ToLowerInvariant())
+        Write-Host ('physical_dns_answered=' + $physicalDnsAnswered.ToString().ToLowerInvariant())
         Write-Host ('dns_probe_controlled=' + $controlled + ' blocked=' + $blocked + ' unpinned=' + $unpinned + ' errors=' + $probeErrors)
         if ($leaked) {
             Add-Check 'dns_leak' 'fail' 'public_dns_answered'

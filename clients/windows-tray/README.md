@@ -66,12 +66,17 @@ resolved, then run `uninstall.cmd` again.
   the WinTun adapter while connected, preventing Windows Smart Multi-Homed Name
   Resolution (SMHNR) from leaking DNS queries onto physical interfaces.
 
-- **No resolver exception:** there is no local-resolver split. Queries to
-  the physical resolver enter the tunnel through the split routes and are
-  answered by the tunneled DoH interceptor. The WFP permit list contains
-  only the server addresses (machine-wide with
-  `strict_kill_switch = true`, the default; scoped to `beam-client.exe`
-  otherwise). Plaintext DNS egress outside the WinTun adapter stays blocked.
+- **No resolver exception:** there is no local-resolver split and no
+  physical-resolver permit. Queries to the LAN resolver do not enter the
+  tunnel (its on-link `/24` route outranks the `/1` split routes); WFP
+  blocks them like all plaintext DNS outside WinTun. Name resolution for
+  apps comes from the TUN adapter's DNS peer (tunneled DoH). Known cost:
+  callers that wait for every adapter's resolver (`Resolve-DnsName`) can
+  stall about 12 s (run 46065050437) until the blocked physical query
+  times out; a fail-fast block (for example a catch-all NRPT rule) is the
+  follow-up. The WFP permit list contains only the server addresses
+  (machine-wide with `strict_kill_switch = true`, the default; scoped to
+  `beam-client.exe` otherwise).
 - **Resolver latency:** a name resolved through the tunnel resolver answers in
   under 1 ms. `Resolve-DnsName` also reports about 18 ms because Windows races
   every adapter's resolver; that time is the Windows resolver, not the tunnel.

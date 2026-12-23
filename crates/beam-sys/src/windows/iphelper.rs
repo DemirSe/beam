@@ -7,34 +7,31 @@
 
 use std::ffi::c_void;
 use std::io;
-use std::mem::size_of;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_BUFFER_OVERFLOW, ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS, ERROR_SUCCESS,
-    FreeLibrary, HANDLE, HMODULE, NO_ERROR, WIN32_ERROR,
+    ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS, ERROR_SUCCESS, FreeLibrary, HANDLE, HMODULE,
+    NO_ERROR, WIN32_ERROR,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     CancelMibChangeNotify2, ConvertInterfaceLuidToGuid, ConvertInterfaceLuidToIndex,
     CreateIpForwardEntry2, CreateUnicastIpAddressEntry, DNS_INTERFACE_SETTINGS,
     DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_NAMESERVER, DeleteIpForwardEntry2, FreeMibTable,
-    GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_FRIENDLY_NAME,
-    GAA_FLAG_SKIP_MULTICAST, GAA_FLAG_SKIP_UNICAST, GetAdaptersAddresses, GetIpForwardTable2,
-    GetIpInterfaceEntry, IF_TYPE_SOFTWARE_LOOPBACK, IP_ADAPTER_ADDRESSES_LH,
-    InitializeIpForwardEntry, InitializeIpInterfaceEntry, InitializeUnicastIpAddressEntry,
-    MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE,
-    MIB_UNICASTIPADDRESS_ROW, NotifyIpInterfaceChange, NotifyRouteChange2,
-    NotifyUnicastIpAddressChange, SetInterfaceDnsSettings, SetIpInterfaceEntry,
+    GetIpForwardTable2, GetIpInterfaceEntry, IF_TYPE_SOFTWARE_LOOPBACK, InitializeIpForwardEntry,
+    InitializeIpInterfaceEntry, InitializeUnicastIpAddressEntry, MIB_IPFORWARD_ROW2,
+    MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW,
+    NotifyIpInterfaceChange, NotifyRouteChange2, NotifyUnicastIpAddressChange,
+    SetInterfaceDnsSettings, SetIpInterfaceEntry,
 };
-use windows_sys::Win32::NetworkManagement::Ndis::{IfOperStatusUp, NET_LUID_LH};
+use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows_sys::Win32::Networking::WinSock::{
     ADDRESS_FAMILY, AF_INET, AF_INET6, AF_UNSPEC, IN_ADDR, IN_ADDR_0, IN6_ADDR, IN6_ADDR_0,
     IpDadStatePreferred, IpPrefixOriginManual, IpSuffixOriginManual, SOCKADDR_IN, SOCKADDR_IN6,
-    SOCKADDR_INET, SOCKET_ADDRESS,
+    SOCKADDR_INET,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
@@ -42,24 +39,6 @@ use windows_sys::Win32::System::LibraryLoader::{
 
 /// Lifetime value the IP Helper API treats as "never expires".
 const INFINITE_LIFETIME: u32 = u32::MAX;
-
-/// Port a DNS server address is reported on.
-const DNS_PORT: u16 = 53;
-
-/// `GetAdaptersAddresses` retries before the size negotiation is reported.
-const MAX_ADAPTER_LOOKUP_ATTEMPTS: usize = 4;
-
-/// First `GetAdaptersAddresses` buffer size, in bytes.
-const INITIAL_ADAPTERS_BUFFER_BYTES: u32 = 16 * 1024;
-
-/// Upper bound for the `GetAdaptersAddresses` buffer, in bytes.
-const MAX_ADAPTERS_BUFFER_BYTES: u32 = 1024 * 1024;
-
-/// Adapter entries scanned per lookup, so a malformed list cannot loop forever.
-const MAX_ADAPTERS_SCANNED: usize = 1024;
-
-/// DNS server entries scanned per adapter, for the same reason.
-const MAX_DNS_SERVERS_SCANNED: usize = 64;
 
 /// A route row as the tunnel manages it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -354,79 +333,6 @@ pub fn detect_physical_gateways(exclude_luid: u64) -> io::Result<PhysicalGateway
         v4: v4.map(|(gateway, _)| gateway),
         v6: v6.map(|(gateway, _)| gateway),
     })
-}
-
-/// Returns the first usable DNS server of the physical adapters.
-///
-/// Adapters on `exclude_luid` (the tunnel adapter), loopback adapters, and
-/// adapters that are not up are skipped, and so are servers that cannot answer
-/// a query: loopback, unspecified, link-local, multicast, the Windows
-/// site-local sentinels, and any address inside `exclude_v4_net`.
-pub fn detect_system_local_dns(
-    exclude_luid: u64,
-    exclude_v4_net: Option<(Ipv4Addr, u8)>,
-) -> io::Result<Option<SocketAddr>> {
-    detect_system_local_dns_for_luid(exclude_luid, None, exclude_v4_net)
-}
-
-/// Same as [`detect_system_local_dns`], but prefers the DNS server configured
-/// on `preferred_luid` (typically the active physical default gateway's
-/// interface) before falling back to other up physical adapters, so virtual
-/// adapters (WSL, Hyper-V, Docker) cannot hijack local DNS detection.
-pub fn detect_system_local_dns_for_luid(
-    exclude_luid: u64,
-    preferred_luid: Option<u64>,
-    exclude_v4_net: Option<(Ipv4Addr, u8)>,
-) -> io::Result<Option<SocketAddr>> {
-    let adapters = AdapterBuffer::load()?;
-    let mut adapter = adapters.first();
-    let mut scanned_adapters = 0_usize;
-    let mut fallback: Option<SocketAddr> = None;
-
-    while !adapter.is_null() && scanned_adapters < MAX_ADAPTERS_SCANNED {
-        scanned_adapters += 1;
-        // SAFETY: `adapter` points at one initialized `IP_ADAPTER_ADDRESSES_LH`
-        // entry of the live `adapters` buffer, and `Next` is read before the
-        // buffer is dropped.
-        let entry = unsafe { &*adapter };
-        adapter = entry.Next;
-
-        let luid = luid_value(&entry.Luid);
-        if luid == exclude_luid
-            || entry.OperStatus != IfOperStatusUp
-            || entry.IfType == IF_TYPE_SOFTWARE_LOOPBACK
-        {
-            continue;
-        }
-        let is_preferred = preferred_luid == Some(luid);
-        if !is_preferred && fallback.is_some() {
-            continue;
-        }
-
-        let mut server = entry.FirstDnsServerAddress;
-        let mut scanned_servers = 0_usize;
-        while !server.is_null() && scanned_servers < MAX_DNS_SERVERS_SCANNED {
-            scanned_servers += 1;
-            // SAFETY: `server` points at one initialized
-            // `IP_ADAPTER_DNS_SERVER_ADDRESS_XP` entry of the live buffer.
-            let server_entry = unsafe { &*server };
-            server = server_entry.Next;
-
-            let Some(ip) = socket_address_to_ip(&server_entry.Address) else {
-                continue;
-            };
-            if is_usable_dns_server(ip, exclude_v4_net) {
-                let addr = SocketAddr::new(ip, DNS_PORT);
-                if is_preferred || preferred_luid.is_none() {
-                    return Ok(Some(addr));
-                }
-                fallback = Some(addr);
-                break;
-            }
-        }
-    }
-
-    Ok(fallback)
 }
 
 /// Event-driven watcher for route, interface, and unicast IP address changes.
@@ -737,42 +643,6 @@ fn sockaddr_inet_to_ip(family: ADDRESS_FAMILY, address: &SOCKADDR_INET) -> Optio
     }
 }
 
-/// Converts a socket address from the adapter list into an address.
-///
-/// The reported length decides which socket address layout may be read, so a
-/// short buffer is refused instead of over-read.
-fn socket_address_to_ip(address: &SOCKET_ADDRESS) -> Option<IpAddr> {
-    if address.lpSockaddr.is_null() {
-        return None;
-    }
-    let length = usize::try_from(address.iSockaddrLength).ok()?;
-    if length < size_of::<u16>() {
-        return None;
-    }
-    // SAFETY: the pointer is non-null and addresses an initialized `SOCKADDR`
-    // header inside the adapter buffer that is alive for this call.
-    let family = unsafe { (*address.lpSockaddr).sa_family };
-    match family {
-        AF_INET if length >= size_of::<SOCKADDR_IN>() => {
-            // SAFETY: the family tag is `AF_INET` and the reported length covers
-            // a whole `SOCKADDR_IN`, so the pointer addresses an initialized
-            // value of that type.
-            let ipv4 = unsafe { &*address.lpSockaddr.cast::<SOCKADDR_IN>() };
-            // SAFETY: `S_addr` is the initialized address member of the union.
-            let bytes = unsafe { ipv4.sin_addr.S_un.S_addr }.to_ne_bytes();
-            Some(IpAddr::V4(Ipv4Addr::from(bytes)))
-        }
-        AF_INET6 if length >= size_of::<SOCKADDR_IN6>() => {
-            // SAFETY: the family tag is `AF_INET6` and the reported length covers
-            // a whole `SOCKADDR_IN6`, so the pointer addresses an initialized
-            // value of that type with all 16 address bytes set.
-            let ipv6 = unsafe { &*address.lpSockaddr.cast::<SOCKADDR_IN6>() };
-            Some(IpAddr::V6(Ipv6Addr::from(unsafe { ipv6.sin6_addr.u.Byte })))
-        }
-        _ => None,
-    }
-}
-
 /// Reports whether `ip` can be the next hop of a default route.
 ///
 /// Unspecified, loopback, multicast, IPv4 broadcast, and IPv4 link-local
@@ -789,57 +659,6 @@ fn is_usable_gateway(ip: IpAddr) -> bool {
         }
         IpAddr::V6(v6) => !(v6.is_unspecified() || v6.is_loopback() || v6.is_multicast()),
     }
-}
-
-/// Reports whether `ip` can answer DNS queries for the tunnel.
-///
-/// Link-local servers are excluded because the answer does not say which link
-/// they belong to.
-fn is_usable_dns_server(ip: IpAddr, exclude_v4_net: Option<(Ipv4Addr, u8)>) -> bool {
-    if !is_usable_gateway(ip) {
-        return false;
-    }
-    match ip {
-        IpAddr::V4(v4) => {
-            !v4.is_link_local() && !exclude_v4_net.is_some_and(|net| cidr_contains_v4(net, v4))
-        }
-        IpAddr::V6(v6) => !is_link_local_v6(v6) && !is_windows_site_local_dns(v6),
-    }
-}
-
-/// Reports whether `ip` is in the IPv6 link-local range `fe80::/10`.
-fn is_link_local_v6(ip: Ipv6Addr) -> bool {
-    (ip.segments()[0] & 0xffc0) == 0xfe80
-}
-
-/// Reports whether `ip` is one of the Windows site-local DNS sentinels.
-///
-/// `fec0:0:0:ffff::1` to `fec0:0:0:ffff::3` are placeholders the stack reports
-/// when a scope has no real IPv6 server, so they must not be handed to a client.
-fn is_windows_site_local_dns(ip: Ipv6Addr) -> bool {
-    let segments = ip.segments();
-    segments[0] == 0xfec0
-        && segments[1] == 0
-        && segments[2] == 0
-        && segments[3] == 0xffff
-        && segments[4] == 0
-        && segments[5] == 0
-        && segments[6] == 0
-        && matches!(segments[7], 1..=3)
-}
-
-/// Reports whether `candidate` is inside the IPv4 network `net`.
-fn cidr_contains_v4(net: (Ipv4Addr, u8), candidate: Ipv4Addr) -> bool {
-    let (base, prefix_len) = net;
-    if prefix_len > 32 {
-        return false;
-    }
-    let mask = if prefix_len == 0 {
-        0
-    } else {
-        u32::MAX << (32 - u32::from(prefix_len))
-    };
-    (u32::from(base) & mask) == (u32::from(candidate) & mask)
 }
 
 /// Renders `servers` as the space-separated list the DNS API expects.
@@ -955,63 +774,6 @@ impl Drop for ForwardTable {
     }
 }
 
-/// Owns the `GetAdaptersAddresses` result buffer for one lookup.
-struct AdapterBuffer {
-    storage: Vec<u64>,
-}
-
-impl AdapterBuffer {
-    /// Fills the adapter list, growing the buffer at most a few times.
-    fn load() -> io::Result<Self> {
-        let flags = GAA_FLAG_INCLUDE_GATEWAYS
-            | GAA_FLAG_SKIP_ANYCAST
-            | GAA_FLAG_SKIP_MULTICAST
-            | GAA_FLAG_SKIP_UNICAST
-            | GAA_FLAG_SKIP_FRIENDLY_NAME;
-        let mut size = INITIAL_ADAPTERS_BUFFER_BYTES;
-        let mut storage: Vec<u64> = Vec::new();
-
-        for _ in 0..MAX_ADAPTER_LOOKUP_ATTEMPTS {
-            size = size.clamp(INITIAL_ADAPTERS_BUFFER_BYTES, MAX_ADAPTERS_BUFFER_BYTES);
-            // `u64` elements keep the buffer 8-byte aligned for the adapter
-            // structs, and the element count covers at least `size` bytes.
-            storage.clear();
-            storage.resize(size.div_ceil(8) as usize, 0);
-
-            // SAFETY: `storage` holds at least `size` bytes behind an aligned
-            // pointer, which is what `size` reports to the API. The call fills
-            // that memory with one `IP_ADAPTER_ADDRESSES_LH` list and frees the
-            // temporary storage itself, so only the returned buffer is read.
-            let code = unsafe {
-                GetAdaptersAddresses(
-                    u32::from(AF_UNSPEC),
-                    flags,
-                    ptr::null(),
-                    storage.as_mut_ptr().cast(),
-                    &raw mut size,
-                )
-            };
-            if code == ERROR_SUCCESS {
-                return Ok(Self { storage });
-            }
-            if code != ERROR_BUFFER_OVERFLOW {
-                return Err(win32_error(code));
-            }
-            // The call rewrote `size` with the length it needs, and the next
-            // attempt allocates that.
-        }
-
-        Err(io::Error::other(format!(
-            "GetAdaptersAddresses did not fit in {MAX_ADAPTERS_BUFFER_BYTES} bytes after {MAX_ADAPTER_LOOKUP_ATTEMPTS} attempts"
-        )))
-    }
-
-    /// Returns the first adapter of the list, or null for an empty list.
-    fn first(&self) -> *const IP_ADAPTER_ADDRESSES_LH {
-        self.storage.as_ptr().cast()
-    }
-}
-
 /// Handle to the system `dnsapi.dll`, released when dropped.
 struct DnsApiLibrary(HMODULE);
 
@@ -1065,11 +827,11 @@ impl Drop for DnsApiLibrary {
 #[cfg(test)]
 mod tests {
     use super::{
-        ChangeContext, NetworkChangeWatcher, PhysicalGateway, cidr_contains_v4, dispatch_change,
-        format_dns_nameserver_list, ip_to_sockaddr, is_windows_site_local_dns, select_best_gateway,
-        sockaddr_inet_family, sockaddr_inet_to_ip,
+        ChangeContext, NetworkChangeWatcher, PhysicalGateway, dispatch_change,
+        format_dns_nameserver_list, ip_to_sockaddr, select_best_gateway, sockaddr_inet_family,
+        sockaddr_inet_to_ip,
     };
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::net::{IpAddr, Ipv4Addr};
     use std::ptr;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1080,30 +842,6 @@ mod tests {
             interface_index: luid as u32,
             next_hop: next_hop.parse().expect("test gateway address"),
             metric,
-        }
-    }
-
-    #[test]
-    fn windows_site_local_dns_matches_only_the_sentinels() {
-        for suffix in 1..=3 {
-            let address = format!("fec0:0:0:ffff::{suffix}")
-                .parse::<Ipv6Addr>()
-                .expect("sentinel address");
-            assert!(
-                is_windows_site_local_dns(address),
-                "{address} is a sentinel"
-            );
-        }
-        for other in [
-            "fec0:0:0:ffff::4",
-            "fec0:0:0:ffff:0:0:0:0",
-            "fec0:0:0:fffe::1",
-            "fe80::1",
-            "2606:4700::1111",
-            "::",
-        ] {
-            let address = other.parse::<Ipv6Addr>().expect("test address");
-            assert!(!is_windows_site_local_dns(address), "{address} is not");
         }
     }
 
@@ -1143,23 +881,6 @@ mod tests {
             "1.1.1.1 2606:4700::1111"
         );
         assert_eq!(format_dns_nameserver_list(&[]), "");
-    }
-
-    #[test]
-    fn cidr_contains_v4_masks_the_prefix() {
-        let net = (Ipv4Addr::new(10, 0, 0, 0), 8);
-        assert!(cidr_contains_v4(net, Ipv4Addr::new(10, 255, 255, 254)));
-        assert!(!cidr_contains_v4(net, Ipv4Addr::new(11, 0, 0, 1)));
-
-        let host = (Ipv4Addr::new(192, 168, 1, 5), 32);
-        assert!(cidr_contains_v4(host, Ipv4Addr::new(192, 168, 1, 5)));
-        assert!(!cidr_contains_v4(host, Ipv4Addr::new(192, 168, 1, 6)));
-
-        let all = (Ipv4Addr::UNSPECIFIED, 0);
-        assert!(cidr_contains_v4(all, Ipv4Addr::new(8, 8, 8, 8)));
-
-        let invalid = (Ipv4Addr::new(10, 0, 0, 0), 33);
-        assert!(!cidr_contains_v4(invalid, Ipv4Addr::new(10, 0, 0, 1)));
     }
 
     #[test]
