@@ -1509,6 +1509,77 @@ probe_dns() {
   fi
 }
 
+# IPv6 is rejected fast by design (IPv4-only client): the v6 rows pass only
+# when the probe fails quickly, never when v6 transit succeeds.
+probe_http_reject() {
+  local arm=$1 name=$2 host=$3 port=$4
+  local out="$PROBE_DIR/$arm/$name.json"
+  local start end rc=0
+  start=$(date +%s)
+  ip netns exec tun-client "$PYTHON" "$HERE/probe.py" http --host "$host" --port "$port" \
+      --timeout 12 --out "$out" > "$PROBE_DIR/$arm/$name.log" 2>&1 || rc=$?
+  end=$(date +%s)
+  local detail
+  detail="$(json_field "$out" detail)"
+  [ -n "$detail" ] || detail="probe did not produce a result"
+  if [ "$rc" -ne 0 ] && [ $((end - start)) -le 5 ]; then
+    record "$RUN_DIR/results-$arm.tsv" "$name" PASS \
+      "fast IPv6 reject in $((end - start))s: $detail"
+    return
+  fi
+  record "$RUN_DIR/results-$arm.tsv" "$name" FAIL \
+    "expected fast IPv6 reject (rc=$rc after $((end - start))s): $detail"
+  UNEXPECTED_FAIL=1
+}
+
+probe_udp_reject() {
+  local arm=$1 name=$2 host=$3 port=$4
+  local out="$PROBE_DIR/$arm/$name.json"
+  local start end rc=0
+  start=$(date +%s)
+  ip netns exec tun-client "$PYTHON" "$HERE/probe.py" udp --host "$host" --port "$port" --timeout 5 \
+      --out "$out" > "$PROBE_DIR/$arm/$name.log" 2>&1 || rc=$?
+  end=$(date +%s)
+  local detail
+  detail="$(json_field "$out" detail)"
+  [ -n "$detail" ] || detail="probe did not produce a result"
+  if [ "$rc" -ne 0 ] && [ $((end - start)) -le 3 ]; then
+    record "$RUN_DIR/results-$arm.tsv" "$name" PASS \
+      "fast IPv6 reject in $((end - start))s: $detail"
+    return
+  fi
+  record "$RUN_DIR/results-$arm.tsv" "$name" FAIL \
+    "expected fast IPv6 reject (rc=$rc after $((end - start))s): $detail"
+  UNEXPECTED_FAIL=1
+}
+
+probe_dns_reject() {
+  local arm=$1 name=$2 server=$3
+  local log="$PROBE_DIR/$arm/$name.log"
+  local start end rc=0
+  start=$(date +%s)
+  ip netns exec tun-client dig +notcp +time=3 +tries=1 "@$server" target.test AAAA \
+    > "$log" 2>&1 || rc=$?
+  end=$(date +%s)
+  local status
+  status="$(grep -m1 'status:' "$log" | tr -s ' ' | sed 's/^ //' || true)"
+  [ -n "$status" ] || status="$(tail -n 2 "$log" | tr '\n' ' ' || true)"
+  if grep -Eq 'target\.test\.[[:space:]]+[0-9]+[[:space:]]+IN[[:space:]]+AAAA' "$log"; then
+    record "$RUN_DIR/results-$arm.tsv" "$name" FAIL \
+      "IPv6 DNS transit succeeded; expected fast reject: $status"
+    UNEXPECTED_FAIL=1
+    return
+  fi
+  if [ $((end - start)) -le 3 ]; then
+    record "$RUN_DIR/results-$arm.tsv" "$name" PASS \
+      "fast IPv6 reject in $((end - start))s: $status"
+    return
+  fi
+  record "$RUN_DIR/results-$arm.tsv" "$name" FAIL \
+    "expected fast IPv6 reject (rc=$rc after $((end - start))s): $status"
+  UNEXPECTED_FAIL=1
+}
+
 probe_quic() {
   local arm=$1
   if [ "$CURL_HTTP3" != "1" ]; then
@@ -1591,25 +1662,25 @@ run_suite() {
 
   probe_http "$arm" "tcp-http-v4" 10.10.2.2 8080 0
   if [ "$IPV6_AVAILABLE" = "1" ]; then
-    probe_http "$arm" "tcp-http-v6" "fd00:2::2" 8080 0
+    probe_http_reject "$arm" "tcp-http-v6" "fd00:2::2" 8080
   else
     record "$RUN_DIR/results-$arm.tsv" "tcp-http-v6" BLOCKED \
-      "IPv6 is unavailable in the client or target namespace"
+      "IPv6 unavailable in the client namespace; fast-reject not probed"
   fi
   probe_udp "$arm" "udp-echo" 10.10.2.2 9999
   if [ "$IPV6_AVAILABLE" = "1" ]; then
-    probe_udp "$arm" "udp-echo-v6" "fd00:2::2" 9999
+    probe_udp_reject "$arm" "udp-echo-v6" "fd00:2::2" 9999
   else
     record "$RUN_DIR/results-$arm.tsv" "udp-echo-v6" BLOCKED \
-      "IPv6 is unavailable in the client or target namespace"
+      "IPv6 unavailable in the client namespace; fast-reject not probed"
   fi
   probe_udp_sizes "$arm"
   probe_dns "$arm" "dns-udp" "10.10.2.2" A 10.10.2.2
   if [ "$IPV6_AVAILABLE" = "1" ]; then
-    probe_dns "$arm" "dns-udp-v6" "fd00:2::2" AAAA "fd00:2::2"
+    probe_dns_reject "$arm" "dns-udp-v6" "fd00:2::2"
   else
     record "$RUN_DIR/results-$arm.tsv" "dns-udp-v6" BLOCKED \
-      "IPv6 is unavailable in the client or target namespace"
+      "IPv6 unavailable in the client namespace; fast-reject not probed"
   fi
   probe_quic "$arm"
   probe_https_curl "$arm"
