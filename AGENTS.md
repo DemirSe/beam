@@ -14,15 +14,15 @@ Agents write and maintain this repository. These rules keep the repository corre
 - For a one-line text fix, apply the fix directly.
 - For doc-only changes or small non-risky changes (3 files or fewer, with no
   protocol, security, unsafe, or deploy impact), use the fast path: do the work
-  directly in the parent agent, skip the full `docs/COMPATIBILITY.md` +
-  `docs/STRESS-FINDINGS.md` pre-read and the 3-agent QC swarm, and verify
+  directly in the parent agent, skip the full `docs/COMPATIBILITY.md`
+  pre-read and the 3-agent QC swarm, and verify
   directly with `make verify` (or `make test-scripts` for doc-only changes).
 - Do not start a swarm for small work.
 - Do not require document reading for small work.
 
 ## Read first
 
-- For risky, protocol, or >3-file code work, read `README.md`, `docs/COMPATIBILITY.md`, and `docs/STRESS-FINDINGS.md` before you start.
+- For risky, protocol, or >3-file code work, read `README.md` and `docs/COMPATIBILITY.md` before you start.
 
 ## Workflow and reports
 

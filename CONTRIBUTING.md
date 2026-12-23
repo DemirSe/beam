@@ -65,10 +65,10 @@ only says what each path is.
 
 ## Further reading
 
-- `docs/STATE-MACHINES.md` inventories the implicit state in the server and
-  both client launchers. Read it before changing a lifecycle or timeout path.
+- The historical-audits appendix in `docs/COMPATIBILITY.md` summarizes the
+  implicit state in the server and both client launchers. Read it before
+  changing a lifecycle or timeout path.
 - `docs/AUDIT.md` is the historical 2026-11-11 hardening pass.
-- `docs/STRESS-FINDINGS.md` is the historical lab record.
 - `docs/DEPLOY.md` is the server runbook. `docs/CLIENT.md` covers the tray client and mobile profiles.
 
 ## Security reports

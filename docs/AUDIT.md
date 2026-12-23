@@ -46,12 +46,12 @@ idempotent.
 
 **Proven green** (run 42927245182): the same test passes, `dev-audit` success.
 
-Documented in `STATE-MACHINES.md` (register, one-page summary, machine 14,
-cross-cutting notes).
+Documented in the historical-audits appendix in `COMPATIBILITY.md`
+(register summary, machine 14, cross-cutting notes).
 
 ## I1 — replay rejections are counted
 
-`STATE-MACHINES.md` called the missing replay-rejection counter the clearest
+The state-machine audit called the missing replay-rejection counter the clearest
 missing operator signal. `replay_rejected` now increments where `replay_insert`
 fails, appears in the pressure warning and the periodic counter line, and the
 counter tuple's new index is pinned by a test.

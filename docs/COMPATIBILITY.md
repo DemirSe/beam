@@ -891,3 +891,33 @@ platform-independent core shared with the Android `VpnService` backend.
   `iproute2` (`ip`) must be installed in a fixed system path (`/usr/sbin`,
   `/sbin`, `/usr/bin`, or `/bin`; `PATH` is never searched). Install the native
   service and optional GTK tray together using [`clients/linux-tray/install.sh`](../clients/linux-tray/README.md).
+
+## Appendix: historical audits
+
+Two dated audit documents were consolidated here and deleted; their full
+text remains in git history.
+
+**State-machine audit (2026-11-11).** It inventoried 21 lifecycle machines
+plus 11 supporting stateful mechanisms. Explicit types today
+(`VisionReaderMode`, `SessionStatus`, `SessionTable`, `CloseReason`,
+`MuxError`, `ConnectionOutcome`, and similar) are outcomes and containers,
+not phases. Most logical state is still implicit, spread over booleans,
+counters, table membership, and permit ownership (two to five variables per
+state); the standing risk is an edit updating one source of truth and
+missing another. The agreed direction, not yet a completed refactor, is one
+explicit lifecycle phase per long-lived object, owned by one task and
+changed by one transition function. All eight register findings (D1–D8) are
+fixed in-tree with named regression tests, including the mux read-deadline,
+idle-clock, session-identity, retained-expiry, ServerHello-filter, and
+replay-counter fixes, and the teardown guard that releases sessions,
+sockets, and permits on handler cancellation or panic.
+
+**Stress findings (2026-11).** Thirteen lab findings were recorded; all are
+resolved except #12 (rootless Android BBR, tracked in
+[`clients/TODO.md`](../clients/TODO.md)). Resolved items include the XUDP
+idle-pin, mux head-of-line blocking, reply-budget coupling, handshake
+deadline, and cover-slot pinning fixes. Remaining evidence gaps: a non-zero
+`xudp_send_dropped` increment is covered by unit tests only (no live
+observation), a client-initiated FIN is not exercised end to end, stable
+Vision promotion still lacks privileged splice/cgroup measurements, and
+exhaustive fuzzing is not claimed (short campaigns are clean).
