@@ -17,6 +17,7 @@ pub mod reality;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod relay;
 pub mod tls;
+pub mod v2;
 pub mod vision;
 pub mod vless;
 pub mod xudp;
