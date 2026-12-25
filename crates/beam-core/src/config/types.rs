@@ -23,6 +23,8 @@ pub struct Config {
     pub log: LogConfig,
     /// Resource limits and timeouts.
     pub limits: LimitsConfig,
+    /// Optional side-by-side Beam v2 listener configuration.
+    pub v2: Option<V2Config>,
 }
 
 /// Listener configuration.
@@ -182,6 +184,39 @@ pub struct LimitsConfig {
     pub idle_timeout_ms: u64,
 }
 
+/// Optional side-by-side Beam v2 listener configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct V2Config {
+    /// Address the Beam v2 listener binds and listens on.
+    pub listen: SocketAddr,
+    /// TLS SNI hostname (defaults to `whatsapp.net`).
+    pub sni: String,
+    /// Replay-protection window in seconds (`1..=300`).
+    pub replay_window_secs: u64,
+    /// Whether outbound v2 TCP/UDP egress may use non-global addresses. Defaults to false.
+    pub allow_private_egress: bool,
+    /// Configured v2 client identities (`name + key`).
+    pub users: Vec<V2UserConfig>,
+}
+
+/// A single Beam v2 client identity (`name + key`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct V2UserConfig {
+    /// Unique human-readable identity label.
+    pub name: String,
+    /// Pre-shared 32-byte key. Redacted in `Debug` output and zeroized on drop.
+    pub key: Zeroizing<[u8; 32]>,
+}
+
+impl fmt::Debug for V2UserConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("V2UserConfig")
+            .field("name", &self.name)
+            .field("key", &Redacted)
+            .finish()
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RawConfig {
@@ -190,6 +225,38 @@ pub(crate) struct RawConfig {
     pub(crate) reality: RawReality,
     pub(crate) log: RawLog,
     pub(crate) limits: RawLimits,
+    #[serde(default)]
+    pub(crate) v2: Option<RawV2>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawV2 {
+    pub(crate) listen: String,
+    #[serde(default = "default_v2_sni")]
+    pub(crate) sni: String,
+    #[serde(default = "default_v2_replay_window_secs")]
+    pub(crate) replay_window_secs: u64,
+    #[serde(default)]
+    pub(crate) allow_private_egress: bool,
+    #[serde(default)]
+    pub(crate) users: Vec<RawV2User>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawV2User {
+    pub(crate) name: String,
+    #[serde(deserialize_with = "deserialize_secret")]
+    pub(crate) key: Zeroizing<String>,
+}
+
+fn default_v2_sni() -> String {
+    crate::v2::DEFAULT_SNI.to_owned()
+}
+
+fn default_v2_replay_window_secs() -> u64 {
+    crate::v2::REPLAY_WINDOW_SECS
 }
 
 #[derive(Deserialize)]

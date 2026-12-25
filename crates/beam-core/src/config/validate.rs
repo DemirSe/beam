@@ -16,8 +16,8 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::types::{
-    Config, Flow, HostPort, LimitsConfig, LogConfig, LogLevel, RawConfig, RawLimits, RealityConfig,
-    ServerConfig, UserConfig,
+    Config, Flow, HostPort, LimitsConfig, LogConfig, LogLevel, RawConfig, RawLimits, RawV2,
+    RealityConfig, ServerConfig, UserConfig, V2Config, V2UserConfig,
 };
 
 /// Maximum config file size read by [`Config::from_path`]: 256 KiB, matching `crate::bounded_read`.
@@ -168,6 +168,35 @@ pub enum ValidationError {
         bytes: u64,
         /// Supported budget.
         max: u64,
+    },
+
+    /// `v2.listen` is not a socket address or uses port 0.
+    #[error("v2.listen must be an IP socket address written as `IP:PORT` with port 1..=65535")]
+    V2Listen,
+    /// `v2.listen` conflicts with `server.listen`.
+    #[error("v2.listen must differ from server.listen")]
+    V2ListenConflict,
+    /// `v2.sni` is not a plausible DNS name.
+    #[error("v2.sni must be a plausible DNS name")]
+    V2Sni,
+    /// `v2.replay_window_secs` is outside the supported range (`1..=300`).
+    #[error("v2.replay_window_secs must be between 1 and {max}")]
+    V2ReplayWindowOutOfRange {
+        /// Maximum supported replay window in seconds.
+        max: u64,
+    },
+    /// A `v2.users[i].key` is not canonical unpadded base64url for 32 bytes.
+    #[error("v2.users[{index}].key must be 32 bytes encoded as unpadded base64url")]
+    V2UserKey {
+        /// Zero-based position of the invalid entry.
+        index: usize,
+    },
+    /// `v2.users` failed identity validation (empty, too many, invalid/duplicate name, weak/duplicate key).
+    #[error("v2.users: {source}")]
+    V2Users {
+        /// Validation failure from [`crate::v2::auth::IdentityStore`].
+        #[source]
+        source: crate::v2::auth::AuthConfigError,
     },
 }
 
@@ -327,6 +356,7 @@ impl TryFrom<RawConfig> for Config {
             reality,
             log,
             limits,
+            v2,
         } = raw;
 
         let listen: SocketAddr = server.listen.parse().map_err(|_| ValidationError::Listen)?;
@@ -344,6 +374,7 @@ impl TryFrom<RawConfig> for Config {
         let dest = parse_dest(&reality.dest)?;
         let level = parse_log_level(&log.level)?;
         let limits = validate_limits(limits)?;
+        let v2 = v2.map(|raw_v2| validate_v2(raw_v2, listen)).transpose()?;
 
         Ok(Self {
             server: ServerConfig {
@@ -359,8 +390,67 @@ impl TryFrom<RawConfig> for Config {
             },
             log: LogConfig { level },
             limits,
+            v2,
         })
     }
+}
+
+const MAX_V2_REPLAY_WINDOW_SECS: u64 = 300;
+
+fn validate_v2(raw: RawV2, v1_listen: SocketAddr) -> Result<V2Config, ValidationError> {
+    let listen: SocketAddr = raw.listen.parse().map_err(|_| ValidationError::V2Listen)?;
+    if listen.port() == 0 {
+        return Err(ValidationError::V2Listen);
+    }
+    if listen == v1_listen {
+        return Err(ValidationError::V2ListenConflict);
+    }
+    if !is_plausible_dns_name(&raw.sni) {
+        return Err(ValidationError::V2Sni);
+    }
+    if !(1..=MAX_V2_REPLAY_WINDOW_SECS).contains(&raw.replay_window_secs) {
+        return Err(ValidationError::V2ReplayWindowOutOfRange {
+            max: MAX_V2_REPLAY_WINDOW_SECS,
+        });
+    }
+
+    let mut users = Vec::with_capacity(raw.users.len());
+    let mut identities = Vec::with_capacity(raw.users.len());
+    for (index, raw_user) in raw.users.into_iter().enumerate() {
+        let encoded = raw_user.key;
+        if encoded.contains('=') {
+            return Err(ValidationError::V2UserKey { index });
+        }
+        let decoded = URL_SAFE_NO_PAD
+            .decode(encoded.as_str())
+            .map_err(|_| ValidationError::V2UserKey { index })?;
+        let decoded = Zeroizing::new(decoded);
+        let key: [u8; crate::v2::AUTH_KEY_LEN] = decoded
+            .as_slice()
+            .try_into()
+            .map_err(|_| ValidationError::V2UserKey { index })?;
+        let key = Zeroizing::new(key);
+        identities.push(crate::v2::auth::UserIdentity {
+            name: raw_user.name.clone(),
+            key: key.clone(),
+        });
+        users.push(V2UserConfig {
+            name: raw_user.name,
+            key,
+        });
+    }
+    // Reuse the core identity validator so empty lists, MAX_USERS, invalid/
+    // duplicate names, duplicate keys, and weak keys share a single rule.
+    crate::v2::auth::IdentityStore::from_identities(identities)
+        .map_err(|source| ValidationError::V2Users { source })?;
+
+    Ok(V2Config {
+        listen,
+        sni: raw.sni,
+        replay_window_secs: raw.replay_window_secs,
+        allow_private_egress: raw.allow_private_egress,
+        users,
+    })
 }
 
 fn parse_flow(value: &str) -> Result<Flow, ValidationError> {
@@ -1420,5 +1510,166 @@ idle_timeout_ms = 300000
             !rendered.contains('\u{fffd}') && !rendered.contains('\x1b'),
             "lossy or raw control char in error: {rendered:?}"
         );
+    }
+
+    #[test]
+    fn optional_v2_section_validates_defaults_and_redacts_key() {
+        let key1 = URL_SAFE_NO_PAD.encode([
+            1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+            24, 25, 26, 27, 28, 29, 30, 31, 32,
+        ]);
+        let input = format!(
+            "{}\n\n[v2]\nlisten = \"127.0.0.1:8443\"\n\n[[v2.users]]\nname = \"phone\"\nkey = \"{key1}\"\n",
+            config_toml(&private_key())
+        );
+        let config = Config::from_toml_str(&input).expect("valid v2 config");
+        let v2 = config.v2.as_ref().expect("v2 section parsed");
+        assert_eq!(v2.listen.port(), 8443);
+        assert_eq!(v2.sni, "whatsapp.net");
+        assert_eq!(v2.replay_window_secs, 60);
+        assert!(!v2.allow_private_egress);
+        assert_eq!(v2.users.len(), 1);
+        assert_eq!(v2.users[0].name, "phone");
+        let debug = format!("{v2:?}");
+        assert!(!debug.contains(&key1));
+        assert!(debug.contains("<redacted>"));
+    }
+
+    #[test]
+    fn optional_v2_section_rejects_invalid_settings() {
+        use crate::v2::auth::AuthConfigError;
+
+        let good_key = URL_SAFE_NO_PAD.encode([
+            1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+            24, 25, 26, 27, 28, 29, 30, 31, 32,
+        ]);
+        let weak_key = URL_SAFE_NO_PAD.encode([0x42u8; 32]);
+
+        // Empty users list.
+        let empty_users = format!(
+            "{}\n\n[v2]\nlisten = \"127.0.0.1:8443\"\n",
+            config_toml(&private_key())
+        );
+        assert!(matches!(
+            Config::from_toml_str(&empty_users).unwrap_err(),
+            ConfigError::Validation(ValidationError::V2Users {
+                source: AuthConfigError::NoIdentities
+            })
+        ));
+
+        // Weak key.
+        let weak = format!(
+            "{}\n\n[v2]\nlisten = \"127.0.0.1:8443\"\n\n[[v2.users]]\nname = \"phone\"\nkey = \"{weak_key}\"\n",
+            config_toml(&private_key())
+        );
+        assert!(matches!(
+            Config::from_toml_str(&weak).unwrap_err(),
+            ConfigError::Validation(ValidationError::V2Users {
+                source: AuthConfigError::WeakKey
+            })
+        ));
+
+        // Conflict with server.listen.
+        let conflict = format!(
+            "{}\n\n[v2]\nlisten = \"127.0.0.1:443\"\n\n[[v2.users]]\nname = \"phone\"\nkey = \"{good_key}\"\n",
+            config_toml(&private_key())
+        );
+        assert!(matches!(
+            Config::from_toml_str(&conflict).unwrap_err(),
+            ConfigError::Validation(ValidationError::V2ListenConflict)
+        ));
+
+        // Replay window boundaries: 0 rejected, 300 accepted, 301 rejected.
+        for bad_window in [0u64, 301] {
+            let replay_bad = format!(
+                "{}\n\n[v2]\nlisten = \"127.0.0.1:8443\"\nreplay_window_secs = {bad_window}\n\n[[v2.users]]\nname = \"phone\"\nkey = \"{good_key}\"\n",
+                config_toml(&private_key())
+            );
+            assert!(matches!(
+                Config::from_toml_str(&replay_bad).unwrap_err(),
+                ConfigError::Validation(ValidationError::V2ReplayWindowOutOfRange { max: 300 })
+            ));
+        }
+        for ok_window in [1u64, 300] {
+            let replay_ok = format!(
+                "{}\n\n[v2]\nlisten = \"127.0.0.1:8443\"\nreplay_window_secs = {ok_window}\n\n[[v2.users]]\nname = \"phone\"\nkey = \"{good_key}\"\n",
+                config_toml(&private_key())
+            );
+            assert_eq!(
+                Config::from_toml_str(&replay_ok)
+                    .expect("replay window boundary is valid")
+                    .v2
+                    .unwrap()
+                    .replay_window_secs,
+                ok_window
+            );
+        }
+
+        // Absent [v2] stays None for v1 configs.
+        let v1_only = Config::from_toml_str(&config_toml(&private_key())).expect("v1 config");
+        assert!(v1_only.v2.is_none());
+
+        // Malformed listen & port 0.
+        for bad_listen in ["not-an-addr", "127.0.0.1:0"] {
+            let cfg = format!(
+                "{}\n\n[v2]\nlisten = \"{bad_listen}\"\n\n[[v2.users]]\nname = \"phone\"\nkey = \"{good_key}\"\n",
+                config_toml(&private_key())
+            );
+            assert!(matches!(
+                Config::from_toml_str(&cfg).unwrap_err(),
+                ConfigError::Validation(ValidationError::V2Listen)
+            ));
+        }
+
+        // Invalid SNI (empty, IP literal, bad char).
+        for bad_sni in ["", "1.2.3.4", "bad_sni.example"] {
+            let cfg = format!(
+                "{}\n\n[v2]\nlisten = \"127.0.0.1:8443\"\nsni = \"{bad_sni}\"\n\n[[v2.users]]\nname = \"phone\"\nkey = \"{good_key}\"\n",
+                config_toml(&private_key())
+            );
+            assert!(matches!(
+                Config::from_toml_str(&cfg).unwrap_err(),
+                ConfigError::Validation(ValidationError::V2Sni)
+            ));
+        }
+
+        // Invalid base64url key: padding, invalid char, wrong length.
+        let padded_key = format!("{good_key}=");
+        for bad_key in [padded_key.as_str(), "not!valid!base64", "AQIDBA"] {
+            let cfg = format!(
+                "{}\n\n[v2]\nlisten = \"127.0.0.1:8443\"\n\n[[v2.users]]\nname = \"phone\"\nkey = \"{bad_key}\"\n",
+                config_toml(&private_key())
+            );
+            assert!(matches!(
+                Config::from_toml_str(&cfg).unwrap_err(),
+                ConfigError::Validation(ValidationError::V2UserKey { index: 0 })
+            ));
+        }
+
+        // Duplicate name and duplicate key.
+        let key2 = URL_SAFE_NO_PAD.encode([
+            9u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+            24, 25, 26, 27, 28, 29, 30, 31, 32,
+        ]);
+        let dup_name = format!(
+            "{}\n\n[v2]\nlisten = \"127.0.0.1:8443\"\n\n[[v2.users]]\nname = \"phone\"\nkey = \"{good_key}\"\n\n[[v2.users]]\nname = \"phone\"\nkey = \"{key2}\"\n",
+            config_toml(&private_key())
+        );
+        assert!(matches!(
+            Config::from_toml_str(&dup_name).unwrap_err(),
+            ConfigError::Validation(ValidationError::V2Users {
+                source: AuthConfigError::DuplicateName
+            })
+        ));
+        let dup_key = format!(
+            "{}\n\n[v2]\nlisten = \"127.0.0.1:8443\"\n\n[[v2.users]]\nname = \"phone\"\nkey = \"{good_key}\"\n\n[[v2.users]]\nname = \"laptop\"\nkey = \"{good_key}\"\n",
+            config_toml(&private_key())
+        );
+        assert!(matches!(
+            Config::from_toml_str(&dup_key).unwrap_err(),
+            ConfigError::Validation(ValidationError::V2Users {
+                source: AuthConfigError::DuplicateKey
+            })
+        ));
     }
 }

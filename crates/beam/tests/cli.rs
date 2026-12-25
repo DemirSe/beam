@@ -750,3 +750,188 @@ fn generate_supports_server_toml_client_link_and_warns_on_uppercase_sni() {
     assert!(link_stdout.starts_with("vless://"));
     assert!(!link_stdout.contains("[reality]"));
 }
+
+#[test]
+fn generate_v2_outputs_valid_toml_and_parseable_beam2_link() {
+    let output = Command::new(env!("CARGO_BIN_EXE_beam"))
+        .args(["generate-v2", "--host", "203.0.113.10", "--name", "phone"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("[[v2.users]]"), "{stdout}");
+    assert!(stdout.contains("name = \"phone\""), "{stdout}");
+    let link_line = stdout
+        .lines()
+        .find(|line| line.starts_with("beam2://"))
+        .expect("missing beam2:// link");
+    let parsed = beam_core::v2::link::parse(link_line).expect("generated link must parse");
+    assert_eq!(parsed.host, "203.0.113.10");
+    assert_eq!(parsed.port, 8443);
+    assert_eq!(parsed.sni, "whatsapp.net");
+    assert_eq!(parsed.name, "phone");
+
+    let server_only = Command::new(env!("CARGO_BIN_EXE_beam"))
+        .args([
+            "generate-v2",
+            "--host",
+            "203.0.113.10",
+            "--format",
+            "server-toml",
+        ])
+        .output()
+        .unwrap();
+    assert!(server_only.status.success(), "{server_only:?}");
+    let s_out = String::from_utf8_lossy(&server_only.stdout);
+    assert!(s_out.contains("[[v2.users]]"));
+    assert!(!s_out.contains("beam2://"));
+
+    let link_only = Command::new(env!("CARGO_BIN_EXE_beam"))
+        .args([
+            "generate-v2",
+            "--host",
+            "203.0.113.10",
+            "--sni",
+            "cdn.example.test",
+            "--port",
+            "9443",
+            "--format",
+            "client-link",
+        ])
+        .output()
+        .unwrap();
+    assert!(link_only.status.success(), "{link_only:?}");
+    let l_out = String::from_utf8_lossy(&link_only.stdout);
+    assert!(l_out.starts_with("beam2://"));
+    assert!(!l_out.contains("[[v2.users]]"));
+    let parsed_custom = beam_core::v2::link::parse(l_out.trim()).expect("custom link parses");
+    assert_eq!(parsed_custom.port, 9443);
+    assert_eq!(parsed_custom.sni, "cdn.example.test");
+}
+
+#[test]
+fn check_accepts_valid_v2_section_and_reports_listener() {
+    let config = format!(
+        "{}\n\n[v2]\nlisten = \"127.0.0.1:8443\"\n\n[[v2.users]]\nname = \"phone\"\nkey = \"AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8\"\n",
+        valid_example_config()
+    );
+    let config_path = write_temp_config("v2-check", &config, 0o600);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_beam"))
+        .args(["--check", "--config"])
+        .arg(&config_path)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&config_path);
+    assert!(
+        output.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("v2 listener: 127.0.0.1:8443 (sni=whatsapp.net, users=1, replay_window_secs=60, allow_private_egress=false, not bound)"),
+        "unexpected --check stdout: {stdout}"
+    );
+
+    // Without [v2], --check must not report a v2 listener.
+    let v1_path = write_temp_config("v1-only-check", &valid_example_config(), 0o600);
+    let v1_out = Command::new(env!("CARGO_BIN_EXE_beam"))
+        .args(["--check", "--config"])
+        .arg(&v1_path)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&v1_path);
+    assert!(v1_out.status.success(), "{v1_out:?}");
+    assert!(
+        !String::from_utf8_lossy(&v1_out.stdout).contains("v2 listener:"),
+        "unexpected v2 listener line in v1-only --check"
+    );
+}
+
+#[test]
+fn generate_v2_round_trips_through_config_and_enforces_stdout_mode() {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let snippet = Command::new(env!("CARGO_BIN_EXE_beam"))
+        .args([
+            "generate-v2",
+            "--host",
+            "203.0.113.10",
+            "--name",
+            "my\"phone\\1",
+        ])
+        .output()
+        .unwrap();
+    assert!(snippet.status.success(), "{snippet:?}");
+    let out = String::from_utf8_lossy(&snippet.stdout);
+    let begin = out.find("[[v2.users]]").expect("TOML snippet start");
+    let end = out
+        .find("# --- END BEAM V2 USER ---")
+        .expect("TOML snippet end");
+    let full_toml = format!(
+        "{}\n\n[v2]\nlisten = \"127.0.0.1:8443\"\n\n{}",
+        valid_example_config(),
+        &out[begin..end]
+    );
+    let cfg = beam_core::config::Config::from_toml_str(&full_toml).expect("round-trip TOML parses");
+    let v2 = cfg.v2.expect("v2 present");
+    let link_line = out
+        .lines()
+        .find(|line| line.starts_with("beam2://"))
+        .expect("beam2 link present");
+    let link = beam_core::v2::link::parse(link_line).expect("beam2 link parses");
+    assert_eq!(v2.users[0].name, "my\"phone\\1");
+    assert_eq!(v2.users[0].name, link.name);
+    assert_eq!(*v2.users[0].key, *link.key);
+
+    // Loose stdout file (0644) must be refused; 0600 must succeed.
+    let loose_path =
+        std::env::temp_dir().join(format!("beam-generate-v2-loose-{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&loose_path);
+    let loose = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o644)
+        .open(&loose_path)
+        .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&loose_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let refused = Command::new(env!("CARGO_BIN_EXE_beam"))
+        .args(["generate-v2", "--host", "203.0.113.10"])
+        .stdout(loose)
+        .output()
+        .unwrap();
+    let loose_contents = std::fs::read(&loose_path).unwrap();
+    let _ = std::fs::remove_file(&loose_path);
+    assert!(!refused.status.success(), "0644 stdout should be refused");
+    assert!(
+        loose_contents.is_empty(),
+        "0644 stdout file must not contain any output or key"
+    );
+    let refused_stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        refused_stderr.contains("0600"),
+        "expected mode guidance in stderr: {refused_stderr}"
+    );
+
+    let tight_path =
+        std::env::temp_dir().join(format!("beam-generate-v2-tight-{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&tight_path);
+    let tight = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tight_path)
+        .unwrap();
+    std::fs::set_permissions(&tight_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let allowed = Command::new(env!("CARGO_BIN_EXE_beam"))
+        .args(["generate-v2", "--host", "203.0.113.10"])
+        .stdout(tight)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&tight_path);
+    assert!(allowed.status.success(), "0600 stdout should succeed");
+}

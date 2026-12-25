@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 mod generate;
+mod generate_v2;
 
 use anyhow::Context;
 use beam_core::address::{Address, NetLocation};
@@ -244,12 +245,17 @@ struct Cli {
 enum Command {
     /// Generate a UUID, REALITY keypair, short id, and client VLESS link.
     Generate(generate::GenerateArgs),
+    /// Generate a Beam v2 identity key, `[[v2.users]]` snippet, and `beam2://` link.
+    GenerateV2(generate_v2::GenerateV2Args),
 }
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     if let Some(Command::Generate(args)) = &cli.command {
         return generate::run(args);
+    }
+    if let Some(Command::GenerateV2(args)) = &cli.command {
+        return generate_v2::run(args);
     }
     // `BEAM_MAX_BLOCKING_THREADS` sizes Tokio's blocking pool used by DNS
     // resolution and file I/O; Vision `splice(2)` runs asynchronously on
@@ -471,6 +477,21 @@ async fn async_main(
                 .context("could not write configuration check result")?;
             }
         }
+        if let Some(v2) = &config.v2 {
+            build_v2_server_config(v2, &config.limits).with_context(|| {
+                format!("invalid [v2] runtime configuration in `{config_path}`")
+            })?;
+            writeln!(
+                stdout,
+                "v2 listener: {} (sni={}, users={}, replay_window_secs={}, allow_private_egress={}, not bound)",
+                v2.listen,
+                v2.sni,
+                v2.users.len(),
+                v2.replay_window_secs,
+                v2.allow_private_egress
+            )
+            .context("could not write configuration check result")?;
+        }
         return Ok(false);
     }
 
@@ -544,6 +565,78 @@ async fn async_main(
     );
     let listener = bind_listener(config.server.listen, config.limits.listen_backlog)?;
     let ipv6_only = listener_ipv6_only_label(&listener, config.server.listen);
+    let (v2_shutdown_tx, v2_shutdown_rx) = tokio::sync::watch::channel(false);
+    let v2_task = if let Some(v2) = &config.v2 {
+        let v2_cfg =
+            Arc::new(build_v2_server_config(v2, &config.limits).with_context(|| {
+                format!("invalid [v2] runtime configuration in `{config_path}`")
+            })?);
+        let v2_listener = bind_listener(v2.listen, config.limits.listen_backlog)?;
+        tracing::info!(
+            version = VERSION,
+            listen = %v2.listen,
+            sni = %v2.sni,
+            users = v2.users.len(),
+            replay_window_secs = v2.replay_window_secs,
+            allow_private_egress = v2.allow_private_egress,
+            "beam v2 listener active (side-by-side)"
+        );
+        let shared_authenticated = Arc::clone(&authenticated);
+        let mut shutdown = v2_shutdown_rx;
+        Some(tokio::spawn(async move {
+            let mut backoff = ACCEPT_BACKOFF_START;
+            loop {
+                let accepted = tokio::select! {
+                    biased;
+                    _ = shutdown.changed() => break,
+                    accepted = v2_listener.accept() => accepted,
+                };
+                let (stream, peer) = match accepted {
+                    Ok(accepted) => {
+                        backoff = ACCEPT_BACKOFF_START;
+                        accepted
+                    }
+                    Err(error) => {
+                        let failure = beam_sys::AcceptError::classify(&error);
+                        tracing::warn!(
+                            %error,
+                            reason = failure.as_str(),
+                            backoff_ms = backoff.as_millis(),
+                            "v2 listener accept failed; retrying"
+                        );
+                        tokio::select! {
+                            biased;
+                            _ = shutdown.changed() => break,
+                            _ = sleep(backoff) => {}
+                        }
+                        backoff = next_accept_backoff(backoff);
+                        continue;
+                    }
+                };
+                let Ok(permit) = Arc::clone(&shared_authenticated).try_acquire_owned() else {
+                    tracing::debug!(
+                        %peer,
+                        "global connection limit reached; dropping v2 connection"
+                    );
+                    drop(stream);
+                    tokio::task::yield_now().await;
+                    continue;
+                };
+                let cfg = Arc::clone(&v2_cfg);
+                tokio::spawn(async move {
+                    configure_accepted_socket(&stream, peer);
+                    let _permit = permit;
+                    match beam_core::v2::server::handle_connection(stream, cfg).await {
+                        Ok(outcome) => tracing::debug!(%peer, ?outcome, "v2 connection finished"),
+                        Err(error) => tracing::debug!(%peer, %error, "v2 connection failed"),
+                    }
+                });
+            }
+            drop(v2_listener);
+        }))
+    } else {
+        None
+    };
     let metrics = tls_config.metrics();
     let xudp_limiter = tls_config.xudp_limiter();
 
@@ -755,6 +848,10 @@ async fn async_main(
     };
     // Stop accepting immediately, then let established connections finish.
     drop(listener);
+    let _ = v2_shutdown_tx.send(true);
+    if let Some(task) = v2_task {
+        let _ = task.await;
+    }
     tracing::info!(
         signal = first_signal,
         "shutdown signal received; draining connections"
@@ -1285,6 +1382,37 @@ fn bind_listener(address: SocketAddr, backlog: u32) -> anyhow::Result<TcpListene
         .listen(backlog)
         .with_context(|| format!("failed to listen on `{address}` with backlog {backlog}"))?;
     Ok(listener)
+}
+
+fn build_v2_server_config(
+    v2: &beam_core::config::V2Config,
+    limits: &beam_core::config::LimitsConfig,
+) -> anyhow::Result<beam_core::v2::server::V2ServerConfig> {
+    let identities = v2
+        .users
+        .iter()
+        .map(|user| beam_core::v2::auth::UserIdentity {
+            name: user.name.clone(),
+            key: user.key.clone(),
+        })
+        .collect();
+    let identities = Arc::new(
+        beam_core::v2::auth::IdentityStore::from_identities(identities)
+            .context("invalid [v2.users] configuration")?,
+    );
+    let (cert, key) = beam_core::v2::tls::generate_self_signed(&v2.sni)
+        .context("failed to generate Beam v2 self-signed TLS 1.3 certificate")?;
+    let tls = beam_core::v2::tls::build_server_config(cert, key)
+        .context("failed to build Beam v2 TLS 1.3 server configuration")?;
+    let mut cfg = beam_core::v2::server::V2ServerConfig::new(tls, identities)
+        .with_allow_private_egress(v2.allow_private_egress);
+    cfg.replay = Arc::new(beam_core::v2::auth::ReplayCache::new(
+        v2.replay_window_secs,
+        beam_core::v2::MAX_REPLAY_ENTRIES,
+    ));
+    cfg.handshake_timeout = Duration::from_millis(limits.handshake_timeout_ms);
+    cfg.idle_timeout = Duration::from_millis(limits.idle_timeout_ms);
+    Ok(cfg)
 }
 
 fn build_tls_config(config: &Config) -> anyhow::Result<TlsServerConfig> {

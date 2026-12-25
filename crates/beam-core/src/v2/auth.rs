@@ -86,6 +86,10 @@ pub enum AuthConfigError {
     /// An authentication key was all-zero or used one repeated byte.
     #[error("identity key must not be all-zero or all-same-byte")]
     WeakKey,
+
+    /// The system random source failed while generating a key.
+    #[error("system random source failed")]
+    Entropy,
 }
 
 /// Result of authenticating a Beam v2 handshake hello.
@@ -411,6 +415,28 @@ impl ReplayState {
         self.order.push_back((*nonce, now_secs));
         true
     }
+}
+
+/// Generates a random non-weak 32-byte Beam v2 pre-shared key.
+///
+/// Retries if the RNG ever yields a single-repeated-byte key (bounded to 4
+/// attempts), and stores the result in [`Zeroizing`] memory.
+pub fn generate_key() -> Result<Zeroizing<[u8; AUTH_KEY_LEN]>, AuthConfigError> {
+    let mut key = Zeroizing::new([0u8; AUTH_KEY_LEN]);
+    for _ in 0..4 {
+        aws_lc_rs::rand::fill(key.as_mut_slice()).map_err(|_| AuthConfigError::Entropy)?;
+        if !is_weak_key(&key) {
+            return Ok(key);
+        }
+    }
+    Err(AuthConfigError::WeakKey)
+}
+
+/// Encodes a Beam v2 pre-shared key as unpadded URL-safe base64.
+pub fn encode_key_base64url(key: &[u8; AUTH_KEY_LEN]) -> Zeroizing<String> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    Zeroizing::new(URL_SAFE_NO_PAD.encode(key))
 }
 
 #[cfg(test)]
@@ -900,5 +926,23 @@ mod tests {
             store.verify_hello(&cache, 1000, PROTOCOL_VERSION + 1, 1, 1000, &n, &mac),
             AuthResult::Reject
         );
+    }
+
+    #[test]
+    fn generate_key_returns_non_weak_random_keys_and_encodes_unpadded() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+        let k1 = generate_key().expect("first key");
+        let k2 = generate_key().expect("second key");
+        assert!(!is_weak_key(&k1));
+        assert!(!is_weak_key(&k2));
+        assert_ne!(&*k1, &*k2);
+
+        let encoded = encode_key_base64url(&k1);
+        assert_eq!(encoded.len(), 43);
+        assert!(!encoded.contains('='));
+        let decoded = URL_SAFE_NO_PAD.decode(encoded.as_str()).expect("valid b64");
+        assert_eq!(decoded.as_slice(), &k1[..]);
     }
 }
