@@ -1,0 +1,697 @@
+//! Beam v2 TCP + TLS 1.3 server connection handler.
+//!
+//! Connections are upgraded with TLS 1.3, authenticated with one
+//! [`Frame::AuthHello`], then run a bounded channel loop. All outbound frames
+//! share one bounded single-writer `mpsc` channel so a slow peer cannot cause
+//! unbounded memory use. Unauthenticated and replayed peers close silently.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf, split};
+use tokio::net::{TcpStream, UdpSocket};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::server::TlsStream;
+
+use crate::tls::server::is_private_egress_ip;
+use crate::v2::auth::{AuthResult, IdentityStore, ReplayCache};
+use crate::v2::frame::{
+    AuthCode, ChannelKind, CloseCode, Frame, TargetAddr, read_frame, write_frame,
+};
+use crate::v2::{MAX_FRAME_PAYLOAD, MAX_REPLAY_ENTRIES, PROTOCOL_VERSION, REPLAY_WINDOW_SECS};
+
+/// Bounded capacity of the connection-wide single-writer frame channel.
+const OUTBOUND_CAPACITY: usize = 256;
+/// Bounded capacity of each per-stream target-writer channel.
+const STREAM_WRITE_CAPACITY: usize = 32;
+/// Maximum resolved addresses tried for one target.
+const MAX_RESOLVED_ADDRS: usize = 8;
+
+const DEFAULT_MAX_STREAMS_PER_CONN: usize = 128;
+const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+const DEFAULT_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum time to flush queued outbound frames and TLS close_notify on exit.
+const WRITER_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Server configuration for Beam v2 TCP + TLS 1.3 connections.
+pub struct V2ServerConfig {
+    /// TLS 1.3 server configuration.
+    pub tls: Arc<rustls::ServerConfig>,
+    /// Configured client identities.
+    pub identities: Arc<IdentityStore>,
+    /// Shared replay cache for accepted handshake nonces.
+    pub replay: Arc<ReplayCache>,
+    /// Whether outbound TCP/UDP may use non-global addresses (default false).
+    pub allow_private_egress: bool,
+    /// Deadline for TLS accept and the authentication frame exchange.
+    pub handshake_timeout: Duration,
+    /// Inactivity deadline for the authenticated channel loop.
+    pub idle_timeout: Duration,
+    /// Deadline for target resolution, TCP connect, and UDP sends.
+    pub dial_timeout: Duration,
+    /// Maximum concurrently tracked TCP and UDP streams per connection.
+    pub max_streams_per_conn: usize,
+}
+
+impl V2ServerConfig {
+    /// Builds a fail-closed configuration with a fresh shared replay cache.
+    pub fn new(tls: Arc<rustls::ServerConfig>, identities: Arc<IdentityStore>) -> Self {
+        Self {
+            tls,
+            identities,
+            replay: Arc::new(ReplayCache::new(REPLAY_WINDOW_SECS, MAX_REPLAY_ENTRIES)),
+            allow_private_egress: false,
+            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
+            dial_timeout: DEFAULT_DIAL_TIMEOUT,
+            max_streams_per_conn: DEFAULT_MAX_STREAMS_PER_CONN,
+        }
+    }
+
+    /// Sets whether outbound TCP/UDP egress may target private addresses.
+    pub fn with_allow_private_egress(mut self, allow: bool) -> Self {
+        self.allow_private_egress = allow;
+        self
+    }
+}
+
+/// Result of handling one accepted Beam v2 connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectionOutcome {
+    /// Handshake authenticated an identity and the connection finished cleanly.
+    Accepted {
+        /// Authenticated identity name.
+        user_name: String,
+        /// Channel kind carried by the connection.
+        channel: ChannelKind,
+    },
+    /// The connection was not authenticated or failed before the first hello.
+    Rejected,
+    /// The peer authenticated with a key but used an unsupported version.
+    VersionMismatch {
+        /// Protocol version sent by the peer.
+        got: u8,
+    },
+}
+
+/// Errors returned by [`handle_connection`]. Messages are static and never
+/// contain secrets, identities, targets, or payloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum V2ServerError {
+    /// TLS 1.3 accept failed and the connection was dropped.
+    #[error("tls handshake failed")]
+    TlsHandshake,
+    /// TLS 1.3 accept exceeded the configured handshake deadline.
+    #[error("tls handshake timed out")]
+    HandshakeTimeout,
+    /// Writing the authentication acknowledgement failed.
+    #[error("handshake write failed")]
+    HandshakeWriteFailed,
+    /// Writing the authentication acknowledgement timed out.
+    #[error("handshake write timed out")]
+    HandshakeWriteTimeout,
+}
+
+/// Internal target resolution or dial failure mapped to a wire close code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetError {
+    EgressBlocked,
+    Timeout,
+    Rejected,
+}
+
+impl TargetError {
+    const fn close_code(self) -> CloseCode {
+        match self {
+            Self::EgressBlocked => CloseCode::EgressBlocked,
+            Self::Timeout => CloseCode::Timeout,
+            Self::Rejected => CloseCode::Rejected,
+        }
+    }
+}
+
+enum StreamKind {
+    Tcp { to_target: mpsc::Sender<Bytes> },
+    Udp { socket: Arc<UdpSocket> },
+}
+
+struct ActiveStream {
+    token: u64,
+    kind: StreamKind,
+    task: JoinHandle<()>,
+}
+
+#[derive(Clone, Copy)]
+struct StreamCleanup<'a> {
+    tx: &'a mpsc::Sender<(u32, u64)>,
+    token: u64,
+}
+
+type TlsIo = TlsStream<TcpStream>;
+
+/// Handles one accepted TCP connection.
+///
+/// The TLS accept and first authentication frame are bounded by
+/// `handshake_timeout`. A valid handshake enters a channel loop bounded by
+/// `idle_timeout`; all spawned stream tasks stop when the loop exits.
+pub async fn handle_connection(
+    stream: TcpStream,
+    config: Arc<V2ServerConfig>,
+) -> Result<ConnectionOutcome, V2ServerError> {
+    let acceptor = TlsAcceptor::from(Arc::clone(&config.tls));
+    let mut tls_stream = match timeout(config.handshake_timeout, acceptor.accept(stream)).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(_)) => return Err(V2ServerError::TlsHandshake),
+        Err(_) => return Err(V2ServerError::HandshakeTimeout),
+    };
+
+    // Beam v2 is TLS 1.3 only; drop silently on any other negotiated version.
+    if tls_stream.get_ref().1.protocol_version() != Some(rustls::ProtocolVersion::TLSv1_3) {
+        return Ok(ConnectionOutcome::Rejected);
+    }
+
+    // First frame must be AuthHello; anything else closes without a response.
+    let first = match timeout(config.handshake_timeout, read_frame(&mut tls_stream)).await {
+        Ok(Ok(Some(frame))) => frame,
+        _ => return Ok(ConnectionOutcome::Rejected),
+    };
+    let Frame::AuthHello {
+        version,
+        channel,
+        timestamp_secs,
+        nonce,
+        mac,
+    } = first
+    else {
+        return Ok(ConnectionOutcome::Rejected);
+    };
+
+    match config.identities.verify_hello(
+        &config.replay,
+        now_unix_secs(),
+        version,
+        channel as u8,
+        timestamp_secs,
+        &nonce,
+        &mac,
+    ) {
+        AuthResult::Reject => Ok(ConnectionOutcome::Rejected),
+        AuthResult::VersionMismatch { expected, got } => {
+            let ack = Frame::AuthAck {
+                version: expected,
+                ok: false,
+                code: AuthCode::VersionMismatch,
+            };
+            write_handshake_frame(&mut tls_stream, &ack, config.handshake_timeout).await?;
+            // Best-effort TLS shutdown after the ack; outcome is already fixed.
+            let _ = timeout(config.handshake_timeout, tls_stream.shutdown()).await;
+            Ok(ConnectionOutcome::VersionMismatch { got })
+        }
+        AuthResult::Accepted { user_name } => {
+            let ack = Frame::AuthAck {
+                version: PROTOCOL_VERSION,
+                ok: true,
+                code: AuthCode::Ok,
+            };
+            write_handshake_frame(&mut tls_stream, &ack, config.handshake_timeout).await?;
+
+            let (reader, writer) = split(tls_stream);
+            let (out_tx, out_rx) = mpsc::channel::<Frame>(OUTBOUND_CAPACITY);
+            let writer_task = spawn_writer(writer, out_rx, config.idle_timeout);
+
+            run_channel_loop(reader, out_tx, &config, channel).await;
+
+            let mut writer_task = writer_task;
+            if timeout(WRITER_DRAIN_TIMEOUT, &mut writer_task)
+                .await
+                .is_err()
+            {
+                writer_task.abort();
+                let _ = writer_task.await;
+            }
+            Ok(ConnectionOutcome::Accepted { user_name, channel })
+        }
+    }
+}
+
+/// Writes and flushes one handshake frame within the handshake deadline.
+async fn write_handshake_frame(
+    stream: &mut TlsIo,
+    frame: &Frame,
+    handshake_timeout: Duration,
+) -> Result<(), V2ServerError> {
+    let write = async {
+        write_frame(&mut *stream, frame)
+            .await
+            .map_err(|_| V2ServerError::HandshakeWriteFailed)?;
+        stream
+            .flush()
+            .await
+            .map_err(|_| V2ServerError::HandshakeWriteFailed)
+    };
+    match timeout(handshake_timeout, write).await {
+        Ok(result) => result,
+        Err(_) => Err(V2ServerError::HandshakeWriteTimeout),
+    }
+}
+
+/// Single writer task for every outbound frame on a connection.
+fn spawn_writer(
+    mut writer: WriteHalf<TlsStream<TcpStream>>,
+    mut out_rx: mpsc::Receiver<Frame>,
+    idle_timeout: Duration,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(frame) = out_rx.recv().await {
+            match timeout(idle_timeout, write_frame(&mut writer, &frame)).await {
+                Ok(Ok(())) => {}
+                _ => return,
+            }
+        }
+        let _ = timeout(idle_timeout, writer.shutdown()).await;
+    })
+}
+
+/// Reads and dispatches authenticated frames until close or idle timeout.
+async fn run_channel_loop(
+    mut reader: ReadHalf<TlsStream<TcpStream>>,
+    out_tx: mpsc::Sender<Frame>,
+    config: &V2ServerConfig,
+    channel: ChannelKind,
+) {
+    let mut streams: HashMap<u32, ActiveStream> = HashMap::new();
+    let (cleanup_tx, mut cleanup_rx) = mpsc::channel::<(u32, u64)>(OUTBOUND_CAPACITY);
+    let mut next_token: u64 = 0;
+
+    loop {
+        let read_future = timeout(config.idle_timeout, read_frame(&mut reader));
+        tokio::pin!(read_future);
+        let frame = loop {
+            tokio::select! {
+                result = &mut read_future => break match result {
+                    Ok(Ok(Some(frame))) => Some(frame),
+                    _ => None,
+                },
+                cleanup = cleanup_rx.recv() => {
+                    if let Some((stream_id, token)) = cleanup
+                        && streams
+                            .get(&stream_id)
+                            .is_some_and(|entry| entry.token == token)
+                    {
+                        remove_stream(&mut streams, stream_id);
+                    }
+                }
+            }
+        };
+        let Some(frame) = frame else {
+            break;
+        };
+
+        next_token = next_token.wrapping_add(1);
+        let token = next_token;
+        let keep_open = match frame {
+            Frame::Ping { seq } => try_send_frame(&out_tx, Frame::Pong { seq }),
+            Frame::Pong { .. } => true,
+            Frame::StreamOpen { stream_id, target } => {
+                open_tcp_stream(
+                    &mut streams,
+                    &cleanup_tx,
+                    &out_tx,
+                    config,
+                    stream_id,
+                    target,
+                    token,
+                )
+                .await
+            }
+            Frame::StreamData { stream_id, data } => {
+                forward_stream_data(&mut streams, &out_tx, stream_id, data)
+            }
+            Frame::StreamClose { stream_id, .. } => {
+                remove_stream(&mut streams, stream_id);
+                true
+            }
+            Frame::UdpDatagram {
+                stream_id,
+                target,
+                data,
+            } => {
+                // UDP is allowed only on the control channel.
+                channel == ChannelKind::Control
+                    && handle_udp_datagram(
+                        &mut streams,
+                        StreamCleanup {
+                            tx: &cleanup_tx,
+                            token,
+                        },
+                        &out_tx,
+                        config,
+                        stream_id,
+                        target,
+                        data,
+                    )
+                    .await
+            }
+            // Auth frames are not valid after the handshake; close the tunnel.
+            Frame::AuthHello { .. } | Frame::AuthAck { .. } => false,
+        };
+        if !keep_open {
+            break;
+        }
+    }
+
+    finish_channel_loop(streams);
+}
+
+/// Aborts all tracked stream tasks and drops their map entries.
+fn finish_channel_loop(streams: HashMap<u32, ActiveStream>) {
+    for (_, entry) in streams {
+        entry.task.abort();
+    }
+}
+
+/// Opens one TCP stream, enforcing the stream cap, egress policy, and dial deadline.
+async fn open_tcp_stream(
+    streams: &mut HashMap<u32, ActiveStream>,
+    cleanup_tx: &mpsc::Sender<(u32, u64)>,
+    out_tx: &mpsc::Sender<Frame>,
+    config: &V2ServerConfig,
+    stream_id: u32,
+    target: TargetAddr,
+    token: u64,
+) -> bool {
+    if streams.contains_key(&stream_id) || streams.len() >= config.max_streams_per_conn {
+        return send_close(out_tx, stream_id, CloseCode::Rejected);
+    }
+    let target_stream = match dial_tcp(&target, config).await {
+        Ok(stream) => stream,
+        Err(error) => return send_close(out_tx, stream_id, error.close_code()),
+    };
+
+    let (to_target, to_target_rx) = mpsc::channel::<Bytes>(STREAM_WRITE_CAPACITY);
+    let task = tokio::spawn(run_tcp_stream(
+        target_stream,
+        stream_id,
+        token,
+        cleanup_tx.clone(),
+        to_target_rx,
+        out_tx.clone(),
+    ));
+    streams.insert(
+        stream_id,
+        ActiveStream {
+            token,
+            kind: StreamKind::Tcp { to_target },
+            task,
+        },
+    );
+    true
+}
+
+/// Forwards client stream bytes to the target writer with bounded backpressure.
+fn forward_stream_data(
+    streams: &mut HashMap<u32, ActiveStream>,
+    out_tx: &mpsc::Sender<Frame>,
+    stream_id: u32,
+    data: Bytes,
+) -> bool {
+    let Some(entry) = streams.get(&stream_id) else {
+        return send_close(out_tx, stream_id, CloseCode::Reset);
+    };
+    let StreamKind::Tcp { to_target } = &entry.kind else {
+        return send_close(out_tx, stream_id, CloseCode::Rejected);
+    };
+    let sender = to_target.clone();
+    match sender.try_send(data) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            remove_stream(streams, stream_id);
+            send_close(out_tx, stream_id, CloseCode::Reset)
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            remove_stream(streams, stream_id);
+            send_close(out_tx, stream_id, CloseCode::Normal)
+        }
+    }
+}
+
+/// Processes one UDP datagram and lazily binds a per-stream IPv4 socket.
+/// Returns `false` only when the outbound queue cannot accept a frame.
+async fn handle_udp_datagram(
+    streams: &mut HashMap<u32, ActiveStream>,
+    cleanup: StreamCleanup<'_>,
+    out_tx: &mpsc::Sender<Frame>,
+    config: &V2ServerConfig,
+    stream_id: u32,
+    target: TargetAddr,
+    data: Bytes,
+) -> bool {
+    let existing = match streams.get(&stream_id) {
+        Some(ActiveStream {
+            kind: StreamKind::Udp { socket },
+            ..
+        }) => Some(Arc::clone(socket)),
+        Some(_) => return send_close(out_tx, stream_id, CloseCode::Rejected),
+        None => None,
+    };
+    if existing.is_none() && streams.len() >= config.max_streams_per_conn {
+        return send_close(out_tx, stream_id, CloseCode::Rejected);
+    }
+
+    let addresses = match resolve_target(&target, config).await {
+        Ok(addresses) => addresses,
+        Err(error) => {
+            remove_stream(streams, stream_id);
+            return send_close(out_tx, stream_id, error.close_code());
+        }
+    };
+    let Some(dest) = addresses.first().copied() else {
+        return send_close(out_tx, stream_id, CloseCode::Rejected);
+    };
+
+    let socket = match existing {
+        Some(socket) => socket,
+        None => {
+            let socket = match bind_udp_socket(config.dial_timeout).await {
+                Ok(socket) => Arc::new(socket),
+                Err(error) => return send_close(out_tx, stream_id, error.close_code()),
+            };
+            let task = tokio::spawn(run_udp_reply_loop(
+                Arc::clone(&socket),
+                stream_id,
+                cleanup.token,
+                cleanup.tx.clone(),
+                target,
+                out_tx.clone(),
+            ));
+            streams.insert(
+                stream_id,
+                ActiveStream {
+                    token: cleanup.token,
+                    kind: StreamKind::Udp {
+                        socket: Arc::clone(&socket),
+                    },
+                    task,
+                },
+            );
+            socket
+        }
+    };
+
+    match timeout(config.dial_timeout, socket.send_to(&data, dest)).await {
+        Ok(Ok(_)) => true,
+        Ok(Err(_)) => {
+            remove_stream(streams, stream_id);
+            send_close(out_tx, stream_id, CloseCode::Reset)
+        }
+        Err(_) => {
+            remove_stream(streams, stream_id);
+            send_close(out_tx, stream_id, CloseCode::Timeout)
+        }
+    }
+}
+
+/// Pumps bytes between one client stream id and its connected TCP target.
+async fn run_tcp_stream(
+    stream: TcpStream,
+    stream_id: u32,
+    token: u64,
+    cleanup_tx: mpsc::Sender<(u32, u64)>,
+    mut outbound: mpsc::Receiver<Bytes>,
+    out_tx: mpsc::Sender<Frame>,
+) {
+    let (mut target_read, mut target_write) = stream.into_split();
+    let mut buf = vec![0u8; MAX_FRAME_PAYLOAD];
+
+    loop {
+        tokio::select! {
+            maybe_data = outbound.recv() => match maybe_data {
+                Some(data) => {
+                    if target_write.write_all(&data).await.is_err() {
+                        let _ = send_close(&out_tx, stream_id, CloseCode::Reset);
+                        break;
+                    }
+                }
+                None => break,
+            },
+            read_result = target_read.read(&mut buf) => match read_result {
+                Ok(0) => {
+                    let _ = send_close(&out_tx, stream_id, CloseCode::Normal);
+                    break;
+                }
+                Ok(read) => {
+                    let data = Bytes::copy_from_slice(&buf[..read]);
+                    if !try_send_frame(&out_tx, Frame::StreamData { stream_id, data }) {
+                        let _ = send_close(&out_tx, stream_id, CloseCode::Reset);
+                        break;
+                    }
+                }
+                Err(_) => {
+                    let _ = send_close(&out_tx, stream_id, CloseCode::Reset);
+                    break;
+                }
+            },
+        }
+    }
+    let _ = cleanup_tx.send((stream_id, token)).await;
+}
+
+/// Forwards reply datagrams from a per-stream UDP socket back to the client.
+async fn run_udp_reply_loop(
+    socket: Arc<UdpSocket>,
+    stream_id: u32,
+    token: u64,
+    cleanup_tx: mpsc::Sender<(u32, u64)>,
+    target: TargetAddr,
+    out_tx: mpsc::Sender<Frame>,
+) {
+    let mut buf = vec![0u8; MAX_FRAME_PAYLOAD];
+    while let Ok((read, _peer)) = socket.recv_from(&mut buf).await {
+        let frame = Frame::UdpDatagram {
+            stream_id,
+            target: target.clone(),
+            data: Bytes::copy_from_slice(&buf[..read]),
+        };
+        if !try_send_frame(&out_tx, frame) {
+            break;
+        }
+    }
+    let _ = cleanup_tx.send((stream_id, token)).await;
+}
+
+/// Resolves a target to bounded IPv4 addresses while enforcing egress policy.
+async fn resolve_target(
+    target: &TargetAddr,
+    config: &V2ServerConfig,
+) -> Result<Vec<SocketAddr>, TargetError> {
+    match target {
+        TargetAddr::Ipv4(ip, port) => {
+            if !config.allow_private_egress && is_private_egress_ip(IpAddr::V4(*ip)) {
+                return Err(TargetError::EgressBlocked);
+            }
+            Ok(vec![SocketAddr::from((*ip, *port))])
+        }
+        TargetAddr::Domain(domain, port) => {
+            let deadline = match tokio::time::Instant::now().checked_add(config.dial_timeout) {
+                Some(deadline) => deadline,
+                None => return Err(TargetError::Timeout),
+            };
+            let entries =
+                match crate::dns::lookup_host_until(domain.as_str(), *port, deadline).await {
+                    Ok(entries) => entries,
+                    Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                        return Err(TargetError::Timeout);
+                    }
+                    Err(_) => return Err(TargetError::Rejected),
+                };
+
+            let mut addresses = Vec::new();
+            let mut blocked = false;
+            for address in entries {
+                if !matches!(address, SocketAddr::V4(_)) {
+                    continue;
+                }
+                if !config.allow_private_egress && is_private_egress_ip(address.ip()) {
+                    blocked = true;
+                    continue;
+                }
+                addresses.push(address);
+                if addresses.len() >= MAX_RESOLVED_ADDRS {
+                    break;
+                }
+            }
+            if addresses.is_empty() {
+                return Err(if blocked {
+                    TargetError::EgressBlocked
+                } else {
+                    TargetError::Rejected
+                });
+            }
+            Ok(addresses)
+        }
+    }
+}
+
+/// Resolves and connects a target TCP stream within the dial deadline.
+async fn dial_tcp(target: &TargetAddr, config: &V2ServerConfig) -> Result<TcpStream, TargetError> {
+    let addresses = resolve_target(target, config).await?;
+    let deadline = tokio::time::Instant::now().checked_add(config.dial_timeout);
+
+    for address in addresses {
+        let remaining = match deadline {
+            Some(deadline) => match deadline.checked_duration_since(tokio::time::Instant::now()) {
+                Some(remaining) if !remaining.is_zero() => remaining,
+                _ => return Err(TargetError::Timeout),
+            },
+            None => config.dial_timeout,
+        };
+        match timeout(remaining, TcpStream::connect(address)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(_)) => {}
+            Err(_) => return Err(TargetError::Timeout),
+        }
+    }
+    Err(TargetError::Rejected)
+}
+
+/// Binds an ephemeral IPv4 UDP socket lazily for a stream.
+async fn bind_udp_socket(dial_timeout: Duration) -> Result<UdpSocket, TargetError> {
+    let bind_addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
+    match timeout(dial_timeout, UdpSocket::bind(bind_addr)).await {
+        Ok(Ok(socket)) => Ok(socket),
+        Ok(Err(_)) => Err(TargetError::Rejected),
+        Err(_) => Err(TargetError::Timeout),
+    }
+}
+
+/// Removes a stream entry, dropping its writer sender and aborting its task.
+fn remove_stream(streams: &mut HashMap<u32, ActiveStream>, stream_id: u32) {
+    if let Some(entry) = streams.remove(&stream_id) {
+        entry.task.abort();
+    }
+}
+
+/// Attempts to enqueue an outbound frame without blocking.
+fn try_send_frame(out_tx: &mpsc::Sender<Frame>, frame: Frame) -> bool {
+    out_tx.try_send(frame).is_ok()
+}
+
+/// Attempts to send a StreamClose; returns false when the connection must close.
+fn send_close(out_tx: &mpsc::Sender<Frame>, stream_id: u32, code: CloseCode) -> bool {
+    try_send_frame(out_tx, Frame::StreamClose { stream_id, code })
+}
+
+/// Current Unix time in seconds, saturating to zero before the epoch.
+fn now_unix_secs() -> u64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(duration) => duration.as_secs(),
+        Err(_) => 0,
+    }
+}

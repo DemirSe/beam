@@ -347,8 +347,9 @@ impl fmt::Debug for ReplayCache {
 }
 
 impl ReplayCache {
-    /// Creates a replay cache retaining nonces for `window_secs` up to
-    /// `max_entries` concurrent entries.
+    /// Creates a replay cache retaining nonces for twice `window_secs` up to
+    /// `max_entries` concurrent entries so timestamps skewed forward by up to
+    /// one window cannot replay after eviction.
     pub fn new(window_secs: u64, max_entries: usize) -> Self {
         Self {
             state: Mutex::new(ReplayState {
@@ -369,7 +370,7 @@ impl ReplayCache {
     ///
     /// Returns `true` when the nonce was fresh and has been recorded, or
     /// `false` when it is a duplicate/replay or the cache remains full after
-    /// expiring entries older than the configured window.
+    /// expiring entries older than twice the configured window.
     pub fn check_and_record(&self, nonce: &[u8; NONCE_LEN], now_secs: u64) -> bool {
         let mut state = match self.state.lock() {
             Ok(guard) => guard,
@@ -380,9 +381,9 @@ impl ReplayCache {
 }
 
 impl ReplayState {
-    fn expire(&mut self, now_secs: u64, window_secs: u64) {
+    fn expire(&mut self, now_secs: u64, retention_secs: u64) {
         while let Some((nonce, seen_secs)) = self.order.front().copied() {
-            if now_secs.saturating_sub(seen_secs) <= window_secs {
+            if now_secs.saturating_sub(seen_secs) <= retention_secs {
                 break;
             }
             self.order.pop_front();
@@ -399,7 +400,7 @@ impl ReplayState {
         window_secs: u64,
         max_entries: usize,
     ) -> bool {
-        self.expire(now_secs, window_secs);
+        self.expire(now_secs, window_secs.saturating_mul(2));
         if self.entries.contains_key(nonce) {
             return false;
         }
@@ -858,9 +859,10 @@ mod tests {
         assert!(cache.check_and_record(&second, 100));
         assert!(!cache.check_and_record(&third, 100));
         assert!(!cache.check_and_record(&first, 160));
-        assert!(cache.check_and_record(&third, 161));
-        assert!(cache.check_and_record(&first, 161));
-        assert!(!cache.check_and_record(&third, 161));
+        assert!(!cache.check_and_record(&third, 220));
+        assert!(cache.check_and_record(&third, 221));
+        assert!(cache.check_and_record(&first, 221));
+        assert!(!cache.check_and_record(&third, 221));
 
         let zero_capacity = ReplayCache::new(60, 0);
         assert!(!zero_capacity.check_and_record(&nonce(0x44), 100));
@@ -870,6 +872,17 @@ mod tests {
         assert!(zero_window.check_and_record(&instant, 100));
         assert!(!zero_window.check_and_record(&instant, 100));
         assert!(zero_window.check_and_record(&instant, 101));
+    }
+
+    #[test]
+    fn replay_cache_rejects_future_timestamp_nonce_past_window() {
+        let cache = ReplayCache::new(60, 4);
+        let future = nonce(0x66);
+        let t = 1_000u64;
+        assert!(cache.check_and_record(&future, t));
+        assert!(!cache.check_and_record(&future, t + 61));
+        assert!(!cache.check_and_record(&future, t + 120));
+        assert!(cache.check_and_record(&future, t + 121));
     }
 
     #[test]

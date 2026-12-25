@@ -11,9 +11,12 @@
 //! - Default server egress stays fail-closed via [`crate::tls::server::is_private_egress_ip`].
 
 pub mod auth;
+pub mod client;
 pub mod frame;
 pub mod keepalive;
 pub mod link;
+pub mod server;
+pub mod tls;
 
 /// Current Beam v2 wire protocol version.
 pub const PROTOCOL_VERSION: u8 = 2;

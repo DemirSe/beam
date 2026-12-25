@@ -1,0 +1,309 @@
+//! Beam v2 TCP + TLS 1.3 client session.
+//!
+//! Wraps a pinned TLS stream in a minimal authenticated frame session. Every
+//! connect, handshake, receive, and ping is bounded by a timeout, and error
+//! messages never contain keys, nonces, or payload bytes.
+
+use std::fmt;
+use std::io::ErrorKind;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rustls::pki_types::ServerName;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
+use zeroize::Zeroizing;
+
+use super::auth::compute_auth_mac;
+use super::frame::{AuthCode, ChannelKind, Frame, FrameError, TargetAddr, read_frame, write_frame};
+use super::{AUTH_KEY_LEN, NONCE_LEN, PROTOCOL_VERSION};
+
+/// Default TCP connect timeout (matches the 3-5 s reconnect goal).
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default TLS and authentication handshake timeout.
+pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default deadline for client frame writes and TLS shutdown.
+pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Errors returned by Beam v2 client operations.
+///
+/// Messages contain only static text and numeric protocol fields.
+#[derive(Debug, thiserror::Error)]
+pub enum V2ClientError {
+    /// Server rejected the client protocol version.
+    #[error(
+        "server rejected client version; please update Beam (server {server_version}, client {client_version})"
+    )]
+    VersionMismatch {
+        /// Protocol version reported by the server.
+        server_version: u8,
+        /// Protocol version requested by the client.
+        client_version: u8,
+    },
+    /// Server refused authentication or closed during the handshake.
+    #[error("authentication rejected")]
+    AuthRejected,
+    /// A connect, handshake, receive, I/O, or ping deadline elapsed.
+    #[error("operation timed out")]
+    Timeout,
+    /// Server sent an unexpected frame while a Pong reply was awaited.
+    #[error("unexpected frame while awaiting pong")]
+    UnexpectedFrame,
+    /// Frame encoding, decoding, or stream I/O failure.
+    #[error(transparent)]
+    Frame(#[from] FrameError),
+    /// Underlying TCP or TLS I/O failure.
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    /// Configured SNI is not a valid DNS hostname.
+    #[error("invalid SNI")]
+    InvalidSni,
+}
+
+/// Client configuration for one Beam v2 identity.
+pub struct V2ClientConfig {
+    /// Pinned TLS 1.3 client configuration.
+    pub tls: Arc<rustls::ClientConfig>,
+    /// TLS server name (SNI) to send and verify against.
+    pub sni: String,
+    /// Shared authentication key for this identity.
+    pub key: Zeroizing<[u8; AUTH_KEY_LEN]>,
+    /// TCP connect timeout.
+    pub connect_timeout: Duration,
+    /// TLS and authentication handshake timeout.
+    pub handshake_timeout: Duration,
+    /// Deadline for frame writes and TLS shutdown.
+    pub io_timeout: Duration,
+}
+
+impl V2ClientConfig {
+    /// Builds a configuration with the default connect and handshake timeouts.
+    pub fn new(
+        tls: Arc<rustls::ClientConfig>,
+        sni: impl Into<String>,
+        key: Zeroizing<[u8; AUTH_KEY_LEN]>,
+    ) -> Self {
+        Self {
+            tls,
+            sni: sni.into(),
+            key,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+            io_timeout: DEFAULT_IO_TIMEOUT,
+        }
+    }
+}
+
+impl fmt::Debug for V2ClientConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("V2ClientConfig")
+            .field("tls", &"<rustls::ClientConfig>")
+            .field("sni", &self.sni)
+            .field("key", &"<redacted>")
+            .field("connect_timeout", &self.connect_timeout)
+            .field("handshake_timeout", &self.handshake_timeout)
+            .field("io_timeout", &self.io_timeout)
+            .finish()
+    }
+}
+
+/// Authenticated Beam v2 session over a TLS 1.3 TCP stream.
+pub struct V2Session {
+    stream: TlsStream<TcpStream>,
+    io_timeout: Duration,
+}
+
+impl fmt::Debug for V2Session {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("V2Session").finish_non_exhaustive()
+    }
+}
+
+impl V2Session {
+    /// Connects, performs TLS 1.3 and authenticated handshakes, and returns a
+    /// session using the current [`PROTOCOL_VERSION`].
+    pub async fn connect(
+        server_addr: SocketAddr,
+        config: &V2ClientConfig,
+        channel: ChannelKind,
+    ) -> Result<Self, V2ClientError> {
+        Self::connect_with_version(server_addr, config, channel, PROTOCOL_VERSION).await
+    }
+
+    /// Connects like [`Self::connect`] but advertises an explicit protocol
+    /// `version`, which is useful for testing version mismatch handling.
+    pub async fn connect_with_version(
+        server_addr: SocketAddr,
+        config: &V2ClientConfig,
+        channel: ChannelKind,
+        version: u8,
+    ) -> Result<Self, V2ClientError> {
+        let server_name = parse_sni(&config.sni)?;
+        let tcp = tokio::time::timeout(config.connect_timeout, TcpStream::connect(server_addr))
+            .await
+            .map_err(|_| V2ClientError::Timeout)??;
+        let _ = tcp.set_nodelay(true);
+
+        let connector = TlsConnector::from(Arc::clone(&config.tls));
+        let stream = tokio::time::timeout(config.handshake_timeout, async {
+            let mut stream = connector.connect(server_name, tcp).await?;
+            let hello = build_auth_hello(config, channel, version)?;
+            write_frame(&mut stream, &hello).await?;
+
+            let ack = match read_frame(&mut stream).await {
+                Ok(frame) => frame,
+                Err(FrameError::Truncated) => return Err(V2ClientError::AuthRejected),
+                Err(FrameError::Io(error))
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::UnexpectedEof
+                            | ErrorKind::ConnectionReset
+                            | ErrorKind::BrokenPipe
+                    ) =>
+                {
+                    return Err(V2ClientError::AuthRejected);
+                }
+                Err(other) => return Err(V2ClientError::Frame(other)),
+            };
+
+            let Some(Frame::AuthAck {
+                version: server_version,
+                ok,
+                code,
+            }) = ack
+            else {
+                return Err(V2ClientError::AuthRejected);
+            };
+
+            if code == AuthCode::VersionMismatch || server_version != version {
+                return Err(V2ClientError::VersionMismatch {
+                    server_version,
+                    client_version: version,
+                });
+            }
+            if !ok {
+                return Err(V2ClientError::AuthRejected);
+            }
+            Ok(stream)
+        })
+        .await
+        .map_err(|_| V2ClientError::Timeout)??;
+
+        Ok(Self {
+            stream,
+            io_timeout: config.io_timeout,
+        })
+    }
+
+    /// Writes one frame to the TLS stream, bounded by the configured I/O deadline.
+    pub async fn send(&mut self, frame: &Frame) -> Result<(), V2ClientError> {
+        let io_timeout = self.io_timeout;
+        tokio::time::timeout(io_timeout, async {
+            write_frame(&mut self.stream, frame).await?;
+            Ok(())
+        })
+        .await
+        .map_err(|_| V2ClientError::Timeout)?
+    }
+
+    /// Reads the next frame, or `None` on clean EOF at a frame boundary.
+    pub async fn recv(&mut self) -> Result<Option<Frame>, V2ClientError> {
+        Ok(read_frame(&mut self.stream).await?)
+    }
+
+    /// Reads the next frame, bounded by `timeout`.
+    pub async fn recv_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<Frame>, V2ClientError> {
+        tokio::time::timeout(timeout, self.recv())
+            .await
+            .map_err(|_| V2ClientError::Timeout)?
+    }
+
+    /// Sends `Ping(seq)` and waits for the matching `Pong`, returning the
+    /// echoed sequence number.
+    pub async fn ping(&mut self, seq: u64, timeout: Duration) -> Result<u64, V2ClientError> {
+        tokio::time::timeout(timeout, async {
+            self.send(&Frame::Ping { seq }).await?;
+            match self.recv().await? {
+                Some(Frame::Pong { seq: echoed }) if echoed == seq => Ok(echoed),
+                Some(_) => Err(V2ClientError::UnexpectedFrame),
+                None => Err(V2ClientError::Io(std::io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "connection closed while awaiting pong",
+                ))),
+            }
+        })
+        .await
+        .map_err(|_| V2ClientError::Timeout)?
+    }
+
+    /// Requests that the server open a TCP stream to `target`.
+    pub async fn open_stream(
+        &mut self,
+        stream_id: u32,
+        target: TargetAddr,
+    ) -> Result<(), V2ClientError> {
+        let io_timeout = self.io_timeout;
+        tokio::time::timeout(
+            io_timeout,
+            self.send(&Frame::StreamOpen { stream_id, target }),
+        )
+        .await
+        .map_err(|_| V2ClientError::Timeout)?
+    }
+
+    /// Sends a TLS close_notify and closes the session within the I/O deadline.
+    pub async fn shutdown(mut self) -> Result<(), V2ClientError> {
+        let io_timeout = self.io_timeout;
+        tokio::time::timeout(io_timeout, async {
+            self.stream.shutdown().await?;
+            Ok(())
+        })
+        .await
+        .map_err(|_| V2ClientError::Timeout)?
+    }
+}
+
+/// Parses a DNS-only SNI into a static rustls server name.
+fn parse_sni(sni: &str) -> Result<ServerName<'static>, V2ClientError> {
+    let name = ServerName::try_from(sni.to_owned()).map_err(|_| V2ClientError::InvalidSni)?;
+    match name {
+        ServerName::DnsName(_) => Ok(name),
+        _ => Err(V2ClientError::InvalidSni),
+    }
+}
+
+/// Builds an [`Frame::AuthHello`] with a current timestamp and fresh nonce.
+fn build_auth_hello(
+    config: &V2ClientConfig,
+    channel: ChannelKind,
+    version: u8,
+) -> Result<Frame, V2ClientError> {
+    let timestamp_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| V2ClientError::Io(std::io::Error::other("system clock before unix epoch")))?
+        .as_secs();
+
+    let mut nonce = [0u8; NONCE_LEN];
+    rustls::crypto::aws_lc_rs::default_provider()
+        .secure_random
+        .fill(&mut nonce)
+        .map_err(|_| V2ClientError::Io(std::io::Error::other("secure random source failed")))?;
+
+    let mac = compute_auth_mac(&config.key, version, channel as u8, timestamp_secs, &nonce);
+    Ok(Frame::AuthHello {
+        version,
+        channel,
+        timestamp_secs,
+        nonce,
+        mac,
+    })
+}
