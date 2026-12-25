@@ -298,7 +298,29 @@ IPv4-compatible IPv6 forms are normalized to IPv4 and checked under the same pol
 resolved and rejected unless at least one resolved address is permitted.
 Setting `[server] allow_private_egress = true` explicitly enables those
 destinations for both TCP and XUDP. The setting governs outbound egress only,
-not the listening socket.
+not the listening socket. Optional `[v2]` has its own `allow_private_egress`
+(default `false`), independent of `server.allow_private_egress`.
+
+## Beam v2 side-by-side listener
+
+- `[v2]` is optional; absent means v1 behavior is unchanged. `listen` is
+  required `IP:PORT` (1..=65535) and must differ from `server.listen`.
+- Defaults: `sni = "whatsapp.net"` (plausible DNS name),
+  `replay_window_secs = 60` (accepted `1..=300`),
+  `allow_private_egress = false`.
+- `[[v2.users]]` required when `[v2]` present: 1..=64 unique names (1..=64
+  bytes, no controls) and unique 32-byte canonical unpadded-base64url keys;
+  reject empty/malformed/padded/weak/duplicate keys. Keys zeroized and redacted
+  in Debug.
+- Listener: TLS 1.3 self-signed cert for `sni`, no cover forwarding, shares
+  global `limits.max_connections` permits, uses
+  `handshake_timeout_ms`/`idle_timeout_ms`.
+- `beam generate-v2`: required `--host` (canonical IPv4 or plausible DNS name),
+  `--port 8443`, `--sni whatsapp.net`, `--name phone`,
+  `--format all|server-toml|client-link`; emits delimited `[[v2.users]]` +
+  `beam2://` link and refuses loose stdout files.
+- `beam --check` validates `[v2]` runtime config and prints
+  `v2 listener: ... not bound`; no line when `[v2]` is absent.
 
 ## DNS
 

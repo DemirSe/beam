@@ -19,8 +19,9 @@ clients are supported; other clients are not supported.
 
 **Not built for:**
 
-- Multi-user access, teams, reselling, panels, or billing (single UUID, single
-  inbound).
+- Multi-user access, teams, reselling, panels, or billing (v1 is a single UUID,
+  single inbound; optional v2 is personal multi-identity, 1..=64 users, still
+  not multi-tenant or shared-proxy use).
 - Per-app split tunneling (full-TUN only; LAN/CIDR bypass is supported).
 - macOS or iOS clients, or Windows/macOS as the server.
 - Protecting against an adversary who observes both ends, host-provider
@@ -54,6 +55,22 @@ clients are supported; other clients are not supported.
    ```bash
    target/release/beam --check -c config.toml
    ```
+
+   Optional side-by-side Beam v2 listener:
+
+   - Keep `[server] listen` on 443; add `[v2] listen = "0.0.0.0:8443"` for
+     side-by-side v2.
+   - Generate:
+     `(umask 077; target/release/beam generate-v2 --host <host-or-ipv4> > v2-identity.txt)`;
+     paste the emitted `[[v2.users]]` under `[v2]`, keep the `beam2://` link,
+     and run `beam --check -c config.toml`.
+   - Flags: `--port` default 8443, `--sni` default `whatsapp.net`, `--name`
+     default `phone`, `--format all|server-toml|client-link`.
+   - `generate-v2` refuses group/other-readable stdout files (use umask
+     077/0600); `[v2]` requires 1..=64 unique users; defaults
+     `sni=whatsapp.net`, `replay_window_secs=60` (1..=300),
+     `allow_private_egress=false`; `--check` prints
+     `v2 listener: ... not bound`.
 
 3. **Install as a systemd service:**
 
@@ -122,7 +139,8 @@ before running those campaigns.
 
 ## Security
 
-- **Single-user only.** Do not expose `beam` as a shared proxy.
+- **Single-user only in v1; optional v2 supports personal multi-identity
+  (1..=64).** Do not expose `beam` as a shared proxy or multi-tenant service.
 - Treat every byte from the network as hostile; authentication failures forward
   to the cover without an oracle, and secrets use constant-time comparison.
 - Keep configs and private keys out of git (`0600` locally, `root:beam 0640` on

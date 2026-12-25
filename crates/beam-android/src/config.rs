@@ -382,6 +382,52 @@ pub fn parse_vless_link_json(uri: &str) -> String {
     }
 }
 
+/// Non-secret metadata extracted from a `beam2://` link.
+///
+/// Deliberately omits the shared identity key so previews and profile UI code
+/// cannot serialize or log it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Beam2LinkMetadata {
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub sni: String,
+}
+
+/// Extracts only the non-secret display metadata from a `beam2://` link.
+///
+/// The key is discarded as the parsed link is consumed; it never appears in
+/// the returned metadata or in error text. Invalid links fail closed.
+pub fn parse_beam2_link_metadata(
+    link: &str,
+) -> Result<Beam2LinkMetadata, beam_core::v2::link::LinkError> {
+    let parsed = beam_core::v2::link::parse(link)?;
+    Ok(Beam2LinkMetadata {
+        name: parsed.name,
+        host: parsed.host,
+        port: parsed.port,
+        sni: parsed.sni,
+    })
+}
+
+/// Serializes the non-secret metadata of a `beam2://` link for the profile UI.
+///
+/// The key and the raw link never appear in the output. Invalid links fail
+/// closed with `"ok": false` and a static error description.
+pub fn parse_beam2_link_json(link: &str) -> String {
+    match parse_beam2_link_metadata(link) {
+        Ok(metadata) => serde_json::json!({
+            "ok": true,
+            "name": metadata.name,
+            "server": metadata.host,
+            "port": metadata.port,
+            "sni": metadata.sni,
+        })
+        .to_string(),
+        Err(error) => serde_json::json!({"ok": false, "error": error.to_string()}).to_string(),
+    }
+}
+
 /// Asserts that a protector is wired to the upstream engine hook.
 #[cfg(test)]
 fn shared_protector(config: &TunEngineConfig, protector: &SocketProtector) -> bool {
@@ -844,6 +890,73 @@ mod tests {
         assert_eq!(value["ok"], false);
         assert!(value["error"].as_str().is_some_and(|text| !text.is_empty()));
         assert!(!json.contains("b831381d-6324-4d53-ad4f-8cda48b30811"));
+    }
+
+    const TEST_BEAM2_KEY: &str = "AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw";
+    const TEST_BEAM2_LINK: &str = "beam2://AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw@beam.example.com:8443?sni=cdn.example.com&name=my%20server";
+
+    #[test]
+    fn beam2_metadata_reports_only_non_secret_fields() {
+        let metadata = parse_beam2_link_metadata(TEST_BEAM2_LINK).expect("valid beam2 link");
+        assert_eq!(
+            metadata,
+            Beam2LinkMetadata {
+                name: "my server".to_owned(),
+                host: "beam.example.com".to_owned(),
+                port: 8443,
+                sni: "cdn.example.com".to_owned(),
+            }
+        );
+        let debug = format!("{metadata:?}");
+        assert!(!debug.contains(TEST_BEAM2_KEY), "{debug}");
+
+        let json = parse_beam2_link_json(TEST_BEAM2_LINK);
+        let value: serde_json::Value = serde_json::from_str(&json).expect("json");
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["name"], "my server");
+        assert_eq!(value["server"], "beam.example.com");
+        assert_eq!(value["port"], 8443);
+        assert_eq!(value["sni"], "cdn.example.com");
+        assert!(value.get("key").is_none());
+        assert_eq!(value.as_object().expect("object").len(), 5);
+        assert!(!json.contains(TEST_BEAM2_KEY));
+        assert!(!json.contains("beam2://"));
+    }
+
+    #[test]
+    fn beam2_metadata_defaults_missing_sni_and_name() {
+        let link = format!("beam2://{TEST_BEAM2_KEY}@203.0.113.10:443");
+        let metadata = parse_beam2_link_metadata(&link).expect("valid beam2 link");
+        assert_eq!(metadata.name, "");
+        assert_eq!(metadata.host, "203.0.113.10");
+        assert_eq!(metadata.port, 443);
+        assert_eq!(metadata.sni, beam_core::v2::DEFAULT_SNI);
+    }
+
+    #[test]
+    fn beam2_metadata_rejects_invalid_links_without_echoing_key() {
+        let weak_key = "A".repeat(43);
+        let bad_links = [
+            "not-a-beam2-link".to_owned(),
+            "vless://example".to_owned(),
+            format!("beam2://{TEST_BEAM2_KEY}@beam.example.com:0"),
+            format!("beam2://{TEST_BEAM2_KEY}@beam.example.com:443?sni=bad_host"),
+            format!("beam2://{weak_key}@beam.example.com:443"),
+            format!("{TEST_BEAM2_LINK}-{}", "A".repeat(2048)),
+        ];
+        for link in bad_links {
+            assert!(
+                parse_beam2_link_metadata(&link).is_err(),
+                "invalid link must fail closed"
+            );
+            let json = parse_beam2_link_json(&link);
+            let value: serde_json::Value = serde_json::from_str(&json).expect("json");
+            assert_eq!(value["ok"], false);
+            assert!(value["error"].as_str().is_some_and(|text| !text.is_empty()));
+            assert!(value.get("key").is_none(), "{value}");
+            assert!(!json.contains(TEST_BEAM2_KEY), "{json}");
+            assert!(!json.contains(&weak_key), "{json}");
+        }
     }
 
     #[test]

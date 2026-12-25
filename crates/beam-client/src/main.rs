@@ -8,11 +8,15 @@
 //! `vless://` link from stdin so the link never appears in a process listing.
 
 mod config;
+#[allow(dead_code)]
+mod debug_window;
 #[cfg(target_os = "linux")]
 mod health;
 // Shared by `health` (Linux) and `win_health`: thresholds, state tokens, and
 // pure probe/backoff decisions, unit-tested on every host.
 mod health_shared;
+#[allow(dead_code)]
+mod ipc_protocol;
 #[cfg(target_os = "linux")]
 mod linux_tun;
 // Cross-platform on purpose: the `vless://` import, named-pipe message parsing,

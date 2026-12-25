@@ -45,3 +45,14 @@ handshake_timeout_ms = 60000
 # least 4 hours here, so Doze-silent push sockets survive. The 30-minute
 # default matches the mobile client's 30-minute TCP idle timeout.
 idle_timeout_ms = 1800000
+
+# Optional Beam v2 side-by-side listener; omit for v1-only behavior.
+# Use: (umask 077; beam generate-v2 --host <host-or-ipv4>) for a [[v2.users]] entry and beam2:// link.
+# [v2]
+# listen = "0.0.0.0:8443"   # required IP:PORT, port 1..=65535, differs from server.listen
+# sni = "whatsapp.net"      # plausible DNS name
+# replay_window_secs = 60   # 1..=300
+# allow_private_egress = false  # fail-closed, independent of [server]
+# [[v2.users]]              # required with [v2]; 1..=64 entries
+# name = "phone"            # unique, 1..=64 bytes, no control chars
+# key = "<generated-key>"   # unique 32-byte key, unpadded base64url
