@@ -1,10 +1,18 @@
 # Example beam configuration.
 #
-# This file contains a sample key and user id. Replace every value before use.
-# Keep the real file readable only by the service user.
+# This file contains the published fake sample identity (user.id, sample
+# reality.private_key, and sample reality.short_ids[0]). beam --check and
+# startup reject those sample values fail-closed; replace every identity value
+# with a generated one before validating or starting. Never commit real
+# credentials. Keep the real file readable only by the service user.
 
 [server]
 listen = "0.0.0.0:443"
+# Outbound egress is fail-closed by default. When false, outbound TCP target
+# and cover dials and XUDP UDP destinations block loopback, private, CGNAT,
+# link-local, metadata, multicast, broadcast, ULA, documentation, and
+# unspecified addresses. Enable only on a trusted network.
+# allow_private_egress = false
 
 [user]
 id = "00000000-0000-0000-0000-000000000000"

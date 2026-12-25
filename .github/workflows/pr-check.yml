@@ -1,0 +1,32 @@
+name: pr-check
+
+# Fast pull-request gate: formatting, clippy, workspace tests, and rootless
+# script suites. Manual lab campaigns stay in their dispatch-only workflows.
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify (fmt, clippy, tests, script suites)
+        run: make verify

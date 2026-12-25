@@ -55,7 +55,8 @@ fn make_server_config(cover_port: u16) -> Arc<TlsServerConfig> {
             TLS_RECORD_HEADER_LEN + MAX_RECORD_LEN,
             USER_ID,
         )
-        .expect("server config"),
+        .expect("server config")
+        .with_allow_private_egress(true),
     )
 }
 

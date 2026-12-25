@@ -969,7 +969,8 @@ mod server_tests {
                 TLS_RECORD_HEADER_LEN + MAX_RECORD_LEN,
                 USER_ID,
             )
-            .expect("server config"),
+            .expect("server config")
+            .with_allow_private_egress(true),
         )
     }
 
@@ -1601,7 +1602,8 @@ mod server_tests {
                     TLS_RECORD_HEADER_LEN + MAX_RECORD_LEN,
                     USER_ID,
                 )
-                .expect("short-timeout server config"),
+                .expect("short-timeout server config")
+                .with_allow_private_egress(true),
             );
             let normal_server = test_server_config();
             let (echo_port, echo_task) = start_echo_target().await;

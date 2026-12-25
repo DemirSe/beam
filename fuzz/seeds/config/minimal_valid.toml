@@ -7,7 +7,7 @@ flow = "xtls-rprx-vision"
 
 [reality]
 private_key = "ERERERERERERERERERERERERERERERERERERERERERE"
-short_ids = ["0123456789abcdef"]
+short_ids = ["fedcba9876543210"]
 server_names = ["example.com"]
 dest = "example.com:443"
 

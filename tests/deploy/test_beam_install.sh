@@ -249,7 +249,7 @@ seed_installed_beam() { # [check-rc] [sample_gate|swap]
     case "$mode" in
       sample_gate)
         printf '%s\n' 'case "${1:-}" in' \
-          '  --check) echo "sample identity values are unchanged" >&2; exit 0 ;;' \
+          '  --check) echo "error: sample identity rejected: user.id" >&2; exit 1 ;;' \
           '  --version) echo "beam 0.1.0-test" ;;' \
           'esac' 'exit 0'
         ;;
@@ -360,6 +360,20 @@ make_identity_config() { # path, id, key, short-id
     -e "s/^short_ids = .*/short_ids = [\"$4\"]/" \
     "$REPO/config.example.toml" >"$1"
   chmod 0600 "$1"
+}
+
+make_sized_config() { # path, exact bytes; generated identity plus TOML comment
+  local path="$1" want="$2" cur pad
+  make_generated_config "$path"
+  cur="$(stat -c %s -- "$path")"
+  [ "$want" -ge "$((cur + 2))" ] || return 1
+  pad=$((want - cur - 2))
+  printf '#' >>"$path"
+  if [ "$pad" -gt 0 ]; then
+    head -c "$pad" /dev/zero | tr '\0' 'x' >>"$path"
+  fi
+  printf '\n' >>"$path"
+  [ "$(stat -c %s -- "$path")" = "$want" ]
 }
 
 run_at() { # script, args...
@@ -741,31 +755,100 @@ check "public live config: warns about the mode" \
 check "public live config: live config kept" \
   "$([ "$(cat "$ROOT/etc/beam/config.toml")" = "LIVE-CONFIG" ] && echo 0 || echo 1)"
 
-setup_case install_oversize_config
-ARTIFACT="$(make_artifact install_oversize_config)"
 # make_generated_config reads GENID/GENKEY, defined with the apply-config
-# helpers further down; default them here (same values) for this case.
+# helpers further down; default them here (same values) for these cases.
 GENID="${GENID:-11111111-2222-3333-4444-555555555555}"
 GENKEY="${GENKEY:-$(printf 'A%.0s' $(seq 1 43))}"
+
+# Exact 256 KiB boundary: 262144 bytes passes, 262145 bytes is rejected.
+setup_case install_boundary_262144
+ARTIFACT="$(make_artifact install_boundary_262144)"
+make_sized_config "$CASE/config.toml" 262144
+BEAM_ARTIFACT="$ARTIFACT" BEAM_CONFIG="$CASE/config.toml" run_script install
+rc=$?
+check "install 262144-byte config: accepted" "$([ "$rc" = 0 ] && echo 0 || echo 1)"
+check "install 262144-byte config: exact size installed" \
+  "$([ "$(stat -c %s -- "$ROOT/etc/beam/config.toml")" = 262144 ] && echo 0 || echo 1)"
+check "install 262144-byte config: installed bytes match" \
+  "$(cmp -s "$CASE/config.toml" "$ROOT/etc/beam/config.toml" && echo 0 || echo 1)"
+
+setup_case install_boundary_262145
+ARTIFACT="$(make_artifact install_boundary_262145)"
+make_sized_config "$CASE/config.toml" 262145
+BEAM_ARTIFACT="$ARTIFACT" BEAM_CONFIG="$CASE/config.toml" run_script install
+rc=$?
+check "install 262145-byte config: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "install 262145-byte config: 256 KiB limit named" \
+  "$(grep -q '256 KiB limit' "$LOGS/err" && echo 0 || echo 1)"
+check "install 262145-byte config: no live config installed" \
+  "$([ ! -e "$ROOT/etc/beam/config.toml" ] && echo 0 || echo 1)"
+
+setup_case update_boundary_kept_262144
+seed_live
+make_sized_config "$ROOT/etc/beam/config.toml" 262144
+chmod 0640 "$ROOT/etc/beam/config.toml"
+cp -- "$ROOT/etc/beam/config.toml" "$CASE/kept.before"
+ARTIFACT="$(make_artifact update_boundary_kept_262144)"
+BEAM_ARTIFACT="$ARTIFACT" run_script update
+rc=$?
+check "update kept 262144-byte config: accepted" "$([ "$rc" = 0 ] && echo 0 || echo 1)"
+check "update kept 262144-byte config: exact bytes kept" \
+  "$(cmp -s "$CASE/kept.before" "$ROOT/etc/beam/config.toml" && echo 0 || echo 1)"
+
+setup_case update_boundary_kept_262145
+seed_live
+make_sized_config "$ROOT/etc/beam/config.toml" 262145
+chmod 0640 "$ROOT/etc/beam/config.toml"
+ARTIFACT="$(make_artifact update_boundary_kept_262145)"
+BEAM_ARTIFACT="$ARTIFACT" run_script update
+rc=$?
+check "update kept 262145-byte config: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "update kept 262145-byte config: 256 KiB limit named" \
+  "$(grep -q '256 KiB limit' "$LOGS/err" && echo 0 || echo 1)"
+check "update kept 262145-byte config: binary unchanged" \
+  "$([ "$(cat "$ROOT/usr/local/bin/beam")" = OLD-BIN ] && echo 0 || echo 1)"
+
+setup_case apply_boundary_262144
+seed_apply_host liveness
+capture_live
+SRC="$CASE/staged.toml"; make_sized_config "$SRC" 262144
+run_apply apply-config "$SRC"
+rc=$?
+check "apply 262144-byte source: exit 0" "$([ "$rc" = 0 ] && echo 0 || echo 1)"
+check "apply 262144-byte source: exact size installed" \
+  "$([ "$(stat -c %s -- "$ROOT/etc/beam/config.toml")" = 262144 ] && echo 0 || echo 1)"
+check "apply 262144-byte source: live is staged bytes" \
+  "$(cmp -s "$SRC" "$ROOT/etc/beam/config.toml" && echo 0 || echo 1)"
+
+setup_case apply_boundary_262145
+seed_apply_host liveness
+capture_live
+SRC="$CASE/staged.toml"; make_sized_config "$SRC" 262145
+run_apply apply-config "$SRC"
+rc=$?
+check_apply_rejected "apply 262145-byte source" "256 KiB limit"
+
+setup_case install_oversize_config
+ARTIFACT="$(make_artifact install_oversize_config)"
 make_generated_config "$CASE/config.toml"
-head -c 1050000 /dev/zero | tr '\0' 'x' >>"$CASE/config.toml"
+head -c 300000 /dev/zero | tr '\0' 'x' >>"$CASE/config.toml"
 BEAM_ARTIFACT="$ARTIFACT" BEAM_CONFIG="$CASE/config.toml" run_script install
 rc=$?
 check "install oversize config: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
-check "install oversize config: 1 MiB limit named" \
-  "$(grep -q '1 MiB limit' "$LOGS/err" && echo 0 || echo 1)"
+check "install oversize config: 256 KiB limit named" \
+  "$(grep -q '256 KiB limit' "$LOGS/err" && echo 0 || echo 1)"
 check "install oversize config: no live config installed" \
   "$([ ! -e "$ROOT/etc/beam/config.toml" ] && echo 0 || echo 1)"
 
 setup_case update_oversize_kept_config
 seed_live
-head -c 1050000 /dev/zero | tr '\0' 'x' >>"$ROOT/etc/beam/config.toml"
+head -c 300000 /dev/zero | tr '\0' 'x' >>"$ROOT/etc/beam/config.toml"
 ARTIFACT="$(make_artifact update_oversize_kept_config)"
 BEAM_ARTIFACT="$ARTIFACT" run_script update
 rc=$?
 check "update oversize kept config: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
-check "update oversize kept config: 1 MiB limit named" \
-  "$(grep -q '1 MiB limit' "$LOGS/err" && echo 0 || echo 1)"
+check "update oversize kept config: 256 KiB limit named" \
+  "$(grep -q '256 KiB limit' "$LOGS/err" && echo 0 || echo 1)"
 check "update oversize kept config: binary unchanged" \
   "$([ "$(cat "$ROOT/usr/local/bin/beam")" = OLD-BIN ] && echo 0 || echo 1)"
 
@@ -781,7 +864,7 @@ cat >"$STUBS/cp" <<EOF
 rc=\$?
 for arg in "\$@"; do last="\$arg"; done
 case "\$last" in
-  */config.toml) head -c 1050000 /dev/zero | tr '\\0' 'x' >>"\$last" ;;
+  */config.toml) head -c 300000 /dev/zero | tr '\\0' 'x' >>"\$last" ;;
 esac
 exit \$rc
 EOF
@@ -790,8 +873,8 @@ BEAM_ARTIFACT="$ARTIFACT" BEAM_CONFIG="$CASE/config.toml" run_script install
 rc=$?
 rm -f "$STUBS/cp"
 check "install oversize staged: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
-check "install oversize staged: 1 MiB limit named" \
-  "$(grep -q '1 MiB limit' "$LOGS/err" && echo 0 || echo 1)"
+check "install oversize staged: 256 KiB limit named" \
+  "$(grep -q '256 KiB limit' "$LOGS/err" && echo 0 || echo 1)"
 check "install oversize staged: no live config installed" \
   "$([ ! -e "$ROOT/etc/beam/config.toml" ] && echo 0 || echo 1)"
 
@@ -806,7 +889,7 @@ cat >"$STUBS/cp" <<EOF
 rc=\$?
 for arg in "\$@"; do last="\$arg"; done
 case "\$last" in
-  */config.toml) head -c 1050000 /dev/zero | tr '\\0' 'x' >>"\$last" ;;
+  */config.toml) head -c 300000 /dev/zero | tr '\\0' 'x' >>"\$last" ;;
 esac
 exit \$rc
 EOF
@@ -815,8 +898,8 @@ BEAM_ARTIFACT="$ARTIFACT" run_script update
 rc=$?
 rm -f "$STUBS/cp"
 check "update oversize staged kept: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
-check "update oversize staged kept: 1 MiB limit named" \
-  "$(grep -q '1 MiB limit' "$LOGS/err" && echo 0 || echo 1)"
+check "update oversize staged kept: 256 KiB limit named" \
+  "$(grep -q '256 KiB limit' "$LOGS/err" && echo 0 || echo 1)"
 check "update oversize staged kept: binary unchanged" \
   "$([ "$(cat "$ROOT/usr/local/bin/beam")" = OLD-BIN ] && echo 0 || echo 1)"
 
@@ -1160,8 +1243,10 @@ GENKEY="$(printf 'A%.0s' $(seq 1 43))"
 setup_case sample_help
 run_script help
 rc=$?
-check "sample identity: help documents the override flag" \
+check "sample identity: help documents the deprecated flag" \
   "$(grep -q -- '--allow-sample-identity' "$LOGS/out" && echo 0 || echo 1)"
+check "sample identity: help says the flag is rejected" \
+  "$(grep -q 'always rejected' "$LOGS/out" && echo 0 || echo 1)"
 run_script install --bogus
 rc=$?
 check "sample identity: unknown flag fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
@@ -1174,9 +1259,9 @@ cp "$REPO/config.example.toml" "$CASE/sample.toml"
 chmod 0600 "$CASE/sample.toml"
 BEAM_ARTIFACT="$ARTIFACT" BEAM_CONFIG="$CASE/sample.toml" run_script install
 rc=$?
-check "sample config: fails without the override" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
-check "sample config: names --allow-sample-identity" \
-  "$(grep -q -- '--allow-sample-identity' "$LOGS/err" && echo 0 || echo 1)"
+check "sample config: fails without an override" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "sample config: names fail-closed sample rejection" \
+  "$(grep -q 'sample identities fail-closed' "$LOGS/err" && echo 0 || echo 1)"
 check "sample config: nothing installed" \
   "$([ ! -e "$ROOT/usr/local/bin/beam" ] && [ ! -e "$ROOT/etc/beam/config.toml" ] && echo 0 || echo 1)"
 
@@ -1221,11 +1306,11 @@ chmod 0600 "$CASE/sample.toml"
 BEAM_ARTIFACT="$ARTIFACT" BEAM_CONFIG="$CASE/sample.toml" \
   run_script install --allow-sample-identity
 rc=$?
-check "sample with override: exit 0" "$([ "$rc" = 0 ] && echo 0 || echo 1)"
-check "sample with override: config installed" \
-  "$(cmp -s "$CASE/sample.toml" "$ROOT/etc/beam/config.toml" && echo 0 || echo 1)"
-check "sample with override: warns it is installed anyway" \
-  "$(grep -q 'installing it anyway because --allow-sample-identity' "$LOGS/err" && echo 0 || echo 1)"
+check "sample with deprecated override: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "sample with deprecated override: explains rejection" \
+  "$(grep -q 'cannot override the check' "$LOGS/err" && echo 0 || echo 1)"
+check "sample with deprecated override: nothing installed" \
+  "$([ ! -e "$ROOT/usr/local/bin/beam" ] && [ ! -e "$ROOT/etc/beam/config.toml" ] && echo 0 || echo 1)"
 
 setup_case sample_kept
 seed_live
@@ -1263,8 +1348,12 @@ chmod 0640 "$ROOT/etc/beam/config.toml"
 ARTIFACT="$(make_artifact sample_kept_allowed)"
 BEAM_ARTIFACT="$ARTIFACT" run_script update --allow-sample-identity
 rc=$?
-check "kept sample config with override: exit 0" "$([ "$rc" = 0 ] && echo 0 || echo 1)"
-check "kept sample config with override: config content kept" \
+check "kept sample config with deprecated override: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "kept sample config with deprecated override: explains rejection" \
+  "$(grep -q 'cannot override the check' "$LOGS/err" && echo 0 || echo 1)"
+check "kept sample config with deprecated override: binary kept" \
+  "$([ "$(cat "$ROOT/usr/local/bin/beam")" = "OLD-BIN" ] && echo 0 || echo 1)"
+check "kept sample config with deprecated override: config content kept" \
   "$(cmp -s "$REPO/config.example.toml" "$ROOT/etc/beam/config.toml" && echo 0 || echo 1)"
 
 # ---- case 12b: encoded sample forms are rejected too --------------------
@@ -1414,15 +1503,15 @@ check "sample short_ids[0] uppercase: fails" "$([ "$rc" != 0 ] && echo 0 || echo
 check "sample short_ids[0] uppercase: nothing installed" \
   "$([ ! -e "$ROOT/etc/beam/config.toml" ] && echo 0 || echo 1)"
 
-# The staged binary's parsed --check warning is an independent gate: a stub
-# that reports the sample fields (as the real beam does) must reject even a
-# config whose literal text shows no sample value.
+# The staged binary's --check is fail-closed (exit 1 on sample/nil identity,
+# like the real beam); a failing stub must reject even a config whose literal
+# text shows no sample value.
 setup_case sample_binary_gate
 write_bundle "$ART/v1"
 cat >"$ART/v1/beam" <<'EOF'
 #!/bin/sh
 case "${1:-}" in
-  --check) echo "sample identity values are unchanged" >&2; exit 0 ;;
+  --check) echo "error: sample identity rejected: user.id" >&2; exit 1 ;;
   --version) echo "beam 0.1.0-test" ;;
 esac
 exit 0
@@ -1437,8 +1526,10 @@ sed -E -e "s/^id = .*/id = \"$GENID\"/" -e "s/^private_key = .*/private_key = \"
 chmod 0600 "$CASE/binary-gate.toml"
 BEAM_ARTIFACT="$ARTIFACT" BEAM_CONFIG="$CASE/binary-gate.toml" run_script install
 rc=$?
-check "sample identity via binary --check warning: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
-check "sample identity via binary --check warning: nothing installed" \
+check "sample identity via staged binary --check exit 1: fails" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+check "sample identity via staged binary --check exit 1: names --check" \
+  "$(grep -q 'failed --check' "$LOGS/err" && echo 0 || echo 1)"
+check "sample identity via staged binary --check exit 1: nothing installed" \
   "$([ ! -e "$ROOT/etc/beam/config.toml" ] && echo 0 || echo 1)"
 
 # TOML \xHH escape, trailing-space/CR line continuation, and a 0644-staged
@@ -1479,7 +1570,7 @@ write_bundle "$ART/v1"
 cat >"$ART/v1/beam" <<'EOF'
 #!/bin/sh
 case "${1:-}" in
-  --check) echo "sample identity values are unchanged" >&2; exit 0 ;;
+  --check) echo "error: sample identity rejected: user.id" >&2; exit 1 ;;
   --version) echo "beam 0.1.0-test" ;;
 esac
 exit 0
@@ -1855,15 +1946,15 @@ rc=$?
 check_apply_rejected "apply P17 device source" "config is not a regular file"
 check "apply P17 device source: did not time out" "$([ "$rc" != 124 ] && echo 0 || echo 1)"
 
-# P18: a source over the 1 MiB staging cap is rejected before the copy.
+# P18: a source over the 256 KiB staging cap is rejected before the copy.
 setup_case apply_oversize_source
 seed_apply_host liveness
 capture_live
 SRC="$CASE/staged.toml"; make_generated_config "$SRC"
-head -c 1050000 /dev/zero | tr '\0' 'x' >>"$SRC"
+head -c 300000 /dev/zero | tr '\0' 'x' >>"$SRC"
 run_apply apply-config "$SRC"
 rc=$?
-check_apply_rejected "apply P18 oversize source" "1 MiB limit"
+check_apply_rejected "apply P18 oversize source" "256 KiB limit"
 check "apply P18 oversize source: source mode unchanged" "$([ "$(stat -c %a -- "$SRC")" = 600 ] && echo 0 || echo 1)"
 
 # P19: a source that grows between the stat and the staging copy is
@@ -1879,7 +1970,7 @@ cat >"$STUBS/cp" <<EOF
 rc=\$?
 for arg in "\$@"; do last="\$arg"; done
 case "\$last" in
-  */config.toml) head -c 1050000 /dev/zero | tr '\\0' 'x' >>"\$last" ;;
+  */config.toml) head -c 300000 /dev/zero | tr '\\0' 'x' >>"\$last" ;;
 esac
 exit \$rc
 EOF
@@ -1887,7 +1978,7 @@ chmod 0755 "$STUBS/cp"
 run_apply apply-config "$SRC"
 rc=$?
 rm -f "$STUBS/cp"
-check_apply_rejected "apply P19 staged growth" "1 MiB limit"
+check_apply_rejected "apply P19 staged growth" "256 KiB limit"
 
 # V1: a failing root --check rejects before backup or restart, and the
 # validated path is the staged .new copy, never the live path.
@@ -1940,32 +2031,26 @@ run_apply apply-config "$SRC"
 rc=$?
 check_apply_rejected "apply V5 sample clamp variant" "--allow-sample-identity"
 
-# V6: the installed binary's parsed sample warning gates even clean text
-# (proves BIN is the installed binary).
+# V6: the installed binary's --check is fail-closed (exit 1 on sample/nil
+# identity) even for clean text, proving BIN is the installed binary.
 setup_case apply_sample_binary_gate
 seed_apply_host liveness 0 sample_gate
 capture_live
 SRC="$CASE/staged.toml"; make_generated_config "$SRC"
 run_apply apply-config "$SRC"
 rc=$?
-check_apply_rejected "apply V6 binary sample gate" "--allow-sample-identity"
+check_apply_rejected "apply V6 binary sample gate" "failed --check"
 check "apply V6 binary sample gate: binary check ran" "$([ -s "$LOGS/beam-check" ] && echo 0 || echo 1)"
 
-# V7: the sample config applies only with the override flag.
+# V7: --allow-sample-identity is deprecated and rejected, so the sample
+# config cannot be applied and live state stays unchanged.
 setup_case apply_sample_allowed
 seed_apply_host liveness
 capture_live
 SRC="$CASE/sample.toml"; cp "$REPO/config.example.toml" "$SRC"; chmod 0600 "$SRC"
 run_apply apply-config "$SRC" --allow-sample-identity
 rc=$?
-check "apply V7 sample allowed: exit 0" "$([ "$rc" = 0 ] && echo 0 || echo 1)"
-check "apply V7 sample allowed: warns it installs anyway" "$(grep -q 'installing it anyway because --allow-sample-identity' "$LOGS/err" && echo 0 || echo 1)"
-check "apply V7 sample allowed: live is the sample bytes" "$(cmp -s "$SRC" "$ROOT/etc/beam/config.toml" && echo 0 || echo 1)"
-check "apply V7 sample allowed: live mode 640" "$([ "$(stat -c %a -- "$ROOT/etc/beam/config.toml")" = 640 ] && echo 0 || echo 1)"
-check "apply V7 sample allowed: one backup made" "$([ "$(ls "$ROOT/etc/beam"/config.toml.bak-* 2>/dev/null | wc -l)" = 1 ] && echo 0 || echo 1)"
-check "apply V7 sample allowed: exactly one restart" "$([ "$(grep -c '^systemctl restart beam.service$' "$LOGS/systemctl")" = 1 ] && echo 0 || echo 1)"
-check_nonconfig_unchanged "apply V7 sample allowed: non-config files unchanged"
-assert_no_new "apply V7 sample allowed: no .new left"
+check_apply_rejected "apply V7 sample override flag" "cannot override the check"
 
 # V8: the beam-user --check gates before any mutation.
 setup_case apply_beam_user_check_fails

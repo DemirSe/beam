@@ -272,7 +272,7 @@ fn config_seeds() -> Vec<(&'static str, Vec<u8>)> {
         "flow = \"xtls-rprx-vision\"\n\n",
         "[reality]\n",
         "private_key = \"ERERERERERERERERERERERERERERERERERERERERERE\"\n",
-        "short_ids = [\"0123456789abcdef\"]\n",
+        "short_ids = [\"fedcba9876543210\"]\n",
         "server_names = [\"example.com\"]\n",
         "dest = \"example.com:443\"\n\n",
         "[log]\n",

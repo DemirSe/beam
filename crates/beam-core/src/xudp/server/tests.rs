@@ -582,6 +582,7 @@ async fn end_enqueue_is_bounded_when_the_queue_is_full() {
     let config = Arc::new(XudpConfig {
         max_queued_replies: 2,
         io_timeout: Duration::from_secs(10),
+        allow_private_egress: true,
         ..XudpConfig::default()
     });
     let limiter = XudpSessionLimiter::default();
@@ -652,6 +653,7 @@ async fn data_pressure_cannot_consume_the_control_reserve() {
         max_datagram_size: 64,
         max_queued_replies: 16,
         io_timeout: Duration::from_secs(1),
+        allow_private_egress: true,
         ..XudpConfig::default()
     });
     let limiter = XudpSessionLimiter::default();
@@ -741,6 +743,7 @@ async fn data_pressure_cannot_consume_the_control_reserve() {
 async fn control_reserve_bounds_concurrent_ends() {
     let config = Arc::new(XudpConfig {
         max_queued_replies: 16,
+        allow_private_egress: true,
         ..XudpConfig::default()
     });
     let limiter = XudpSessionLimiter::default();
@@ -1198,6 +1201,7 @@ fn test_config() -> Arc<XudpConfig> {
         session_idle_timeout: Duration::from_secs(30),
         close_expiry: Duration::from_secs(5),
         io_timeout: Duration::from_secs(2),
+        allow_private_egress: true,
         ..XudpConfig::default()
     })
 }
@@ -1221,6 +1225,7 @@ async fn resolver_churn_stays_bounded() {
         io_timeout: Duration::from_millis(200),
         session_idle_timeout: Duration::from_secs(30),
         close_expiry: Duration::from_secs(5),
+        allow_private_egress: true,
         ..XudpConfig::default()
     });
     let (mut client, task) = start_mux(config);
@@ -1483,6 +1488,7 @@ async fn full_queue_end_does_not_starve_a_live_session() {
     let config = Arc::new(XudpConfig {
         max_queued_replies: 4,
         io_timeout: Duration::from_secs(10),
+        allow_private_egress: true,
         ..XudpConfig::default()
     });
     let limiter = XudpSessionLimiter::new(2);
@@ -1617,6 +1623,7 @@ async fn empty_stream_closes_after_the_idle_timeout() {
         session_idle_timeout: Duration::from_millis(200),
         close_expiry: Duration::from_secs(5),
         io_timeout: Duration::from_secs(2),
+        allow_private_egress: true,
         ..XudpConfig::default()
     });
     let (_client, task) = start_mux(config);
@@ -1691,6 +1698,7 @@ async fn empty_mux_one_shot_deadline_closes_without_periodic_sweep() {
         session_idle_timeout: Duration::from_millis(300),
         close_expiry: Duration::from_secs(5),
         io_timeout: Duration::from_secs(2),
+        allow_private_egress: true,
         ..XudpConfig::default()
     });
     let (_client, task) = start_mux(config);
@@ -1712,6 +1720,7 @@ async fn empty_mux_keepalive_does_not_extend_idle() {
         session_idle_timeout: Duration::from_millis(300),
         close_expiry: Duration::from_secs(1),
         io_timeout: Duration::from_secs(2),
+        allow_private_egress: true,
         ..XudpConfig::default()
     });
     let (mut client, task) = start_mux(config);
@@ -1756,6 +1765,7 @@ async fn mux_read_deadline_is_not_extended_by_sweeps() {
         session_idle_timeout: Duration::from_secs(25 * 3600),
         close_expiry: Duration::from_secs(5),
         io_timeout: Duration::from_secs(2),
+        allow_private_egress: true,
         ..XudpConfig::default()
     });
     let limiter = XudpSessionLimiter::default();
@@ -1803,6 +1813,7 @@ async fn coalesced_new_end_restarts_the_empty_timer() {
         session_idle_timeout: Duration::from_millis(500),
         close_expiry: Duration::from_secs(2),
         io_timeout: Duration::from_secs(2),
+        allow_private_egress: true,
         ..XudpConfig::default()
     });
     let (mut client, task) = start_mux(config);
@@ -1858,6 +1869,7 @@ async fn short_globalid_flow_does_not_wait_for_retention() {
         session_idle_timeout: Duration::from_millis(300),
         close_expiry: Duration::from_secs(30),
         io_timeout: Duration::from_secs(2),
+        allow_private_egress: true,
         ..XudpConfig::default()
     });
     let limiter = XudpSessionLimiter::new(1);
@@ -1906,6 +1918,7 @@ async fn slow_mux_does_not_starve_an_unrelated_reply() {
         max_datagram_size: 8192,
         max_queued_replies: 512,
         io_timeout: Duration::from_secs(2),
+        allow_private_egress: true,
         ..XudpConfig::default()
     });
     let mut stalled = Vec::new();
@@ -2026,6 +2039,7 @@ async fn invalid_config_is_rejected_before_reading() {
     let (_client, server) = tokio::io::duplex(1024);
     let config = Arc::new(XudpConfig {
         max_sessions: 0,
+        allow_private_egress: true,
         ..XudpConfig::default()
     });
     let result = handle_mux_stream(server, config, XudpSessionLimiter::default()).await;
@@ -2198,6 +2212,7 @@ async fn global_id_migrates_to_a_new_session_id() {
         session_idle_timeout: Duration::from_secs(30),
         close_expiry: Duration::from_secs(30),
         io_timeout: Duration::from_secs(2),
+        allow_private_egress: true,
         ..XudpConfig::default()
     });
     let limiter = XudpSessionLimiter::new(4);
@@ -2261,6 +2276,7 @@ async fn global_limit_evicts_retained_socket_from_another_stream() {
         session_idle_timeout: Duration::from_secs(30),
         close_expiry: Duration::from_secs(30),
         io_timeout: Duration::from_secs(2),
+        allow_private_egress: true,
         ..XudpConfig::default()
     });
     let limiter = XudpSessionLimiter::new(1);
@@ -2312,6 +2328,7 @@ async fn global_limit_does_not_evict_an_active_session_in_another_stream() {
         session_idle_timeout: Duration::from_secs(30),
         close_expiry: Duration::from_secs(30),
         io_timeout: Duration::from_secs(2),
+        allow_private_egress: true,
         ..XudpConfig::default()
     });
     let limiter = XudpSessionLimiter::new(1);
@@ -2357,6 +2374,7 @@ async fn sweep_with_a_full_queue_does_not_stall_the_mux() {
         close_expiry: Duration::from_secs(1),
         max_queued_replies: 1,
         io_timeout: Duration::from_millis(200),
+        allow_private_egress: true,
         ..XudpConfig::default()
     });
     let limiter = XudpSessionLimiter::new(16);
@@ -2542,6 +2560,73 @@ async fn a_failed_domain_lookup_counts_the_new_frame() {
 }
 
 #[tokio::test]
+async fn non_global_destinations_are_rejected_by_default() {
+    let limiter = XudpSessionLimiter::default();
+    let metrics = limiter.metrics();
+    let config = Arc::new(XudpConfig {
+        session_idle_timeout: Duration::from_secs(30),
+        close_expiry: Duration::from_secs(5),
+        io_timeout: Duration::from_secs(2),
+        ..XudpConfig::new()
+    });
+    assert!(!config.allow_private_egress);
+    let (mut client, task) = start_mux_with_limiter(config, limiter);
+    let mut buffer = Vec::new();
+    let targets = [
+        NetLocation {
+            address: Address::Ipv4(Ipv4Addr::LOCALHOST),
+            port: 53,
+        },
+        NetLocation {
+            address: Address::Ipv4(Ipv4Addr::new(100, 100, 100, 200)),
+            port: 53,
+        },
+        NetLocation {
+            address: Address::Ipv4(Ipv4Addr::new(224, 0, 0, 1)),
+            port: 53,
+        },
+        NetLocation {
+            address: Address::Ipv4(Ipv4Addr::BROADCAST),
+            port: 53,
+        },
+        NetLocation {
+            address: Address::Ipv6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1)),
+            port: 53,
+        },
+        NetLocation {
+            address: Address::Ipv6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0x7f00, 0x0001)),
+            port: 53,
+        },
+        NetLocation {
+            address: Address::Domain("localhost".to_owned()),
+            port: 53,
+        },
+    ];
+    for (index, destination) in targets.iter().enumerate() {
+        let id = u16::try_from(index + 1).expect("test id fits in u16");
+        write_frame(&mut client, new_spec(id, destination, b"x", None)).await;
+        let end = read_frame(&mut client, &mut buffer)
+            .await
+            .expect("a non-global destination must be rejected");
+        assert_eq!(end.session_id, id);
+        assert_eq!(end.status, SessionStatus::End);
+        assert!(
+            end.option.has_error(),
+            "{destination:?} must be rejected with an error End"
+        );
+    }
+    let snapshot = metrics.snapshot();
+    assert_eq!(
+        snapshot.xudp_new_frames,
+        u64::try_from(targets.len()).expect("target count fits in u64")
+    );
+    assert_eq!(snapshot.xudp_new_failed, snapshot.xudp_new_frames);
+    assert_eq!(snapshot.xudp_admitted_fresh, 0);
+    assert_eq!(snapshot.xudp_admitted_reattach, 0);
+    finish(client, task).await;
+}
+
+#[tokio::test]
 async fn a_full_pending_resolution_table_is_counted() {
     let echo = spawn_ipv4_echo().await;
     let unresolved = NetLocation {
@@ -2600,7 +2685,7 @@ async fn a_frame_the_byte_budget_rejects_is_counted() {
 
 #[tokio::test]
 async fn coalesced_waiters_keep_their_arrival_order() {
-    let mut resolutions = ResolutionState::new(XudpSessionLimiter::default());
+    let mut resolutions = ResolutionState::new(XudpSessionLimiter::default(), false);
     let destination = NetLocation {
         address: Address::Domain("example.com".to_owned()),
         port: 53,
@@ -2842,12 +2927,17 @@ async fn resolution_cache_is_keyed_by_the_lookup_family() {
         vec![std::net::IpAddr::V6(Ipv6Addr::LOCALHOST)],
     );
     assert_eq!(
-        super::resolve_cached_destination(&destination, Some(SocketFamily::V6)),
+        super::resolve_cached_destination(&destination, Some(SocketFamily::V6), true),
         Some(v6)
     );
     assert_eq!(
-        super::resolve_cached_destination(&destination, Some(SocketFamily::V4)),
+        super::resolve_cached_destination(&destination, Some(SocketFamily::V4), true),
         None
+    );
+    assert_eq!(
+        super::resolve_cached_destination(&destination, Some(SocketFamily::V6), false),
+        None,
+        "a non-global cached address must be rejected by the default egress policy"
     );
 
     // Once both families are cached, unconstrained prefers IPv4 while V6
@@ -2860,12 +2950,16 @@ async fn resolution_cache_is_keyed_by_the_lookup_family() {
         ],
     );
     assert_eq!(
-        super::resolve_cached_destination(&destination, None),
+        super::resolve_cached_destination(&destination, None, true),
         Some(v4)
     );
     assert_eq!(
-        super::resolve_cached_destination(&destination, Some(SocketFamily::V6)),
+        super::resolve_cached_destination(&destination, Some(SocketFamily::V6), true),
         Some(v6)
+    );
+    assert_eq!(
+        super::resolve_cached_destination(&destination, None, false),
+        None
     );
 }
 
@@ -4025,6 +4119,7 @@ async fn sweep_releases_sessions_when_writer_is_closed() {
         close_expiry: Duration::from_secs(1),
         max_queued_replies: 4,
         io_timeout: Duration::from_millis(200),
+        allow_private_egress: true,
         ..XudpConfig::default()
     });
     let limiter = XudpSessionLimiter::new(2);
@@ -4089,6 +4184,7 @@ async fn sweep_queues_one_end_for_every_idle_session() {
         close_expiry: Duration::from_secs(1),
         max_queued_replies: 4,
         io_timeout: Duration::from_millis(200),
+        allow_private_egress: true,
         ..XudpConfig::default()
     });
     let limiter = XudpSessionLimiter::new(2);
@@ -4145,6 +4241,7 @@ async fn keepalive_does_not_extend_session_idle() {
         session_idle_timeout: Duration::from_millis(300),
         close_expiry: Duration::from_secs(5),
         io_timeout: Duration::from_secs(2),
+        allow_private_egress: true,
         ..XudpConfig::default()
     });
     let (mut client, task) = start_mux(config);
@@ -4185,6 +4282,7 @@ async fn idle_session_expires_with_a_clean_end() {
         session_idle_timeout: Duration::from_millis(500),
         close_expiry: Duration::from_secs(5),
         io_timeout: Duration::from_secs(2),
+        allow_private_egress: true,
         ..XudpConfig::default()
     });
     let (mut client, task) = start_mux(config);
@@ -4223,6 +4321,7 @@ async fn max_sessions_limit_rejects_extra_new() {
         session_idle_timeout: Duration::from_secs(30),
         close_expiry: Duration::from_secs(5),
         io_timeout: Duration::from_secs(2),
+        allow_private_egress: true,
         ..XudpConfig::default()
     });
     let (mut client, task) = start_mux(config);
@@ -4405,6 +4504,7 @@ async fn datagram_above_the_configured_limit_is_rejected() {
         session_idle_timeout: Duration::from_secs(30),
         close_expiry: Duration::from_secs(5),
         io_timeout: Duration::from_secs(2),
+        allow_private_egress: true,
         ..XudpConfig::default()
     });
     let (mut client, task) = start_mux(config);
@@ -4489,6 +4589,7 @@ async fn retained_socket_is_evicted_before_a_new_session_is_rejected() {
         session_idle_timeout: Duration::from_secs(30),
         close_expiry: Duration::from_secs(30),
         io_timeout: Duration::from_secs(2),
+        allow_private_egress: true,
         ..XudpConfig::default()
     });
     let (mut client, task) = start_mux(config);
@@ -4653,6 +4754,7 @@ async fn global_id_reattaches_within_close_expiry() {
         session_idle_timeout: Duration::from_secs(30),
         close_expiry: Duration::from_secs(5),
         io_timeout: Duration::from_secs(2),
+        allow_private_egress: true,
         ..XudpConfig::default()
     });
     let (mut client, task) = start_mux(config);
@@ -4867,7 +4969,7 @@ async fn retained_counters_separate_mux_teardown_replacement_and_expiry() {
         port: 53,
     };
     let res_limiter = XudpSessionLimiter::new(4);
-    let mut resolutions = ResolutionState::new(res_limiter.clone());
+    let mut resolutions = ResolutionState::new(res_limiter.clone(), false);
     assert_eq!(
         resolutions.push_frame(99, &make_frame(99, b"x".to_vec()).as_borrowed()),
         Err(PendingRejectReason::NoPendingEntry)
@@ -4915,7 +5017,7 @@ async fn retained_counters_separate_mux_teardown_replacement_and_expiry() {
     while let Some(permit) = budget_limiter.try_reserve_resolution(4096) {
         held.push(permit);
     }
-    let mut budget_res = ResolutionState::new(budget_limiter);
+    let mut budget_res = ResolutionState::new(budget_limiter, false);
     assert_eq!(
         budget_res.push_frame(1, &make_frame(1, vec![0u8; 4096]).as_borrowed()),
         Err(PendingRejectReason::ByteBudget)
@@ -5222,6 +5324,7 @@ async fn cross_mux_global_id_expires_without_reattach() {
         session_idle_timeout: Duration::from_secs(30),
         close_expiry: Duration::from_millis(120),
         io_timeout: Duration::from_secs(2),
+        allow_private_egress: true,
         ..XudpConfig::default()
     });
     let limiter = XudpSessionLimiter::new(4);
@@ -5331,6 +5434,7 @@ async fn global_permit_pressure_evicts_a_socket_parked_by_an_ended_mux() {
         session_idle_timeout: Duration::from_secs(30),
         close_expiry: Duration::from_secs(30),
         io_timeout: Duration::from_secs(2),
+        allow_private_egress: true,
         ..XudpConfig::default()
     });
     let limiter = XudpSessionLimiter::new(1);

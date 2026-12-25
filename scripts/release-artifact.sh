@@ -112,8 +112,23 @@ case "$VERSION_OUT" in
   *"($COMMIT)") ;;
   *) die "binary commit stamp does not match $COMMIT: '$VERSION_OUT'" ;;
 esac
-"$BIN" --check -c "$ROOT/config.example.toml" >/dev/null ||
-  die "beam --check failed on config.example.toml"
+# config.example.toml keeps the published fake sample identity so it cannot
+# be deployed by accident; --check rejects that identity fail-closed. Validate
+# a private temporary copy with synthetic non-sample placeholders, while the
+# archive still carries the unmodified example.
+CHECK_CONFIG="$(mktemp)" || die "cannot create temporary config copy"
+trap 'rm -f -- "$CHECK_CONFIG"' EXIT
+sed -E \
+  -e 's/^id = ".*"$/id = "11111111-2222-3333-4444-555555555555"/' \
+  -e 's/^private_key = ".*"$/private_key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"/' \
+  -e 's/^short_ids = \[.*\]$/short_ids = ["fedcba9876543210"]/' \
+  "$ROOT/config.example.toml" > "$CHECK_CONFIG" ||
+  die "cannot prepare synthetic config copy from config.example.toml"
+chmod 0600 "$CHECK_CONFIG" || die "cannot secure temporary config copy"
+"$BIN" --check -c "$CHECK_CONFIG" >/dev/null ||
+  die "beam --check failed on synthetic copy of config.example.toml"
+rm -f -- "$CHECK_CONFIG"
+trap - EXIT
 
 STAGE="$(mktemp -d "$OUT/.stage.XXXXXX")"
 # A failed run leaves neither staging files nor a partial archive that would

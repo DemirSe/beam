@@ -87,7 +87,14 @@ build:
 	cargo build --locked --release
 
 smoke: build
-	target/release/beam --check -c config.example.toml
+	tmp="$$(mktemp)"; \
+	  trap 'rm -f -- "$$tmp"' EXIT; \
+	  sed -E \
+	    -e 's/^id = ".*"$$/id = "11111111-2222-3333-4444-555555555555"/' \
+	    -e 's/^private_key = ".*"$$/private_key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"/' \
+	    -e 's/^short_ids = \[.*\]$$/short_ids = ["fedcba9876543210"]/' \
+	    config.example.toml > "$$tmp" && \
+	  target/release/beam --check -c "$$tmp"
 	@for script in $$(git ls-files '*.sh'); do \
 	  bash -n "$$script" || exit 1; \
 	done

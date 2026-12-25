@@ -80,7 +80,7 @@ WORK=""
 KEEP_CONFIG=""
 CHECK_CONFIG=""
 CONFIG_SRC=""
-ALLOW_SAMPLE_IDENTITY=0
+SAMPLE_FLAG_REQUESTED=0
 MANAGED=()
 declare -A INSTALLED=()
 WAS_ACTIVE=""
@@ -116,11 +116,13 @@ usage: beam-install.sh install|update [--allow-sample-identity] | apply-config <
   help       print this text
 
 Options (install, update, and apply-config only):
-  --allow-sample-identity  allow a config that still contains the published
-                           sample identity from config.example.toml (the nil
-                           user.id and/or the sample reality.private_key).
-                           Without it such a config is rejected; generated
-                           identities are unaffected. Default: off.
+  --allow-sample-identity  deprecated compatibility flag, always rejected.
+                           beam --check rejects the published sample/nil
+                           identity from config.example.toml fail-closed, so
+                           this flag cannot override it. Replace the sample
+                           user.id, reality.private_key, and short_ids with
+                           generated values; generated identities are
+                           unaffected.
 
 Environment:
   BEAM_ARTIFACT      release tar.gz (install, update). Default: read the
@@ -134,8 +136,8 @@ Environment:
   BEAM_UNIT          unit file to install when the release has no beam.service.
                      An install requires the staged unit or BEAM_UNIT
   BEAM_PURGE         uninstall: 1 also removes the config, the example, the
-                     .bak-* copies of the binary, unit, config, and example,
-                     and the beam account
+                     .bak-* copies of the binary, unit, liveness files,
+                     config, and example, and the beam account
 
 The release is a tar.gz from scripts/release-artifact.sh with `beam` and
 `SHA256SUMS` at the root and, usually, `beam.service`, `config.example.toml`,
@@ -353,20 +355,21 @@ stage_artifact() {
 
 # The published sample identity in config.example.toml (nil user.id, sample
 # reality.private_key, and sample reality.short_ids[0]; all already public)
-# must never become the live config: beam --check only warns about it, so the
-# installer fails closed here unless --allow-sample-identity was given. The
-# error names fields only, never config values.
+# must never become the live config. beam --check rejects it fail-closed, and
+# the installer refuses it early here as well; --allow-sample-identity is
+# deprecated and cannot override the check. The error names fields only, never
+# config values.
 #
 # A raw grep for the literal sample strings is not enough: TOML dashed and
 # undashed UUIDs, every X25519-clamp-equivalent base64url spelling of the
 # sample key, a case-variant sample short id, and \u/\U escapes or a
 # backslash-newline continuation inside a basic/multiline string all decode
-# to the same published values. So the scan matches every one of those forms,
-# rejects the escape forms outright (a generated identity never needs them in
-# these fields), and also gates on the staged binary's own parsed warning
-# (`beam --check` reports sample_identity_fields) when the binary is
-# executable, which covers any other spelling beam's TOML parser accepts.
-# A grep error (rc>1) is a failure to scan, never a match miss.
+# to the same published values. So the scan matches every one of those forms
+# and rejects the escape forms outright (a generated identity never needs them
+# in these fields). The staged binary's own --check runs later via run_check
+# and fails closed on any remaining parsed form, so the installer does not
+# parse or match beam's diagnostic text. A grep error (rc>1) is a failure to
+# scan, never a match miss.
 
 # sample_pattern_found mode pattern path -> 0 found, 1 absent; dies on rc>1.
 sample_pattern_found() {
@@ -383,7 +386,7 @@ sample_pattern_found() {
 }
 
 reject_sample_identity() { # path
-  local path="$1" found=0 check_out=""
+  local path="$1" found=0
   # Nil UUID, dashed or simple 32-zero form (braced/URN spellings contain
   # the dashed form).
   if sample_pattern_found E '00000000-0000-0000-0000-000000000000|0{32}' "$path"; then
@@ -411,28 +414,18 @@ reject_sample_identity() { # path
   if sample_pattern_found E "\\\\[[:blank:]]*$(printf '\r')?$" "$path"; then
     found=1
   fi
-  # Parsed-value gate: the staged binary's --check names the sample fields
-  # it decoded, however they were spelled in the file. Ensure the staged
-  # binary is executable so a 0644-staged copy cannot silently bypass this
-  # gate. Its exit status is ignored here (a config that fails --check for
-  # another reason is refused later by run_check); only its sample-identity
-  # warning counts.
+  # The staged binary is executed by the fail-closed --check gates that run
+  # after staging. Ensure a 0644-staged bundle member is executable before
+  # those gates; beam's own --check (exit 1) rejects the sample identity, so
+  # no diagnostic text is matched here.
   [ -n "${BIN:-}" ] && [ -f "$BIN" ] || die "staged beam binary missing before sample-identity check"
   if [ ! -x "$BIN" ]; then
     chmod u+x "$BIN" || die "staged beam binary is not executable: $BIN"
   fi
-  check_out="$("$BIN" --check -c "$path" 2>&1)" || true
-  case "$check_out" in
-    *"sample identity values are unchanged"*) found=1 ;;
-  esac
   if [ "$found" = 0 ]; then
     return 0
   fi
-  if [ "$ALLOW_SAMPLE_IDENTITY" = 1 ]; then
-    say "warning: $path contains the published sample identity (user.id and/or reality.private_key and/or reality.short_ids from config.example.toml, possibly in an encoded form); installing it anyway because --allow-sample-identity was given"
-    return 0
-  fi
-  die "config $path contains the published sample identity (user.id and/or reality.private_key and/or reality.short_ids from config.example.toml, possibly in an encoded form); replace it with a generated identity, or pass --allow-sample-identity to install it anyway"
+  die "config $path contains the published sample identity (user.id and/or reality.private_key and/or reality.short_ids from config.example.toml, possibly in an encoded form); beam --check rejects sample identities fail-closed, so replace them with a generated identity (--allow-sample-identity is deprecated and cannot override the check)"
 }
 
 # Refuse an oversized config before a staged copy is made, mirroring
@@ -442,8 +435,8 @@ reject_sample_identity() { # path
 require_config_size() { # path
   local bytes
   bytes="$(stat -c %s -- "$1")" || die "cannot stat config $1"
-  [ "$bytes" -le 1048576 ] ||
-    die "config is larger than the 1 MiB limit (1048576 bytes): $1"
+  [ "$bytes" -le 262144 ] ||
+    die "config is larger than the 256 KiB limit (262144 bytes): $1"
 }
 
 # An existing live config is kept by default. Replacing it needs an explicit
@@ -829,8 +822,8 @@ apply_config() { # staged config path
   [ "$(stat -c '%d:%i' -- "$src")" != "$(stat -c '%d:%i' -- "$INSTALL_CONFIG")" ] ||
     die "$src is the live config; edit a copy outside $INSTALL_CONFIG_DIR and apply the copy"
   src_bytes="$(stat -c %s -- "$src")"
-  [ "$src_bytes" -le 1048576 ] ||
-    die "config is larger than the 1 MiB limit (1048576 bytes): $src"
+  [ "$src_bytes" -le 262144 ] ||
+    die "config is larger than the 256 KiB limit (262144 bytes): $src"
   WORK="$(mktemp -d /tmp/beam-install.XXXXXXXX)"
   chmod 0700 "$WORK"
   cp -- "$src" "$WORK/config.toml" || die "cannot stage config $src"
@@ -943,12 +936,15 @@ if [ "$VERB" = apply-config ]; then
   esac
   if [ "$#" -ge 3 ]; then
     case "$3" in
-      --allow-sample-identity) ALLOW_SAMPLE_IDENTITY=1 ;;
+      --allow-sample-identity) SAMPLE_FLAG_REQUESTED=1 ;;
       -*) usage; die "unknown flag '$3'" ;;
       *) usage; die "unexpected argument '$3'" ;;
     esac
   fi
   if [ "$#" -gt 3 ]; then usage; die "unexpected argument '${4:-}'"; fi
+  if [ "$SAMPLE_FLAG_REQUESTED" = 1 ]; then
+    die "--allow-sample-identity is deprecated and rejected: beam --check rejects published sample/nil identities fail-closed, so this flag cannot override the check; replace the sample identity in the config with a generated identity"
+  fi
   apply_config "$2"
   exit 0
 fi
@@ -958,7 +954,7 @@ if [ "$#" -ge 2 ]; then
   case "$2" in
     --allow-sample-identity)
       case "$VERB" in
-        install|update) ALLOW_SAMPLE_IDENTITY=1 ;;
+        install|update) SAMPLE_FLAG_REQUESTED=1 ;;
         *) usage; die "--allow-sample-identity is only valid with install, update, or apply-config" ;;
       esac
       ;;
@@ -968,6 +964,9 @@ if [ "$#" -ge 2 ]; then
   esac
 fi
 if [ "$#" -gt 2 ]; then usage; die "unexpected argument '${3:-}'"; fi
+if [ "$SAMPLE_FLAG_REQUESTED" = 1 ]; then
+  die "--allow-sample-identity is deprecated and rejected: beam --check rejects published sample/nil identities fail-closed, so this flag cannot override the check; replace the sample identity in the config with a generated identity"
+fi
 case "$VERB" in
   install|update)
     install_or_update

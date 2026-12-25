@@ -4,17 +4,45 @@ use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+/// Non-sample placeholder identity values for CLI tests that exercise
+/// unrelated `--check` behavior. Not real credentials.
+const TEST_UUID: &str = "11111111-2222-3333-4444-555555555555";
+const TEST_PRIVATE_KEY: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE";
+const TEST_SHORT_ID: &str = "fedcba9876543210";
+
+fn valid_example_config() -> String {
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.example.toml");
+    std::fs::read_to_string(example)
+        .unwrap()
+        .replace("00000000-0000-0000-0000-000000000000", TEST_UUID)
+        .replace(
+            "WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo",
+            TEST_PRIVATE_KEY,
+        )
+        .replace("0123456789abcdef", TEST_SHORT_ID)
+}
+
+fn write_temp_config(tag: &str, content: &str, mode: u32) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = std::env::temp_dir().join(format!("beam-cli-{tag}-{}", std::process::id()));
+    std::fs::write(&path, content).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    path
+}
+
 #[test]
 fn check_reports_stdout_failure_without_panicking() {
     let stdout = OpenOptions::new().write(true).open("/dev/full").unwrap();
-    let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.example.toml");
+    let config = write_temp_config("stdout-full", &valid_example_config(), 0o600);
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_beam"))
         .arg("--check")
         .arg("--config")
-        .arg(config)
+        .arg(&config)
         .stdout(stdout)
         .output()
         .unwrap();
+    let _ = std::fs::remove_file(&config);
 
     assert_eq!(output.status.code(), Some(1));
     assert!(
@@ -23,11 +51,10 @@ fn check_reports_stdout_failure_without_panicking() {
     );
 }
 
-/// The published sample identity must stay visible in `--check` output even
-/// under a restrictive `RUST_LOG`, and the warning must name fields without
-/// printing the secret values.
+/// The published sample identity must be rejected fail-closed in `--check`
+/// output without printing secret values.
 #[test]
-fn check_warns_about_the_sample_identity_without_printing_it() {
+fn check_rejects_the_sample_identity_without_printing_it() {
     let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.example.toml");
     for level in ["error", "off"] {
         let output = Command::new(env!("CARGO_BIN_EXE_beam"))
@@ -37,24 +64,14 @@ fn check_warns_about_the_sample_identity_without_printing_it() {
             .output()
             .unwrap();
 
-        assert!(output.status.success(), "{level}: {output:?}");
+        assert_eq!(output.status.code(), Some(1), "{level}: {output:?}");
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(stderr.contains("sample identity"), "{level}: {stderr}");
-        for field in ["user.id", "reality.private_key", "reality.short_ids[0]"] {
-            assert!(
-                stderr.contains(field),
-                "{level}: {field} missing from {stderr}"
-            );
-        }
+        assert!(stderr.contains("user.id"), "{level}: {stderr}");
         assert!(
-            stdout.contains("configuration is valid"),
+            !stdout.contains("configuration is valid"),
             "{level}: {stdout}"
-        );
-        // The README documents the warning as stderr-only.
-        assert!(
-            !stdout.contains("sample identity"),
-            "{level}: warning on stdout: {stdout}"
         );
         for secret in [
             "00000000-0000-0000-0000-000000000000",
@@ -73,11 +90,11 @@ fn check_warns_about_the_sample_identity_without_printing_it() {
     }
 }
 
-/// A failed stderr write must not turn a valid sample check into a failure.
+/// A failed stderr write must not turn a valid check into a failure.
 #[test]
 fn check_tolerates_a_full_stderr() {
     let stderr = OpenOptions::new().write(true).open("/dev/full").unwrap();
-    let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.example.toml");
+    let config = write_temp_config("stderr-full", &valid_example_config(), 0o600);
     let output = Command::new(env!("CARGO_BIN_EXE_beam"))
         .args(["--check", "--config"])
         .arg(&config)
@@ -85,6 +102,7 @@ fn check_tolerates_a_full_stderr() {
         .stderr(stderr)
         .output()
         .unwrap();
+    let _ = std::fs::remove_file(&config);
 
     assert!(output.status.success(), "{output:?}");
     assert!(
@@ -97,22 +115,16 @@ fn check_tolerates_a_full_stderr() {
 ///
 /// The check reads the mode only. It never inspects the owner or group, so a
 /// clean 0640 mode stays quiet without any ownership check, and a loose mode is
-/// reported on the configured sink (stdout) rather than the stderr channel
-/// used by the sample-identity warning.
+/// reported on the configured sink (stdout).
 #[test]
 fn check_scopes_the_permission_warning_to_mode_bits() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.example.toml");
-    let config = std::fs::read_to_string(example).unwrap();
+    let config = valid_example_config();
     for (mode, reason) in [
         (0o644, Some("accessible to other users")),
         (0o620, Some("group-writable")),
         (0o640, None),
     ] {
-        let path = std::env::temp_dir().join(format!("beam-mode-{mode:o}-{}", std::process::id()));
-        std::fs::write(&path, &config).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        let path = write_temp_config(&format!("mode-{mode:o}"), &config, mode);
 
         let output = Command::new(env!("CARGO_BIN_EXE_beam"))
             .args(["--check", "--config"])
@@ -125,14 +137,10 @@ fn check_scopes_the_permission_warning_to_mode_bits() {
         assert!(output.status.success(), "{mode:03o}: {output:?}");
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        // The permission warning reaches the configured logging sink, which is
-        // stdout; stderr carries only the scoped sample-identity warning.
         let on_stdout = stdout.contains("config file");
         assert_eq!(on_stdout, reason.is_some(), "{mode:03o}: {stdout}");
         if let Some(reason) = reason {
             assert!(stdout.contains(reason), "{mode:03o}: {stdout}");
-            // The rendered field must hold the low permission octal only, not
-            // the file-type bits that metadata mode also carries.
             assert!(
                 stdout.contains(&format!("mode=\"{mode:03o}\"")),
                 "{mode:03o}: {stdout}"
@@ -154,15 +162,11 @@ fn check_scopes_the_permission_warning_to_mode_bits() {
     }
 }
 
-/// A direct start must name the sample identity too, not only `--check`.
-///
-/// The test holds the loopback port, so startup reaches the warning and then
-/// fails the bind deterministically: no root, no network, no served traffic.
+/// A direct start must reject the published sample identity before binding.
 #[test]
-fn startup_warns_about_the_sample_identity() {
+fn startup_rejects_the_sample_identity() {
     use std::io::Read;
     use std::net::TcpListener;
-    use std::os::unix::fs::PermissionsExt;
 
     let occupied = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
     let port = occupied.local_addr().unwrap().port();
@@ -171,15 +175,11 @@ fn startup_warns_about_the_sample_identity() {
         "listen = \"0.0.0.0:443\"",
         &format!("listen = \"127.0.0.1:{port}\""),
     );
-    // Without this, a changed example line would leave the sample port in
-    // place and the test could pass on a bind error for the wrong port.
     assert!(
         config.contains(&format!("listen = \"127.0.0.1:{port}\"")),
         "the example config no longer holds the expected `listen` line"
     );
-    let path = std::env::temp_dir().join(format!("beam-startup-{}", std::process::id()));
-    std::fs::write(&path, config).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let path = write_temp_config("startup-sample", &config, 0o600);
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_beam"))
         .arg("--config")
@@ -203,15 +203,11 @@ fn startup_warns_about_the_sample_identity() {
         .unwrap();
     std::fs::remove_file(&path).unwrap();
 
-    let status = status.expect("startup must fail the occupied bind instead of serving");
+    let status = status.expect("startup must reject sample identity before serving");
     assert_eq!(status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("sample identity"), "{stderr}");
-    for field in ["user.id", "reality.private_key", "reality.short_ids[0]"] {
-        assert!(stderr.contains(field), "{field} missing from {stderr}");
-    }
-    // The bind error proves the warning was emitted by the startup path, not
-    // only before an early exit.
-    assert!(stderr.contains("failed to bind"), "{stderr}");
+    assert!(stderr.contains("user.id"), "{stderr}");
+    assert!(!stderr.contains("failed to bind"), "{stderr}");
     for secret in [
         "00000000-0000-0000-0000-000000000000",
         "WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo",
@@ -229,7 +225,7 @@ fn generated_line<'a>(identity: &'a str, prefix: &str) -> &'a str {
         .unwrap_or_else(|| panic!("generated identity has no `{prefix}` line"))
 }
 
-/// A generated identity must pass `--check` without the sample warning.
+/// A generated identity must pass `--check` (while the published sample identity is rejected).
 #[test]
 fn check_accepts_a_generated_identity() {
     use std::os::unix::fs::PermissionsExt;
@@ -465,8 +461,7 @@ fn check_reports_version_unbound_listener_and_effective_preauth_cap() {
     let occupied = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
     let listen_addr = occupied.local_addr().unwrap();
 
-    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.example.toml");
-    let base_config = std::fs::read_to_string(example).unwrap().replace(
+    let base_config = valid_example_config().replace(
         "listen = \"0.0.0.0:443\"",
         &format!("listen = \"{listen_addr}\""),
     );
@@ -530,10 +525,8 @@ fn check_includes_escaped_config_path_in_fd_budget_errors() {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
 
-    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.example.toml");
-    let config = std::fs::read_to_string(example)
-        .unwrap()
-        .replace("max_connections = 1024", "max_connections = 60000");
+    let config =
+        valid_example_config().replace("max_connections = 1024", "max_connections = 60000");
     let dir = std::env::temp_dir().join(format!("beam-fd-path-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -596,7 +589,7 @@ fn startup_override_and_fallback_diagnostics_stay_visible() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 
-    let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.example.toml");
+    let config = write_temp_config("override-diag", &valid_example_config(), 0o600);
 
     // 1. RUST_LOG=off must not suppress the RUST_LOG override notice itself.
     let off = Command::new(env!("CARGO_BIN_EXE_beam"))
@@ -683,6 +676,7 @@ fn startup_override_and_fallback_diagnostics_stay_visible() {
         .env("BEAM_MAX_BLOCKING_THREADS", OsStr::from_bytes(b"\xff\xfe"))
         .output()
         .unwrap();
+    let _ = std::fs::remove_file(&config);
     assert!(non_utf8_threads.status.success(), "{non_utf8_threads:?}");
     assert!(
         String::from_utf8_lossy(&non_utf8_threads.stderr)
@@ -693,13 +687,14 @@ fn startup_override_and_fallback_diagnostics_stay_visible() {
 
 #[test]
 fn check_reports_fd_basis_xudp_per_mux_cap_and_listen_backlog() {
-    let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.example.toml");
+    let config = write_temp_config("fd-basis", &valid_example_config(), 0o600);
     let output = Command::new(env!("CARGO_BIN_EXE_beam"))
         .args(["--check", "--config"])
         .arg(&config)
         .env("RUST_LOG", "error")
         .output()
         .unwrap();
+    let _ = std::fs::remove_file(&config);
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(

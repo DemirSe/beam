@@ -270,7 +270,7 @@ struct ResolutionState {
 }
 
 impl ResolutionState {
-    fn new(limiter: XudpSessionLimiter) -> Self {
+    fn new(limiter: XudpSessionLimiter, allow_private_egress: bool) -> Self {
         let (requests, mut request_rx) =
             mpsc::channel::<ResolutionRequest>(MAX_PENDING_RESOLUTIONS);
         let (result_tx, results) = mpsc::channel(MAX_PENDING_RESOLUTIONS);
@@ -282,9 +282,13 @@ impl ResolutionState {
                 };
                 let result_tx = result_tx.clone();
                 tokio::spawn(async move {
-                    let result =
-                        resolve_destination(&request.destination, request.family, RESOLVE_TIMEOUT)
-                            .await;
+                    let result = resolve_destination(
+                        &request.destination,
+                        request.family,
+                        RESOLVE_TIMEOUT,
+                        allow_private_egress,
+                    )
+                    .await;
                     // Hold the lookup slot until the result is queued. A full
                     // result channel must apply backpressure to the request
                     // queue instead of spawning unbounded tasks that wait to
@@ -604,7 +608,9 @@ async fn process_pending_frames(
     while let Some(frame) = frames.pop_front() {
         let mut parsed = frame.frame.as_borrowed();
         if let Some((location, family)) = state.domain_resolution(&parsed) {
-            if let Some(cached) = resolve_cached_destination(location, family) {
+            if let Some(cached) =
+                resolve_cached_destination(location, family, state.config.allow_private_egress)
+            {
                 parsed.destination = Some(socket_addr_to_location(cached));
             } else {
                 let location = location.clone();
@@ -1102,7 +1108,8 @@ where
 {
     let mut buffer = Vec::with_capacity(MAX_FRAME_LEN);
     let mut empty_since = Some(Instant::now());
-    let mut resolutions = ResolutionState::new(state.limiter.clone());
+    let mut resolutions =
+        ResolutionState::new(state.limiter.clone(), state.config.allow_private_egress);
     let mut sweep = interval(state.config.sweep_interval());
     sweep.set_missed_tick_behavior(MissedTickBehavior::Delay);
     // The first interval tick is immediate; use the first real sweep later.
@@ -1172,7 +1179,11 @@ where
                     }
 
                     if let Some((destination, family)) = state.domain_resolution(&parsed) {
-                        if let Some(cached) = resolve_cached_destination(destination, family) {
+                        if let Some(cached) = resolve_cached_destination(
+                            destination,
+                            family,
+                            state.config.allow_private_egress,
+                        ) {
                             // Dispatch directly using the borrowed payload slice
                             // and resolved SocketAddr without cloning domain or
                             // payload into an owned frame.
@@ -1640,6 +1651,7 @@ impl MuxState {
             destination,
             None,
             self.config.io_timeout.min(RESOLVE_TIMEOUT),
+            self.config.allow_private_egress,
         )
         .await
         {

@@ -58,9 +58,9 @@ const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("BEAM_GIT_HA
 
 /// Identity values published in `config.example.toml`.
 ///
-/// Startup and `--check` name the fields that still hold them, so a copied
-/// sample is not mistaken for a deployment-ready identity. Both values are
-/// public test data; the warning prints field names only.
+/// Startup and `--check` reject a configuration that still holds them, so a
+/// copied sample is never mistaken for a deployment-ready identity. Both
+/// values are public test data; the error names fields only.
 const SAMPLE_PRIVATE_KEY: [u8; 32] = [0x5a; 32];
 const SAMPLE_SHORT_ID: &str = "0123456789abcdef";
 
@@ -351,10 +351,9 @@ async fn async_main(
         .validate_fd_budget(fd_basis.effective)
         .with_context(|| format!("file descriptor budget for `{config_path}`"))?;
     warn_if_config_permissions_are_loose(&cli.config);
-    // A direct start must warn too: after a successful copy of the example
-    // file, the first start would otherwise serve the published sample
-    // identity silently.
-    warn_if_sample_identity(&config);
+    // Fail closed even if a caller constructed a `Config` without validation:
+    // a copied example must never start with the published sample identity.
+    reject_sample_identity(&config)?;
 
     let max_connections = config.limits.max_connections as usize;
     // Pre-auth slots bound ClientHello reads, not data-path relays. Keep this
@@ -976,25 +975,16 @@ fn sample_identity_fields(config: &Config) -> Vec<String> {
     fields
 }
 
-/// Names the unchanged sample identity on stderr.
-///
-/// A scoped subscriber reaches stderr even under `RUST_LOG=off` or `error`,
-/// without changing the process-wide logging configuration. The write stays
-/// best effort: the sample identity is valid, so a closed or full stderr must
-/// not turn this warning into a startup or check failure. The fmt layer's
-/// failed-write fallback is `eprintln!`, which panics on such a stderr, so it
-/// is disabled here.
-fn warn_if_sample_identity(config: &Config) {
+/// Rejects unchanged sample identity values with a field list and no secrets.
+fn reject_sample_identity(config: &Config) -> anyhow::Result<()> {
     let fields = sample_identity_fields(config);
     if fields.is_empty() {
-        return;
+        return Ok(());
     }
-    emit_operator_warning(|| {
-        tracing::warn!(
-            fields = %fields.join(", "),
-            "sample identity values are unchanged; replace them before deployment"
-        );
-    });
+    anyhow::bail!(
+        "sample identity values are unchanged; replace them before deployment: {}",
+        fields.join(", ")
+    )
 }
 
 /// Warns when the config mode lets other users access the secrets-bearing
@@ -1354,7 +1344,8 @@ fn build_tls_config(config: &Config) -> anyhow::Result<TlsServerConfig> {
             )
             .with_metrics(metrics),
         )
-        .with_relay_idle_timeout(Duration::from_millis(config.limits.idle_timeout_ms));
+        .with_relay_idle_timeout(Duration::from_millis(config.limits.idle_timeout_ms))
+        .with_allow_private_egress(config.server.allow_private_egress);
     Ok(tls)
 }
 
@@ -1503,14 +1494,49 @@ mod tests {
         assert_eq!(loose_config_mode(0o100_600), None);
     }
 
+    fn valid_test_config() -> Config {
+        Config::from_toml_str(
+            r#"
+[server]
+listen = "127.0.0.1:443"
+
+[user]
+id = "1b4e28ba-2fa1-4d6b-8a3c-1f9d6e2b7a0c"
+flow = "xtls-rprx-vision"
+
+[reality]
+private_key = "ERERERERERERERERERERERERERERERERERERERERERE"
+short_ids = ["deadbeefcafebabe"]
+server_names = ["whatsapp.net"]
+dest = "whatsapp.net:443"
+
+[log]
+level = "warn"
+
+[limits]
+max_connections = 1024
+max_udp_destinations = 2048
+handshake_timeout_ms = 60000
+idle_timeout_ms = 300000
+"#,
+        )
+        .expect("test config must be valid")
+    }
+
+    fn sample_config() -> Config {
+        let mut config = valid_test_config();
+        config.user.id = "00000000-0000-0000-0000-000000000000".parse().unwrap();
+        config.reality.private_key = zeroize::Zeroizing::new(SAMPLE_PRIVATE_KEY);
+        config.reality.short_ids = vec![SAMPLE_SHORT_ID.to_owned()];
+        config
+    }
+
     #[test]
     fn sample_identity_fields_name_the_published_placeholders() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config.example.toml");
-        let sample = || Config::from_path(path).expect("the example config must load");
         let replaced_id = "1b4e28ba-2fa1-4d6b-8a3c-1f9d6e2b7a0c".parse().unwrap();
 
         assert_eq!(
-            sample_identity_fields(&sample()),
+            sample_identity_fields(&sample_config()),
             vec![
                 "user.id".to_owned(),
                 "reality.private_key".to_owned(),
@@ -1519,7 +1545,7 @@ mod tests {
         );
 
         // A partly replaced identity must still name every leftover field.
-        let mut only_user = sample();
+        let mut only_user = sample_config();
         only_user.reality.private_key = zeroize::Zeroizing::new([0x11; 32]);
         only_user.reality.short_ids = vec!["deadbeef".to_owned()];
         assert_eq!(
@@ -1527,7 +1553,7 @@ mod tests {
             vec!["user.id".to_owned()]
         );
 
-        let mut only_key = sample();
+        let mut only_key = sample_config();
         only_key.user.id = replaced_id;
         only_key.reality.short_ids = vec!["deadbeef".to_owned()];
         assert_eq!(
@@ -1537,7 +1563,7 @@ mod tests {
 
         // The validator accepts uppercase short IDs, so the sample match must
         // not depend on the stored case, and the report must carry the slot.
-        let mut later_slot = sample();
+        let mut later_slot = sample_config();
         later_slot.user.id = replaced_id;
         later_slot.reality.private_key = zeroize::Zeroizing::new([0x11; 32]);
         later_slot.reality.short_ids = vec!["deadbeef".to_owned(), "0123456789ABCDEF".to_owned()];
@@ -1546,7 +1572,7 @@ mod tests {
             vec!["reality.short_ids[1]".to_owned()]
         );
 
-        let mut replaced = sample();
+        let mut replaced = sample_config();
         replaced.user.id = replaced_id;
         replaced.reality.private_key = zeroize::Zeroizing::new([0x11; 32]);
         replaced.reality.short_ids = vec!["deadbeef".to_owned()];
@@ -1554,11 +1580,31 @@ mod tests {
     }
 
     #[test]
-    fn sample_identity_warning_matches_effective_x25519_key() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config.example.toml");
-        let mut config = Config::from_path(path).expect("example config");
-        config.user.id = "1b4e28ba-2fa1-4d6b-8a3c-1f9d6e2b7a0c".parse().unwrap();
-        config.reality.short_ids = vec!["deadbeef".to_owned()];
+    fn reject_sample_identity_fails_closed_without_leaking_values() {
+        assert!(reject_sample_identity(&valid_test_config()).is_ok());
+
+        let mut config = valid_test_config();
+        config.user.id = "00000000-0000-0000-0000-000000000000".parse().unwrap();
+        config.reality.private_key = zeroize::Zeroizing::new(SAMPLE_PRIVATE_KEY);
+        config.reality.short_ids = vec![SAMPLE_SHORT_ID.to_owned()];
+        let error = reject_sample_identity(&config)
+            .expect_err("sample identity must fail startup")
+            .to_string();
+        for field in ["user.id", "reality.private_key", "reality.short_ids[0]"] {
+            assert!(error.contains(field), "{field} missing from {error}");
+        }
+        for secret in [
+            "00000000-0000-0000-0000-000000000000",
+            "WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo",
+            "0123456789abcdef",
+        ] {
+            assert!(!error.contains(secret), "secret value in {error}");
+        }
+    }
+
+    #[test]
+    fn sample_identity_detection_matches_effective_x25519_key() {
+        let mut config = valid_test_config();
         // All 32 encodings differ only in bits discarded by X25519 clamping.
         for low in 0..8 {
             for high in 0..4 {
@@ -1796,15 +1842,15 @@ mod tests {
     }
 
     #[test]
-    fn the_example_config_caps_only_the_udp_idle_clock() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config.example.toml");
-        let config = Config::from_path(path).expect("the example config must load");
-        let tls = build_tls_config(&config).expect("the example config must build");
+    fn the_default_idle_clock_is_capped_and_tls_config_carries_egress_policy() {
+        let config = valid_test_config();
+        let tls = build_tls_config(&config).expect("the test config must build");
         assert_eq!(tls.xudp.session_idle_timeout, MAX_UDP_IDLE_TIMEOUT);
         assert_eq!(
             tls.relay_idle_timeout,
             Duration::from_millis(config.limits.idle_timeout_ms)
         );
+        assert!(!tls.allow_private_egress);
     }
 
     #[test]

@@ -1991,7 +1991,8 @@ mod tests {
                 TLS_RECORD_HEADER_LEN + MAX_RECORD_LEN,
                 USER_ID,
             )
-            .expect("loopback REALITY server config"),
+            .expect("loopback REALITY server config")
+            .with_allow_private_egress(true),
         );
         let reality_listener = loopback_listener().await;
         let server_addr = reality_listener.local_addr().expect("listen address");

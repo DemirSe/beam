@@ -27,6 +27,15 @@ const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 const MAX_DNS_NAME_LEN: usize = 253;
 const MAX_DNS_LABEL_LEN: usize = 63;
 
+/// Identity values published in `config.example.toml`.
+///
+/// Validation rejects these published placeholders so a copied example cannot
+/// start with a known sample identity. The private key is compared after
+/// X25519 clamping, matching how the key schedule uses it.
+const SAMPLE_PRIVATE_KEY: [u8; 32] = [0x5a; 32];
+const SAMPLE_SHORT_ID: &str = "0123456789abcdef";
+const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
+
 /// Conservative ceiling for the maximum possible XUDP receive buffers. Linux
 /// doubles the requested SO_RCVBUF, so the estimate is sessions × requested ×
 /// 2. Production 1024 × 128 KiB uses 256 MiB; configs that cannot fit this
@@ -69,12 +78,18 @@ pub enum ValidationError {
     /// `user.id` is not a UUID.
     #[error("user.id must be a valid UUID")]
     UserId,
+    /// `user.id` is the nil UUID from the published sample identity.
+    #[error("user.id must not use the nil UUID from the published sample identity")]
+    UserIdNil,
     /// `user.flow` is not supported.
     #[error("user.flow must be `xtls-rprx-vision`")]
     Flow,
     /// `reality.private_key` is not a 32-byte base64url key.
     #[error("reality.private_key must be 32 bytes encoded as unpadded base64url")]
     PrivateKey,
+    /// `reality.private_key` is the published sample key.
+    #[error("reality.private_key must not use the published sample identity key")]
+    SamplePrivateKey,
     /// No short IDs were configured.
     #[error("reality.short_ids must not be empty")]
     ShortIdsEmpty,
@@ -82,6 +97,12 @@ pub enum ValidationError {
     #[error("reality.short_ids[{index}] must be an even number of 2 to 16 hexadecimal characters")]
     ShortId {
         /// Zero-based position of the invalid entry.
+        index: usize,
+    },
+    /// A `reality.short_ids` entry is the published sample short ID.
+    #[error("reality.short_ids[{index}] must not use the published sample identity short ID")]
+    SampleShortId {
+        /// Zero-based position of the sample entry.
         index: usize,
     },
     /// No server names were configured.
@@ -313,6 +334,9 @@ impl TryFrom<RawConfig> for Config {
             return Err(ValidationError::Listen);
         }
         let id = Uuid::parse_str(&user.id).map_err(|_| ValidationError::UserId)?;
+        if id.is_nil() || user.id.eq_ignore_ascii_case(NIL_UUID) {
+            return Err(ValidationError::UserIdNil);
+        }
         let flow = parse_flow(&user.flow)?;
         let private_key = decode_private_key(reality.private_key.as_str())?;
         let short_ids = validate_short_ids(reality.short_ids)?;
@@ -322,7 +346,10 @@ impl TryFrom<RawConfig> for Config {
         let limits = validate_limits(limits)?;
 
         Ok(Self {
-            server: ServerConfig { listen },
+            server: ServerConfig {
+                listen,
+                allow_private_egress: server.allow_private_egress,
+            },
             user: UserConfig { id, flow },
             reality: RealityConfig {
                 private_key,
@@ -356,8 +383,26 @@ fn decode_private_key(encoded: &str) -> Result<Zeroizing<[u8; 32]>, ValidationEr
         .as_slice()
         .try_into()
         .map_err(|_| ValidationError::PrivateKey)?;
+    if is_sample_private_key(&key) {
+        return Err(ValidationError::SamplePrivateKey);
+    }
 
     Ok(Zeroizing::new(key))
+}
+
+/// Compares every bit that X25519 clamping keeps from the published sample key.
+fn is_sample_private_key(key: &[u8; 32]) -> bool {
+    key.iter().zip(SAMPLE_PRIVATE_KEY).enumerate().fold(
+        0u8,
+        |difference, (index, (actual, sample))| {
+            let mask = match index {
+                0 => 0xf8,
+                31 => 0x3f,
+                _ => 0xff,
+            };
+            difference | ((actual ^ sample) & mask)
+        },
+    ) == 0
 }
 
 fn validate_short_ids(short_ids: Vec<String>) -> Result<Vec<String>, ValidationError> {
@@ -370,6 +415,9 @@ fn validate_short_ids(short_ids: Vec<String>) -> Result<Vec<String>, ValidationE
         let hex_ok = short_id.bytes().all(|byte| byte.is_ascii_hexdigit());
         if !length_ok || !hex_ok {
             return Err(ValidationError::ShortId { index });
+        }
+        if short_id.eq_ignore_ascii_case(SAMPLE_SHORT_ID) {
+            return Err(ValidationError::SampleShortId { index });
         }
     }
 
@@ -639,8 +687,11 @@ mod tests {
 
     use super::*;
 
+    const TEST_UUID: &str = "1b4e28ba-2fa1-4d6b-8a3c-1f9d6e2b7a0c";
+    const TEST_SHORT_ID: &str = "deadbeefcafebabe";
+
     fn private_key() -> String {
-        URL_SAFE_NO_PAD.encode([0x5a_u8; 32])
+        URL_SAFE_NO_PAD.encode([0x11_u8; 32])
     }
 
     fn config_toml(private_key: &str) -> String {
@@ -650,12 +701,12 @@ mod tests {
 listen = "127.0.0.1:443"
 
 [user]
-id = "00000000-0000-0000-0000-000000000000"
+id = "{TEST_UUID}"
 flow = "xtls-rprx-vision"
 
 [reality]
 private_key = "{private_key}"
-short_ids = ["0123456789abcdef"]
+short_ids = ["{TEST_SHORT_ID}"]
 server_names = ["whatsapp.net"]
 dest = "whatsapp.net:443"
 
@@ -684,10 +735,11 @@ idle_timeout_ms = 300000
         let config = valid_config();
 
         assert_eq!(config.server.listen, "127.0.0.1:443".parse().unwrap());
-        assert_eq!(config.user.id, Uuid::nil());
+        assert!(!config.server.allow_private_egress);
+        assert_eq!(config.user.id, Uuid::parse_str(TEST_UUID).unwrap());
         assert_eq!(config.user.flow, Flow::XtlsRprxVision);
-        assert_eq!(&*config.reality.private_key, &[0x5a_u8; 32]);
-        assert_eq!(config.reality.short_ids, vec!["0123456789abcdef"]);
+        assert_eq!(&*config.reality.private_key, &[0x11_u8; 32]);
+        assert_eq!(config.reality.short_ids, vec![TEST_SHORT_ID]);
         assert_eq!(config.reality.server_names, vec!["whatsapp.net"]);
         assert_eq!(config.reality.dest.host, "whatsapp.net");
         assert_eq!(config.reality.dest.port, 443);
@@ -805,11 +857,11 @@ idle_timeout_ms = 300000
                 format!("listen = [\"{CANARY}\"]"),
             ),
             (
-                "id = \"00000000-0000-0000-0000-000000000000\"",
+                "id = \"1b4e28ba-2fa1-4d6b-8a3c-1f9d6e2b7a0c\"",
                 format!("id = [\"{CANARY}\"]"),
             ),
             (
-                "short_ids = [\"0123456789abcdef\"]",
+                "short_ids = [\"deadbeefcafebabe\"]",
                 format!("short_ids = \"{CANARY}\""),
             ),
             (
@@ -848,15 +900,72 @@ idle_timeout_ms = 300000
 
     #[test]
     fn rejects_invalid_uuid() {
-        let input = config_toml(&private_key()).replace(
-            "00000000-0000-0000-0000-000000000000",
-            "00000000-0000-0000-0000",
-        );
+        let input = config_toml(&private_key()).replace(TEST_UUID, "00000000-0000-0000-0000");
         let error = Config::from_toml_str(&input).unwrap_err();
         assert!(matches!(
             error,
             ConfigError::Validation(ValidationError::UserId)
         ));
+    }
+
+    #[test]
+    fn rejects_published_sample_identity() {
+        let nil_input = config_toml(&private_key()).replace(TEST_UUID, NIL_UUID);
+        let error = Config::from_toml_str(&nil_input).unwrap_err();
+        assert!(matches!(
+            error,
+            ConfigError::Validation(ValidationError::UserIdNil)
+        ));
+        assert!(error.to_string().contains("sample identity"));
+
+        let sample_key = URL_SAFE_NO_PAD.encode(SAMPLE_PRIVATE_KEY);
+        let error = Config::from_toml_str(&config_toml(&sample_key)).unwrap_err();
+        assert!(matches!(
+            error,
+            ConfigError::Validation(ValidationError::SamplePrivateKey)
+        ));
+        assert!(error.to_string().contains("sample identity"));
+        assert!(!error.to_string().contains(&sample_key));
+
+        // Clamping-equivalent keys must be rejected too.
+        let mut clamped = SAMPLE_PRIVATE_KEY;
+        clamped[0] = (SAMPLE_PRIVATE_KEY[0] & 0xf8) | 0x07;
+        clamped[31] = (SAMPLE_PRIVATE_KEY[31] & 0x3f) | 0xc0;
+        let clamped_key = URL_SAFE_NO_PAD.encode(clamped);
+        let error = Config::from_toml_str(&config_toml(&clamped_key)).unwrap_err();
+        assert!(matches!(
+            error,
+            ConfigError::Validation(ValidationError::SamplePrivateKey)
+        ));
+
+        let sample_short = config_toml(&private_key()).replace(TEST_SHORT_ID, SAMPLE_SHORT_ID);
+        let error = Config::from_toml_str(&sample_short).unwrap_err();
+        assert!(matches!(
+            error,
+            ConfigError::Validation(ValidationError::SampleShortId { index: 0 })
+        ));
+        assert!(!error.to_string().contains(SAMPLE_SHORT_ID));
+
+        let later_slot = config_toml(&private_key()).replace(
+            &format!("short_ids = [\"{TEST_SHORT_ID}\"]"),
+            "short_ids = [\"deadbeef\", \"0123456789ABCDEF\"]",
+        );
+        let error = Config::from_toml_str(&later_slot).unwrap_err();
+        assert!(matches!(
+            error,
+            ConfigError::Validation(ValidationError::SampleShortId { index: 1 })
+        ));
+    }
+
+    #[test]
+    fn allow_private_egress_defaults_to_false_and_can_be_enabled() {
+        let input = config_toml(&private_key()).replace(
+            "[server]\nlisten = \"127.0.0.1:443\"",
+            "[server]\nlisten = \"127.0.0.1:443\"\nallow_private_egress = true",
+        );
+        assert_ne!(input, config_toml(&private_key()));
+        let config = Config::from_toml_str(&input).unwrap();
+        assert!(config.server.allow_private_egress);
     }
 
     #[test]
@@ -904,8 +1013,10 @@ idle_timeout_ms = 300000
 
     #[test]
     fn rejects_empty_short_ids() {
-        let input = config_toml(&private_key())
-            .replace("short_ids = [\"0123456789abcdef\"]", "short_ids = []");
+        let input = config_toml(&private_key()).replace(
+            &format!("short_ids = [\"{TEST_SHORT_ID}\"]"),
+            "short_ids = []",
+        );
         let error = Config::from_toml_str(&input).unwrap_err();
         assert!(matches!(
             error,
@@ -917,8 +1028,8 @@ idle_timeout_ms = 300000
     fn rejects_bad_short_ids() {
         let key = private_key();
         for short_id in ["0", "zz", "123", "0123456789abcdef00"] {
-            let input =
-                config_toml(&key).replace("\"0123456789abcdef\"", &format!("\"{short_id}\""));
+            let input = config_toml(&key)
+                .replace(&format!("\"{TEST_SHORT_ID}\""), &format!("\"{short_id}\""));
             let error = Config::from_toml_str(&input).unwrap_err();
             assert!(
                 matches!(
@@ -1050,12 +1161,12 @@ idle_timeout_ms = 300000
     #[test]
     fn missing_root_section_reports_section_without_leaking_secrets() {
         const CANARY: &str = "SUPERSECRET-CANARY-MISSING-SECTION";
-        let full = config_toml(&private_key()).replace("0123456789abcdef", CANARY);
+        let full = config_toml(&private_key()).replace(TEST_SHORT_ID, CANARY);
         let sections = [
             ("server", "[server]\nlisten = \"127.0.0.1:443\"\n"),
             (
                 "user",
-                "[user]\nid = \"00000000-0000-0000-0000-000000000000\"\nflow = \"xtls-rprx-vision\"\n",
+                "[user]\nid = \"1b4e28ba-2fa1-4d6b-8a3c-1f9d6e2b7a0c\"\nflow = \"xtls-rprx-vision\"\n",
             ),
             ("log", "[log]\nlevel = \"warn\"\n"),
             (
@@ -1209,11 +1320,8 @@ idle_timeout_ms = 300000
         let debug = format!("{config:?}");
 
         assert!(!debug.contains(&key), "{debug}");
-        assert!(
-            !debug.contains("00000000-0000-0000-0000-000000000000"),
-            "{debug}"
-        );
-        assert!(!debug.contains("0123456789abcdef"), "{debug}");
+        assert!(!debug.contains(TEST_UUID), "{debug}");
+        assert!(!debug.contains(TEST_SHORT_ID), "{debug}");
         assert!(debug.contains("redacted"), "{debug}");
     }
 
@@ -1278,6 +1386,21 @@ idle_timeout_ms = 300000
             .expect("example config exists")
             .len();
         assert!(len <= MAX_CONFIG_BYTES, "example is {len} bytes");
+    }
+
+    #[test]
+    fn shipped_example_config_is_rejected_for_sample_identity() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.example.toml");
+        let error = Config::from_path(&path).expect_err("the published sample must not validate");
+        assert!(matches!(
+            error,
+            ConfigError::Validation(
+                ValidationError::UserIdNil
+                    | ValidationError::SamplePrivateKey
+                    | ValidationError::SampleShortId { .. }
+            )
+        ));
+        assert!(error.to_string().contains("sample identity"));
     }
 
     #[cfg(unix)]

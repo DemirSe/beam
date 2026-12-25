@@ -135,7 +135,8 @@ async fn non_tls_probe_test() {
             TLS_RECORD_HEADER_LEN + MAX_RECORD_LEN,
             [0x22; 16],
         )
-        .expect("beam config"),
+        .expect("beam config")
+        .with_allow_private_egress(true),
     );
     let beam_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
@@ -208,7 +209,8 @@ async fn cover_fallback_test() {
             TLS_RECORD_HEADER_LEN + MAX_RECORD_LEN,
             [0x22; 16],
         )
-        .expect("beam config"),
+        .expect("beam config")
+        .with_allow_private_egress(true),
     );
     let beam_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
@@ -698,6 +700,7 @@ fn reality_server_config(cover_port: u16) -> TlsServerConfig {
         [0x22; 16],
     )
     .expect("REALITY server config")
+    .with_allow_private_egress(true)
 }
 
 /// Accepts one forwarded connection, reads the expected record, and closes.

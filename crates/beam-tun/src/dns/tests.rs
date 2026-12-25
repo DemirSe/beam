@@ -3798,7 +3798,8 @@ async fn start_mock_doh_reality() -> (SocketAddr, tokio::task::JoinHandle<()>) {
             TLS_RECORD_HEADER_LEN + MAX_RECORD_LEN,
             MOCK_DOH_USER_ID,
         )
-        .expect("mock REALITY server config"),
+        .expect("mock REALITY server config")
+        .with_allow_private_egress(true),
     );
     let task = tokio::spawn(async move {
         loop {

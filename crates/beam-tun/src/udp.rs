@@ -3086,7 +3086,8 @@ mod tests {
                 beam_core::tls::TLS_RECORD_HEADER_LEN + beam_core::tls::MAX_RECORD_LEN,
                 USER_ID,
             )
-            .expect("server config"),
+            .expect("server config")
+            .with_allow_private_egress(true),
         );
         let server_task = tokio::spawn(async move {
             let (sock, _) = beam_listener.accept().await.expect("accept beam");
@@ -3228,7 +3229,8 @@ mod tests {
                 beam_core::tls::TLS_RECORD_HEADER_LEN + beam_core::tls::MAX_RECORD_LEN,
                 USER_ID,
             )
-            .expect("server config"),
+            .expect("server config")
+            .with_allow_private_egress(true),
         );
         let server_task = tokio::spawn(async move {
             loop {

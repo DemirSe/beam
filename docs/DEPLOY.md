@@ -34,8 +34,10 @@ its `.sha256` pin into one directory, or build one from a clean checkout with
    ```
 
    Edit `config.toml` to replace `user.id`, `reality.private_key`,
-   `reality.short_ids`, `reality.server_names`, and `reality.dest`. Validate
-   it before installing:
+   `reality.short_ids`, `reality.server_names`, and `reality.dest`. The
+   published sample identity in `config.example.toml` is rejected fail-closed
+   by `beam --check` and startup, so replace every identity field before
+   validating or starting. Validate it before installing:
 
    ```bash
    ./beam --check -c config.toml
@@ -65,13 +67,16 @@ its `.sha256` pin into one directory, or build one from a clean checkout with
 The installer refuses a config that still contains the published sample
 identity from `config.example.toml` (the nil `user.id`, the sample
 `reality.private_key`, or the sample `reality.short_ids[0]`, in any of
-their equivalent spellings) unless `--allow-sample-identity` is passed with
-`install`, `update`, or `apply-config`. The scan is whole-file and
-fail-closed: a sample value appearing anywhere in the file — including in
-a comment — rejects the config, even when the identity fields themselves
-hold generated values. Generated identities are unaffected. Pass the flag
-only when you deliberately intend to install a config carrying the
-published sample values.
+their equivalent spellings). The scan is whole-file and fail-closed: a sample
+value appearing anywhere in the file — including in a comment — rejects the
+config, even when the identity fields themselves hold generated values.
+Generated identities are unaffected.
+
+`--allow-sample-identity` is deprecated and unconditionally rejected by
+`beam-install.sh` (exit nonzero). `beam --check` and server startup also
+reject unchanged published sample identity fields fail-closed before binding,
+with no override flag. Replace the sample identity with a generated identity
+before running `install`, `update`, or `apply-config`.
 
 Archives built before every staged member was pinned (only `beam` in
 `SHA256SUMS`) are now refused: the installer requires an entry for every
@@ -124,7 +129,7 @@ sudo bash beam-install.sh apply-config /root/beam-config-next.toml
 
 The staged file must be a regular file that is not a symlink. It must not
 be readable by other users or writable by the group. Use mode `0600` or
-`0640`. It must be at most 1048576 bytes (1 MiB). A host without an
+`0640`. It must be at most 262144 bytes (256 KiB). A host without an
 installed `beam` binary, without a live config, with a symlinked binary or
 live config, or without the `beam` account fails; run `install` first.
 `BEAM_CONFIG` is ignored with a warning. The path argument is the source.
@@ -132,8 +137,8 @@ live config, or without the `beam` account fails; run `install` first.
 Guarantees, in order:
 
 1. The script copies the staged file into a private staging directory. It
-   rejects the published sample identity on that private copy, unless you
-   pass `--allow-sample-identity` after the path.
+   rejects the published sample identity on that private copy
+   (`--allow-sample-identity` is deprecated and always rejected).
 2. It installs the copy as `config.toml.new` beside the live config, with
    mode `0640` and owner `root:beam`.
 3. It validates `config.toml.new` with `--check`, as root and as user
@@ -238,6 +243,18 @@ These settings are distribution-agnostic recommendations, not repo-maintained
 scripts. Adapt file paths and service names to your Linux distribution and keep
 provider console access open before changing SSH or firewall rules.
 
+### Outbound egress policy
+
+`[server].allow_private_egress` defaults to `false` and fails closed. Unless
+explicitly enabled, outbound TCP target and cover dials and XUDP UDP
+destinations block the following addresses on both TCP and XUDP: loopback,
+private (RFC 1918), CGNAT (`100.64.0.0/10`), link-local and metadata
+(`169.254.0.0/16`, `169.254.169.254`, `fe80::/10`), multicast, broadcast,
+IPv6 unique-local (ULA, `fc00::/7`), documentation, and unspecified
+addresses. Keep the default on production hosts; set `allow_private_egress =
+true` only when the server must reach a private or loopback destination on a
+trusted network.
+
 ### Network and conntrack tuning
 
 Apply via `/etc/sysctl.d/99-beam.conf` (load `tcp_bbr`, `sch_fq`, and
@@ -303,6 +320,17 @@ Use a default-drop inbound policy and allow only:
 such as `udp dport 32768-60999 accept`: it admits new datagrams from any source
 into a live relay. A ready template is in
 [`deploy/beam-hardening.nft`](../deploy/beam-hardening.nft).
+
+Change the SSH port in the template to match `sshd`, then install it as
+`/etc/nftables.d/beam-hardening.nft` with mode `0644` owned by `root:root`:
+
+```bash
+sudo install -m 0644 -o root -g root deploy/beam-hardening.nft /etc/nftables.d/beam-hardening.nft
+sudo nft -f /etc/nftables.d/beam-hardening.nft
+```
+
+The declare-then-delete pair makes `nft -f` idempotent on reload. Load the file
+from its own oneshot unit so a second firewall manager cannot flush it.
 
 Ensure only one firewall manager (`nftables`, `firewalld`, or `ufw`) is active
 so rules are not flushed by a second daemon.

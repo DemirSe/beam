@@ -28,12 +28,16 @@ clients are supported; other clients are not supported.
 
 ## Quick start: Server (Linux x86_64)
 
-1. **Build and check the example config:**
+1. **Build the server:**
 
    ```bash
    make build
-   target/release/beam --check -c config.example.toml
    ```
+
+   `config.example.toml` carries the published fake sample identity. It must
+   have its identity replaced before `--check` or startup: `beam --check` and
+   startup reject the sample `user.id`, `reality.private_key`, and
+   `reality.short_ids` fail-closed. Never commit real credentials.
 
 2. **Generate a private identity (never commit secrets):**
 
@@ -43,8 +47,9 @@ clients are supported; other clients are not supported.
    chmod 600 config.toml identity.txt
    ```
 
-   Paste the generated server block into `config.toml`, set `reality.dest` to
-   your chosen cover (`<sni>:443`), and verify:
+   Paste the generated server block into `config.toml`, replacing the sample
+   `user.id`, `reality.private_key`, and `reality.short_ids`, set
+   `reality.dest` to your chosen cover (`<sni>:443`), and verify:
 
    ```bash
    target/release/beam --check -c config.toml
@@ -98,13 +103,14 @@ make verify
 `make verify` runs `cargo fmt --all --check`,
 `cargo clippy --workspace --all-targets -- -D warnings`, `make test-scripts`
 (the single list of rootless script suites), and `cargo test --workspace`.
-`make smoke` builds release binaries, checks `config.example.toml`, and syntax-checks
-tracked shell scripts.
+`make smoke` builds release binaries, checks a temporary synthetic-identity
+copy of `config.example.toml` (the shipped file keeps clearly fake sample
+values), and syntax-checks tracked shell scripts.
 
-Root, TUN, netem, protocol, and benchmark campaigns run in GitHub
-Actions via
-[`.github/workflows/lab-hosted.yml`](.github/workflows/lab-hosted.yml) (preprod
-gate: `suite=preprod`, `profile=standard`, `baseline_ref=<prod-sha>`).
+Root, TUN, netem, protocol, and benchmark campaigns are being redesigned
+cleanly from scratch. The old long `.github/workflows/lab-hosted.yml` runs are
+retired and must not be dispatched as-is; wait for the redesigned workflow
+before running those campaigns.
 
 ## Documentation
 

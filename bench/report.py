@@ -280,10 +280,11 @@ def paired_values(results, scenario, reference, candidate, extract) -> dict:
     }
 
 
-# Beam server log lines that must never appear in a measured rep. The two
-# known startup WARNs (fd_limit, sample identity) are WARN level and match
-# none of these; the counters are matched only at a non-zero value because
-# the periodic metrics line prints every counter, mostly zeros.
+# Beam server log lines that must never appear in a measured rep. The known
+# startup WARN (`fd_limit`) is WARN level and matches none of these (sample
+# identities are now rejected fail-closed at startup); the counters are matched
+# only at a non-zero value because the periodic metrics line prints every
+# counter, mostly zeros.
 SERVER_LOG_PATTERNS = {
     "error": re.compile(r"\bERROR\b"),
     "panic": re.compile(r"panic"),

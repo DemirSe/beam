@@ -2,8 +2,11 @@
 
 > **Historical record.** This audit documents the 2026-11-11 hardening pass.
 > I1 and I2 below were later diagnosed and fixed in-tree.
-> Run IDs from retired experiment workflows no longer resolve. Retained as
-> evidence.
+> Run IDs from retired experiment workflows no longer resolve; they are kept as
+> historical evidence only. Several referenced files and workflows have since
+> been removed (see the stale-reference notes below). Current `fuzz/Cargo.toml`
+> defines nine fuzz targets: `client_hello`, `reality_auth`, `vless`, `vision`,
+> `xudp`, `config`, `reality_cert`, `tun_packet`, and `client_link`.
 
 Actions-only audit of the beam server. Every claim below came from a GitHub
 Actions run in this repository: a finding is reproduced red, documented, fixed,
@@ -16,8 +19,9 @@ executed. Branch: `dev`; deployment untouched.
   script, so any run is reproducible from its commit alone.
 - `dev-audit` runs format, clippy, the debug suite, and the release suite on every
   push, with `pipefail`, so a failing suite cannot report a green step.
-- Probes use the real client: `tests/stress/vless_client.py` starts beam plus a
-  checksum-pinned sing-box (v1.14.4) and derives the REALITY public key from the
+- Probes use the real client via `tests/stress/vless_client.py` (now removed).
+  That harness started beam plus a checksum-pinned sing-box (v1.14.4) and derived the
+  REALITY public key from the
   example fixture with a pure-Python X25519 that carries the RFC 7748
   known-answer test. It speaks SOCKS5 with IPv4, IPv6, and domain destinations.
 
@@ -88,8 +92,8 @@ and pinned by four tests.
 |Session-limit saturation (3 sessions, 8 flows), 4000 × 8 KiB blast, recovery|42930667851, 42930995433|Survived the limit, a fresh flow worked after it, descriptors 10→12, tunnel still serving|
 |Admission saturation (max_connections = 1, three concurrent dials), SIGKILL, immediate restart|42931924765|One admitted, two rejected, recovery after release, port rebound in 50 ms|
 |Real HTTPS through the tunnel (2 MiB, self-signed server)|42932496207, 42932725508|Every fetch byte-exact and six raw-handoff lines, so Vision Direct engaged|
-|Fuzz: seven targets, ten minutes each, ASAN|42928333509|All seven completed with no crash|
-|Fuzz round two: xudp, legacy_udp, vless, client_hello for twenty minutes each|42932207100|All four completed with no crash|
+|Fuzz: seven targets at the time (ten minutes each, ASAN)|42928333509|All seven completed with no crash|
+|Fuzz round two: xudp, legacy_udp (`legacy_udp` target no longer exists), vless, client_hello (twenty minutes each)|42932207100|All four completed with no crash. Current `fuzz/Cargo.toml` has nine targets|
 
 ## Historical: a stall seen in the soak (later diagnosed)
 
@@ -170,16 +174,18 @@ still counted the client's own recovery phase, where every datagram times out
 (`c146bbc`). It now waits for a successful round trip after each restart and only
 counts from there.
 
-## New permanent gates on dev
+## Gates introduced at the time (historical)
 
 - `dev-audit.yml` — fmt, clippy, workspace debug suite, core/sys/tun/client release suite, `make test-scripts`, `pipefail`.
-- `interop.yml` — real HTTPS through the tunnel with Vision Direct assertion,
+- `interop.yml` — **removed** (was: real HTTPS through the tunnel with Vision Direct assertion,
   IPv6 destinations, target-initiated half-close, and the interop campaign for
-  xudp and packetaddr.
+  xudp and packetaddr).
 - `config-matrix.yml` — 57 boundary and malformed configurations, no panic, no hang.
-- `pressure.yml` (main, weekly, and dispatch) — session-limit saturation, datagram blast,
-  admission saturation, crash restart.
-- `soak.yml` (dispatch) — sustained mixed traffic (300 s default; `SOAK_RESTART_EVERY` optional).
+- `pressure.yml` — **removed** (was main, weekly, and dispatch: session-limit saturation, datagram blast,
+  admission saturation, crash restart).
+- `soak.yml` — **removed** (was dispatch: sustained mixed traffic, 300 s default; `SOAK_RESTART_EVERY` optional).
+
+CI, PR, and lab workflows are being redesigned from scratch; see `AGENTS.md`.
 
 ## Open items after this pass
 

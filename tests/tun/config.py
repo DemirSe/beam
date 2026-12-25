@@ -98,7 +98,8 @@ def _render_beam(
             raise SystemExit(f"could not rewrite {pattern!r} in the test config")
         text = updated
 
-    replace(r"^listen = .*$", f'listen = "{listen}"')
+    replace(r"^listen = .*$", f'listen = "{listen}"\nallow_private_egress = true')
+    text = re.sub(r"(?m)^allow_private_egress = false\n", "", text)
     replace(r"^dest = .*$", f'dest = "{cover}"')
     replace(r"^handshake_timeout_ms = .*$", "handshake_timeout_ms = 15000")
     replace(r"^idle_timeout_ms = .*$", "idle_timeout_ms = 300000")
@@ -127,6 +128,17 @@ def main() -> int:
     args = parser.parse_args()
 
     source = args.test_config.read_text(encoding="utf-8")
+    source = (
+        source.replace(
+            'id = "00000000-0000-0000-0000-000000000000"',
+            'id = "11111111-2222-3333-4444-555555555555"',
+        )
+        .replace(
+            'private_key = "WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo"',
+            'private_key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"',
+        )
+        .replace('short_ids = ["0123456789abcdef"]', 'short_ids = ["fedcba9876543210"]')
+    )
     try:
         config = tomllib.loads(source)
     except tomllib.TOMLDecodeError as error:

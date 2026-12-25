@@ -120,7 +120,8 @@ mod linux_example {
                 TLS_RECORD_HEADER_LEN + MAX_RECORD_LEN,
                 USER_ID,
             )
-            .expect("server config"),
+            .expect("server config")
+            .with_allow_private_egress(true),
         )
     }
 

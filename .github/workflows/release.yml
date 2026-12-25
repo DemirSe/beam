@@ -221,14 +221,18 @@ jobs:
             mkdir -p "$HOME/.android"
             printf '%s' "$BEAM_DEBUG_KEYSTORE_B64" | base64 -d > "$HOME/.android/debug.keystore"
           fi
-      - name: Restore release keystore (if configured)
+      - name: Restore release keystore
         env:
           BEAM_RELEASE_KEYSTORE_B64: ${{ secrets.BEAM_RELEASE_KEYSTORE_B64 }}
         run: |
-          if [ -n "$BEAM_RELEASE_KEYSTORE_B64" ]; then
-            printf '%s' "$BEAM_RELEASE_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
-            echo "BEAM_KEYSTORE_PATH=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+          set -euo pipefail
+          if [ -z "${BEAM_RELEASE_KEYSTORE_B64:-}" ]; then
+            echo "release: BEAM_RELEASE_KEYSTORE_B64 secret is missing; refusing to build a debug-signed Android release APK" >&2
+            exit 1
           fi
+          printf '%s' "$BEAM_RELEASE_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+          test -s "$RUNNER_TEMP/release.keystore"
+          echo "BEAM_KEYSTORE_PATH=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
       - name: Build libbeam_android.so (aarch64, NDK r27c)
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
@@ -252,18 +256,17 @@ jobs:
           BEAM_KEY_PASSWORD: ${{ secrets.BEAM_KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          if [ -z "${BEAM_KEYSTORE_PATH:-}" ]; then
+            echo "release: BEAM_KEYSTORE_PATH is unset; release APK must be signed with the release keystore" >&2
+            exit 1
+          fi
           version="$(awk '/^\[workspace\.package\]/{found=1; next} /^\[/{found=0} found && $1=="version"{gsub(/"/, "", $3); print $3; exit}' Cargo.toml)"
           commit="$(git rev-parse --short=12 HEAD)"
           target="arm64-v8a"
           (
             cd clients/android
-            SIGN_FLAG=""
-            if [ -z "${BEAM_KEYSTORE_PATH:-}" ]; then
-              SIGN_FLAG="-Pbeam.signReleaseWithDebug=true"
-            fi
             ./gradlew \
               -Pbeam.versionName="$version-$commit" \
-              $SIGN_FLAG \
               assembleRelease
             MAPPING="app/build/outputs/mapping/release/mapping.txt"
             test -f "$MAPPING"
@@ -536,7 +539,7 @@ jobs:
             echo '```sh'
             echo "sha256sum -c $archive.sha256"
             echo "tar -xzf $archive"
-            echo '# Replace the sample key, user id, server name, and dest.'
+            echo '# Replace the sample key, user id, short_ids, server name, and dest.'
             echo 'chmod 600 config.example.toml'
             echo "sudo env BEAM_ARTIFACT=$archive BEAM_CONFIG=config.example.toml \\"
             echo '  bash beam-install.sh install'

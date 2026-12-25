@@ -8,8 +8,8 @@ cover fallback (slot cap, slot release on client disconnect, refused cover).
 They start their own server on 127.0.0.1 with reduced limits so the whole run
 takes seconds, then assert the bounds the server promises.
 
-The server config embeds the public placeholder key from
-`config.example.toml`; it is only ever bound to loopback. Linux is required
+The server config uses a synthetic non-sample loopback identity and sets
+`allow_private_egress = true`; it is only ever bound to loopback. Linux is required
 because the probes bind source addresses in 127.0.0.0/8.
 
 Usage:
@@ -47,14 +47,15 @@ COVER_MAX_PER_IP = 8
 CONFIG_TEMPLATE = """\
 [server]
 listen = "127.0.0.1:{port}"
+allow_private_egress = true
 
 [user]
-id = "00000000-0000-0000-0000-000000000000"
+id = "11111111-2222-3333-4444-555555555555"
 flow = "xtls-rprx-vision"
 
 [reality]
-private_key = "WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo"
-short_ids = ["0123456789abcdef"]
+private_key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"
+short_ids = ["fedcba9876543210"]
 server_names = ["whatsapp.net"]
 dest = "{cover}"
 

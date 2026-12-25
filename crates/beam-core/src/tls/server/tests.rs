@@ -275,7 +275,7 @@ async fn dial_limits_target_mss_and_connects() {
         port: address.port(),
     };
 
-    let stream = dial(&destination, Duration::from_secs(2))
+    let stream = dial(&destination, Duration::from_secs(2), true)
         .await
         .expect("dial");
     let mss = beam_sys::get_tcp_maxseg(stream.as_raw_fd()).expect("target MSS");
@@ -341,7 +341,7 @@ async fn dial_does_not_need_dns_admission_for_a_numeric_target() {
         address: Address::Ipv4(Ipv4Addr::LOCALHOST),
         port: v4_port,
     };
-    let stream = dial(&destination, Duration::from_secs(2))
+    let stream = dial(&destination, Duration::from_secs(2), true)
         .await
         .expect("an IPv4 literal must not wait for the DNS budget");
     drop(stream);
@@ -354,7 +354,7 @@ async fn dial_does_not_need_dns_admission_for_a_numeric_target() {
         address: Address::Ipv6(Ipv6Addr::LOCALHOST),
         port,
     };
-    let stream = dial(&destination, Duration::from_secs(2))
+    let stream = dial(&destination, Duration::from_secs(2), true)
         .await
         .expect("an IPv6 literal must not wait for the DNS budget");
     drop(stream);
@@ -783,6 +783,7 @@ fn test_config() -> TlsServerConfig {
         [0x22; 16],
     )
     .expect("test configuration")
+    .with_allow_private_egress(true)
 }
 
 #[test]
@@ -1384,7 +1385,7 @@ async fn dial_rejects_a_zero_port_without_a_lookup() {
         address: Address::Ipv4(Ipv4Addr::LOCALHOST),
         port: 0,
     };
-    let error = dial(&destination, Duration::from_millis(50))
+    let error = dial(&destination, Duration::from_millis(50), false)
         .await
         .expect_err("port zero is not routable");
     assert!(matches!(
@@ -1400,7 +1401,7 @@ async fn dial_rejects_a_zero_port_without_a_lookup() {
         port: 0,
     };
     assert!(matches!(
-        dial(&domain, Duration::from_millis(50)).await,
+        dial(&domain, Duration::from_millis(50), false).await,
         Err(TlsServerError::InvalidDestination { .. })
     ));
 }
@@ -3318,6 +3319,7 @@ async fn admitted_tls_replay_lifecycle_stays_consistent_across_outcomes() {
             [0x22; 16],
         )
         .expect("config")
+        .with_allow_private_egress(true)
         .with_connection_limiter(Arc::clone(&conn_permits)),
     );
 
@@ -3628,4 +3630,106 @@ async fn bulk_directions_grow_to_a_full_record_buffer() {
         reader.peak, 16_645,
         "a direction that fills the starting buffer must grow to one TLS record"
     );
+}
+
+#[test]
+fn default_egress_policy_rejects_private_local_and_unspecified_ip_literals() {
+    for rejected in [
+        "127.0.0.1",
+        "127.255.255.254",
+        "::1",
+        "10.0.0.1",
+        "10.255.255.255",
+        "172.16.0.1",
+        "172.31.255.255",
+        "192.168.0.1",
+        "192.168.255.255",
+        "169.254.169.254",
+        "169.254.0.1",
+        "fe80::1",
+        "febf::1",
+        "fc00::1",
+        "fd00::1",
+        "0.0.0.0",
+        "0.0.0.1",
+        "::",
+        "::ffff:127.0.0.1",
+        "::ffff:10.0.0.1",
+        "::ffff:169.254.169.254",
+        "::127.0.0.1",
+        "100.100.100.200",
+        "100.64.0.1",
+        "100.127.255.254",
+        "192.0.0.1",
+        "192.0.2.1",
+        "198.51.100.1",
+        "203.0.113.1",
+        "198.18.0.1",
+        "198.19.255.254",
+        "224.0.0.1",
+        "239.255.255.255",
+        "240.0.0.1",
+        "255.255.255.255",
+        "::ffff:100.100.100.200",
+        "::ffff:224.0.0.1",
+        "ff02::1",
+        "ff00::1",
+        "2001:db8::1",
+    ] {
+        let ip: IpAddr = rejected.parse().expect("test IP literal");
+        assert!(
+            is_private_egress_ip(ip),
+            "{rejected} must be rejected by the default egress policy"
+        );
+    }
+    for allowed in [
+        "8.8.8.8",
+        "1.1.1.1",
+        "93.184.216.34",
+        "172.15.255.255",
+        "172.32.0.0",
+        "192.169.0.1",
+        "100.63.255.255",
+        "100.128.0.0",
+        "198.20.0.0",
+        "2606:4700:4700::1111",
+    ] {
+        let ip: IpAddr = allowed.parse().expect("test IP literal");
+        assert!(
+            !is_private_egress_ip(ip),
+            "{allowed} must be allowed by the default egress policy"
+        );
+    }
+}
+
+#[tokio::test]
+async fn dial_rejects_private_destinations_before_connecting() {
+    for destination in [
+        NetLocation {
+            address: Address::Ipv4(Ipv4Addr::LOCALHOST),
+            port: 9,
+        },
+        NetLocation {
+            address: Address::Ipv4(Ipv4Addr::new(10, 0, 0, 1)),
+            port: 9,
+        },
+        NetLocation {
+            address: Address::Ipv4(Ipv4Addr::new(169, 254, 169, 254)),
+            port: 9,
+        },
+        NetLocation {
+            address: Address::Ipv6(Ipv6Addr::LOCALHOST),
+            port: 9,
+        },
+        NetLocation {
+            address: Address::Ipv6(Ipv6Addr::UNSPECIFIED),
+            port: 9,
+        },
+    ] {
+        let result = dial(&destination, Duration::from_millis(50), false).await;
+        assert!(
+            matches!(result, Err(TlsServerError::InvalidDestination { .. })),
+            "{destination:?} must be rejected before connect: {result:?}"
+        );
+    }
 }

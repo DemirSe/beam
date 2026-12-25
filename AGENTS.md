@@ -4,7 +4,8 @@ Agents write and maintain this repository. These rules keep the repository corre
 
 ## Models and precedence
 
-- Use model `muse-ember-1.1` with thinking `max` for the parent agent and for all subagents.
+- Default model for the parent agent and all subagents: DeepSeek V4.1 max via OpenCode Go (`opencode-go/deepseek-v4.1-flash --thinking max`).
+- After each job, run a mandatory independent DeepSeek V4.1 max review.
 - When rule files conflict, follow this file.
 - This file wins over the global AGENTS.md file and COMMON.md.
 
@@ -27,7 +28,7 @@ Agents write and maintain this repository. These rules keep the repository corre
 ## Workflow and reports
 
 - At the start of substantive work, state the change, the checks, and the success criteria.
-- During work, send no progress reports to the owner.
+- During work, send short 1-2 line status updates to the owner when major subagents or steps complete.
 - At the end of work, report each check as passed, failed, pending, or not tested.
 - In the final report, name the tested commit and the Actions run.
 - In the final report, name the changed files and the remaining risks.
@@ -44,11 +45,12 @@ Agents write and maintain this repository. These rules keep the repository corre
 - Link Actions logs instead of repeated report text.
 - Present an important decision to the owner before the decision takes effect.
 - Continue authorized routine work without a new approval request.
+- Stop and ask the owner when OpenCode Go 5h/weekly quota is near exhaustion; never silently downgrade the model.
 
 ## Worker swarms
 
 - Treat security work, secret work, unsafe work, protocol changes, data deletion, and prod moves as risky work.
-- A worker swarm has three subagents.
+- A worker swarm has three subagents. Large phases may use 4 or more parallel workers on strictly non-overlapping file sets.
 - If a change touches three files or fewer and the change is not risky, the parent agent does the work.
 - If a non-doc-only change touches more than three files or the change is risky, a worker swarm does the work.
 - Give a different file set to each worker subagent.
@@ -62,7 +64,7 @@ Agents write and maintain this repository. These rules keep the repository corre
   fewer, with no protocol, security, unsafe, or deploy impact) may skip the QC
   swarm and verify directly with `make verify` (or `make test-scripts` for
   doc-only changes).
-- A QC swarm has three subagents.
+- A QC swarm has three independent subagents, all DeepSeek V4.1 max.
 - Do not use a worker subagent in a QC swarm.
 - Assign correctness and security checks to the first QC subagent.
 - Assign test checks to the second QC subagent.
@@ -70,7 +72,7 @@ Agents write and maintain this repository. These rules keep the repository corre
 - Fix each defect that a QC check finds.
 - For QC-checked changes, only when QC checks find no defect and `make verify` passes, call the change clean.
 - Repeat QC rounds until the change is clean.
-- Run a maximum of four QC rounds.
+- Run a maximum of four QC rounds. If a change is still not clean after 3-4 retries, stop and ask the owner.
 - If a change is not clean after four QC rounds, stop the work.
 - If a change is not clean after four QC rounds, report the open defects to the owner.
 - Do not deliver a change that is not clean.
@@ -114,9 +116,10 @@ Agents write and maintain this repository. These rules keep the repository corre
 - After a parser change, run the relevant fuzz target.
 - Run short checks on the development machine.
 - Run lab, TUN, stress, bench, and protocol campaigns on GitHub Actions.
+- Old long lab-hosted runs are NOT to be executed as-is; CI, PR, and lab workflows are being redesigned cleanly from scratch.
 - Record the commit, purpose, and success criteria for each Actions run.
 - Use `scripts/gh-watch.sh` for a long Actions run.
-- Dispatch lab campaigns with `gh workflow run lab-hosted.yml`.
+- Do not dispatch the retired `lab-hosted.yml` as-is; wait for the redesigned workflow.
 - Record the exact name of each failed local test in the report.
 - Require a pass from the matching Actions job before you merge after a local host failure.
 
@@ -135,8 +138,9 @@ CAUTION: A wrong push to prod can stop the production host.
 - Dispatch publish manually.
 - The release workflow refuses a publish dispatch from `main`.
 - Move a commit to `prod` only after all tests pass.
+- `prod` stays on v1 until the full v2.0 milestone passes and the owner explicitly approves.
 - Get a separate request and approval from the owner before each prod move.
-- Run the lab-hosted campaign before each prod move.
+- Run the redesigned lab-hosted campaign before each prod move; do not use the retired `lab-hosted.yml` as-is.
 - Run the campaign on two machines at the same time.
 - Run old version A and new version B in `A/B/A/B/A/B` order on each machine.
 - Compare the A results with the B results on each machine.
@@ -144,6 +148,11 @@ CAUTION: A wrong push to prod can stop the production host.
 - If prod shows a defect, revert the defect commit on `main`.
 - Run all tests on the revert commit.
 - Move the revert commit to `prod` only with owner approval.
+
+## Beam 2.0 core constraints
+
+- Internal name v2.0 on `main`; target TR 1-2 vCPU VPS; configurable `whatsapp.net` SNI.
+- TCP + TLS 1.3 only, no cover/padding; multi-identity (name + key) in config.
 
 ## Architecture boundaries
 

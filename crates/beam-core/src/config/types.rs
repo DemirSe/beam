@@ -30,6 +30,9 @@ pub struct Config {
 pub struct ServerConfig {
     /// Address the server binds and listens on.
     pub listen: SocketAddr,
+    /// Whether outbound target dials may use loopback, private, link-local, or
+    /// unspecified addresses. Defaults to false (fail-closed).
+    pub allow_private_egress: bool,
 }
 
 /// The single configured VLESS user.
@@ -193,6 +196,8 @@ pub(crate) struct RawConfig {
 #[serde(deny_unknown_fields)]
 pub(crate) struct RawServer {
     pub(crate) listen: String,
+    #[serde(default)]
+    pub(crate) allow_private_egress: bool,
 }
 
 #[derive(Deserialize)]

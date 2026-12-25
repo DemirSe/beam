@@ -6849,7 +6849,8 @@ mod tests {
                     TLS_RECORD_HEADER_LEN + MAX_RECORD_LEN,
                     WARM_USER_ID,
                 )
-                .expect("server config"),
+                .expect("server config")
+                .with_allow_private_egress(true),
             );
             let accepts = Arc::new(AtomicU64::new(0));
             let accepts_in_task = Arc::clone(&accepts);

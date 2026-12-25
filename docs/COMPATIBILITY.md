@@ -282,6 +282,24 @@ section depends on them.
   `handshake_timeout_ms`. Retuning the handshake deadline therefore does not
   change how long UDP work can retain capacity.
 
+## Outbound egress policy
+
+`server.allow_private_egress` defaults to `false` (fail-closed). Unless it is
+explicitly enabled, outbound TCP target and cover dials and XUDP UDP
+destinations reject loopback, private (RFC 1918), CGNAT (`100.64.0.0/10`),
+link-local and metadata (`169.254.0.0/16`, `169.254.169.254`, `fe80::/10`),
+multicast, broadcast, IPv6 unique-local (ULA, `fc00::/7`), deprecated
+site-local (`fec0::/10`), discard (`100::/64`), local-use NAT64
+(`64:ff9b:1::/48`), benchmarking (`198.18.0.0/15`, `2001:2::/48`), ORCHID
+(`2001:10::/28`, `2001:20::/28`), deprecated 6to4 relay (`192.88.99.0/24`),
+documentation (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`,
+`2001:db8::/32`, `3fff::/20`), and unspecified addresses. IPv4-mapped and
+IPv4-compatible IPv6 forms are normalized to IPv4 and checked under the same policy. A domain name is
+resolved and rejected unless at least one resolved address is permitted.
+Setting `[server] allow_private_egress = true` explicitly enables those
+destinations for both TCP and XUDP. The setting governs outbound egress only,
+not the listening socket.
+
 ## DNS
 
 There is no local-resolver split: every name uses the tunneled DoH resolver,

@@ -76,11 +76,24 @@ def check(binary: Path, config: Path, label: str, *, accepted: bool = False) -> 
 
 def main() -> int:
     binary = Path(sys.argv[1]) if len(sys.argv) > 1 else REPO / "target/release/beam"
-    template = TEMPLATE.read_text(encoding="utf-8")
+    raw_template = TEMPLATE.read_text(encoding="utf-8")
+    template = (
+        raw_template
+        .replace("00000000-0000-0000-0000-000000000000", "11111111-2222-3333-4444-555555555555")
+        .replace(
+            "WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo",
+            "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+        )
+        .replace("0123456789abcdef", "fedcba9876543210")
+    )
     out = Path(tempfile.mkdtemp(prefix="config-matrix-"))
     cases = 0
 
-    check(binary, TEMPLATE, "example", accepted=True)
+    check(binary, TEMPLATE, "example-sample-rejected", accepted=False)
+    cases += 1
+    base_path = out / "base-valid.toml"
+    base_path.write_text(template, encoding="utf-8")
+    check(binary, base_path, "example-non-sample", accepted=True)
     cases += 1
     for key, (valid, invalid) in LIMITS.items():
         for accepted, values in ((True, valid), (False, invalid)):

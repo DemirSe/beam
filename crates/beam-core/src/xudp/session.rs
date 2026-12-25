@@ -170,6 +170,10 @@ pub struct XudpConfig {
     pub io_timeout: Duration,
     /// Best-effort per-session UDP receive buffer request.
     pub udp_recv_buffer: usize,
+    /// Whether outbound UDP destinations may use loopback, private,
+    /// link-local, unspecified, or otherwise non-global addresses. Defaults to
+    /// false (fail-closed).
+    pub allow_private_egress: bool,
 }
 
 impl Default for XudpConfig {
@@ -189,6 +193,7 @@ impl XudpConfig {
             max_queued_replies: DEFAULT_MAX_QUEUED_REPLIES,
             io_timeout: DEFAULT_IO_TIMEOUT,
             udp_recv_buffer: DEFAULT_UDP_RECV_BUFFER,
+            allow_private_egress: false,
         }
     }
 
@@ -728,6 +733,10 @@ pub(crate) enum ResolveError {
     /// No result matched the session socket family.
     #[error("XUDP destination has no address for this session socket family")]
     FamilyMismatch,
+    /// The destination address is not globally routable under the default
+    /// egress policy.
+    #[error("XUDP destination address is not globally routable")]
+    EgressDenied,
 }
 
 #[cfg(test)]
@@ -749,25 +758,45 @@ pub(super) fn test_resolve_calls() -> u64 {
 fn select_family_address(
     addresses: &[SocketAddr],
     family: Option<SocketFamily>,
-) -> Option<SocketAddr> {
+    allow_private_egress: bool,
+) -> Result<SocketAddr, ResolveError> {
     let mut chosen = None;
+    let mut family_matched = false;
     for &address in addresses {
         match family {
-            Some(family) if family.matches(address) => {
-                chosen = Some(address);
-                break;
-            }
-            Some(_) => {}
-            None if address.is_ipv4() => {
-                chosen = Some(address);
-                break;
-            }
+            Some(family) if !family.matches(address) => continue,
+            _ => {}
+        }
+        family_matched = true;
+        if !allow_private_egress && crate::tls::server::is_private_egress_ip(address.ip()) {
+            continue;
+        }
+        match family {
+            Some(_) => return Ok(address),
+            None if address.is_ipv4() => return Ok(address),
             None => {
                 chosen.get_or_insert(address);
             }
         }
     }
-    chosen
+    if let Some(address) = chosen {
+        Ok(address)
+    } else if family_matched {
+        Err(ResolveError::EgressDenied)
+    } else {
+        Err(ResolveError::FamilyMismatch)
+    }
+}
+
+fn ensure_egress_allowed(
+    address: SocketAddr,
+    allow_private_egress: bool,
+) -> Result<SocketAddr, ResolveError> {
+    if !allow_private_egress && crate::tls::server::is_private_egress_ip(address.ip()) {
+        Err(ResolveError::EgressDenied)
+    } else {
+        Ok(address)
+    }
 }
 
 /// Synchronous cache lookup for a domain destination using the unified
@@ -775,6 +804,7 @@ fn select_family_address(
 pub(crate) fn resolve_cached_destination(
     destination: &NetLocation,
     family: Option<SocketFamily>,
+    allow_private_egress: bool,
 ) -> Option<SocketAddr> {
     if destination.port == 0 {
         return None;
@@ -783,7 +813,7 @@ pub(crate) fn resolve_cached_destination(
         return None;
     };
     let addresses = crate::dns::lookup_cached(domain.as_str(), destination.port)?;
-    select_family_address(&addresses, family)
+    select_family_address(&addresses, family, allow_private_egress).ok()
 }
 
 /// Resolves `destination` to a single socket address.
@@ -797,6 +827,7 @@ pub(crate) async fn resolve_destination(
     destination: &NetLocation,
     family: Option<SocketFamily>,
     resolve_timeout: Duration,
+    allow_private_egress: bool,
 ) -> Result<SocketAddr, ResolveError> {
     if destination.port == 0 {
         return Err(ResolveError::Port);
@@ -808,14 +839,14 @@ pub(crate) async fn resolve_destination(
             if family.is_some_and(|family| !family.matches(resolved)) {
                 return Err(ResolveError::FamilyMismatch);
             }
-            Ok(resolved)
+            ensure_egress_allowed(resolved, allow_private_egress)
         }
         Address::Ipv6(address) => {
             let resolved = SocketAddr::from((*address, destination.port));
             if family.is_some_and(|family| !family.matches(resolved)) {
                 return Err(ResolveError::FamilyMismatch);
             }
-            Ok(resolved)
+            ensure_egress_allowed(resolved, allow_private_egress)
         }
         Address::Domain(domain) => {
             #[cfg(test)]
@@ -831,13 +862,19 @@ pub(crate) async fn resolve_destination(
                 // Deterministic slow successful resolution for GlobalID
                 // supersession tests.
                 tokio::time::sleep(Duration::from_millis(500)).await;
-                return Ok(SocketAddr::from((Ipv4Addr::LOCALHOST, destination.port)));
+                return ensure_egress_allowed(
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, destination.port)),
+                    allow_private_egress,
+                );
             }
             #[cfg(test)]
             if domain.starts_with("slow-ok-cached.") {
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 crate::dns::insert_cached_for_test(domain, vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
-                return Ok(SocketAddr::from((Ipv4Addr::LOCALHOST, destination.port)));
+                return ensure_egress_allowed(
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, destination.port)),
+                    allow_private_egress,
+                );
             }
             let addresses = crate::dns::lookup_host_until(
                 domain.as_str(),
@@ -850,7 +887,7 @@ pub(crate) async fn resolve_destination(
                 _ => ResolveError::Io(error),
             })?;
 
-            select_family_address(&addresses, family).ok_or(ResolveError::FamilyMismatch)
+            select_family_address(&addresses, family, allow_private_egress)
         }
     }
 }
@@ -2312,18 +2349,24 @@ mod tests {
     #[tokio::test]
     async fn resolves_ip_literals_and_rejects_port_zero() {
         assert_eq!(
-            resolve_destination(&ipv4(53), None, Duration::from_secs(1))
+            resolve_destination(&ipv4(53), None, Duration::from_secs(1), true)
                 .await
                 .expect("IPv4 literal"),
             SocketAddr::from((Ipv4Addr::LOCALHOST, 53))
         );
 
         assert!(matches!(
-            resolve_destination(&ipv4(0), None, Duration::from_secs(1)).await,
+            resolve_destination(&ipv4(0), None, Duration::from_secs(1), true).await,
             Err(ResolveError::Port)
         ));
         assert!(matches!(
-            resolve_destination(&ipv4(53), Some(SocketFamily::V6), Duration::from_secs(1)).await,
+            resolve_destination(
+                &ipv4(53),
+                Some(SocketFamily::V6),
+                Duration::from_secs(1),
+                true
+            )
+            .await,
             Err(ResolveError::FamilyMismatch)
         ));
     }
@@ -2337,6 +2380,7 @@ mod tests {
             },
             None,
             Duration::from_secs(5),
+            true,
         )
         .await
         .expect("localhost must resolve");
@@ -2351,10 +2395,56 @@ mod tests {
             },
             Some(SocketFamily::V4),
             Duration::from_secs(5),
+            true,
         )
         .await;
         if let Ok(address) = v4 {
             assert!(address.is_ipv4());
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_non_global_ip_literals_by_default() {
+        let rejected = [
+            NetLocation {
+                address: Address::Ipv4(Ipv4Addr::LOCALHOST),
+                port: 53,
+            },
+            NetLocation {
+                address: Address::Ipv4(Ipv4Addr::new(100, 100, 100, 200)),
+                port: 53,
+            },
+            NetLocation {
+                address: Address::Ipv4(Ipv4Addr::new(224, 0, 0, 1)),
+                port: 53,
+            },
+            NetLocation {
+                address: Address::Ipv4(Ipv4Addr::BROADCAST),
+                port: 53,
+            },
+            NetLocation {
+                address: Address::Ipv6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1)),
+                port: 53,
+            },
+            NetLocation {
+                address: Address::Ipv6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0x7f00, 0x0001)),
+                port: 53,
+            },
+        ];
+        for destination in &rejected {
+            assert!(
+                matches!(
+                    resolve_destination(destination, None, Duration::from_secs(1), false).await,
+                    Err(ResolveError::EgressDenied)
+                ),
+                "{destination:?} must be rejected by the default XUDP egress policy"
+            );
+            assert!(
+                resolve_destination(destination, None, Duration::from_secs(1), true)
+                    .await
+                    .is_ok(),
+                "{destination:?} must be allowed when private egress is enabled"
+            );
         }
     }
 

@@ -125,7 +125,15 @@ jobs:
           cd clients/android
           SIGN_FLAG=""
           if [ -z "${BEAM_KEYSTORE_PATH:-}" ]; then
-            SIGN_FLAG="-Pbeam.signReleaseWithDebug=true"
+            if [ "${{ github.event_name }}" = "pull_request" ]; then
+              # Pull requests cannot read release secrets. This R8 release APK is
+              # a CI test artifact only, never a published release.
+              echo "android-build: release keystore unavailable on pull_request; signing CI release APK with debug key" >&2
+              SIGN_FLAG="-Pbeam.signReleaseWithDebug=true"
+            else
+              echo "android-build: BEAM_RELEASE_KEYSTORE_B64 is missing; refusing to sign a release APK with debug keys on ${{ github.event_name }}" >&2
+              exit 1
+            fi
           fi
           ./gradlew \
             -Pbeam.versionName="$version-$commit" \
@@ -146,7 +154,7 @@ jobs:
           name: beam-android-debug-apk
           path: clients/android/app/build/outputs/apk/debug/*.apk
 
-      - name: Upload release APK (R8 minified)
+      - name: Upload CI release APK (R8 minified; debug-signed on pull_request only)
         uses: actions/upload-artifact@v4
         with:
           name: beam-android-apk
@@ -249,6 +257,8 @@ jobs:
           version="$(awk '/^\[workspace\.package\]/{found=1; next} /^\[/{found=0} found && $1=="version"{gsub(/"/, "", $3); print $3; exit}' Cargo.toml)"
           commit="$(git rev-parse --short=12 HEAD)"
           cd clients/android
+          # This emulator-only R8 APK is never uploaded or published; the debug
+          # key keeps the smoke test runnable without release secrets.
           ./gradlew \
             -Pbeam.versionName="$version-$commit" \
             -Pbeam.includeX86_64=true \
