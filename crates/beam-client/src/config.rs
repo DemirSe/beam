@@ -290,13 +290,40 @@ fn resolution_timed_out() -> ConfigError {
 /// On expiry the thread is abandoned, not killed: a blocked OS resolver
 /// call cannot be cancelled, so it runs to its own end and its result is
 /// dropped when the channel receiver is gone.
+const MAX_IN_FLIGHT_CONFIG_LOADS: usize = 8;
+static IN_FLIGHT_CONFIG_LOADS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+struct ConfigLoadGuard;
+
+impl ConfigLoadGuard {
+    fn acquire() -> Result<Self, ConfigError> {
+        let prev = IN_FLIGHT_CONFIG_LOADS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if prev >= MAX_IN_FLIGHT_CONFIG_LOADS {
+            IN_FLIGHT_CONFIG_LOADS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            return Err(ConfigError::Invalid(
+                "too many config resolutions already in flight".to_owned(),
+            ));
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for ConfigLoadGuard {
+    fn drop(&mut self) {
+        IN_FLIGHT_CONFIG_LOADS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 fn run_bounded<T, F>(deadline: Duration, work: F) -> Result<T, ConfigError>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, ConfigError> + Send + 'static,
 {
+    let guard = ConfigLoadGuard::acquire()?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        let _guard = guard;
         let _ = tx.send(work());
     });
     match rx.recv_timeout(deadline) {
@@ -319,9 +346,13 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, ConfigError> + Send + 'static,
 {
+    let guard = ConfigLoadGuard::acquire()?;
     match tokio::time::timeout(
         HOSTNAME_RESOLUTION_DEADLINE,
-        tokio::task::spawn_blocking(work),
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            work()
+        }),
     )
     .await
     {

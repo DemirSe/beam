@@ -326,15 +326,40 @@ fn resolve_servers(
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
-    // shortcut: a hostname resolves through the platform resolver while the TUN
-    // interface is already up; a vless:// link with a literal IP avoids it.
-    // Bound the materialization (the interleave below caps at 16 anyway):
-    // 64 resolver rows are far more than any usable candidate list.
-    let resolved: Vec<SocketAddr> = (host, port)
-        .to_socket_addrs()
-        .map_err(|_| ConfigError::Unresolved)?
-        .take(64)
-        .collect();
+    // Bound both concurrency and wait time so a stalled platform DNS resolver
+    // cannot hang VPN startup indefinitely or accumulate detached threads.
+    const RESOLVE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+    const MAX_IN_FLIGHT_RESOLVES: usize = 4;
+    static IN_FLIGHT_RESOLVES: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    struct ResolveGuard;
+    impl Drop for ResolveGuard {
+        fn drop(&mut self) {
+            IN_FLIGHT_RESOLVES.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
+    let prev = IN_FLIGHT_RESOLVES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    if prev >= MAX_IN_FLIGHT_RESOLVES {
+        IN_FLIGHT_RESOLVES.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        return Err(ConfigError::Unresolved);
+    }
+    let guard = ResolveGuard;
+    let host_owned = host.to_owned();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _guard = guard;
+        let result = (host_owned.as_str(), port)
+            .to_socket_addrs()
+            .map(|iter| iter.take(64).collect::<Vec<SocketAddr>>())
+            .map_err(|_| ConfigError::Unresolved);
+        let _ = tx.send(result);
+    });
+    let resolved: Vec<SocketAddr> = match rx.recv_timeout(RESOLVE_DEADLINE) {
+        Ok(result) => result?,
+        Err(_) => return Err(ConfigError::Unresolved),
+    };
     let usable: Vec<SocketAddr> = if prefer_ipv4 {
         let v4: Vec<SocketAddr> = resolved
             .iter()

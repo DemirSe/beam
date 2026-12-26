@@ -702,7 +702,13 @@ async fn run_tcp_stream(
                     break;
                 }
                 Ok(_) => {
-                    let data = buf.split().freeze();
+                    let data = if buf.len() <= MAX_FRAME_PAYLOAD / 2 {
+                        let data = Bytes::copy_from_slice(&buf);
+                        buf.clear();
+                        data
+                    } else {
+                        buf.split().freeze()
+                    };
                     if out_tx
                         .send(Frame::StreamData { stream_id, data })
                         .await

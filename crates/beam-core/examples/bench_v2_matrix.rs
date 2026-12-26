@@ -906,7 +906,20 @@ async fn main() {
     s.record("sec.udp_on_bulk_closes", closed, "closed");
 
     // --- Section I: Stream limits & Ping (8 metrics) ---
-    let hold = spawn_tcp_sender(64 * 1024, 3).await;
+    let hold_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind hold");
+    let hold = hold_listener.local_addr().expect("hold addr");
+    tokio::spawn(async move {
+        let mut kept = Vec::new();
+        for _ in 0..3 {
+            if let Ok((sock, _)) = hold_listener.accept().await {
+                kept.push(sock);
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        drop(kept);
+    });
     let mut lim = V2Session::connect(addr, &cli_cfg, ChannelKind::Control)
         .await
         .expect("lim conn");

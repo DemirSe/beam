@@ -165,6 +165,9 @@ class VpnStateController(
     /** Guarded by the monitor of [transition]; clock of the last emitted network change. */
     private var lastNetworkNotifyAtMs: Long? = null
 
+    /** Guarded by the monitor of [transition]; true when a coalesced switch awaits trailing flush. */
+    private var pendingNetworkNotify: Boolean = false
+
     /** Latest published snapshot; safe to call from any thread without locking. */
     fun snapshot(): Snapshot = current
 
@@ -182,6 +185,7 @@ class VpnStateController(
         return when (event) {
             is Event.ConnectRequested -> {
                 lastNetworkNotifyAtMs = null
+                pendingNetworkNotify = false
                 val next =
                     before.copy(
                         state = VpnState.CONNECTING,
@@ -239,6 +243,7 @@ class VpnStateController(
                     reject(before, Rejection.STALE_EPOCH)
                 } else {
                     lastNetworkNotifyAtMs = null
+                    pendingNetworkNotify = false
                     val next =
                         before.copy(
                             state = VpnState.DISCONNECTED,
@@ -257,6 +262,7 @@ class VpnStateController(
 
             is Event.DisconnectRequested -> {
                 lastNetworkNotifyAtMs = null
+                pendingNetworkNotify = false
                 val next =
                     before.copy(
                         state =
@@ -293,6 +299,7 @@ class VpnStateController(
                             nowMs >= last &&
                             nowMs - last < networkCoalesceMs
                     if (coalesced) {
+                        pendingNetworkNotify = true
                         val next =
                             before.copy(
                                 networkKey = event.networkKey,
@@ -301,6 +308,7 @@ class VpnStateController(
                             )
                         publish(next, accepted = true, notifyNetworkChange = false)
                     } else {
+                        pendingNetworkNotify = false
                         lastNetworkNotifyAtMs = nowMs
                         val next =
                             before.copy(
@@ -340,6 +348,38 @@ class VpnStateController(
                 )
             }
         }
+    }
+
+    /**
+     * Emits a coalesced trailing-edge network switch once the coalesce window has
+     * elapsed (or if the clock moved backwards). Returns `null` when nothing is
+     * pending or the window is still active.
+     */
+    @Synchronized
+    fun flushPendingNetworkChange(nowMs: Long): Transition? {
+        if (!pendingNetworkNotify) {
+            return null
+        }
+        val before = current
+        if (before.state != VpnState.CONNECTING &&
+            before.state != VpnState.CONNECTED &&
+            before.state != VpnState.DEGRADED
+        ) {
+            pendingNetworkNotify = false
+            return null
+        }
+        val last = lastNetworkNotifyAtMs
+        if (last != null && nowMs >= last && nowMs - last < networkCoalesceMs) {
+            return null
+        }
+        pendingNetworkNotify = false
+        lastNetworkNotifyAtMs = nowMs
+        val next =
+            before.copy(
+                networkSequence = before.networkSequence + 1L,
+                coalescedNetworkChanges = 0,
+            )
+        return publish(next, accepted = true, notifyNetworkChange = true)
     }
 
     private fun reject(
