@@ -53,6 +53,8 @@ idle_timeout_ms = 1800000
 # sni = "whatsapp.net"      # plausible DNS name
 # replay_window_secs = 60   # 1..=300
 # allow_private_egress = false  # fail-closed, independent of [server]
+# cert_path = "/etc/beam/v2-cert.der"  # optional persistent DER cert (requires key_path)
+# key_path = "/etc/beam/v2-key.der"    # optional persistent DER PKCS#8 key (mode 0600)
 # [[v2.users]]              # required with [v2]; 1..=64 entries
 # name = "phone"            # unique, 1..=64 bytes, no control chars
 # key = "<generated-key>"   # unique 32-byte key, unpadded base64url

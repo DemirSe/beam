@@ -46,6 +46,10 @@ pub struct GenerateV2Args {
     #[arg(long, default_value = "phone", value_parser = parse_name)]
     name: String,
 
+    /// Optional SHA-256 certificate pin (43-char unpadded base64url from server startup log).
+    #[arg(long, value_parser = parse_pin)]
+    pin: Option<String>,
+
     /// Output format: `all` (default), `server-toml`, or `client-link`.
     #[arg(long, value_enum, default_value_t = GenerateV2Format::All)]
     format: GenerateV2Format,
@@ -79,6 +83,7 @@ pub fn run(args: &GenerateV2Args) -> Result<()> {
             port: args.port,
             sni: args.sni.clone(),
             name: args.name.clone(),
+            pin: args.pin.clone(),
         }
         .to_link_string()
         .context("failed to build beam2:// link")?,
@@ -158,6 +163,13 @@ fn parse_name(raw: &str) -> std::result::Result<String, String> {
     Ok(raw.to_owned())
 }
 
+fn parse_pin(raw: &str) -> std::result::Result<String, String> {
+    let pin = raw.trim();
+    beam_core::v2::link::validate_pin(pin)
+        .map(|()| pin.to_owned())
+        .map_err(|_| "pin must be a 43-char unpadded base64url SHA-256 fingerprint".to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,5 +211,13 @@ mod tests {
         assert!(!loose_regular_stdout(true, 0o600));
         assert!(loose_regular_stdout(true, 0o640));
         assert!(loose_regular_stdout(true, 0o644));
+    }
+
+    #[test]
+    fn parse_pin_validates_unpadded_sha256_pin() {
+        let valid = "ERERERERERERERERERERERERERERERERERERERERERE";
+        assert_eq!(parse_pin(valid).unwrap(), valid);
+        assert!(parse_pin("too-short").is_err());
+        assert!(parse_pin(&format!("{valid}=")).is_err());
     }
 }

@@ -90,9 +90,13 @@ pub enum LinkError {
     #[error("beam2 link has an unknown query parameter")]
     UnknownParameter,
 
-    /// The query repeats `sni` or `name`.
+    /// The query repeats `sni`, `name`, or `pin`.
     #[error("beam2 link repeats a query parameter")]
     DuplicateParameter,
+
+    /// The `pin` parameter is not canonical unpadded base64url for 32 bytes.
+    #[error("beam2 link has an invalid certificate pin")]
+    Pin,
 }
 
 /// A validated `beam2://` link.
@@ -107,6 +111,8 @@ pub struct BeamV2Link {
     pub sni: String,
     /// Optional display label. Empty when omitted.
     pub name: String,
+    /// Optional SHA-256 certificate pin (canonical unpadded base64url, 32 bytes).
+    pub pin: Option<String>,
 }
 
 impl fmt::Debug for BeamV2Link {
@@ -118,6 +124,7 @@ impl fmt::Debug for BeamV2Link {
             .field("port", &self.port)
             .field("sni", &self.sni)
             .field("name", &self.name)
+            .field("pin", &self.pin)
             .finish()
     }
 }
@@ -126,8 +133,8 @@ impl BeamV2Link {
     /// Validates this link and renders its canonical `beam2://` form.
     ///
     /// The query always carries both `sni` and `name`, even when they are the
-    /// defaults. Validation runs before formatting so a weak key or invalid
-    /// field cannot produce a link.
+    /// defaults, and appends `pin` when present. Validation runs before
+    /// formatting so a weak key or invalid field cannot produce a link.
     pub fn to_link_string(&self) -> Result<String, LinkError> {
         validate_key(&self.key)?;
         validate_host(&self.host)?;
@@ -136,6 +143,9 @@ impl BeamV2Link {
         }
         validate_sni(&self.sni)?;
         validate_name(&self.name)?;
+        if let Some(pin) = &self.pin {
+            validate_pin(pin)?;
+        }
 
         let encoded_key = Zeroizing::new(URL_SAFE_NO_PAD.encode(self.key.as_slice()));
         let encoded_name = encode_component(&self.name);
@@ -146,6 +156,10 @@ impl BeamV2Link {
             self.port,
             self.sni,
         ));
+        if let Some(pin) = &self.pin {
+            link.push_str("&pin=");
+            link.push_str(pin);
+        }
         if link.len() > MAX_LINK_LEN {
             return Err(LinkError::TooLong);
         }
@@ -155,9 +169,9 @@ impl BeamV2Link {
 
 /// Parses and validates a `beam2://` link.
 ///
-/// Omitted `sni` defaults to [`DEFAULT_SNI`], and an omitted or empty `name`
-/// becomes the empty string. Unknown, duplicate, or malformed query
-/// parameters are rejected.
+/// Omitted `sni` defaults to [`DEFAULT_SNI`], an omitted or empty `name`
+/// becomes the empty string, and `pin` is optional. Unknown, duplicate, or
+/// malformed query parameters are rejected.
 pub fn parse(input: &str) -> Result<BeamV2Link, LinkError> {
     if input.len() > MAX_LINK_LEN {
         return Err(LinkError::TooLong);
@@ -188,8 +202,10 @@ pub fn parse(input: &str) -> Result<BeamV2Link, LinkError> {
 
     let mut sni = None;
     let mut name = String::new();
+    let mut pin = None;
     let mut seen_sni = false;
     let mut seen_name = false;
+    let mut seen_pin = false;
 
     if let Some(query) = query {
         if query.is_empty() {
@@ -213,6 +229,14 @@ pub fn parse(input: &str) -> Result<BeamV2Link, LinkError> {
                     name = decode_name(value)?;
                     seen_name = true;
                 }
+                "pin" => {
+                    if seen_pin {
+                        return Err(LinkError::DuplicateParameter);
+                    }
+                    validate_pin(value)?;
+                    pin = Some(value.to_owned());
+                    seen_pin = true;
+                }
                 "" => return Err(LinkError::Query),
                 _ => return Err(LinkError::UnknownParameter),
             }
@@ -230,7 +254,22 @@ pub fn parse(input: &str) -> Result<BeamV2Link, LinkError> {
         port,
         sni,
         name,
+        pin,
     })
+}
+
+/// Validates a canonical unpadded base64url SHA-256 certificate pin (32 bytes / 43 chars).
+pub fn validate_pin(encoded: &str) -> Result<(), LinkError> {
+    if encoded.len() != 43 || encoded.contains('=') {
+        return Err(LinkError::Pin);
+    }
+    let decoded = URL_SAFE_NO_PAD
+        .decode(encoded)
+        .map_err(|_| LinkError::Pin)?;
+    if decoded.len() != 32 {
+        return Err(LinkError::Pin);
+    }
+    Ok(())
 }
 
 /// Decodes a base64url unpadded key and rejects wrong lengths and weak keys.
@@ -458,6 +497,7 @@ mod tests {
             port: 443,
             sni: DEFAULT_SNI.to_owned(),
             name: "my server".to_owned(),
+            pin: None,
         }
     }
 
@@ -834,5 +874,40 @@ mod tests {
             assert!(!rendered.contains(&secret_looking_key), "{rendered}");
             assert!(!rendered.contains("beam2://"), "{rendered}");
         }
+    }
+
+    #[test]
+    fn round_trips_and_validates_optional_pin() {
+        let pin = URL_SAFE_NO_PAD.encode([0x11u8; 32]);
+        let mut link = sample_link();
+        link.pin = Some(pin.clone());
+        let formatted = link.to_link_string().expect("link with pin formats");
+        assert!(formatted.contains(&format!("&pin={pin}")), "{formatted}");
+        let parsed = parse(&formatted).expect("link with pin parses");
+        assert_eq!(parsed.pin.as_deref(), Some(pin.as_str()));
+
+        let without_pin = sample_link().to_link_string().expect("link without pin");
+        assert!(!without_pin.contains("&pin="));
+        assert_eq!(parse(&without_pin).expect("parses").pin, None);
+
+        // Invalid pins: short, padded, non-base64url char, duplicate.
+        let padded = format!("{pin}=");
+        for bad in [
+            "short",
+            padded.as_str(),
+            "bad!char!0000000000000000000000000000000000",
+        ] {
+            let mut bad_link = sample_link();
+            bad_link.pin = Some(bad.to_owned());
+            assert_eq!(bad_link.to_link_string().err(), Some(LinkError::Pin));
+            let raw = format!("beam2://{}@beam.example.com:443?pin={bad}", key_text());
+            assert_eq!(parse(&raw).err(), Some(LinkError::Pin));
+        }
+
+        let dup = format!(
+            "beam2://{}@beam.example.com:443?pin={pin}&pin={pin}",
+            key_text()
+        );
+        assert_eq!(parse(&dup).err(), Some(LinkError::DuplicateParameter));
     }
 }

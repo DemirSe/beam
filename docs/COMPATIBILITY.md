@@ -314,11 +314,17 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   in Debug.
 - Listener: TLS 1.3 self-signed cert for `sni`, no cover forwarding, shares
   global `limits.max_connections` permits, uses
-  `handshake_timeout_ms`/`idle_timeout_ms`.
+  `handshake_timeout_ms`/`idle_timeout_ms`. Optional `cert_path` and `key_path`
+  (both or neither; mode `0600` on generated key) persist the DER cert/key
+  across restarts; startup logs the public SHA-256 `cert_pin`.
 - `beam generate-v2`: required `--host` (canonical IPv4 or plausible DNS name),
-  `--port 8443`, `--sni whatsapp.net`, `--name phone`,
+  `--port 8443`, `--sni whatsapp.net`, `--name phone`, optional `--pin <43-char-b64url>`,
   `--format all|server-toml|client-link`; emits delimited `[[v2.users]]` +
-  `beam2://` link and refuses loose stdout files.
+  `beam2://` link (including `&pin=...` when `--pin` is passed) and refuses loose
+  stdout files.
+- `beam2://` optional `pin=` parameter carries the 32-byte SHA-256 certificate
+  fingerprint as canonical 43-char unpadded base64url (duplicates/padding/wrong
+  length rejected).
 - `beam --check` validates `[v2]` runtime config and prints
   `v2 listener: ... not bound`; no line when `[v2]` is absent.
 
