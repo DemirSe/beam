@@ -294,12 +294,17 @@ fn parse_key(encoded: &str) -> Result<Zeroizing<[u8; AUTH_KEY_LEN]>, LinkError> 
     Ok(key)
 }
 
-/// Rejects all-zero and all-same-byte keys.
+/// Rejects all-zero and all-same-byte keys in constant time.
 fn validate_key(key: &[u8; AUTH_KEY_LEN]) -> Result<(), LinkError> {
+    use subtle::{Choice, ConstantTimeEq};
     let Some(&first) = key.first() else {
         return Err(LinkError::Key);
     };
-    if key.iter().all(|&byte| byte == first) {
+    let mut all_same = Choice::from(1u8);
+    for byte in &key[1..] {
+        all_same &= byte.ct_eq(&first);
+    }
+    if bool::from(all_same) {
         return Err(LinkError::Key);
     }
     Ok(())

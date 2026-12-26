@@ -1656,6 +1656,9 @@ impl DnsCache {
         let ttl_fields = response_ttl_fields(&wire);
         let entry_len =
             wire_len.saturating_add(ttl_fields.as_ref().map_or(0, |f| f.len().saturating_mul(8)));
+        if entry_len > self.max_bytes {
+            return;
+        }
         let rest = CacheRest::of(query);
         // Remove any existing entry for this key first so replacement and
         // eviction share one accounting path.

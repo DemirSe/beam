@@ -643,9 +643,14 @@ async fn async_main(
                 let cfg = Arc::clone(&v2_cfg);
                 tokio::spawn(async move {
                     configure_accepted_socket(&stream, peer);
-                    let _preauth = preauth_permit;
                     let _permit = permit;
-                    match beam_core::v2::server::handle_connection(stream, cfg).await {
+                    match beam_core::v2::server::handle_connection_with_on_auth(
+                        stream,
+                        cfg,
+                        move || drop(preauth_permit),
+                    )
+                    .await
+                    {
                         Ok(outcome) => tracing::debug!(%peer, ?outcome, "v2 connection finished"),
                         Err(error) => tracing::debug!(%peer, %error, "v2 connection failed"),
                     }

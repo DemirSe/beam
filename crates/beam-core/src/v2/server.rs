@@ -194,6 +194,17 @@ pub async fn handle_connection(
     stream: TcpStream,
     config: Arc<V2ServerConfig>,
 ) -> Result<ConnectionOutcome, V2ServerError> {
+    handle_connection_with_on_auth(stream, config, || {}).await
+}
+
+/// Like [`handle_connection`], invoking `on_auth` once authentication succeeds
+/// so the listener can immediately release its pre-auth permit before entering
+/// the long-lived channel loop.
+pub async fn handle_connection_with_on_auth<F: FnOnce()>(
+    stream: TcpStream,
+    config: Arc<V2ServerConfig>,
+    on_auth: F,
+) -> Result<ConnectionOutcome, V2ServerError> {
     let _ = stream.set_nodelay(true);
     let acceptor = TlsAcceptor::from(Arc::clone(&config.tls));
     let mut tls_stream = match timeout(config.handshake_timeout, acceptor.accept(stream)).await {
@@ -250,6 +261,7 @@ pub async fn handle_connection(
             Ok(ConnectionOutcome::VersionMismatch { got })
         }
         AuthResult::Accepted { user_name } => {
+            on_auth();
             let ack = Frame::AuthAck {
                 version: PROTOCOL_VERSION,
                 ok: true,
@@ -364,7 +376,10 @@ fn spawn_writer(
             for _ in 1..max_batch {
                 let next = if high_open {
                     match high_rx.try_recv() {
-                        Ok(frame) => Some(frame),
+                        Ok(frame) => {
+                            consecutive_high = consecutive_high.saturating_add(1);
+                            Some(frame)
+                        }
                         Err(mpsc::error::TryRecvError::Disconnected) => {
                             high_open = false;
                             None
@@ -377,7 +392,10 @@ fn spawn_writer(
                 let next = next.or_else(|| {
                     if low_open {
                         match low_rx.try_recv() {
-                            Ok(frame) => Some(frame),
+                            Ok(frame) => {
+                                consecutive_high = 0;
+                                Some(frame)
+                            }
                             Err(mpsc::error::TryRecvError::Disconnected) => {
                                 low_open = false;
                                 None
@@ -466,7 +484,7 @@ async fn run_channel_loop(
                 .await
             }
             Frame::StreamData { stream_id, data } => {
-                forward_stream_data(&mut streams, &outbound.low, stream_id, data).await
+                forward_stream_data(&mut streams, &outbound.high, stream_id, data).await
             }
             Frame::StreamClose { stream_id, .. } => {
                 remove_stream(&mut streams, stream_id);
@@ -615,7 +633,9 @@ async fn handle_udp_datagram(
     let addresses = match resolve_target(&target, config).await {
         Ok(addresses) => addresses,
         Err(error) => {
-            remove_stream(streams, stream_id);
+            if existing.is_none() {
+                remove_stream(streams, stream_id);
+            }
             return send_close(out_tx, stream_id, error.close_code());
         }
     };
@@ -635,7 +655,6 @@ async fn handle_udp_datagram(
                 stream_id,
                 cleanup.token,
                 cleanup.tx.clone(),
-                target,
                 out_tx.clone(),
             ));
             streams.insert(
@@ -685,7 +704,12 @@ async fn run_tcp_stream(
             maybe_data = outbound.recv() => match maybe_data {
                 Some(data) => {
                     if target_write.write_all(&data).await.is_err() {
-                        let _ = send_close(&out_tx, stream_id, CloseCode::Reset);
+                        let _ = out_tx
+                            .send(Frame::StreamClose {
+                                stream_id,
+                                code: CloseCode::Reset,
+                            })
+                            .await;
                         break;
                     }
                 }
@@ -734,25 +758,28 @@ async fn run_tcp_stream(
 
 /// Forwards reply datagrams from a per-stream UDP socket back to the client.
 ///
-/// Reclaims idle sockets after [`UDP_IDLE_TIMEOUT`] and drops a single reply
+/// Labels each reply with the actual IPv4 `peer` returned by `recv_from`,
+/// reclaims idle sockets after [`UDP_IDLE_TIMEOUT`], and drops a single reply
 /// datagram on transient outbound saturation rather than tearing down the flow.
 async fn run_udp_reply_loop(
     socket: Arc<UdpSocket>,
     stream_id: u32,
     token: u64,
     cleanup_tx: mpsc::Sender<(u32, u64)>,
-    target: TargetAddr,
     out_tx: mpsc::Sender<Frame>,
 ) {
     let mut buf = vec![0u8; MAX_FRAME_PAYLOAD];
     loop {
-        let read = match timeout(UDP_IDLE_TIMEOUT, socket.recv_from(&mut buf)).await {
-            Ok(Ok((read, _peer))) => read,
+        let (read, peer) = match timeout(UDP_IDLE_TIMEOUT, socket.recv_from(&mut buf)).await {
+            Ok(Ok((read, peer))) => (read, peer),
             Ok(Err(_)) | Err(_) => break,
+        };
+        let SocketAddr::V4(v4) = peer else {
+            continue;
         };
         let frame = Frame::UdpDatagram {
             stream_id,
-            target: target.clone(),
+            target: TargetAddr::Ipv4(*v4.ip(), v4.port()),
             data: Bytes::copy_from_slice(&buf[..read]),
         };
         match out_tx.try_send(frame) {

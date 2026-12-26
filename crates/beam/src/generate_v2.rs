@@ -135,7 +135,13 @@ fn parse_host(raw: &str) -> std::result::Result<String, String> {
     if host.is_empty() {
         return Err("host must not be empty".to_owned());
     }
-    if host.parse::<Ipv4Addr>().is_ok() || is_plausible_dns_name(host) {
+    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        if ip.is_unspecified() {
+            return Err("host must not be an unspecified IPv4 address (0.0.0.0)".to_owned());
+        }
+        return Ok(host.to_owned());
+    }
+    if is_plausible_dns_name(host) {
         return Ok(host.to_owned());
     }
     Err("host must be a canonical IPv4 address or plausible DNS name (omit scheme/port)".to_owned())
