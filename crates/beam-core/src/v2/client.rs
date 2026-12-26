@@ -450,6 +450,13 @@ impl V2Session {
         .await
         .map_err(|_| V2ClientError::Timeout)?
     }
+
+    /// Consumes a healthy session and returns its underlying TLS stream for
+    /// split reader/writer multiplexing inside `v2::mux`.
+    pub(crate) fn into_tls_stream(self) -> Result<TlsStream<TcpStream>, V2ClientError> {
+        self.ensure_healthy()?;
+        Ok(self.stream.into_inner())
+    }
 }
 
 /// Parses a DNS-only SNI into a static rustls server name.

@@ -1035,3 +1035,227 @@ async fn control_mixed_tcp_burst_keeps_ping_and_udp_responsive() {
     .await
     .expect("test timed out");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blackholed_tcp_open_does_not_block_ping_or_healthy_stream() {
+    timeout(TEST_TIMEOUT, async {
+        let echo_server = spawn_tcp_echo().await;
+        let TlsMaterial {
+            server: server_tls,
+            client: client_tls,
+        } = tls_material();
+        let mut cfg = server_config(server_tls, alice_bob_identities(), true);
+        if let Some(inner) = Arc::get_mut(&mut cfg) {
+            inner.dial_timeout = Duration::from_secs(2);
+        }
+        let mut server = TestServer::start(cfg).await;
+        let client = client_config(Arc::clone(&client_tls), test_key(0x11));
+        let mut session = V2Session::connect(server.addr, &client, ChannelKind::Control)
+            .await
+            .expect("control connect");
+
+        // Stream 1 targets TEST-NET-1 (RFC 5737) which should either hang on dial or fail
+        // quickly depending on environment routing; either way Ping + stream 2 must proceed
+        // immediately without waiting for dial_timeout.
+        session
+            .open_stream(1, TargetAddr::Ipv4(Ipv4Addr::new(192, 0, 2, 1), 443))
+            .await
+            .expect("open blackhole stream");
+        session
+            .send(&Frame::Ping { seq: 777 })
+            .await
+            .expect("send ping");
+        session
+            .open_stream(2, TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, echo_server.port))
+            .await
+            .expect("open echo stream");
+        let payload = Bytes::from_static(b"no-hol-block");
+        session
+            .send(&Frame::StreamData {
+                stream_id: 2,
+                data: payload.clone(),
+            })
+            .await
+            .expect("send echo data");
+
+        let started = tokio::time::Instant::now();
+        let mut got_pong = false;
+        let mut got_echo = Vec::new();
+        while !got_pong || got_echo.len() < payload.len() {
+            match timeout(Duration::from_millis(500), session.recv())
+                .await
+                .expect("ping/echo blocked by stream 1 dial")
+                .expect("recv error")
+            {
+                Some(Frame::Pong { seq: 777 }) => got_pong = true,
+                Some(Frame::StreamData { stream_id: 2, data }) => got_echo.extend_from_slice(&data),
+                Some(Frame::StreamClose { stream_id: 1, .. }) => {}
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "ping/echo took too long: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(got_echo.as_slice(), payload.as_ref());
+
+        session.shutdown().await.expect("shutdown");
+        assert_eq!(
+            server.next_outcome().await,
+            ConnectionOutcome::Accepted {
+                user_name: "alice".to_owned(),
+                channel: ChannelKind::Control,
+            }
+        );
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_tcp_stream_closes_with_timeout_while_session_lives() {
+    timeout(TEST_TIMEOUT, async {
+        // Accept TCP stream 1 and keep it completely silent.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind silent");
+        let port = listener.local_addr().expect("silent addr").port();
+        let _silent = tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.expect("accept silent");
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+
+        let TlsMaterial {
+            server: server_tls,
+            client: client_tls,
+        } = tls_material();
+        let mut cfg = server_config(server_tls, alice_bob_identities(), true);
+        if let Some(inner) = Arc::get_mut(&mut cfg) {
+            inner.idle_timeout = Duration::from_millis(200);
+        }
+        let mut server = TestServer::start(cfg).await;
+        let client = client_config(Arc::clone(&client_tls), test_key(0x11));
+        let mut session = V2Session::connect(server.addr, &client, ChannelKind::Control)
+            .await
+            .expect("control connect");
+
+        session
+            .open_stream(1, TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, port))
+            .await
+            .expect("open silent stream");
+
+        let mut closed_with_timeout = false;
+        for seq in 1u64..=10 {
+            // Keep the control channel itself alive with periodic pings.
+            session
+                .send(&Frame::Ping { seq })
+                .await
+                .expect("send keepalive ping");
+            match timeout(Duration::from_millis(80), session.recv()).await {
+                Ok(Ok(Some(Frame::StreamClose {
+                    stream_id: 1,
+                    code: CloseCode::Timeout,
+                }))) => {
+                    closed_with_timeout = true;
+                    break;
+                }
+                Ok(Ok(Some(Frame::Pong { .. }))) => {}
+                Err(_) => {}
+                Ok(other) => panic!("unexpected frame: {other:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            closed_with_timeout,
+            "silent TCP stream should close with Timeout"
+        );
+
+        session.shutdown().await.expect("shutdown");
+        assert_eq!(
+            server.next_outcome().await,
+            ConnectionOutcome::Accepted {
+                user_name: "alice".to_owned(),
+                channel: ChannelKind::Control,
+            }
+        );
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_mux_control_bulk_udp_ping_round_trip() {
+    use beam_core::v2::BULK_THRESHOLD_BYTES;
+    use beam_core::v2::mux::V2MuxClient;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    timeout(TEST_TIMEOUT, async {
+        let echo_server = spawn_tcp_echo().await;
+        let udp_echo = spawn_udp_echo().await;
+        let TlsMaterial {
+            server: server_tls,
+            client: client_tls,
+        } = tls_material();
+        let server =
+            TestServer::start(server_config(server_tls, alice_bob_identities(), true)).await;
+        let client_cfg = Arc::new(client_config(Arc::clone(&client_tls), test_key(0x11)));
+        let mux = V2MuxClient::connect(server.addr, client_cfg)
+            .await
+            .expect("mux connect");
+
+        assert_eq!(mux.ping(IO_TIMEOUT).await.expect("mux ping"), 1);
+
+        let mut control_stream = mux
+            .open_tcp(TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, echo_server.port))
+            .await
+            .expect("open control tcp");
+        control_stream
+            .write_all(b"hello-mux-control")
+            .await
+            .expect("write control");
+        let mut buf = [0u8; 17];
+        control_stream
+            .read_exact(&mut buf)
+            .await
+            .expect("read control");
+        assert_eq!(&buf, b"hello-mux-control");
+
+        // Record bytes crossing BULK_THRESHOLD_BYTES -> promotes to Bulk.
+        assert_eq!(
+            mux.record_stream_bytes(control_stream.stream_id(), BULK_THRESHOLD_BYTES),
+            Some(ChannelKind::Bulk)
+        );
+        let mut bulk_stream = mux
+            .open_bulk_tcp(TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, echo_server.port))
+            .await
+            .expect("open bulk tcp");
+        bulk_stream
+            .write_all(b"hello-mux-bulk")
+            .await
+            .expect("write bulk");
+        let mut bulk_buf = [0u8; 14];
+        bulk_stream
+            .read_exact(&mut bulk_buf)
+            .await
+            .expect("read bulk");
+        assert_eq!(&bulk_buf, b"hello-mux-bulk");
+
+        let udp_target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, udp_echo.port);
+        mux.send_udp(99, udp_target.clone(), Bytes::from_static(b"mux-udp"))
+            .expect("send udp");
+        let reply = timeout(IO_TIMEOUT, mux.recv_udp())
+            .await
+            .expect("udp recv timeout")
+            .expect("udp reply");
+        assert_eq!(reply.stream_id, 99);
+        assert_eq!(reply.target, udp_target);
+        assert_eq!(reply.data.as_ref(), b"mux-udp");
+
+        bulk_stream.shutdown().await.expect("shutdown bulk");
+        control_stream.shutdown().await.expect("shutdown control");
+        mux.close().await;
+    })
+    .await
+    .expect("test timed out");
+}

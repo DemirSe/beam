@@ -8,12 +8,13 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf, split};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
@@ -43,8 +44,8 @@ const HIGH_OUTBOUND_CAPACITY: usize = 32;
 const MAX_WRITE_BATCH: usize = 8;
 /// Smaller write batch on `Control` so `Pong`/`UdpDatagram` wait at most ~32 KiB behind TCP.
 const CONTROL_WRITE_BATCH: usize = 2;
-/// Bounded capacity of each per-stream target-writer channel.
-const STREAM_WRITE_CAPACITY: usize = 8;
+/// Bounded capacity of each per-stream target-writer channel (32 × 16 KiB = 512 KiB).
+const STREAM_WRITE_CAPACITY: usize = 32;
 /// Read buffer capacity wrapping the TLS stream to coalesce 4-byte prefix + body reads.
 const TLS_READ_BUF_CAPACITY: usize = 32 * 1024;
 /// Maximum resolved addresses tried for one target.
@@ -58,6 +59,8 @@ const DEFAULT_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Per-stream cache TTL for resolved UDP domain destinations.
 const UDP_TARGET_CACHE_TTL: Duration = Duration::from_secs(30);
+/// Maximum concurrent off-loop UDP DNS-resolution or WouldBlock send tasks per connection.
+const MAX_IN_FLIGHT_UDP_OPS: usize = 16;
 /// Bounded wait when forwarding client TCP upload data to a temporarily full target queue.
 const STREAM_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum time to flush queued outbound frames and TLS close_notify on exit.
@@ -166,6 +169,8 @@ struct CachedUdpTarget {
     dest: SocketAddr,
     /// `None` for literal IPv4 targets; `Some(deadline)` for resolved domains.
     expires_at: Option<tokio::time::Instant>,
+    /// True while one cold-DNS lookup is already in flight for this stream.
+    resolving: bool,
 }
 
 enum StreamKind {
@@ -174,7 +179,8 @@ enum StreamKind {
     },
     Udp {
         socket: Arc<UdpSocket>,
-        cached_target: CachedUdpTarget,
+        cached_target: Arc<std::sync::Mutex<CachedUdpTarget>>,
+        alive: Arc<AtomicBool>,
     },
 }
 
@@ -293,7 +299,7 @@ pub async fn handle_connection_with_on_auth<F: FnOnce()>(
             };
             let writer_task = spawn_writer(writer, high_rx, low_rx, channel, config.idle_timeout);
 
-            run_channel_loop(reader, outbound, &config, channel).await;
+            run_channel_loop(reader, outbound, Arc::clone(&config), channel).await;
 
             let mut writer_task = writer_task;
             if timeout(WRITER_DRAIN_TIMEOUT, &mut writer_task)
@@ -447,12 +453,13 @@ fn spawn_writer(
 async fn run_channel_loop(
     reader: ReadHalf<TlsStream<TcpStream>>,
     outbound: Outbound,
-    config: &V2ServerConfig,
+    config: Arc<V2ServerConfig>,
     channel: ChannelKind,
 ) {
     let mut reader = BufReader::with_capacity(TLS_READ_BUF_CAPACITY, reader);
     let mut streams: HashMap<u32, ActiveStream> = HashMap::new();
     let (cleanup_tx, mut cleanup_rx) = mpsc::channel::<(u32, u64)>(OUTBOUND_CAPACITY);
+    let udp_ops = Arc::new(Semaphore::new(MAX_IN_FLIGHT_UDP_OPS));
     let mut next_token: u64 = 0;
     let mut read_buf = Vec::with_capacity(128);
 
@@ -488,18 +495,15 @@ async fn run_channel_loop(
         let keep_open = match frame {
             Frame::Ping { seq } => try_send_frame(&outbound.high, Frame::Pong { seq }),
             Frame::Pong { .. } => true,
-            Frame::StreamOpen { stream_id, target } => {
-                open_tcp_stream(
-                    &mut streams,
-                    &cleanup_tx,
-                    &outbound,
-                    config,
-                    stream_id,
-                    target,
-                    token,
-                )
-                .await
-            }
+            Frame::StreamOpen { stream_id, target } => open_tcp_stream(
+                &mut streams,
+                &cleanup_tx,
+                &outbound,
+                &config,
+                stream_id,
+                target,
+                token,
+            ),
             Frame::StreamData { stream_id, data } => {
                 forward_stream_data(&mut streams, &outbound.high, stream_id, data).await
             }
@@ -521,7 +525,8 @@ async fn run_channel_loop(
                             token,
                         },
                         &outbound.high,
-                        config,
+                        &config,
+                        &udp_ops,
                         stream_id,
                         target,
                         data,
@@ -539,19 +544,26 @@ async fn run_channel_loop(
     finish_channel_loop(streams);
 }
 
-/// Aborts all tracked stream tasks and drops their map entries.
+/// Aborts all tracked stream tasks and marks UDP streams dead before dropping them.
 fn finish_channel_loop(streams: HashMap<u32, ActiveStream>) {
     for (_, entry) in streams {
+        if let StreamKind::Udp { alive, .. } = &entry.kind {
+            alive.store(false, Ordering::Release);
+        }
         entry.task.abort();
     }
 }
 
-/// Opens one TCP stream, enforcing the stream cap, egress policy, and dial deadline.
-async fn open_tcp_stream(
+/// Opens one TCP stream without awaiting target dial inside the demux loop.
+///
+/// Stream cap and duplicate checks run synchronously, then a dedicated task
+/// dials the target within `config.dial_timeout` and pumps traffic so a
+/// blackholed destination cannot stall `Ping` or other streams.
+fn open_tcp_stream(
     streams: &mut HashMap<u32, ActiveStream>,
     cleanup_tx: &mpsc::Sender<(u32, u64)>,
     outbound: &Outbound,
-    config: &V2ServerConfig,
+    config: &Arc<V2ServerConfig>,
     stream_id: u32,
     target: TargetAddr,
     token: u64,
@@ -559,19 +571,17 @@ async fn open_tcp_stream(
     if streams.contains_key(&stream_id) || streams.len() >= config.max_streams_per_conn {
         return send_close(&outbound.high, stream_id, CloseCode::Rejected);
     }
-    let target_stream = match dial_tcp(&target, config).await {
-        Ok(stream) => stream,
-        Err(error) => return send_close(&outbound.high, stream_id, error.close_code()),
-    };
 
     let (to_target, to_target_rx) = mpsc::channel::<Bytes>(STREAM_WRITE_CAPACITY);
-    let task = tokio::spawn(run_tcp_stream(
-        target_stream,
+    let task = tokio::spawn(dial_and_run_tcp_stream(
+        target,
+        Arc::clone(config),
         stream_id,
         token,
         cleanup_tx.clone(),
         to_target_rx,
         outbound.low.clone(),
+        outbound.high.clone(),
     ));
     streams.insert(
         stream_id,
@@ -582,6 +592,41 @@ async fn open_tcp_stream(
         },
     );
     true
+}
+
+/// Dials a target TCP stream asynchronously and hands it off to [`run_tcp_stream`].
+#[allow(clippy::too_many_arguments)]
+async fn dial_and_run_tcp_stream(
+    target: TargetAddr,
+    config: Arc<V2ServerConfig>,
+    stream_id: u32,
+    token: u64,
+    cleanup_tx: mpsc::Sender<(u32, u64)>,
+    to_target_rx: mpsc::Receiver<Bytes>,
+    low_tx: mpsc::Sender<Frame>,
+    high_tx: mpsc::Sender<Frame>,
+) {
+    let target_stream = match dial_tcp(&target, &config).await {
+        Ok(stream) => stream,
+        Err(error) => {
+            let _ = high_tx.try_send(Frame::StreamClose {
+                stream_id,
+                code: error.close_code(),
+            });
+            let _ = cleanup_tx.send((stream_id, token)).await;
+            return;
+        }
+    };
+    run_tcp_stream(
+        target_stream,
+        stream_id,
+        token,
+        cleanup_tx,
+        to_target_rx,
+        low_tx,
+        config.idle_timeout,
+    )
+    .await;
 }
 
 /// Forwards client stream bytes to the target writer with bounded backpressure.
@@ -625,12 +670,18 @@ async fn forward_stream_data(
 }
 
 /// Processes one UDP datagram and lazily binds a per-stream IPv4 socket.
-/// Returns `false` only when the outbound queue cannot accept a frame.
+///
+/// Cached and literal IPv4 destinations use a non-blocking `try_send_to` fast
+/// path inside the demux loop. Domain cache misses and `WouldBlock` sends
+/// acquire a permit from `udp_ops` (dropping on saturation), coalesce to one
+/// in-flight lookup per stream, and check `alive` before sending or closing.
+#[allow(clippy::too_many_arguments)]
 async fn handle_udp_datagram(
     streams: &mut HashMap<u32, ActiveStream>,
     cleanup: StreamCleanup<'_>,
     out_tx: &mpsc::Sender<Frame>,
-    config: &V2ServerConfig,
+    config: &Arc<V2ServerConfig>,
+    udp_ops: &Arc<Semaphore>,
     stream_id: u32,
     target: TargetAddr,
     data: Bytes,
@@ -638,17 +689,28 @@ async fn handle_udp_datagram(
     let now = tokio::time::Instant::now();
     let (existing, cached_dest) = match streams.get(&stream_id) {
         Some(ActiveStream {
+            token: entry_token,
             kind:
                 StreamKind::Udp {
                     socket,
                     cached_target,
+                    alive,
                 },
             ..
         }) => {
-            let hit = (cached_target.target == target
-                && cached_target.expires_at.is_none_or(|exp| now < exp))
-            .then_some(cached_target.dest);
-            (Some(Arc::clone(socket)), hit)
+            let hit = cached_target.lock().ok().and_then(|guard| {
+                (guard.target == target && guard.expires_at.is_none_or(|exp| now < exp))
+                    .then_some(guard.dest)
+            });
+            (
+                Some((
+                    *entry_token,
+                    Arc::clone(socket),
+                    Arc::clone(cached_target),
+                    Arc::clone(alive),
+                )),
+                hit,
+            )
         }
         Some(_) => return send_close(out_tx, stream_id, CloseCode::Rejected),
         None => (None, None),
@@ -657,63 +719,47 @@ async fn handle_udp_datagram(
         return send_close(out_tx, stream_id, CloseCode::Rejected);
     }
 
-    let (dest, new_cache) = match cached_dest {
-        Some(dest) => (dest, None),
-        None => {
-            let (dest, expires_at) = match &target {
-                TargetAddr::Ipv4(ip, port) => {
-                    if !config.allow_private_egress && is_private_egress_ip(IpAddr::V4(*ip)) {
-                        remove_stream(streams, stream_id);
-                        return send_close(out_tx, stream_id, CloseCode::EgressBlocked);
-                    }
-                    (SocketAddr::from((*ip, *port)), None)
+    // Literal IPv4 egress check runs synchronously with zero I/O.
+    let immediate_dest = match cached_dest {
+        Some(dest) => Some(dest),
+        None => match &target {
+            TargetAddr::Ipv4(ip, port) => {
+                if !config.allow_private_egress && is_private_egress_ip(IpAddr::V4(*ip)) {
+                    remove_stream(streams, stream_id);
+                    return send_close(out_tx, stream_id, CloseCode::EgressBlocked);
                 }
-                TargetAddr::Domain(_, _) => {
-                    let addresses = match resolve_target(&target, config).await {
-                        Ok(addresses) => addresses,
-                        Err(error) => {
-                            remove_stream(streams, stream_id);
-                            return send_close(out_tx, stream_id, error.close_code());
-                        }
-                    };
-                    let Some(dest) = addresses.first().copied() else {
-                        return send_close(out_tx, stream_id, CloseCode::Rejected);
-                    };
-                    let expires = tokio::time::Instant::now()
-                        .checked_add(UDP_TARGET_CACHE_TTL)
-                        .unwrap_or(now);
-                    (dest, Some(expires))
-                }
-            };
-            (
-                dest,
-                Some(CachedUdpTarget {
-                    target,
-                    dest,
-                    expires_at,
-                }),
-            )
-        }
+                Some(SocketAddr::from((*ip, *port)))
+            }
+            TargetAddr::Domain(_, _) => None,
+        },
     };
 
-    let socket = match existing {
-        Some(socket) => {
-            if let (
-                Some(cache),
-                Some(ActiveStream {
-                    kind: StreamKind::Udp { cached_target, .. },
-                    ..
-                }),
-            ) = (new_cache, streams.get_mut(&stream_id))
+    let (stream_token, socket, cache_slot, alive) = match existing {
+        Some((entry_token, socket, cache_slot, alive)) => {
+            if let Some(dest) = immediate_dest
+                && cached_dest.is_none()
+                && let Ok(mut guard) = cache_slot.lock()
             {
-                *cached_target = cache;
+                *guard = CachedUdpTarget {
+                    target: target.clone(),
+                    dest,
+                    expires_at: None,
+                    resolving: false,
+                };
             }
-            socket
+            (entry_token, socket, cache_slot, alive)
         }
         None => {
-            let Some(cached_target) = new_cache else {
-                return send_close(out_tx, stream_id, CloseCode::Rejected);
-            };
+            let initial_dest =
+                immediate_dest.unwrap_or_else(|| SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)));
+            let initial_expires = immediate_dest.is_none().then_some(now);
+            let cache_slot = Arc::new(std::sync::Mutex::new(CachedUdpTarget {
+                target: target.clone(),
+                dest: initial_dest,
+                expires_at: initial_expires,
+                resolving: false,
+            }));
+            let alive = Arc::new(AtomicBool::new(true));
             let socket = match bind_udp_socket(config.dial_timeout).await {
                 Ok(socket) => Arc::new(socket),
                 Err(error) => return send_close(out_tx, stream_id, error.close_code()),
@@ -731,29 +777,155 @@ async fn handle_udp_datagram(
                     token: cleanup.token,
                     kind: StreamKind::Udp {
                         socket: Arc::clone(&socket),
-                        cached_target,
+                        cached_target: Arc::clone(&cache_slot),
+                        alive: Arc::clone(&alive),
                     },
                     task,
                 },
             );
-            socket
+            (cleanup.token, socket, cache_slot, alive)
         }
     };
 
-    match timeout(config.dial_timeout, socket.send_to(&data, dest)).await {
-        Ok(Ok(_)) => true,
-        Ok(Err(_)) => {
-            remove_stream(streams, stream_id);
-            send_close(out_tx, stream_id, CloseCode::Reset)
-        }
-        Err(_) => {
-            remove_stream(streams, stream_id);
-            send_close(out_tx, stream_id, CloseCode::Timeout)
-        }
+    if let Some(dest) = immediate_dest {
+        return match socket.try_send_to(&data, dest) {
+            Ok(_) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                let Ok(permit) = Arc::clone(udp_ops).try_acquire_owned() else {
+                    return true;
+                };
+                let dial_timeout = config.dial_timeout;
+                let out_tx = out_tx.clone();
+                let cleanup_tx = cleanup.tx.clone();
+                let token = stream_token;
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    if !alive.load(Ordering::Acquire) {
+                        return;
+                    }
+                    match timeout(dial_timeout, socket.send_to(&data, dest)).await {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(_)) => {
+                            if alive.load(Ordering::Acquire) {
+                                let _ = out_tx.try_send(Frame::StreamClose {
+                                    stream_id,
+                                    code: CloseCode::Reset,
+                                });
+                                let _ = cleanup_tx.send((stream_id, token)).await;
+                            }
+                        }
+                        Err(_) => {
+                            if alive.load(Ordering::Acquire) {
+                                let _ = out_tx.try_send(Frame::StreamClose {
+                                    stream_id,
+                                    code: CloseCode::Timeout,
+                                });
+                                let _ = cleanup_tx.send((stream_id, token)).await;
+                            }
+                        }
+                    }
+                });
+                true
+            }
+            Err(_) => {
+                remove_stream(streams, stream_id);
+                send_close(out_tx, stream_id, CloseCode::Reset)
+            }
+        };
     }
+
+    // Domain cache miss: single-flight bounded resolution off the demux loop.
+    {
+        let Ok(mut guard) = cache_slot.lock() else {
+            return true;
+        };
+        if guard.resolving {
+            return true;
+        }
+        guard.resolving = true;
+    }
+    let Ok(permit) = Arc::clone(udp_ops).try_acquire_owned() else {
+        if let Ok(mut guard) = cache_slot.lock() {
+            guard.resolving = false;
+        }
+        return true;
+    };
+    let config = Arc::clone(config);
+    let out_tx = out_tx.clone();
+    let cleanup_tx = cleanup.tx.clone();
+    let token = stream_token;
+    tokio::spawn(async move {
+        let _permit = permit;
+        let addresses = match resolve_target(&target, &config).await {
+            Ok(addresses) => addresses,
+            Err(error) => {
+                if let Ok(mut guard) = cache_slot.lock() {
+                    guard.resolving = false;
+                }
+                if alive.load(Ordering::Acquire) {
+                    let _ = out_tx.try_send(Frame::StreamClose {
+                        stream_id,
+                        code: error.close_code(),
+                    });
+                    let _ = cleanup_tx.send((stream_id, token)).await;
+                }
+                return;
+            }
+        };
+        if !alive.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(dest) = addresses.first().copied() else {
+            if let Ok(mut guard) = cache_slot.lock() {
+                guard.resolving = false;
+            }
+            if alive.load(Ordering::Acquire) {
+                let _ = out_tx.try_send(Frame::StreamClose {
+                    stream_id,
+                    code: CloseCode::Rejected,
+                });
+                let _ = cleanup_tx.send((stream_id, token)).await;
+            }
+            return;
+        };
+        let expires = tokio::time::Instant::now()
+            .checked_add(UDP_TARGET_CACHE_TTL)
+            .unwrap_or_else(tokio::time::Instant::now);
+        if let Ok(mut guard) = cache_slot.lock() {
+            *guard = CachedUdpTarget {
+                target,
+                dest,
+                expires_at: Some(expires),
+                resolving: false,
+            };
+        }
+        match timeout(config.dial_timeout, socket.send_to(&data, dest)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) => {
+                if alive.load(Ordering::Acquire) {
+                    let _ = out_tx.try_send(Frame::StreamClose {
+                        stream_id,
+                        code: CloseCode::Reset,
+                    });
+                    let _ = cleanup_tx.send((stream_id, token)).await;
+                }
+            }
+            Err(_) => {
+                if alive.load(Ordering::Acquire) {
+                    let _ = out_tx.try_send(Frame::StreamClose {
+                        stream_id,
+                        code: CloseCode::Timeout,
+                    });
+                    let _ = cleanup_tx.send((stream_id, token)).await;
+                }
+            }
+        }
+    });
+    true
 }
 
-/// Pumps bytes between one client stream id and its connected TCP target.
+/// Pumps bytes between one client stream id and its connected TCP target,
+/// closing half-open idle targets after `idle_timeout`.
 async fn run_tcp_stream(
     stream: TcpStream,
     stream_id: u32,
@@ -761,9 +933,12 @@ async fn run_tcp_stream(
     cleanup_tx: mpsc::Sender<(u32, u64)>,
     mut outbound: mpsc::Receiver<Bytes>,
     out_tx: mpsc::Sender<Frame>,
+    idle_timeout: Duration,
 ) {
     let (mut target_read, mut target_write) = stream.into_split();
     let mut buf = BytesMut::with_capacity(MAX_FRAME_PAYLOAD);
+    let idle = tokio::time::sleep(idle_timeout);
+    tokio::pin!(idle);
 
     loop {
         if buf.capacity() < MAX_FRAME_PAYLOAD {
@@ -771,10 +946,23 @@ async fn run_tcp_stream(
         }
         let mut limited_read = (&mut target_read).take(MAX_FRAME_PAYLOAD as u64);
         tokio::select! {
+            () = &mut idle => {
+                let _ = out_tx
+                    .send(Frame::StreamClose {
+                        stream_id,
+                        code: CloseCode::Timeout,
+                    })
+                    .await;
+                break;
+            }
             maybe_data = outbound.recv() => match maybe_data {
                 Some(data) => {
                     match timeout(STREAM_SEND_TIMEOUT, target_write.write_all(&data)).await {
-                        Ok(Ok(())) => {}
+                        Ok(Ok(())) => {
+                            if let Some(next) = tokio::time::Instant::now().checked_add(idle_timeout) {
+                                idle.as_mut().reset(next);
+                            }
+                        }
                         Ok(Err(_)) => {
                             let _ = out_tx
                                 .send(Frame::StreamClose {
@@ -808,6 +996,9 @@ async fn run_tcp_stream(
                     break;
                 }
                 Ok(_) => {
+                    if let Some(next) = tokio::time::Instant::now().checked_add(idle_timeout) {
+                        idle.as_mut().reset(next);
+                    }
                     let data = if buf.len() <= MAX_FRAME_PAYLOAD / 2 {
                         let data = Bytes::copy_from_slice(&buf);
                         buf.clear();
@@ -984,9 +1175,12 @@ async fn bind_udp_socket(dial_timeout: Duration) -> Result<UdpSocket, TargetErro
     }
 }
 
-/// Removes a stream entry, dropping its writer sender and aborting its task.
+/// Removes a stream entry, marks UDP streams dead, drops writer sender, and aborts its task.
 fn remove_stream(streams: &mut HashMap<u32, ActiveStream>, stream_id: u32) {
     if let Some(entry) = streams.remove(&stream_id) {
+        if let StreamKind::Udp { alive, .. } = &entry.kind {
+            alive.store(false, Ordering::Release);
+        }
         entry.task.abort();
     }
 }

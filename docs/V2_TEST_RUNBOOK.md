@@ -28,7 +28,11 @@ key = "<GENERATED_KEY>"
   `0600` olur. İlk deneme için `[[v2.users]]` bloğunu geçici bir
   `beam generate-v2 --host <VPS_IP>` çıktısıyla doldurun.
 - Güvenlik duvarında TCP/8443'ü yalnızca test için açın.
-- Önce yedek alın: `sudo cp /etc/beam/config.toml /etc/beam/config.toml.bak`.
+- **Önerilen (izole) yol:** v1'e (TCP/443) hiç dokunmamak için
+  `deploy/beam-v2.service` dosyasını `/etc/systemd/system/beam-v2.service`
+  olarak kurun ve `/etc/beam-v2/config.toml` ile ayrı servis olarak başlatın.
+- **Ortak servis kullanıyorsanız** önce yedek alın:
+  `sudo cp /etc/beam/config.toml /etc/beam/config.toml.bak`.
   `[v2]` bloğu v1 (TCP/443) ile aynı `beam` unit'ini paylaşır; hatalı bir
   `[v2]` bloğu veya yazılamayan cert/key yolu ortak unit'in başlamasını
   engeller ve geri alınana kadar v1'i de durdurur.

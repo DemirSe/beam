@@ -15,6 +15,7 @@ pub mod client;
 pub mod frame;
 pub mod keepalive;
 pub mod link;
+pub mod mux;
 pub mod server;
 pub mod tls;
 
