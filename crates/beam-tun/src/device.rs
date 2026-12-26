@@ -133,4 +133,35 @@ impl TunDevice for MemoryTun {
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "memory tun peer closed"))
     }
+
+    async fn send_batch(&mut self, packets: &[Vec<u8>]) -> (usize, Option<io::Error>) {
+        let mut sent = 0usize;
+        for packet in packets {
+            match self.tx.try_send(packet.clone()) {
+                Ok(()) => sent += 1,
+                Err(mpsc::error::TrySendError::Full(owned)) => {
+                    if self.tx.send(owned).await.is_err() {
+                        return (
+                            sent,
+                            Some(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "memory tun peer closed",
+                            )),
+                        );
+                    }
+                    sent += 1;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    return (
+                        sent,
+                        Some(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "memory tun peer closed",
+                        )),
+                    );
+                }
+            }
+        }
+        (sent, None)
+    }
 }

@@ -619,11 +619,27 @@ pub fn build_ip_tcp_packet_slices_into(
             // (length a multiple of 4) stay word-aligned; only the payload
             // pair needs the odd-boundary join in `sum_bytes_pair`. The
             // header checksum field is still zero here, as the fold needs.
+            let tcp_hdr_sum = u64::from(src_port)
+                + u64::from(dst_port)
+                + u64::from(seq >> 16)
+                + u64::from(seq & 0xffff)
+                + u64::from(ack >> 16)
+                + u64::from(ack & 0xffff)
+                + u64::from(u16::from_be_bytes([
+                    ((tcp_header_len / 4) as u8) << 4,
+                    flags,
+                ]))
+                + u64::from(window);
+            let options_sum = if options.is_empty() {
+                0
+            } else {
+                sum_bytes(options)
+            };
             let tcp_sum = addr_sum
                 + u64::from(IP_PROTO_TCP)
                 + tcp_len as u64
-                + sum_bytes(&hdr[IPV4_MIN_HEADER_LEN..])
-                + sum_bytes(options)
+                + tcp_hdr_sum
+                + options_sum
                 + sum_bytes_pair(payload_a, payload_b);
             let tcp_cksum = fold_checksum(tcp_sum);
             pkt.extend_from_slice(&hdr);
@@ -648,16 +664,18 @@ pub fn build_ip_tcp_packet_slices_into(
                 return false;
             };
             pkt.reserve(total_len);
-            pkt.resize(IPV6_HEADER_LEN + TCP_MIN_HEADER_LEN, 0);
-            pkt[0] = 0x60; // version 6
-            pkt[4..6].copy_from_slice(&tcp_len_u16.to_be_bytes());
-            pkt[6] = IP_PROTO_TCP;
-            pkt[7] = 64; // hop limit
-            pkt[8..24].copy_from_slice(&s6.octets());
-            pkt[24..40].copy_from_slice(&d6.octets());
+            let s6_octets = s6.octets();
+            let d6_octets = d6.octets();
+            let mut hdr = [0u8; IPV6_HEADER_LEN + TCP_MIN_HEADER_LEN];
+            hdr[0] = 0x60; // version 6
+            hdr[4..6].copy_from_slice(&tcp_len_u16.to_be_bytes());
+            hdr[6] = IP_PROTO_TCP;
+            hdr[7] = 64; // hop limit
+            hdr[8..24].copy_from_slice(&s6_octets);
+            hdr[24..40].copy_from_slice(&d6_octets);
 
             write_tcp_header(
-                &mut pkt[IPV6_HEADER_LEN..],
+                &mut hdr[IPV6_HEADER_LEN..],
                 src_port,
                 dst_port,
                 seq,
@@ -666,16 +684,31 @@ pub fn build_ip_tcp_packet_slices_into(
                 window,
                 tcp_header_len,
             );
-            // Same accumulate-before-copy checksum as the IPv4 arm; the
-            // pseudo-header words come from the addresses directly.
-            let tcp_sum = sum_bytes(&s6.octets())
-                + sum_bytes(&d6.octets())
+            let tcp_hdr_sum = u64::from(src_port)
+                + u64::from(dst_port)
+                + u64::from(seq >> 16)
+                + u64::from(seq & 0xffff)
+                + u64::from(ack >> 16)
+                + u64::from(ack & 0xffff)
+                + u64::from(u16::from_be_bytes([
+                    ((tcp_header_len / 4) as u8) << 4,
+                    flags,
+                ]))
+                + u64::from(window);
+            let options_sum = if options.is_empty() {
+                0
+            } else {
+                sum_bytes(options)
+            };
+            let tcp_sum = sum_bytes(&s6_octets)
+                + sum_bytes(&d6_octets)
                 + u64::from(IP_PROTO_TCP)
                 + tcp_len as u64
-                + sum_bytes(&pkt[IPV6_HEADER_LEN..])
-                + sum_bytes(options)
+                + tcp_hdr_sum
+                + options_sum
                 + sum_bytes_pair(payload_a, payload_b);
             let tcp_cksum = fold_checksum(tcp_sum);
+            pkt.extend_from_slice(&hdr);
             if !options.is_empty() {
                 pkt.extend_from_slice(options);
             }

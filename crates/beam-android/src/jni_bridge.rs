@@ -516,7 +516,8 @@ pub extern "system" fn Java_com_beam_android_vpn_BeamNativeBridge_nativeUpdateSe
                 Ok(text) => Some(text.into()),
                 Err(_) => {
                     let _ = env.exception_clear();
-                    None
+                    tracing::warn!("nativeUpdateServerIps failed to read server_ips string");
+                    return jni::sys::JNI_FALSE;
                 }
             }
         };

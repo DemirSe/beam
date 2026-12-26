@@ -56,6 +56,8 @@ const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 const DEFAULT_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Idle deadline for per-stream UDP reply sockets so stale flows are reclaimed.
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Per-stream cache TTL for resolved UDP domain destinations.
+const UDP_TARGET_CACHE_TTL: Duration = Duration::from_secs(30);
 /// Bounded wait when forwarding client TCP upload data to a temporarily full target queue.
 const STREAM_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum time to flush queued outbound frames and TLS close_notify on exit.
@@ -158,9 +160,22 @@ impl TargetError {
     }
 }
 
+#[derive(Clone)]
+struct CachedUdpTarget {
+    target: TargetAddr,
+    dest: SocketAddr,
+    /// `None` for literal IPv4 targets; `Some(deadline)` for resolved domains.
+    expires_at: Option<tokio::time::Instant>,
+}
+
 enum StreamKind {
-    Tcp { to_target: mpsc::Sender<Bytes> },
-    Udp { socket: Arc<UdpSocket> },
+    Tcp {
+        to_target: mpsc::Sender<Bytes>,
+    },
+    Udp {
+        socket: Arc<UdpSocket>,
+        cached_target: CachedUdpTarget,
+    },
 }
 
 struct ActiveStream {
@@ -374,7 +389,9 @@ fn spawn_writer(
                 return;
             }
             for _ in 1..max_batch {
-                let next = if high_open {
+                let next = if high_open
+                    && (consecutive_high < DEFAULT_MAX_CONSECUTIVE_HIGH || !low_open)
+                {
                     match high_rx.try_recv() {
                         Ok(frame) => {
                             consecutive_high = consecutive_high.saturating_add(1);
@@ -618,34 +635,89 @@ async fn handle_udp_datagram(
     target: TargetAddr,
     data: Bytes,
 ) -> bool {
-    let existing = match streams.get(&stream_id) {
+    let now = tokio::time::Instant::now();
+    let (existing, cached_dest) = match streams.get(&stream_id) {
         Some(ActiveStream {
-            kind: StreamKind::Udp { socket },
+            kind:
+                StreamKind::Udp {
+                    socket,
+                    cached_target,
+                },
             ..
-        }) => Some(Arc::clone(socket)),
+        }) => {
+            let hit = (cached_target.target == target
+                && cached_target.expires_at.is_none_or(|exp| now < exp))
+            .then_some(cached_target.dest);
+            (Some(Arc::clone(socket)), hit)
+        }
         Some(_) => return send_close(out_tx, stream_id, CloseCode::Rejected),
-        None => None,
+        None => (None, None),
     };
     if existing.is_none() && streams.len() >= config.max_streams_per_conn {
         return send_close(out_tx, stream_id, CloseCode::Rejected);
     }
 
-    let addresses = match resolve_target(&target, config).await {
-        Ok(addresses) => addresses,
-        Err(error) => {
-            if existing.is_none() {
-                remove_stream(streams, stream_id);
-            }
-            return send_close(out_tx, stream_id, error.close_code());
+    let (dest, new_cache) = match cached_dest {
+        Some(dest) => (dest, None),
+        None => {
+            let (dest, expires_at) = match &target {
+                TargetAddr::Ipv4(ip, port) => {
+                    if !config.allow_private_egress && is_private_egress_ip(IpAddr::V4(*ip)) {
+                        if existing.is_none() {
+                            remove_stream(streams, stream_id);
+                        }
+                        return send_close(out_tx, stream_id, CloseCode::EgressBlocked);
+                    }
+                    (SocketAddr::from((*ip, *port)), None)
+                }
+                TargetAddr::Domain(_, _) => {
+                    let addresses = match resolve_target(&target, config).await {
+                        Ok(addresses) => addresses,
+                        Err(error) => {
+                            if existing.is_none() {
+                                remove_stream(streams, stream_id);
+                            }
+                            return send_close(out_tx, stream_id, error.close_code());
+                        }
+                    };
+                    let Some(dest) = addresses.first().copied() else {
+                        return send_close(out_tx, stream_id, CloseCode::Rejected);
+                    };
+                    let expires = tokio::time::Instant::now()
+                        .checked_add(UDP_TARGET_CACHE_TTL)
+                        .unwrap_or(now);
+                    (dest, Some(expires))
+                }
+            };
+            (
+                dest,
+                Some(CachedUdpTarget {
+                    target,
+                    dest,
+                    expires_at,
+                }),
+            )
         }
-    };
-    let Some(dest) = addresses.first().copied() else {
-        return send_close(out_tx, stream_id, CloseCode::Rejected);
     };
 
     let socket = match existing {
-        Some(socket) => socket,
+        Some(socket) => {
+            if let (
+                Some(cache),
+                Some(ActiveStream {
+                    kind: StreamKind::Udp { cached_target, .. },
+                    ..
+                }),
+            ) = (new_cache, streams.get_mut(&stream_id))
+            {
+                *cached_target = cache;
+            }
+            socket
+        }
         None => {
+            let Some(cached_target) = new_cache else {
+                return send_close(out_tx, stream_id, CloseCode::Rejected);
+            };
             let socket = match bind_udp_socket(config.dial_timeout).await {
                 Ok(socket) => Arc::new(socket),
                 Err(error) => return send_close(out_tx, stream_id, error.close_code()),
@@ -663,6 +735,7 @@ async fn handle_udp_datagram(
                     token: cleanup.token,
                     kind: StreamKind::Udp {
                         socket: Arc::clone(&socket),
+                        cached_target,
                     },
                     task,
                 },
@@ -700,22 +773,35 @@ async fn run_tcp_stream(
         if buf.capacity() < MAX_FRAME_PAYLOAD {
             buf.reserve(MAX_FRAME_PAYLOAD);
         }
+        let mut limited_read = (&mut target_read).take(MAX_FRAME_PAYLOAD as u64);
         tokio::select! {
             maybe_data = outbound.recv() => match maybe_data {
                 Some(data) => {
-                    if target_write.write_all(&data).await.is_err() {
-                        let _ = out_tx
-                            .send(Frame::StreamClose {
-                                stream_id,
-                                code: CloseCode::Reset,
-                            })
-                            .await;
-                        break;
+                    match timeout(STREAM_SEND_TIMEOUT, target_write.write_all(&data)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) => {
+                            let _ = out_tx
+                                .send(Frame::StreamClose {
+                                    stream_id,
+                                    code: CloseCode::Reset,
+                                })
+                                .await;
+                            break;
+                        }
+                        Err(_) => {
+                            let _ = out_tx
+                                .send(Frame::StreamClose {
+                                    stream_id,
+                                    code: CloseCode::Timeout,
+                                })
+                                .await;
+                            break;
+                        }
                     }
                 }
                 None => break,
             },
-            read_result = target_read.read_buf(&mut buf) => match read_result {
+            read_result = limited_read.read_buf(&mut buf) => match read_result {
                 Ok(0) => {
                     let _ = out_tx
                         .send(Frame::StreamClose {

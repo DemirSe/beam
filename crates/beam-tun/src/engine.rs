@@ -1280,6 +1280,7 @@ where
     // drives the deadline through `next_timer_ms`; the stack arms no
     // timer of its own.
     let mut idle_pool_reclaim = IdlePoolReclaim::new();
+    let mut last_idle_reclaim_check_ms: u64 = 0;
 
     info!(
         mtu = device.mtu(),
@@ -1311,7 +1312,8 @@ where
         // bounded so a sustained reply stream cannot postpone TUN reads.
         drain_reply_queue(&mut device, &mut tun_rx, &drops, &udp_bridge).await?;
 
-        if !tx_batch.is_empty() {
+        let did_tx_await = !tx_batch.is_empty();
+        if did_tx_await {
             send_tun_batch(&mut device, &tx_batch, &drops).await?;
             for pkt in tx_batch.drain(..) {
                 stack.recycle_tx_buf(pkt);
@@ -1351,28 +1353,30 @@ where
         // One-shot idle spare-pool reclaim: observe this iteration's
         // quiet state (no TCP flow active within the reclaim window,
         // spare pools non-empty) and, at the 60 s deadline, drop the
-        // spare pools exactly once for this idle epoch. The quiet
-        // window (not a raw flow count) keeps silent long-lived flows
-        // from blocking reclaim forever, and `clear_spare_pools`
-        // touches no flow state, so it emits no RST; the cleared (now
-        // empty) pools disarm the timer until new pool activity opens
-        // a fresh epoch.
+        // spare pools exactly once for this idle epoch. Always check when
+        // no timer is armed so the loop can never sleep forever without
+        // arming the reclaim epoch.
         let elapsed_ms = u64::try_from(after_poll.saturating_duration_since(start).as_millis())
             .unwrap_or(u64::MAX);
-        let blocking_flows = idle_reclaim_blocking_flows(&stack, elapsed_ms);
-        let has_spare_buffers = blocking_flows == 0
-            && idle_reclaim_has_spare_buffers(&stack, &udp_bridge, dns_interceptor.as_deref());
-        if idle_pool_reclaim.observe(elapsed_ms, blocking_flows, has_spare_buffers) {
-            clear_idle_spare_pools(&mut stack, &udp_bridge, dns_interceptor.as_deref());
-            // Trim here, at the one-shot reclaim site only, so the
-            // screen-off and network-reset clears above stay free of
-            // trim latency.
-            let trimmed = beam_sys::trim_allocator_heap();
-            debug!(trimmed, "reclaimed idle spare pools");
+        if idle_pool_reclaim.idle_since_ms.is_some()
+            || !did_tx_await
+            || elapsed_ms.saturating_sub(last_idle_reclaim_check_ms) >= 1_000
+        {
+            last_idle_reclaim_check_ms = elapsed_ms;
+            let blocking_flows = idle_reclaim_blocking_flows(&stack, elapsed_ms);
+            let has_spare_buffers = blocking_flows == 0
+                && idle_reclaim_has_spare_buffers(&stack, &udp_bridge, dns_interceptor.as_deref());
+            if idle_pool_reclaim.observe(elapsed_ms, blocking_flows, has_spare_buffers) {
+                clear_idle_spare_pools(&mut stack, &udp_bridge, dns_interceptor.as_deref());
+                // Trim here, at the one-shot reclaim site only, so the
+                // screen-off and network-reset clears above stay free of
+                // trim latency.
+                let trimmed = beam_sys::trim_allocator_heap();
+                debug!(trimmed, "reclaimed idle spare pools");
+            }
         }
         let idle_reclaim_delay = idle_pool_reclaim.next_delay_ms(elapsed_ms);
-        let tcp_delay =
-            stack.poll_delay_ms(after_poll.saturating_duration_since(start).as_millis() as i64);
+        let tcp_delay = stack.poll_delay_ms(elapsed_ms as i64);
         // Sweep due NAT entries before the biased select: a continuously ready
         // device branch would otherwise starve the timer branch below it.
         let (swept, udp_delay_ms) = udp_bridge.sweep_if_due();

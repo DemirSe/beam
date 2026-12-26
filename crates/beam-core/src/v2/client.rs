@@ -167,8 +167,11 @@ impl V2Session {
         channel: ChannelKind,
     ) -> Result<Self, V2ClientError> {
         let config = V2ClientConfig::from_link(link)?;
-        let deadline = tokio::time::Instant::now() + config.connect_timeout;
-        let addrs = crate::dns::lookup_host_until(&link.host, link.port, deadline)
+        let server_name = parse_sni(&config.sni)?;
+        let deadline = tokio::time::Instant::now()
+            .checked_add(config.connect_timeout)
+            .ok_or(V2ClientError::Timeout)?;
+        let mut addrs = crate::dns::lookup_host_until(&link.host, link.port, deadline)
             .await
             .map_err(|err| {
                 if err.kind() == ErrorKind::TimedOut {
@@ -177,18 +180,42 @@ impl V2Session {
                     V2ClientError::Io(err)
                 }
             })?;
-        let target = addrs
-            .iter()
-            .copied()
-            .find(SocketAddr::is_ipv4)
-            .or_else(|| addrs.first().copied())
-            .ok_or_else(|| {
-                V2ClientError::Io(std::io::Error::new(
-                    ErrorKind::NotFound,
-                    "no addresses resolved for beam2 server",
-                ))
-            })?;
-        Self::connect(target, &config, channel).await
+        addrs.sort_by_key(|addr| !addr.is_ipv4());
+        if addrs.is_empty() {
+            return Err(V2ClientError::Io(std::io::Error::new(
+                ErrorKind::NotFound,
+                "no addresses resolved for beam2 server",
+            )));
+        }
+        let mut last_err = None;
+        for addr in addrs {
+            let Some(remaining) = deadline
+                .checked_duration_since(tokio::time::Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                return Err(V2ClientError::Timeout);
+            };
+            match tokio::time::timeout(remaining, TcpStream::connect(addr)).await {
+                Ok(Ok(tcp)) => {
+                    return Self::finish_handshake(
+                        tcp,
+                        server_name,
+                        &config,
+                        channel,
+                        PROTOCOL_VERSION,
+                    )
+                    .await;
+                }
+                Ok(Err(err)) => last_err = Some(err),
+                Err(_) => return Err(V2ClientError::Timeout),
+            }
+        }
+        Err(V2ClientError::Io(last_err.unwrap_or_else(|| {
+            std::io::Error::new(
+                ErrorKind::NotFound,
+                "no addresses resolved for beam2 server",
+            )
+        })))
     }
 
     /// Connects like [`Self::connect`] but advertises an explicit protocol
@@ -203,6 +230,16 @@ impl V2Session {
         let tcp = tokio::time::timeout(config.connect_timeout, TcpStream::connect(server_addr))
             .await
             .map_err(|_| V2ClientError::Timeout)??;
+        Self::finish_handshake(tcp, server_name, config, channel, version).await
+    }
+
+    async fn finish_handshake(
+        tcp: TcpStream,
+        server_name: ServerName<'static>,
+        config: &V2ClientConfig,
+        channel: ChannelKind,
+        version: u8,
+    ) -> Result<Self, V2ClientError> {
         let _ = tcp.set_nodelay(true);
 
         let connector = TlsConnector::from(Arc::clone(&config.tls));
@@ -308,13 +345,7 @@ impl V2Session {
         stream_id: u32,
         target: TargetAddr,
     ) -> Result<(), V2ClientError> {
-        let io_timeout = self.io_timeout;
-        tokio::time::timeout(
-            io_timeout,
-            self.send(&Frame::StreamOpen { stream_id, target }),
-        )
-        .await
-        .map_err(|_| V2ClientError::Timeout)?
+        self.send(&Frame::StreamOpen { stream_id, target }).await
     }
 
     /// Sends a TLS close_notify and closes the session within the I/O deadline.

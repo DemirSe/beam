@@ -383,6 +383,9 @@ impl ReplayCache {
     /// `false` when it is a duplicate/replay or the cache remains full after
     /// expiring entries older than twice the configured window.
     pub fn check_and_record(&self, nonce: &[u8; NONCE_LEN], now_secs: u64) -> bool {
+        if self.max_entries == 0 {
+            return false;
+        }
         let mut state = match self.state.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -398,8 +401,10 @@ impl ReplayState {
                 break;
             }
             self.order.pop_front();
-            if self.entries.get(&nonce) == Some(&seen_secs) {
-                self.entries.remove(&nonce);
+            if let std::collections::hash_map::Entry::Occupied(entry) = self.entries.entry(nonce)
+                && *entry.get() == seen_secs
+            {
+                entry.remove();
             }
         }
     }
@@ -412,15 +417,17 @@ impl ReplayState {
         max_entries: usize,
     ) -> bool {
         self.expire(now_secs, window_secs.saturating_mul(2));
-        if self.entries.contains_key(nonce) {
-            return false;
-        }
         if self.entries.len() >= max_entries {
             return false;
         }
-        self.entries.insert(*nonce, now_secs);
-        self.order.push_back((*nonce, now_secs));
-        true
+        match self.entries.entry(*nonce) {
+            std::collections::hash_map::Entry::Occupied(_) => false,
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(now_secs);
+                self.order.push_back((*nonce, now_secs));
+                true
+            }
+        }
     }
 }
 

@@ -73,9 +73,13 @@ const RELAY_SMALL_BUF_BYTES: usize = 4 * 1024;
 /// pay a shrink-and-regrow cycle.
 const RELAY_COALESCE_SHRINK_FLOOR_BYTES: usize = 16 * 1024;
 /// Upper bound on data segments one flow may emit in a single `poll()`.
+/// Android matches `TX_BUF_POOL_MAX` (128) to avoid heap churn.
+#[cfg(target_os = "android")]
 const FLOW_TX_SEGMENTS_PER_POLL: usize = 128;
+#[cfg(not(target_os = "android"))]
+const FLOW_TX_SEGMENTS_PER_POLL: usize = 512;
 /// Upper bound on data bytes one flow may emit in a single `poll()`.
-const FLOW_TX_BYTES_PER_POLL: usize = 256 * 1024;
+const FLOW_TX_BYTES_PER_POLL: usize = 1024 * 1024;
 /// Flows that transferred fewer bytes than this keep Tier-1 (interactive)
 /// priority; at or past it a flow is sustained bulk (Tier 2).
 const INTERACTIVE_FLOW_BYTE_LIMIT: u64 = 64 * 1024;

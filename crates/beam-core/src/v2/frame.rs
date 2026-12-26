@@ -9,7 +9,7 @@
 use std::io::ErrorKind;
 use std::net::Ipv4Addr;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::{MAX_FRAME_PAYLOAD, MAX_TARGET_LEN, NONCE_LEN, TAG_LEN};
@@ -451,8 +451,44 @@ pub async fn read_frame_with_buf<R: AsyncRead + Unpin>(
     if len > MAX_ENCODED_FRAME_LEN {
         return Err(FrameError::FrameTooLarge(len));
     }
+    let mut tag = [0u8; 1];
+    read_fill(reader, &mut tag, false).await?;
+    if tag[0] == FRAME_TAG_STREAM_DATA {
+        if len < 7 {
+            return Err(FrameError::Truncated);
+        }
+        let mut hdr = [0u8; 6];
+        read_fill(reader, &mut hdr, false).await?;
+        let stream_id = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let data_len = usize::from(u16::from_be_bytes([hdr[4], hdr[5]]));
+        if data_len > MAX_FRAME_PAYLOAD {
+            return Err(FrameError::PayloadTooLarge(data_len));
+        }
+        let payload_budget = len - 7;
+        if data_len > payload_budget {
+            return Err(FrameError::Truncated);
+        }
+        if data_len < payload_budget {
+            return Err(FrameError::TrailingBytes);
+        }
+        if data_len == 0 {
+            return Ok(Some(Frame::StreamData {
+                stream_id,
+                data: Bytes::new(),
+            }));
+        }
+        let mut data = BytesMut::with_capacity(data_len);
+        read_fill_bytes_mut(reader, &mut data, data_len).await?;
+        return Ok(Some(Frame::StreamData {
+            stream_id,
+            data: data.freeze(),
+        }));
+    }
     body.resize(len, 0);
-    read_fill(reader, &mut body[..len], false).await?;
+    body[0] = tag[0];
+    if len > 1 {
+        read_fill(reader, &mut body[1..len], false).await?;
+    }
     decode_frame(&body[..len]).map(Some)
 }
 
@@ -638,6 +674,24 @@ async fn read_fill<R: AsyncRead + Unpin>(
         }
     }
     Ok(true)
+}
+
+async fn read_fill_bytes_mut<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut BytesMut,
+    target_len: usize,
+) -> Result<(), FrameError> {
+    let remaining = target_len.saturating_sub(buf.len()) as u64;
+    let mut limited = reader.take(remaining);
+    while buf.len() < target_len {
+        match limited.read_buf(buf).await {
+            Ok(0) => return Err(FrameError::Truncated),
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(FrameError::Io(error)),
+        }
+    }
+    Ok(())
 }
 
 struct Decoder<'a> {
