@@ -1,0 +1,28 @@
+name: 3-Way Benchmark Plan
+
+on:
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: "Number of A/B/C rounds (1..=10)"
+        required: false
+        default: "3"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  dry-run:
+    name: Validate 3-way benchmark harness (dry-run)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Syntax check bench-3way.sh
+        run: bash -n scripts/bench-3way.sh
+
+      - name: Run bench-3way dry-run
+        run: bash scripts/bench-3way.sh --dry-run --rounds "${{ inputs.rounds }}"
