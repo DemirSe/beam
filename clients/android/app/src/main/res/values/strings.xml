@@ -18,6 +18,12 @@
     <string name="status_degraded">Degraded</string>
     <string name="status_disconnecting">Disconnecting…</string>
 
+    <!-- Connection state (v2, Turkish status labels) -->
+    <string name="vpn_status_v2_connected">Bağlı</string>
+    <string name="vpn_status_v2_retrying">Tekrar deniyor</string>
+    <string name="vpn_status_v2_unreachable">Sunucu yok</string>
+    <string name="vpn_action_v2_disconnect">Kes</string>
+
     <!-- Dashboard -->
     <string name="dashboard_active_profile">Active profile</string>
     <string name="dashboard_no_profile">No profile selected</string>

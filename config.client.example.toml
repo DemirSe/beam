@@ -14,6 +14,8 @@ address = "172.19.0.1/30"
 mtu = 1500
 auto_route = true
 reject_quic = true
+# IPv4 LAN CIDRs kept outside the tunnel (max 16, canonical network addresses).
+# bypass_cidrs = []
 # IPv6 traffic is always rejected fast (RST/ICMP); there is no option for it.
 
 [dns]

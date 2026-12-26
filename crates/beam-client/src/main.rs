@@ -22,6 +22,8 @@ mod linux_tun;
 // Cross-platform on purpose: the `vless://` import, named-pipe message parsing,
 // and health/route decision logic are pure Rust, so their unit tests run on
 // Linux CI too.
+#[allow(dead_code)]
+mod settings;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod win_health;
 #[cfg_attr(not(windows), allow(dead_code))]

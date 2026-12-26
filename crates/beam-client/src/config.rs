@@ -31,6 +31,9 @@ const TCP_STACK_BUFFER_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 const MIN_TCP_SOCKET_BUFFER_BYTES: usize = 64 * 1024;
 const MAX_TCP_SOCKET_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 
+/// Maximum number of `[tun] bypass_cidrs` entries.
+const MAX_BYPASS_CIDRS: usize = 16;
+
 /// Derives per-direction TCP socket buffer size from `max_tcp_connections`
 /// against a 256 MiB aggregate TCP stack budget, clamped to `64 KiB..=4 MiB`,
 /// keeping memory safely under systemd's `MemoryHigh=384M` / `MemoryMax=512M`.
@@ -105,6 +108,10 @@ pub struct TunSection {
     /// Automatically connect when the Windows Service starts (no-op on Linux).
     #[serde(default = "default_true")]
     pub auto_connect: bool,
+    /// IPv4 LAN CIDRs kept outside the tunnel (canonical network addresses
+    /// only, at most [`MAX_BYPASS_CIDRS`] entries).
+    #[serde(default)]
+    pub bypass_cidrs: Vec<String>,
 }
 
 impl Default for TunSection {
@@ -118,6 +125,7 @@ impl Default for TunSection {
             drop_private_destinations: true,
             strict_kill_switch: true,
             auto_connect: true,
+            bypass_cidrs: Vec::new(),
         }
     }
 }
@@ -330,6 +338,9 @@ where
 pub struct ValidatedConfig {
     pub tun_name: String,
     pub tun_cidr: String,
+    /// Validated IPv4 LAN CIDRs that stay outside the tunnel.
+    #[allow(dead_code)] // consumed by the Linux/Windows route guards
+    pub bypass_cidrs: Vec<IpNet>,
     pub tun_dns_peer: Option<Ipv4Addr>,
     pub mtu: usize,
     pub auto_route: bool,
@@ -457,6 +468,7 @@ impl ClientFileConfig {
             .map_err(|e| ConfigError::Invalid(e.to_string()))?;
 
         validate_ipv4_cidr(&self.tun.address)?;
+        let bypass_cidrs = validate_bypass_cidrs(&self.tun.bypass_cidrs, &self.tun.address)?;
 
         if !(576..=9000).contains(&self.tun.mtu) {
             return Err(ConfigError::Invalid(format!(
@@ -623,6 +635,7 @@ impl ClientFileConfig {
         Ok(ValidatedConfig {
             tun_name: self.tun.name,
             tun_cidr: self.tun.address,
+            bypass_cidrs,
             tun_dns_peer,
             mtu: self.tun.mtu,
             auto_route: self.tun.auto_route,
@@ -800,6 +813,108 @@ fn validate_ipv4_cidr(cidr: &str) -> Result<(), ConfigError> {
         ));
     }
     Ok(())
+}
+
+fn ipv4_mask(prefix: u8) -> u32 {
+    if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    }
+}
+
+/// Parses a canonical IPv4 CIDR: dotted-quad IPv4 address, decimal prefix
+/// `1..=32` with no leading zero, and zero host bits. `0.0.0.0/0` is rejected
+/// explicitly before the host-bit check.
+fn parse_canonical_ipv4_cidr(raw: &str) -> Result<(u32, u8), &'static str> {
+    let (addr_str, prefix_str) = raw
+        .split_once('/')
+        .ok_or("must be an IPv4 CIDR (e.g. 192.168.1.0/24)")?;
+    let ip: Ipv4Addr = addr_str
+        .parse()
+        .map_err(|_| "must be an IPv4 CIDR (e.g. 192.168.1.0/24)")?;
+    if prefix_str.is_empty()
+        || !prefix_str.bytes().all(|byte| byte.is_ascii_digit())
+        || (prefix_str.len() > 1 && prefix_str.starts_with('0'))
+    {
+        return Err("prefix length must be a decimal integer in 0..=32");
+    }
+    let prefix: u8 = prefix_str
+        .parse()
+        .map_err(|_| "prefix length must be in 0..=32")?;
+    if prefix > 32 {
+        return Err("prefix length must be in 0..=32");
+    }
+    let raw_ip = u32::from(ip);
+    if prefix == 0 {
+        return if raw_ip == 0 {
+            Err("0.0.0.0/0 is not allowed")
+        } else {
+            Err("must use the canonical network address (host bits must be zero)")
+        };
+    }
+    let mask = ipv4_mask(prefix);
+    if raw_ip & !mask != 0 {
+        return Err("must use the canonical network address (host bits must be zero)");
+    }
+    Ok((raw_ip, prefix))
+}
+
+fn tun_ipv4_subnet(address: &str) -> Result<(u32, u8), ConfigError> {
+    let (addr_str, prefix_str) = address.split_once('/').ok_or_else(|| {
+        ConfigError::Invalid("tun.address must be IPv4 CIDR (e.g. 172.19.0.1/30)".into())
+    })?;
+    let ip: Ipv4Addr = addr_str
+        .parse()
+        .map_err(|_| ConfigError::Invalid("tun.address has invalid IPv4 address".into()))?;
+    let prefix: u8 = prefix_str
+        .parse()
+        .map_err(|_| ConfigError::Invalid("tun.address has invalid prefix length".into()))?;
+    if !(1..=32).contains(&prefix) {
+        return Err(ConfigError::Invalid(
+            "tun.address prefix length must be 1..=32".into(),
+        ));
+    }
+    Ok((u32::from(ip), prefix))
+}
+
+/// Validates `[tun] bypass_cidrs` and returns the canonical parsed networks.
+///
+/// Entries must be canonical IPv4 CIDRs (network address, no host bits), at
+/// most [`MAX_BYPASS_CIDRS`] of them, unique, not `0.0.0.0/0`, and not
+/// overlapping the configured `tun.address` IPv4 subnet.
+fn validate_bypass_cidrs(entries: &[String], tun_address: &str) -> Result<Vec<IpNet>, ConfigError> {
+    if entries.len() > MAX_BYPASS_CIDRS {
+        return Err(ConfigError::Invalid(format!(
+            "tun.bypass_cidrs supports at most {MAX_BYPASS_CIDRS} entries, got {}",
+            entries.len()
+        )));
+    }
+    let (tun_ip, tun_prefix) = tun_ipv4_subnet(tun_address)?;
+    let tun_mask = ipv4_mask(tun_prefix);
+    let tun_net = tun_ip & tun_mask;
+    let mut seen: Vec<(u32, u8)> = Vec::with_capacity(entries.len());
+    let mut parsed: Vec<IpNet> = Vec::with_capacity(entries.len());
+    for (index, raw) in entries.iter().enumerate() {
+        let (network, prefix) = parse_canonical_ipv4_cidr(raw).map_err(|reason| {
+            ConfigError::Invalid(format!("tun.bypass_cidrs[{index}] {reason}"))
+        })?;
+        if seen.contains(&(network, prefix)) {
+            return Err(ConfigError::Invalid(format!(
+                "tun.bypass_cidrs[{index}] duplicates an earlier CIDR entry"
+            )));
+        }
+        let mask = ipv4_mask(prefix);
+        let common = mask & tun_mask;
+        if (network & common) == (tun_net & common) {
+            return Err(ConfigError::Invalid(format!(
+                "tun.bypass_cidrs[{index}] overlaps the configured TUN subnet ({tun_address})"
+            )));
+        }
+        seen.push((network, prefix));
+        parsed.push(IpNet::V4 { net: network, mask });
+    }
+    Ok(parsed)
 }
 
 #[cfg(test)]
@@ -1346,5 +1461,165 @@ mod tests {
             .replace("172.19.0.1/30", "172.19.0.1/32")
             .replace("enabled = true", "enabled = false");
         assert!(ClientFileConfig::parse_and_validate(&dns_disabled).is_ok());
+    }
+
+    fn config_with_bypass_cidrs(entries: &[&str]) -> String {
+        let list = entries
+            .iter()
+            .map(|entry| format!("{entry:?}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let anchor = "reject_quic = true";
+        let raw = EXAMPLE.replace(anchor, &format!("{anchor}\nbypass_cidrs = [{list}]"));
+        assert_ne!(raw, EXAMPLE, "reject_quic anchor must exist");
+        raw
+    }
+
+    #[test]
+    fn bypass_cidrs_defaults_to_empty() {
+        assert!(TunSection::default().bypass_cidrs.is_empty());
+        let cfg = ClientFileConfig::parse_and_validate(EXAMPLE).expect("example valid");
+        assert!(cfg.bypass_cidrs.is_empty());
+        let stripped: String = EXAMPLE
+            .lines()
+            .filter(|line| !line.contains("bypass_cidrs"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let cfg = ClientFileConfig::parse_and_validate(&stripped).expect("no bypass key valid");
+        assert!(cfg.bypass_cidrs.is_empty());
+    }
+
+    #[test]
+    fn bypass_cidrs_accepts_rfc1918_lan_cidrs() {
+        let raw = config_with_bypass_cidrs(&["192.168.1.0/24", "10.0.0.0/8"]);
+        let cfg = ClientFileConfig::parse_and_validate(&raw).expect("valid LAN bypass");
+        assert_eq!(
+            cfg.bypass_cidrs,
+            vec![
+                IpNet::V4 {
+                    net: u32::from(Ipv4Addr::new(192, 168, 1, 0)),
+                    mask: u32::MAX << 8,
+                },
+                IpNet::V4 {
+                    net: u32::from(Ipv4Addr::new(10, 0, 0, 0)),
+                    mask: u32::MAX << 24,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn bypass_cidrs_rejects_more_than_16_entries() {
+        let too_many: Vec<String> = (0..=16).map(|i| format!("10.{i}.0.0/16")).collect();
+        let refs: Vec<&str> = too_many.iter().map(String::as_str).collect();
+        let raw = config_with_bypass_cidrs(&refs);
+        let err = ClientFileConfig::parse_and_validate(&raw).expect_err("17 entries fail");
+        assert!(err.to_string().contains("at most 16"), "{err}");
+
+        let allowed: Vec<String> = (0..16).map(|i| format!("10.{i}.0.0/16")).collect();
+        let refs: Vec<&str> = allowed.iter().map(String::as_str).collect();
+        let raw = config_with_bypass_cidrs(&refs);
+        let cfg = ClientFileConfig::parse_and_validate(&raw).expect("16 entries valid");
+        assert_eq!(cfg.bypass_cidrs.len(), 16);
+    }
+
+    #[test]
+    fn bypass_cidrs_rejects_default_route() {
+        let raw = config_with_bypass_cidrs(&["0.0.0.0/0"]);
+        let err = ClientFileConfig::parse_and_validate(&raw).expect_err("default route fails");
+        let message = err.to_string();
+        assert!(
+            message.contains("tun.bypass_cidrs") && message.contains("0.0.0.0/0"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn bypass_cidrs_rejects_ipv6() {
+        for entry in ["2001:db8::/32", "fd00::/8", "::1/128"] {
+            let raw = config_with_bypass_cidrs(&[entry]);
+            let err = ClientFileConfig::parse_and_validate(&raw)
+                .expect_err("IPv6 bypass entry must fail");
+            assert!(err.to_string().contains("tun.bypass_cidrs"), "{err}");
+        }
+    }
+
+    #[test]
+    fn bypass_cidrs_rejects_duplicates() {
+        let raw = config_with_bypass_cidrs(&["192.168.1.0/24", "192.168.1.0/24"]);
+        let err = ClientFileConfig::parse_and_validate(&raw).expect_err("duplicate must fail");
+        assert!(err.to_string().contains("duplicates"), "{err}");
+    }
+
+    #[test]
+    fn bypass_cidrs_rejects_bad_syntax() {
+        for entry in [
+            "192.168.1.0",
+            "192.168.1.0/33",
+            "not-a-cidr",
+            "",
+            "192.168.1.0/",
+            "192.168.1.0/24/4",
+            " 192.168.1.0/24",
+            "192.168.1.0/24 ",
+            "192.168.1.0/024",
+            "192.168.1.0/+24",
+            "192.168.1.0/-1",
+            "192.168.1.0/255.255.255.0",
+        ] {
+            let raw = config_with_bypass_cidrs(&[entry]);
+            let err = ClientFileConfig::parse_and_validate(&raw)
+                .expect_err("malformed bypass entry must fail");
+            assert!(
+                err.to_string().contains("tun.bypass_cidrs"),
+                "{entry:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn bypass_cidrs_rejects_non_canonical_host_bits() {
+        for entry in ["192.168.1.1/24", "10.1.2.3/8", "172.20.0.1/16"] {
+            let raw = config_with_bypass_cidrs(&[entry]);
+            let err = ClientFileConfig::parse_and_validate(&raw).expect_err("host bits must fail");
+            let message = err.to_string();
+            assert!(
+                message.contains("tun.bypass_cidrs") && message.contains("canonical"),
+                "{entry}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn bypass_cidrs_rejects_overlap_with_tun_subnet() {
+        for entry in [
+            "172.19.0.0/30",
+            "172.19.0.0/24",
+            "172.19.0.0/16",
+            "172.16.0.0/12",
+            "128.0.0.0/1",
+        ] {
+            let raw = config_with_bypass_cidrs(&[entry]);
+            let err = ClientFileConfig::parse_and_validate(&raw)
+                .expect_err("overlapping bypass entry must fail");
+            let message = err.to_string();
+            assert!(
+                message.contains("tun.bypass_cidrs") && message.contains("overlaps"),
+                "{entry}: {message}"
+            );
+        }
+
+        // An adjacent LAN prefix that does not touch the TUN subnet is valid.
+        let raw = config_with_bypass_cidrs(&["172.19.0.4/30"]);
+        assert!(ClientFileConfig::parse_and_validate(&raw).is_ok());
+
+        // Overlap is checked against whatever `tun.address` is configured.
+        let moved_tun = EXAMPLE.replace("172.19.0.1/30", "10.1.0.1/24");
+        let raw = config_with_bypass_cidrs(&["10.1.0.0/24"]);
+        let raw = raw.replace("172.19.0.1/30", "10.1.0.1/24");
+        assert_ne!(moved_tun, EXAMPLE);
+        let err = ClientFileConfig::parse_and_validate(&raw)
+            .expect_err("overlap with configured TUN subnet must fail");
+        assert!(err.to_string().contains("overlaps"), "{err}");
     }
 }
