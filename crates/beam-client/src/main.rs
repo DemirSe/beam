@@ -24,6 +24,7 @@ mod linux_tun;
 // Linux CI too.
 #[allow(dead_code)]
 mod settings;
+mod v2_probe;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod win_health;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -71,6 +72,7 @@ struct CliArgs {
     config_path: PathBuf,
     check_only: bool,
     cleanup_routes: bool,
+    probe_v2: bool,
     show_version: bool,
     #[cfg(windows)]
     service: bool,
@@ -131,6 +133,7 @@ fn parse_args_from(
     let mut config_explicit = false;
     let mut check_only = false;
     let mut cleanup_routes = false;
+    let mut probe_v2 = false;
     let mut show_version = false;
     #[cfg(windows)]
     let mut service = false;
@@ -156,6 +159,7 @@ fn parse_args_from(
             }
             "--check" => check_only = true,
             "--cleanup-routes" => cleanup_routes = true,
+            "--probe-v2" => probe_v2 = true,
             "-V" | "--version" => show_version = true,
             #[cfg(windows)]
             "--service" => service = true,
@@ -179,6 +183,9 @@ fn parse_args_from(
     if cleanup_routes && show_version {
         return Err("--cleanup-routes cannot be combined with --version".into());
     }
+    if cleanup_routes && probe_v2 {
+        return Err("--cleanup-routes cannot be combined with --probe-v2".into());
+    }
     if cleanup_routes && config_explicit && config_path != default_path {
         return Err("--cleanup-routes cannot be combined with a non-default -c".into());
     }
@@ -195,6 +202,7 @@ fn parse_args_from(
         config_path,
         check_only,
         cleanup_routes,
+        probe_v2,
         show_version,
         #[cfg(windows)]
         service,
@@ -206,11 +214,12 @@ fn parse_args_from(
 #[cfg(target_os = "linux")]
 fn print_help() {
     println!(
-        "Usage: beam-client [-c|--config PATH] [--check] [--cleanup-routes] [--version]\n\n\
+        "Usage: beam-client [-c|--config PATH] [--check] [--cleanup-routes] [--probe-v2] [--version]\n\n\
          Options:\n  \
            -c, --config PATH  Path to client TOML config (default: {DEFAULT_CONFIG_PATH})\n  \
            --check            Validate config and exit without opening TUN\n  \
            --cleanup-routes   Remove any orphaned exclusion routes recorded in {}\n  \
+           --probe-v2         Read one beam2:// link from stdin and print probe JSON\n  \
            -V, --version      Print version and exit",
         routes_state_path().display()
     );
@@ -219,13 +228,14 @@ fn print_help() {
 #[cfg(windows)]
 fn print_help() {
     println!(
-        "Usage: beam-client [-c|--config PATH] [--service] [--import-link] [--check] [--cleanup-routes] [--version]\n\n\
+        "Usage: beam-client [-c|--config PATH] [--service] [--import-link] [--check] [--cleanup-routes] [--probe-v2] [--version]\n\n\
          Options:\n  \
            -c, --config PATH  Path to client TOML config (default: {})\n  \
            --service          Run as the BeamClient Windows service (logs to beam-client.log)\n  \
            --import-link      Read one vless:// link from stdin and update the config\n  \
            --check            Validate config and exit without opening the tunnel\n  \
            --cleanup-routes   Remove any orphaned exclusion routes recorded in {}\n  \
+           --probe-v2         Read one beam2:// link from stdin and print probe JSON\n  \
            -V, --version      Print version and exit",
         default_config_path().display(),
         routes_state_path().display()
@@ -248,6 +258,10 @@ fn main() -> ExitCode {
             env!("BEAM_GIT_HASH")
         );
         return ExitCode::SUCCESS;
+    }
+
+    if cli.probe_v2 {
+        return v2_probe::run();
     }
 
     #[cfg(windows)]
@@ -600,6 +614,14 @@ mod tests {
         assert!(parse(&["--cleanup-routes", "-V"]).is_err());
         assert!(parse(&["-V", "--cleanup-routes"]).is_err());
         assert!(parse(&["--version"]).is_ok());
+    }
+
+    #[test]
+    fn probe_v2_flag_parses_and_rejects_cleanup_combination() {
+        assert!(parse(&["--probe-v2"]).is_ok_and(|cli| cli.probe_v2 && !cli.check_only));
+        assert!(parse(&["--probe-v2", "--check"]).is_ok());
+        assert!(parse(&["--cleanup-routes", "--probe-v2"]).is_err());
+        assert!(parse(&["--probe-v2", "--cleanup-routes"]).is_err());
     }
 
     #[cfg(windows)]
