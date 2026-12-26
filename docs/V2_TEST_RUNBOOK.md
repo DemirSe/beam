@@ -23,14 +23,81 @@ name = "phone"
 key = "<GENERATED_KEY>"
 ```
 
-- `cert_path` ve `key_path` birlikte verilir. Dosyalar yoksa ilk açılışta
-  üretilir, sertifika yeniden başlatmalar arasında korunur; anahtar
-  `0600` olur. İlk deneme için `[[v2.users]]` bloğunu geçici bir
+- `cert_path` ve `key_path` birlikte verilir. Sertifika yeniden başlatmalar
+  arasında korunur; üretilen anahtar `0600` olur. **Uyarı (ortak servis):**
+  `deploy/beam.service` `ProtectSystem=strict` kullanır ve `/etc/beam` için
+  `ReadWritePaths` tanımlamaz. `/etc/beam/v2-cert.der` ve
+  `/etc/beam/v2-key.der` yoksa ortak servis ilk açılışta bunları
+  oluşturamaz; `ExecStartPre`/başlatma başarısız olduğu için `beam` birimi
+  başlamaz ve v1 de durur. Ortak yolda sertifika/anahtarı önceden sağlayın
+  (`beam` sahipliği, anahtar `0600`; örneğin yazılabilir bir dizinde
+  `cert_path`/`key_path` ile bir kez çalıştırıp dosyaları `/etc/beam` altına
+  kopyalayın) veya izole `beam-v2.service` birimini kullanın; izole birimde
+  `ReadWritePaths=/etc/beam-v2` sayesinde dosyalar ilk açılışta orada
+  üretilebilir. İlk deneme için `[[v2.users]]` bloğunu geçici bir
   `beam generate-v2 --host <VPS_IP>` çıktısıyla doldurun.
 - Güvenlik duvarında TCP/8443'ü yalnızca test için açın.
 - **Önerilen (izole) yol:** v1'e (TCP/443) hiç dokunmamak için
   `deploy/beam-v2.service` dosyasını `/etc/systemd/system/beam-v2.service`
   olarak kurun ve `/etc/beam-v2/config.toml` ile ayrı servis olarak başlatın.
+  `/etc/beam-v2/config.toml` **tam geçerli bir Beam config'i olmalıdır**
+  (`[server]`, `[user]`, `[reality]`, `[log]`, `[limits]` ve `[v2]`);
+  yalnızca `[v2]` bloğu `--check` ve başlatmayı reddettirir. Örnek izole
+  şablon (tüm `<...>` yer tutucularını `beam generate` ve
+  `beam generate-v2 --host <VPS_IP>` çıktısıyla değiştirin; örnek
+  kimlik değerleri kullanmayın):
+
+```toml
+# /etc/beam-v2/config.toml — beam:beam, 0600
+[server]
+listen = "127.0.0.1:9443"   # test v1 listener'ı; üretim TCP/443'e dokunmaz
+
+[user]
+id = "<GENERATED_UUID>"
+flow = "xtls-rprx-vision"
+
+[reality]
+private_key = "<GENERATED_REALITY_PRIVATE_KEY>"
+short_ids = ["<GENERATED_SHORT_ID>"]
+server_names = ["whatsapp.net"]
+dest = "whatsapp.net:443"
+
+[log]
+level = "warn"
+
+[limits]
+max_connections = 1024
+max_udp_destinations = 2048
+handshake_timeout_ms = 60000
+idle_timeout_ms = 1800000
+
+[v2]
+listen = "0.0.0.0:8443"
+sni = "whatsapp.net"
+cert_path = "/etc/beam-v2/v2-cert.der"
+key_path = "/etc/beam-v2/v2-key.der"
+
+[[v2.users]]
+name = "phone"
+key = "<GENERATED_KEY>"
+```
+
+  `beam-v2.service` içindeki `ReadWritePaths=/etc/beam-v2` sayesinde
+  `ProtectSystem=strict` altında cert/key üretilebilir; dizin önceden
+  oluşturulmalıdır:
+
+```bash
+sudo install -d -o beam -g beam -m 0700 /etc/beam-v2
+if sudo test -e /etc/beam-v2/config.toml; then
+  sudo cp -p /etc/beam-v2/config.toml "/etc/beam-v2/config.toml.bak.$(date +%s)"
+fi
+sudo install -o beam -g beam -m 0600 /dev/null /etc/beam-v2/config.toml
+# içeriği yukarıdaki şablonla doldurun, sonra:
+sudo beam --check -c /etc/beam-v2/config.toml
+sudo systemctl daemon-reload
+sudo systemctl enable --now beam-v2
+```
+
 - **Ortak servis kullanıyorsanız** önce yedek alın:
   `sudo cp /etc/beam/config.toml /etc/beam/config.toml.bak`.
   `[v2]` bloğu v1 (TCP/443) ile aynı `beam` unit'ini paylaşır; hatalı bir
@@ -45,13 +112,15 @@ key = "<GENERATED_KEY>"
 - Başlangıç logundan `cert_pin` değerini okuyun:
 
 ```bash
-sudo journalctl -u beam -b --no-pager | grep "Beam v2 TLS 1.3 certificate ready"
+sudo journalctl -u beam-v2 -b --no-pager | grep "Beam v2 TLS 1.3 certificate ready"
 ```
 
+İzole servis kullanmıyorsanız `-u beam-v2` yerine `-u beam` kullanın.
 Log satırındaki `cert_pin=<43-karakter>` değerini kopyalayın. Gerekirse
-`RUST_LOG=info`'yu inline shell değişkeni olarak değil, `sudo systemctl edit beam`
-ile environment drop-in'i olarak ekleyin (`[Service]` altına
-`Environment=RUST_LOG=info`) ve `sudo systemctl restart beam` çalıştırın.
+`RUST_LOG=info`'yu inline shell değişkeni olarak değil, `sudo systemctl edit beam-v2`
+(veya ortak servis için `sudo systemctl edit beam`) ile environment drop-in'i
+olarak ekleyin (`[Service]` altına `Environment=RUST_LOG=info`) ve servisi
+`sudo systemctl restart beam-v2` ile yeniden başlatın.
 
 - Pin ile yeni kullanıcı ve `beam2://...&pin=...` linkini üretin:
 
@@ -59,12 +128,13 @@ ile environment drop-in'i olarak ekleyin (`[Service]` altına
 (umask 077; beam generate-v2 --host <VPS_IP> --pin <CERT_PIN> > v2-user.txt)
 ```
 
-Çıktıdaki `[[v2.users]]` bloğunu `/etc/beam/config.toml` içindeki geçici
-blokla değiştirin (öncesinde yedek alın; hatalı blok ortak `beam` unit'ini
-ve v1'i durdurur), `beam2://` linkini `v2-link.txt` dosyasına alın
-(`chmod 600 v2-link.txt`) ve `sudo systemctl restart beam` çalıştırın. Sertifika
-dosyaları kalıcı olduğu için `cert_pin` değişmez; logdan tekrar kontrol
-edebilirsiniz.
+Çıktıdaki `[[v2.users]]` bloğunu izole serviste `/etc/beam-v2/config.toml`
+içindeki geçici blokla değiştirin ve `sudo systemctl restart beam-v2`
+çalıştırın. Ortak serviste `/etc/beam/config.toml` içindeki geçici blokla
+değiştirin (öncesinde yedek alın; hatalı blok ortak `beam` unit'ini ve v1'i
+durdurur) ve `sudo systemctl restart beam` çalıştırın. `beam2://` linkini
+`v2-link.txt` dosyasına alın (`chmod 600 v2-link.txt`). Sertifika dosyaları
+kalıcı olduğu için `cert_pin` değişmez; logdan tekrar kontrol edebilirsiniz.
 
 ## 3. Canlı bağlantıyı güvenle test et
 
@@ -105,11 +175,17 @@ bash scripts/bench-3way.sh --dry-run
 
 ## 6. Geri alma
 
-- `/etc/beam/config.toml` içinden `[v2]` bloğunu ve `[[v2.users]]`
-  satırlarını kaldırın. v1 `[server]` ayarına dokunmayın.
-- `sudo beam --check -c /etc/beam/config.toml` ile doğrulayın ve
-  (yedek alın; hatalı config ortak `beam` unit'ini ve v1'i durdurur)
-  `sudo systemctl restart beam` çalıştırın. v1'in TCP/443'te çalışmaya
-  devam ettiğini kontrol edin.
+- İzole servis kullandıysanız `sudo systemctl disable --now beam-v2`
+  çalıştırın; `/etc/beam-v2` ve `/etc/systemd/system/beam-v2.service`
+  dosyalarını silin ve `sudo systemctl daemon-reload` çalıştırın. v1'e
+  (TCP/443) dokunmayın.
+- Yalnızca ortak servis kullandıysanız `/etc/beam/config.toml` içinden
+  `[v2]` bloğunu ve `[[v2.users]]` satırlarını kaldırın. İzole servis
+  kullandıysanız ortak `/etc/beam/config.toml` ve `beam` birimine
+  dokunmayın. v1 `[server]` ayarına dokunmayın.
+- Yalnızca ortak servis kullandıysanız `sudo beam --check -c
+  /etc/beam/config.toml` ile doğrulayın ve (yedek alın; hatalı config
+  ortak `beam` unit'ini ve v1'i durdurur) `sudo systemctl restart beam`
+  çalıştırın. v1'in TCP/443'te çalışmaya devam ettiğini kontrol edin.
 - İsteğe bağlı: `/etc/beam/v2-cert.der` ve `/etc/beam/v2-key.der`
   dosyalarını silin; TCP/8443 güvenlik duvarı kuralını kaldırın.

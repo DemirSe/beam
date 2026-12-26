@@ -30,7 +30,11 @@ UMask=0077
 NoNewPrivileges=yes
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 AmbientCapabilities=CAP_NET_BIND_SERVICE
+# ProtectSystem=strict makes /etc read-only; the v2 unit must be able to
+# create and rotate its self-signed cert/key under /etc/beam-v2. Pre-create
+# /etc/beam-v2 as beam:beam 0700 and /etc/beam-v2/config.toml as 0600.
 ProtectSystem=strict
+ReadWritePaths=/etc/beam-v2
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
