@@ -63,6 +63,12 @@ pub enum V2ClientError {
     /// Configured SNI is not a valid DNS hostname.
     #[error("invalid SNI")]
     InvalidSni,
+    /// `beam2://` link omitted the required SHA-256 certificate pin.
+    #[error("beam2 link is missing required certificate pin")]
+    MissingPin,
+    /// `beam2://` link contained an invalid SHA-256 certificate pin.
+    #[error("invalid certificate pin")]
+    InvalidPin,
 }
 
 /// Client configuration for one Beam v2 identity.
@@ -96,6 +102,16 @@ impl V2ClientConfig {
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             io_timeout: DEFAULT_IO_TIMEOUT,
         }
+    }
+
+    /// Builds a fail-closed pinned TLS 1.3 client configuration from a parsed
+    /// `beam2://` link. Refuses links without a valid 43-char SHA-256 `pin=`.
+    pub fn from_link(link: &super::link::BeamV2Link) -> Result<Self, V2ClientError> {
+        let pin_str = link.pin.as_deref().ok_or(V2ClientError::MissingPin)?;
+        let pin = super::tls::decode_cert_pin(pin_str).map_err(|_| V2ClientError::InvalidPin)?;
+        let tls = super::tls::build_client_config_pinned_sha256(pin)
+            .map_err(|_| V2ClientError::InvalidPin)?;
+        Ok(Self::new(tls, link.sni.clone(), link.key.clone()))
     }
 }
 
@@ -134,6 +150,37 @@ impl V2Session {
         channel: ChannelKind,
     ) -> Result<Self, V2ClientError> {
         Self::connect_with_version(server_addr, config, channel, PROTOCOL_VERSION).await
+    }
+
+    /// Resolves `link.host:link.port` with a bounded deadline (preferring IPv4)
+    /// and connects using the link's mandatory SHA-256 certificate pin.
+    pub async fn connect_from_link(
+        link: &super::link::BeamV2Link,
+        channel: ChannelKind,
+    ) -> Result<Self, V2ClientError> {
+        let config = V2ClientConfig::from_link(link)?;
+        let deadline = tokio::time::Instant::now() + config.connect_timeout;
+        let addrs = crate::dns::lookup_host_until(&link.host, link.port, deadline)
+            .await
+            .map_err(|err| {
+                if err.kind() == ErrorKind::TimedOut {
+                    V2ClientError::Timeout
+                } else {
+                    V2ClientError::Io(err)
+                }
+            })?;
+        let target = addrs
+            .iter()
+            .copied()
+            .find(SocketAddr::is_ipv4)
+            .or_else(|| addrs.first().copied())
+            .ok_or_else(|| {
+                V2ClientError::Io(std::io::Error::new(
+                    ErrorKind::NotFound,
+                    "no addresses resolved for beam2 server",
+                ))
+            })?;
+        Self::connect(target, &config, channel).await
     }
 
     /// Connects like [`Self::connect`] but advertises an explicit protocol

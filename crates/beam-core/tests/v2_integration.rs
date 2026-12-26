@@ -760,3 +760,90 @@ async fn default_egress_blocks_loopback() {
     .await
     .expect("test timed out");
 }
+
+#[tokio::test]
+async fn beam2_link_pin_connects_and_rejects_missing_or_wrong_pin() {
+    timeout(TEST_TIMEOUT, async {
+        let (cert, key) = generate_self_signed(TEST_SNI).expect("generate self-signed cert");
+        let pin = beam_core::v2::tls::encode_cert_pin(&cert);
+        let server_tls = build_server_config(cert, key).expect("build server TLS config");
+        let mut server =
+            TestServer::start(server_config(server_tls, alice_bob_identities(), true)).await;
+
+        let echo = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind echo");
+        let echo_addr = echo.local_addr().expect("echo addr");
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = echo.accept().await {
+                let mut buf = [0u8; 64];
+                if let Ok(n) = sock.read(&mut buf).await {
+                    let _ = sock.write_all(&buf[..n]).await;
+                }
+            }
+        });
+
+        let alice_key = test_key(0x11);
+        let good_link = beam_core::v2::link::BeamV2Link {
+            key: Zeroizing::new(alice_key),
+            host: server.addr.ip().to_string(),
+            port: server.addr.port(),
+            sni: TEST_SNI.to_owned(),
+            name: "alice".to_owned(),
+            pin: Some(pin.clone()),
+        };
+        let encoded = good_link.to_link_string().expect("format beam2 link");
+        let parsed = beam_core::v2::link::parse(&encoded).expect("parse beam2 link");
+
+        // Valid pin connects, authenticates, and relays TCP echo end-to-end.
+        let mut session = V2Session::connect_from_link(&parsed, ChannelKind::Control)
+            .await
+            .expect("connect from pinned beam2 link");
+        session
+            .open_stream(1, TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, echo_addr.port()))
+            .await
+            .expect("open echo stream");
+        let data = Bytes::from_static(b"beam-v2-pin-ok");
+        session
+            .send(&Frame::StreamData {
+                stream_id: 1,
+                data: data.clone(),
+            })
+            .await
+            .expect("send echo payload");
+        let reply = timeout(IO_TIMEOUT, session.recv())
+            .await
+            .expect("reply timeout")
+            .expect("reply recv")
+            .expect("reply frame");
+        assert_eq!(reply, Frame::StreamData { stream_id: 1, data });
+        session.shutdown().await.expect("shutdown");
+        assert_eq!(
+            server.next_outcome().await,
+            ConnectionOutcome::Accepted {
+                user_name: "alice".to_owned(),
+                channel: ChannelKind::Control,
+            }
+        );
+
+        // Missing pin fails closed before connecting.
+        let mut no_pin = parsed;
+        no_pin.pin = None;
+        assert!(matches!(
+            V2Session::connect_from_link(&no_pin, ChannelKind::Control).await,
+            Err(V2ClientError::MissingPin)
+        ));
+
+        // Wrong pin fails closed at TLS handshake.
+        let wrong_pin = "ERERERERERERERERERERERERERERERERERERERERERE".to_owned();
+        assert_ne!(wrong_pin, pin);
+        no_pin.pin = Some(wrong_pin);
+        assert!(
+            V2Session::connect_from_link(&no_pin, ChannelKind::Control)
+                .await
+                .is_err()
+        );
+    })
+    .await
+    .expect("test timed out");
+}
