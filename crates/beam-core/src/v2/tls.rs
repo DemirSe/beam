@@ -84,14 +84,9 @@ pub fn encode_cert_pin(cert: &CertificateDer<'_>) -> String {
 /// Malformed pins return `false`, and valid pins are compared in constant
 /// time.
 pub fn verify_cert_pin(cert: &CertificateDer<'_>, expected_pin: &str) -> bool {
-    let Ok(decoded) = URL_SAFE_NO_PAD.decode(expected_pin) else {
+    let Ok(expected) = decode_cert_pin(expected_pin) else {
         return false;
     };
-    if decoded.len() != 32 {
-        return false;
-    }
-    let mut expected = [0u8; 32];
-    expected.copy_from_slice(&decoded);
     let actual = cert_fingerprint_sha256(cert);
     bool::from(actual.as_slice().ct_eq(expected.as_slice()))
 }

@@ -255,7 +255,76 @@ pub fn parse_dns_url(raw: &str) -> Result<DnsUrl, ProtocolError> {
             "DNS URL must not contain userinfo credentials",
         ));
     }
+    validate_dns_authority(authority)?;
     Ok(DnsUrl(raw.to_owned()))
+}
+
+fn validate_dns_authority(authority: &str) -> Result<(), ProtocolError> {
+    let bad = || ProtocolError::new("bad_dns_url", "DNS URL authority is malformed");
+
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((addr, rest)) = bracketed.split_once(']') else {
+            return Err(bad());
+        };
+        if addr.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(bad());
+        }
+        if rest.is_empty() {
+            return Ok(());
+        }
+        let Some(port) = rest.strip_prefix(':') else {
+            return Err(bad());
+        };
+        validate_dns_port(port).map_err(|_| bad())
+    } else {
+        if authority.contains(['[', ']']) {
+            return Err(bad());
+        }
+        let (host, port) = match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        };
+        validate_dns_host(host).map_err(|_| bad())?;
+        if let Some(port) = port {
+            validate_dns_port(port).map_err(|_| bad())?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_dns_host(host: &str) -> Result<(), ()> {
+    if host.is_empty() || host.len() > 253 {
+        return Err(());
+    }
+    for label in host.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(());
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return Err(());
+        }
+        if !label
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            return Err(());
+        }
+    }
+    Ok(())
+}
+
+fn validate_dns_port(port: &str) -> Result<(), ()> {
+    if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(());
+    }
+    if port.starts_with('0') {
+        return Err(());
+    }
+    let value: u16 = port.parse().map_err(|_| ())?;
+    if value == 0 {
+        return Err(());
+    }
+    Ok(())
 }
 
 fn parse_debug_minutes(arg: &str) -> Result<DebugLogMinutes, ProtocolError> {
@@ -517,8 +586,8 @@ mod tests {
         );
 
         let max_url = format!(
-            "https://{}",
-            "a".repeat(MAX_DNS_URL_BYTES - "https://".len())
+            "https://dns.example/{}",
+            "a".repeat(MAX_DNS_URL_BYTES - "https://dns.example/".len())
         );
         let command = format!("SET_DNS {max_url}");
         assert_eq!(command.len(), MAX_LINE_BYTES - 2);
@@ -674,5 +743,34 @@ mod tests {
         let rendered = format!("{error:?} {error} {}", format_err_reply(error));
         assert!(!rendered.contains(secret));
         assert!(!rendered.contains("user:"));
+    }
+
+    #[test]
+    fn rejects_malformed_dns_authority() {
+        for url in [
+            "https://:443",
+            "https://[]",
+            "https://example.com:99999",
+            "https://example.com:0",
+            "https://a..b/",
+            "https://foo-.bar.com/",
+            "https://foo.-bar.com/",
+            "https://[::1",
+            "https://[::1]x",
+            "https://[127.0.0.1]",
+            "https://[::1]:",
+            "https://example.com:+443",
+            "https://example.com:0443",
+        ] {
+            let error = parse_dns_url(url).expect_err("malformed authority must be rejected");
+            assert_eq!(error.code, "bad_dns_url", "url: {url}");
+        }
+
+        let host = parse_dns_url("https://dns.example.com/dns-query")
+            .expect("valid hostname DNS URL must pass");
+        assert_eq!(host.as_str(), "https://dns.example.com/dns-query");
+        let ipv6 = parse_dns_url("https://[::1]:8443/dns-query")
+            .expect("valid bracketed IPv6 DNS URL must pass");
+        assert_eq!(ipv6.as_str(), "https://[::1]:8443/dns-query");
     }
 }

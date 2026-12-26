@@ -28,19 +28,26 @@ key = "<GENERATED_KEY>"
   `0600` olur. İlk deneme için `[[v2.users]]` bloğunu geçici bir
   `beam generate-v2 --host <VPS_IP>` çıktısıyla doldurun.
 - Güvenlik duvarında TCP/8443'ü yalnızca test için açın.
-- `beam --check -c /etc/beam/config.toml` ile doğrulayın, sonra servisi
-  yeniden başlatın: `sudo systemctl restart beam`.
+- Önce yedek alın: `sudo cp /etc/beam/config.toml /etc/beam/config.toml.bak`.
+  `[v2]` bloğu v1 (TCP/443) ile aynı `beam` unit'ini paylaşır; hatalı bir
+  `[v2]` bloğu veya yazılamayan cert/key yolu ortak unit'in başlamasını
+  engeller ve geri alınana kadar v1'i de durdurur.
+- `sudo beam --check -c /etc/beam/config.toml` ile doğrulayın, sonra servisi
+  yeniden başlatın: `sudo systemctl restart beam`. Başlamazsa yedekten geri
+  dönüp `sudo systemctl restart beam` yapın.
 
 ## 2. `cert_pin` al, kullanıcı ve link üret
 
 - Başlangıç logundan `cert_pin` değerini okuyun:
 
 ```bash
-journalctl -u beam -b --no-pager | grep "Beam v2 TLS 1.3 certificate ready"
+sudo journalctl -u beam -b --no-pager | grep "Beam v2 TLS 1.3 certificate ready"
 ```
 
 Log satırındaki `cert_pin=<43-karakter>` değerini kopyalayın. Gerekirse
-`RUST_LOG=info` ile servisi yeniden başlatın.
+`RUST_LOG=info`'yu inline shell değişkeni olarak değil, `sudo systemctl edit beam`
+ile environment drop-in'i olarak ekleyin (`[Service]` altına
+`Environment=RUST_LOG=info`) ve `sudo systemctl restart beam` çalıştırın.
 
 - Pin ile yeni kullanıcı ve `beam2://...&pin=...` linkini üretin:
 
@@ -49,12 +56,16 @@ Log satırındaki `cert_pin=<43-karakter>` değerini kopyalayın. Gerekirse
 ```
 
 Çıktıdaki `[[v2.users]]` bloğunu `/etc/beam/config.toml` içindeki geçici
-blokla değiştirin, `beam2://` linkini `v2-link.txt` dosyasına alın
-(`chmod 600 v2-link.txt`) ve servisi yeniden başlatın. Sertifika
+blokla değiştirin (öncesinde yedek alın; hatalı blok ortak `beam` unit'ini
+ve v1'i durdurur), `beam2://` linkini `v2-link.txt` dosyasına alın
+(`chmod 600 v2-link.txt`) ve `sudo systemctl restart beam` çalıştırın. Sertifika
 dosyaları kalıcı olduğu için `cert_pin` değişmez; logdan tekrar kontrol
 edebilirsiniz.
 
 ## 3. Canlı bağlantıyı güvenle test et
+
+`v2-link.txt` dosyasını VPS'ten **istemci makinesine** güvenli bir kanalla
+(ör. `scp`) aktarın; komut **istemcide**, VPS'te değil çalıştırılır:
 
 ```bash
 beam-client --probe-v2 < v2-link.txt
@@ -92,7 +103,8 @@ bash scripts/bench-3way.sh --dry-run
 
 - `/etc/beam/config.toml` içinden `[v2]` bloğunu ve `[[v2.users]]`
   satırlarını kaldırın. v1 `[server]` ayarına dokunmayın.
-- `beam --check -c /etc/beam/config.toml` ile doğrulayın ve
+- `sudo beam --check -c /etc/beam/config.toml` ile doğrulayın ve
+  (yedek alın; hatalı config ortak `beam` unit'ini ve v1'i durdurur)
   `sudo systemctl restart beam` çalıştırın. v1'in TCP/443'te çalışmaya
   devam ettiğini kontrol edin.
 - İsteğe bağlı: `/etc/beam/v2-cert.der` ve `/etc/beam/v2-key.der`
