@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use zeroize::Zeroizing;
@@ -23,6 +23,7 @@ use super::frame::{
     write_frame, write_frame_with_buf,
 };
 use super::{AUTH_KEY_LEN, NONCE_LEN, PROTOCOL_VERSION};
+pub use crate::client::SocketProtector;
 
 /// Tight upper bound for pre-auth `AuthAck` frames.
 const MAX_AUTH_FRAME_LEN: usize = 128;
@@ -35,6 +36,9 @@ pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Default deadline for client frame writes and TLS shutdown.
 pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default maximum concurrently tracked streams per lane (matches the server).
+pub const DEFAULT_MAX_STREAMS_PER_LANE: usize = 128;
 
 /// Errors returned by Beam v2 client operations.
 ///
@@ -91,6 +95,12 @@ pub struct V2ClientConfig {
     pub handshake_timeout: Duration,
     /// Deadline for frame writes and TLS shutdown.
     pub io_timeout: Duration,
+    /// Hook that protects the socket before it connects. `None` dials directly.
+    pub socket_protector: Option<SocketProtector>,
+    /// IPv6 variant of [`Self::socket_protector`].
+    pub socket_protector_v6: Option<SocketProtector>,
+    /// Maximum concurrently tracked streams per lane.
+    pub max_streams_per_lane: usize,
 }
 
 impl V2ClientConfig {
@@ -107,7 +117,22 @@ impl V2ClientConfig {
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             io_timeout: DEFAULT_IO_TIMEOUT,
+            socket_protector: None,
+            socket_protector_v6: None,
+            max_streams_per_lane: DEFAULT_MAX_STREAMS_PER_LANE,
         }
+    }
+
+    /// Sets the pre-connect socket protector hook.
+    pub fn with_socket_protector(mut self, protector: SocketProtector) -> Self {
+        self.socket_protector = Some(protector);
+        self
+    }
+
+    /// Sets the maximum concurrently tracked streams per lane.
+    pub fn with_max_streams_per_lane(mut self, max_streams_per_lane: usize) -> Self {
+        self.max_streams_per_lane = max_streams_per_lane;
+        self
     }
 
     /// Builds a fail-closed pinned TLS 1.3 client configuration from a parsed
@@ -131,6 +156,18 @@ impl fmt::Debug for V2ClientConfig {
             .field("connect_timeout", &self.connect_timeout)
             .field("handshake_timeout", &self.handshake_timeout)
             .field("io_timeout", &self.io_timeout)
+            .field(
+                "socket_protector",
+                &self.socket_protector.as_ref().map(|_| "<socket_protector>"),
+            )
+            .field(
+                "socket_protector_v6",
+                &self
+                    .socket_protector_v6
+                    .as_ref()
+                    .map(|_| "<socket_protector>"),
+            )
+            .field("max_streams_per_lane", &self.max_streams_per_lane)
             .finish()
     }
 }
@@ -161,6 +198,19 @@ impl V2Session {
         Self::connect_with_version(server_addr, config, channel, PROTOCOL_VERSION).await
     }
 
+    /// Connects using pre-resolved candidate addresses within one shared
+    /// connect deadline, preferring the caller's order.
+    pub async fn connect_candidates<I>(
+        candidates: I,
+        config: &V2ClientConfig,
+        channel: ChannelKind,
+    ) -> Result<Self, V2ClientError>
+    where
+        I: IntoIterator<Item = SocketAddr>,
+    {
+        Self::connect_candidates_with_version(candidates, config, channel, PROTOCOL_VERSION).await
+    }
+
     /// Resolves `link.host:link.port` with a bounded deadline (preferring IPv4)
     /// and connects using the link's mandatory SHA-256 certificate pin.
     pub async fn connect_from_link(
@@ -168,7 +218,6 @@ impl V2Session {
         channel: ChannelKind,
     ) -> Result<Self, V2ClientError> {
         let config = V2ClientConfig::from_link(link)?;
-        let server_name = parse_sni(&config.sni)?;
         let deadline = tokio::time::Instant::now()
             .checked_add(config.connect_timeout)
             .ok_or(V2ClientError::Timeout)?;
@@ -182,10 +231,51 @@ impl V2Session {
                 }
             })?;
         addrs.sort_by_key(|addr| !addr.is_ipv4());
+        Self::connect_candidates_until(addrs, &config, channel, PROTOCOL_VERSION, deadline).await
+    }
+
+    /// Connects like [`Self::connect`] but advertises an explicit protocol
+    /// `version`, which is useful for testing version mismatch handling.
+    pub async fn connect_with_version(
+        server_addr: SocketAddr,
+        config: &V2ClientConfig,
+        channel: ChannelKind,
+        version: u8,
+    ) -> Result<Self, V2ClientError> {
+        Self::connect_candidates_with_version([server_addr], config, channel, version).await
+    }
+
+    async fn connect_candidates_with_version<I>(
+        candidates: I,
+        config: &V2ClientConfig,
+        channel: ChannelKind,
+        version: u8,
+    ) -> Result<Self, V2ClientError>
+    where
+        I: IntoIterator<Item = SocketAddr>,
+    {
+        let deadline = tokio::time::Instant::now()
+            .checked_add(config.connect_timeout)
+            .ok_or(V2ClientError::Timeout)?;
+        Self::connect_candidates_until(candidates, config, channel, version, deadline).await
+    }
+
+    async fn connect_candidates_until<I>(
+        candidates: I,
+        config: &V2ClientConfig,
+        channel: ChannelKind,
+        version: u8,
+        deadline: tokio::time::Instant,
+    ) -> Result<Self, V2ClientError>
+    where
+        I: IntoIterator<Item = SocketAddr>,
+    {
+        let server_name = parse_sni(&config.sni)?;
+        let addrs: Vec<SocketAddr> = candidates.into_iter().collect();
         if addrs.is_empty() {
             return Err(V2ClientError::Io(std::io::Error::new(
                 ErrorKind::NotFound,
-                "no addresses resolved for beam2 server",
+                "no candidate addresses for beam2 server",
             )));
         }
         let mut last_err = None;
@@ -203,18 +293,15 @@ impl V2Session {
             } else {
                 remaining
             };
-            match tokio::time::timeout(attempt, TcpStream::connect(addr)).await {
+            match tokio::time::timeout(attempt, connect_tcp_candidate(addr, config)).await {
                 Ok(Ok(tcp)) => {
-                    return Self::finish_handshake(
-                        tcp,
-                        server_name,
-                        &config,
-                        channel,
-                        PROTOCOL_VERSION,
-                    )
-                    .await;
+                    return Self::finish_handshake(tcp, server_name, config, channel, version)
+                        .await;
                 }
-                Ok(Err(err)) => last_err = Some(err),
+                Ok(Err(CandidateError::Protect(err))) => {
+                    return Err(V2ClientError::Io(err));
+                }
+                Ok(Err(CandidateError::Io(err))) => last_err = Some(err),
                 Err(_) if has_more => {
                     last_err = Some(std::io::Error::new(
                         ErrorKind::TimedOut,
@@ -230,21 +317,6 @@ impl V2Session {
                 "no addresses resolved for beam2 server",
             )
         })))
-    }
-
-    /// Connects like [`Self::connect`] but advertises an explicit protocol
-    /// `version`, which is useful for testing version mismatch handling.
-    pub async fn connect_with_version(
-        server_addr: SocketAddr,
-        config: &V2ClientConfig,
-        channel: ChannelKind,
-        version: u8,
-    ) -> Result<Self, V2ClientError> {
-        let server_name = parse_sni(&config.sni)?;
-        let tcp = tokio::time::timeout(config.connect_timeout, TcpStream::connect(server_addr))
-            .await
-            .map_err(|_| V2ClientError::Timeout)??;
-        Self::finish_handshake(tcp, server_name, config, channel, version).await
     }
 
     async fn finish_handshake(
@@ -457,6 +529,47 @@ impl V2Session {
         self.ensure_healthy()?;
         Ok(self.stream.into_inner())
     }
+}
+
+enum CandidateError {
+    Protect(std::io::Error),
+    Io(std::io::Error),
+}
+
+/// Connects one candidate socket after running the pre-connect protector hook.
+async fn connect_tcp_candidate(
+    addr: SocketAddr,
+    config: &V2ClientConfig,
+) -> Result<TcpStream, CandidateError> {
+    let socket = match addr {
+        SocketAddr::V4(_) => TcpSocket::new_v4(),
+        SocketAddr::V6(_) => TcpSocket::new_v6(),
+    }
+    .map_err(CandidateError::Io)?;
+    // The protector must run before `connect`, or the connect leaves the VPN
+    // through the tunnel it is meant to serve.
+    if let Some(protector) = protector_for_addr(config, addr) {
+        protector(raw_socket(&socket)).map_err(CandidateError::Protect)?;
+    }
+    socket.connect(addr).await.map_err(CandidateError::Io)
+}
+
+fn protector_for_addr(config: &V2ClientConfig, addr: SocketAddr) -> Option<SocketProtector> {
+    if addr.is_ipv6() && config.socket_protector_v6.is_some() {
+        config.socket_protector_v6.clone()
+    } else {
+        config.socket_protector.clone()
+    }
+}
+
+#[cfg(unix)]
+fn raw_socket<S: std::os::fd::AsRawFd>(socket: &S) -> std::os::fd::RawFd {
+    socket.as_raw_fd()
+}
+
+#[cfg(windows)]
+fn raw_socket<S: std::os::windows::io::AsRawSocket>(socket: &S) -> std::os::windows::io::RawSocket {
+    socket.as_raw_socket()
 }
 
 /// Parses a DNS-only SNI into a static rustls server name.

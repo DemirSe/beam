@@ -5,7 +5,7 @@
 //! wall-clock sleeps are required.
 
 use std::io::ErrorKind;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -25,6 +25,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
+use tokio_rustls::TlsAcceptor;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use zeroize::Zeroizing;
@@ -204,6 +205,53 @@ async fn spawn_udp_echo() -> UdpEcho {
         }
     });
     UdpEcho { port, task }
+}
+
+async fn spawn_recording_server(
+    server_tls: Arc<rustls::ServerConfig>,
+) -> (SocketAddr, mpsc::UnboundedReceiver<Frame>, JoinHandle<()>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind recording server");
+    let addr = listener.local_addr().expect("recording server addr");
+    let (frame_tx, frame_rx) = mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            let _ = tcp.set_nodelay(true);
+            let acceptor = TlsAcceptor::from(Arc::clone(&server_tls));
+            let frame_tx = frame_tx.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let Ok(Some(Frame::AuthHello { version, .. })) = read_frame(&mut tls).await else {
+                    return;
+                };
+                if write_frame(
+                    &mut tls,
+                    &Frame::AuthAck {
+                        version,
+                        ok: true,
+                        code: AuthCode::Ok,
+                    },
+                )
+                .await
+                .is_err()
+                {
+                    return;
+                }
+                while let Ok(Some(frame)) = read_frame(&mut tls).await {
+                    if frame_tx.send(frame).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (addr, frame_rx, task)
 }
 
 async fn raw_tls_connect(
@@ -786,7 +834,7 @@ async fn beam2_link_pin_connects_and_rejects_missing_or_wrong_pin() {
         let alice_key = test_key(0x11);
         let good_link = beam_core::v2::link::BeamV2Link {
             key: Zeroizing::new(alice_key),
-            host: server.addr.ip().to_string(),
+            host: "localhost".to_owned(),
             port: server.addr.port(),
             sni: TEST_SNI.to_owned(),
             name: "alice".to_owned(),
@@ -1242,18 +1290,653 @@ async fn v2_mux_control_bulk_udp_ping_round_trip() {
         assert_eq!(&bulk_buf, b"hello-mux-bulk");
 
         let udp_target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, udp_echo.port);
-        mux.send_udp(99, udp_target.clone(), Bytes::from_static(b"mux-udp"))
+        let mut udp_stream = mux.open_udp(udp_target.clone()).expect("open udp");
+        let udp_id = udp_stream.stream_id();
+        udp_stream
+            .send(Bytes::from_static(b"mux-udp"))
             .expect("send udp");
-        let reply = timeout(IO_TIMEOUT, mux.recv_udp())
+        let reply = timeout(IO_TIMEOUT, udp_stream.recv())
             .await
             .expect("udp recv timeout")
+            .expect("udp recv")
             .expect("udp reply");
-        assert_eq!(reply.stream_id, 99);
+        assert_eq!(reply.stream_id, udp_id);
         assert_eq!(reply.target, udp_target);
         assert_eq!(reply.data.as_ref(), b"mux-udp");
+        udp_stream.close().await.expect("close udp");
 
         bulk_stream.shutdown().await.expect("shutdown bulk");
         control_stream.shutdown().await.expect("shutdown control");
+        mux.close().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn socket_protector_runs_before_connect_and_failure_aborts() {
+    use beam_core::v2::mux::{V2MuxClient, V2MuxError};
+    use std::sync::Mutex as StdMutex;
+
+    timeout(TEST_TIMEOUT, async {
+        let TlsMaterial {
+            client: client_tls, ..
+        } = tls_material();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind protected listener");
+        let addr = listener.local_addr().expect("protected listener addr");
+        let events = Arc::new(StdMutex::new(Vec::<&'static str>::new()));
+        let accept_events = Arc::clone(&events);
+        let accept_task = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("accept protected dial");
+            accept_events.lock().expect("events lock").push("accept");
+            drop(socket);
+        });
+
+        let mut cfg = client_config(Arc::clone(&client_tls), test_key(0x11));
+        let protect_events = Arc::clone(&events);
+        cfg.socket_protector = Some(Arc::new(move |_fd| {
+            protect_events.lock().expect("events lock").push("protect");
+            Ok(())
+        }));
+        let _ = V2Session::connect(addr, &cfg, ChannelKind::Control).await;
+        accept_task.await.expect("accept task join");
+        let recorded = events.lock().expect("events lock").clone();
+        assert_eq!(recorded, vec!["protect", "accept"]);
+
+        // A protector failure must abort before connect for both session and mux.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind abort listener");
+        let addr = listener.local_addr().expect("abort listener addr");
+        let mut bad_cfg = client_config(Arc::clone(&client_tls), test_key(0x11));
+        bad_cfg.socket_protector = Some(Arc::new(|_fd| {
+            Err(std::io::Error::new(ErrorKind::PermissionDenied, "blocked"))
+        }));
+        let error = V2Session::connect(addr, &bad_cfg, ChannelKind::Control)
+            .await
+            .expect_err("failing protector must abort session connect");
+        match error {
+            V2ClientError::Io(error) => assert_eq!(error.kind(), ErrorKind::PermissionDenied),
+            other => panic!("unexpected session error: {other:?}"),
+        }
+        let mux_error = V2MuxClient::connect(addr, Arc::new(bad_cfg))
+            .await
+            .err()
+            .expect("failing protector must abort mux connect");
+        match mux_error {
+            V2MuxError::Client(V2ClientError::Io(error)) => {
+                assert_eq!(error.kind(), ErrorKind::PermissionDenied)
+            }
+            other => panic!("unexpected mux error: {other:?}"),
+        }
+        assert!(
+            timeout(Duration::from_millis(200), listener.accept())
+                .await
+                .is_err(),
+            "failed protector must not connect"
+        );
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pre_resolved_candidates_fallback_and_empty_list_rejected() {
+    use beam_core::v2::mux::V2MuxClient;
+
+    timeout(TEST_TIMEOUT, async {
+        let TlsMaterial {
+            server: server_tls,
+            client: client_tls,
+        } = tls_material();
+        let mut server =
+            TestServer::start(server_config(server_tls, alice_bob_identities(), true)).await;
+        let closed_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind closed listener");
+        let bad_addr = closed_listener.local_addr().expect("closed listener addr");
+        drop(closed_listener);
+
+        let cfg = client_config(Arc::clone(&client_tls), test_key(0x11));
+        let empty =
+            V2Session::connect_candidates(Vec::<SocketAddr>::new(), &cfg, ChannelKind::Control)
+                .await;
+        assert!(matches!(
+            empty,
+            Err(V2ClientError::Io(error)) if error.kind() == ErrorKind::NotFound
+        ));
+
+        let mut session =
+            V2Session::connect_candidates([bad_addr, server.addr], &cfg, ChannelKind::Control)
+                .await
+                .expect("candidate fallback connect");
+        assert_eq!(
+            session.ping(9, Duration::from_secs(2)).await.expect("ping"),
+            9
+        );
+        session.shutdown().await.expect("shutdown");
+        assert_eq!(
+            server.next_outcome().await,
+            ConnectionOutcome::Accepted {
+                user_name: "alice".to_owned(),
+                channel: ChannelKind::Control,
+            }
+        );
+
+        let mux = V2MuxClient::connect_candidates(
+            [bad_addr, server.addr],
+            Arc::new(client_config(Arc::clone(&client_tls), test_key(0x22))),
+        )
+        .await
+        .expect("mux candidate fallback connect");
+        assert_eq!(mux.ping(IO_TIMEOUT).await.expect("mux ping"), 1);
+        mux.close().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mux_stream_close_codes_and_normal_eof() {
+    use beam_core::v2::mux::V2MuxClient;
+
+    timeout(TEST_TIMEOUT, async {
+        // Egress blocked -> PermissionDenied.
+        let TlsMaterial {
+            server: blocked_tls,
+            client: blocked_client,
+        } = tls_material();
+        let blocked_server =
+            TestServer::start(server_config(blocked_tls, alice_bob_identities(), false)).await;
+        let blocked_mux = V2MuxClient::connect(
+            blocked_server.addr,
+            Arc::new(client_config(blocked_client, test_key(0x11))),
+        )
+        .await
+        .expect("blocked mux connect");
+        let mut blocked = blocked_mux
+            .open_tcp(TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 9))
+            .await
+            .expect("open blocked stream");
+        let mut buf = [0u8; 8];
+        let error = blocked
+            .read(&mut buf)
+            .await
+            .expect_err("blocked stream must error");
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        drop(blocked);
+        blocked_mux.close().await;
+
+        // UDP egress blocked -> PermissionDenied.
+        let TlsMaterial {
+            server: udp_tls,
+            client: udp_client,
+        } = tls_material();
+        let udp_server =
+            TestServer::start(server_config(udp_tls, alice_bob_identities(), false)).await;
+        let udp_mux = V2MuxClient::connect(
+            udp_server.addr,
+            Arc::new(client_config(udp_client, test_key(0x11))),
+        )
+        .await
+        .expect("udp mux connect");
+        let mut blocked_udp = udp_mux
+            .open_udp(TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 9))
+            .expect("open blocked udp");
+        blocked_udp
+            .send(Bytes::from_static(b"blocked"))
+            .expect("send blocked udp");
+        let error = timeout(IO_TIMEOUT, blocked_udp.recv())
+            .await
+            .expect("blocked udp recv timeout")
+            .expect_err("blocked udp must error");
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        drop(blocked_udp);
+        udp_mux.close().await;
+
+        // Server stream limit -> Rejected -> ConnectionRefused.
+        let hold_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind held target");
+        let hold_port = hold_listener.local_addr().expect("held target addr").port();
+        let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+        let hold_task = tokio::spawn(async move {
+            let (socket, _) = hold_listener.accept().await.expect("accept held stream");
+            let _ = held_tx.send(());
+            let _socket = socket;
+            std::future::pending::<()>().await;
+        });
+        let TlsMaterial {
+            server: reject_tls,
+            client: reject_client,
+        } = tls_material();
+        let mut reject_cfg = server_config(reject_tls, alice_bob_identities(), true);
+        if let Some(inner) = Arc::get_mut(&mut reject_cfg) {
+            inner.max_streams_per_conn = 1;
+        }
+        let reject_server = TestServer::start(reject_cfg).await;
+        let reject_mux = V2MuxClient::connect(
+            reject_server.addr,
+            Arc::new(client_config(reject_client, test_key(0x22))),
+        )
+        .await
+        .expect("reject mux connect");
+        let held = reject_mux
+            .open_tcp(TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, hold_port))
+            .await
+            .expect("open held stream");
+        timeout(IO_TIMEOUT, held_rx)
+            .await
+            .expect("held stream accept timeout")
+            .expect("held stream accept channel");
+        let mut rejected = reject_mux
+            .open_tcp(TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, hold_port))
+            .await
+            .expect("open rejected stream");
+        let error = rejected
+            .read(&mut buf)
+            .await
+            .expect_err("rejected stream must error");
+        assert_eq!(error.kind(), ErrorKind::ConnectionRefused);
+        assert_eq!(error.to_string(), "v2 stream rejected by peer");
+        drop(rejected);
+        drop(held);
+        hold_task.abort();
+        reject_mux.close().await;
+
+        // Normal close -> data then clean EOF.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind bye target");
+        let port = listener.local_addr().expect("bye target addr").port();
+        let bye_task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept bye target");
+            socket.write_all(b"bye").await.expect("write bye");
+            socket.shutdown().await.expect("shutdown bye");
+        });
+        let TlsMaterial {
+            server: ok_tls,
+            client: ok_client,
+        } = tls_material();
+        let ok_server =
+            TestServer::start(server_config(ok_tls, alice_bob_identities(), true)).await;
+        let ok_mux = V2MuxClient::connect(
+            ok_server.addr,
+            Arc::new(client_config(ok_client, test_key(0x11))),
+        )
+        .await
+        .expect("ok mux connect");
+        let mut normal = ok_mux
+            .open_tcp(TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, port))
+            .await
+            .expect("open normal stream");
+        let mut data = Vec::new();
+        normal
+            .read_to_end(&mut data)
+            .await
+            .expect("normal EOF read");
+        assert_eq!(data, b"bye");
+        bye_task.await.expect("bye target join");
+        ok_mux.close().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mux_tcp_burst_write_applies_backpressure_without_wouldblock() {
+    use beam_core::v2::mux::V2MuxClient;
+
+    timeout(TEST_TIMEOUT, async {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind sink");
+        let port = listener.local_addr().expect("sink addr").port();
+        let total = 4 * 1024 * 1024;
+        let sink_task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept sink");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let mut got = 0usize;
+            let mut buf = vec![0u8; 64 * 1024];
+            while got < total {
+                let read = socket.read(&mut buf).await.expect("sink read");
+                assert!(read > 0, "sink hit premature EOF at {got}/{total}");
+                got += read;
+            }
+            socket.write_all(b"OK").await.expect("sink ack");
+        });
+
+        let TlsMaterial {
+            server: server_tls,
+            client: client_tls,
+        } = tls_material();
+        let server =
+            TestServer::start(server_config(server_tls, alice_bob_identities(), true)).await;
+        let mux = V2MuxClient::connect(
+            server.addr,
+            Arc::new(client_config(client_tls, test_key(0x11))),
+        )
+        .await
+        .expect("mux connect");
+        let mut stream = mux
+            .open_tcp(TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, port))
+            .await
+            .expect("open stream");
+        let payload = vec![0x5Au8; total];
+        stream
+            .write_all(&payload)
+            .await
+            .expect("burst write must backpressure, not fail");
+        let mut ack = [0u8; 2];
+        stream.read_exact(&mut ack).await.expect("read sink ack");
+        assert_eq!(&ack, b"OK");
+        stream.shutdown().await.expect("shutdown stream");
+        sink_task.await.expect("sink task join");
+        mux.close().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mux_tcp_udp_ids_do_not_collide_and_udp_routes_per_stream() {
+    use beam_core::v2::mux::{V2MuxClient, V2MuxError};
+
+    timeout(TEST_TIMEOUT, async {
+        let echo = spawn_tcp_echo().await;
+        let udp_a_echo = spawn_udp_echo().await;
+        let udp_b_echo = spawn_udp_echo().await;
+        let TlsMaterial {
+            server: server_tls,
+            client: client_tls,
+        } = tls_material();
+        let server =
+            TestServer::start(server_config(server_tls, alice_bob_identities(), true)).await;
+        let mux = V2MuxClient::connect(
+            server.addr,
+            Arc::new(client_config(client_tls, test_key(0x11))),
+        )
+        .await
+        .expect("mux connect");
+
+        let mut tcp = mux
+            .open_tcp(TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, echo.port))
+            .await
+            .expect("open tcp");
+        let tcp_id = tcp.stream_id();
+        let target_a = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, udp_a_echo.port);
+        let target_b = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, udp_b_echo.port);
+        let mut udp_a = mux.open_udp(target_a.clone()).expect("open udp a");
+        let mut udp_b = mux.open_udp(target_b.clone()).expect("open udp b");
+        let id_a = udp_a.stream_id();
+        let id_b = udp_b.stream_id();
+        assert_ne!(tcp_id, id_a);
+        assert_ne!(tcp_id, id_b);
+        assert_ne!(id_a, id_b);
+
+        tcp.write_all(b"tcp-ok").await.expect("write tcp");
+        let mut tcp_buf = [0u8; 6];
+        tcp.read_exact(&mut tcp_buf).await.expect("read tcp");
+        assert_eq!(&tcp_buf, b"tcp-ok");
+
+        mux.close_udp(tcp_id)
+            .await
+            .expect("close_udp must ignore TCP stream");
+        tcp.write_all(b"still-tcp")
+            .await
+            .expect("write tcp after close_udp");
+        let mut tcp_buf2 = [0u8; 9];
+        tcp.read_exact(&mut tcp_buf2)
+            .await
+            .expect("read tcp after close_udp");
+        assert_eq!(&tcp_buf2, b"still-tcp");
+
+        udp_a
+            .send(Bytes::from_static(b"alpha"))
+            .expect("send udp a");
+        udp_b.send(Bytes::from_static(b"beta")).expect("send udp b");
+        let reply_a = timeout(IO_TIMEOUT, udp_a.recv())
+            .await
+            .expect("udp a recv timeout")
+            .expect("udp a recv")
+            .expect("udp a reply");
+        let reply_b = timeout(IO_TIMEOUT, udp_b.recv())
+            .await
+            .expect("udp b recv timeout")
+            .expect("udp b recv")
+            .expect("udp b reply");
+        assert_eq!(reply_a.stream_id, id_a);
+        assert_eq!(reply_a.target, target_a);
+        assert_eq!(reply_a.data.as_ref(), b"alpha");
+        assert_eq!(reply_b.stream_id, id_b);
+        assert_eq!(reply_b.target, target_b);
+        assert_eq!(reply_b.data.as_ref(), b"beta");
+
+        mux.close_udp(id_b).await.expect("close udp b");
+        assert!(matches!(
+            udp_b.send(Bytes::from_static(b"closed")),
+            Err(V2MuxError::Closed)
+        ));
+        assert!(
+            timeout(IO_TIMEOUT, udp_b.recv())
+                .await
+                .expect("udp b close recv timeout")
+                .expect("udp b recv")
+                .is_none()
+        );
+
+        udp_a
+            .send(Bytes::from_static(b"again"))
+            .expect("send udp a again");
+        let reply_a2 = timeout(IO_TIMEOUT, udp_a.recv())
+            .await
+            .expect("udp a2 recv timeout")
+            .expect("udp a2 recv")
+            .expect("udp a2 reply");
+        assert_eq!(reply_a2.data.as_ref(), b"again");
+
+        drop(udp_a);
+        drop(udp_b);
+        drop(tcp);
+        mux.close().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mux_close_udp_and_shutdown_emit_full_stream_close() {
+    use beam_core::v2::mux::V2MuxClient;
+
+    timeout(TEST_TIMEOUT, async {
+        let TlsMaterial {
+            server: server_tls,
+            client: client_tls,
+        } = tls_material();
+        let (addr, mut frames, task) = spawn_recording_server(server_tls).await;
+        let mux = V2MuxClient::connect(addr, Arc::new(client_config(client_tls, test_key(0x11))))
+            .await
+            .expect("mux connect");
+        let mut tcp = mux
+            .open_tcp(TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 53))
+            .await
+            .expect("open tcp");
+        let tcp_id = tcp.stream_id();
+        let udp = mux
+            .open_udp(TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 53))
+            .expect("open udp");
+        let udp_id = udp.stream_id();
+        assert_ne!(tcp_id, udp_id);
+
+        tcp.shutdown().await.expect("shutdown tcp");
+        mux.close_udp(udp_id).await.expect("close udp");
+
+        let mut saw_open = false;
+        let mut saw_tcp_close = false;
+        let mut saw_udp_close = false;
+        while !(saw_open && saw_tcp_close && saw_udp_close) {
+            let frame = timeout(IO_TIMEOUT, frames.recv())
+                .await
+                .expect("frame timeout")
+                .expect("frame channel closed");
+            match frame {
+                Frame::StreamOpen { stream_id, .. } if stream_id == tcp_id => saw_open = true,
+                Frame::StreamClose { stream_id, code } if stream_id == tcp_id => {
+                    assert_eq!(code, CloseCode::Normal);
+                    saw_tcp_close = true;
+                }
+                Frame::StreamClose { stream_id, code } if stream_id == udp_id => {
+                    assert_eq!(code, CloseCode::Normal);
+                    saw_udp_close = true;
+                }
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+        drop(udp);
+        let probe = mux
+            .open_udp(TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 53))
+            .expect("open probe udp");
+        let probe_id = probe.stream_id();
+        probe
+            .send(Bytes::from_static(b"probe"))
+            .expect("send probe udp");
+        let next = timeout(IO_TIMEOUT, frames.recv())
+            .await
+            .expect("probe frame timeout")
+            .expect("frame channel closed");
+        match next {
+            Frame::UdpDatagram { stream_id, .. } => assert_eq!(stream_id, probe_id),
+            other => panic!("unexpected frame after UDP close: {other:?}"),
+        }
+        drop(probe);
+        drop(tcp);
+        mux.close().await;
+        task.abort();
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mux_rejects_ipv6_targets_before_network() {
+    use beam_core::v2::mux::{V2MuxClient, V2MuxError};
+
+    timeout(TEST_TIMEOUT, async {
+        let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, 443));
+        assert!(matches!(
+            TargetAddr::try_from(v6),
+            Err(V2MuxError::Ipv6Unsupported)
+        ));
+
+        let TlsMaterial {
+            server: server_tls,
+            client: client_tls,
+        } = tls_material();
+        let server =
+            TestServer::start(server_config(server_tls, alice_bob_identities(), true)).await;
+        let mux = V2MuxClient::connect(
+            server.addr,
+            Arc::new(client_config(client_tls, test_key(0x11))),
+        )
+        .await
+        .expect("mux connect");
+        assert!(matches!(
+            mux.open_tcp_addr(v6).await,
+            Err(V2MuxError::Ipv6Unsupported)
+        ));
+        assert!(matches!(
+            mux.open_bulk_tcp_addr(v6).await,
+            Err(V2MuxError::Ipv6Unsupported)
+        ));
+        assert!(matches!(
+            mux.open_udp_addr(v6),
+            Err(V2MuxError::Ipv6Unsupported)
+        ));
+        mux.close().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mux_enforces_configurable_stream_limit_and_fails_closed() {
+    use beam_core::v2::mux::{V2MuxClient, V2MuxError};
+
+    timeout(TEST_TIMEOUT, async {
+        let echo = spawn_tcp_echo().await;
+        let TlsMaterial {
+            server: server_tls,
+            client: client_tls,
+        } = tls_material();
+        let server =
+            TestServer::start(server_config(server_tls, alice_bob_identities(), true)).await;
+        let mut cfg = client_config(client_tls, test_key(0x11));
+        assert_eq!(cfg.max_streams_per_lane, 128);
+        cfg.max_streams_per_lane = 2;
+        let mux = V2MuxClient::connect(server.addr, Arc::new(cfg))
+            .await
+            .expect("mux connect");
+        let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, echo.port);
+
+        let tcp = mux.open_tcp(target.clone()).await.expect("first tcp");
+        let udp = mux.open_udp(target.clone()).expect("first udp");
+        assert!(matches!(
+            mux.open_tcp(target.clone()).await,
+            Err(V2MuxError::LimitReached)
+        ));
+        assert!(matches!(
+            mux.open_udp(target.clone()),
+            Err(V2MuxError::LimitReached)
+        ));
+
+        drop(tcp);
+        let tcp2 = mux
+            .open_tcp(target)
+            .await
+            .expect("slot released after drop");
+        drop(tcp2);
+        drop(udp);
+        mux.close().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mux_detects_dead_lane_with_is_closed() {
+    use beam_core::v2::mux::{V2MuxClient, V2MuxError};
+
+    timeout(TEST_TIMEOUT, async {
+        let TlsMaterial {
+            server: server_tls,
+            client: client_tls,
+        } = tls_material();
+        let mut cfg = server_config(server_tls, alice_bob_identities(), true);
+        if let Some(inner) = Arc::get_mut(&mut cfg) {
+            inner.idle_timeout = Duration::from_millis(150);
+        }
+        let server = TestServer::start(cfg).await;
+        let mux = V2MuxClient::connect(
+            server.addr,
+            Arc::new(client_config(client_tls, test_key(0x11))),
+        )
+        .await
+        .expect("mux connect");
+        assert!(!mux.is_closed());
+        let started = tokio::time::Instant::now();
+        while !mux.is_closed() {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "mux did not detect dead lane"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(matches!(
+            mux.open_tcp(TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 9)).await,
+            Err(V2MuxError::Closed)
+        ));
         mux.close().await;
     })
     .await
