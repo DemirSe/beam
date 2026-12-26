@@ -400,7 +400,7 @@ impl<T> PriorityQueue<T> {
             return self.bulk.pop_front();
         }
         if let Some(item) = self.high.pop_front() {
-            self.consecutive_high = if self.high.is_empty() {
+            self.consecutive_high = if self.bulk.is_empty() {
                 0
             } else {
                 self.consecutive_high.saturating_add(1)
@@ -772,6 +772,22 @@ mod tests {
         assert_eq!(queue.pop(), Some(4));
         assert_eq!(queue.pop(), Some(5));
         assert_eq!(queue.pop(), Some(101));
+        assert_eq!(queue.pop(), None);
+    }
+
+    #[test]
+    fn priority_queue_counts_alternating_high_pops_while_bulk_waits() {
+        let mut queue: PriorityQueue<u32> = queue_with_limits(8, 8, 2);
+        assert!(queue.push_bulk(100));
+
+        assert!(queue.push_high(1));
+        assert_eq!(queue.pop(), Some(1));
+        assert!(queue.push_high(2));
+        assert_eq!(queue.pop(), Some(2));
+
+        assert!(queue.push_high(3));
+        assert_eq!(queue.pop(), Some(100));
+        assert_eq!(queue.pop(), Some(3));
         assert_eq!(queue.pop(), None);
     }
 

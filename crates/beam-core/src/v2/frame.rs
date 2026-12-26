@@ -497,7 +497,10 @@ pub async fn read_frame_with_buf<R: AsyncRead + Unpin>(
 /// On validation failure `wire` is restored to its original length.
 pub fn encode_frame_prefixed(frame: &Frame, wire: &mut Vec<u8>) -> Result<(), FrameError> {
     let start = wire.len();
-    wire.reserve(estimated_wire_len(frame).saturating_add(4));
+    let reserve_len = estimated_wire_len(frame)
+        .saturating_add(4)
+        .min(MAX_ENCODED_FRAME_LEN + 4);
+    wire.reserve(reserve_len);
     wire.extend_from_slice(&[0u8; 4]);
     let result = (|| -> Result<(), FrameError> {
         encode_frame(frame, wire)?;
@@ -527,7 +530,7 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     frame: &Frame,
 ) -> Result<(), FrameError> {
-    let mut wire = Vec::with_capacity(estimated_wire_len(frame));
+    let mut wire = Vec::with_capacity(estimated_wire_len(frame).min(MAX_ENCODED_FRAME_LEN + 4));
     write_frame_with_buf(writer, frame, &mut wire).await
 }
 

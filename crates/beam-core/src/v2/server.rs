@@ -663,9 +663,7 @@ async fn handle_udp_datagram(
             let (dest, expires_at) = match &target {
                 TargetAddr::Ipv4(ip, port) => {
                     if !config.allow_private_egress && is_private_egress_ip(IpAddr::V4(*ip)) {
-                        if existing.is_none() {
-                            remove_stream(streams, stream_id);
-                        }
+                        remove_stream(streams, stream_id);
                         return send_close(out_tx, stream_id, CloseCode::EgressBlocked);
                     }
                     (SocketAddr::from((*ip, *port)), None)
@@ -674,9 +672,7 @@ async fn handle_udp_datagram(
                     let addresses = match resolve_target(&target, config).await {
                         Ok(addresses) => addresses,
                         Err(error) => {
-                            if existing.is_none() {
-                                remove_stream(streams, stream_id);
-                            }
+                            remove_stream(streams, stream_id);
                             return send_close(out_tx, stream_id, error.close_code());
                         }
                     };
@@ -941,8 +937,10 @@ async fn resolve_target(
 async fn dial_tcp(target: &TargetAddr, config: &V2ServerConfig) -> Result<TcpStream, TargetError> {
     let deadline = tokio::time::Instant::now().checked_add(config.dial_timeout);
     let addresses = resolve_target(target, config).await?;
+    let total = addresses.len().max(1);
+    let mut saw_timeout = false;
 
-    for address in addresses {
+    for (index, address) in addresses.into_iter().enumerate() {
         let remaining = match deadline {
             Some(deadline) => match deadline.checked_duration_since(tokio::time::Instant::now()) {
                 Some(remaining) if !remaining.is_zero() => remaining,
@@ -950,16 +948,30 @@ async fn dial_tcp(target: &TargetAddr, config: &V2ServerConfig) -> Result<TcpStr
             },
             None => config.dial_timeout,
         };
-        match timeout(remaining, TcpStream::connect(address)).await {
+        let attempts_left = total.saturating_sub(index).max(1);
+        let mut attempt = remaining / u32::try_from(attempts_left).unwrap_or(u32::MAX);
+        if attempt.is_zero() {
+            attempt = remaining.min(Duration::from_millis(1));
+        }
+        if attempts_left > 1 {
+            attempt = attempt.min(Duration::from_secs(2));
+        }
+        match timeout(attempt, TcpStream::connect(address)).await {
             Ok(Ok(stream)) => {
                 let _ = stream.set_nodelay(true);
                 return Ok(stream);
             }
             Ok(Err(_)) => {}
-            Err(_) => return Err(TargetError::Timeout),
+            Err(_) => {
+                saw_timeout = true;
+            }
         }
     }
-    Err(TargetError::Rejected)
+    if saw_timeout {
+        Err(TargetError::Timeout)
+    } else {
+        Err(TargetError::Rejected)
+    }
 }
 
 /// Binds an ephemeral IPv4 UDP socket lazily for a stream.

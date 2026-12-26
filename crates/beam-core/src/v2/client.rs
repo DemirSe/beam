@@ -323,6 +323,7 @@ impl V2Session {
     /// Writes one frame to the TLS stream, bounded by the configured I/O deadline.
     pub async fn send(&mut self, frame: &Frame) -> Result<(), V2ClientError> {
         self.ensure_healthy()?;
+        self.poisoned = true;
         let io_timeout = self.io_timeout;
         match tokio::time::timeout(
             io_timeout,
@@ -330,7 +331,10 @@ impl V2Session {
         )
         .await
         {
-            Ok(Ok(())) => Ok(()),
+            Ok(Ok(())) => {
+                self.poisoned = false;
+                Ok(())
+            }
             Ok(Err(err)) => {
                 self.poisoned = true;
                 Err(V2ClientError::Frame(err))
@@ -345,8 +349,12 @@ impl V2Session {
     /// Reads the next frame, or `None` on clean EOF at a frame boundary.
     pub async fn recv(&mut self) -> Result<Option<Frame>, V2ClientError> {
         self.ensure_healthy()?;
+        self.poisoned = true;
         match read_frame_with_buf(&mut self.stream, &mut self.read_buf).await {
-            Ok(frame) => Ok(frame),
+            Ok(frame) => {
+                self.poisoned = false;
+                Ok(frame)
+            }
             Err(err) => {
                 self.poisoned = true;
                 Err(V2ClientError::Frame(err))
@@ -360,8 +368,21 @@ impl V2Session {
         timeout: Duration,
     ) -> Result<Option<Frame>, V2ClientError> {
         self.ensure_healthy()?;
-        match tokio::time::timeout(timeout, self.recv()).await {
-            Ok(result) => result,
+        self.poisoned = true;
+        match tokio::time::timeout(
+            timeout,
+            read_frame_with_buf(&mut self.stream, &mut self.read_buf),
+        )
+        .await
+        {
+            Ok(Ok(frame)) => {
+                self.poisoned = false;
+                Ok(frame)
+            }
+            Ok(Err(err)) => {
+                self.poisoned = true;
+                Err(V2ClientError::Frame(err))
+            }
             Err(_) => {
                 self.poisoned = true;
                 Err(V2ClientError::Timeout)
@@ -373,6 +394,7 @@ impl V2Session {
     /// echoed sequence number.
     pub async fn ping(&mut self, seq: u64, timeout: Duration) -> Result<u64, V2ClientError> {
         self.ensure_healthy()?;
+        self.poisoned = true;
         let result = tokio::time::timeout(timeout, async {
             write_frame_with_buf(
                 self.stream.get_mut(),
@@ -392,10 +414,13 @@ impl V2Session {
         })
         .await;
         match result {
-            Ok(Ok(echoed)) => Ok(echoed),
+            Ok(Ok(echoed)) => {
+                self.poisoned = false;
+                Ok(echoed)
+            }
             Ok(Err(err)) => {
-                if !matches!(err, V2ClientError::UnexpectedFrame) {
-                    self.poisoned = true;
+                if matches!(err, V2ClientError::UnexpectedFrame) {
+                    self.poisoned = false;
                 }
                 Err(err)
             }
