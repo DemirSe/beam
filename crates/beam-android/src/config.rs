@@ -392,6 +392,7 @@ pub struct Beam2LinkMetadata {
     pub host: String,
     pub port: u16,
     pub sni: String,
+    pub pin: Option<String>,
 }
 
 /// Extracts only the non-secret display metadata from a `beam2://` link.
@@ -407,6 +408,7 @@ pub fn parse_beam2_link_metadata(
         host: parsed.host,
         port: parsed.port,
         sni: parsed.sni,
+        pin: parsed.pin,
     })
 }
 
@@ -416,14 +418,19 @@ pub fn parse_beam2_link_metadata(
 /// closed with `"ok": false` and a static error description.
 pub fn parse_beam2_link_json(link: &str) -> String {
     match parse_beam2_link_metadata(link) {
-        Ok(metadata) => serde_json::json!({
-            "ok": true,
-            "name": metadata.name,
-            "server": metadata.host,
-            "port": metadata.port,
-            "sni": metadata.sni,
-        })
-        .to_string(),
+        Ok(metadata) => {
+            let mut value = serde_json::json!({
+                "ok": true,
+                "name": metadata.name,
+                "server": metadata.host,
+                "port": metadata.port,
+                "sni": metadata.sni,
+            });
+            if let (Some(pin), Some(obj)) = (metadata.pin, value.as_object_mut()) {
+                obj.insert("pin".to_owned(), serde_json::Value::String(pin));
+            }
+            value.to_string()
+        }
         Err(error) => serde_json::json!({"ok": false, "error": error.to_string()}).to_string(),
     }
 }
@@ -905,6 +912,7 @@ mod tests {
                 host: "beam.example.com".to_owned(),
                 port: 8443,
                 sni: "cdn.example.com".to_owned(),
+                pin: None,
             }
         );
         let debug = format!("{metadata:?}");
@@ -918,9 +926,17 @@ mod tests {
         assert_eq!(value["port"], 8443);
         assert_eq!(value["sni"], "cdn.example.com");
         assert!(value.get("key").is_none());
+        assert!(value.get("pin").is_none());
         assert_eq!(value.as_object().expect("object").len(), 5);
         assert!(!json.contains(TEST_BEAM2_KEY));
         assert!(!json.contains("beam2://"));
+
+        let pin = "ERERERERERERERERERERERERERERERERERERERERERE";
+        let with_pin = format!("{TEST_BEAM2_LINK}&pin={pin}");
+        let pin_json: serde_json::Value =
+            serde_json::from_str(&parse_beam2_link_json(&with_pin)).expect("json");
+        assert_eq!(pin_json["pin"], pin);
+        assert!(pin_json.get("key").is_none());
     }
 
     #[test]

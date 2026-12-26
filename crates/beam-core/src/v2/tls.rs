@@ -237,6 +237,92 @@ pub fn build_client_config_pinned(
     Ok(Arc::new(config))
 }
 
+/// Decode a canonical 43-char unpadded base64url SHA-256 certificate pin into 32 bytes.
+pub fn decode_cert_pin(pin: &str) -> Result<[u8; 32], V2TlsError> {
+    if pin.len() != 43 || pin.contains('=') {
+        return Err(V2TlsError::InvalidPinnedCertificate);
+    }
+    let decoded = URL_SAFE_NO_PAD
+        .decode(pin)
+        .map_err(|_| V2TlsError::InvalidPinnedCertificate)?;
+    decoded
+        .as_slice()
+        .try_into()
+        .map_err(|_| V2TlsError::InvalidPinnedCertificate)
+}
+
+/// Build a TLS 1.3-only client configuration pinned solely to a leaf certificate's
+/// SHA-256 fingerprint (as carried in `beam2://...?pin=...`).
+///
+/// The leaf certificate digest is compared in constant time; TLS 1.3 handshake
+/// signatures are verified via `aws-lc-rs`, and TLS 1.2 signatures are rejected.
+pub fn build_client_config_pinned_sha256(
+    expected_pin: [u8; 32],
+) -> Result<Arc<rustls::ClientConfig>, V2TlsError> {
+    let provider = aws_lc_rs_provider();
+    let verifier = Arc::new(Sha256PinVerifier {
+        expected_pin,
+        algorithms: provider.signature_verification_algorithms,
+    });
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|_| V2TlsError::Configuration)?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
+#[derive(Debug)]
+struct Sha256PinVerifier {
+    expected_pin: [u8; 32],
+    algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl rustls::client::danger::ServerCertVerifier for Sha256PinVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let actual = cert_fingerprint_sha256(end_entity);
+        if bool::from(actual.ct_eq(&self.expected_pin)) {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer,
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::InvalidMessage(
+            rustls::InvalidMessage::InvalidContentType,
+        ))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
@@ -433,5 +519,25 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn sha256_pin_verifier_accepts_matching_pin_and_rejects_mismatch() {
+        let (cert, key) = generate_self_signed("whatsapp.net").expect("cert");
+        let pin_str = encode_cert_pin(&cert);
+        let pin_bytes = decode_cert_pin(&pin_str).expect("decode pin");
+        assert_eq!(pin_bytes, cert_fingerprint_sha256(&cert));
+
+        let server_cfg = build_server_config(cert, key).expect("server cfg");
+        let ok_client = build_client_config_pinned_sha256(pin_bytes).expect("ok client");
+        assert!(handshake(Arc::clone(&server_cfg), ok_client, "whatsapp.net").is_ok());
+
+        let mut wrong_pin = pin_bytes;
+        wrong_pin[0] ^= 0xff;
+        let bad_client = build_client_config_pinned_sha256(wrong_pin).expect("bad client");
+        assert!(handshake(server_cfg, bad_client, "whatsapp.net").is_err());
+
+        assert!(decode_cert_pin("short").is_err());
+        assert!(decode_cert_pin(&format!("{pin_str}=")).is_err());
     }
 }
