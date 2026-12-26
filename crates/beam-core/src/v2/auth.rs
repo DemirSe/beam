@@ -115,6 +115,7 @@ pub enum AuthResult {
 /// Validated collection of Beam v2 client identities.
 pub struct IdentityStore {
     identities: Vec<UserIdentity>,
+    hmac_keys: Vec<hmac::Key>,
 }
 
 impl fmt::Debug for IdentityStore {
@@ -140,6 +141,7 @@ impl IdentityStore {
             return Err(AuthConfigError::TooManyIdentities { max: MAX_USERS });
         }
 
+        let mut hmac_keys = Vec::with_capacity(identities.len());
         {
             let mut names = HashSet::with_capacity(identities.len());
             for (index, identity) in identities.iter().enumerate() {
@@ -155,10 +157,14 @@ impl IdentityStore {
                         return Err(AuthConfigError::DuplicateKey);
                     }
                 }
+                hmac_keys.push(hmac::Key::new(hmac::HMAC_SHA256, &identity.key[..]));
             }
         }
 
-        Ok(Self { identities })
+        Ok(Self {
+            identities,
+            hmac_keys,
+        })
     }
 
     /// Authenticates a handshake hello against every configured identity.
@@ -216,8 +222,9 @@ impl IdentityStore {
         let mut matched = Choice::from(0u8);
         let mut matched_index = 0usize;
 
-        for (index, identity) in self.identities.iter().enumerate() {
-            let candidate = sign_auth_message(&identity.key, message);
+        for (index, hmac_key) in self.hmac_keys.iter().enumerate() {
+            let tag = hmac::sign(hmac_key, message);
+            let candidate = <[u8; TAG_LEN]>::try_from(tag.as_ref()).unwrap_or([0u8; TAG_LEN]);
             let equal = candidate[..].ct_eq(&mac[..]);
             let mask = 0usize.wrapping_sub(usize::from(equal.unwrap_u8()));
             matched_index = (matched_index & !mask) | (index & mask);

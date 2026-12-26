@@ -35,8 +35,10 @@ const OUTBOUND_CAPACITY: usize = 8;
 /// Bounded capacity of the high-priority outbound channel (`Pong`, `UdpDatagram`,
 /// immediate `StreamClose` rejections) so interactive traffic bypasses TCP bursts.
 const HIGH_OUTBOUND_CAPACITY: usize = 32;
-/// Maximum number of already-queued frames coalesced into one TLS write+flush.
+/// Maximum number of already-queued frames coalesced into one TLS write+flush on `Bulk`.
 const MAX_WRITE_BATCH: usize = 8;
+/// Smaller write batch on `Control` so `Pong`/`UdpDatagram` wait at most ~32 KiB behind TCP.
+const CONTROL_WRITE_BATCH: usize = 2;
 /// Bounded capacity of each per-stream target-writer channel.
 const STREAM_WRITE_CAPACITY: usize = 8;
 /// Read buffer capacity wrapping the TLS stream to coalesce 4-byte prefix + body reads.
@@ -252,7 +254,7 @@ pub async fn handle_connection(
                 high: high_tx,
                 low: low_tx,
             };
-            let writer_task = spawn_writer(writer, high_rx, low_rx, config.idle_timeout);
+            let writer_task = spawn_writer(writer, high_rx, low_rx, channel, config.idle_timeout);
 
             run_channel_loop(reader, outbound, &config, channel).await;
 
@@ -296,15 +298,21 @@ async fn write_handshake_frame(
 /// and immediate `StreamClose` rejections; `low_rx` for ordered `StreamData`
 /// and stream-task EOF/reset closes) so interactive traffic is never stalled
 /// behind a TCP burst on a `Control` connection. Reuses one contiguous wire
-/// buffer and coalesces already-queued frames into a single TLS write + flush.
+/// buffer (grown lazily from 128 bytes) and caps coalescing at
+/// [`CONTROL_WRITE_BATCH`] on `Control` vs [`MAX_WRITE_BATCH`] on `Bulk`.
 fn spawn_writer(
     mut writer: WriteHalf<TlsStream<TcpStream>>,
     mut high_rx: mpsc::Receiver<Frame>,
     mut low_rx: mpsc::Receiver<Frame>,
+    channel: ChannelKind,
     idle_timeout: Duration,
 ) -> JoinHandle<()> {
+    let max_batch = match channel {
+        ChannelKind::Control => CONTROL_WRITE_BATCH,
+        ChannelKind::Bulk => MAX_WRITE_BATCH,
+    };
     tokio::spawn(async move {
-        let mut wire = Vec::with_capacity(MAX_FRAME_PAYLOAD + 32);
+        let mut wire = Vec::with_capacity(128);
         let mut high_open = true;
         let mut low_open = true;
         while high_open || low_open {
@@ -329,7 +337,7 @@ fn spawn_writer(
             if encode_frame_prefixed(&first, &mut wire).is_err() {
                 return;
             }
-            for _ in 1..MAX_WRITE_BATCH {
+            for _ in 1..max_batch {
                 let next = if high_open {
                     match high_rx.try_recv() {
                         Ok(frame) => Some(frame),
@@ -387,7 +395,7 @@ async fn run_channel_loop(
     let mut streams: HashMap<u32, ActiveStream> = HashMap::new();
     let (cleanup_tx, mut cleanup_rx) = mpsc::channel::<(u32, u64)>(OUTBOUND_CAPACITY);
     let mut next_token: u64 = 0;
-    let mut read_buf = Vec::with_capacity(MAX_FRAME_PAYLOAD + 32);
+    let mut read_buf = Vec::with_capacity(128);
 
     loop {
         let read_future = timeout(
