@@ -528,12 +528,13 @@ async fn run_client(mut cfg: ValidatedConfig) -> Result<(), Box<dyn std::error::
     let actual_name = tun.name().to_owned();
     info!(ifname = %actual_name, mtu = cfg.mtu, "opened Linux TUN device");
 
-    let routes = Arc::new(Mutex::new(LinuxRouteGuard::setup(
+    let routes = Arc::new(Mutex::new(LinuxRouteGuard::setup_with_bypass_cidrs(
         &actual_name,
         &cfg.tun_cidr,
         cfg.mtu,
         cfg.auto_route,
         cfg.server_ips.clone(),
+        &cfg.bypass_cidrs,
         cfg.tun_dns_peer,
     )?));
 

@@ -582,6 +582,8 @@ async fn async_main(
             "beam v2 listener active (side-by-side)"
         );
         let shared_authenticated = Arc::clone(&authenticated);
+        let shared_preauth = Arc::clone(&preauth);
+        let shared_metrics = tls_config.metrics();
         let mut shutdown = v2_shutdown_rx;
         Some(tokio::spawn(async move {
             let mut backoff = ACCEPT_BACKOFF_START;
@@ -598,6 +600,7 @@ async fn async_main(
                     }
                     Err(error) => {
                         let failure = beam_sys::AcceptError::classify(&error);
+                        record_accept_failure(&shared_metrics, failure);
                         tracing::warn!(
                             %error,
                             reason = failure.as_str(),
@@ -613,7 +616,22 @@ async fn async_main(
                         continue;
                     }
                 };
+                let preauth_permit = match shared_preauth.try_acquire(peer.ip()) {
+                    Ok(permit) => permit,
+                    Err(reject) => {
+                        shared_metrics.record_preauth_rejection(reject);
+                        tracing::debug!(
+                            %peer,
+                            ?reject,
+                            "pre-auth limit reached; dropping v2 connection"
+                        );
+                        drop(stream);
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
+                };
                 let Ok(permit) = Arc::clone(&shared_authenticated).try_acquire_owned() else {
+                    drop(preauth_permit);
                     tracing::debug!(
                         %peer,
                         "global connection limit reached; dropping v2 connection"
@@ -625,6 +643,7 @@ async fn async_main(
                 let cfg = Arc::clone(&v2_cfg);
                 tokio::spawn(async move {
                     configure_accepted_socket(&stream, peer);
+                    let _preauth = preauth_permit;
                     let _permit = permit;
                     match beam_core::v2::server::handle_connection(stream, cfg).await {
                         Ok(outcome) => tracing::debug!(%peer, ?outcome, "v2 connection finished"),

@@ -543,18 +543,31 @@ async fn run_tcp_stream(
             },
             read_result = target_read.read(&mut buf) => match read_result {
                 Ok(0) => {
-                    let _ = send_close(&out_tx, stream_id, CloseCode::Normal);
+                    let _ = out_tx
+                        .send(Frame::StreamClose {
+                            stream_id,
+                            code: CloseCode::Normal,
+                        })
+                        .await;
                     break;
                 }
                 Ok(read) => {
                     let data = Bytes::copy_from_slice(&buf[..read]);
-                    if !try_send_frame(&out_tx, Frame::StreamData { stream_id, data }) {
-                        let _ = send_close(&out_tx, stream_id, CloseCode::Reset);
+                    if out_tx
+                        .send(Frame::StreamData { stream_id, data })
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 }
                 Err(_) => {
-                    let _ = send_close(&out_tx, stream_id, CloseCode::Reset);
+                    let _ = out_tx
+                        .send(Frame::StreamClose {
+                            stream_id,
+                            code: CloseCode::Reset,
+                        })
+                        .await;
                     break;
                 }
             },

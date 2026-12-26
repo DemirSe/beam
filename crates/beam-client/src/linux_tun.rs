@@ -1157,7 +1157,7 @@ impl LinuxRouteGuard {
     /// Fail-closed: if no physical default gateway exists at startup, TUN split
     /// routes are still installed so traffic never leaks in the clear.
     /// Same as [`Self::setup_with_bypass_cidrs`] with no LAN bypass CIDRs.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub fn setup(
         ifname: &str,
         cidr: &str,
@@ -1181,7 +1181,6 @@ impl LinuxRouteGuard {
     /// for `server_ips` and each LAN network in `bypass_cidrs` when
     /// `auto_route` is `true`. An empty `bypass_cidrs` is a no-op.
     #[allow(clippy::too_many_arguments)]
-    #[allow(dead_code)]
     pub fn setup_with_bypass_cidrs(
         ifname: &str,
         cidr: &str,
@@ -1205,7 +1204,7 @@ impl LinuxRouteGuard {
 
     /// Same as [`Self::setup`] with an explicit route-state path, so a test can
     /// exercise a partial failure without touching the host filesystem.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub fn setup_with_state(
         ifname: &str,
         cidr: &str,
