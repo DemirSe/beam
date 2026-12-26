@@ -3,6 +3,8 @@
 //! bounded receive backpressure, zero-window persist, OOO FIN handling, and
 //! cumulative ACK coalescing.
 
+mod pacing;
+
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};

@@ -195,6 +195,10 @@ pub struct V2Config {
     pub replay_window_secs: u64,
     /// Whether outbound v2 TCP/UDP egress may use non-global addresses. Defaults to false.
     pub allow_private_egress: bool,
+    /// Optional TLS certificate chain path; must be set together with `key_path`.
+    pub cert_path: Option<String>,
+    /// Optional TLS private key path; must be set together with `cert_path`.
+    pub key_path: Option<String>,
     /// Configured v2 client identities (`name + key`).
     pub users: Vec<V2UserConfig>,
 }
@@ -239,6 +243,10 @@ pub(crate) struct RawV2 {
     pub(crate) replay_window_secs: u64,
     #[serde(default)]
     pub(crate) allow_private_egress: bool,
+    #[serde(default)]
+    pub(crate) cert_path: Option<String>,
+    #[serde(default)]
+    pub(crate) key_path: Option<String>,
     #[serde(default)]
     pub(crate) users: Vec<RawV2User>,
 }

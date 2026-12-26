@@ -4,10 +4,19 @@
 //! self-signed and pinned: clients trust exactly one configured leaf
 //! certificate, and the certificate SAN must match the configured SNI.
 
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::Path;
 use std::sync::Arc;
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+use subtle::ConstantTimeEq;
 use thiserror::Error;
+
+/// Maximum accepted size of a certificate or private key identity file.
+const MAX_IDENTITY_FILE_SIZE: usize = 64 * 1024;
 
 /// Errors returned while building Beam v2 TLS state.
 ///
@@ -26,6 +35,18 @@ pub enum V2TlsError {
     /// The pinned certificate could not be added to the root store.
     #[error("invalid pinned certificate")]
     InvalidPinnedCertificate,
+    /// Only one of the certificate and key files exists.
+    #[error("certificate and key must both exist")]
+    IncompleteIdentity,
+    /// An identity file exceeds the 64 KiB limit.
+    #[error("identity file exceeds 64 KiB")]
+    IdentityFileTooLarge,
+    /// An identity file could not be read or written.
+    #[error("identity file I/O failed")]
+    IdentityIo,
+    /// A loaded identity file is corrupt or the certificate and key do not match.
+    #[error("invalid TLS certificate or key file")]
+    InvalidIdentity,
     /// Rustls rejected the requested TLS 1.3 configuration.
     #[error("TLS configuration failed")]
     Configuration,
@@ -41,6 +62,123 @@ fn aws_lc_rs_provider() -> Arc<rustls::crypto::CryptoProvider> {
 /// IP address.
 pub fn server_name_from_str(sni: &str) -> Result<ServerName<'static>, V2TlsError> {
     ServerName::try_from(sni.to_owned()).map_err(|_| V2TlsError::InvalidSni)
+}
+
+/// Compute the SHA-256 fingerprint of a DER-encoded certificate.
+pub fn cert_fingerprint_sha256(cert: &CertificateDer<'_>) -> [u8; 32] {
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, cert.as_ref());
+    let mut fingerprint = [0u8; 32];
+    fingerprint.copy_from_slice(digest.as_ref());
+    fingerprint
+}
+
+/// Encode a certificate SHA-256 fingerprint as unpadded base64url.
+pub fn encode_cert_pin(cert: &CertificateDer<'_>) -> String {
+    URL_SAFE_NO_PAD.encode(cert_fingerprint_sha256(cert))
+}
+
+/// Verify a certificate against an unpadded base64url SHA-256 pin.
+///
+/// Malformed pins return `false`, and valid pins are compared in constant
+/// time.
+pub fn verify_cert_pin(cert: &CertificateDer<'_>, expected_pin: &str) -> bool {
+    let Ok(decoded) = URL_SAFE_NO_PAD.decode(expected_pin) else {
+        return false;
+    };
+    if decoded.len() != 32 {
+        return false;
+    }
+    let mut expected = [0u8; 32];
+    expected.copy_from_slice(&decoded);
+    let actual = cert_fingerprint_sha256(cert);
+    bool::from(actual.as_slice().ct_eq(expected.as_slice()))
+}
+
+fn read_identity_file(path: &Path) -> Result<Vec<u8>, V2TlsError> {
+    let file = fs::File::open(path).map_err(|_| V2TlsError::IdentityIo)?;
+    let mut bytes = Vec::new();
+    file.take((MAX_IDENTITY_FILE_SIZE + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| V2TlsError::IdentityIo)?;
+    if bytes.len() > MAX_IDENTITY_FILE_SIZE {
+        return Err(V2TlsError::IdentityFileTooLarge);
+    }
+    Ok(bytes)
+}
+
+fn write_identity_file(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<(), V2TlsError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|_| V2TlsError::IdentityIo)?;
+    }
+
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+
+    let mut file = options.open(path).map_err(|_| V2TlsError::IdentityIo)?;
+    if file.write_all(bytes).is_err() {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(V2TlsError::IdentityIo);
+    }
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::PermissionsExt;
+        if file
+            .set_permissions(fs::Permissions::from_mode(mode))
+            .is_err()
+        {
+            drop(file);
+            let _ = fs::remove_file(path);
+            return Err(V2TlsError::IdentityIo);
+        }
+    }
+    Ok(())
+}
+
+/// Load an existing DER certificate and PKCS#8 key, or generate and save a new
+/// self-signed pair for `sni`.
+///
+/// Fails closed when only one file exists, when either file exceeds 64 KiB, or
+/// when the files are corrupt or mismatched. Newly generated private keys are
+/// saved with mode `0600` on Unix.
+pub fn load_or_generate_self_signed(
+    cert_path: &Path,
+    key_path: &Path,
+    sni: &str,
+) -> Result<(CertificateDer<'static>, PrivateKeyDer<'static>), V2TlsError> {
+    let cert_exists = cert_path.try_exists().map_err(|_| V2TlsError::IdentityIo)?;
+    let key_exists = key_path.try_exists().map_err(|_| V2TlsError::IdentityIo)?;
+
+    match (cert_exists, key_exists) {
+        (true, true) => {
+            let cert_bytes = read_identity_file(cert_path)?;
+            let key_bytes = read_identity_file(key_path)?;
+            let cert = CertificateDer::from(cert_bytes);
+            let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_bytes));
+            build_server_config(cert.clone(), key.clone_key())
+                .map_err(|_| V2TlsError::InvalidIdentity)?;
+            Ok((cert, key))
+        }
+        (false, false) => {
+            let (cert, key) = generate_self_signed(sni)?;
+            write_identity_file(cert_path, cert.as_ref(), None)?;
+            if let Err(err) = write_identity_file(key_path, key.secret_der(), Some(0o600)) {
+                let _ = fs::remove_file(cert_path);
+                return Err(err);
+            }
+            Ok((cert, key))
+        }
+        _ => Err(V2TlsError::IncompleteIdentity),
+    }
 }
 
 /// Generate a self-signed certificate and PKCS#8 private key for `sni`.
@@ -192,5 +330,108 @@ mod tests {
             generate_self_signed("bad name"),
             Err(V2TlsError::InvalidSni)
         ));
+    }
+
+    #[test]
+    fn fingerprint_and_pin_round_trip() {
+        let (cert, _) = generate_self_signed("whatsapp.net").expect("certificate");
+        let fingerprint = cert_fingerprint_sha256(&cert);
+        let pin = encode_cert_pin(&cert);
+        assert_eq!(pin, URL_SAFE_NO_PAD.encode(fingerprint));
+        assert!(verify_cert_pin(&cert, &pin));
+    }
+
+    #[test]
+    fn certificate_pin_mismatch_is_rejected() {
+        let (cert_a, _) = generate_self_signed("whatsapp.net").expect("certificate");
+        let (cert_b, _) = generate_self_signed("whatsapp.net").expect("certificate");
+        let pin_a = encode_cert_pin(&cert_a);
+        assert!(!verify_cert_pin(&cert_b, &pin_a));
+
+        let mut changes = pin_a.into_bytes();
+        changes[0] = if changes[0] == b'A' { b'B' } else { b'A' };
+        let tampered = String::from_utf8(changes).expect("utf8 pin");
+        assert!(!verify_cert_pin(&cert_a, &tampered));
+        assert!(!verify_cert_pin(&cert_a, "not a valid pin"));
+    }
+
+    #[test]
+    fn creates_and_reloads_identity_equal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cert_path = dir.path().join("cert.der");
+        let key_path = dir.path().join("key.der");
+
+        let (cert, key) =
+            load_or_generate_self_signed(&cert_path, &key_path, "whatsapp.net").expect("create");
+        let (reloaded_cert, reloaded_key) =
+            load_or_generate_self_signed(&cert_path, &key_path, "whatsapp.net").expect("reload");
+
+        assert_eq!(cert.as_ref(), reloaded_cert.as_ref());
+        assert_eq!(key.secret_der(), reloaded_key.secret_der());
+    }
+
+    #[test]
+    fn rejects_when_only_one_identity_file_exists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cert_path = dir.path().join("cert.der");
+        let key_path = dir.path().join("key.der");
+        std::fs::write(&cert_path, b"only cert").expect("write cert");
+        assert!(matches!(
+            load_or_generate_self_signed(&cert_path, &key_path, "whatsapp.net"),
+            Err(V2TlsError::IncompleteIdentity)
+        ));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cert_path = dir.path().join("cert.der");
+        let key_path = dir.path().join("key.der");
+        std::fs::write(&key_path, b"only key").expect("write key");
+        assert!(matches!(
+            load_or_generate_self_signed(&cert_path, &key_path, "whatsapp.net"),
+            Err(V2TlsError::IncompleteIdentity)
+        ));
+    }
+
+    #[test]
+    fn rejects_corrupt_identity_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cert_path = dir.path().join("cert.der");
+        let key_path = dir.path().join("key.der");
+        std::fs::write(&cert_path, b"corrupt cert").expect("write cert");
+        std::fs::write(&key_path, b"corrupt key").expect("write key");
+        assert!(matches!(
+            load_or_generate_self_signed(&cert_path, &key_path, "whatsapp.net"),
+            Err(V2TlsError::InvalidIdentity)
+        ));
+    }
+
+    #[test]
+    fn rejects_oversized_identity_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cert_path = dir.path().join("cert.der");
+        let key_path = dir.path().join("key.der");
+        std::fs::write(&cert_path, vec![0u8; MAX_IDENTITY_FILE_SIZE + 1]).expect("write cert");
+        std::fs::write(&key_path, b"key").expect("write key");
+        assert!(matches!(
+            load_or_generate_self_signed(&cert_path, &key_path, "whatsapp.net"),
+            Err(V2TlsError::IdentityFileTooLarge)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generated_key_file_has_mode_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cert_path = dir.path().join("cert.der");
+        let key_path = dir.path().join("key.der");
+        load_or_generate_self_signed(&cert_path, &key_path, "whatsapp.net").expect("create");
+
+        let mode = std::fs::metadata(&key_path)
+            .expect("key metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }

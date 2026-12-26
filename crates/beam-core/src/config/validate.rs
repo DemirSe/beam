@@ -198,6 +198,12 @@ pub enum ValidationError {
         #[source]
         source: crate::v2::auth::AuthConfigError,
     },
+    /// Only one of `v2.cert_path` and `v2.key_path` was configured.
+    #[error("v2.cert_path and v2.key_path must be set together")]
+    V2TlsPairIncomplete,
+    /// `v2.cert_path` or `v2.key_path` is empty or contains control characters.
+    #[error("v2.cert_path and v2.key_path must be non-empty and contain no control characters")]
+    V2TlsPathInvalid,
 }
 
 impl Config {
@@ -413,6 +419,15 @@ fn validate_v2(raw: RawV2, v1_listen: SocketAddr) -> Result<V2Config, Validation
             max: MAX_V2_REPLAY_WINDOW_SECS,
         });
     }
+    let (cert_path, key_path) = match (raw.cert_path, raw.key_path) {
+        (None, None) => (None, None),
+        (Some(cert), Some(key)) => {
+            validate_tls_path(&cert)?;
+            validate_tls_path(&key)?;
+            (Some(cert), Some(key))
+        }
+        _ => return Err(ValidationError::V2TlsPairIncomplete),
+    };
 
     let mut users = Vec::with_capacity(raw.users.len());
     let mut identities = Vec::with_capacity(raw.users.len());
@@ -449,8 +464,17 @@ fn validate_v2(raw: RawV2, v1_listen: SocketAddr) -> Result<V2Config, Validation
         sni: raw.sni,
         replay_window_secs: raw.replay_window_secs,
         allow_private_egress: raw.allow_private_egress,
+        cert_path,
+        key_path,
         users,
     })
+}
+
+fn validate_tls_path(path: &str) -> Result<(), ValidationError> {
+    if path.is_empty() || path.chars().any(char::is_control) {
+        return Err(ValidationError::V2TlsPathInvalid);
+    }
+    Ok(())
 }
 
 fn parse_flow(value: &str) -> Result<Flow, ValidationError> {
@@ -1671,5 +1695,67 @@ idle_timeout_ms = 300000
                 source: AuthConfigError::DuplicateKey
             })
         ));
+    }
+
+    #[test]
+    fn optional_v2_tls_paths_validate_pair_and_clean_strings() {
+        let good_key = URL_SAFE_NO_PAD.encode([
+            1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+            24, 25, 26, 27, 28, 29, 30, 31, 32,
+        ]);
+        let build = |extra: &str| {
+            format!(
+                "{}\n\n[v2]\nlisten = \"127.0.0.1:8443\"\n{extra}\n[[v2.users]]\nname = \"phone\"\nkey = \"{good_key}\"\n",
+                config_toml(&private_key())
+            )
+        };
+
+        // Omitted paths default to None and keep existing configs valid.
+        let config = Config::from_toml_str(&build("")).expect("omitted v2 tls paths valid");
+        let v2 = config.v2.as_ref().expect("v2 section parsed");
+        assert_eq!(v2.cert_path, None);
+        assert_eq!(v2.key_path, None);
+
+        // Both valid paths are accepted and preserved.
+        let config = Config::from_toml_str(&build(
+            "cert_path = \"/etc/beam/cert.pem\"\nkey_path = \"/etc/beam/key.pem\"\n",
+        ))
+        .expect("both tls paths valid");
+        let v2 = config.v2.as_ref().expect("v2 section parsed");
+        assert_eq!(v2.cert_path.as_deref(), Some("/etc/beam/cert.pem"));
+        assert_eq!(v2.key_path.as_deref(), Some("/etc/beam/key.pem"));
+
+        // Only cert_path is rejected as an incomplete pair.
+        assert!(matches!(
+            Config::from_toml_str(&build("cert_path = \"/etc/beam/cert.pem\"\n")).unwrap_err(),
+            ConfigError::Validation(ValidationError::V2TlsPairIncomplete)
+        ));
+
+        // Only key_path is rejected as an incomplete pair.
+        assert!(matches!(
+            Config::from_toml_str(&build("key_path = \"/etc/beam/key.pem\"\n")).unwrap_err(),
+            ConfigError::Validation(ValidationError::V2TlsPairIncomplete)
+        ));
+
+        // Empty strings and control characters are rejected.
+        // TOML escape sequences decode to control characters in the config value.
+        for bad_cert in ["", "bad\\u001bpath", "bad\\u000apath"] {
+            let cfg = build(&format!(
+                "cert_path = \"{bad_cert}\"\nkey_path = \"/etc/beam/key.pem\"\n"
+            ));
+            assert!(matches!(
+                Config::from_toml_str(&cfg).unwrap_err(),
+                ConfigError::Validation(ValidationError::V2TlsPathInvalid)
+            ));
+        }
+        for bad_key in ["", "bad\\u001bpath", "bad\\u007fpath"] {
+            let cfg = build(&format!(
+                "cert_path = \"/etc/beam/cert.pem\"\nkey_path = \"{bad_key}\"\n"
+            ));
+            assert!(matches!(
+                Config::from_toml_str(&cfg).unwrap_err(),
+                ConfigError::Validation(ValidationError::V2TlsPathInvalid)
+            ));
+        }
     }
 }

@@ -1400,8 +1400,23 @@ fn build_v2_server_config(
         beam_core::v2::auth::IdentityStore::from_identities(identities)
             .context("invalid [v2.users] configuration")?,
     );
-    let (cert, key) = beam_core::v2::tls::generate_self_signed(&v2.sni)
-        .context("failed to generate Beam v2 self-signed TLS 1.3 certificate")?;
+    let (cert, key) = match (&v2.cert_path, &v2.key_path) {
+        (Some(cert_path), Some(key_path)) => beam_core::v2::tls::load_or_generate_self_signed(
+            std::path::Path::new(cert_path),
+            std::path::Path::new(key_path),
+            &v2.sni,
+        )
+        .context("failed to load or generate persistent Beam v2 TLS 1.3 certificate")?,
+        _ => beam_core::v2::tls::generate_self_signed(&v2.sni)
+            .context("failed to generate Beam v2 self-signed TLS 1.3 certificate")?,
+    };
+    let cert_pin = beam_core::v2::tls::encode_cert_pin(&cert);
+    tracing::info!(
+        sni = %v2.sni,
+        cert_pin = %cert_pin,
+        persistent = v2.cert_path.is_some(),
+        "Beam v2 TLS 1.3 certificate ready"
+    );
     let tls = beam_core::v2::tls::build_server_config(cert, key)
         .context("failed to build Beam v2 TLS 1.3 server configuration")?;
     let mut cfg = beam_core::v2::server::V2ServerConfig::new(tls, identities)
