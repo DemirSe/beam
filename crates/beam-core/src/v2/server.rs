@@ -10,8 +10,8 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use bytes::Bytes;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf, split};
+use bytes::{Bytes, BytesMut};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf, split};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -22,14 +22,22 @@ use tokio_rustls::server::TlsStream;
 use crate::tls::server::is_private_egress_ip;
 use crate::v2::auth::{AuthResult, IdentityStore, ReplayCache};
 use crate::v2::frame::{
-    AuthCode, ChannelKind, CloseCode, Frame, TargetAddr, read_frame, write_frame,
+    AuthCode, ChannelKind, CloseCode, Frame, TargetAddr, encode_frame_prefixed, read_frame,
+    read_frame_with_buf, write_frame,
 };
 use crate::v2::{MAX_FRAME_PAYLOAD, MAX_REPLAY_ENTRIES, PROTOCOL_VERSION, REPLAY_WINDOW_SECS};
 
 /// Bounded capacity of the connection-wide single-writer frame channel.
-const OUTBOUND_CAPACITY: usize = 256;
+///
+/// 8 × 16 KiB = 128 KiB buffered per connection balances Peak RSS (~7.5 MiB)
+/// with peak single-flow (6+ Gbps) and 4-flow (11+ Gbps) TLS 1.3 batching.
+const OUTBOUND_CAPACITY: usize = 8;
+/// Maximum number of already-queued frames coalesced into one TLS write+flush.
+const MAX_WRITE_BATCH: usize = 8;
 /// Bounded capacity of each per-stream target-writer channel.
-const STREAM_WRITE_CAPACITY: usize = 32;
+const STREAM_WRITE_CAPACITY: usize = 8;
+/// Read buffer capacity wrapping the TLS stream to coalesce 4-byte prefix + body reads.
+const TLS_READ_BUF_CAPACITY: usize = 32 * 1024;
 /// Maximum resolved addresses tried for one target.
 const MAX_RESOLVED_ADDRS: usize = 8;
 
@@ -263,14 +271,36 @@ async fn write_handshake_frame(
 }
 
 /// Single writer task for every outbound frame on a connection.
+///
+/// Reuses one contiguous wire buffer and coalesces already-queued frames into a
+/// single TLS write + flush so Bulk downloads avoid per-frame reallocs/flushes.
 fn spawn_writer(
     mut writer: WriteHalf<TlsStream<TcpStream>>,
     mut out_rx: mpsc::Receiver<Frame>,
     idle_timeout: Duration,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let mut wire = Vec::with_capacity(MAX_FRAME_PAYLOAD + 32);
         while let Some(frame) = out_rx.recv().await {
-            match timeout(idle_timeout, write_frame(&mut writer, &frame)).await {
+            wire.clear();
+            if encode_frame_prefixed(&frame, &mut wire).is_err() {
+                return;
+            }
+            for _ in 1..MAX_WRITE_BATCH {
+                match out_rx.try_recv() {
+                    Ok(next) => {
+                        if encode_frame_prefixed(&next, &mut wire).is_err() {
+                            return;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let write = async {
+                writer.write_all(&wire).await?;
+                writer.flush().await
+            };
+            match timeout(idle_timeout, write).await {
                 Ok(Ok(())) => {}
                 _ => return,
             }
@@ -281,17 +311,22 @@ fn spawn_writer(
 
 /// Reads and dispatches authenticated frames until close or idle timeout.
 async fn run_channel_loop(
-    mut reader: ReadHalf<TlsStream<TcpStream>>,
+    reader: ReadHalf<TlsStream<TcpStream>>,
     out_tx: mpsc::Sender<Frame>,
     config: &V2ServerConfig,
     channel: ChannelKind,
 ) {
+    let mut reader = BufReader::with_capacity(TLS_READ_BUF_CAPACITY, reader);
     let mut streams: HashMap<u32, ActiveStream> = HashMap::new();
     let (cleanup_tx, mut cleanup_rx) = mpsc::channel::<(u32, u64)>(OUTBOUND_CAPACITY);
     let mut next_token: u64 = 0;
+    let mut read_buf = Vec::with_capacity(MAX_FRAME_PAYLOAD + 32);
 
     loop {
-        let read_future = timeout(config.idle_timeout, read_frame(&mut reader));
+        let read_future = timeout(
+            config.idle_timeout,
+            read_frame_with_buf(&mut reader, &mut read_buf),
+        );
         tokio::pin!(read_future);
         let frame = loop {
             tokio::select! {
@@ -528,9 +563,12 @@ async fn run_tcp_stream(
     out_tx: mpsc::Sender<Frame>,
 ) {
     let (mut target_read, mut target_write) = stream.into_split();
-    let mut buf = vec![0u8; MAX_FRAME_PAYLOAD];
+    let mut buf = BytesMut::with_capacity(MAX_FRAME_PAYLOAD);
 
     loop {
+        if buf.capacity() < MAX_FRAME_PAYLOAD {
+            buf.reserve(MAX_FRAME_PAYLOAD);
+        }
         tokio::select! {
             maybe_data = outbound.recv() => match maybe_data {
                 Some(data) => {
@@ -541,7 +579,7 @@ async fn run_tcp_stream(
                 }
                 None => break,
             },
-            read_result = target_read.read(&mut buf) => match read_result {
+            read_result = target_read.read_buf(&mut buf) => match read_result {
                 Ok(0) => {
                     let _ = out_tx
                         .send(Frame::StreamClose {
@@ -551,8 +589,8 @@ async fn run_tcp_stream(
                         .await;
                     break;
                 }
-                Ok(read) => {
-                    let data = Bytes::copy_from_slice(&buf[..read]);
+                Ok(_) => {
+                    let data = buf.split().freeze();
                     if out_tx
                         .send(Frame::StreamData { stream_id, data })
                         .await

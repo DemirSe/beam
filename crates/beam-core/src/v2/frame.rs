@@ -403,6 +403,15 @@ pub fn decode_frame(bytes: &[u8]) -> Result<Frame, FrameError> {
 /// Returns `Ok(None)` on a clean EOF at a frame boundary and
 /// [`FrameError::Truncated`] on EOF in the middle of a prefix or body.
 pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<Frame>, FrameError> {
+    let mut body = Vec::new();
+    read_frame_with_buf(reader, &mut body).await
+}
+
+/// Reads one length-prefixed frame reusing `body` to avoid per-frame allocations.
+pub async fn read_frame_with_buf<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    body: &mut Vec<u8>,
+) -> Result<Option<Frame>, FrameError> {
     let mut prefix = [0u8; 4];
     if !read_fill(reader, &mut prefix, true).await? {
         return Ok(None);
@@ -415,9 +424,29 @@ pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<F
     if len > MAX_ENCODED_FRAME_LEN {
         return Err(FrameError::FrameTooLarge(len));
     }
-    let mut body = vec![0u8; len];
-    read_fill(reader, &mut body, false).await?;
-    decode_frame(&body).map(Some)
+    body.resize(len, 0);
+    read_fill(reader, &mut body[..len], false).await?;
+    decode_frame(&body[..len]).map(Some)
+}
+
+/// Appends one 4-byte length-prefixed frame onto `wire` without clearing prior bytes.
+pub fn encode_frame_prefixed(frame: &Frame, wire: &mut Vec<u8>) -> Result<(), FrameError> {
+    let start = wire.len();
+    wire.extend_from_slice(&[0u8; 4]);
+    encode_frame(frame, wire)?;
+    let body_len = wire
+        .len()
+        .checked_sub(start + 4)
+        .ok_or(FrameError::InvalidLength)?;
+    if body_len > MAX_ENCODED_FRAME_LEN {
+        return Err(FrameError::FrameTooLarge(body_len));
+    }
+    let prefix_len = u32::try_from(body_len).map_err(|_| FrameError::FrameTooLarge(body_len))?;
+    let prefix = wire
+        .get_mut(start..start + 4)
+        .ok_or(FrameError::InvalidLength)?;
+    prefix.copy_from_slice(&prefix_len.to_be_bytes());
+    Ok(())
 }
 
 /// Writes one length-prefixed frame to `writer` and flushes it.
@@ -425,19 +454,29 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     frame: &Frame,
 ) -> Result<(), FrameError> {
-    let mut wire = Vec::with_capacity(16);
-    wire.extend_from_slice(&[0u8; 4]);
-    encode_frame(frame, &mut wire)?;
-    let body_len = wire.len().checked_sub(4).ok_or(FrameError::InvalidLength)?;
-    if body_len > MAX_ENCODED_FRAME_LEN {
-        return Err(FrameError::FrameTooLarge(body_len));
-    }
-    let prefix_len = u32::try_from(body_len).map_err(|_| FrameError::FrameTooLarge(body_len))?;
-    let prefix = wire.get_mut(..4).ok_or(FrameError::InvalidLength)?;
-    prefix.copy_from_slice(&prefix_len.to_be_bytes());
-    writer.write_all(&wire).await?;
+    let mut wire = Vec::with_capacity(estimated_wire_len(frame));
+    write_frame_with_buf(writer, frame, &mut wire).await
+}
+
+/// Writes one length-prefixed frame reusing `wire` and flushes it.
+pub async fn write_frame_with_buf<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    frame: &Frame,
+    wire: &mut Vec<u8>,
+) -> Result<(), FrameError> {
+    wire.clear();
+    encode_frame_prefixed(frame, wire)?;
+    writer.write_all(wire).await?;
     writer.flush().await?;
     Ok(())
+}
+
+fn estimated_wire_len(frame: &Frame) -> usize {
+    match frame {
+        Frame::StreamData { data, .. } => data.len().saturating_add(16),
+        Frame::UdpDatagram { data, .. } => data.len().saturating_add(64),
+        _ => 128,
+    }
 }
 
 fn payload_len(len: usize) -> Result<u16, FrameError> {

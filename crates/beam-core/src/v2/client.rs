@@ -11,14 +11,17 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustls::pki_types::ServerName;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, BufReader, ReadHalf, WriteHalf, split};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use zeroize::Zeroizing;
 
 use super::auth::compute_auth_mac;
-use super::frame::{AuthCode, ChannelKind, Frame, FrameError, TargetAddr, read_frame, write_frame};
+use super::frame::{
+    AuthCode, ChannelKind, Frame, FrameError, TargetAddr, read_frame, read_frame_with_buf,
+    write_frame, write_frame_with_buf,
+};
 use super::{AUTH_KEY_LEN, NONCE_LEN, PROTOCOL_VERSION};
 
 /// Default TCP connect timeout (matches the 3-5 s reconnect goal).
@@ -131,8 +134,11 @@ impl fmt::Debug for V2ClientConfig {
 
 /// Authenticated Beam v2 session over a TLS 1.3 TCP stream.
 pub struct V2Session {
-    stream: TlsStream<TcpStream>,
+    reader: BufReader<ReadHalf<TlsStream<TcpStream>>>,
+    writer: WriteHalf<TlsStream<TcpStream>>,
     io_timeout: Duration,
+    read_buf: Vec<u8>,
+    write_buf: Vec<u8>,
 }
 
 impl fmt::Debug for V2Session {
@@ -242,9 +248,13 @@ impl V2Session {
         .await
         .map_err(|_| V2ClientError::Timeout)??;
 
+        let (read_half, writer) = split(stream);
         Ok(Self {
-            stream,
+            reader: BufReader::with_capacity(32 * 1024, read_half),
+            writer,
             io_timeout: config.io_timeout,
+            read_buf: Vec::with_capacity(128),
+            write_buf: Vec::with_capacity(128),
         })
     }
 
@@ -252,7 +262,7 @@ impl V2Session {
     pub async fn send(&mut self, frame: &Frame) -> Result<(), V2ClientError> {
         let io_timeout = self.io_timeout;
         tokio::time::timeout(io_timeout, async {
-            write_frame(&mut self.stream, frame).await?;
+            write_frame_with_buf(&mut self.writer, frame, &mut self.write_buf).await?;
             Ok(())
         })
         .await
@@ -261,7 +271,7 @@ impl V2Session {
 
     /// Reads the next frame, or `None` on clean EOF at a frame boundary.
     pub async fn recv(&mut self) -> Result<Option<Frame>, V2ClientError> {
-        Ok(read_frame(&mut self.stream).await?)
+        Ok(read_frame_with_buf(&mut self.reader, &mut self.read_buf).await?)
     }
 
     /// Reads the next frame, bounded by `timeout`.
@@ -311,7 +321,7 @@ impl V2Session {
     pub async fn shutdown(mut self) -> Result<(), V2ClientError> {
         let io_timeout = self.io_timeout;
         tokio::time::timeout(io_timeout, async {
-            self.stream.shutdown().await?;
+            self.writer.shutdown().await?;
             Ok(())
         })
         .await
