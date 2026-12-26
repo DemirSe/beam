@@ -2380,7 +2380,9 @@ impl DnsInterceptor {
     ) {
         debug!(peer = %src, dst = %dst, "serving DNS over TCP on TUN peer");
         let frame_timeout = self.dns_config.query_timeout;
-        let wait_timeout = frame_timeout.saturating_add(Duration::from_millis(100));
+        let wait_timeout = frame_timeout
+            .saturating_mul(2)
+            .saturating_add(Duration::from_millis(100));
         loop {
             let mut len_buf = [0u8; 2];
             let query_len = match timeout(frame_timeout, stream.read_exact(&mut len_buf)).await {
@@ -3612,6 +3614,12 @@ async fn read_doh_http_response_keepalive<S: tokio::io::AsyncRead + Unpin>(
             let key = k.trim();
             let val = v.trim();
             if key.eq_ignore_ascii_case("content-length") {
+                if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid DoH Content-Length",
+                    ));
+                }
                 let parsed = val.parse::<usize>().map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidData, "invalid DoH Content-Length")
                 })?;

@@ -553,16 +553,26 @@ async fn supervise(
                 match load_config_async(&shared.config_path).await {
                     Err(message) => {
                         warn!(%message, "RESTART rejected; keeping the current tunnel");
+                        let no_running = running.is_none();
                         shared.status.update(|status| {
+                            if no_running {
+                                status.state = STATE_ERROR.to_owned();
+                            }
                             status.reason = "config_invalid".to_owned();
                         });
                     }
-                    Ok(_) => {
+                    Ok(validated_config) => {
                         if let Some(tunnel) = running.take() {
                             publish_idle(&shared, STATE_STOPPING, "restart_requested");
                             stop_tunnel(tunnel, false, false).await;
                         }
-                        match start_tunnel(&shared, power_resume_rx.clone()).await {
+                        match start_tunnel_with_config(
+                            &shared,
+                            validated_config,
+                            power_resume_rx.clone(),
+                        )
+                        .await
+                        {
                             Ok(tunnel) => {
                                 info!(ifname = %tunnel.ifname, "tunnel restarted");
                                 running = Some(tunnel);
@@ -591,7 +601,15 @@ async fn start_tunnel(
     shared: &Shared,
     power_resume_rx: watch::Receiver<u64>,
 ) -> Result<Running, String> {
-    let mut config = load_config_async(&shared.config_path).await?;
+    let config = load_config_async(&shared.config_path).await?;
+    start_tunnel_with_config(shared, config, power_resume_rx).await
+}
+
+async fn start_tunnel_with_config(
+    shared: &Shared,
+    mut config: ValidatedConfig,
+    power_resume_rx: watch::Receiver<u64>,
+) -> Result<Running, String> {
     let server_addr = config.engine.client.server_addr;
     let auto_route = config.auto_route;
     let mtu = config.mtu;

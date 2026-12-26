@@ -855,11 +855,19 @@ async fn run_udp_reply_loop(
     out_tx: mpsc::Sender<Frame>,
 ) {
     let mut buf = vec![0u8; MAX_FRAME_PAYLOAD];
+    const UDP_CONTROL_HEADROOM: usize = 8;
     loop {
         let (read, peer) = match timeout(UDP_IDLE_TIMEOUT, socket.recv_from(&mut buf)).await {
             Ok(Ok((read, peer))) => (read, peer),
             Ok(Err(_)) | Err(_) => break,
         };
+        if out_tx.is_closed() {
+            break;
+        }
+        // Keep headroom in outbound.high so UDP bursts never drop Pong/StreamClose.
+        if out_tx.capacity() <= UDP_CONTROL_HEADROOM {
+            continue;
+        }
         let SocketAddr::V4(v4) = peer else {
             continue;
         };

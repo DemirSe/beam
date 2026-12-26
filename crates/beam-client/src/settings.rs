@@ -16,7 +16,7 @@ pub const DEBUG_DISABLED_NOTE: &str =
     "# beam-client: debug logging disabled (bounded window elapsed)";
 
 const DNS_SECTION: &str = "dns";
-const DNS_URL_KEY: &str = "doh_url";
+const DNS_URL_KEY: &str = "upstream";
 
 /// Static, sanitized settings errors. No variant carries input text, so a
 /// rejected URL or malformed TOML document cannot leak through diagnostics.
@@ -761,7 +761,7 @@ mod tests {
         parse_table(text)?
             .get("dns")?
             .as_table()?
-            .get("doh_url")?
+            .get("upstream")?
             .as_str()
             .map(str::to_owned)
     }
@@ -875,8 +875,7 @@ user_id = "00000000-0000-0000-0000-000000000000"
 [dns]
 enabled = true
 # DoH target comment must survive
-upstream = "https://dns.example/dns-query"
-doh_url = "https://old.example/q?token=old-secret#frag" # inline note
+upstream = "https://old.example/q?token=old-secret#frag" # inline note
 cache_size = 1024
 
 [limits]
@@ -894,7 +893,7 @@ max_tcp_connections = 128 # cap
         assert!(updated.contains("# cap"));
         assert!(updated.contains("# end comment"));
         assert!(updated.contains("public_key = \"WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo\""));
-        assert!(updated.contains(&format!("doh_url = \"{new_url}\" # inline note")));
+        assert!(updated.contains(&format!("upstream = \"{new_url}\" # inline note")));
         assert_eq!(updated.matches("[dns]").count(), 1);
 
         let parsed = parse_table(&updated).expect("updated TOML parses");
@@ -905,7 +904,7 @@ max_tcp_connections = 128 # cap
             .expect("dns table");
         assert_eq!(
             dns.get("upstream").and_then(toml::Value::as_str),
-            Some("https://dns.example/dns-query")
+            Some(new_url)
         );
         assert_eq!(
             dns.get("cache_size").and_then(toml::Value::as_integer),
@@ -930,7 +929,6 @@ address = "203.0.113.10:443"
 
 [dns] # section comment
 # describes the upstream
-upstream = "https://1.1.1.1/dns-query"
 
 [log]
 level = "info"
@@ -938,10 +936,10 @@ level = "info"
         let url = "https://dns.example/dns-query";
         let updated = patch_dns_url_in_toml(config, url).expect("insert succeeds");
         assert!(updated.contains(&format!(
-            "[dns] # section comment\ndoh_url = \"{url}\"\n# describes the upstream\n"
+            "[dns] # section comment\nupstream = \"{url}\"\n# describes the upstream\n"
         )));
-        assert!(updated.contains(&format!("doh_url = \"{url}\"\n")));
-        assert_eq!(updated.matches("doh_url").count(), 1);
+        assert!(updated.contains(&format!("upstream = \"{url}\"\n")));
+        assert_eq!(updated.matches("upstream =").count(), 1);
         assert_eq!(parsed_doh_url(&updated).as_deref(), Some(url));
         assert_eq!(
             parse_table(&updated).and_then(|t| t
@@ -961,12 +959,12 @@ level = "info"
         let updated = patch_dns_url_in_toml(config, url).expect("append succeeds");
         assert!(updated.starts_with(config));
         assert!(updated.contains("\n\n[dns]\n"));
-        assert!(updated.contains(&format!("doh_url = \"{url}\"\n")));
+        assert!(updated.contains(&format!("upstream = \"{url}\"\n")));
         assert_eq!(updated.matches("[dns]").count(), 1);
         assert_eq!(parsed_doh_url(&updated).as_deref(), Some(url));
 
         let from_empty = patch_dns_url_in_toml("", url).expect("empty config patches");
-        assert_eq!(from_empty, format!("[dns]\ndoh_url = \"{url}\"\n"));
+        assert_eq!(from_empty, format!("[dns]\nupstream = \"{url}\"\n"));
 
         let no_trailing_newline = "[server]\naddress = \"203.0.113.10:443\"";
         let updated = patch_dns_url_in_toml(no_trailing_newline, url).expect("append succeeds");
@@ -1003,7 +1001,7 @@ doh_url = "https://fake.example/should-stay-in-note"
         let updated = patch_dns_url_in_toml(config, url).expect("patch succeeds");
         assert!(updated.contains("https://fake.example/should-stay-in-note"));
         assert!(updated.contains("# [dns]\n"));
-        assert!(updated.ends_with(&format!("\n[dns]\ndoh_url = \"{url}\"\n")));
+        assert!(updated.ends_with(&format!("\n[dns]\nupstream = \"{url}\"\n")));
         assert_eq!(parsed_doh_url(&updated).as_deref(), Some(url));
         assert_eq!(
             parse_table(&updated).and_then(|t| t
@@ -1018,13 +1016,13 @@ doh_url = "https://fake.example/should-stay-in-note"
 
     #[test]
     fn patch_dns_handles_crlf_and_multiline_existing_value() {
-        let config = "[dns]\r\nupstream = \"https://1.1.1.1/dns-query\"\r\ndoh_url = \"\"\"\r\nhttps://old.example/secret\r\n\"\"\" # keep note\r\n[log]\r\nlevel = \"info\"\r\n";
+        let config = "[dns]\r\nupstream = \"\"\"\r\nhttps://old.example/secret\r\n\"\"\" # keep note\r\n[log]\r\nlevel = \"info\"\r\n";
         let url = "https://new.example/dns-query";
         let updated = patch_dns_url_in_toml(config, url).expect("multiline patch succeeds");
         assert!(!updated.contains("old.example"), "{updated}");
         assert!(!updated.contains("secret"), "{updated}");
         assert!(updated.contains("# keep note\r\n"), "{updated}");
-        assert!(updated.contains("upstream = \"https://1.1.1.1/dns-query\"\r\n"));
+        assert!(updated.contains(&format!("upstream = \"{url}\" # keep note\r\n")));
         assert!(updated.contains("level = \"info\"\r\n"));
         assert_eq!(parsed_doh_url(&updated).as_deref(), Some(url));
     }

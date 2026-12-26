@@ -478,9 +478,18 @@ async fn async_main(
             }
         }
         if let Some(v2) = &config.v2 {
-            build_v2_server_config(v2, &config.limits).with_context(|| {
-                format!("invalid [v2] runtime configuration in `{config_path}`")
-            })?;
+            let identities = v2
+                .users
+                .iter()
+                .map(|user| beam_core::v2::auth::UserIdentity {
+                    name: user.name.clone(),
+                    key: user.key.clone(),
+                })
+                .collect();
+            beam_core::v2::auth::IdentityStore::from_identities(identities)
+                .context("invalid [v2.users] configuration")?;
+            beam_core::v2::tls::server_name_from_str(&v2.sni)
+                .context("invalid [v2].sni configuration")?;
             writeln!(
                 stdout,
                 "v2 listener: {} (sni={}, users={}, replay_window_secs={}, allow_private_egress={}, not bound)",
@@ -1435,11 +1444,11 @@ fn build_v2_server_config(
             .context("failed to generate Beam v2 self-signed TLS 1.3 certificate")?,
     };
     let cert_pin = beam_core::v2::tls::encode_cert_pin(&cert);
-    tracing::info!(
+    tracing::warn!(
         sni = %v2.sni,
         cert_pin = %cert_pin,
         persistent = v2.cert_path.is_some(),
-        "Beam v2 TLS 1.3 certificate ready"
+        "Beam v2 TLS 1.3 certificate ready (pin required for beam2:// links)"
     );
     let tls = beam_core::v2::tls::build_server_config(cert, key)
         .context("failed to build Beam v2 TLS 1.3 server configuration")?;

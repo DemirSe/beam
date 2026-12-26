@@ -189,14 +189,21 @@ impl V2Session {
             )));
         }
         let mut last_err = None;
-        for addr in addrs {
+        let total_addrs = addrs.len();
+        for (idx, addr) in addrs.into_iter().enumerate() {
             let Some(remaining) = deadline
                 .checked_duration_since(tokio::time::Instant::now())
                 .filter(|d| !d.is_zero())
             else {
                 return Err(V2ClientError::Timeout);
             };
-            match tokio::time::timeout(remaining, TcpStream::connect(addr)).await {
+            let has_more = idx + 1 < total_addrs;
+            let attempt = if has_more {
+                remaining.min(Duration::from_secs(2))
+            } else {
+                remaining
+            };
+            match tokio::time::timeout(attempt, TcpStream::connect(addr)).await {
                 Ok(Ok(tcp)) => {
                     return Self::finish_handshake(
                         tcp,
@@ -208,6 +215,12 @@ impl V2Session {
                     .await;
                 }
                 Ok(Err(err)) => last_err = Some(err),
+                Err(_) if has_more => {
+                    last_err = Some(std::io::Error::new(
+                        ErrorKind::TimedOut,
+                        "connect attempt timed out",
+                    ));
+                }
                 Err(_) => return Err(V2ClientError::Timeout),
             }
         }
