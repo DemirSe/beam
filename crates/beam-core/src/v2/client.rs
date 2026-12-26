@@ -141,6 +141,7 @@ pub struct V2Session {
     io_timeout: Duration,
     read_buf: Vec<u8>,
     write_buf: Vec<u8>,
+    poisoned: bool,
 }
 
 impl fmt::Debug for V2Session {
@@ -292,23 +293,52 @@ impl V2Session {
             io_timeout: config.io_timeout,
             read_buf: Vec::with_capacity(128),
             write_buf: Vec::with_capacity(128),
+            poisoned: false,
         })
+    }
+
+    fn ensure_healthy(&self) -> Result<(), V2ClientError> {
+        if self.poisoned {
+            return Err(V2ClientError::Io(std::io::Error::new(
+                ErrorKind::BrokenPipe,
+                "v2 session poisoned after interrupted frame i/o",
+            )));
+        }
+        Ok(())
     }
 
     /// Writes one frame to the TLS stream, bounded by the configured I/O deadline.
     pub async fn send(&mut self, frame: &Frame) -> Result<(), V2ClientError> {
+        self.ensure_healthy()?;
         let io_timeout = self.io_timeout;
-        tokio::time::timeout(io_timeout, async {
-            write_frame_with_buf(self.stream.get_mut(), frame, &mut self.write_buf).await?;
-            Ok(())
-        })
+        match tokio::time::timeout(
+            io_timeout,
+            write_frame_with_buf(self.stream.get_mut(), frame, &mut self.write_buf),
+        )
         .await
-        .map_err(|_| V2ClientError::Timeout)?
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => {
+                self.poisoned = true;
+                Err(V2ClientError::Frame(err))
+            }
+            Err(_) => {
+                self.poisoned = true;
+                Err(V2ClientError::Timeout)
+            }
+        }
     }
 
     /// Reads the next frame, or `None` on clean EOF at a frame boundary.
     pub async fn recv(&mut self) -> Result<Option<Frame>, V2ClientError> {
-        Ok(read_frame_with_buf(&mut self.stream, &mut self.read_buf).await?)
+        self.ensure_healthy()?;
+        match read_frame_with_buf(&mut self.stream, &mut self.read_buf).await {
+            Ok(frame) => Ok(frame),
+            Err(err) => {
+                self.poisoned = true;
+                Err(V2ClientError::Frame(err))
+            }
+        }
     }
 
     /// Reads the next frame, bounded by `timeout`.
@@ -316,17 +346,29 @@ impl V2Session {
         &mut self,
         timeout: Duration,
     ) -> Result<Option<Frame>, V2ClientError> {
-        tokio::time::timeout(timeout, self.recv())
-            .await
-            .map_err(|_| V2ClientError::Timeout)?
+        self.ensure_healthy()?;
+        match tokio::time::timeout(timeout, self.recv()).await {
+            Ok(result) => result,
+            Err(_) => {
+                self.poisoned = true;
+                Err(V2ClientError::Timeout)
+            }
+        }
     }
 
     /// Sends `Ping(seq)` and waits for the matching `Pong`, returning the
     /// echoed sequence number.
     pub async fn ping(&mut self, seq: u64, timeout: Duration) -> Result<u64, V2ClientError> {
-        tokio::time::timeout(timeout, async {
-            self.send(&Frame::Ping { seq }).await?;
-            match self.recv().await? {
+        self.ensure_healthy()?;
+        let result = tokio::time::timeout(timeout, async {
+            write_frame_with_buf(
+                self.stream.get_mut(),
+                &Frame::Ping { seq },
+                &mut self.write_buf,
+            )
+            .await
+            .map_err(V2ClientError::Frame)?;
+            match read_frame_with_buf(&mut self.stream, &mut self.read_buf).await? {
                 Some(Frame::Pong { seq: echoed }) if echoed == seq => Ok(echoed),
                 Some(_) => Err(V2ClientError::UnexpectedFrame),
                 None => Err(V2ClientError::Io(std::io::Error::new(
@@ -335,8 +377,20 @@ impl V2Session {
                 ))),
             }
         })
-        .await
-        .map_err(|_| V2ClientError::Timeout)?
+        .await;
+        match result {
+            Ok(Ok(echoed)) => Ok(echoed),
+            Ok(Err(err)) => {
+                if !matches!(err, V2ClientError::UnexpectedFrame) {
+                    self.poisoned = true;
+                }
+                Err(err)
+            }
+            Err(_) => {
+                self.poisoned = true;
+                Err(V2ClientError::Timeout)
+            }
+        }
     }
 
     /// Requests that the server open a TCP stream to `target`.

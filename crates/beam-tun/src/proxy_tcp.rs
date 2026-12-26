@@ -1103,8 +1103,15 @@ impl TcpConn {
                 if fin_seq == self.rcv_nxt {
                     self.consume_peer_fin(now_ms, tx_out);
                 } else if (fin_seq.wrapping_sub(self.rcv_nxt) as i32) > 0 {
-                    // Record OOO FIN so it triggers once preceding data arrives.
-                    self.peer_fin_seq = Some(fin_seq);
+                    let fin_rel = fin_seq.wrapping_sub(self.rcv_nxt) as i32 as usize;
+                    if fin_rel <= self.rcv_wnd_bytes() as usize
+                        && self
+                            .peer_fin_seq
+                            .is_none_or(|prev| (prev.wrapping_sub(fin_seq) as i32) > 0)
+                    {
+                        // Record in-window OOO FIN so it triggers once preceding data arrives.
+                        self.peer_fin_seq = Some(fin_seq);
+                    }
                     emit_dup_ack = true;
                 }
             } else if matches!(
@@ -1427,16 +1434,25 @@ impl TcpConn {
             self.drain_ooo();
             false
         } else {
+            let wnd = self.rcv_wnd_bytes() as usize;
+            let rel_u = rel as usize;
+            if rel_u >= wnd {
+                return true;
+            }
+            let clipped = &payload[..payload.len().min(wnd - rel_u)];
+            if clipped.is_empty() {
+                return true;
+            }
             let existing = self.ooo.get(&seq).map_or(0, Vec::len);
-            let delta = payload.len().saturating_sub(existing);
+            let delta = clipped.len().saturating_sub(existing);
             // `rcv_wnd_bytes()` already subtracts `ooo_bytes`, so bounding the
             // *growth* by it keeps `in_order + ooo_bytes <= max_rcv_buf` exactly,
             // without counting the queued bytes twice.
-            if self.ooo.len() < MAX_OOO_SEGMENTS && delta <= self.rcv_wnd_bytes() as usize {
+            if (self.ooo.len() < MAX_OOO_SEGMENTS || self.ooo.contains_key(&seq)) && delta <= wnd {
                 let entry = self.ooo.entry(seq).or_default();
-                if payload.len() > entry.len() {
+                if clipped.len() > entry.len() {
                     self.ooo_bytes = self.ooo_bytes.saturating_add(delta);
-                    *entry = payload.to_vec();
+                    *entry = clipped.to_vec();
                 }
             }
             true
@@ -2412,6 +2428,7 @@ impl ProxyTcpStack {
             && let Some(mut stale) = self.conns.remove(&flow)
         {
             let reservation = stale.max_snd_buf.saturating_add(stale.max_rcv_buf);
+            stale.aborted.store(true, Ordering::Release);
             stale.send_rst(stale.snd_nxt, &mut self.pending_tx);
             release_window_budget(&mut self.reserved_budget_bytes, reservation);
         }
@@ -2445,27 +2462,10 @@ impl ProxyTcpStack {
                 conn.in_poll_batch = true;
                 self.poll_batch.push(flow);
             }
-        } else if (seg.flags & TCP_RST) == 0 {
-            let rst_seq = if (seg.flags & TCP_ACK) != 0 {
-                seg.ack
-            } else {
-                0
-            };
-            if let Some(rst) = build_ip_tcp_packet_slices(
-                ip.dst_ip,
-                seg.dst_port,
-                ip.src_ip,
-                seg.src_port,
-                rst_seq,
-                seg.seq.wrapping_add(seg.payload.len() as u32),
-                TCP_RST | TCP_ACK,
-                0,
-                &[],
-                &[],
-                &[],
-            ) {
-                self.pending_tx.push(rst);
-            }
+        } else if (seg.flags & TCP_RST) == 0
+            && let Some(rst) = crate::packet::build_tcp_rst_for_packet(&ip)
+        {
+            self.pending_tx.push(rst);
         }
     }
 }

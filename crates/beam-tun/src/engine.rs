@@ -1566,8 +1566,14 @@ where
                                         let dst = SocketAddr::new(ip.dst_ip, udp.dst_port);
                                         if let Some(dns) = dns_interceptor.as_ref() {
                                             dns.handle_query(src, dst, udp.payload);
-                                        } else {
+                                        } else if ip.dst_ip.is_ipv4()
+                                            && !beam_core::tls::server::is_private_egress_ip(
+                                                ip.dst_ip,
+                                            )
+                                        {
                                             udp_bridge.handle_datagram(src, dst, udp.payload);
+                                        } else {
+                                            drops.ip_parse.incr();
                                         }
                                     } else {
                                         drops.ip_parse.incr();

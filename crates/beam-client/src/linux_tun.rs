@@ -1673,32 +1673,40 @@ impl Drop for LinuxRouteGuard {
                 complete = false;
             }
         }
-        for route in self.server_excluded_routes.iter().flatten() {
-            let (ip, maybe_gw, dev) = route;
-            if let Err(err) =
-                remove_host_excluded_with_deadline(*ip, maybe_gw.as_deref(), dev, deadline)
-            {
-                warn!(%ip, error = %err, "failed to remove server excluded route on shutdown");
-                complete = false;
+        for slot in &mut self.server_excluded_routes {
+            if let Some((ip, maybe_gw, dev)) = slot.as_ref() {
+                let ip = *ip;
+                match remove_host_excluded_with_deadline(ip, maybe_gw.as_deref(), dev, deadline) {
+                    Ok(()) => *slot = None,
+                    Err(err) => {
+                        warn!(%ip, error = %err, "failed to remove server excluded route on shutdown");
+                        complete = false;
+                    }
+                }
             }
         }
-        for route in self.bypass_excluded_routes.iter().flatten() {
-            let (cidr, maybe_gw, dev) = route;
-            let (family_flag, prefix) = net_route_args(*cidr);
-            if let Err(err) = remove_excluded_prefix_with_deadline(
-                family_flag,
-                &prefix,
-                maybe_gw.as_deref(),
-                dev,
-                deadline,
-            ) {
-                warn!(prefix = %prefix, error = %err, "failed to remove LAN bypass excluded route on shutdown");
-                complete = false;
+        for slot in &mut self.bypass_excluded_routes {
+            if let Some((cidr, maybe_gw, dev)) = slot.as_ref() {
+                let (family_flag, prefix) = net_route_args(*cidr);
+                match remove_excluded_prefix_with_deadline(
+                    family_flag,
+                    &prefix,
+                    maybe_gw.as_deref(),
+                    dev,
+                    deadline,
+                ) {
+                    Ok(()) => *slot = None,
+                    Err(err) => {
+                        warn!(prefix = %prefix, error = %err, "failed to remove LAN bypass excluded route on shutdown");
+                        complete = false;
+                    }
+                }
             }
         }
         if complete {
             let _ = std::fs::remove_file(&self.routes_state_path);
         } else {
+            self.persist_routes_state();
             warn!(
                 path = %self.routes_state_path.display(),
                 "kept routes.state after incomplete shutdown cleanup; ExecStopPost will retry"

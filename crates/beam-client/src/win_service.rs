@@ -234,7 +234,7 @@ impl Agent {
     /// [`AGENT_STOP_TIMEOUT`].
     fn stop(self, runtime: &tokio::runtime::Runtime) {
         let _ = self.cancel.set();
-        let _ = self.stop.send(true);
+        self.stop.send_replace(true);
         let mut supervisor = self.supervisor;
         // `tokio::time::timeout` registers a timer synchronously when
         // constructed, so it must be built inside `async { ... }` once

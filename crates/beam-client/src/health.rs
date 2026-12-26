@@ -848,10 +848,15 @@ pub fn format_status(info: &StatusInfo<'_>) -> String {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let pid = std::process::id();
+    let safe_ifname: String = info
+        .ifname
+        .chars()
+        .filter(|ch| !ch.is_control() && !ch.is_whitespace())
+        .take(32)
+        .collect();
     let mut out = format!(
-        "state={}\nifname={}\nts={ts}\npid={pid}\nreason={}\ngeneration={}\ndial_failures={}\n",
+        "state={}\nifname={safe_ifname}\nts={ts}\npid={pid}\nreason={}\ngeneration={}\ndial_failures={}\n",
         info.state.as_str(),
-        info.ifname,
         info.reason,
         info.generation,
         info.dial_failures

@@ -3634,16 +3634,17 @@ async fn read_doh_http_response_keepalive<S: tokio::io::AsyncRead + Unpin>(
                 }
                 content_type_valid = true;
             } else if key.eq_ignore_ascii_case("transfer-encoding")
-                && val.to_ascii_lowercase().contains("chunked")
+                && val
+                    .split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
             {
                 chunked = true;
-            } else if key.eq_ignore_ascii_case("connection") {
-                let lower = val.to_ascii_lowercase();
-                if lower.split(',').any(|tok| tok.trim() == "close") {
-                    conn_close = true;
-                } else if lower.split(',').any(|tok| tok.trim() == "keep-alive") {
-                    conn_close = false;
-                }
+            } else if key.eq_ignore_ascii_case("connection")
+                && val
+                    .split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("close"))
+            {
+                conn_close = true;
             }
         }
     }
@@ -3659,10 +3660,10 @@ async fn read_doh_http_response_keepalive<S: tokio::io::AsyncRead + Unpin>(
     // RFC 9112 §6.3: Transfer-Encoding takes precedence over Content-Length.
     if chunked {
         loop {
-            match try_decode_chunked_body(&body)? {
-                Some(decoded) => {
+            match try_decode_chunked_body_with_len(&body)? {
+                Some((decoded, consumed)) => {
                     // Only reuse if no unexpected pipelined bytes remain.
-                    let reusable = !conn_close && is_exact_chunked_end(&body);
+                    let reusable = !conn_close && consumed == body.len();
                     return Ok((decoded, reusable));
                 }
                 None => {
@@ -3730,10 +3731,6 @@ async fn read_doh_http_response_keepalive<S: tokio::io::AsyncRead + Unpin>(
     }
 }
 
-fn is_exact_chunked_end(raw: &[u8]) -> bool {
-    raw.ends_with(b"0\r\n\r\n")
-}
-
 fn find_crlf_crlf(data: &[u8]) -> Option<usize> {
     data.windows(4).position(|w| w == b"\r\n\r\n")
 }
@@ -3742,6 +3739,10 @@ fn find_crlf_crlf(data: &[u8]) -> Option<usize> {
 /// Returns `Ok(Some(body))` once the terminal `0\r\n` chunk and trailing CRLF
 /// have arrived, `Ok(None)` when more bytes are needed, or `Err` on malformed data.
 pub fn try_decode_chunked_body(raw: &[u8]) -> io::Result<Option<Vec<u8>>> {
+    Ok(try_decode_chunked_body_with_len(raw)?.map(|(body, _consumed)| body))
+}
+
+fn try_decode_chunked_body_with_len(raw: &[u8]) -> io::Result<Option<(Vec<u8>, usize)>> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     loop {
@@ -3757,10 +3758,10 @@ pub fn try_decode_chunked_body(raw: &[u8]) -> io::Result<Option<Vec<u8>>> {
         if chunk_len == 0 {
             // Require terminating CRLF (or trailers ending in \r\n\r\n).
             if raw[pos..].starts_with(b"\r\n") {
-                return Ok(Some(out));
+                return Ok(Some((out, pos + 2)));
             }
-            if find_crlf_crlf(&raw[pos..]).is_some() {
-                return Ok(Some(out));
+            if let Some(end) = find_crlf_crlf(&raw[pos..]) {
+                return Ok(Some((out, pos + end + 4)));
             }
             return Ok(None);
         }
