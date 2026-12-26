@@ -22,10 +22,14 @@ use tokio_rustls::server::TlsStream;
 use crate::tls::server::is_private_egress_ip;
 use crate::v2::auth::{AuthResult, IdentityStore, ReplayCache};
 use crate::v2::frame::{
-    AuthCode, ChannelKind, CloseCode, Frame, TargetAddr, encode_frame_prefixed, read_frame,
+    AuthCode, ChannelKind, CloseCode, Frame, TargetAddr, encode_frame_prefixed, read_frame_max,
     read_frame_with_buf, write_frame,
 };
+use crate::v2::keepalive::DEFAULT_MAX_CONSECUTIVE_HIGH;
 use crate::v2::{MAX_FRAME_PAYLOAD, MAX_REPLAY_ENTRIES, PROTOCOL_VERSION, REPLAY_WINDOW_SECS};
+
+/// Tight upper bound for pre-auth `AuthHello` frames.
+const MAX_AUTH_FRAME_LEN: usize = 128;
 
 /// Bounded capacity of the low-priority outbound `StreamData` channel.
 ///
@@ -190,6 +194,7 @@ pub async fn handle_connection(
     stream: TcpStream,
     config: Arc<V2ServerConfig>,
 ) -> Result<ConnectionOutcome, V2ServerError> {
+    let _ = stream.set_nodelay(true);
     let acceptor = TlsAcceptor::from(Arc::clone(&config.tls));
     let mut tls_stream = match timeout(config.handshake_timeout, acceptor.accept(stream)).await {
         Ok(Ok(stream)) => stream,
@@ -203,7 +208,12 @@ pub async fn handle_connection(
     }
 
     // First frame must be AuthHello; anything else closes without a response.
-    let first = match timeout(config.handshake_timeout, read_frame(&mut tls_stream)).await {
+    let first = match timeout(
+        config.handshake_timeout,
+        read_frame_max(&mut tls_stream, MAX_AUTH_FRAME_LEN),
+    )
+    .await
+    {
         Ok(Ok(Some(frame))) => frame,
         _ => return Ok(ConnectionOutcome::Rejected),
     };
@@ -277,17 +287,9 @@ async fn write_handshake_frame(
     frame: &Frame,
     handshake_timeout: Duration,
 ) -> Result<(), V2ServerError> {
-    let write = async {
-        write_frame(&mut *stream, frame)
-            .await
-            .map_err(|_| V2ServerError::HandshakeWriteFailed)?;
-        stream
-            .flush()
-            .await
-            .map_err(|_| V2ServerError::HandshakeWriteFailed)
-    };
-    match timeout(handshake_timeout, write).await {
-        Ok(result) => result,
+    match timeout(handshake_timeout, write_frame(&mut *stream, frame)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(V2ServerError::HandshakeWriteFailed),
         Err(_) => Err(V2ServerError::HandshakeWriteTimeout),
     }
 }
@@ -315,24 +317,46 @@ fn spawn_writer(
         let mut wire = Vec::with_capacity(128);
         let mut high_open = true;
         let mut low_open = true;
+        let mut consecutive_high = 0usize;
         while high_open || low_open {
-            let first = tokio::select! {
-                biased;
-                frame = high_rx.recv(), if high_open => match frame {
-                    Some(frame) => frame,
-                    None => {
-                        high_open = false;
-                        continue;
-                    }
-                },
-                frame = low_rx.recv(), if low_open => match frame {
-                    Some(frame) => frame,
-                    None => {
+            let prefer_low = consecutive_high >= DEFAULT_MAX_CONSECUTIVE_HIGH && low_open;
+            let (first, from_high) = if prefer_low {
+                match low_rx.try_recv() {
+                    Ok(frame) => (frame, false),
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
                         low_open = false;
                         continue;
                     }
-                },
+                    Err(mpsc::error::TryRecvError::Empty) => tokio::select! {
+                        biased;
+                        frame = high_rx.recv(), if high_open => match frame {
+                            Some(frame) => (frame, true),
+                            None => { high_open = false; continue; }
+                        },
+                        frame = low_rx.recv(), if low_open => match frame {
+                            Some(frame) => (frame, false),
+                            None => { low_open = false; continue; }
+                        },
+                    },
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    frame = high_rx.recv(), if high_open => match frame {
+                        Some(frame) => (frame, true),
+                        None => { high_open = false; continue; }
+                    },
+                    frame = low_rx.recv(), if low_open => match frame {
+                        Some(frame) => (frame, false),
+                        None => { low_open = false; continue; }
+                    },
+                }
             };
+            if from_high {
+                consecutive_high = consecutive_high.saturating_add(1);
+            } else {
+                consecutive_high = 0;
+            }
             wire.clear();
             if encode_frame_prefixed(&first, &mut wire).is_err() {
                 return;
@@ -786,10 +810,10 @@ async fn resolve_target(
     }
 }
 
-/// Resolves and connects a target TCP stream within the dial deadline.
+/// Resolves and connects a target TCP stream within a single shared dial deadline.
 async fn dial_tcp(target: &TargetAddr, config: &V2ServerConfig) -> Result<TcpStream, TargetError> {
-    let addresses = resolve_target(target, config).await?;
     let deadline = tokio::time::Instant::now().checked_add(config.dial_timeout);
+    let addresses = resolve_target(target, config).await?;
 
     for address in addresses {
         let remaining = match deadline {
@@ -829,8 +853,14 @@ fn remove_stream(streams: &mut HashMap<u32, ActiveStream>, stream_id: u32) {
 }
 
 /// Attempts to enqueue an outbound frame without blocking.
+///
+/// Returns `false` only when the outbound writer channel is closed so a
+/// transient queue-full burst never tears down healthy multiplexed streams.
 fn try_send_frame(out_tx: &mpsc::Sender<Frame>, frame: Frame) -> bool {
-    out_tx.try_send(frame).is_ok()
+    !matches!(
+        out_tx.try_send(frame),
+        Err(mpsc::error::TrySendError::Closed(_))
+    )
 }
 
 /// Attempts to send a StreamClose; returns false when the connection must close.

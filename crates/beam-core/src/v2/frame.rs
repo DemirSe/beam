@@ -407,6 +407,33 @@ pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<F
     read_frame_with_buf(reader, &mut body).await
 }
 
+/// Reads one length-prefixed frame bounded by `max_len` (at most [`MAX_ENCODED_FRAME_LEN`]).
+///
+/// Use this before authentication so untrusted peers cannot trigger a full
+/// 16 KiB frame allocation when only a small handshake frame is valid.
+pub async fn read_frame_max<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_len: usize,
+) -> Result<Option<Frame>, FrameError> {
+    let mut body = Vec::new();
+    let limit = max_len.min(MAX_ENCODED_FRAME_LEN);
+    let mut prefix = [0u8; 4];
+    if !read_fill(reader, &mut prefix, true).await? {
+        return Ok(None);
+    }
+    let raw_len = u32::from_be_bytes(prefix);
+    if raw_len == 0 {
+        return Err(FrameError::InvalidLength);
+    }
+    let len = usize::try_from(raw_len).map_err(|_| FrameError::FrameTooLarge(usize::MAX))?;
+    if len > limit {
+        return Err(FrameError::FrameTooLarge(len));
+    }
+    body.resize(len, 0);
+    read_fill(reader, &mut body[..len], false).await?;
+    decode_frame(&body[..len]).map(Some)
+}
+
 /// Reads one length-prefixed frame reusing `body` to avoid per-frame allocations.
 pub async fn read_frame_with_buf<R: AsyncRead + Unpin>(
     reader: &mut R,

@@ -2595,11 +2595,16 @@ fn parse_route_tuple(line: &str) -> RouteTuple {
     let mut i = 0;
     while i + 1 < words.len() {
         match words[i] {
-            "via" => tuple.via = Some(words[i + 1].to_owned()),
-            "dev" => tuple.dev = Some(words[i + 1].to_owned()),
-            _ => {}
+            "via" => {
+                tuple.via = Some(words[i + 1].to_owned());
+                i += 2;
+            }
+            "dev" => {
+                tuple.dev = Some(words[i + 1].to_owned());
+                i += 2;
+            }
+            _ => i += 1,
         }
-        i += 1;
     }
     tuple
 }

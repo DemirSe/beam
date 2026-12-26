@@ -258,17 +258,27 @@ mod linux_example {
             while let Some(pkt) = dev.tx.pop_front() {
                 host_tun.send(&pkt).await.expect("send");
             }
+            let mut recv_drained = false;
             {
                 let sock = sockets.get_mut::<TcpSocket<'_>>(handle);
                 while sock.can_recv() {
                     let _ = sock.recv(|data| {
                         total_received += data.len();
+                        recv_drained = true;
                         (data.len(), ())
                     });
                 }
             }
             if total_received >= BULK_BYTES {
                 break;
+            }
+            if recv_drained {
+                // Immediately emit window-reopen ACK instead of sleeping 5 ms.
+                let now = SmolInstant::from_millis(tcp_start.elapsed().as_millis() as i64);
+                iface.poll(now, &mut dev, &mut sockets);
+                while let Some(pkt) = dev.tx.pop_front() {
+                    host_tun.send(&pkt).await.expect("send");
+                }
             }
             // Drain all immediately available packets before waiting.
             let mut drained = false;
