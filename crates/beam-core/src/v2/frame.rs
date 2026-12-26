@@ -430,23 +430,32 @@ pub async fn read_frame_with_buf<R: AsyncRead + Unpin>(
 }
 
 /// Appends one 4-byte length-prefixed frame onto `wire` without clearing prior bytes.
+///
+/// On validation failure `wire` is restored to its original length.
 pub fn encode_frame_prefixed(frame: &Frame, wire: &mut Vec<u8>) -> Result<(), FrameError> {
     let start = wire.len();
     wire.extend_from_slice(&[0u8; 4]);
-    encode_frame(frame, wire)?;
-    let body_len = wire
-        .len()
-        .checked_sub(start + 4)
-        .ok_or(FrameError::InvalidLength)?;
-    if body_len > MAX_ENCODED_FRAME_LEN {
-        return Err(FrameError::FrameTooLarge(body_len));
+    let result = (|| -> Result<(), FrameError> {
+        encode_frame(frame, wire)?;
+        let body_len = wire
+            .len()
+            .checked_sub(start + 4)
+            .ok_or(FrameError::InvalidLength)?;
+        if body_len > MAX_ENCODED_FRAME_LEN {
+            return Err(FrameError::FrameTooLarge(body_len));
+        }
+        let prefix_len =
+            u32::try_from(body_len).map_err(|_| FrameError::FrameTooLarge(body_len))?;
+        let prefix = wire
+            .get_mut(start..start + 4)
+            .ok_or(FrameError::InvalidLength)?;
+        prefix.copy_from_slice(&prefix_len.to_be_bytes());
+        Ok(())
+    })();
+    if result.is_err() {
+        wire.truncate(start);
     }
-    let prefix_len = u32::try_from(body_len).map_err(|_| FrameError::FrameTooLarge(body_len))?;
-    let prefix = wire
-        .get_mut(start..start + 4)
-        .ok_or(FrameError::InvalidLength)?;
-    prefix.copy_from_slice(&prefix_len.to_be_bytes());
-    Ok(())
+    result
 }
 
 /// Writes one length-prefixed frame to `writer` and flushes it.

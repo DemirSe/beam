@@ -847,3 +847,191 @@ async fn beam2_link_pin_connects_and_rejects_missing_or_wrong_pin() {
     .await
     .expect("test timed out");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_upload_backpressure_completes_without_reset() {
+    timeout(TEST_TIMEOUT, async {
+        // Target receives 1 MiB slowly enough to fill STREAM_WRITE_CAPACITY (8).
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind sink");
+        let port = listener.local_addr().expect("sink addr").port();
+        let total = 1024 * 1024;
+        let expected_hash = total;
+        let sink_task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept sink");
+            let mut got = 0usize;
+            let mut buf = vec![0u8; 8 * 1024];
+            while got < total {
+                let n = socket.read(&mut buf).await.expect("sink read");
+                assert!(n > 0, "sink hit premature EOF at {got}/{total}");
+                for (i, byte) in buf[..n].iter().enumerate() {
+                    let expected = ((got + i).wrapping_mul(17) + 3) as u8;
+                    assert_eq!(*byte, expected, "byte mismatch at {}", got + i);
+                }
+                got += n;
+                if got.is_multiple_of(128 * 1024) {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }
+            socket.write_all(b"OK").await.expect("sink ack");
+            got
+        });
+
+        let TlsMaterial {
+            server: server_tls,
+            client: client_tls,
+        } = tls_material();
+        let mut server =
+            TestServer::start(server_config(server_tls, alice_bob_identities(), true)).await;
+        let client = client_config(Arc::clone(&client_tls), test_key(0x11));
+        let mut session = V2Session::connect(server.addr, &client, ChannelKind::Bulk)
+            .await
+            .expect("bulk connect");
+
+        session
+            .open_stream(10, TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, port))
+            .await
+            .expect("open upload stream");
+
+        let mut sent = 0usize;
+        while sent < total {
+            let end = (sent + MAX_FRAME_PAYLOAD).min(total);
+            let chunk: Vec<u8> = (sent..end)
+                .map(|index| (index.wrapping_mul(17) + 3) as u8)
+                .collect();
+            session
+                .send(&Frame::StreamData {
+                    stream_id: 10,
+                    data: Bytes::from(chunk),
+                })
+                .await
+                .expect("send upload chunk");
+            sent = end;
+        }
+
+        let mut ack = Vec::new();
+        read_stream_until(&mut session, 10, &mut ack, 2).await;
+        assert_eq!(ack.as_slice(), b"OK");
+        assert_eq!(sink_task.await.expect("sink join"), expected_hash);
+
+        session
+            .send(&Frame::StreamClose {
+                stream_id: 10,
+                code: CloseCode::Normal,
+            })
+            .await
+            .expect("close upload stream");
+        session.shutdown().await.expect("shutdown");
+        assert_eq!(
+            server.next_outcome().await,
+            ConnectionOutcome::Accepted {
+                user_name: "alice".to_owned(),
+                channel: ChannelKind::Bulk,
+            }
+        );
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn control_mixed_tcp_burst_keeps_ping_and_udp_responsive() {
+    timeout(TEST_TIMEOUT, async {
+        // TCP source blasts 512 KiB toward the client on a Control connection.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind blast");
+        let tcp_port = listener.local_addr().expect("blast addr").port();
+        let blast_total = 512 * 1024;
+        let _blast_task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept blast");
+            let chunk = vec![0x5Au8; 16 * 1024];
+            let mut sent = 0usize;
+            while sent < blast_total {
+                let end = chunk.len().min(blast_total - sent);
+                if socket.write_all(&chunk[..end]).await.is_err() {
+                    break;
+                }
+                sent += end;
+            }
+        });
+        let udp_echo = spawn_udp_echo().await;
+
+        let TlsMaterial {
+            server: server_tls,
+            client: client_tls,
+        } = tls_material();
+        let mut server =
+            TestServer::start(server_config(server_tls, alice_bob_identities(), true)).await;
+        let client = client_config(Arc::clone(&client_tls), test_key(0x11));
+        let mut session = V2Session::connect(server.addr, &client, ChannelKind::Control)
+            .await
+            .expect("control connect");
+
+        session
+            .open_stream(1, TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, tcp_port))
+            .await
+            .expect("open blast stream");
+        let udp_target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, udp_echo.port);
+        let udp_payload = Bytes::from_static(b"priority-udp-ok");
+        session
+            .send(&Frame::UdpDatagram {
+                stream_id: 2,
+                target: udp_target.clone(),
+                data: udp_payload.clone(),
+            })
+            .await
+            .expect("send udp");
+        session
+            .send(&Frame::Ping { seq: 4242 })
+            .await
+            .expect("send ping");
+
+        let mut got_tcp = 0usize;
+        let mut got_pong = false;
+        let mut got_udp = false;
+        while got_tcp < blast_total || !got_pong || !got_udp {
+            match timeout(IO_TIMEOUT, session.recv())
+                .await
+                .expect("recv timeout")
+                .expect("recv error")
+            {
+                Some(Frame::StreamData { stream_id: 1, data }) => {
+                    got_tcp += data.len();
+                }
+                Some(Frame::StreamClose {
+                    stream_id: 1,
+                    code: CloseCode::Normal,
+                }) => {}
+                Some(Frame::Pong { seq: 4242 }) => {
+                    got_pong = true;
+                }
+                Some(Frame::UdpDatagram {
+                    stream_id: 2,
+                    target,
+                    data,
+                }) => {
+                    assert_eq!(target, udp_target);
+                    assert_eq!(data, udp_payload);
+                    got_udp = true;
+                }
+                other => panic!("unexpected frame during mixed burst: {other:?}"),
+            }
+        }
+        assert!(got_pong, "missing Pong during TCP burst");
+        assert!(got_udp, "missing UDP reply during TCP burst");
+        assert_eq!(got_tcp, blast_total);
+
+        session.shutdown().await.expect("shutdown");
+        assert_eq!(
+            server.next_outcome().await,
+            ConnectionOutcome::Accepted {
+                user_name: "alice".to_owned(),
+                channel: ChannelKind::Control,
+            }
+        );
+    })
+    .await
+    .expect("test timed out");
+}

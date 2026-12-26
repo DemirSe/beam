@@ -242,10 +242,17 @@ pub fn parse_dns_url(raw: &str) -> Result<DnsUrl, ProtocolError> {
         Some(index) => index,
         None => rest.len(),
     };
-    if authority_end == 0 {
+    let authority = rest.get(..authority_end).unwrap_or("");
+    if authority.is_empty() {
         return Err(ProtocolError::new(
             "bad_dns_url",
             "DNS URL must include a host",
+        ));
+    }
+    if authority.contains('@') {
+        return Err(ProtocolError::new(
+            "bad_dns_url",
+            "DNS URL must not contain userinfo credentials",
         ));
     }
     Ok(DnsUrl(raw.to_owned()))
@@ -590,7 +597,7 @@ mod tests {
     #[test]
     fn debug_and_errors_redact_urls_and_secrets() {
         let secret = "super-secret-token";
-        let url = format!("https://user:{secret}@dns.example/q?token={secret}");
+        let url = format!("https://dns.example/q?token={secret}");
         let command = match parse(&format!("SET_DNS {url}")) {
             Ok(command) => command,
             Err(_) => Command::Status,
@@ -656,5 +663,16 @@ mod tests {
             message: "",
         };
         assert_eq!(format_err_reply(long_error), "ERR code=error msg=");
+    }
+
+    #[test]
+    fn rejects_dns_url_userinfo() {
+        let secret = "super-secret-pass";
+        let line = format!("SET_DNS https://user:{secret}@dns.example/dns-query\n");
+        let error = parse_command(line.as_bytes()).expect_err("userinfo must be rejected");
+        assert_eq!(error.code, "bad_dns_url");
+        let rendered = format!("{error:?} {error} {}", format_err_reply(error));
+        assert!(!rendered.contains(secret));
+        assert!(!rendered.contains("user:"));
     }
 }

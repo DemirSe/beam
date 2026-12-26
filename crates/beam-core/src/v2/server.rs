@@ -27,11 +27,14 @@ use crate::v2::frame::{
 };
 use crate::v2::{MAX_FRAME_PAYLOAD, MAX_REPLAY_ENTRIES, PROTOCOL_VERSION, REPLAY_WINDOW_SECS};
 
-/// Bounded capacity of the connection-wide single-writer frame channel.
+/// Bounded capacity of the low-priority outbound `StreamData` channel.
 ///
 /// 8 × 16 KiB = 128 KiB buffered per connection balances Peak RSS (~7.5 MiB)
 /// with peak single-flow (6+ Gbps) and 4-flow (11+ Gbps) TLS 1.3 batching.
 const OUTBOUND_CAPACITY: usize = 8;
+/// Bounded capacity of the high-priority outbound channel (`Pong`, `UdpDatagram`,
+/// immediate `StreamClose` rejections) so interactive traffic bypasses TCP bursts.
+const HIGH_OUTBOUND_CAPACITY: usize = 32;
 /// Maximum number of already-queued frames coalesced into one TLS write+flush.
 const MAX_WRITE_BATCH: usize = 8;
 /// Bounded capacity of each per-stream target-writer channel.
@@ -45,6 +48,10 @@ const DEFAULT_MAX_STREAMS_PER_CONN: usize = 128;
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 const DEFAULT_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Idle deadline for per-stream UDP reply sockets so stale flows are reclaimed.
+const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Bounded wait when forwarding client TCP upload data to a temporarily full target queue.
+const STREAM_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum time to flush queued outbound frames and TLS close_notify on exit.
 const WRITER_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -162,6 +169,14 @@ struct StreamCleanup<'a> {
     token: u64,
 }
 
+#[derive(Clone)]
+struct Outbound {
+    /// Interactive frames (`Pong`, `UdpDatagram`, immediate `StreamClose` rejections).
+    high: mpsc::Sender<Frame>,
+    /// Ordered stream frames (`StreamData` and stream-task `StreamClose` EOF/reset).
+    low: mpsc::Sender<Frame>,
+}
+
 type TlsIo = TlsStream<TcpStream>;
 
 /// Handles one accepted TCP connection.
@@ -231,10 +246,15 @@ pub async fn handle_connection(
             write_handshake_frame(&mut tls_stream, &ack, config.handshake_timeout).await?;
 
             let (reader, writer) = split(tls_stream);
-            let (out_tx, out_rx) = mpsc::channel::<Frame>(OUTBOUND_CAPACITY);
-            let writer_task = spawn_writer(writer, out_rx, config.idle_timeout);
+            let (high_tx, high_rx) = mpsc::channel::<Frame>(HIGH_OUTBOUND_CAPACITY);
+            let (low_tx, low_rx) = mpsc::channel::<Frame>(OUTBOUND_CAPACITY);
+            let outbound = Outbound {
+                high: high_tx,
+                low: low_tx,
+            };
+            let writer_task = spawn_writer(writer, high_rx, low_rx, config.idle_timeout);
 
-            run_channel_loop(reader, out_tx, &config, channel).await;
+            run_channel_loop(reader, outbound, &config, channel).await;
 
             let mut writer_task = writer_task;
             if timeout(WRITER_DRAIN_TIMEOUT, &mut writer_task)
@@ -272,28 +292,75 @@ async fn write_handshake_frame(
 
 /// Single writer task for every outbound frame on a connection.
 ///
-/// Reuses one contiguous wire buffer and coalesces already-queued frames into a
-/// single TLS write + flush so Bulk downloads avoid per-frame reallocs/flushes.
+/// Uses a biased 2-lane priority queue (`high_rx` for `Pong`, `UdpDatagram`,
+/// and immediate `StreamClose` rejections; `low_rx` for ordered `StreamData`
+/// and stream-task EOF/reset closes) so interactive traffic is never stalled
+/// behind a TCP burst on a `Control` connection. Reuses one contiguous wire
+/// buffer and coalesces already-queued frames into a single TLS write + flush.
 fn spawn_writer(
     mut writer: WriteHalf<TlsStream<TcpStream>>,
-    mut out_rx: mpsc::Receiver<Frame>,
+    mut high_rx: mpsc::Receiver<Frame>,
+    mut low_rx: mpsc::Receiver<Frame>,
     idle_timeout: Duration,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut wire = Vec::with_capacity(MAX_FRAME_PAYLOAD + 32);
-        while let Some(frame) = out_rx.recv().await {
+        let mut high_open = true;
+        let mut low_open = true;
+        while high_open || low_open {
+            let first = tokio::select! {
+                biased;
+                frame = high_rx.recv(), if high_open => match frame {
+                    Some(frame) => frame,
+                    None => {
+                        high_open = false;
+                        continue;
+                    }
+                },
+                frame = low_rx.recv(), if low_open => match frame {
+                    Some(frame) => frame,
+                    None => {
+                        low_open = false;
+                        continue;
+                    }
+                },
+            };
             wire.clear();
-            if encode_frame_prefixed(&frame, &mut wire).is_err() {
+            if encode_frame_prefixed(&first, &mut wire).is_err() {
                 return;
             }
             for _ in 1..MAX_WRITE_BATCH {
-                match out_rx.try_recv() {
-                    Ok(next) => {
-                        if encode_frame_prefixed(&next, &mut wire).is_err() {
-                            return;
+                let next = if high_open {
+                    match high_rx.try_recv() {
+                        Ok(frame) => Some(frame),
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            high_open = false;
+                            None
                         }
+                        Err(mpsc::error::TryRecvError::Empty) => None,
                     }
-                    Err(_) => break,
+                } else {
+                    None
+                };
+                let next = next.or_else(|| {
+                    if low_open {
+                        match low_rx.try_recv() {
+                            Ok(frame) => Some(frame),
+                            Err(mpsc::error::TryRecvError::Disconnected) => {
+                                low_open = false;
+                                None
+                            }
+                            Err(mpsc::error::TryRecvError::Empty) => None,
+                        }
+                    } else {
+                        None
+                    }
+                });
+                let Some(next) = next else {
+                    break;
+                };
+                if encode_frame_prefixed(&next, &mut wire).is_err() {
+                    return;
                 }
             }
             let write = async {
@@ -312,7 +379,7 @@ fn spawn_writer(
 /// Reads and dispatches authenticated frames until close or idle timeout.
 async fn run_channel_loop(
     reader: ReadHalf<TlsStream<TcpStream>>,
-    out_tx: mpsc::Sender<Frame>,
+    outbound: Outbound,
     config: &V2ServerConfig,
     channel: ChannelKind,
 ) {
@@ -352,13 +419,13 @@ async fn run_channel_loop(
         next_token = next_token.wrapping_add(1);
         let token = next_token;
         let keep_open = match frame {
-            Frame::Ping { seq } => try_send_frame(&out_tx, Frame::Pong { seq }),
+            Frame::Ping { seq } => try_send_frame(&outbound.high, Frame::Pong { seq }),
             Frame::Pong { .. } => true,
             Frame::StreamOpen { stream_id, target } => {
                 open_tcp_stream(
                     &mut streams,
                     &cleanup_tx,
-                    &out_tx,
+                    &outbound,
                     config,
                     stream_id,
                     target,
@@ -367,7 +434,7 @@ async fn run_channel_loop(
                 .await
             }
             Frame::StreamData { stream_id, data } => {
-                forward_stream_data(&mut streams, &out_tx, stream_id, data)
+                forward_stream_data(&mut streams, &outbound.low, stream_id, data).await
             }
             Frame::StreamClose { stream_id, .. } => {
                 remove_stream(&mut streams, stream_id);
@@ -386,7 +453,7 @@ async fn run_channel_loop(
                             tx: &cleanup_tx,
                             token,
                         },
-                        &out_tx,
+                        &outbound.high,
                         config,
                         stream_id,
                         target,
@@ -416,18 +483,18 @@ fn finish_channel_loop(streams: HashMap<u32, ActiveStream>) {
 async fn open_tcp_stream(
     streams: &mut HashMap<u32, ActiveStream>,
     cleanup_tx: &mpsc::Sender<(u32, u64)>,
-    out_tx: &mpsc::Sender<Frame>,
+    outbound: &Outbound,
     config: &V2ServerConfig,
     stream_id: u32,
     target: TargetAddr,
     token: u64,
 ) -> bool {
     if streams.contains_key(&stream_id) || streams.len() >= config.max_streams_per_conn {
-        return send_close(out_tx, stream_id, CloseCode::Rejected);
+        return send_close(&outbound.high, stream_id, CloseCode::Rejected);
     }
     let target_stream = match dial_tcp(&target, config).await {
         Ok(stream) => stream,
-        Err(error) => return send_close(out_tx, stream_id, error.close_code()),
+        Err(error) => return send_close(&outbound.high, stream_id, error.close_code()),
     };
 
     let (to_target, to_target_rx) = mpsc::channel::<Bytes>(STREAM_WRITE_CAPACITY);
@@ -437,7 +504,7 @@ async fn open_tcp_stream(
         token,
         cleanup_tx.clone(),
         to_target_rx,
-        out_tx.clone(),
+        outbound.low.clone(),
     ));
     streams.insert(
         stream_id,
@@ -451,7 +518,11 @@ async fn open_tcp_stream(
 }
 
 /// Forwards client stream bytes to the target writer with bounded backpressure.
-fn forward_stream_data(
+///
+/// Uses a non-blocking `try_send` fast path and falls back to a bounded async
+/// send when the per-stream queue is temporarily full so fast client uploads do
+/// not spuriously reset the stream.
+async fn forward_stream_data(
     streams: &mut HashMap<u32, ActiveStream>,
     out_tx: &mpsc::Sender<Frame>,
     stream_id: u32,
@@ -466,9 +537,18 @@ fn forward_stream_data(
     let sender = to_target.clone();
     match sender.try_send(data) {
         Ok(()) => true,
-        Err(mpsc::error::TrySendError::Full(_)) => {
-            remove_stream(streams, stream_id);
-            send_close(out_tx, stream_id, CloseCode::Reset)
+        Err(mpsc::error::TrySendError::Full(data)) => {
+            match timeout(STREAM_SEND_TIMEOUT, sender.send(data)).await {
+                Ok(Ok(())) => true,
+                Ok(Err(_)) => {
+                    remove_stream(streams, stream_id);
+                    send_close(out_tx, stream_id, CloseCode::Normal)
+                }
+                Err(_) => {
+                    remove_stream(streams, stream_id);
+                    send_close(out_tx, stream_id, CloseCode::Timeout)
+                }
+            }
         }
         Err(mpsc::error::TrySendError::Closed(_)) => {
             remove_stream(streams, stream_id);
@@ -615,6 +695,9 @@ async fn run_tcp_stream(
 }
 
 /// Forwards reply datagrams from a per-stream UDP socket back to the client.
+///
+/// Reclaims idle sockets after [`UDP_IDLE_TIMEOUT`] and drops a single reply
+/// datagram on transient outbound saturation rather than tearing down the flow.
 async fn run_udp_reply_loop(
     socket: Arc<UdpSocket>,
     stream_id: u32,
@@ -624,14 +707,19 @@ async fn run_udp_reply_loop(
     out_tx: mpsc::Sender<Frame>,
 ) {
     let mut buf = vec![0u8; MAX_FRAME_PAYLOAD];
-    while let Ok((read, _peer)) = socket.recv_from(&mut buf).await {
+    loop {
+        let read = match timeout(UDP_IDLE_TIMEOUT, socket.recv_from(&mut buf)).await {
+            Ok(Ok((read, _peer))) => read,
+            Ok(Err(_)) | Err(_) => break,
+        };
         let frame = Frame::UdpDatagram {
             stream_id,
             target: target.clone(),
             data: Bytes::copy_from_slice(&buf[..read]),
         };
-        if !try_send_frame(&out_tx, frame) {
-            break;
+        match out_tx.try_send(frame) {
+            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+            Err(mpsc::error::TrySendError::Closed(_)) => break,
         }
     }
     let _ = cleanup_tx.send((stream_id, token)).await;
@@ -704,7 +792,10 @@ async fn dial_tcp(target: &TargetAddr, config: &V2ServerConfig) -> Result<TcpStr
             None => config.dial_timeout,
         };
         match timeout(remaining, TcpStream::connect(address)).await {
-            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
             Ok(Err(_)) => {}
             Err(_) => return Err(TargetError::Timeout),
         }
