@@ -50,6 +50,12 @@ const MAX_DIRECT_OPEN_FRAME_LEN: usize = 1 + 1 + 1 + MAX_TARGET_LEN + 2;
 const DIRECT_TLS_RECORD_BYTES: u64 = 16 * 1024;
 const DIRECT_COPY_BUFFER: usize = 16 * 1024;
 const DIRECT_SHUTDOWN_TIMEOUT_CAP: Duration = Duration::from_secs(30);
+/// Splice pipe size for each direction of a Direct kTLS relay.
+///
+/// 128 KiB reduces per-flow buffering and measured better for multi-flow and
+/// upload traffic within the pipe-page budget than 256K/512K/1M.
+#[cfg(target_os = "linux")]
+const DIRECT_KTLS_PIPE_SIZE: usize = 128 * 1024;
 
 fn record_count_for_bytes(bytes: usize) -> u64 {
     if bytes == 0 {
@@ -671,7 +677,8 @@ async fn run_ktls_direct_relay(client: TcpStream, target: TcpStream, idle_timeou
         .with_idle_timeout(idle_timeout)
         .with_max_bytes(Some(MAX_DIRECT_STREAM_BYTES))
         .with_max_writes(Some(MAX_DIRECT_RECORDS))
-        .with_shutdown_timeout(idle_timeout.min(DIRECT_SHUTDOWN_TIMEOUT_CAP));
+        .with_shutdown_timeout(idle_timeout.min(DIRECT_SHUTDOWN_TIMEOUT_CAP))
+        .with_pipe_size(DIRECT_KTLS_PIPE_SIZE);
     let activity = RelayActivity::new();
 
     let up = async {
@@ -1009,7 +1016,20 @@ async fn copy_one_way_plain<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::{build_ktls_keys, split_aes_gcm_iv};
+    use super::{DIRECT_KTLS_PIPE_SIZE, build_ktls_keys, split_aes_gcm_iv};
+
+    #[test]
+    fn direct_ktls_pipe_size_is_valid() {
+        assert!(DIRECT_KTLS_PIPE_SIZE.is_power_of_two());
+        assert!(
+            (crate::relay::MIN_PIPE_SIZE..=crate::relay::MAX_PIPE_SIZE)
+                .contains(&DIRECT_KTLS_PIPE_SIZE)
+        );
+        crate::relay::RelayConfig::new()
+            .with_pipe_size(DIRECT_KTLS_PIPE_SIZE)
+            .validate()
+            .expect("direct kTLS pipe size validates");
+    }
 
     #[test]
     fn aes_gcm_iv_splits_salt_first_then_implicit_iv() {
