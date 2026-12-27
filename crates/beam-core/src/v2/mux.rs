@@ -712,6 +712,14 @@ impl V2MuxClient {
         self.control.is_closed()
     }
 
+    /// Returns true while the lazy `Bulk` lane exists and is not closed.
+    pub fn is_bulk_ready(&self) -> bool {
+        self.bulk_handle
+            .lock()
+            .ok()
+            .is_some_and(|slot| slot.as_ref().is_some_and(|lane| !lane.is_closed()))
+    }
+
     /// Opens an interactive TCP stream on the `Control` lane.
     pub async fn open_tcp(&self, target: TargetAddr) -> Result<V2TcpStream, V2MuxError> {
         self.open_tcp_on_lane(&self.control, target).await

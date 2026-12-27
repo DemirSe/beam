@@ -563,6 +563,9 @@ impl V2Transport {
         for attempt in 0..2 {
             let mux = self.ensure_connected_inner(admission).await?;
             let mux_ptr = Arc::as_ptr(&mux) as usize;
+            if matches!(lane, V2TcpLane::Bulk) && !mux.is_bulk_ready() {
+                self.clear_bulk_ready_for(mux_ptr);
+            }
             let bulk_was_ready = matches!(lane, V2TcpLane::Bulk) && self.bulk_ready_for(mux_ptr);
             let result = match lane {
                 V2TcpLane::Control => mux.open_tcp(target.clone()).await,
