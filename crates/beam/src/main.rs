@@ -1526,15 +1526,41 @@ fn resolve_v2_tls_path(path: &std::path::Path) -> std::io::Result<PathBuf> {
         path_components_owned(&absolute).into();
     let mut resolved = PathBuf::new();
     let mut symlinks = 0usize;
+    let mut resolved_exists = true;
+    let mut resolved_is_dir = true;
     while let Some(component) = pending.pop_front() {
         match component {
             OwnedPathComponent::Prefix(prefix) => resolved.push(prefix),
             OwnedPathComponent::RootDir => {
+                let prefix = resolved.components().next().and_then(|component| {
+                    if let std::path::Component::Prefix(prefix) = component {
+                        Some(prefix.as_os_str().to_os_string())
+                    } else {
+                        None
+                    }
+                });
                 resolved.clear();
+                if let Some(prefix) = prefix {
+                    resolved.push(prefix);
+                }
                 resolved.push(std::path::MAIN_SEPARATOR_STR);
+                resolved_exists = true;
+                resolved_is_dir = true;
             }
             OwnedPathComponent::CurDir => {}
             OwnedPathComponent::ParentDir => {
+                if !resolved_exists {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "missing component before `..` in v2 TLS path",
+                    ));
+                }
+                if !resolved_is_dir {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotADirectory,
+                        "non-directory before `..` in v2 TLS path",
+                    ));
+                }
                 resolved.pop();
             }
             OwnedPathComponent::Normal(name) => {
@@ -1555,9 +1581,15 @@ fn resolve_v2_tls_path(path: &std::path::Path) -> std::io::Result<PathBuf> {
                             pending.push_front(item);
                         }
                     }
-                    Ok(_) => resolved = candidate,
+                    Ok(meta) => {
+                        resolved = candidate;
+                        resolved_exists = true;
+                        resolved_is_dir = meta.is_dir();
+                    }
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                         resolved = candidate;
+                        resolved_exists = false;
+                        resolved_is_dir = false;
                     }
                     Err(err) => return Err(err),
                 }
