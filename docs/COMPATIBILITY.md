@@ -342,7 +342,9 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   `open_control_tcp_target` keeps interactive TCP on `Control` with the same
   gate and retry rules. TCP uses the relay read/write deadlines; UDP allocates
   one bounded stream per `(src, dst)` flow and closes it with
-  `StreamClose(Normal)` on idle expiry. IPv6 targets fail closed. The built-in
+  `StreamClose(Normal)` on idle expiry. IPv4-mapped and IPv4-compatible IPv6
+  targets normalize to IPv4. Genuine non-mapped IPv6 targets fail closed as
+  `Ipv6Unsupported`. The built-in
   DNS interceptor also runs over v2. Each DoH dial opens a `Control` lane
   stream through `open_control_tcp_target`. An IP literal sends an IPv4 target,
   and a hostname sends a domain target for server-side resolution. The v2 path
@@ -802,9 +804,10 @@ for v1 (`vless://`) profiles when DoH is blank.
 - IPv4-compatible IPv6 destinations (`::a.b.c.d`, RFC 4291) follow IPv4 policy:
   they are mapped to the embedded IPv4 for the exclude and
   private-destination checks, as `::ffff:a.b.c.d` already is. `::1`, `::`, and
-  genuine IPv6 destinations keep their own policy. The dial target is
+  genuine IPv6 destinations keep their own policy. The v1 dial target is
   unchanged: a proxied destination is still sent as the address from the
-  packet.
+  packet. The v2 dial normalizes IPv4-mapped and IPv4-compatible IPv6 targets
+  to IPv4. Genuine non-mapped IPv6 targets fail closed as `Ipv6Unsupported`.
 - Inbound RST handling follows RFC 5961. Only an RST with `seq = rcv_nxt` is
   accepted and closes the flow. An in-window RST at any other sequence gets
   one challenge ACK (`seq = snd_nxt`, `ack = rcv_nxt`) and the flow stays
