@@ -7,6 +7,11 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
+#[cfg(windows)]
+use std::os::windows::io::AsRawSocket;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -64,6 +69,115 @@ const MAX_IN_FLIGHT_UDP_OPS: usize = 16;
 const STREAM_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum time to flush queued outbound frames and TLS close_notify on exit.
 const WRITER_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Minimum TCP stream idle timeout for well-known mobile push destinations,
+/// matching the v1 relay floor in `crate::tls::server` (4 hours).
+const PUSH_PORT_MIN_IDLE_TIMEOUT: Duration = Duration::from_millis(14_400_000);
+
+/// Default idle time before probing an idle push-port target socket.
+const PUSH_KEEPALIVE_DEFAULT_IDLE_SECS: u64 = 180;
+
+/// Interval between push-port keepalive probes.
+const PUSH_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Unanswered push-port keepalive probes before the kernel drops the socket.
+const PUSH_KEEPALIVE_COUNT: u32 = 3;
+
+/// Environment override for the push-port keepalive idle time, in seconds.
+///
+/// `0` disables keepalive. Other values clamp to `60..=3600`; unset or
+/// unparsable values use the default. Keep in sync with `crate::tls::server`.
+const PUSH_KEEPALIVE_IDLE_ENV: &str = "BEAM_PUSH_KEEPALIVE_IDLE_SECS";
+
+/// Whether `port` is a well-known mobile push destination (same set as v1).
+const fn is_push_port(port: u16) -> bool {
+    matches!(port, 5222 | 5223 | 5228..=5230 | 8883 | 1883)
+}
+
+/// TCP stream idle timeout for `port`: push ports get a 4-hour floor.
+fn tcp_stream_idle_timeout_for_port(configured: Duration, port: u16) -> Duration {
+    if is_push_port(port) {
+        configured.max(PUSH_PORT_MIN_IDLE_TIMEOUT)
+    } else {
+        configured
+    }
+}
+
+/// Parses [`PUSH_KEEPALIVE_IDLE_ENV`]: `None` disables keepalive, `Some`
+/// carries the clamped idle duration.
+fn parse_push_keepalive_idle_secs(raw: Option<&str>) -> Option<Duration> {
+    let Some(raw) = raw else {
+        return Some(Duration::from_secs(PUSH_KEEPALIVE_DEFAULT_IDLE_SECS));
+    };
+    match raw.trim().parse::<u64>() {
+        Ok(0) => None,
+        Ok(secs) => Some(Duration::from_secs(secs.clamp(60, 3600))),
+        Err(_) => Some(Duration::from_secs(PUSH_KEEPALIVE_DEFAULT_IDLE_SECS)),
+    }
+}
+
+/// `TCP_USER_TIMEOUT` needed for the configured keepalive probes to all run.
+fn push_keepalive_user_timeout(idle: Duration) -> Duration {
+    idle.saturating_add(
+        PUSH_KEEPALIVE_INTERVAL.saturating_mul(PUSH_KEEPALIVE_COUNT.saturating_sub(1)),
+    )
+}
+
+static PUSH_KEEPALIVE_WARNED: AtomicBool = AtomicBool::new(false);
+
+fn warn_push_keepalive_once(error: &std::io::Error) {
+    if PUSH_KEEPALIVE_WARNED.swap(true, Ordering::Relaxed) {
+        tracing::debug!(%error, "could not apply push-port TCP keepalive");
+    } else {
+        tracing::warn!(
+            %error,
+            "could not apply push-port TCP keepalive; push sockets rely on the idle floor alone"
+        );
+    }
+}
+
+#[cfg(unix)]
+type KeepaliveHandle = std::os::fd::RawFd;
+#[cfg(windows)]
+type KeepaliveHandle = std::os::windows::io::RawSocket;
+
+/// Applies the v1 push-port keepalive settings to a dialed target socket.
+fn apply_push_keepalive(socket: &TcpStream, port: u16) {
+    #[cfg(unix)]
+    let handle = socket.as_raw_fd();
+    #[cfg(windows)]
+    let handle = socket.as_raw_socket();
+    if !is_push_port(port) {
+        return;
+    }
+    let Some(idle) =
+        parse_push_keepalive_idle_secs(std::env::var(PUSH_KEEPALIVE_IDLE_ENV).ok().as_deref())
+    else {
+        return;
+    };
+    enable_push_keepalive(handle, idle);
+}
+
+fn enable_push_keepalive(handle: KeepaliveHandle, idle: Duration) {
+    let keepalive_enabled = match beam_sys::set_tcp_keepalive(handle, idle, PUSH_KEEPALIVE_INTERVAL)
+    {
+        Ok(()) => true,
+        Err(error) => {
+            warn_push_keepalive_once(&error);
+            false
+        }
+    };
+    if let Err(error) = beam_sys::set_tcp_keepcnt(handle, PUSH_KEEPALIVE_COUNT) {
+        warn_push_keepalive_once(&error);
+    }
+    // Only widen the socket's user timeout once keepalive is actually enabled.
+    if keepalive_enabled
+        && let Err(error) =
+            beam_sys::set_tcp_user_timeout(handle, push_keepalive_user_timeout(idle))
+    {
+        warn_push_keepalive_once(&error);
+    }
+}
 
 /// Server configuration for Beam v2 TCP + TLS 1.3 connections.
 pub struct V2ServerConfig {
@@ -670,6 +784,9 @@ async fn dial_and_run_tcp_stream(
     low_tx: mpsc::Sender<Frame>,
     high_tx: mpsc::Sender<Frame>,
 ) {
+    let target_port = match &target {
+        TargetAddr::Ipv4(_, port) | TargetAddr::Domain(_, port) => *port,
+    };
     let target_stream = match dial_tcp(&target, &config).await {
         Ok(stream) => stream,
         Err(error) => {
@@ -681,6 +798,8 @@ async fn dial_and_run_tcp_stream(
             return;
         }
     };
+    apply_push_keepalive(&target_stream, target_port);
+    let idle_timeout = tcp_stream_idle_timeout_for_port(config.idle_timeout, target_port);
     run_tcp_stream(
         target_stream,
         stream_id,
@@ -688,7 +807,7 @@ async fn dial_and_run_tcp_stream(
         cleanup_tx,
         to_target_rx,
         low_tx,
-        config.idle_timeout,
+        idle_timeout,
     )
     .await;
 }
@@ -1493,5 +1612,125 @@ mod tests {
         assert_eq!(next, Some(generation + 1));
         assert_eq!(state.cache.target, target_b);
         assert_eq!(state.cache.dest, dest_b2);
+    }
+
+    #[test]
+    fn push_ports_match_v1_and_get_four_hour_floor() {
+        let five_min = Duration::from_millis(300_000);
+        let four_hours = Duration::from_millis(14_400_000);
+        for port in [5222_u16, 5223, 5228, 5229, 5230, 8883, 1883] {
+            assert!(is_push_port(port), "port {port} must be a push port");
+            assert_eq!(
+                tcp_stream_idle_timeout_for_port(five_min, port),
+                four_hours,
+                "push port {port} must floor at 4 hours"
+            );
+        }
+        for port in [443_u16, 5221, 5224, 5227, 5231, 8882, 8884, 1882, 1884] {
+            assert!(!is_push_port(port), "port {port} must not be a push port");
+            assert_eq!(
+                tcp_stream_idle_timeout_for_port(five_min, port),
+                five_min,
+                "non-push port {port} must keep its configured timeout"
+            );
+        }
+        // Longer configured values win, and extremes never panic or overflow.
+        let five_hours = Duration::from_secs(5 * 3600);
+        assert_eq!(
+            tcp_stream_idle_timeout_for_port(five_hours, 5222),
+            five_hours
+        );
+        assert_eq!(
+            tcp_stream_idle_timeout_for_port(Duration::ZERO, 5228),
+            four_hours
+        );
+        assert_eq!(
+            tcp_stream_idle_timeout_for_port(Duration::MAX, 8883),
+            Duration::MAX
+        );
+        assert_eq!(
+            tcp_stream_idle_timeout_for_port(Duration::MAX, 443),
+            Duration::MAX
+        );
+    }
+
+    #[test]
+    fn push_keepalive_idle_env_parses_and_clamps() {
+        assert_eq!(
+            parse_push_keepalive_idle_secs(None),
+            Some(Duration::from_secs(180))
+        );
+        assert_eq!(
+            parse_push_keepalive_idle_secs(Some("junk")),
+            Some(Duration::from_secs(180))
+        );
+        assert_eq!(parse_push_keepalive_idle_secs(Some("0")), None);
+        assert_eq!(
+            parse_push_keepalive_idle_secs(Some("120")),
+            Some(Duration::from_secs(120))
+        );
+        assert_eq!(
+            parse_push_keepalive_idle_secs(Some(" 60 ")),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            parse_push_keepalive_idle_secs(Some("30")),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            parse_push_keepalive_idle_secs(Some("7200")),
+            Some(Duration::from_secs(3600))
+        );
+    }
+
+    #[test]
+    fn push_keepalive_user_timeout_allows_all_probes() {
+        assert_eq!(
+            push_keepalive_user_timeout(Duration::from_secs(180)),
+            Duration::from_secs(180 + 2 * 15)
+        );
+        assert_eq!(
+            push_keepalive_user_timeout(Duration::from_secs(60)),
+            Duration::from_secs(60 + 2 * 15)
+        );
+        assert_eq!(
+            push_keepalive_user_timeout(Duration::from_secs(3600)),
+            Duration::from_secs(3600 + 2 * 15)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn push_keepalive_enables_keepalive_and_user_timeout_on_loopback() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind loopback");
+        let address = listener.local_addr().expect("loopback address");
+        let accept = tokio::spawn(async move { listener.accept().await });
+        let _client = TcpStream::connect(address).await.expect("connect loopback");
+        let (server, _) = accept.await.expect("accept join").expect("accept loopback");
+        let handle = server.as_raw_fd();
+
+        assert!(!beam_sys::get_tcp_keepalive(handle).expect("read initial SO_KEEPALIVE"));
+        apply_push_keepalive(&server, 443);
+        assert!(
+            !beam_sys::get_tcp_keepalive(handle).expect("read SO_KEEPALIVE"),
+            "non-push ports must not enable keepalive"
+        );
+
+        enable_push_keepalive(handle, Duration::from_secs(180));
+
+        assert!(
+            beam_sys::get_tcp_keepalive(handle).expect("read SO_KEEPALIVE"),
+            "push-port keepalive must be enabled"
+        );
+        assert_eq!(
+            beam_sys::get_tcp_keepcnt(handle).expect("read TCP_KEEPCNT"),
+            PUSH_KEEPALIVE_COUNT
+        );
+        assert_eq!(
+            beam_sys::get_tcp_user_timeout(handle).expect("read TCP_USER_TIMEOUT"),
+            Duration::from_secs(210)
+        );
     }
 }

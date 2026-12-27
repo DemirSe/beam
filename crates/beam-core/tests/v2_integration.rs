@@ -1233,6 +1233,74 @@ async fn idle_tcp_stream_closes_with_timeout_while_session_lives() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn push_port_stream_keeps_idle_floor_while_session_lives() {
+    timeout(TEST_TIMEOUT, async {
+        // Bind any free well-known push port on loopback.
+        let mut bound = None;
+        for port in [5228_u16, 5229, 5230, 5222, 5223, 8883, 1883] {
+            if let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await {
+                bound = Some((listener, port));
+                break;
+            }
+        }
+        let (listener, push_port) = bound.expect("bind a loopback push port");
+        let target = tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.expect("accept push target");
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let TlsMaterial {
+            server: server_tls,
+            client: client_tls,
+        } = tls_material();
+        let mut cfg = server_config(server_tls, alice_bob_identities(), true);
+        if let Some(inner) = Arc::get_mut(&mut cfg) {
+            inner.idle_timeout = Duration::from_millis(200);
+        }
+        let mut server = TestServer::start(cfg).await;
+        let client = client_config(Arc::clone(&client_tls), test_key(0x11));
+        let mut session = V2Session::connect(server.addr, &client, ChannelKind::Control)
+            .await
+            .expect("control connect");
+        session
+            .open_stream(1, TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, push_port))
+            .await
+            .expect("open push stream");
+
+        let started = tokio::time::Instant::now();
+        let mut seq = 1u64;
+        while started.elapsed() < Duration::from_millis(650) {
+            session
+                .send(&Frame::Ping { seq })
+                .await
+                .expect("send keepalive ping");
+            seq += 1;
+            match timeout(Duration::from_millis(80), session.recv()).await {
+                Ok(Ok(Some(Frame::StreamClose { stream_id: 1, code }))) => {
+                    panic!("push-port stream closed at short idle timeout: {code:?}");
+                }
+                Ok(Ok(Some(Frame::Pong { .. }))) => {}
+                Err(_) => {}
+                Ok(other) => panic!("unexpected frame: {other:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+
+        session.shutdown().await.expect("shutdown");
+        assert_eq!(
+            server.next_outcome().await,
+            ConnectionOutcome::Accepted {
+                user_name: "alice".to_owned(),
+                channel: ChannelKind::Control,
+            }
+        );
+        target.abort();
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v2_mux_control_bulk_udp_ping_round_trip() {
     use beam_core::v2::BULK_THRESHOLD_BYTES;
     use beam_core::v2::mux::V2MuxClient;
