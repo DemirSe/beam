@@ -40,6 +40,9 @@ pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default maximum concurrently tracked streams per lane (matches the server).
 pub const DEFAULT_MAX_STREAMS_PER_LANE: usize = 128;
 
+/// Maximum time spent on one candidate when more candidates remain.
+const MAX_CANDIDATE_ATTEMPT: Duration = Duration::from_secs(2);
+
 /// Errors returned by Beam v2 client operations.
 ///
 /// Messages contain only static text and numeric protocol fields.
@@ -79,6 +82,17 @@ pub enum V2ClientError {
     /// `beam2://` link contained an invalid SHA-256 certificate pin.
     #[error("invalid certificate pin")]
     InvalidPin,
+}
+
+impl V2ClientError {
+    /// Returns whether another candidate can succeed after this error.
+    ///
+    /// Configuration errors repeat on every candidate, so failover stops
+    /// immediately. Socket-protection errors are handled separately before
+    /// dialing and also stop immediately.
+    fn should_try_next_candidate(&self) -> bool {
+        !matches!(self, Self::InvalidSni | Self::MissingPin | Self::InvalidPin)
+    }
 }
 
 /// Client configuration for one Beam v2 identity.
@@ -270,6 +284,7 @@ impl V2Session {
     where
         I: IntoIterator<Item = SocketAddr>,
     {
+        // Invalid SNI is a configuration error: fail before dialing any candidate.
         let server_name = parse_sni(&config.sni)?;
         let addrs: Vec<SocketAddr> = candidates.into_iter().collect();
         if addrs.is_empty() {
@@ -278,45 +293,66 @@ impl V2Session {
                 "no candidate addresses for beam2 server",
             )));
         }
-        let mut last_err = None;
+        let mut last_err: Option<V2ClientError> = None;
         let total_addrs = addrs.len();
         for (idx, addr) in addrs.into_iter().enumerate() {
-            let Some(remaining) = deadline
-                .checked_duration_since(tokio::time::Instant::now())
-                .filter(|d| !d.is_zero())
-            else {
+            let now = tokio::time::Instant::now();
+            let Some(remaining) = remaining_until(deadline, now) else {
                 return Err(V2ClientError::Timeout);
             };
             let has_more = idx + 1 < total_addrs;
-            let attempt = if has_more {
-                remaining.min(Duration::from_secs(2))
-            } else {
-                remaining
-            };
-            match tokio::time::timeout(attempt, connect_tcp_candidate(addr, config)).await {
-                Ok(Ok(tcp)) => {
-                    return Self::finish_handshake(tcp, server_name, config, channel, version)
-                        .await;
-                }
+            let attempt = candidate_attempt_budget(remaining, has_more);
+            let attempt_deadline = now
+                .checked_add(attempt)
+                .map_or(deadline, |limit| limit.min(deadline));
+            let tcp = match tokio::time::timeout_at(
+                attempt_deadline,
+                connect_tcp_candidate(addr, config),
+            )
+            .await
+            {
+                Ok(Ok(tcp)) => tcp,
                 Ok(Err(CandidateError::Protect(err))) => {
                     return Err(V2ClientError::Io(err));
                 }
-                Ok(Err(CandidateError::Io(err))) => last_err = Some(err),
-                Err(_) if has_more => {
-                    last_err = Some(std::io::Error::new(
-                        ErrorKind::TimedOut,
-                        "connect attempt timed out",
-                    ));
+                Ok(Err(CandidateError::Io(err))) => {
+                    last_err = Some(V2ClientError::Io(err));
+                    continue;
                 }
-                Err(_) => return Err(V2ClientError::Timeout),
+                Err(_) => {
+                    last_err = Some(V2ClientError::Timeout);
+                    continue;
+                }
+            };
+
+            // TLS and auth share the candidate budget (bounded by the overall
+            // deadline) and the configured handshake timeout.
+            let handshake_deadline =
+                match tokio::time::Instant::now().checked_add(config.handshake_timeout) {
+                    Some(limit) => limit.min(attempt_deadline),
+                    None => attempt_deadline,
+                };
+            match Self::finish_handshake(
+                tcp,
+                server_name.clone(),
+                config,
+                channel,
+                version,
+                handshake_deadline,
+            )
+            .await
+            {
+                Ok(session) => return Ok(session),
+                Err(err) if !err.should_try_next_candidate() => return Err(err),
+                Err(err) => last_err = Some(err),
             }
         }
-        Err(V2ClientError::Io(last_err.unwrap_or_else(|| {
-            std::io::Error::new(
+        Err(last_err.unwrap_or_else(|| {
+            V2ClientError::Io(std::io::Error::new(
                 ErrorKind::NotFound,
                 "no addresses resolved for beam2 server",
-            )
-        })))
+            ))
+        }))
     }
 
     async fn finish_handshake(
@@ -325,11 +361,12 @@ impl V2Session {
         config: &V2ClientConfig,
         channel: ChannelKind,
         version: u8,
+        deadline: tokio::time::Instant,
     ) -> Result<Self, V2ClientError> {
         let _ = tcp.set_nodelay(true);
 
         let connector = TlsConnector::from(Arc::clone(&config.tls));
-        let stream = tokio::time::timeout(config.handshake_timeout, async {
+        let stream = tokio::time::timeout_at(deadline, async {
             let mut stream = connector.connect(server_name, tcp).await?;
             let hello = build_auth_hello(config, channel, version)?;
             write_frame(&mut stream, &hello).await?;
@@ -562,6 +599,24 @@ fn protector_for_addr(config: &V2ClientConfig, addr: SocketAddr) -> Option<Socke
     }
 }
 
+/// Remaining time until `deadline`, or `None` once the deadline elapsed.
+fn remaining_until(deadline: tokio::time::Instant, now: tokio::time::Instant) -> Option<Duration> {
+    deadline
+        .checked_duration_since(now)
+        .filter(|remaining| !remaining.is_zero())
+}
+
+/// Time budget for one candidate attempt. Non-final candidates are capped at
+/// [`MAX_CANDIDATE_ATTEMPT`] so one blackholed address cannot consume the
+/// shared deadline before later candidates are tried.
+fn candidate_attempt_budget(remaining: Duration, has_more: bool) -> Duration {
+    if has_more {
+        remaining.min(MAX_CANDIDATE_ATTEMPT)
+    } else {
+        remaining
+    }
+}
+
 #[cfg(unix)]
 fn raw_socket<S: std::os::fd::AsRawFd>(socket: &S) -> std::os::fd::RawFd {
     socket.as_raw_fd()
@@ -604,4 +659,234 @@ fn build_auth_hello(
         nonce,
         mac,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use tokio::net::TcpListener;
+    use tokio::time::timeout;
+
+    use super::*;
+    use crate::v2::auth::{IdentityStore, UserIdentity};
+    use crate::v2::server::{V2ServerConfig, handle_connection};
+    use crate::v2::tls::{build_client_config_pinned, build_server_config, generate_self_signed};
+
+    const TEST_SNI: &str = "whatsapp.net";
+
+    fn test_key(seed: u8) -> [u8; AUTH_KEY_LEN] {
+        let mut key = [0u8; AUTH_KEY_LEN];
+        for (index, byte) in key.iter_mut().enumerate() {
+            *byte = seed.wrapping_add((index as u8).wrapping_mul(7));
+        }
+        key
+    }
+
+    fn tls_material() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
+        let (cert, key) = generate_self_signed(TEST_SNI).expect("generate test certificate");
+        let server = build_server_config(cert.clone(), key).expect("build test server TLS");
+        let client = build_client_config_pinned(cert).expect("build test client TLS");
+        (server, client)
+    }
+
+    fn client_config(client_tls: Arc<rustls::ClientConfig>, seed: u8) -> V2ClientConfig {
+        V2ClientConfig::new(client_tls, TEST_SNI, Zeroizing::new(test_key(seed)))
+    }
+
+    fn server_config(server_tls: Arc<rustls::ServerConfig>, seed: u8) -> Arc<V2ServerConfig> {
+        let identities = IdentityStore::from_identities(vec![UserIdentity {
+            name: "alice".to_owned(),
+            key: Zeroizing::new(test_key(seed)),
+        }])
+        .expect("build test identities");
+        Arc::new(V2ServerConfig::new(server_tls, Arc::new(identities)))
+    }
+
+    async fn spawn_server(
+        config: Arc<V2ServerConfig>,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind test server");
+        let addr = listener.local_addr().expect("test server addr");
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let config = Arc::clone(&config);
+                tokio::spawn(async move {
+                    let _ = handle_connection(stream, config).await;
+                });
+            }
+        });
+        (addr, task)
+    }
+
+    #[test]
+    fn candidate_error_classification_and_budget() {
+        assert!(V2ClientError::AuthRejected.should_try_next_candidate());
+        assert!(V2ClientError::Timeout.should_try_next_candidate());
+        assert!(
+            V2ClientError::VersionMismatch {
+                server_version: 1,
+                client_version: PROTOCOL_VERSION,
+            }
+            .should_try_next_candidate()
+        );
+        assert!(V2ClientError::Frame(FrameError::Truncated).should_try_next_candidate());
+        assert!(
+            V2ClientError::Io(std::io::Error::other("tls failure")).should_try_next_candidate()
+        );
+        assert!(!V2ClientError::InvalidSni.should_try_next_candidate());
+        assert!(!V2ClientError::MissingPin.should_try_next_candidate());
+        assert!(!V2ClientError::InvalidPin.should_try_next_candidate());
+
+        let remaining = Duration::from_secs(5);
+        assert_eq!(
+            candidate_attempt_budget(remaining, true),
+            MAX_CANDIDATE_ATTEMPT
+        );
+        assert_eq!(candidate_attempt_budget(remaining, false), remaining);
+        assert_eq!(
+            candidate_attempt_budget(Duration::from_millis(100), true),
+            Duration::from_millis(100)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failover_retries_after_tls_handshake_failure() {
+        timeout(Duration::from_secs(10), async {
+            let (server_tls, client_tls) = tls_material();
+            let (good_addr, good_task) = spawn_server(server_config(server_tls, 0x11)).await;
+
+            let bad_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind TLS-failing listener");
+            let bad_addr = bad_listener.local_addr().expect("bad listener addr");
+            let bad_task = tokio::spawn(async move {
+                if let Ok((socket, _)) = bad_listener.accept().await {
+                    drop(socket);
+                }
+            });
+
+            let cfg = client_config(client_tls, 0x11);
+            let mut session =
+                V2Session::connect_candidates([bad_addr, good_addr], &cfg, ChannelKind::Control)
+                    .await
+                    .expect("fallback after TLS failure");
+            assert_eq!(
+                session.ping(7, Duration::from_secs(2)).await.expect("ping"),
+                7
+            );
+            session.shutdown().await.expect("shutdown");
+            bad_task.await.expect("bad listener task");
+            good_task.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failover_retries_after_auth_rejection() {
+        timeout(Duration::from_secs(10), async {
+            let (server_tls, client_tls) = tls_material();
+            let (bad_addr, bad_task) =
+                spawn_server(server_config(Arc::clone(&server_tls), 0x99)).await;
+            let (good_addr, good_task) = spawn_server(server_config(server_tls, 0x11)).await;
+
+            let cfg = client_config(client_tls, 0x11);
+            let mut session =
+                V2Session::connect_candidates([bad_addr, good_addr], &cfg, ChannelKind::Control)
+                    .await
+                    .expect("fallback after auth rejection");
+            assert_eq!(
+                session.ping(8, Duration::from_secs(2)).await.expect("ping"),
+                8
+            );
+            session.shutdown().await.expect("shutdown");
+            bad_task.abort();
+            good_task.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn finish_handshake_respects_shared_deadline() {
+        timeout(Duration::from_secs(5), async {
+            let (_server_tls, client_tls) = tls_material();
+            let stall_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind stalled TLS listener");
+            let stall_addr = stall_listener.local_addr().expect("stall listener addr");
+            let stall_task = tokio::spawn(async move {
+                if let Ok((_socket, _)) = stall_listener.accept().await {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+            });
+
+            let mut cfg = client_config(client_tls, 0x11);
+            cfg.connect_timeout = Duration::from_millis(500);
+            cfg.handshake_timeout = Duration::from_secs(10);
+            let started = std::time::Instant::now();
+            let error = V2Session::connect(stall_addr, &cfg, ChannelKind::Control)
+                .await
+                .expect_err("stalled handshake must time out");
+            assert!(
+                matches!(error, V2ClientError::Timeout),
+                "unexpected error: {error:?}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "handshake exceeded shared deadline: {:?}",
+                started.elapsed()
+            );
+            stall_task.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn protect_failure_aborts_without_trying_next_candidate() {
+        timeout(Duration::from_secs(5), async {
+            let (_server_tls, client_tls) = tls_material();
+            let first = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind first candidate");
+            let first_addr = first.local_addr().expect("first candidate addr");
+            let second = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind second candidate");
+            let second_addr = second.local_addr().expect("second candidate addr");
+
+            let mut cfg = client_config(client_tls, 0x11);
+            cfg.socket_protector = Some(Arc::new(|_| {
+                Err(std::io::Error::new(ErrorKind::PermissionDenied, "blocked"))
+            }));
+            let error = V2Session::connect_candidates(
+                [first_addr, second_addr],
+                &cfg,
+                ChannelKind::Control,
+            )
+            .await
+            .expect_err("protect failure must abort");
+            match error {
+                V2ClientError::Io(error) => {
+                    assert_eq!(error.kind(), ErrorKind::PermissionDenied)
+                }
+                other => panic!("unexpected error: {other:?}"),
+            }
+            assert!(
+                timeout(Duration::from_millis(100), second.accept())
+                    .await
+                    .is_err(),
+                "protect failure must not try the next candidate"
+            );
+        })
+        .await
+        .expect("test timed out");
+    }
 }
