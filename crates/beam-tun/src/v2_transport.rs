@@ -10,18 +10,22 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use beam_core::client::{BeamClientConfig, SocketProtector};
 use beam_core::v2::client::{V2ClientConfig, V2ClientError};
+use beam_core::v2::direct::{DirectError, V2DirectTcpStream};
 use beam_core::v2::frame::TargetAddr;
 use beam_core::v2::link::BeamV2Link;
 use beam_core::v2::mux::{
-    KeepalivePower, V2MuxClient, V2MuxError, V2TcpStream, V2UdpReply, V2UdpStream,
+    KeepalivePower, V2MuxClient, V2MuxError, V2TcpStream as MuxTcpStream, V2UdpReply, V2UdpStream,
 };
 use beam_core::v2::{MAX_FRAME_PAYLOAD, MAX_TARGET_LEN};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, mpsc, watch};
 use tracing::{debug, warn};
 
@@ -36,6 +40,8 @@ const V2_UDP_OUT_BURST: usize = 8;
 const V2_UDP_REPLY_BUF_RETAIN_CAP: usize = 16 * 1024;
 const V2_SWEEP_CACHE_REFRESH_MS: u64 = 250;
 const V2_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Cooldown after a server reports `DirectError::Unsupported`.
+const DIRECT_UNSUPPORTED_TTL: Duration = Duration::from_secs(60);
 
 /// At most one v2 mux connect-failure warning per 30 s window.
 static V2_CONNECT_FAILURE_LOG: LazyLock<RateLimiter> =
@@ -106,6 +112,7 @@ pub trait TransportCandidates {
 pub struct V2EngineConfig {
     client: Arc<V2ClientConfig>,
     server_candidates: Arc<RwLock<Vec<SocketAddr>>>,
+    candidates_generation: AtomicU64,
 }
 
 impl V2EngineConfig {
@@ -115,6 +122,7 @@ impl V2EngineConfig {
         Self {
             client: Arc::new(client),
             server_candidates: Arc::new(RwLock::new(candidates.into_iter().collect())),
+            candidates_generation: AtomicU64::new(0),
         }
     }
 
@@ -140,6 +148,7 @@ impl V2EngineConfig {
         Self {
             client,
             server_candidates: Arc::new(RwLock::new(candidates.into_iter().collect())),
+            candidates_generation: AtomicU64::new(0),
         }
     }
 
@@ -166,7 +175,12 @@ impl V2EngineConfig {
             .server_candidates
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = candidates;
+        self.candidates_generation.fetch_add(1, Ordering::AcqRel);
         true
+    }
+
+    fn candidates_generation(&self) -> u64 {
+        self.candidates_generation.load(Ordering::Acquire)
     }
 
     /// Returns deduplicated candidate IPs for route exclusion.
@@ -268,8 +282,16 @@ struct V2TransportInner {
     /// Bumped on every Control mux install, reset, or dead-mux drop so
     /// dependent pools can invalidate stale streams.
     mux_generation: Arc<AtomicU64>,
+    /// Bounded cooldown cache for servers that do not support Bulk-Direct.
+    direct_unsupported: Mutex<Option<DirectUnsupported>>,
     #[cfg(test)]
     fail_next_bulk_closed: AtomicBool,
+}
+
+#[derive(Clone, Copy)]
+struct DirectUnsupported {
+    until: tokio::time::Instant,
+    candidates_generation: u64,
 }
 
 impl V2TransportInner {
@@ -279,6 +301,45 @@ impl V2TransportInner {
             .fetch_add(1, Ordering::AcqRel)
             .saturating_add(1);
         let _ = self.generation_tx.send_replace(next);
+    }
+
+    fn direct_unsupported_active(&self) -> bool {
+        let generation = self.config.candidates_generation();
+        let now = tokio::time::Instant::now();
+        let mut cache = self
+            .direct_unsupported
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match *cache {
+            Some(entry) if entry.candidates_generation == generation && now < entry.until => true,
+            Some(_) => {
+                *cache = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn record_direct_unsupported(&self) {
+        let generation = self.config.candidates_generation();
+        let until = tokio::time::Instant::now()
+            .checked_add(DIRECT_UNSUPPORTED_TTL)
+            .unwrap_or_else(tokio::time::Instant::now);
+        let mut cache = self
+            .direct_unsupported
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *cache = Some(DirectUnsupported {
+            until,
+            candidates_generation: generation,
+        });
+    }
+
+    fn clear_direct_unsupported(&self) {
+        *self
+            .direct_unsupported
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 }
 
@@ -389,6 +450,57 @@ enum V2TcpLane {
     Routed,
 }
 
+/// A TCP stream opened by the v2 transport boundary.
+///
+/// Heavy proxied destinations use [`Self::Direct`] when the server supports
+/// Bulk-Direct; all other flows stay on a mux lane.
+pub enum V2TcpStream {
+    /// Stream multiplexed over the `Control` or `Bulk` lane.
+    Mux(Box<MuxTcpStream>),
+    /// Dedicated `Bulk-Direct` stream on its own TLS 1.3 connection.
+    Direct(Box<V2DirectTcpStream>),
+}
+
+impl AsyncRead for V2TcpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Mux(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
+            Self::Direct(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for V2TcpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match &mut *self {
+            Self::Mux(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
+            Self::Direct(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Mux(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
+            Self::Direct(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Mux(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
+            Self::Direct(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
 impl fmt::Debug for V2Transport {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -431,6 +543,7 @@ impl V2Transport {
                 generation: AtomicU64::new(0),
                 generation_tx: watch::channel(0u64).0,
                 mux_generation: Arc::new(AtomicU64::new(0)),
+                direct_unsupported: Mutex::new(None),
                 #[cfg(test)]
                 fail_next_bulk_closed: AtomicBool::new(false),
             }),
@@ -450,7 +563,11 @@ impl V2Transport {
     /// Replaces the server candidates used by future v2 dials. An empty list
     /// keeps the previous candidates.
     pub fn update_server_candidates(&self, candidates: Vec<SocketAddr>) -> bool {
-        self.inner.config.update_server_candidates(candidates)
+        let updated = self.inner.config.update_server_candidates(candidates);
+        if updated {
+            self.inner.clear_direct_unsupported();
+        }
+        updated
     }
 
     /// Returns deduplicated candidate IPs for route exclusion.
@@ -505,6 +622,7 @@ impl V2Transport {
     /// Drops the active mux and bumps the generation so in-flight connects do
     /// not install a stale mux. The next flow connects again lazily.
     pub async fn reset(&self) {
+        self.inner.clear_direct_unsupported();
         let old = {
             let mut guard = self.inner.state.lock().await;
             self.inner.bump_generation();
@@ -783,7 +901,42 @@ impl V2Transport {
         let started = Instant::now();
         for attempt in 0..2 {
             let (mux, mux_generation) = self.ensure_connected_inner(options).await?;
-            let result: Result<(V2TcpStream, bool), V2MuxError> = match lane {
+            if matches!(lane, V2TcpLane::Routed)
+                && mux.is_destination_heavy(&target)
+                && !self.inner.direct_unsupported_active()
+            {
+                match mux.open_direct_tcp(target.clone()).await {
+                    Ok(stream) => {
+                        if let Some(gate) = self.inner.dial_gate.as_ref() {
+                            gate.record_success();
+                        }
+                        if let Some(tracker) = self.inner.activity.as_ref() {
+                            let rtt_ms =
+                                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            tracker.record_dial_success(rtt_ms);
+                        }
+                        return Ok((V2TcpStream::Direct(Box::new(stream)), mux_generation));
+                    }
+                    Err(error) if error.is_unsupported() => {
+                        self.inner.record_direct_unsupported();
+                        debug!(
+                            ?target,
+                            error = %error,
+                            "v2 Bulk-Direct unavailable; falling back to Bulk mux"
+                        );
+                    }
+                    Err(error) => {
+                        let err = map_direct_error(error);
+                        if is_upstream_dial_failure(&err)
+                            && let Some(tracker) = self.inner.activity.as_ref()
+                        {
+                            tracker.record_dial_failure(v2_connect_failure(&err));
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+            let result: Result<(MuxTcpStream, bool), V2MuxError> = match lane {
                 V2TcpLane::Control => mux
                     .open_tcp(target.clone())
                     .await
@@ -821,7 +974,7 @@ impl V2Transport {
                             tracker.record_dial_success(rtt_ms);
                         }
                     }
-                    return Ok((stream, mux_generation));
+                    return Ok((V2TcpStream::Mux(Box::new(stream)), mux_generation));
                 }
                 Err(V2MuxError::Closed) if attempt == 0 => {
                     if matches!(lane, V2TcpLane::Bulk | V2TcpLane::Routed) && !mux.is_closed() {
@@ -943,6 +1096,14 @@ fn validate_tcp_target(target: &TargetAddr) -> Result<(), V2MuxError> {
 
 fn is_upstream_dial_failure(err: &V2MuxError) -> bool {
     matches!(err, V2MuxError::Client(_) | V2MuxError::Timeout)
+}
+
+fn map_direct_error(error: DirectError) -> V2MuxError {
+    match error {
+        DirectError::Unsupported | DirectError::Rejected => V2MuxError::Closed,
+        DirectError::InvalidTarget => V2MuxError::InvalidTarget,
+        DirectError::Client(client) => V2MuxError::Client(client),
+    }
 }
 
 fn v2_connect_failure(err: &V2MuxError) -> DialFailure {
@@ -1702,7 +1863,7 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn routed_tcp_control_first_and_heavy_destination_bulk() {
+    async fn routed_tcp_control_first_and_heavy_destination_direct() {
         use beam_core::v2::BULK_THRESHOLD_BYTES;
         use beam_core::v2::frame::TargetAddr;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1765,11 +1926,11 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
             let mut heavy_next = transport
                 .open_tcp_admitted(sink, V2GateAdmission::Normal)
                 .await
-                .expect("heavy destination Bulk flow");
+                .expect("heavy destination Direct flow");
             assert_eq!(
                 mux.bulk_epoch(),
-                1,
-                "heavy destination must open the lazy Bulk lane"
+                0,
+                "heavy destination must use Direct without creating a Bulk lane"
             );
             assert_eq!(
                 mux.control_stream_count(),
@@ -1777,9 +1938,9 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
                 "heavy flow must not consume a Control slot"
             );
             heavy_next
-                .write_all(b"bulk-data")
+                .write_all(b"direct-data")
                 .await
-                .expect("write heavy Bulk flow");
+                .expect("write heavy Direct flow");
 
             let mut small_next = transport
                 .open_tcp_admitted(echo, V2GateAdmission::Normal)
@@ -1787,8 +1948,8 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
                 .expect("second small flow");
             assert_eq!(
                 mux.bulk_epoch(),
-                1,
-                "Control flow must not create a second Bulk lane"
+                0,
+                "Control flow must not create a Bulk lane"
             );
             assert_eq!(
                 mux.control_stream_count(),

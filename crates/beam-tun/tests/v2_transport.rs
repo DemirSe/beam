@@ -35,6 +35,13 @@ const TEST_SNI: &str = "whatsapp.net";
 const TEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn make_server_config(addr: SocketAddr) -> (String, Arc<V2ServerConfig>) {
+    make_server_config_with_direct_cap(addr, None)
+}
+
+fn make_server_config_with_direct_cap(
+    addr: SocketAddr,
+    max_direct_per_user: Option<usize>,
+) -> (String, Arc<V2ServerConfig>) {
     let (cert, key) = generate_self_signed(TEST_SNI).expect("self-signed cert");
     let pin = encode_cert_pin(&cert);
     let tls = build_server_config(cert, key).expect("server TLS config");
@@ -50,8 +57,11 @@ fn make_server_config(addr: SocketAddr) -> (String, Arc<V2ServerConfig>) {
     };
     let identities =
         Arc::new(IdentityStore::from_identities(vec![identity]).expect("identity store"));
-    let config = Arc::new(V2ServerConfig::new(tls, identities).with_allow_private_egress(true));
-    (link_str, config)
+    let mut server = V2ServerConfig::new(tls, identities).with_allow_private_egress(true);
+    if let Some(max_direct_per_user) = max_direct_per_user {
+        server = server.with_max_direct_per_user(max_direct_per_user);
+    }
+    (link_str, Arc::new(server))
 }
 
 struct TestV2Server {
@@ -61,6 +71,7 @@ struct TestV2Server {
     accepted: Arc<AtomicUsize>,
     control_accepted: Arc<AtomicUsize>,
     bulk_accepted: Arc<AtomicUsize>,
+    direct_accepted: Arc<AtomicUsize>,
     connections: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
     kill_tx: broadcast::Sender<()>,
     task: tokio::task::JoinHandle<()>,
@@ -73,6 +84,15 @@ impl TestV2Server {
             .expect("bind v2 test server");
         let addr = listener.local_addr().expect("v2 server addr");
         let (link, config) = make_server_config(addr);
+        Self::from_listener(listener, link, config).await
+    }
+
+    async fn start_rejecting_direct() -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind v2 test server");
+        let addr = listener.local_addr().expect("v2 server addr");
+        let (link, config) = make_server_config_with_direct_cap(addr, Some(0));
         Self::from_listener(listener, link, config).await
     }
 
@@ -93,8 +113,10 @@ impl TestV2Server {
         let accept_count = Arc::clone(&accepted);
         let control_accepted = Arc::new(AtomicUsize::new(0));
         let bulk_accepted = Arc::new(AtomicUsize::new(0));
+        let direct_accepted = Arc::new(AtomicUsize::new(0));
         let control_count = Arc::clone(&control_accepted);
         let bulk_count = Arc::clone(&bulk_accepted);
+        let direct_count = Arc::clone(&direct_accepted);
         let connections = Arc::new(std::sync::Mutex::new(Vec::new()));
         let loop_connections = Arc::clone(&connections);
         let loop_config = Arc::clone(&config);
@@ -109,6 +131,7 @@ impl TestV2Server {
                 let config = Arc::clone(&loop_config);
                 let control_count = Arc::clone(&control_count);
                 let bulk_count = Arc::clone(&bulk_count);
+                let direct_count = Arc::clone(&direct_count);
                 let mut kill = accept_kill.resubscribe();
                 let handle = tokio::spawn(async move {
                     let mut conn = Box::pin(handle_connection(stream, config));
@@ -121,6 +144,9 @@ impl TestV2Server {
                                     }
                                     ChannelKind::Bulk => {
                                         bulk_count.fetch_add(1, Ordering::AcqRel);
+                                    }
+                                    ChannelKind::Direct => {
+                                        direct_count.fetch_add(1, Ordering::AcqRel);
                                     }
                                 }
                             }
@@ -140,6 +166,7 @@ impl TestV2Server {
             accepted,
             control_accepted,
             bulk_accepted,
+            direct_accepted,
             connections,
             kill_tx,
             task,
@@ -760,6 +787,327 @@ async fn v2_udp_bridge_round_trip_idle_cleanup_and_drops() {
         })
         .await
         .expect("active UDP counter must return to zero");
+    })
+    .await
+    .expect("test timed out");
+}
+
+async fn spawn_recording_tcp_sink() -> (SocketAddr, Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<u8>>>)
+{
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind recording TCP sink");
+    let addr = listener.local_addr().expect("recording TCP sink addr");
+    let total = Arc::new(AtomicUsize::new(0));
+    let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let task_total = Arc::clone(&total);
+    let task_received = Arc::clone(&received);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let total = Arc::clone(&task_total);
+            let received = Arc::clone(&task_received);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 16 * 1024];
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            total.fetch_add(n, Ordering::AcqRel);
+                            received
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .extend_from_slice(&buf[..n]);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (addr, total, received)
+}
+
+async fn engine_tcp_send_chunks(
+    host_tun: &mut MemoryTun,
+    src_port: u16,
+    iss: u32,
+    dst: SocketAddr,
+    chunks: &[Vec<u8>],
+) {
+    let src_ip = IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1));
+    let segment = |seq: u32, ack: u32, flags: u8, data: &[u8]| {
+        build_ip_tcp_packet_slices(
+            src_ip,
+            src_port,
+            dst.ip(),
+            dst.port(),
+            seq,
+            ack,
+            flags,
+            65_535,
+            &[],
+            data,
+            &[],
+        )
+        .expect("build TCP segment")
+    };
+    host_tun
+        .send(&segment(iss, 0, TCP_SYN, &[]))
+        .await
+        .expect("send SYN");
+
+    let mut buf = vec![0u8; 4096];
+    let mut server_seq = None;
+    timeout(TEST_TIMEOUT, async {
+        while server_seq.is_none() {
+            let n = host_tun.recv(&mut buf).await.expect("recv SYN-ACK");
+            let Some(ip) = parse_ip(&buf[..n]) else {
+                continue;
+            };
+            if ip.protocol != IP_PROTO_TCP || ip.src_ip != dst.ip() {
+                continue;
+            }
+            let Some(tcp) = parse_tcp(ip.payload) else {
+                continue;
+            };
+            if tcp.src_port == dst.port() && tcp.dst_port == src_port && tcp.flags & TCP_SYN != 0 {
+                server_seq = Some(tcp.seq);
+            }
+        }
+    })
+    .await
+    .expect("SYN-ACK timeout");
+    let server_seq = server_seq.expect("server sequence").wrapping_add(1);
+    host_tun
+        .send(&segment(iss.wrapping_add(1), server_seq, TCP_ACK, &[]))
+        .await
+        .expect("send ACK");
+    let mut seq = iss.wrapping_add(1);
+    for chunk in chunks {
+        host_tun
+            .send(&segment(seq, server_seq, TCP_PSH | TCP_ACK, chunk))
+            .await
+            .expect("send chunk");
+        seq = seq.wrapping_add(chunk.len() as u32);
+    }
+}
+
+async fn wait_for_sink_bytes(total: &AtomicUsize, target: usize, label: &str) {
+    timeout(TEST_TIMEOUT, async {
+        while total.load(Ordering::Acquire) < target {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{label} timeout"));
+}
+
+async fn wait_for_counter(counter: &AtomicUsize, expected: usize, label: &str) {
+    timeout(TEST_TIMEOUT, async {
+        while counter.load(Ordering::Acquire) != expected {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{label} timeout"));
+}
+
+async fn stop_engine(
+    shutdown_tx: watch::Sender<bool>,
+    engine_task: tokio::task::JoinHandle<Result<(), beam_tun::EngineError>>,
+) {
+    let _ = shutdown_tx.send(true);
+    engine_task
+        .await
+        .expect("engine task join")
+        .expect("engine stopped cleanly");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_heavy_destination_opens_direct_channel_when_supported() {
+    timeout(TEST_TIMEOUT * 2, async {
+        let server = TestV2Server::start().await;
+        let (sink, sink_total, sink_received) = spawn_recording_tcp_sink().await;
+        let (engine_tun, mut host_tun) = MemoryTun::pair(65_535, 256);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let activity = Arc::new(TunnelActivity::new());
+        let engine_task = tokio::spawn(run_tun_engine_with_activity_and_transport(
+            engine_tun,
+            ProxyTcpStack::new(TcpStackConfig::default()),
+            base_engine_config(None),
+            TunTransport::v2(server.engine_config()),
+            shutdown_rx,
+            Some(Arc::clone(&activity)),
+        ));
+
+        // The first flow stays on Control and marks the destination heavy.
+        let heavy_chunk = vec![0xa5u8; 60_000];
+        let heavy_chunks = vec![heavy_chunk; 5];
+        engine_tcp_send_chunks(&mut host_tun, 47_000, 1_000, sink, &heavy_chunks).await;
+        wait_for_sink_bytes(&sink_total, 5 * 60_000, "heavy control flow").await;
+        assert_eq!(
+            server.accepted.load(Ordering::Acquire),
+            1,
+            "first flow must open only the Control lane"
+        );
+
+        // The next flow to the same destination uses Bulk-Direct.
+        engine_tcp_send_chunks(
+            &mut host_tun,
+            47_001,
+            2_000,
+            sink,
+            &[b"direct-path".to_vec()],
+        )
+        .await;
+        wait_for_sink_bytes(&sink_total, 5 * 60_000 + 11, "direct flow").await;
+        assert_eq!(
+            server.accepted.load(Ordering::Acquire),
+            2,
+            "heavy destination must open one Direct connection"
+        );
+        assert!(
+            sink_received
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .ends_with(b"direct-path"),
+            "payload must arrive over the Direct stream"
+        );
+
+        stop_engine(shutdown_tx, engine_task).await;
+        wait_for_counter(&server.control_accepted, 1, "control counter").await;
+        wait_for_counter(&server.direct_accepted, 1, "direct counter").await;
+        assert_eq!(
+            server.bulk_accepted.load(Ordering::Acquire),
+            0,
+            "direct flow must not create a Bulk connection"
+        );
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_direct_rejection_falls_back_to_bulk_and_caches_unsupported() {
+    timeout(TEST_TIMEOUT * 2, async {
+        let server = TestV2Server::start_rejecting_direct().await;
+        let (sink, sink_total, sink_received) = spawn_recording_tcp_sink().await;
+        let (engine_tun, mut host_tun) = MemoryTun::pair(65_535, 256);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let activity = Arc::new(TunnelActivity::new());
+        let engine_task = tokio::spawn(run_tun_engine_with_activity_and_transport(
+            engine_tun,
+            ProxyTcpStack::new(TcpStackConfig::default()),
+            base_engine_config(None),
+            TunTransport::v2(server.engine_config()),
+            shutdown_rx,
+            Some(Arc::clone(&activity)),
+        ));
+
+        let heavy_chunk = vec![0x5au8; 60_000];
+        let heavy_chunks = vec![heavy_chunk; 5];
+        engine_tcp_send_chunks(&mut host_tun, 47_100, 1_000, sink, &heavy_chunks).await;
+        wait_for_sink_bytes(&sink_total, 5 * 60_000, "heavy control flow").await;
+        assert_eq!(server.accepted.load(Ordering::Acquire), 1);
+
+        // First heavy flow tries Direct, gets Unsupported, then uses Bulk.
+        engine_tcp_send_chunks(
+            &mut host_tun,
+            47_101,
+            2_000,
+            sink,
+            &[b"first-bulk".to_vec()],
+        )
+        .await;
+        wait_for_sink_bytes(&sink_total, 5 * 60_000 + 10, "first fallback flow").await;
+        wait_for_counter(&server.accepted, 3, "direct plus bulk dial").await;
+        wait_for_counter(&server.direct_accepted, 1, "rejected direct counter").await;
+        assert!(
+            sink_received
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .ends_with(b"first-bulk"),
+            "fallback flow must deliver through the Bulk mux"
+        );
+
+        // Second heavy flow skips Direct because Unsupported is cached.
+        engine_tcp_send_chunks(
+            &mut host_tun,
+            47_102,
+            3_000,
+            sink,
+            &[b"second-bulk".to_vec()],
+        )
+        .await;
+        wait_for_sink_bytes(&sink_total, 5 * 60_000 + 21, "cached fallback flow").await;
+        assert_eq!(
+            server.accepted.load(Ordering::Acquire),
+            3,
+            "cached unsupported Direct must not dial another connection"
+        );
+        assert_eq!(
+            server.direct_accepted.load(Ordering::Acquire),
+            1,
+            "cached unsupported Direct must not make a second Direct attempt"
+        );
+        assert_eq!(
+            activity.dial_failure_count(),
+            0,
+            "Direct Unsupported must not increment dial failure counters"
+        );
+        assert_eq!(activity.consecutive_failure_count(), 0);
+        assert!(
+            sink_received
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .ends_with(b"second-bulk"),
+            "cached flow must deliver through the reused Bulk lane"
+        );
+
+        stop_engine(shutdown_tx, engine_task).await;
+        wait_for_counter(&server.control_accepted, 1, "control counter").await;
+        wait_for_counter(&server.bulk_accepted, 1, "bulk counter").await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_small_flow_stays_on_control_without_direct_or_bulk() {
+    timeout(TEST_TIMEOUT * 2, async {
+        let server = TestV2Server::start().await;
+        let (sink, sink_total, _) = spawn_recording_tcp_sink().await;
+        let (engine_tun, mut host_tun) = MemoryTun::pair(1500, 128);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let engine_task = tokio::spawn(run_tun_engine_with_transport(
+            engine_tun,
+            ProxyTcpStack::new(TcpStackConfig::default()),
+            base_engine_config(None),
+            TunTransport::v2(server.engine_config()),
+            shutdown_rx,
+        ));
+
+        engine_tcp_send_chunks(
+            &mut host_tun,
+            47_200,
+            1_000,
+            sink,
+            &[b"small-control".to_vec()],
+        )
+        .await;
+        wait_for_sink_bytes(&sink_total, 13, "small control flow").await;
+        assert_eq!(
+            server.accepted.load(Ordering::Acquire),
+            1,
+            "small flow must only open the Control lane"
+        );
+
+        stop_engine(shutdown_tx, engine_task).await;
+        wait_for_counter(&server.control_accepted, 1, "control counter").await;
+        assert_eq!(server.bulk_accepted.load(Ordering::Acquire), 0);
+        assert_eq!(server.direct_accepted.load(Ordering::Acquire), 0);
     })
     .await
     .expect("test timed out");

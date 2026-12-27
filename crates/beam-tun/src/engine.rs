@@ -40,7 +40,7 @@ use crate::stack::{
 use crate::stats::{DnsCounters, DnsSnapshot, DropCounters, DropSnapshot};
 use crate::udp::{ReplyBufPool, UdpBridgeConfig, UdpNatBridge};
 use crate::v2_transport::{
-    TransportCandidates, TunTransport, V2Transport, V2UdpNatBridge, candidate_ips,
+    TransportCandidates, TunTransport, V2TcpStream, V2Transport, V2UdpNatBridge, candidate_ips,
 };
 
 const MAX_PACKET_BUF: usize = 65_536;
@@ -4463,7 +4463,7 @@ fn maybe_spawn_warm_inner(
 /// Upstream stream selected by the engine transport.
 enum RelayStream {
     V1(BeamTcpStream),
-    V2(beam_core::v2::mux::V2TcpStream),
+    V2(V2TcpStream),
 }
 
 impl RelayStream {
