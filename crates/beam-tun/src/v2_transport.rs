@@ -221,8 +221,6 @@ struct V2TransportInner {
     state: tokio::sync::Mutex<Option<Arc<V2MuxClient>>>,
     connect_lock: tokio::sync::Mutex<()>,
     generation: AtomicU64,
-    /// Mux whose Bulk lane was last observed ready, keyed by `Arc::as_ptr`.
-    bulk_ready: Mutex<Option<usize>>,
     #[cfg(test)]
     fail_next_bulk_closed: AtomicBool,
 }
@@ -285,7 +283,6 @@ impl V2Transport {
                 state: tokio::sync::Mutex::new(None),
                 connect_lock: tokio::sync::Mutex::new(()),
                 generation: AtomicU64::new(0),
-                bulk_ready: Mutex::new(None),
                 #[cfg(test)]
                 fail_next_bulk_closed: AtomicBool::new(false),
             }),
@@ -339,56 +336,10 @@ impl V2Transport {
         let old = {
             let mut guard = self.inner.state.lock().await;
             self.inner.generation.fetch_add(1, Ordering::AcqRel);
-            let old = guard.take();
-            self.clear_bulk_ready();
-            old
+            guard.take()
         };
         if let Some(mux) = old {
             mux.abort();
-        }
-    }
-
-    fn clear_bulk_ready(&self) {
-        *self
-            .inner
-            .bulk_ready
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-    }
-
-    fn clear_bulk_ready_for(&self, mux_ptr: usize) {
-        let mut guard = self
-            .inner
-            .bulk_ready
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if *guard == Some(mux_ptr) {
-            *guard = None;
-        }
-    }
-
-    fn bulk_ready_for(&self, mux_ptr: usize) -> bool {
-        *self
-            .inner
-            .bulk_ready
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            == Some(mux_ptr)
-    }
-
-    /// Marks `mux_ptr` ready and returns `true` only for the transition from
-    /// not-ready, so concurrent fresh Bulk opens record one dial success.
-    fn mark_bulk_ready(&self, mux_ptr: usize) -> bool {
-        let mut guard = self
-            .inner
-            .bulk_ready
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if *guard == Some(mux_ptr) {
-            false
-        } else {
-            *guard = Some(mux_ptr);
-            true
         }
     }
 
@@ -420,9 +371,7 @@ impl V2Transport {
         }
         let dead = {
             let mut guard = self.inner.state.lock().await;
-            let dead = guard.take();
-            self.clear_bulk_ready();
-            dead
+            guard.take()
         };
         if let Some(dead) = dead {
             dead.abort();
@@ -473,7 +422,6 @@ impl V2Transport {
                 }
                 let mux = Arc::new(mux);
                 *guard = Some(Arc::clone(&mux));
-                self.clear_bulk_ready();
                 drop(guard);
                 if let Some(gate) = self.inner.dial_gate.as_ref() {
                     gate.record_success();
@@ -508,9 +456,7 @@ impl V2Transport {
             let mut guard = self.inner.state.lock().await;
             if guard.as_ref().is_some_and(|mux| Arc::ptr_eq(mux, expected)) {
                 self.inner.generation.fetch_add(1, Ordering::AcqRel);
-                let old = guard.take();
-                self.clear_bulk_ready();
-                old
+                guard.take()
             } else {
                 None
             }
@@ -562,14 +508,11 @@ impl V2Transport {
         let started = Instant::now();
         for attempt in 0..2 {
             let mux = self.ensure_connected_inner(admission).await?;
-            let mux_ptr = Arc::as_ptr(&mux) as usize;
-            if matches!(lane, V2TcpLane::Bulk) && !mux.is_bulk_ready() {
-                self.clear_bulk_ready_for(mux_ptr);
-            }
-            let bulk_was_ready = matches!(lane, V2TcpLane::Bulk) && self.bulk_ready_for(mux_ptr);
+            let mut fresh_bulk_handshake = false;
             let result = match lane {
                 V2TcpLane::Control => mux.open_tcp(target.clone()).await,
                 V2TcpLane::Bulk => {
+                    let epoch_before = mux.bulk_epoch();
                     let forced_closed = {
                         #[cfg(test)]
                         {
@@ -582,43 +525,33 @@ impl V2Transport {
                             false
                         }
                     };
-                    if forced_closed {
+                    let result = if forced_closed {
                         Err(V2MuxError::Closed)
                     } else {
                         mux.open_bulk_tcp(target.clone()).await
-                    }
+                    };
+                    fresh_bulk_handshake = mux.bulk_epoch() != epoch_before;
+                    result
                 }
             };
-            match result {
-                Ok(stream) => {
-                    if matches!(lane, V2TcpLane::Bulk)
-                        && !bulk_was_ready
-                        && self.mark_bulk_ready(mux_ptr)
-                    {
-                        if let Some(gate) = self.inner.dial_gate.as_ref() {
-                            gate.record_success();
-                        }
-                        if let Some(tracker) = self.inner.activity.as_ref() {
-                            let rtt_ms =
-                                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                            tracker.record_dial_success(rtt_ms);
-                        }
-                    }
-                    return Ok(stream);
+            if fresh_bulk_handshake {
+                if let Some(gate) = self.inner.dial_gate.as_ref() {
+                    gate.record_success();
                 }
+                if let Some(tracker) = self.inner.activity.as_ref() {
+                    let rtt_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    tracker.record_dial_success(rtt_ms);
+                }
+            }
+            match result {
+                Ok(stream) => return Ok(stream),
                 Err(V2MuxError::Closed) if attempt == 0 => {
-                    if matches!(lane, V2TcpLane::Bulk) {
-                        self.clear_bulk_ready_for(mux_ptr);
-                        if !mux.is_closed() {
-                            continue;
-                        }
+                    if matches!(lane, V2TcpLane::Bulk) && !mux.is_closed() {
+                        continue;
                     }
                     self.drop_mux_if_current(&mux).await;
                 }
                 Err(err) => {
-                    if matches!(lane, V2TcpLane::Bulk) {
-                        self.clear_bulk_ready_for(mux_ptr);
-                    }
                     if is_upstream_dial_failure(&err)
                         && let Some(tracker) = self.inner.activity.as_ref()
                     {
@@ -1533,6 +1466,7 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
                 .ensure_connected()
                 .await
                 .expect("connect control mux");
+            assert_eq!(mux.bulk_epoch(), 0);
             let failure = DialFailure {
                 stage: DialFailureStage::TcpConnect,
                 kind: DialFailureKind::Refused,
@@ -1543,6 +1477,11 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
             assert!(gate.outage_active(Some(&activity)));
 
             let stream = transport.open_tcp(echo).await.expect("fresh bulk open");
+            assert_eq!(
+                mux.bulk_epoch(),
+                1,
+                "fresh Bulk open must install a new lane epoch"
+            );
             assert!(
                 !gate.outage_active(Some(&activity)),
                 "fresh Bulk success must clear the outage gate"
@@ -1555,12 +1494,88 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
             assert_eq!(activity.consecutive_failure_count(), 1);
             let stream2 = transport.open_tcp(echo).await.expect("reused bulk open");
             assert_eq!(
+                mux.bulk_epoch(),
+                1,
+                "reused Bulk open must keep the lane epoch"
+            );
+            assert_eq!(
                 activity.consecutive_failure_count(),
                 1,
                 "reused Bulk open must not record another dial success"
             );
             drop(stream2);
             drop(stream);
+            transport.reset().await;
+            echo_task.abort();
+            server_task.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bulk_local_limit_on_warm_lane_keeps_outage_and_records_nothing() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (_addr, config, server_task) = test_support::start_test_v2_server().await;
+            let (echo, echo_task) = spawn_test_echo().await;
+            let client = V2ClientConfig::new(
+                Arc::clone(&config.client().tls),
+                config.client().sni.clone(),
+                config.client().key.clone(),
+            )
+            .with_max_streams_per_lane(1);
+            let limited_config = Arc::new(V2EngineConfig::new(client, config.server_candidates()));
+            let activity = Arc::new(TunnelActivity::new());
+            let gate = Arc::new(DialGate::new(4, Instant::now()));
+            let transport = V2Transport::new_with_gate(
+                limited_config,
+                Some(Arc::clone(&activity)),
+                Arc::new(DropCounters::default()),
+                Some(Arc::clone(&gate)),
+            );
+            let mux = transport
+                .ensure_connected()
+                .await
+                .expect("connect control mux");
+            let first_stream = transport.open_tcp(echo).await.expect("fresh bulk open");
+            assert_eq!(mux.bulk_epoch(), 1);
+
+            let failure = DialFailure {
+                stage: DialFailureStage::TcpConnect,
+                kind: DialFailureKind::Refused,
+            };
+            for _ in 0..crate::engine::OUTAGE_BACKOFF_STREAK {
+                activity.record_dial_failure(failure);
+            }
+            assert!(gate.outage_active(Some(&activity)));
+            let failures_before = activity.dial_failure_count();
+
+            let err = match transport.open_tcp(echo).await {
+                Ok(_) => panic!("warm bulk lane limit must reject"),
+                Err(err) => err,
+            };
+            assert!(matches!(err, V2MuxError::LimitReached));
+            assert_eq!(
+                mux.bulk_epoch(),
+                1,
+                "local limit must reuse the warm Bulk lane"
+            );
+            assert_eq!(
+                activity.consecutive_failure_count(),
+                crate::engine::OUTAGE_BACKOFF_STREAK,
+                "local limit must not record a dial success"
+            );
+            assert_eq!(
+                activity.dial_failure_count(),
+                failures_before,
+                "local limit must not record an upstream dial failure"
+            );
+            assert!(
+                gate.outage_active(Some(&activity)),
+                "local limit must not clear the outage gate"
+            );
+
+            drop(first_stream);
             transport.reset().await;
             echo_task.abort();
             server_task.abort();
@@ -1600,6 +1615,7 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
             assert_eq!(&control_buf, b"control-a");
 
             let warm_bulk = transport.open_tcp(echo).await.expect("initial bulk");
+            let bulk_epoch = mux.bulk_epoch();
             activity.record_dial_failure(DialFailure {
                 stage: DialFailureStage::TcpConnect,
                 kind: DialFailureKind::Refused,
@@ -1618,9 +1634,14 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
             let current = transport.ensure_connected().await.expect("current mux");
             assert!(Arc::ptr_eq(&mux, &current), "retry must keep the same mux");
             assert_eq!(
+                mux.bulk_epoch(),
+                bulk_epoch,
+                "reused Bulk retry must not create a new lane"
+            );
+            assert_eq!(
                 activity.consecutive_failure_count(),
-                0,
-                "Bulk reopen after a failure must record dial success"
+                1,
+                "reused Bulk retry must not record a dial success"
             );
 
             control

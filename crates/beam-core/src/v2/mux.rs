@@ -657,6 +657,7 @@ pub struct V2MuxClient {
     control: LaneState,
     bulk: AsyncMutex<Option<Arc<LaneState>>>,
     bulk_handle: Mutex<Option<Arc<LaneState>>>,
+    bulk_epoch: AtomicU64,
     next_stream_id: AtomicU32,
     tracker: Mutex<HybridChannelTracker>,
 }
@@ -702,6 +703,7 @@ impl V2MuxClient {
             control,
             bulk: AsyncMutex::new(None),
             bulk_handle: Mutex::new(None),
+            bulk_epoch: AtomicU64::new(0),
             next_stream_id: AtomicU32::new(1),
             tracker: Mutex::new(HybridChannelTracker::default()),
         })
@@ -712,12 +714,12 @@ impl V2MuxClient {
         self.control.is_closed()
     }
 
-    /// Returns true while the lazy `Bulk` lane exists and is not closed.
-    pub fn is_bulk_ready(&self) -> bool {
-        self.bulk_handle
-            .lock()
-            .ok()
-            .is_some_and(|slot| slot.as_ref().is_some_and(|lane| !lane.is_closed()))
+    /// Returns the epoch of the installed `Bulk` lane.
+    ///
+    /// The epoch increments after each fresh `Bulk` handshake installs a lane,
+    /// so callers can detect a fresh connection across an awaited open.
+    pub fn bulk_epoch(&self) -> u64 {
+        self.bulk_epoch.load(Ordering::Acquire)
     }
 
     /// Opens an interactive TCP stream on the `Control` lane.
@@ -770,6 +772,7 @@ impl V2MuxClient {
                 *slot = Some(Arc::clone(&lane));
             }
             *guard = Some(lane);
+            self.bulk_epoch.fetch_add(1, Ordering::AcqRel);
         }
         let lane = guard.as_ref().ok_or(V2MuxError::Closed)?;
         self.open_tcp_on_lane(lane, target).await
@@ -1656,6 +1659,7 @@ mod tests {
             control,
             bulk: AsyncMutex::new(Some(Arc::clone(&bulk))),
             bulk_handle: Mutex::new(Some(Arc::clone(&bulk))),
+            bulk_epoch: AtomicU64::new(0),
             next_stream_id: AtomicU32::new(1),
             tracker: Mutex::new(HybridChannelTracker::default()),
         };
@@ -1697,6 +1701,95 @@ mod tests {
         );
         assert!(bulk_probe.streams.lock().expect("bulk streams").is_empty());
         drop(client);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn open_bulk_tcp_increments_epoch_only_for_fresh_lane() {
+        use tokio::net::TcpListener;
+        use tokio::time::timeout;
+
+        use crate::v2::auth::{IdentityStore, UserIdentity};
+        use crate::v2::server::{V2ServerConfig, handle_connection};
+        use crate::v2::tls::{
+            build_client_config_pinned, build_server_config, generate_self_signed,
+        };
+
+        timeout(Duration::from_secs(10), async {
+            let (cert, cert_key) =
+                generate_self_signed("whatsapp.net").expect("generate test certificate");
+            let server_tls = build_server_config(cert.clone(), cert_key).expect("build server TLS");
+            let client_tls = build_client_config_pinned(cert).expect("build client TLS");
+            let mut auth_key = [0u8; crate::v2::AUTH_KEY_LEN];
+            for (index, byte) in auth_key.iter_mut().enumerate() {
+                *byte = 0x11u8.wrapping_add((index as u8).wrapping_mul(7));
+            }
+            let identities = IdentityStore::from_identities(vec![UserIdentity {
+                name: "test".to_owned(),
+                key: zeroize::Zeroizing::new(auth_key),
+            }])
+            .expect("build test identities");
+            let server_config = Arc::new(
+                V2ServerConfig::new(server_tls, Arc::new(identities))
+                    .with_allow_private_egress(true),
+            );
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind test server");
+            let addr = listener.local_addr().expect("test server addr");
+            let server_task = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let config = Arc::clone(&server_config);
+                    tokio::spawn(async move {
+                        let _ = handle_connection(stream, config).await;
+                    });
+                }
+            });
+            let config = Arc::new(V2ClientConfig::new(
+                client_tls,
+                "whatsapp.net",
+                zeroize::Zeroizing::new(auth_key),
+            ));
+            let client = V2MuxClient::connect(addr, config)
+                .await
+                .expect("connect mux");
+            let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 9);
+            assert_eq!(client.bulk_epoch(), 0);
+
+            let stream = client
+                .open_bulk_tcp(target.clone())
+                .await
+                .expect("fresh bulk open");
+            assert_eq!(client.bulk_epoch(), 1);
+            let stream2 = client
+                .open_bulk_tcp(target.clone())
+                .await
+                .expect("reused bulk open");
+            assert_eq!(client.bulk_epoch(), 1);
+
+            let lane = client
+                .bulk_handle
+                .lock()
+                .expect("bulk handle")
+                .clone()
+                .expect("installed bulk lane");
+            lane.abort();
+            let stream3 = client
+                .open_bulk_tcp(target)
+                .await
+                .expect("reconnected bulk open");
+            assert_eq!(client.bulk_epoch(), 2);
+
+            drop(stream3);
+            drop(stream2);
+            drop(stream);
+            client.abort();
+            server_task.abort();
+        })
+        .await
+        .expect("test timed out");
     }
 
     fn test_closer(outbound: mpsc::Sender<Frame>) -> CloseDelivery {
