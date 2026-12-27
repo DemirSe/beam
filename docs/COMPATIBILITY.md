@@ -336,8 +336,12 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   gate and retry rules. TCP uses the relay read/write deadlines; UDP allocates
   one bounded stream per `(src, dst)` flow and closes it with
   `StreamClose(Normal)` on idle expiry. IPv6 targets fail closed. The built-in
-  DNS interceptor is not supported with v2: engine startup rejects `dns` with
-  an explicit error instead of dialing v1.
+  DNS interceptor also runs over v2. Each DoH dial opens a `Control` lane
+  stream through `open_control_tcp_target`. An IP literal sends an IPv4 target,
+  and a hostname sends a domain target for server-side resolution. The v2 path
+  never dials the v1 transport. The cache, query timeout, serve-stale grace,
+  custom root certificates, and counters stay the same as the v1 path. UDP/53
+  and TCP/53 interception work with the v2 interceptor.
 - Client mux lanes run automatic keepalive: the client sends `Ping` on the
   adaptive interval (at most half `io_timeout`), bounds pending `Pong` entries
   at 32, and closes the lane when an unanswered ping times out so a silent
@@ -430,6 +434,14 @@ serve stale. The default cache entry cap is 4096 and the desktop DoH DNS idle
 pool holds up to 8 keep-alive connections. Tunneled DoH DNS dials and
 `UdpNatBridge` XUDP shards draw from the shared `RealityPool` with cold-dial
 fallback.
+
+With Beam v2, the built-in DNS interceptor sends DoH over the v2 `Control`
+lane. An IP-literal DoH host uses a v2 IPv4 target. A DoH hostname uses a v2
+domain target, and the v2 server resolves it. The v2 mode never calls the v1
+client, the v1 `RealityPool`, or the v1 dial gate. The v2 transport applies the
+`Control` connect gate. UDP/53, TCP/53 on the TUN DNS peer, the cache, query
+timeout, serve-stale grace, custom root certificates, and counters keep the
+same behavior as the v1 path.
 
 ## TLS stack, cover, and MTU
 

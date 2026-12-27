@@ -354,8 +354,9 @@ fn truncate_bytes(value: &mut String, max_bytes: usize) {
 ///
 /// `existing_toml` is the current config text; for `vless://` it is preserved
 /// except for the `[server]` table, and for `beam2://` except for any `[server]`
-/// table and `[dns] enabled` (forced to `false`). An empty string means "no
-/// config yet" and selects [`DEFAULT_WINDOWS_CONFIG`]. The rendered text is
+/// table. Existing `[dns]` settings are preserved, with `enabled = false`
+/// added only when that key is absent. An empty string means "no config yet"
+/// and selects [`DEFAULT_WINDOWS_CONFIG`]. The rendered text is
 /// validated with [`ClientFileConfig::parse_and_validate_bounded`] before it is
 /// returned, so a successful call always yields a config the service can load.
 ///
@@ -403,9 +404,9 @@ pub fn import_vless_link_to_toml(link: &str, existing_toml: &str) -> Result<Stri
 
 /// Builds a client TOML config from a `beam2://` link.
 ///
-/// Requires the link's SHA-256 certificate `pin=`, removes any `[server]` table,
-/// and forces `[dns] enabled = false` because Beam v2 rejects the built-in DNS
-/// interceptor. Other sections are preserved.
+/// Requires the link's SHA-256 certificate `pin=` and removes any `[server]`
+/// table. Other sections are preserved, including existing `[dns]` settings;
+/// `[dns] enabled = false` is added only when the key is absent.
 fn import_beam2_link_to_toml(link: &str, existing_toml: &str) -> Result<String, String> {
     // Link errors carry static reasons, never the input bytes.
     let parsed =
@@ -419,7 +420,9 @@ fn import_beam2_link_to_toml(link: &str, existing_toml: &str) -> Result<String, 
     table.insert("v2_link".to_owned(), toml::Value::String(link.to_owned()));
     match table.get_mut("dns") {
         Some(toml::Value::Table(dns)) => {
-            dns.insert("enabled".to_owned(), toml::Value::Boolean(false));
+            if !dns.contains_key("enabled") {
+                dns.insert("enabled".to_owned(), toml::Value::Boolean(false));
+            }
         }
         Some(_) => return Err("existing dns section is not a table".to_owned()),
         None => {
@@ -967,7 +970,7 @@ mod tests {
     }
 
     #[test]
-    fn imports_a_beam2_link_with_dns_disabled_and_no_server() {
+    fn imports_a_beam2_link_with_default_dns_and_no_server() {
         let pin = v2_pin();
         let link = beam2_link("127.0.0.1", 8443, Some(&pin));
         let text = import_vless_link_to_toml(&link, "").expect("beam2 import");
@@ -983,17 +986,20 @@ mod tests {
                 .and_then(toml::Value::as_table)
                 .and_then(|dns| dns.get("enabled"))
                 .and_then(toml::Value::as_bool),
-            Some(false)
+            Some(true)
         );
         let cfg = ClientFileConfig::parse_and_validate(&text).expect("beam2 config validates");
         let v2 = cfg.v2.as_ref().expect("v2 selected");
         assert_eq!(v2.server_candidates[0].to_string(), "127.0.0.1:8443");
-        assert!(cfg.engine.dns.is_none());
-        assert_eq!(cfg.tun_dns_peer, None);
+        assert!(cfg.engine.dns.is_some());
+        assert_eq!(
+            cfg.tun_dns_peer,
+            Some(std::net::Ipv4Addr::new(172, 19, 0, 2))
+        );
     }
 
     #[test]
-    fn beam2_import_replaces_server_and_forces_dns_disabled() {
+    fn beam2_import_replaces_server_and_preserves_dns_enabled() {
         let pin = v2_pin();
         let link = beam2_link("127.0.0.1", 8443, Some(&pin));
         let existing = format!(
@@ -1010,7 +1016,11 @@ mod tests {
         let cfg = ClientFileConfig::parse_and_validate(&text).expect("beam2 config validates");
         assert_eq!(cfg.tun_name, "Custom");
         assert_eq!(cfg.mtu, 1280);
-        assert!(cfg.engine.dns.is_none());
+        assert!(cfg.engine.dns.is_some());
+        assert_eq!(
+            cfg.tun_dns_peer,
+            Some(std::net::Ipv4Addr::new(172, 19, 0, 2))
+        );
         assert_eq!(cfg.log_level, "debug");
         assert_eq!(cfg.engine.max_tcp_connections, 64);
         let v2 = cfg.v2.as_ref().expect("v2 selected");
@@ -1021,12 +1031,38 @@ mod tests {
             .expect("dns table");
         assert_eq!(
             dns.get("enabled").and_then(toml::Value::as_bool),
-            Some(false)
+            Some(true)
         );
         assert_eq!(
             dns.get("upstream").and_then(toml::Value::as_str),
             Some("https://9.9.9.9/dns-query")
         );
+    }
+
+    #[test]
+    fn beam2_import_defaults_dns_disabled_when_absent() {
+        let pin = v2_pin();
+        let link = beam2_link("127.0.0.1", 8443, Some(&pin));
+        let base = "[tun]\nname = \"Beam\"\naddress = \"172.19.0.1/30\"\nmtu = 1500\n\n\
+                    [log]\nlevel = \"info\"\n";
+        for existing in [
+            base.to_owned(),
+            format!("{base}\n[dns]\nupstream = \"https://9.9.9.9/dns-query\"\n"),
+        ] {
+            let text = import_vless_link_to_toml(&link, &existing).expect("beam2 import");
+            let table: toml::Table = text.parse().expect("rendered TOML parses");
+            assert_eq!(
+                table
+                    .get("dns")
+                    .and_then(toml::Value::as_table)
+                    .and_then(|dns| dns.get("enabled"))
+                    .and_then(toml::Value::as_bool),
+                Some(false)
+            );
+            let cfg = ClientFileConfig::parse_and_validate(&text).expect("beam2 config validates");
+            assert!(cfg.engine.dns.is_none());
+            assert_eq!(cfg.tun_dns_peer, None);
+        }
     }
 
     #[test]

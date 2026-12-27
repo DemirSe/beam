@@ -630,45 +630,7 @@ impl ClientFileConfig {
                 IpNet::parse_cidr(&tun.address).ok_or_else(|| {
                     ConfigError::Invalid("tun.address must be valid IPv4 CIDR".into())
                 })?;
-                let tun_dns_peer = if dns.enabled {
-                    // Without a peer address the resolver has no tunnel address to
-                    // answer on, and DNS would stay in the clear while appearing routed.
-                    Some(derive_tun_peer_ipv4(&tun.address).ok_or_else(|| {
-                            ConfigError::Invalid(format!(
-                                "tun.address {} has no DNS peer address; with [dns] enabled = true the prefix must be <= /30",
-                                tun.address
-                            ))
-                        })?)
-                } else {
-                    None
-                };
-                let dns_cfg = if dns.enabled {
-                    if dns.cache_size > 16_384 {
-                        return Err(ConfigError::Invalid(
-                            "dns.cache_size must be <= 16384".into(),
-                        ));
-                    }
-                    if dns.stale_grace_secs > 86_400 {
-                        return Err(ConfigError::Invalid(
-                            "dns.stale_grace_secs must be <= 86400 (0 disables serve-stale)".into(),
-                        ));
-                    }
-                    if !(200..=30_000).contains(&dns.query_timeout_ms) {
-                        return Err(ConfigError::Invalid(
-                            "dns.query_timeout_ms must be in 200..=30000".into(),
-                        ));
-                    }
-                    let upstream = DnsUpstream::parse(&dns.upstream)
-                        .map_err(|e| ConfigError::Invalid(format!("dns.upstream: {e}")))?;
-                    let mut cfg = DnsConfig::new(upstream);
-                    cfg.cache_size = dns.cache_size;
-                    cfg.query_timeout = Duration::from_millis(dns.query_timeout_ms);
-                    cfg.stale_grace = Duration::from_secs(dns.stale_grace_secs);
-                    cfg.tun_dns_peer = tun_dns_peer;
-                    Some(cfg)
-                } else {
-                    None
-                };
+                let (tun_dns_peer, dns_cfg) = build_dns_settings(&dns, &tun.address)?;
 
                 // Resolve last, after every cheap synchronous validation above,
                 // and before the TUN exists: after `auto_route` installs the
@@ -720,14 +682,10 @@ impl ClientFileConfig {
                 (tun_dns_peer, dns_cfg, client, server_ips, exclude_ips, None)
             }
             (None, Some(v2_link)) => {
-                if dns.enabled {
-                    return Err(ConfigError::Invalid(
-                        beam_tun::EngineError::V2DnsUnsupported.to_string(),
-                    ));
-                }
                 IpNet::parse_cidr(&tun.address).ok_or_else(|| {
                     ConfigError::Invalid("tun.address must be valid IPv4 CIDR".into())
                 })?;
+                let (tun_dns_peer, dns_cfg) = build_dns_settings(&dns, &tun.address)?;
 
                 // Link errors carry static reasons, never the input bytes.
                 let parsed = link::parse(v2_link.trim())
@@ -789,7 +747,14 @@ impl ClientFileConfig {
                     client: v2_client,
                     server_candidates,
                 };
-                (None, None, client, server_ips, exclude_ips, Some(v2))
+                (
+                    tun_dns_peer,
+                    dns_cfg,
+                    client,
+                    server_ips,
+                    exclude_ips,
+                    Some(v2),
+                )
             }
             (Some(_), Some(_)) => {
                 return Err(ConfigError::Invalid(
@@ -969,6 +934,54 @@ fn derive_tun_peer_ipv4(cidr: &str) -> Option<Ipv4Addr> {
         return None;
     };
     Some(Ipv4Addr::from(candidate))
+}
+
+/// Validates the `[dns]` section and builds its runtime configuration. Both
+/// the v1 and v2 branches use this same validation and peer derivation.
+fn build_dns_settings(
+    dns: &DnsSection,
+    tun_address: &str,
+) -> Result<(Option<Ipv4Addr>, Option<DnsConfig>), ConfigError> {
+    let tun_dns_peer = if dns.enabled {
+        // Without a peer address the resolver has no tunnel address to
+        // answer on, and DNS would stay in the clear while appearing routed.
+        Some(derive_tun_peer_ipv4(tun_address).ok_or_else(|| {
+            ConfigError::Invalid(format!(
+                "tun.address {} has no DNS peer address; with [dns] enabled = true the prefix must be <= /30",
+                tun_address
+            ))
+        })?)
+    } else {
+        None
+    };
+    let dns_cfg = if dns.enabled {
+        if dns.cache_size > 16_384 {
+            return Err(ConfigError::Invalid(
+                "dns.cache_size must be <= 16384".into(),
+            ));
+        }
+        if dns.stale_grace_secs > 86_400 {
+            return Err(ConfigError::Invalid(
+                "dns.stale_grace_secs must be <= 86400 (0 disables serve-stale)".into(),
+            ));
+        }
+        if !(200..=30_000).contains(&dns.query_timeout_ms) {
+            return Err(ConfigError::Invalid(
+                "dns.query_timeout_ms must be in 200..=30000".into(),
+            ));
+        }
+        let upstream = DnsUpstream::parse(&dns.upstream)
+            .map_err(|e| ConfigError::Invalid(format!("dns.upstream: {e}")))?;
+        let mut cfg = DnsConfig::new(upstream);
+        cfg.cache_size = dns.cache_size;
+        cfg.query_timeout = Duration::from_millis(dns.query_timeout_ms);
+        cfg.stale_grace = Duration::from_secs(dns.stale_grace_secs);
+        cfg.tun_dns_peer = tun_dns_peer;
+        Some(cfg)
+    } else {
+        None
+    };
+    Ok((tun_dns_peer, dns_cfg))
 }
 
 /// Checks whether a secrets-bearing client config file has overly permissive
@@ -1747,20 +1760,70 @@ mod tests {
     }
 
     #[test]
-    fn v2_link_rejects_built_in_dns() {
+    fn v2_link_accepts_built_in_dns() {
         let pin = test_v2_pin();
         let link = test_v2_link("127.0.0.1:8443", Some(&pin));
         let raw = v2_config(&link, true);
-        let err = ClientFileConfig::parse_and_validate(&raw)
-            .expect_err("v2 config with dns.enabled = true must be rejected");
+        let cfg = ClientFileConfig::parse_and_validate(&raw)
+            .expect("v2 config with dns.enabled = true must be accepted");
+        assert!(cfg.v2.is_some(), "v2 transport remains selected");
+        assert!(cfg.engine.route.intercept_dns);
+        let peer = Ipv4Addr::new(172, 19, 0, 2);
+        assert_eq!(cfg.tun_dns_peer, Some(peer));
+        let dns = cfg.engine.dns.as_ref().expect("dns config must be built");
+        assert_eq!(dns.tun_dns_peer, Some(peer));
         assert_eq!(
-            err.to_string(),
-            format!(
-                "{}: {}",
-                "invalid configuration",
-                beam_tun::EngineError::V2DnsUnsupported
-            )
+            dns.upstream,
+            DnsUpstream::Doh {
+                host: "1.1.1.1".to_owned(),
+                port: 443,
+                path: "/dns-query".to_owned(),
+            }
         );
+        assert_eq!(dns.cache_size, 4096);
+        assert_eq!(dns.query_timeout, Duration::from_millis(4000));
+        assert_eq!(dns.stale_grace, Duration::from_secs(300));
+
+        // Validation and peer derivation match the v1 path.
+        for (line, expected) in [
+            ("cache_size = 16385", "dns.cache_size must be <= 16384"),
+            (
+                "stale_grace_secs = 86401",
+                "dns.stale_grace_secs must be <= 86400",
+            ),
+            (
+                "query_timeout_ms = 199",
+                "dns.query_timeout_ms must be in 200..=30000",
+            ),
+            (
+                "query_timeout_ms = 30001",
+                "dns.query_timeout_ms must be in 200..=30000",
+            ),
+        ] {
+            let bad = raw.replace(
+                "[dns]\nenabled = true",
+                &format!("[dns]\nenabled = true\n{line}"),
+            );
+            assert_ne!(bad, raw, "dns anchor must exist for {line}");
+            let err = ClientFileConfig::parse_and_validate(&bad)
+                .expect_err("invalid v2 dns setting must be rejected");
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+
+        let bad_upstream = raw.replace(
+            "[dns]\nenabled = true",
+            "[dns]\nenabled = true\nupstream = \"http://dns.example/tok-SECRET\"",
+        );
+        let err = ClientFileConfig::parse_and_validate(&bad_upstream)
+            .expect_err("non-HTTPS upstream must be rejected");
+        let message = err.to_string();
+        assert!(message.contains("dns.upstream"), "{message}");
+        assert!(!message.contains("tok-SECRET"), "{message}");
+
+        let bad_prefix = raw.replace("172.19.0.1/30", "172.19.0.1/31");
+        let err = ClientFileConfig::parse_and_validate(&bad_prefix)
+            .expect_err("tun.address without a DNS peer must be rejected");
+        assert!(err.to_string().contains("prefix must be <= /30"), "{err}");
     }
 
     #[test]

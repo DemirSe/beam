@@ -21,10 +21,9 @@ use beam_tun::packet::{
     build_ipv4_udp_packet, parse_ip, parse_ipv4, parse_tcp, parse_udp,
 };
 use beam_tun::{
-    DnsConfig, DnsUpstream, DropCounters, EngineError, ExcludeIps, ProxyTcpStack, RoutePolicy,
-    TcpStackConfig, TunEngineConfig, TunTransport, TunnelActivity, UdpBridgeConfig, V2EngineConfig,
-    V2Transport, V2UdpNatBridge, run_tun_engine_with_activity_and_transport,
-    run_tun_engine_with_transport,
+    DnsConfig, DnsUpstream, DropCounters, ExcludeIps, ProxyTcpStack, RoutePolicy, TcpStackConfig,
+    TunEngineConfig, TunTransport, TunnelActivity, UdpBridgeConfig, V2EngineConfig, V2Transport,
+    V2UdpNatBridge, run_tun_engine_with_activity_and_transport, run_tun_engine_with_transport,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
@@ -182,6 +181,135 @@ async fn spawn_udp_echo() -> SocketAddr {
         }
     });
     addr
+}
+
+fn build_dns_query(tx_id: u16, name: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&tx_id.to_be_bytes());
+    out.extend_from_slice(&0x0100u16.to_be_bytes()); // RD=1
+    out.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+    out.extend_from_slice(&[0u8; 6]);
+    for label in name.split('.') {
+        out.push(label.len() as u8);
+        out.extend_from_slice(label.as_bytes());
+    }
+    out.push(0);
+    out.extend_from_slice(&1u16.to_be_bytes()); // A
+    out.extend_from_slice(&1u16.to_be_bytes()); // IN
+    out
+}
+
+fn dns_answer_a(query: &[u8], ip: Ipv4Addr, ttl: u32) -> Vec<u8> {
+    let mut out = query.to_vec();
+    out[2] = 0x81; // QR=1, RD=1
+    out[3] = 0x80; // RA=1, NOERROR
+    out[6] = 0;
+    out[7] = 1; // ANCOUNT=1
+    out.extend_from_slice(&[0xc0, 0x0c]); // pointer to qname at offset 12
+    out.extend_from_slice(&1u16.to_be_bytes()); // A
+    out.extend_from_slice(&1u16.to_be_bytes()); // IN
+    out.extend_from_slice(&ttl.to_be_bytes());
+    out.extend_from_slice(&4u16.to_be_bytes());
+    out.extend_from_slice(&ip.octets());
+    out
+}
+
+async fn read_doh_request<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 1024];
+    loop {
+        if let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let header = String::from_utf8_lossy(&buf[..header_end]);
+            let mut content_length = 0usize;
+            for line in header.lines() {
+                if let Some((key, value)) = line.split_once(':')
+                    && key.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_length = value.trim().parse().ok()?;
+                }
+            }
+            let body_start = header_end + 4;
+            if buf.len() >= body_start + content_length {
+                return Some(buf[body_start..body_start + content_length].to_vec());
+            }
+        }
+        match stream.read(&mut tmp).await {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+        }
+        if buf.len() > 64 * 1024 {
+            return None;
+        }
+    }
+}
+
+struct TestDohServer {
+    addr: SocketAddr,
+    requests: Arc<AtomicUsize>,
+    connections: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for TestDohServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn spawn_mock_doh_server() -> (TestDohServer, rustls::pki_types::CertificateDer<'static>) {
+    let (cert, key) = generate_self_signed("127.0.0.1").expect("DoH mock cert");
+    let server_config = build_server_config(cert.clone(), key).expect("DoH mock TLS");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind mock DoH");
+    let addr = listener.local_addr().expect("mock DoH addr");
+    let requests = Arc::new(AtomicUsize::new(0));
+    let connections = Arc::new(AtomicUsize::new(0));
+    let request_count = Arc::clone(&requests);
+    let conn_count = Arc::clone(&connections);
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            conn_count.fetch_add(1, Ordering::AcqRel);
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&server_config));
+            let request_count = Arc::clone(&request_count);
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                loop {
+                    let Some(query) = read_doh_request(&mut tls).await else {
+                        break;
+                    };
+                    request_count.fetch_add(1, Ordering::AcqRel);
+                    let mut body = dns_answer_a(&query, Ipv4Addr::new(203, 0, 113, 7), 60);
+                    body[0] = 0;
+                    body[1] = 0; // RFC 8484: DoH answers carry ID 0
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                        body.len()
+                    );
+                    if tls.write_all(head.as_bytes()).await.is_err()
+                        || tls.write_all(&body).await.is_err()
+                        || tls.flush().await.is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (
+        TestDohServer {
+            addr,
+            requests,
+            connections,
+            task,
+        },
+        cert,
+    )
 }
 
 async fn tcp_round_trip(transport: &V2Transport, dst: SocketAddr, payload: &[u8]) {
@@ -464,6 +592,109 @@ fn base_engine_config(network_reset: Option<watch::Receiver<u64>>) -> TunEngineC
     }
 }
 
+async fn engine_tcp_dns_query(
+    host_tun: &mut MemoryTun,
+    src_port: u16,
+    iss: u32,
+    dst: SocketAddr,
+    query: &[u8],
+) -> Vec<u8> {
+    let src_ip = IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1));
+    let segment = |seq: u32, ack: u32, flags: u8, data: &[u8]| {
+        build_ip_tcp_packet_slices(
+            src_ip,
+            src_port,
+            dst.ip(),
+            dst.port(),
+            seq,
+            ack,
+            flags,
+            65_535,
+            &[],
+            data,
+            &[],
+        )
+        .expect("build TCP segment")
+    };
+    let mut payload = Vec::with_capacity(2 + query.len());
+    payload.extend_from_slice(&(query.len() as u16).to_be_bytes());
+    payload.extend_from_slice(query);
+    host_tun
+        .send(&segment(iss, 0, TCP_SYN, &[]))
+        .await
+        .expect("send SYN");
+
+    let mut buf = vec![0u8; 4096];
+    let mut server_seq = None;
+    timeout(TEST_TIMEOUT, async {
+        while server_seq.is_none() {
+            let n = host_tun.recv(&mut buf).await.expect("recv SYN-ACK");
+            let Some(ip) = parse_ip(&buf[..n]) else {
+                continue;
+            };
+            if ip.protocol != IP_PROTO_TCP || ip.src_ip != dst.ip() {
+                continue;
+            }
+            let Some(tcp) = parse_tcp(ip.payload) else {
+                continue;
+            };
+            if tcp.src_port == dst.port() && tcp.dst_port == src_port && tcp.flags & TCP_SYN != 0 {
+                server_seq = Some(tcp.seq);
+            }
+        }
+    })
+    .await
+    .expect("SYN-ACK timeout");
+    let server_seq = server_seq.expect("server sequence");
+    host_tun
+        .send(&segment(
+            iss.wrapping_add(1),
+            server_seq.wrapping_add(1),
+            TCP_ACK,
+            &[],
+        ))
+        .await
+        .expect("send ACK");
+    host_tun
+        .send(&segment(
+            iss.wrapping_add(1),
+            server_seq.wrapping_add(1),
+            TCP_PSH | TCP_ACK,
+            &payload,
+        ))
+        .await
+        .expect("send DNS query");
+
+    let mut received = Vec::new();
+    timeout(TEST_TIMEOUT, async {
+        loop {
+            if received.len() >= 2 {
+                let reply_len = usize::from(u16::from_be_bytes([received[0], received[1]]));
+                if received.len() >= 2 + reply_len {
+                    break;
+                }
+            }
+            let n = host_tun.recv(&mut buf).await.expect("recv DNS reply");
+            let Some(ip) = parse_ip(&buf[..n]) else {
+                continue;
+            };
+            if ip.protocol != IP_PROTO_TCP || ip.src_ip != dst.ip() {
+                continue;
+            }
+            let Some(tcp) = parse_tcp(ip.payload) else {
+                continue;
+            };
+            if tcp.src_port == dst.port() && tcp.dst_port == src_port && !tcp.payload.is_empty() {
+                received.extend_from_slice(tcp.payload);
+            }
+        }
+    })
+    .await
+    .expect("TCP DNS reply timeout");
+    let reply_len = usize::from(u16::from_be_bytes([received[0], received[1]]));
+    received[2..2 + reply_len].to_vec()
+}
+
 async fn engine_tcp_round_trip(
     host_tun: &mut MemoryTun,
     src_port: u16,
@@ -632,28 +863,85 @@ async fn v2_engine_tcp_udp_round_trip_and_network_reset() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn v2_engine_rejects_built_in_dns() {
-    let server = TestV2Server::start().await;
-    let v2_config = Arc::new(server.engine_config());
-    let (engine_tun, _host_tun) = MemoryTun::pair(1500, 16);
-    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-    let mut engine_cfg = base_engine_config(None);
-    engine_cfg.dns = Some(DnsConfig::new(DnsUpstream::Doh {
-        host: "1.1.1.1".to_owned(),
-        port: 443,
-        path: "/dns-query".to_owned(),
-    }));
-    let result = timeout(
-        Duration::from_secs(2),
-        run_tun_engine_with_transport(
+async fn v2_engine_dns_doh_uses_control_lane_for_udp_and_tcp_53() {
+    timeout(TEST_TIMEOUT * 2, async {
+        let server = TestV2Server::start().await;
+        let (doh, cert) = spawn_mock_doh_server().await;
+        let (engine_tun, mut host_tun) = MemoryTun::pair(1500, 128);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut engine_cfg = base_engine_config(None);
+        engine_cfg.route.intercept_dns = true;
+        let peer = Ipv4Addr::new(172, 19, 0, 2);
+        let mut dns_cfg = DnsConfig::new(DnsUpstream::Doh {
+            host: "127.0.0.1".to_owned(),
+            port: doh.addr.port(),
+            path: "/dns-query".to_owned(),
+        });
+        dns_cfg.tun_dns_peer = Some(peer);
+        dns_cfg.custom_root_certs = vec![cert];
+        dns_cfg.query_timeout = Duration::from_secs(3);
+        engine_cfg.dns = Some(dns_cfg);
+        let engine_task = tokio::spawn(run_tun_engine_with_transport(
             engine_tun,
             ProxyTcpStack::new(TcpStackConfig::default()),
             engine_cfg,
-            TunTransport::V2(v2_config),
+            TunTransport::v2(server.engine_config()),
             shutdown_rx,
-        ),
-    )
+        ));
+
+        let query = build_dns_query(0x2222, "v2-dns-udp.example");
+        let pkt = build_ipv4_udp_packet(Ipv4Addr::new(172, 19, 0, 1), 54_200, peer, 53, &query)
+            .expect("UDP DNS packet");
+        host_tun.send(&pkt).await.expect("send UDP DNS");
+        let mut buf = vec![0u8; 4096];
+        let n = timeout(TEST_TIMEOUT, host_tun.recv(&mut buf))
+            .await
+            .expect("UDP DNS reply timeout")
+            .expect("recv UDP DNS reply");
+        let ip = parse_ipv4(&buf[..n]).expect("DNS reply IPv4");
+        assert_eq!(ip.protocol, IP_PROTO_UDP);
+        let udp = parse_udp(ip.payload).expect("DNS reply UDP");
+        assert_eq!(udp.dst_port, 54_200);
+        assert_eq!(udp.payload[..2], 0x2222u16.to_be_bytes());
+        let (ttl, ips) = beam_tun::dns::parse_dns_response_meta(udp.payload);
+        assert_eq!(ttl, Some(60));
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))]);
+        assert_eq!(doh.requests.load(Ordering::Acquire), 1);
+        assert!(
+            !engine_task.is_finished(),
+            "v2 engine with DNS must keep running"
+        );
+        assert!(
+            server.accepted.load(Ordering::Acquire) >= 1,
+            "DNS dial must open a v2 mux"
+        );
+
+        let tcp_query = build_dns_query(0x3333, "v2-dns-tcp.example");
+        let tcp_reply = engine_tcp_dns_query(
+            &mut host_tun,
+            45_300,
+            3_000,
+            SocketAddr::new(IpAddr::V4(peer), 53),
+            &tcp_query,
+        )
+        .await;
+        assert_eq!(tcp_reply[..2], 0x3333u16.to_be_bytes());
+        let (ttl, ips) = beam_tun::dns::parse_dns_response_meta(&tcp_reply);
+        assert_eq!(ttl, Some(60));
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))]);
+        assert_eq!(doh.requests.load(Ordering::Acquire), 2);
+        assert_eq!(
+            doh.connections.load(Ordering::Acquire),
+            1,
+            "both queries reuse one pooled DoH connection"
+        );
+
+        let _ = shutdown_tx.send(true);
+        engine_task
+            .await
+            .expect("engine task join")
+            .expect("engine stopped cleanly");
+    })
     .await
-    .expect("engine must fail fast");
-    assert!(matches!(result, Err(EngineError::V2DnsUnsupported)));
+    .expect("test timed out");
 }

@@ -479,7 +479,6 @@ impl V2Transport {
 
     /// Opens an interactive TCP stream on the `Control` lane. The stream does
     /// not use the relay `Bulk` lane, so downloads cannot delay it.
-    #[allow(dead_code)]
     pub(crate) async fn open_control_tcp_target(
         &self,
         target: TargetAddr,

@@ -173,7 +173,8 @@ pub struct TunEngineConfig {
     pub tcp_relay_idle_timeout: Option<Duration>,
     /// UDP NAT bridge configuration.
     pub udp: UdpBridgeConfig,
-    /// Optional built-in DNS interceptor (DoH / plain DNS + local suffix split).
+    /// Optional built-in DNS interceptor (tunneled DoH, UDP/53 and TCP/53 on
+    /// the TUN DNS peer).
     pub dns: Option<DnsConfig>,
     /// Optional path-epoch counter incremented on a real physical
     /// network/gateway switch or wake-from-sleep: resets active TCP flows
@@ -994,9 +995,6 @@ pub enum EngineError {
     /// Underlying TUN device I/O error.
     #[error("TUN device I/O error: {0}")]
     Device(#[from] io::Error),
-    /// The Beam v2 transport does not support the built-in DNS interceptor.
-    #[error("beam v2 transport does not support the built-in DNS interceptor; disable dns")]
-    V2DnsUnsupported,
 }
 
 /// Runs the TUN packet engine until `shutdown` becomes `true` or the TUN device
@@ -1050,9 +1048,8 @@ where
 /// Runs the TUN packet engine with an explicit [`TunTransport`].
 ///
 /// [`TunTransport::V1`] behaves exactly like [`run_tun_engine`].
-/// [`TunTransport::V2`] lazily connects a Beam v2 mux for TCP and UDP flows;
-/// `config.dns` must be `None` in v2 mode and the error is
-/// [`EngineError::V2DnsUnsupported`] otherwise.
+/// [`TunTransport::V2`] lazily connects a Beam v2 mux for TCP, UDP, and
+/// built-in DoH DNS flows.
 pub async fn run_tun_engine_with_transport<D, S>(
     device: D,
     stack: S,
@@ -1232,7 +1229,7 @@ where
 }
 
 /// Runs the TUN packet engine with telemetry, candidate epoch, and an
-/// explicit [`TunTransport`]. `config.dns` must be `None` when v2 is selected.
+/// explicit [`TunTransport`].
 pub async fn run_tun_engine_with_telemetry_and_candidate_epoch_and_transport<D, S>(
     device: D,
     stack: S,
@@ -1276,9 +1273,6 @@ where
     D: TunDevice,
     S: NetStack,
 {
-    if matches!(transport, TunTransport::V2(_)) && config.dns.is_some() {
-        return Err(EngineError::V2DnsUnsupported);
-    }
     let start = Instant::now();
     if dns_counters.is_some() && config.dns.is_none() {
         debug!(
@@ -1369,9 +1363,12 @@ where
                 ),
                 None => DnsInterceptor::new(config.client.clone(), dns_cfg.clone(), tun_tx.clone()),
             };
-            interceptor
-                .with_reality_pool(Arc::clone(&reality_pool))
-                .with_dial_gate(Arc::clone(&dial_gate), activity.clone())
+            match v2_transport.as_ref() {
+                Some(transport) => interceptor.with_v2_transport(transport.as_ref().clone()),
+                None => interceptor
+                    .with_reality_pool(Arc::clone(&reality_pool))
+                    .with_dial_gate(Arc::clone(&dial_gate), activity.clone()),
+            }
         })
         .map(Arc::new);
     if let (Some(tracker), Some(dns)) = (activity.as_ref(), dns_interceptor.as_ref()) {

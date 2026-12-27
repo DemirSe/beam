@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use beam_core::address::{Address, NetLocation};
 use beam_core::client::{BeamClientConfig, RealityPool, connect_tcp_vision_pooled, dial_tcp};
+use beam_core::v2::frame::TargetAddr;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -24,6 +25,7 @@ use crate::packet::{PayloadPatch, build_ip_udp_packet_patched};
 use crate::ratelimit::RateLimiter;
 use crate::stack::TunTcpStream;
 use crate::stats::{DnsCounters, DnsSnapshot};
+use crate::v2_transport::V2Transport;
 
 const MAX_DNS_QUERY_BYTES: usize = 1232;
 /// Maximum DNS response size accepted from DoH upstreams
@@ -2204,6 +2206,9 @@ pub struct DnsInterceptor {
     /// the gate's outage signal, and fresh DNS dial outcomes are
     /// recorded into it exactly like relay dials.
     dial_activity: Option<Arc<TunnelActivity>>,
+    /// Optional v2 transport. When set, DoH dials open a Control-lane v2
+    /// TCP stream instead of using the v1 client, REALITY pool, or gate.
+    v2_transport: Option<V2Transport>,
     cache: Arc<Mutex<DnsCache>>,
     in_flight: Arc<Mutex<InFlightMap>>,
     inflight: Arc<Semaphore>,
@@ -2282,6 +2287,15 @@ impl DnsInterceptor {
         self
     }
 
+    /// Builder: route tunneled DoH dials through `transport` on the v2
+    /// `Control` lane instead of the v1 REALITY client. The v2 transport
+    /// owns the Control connect gate, so the v1 client, `RealityPool`, and
+    /// `DialGateHandle` are not used in this mode.
+    pub fn with_v2_transport(mut self, transport: V2Transport) -> Self {
+        self.v2_transport = Some(transport);
+        self
+    }
+
     /// Clones the shared outage-gate handle for one spawned query, or
     /// `None` when no gate is attached (standalone use).
     fn dial_gate_handle(&self) -> Option<DialGateHandle> {
@@ -2343,6 +2357,7 @@ impl DnsInterceptor {
             reality_pool: None,
             dial_gate: None,
             dial_activity: None,
+            v2_transport: None,
             cache,
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             inflight: Arc::new(Semaphore::new(MAX_INFLIGHT_DNS_QUERIES)),
@@ -2555,6 +2570,7 @@ impl DnsInterceptor {
         let doh_pool = Arc::clone(&self.doh_pool);
         let reality_pool = self.reality_pool.clone();
         let dial_gate = self.dial_gate_handle();
+        let v2_transport = self.v2_transport.clone();
         let cache = Arc::clone(&self.cache);
         let counters = Arc::clone(&self.counters);
         let expected_tx_id = None;
@@ -2572,6 +2588,7 @@ impl DnsInterceptor {
                     &doh_pool,
                     reality_pool.as_deref(),
                     dial_gate.as_ref(),
+                    v2_transport.as_ref(),
                     &wire_owned,
                     dns_cfg.query_timeout,
                     doh_prefix.as_deref(),
@@ -2965,6 +2982,7 @@ impl DnsInterceptor {
         let doh_pool = Arc::clone(&self.doh_pool);
         let reality_pool = self.reality_pool.clone();
         let dial_gate = self.dial_gate_handle();
+        let v2_transport = self.v2_transport.clone();
         let cache = Arc::clone(&self.cache);
         let counters = Arc::clone(&self.counters);
         let stale_udp_limit = fast.udp_limit;
@@ -2985,6 +3003,7 @@ impl DnsInterceptor {
                     &doh_pool,
                     reality_pool.as_deref(),
                     dial_gate.as_ref(),
+                    v2_transport.as_ref(),
                     &wire_owned,
                     dns_cfg.query_timeout,
                     doh_prefix.as_deref(),
@@ -3270,6 +3289,7 @@ async fn resolve_tunneled_gated(
     doh_pool: &Arc<KeepAlivePool<DohTlsStream>>,
     reality_pool: Option<&RealityPool>,
     dial_gate: Option<&DialGateHandle>,
+    v2_transport: Option<&V2Transport>,
     query: &[u8],
     query_timeout: Duration,
     doh_prefix: Option<&[u8]>,
@@ -3284,6 +3304,7 @@ async fn resolve_tunneled_gated(
         doh_pool,
         reality_pool,
         dial_gate,
+        v2_transport,
         host,
         *port,
         path,
@@ -3414,22 +3435,27 @@ async fn send_doh_http_request<S: tokio::io::AsyncRead + tokio::io::AsyncWrite +
     read_doh_http_response_keepalive(stream).await
 }
 
-/// Dials a fresh REALITY stream and completes the TLS handshake for a DoH upstream.
+/// Dials a fresh tunneled stream and completes the TLS handshake for a DoH upstream.
 ///
-/// When `dial_gate` is attached the whole dial (REALITY + DoH TLS) is
-/// admitted through the shared outage gate first and holds the probe
-/// permit until the TLS handshake settles. A fresh REALITY success
-/// clears the outage; a pooled reuse only refreshes the success stamp;
-/// a failure feeds the activity streak.
+/// In v2 mode the dial opens a Control-lane v2 TCP stream and never uses
+/// the v1 client, REALITY pool, or v1 dial gate. In v1 mode, when `dial_gate`
+/// is attached the whole dial (REALITY + DoH TLS) is admitted through the
+/// shared outage gate first and holds the probe permit until the TLS
+/// handshake settles. A fresh REALITY success clears the outage; a pooled
+/// reuse only refreshes the success stamp; a failure feeds the activity streak.
 #[allow(clippy::too_many_arguments)]
 async fn dial_doh_stream(
     client_cfg: &BeamClientConfig,
     tls_cfg: &Arc<ClientConfig>,
     reality_pool: Option<&RealityPool>,
     dial_gate: Option<&DialGateHandle>,
+    v2_transport: Option<&V2Transport>,
     host: &str,
     port: u16,
 ) -> io::Result<DohTlsStream> {
+    if let Some(transport) = v2_transport {
+        return dial_doh_stream_v2(transport, tls_cfg, host, port).await;
+    }
     let _probe_permit = match dial_gate {
         Some(handle) => handle.admit()?,
         None => None,
@@ -3483,6 +3509,38 @@ async fn dial_doh_stream(
     }
 }
 
+/// Opens a Control-lane v2 TCP stream to the DoH target and completes TLS
+/// over it. Hostnames travel as v2 domain targets so the server resolves them.
+async fn dial_doh_stream_v2(
+    transport: &V2Transport,
+    tls_cfg: &Arc<ClientConfig>,
+    host: &str,
+    port: u16,
+) -> io::Result<DohTlsStream> {
+    let target = match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => TargetAddr::Ipv4(ip, port),
+        Ok(IpAddr::V6(_)) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "beam v2 DoH upstream does not support IPv6 targets",
+            ));
+        }
+        Err(_) => TargetAddr::Domain(host.to_owned(), port),
+    };
+    let server_name = ServerName::try_from(host.to_owned())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid DoH TLS server name"))?;
+    let stream = transport
+        .open_control_tcp_target(target)
+        .await
+        .map_err(|err| io::Error::other(err.to_string()))?;
+    let connector = TlsConnector::from(Arc::clone(tls_cfg));
+    connector
+        .connect(server_name, stream)
+        .await
+        .map(|tls| Box::new(tls) as DohTlsStream)
+        .map_err(|err| io::Error::other(format!("beam v2 DoH TLS handshake failed: {err}")))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn resolve_doh_over_beam(
     client_cfg: &BeamClientConfig,
@@ -3490,6 +3548,7 @@ async fn resolve_doh_over_beam(
     doh_pool: &Arc<KeepAlivePool<DohTlsStream>>,
     reality_pool: Option<&RealityPool>,
     dial_gate: Option<&DialGateHandle>,
+    v2_transport: Option<&V2Transport>,
     host: &str,
     port: u16,
     path: &str,
@@ -3525,6 +3584,7 @@ async fn resolve_doh_over_beam(
             doh_pool,
             reality_pool,
             dial_gate,
+            v2_transport,
             host,
             port,
             prefix,
@@ -3541,6 +3601,7 @@ async fn resolve_doh_with_slot(
     doh_pool: &Arc<KeepAlivePool<DohTlsStream>>,
     reality_pool: Option<&RealityPool>,
     dial_gate: Option<&DialGateHandle>,
+    v2_transport: Option<&V2Transport>,
     host: &str,
     port: u16,
     prefix: &[u8],
@@ -3551,8 +3612,16 @@ async fn resolve_doh_with_slot(
         Some(tls) => (tls, pooled_gen, true),
         None => {
             let fresh_gen = doh_pool.generation();
-            let tls =
-                dial_doh_stream(client_cfg, tls_cfg, reality_pool, dial_gate, host, port).await?;
+            let tls = dial_doh_stream(
+                client_cfg,
+                tls_cfg,
+                reality_pool,
+                dial_gate,
+                v2_transport,
+                host,
+                port,
+            )
+            .await?;
             (tls, fresh_gen, false)
         }
     };
@@ -3582,8 +3651,16 @@ async fn resolve_doh_with_slot(
                 }
             }
             let fresh_gen = doh_pool.generation();
-            let mut fresh =
-                dial_doh_stream(client_cfg, tls_cfg, reality_pool, dial_gate, host, port).await?;
+            let mut fresh = dial_doh_stream(
+                client_cfg,
+                tls_cfg,
+                reality_pool,
+                dial_gate,
+                v2_transport,
+                host,
+                port,
+            )
+            .await?;
             let (body, reusable) = send_doh_http_request(&mut fresh, prefix, query).await?;
             if reusable {
                 doh_pool.put(fresh, fresh_gen, Instant::now());
@@ -4022,6 +4099,7 @@ mod dial_gate_tests {
                 &interceptor.tls_config,
                 None,
                 Some(&handle),
+                None,
                 "dns.example",
                 443,
             ),
@@ -4051,6 +4129,7 @@ mod dial_gate_tests {
                 &interceptor.tls_config,
                 None,
                 Some(&handle),
+                None,
                 "dns.example",
                 443,
             ),
@@ -4082,6 +4161,7 @@ mod dial_gate_tests {
                 &interceptor.tls_config,
                 None,
                 Some(&handle),
+                None,
                 "dns.example",
                 443,
             ),
@@ -4120,6 +4200,7 @@ mod dial_gate_tests {
                     &interceptor.tls_config,
                     None,
                     Some(&handle),
+                    None,
                     "dns.example",
                     443,
                 ),
@@ -4147,6 +4228,7 @@ mod dial_gate_tests {
                 &plain.tls_config,
                 None,
                 plain.dial_gate_handle().as_ref(),
+                None,
                 "dns.example",
                 443,
             ),
