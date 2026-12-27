@@ -662,31 +662,17 @@ async fn async_main(
                         continue;
                     }
                 };
-                let Ok(permit) = Arc::clone(&shared_authenticated).try_acquire_owned() else {
-                    drop(preauth_permit);
-                    tracing::debug!(
-                        %peer,
-                        "global connection limit reached; dropping v2 connection"
-                    );
-                    drop(stream);
-                    tokio::task::yield_now().await;
-                    continue;
-                };
                 let cfg = Arc::clone(&v2_cfg);
-                tokio::spawn(async move {
-                    configure_accepted_socket(&stream, peer);
-                    let _permit = permit;
-                    match beam_core::v2::server::handle_connection_with_on_auth(
-                        stream,
-                        cfg,
-                        move || drop(preauth_permit),
-                    )
-                    .await
-                    {
-                        Ok(outcome) => tracing::debug!(%peer, ?outcome, "v2 connection finished"),
-                        Err(error) => tracing::debug!(%peer, %error, "v2 connection failed"),
-                    }
-                });
+                let connection_authenticated = Arc::clone(&shared_authenticated);
+                let connection_metrics = Arc::clone(&shared_metrics);
+                tokio::spawn(serve_v2_connection(
+                    stream,
+                    cfg,
+                    peer,
+                    connection_authenticated,
+                    connection_metrics,
+                    preauth_permit,
+                ));
             }
             drop(v2_listener);
         }))
@@ -1452,6 +1438,67 @@ fn bind_listener(address: SocketAddr, backlog: u32) -> anyhow::Result<TcpListene
         .listen(backlog)
         .with_context(|| format!("failed to listen on `{address}` with backlog {backlog}"))?;
     Ok(listener)
+}
+
+async fn serve_v2_connection(
+    stream: tokio::net::TcpStream,
+    config: Arc<beam_core::v2::server::V2ServerConfig>,
+    peer: SocketAddr,
+    authenticated: Arc<Semaphore>,
+    metrics: Arc<beam_core::metrics::Metrics>,
+    preauth_permit: beam_core::admission::IpPermit,
+) {
+    configure_accepted_socket(&stream, peer);
+    let (stream, shutdown_handle) = match tcp_with_shutdown_handle(stream) {
+        Ok(pair) => pair,
+        Err(error) => {
+            tracing::debug!(%peer, %error, "could not prepare v2 connection shutdown handle");
+            return;
+        }
+    };
+    let permit_slot = Arc::new(std::sync::OnceLock::new());
+    let slot = Arc::clone(&permit_slot);
+    let outcome =
+        beam_core::v2::server::handle_connection_with_on_auth(stream, config, move || {
+            match authenticated.try_acquire_owned() {
+                Ok(permit) => {
+                    let _ = slot.set(Ok(permit));
+                    drop(preauth_permit);
+                }
+                Err(_) => {
+                    let _ = slot.set(Err(()));
+                    drop(preauth_permit);
+                    if let Err(error) = shutdown_handle.shutdown(std::net::Shutdown::Both) {
+                        tracing::debug!(
+                            %peer,
+                            %error,
+                            "could not close v2 connection rejected at the authenticated limit"
+                        );
+                    }
+                }
+            }
+        })
+        .await;
+    let authenticated_limit_reached = matches!(permit_slot.get(), Some(Err(())));
+    drop(permit_slot);
+    if authenticated_limit_reached {
+        metrics.record_connection_limit();
+        tracing::debug!(%peer, "global connection limit reached; dropping v2 connection");
+        return;
+    }
+    match outcome {
+        Ok(outcome) => tracing::debug!(%peer, ?outcome, "v2 connection finished"),
+        Err(error) => tracing::debug!(%peer, %error, "v2 connection failed"),
+    }
+}
+
+fn tcp_with_shutdown_handle(
+    stream: tokio::net::TcpStream,
+) -> std::io::Result<(tokio::net::TcpStream, std::net::TcpStream)> {
+    let std_stream = stream.into_std()?;
+    let shutdown_handle = std_stream.try_clone()?;
+    let stream = tokio::net::TcpStream::from_std(std_stream)?;
+    Ok((stream, shutdown_handle))
 }
 
 fn build_v2_server_config(
@@ -2370,6 +2417,142 @@ key = "AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8"
         assert!(!idle_trim_due(1, 0, 0));
         assert!(!idle_trim_due(0, 1, 0));
         assert!(!idle_trim_due(0, 0, 1));
+    }
+
+    #[tokio::test]
+    async fn v2_authenticated_permit_is_acquired_after_auth_and_released() {
+        use beam_core::v2::auth::{IdentityStore, UserIdentity};
+        use beam_core::v2::client::{V2ClientConfig, V2Session};
+        use beam_core::v2::frame::ChannelKind;
+        use beam_core::v2::server::V2ServerConfig;
+
+        async fn wait_for(mut condition: impl FnMut() -> bool) -> bool {
+            for _ in 0..200 {
+                if condition() {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            false
+        }
+
+        let (cert, key) =
+            beam_core::v2::tls::generate_self_signed("whatsapp.net").expect("certificate");
+        let server_tls =
+            beam_core::v2::tls::build_server_config(cert.clone(), key).expect("server TLS");
+        let client_tls = beam_core::v2::tls::build_client_config_pinned(cert).expect("client TLS");
+        let mut key_bytes = [0u8; 32];
+        for (index, byte) in key_bytes.iter_mut().enumerate() {
+            *byte = u8::try_from(index + 1).expect("key byte");
+        }
+        let identity_key = zeroize::Zeroizing::new(key_bytes);
+        let identities = IdentityStore::from_identities(vec![UserIdentity {
+            name: "phone".to_owned(),
+            key: identity_key.clone(),
+        }])
+        .expect("identity store");
+        let mut server_config = V2ServerConfig::new(server_tls, Arc::new(identities));
+        server_config.handshake_timeout = Duration::from_secs(2);
+        server_config.idle_timeout = Duration::from_secs(5);
+        let server_config = Arc::new(server_config);
+        let client_config = V2ClientConfig::new(client_tls, "whatsapp.net", identity_key);
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let preauth = Arc::new(IpLimiter::new(4, 4));
+        let authenticated = Arc::new(Semaphore::new(1));
+        let metrics = Arc::new(beam_core::metrics::Metrics::default());
+        let accept_task = {
+            let preauth = Arc::clone(&preauth);
+            let authenticated = Arc::clone(&authenticated);
+            let metrics = Arc::clone(&metrics);
+            let server_config = Arc::clone(&server_config);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, peer)) = listener.accept().await else {
+                        break;
+                    };
+                    let Ok(preauth_permit) = preauth.try_acquire(peer.ip()) else {
+                        continue;
+                    };
+                    tokio::spawn(serve_v2_connection(
+                        stream,
+                        Arc::clone(&server_config),
+                        peer,
+                        Arc::clone(&authenticated),
+                        Arc::clone(&metrics),
+                        preauth_permit,
+                    ));
+                }
+            })
+        };
+
+        // An unauthenticated connection holds only a pre-auth permit.
+        let raw = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect raw TCP");
+        assert!(
+            wait_for(|| preauth.available_permits() == 3).await,
+            "accept must take one pre-auth permit"
+        );
+        assert_eq!(
+            authenticated.available_permits(),
+            1,
+            "unauthenticated handshake must not consume an authenticated permit"
+        );
+        drop(raw);
+        assert!(
+            wait_for(|| preauth.available_permits() == 4).await,
+            "failed unauthenticated handshake must release its pre-auth permit"
+        );
+
+        let session = tokio::time::timeout(
+            Duration::from_secs(2),
+            V2Session::connect(addr, &client_config, ChannelKind::Control),
+        )
+        .await
+        .expect("first authentication must not hang")
+        .expect("first authenticated session");
+        assert_eq!(
+            authenticated.available_permits(),
+            0,
+            "authenticated session must hold the global permit"
+        );
+        assert_eq!(
+            preauth.available_permits(),
+            4,
+            "authentication must release the pre-auth permit"
+        );
+
+        let second = tokio::time::timeout(
+            Duration::from_secs(2),
+            V2Session::connect(addr, &client_config, ChannelKind::Control),
+        )
+        .await
+        .expect("over-limit authentication must not hang");
+        assert!(
+            second.is_err(),
+            "over-limit authenticated connection must be rejected"
+        );
+        assert!(
+            wait_for(|| metrics.snapshot().connection_limited == 1).await,
+            "limit rejection must be counted"
+        );
+        assert!(
+            wait_for(|| preauth.available_permits() == 4).await,
+            "limit rejection must not leak its pre-auth permit"
+        );
+        assert_eq!(authenticated.available_permits(), 0);
+
+        drop(session);
+        assert!(
+            wait_for(|| authenticated.available_permits() == 1).await,
+            "closing the session must release the authenticated permit"
+        );
+        accept_task.abort();
+        let _ = accept_task.await;
     }
 
     #[tokio::test]
