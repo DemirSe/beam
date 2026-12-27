@@ -685,6 +685,14 @@ mod tests {
     }
 
     #[test]
+    fn config_json_accepts_v2_uri() {
+        let raw = format!(r#"{{"v2_uri":"{}"}}"#, crate::TEST_V2_URI);
+        let config = parse_config_json(&raw).expect("v2 config JSON");
+        assert!(config.vless_uri.is_empty());
+        assert_eq!(config.v2_uri.as_deref(), Some(crate::TEST_V2_URI));
+    }
+
+    #[test]
     fn negative_tun_fd_is_rejected_with_the_documented_message() {
         // `nativeStart` maps this error to `java/lang/IllegalStateException`.
         // The entrypoint itself needs a `JNIEnv`, so the descriptor claim is the

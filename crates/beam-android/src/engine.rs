@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use beam_core::client::SocketProtector;
 use beam_sys::LinuxTun;
-use beam_tun::engine::run_tun_engine_with_telemetry_and_candidate_epoch;
+use beam_tun::engine::run_tun_engine_with_telemetry_and_candidate_epoch_and_transport;
 use beam_tun::{EngineTelemetry, ProxyTcpStack};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::watch;
@@ -163,6 +163,8 @@ pub struct AndroidEngine {
     /// wholesale under one lock on every network-change re-resolution, so
     /// readers never see a torn primary/extras pair.
     server_candidates_override: Arc<RwLock<Vec<SocketAddr>>>,
+    /// Configured upstream port from the selected transport's candidates.
+    server_port: u16,
     telemetry: Arc<EngineTelemetry>,
     telemetry_cache: Mutex<(Option<TelemetryFingerprint>, String)>,
     lifecycle: Arc<Mutex<LifecycleState>>,
@@ -279,10 +281,16 @@ impl AndroidEngine {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (path_epoch_tx, path_epoch_rx) = watch::channel(0_u64);
         let (candidate_epoch_tx, candidate_epoch_rx) = watch::channel(0_u64);
-        let mut engine_config =
-            config.build_engine_config(socket_protector, Some(path_epoch_rx))?;
-        let server_candidates_override =
-            Arc::new(RwLock::new(engine_config.client.resolved_server_addrs()));
+        let crate::config::AndroidEngineParts {
+            config: mut engine_config,
+            transport,
+        } = config.build_engine_parts(socket_protector, Some(path_epoch_rx))?;
+        let server_candidates = transport.server_candidates(&engine_config.client);
+        let Some(&first_candidate) = server_candidates.first() else {
+            return Err(ConfigError::Unresolved.into());
+        };
+        let server_port = first_candidate.port();
+        let server_candidates_override = Arc::new(RwLock::new(server_candidates));
         engine_config.client.server_candidates_override =
             Some(Arc::clone(&server_candidates_override));
         let telemetry = Arc::new(if engine_config.dns.is_some() {
@@ -328,10 +336,11 @@ impl AndroidEngine {
             Arc::clone(&callback_dispatch),
             on_state.clone(),
             async move {
-                match run_tun_engine_with_telemetry_and_candidate_epoch(
+                match run_tun_engine_with_telemetry_and_candidate_epoch_and_transport(
                     tun,
                     stack,
                     engine_config,
+                    transport,
                     shutdown_rx,
                     task_telemetry,
                     Some(candidate_epoch_rx),
@@ -356,6 +365,7 @@ impl AndroidEngine {
             path_epoch_tx,
             candidate_epoch_tx,
             server_candidates_override,
+            server_port,
             telemetry,
             telemetry_cache: Mutex::new((None, String::new())),
             lifecycle,
@@ -383,13 +393,13 @@ impl AndroidEngine {
         self.notify_network_change_with_server_ip(None);
     }
 
-    /// Port of the current primary candidate (443 before any is stored).
+    /// Port of the current primary candidate, from the configured transport.
     fn current_server_port(&self) -> u16 {
         self.server_candidates_override
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .first()
-            .map_or(443, |addr| addr.port())
+            .map_or(self.server_port, SocketAddr::port)
     }
 
     /// Updates the upstream server IP (preserving the configured port) when a
@@ -903,6 +913,44 @@ mod tests {
                 .windows(2)
                 .any(|w| w == [STATE_DEGRADED, STATE_CONNECTED]),
             "expected DEGRADED -> CONNECTED after a fresh dial in {states:?}"
+        );
+        engine.stop();
+    }
+
+    #[test]
+    fn v2_engine_keeps_configured_port_on_network_change() {
+        let (tun, _peer) = detached_socket();
+        let engine = AndroidEngine::start(AndroidEngineStart {
+            tun,
+            config: AndroidEngineConfig {
+                v2_uri: Some(crate::TEST_V2_URI.to_owned()),
+                ..AndroidEngineConfig::default()
+            },
+            socket_protector: None,
+            on_state: None,
+        })
+        .expect("v2 engine start");
+        let snapshot = || {
+            engine
+                .server_candidates_override
+                .read()
+                .expect("candidates override read")
+                .clone()
+        };
+        assert_eq!(
+            snapshot(),
+            vec![SocketAddr::new(
+                "203.0.113.10".parse::<IpAddr>().expect("v4"),
+                8443
+            )]
+        );
+        engine.notify_network_change_with_server_ip(Some("2001:db8::42"));
+        assert_eq!(
+            snapshot(),
+            vec![SocketAddr::new(
+                "2001:db8::42".parse::<IpAddr>().expect("v6"),
+                8443
+            )]
         );
         engine.stop();
     }

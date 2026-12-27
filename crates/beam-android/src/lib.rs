@@ -21,6 +21,12 @@ pub(crate) const TEST_VLESS_URI: &str = "vless://b831381d-6324-4d53-ad4f-8cda48b
 pbk=WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo&sid=0123456789abcdef&type=tcp&\
 flow=xtls-rprx-vision#beam";
 
+/// `beam2://` fixture with a pin and non-443 port for host tests. Not a server.
+#[cfg(test)]
+pub(crate) const TEST_V2_URI: &str = "beam2://\
+AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw@203.0.113.10:8443?sni=whatsapp.net&\
+pin=ERERERERERERERERERERERERERERERERERERERERERE";
+
 /// Installs the logcat subscriber on Android. A no-op on host builds.
 ///
 /// Retries on a later call if `/dev/socket/logdw` was temporarily unavailable
