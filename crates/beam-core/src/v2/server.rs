@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::{Bytes, BytesMut};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf, split};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, split};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
@@ -664,14 +664,17 @@ async fn write_handshake_frame(
 /// behind a TCP burst on a `Control` connection. Reuses one contiguous wire
 /// buffer (grown lazily from 128 bytes) and caps coalescing at
 /// [`CONTROL_WRITE_BATCH`] on `Control` vs [`MAX_WRITE_BATCH`] on `Bulk`.
-fn spawn_writer(
-    mut writer: WriteHalf<TlsStream<TcpStream>>,
+fn spawn_writer<W>(
+    mut writer: W,
     mut high_rx: mpsc::Receiver<Frame>,
     mut low_rx: mpsc::Receiver<Frame>,
     channel: ChannelKind,
     idle_timeout: Duration,
     activity_tx: mpsc::Sender<()>,
-) -> JoinHandle<()> {
+) -> JoinHandle<()>
+where
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let max_batch = match channel {
         ChannelKind::Control => CONTROL_WRITE_BATCH,
         ChannelKind::Bulk => MAX_WRITE_BATCH,
@@ -1955,9 +1958,87 @@ fn now_unix_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::Future;
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::AsyncWrite;
+
     use crate::v2::AUTH_KEY_LEN;
     use crate::v2::auth::{IdentityStore, UserIdentity};
     use zeroize::Zeroizing;
+
+    struct MockWriter {
+        delay: Option<Duration>,
+        sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+        writes: Arc<AtomicUsize>,
+        shutdowns: Arc<AtomicUsize>,
+    }
+
+    impl MockWriter {
+        fn stalled() -> (Self, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+            let writes = Arc::new(AtomicUsize::new(0));
+            let shutdowns = Arc::new(AtomicUsize::new(0));
+            (
+                Self {
+                    delay: None,
+                    sleep: None,
+                    writes: Arc::clone(&writes),
+                    shutdowns: Arc::clone(&shutdowns),
+                },
+                writes,
+                shutdowns,
+            )
+        }
+
+        fn delayed(delay: Duration) -> (Self, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+            let writes = Arc::new(AtomicUsize::new(0));
+            let shutdowns = Arc::new(AtomicUsize::new(0));
+            (
+                Self {
+                    delay: Some(delay),
+                    sleep: None,
+                    writes: Arc::clone(&writes),
+                    shutdowns: Arc::clone(&shutdowns),
+                },
+                writes,
+                shutdowns,
+            )
+        }
+    }
+
+    impl AsyncWrite for MockWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            let Some(delay) = this.delay else {
+                return Poll::Pending;
+            };
+            {
+                let sleep = this
+                    .sleep
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(delay)));
+                if sleep.as_mut().poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+            }
+            this.sleep = None;
+            this.writes.fetch_add(1, Ordering::SeqCst);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.shutdowns.fetch_add(1, Ordering::SeqCst);
+            Poll::Ready(Ok(()))
+        }
+    }
 
     fn test_identity_key() -> Zeroizing<[u8; AUTH_KEY_LEN]> {
         let mut key_bytes = [0u8; AUTH_KEY_LEN];
@@ -2827,6 +2908,78 @@ mod tests {
         assert_eq!(cleanup, (7, 9));
         assert!(shutdown_rx.try_recv().is_err());
         handle.await.expect("reply loop join");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn writer_idle_deadline_reaps_stalled_writer() {
+        let idle = Duration::from_millis(200);
+        let (writer, writes, _shutdowns) = MockWriter::stalled();
+        let (high_tx, high_rx) = mpsc::channel(8);
+        let (_low_tx, low_rx) = mpsc::channel(8);
+        let (activity_tx, mut activity_rx) = mpsc::channel(1);
+        let task = spawn_writer(
+            writer,
+            high_rx,
+            low_rx,
+            ChannelKind::Control,
+            idle,
+            activity_tx,
+        );
+        high_tx
+            .try_send(Frame::Ping { seq: 1 })
+            .expect("queue frame");
+        timeout(idle * 2, task)
+            .await
+            .expect("writer must be reaped by idle deadline")
+            .expect("writer join");
+        assert_eq!(writes.load(Ordering::SeqCst), 0);
+        match activity_rx.try_recv() {
+            Ok(()) => panic!("stalled writer sent an activity notification"),
+            Err(mpsc::error::TryRecvError::Empty | mpsc::error::TryRecvError::Disconnected) => {}
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn writer_idle_deadline_resets_on_progress() {
+        let idle = Duration::from_millis(200);
+        let delay = Duration::from_millis(50);
+        let (writer, writes, shutdowns) = MockWriter::delayed(delay);
+        let (high_tx, high_rx) = mpsc::channel(8);
+        let (low_tx, low_rx) = mpsc::channel(8);
+        let (activity_tx, mut activity_rx) = mpsc::channel(1);
+        let task = spawn_writer(
+            writer,
+            high_rx,
+            low_rx,
+            ChannelKind::Control,
+            idle,
+            activity_tx,
+        );
+        let start = tokio::time::Instant::now();
+        let frames = 5usize;
+        for seq in 0..frames as u64 {
+            high_tx
+                .send(Frame::Ping { seq })
+                .await
+                .expect("queue frame");
+            timeout(idle, activity_rx.recv())
+                .await
+                .expect("activity timeout")
+                .expect("activity closed");
+        }
+        assert!(
+            start.elapsed() > idle,
+            "elapsed must exceed one idle window"
+        );
+        assert_eq!(writes.load(Ordering::SeqCst), frames);
+        assert!(!task.is_finished(), "writer must stay alive across writes");
+        drop(high_tx);
+        drop(low_tx);
+        timeout(idle, task)
+            .await
+            .expect("writer must exit after channels close")
+            .expect("writer join");
+        assert_eq!(shutdowns.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
