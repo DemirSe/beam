@@ -67,7 +67,7 @@ fn keepalive_timing(io_timeout: Duration) -> KeepaliveTiming {
         preferred_interval
     } else {
         preferred_interval
-            .min(io_timeout)
+            .min(io_timeout / 2)
             .max(MIN_AUTO_PING_INTERVAL)
     };
     let timeout = keepalive
@@ -335,6 +335,7 @@ async fn run_keepalive_loop(
     mut shutdown: watch::Receiver<bool>,
     next_ping_seq: Arc<AtomicU64>,
     timing: KeepaliveTiming,
+    closer: CloseDelivery,
 ) {
     loop {
         tokio::select! {
@@ -383,6 +384,8 @@ async fn run_keepalive_loop(
                 if closed.load(Ordering::Acquire) || outbound.is_closed() {
                     return;
                 }
+                closer.close_lane();
+                return;
             }
         }
     }
@@ -601,6 +604,7 @@ impl LaneState {
             shutdown.subscribe(),
             Arc::clone(&next_ping_seq),
             timing,
+            closer.clone(),
         ));
 
         Self {
@@ -1494,8 +1498,8 @@ mod tests {
         assert_eq!(default.timeout, DEFAULT_KEEPALIVE_TIMEOUT);
         assert_eq!(keepalive_timing(Duration::from_secs(3600)), default);
         let tight = keepalive_timing(Duration::from_secs(2));
-        assert_eq!(tight.interval, Duration::from_secs(2));
-        assert_eq!(tight.timeout, Duration::from_secs(2));
+        assert_eq!(tight.interval, Duration::from_secs(1));
+        assert_eq!(tight.timeout, Duration::from_secs(1));
         let tiny = keepalive_timing(Duration::from_millis(1));
         assert_eq!(tiny.interval, MIN_AUTO_PING_INTERVAL);
         assert_eq!(tiny.timeout, MIN_AUTO_PING_TIMEOUT);
@@ -2025,6 +2029,9 @@ mod tests {
         let pending_pings = Arc::new(Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let shutdown = Arc::new(shutdown_tx);
+        let closer =
+            CloseDelivery::new(outbound.clone(), Arc::clone(&closed), Arc::clone(&shutdown));
         let next_seq = Arc::new(AtomicU64::new(1));
         let timing = KeepaliveTiming {
             interval: Duration::from_secs(10),
@@ -2037,6 +2044,7 @@ mod tests {
             shutdown_rx,
             Arc::clone(&next_seq),
             timing,
+            closer,
         ));
 
         let first = tokio::time::timeout(Duration::from_secs(11), outbound_rx.recv())
@@ -2063,11 +2071,14 @@ mod tests {
             "unanswered pong must be removed after timeout"
         );
         assert!(
+            closed.load(Ordering::Acquire),
+            "unanswered pong must close the lane"
+        );
+        assert!(*shutdown.borrow(), "lane shutdown must be signaled");
+        assert!(
             outbound_rx.try_recv().is_err(),
             "no ping before the next interval"
         );
-
-        shutdown_tx.send_replace(true);
         tokio::time::timeout(Duration::from_secs(1), task)
             .await
             .expect("keepalive task did not stop")
@@ -2087,6 +2098,9 @@ mod tests {
         }
         let closed = Arc::new(AtomicBool::new(false));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let shutdown = Arc::new(shutdown_tx);
+        let closer =
+            CloseDelivery::new(outbound.clone(), Arc::clone(&closed), Arc::clone(&shutdown));
         let next_seq = Arc::new(AtomicU64::new(1));
         let timing = KeepaliveTiming {
             interval: Duration::from_secs(1),
@@ -2099,6 +2113,7 @@ mod tests {
             shutdown_rx,
             Arc::clone(&next_seq),
             timing,
+            closer,
         ));
 
         tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -2116,7 +2131,7 @@ mod tests {
             .await
             .expect("ping after map cleared timeout");
         assert_eq!(frame.expect("outbound closed"), Frame::Ping { seq: 1 });
-        shutdown_tx.send_replace(true);
+        shutdown.send_replace(true);
         tokio::time::timeout(Duration::from_secs(1), task)
             .await
             .expect("keepalive task did not stop")

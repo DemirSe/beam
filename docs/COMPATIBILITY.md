@@ -339,8 +339,10 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   DNS interceptor is not supported with v2: engine startup rejects `dns` with
   an explicit error instead of dialing v1.
 - Client mux lanes run automatic keepalive: the client sends `Ping` on the
-  adaptive interval, bounds pending `Pong` entries at 32, and expires
-  unanswered pings. A full inbound TCP stream queue resets only that stream
+  adaptive interval (at most half `io_timeout`), bounds pending `Pong` entries
+  at 32, and closes the lane when an unanswered ping times out so a silent
+  peer cannot hold the reader, writer, keepalive tasks, or socket indefinitely.
+  A full inbound TCP stream queue resets only that stream
   with `StreamClose(Reset)` without stalling the lane reader. A full outbound
   queue retries `StreamClose` delivery in a bounded task with a fixed attempt
   budget; if that budget is exhausted, the lane closes instead of dropping the
@@ -354,6 +356,9 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   `StreamClose(Timeout)`.
 - The server acquires the global authenticated connection permit only after
   TLS and `AuthHello` authentication, and releases the pre-auth permit.
+- Client candidate failover retries the next candidate after TCP, TLS, auth,
+  version, frame, I/O, or timeout errors under one shared deadline. Non-final
+  candidates get at most 2 s; Protect and configuration errors stop at once.
 - The Beam v2 wire protocol version is 3 (`PROTOCOL_VERSION = 3`). This bump
   from version 2 adds the `StreamHalfClose` frame. A peer with a different
   version receives `AuthAck(VersionMismatch)`.
