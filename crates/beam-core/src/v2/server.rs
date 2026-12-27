@@ -767,6 +767,7 @@ fn finish_channel_loop(streams: HashMap<u32, ActiveStream>) {
 /// Stream cap and duplicate checks run synchronously, then a dedicated task
 /// dials the target within `config.dial_timeout` and pumps traffic so a
 /// blackholed destination cannot stall `Ping` or other streams.
+#[allow(clippy::too_many_arguments)]
 fn open_tcp_stream(
     streams: &mut HashMap<u32, ActiveStream>,
     cleanup_tx: &mpsc::Sender<(u32, u64)>,
