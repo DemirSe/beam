@@ -1575,6 +1575,17 @@ fn resolve_v2_tls_path(path: &std::path::Path) -> std::io::Result<PathBuf> {
                             ));
                         }
                         let target = std::fs::read_link(&candidate)?;
+                        let target_path = if target.is_absolute() {
+                            target.clone()
+                        } else {
+                            resolved.join(&target)
+                        };
+                        if std::fs::metadata(&target_path).is_err() {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::NotFound,
+                                "dangling symlink in v2 TLS path",
+                            ));
+                        }
                         let mut insert = path_components_owned(&target);
                         insert.reverse();
                         for item in insert {
@@ -2676,7 +2687,7 @@ key = "AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8"
                 Ok(_) => panic!("symlink alias must fail"),
                 Err(err) => err,
             };
-            assert!(err.to_string().contains("different files"));
+            assert!(format!("{err:#}").contains("dangling symlink"));
             assert!(!target.exists());
 
             let hard_a = dir.join("hardlink-a.der");
@@ -2713,8 +2724,27 @@ key = "AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8"
                 Ok(_) => panic!("distinct dangling symlink must fail check"),
                 Err(err) => err,
             };
-            assert!(err.to_string().contains("dangling symlink"));
+            assert!(format!("{err:#}").contains("dangling symlink"));
             assert!(!dangle_target.exists() && !other_missing.exists());
+
+            // An intermediate dangling symlink also fails check without
+            // creating the missing target directory.
+            let mid_target = dir.join("mid-missing-dir");
+            let mid_link = dir.join("mid-link");
+            symlink(&mid_target, &mid_link).expect("create intermediate dangling symlink");
+            let mut mid_config = config.clone();
+            {
+                let v2 = mid_config.v2.as_mut().expect("v2 section");
+                v2.cert_path = Some(mid_link.join("cert.der").to_string_lossy().into_owned());
+                v2.key_path = Some(other_missing.to_string_lossy().into_owned());
+            }
+            let v2 = mid_config.v2.as_ref().expect("v2 section");
+            let err = match build_v2_server_config(v2, &mid_config.limits, false) {
+                Ok(_) => panic!("intermediate dangling symlink must fail check"),
+                Err(err) => err,
+            };
+            assert!(format!("{err:#}").contains("dangling symlink"));
+            assert!(!mid_target.exists() && !other_missing.exists());
 
             // A symlink followed by `..` resolves against the symlink target,
             // not lexically.
