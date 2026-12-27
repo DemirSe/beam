@@ -60,6 +60,8 @@ const CONNECTION_OVERFLOW_MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_STREAM_WRITE_FRAMES: usize = 8;
 /// Maximum bytes coalesced into one target write.
 const MAX_STREAM_WRITE_BYTES: usize = 64 * 1024;
+/// Maximum interval between idle deadline refreshes so large timeouts stay accurate.
+const MAX_IDLE_RESET_INTERVAL: Duration = Duration::from_secs(1);
 /// Maximum resolved addresses tried for one target.
 const MAX_RESOLVED_ADDRS: usize = 8;
 
@@ -656,6 +658,53 @@ async fn write_handshake_frame(
     }
 }
 
+/// Returns how often activity may refresh an idle deadline.
+///
+/// Refreshes are throttled to `idle_timeout / 16` so high frame rates do not
+/// reset the timer wheel per 16 KiB frame. Zero or sub-16 ns timeouts keep the
+/// exact per-event refresh. The interval is capped at one second so long idle
+/// timeouts still expire close to the configured value.
+fn idle_reset_interval(idle_timeout: Duration) -> Duration {
+    let interval = idle_timeout / 16;
+    if interval.is_zero() {
+        Duration::ZERO
+    } else {
+        interval.min(MAX_IDLE_RESET_INTERVAL)
+    }
+}
+
+/// Tracks when an idle `Sleep` was last refreshed so high-rate activity does
+/// not touch the timer wheel on every frame.
+struct IdleReset {
+    timeout: Duration,
+    interval: Duration,
+    last: tokio::time::Instant,
+}
+
+impl IdleReset {
+    fn new(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            interval: idle_reset_interval(timeout),
+            last: tokio::time::Instant::now(),
+        }
+    }
+
+    /// Returns a new deadline when a refresh is due, or `None` when the
+    /// existing deadline is still close enough to `now + timeout`.
+    fn refresh(&mut self) -> Option<tokio::time::Instant> {
+        let now = tokio::time::Instant::now();
+        if !self.interval.is_zero() && now.saturating_duration_since(self.last) < self.interval {
+            return None;
+        }
+        let next = now.checked_add(self.timeout);
+        if next.is_some() {
+            self.last = now;
+        }
+        next
+    }
+}
+
 /// Single writer task for every outbound frame on a connection.
 ///
 /// Uses a biased 2-lane priority queue (`high_rx` for `Pong`, `UdpDatagram`,
@@ -682,6 +731,7 @@ where
     tokio::spawn(async move {
         let mut wire = Vec::with_capacity(128);
         let mut write_deadline = std::pin::pin!(tokio::time::sleep(idle_timeout));
+        let mut write_reset = IdleReset::new(idle_timeout);
         let mut high_open = true;
         let mut low_open = true;
         let mut consecutive_high = 0usize;
@@ -770,7 +820,7 @@ where
                     return;
                 }
             }
-            if let Some(next) = tokio::time::Instant::now().checked_add(idle_timeout) {
+            if let Some(next) = write_reset.refresh() {
                 write_deadline.as_mut().reset(next);
             }
             let write = async {
@@ -810,6 +860,7 @@ async fn run_channel_loop(
     let mut read_buf = Vec::with_capacity(128);
     let idle = tokio::time::sleep(config.idle_timeout);
     tokio::pin!(idle);
+    let mut idle_reset = IdleReset::new(config.idle_timeout);
 
     loop {
         let read_future = read_frame_with_buf(&mut reader, &mut read_buf);
@@ -823,7 +874,7 @@ async fn run_channel_loop(
                 () = &mut idle => break None,
                 activity = activity_rx.recv() => match activity {
                     Some(()) => {
-                        if let Some(next) = tokio::time::Instant::now().checked_add(config.idle_timeout) {
+                        if let Some(next) = idle_reset.refresh() {
                             idle.as_mut().reset(next);
                         }
                     }
@@ -914,7 +965,7 @@ async fn run_channel_loop(
         if !keep_open {
             break;
         }
-        if let Some(next) = tokio::time::Instant::now().checked_add(config.idle_timeout) {
+        if let Some(next) = idle_reset.refresh() {
             idle.as_mut().reset(next);
         }
     }
@@ -1568,6 +1619,7 @@ async fn run_tcp_stream(
     let mut write_buf = Vec::new();
     let idle = tokio::time::sleep(idle_timeout);
     tokio::pin!(idle);
+    let mut idle_reset = IdleReset::new(idle_timeout);
     let write_deadline = tokio::time::sleep(STREAM_SEND_TIMEOUT);
     tokio::pin!(write_deadline);
     let mut pending: Option<TargetInput> = None;
@@ -1600,7 +1652,7 @@ async fn run_tcp_stream(
                                 break;
                             }
                             target_done = true;
-                            if let Some(next) = tokio::time::Instant::now().checked_add(idle_timeout) {
+                            if let Some(next) = idle_reset.refresh() {
                                 idle.as_mut().reset(next);
                             }
                             if client_done {
@@ -1609,7 +1661,7 @@ async fn run_tcp_stream(
                             }
                         }
                         Ok(_) => {
-                            if let Some(next) = tokio::time::Instant::now().checked_add(idle_timeout) {
+                            if let Some(next) = idle_reset.refresh() {
                                 idle.as_mut().reset(next);
                             }
                             let data = if buf.len() <= MAX_TLS_ALIGNED_STREAM_PAYLOAD / 2 {
@@ -1673,7 +1725,7 @@ async fn run_tcp_stream(
                 };
                 match write_result {
                     Ok(()) => {
-                        if let Some(next) = tokio::time::Instant::now().checked_add(idle_timeout) {
+                        if let Some(next) = idle_reset.refresh() {
                             idle.as_mut().reset(next);
                         }
                     }
@@ -1700,7 +1752,7 @@ async fn run_tcp_stream(
                 match shutdown_result {
                     Ok(()) => {
                         client_done = true;
-                        if let Some(next) = tokio::time::Instant::now().checked_add(idle_timeout) {
+                        if let Some(next) = idle_reset.refresh() {
                             idle.as_mut().reset(next);
                         }
                         if target_done {
@@ -1755,6 +1807,7 @@ async fn run_udp_reply_loop(
     let mut activity_open = true;
     let idle = tokio::time::sleep(idle_timeout);
     tokio::pin!(idle);
+    let mut idle_reset = IdleReset::new(idle_timeout);
     loop {
         let received = {
             let recv = socket.recv_from(&mut buf);
@@ -1765,9 +1818,7 @@ async fn run_udp_reply_loop(
                     () = &mut idle => break None,
                     activity = activity_rx.recv(), if activity_open => match activity {
                         Some(()) => {
-                            if let Some(next) =
-                                tokio::time::Instant::now().checked_add(idle_timeout)
-                            {
+                            if let Some(next) = idle_reset.refresh() {
                                 idle.as_mut().reset(next);
                             }
                         }
@@ -1788,7 +1839,7 @@ async fn run_udp_reply_loop(
             }
             break;
         };
-        if let Some(next) = tokio::time::Instant::now().checked_add(idle_timeout) {
+        if let Some(next) = idle_reset.refresh() {
             idle.as_mut().reset(next);
         }
         if out_tx.is_closed() {
@@ -3167,6 +3218,29 @@ mod tests {
             }
         }
         datagrams
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_reset_is_throttled_and_capped() {
+        assert_eq!(idle_reset_interval(Duration::ZERO), Duration::ZERO);
+        assert_eq!(
+            idle_reset_interval(Duration::from_millis(100)),
+            Duration::from_micros(6_250)
+        );
+        assert_eq!(
+            idle_reset_interval(Duration::from_secs(180)),
+            MAX_IDLE_RESET_INTERVAL
+        );
+        let mut reset = IdleReset::new(Duration::from_millis(100));
+        assert!(reset.refresh().is_none());
+        tokio::time::advance(Duration::from_millis(3)).await;
+        assert!(reset.refresh().is_none());
+        tokio::time::advance(Duration::from_millis(4)).await;
+        let next = reset.refresh().expect("refresh due after idle / 16");
+        assert_eq!(
+            next,
+            tokio::time::Instant::now() + Duration::from_millis(100)
+        );
     }
 
     #[cfg(unix)]

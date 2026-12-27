@@ -359,8 +359,11 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   budget; if that budget is exhausted, the lane closes instead of dropping the
   close. Reader or writer exit stops both sibling tasks and the keepalive task.
 - Server channel idle time resets on each inbound frame and successful
-  outbound write. A full high-priority outbound queue closes the connection
-  instead of dropping `Pong` or `StreamClose`. Low-priority stream data uses a
+  outbound write; the `Sleep` refresh is throttled to at most once per
+  `min(idle_timeout / 16, 1 s)` (disabled for zero or sub-16 ns timeouts), so a
+  deadline can expire up to one throttle window early. A full high-priority
+  outbound queue closes the connection instead of dropping `Pong` or
+  `StreamClose`. Low-priority stream data uses a
   non-blocking per-stream fast path. When a stream's target-writer queue is
   full, one drain task per stream (bounded by `max_streams_per_conn`) forwards
   from a bounded overflow queue: at most 256 frames / 4 MiB per stream and
@@ -400,7 +403,7 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   server sends one `StreamClose(Normal)` and cleans up the stream. Idle
   timeout, reset and timeout close codes, terminal `StreamClose` cleanup, and
   UDP behavior are unchanged. Stream idle time resets on reads, writes, and
-  half-close shutdown.
+  half-close shutdown with the same `idle_timeout / 16` refresh throttle.
 
 ## DNS
 

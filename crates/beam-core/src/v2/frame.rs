@@ -504,12 +504,117 @@ pub async fn read_frame_with_buf<R: AsyncRead + Unpin>(
             data: data.freeze(),
         }));
     }
+    if tag[0] == FRAME_TAG_UDP_DATAGRAM {
+        return read_udp_datagram_body(reader, len).await.map(Some);
+    }
     body.resize(len, 0);
     body[0] = tag[0];
     if len > 1 {
         read_fill(reader, &mut body[1..len], false).await?;
     }
     decode_frame(&body[..len]).map(Some)
+}
+
+/// Reads a UDP datagram body directly into the payload buffer.
+///
+/// The 1-byte frame tag was already consumed; `body_len` is the full body
+/// length including that tag. Every header read is bounded by the remaining
+/// body length so a hostile prefix cannot consume bytes from the next frame.
+async fn read_udp_datagram_body<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    body_len: usize,
+) -> Result<Frame, FrameError> {
+    let mut consumed = 1usize;
+    let remaining = |consumed: usize| body_len.saturating_sub(consumed);
+    if remaining(consumed) < 4 {
+        return Err(FrameError::Truncated);
+    }
+    let mut id = [0u8; 4];
+    read_fill(reader, &mut id, false).await?;
+    consumed += 4;
+    let stream_id = u32::from_be_bytes(id);
+    if remaining(consumed) < 1 {
+        return Err(FrameError::Truncated);
+    }
+    let mut target_tag = [0u8; 1];
+    read_fill(reader, &mut target_tag, false).await?;
+    consumed += 1;
+    let target = match target_tag[0] {
+        TARGET_TAG_IPV4 => {
+            if remaining(consumed) < 6 {
+                return Err(FrameError::Truncated);
+            }
+            let mut raw = [0u8; 6];
+            read_fill(reader, &mut raw, false).await?;
+            consumed += 6;
+            let port = u16::from_be_bytes([raw[4], raw[5]]);
+            validate_port(port)?;
+            TargetAddr::Ipv4(Ipv4Addr::from([raw[0], raw[1], raw[2], raw[3]]), port)
+        }
+        TARGET_TAG_DOMAIN => {
+            if remaining(consumed) < 1 {
+                return Err(FrameError::Truncated);
+            }
+            let mut domain_len_raw = [0u8; 1];
+            read_fill(reader, &mut domain_len_raw, false).await?;
+            consumed += 1;
+            let domain_len = usize::from(domain_len_raw[0]);
+            if domain_len == 0 || domain_len > MAX_TARGET_LEN {
+                return Err(FrameError::InvalidDomain);
+            }
+            if remaining(consumed) < domain_len {
+                return Err(FrameError::Truncated);
+            }
+            let mut domain_buf = [0u8; MAX_TARGET_LEN];
+            let Some(domain_slice) = domain_buf.get_mut(..domain_len) else {
+                return Err(FrameError::InvalidDomain);
+            };
+            read_fill(reader, domain_slice, false).await?;
+            consumed += domain_len;
+            let domain =
+                std::str::from_utf8(domain_slice).map_err(|_| FrameError::InvalidDomain)?;
+            validate_domain(domain)?;
+            if remaining(consumed) < 2 {
+                return Err(FrameError::Truncated);
+            }
+            let mut port_raw = [0u8; 2];
+            read_fill(reader, &mut port_raw, false).await?;
+            consumed += 2;
+            let port = u16::from_be_bytes(port_raw);
+            validate_port(port)?;
+            TargetAddr::Domain(domain.to_owned(), port)
+        }
+        other => return Err(FrameError::UnknownTargetTag(other)),
+    };
+    if remaining(consumed) < 2 {
+        return Err(FrameError::Truncated);
+    }
+    let mut len_raw = [0u8; 2];
+    read_fill(reader, &mut len_raw, false).await?;
+    consumed += 2;
+    let data_len = usize::from(u16::from_be_bytes(len_raw));
+    if data_len > MAX_FRAME_PAYLOAD {
+        return Err(FrameError::PayloadTooLarge(data_len));
+    }
+    let payload_remaining = remaining(consumed);
+    if data_len > payload_remaining {
+        return Err(FrameError::Truncated);
+    }
+    if data_len < payload_remaining {
+        return Err(FrameError::TrailingBytes);
+    }
+    let data = if data_len == 0 {
+        Bytes::new()
+    } else {
+        let mut data = BytesMut::with_capacity(data_len);
+        read_fill_bytes_mut(reader, &mut data, data_len).await?;
+        data.freeze()
+    };
+    Ok(Frame::UdpDatagram {
+        stream_id,
+        target,
+        data,
+    })
 }
 
 /// Appends one 4-byte length-prefixed frame onto `wire` without clearing prior bytes.
@@ -1303,6 +1408,99 @@ mod tests {
                 .expect("clean eof again")
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn udp_fast_path_matches_decoder_and_preserves_next_frame() {
+        let udp = Frame::UdpDatagram {
+            stream_id: 9,
+            target: domain_target(),
+            data: Bytes::from(vec![0x5A; 512]),
+        };
+        let ping = Frame::Ping { seq: 7 };
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &udp).await.expect("write udp");
+        write_frame(&mut wire, &ping).await.expect("write ping");
+        let mut cursor = wire.as_slice();
+        let mut body = Vec::with_capacity(128);
+        assert_eq!(
+            read_frame_with_buf(&mut cursor, &mut body)
+                .await
+                .expect("read udp"),
+            Some(udp)
+        );
+        assert_eq!(
+            read_frame_with_buf(&mut cursor, &mut body)
+                .await
+                .expect("read ping"),
+            Some(ping)
+        );
+
+        let truncate = |body: &[u8]| {
+            let mut wire = u32::try_from(body.len())
+                .expect("fits u32")
+                .to_be_bytes()
+                .to_vec();
+            wire.extend_from_slice(body);
+            wire
+        };
+        let mut ipv4_body = Vec::new();
+        encode_frame(
+            &Frame::UdpDatagram {
+                stream_id: 4,
+                target: ipv4_target(),
+                data: Bytes::from_static(b"ok"),
+            },
+            &mut ipv4_body,
+        )
+        .expect("encode ipv4 udp");
+        let mut missing_id = ipv4_body.clone();
+        missing_id.truncate(3);
+        let mut port_zero = ipv4_body.clone();
+        port_zero[10] = 0;
+        port_zero[11] = 0;
+        let mut extra = ipv4_body.clone();
+        extra.push(0);
+        let cases: Vec<(Vec<u8>, FrameErrorKind)> = vec![
+            (missing_id, FrameErrorKind::Truncated),
+            (port_zero, FrameErrorKind::InvalidPort),
+            (extra, FrameErrorKind::TrailingBytes),
+        ];
+        for (body_bytes, expected) in cases {
+            let wire = truncate(&body_bytes);
+            let mut cursor = wire.as_slice();
+            let err = read_frame_with_buf(&mut cursor, &mut body)
+                .await
+                .expect_err("malformed udp must fail");
+            assert!(expected.matches(&err), "unexpected error: {err:?}");
+            assert!(decode_frame(&body_bytes).is_err());
+        }
+        let mut overlong = ipv4_body;
+        overlong[12] = 0x40;
+        overlong[13] = 0x01;
+        let wire = truncate(&overlong);
+        let mut cursor = wire.as_slice();
+        assert!(matches!(
+            read_frame_with_buf(&mut cursor, &mut body).await,
+            Err(FrameError::PayloadTooLarge(16_385))
+        ));
+    }
+
+    enum FrameErrorKind {
+        Truncated,
+        InvalidPort,
+        TrailingBytes,
+    }
+
+    impl FrameErrorKind {
+        fn matches(&self, err: &FrameError) -> bool {
+            matches!(
+                (self, err),
+                (Self::Truncated, FrameError::Truncated)
+                    | (Self::InvalidPort, FrameError::InvalidPort)
+                    | (Self::TrailingBytes, FrameError::TrailingBytes)
+            )
+        }
     }
 
     #[tokio::test]
