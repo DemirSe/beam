@@ -19,8 +19,8 @@ use zeroize::Zeroizing;
 
 use super::auth::compute_auth_mac;
 use super::frame::{
-    AuthCode, ChannelKind, Frame, FrameError, TargetAddr, read_frame_max, read_frame_with_buf,
-    write_frame, write_frame_with_buf,
+    AuthCode, ChannelKind, Frame, FrameError, TargetAddr, encode_frame_prefixed, read_frame_max,
+    read_frame_with_buf, write_frame, write_frame_with_buf,
 };
 use super::{AUTH_KEY_LEN, NONCE_LEN, PROTOCOL_VERSION};
 pub use crate::client::SocketProtector;
@@ -432,12 +432,16 @@ impl V2Session {
     /// Writes one frame to the TLS stream, bounded by the configured I/O deadline.
     pub async fn send(&mut self, frame: &Frame) -> Result<(), V2ClientError> {
         self.ensure_healthy()?;
-        self.poisoned = true;
+        self.write_buf.clear();
+        encode_frame_prefixed(frame, &mut self.write_buf).map_err(V2ClientError::Frame)?;
         let io_timeout = self.io_timeout;
-        match tokio::time::timeout(
-            io_timeout,
-            write_frame_with_buf(self.stream.get_mut(), frame, &mut self.write_buf),
-        )
+        let stream = self.stream.get_mut();
+        let write_buf = &self.write_buf;
+        self.poisoned = true;
+        match tokio::time::timeout(io_timeout, async move {
+            stream.write_all(write_buf).await?;
+            stream.flush().await
+        })
         .await
         {
             Ok(Ok(())) => {
@@ -446,7 +450,7 @@ impl V2Session {
             }
             Ok(Err(err)) => {
                 self.poisoned = true;
-                Err(V2ClientError::Frame(err))
+                Err(V2ClientError::Frame(FrameError::Io(err)))
             }
             Err(_) => {
                 self.poisoned = true;
@@ -458,15 +462,25 @@ impl V2Session {
     /// Reads the next frame, or `None` on clean EOF at a frame boundary.
     pub async fn recv(&mut self) -> Result<Option<Frame>, V2ClientError> {
         self.ensure_healthy()?;
+        let io_timeout = self.io_timeout;
         self.poisoned = true;
-        match read_frame_with_buf(&mut self.stream, &mut self.read_buf).await {
-            Ok(frame) => {
+        match tokio::time::timeout(
+            io_timeout,
+            read_frame_with_buf(&mut self.stream, &mut self.read_buf),
+        )
+        .await
+        {
+            Ok(Ok(frame)) => {
                 self.poisoned = false;
                 Ok(frame)
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 self.poisoned = true;
                 Err(V2ClientError::Frame(err))
+            }
+            Err(_) => {
+                self.poisoned = true;
+                Err(V2ClientError::Timeout)
             }
         }
     }
@@ -937,6 +951,113 @@ mod tests {
                     .is_err(),
                 "protect failure must not try the next candidate"
             );
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recv_times_out_on_stalled_peer() {
+        timeout(Duration::from_secs(5), async {
+            let (server_tls, client_tls) = tls_material();
+            let (addr, server_task) = spawn_server(server_config(server_tls, 0x11)).await;
+            let mut cfg = client_config(client_tls, 0x11);
+            cfg.io_timeout = Duration::from_millis(100);
+            let mut session = V2Session::connect(addr, &cfg, ChannelKind::Control)
+                .await
+                .expect("connect");
+
+            let started = std::time::Instant::now();
+            let error = session
+                .recv()
+                .await
+                .expect_err("stalled recv must time out");
+            assert!(
+                matches!(error, V2ClientError::Timeout),
+                "unexpected error: {error:?}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "recv timeout took too long: {:?}",
+                started.elapsed()
+            );
+            server_task.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn send_validation_error_does_not_poison_session() {
+        use bytes::Bytes;
+
+        timeout(Duration::from_secs(10), async {
+            let (server_tls, client_tls) = tls_material();
+            let (addr, server_task) = spawn_server(server_config(server_tls, 0x11)).await;
+            let cfg = client_config(client_tls, 0x11);
+            let mut session = V2Session::connect(addr, &cfg, ChannelKind::Control)
+                .await
+                .expect("connect");
+
+            let port_error = session
+                .send(&Frame::StreamOpen {
+                    stream_id: 1,
+                    target: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 0),
+                })
+                .await
+                .expect_err("zero port must fail validation");
+            assert!(
+                matches!(port_error, V2ClientError::Frame(FrameError::InvalidPort)),
+                "unexpected error: {port_error:?}"
+            );
+
+            let domain_error = session
+                .send(&Frame::StreamOpen {
+                    stream_id: 1,
+                    target: TargetAddr::Domain(String::new(), 443),
+                })
+                .await
+                .expect_err("empty domain must fail validation");
+            assert!(
+                matches!(
+                    domain_error,
+                    V2ClientError::Frame(FrameError::InvalidDomain)
+                ),
+                "unexpected error: {domain_error:?}"
+            );
+
+            let payload_error = session
+                .send(&Frame::StreamData {
+                    stream_id: 1,
+                    data: Bytes::from(vec![0u8; crate::v2::MAX_FRAME_PAYLOAD + 1]),
+                })
+                .await
+                .expect_err("oversized payload must fail validation");
+            assert!(
+                matches!(
+                    payload_error,
+                    V2ClientError::Frame(FrameError::PayloadTooLarge(_))
+                ),
+                "unexpected error: {payload_error:?}"
+            );
+
+            session
+                .send(&Frame::Ping { seq: 42 })
+                .await
+                .expect("valid send after validation errors");
+            assert_eq!(
+                session.recv().await.expect("valid recv"),
+                Some(Frame::Pong { seq: 42 })
+            );
+            assert_eq!(
+                session
+                    .ping(43, Duration::from_secs(2))
+                    .await
+                    .expect("ping after validation errors"),
+                43
+            );
+            session.shutdown().await.expect("shutdown");
+            server_task.abort();
         })
         .await
         .expect("test timed out");

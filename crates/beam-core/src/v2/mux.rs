@@ -18,21 +18,25 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::io::{AsyncRead, AsyncWrite, BufReader, ReadBuf, split};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf, split};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_rustls::client::TlsStream;
 
-use super::MAX_FRAME_PAYLOAD;
 use super::client::{V2ClientConfig, V2ClientError, V2Session};
 use super::frame::{
-    ChannelKind, CloseCode, Frame, TargetAddr, read_frame_with_buf, write_frame_with_buf,
+    ChannelKind, CloseCode, Frame, TargetAddr, encode_frame_prefixed, read_frame_with_buf,
 };
 use super::keepalive::{AdaptiveKeepalive, HybridChannelTracker, PowerState};
+use super::{MAX_FRAME_PAYLOAD, MAX_TARGET_LEN};
 
 /// Bounded outbound frame queue per lane.
 const OUTBOUND_QUEUE: usize = 64;
+/// Maximum frames encoded into one writer batch.
+const WRITER_BATCH_MAX_FRAMES: usize = 16;
+/// Soft byte cap for one writer batch before draining stops.
+const WRITER_BATCH_MAX_BYTES: usize = 64 * 1024;
 /// Bounded inbound TCP frame queue per stream.
 const STREAM_RX_QUEUE: usize = 32;
 /// Bounded inbound UDP reply queue per UDP stream.
@@ -131,6 +135,30 @@ impl TryFrom<SocketAddr> for TargetAddr {
             SocketAddr::V4(v4) if v4.port() != 0 => Ok(TargetAddr::Ipv4(*v4.ip(), v4.port())),
             SocketAddr::V4(_) => Err(V2MuxError::InvalidTarget),
             SocketAddr::V6(_) => Err(V2MuxError::Ipv6Unsupported),
+        }
+    }
+}
+
+fn validate_target_addr(target: &TargetAddr) -> Result<(), V2MuxError> {
+    match target {
+        TargetAddr::Ipv4(_, port) => {
+            if *port == 0 {
+                Err(V2MuxError::InvalidTarget)
+            } else {
+                Ok(())
+            }
+        }
+        TargetAddr::Domain(domain, port) => {
+            let invalid_domain = domain.is_empty()
+                || domain.len() > MAX_TARGET_LEN
+                || domain
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || ch.is_control());
+            if *port == 0 || invalid_domain {
+                Err(V2MuxError::InvalidTarget)
+            } else {
+                Ok(())
+            }
         }
     }
 }
@@ -316,6 +344,35 @@ fn remove_pending_ping(pending_pings: &Mutex<HashMap<u64, oneshot::Sender<u64>>>
     }
 }
 
+/// Removes a pending ping entry on drop unless the pong path consumed it.
+struct PendingPingGuard {
+    pending_pings: Arc<Mutex<HashMap<u64, oneshot::Sender<u64>>>>,
+    seq: u64,
+    armed: bool,
+}
+
+impl PendingPingGuard {
+    fn new(pending_pings: Arc<Mutex<HashMap<u64, oneshot::Sender<u64>>>>, seq: u64) -> Self {
+        Self {
+            pending_pings,
+            seq,
+            armed: true,
+        }
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingPingGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            remove_pending_ping(&self.pending_pings, self.seq);
+        }
+    }
+}
+
 async fn wait_shutdown(shutdown: &mut watch::Receiver<bool>) {
     let stopped = *shutdown.borrow();
     if stopped {
@@ -324,23 +381,45 @@ async fn wait_shutdown(shutdown: &mut watch::Receiver<bool>) {
     let _ = shutdown.wait_for(|stopped| *stopped).await;
 }
 
+/// Waits until the lane writer flushed `seq`, or shutdown starts.
+async fn wait_ping_written(
+    pings_written: &AtomicU64,
+    ping_written: &Notify,
+    seq: u64,
+    shutdown: &mut watch::Receiver<bool>,
+) -> bool {
+    loop {
+        if pings_written.load(Ordering::Acquire) >= seq {
+            return true;
+        }
+        let notified = ping_written.notified();
+        tokio::pin!(notified);
+        tokio::select! {
+            biased;
+            _ = wait_shutdown(shutdown) => return false,
+            _ = &mut notified => {}
+        }
+    }
+}
+
 /// Sends automatic keepalive pings and expires unanswered pongs.
 async fn run_keepalive_loop(
     outbound: mpsc::Sender<Frame>,
     pending_pings: Arc<Mutex<HashMap<u64, oneshot::Sender<u64>>>>,
-    closed: Arc<AtomicBool>,
-    mut shutdown: watch::Receiver<bool>,
     next_ping_seq: Arc<AtomicU64>,
+    pings_written: Arc<AtomicU64>,
+    ping_written: Arc<Notify>,
     timing: KeepaliveTiming,
     closer: CloseDelivery,
 ) {
+    let mut shutdown = closer.shutdown.subscribe();
     loop {
         tokio::select! {
             biased;
             _ = wait_shutdown(&mut shutdown) => return,
             _ = tokio::time::sleep(timing.interval) => {}
         }
-        if closed.load(Ordering::Acquire) || outbound.is_closed() {
+        if closer.closed.load(Ordering::Acquire) || outbound.is_closed() {
             return;
         }
         let (tx, mut rx) = oneshot::channel();
@@ -355,30 +434,25 @@ async fn run_keepalive_loop(
             map.insert(seq, tx);
             seq
         };
+        let guard = PendingPingGuard::new(Arc::clone(&pending_pings), seq);
         match outbound.try_send(Frame::Ping { seq }) {
             Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                remove_pending_ping(&pending_pings, seq);
-                continue;
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                remove_pending_ping(&pending_pings, seq);
-                return;
-            }
+            Err(mpsc::error::TrySendError::Full(_)) => continue,
+            Err(mpsc::error::TrySendError::Closed(_)) => return,
+        }
+        if !wait_ping_written(&pings_written, &ping_written, seq, &mut shutdown).await {
+            return;
         }
         let pong = tokio::select! {
             biased;
-            _ = wait_shutdown(&mut shutdown) => {
-                remove_pending_ping(&pending_pings, seq);
-                return;
-            }
+            _ = wait_shutdown(&mut shutdown) => return,
             pong = tokio::time::timeout(timing.timeout, &mut rx) => pong,
         };
         match pong {
-            Ok(Ok(_)) => {}
+            Ok(Ok(_)) => guard.disarm(),
             Ok(Err(_)) | Err(_) => {
-                remove_pending_ping(&pending_pings, seq);
-                if closed.load(Ordering::Acquire) || outbound.is_closed() {
+                drop(guard);
+                if closer.closed.load(Ordering::Acquire) || outbound.is_closed() {
                     return;
                 }
                 closer.close_lane("keepalive timeout");
@@ -528,16 +602,20 @@ impl LaneState {
         let closer =
             CloseDelivery::new(outbound.clone(), Arc::clone(&closed), Arc::clone(&shutdown));
         let next_ping_seq = Arc::new(AtomicU64::new(1));
+        let pings_written = Arc::new(AtomicU64::new(0));
+        let ping_written = Arc::new(Notify::new());
         let timing = keepalive_timing(io_timeout);
 
         let writer_closed = Arc::clone(&closed);
         let writer_shutdown = Arc::clone(&shutdown);
         let mut writer_shutdown_rx = writer_shutdown.subscribe();
         let writer_pings = Arc::clone(&pending_pings);
+        let writer_pings_written = Arc::clone(&pings_written);
+        let writer_ping_written = Arc::clone(&ping_written);
         let writer_task = tokio::spawn(async move {
             let mut wire = Vec::with_capacity(1024);
-            loop {
-                let frame = tokio::select! {
+            'writer: loop {
+                let first = tokio::select! {
                     biased;
                     _ = wait_shutdown(&mut writer_shutdown_rx) => break,
                     frame = outbound_rx.recv() => match frame {
@@ -545,13 +623,41 @@ impl LaneState {
                         None => break,
                     },
                 };
-                let res = tokio::time::timeout(
-                    io_timeout,
-                    write_frame_with_buf(&mut writer, &frame, &mut wire),
-                )
-                .await;
+                wire.clear();
+                let mut frames = 1usize;
+                let mut max_ping_seq = 0u64;
+                if let Frame::Ping { seq } = &first {
+                    max_ping_seq = max_ping_seq.max(*seq);
+                }
+                if encode_frame_prefixed(&first, &mut wire).is_err() {
+                    break;
+                }
+                while frames < WRITER_BATCH_MAX_FRAMES && wire.len() < WRITER_BATCH_MAX_BYTES {
+                    match outbound_rx.try_recv() {
+                        Ok(frame) => {
+                            if let Frame::Ping { seq } = &frame {
+                                max_ping_seq = max_ping_seq.max(*seq);
+                            }
+                            if encode_frame_prefixed(&frame, &mut wire).is_err() {
+                                break 'writer;
+                            }
+                            frames += 1;
+                        }
+                        Err(mpsc::error::TryRecvError::Empty)
+                        | Err(mpsc::error::TryRecvError::Disconnected) => break,
+                    }
+                }
+                let write = async {
+                    writer.write_all(&wire).await?;
+                    writer.flush().await
+                };
+                let res = tokio::time::timeout(io_timeout, write).await;
                 if !matches!(res, Ok(Ok(()))) {
                     break;
+                }
+                if max_ping_seq != 0 {
+                    writer_pings_written.fetch_max(max_ping_seq, Ordering::Release);
+                    writer_ping_written.notify_one();
                 }
             }
             if let Ok(mut map) = writer_pings.lock() {
@@ -597,9 +703,9 @@ impl LaneState {
         let keepalive_task = tokio::spawn(run_keepalive_loop(
             outbound.clone(),
             Arc::clone(&pending_pings),
-            Arc::clone(&closed),
-            shutdown.subscribe(),
             Arc::clone(&next_ping_seq),
+            pings_written,
+            ping_written,
             timing,
             closer.clone(),
         ));
@@ -724,6 +830,7 @@ impl V2MuxClient {
 
     /// Opens an interactive TCP stream on the `Control` lane.
     pub async fn open_tcp(&self, target: TargetAddr) -> Result<V2TcpStream, V2MuxError> {
+        validate_target_addr(&target)?;
         self.open_tcp_on_lane(&self.control, target).await
     }
 
@@ -746,6 +853,7 @@ impl V2MuxClient {
         &self,
         target: TargetAddr,
     ) -> Result<(V2TcpStream, bool), V2MuxError> {
+        validate_target_addr(&target)?;
         if self.control.is_closed() {
             return Err(V2MuxError::Closed);
         }
@@ -856,6 +964,7 @@ impl V2MuxClient {
 
     /// Registers a UDP stream on the `Control` lane with its own bounded reply queue.
     pub fn open_udp(&self, target: TargetAddr) -> Result<V2UdpStream, V2MuxError> {
+        validate_target_addr(&target)?;
         if self.control.is_closed() {
             return Err(V2MuxError::Closed);
         }
@@ -979,8 +1088,8 @@ impl V2MuxClient {
             }
             map.insert(seq, tx);
         }
+        let guard = PendingPingGuard::new(Arc::clone(&self.control.pending_pings), seq);
         if self.control.is_closed() {
-            remove_pending_ping(&self.control.pending_pings, seq);
             return Err(V2MuxError::Closed);
         }
         if self
@@ -990,16 +1099,15 @@ impl V2MuxClient {
             .await
             .is_err()
         {
-            remove_pending_ping(&self.control.pending_pings, seq);
             return Err(V2MuxError::Closed);
         }
         match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(echoed)) => Ok(echoed),
-            Ok(Err(_)) => Err(V2MuxError::Closed),
-            Err(_) => {
-                remove_pending_ping(&self.control.pending_pings, seq);
-                Err(V2MuxError::Timeout)
+            Ok(Ok(echoed)) => {
+                guard.disarm();
+                Ok(echoed)
             }
+            Ok(Err(_)) => Err(V2MuxError::Closed),
+            Err(_) => Err(V2MuxError::Timeout),
         }
     }
 
@@ -1163,36 +1271,42 @@ impl AsyncWrite for V2TcpStream {
                 }
             }
         }
-        let data = Bytes::copy_from_slice(&buf[..n]);
-        match self.outbound.try_send(Frame::StreamData {
-            stream_id: self.stream_id,
-            data,
-        }) {
-            Ok(()) => Poll::Ready(Ok(n)),
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                // Queue full: wait for capacity through an owned reservation
-                // future so the task waker is registered without busy-spin.
-                let mut reserve = Box::pin(self.outbound.clone().reserve_owned()) as ReserveFuture;
-                match reserve.as_mut().poll(cx) {
-                    Poll::Pending => {
-                        self.reserve = Some(reserve);
-                        Poll::Pending
-                    }
-                    Poll::Ready(Ok(permit)) => {
-                        let data = Bytes::copy_from_slice(&buf[..n]);
-                        permit.send(Frame::StreamData {
-                            stream_id: self.stream_id,
-                            data,
-                        });
-                        Poll::Ready(Ok(n))
-                    }
-                    Poll::Ready(Err(_)) => Poll::Ready(Err(io::Error::new(
+        if self.outbound.capacity() > 0 {
+            match self.outbound.try_reserve() {
+                Ok(permit) => {
+                    let data = Bytes::copy_from_slice(&buf[..n]);
+                    permit.send(Frame::StreamData {
+                        stream_id: self.stream_id,
+                        data,
+                    });
+                    return Poll::Ready(Ok(n));
+                }
+                Err(mpsc::error::TrySendError::Closed(())) => {
+                    return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::BrokenPipe,
                         "v2 lane closed",
-                    ))),
+                    )));
                 }
+                Err(mpsc::error::TrySendError::Full(())) => {}
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => Poll::Ready(Err(io::Error::new(
+        }
+        // Queue full: wait for capacity through an owned reservation
+        // future so the task waker is registered without busy-spin.
+        let mut reserve = Box::pin(self.outbound.clone().reserve_owned()) as ReserveFuture;
+        match reserve.as_mut().poll(cx) {
+            Poll::Pending => {
+                self.reserve = Some(reserve);
+                Poll::Pending
+            }
+            Poll::Ready(Ok(permit)) => {
+                let data = Bytes::copy_from_slice(&buf[..n]);
+                permit.send(Frame::StreamData {
+                    stream_id: self.stream_id,
+                    data,
+                });
+                Poll::Ready(Ok(n))
+            }
+            Poll::Ready(Err(_)) => Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "v2 lane closed",
             ))),
@@ -1661,6 +1775,43 @@ mod tests {
             "whatsapp.net",
             zeroize::Zeroizing::new([0x11; crate::v2::AUTH_KEY_LEN]),
         ))
+    }
+
+    fn test_mux_client(control: LaneState) -> V2MuxClient {
+        V2MuxClient {
+            server_candidates: Vec::new(),
+            config: test_client_config(),
+            control,
+            bulk: AsyncMutex::new(None),
+            bulk_handle: Mutex::new(None),
+            bulk_epoch: AtomicU64::new(0),
+            next_stream_id: AtomicU32::new(1),
+            tracker: Mutex::new(HybridChannelTracker::default()),
+        }
+    }
+
+    fn idle_test_lane(capacity: usize) -> (LaneState, mpsc::Receiver<Frame>) {
+        let (outbound, outbound_rx) = mpsc::channel::<Frame>(capacity);
+        let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let pending_pings = Arc::new(Mutex::new(HashMap::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let (shutdown_tx, _) = watch::channel(false);
+        let shutdown = Arc::new(shutdown_tx);
+        let closer =
+            CloseDelivery::new(outbound.clone(), Arc::clone(&closed), Arc::clone(&shutdown));
+        let lane = LaneState {
+            outbound,
+            closer,
+            streams,
+            pending_pings,
+            closed,
+            shutdown,
+            next_ping_seq: Arc::new(AtomicU64::new(1)),
+            reader_task: tokio::spawn(std::future::pending::<()>()),
+            writer_task: tokio::spawn(std::future::pending::<()>()),
+            keepalive_task: tokio::spawn(std::future::pending::<()>()),
+        };
+        (lane, outbound_rx)
     }
 
     #[tokio::test]
@@ -2141,11 +2292,13 @@ mod tests {
         let (outbound, mut outbound_rx) = mpsc::channel::<Frame>(4);
         let pending_pings = Arc::new(Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (shutdown_tx, _) = watch::channel(false);
         let shutdown = Arc::new(shutdown_tx);
         let closer =
             CloseDelivery::new(outbound.clone(), Arc::clone(&closed), Arc::clone(&shutdown));
         let next_seq = Arc::new(AtomicU64::new(1));
+        let pings_written = Arc::new(AtomicU64::new(0));
+        let ping_written = Arc::new(Notify::new());
         let timing = KeepaliveTiming {
             interval: Duration::from_secs(10),
             timeout: Duration::from_secs(5),
@@ -2153,9 +2306,9 @@ mod tests {
         let task = tokio::spawn(run_keepalive_loop(
             outbound,
             Arc::clone(&pending_pings),
-            Arc::clone(&closed),
-            shutdown_rx,
             Arc::clone(&next_seq),
+            Arc::clone(&pings_written),
+            Arc::clone(&ping_written),
             timing,
             closer,
         ));
@@ -2165,6 +2318,8 @@ mod tests {
             .expect("first ping timeout")
             .expect("outbound closed");
         assert_eq!(first, Frame::Ping { seq: 1 });
+        pings_written.store(1, Ordering::Release);
+        ping_written.notify_one();
         {
             let mut map = pending_pings.lock().expect("pings lock");
             assert_eq!(map.len(), 1);
@@ -2178,6 +2333,8 @@ mod tests {
             .expect("second ping timeout")
             .expect("outbound closed");
         assert_eq!(second, Frame::Ping { seq: 2 });
+        pings_written.store(2, Ordering::Release);
+        ping_written.notify_one();
         tokio::time::sleep(Duration::from_secs(6)).await;
         assert!(
             pending_pings.lock().expect("pings lock").is_empty(),
@@ -2210,7 +2367,7 @@ mod tests {
             }
         }
         let closed = Arc::new(AtomicBool::new(false));
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (shutdown_tx, _) = watch::channel(false);
         let shutdown = Arc::new(shutdown_tx);
         let closer =
             CloseDelivery::new(outbound.clone(), Arc::clone(&closed), Arc::clone(&shutdown));
@@ -2222,9 +2379,9 @@ mod tests {
         let task = tokio::spawn(run_keepalive_loop(
             outbound,
             Arc::clone(&pending_pings),
-            Arc::clone(&closed),
-            shutdown_rx,
             Arc::clone(&next_seq),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(Notify::new()),
             timing,
             closer,
         ));
@@ -2419,6 +2576,29 @@ mod tests {
 
     struct FailingWriter;
 
+    struct ChunkCapturingWriter {
+        chunks: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl AsyncWrite for ChunkCapturingWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.chunks.lock().expect("chunks lock").push(buf.to_vec());
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
     struct CapturingWriter {
         written: Arc<Mutex<Vec<u8>>>,
     }
@@ -2543,5 +2723,294 @@ mod tests {
             "keepalive ping must be written before timeout"
         );
         lane.abort();
+    }
+
+    #[tokio::test]
+    async fn lane_writer_batches_queued_frames_in_fifo_order() {
+        use crate::v2::frame::decode_frame;
+
+        let chunks = Arc::new(Mutex::new(Vec::new()));
+        let lane = LaneState::spawn_parts(
+            PendingReader,
+            ChunkCapturingWriter {
+                chunks: Arc::clone(&chunks),
+            },
+            Duration::from_secs(30),
+        );
+        let frames = vec![
+            Frame::StreamOpen {
+                stream_id: 1,
+                target: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443),
+            },
+            Frame::StreamData {
+                stream_id: 1,
+                data: Bytes::from_static(b"hello"),
+            },
+            Frame::StreamHalfClose { stream_id: 1 },
+            Frame::StreamClose {
+                stream_id: 1,
+                code: CloseCode::Normal,
+            },
+            Frame::Ping { seq: 7 },
+        ];
+        for frame in &frames {
+            lane.outbound.try_send(frame.clone()).expect("queue frame");
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if !chunks.lock().expect("chunks lock").is_empty() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("batch write timeout");
+
+        let bytes = {
+            let chunks_guard = chunks.lock().expect("chunks lock");
+            assert_eq!(chunks_guard.len(), 1, "queued frames must share one write");
+            chunks_guard[0].clone()
+        };
+        let mut cursor = bytes.as_slice();
+        let mut decoded = Vec::new();
+        while !cursor.is_empty() {
+            let len = u32::from_be_bytes(cursor[..4].try_into().expect("prefix")) as usize;
+            let body = &cursor[4..4 + len];
+            decoded.push(decode_frame(body).expect("decode batched frame"));
+            cursor = &cursor[4 + len..];
+        }
+        assert_eq!(decoded, frames);
+        lane.abort();
+    }
+
+    #[tokio::test]
+    async fn invalid_targets_reject_before_queue_and_ping_still_works() {
+        let (lane, mut outbound_rx) = idle_test_lane(8);
+        let client = test_mux_client(lane);
+        let invalid = [
+            TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 0),
+            TargetAddr::Domain(String::new(), 443),
+            TargetAddr::Domain("bad host".to_owned(), 443),
+            TargetAddr::Domain("bad\ndomain".to_owned(), 443),
+            TargetAddr::Domain("a".repeat(MAX_TARGET_LEN + 1), 443),
+        ];
+        for target in invalid {
+            assert!(matches!(
+                client.open_tcp(target.clone()).await,
+                Err(V2MuxError::InvalidTarget)
+            ));
+            assert!(matches!(
+                client.open_bulk_tcp_with_fresh(target.clone()).await,
+                Err(V2MuxError::InvalidTarget)
+            ));
+            assert!(matches!(
+                client.open_udp(target),
+                Err(V2MuxError::InvalidTarget)
+            ));
+        }
+        assert_eq!(client.bulk_epoch(), 0);
+        assert!(
+            client
+                .control
+                .streams
+                .lock()
+                .expect("streams lock")
+                .is_empty()
+        );
+        assert!(
+            outbound_rx.try_recv().is_err(),
+            "invalid targets must not queue frames"
+        );
+
+        let mut ping = Box::pin(client.ping(Duration::from_secs(5)));
+        let frame = tokio::select! {
+            frame = outbound_rx.recv() => frame,
+            result = &mut ping => panic!("ping finished before frame: {result:?}"),
+        };
+        let Some(Frame::Ping { seq }) = frame else {
+            panic!("expected ping frame");
+        };
+        handle_inbound_frame(
+            Frame::Pong { seq },
+            &client.control.streams,
+            &client.control.pending_pings,
+            &client.control.closer,
+        );
+        assert_eq!(ping.await.expect("ping after invalid targets"), seq);
+        assert!(
+            client
+                .control
+                .pending_pings
+                .lock()
+                .expect("pings lock")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_pings_release_pending_slots() {
+        let (lane, mut outbound_rx) = idle_test_lane(64);
+        let client = test_mux_client(lane);
+        for _ in 0..MAX_PENDING_PINGS {
+            let cancelled = tokio::time::timeout(
+                Duration::from_millis(1),
+                client.ping(Duration::from_secs(5)),
+            )
+            .await;
+            assert!(cancelled.is_err(), "ping without pong must be cancelled");
+            assert!(
+                client
+                    .control
+                    .pending_pings
+                    .lock()
+                    .expect("pings lock")
+                    .is_empty()
+            );
+            let frame = outbound_rx.try_recv().expect("cancelled ping queued frame");
+            assert!(matches!(frame, Frame::Ping { .. }));
+        }
+
+        let mut ping = Box::pin(client.ping(Duration::from_secs(5)));
+        let frame = tokio::select! {
+            frame = outbound_rx.recv() => frame,
+            result = &mut ping => panic!("ping finished before frame: {result:?}"),
+        };
+        let Some(Frame::Ping { seq }) = frame else {
+            panic!("expected ping frame");
+        };
+        handle_inbound_frame(
+            Frame::Pong { seq },
+            &client.control.streams,
+            &client.control.pending_pings,
+            &client.control.closer,
+        );
+        assert_eq!(ping.await.expect("ping after cancellations"), seq);
+        assert!(
+            client
+                .control
+                .pending_pings
+                .lock()
+                .expect("pings lock")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keepalive_pong_timeout_starts_after_ping_is_written() {
+        let (outbound, mut outbound_rx) = mpsc::channel::<Frame>(4);
+        let pending_pings = Arc::new(Mutex::new(HashMap::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let (shutdown_tx, _) = watch::channel(false);
+        let shutdown = Arc::new(shutdown_tx);
+        let closer =
+            CloseDelivery::new(outbound.clone(), Arc::clone(&closed), Arc::clone(&shutdown));
+        let next_seq = Arc::new(AtomicU64::new(1));
+        let pings_written = Arc::new(AtomicU64::new(0));
+        let ping_written = Arc::new(Notify::new());
+        let timing = KeepaliveTiming {
+            interval: Duration::from_secs(10),
+            timeout: Duration::from_secs(5),
+        };
+        let task = tokio::spawn(run_keepalive_loop(
+            outbound,
+            Arc::clone(&pending_pings),
+            Arc::clone(&next_seq),
+            Arc::clone(&pings_written),
+            Arc::clone(&ping_written),
+            timing,
+            closer,
+        ));
+
+        let first = tokio::time::timeout(Duration::from_secs(11), outbound_rx.recv())
+            .await
+            .expect("first ping timeout")
+            .expect("outbound closed");
+        assert_eq!(first, Frame::Ping { seq: 1 });
+
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        assert!(!closed.load(Ordering::Acquire));
+        assert!(!*shutdown.borrow());
+
+        pings_written.store(1, Ordering::Release);
+        ping_written.notify_one();
+        {
+            let mut map = pending_pings.lock().expect("pings lock");
+            let tx = map.remove(&1).expect("pending ping");
+            drop(map);
+            tx.send(1).expect("deliver pong");
+        }
+
+        let second = tokio::time::timeout(Duration::from_secs(12), outbound_rx.recv())
+            .await
+            .expect("second ping timeout")
+            .expect("outbound closed");
+        assert_eq!(second, Frame::Ping { seq: 2 });
+        pings_written.store(2, Ordering::Release);
+        ping_written.notify_one();
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert!(pending_pings.lock().expect("pings lock").is_empty());
+        assert!(closed.load(Ordering::Acquire));
+        assert!(*shutdown.borrow());
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("keepalive task did not stop")
+            .expect("keepalive task join");
+    }
+
+    #[tokio::test]
+    async fn tcp_stream_write_waits_for_capacity_and_sends_once() {
+        use tokio::io::AsyncWriteExt;
+
+        let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let (outbound, mut outbound_rx) = mpsc::channel::<Frame>(1);
+        outbound
+            .try_send(Frame::Ping { seq: 9 })
+            .expect("fill outbound queue");
+        let (_tx, rx) = mpsc::channel::<StreamEvent>(1);
+        let stream = test_tcp_stream(
+            3,
+            outbound,
+            Arc::clone(&streams),
+            rx,
+            Arc::new(OnceLock::new()),
+        );
+        let writer = tokio::spawn(async move {
+            let mut stream = stream;
+            stream
+                .write_all(b"queued-payload")
+                .await
+                .expect("write payload");
+            stream
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(
+            outbound_rx.try_recv().expect("fill frame"),
+            Frame::Ping { seq: 9 }
+        );
+        let frame = tokio::time::timeout(Duration::from_secs(2), outbound_rx.recv())
+            .await
+            .expect("data frame timeout")
+            .expect("outbound closed");
+        assert_eq!(
+            frame,
+            Frame::StreamData {
+                stream_id: 3,
+                data: Bytes::from_static(b"queued-payload"),
+            }
+        );
+        let stream = tokio::time::timeout(Duration::from_secs(2), writer)
+            .await
+            .expect("writer task timeout")
+            .expect("writer join");
+        drop(stream);
+        assert_eq!(
+            outbound_rx.recv().await.expect("close frame"),
+            Frame::StreamClose {
+                stream_id: 3,
+                code: CloseCode::Normal,
+            }
+        );
+        assert!(outbound_rx.try_recv().is_err(), "payload must be sent once");
     }
 }
