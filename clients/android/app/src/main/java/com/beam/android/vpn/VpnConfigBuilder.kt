@@ -9,9 +9,9 @@ import org.json.JSONObject
  * Builds the JSON config consumed by the Rust AndroidEngineConfig.
  * Schema: vless_uri (or v2_uri for beam2://), mtu, tun_ipv4, tun_dns_ipv4,
  * doh_url, reject_quic, server_ip, log_level, dns_stale_grace_secs
- * (serve-stale grace in seconds; 0 disables it). The v2 transport rejects
- * the built-in DNS interceptor, so v2 profiles send an empty doh_url and
- * advertise a public IPv4 resolver instead of the private TUN DNS peer.
+ * (serve-stale grace in seconds; 0 disables it). v2 profiles use the same
+ * built-in DNS interceptor as v1 when a DoH URL is set; a blank DoH URL
+ * disables it and advertises a public IPv4 resolver instead.
  * IPv6 handling and bypass routes are not sent: the engine always rejects
  * IPv6 fast, and bypass CIDRs are applied as `VpnService` route exclusions
  * by `TunBuilder` instead.
@@ -28,7 +28,7 @@ object VpnConfigBuilder {
     // server can never be reached through a bypass route.
     const val TUN_IPV4 = "198.19.0.1"
     const val TUN_DNS_IPV4 = "198.19.0.2"
-    // v2 has no DNS interceptor, so the TUN must advertise a public resolver
+    // Fallback for v2 profiles without DoH: advertise a public resolver
     // reachable over the tunnel instead of the private 198.19.0.2 peer.
     const val TUN_DNS_IPV4_V2 = "1.1.1.1"
     const val TUN_PREFIX = 30
@@ -42,9 +42,16 @@ object VpnConfigBuilder {
     const val DEFAULT_MAX_TCP_CONNECTIONS = 128
     const val HIGH_RAM_MAX_TCP_CONNECTIONS = 256
 
-    /** DNS server advertised by the TUN: v1 uses the private interceptor peer, v2 a public resolver. */
-    fun tunDnsIpv4(uri: String): String =
-        if (ProfileKind.fromUri(uri) == ProfileKind.BEAM2) TUN_DNS_IPV4_V2 else TUN_DNS_IPV4
+    /**
+     * DNS server advertised by the TUN: the private interceptor peer when the
+     * engine runs DoH (always on v1), else the public v2 fallback resolver.
+     */
+    fun tunDnsIpv4(uri: String, dohUrl: String = ""): String =
+        if (ProfileKind.fromUri(uri) == ProfileKind.BEAM2 && dohUrl.isBlank()) {
+            TUN_DNS_IPV4_V2
+        } else {
+            TUN_DNS_IPV4
+        }
 
     /**
      * Scales the concurrent TCP flow cap to device RAM: devices with 6 GiB+
@@ -115,8 +122,8 @@ object VpnConfigBuilder {
         }
         json.put("mtu", MTU)
             .put("tun_ipv4", TUN_IPV4)
-            .put("tun_dns_ipv4", tunDnsIpv4(vlessUri))
-            .put("doh_url", if (isBeam2) "" else dohUrl)
+            .put("tun_dns_ipv4", tunDnsIpv4(vlessUri, dohUrl))
+            .put("doh_url", if (isBeam2 && dohUrl.isBlank()) "" else dohUrl)
             .put("reject_quic", rejectQuic)
             .put("dns_stale_grace_secs", dnsStaleGraceSecs)
             .put("log_level", logLevel)

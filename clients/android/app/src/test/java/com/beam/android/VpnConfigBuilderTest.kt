@@ -34,7 +34,7 @@ class VpnConfigBuilderTest {
     }
 
     @Test
-    fun `beam2 profile emits v2_uri and disables dns`() {
+    fun `beam2 profile emits v2_uri and DoH interceptor config`() {
         val link = "beam2://AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw@203.0.113.10:8443?sni=whatsapp.net&name=phone&pin=ERERERERERERERERERERERERERERERERERERERERERE"
         val o = JSONObject(
             VpnConfigBuilder.buildConfigJson(
@@ -47,19 +47,36 @@ class VpnConfigBuilderTest {
         )
         assertFalse(o.has("vless_uri"))
         assertEquals(link, o.getString("v2_uri"))
-        assertEquals("", o.getString("doh_url"))
+        assertEquals("https://cloudflare-dns.com/dns-query", o.getString("doh_url"))
         assertEquals("203.0.113.10", o.getString("server_ip"))
         assertEquals(VpnConfigBuilder.MTU, o.getInt("mtu"))
         assertEquals("198.19.0.1", o.getString("tun_ipv4"))
-        assertEquals("1.1.1.1", o.getString("tun_dns_ipv4"))
+        assertEquals("198.19.0.2", o.getString("tun_dns_ipv4"))
         assertEquals(128, o.getInt("max_tcp_connections"))
     }
 
     @Test
-    fun `v1 advertises the private interceptor dns and v2 a public resolver`() {
+    fun `beam2 profile without DoH falls back to public dns`() {
+        val link = "beam2://AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw@203.0.113.10:8443?sni=whatsapp.net&name=phone&pin=ERERERERERERERERERERERERERERERERERERERERERE"
+        val o = JSONObject(
+            VpnConfigBuilder.buildConfigJson(
+                vlessUri = link,
+                dohUrl = "",
+                rejectQuic = true,
+                serverIp = "203.0.113.10",
+            ),
+        )
+        assertEquals("", o.getString("doh_url"))
+        assertEquals("1.1.1.1", o.getString("tun_dns_ipv4"))
+    }
+
+    @Test
+    fun `v1 advertises the private interceptor dns and v2 uses it only with DoH`() {
         val v1 = "vless://uuid@example.com:443?security=reality#t"
         val v2 = "beam2://AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw@203.0.113.10:8443?sni=whatsapp.net&name=phone&pin=ERERERERERERERERERERERERERERERERERERERERERE"
         assertEquals("198.19.0.2", VpnConfigBuilder.tunDnsIpv4(v1))
+        assertEquals("198.19.0.2", VpnConfigBuilder.tunDnsIpv4(v1, ""))
+        assertEquals("198.19.0.2", VpnConfigBuilder.tunDnsIpv4(v2, AppSettings.DEFAULT_DOH_URL))
         val v2Dns = VpnConfigBuilder.tunDnsIpv4(v2)
         assertEquals("1.1.1.1", v2Dns)
         val octets = v2Dns.split('.')

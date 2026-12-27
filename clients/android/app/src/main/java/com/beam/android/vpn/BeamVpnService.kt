@@ -529,18 +529,20 @@ class BeamVpnService : VpnService() {
             // A profile deleted mid-resolve is caught by setActiveProfileIdIfExists
             // post-establish, avoiding a redundant Keystore decrypt on the connect path.
 
+            val (dohUrl, dohFellBack) = VpnConfigBuilder.sanitizeDohUrl(settings.dohUrl)
+            if (dohFellBack) Log.w(TAG, "invalid stored DoH URL; using the default")
+            val tunDnsIpv4 = VpnConfigBuilder.tunDnsIpv4(profile.uri, dohUrl)
+
             // A bypass CIDR that covers the TUN /30 or active TUN DNS would leak DNS.
             val rawBypass = settings.bypassCidrs
             val bypass = VpnConfigBuilder.sanitizeBypassCidrs(
                 rawBypass,
                 allowIpv6 = Build.VERSION.SDK_INT >= 33,
-                dnsIpv4 = VpnConfigBuilder.tunDnsIpv4(profile.uri),
+                dnsIpv4 = tunDnsIpv4,
             )
             if (bypass.size != rawBypass.size) {
                 Log.w(TAG, "dropped ${rawBypass.size - bypass.size} unsupported bypass CIDRs")
             }
-            val (dohUrl, dohFellBack) = VpnConfigBuilder.sanitizeDohUrl(settings.dohUrl)
-            if (dohFellBack) Log.w(TAG, "invalid stored DoH URL; using the default")
             val configJson = VpnConfigBuilder.buildConfigJson(
                 vlessUri = profile.uri,
                 dohUrl = dohUrl,
@@ -557,7 +559,7 @@ class BeamVpnService : VpnService() {
                 buildTunBuilder(
                     bypass,
                     settings.treatAsUnmetered,
-                    VpnConfigBuilder.tunDnsIpv4(profile.uri),
+                    tunDnsIpv4,
                 ).establish()
                     ?: throw IllegalStateException("establish() returned null")
             }

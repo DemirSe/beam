@@ -93,8 +93,20 @@ class ConfigParityTest {
         )
         assertEquals(link, v2.getString("v2_uri"))
         assertFalse(v2.has("vless_uri"))
-        assertEquals("", v2.getString("doh_url"))
+        assertEquals("https://cloudflare-dns.com/dns-query", v2.getString("doh_url"))
+        assertEquals("198.19.0.2", v2.getString("tun_dns_ipv4"))
         assertEquals(v2.getInt("mtu"), resource("mobile-limits.json").getInt("mtu"))
+
+        val v2NoDoh = JSONObject(
+            VpnConfigBuilder.buildConfigJson(
+                vlessUri = link,
+                dohUrl = "",
+                rejectQuic = true,
+                serverIp = "203.0.113.10",
+            ),
+        )
+        assertEquals("", v2NoDoh.getString("doh_url"))
+        assertEquals("1.1.1.1", v2NoDoh.getString("tun_dns_ipv4"))
 
         val v1 = JSONObject(
             VpnConfigBuilder.buildConfigJson(
@@ -106,6 +118,7 @@ class ConfigParityTest {
         )
         assertEquals("vless://uuid@203.0.113.10:443?security=reality", v1.getString("vless_uri"))
         assertEquals("https://cloudflare-dns.com/dns-query", v1.getString("doh_url"))
+        assertEquals("198.19.0.2", v1.getString("tun_dns_ipv4"))
         assertFalse(v1.has("v2_uri"))
     }
 
