@@ -172,7 +172,7 @@ impl DnsUpstream {
                 return Err("invalid DoH host".into());
             }
             if ServerName::try_from(host.to_owned()).is_err() {
-                return Err(format!("invalid DoH TLS server name: {host}"));
+                return Err("invalid DoH TLS server name".into());
             }
             if !path.starts_with('/') || path.len() > 512 {
                 return Err("invalid DoH path".into());
@@ -183,9 +183,34 @@ impl DnsUpstream {
                 path: path.to_owned(),
             });
         }
-        Err(format!(
-            "unsupported DNS upstream (only https:// DoH upstreams are supported): {s}"
-        ))
+        // Do not echo the raw value: it can contain a DoH token, path, or
+        // userinfo.
+        Err("unsupported DNS upstream (only https:// DoH upstreams are supported)".into())
+    }
+}
+
+#[cfg(test)]
+mod upstream_redaction_tests {
+    use super::DnsUpstream;
+
+    #[test]
+    fn upstream_parse_errors_do_not_echo_secret_input() {
+        let token = "tok-9f3b-SECRET";
+        let secret = "hunter2";
+        let inputs = [
+            format!("http://dns.example/{token}"),
+            format!("tcp://user:{secret}@dns.example/{token}"),
+            token.to_owned(),
+            format!("https://user:{secret}@dns.example/{token}"),
+            format!("https://evil.example/\r\n{token}"),
+            format!("https://[bad-{token}]/dns-query"),
+        ];
+        for raw in inputs {
+            let err = DnsUpstream::parse(&raw).expect_err("input must be rejected");
+            for leaked in [token, secret, "user:"] {
+                assert!(!err.contains(leaked), "error leaked {leaked:?}: {err}");
+            }
+        }
     }
 }
 
@@ -221,7 +246,7 @@ fn split_host_port(authority: &str, default_port: u16) -> Result<(&str, u16), St
             .ok_or_else(|| "unclosed IPv6 bracket in DoH authority".to_owned())?;
         let host = &bracketed[..end];
         if host.parse::<Ipv6Addr>().is_err() {
-            return Err(format!("invalid IPv6 literal in DoH authority: [{host}]"));
+            return Err("invalid IPv6 literal in DoH authority".into());
         }
         let rest = &bracketed[end + 1..];
         if rest.is_empty() {
