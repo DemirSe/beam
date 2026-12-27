@@ -144,6 +144,7 @@ before running those campaigns.
 - **Server deployment & tuning:** [`docs/DEPLOY.md`](docs/DEPLOY.md)
 - **Client setup & diagnostics:** [`docs/CLIENT.md`](docs/CLIENT.md)
 - **Historical audits:** [`docs/COMPATIBILITY.md` appendix](docs/COMPATIBILITY.md#appendix-historical-audits)
+- **Loopback 4-arm benchmark:** [`docs/BENCHMARK_4ARM.md`](docs/BENCHMARK_4ARM.md)
 - **Security & contributing:** [`SECURITY.md`](SECURITY.md), [`CONTRIBUTING.md`](CONTRIBUTING.md), [`AGENTS.md`](AGENTS.md)
 
 ## Security
