@@ -409,6 +409,10 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
 - The Beam v2 wire protocol version is 3 (`PROTOCOL_VERSION = 3`). This bump
   from version 2 adds the `StreamHalfClose` frame. A peer with a different
   version receives `AuthAck(VersionMismatch)`.
+- Beam v2 TLS issues TLS 1.3 session tickets for in-memory PSK resumption
+  while 0-RTT early data stays disabled (`max_early_data_size = 0`, client
+  `enable_early_data = false`). The `AuthHello` nonce, HMAC, and shared replay
+  checks stay mandatory on every connection, including resumed sessions.
 - `StreamHalfClose(stream_id)` has wire tag 9. It means that the sender
   finished writing this TCP stream. The reverse direction stays open.
   `StreamClose(stream_id, code)` remains the terminal full close or abort.
@@ -497,6 +501,9 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   errors return `DirectError::Client(...)`, never `Unsupported`. Hard TLS,
   timeout, and network errors stay distinct from `Unsupported`, and
   `DirectError::Rejected` marks a target rejection.
+- Direct clients pipeline `AuthHello` and `DirectOpen` in one write after the
+  TLS handshake. The server still sends `AuthAck` before reading `DirectOpen`,
+  so v3 peers that wait for `AuthAck` first remain compatible.
 
 ## DNS
 
