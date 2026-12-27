@@ -22,6 +22,24 @@ fn valid_example_config() -> String {
         .replace("0123456789abcdef", TEST_SHORT_ID)
 }
 
+fn v2_only_config(listen: &str) -> String {
+    format!(
+        "[log]\nlevel = \"warn\"\n\n\
+         [limits]\n\
+         max_connections = 64\n\
+         max_udp_destinations = 64\n\
+         max_preauth_per_ip = 16\n\
+         max_xudp_sessions = 64\n\
+         xudp_recv_buffer_bytes = 65536\n\
+         listen_backlog = 128\n\
+         shutdown_drain_ms = 1000\n\
+         handshake_timeout_ms = 5000\n\
+         idle_timeout_ms = 10000\n\n\
+         [v2]\nlisten = \"{listen}\"\n\n\
+         [[v2.users]]\nname = \"phone\"\nkey = \"AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8\"\n"
+    )
+}
+
 fn write_temp_config(tag: &str, content: &str, mode: u32) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
 
@@ -848,6 +866,107 @@ fn check_accepts_valid_v2_section_and_reports_listener() {
         !String::from_utf8_lossy(&v1_out.stdout).contains("v2 listener:"),
         "unexpected v2 listener line in v1-only --check"
     );
+}
+
+#[test]
+fn check_accepts_v2_only_config_without_printing_secrets() {
+    let config = v2_only_config("127.0.0.1:8443");
+    let config_path = write_temp_config("v2-only-check", &config, 0o600);
+    let output = Command::new(env!("CARGO_BIN_EXE_beam"))
+        .args(["--check", "--config"])
+        .arg(&config_path)
+        .env("RUST_LOG", "error")
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&config_path);
+    assert!(
+        output.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stdout.contains("configuration is valid"), "{stdout}");
+    assert!(
+        stdout.contains("v2-only listener 127.0.0.1:8443 not bound"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "v2 listener: 127.0.0.1:8443 (sni=whatsapp.net, users=1, replay_window_secs=60, allow_private_egress=false, not bound)"
+        ),
+        "unexpected --check stdout: {stdout}"
+    );
+    let key = "AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8";
+    assert!(!stdout.contains(key), "key in stdout: {stdout}");
+    assert!(!stderr.contains(key), "key in stderr: {stderr}");
+}
+
+#[test]
+fn v2_only_server_runs_without_a_v1_listener_and_shuts_down_on_sigterm() {
+    use std::io::Read;
+    use std::net::{TcpListener, TcpStream};
+
+    let reserved = TcpListener::bind("127.0.0.1:0").expect("reserve loopback port");
+    let addr = reserved.local_addr().expect("reserved address");
+    drop(reserved);
+    let config = v2_only_config(&addr.to_string());
+    let config_path = write_temp_config("v2-only-run", &config, 0o600);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_beam"))
+        .arg("--config")
+        .arg(&config_path)
+        .env("RUST_LOG", "error")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn beam");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut connected = false;
+    while Instant::now() < deadline {
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
+            connected = true;
+            break;
+        }
+        if let Some(status) = child.try_wait().expect("poll child") {
+            let mut stderr = String::new();
+            child
+                .stderr
+                .take()
+                .expect("stderr pipe")
+                .read_to_string(&mut stderr)
+                .expect("read stderr");
+            let _ = std::fs::remove_file(&config_path);
+            panic!("beam exited before accepting v2 connections: {status:?}: {stderr}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if !connected {
+        let _ = child.kill();
+    }
+    let _ = std::fs::remove_file(&config_path);
+    assert!(connected, "v2 listener did not accept connections");
+
+    send_signal(child.id(), "TERM");
+    let exited = wait_for_exit(&mut child, Duration::from_secs(10));
+    if exited.is_none() {
+        let _ = child.kill();
+    }
+    let status = child.wait().expect("reap beam");
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        pipe.read_to_string(&mut stderr).expect("read stderr");
+    }
+    assert!(
+        exited.is_some(),
+        "beam did not exit after SIGTERM: {stderr}"
+    );
+    assert!(
+        status.success(),
+        "beam did not shut down cleanly on SIGTERM: {status:?}: {stderr}"
+    );
+    assert!(!stderr.contains("failed to bind"), "{stderr}");
 }
 
 #[test]

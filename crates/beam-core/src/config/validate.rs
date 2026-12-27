@@ -204,9 +204,22 @@ pub enum ValidationError {
     /// `v2.cert_path` or `v2.key_path` is empty or contains control characters.
     #[error("v2.cert_path and v2.key_path must be non-empty and contain no control characters")]
     V2TlsPathInvalid,
+    /// The v1 sections were only partially configured, or skipped without `[v2]`.
+    #[error(
+        "set all of [server], [user], and [reality], or omit all three for a v2-only config with [v2]"
+    )]
+    V1SectionsIncomplete,
 }
 
 impl Config {
+    /// Returns the v1 listener sections, or `None` for a v2-only config.
+    pub fn v1(&self) -> Option<(&ServerConfig, &UserConfig, &RealityConfig)> {
+        match (&self.server, &self.user, &self.reality) {
+            (Some(server), Some(user), Some(reality)) => Some((server, user, reality)),
+            _ => None,
+        }
+    }
+
     /// Checks derived descriptor demand against the service's soft limit.
     ///
     /// The estimate is intentionally conservative: a Vision Direct relay can
@@ -234,6 +247,24 @@ impl Config {
         let raw: RawConfig = toml::from_str(input).map_err(|error| ConfigError::Toml {
             message: sanitized_toml_error(&error, input),
         })?;
+        // Preserve the existing v1-only missing-section diagnostics when no
+        // v2-only mode can apply.
+        if raw.v2.is_none() {
+            let missing = if raw.server.is_none() {
+                Some("server")
+            } else if raw.user.is_none() {
+                Some("user")
+            } else if raw.reality.is_none() {
+                Some("reality")
+            } else {
+                None
+            };
+            if let Some(section) = missing {
+                return Err(ConfigError::Toml {
+                    message: format!("TOML schema error: missing required section `[{section}]`"),
+                });
+            }
+        }
         Self::try_from(raw).map_err(ConfigError::Validation)
     }
 
@@ -365,35 +396,59 @@ impl TryFrom<RawConfig> for Config {
             v2,
         } = raw;
 
-        let listen: SocketAddr = server.listen.parse().map_err(|_| ValidationError::Listen)?;
-        if listen.port() == 0 {
-            return Err(ValidationError::Listen);
-        }
-        let id = Uuid::parse_str(&user.id).map_err(|_| ValidationError::UserId)?;
-        if id.is_nil() || user.id.eq_ignore_ascii_case(NIL_UUID) {
-            return Err(ValidationError::UserIdNil);
-        }
-        let flow = parse_flow(&user.flow)?;
-        let private_key = decode_private_key(reality.private_key.as_str())?;
-        let short_ids = validate_short_ids(reality.short_ids)?;
-        let server_names = validate_server_names(reality.server_names)?;
-        let dest = parse_dest(&reality.dest)?;
+        let raw_v1 = match (server, user, reality) {
+            (Some(server), Some(user), Some(reality)) => Some((server, user, reality)),
+            (None, None, None) => None,
+            _ => return Err(ValidationError::V1SectionsIncomplete),
+        };
+        let (server, user, reality) = match raw_v1 {
+            Some((raw_server, raw_user, raw_reality)) => {
+                let listen: SocketAddr = raw_server
+                    .listen
+                    .parse()
+                    .map_err(|_| ValidationError::Listen)?;
+                if listen.port() == 0 {
+                    return Err(ValidationError::Listen);
+                }
+                let id = Uuid::parse_str(&raw_user.id).map_err(|_| ValidationError::UserId)?;
+                if id.is_nil() || raw_user.id.eq_ignore_ascii_case(NIL_UUID) {
+                    return Err(ValidationError::UserIdNil);
+                }
+                let flow = parse_flow(&raw_user.flow)?;
+                let private_key = decode_private_key(raw_reality.private_key.as_str())?;
+                let short_ids = validate_short_ids(raw_reality.short_ids)?;
+                let server_names = validate_server_names(raw_reality.server_names)?;
+                let dest = parse_dest(&raw_reality.dest)?;
+                (
+                    Some(ServerConfig {
+                        listen,
+                        allow_private_egress: raw_server.allow_private_egress,
+                    }),
+                    Some(UserConfig { id, flow }),
+                    Some(RealityConfig {
+                        private_key,
+                        short_ids,
+                        server_names,
+                        dest,
+                    }),
+                )
+            }
+            None => (None, None, None),
+        };
         let level = parse_log_level(&log.level)?;
         let limits = validate_limits(limits)?;
-        let v2 = v2.map(|raw_v2| validate_v2(raw_v2, listen)).transpose()?;
+        if server.is_none() && v2.is_none() {
+            return Err(ValidationError::V1SectionsIncomplete);
+        }
+        let v1_listen = server.as_ref().map(|server| server.listen);
+        let v2 = v2
+            .map(|raw_v2| validate_v2(raw_v2, v1_listen))
+            .transpose()?;
 
         Ok(Self {
-            server: ServerConfig {
-                listen,
-                allow_private_egress: server.allow_private_egress,
-            },
-            user: UserConfig { id, flow },
-            reality: RealityConfig {
-                private_key,
-                short_ids,
-                server_names,
-                dest,
-            },
+            server,
+            user,
+            reality,
             log: LogConfig { level },
             limits,
             v2,
@@ -403,12 +458,12 @@ impl TryFrom<RawConfig> for Config {
 
 const MAX_V2_REPLAY_WINDOW_SECS: u64 = 300;
 
-fn validate_v2(raw: RawV2, v1_listen: SocketAddr) -> Result<V2Config, ValidationError> {
+fn validate_v2(raw: RawV2, v1_listen: Option<SocketAddr>) -> Result<V2Config, ValidationError> {
     let listen: SocketAddr = raw.listen.parse().map_err(|_| ValidationError::V2Listen)?;
     if listen.port() == 0 {
         return Err(ValidationError::V2Listen);
     }
-    if listen == v1_listen {
+    if v1_listen == Some(listen) {
         return Err(ValidationError::V2ListenConflict);
     }
     if !is_plausible_dns_name(&raw.sni) {
@@ -847,16 +902,18 @@ idle_timeout_ms = 300000
     #[test]
     fn parses_valid_config() {
         let config = valid_config();
+        let (server, user, reality) = config.v1().expect("v1 sections present");
 
-        assert_eq!(config.server.listen, "127.0.0.1:443".parse().unwrap());
-        assert!(!config.server.allow_private_egress);
-        assert_eq!(config.user.id, Uuid::parse_str(TEST_UUID).unwrap());
-        assert_eq!(config.user.flow, Flow::XtlsRprxVision);
-        assert_eq!(&*config.reality.private_key, &[0x11_u8; 32]);
-        assert_eq!(config.reality.short_ids, vec![TEST_SHORT_ID]);
-        assert_eq!(config.reality.server_names, vec!["whatsapp.net"]);
-        assert_eq!(config.reality.dest.host, "whatsapp.net");
-        assert_eq!(config.reality.dest.port, 443);
+        assert_eq!(server.listen, "127.0.0.1:443".parse().unwrap());
+        assert!(!server.allow_private_egress);
+        assert_eq!(user.id, Uuid::parse_str(TEST_UUID).unwrap());
+        assert_eq!(user.flow, Flow::XtlsRprxVision);
+        assert_eq!(&*reality.private_key, &[0x11_u8; 32]);
+        assert_eq!(reality.short_ids, vec![TEST_SHORT_ID]);
+        assert_eq!(reality.server_names, vec!["whatsapp.net"]);
+        assert_eq!(reality.dest.host, "whatsapp.net");
+        assert_eq!(reality.dest.port, 443);
+        assert!(config.v2.is_none());
         assert_eq!(config.log.level, LogLevel::Warn);
         assert_eq!(config.limits.max_connections, 1024);
         assert_eq!(config.limits.max_udp_destinations, 2048);
@@ -1079,7 +1136,13 @@ idle_timeout_ms = 300000
         );
         assert_ne!(input, config_toml(&private_key()));
         let config = Config::from_toml_str(&input).unwrap();
-        assert!(config.server.allow_private_egress);
+        assert!(
+            config
+                .v1()
+                .expect("v1 sections present")
+                .0
+                .allow_private_egress
+        );
     }
 
     #[test]
@@ -1266,9 +1329,10 @@ idle_timeout_ms = 300000
                 .replace("dest = \"whatsapp.net:443\"", &format!("dest = \"{dest}\""));
             let config = Config::from_toml_str(&input)
                 .unwrap_or_else(|error| panic!("destination {dest:?} should be accepted: {error}"));
-            assert_eq!(config.reality.dest.host, expected_host);
-            assert_eq!(config.reality.dest.port, expected_port);
-            assert_eq!(config.reality.dest.to_string(), expected_display);
+            let reality = config.v1().expect("v1 sections present").2;
+            assert_eq!(reality.dest.host, expected_host);
+            assert_eq!(reality.dest.port, expected_port);
+            assert_eq!(reality.dest.to_string(), expected_display);
         }
     }
 
@@ -1757,5 +1821,138 @@ idle_timeout_ms = 300000
                 ConfigError::Validation(ValidationError::V2TlsPathInvalid)
             ));
         }
+    }
+
+    fn v2_only_toml() -> String {
+        r#"
+[log]
+level = "warn"
+
+[limits]
+max_connections = 1024
+max_udp_destinations = 2048
+max_preauth_per_ip = 128
+max_xudp_sessions = 256
+listen_backlog = 1024
+shutdown_drain_ms = 2000
+handshake_timeout_ms = 60000
+idle_timeout_ms = 300000
+
+[v2]
+listen = "127.0.0.1:8443"
+
+[[v2.users]]
+name = "phone"
+key = "AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8"
+"#
+        .to_owned()
+    }
+
+    #[test]
+    fn v2_only_config_validates_without_v1_sections() {
+        let config = Config::from_toml_str(&v2_only_toml()).expect("v2-only config must validate");
+        assert!(config.v1().is_none());
+        assert!(config.server.is_none());
+        assert!(config.user.is_none());
+        assert!(config.reality.is_none());
+        assert_eq!(config.log.level, LogLevel::Warn);
+        assert_eq!(config.limits.max_connections, 1024);
+        let v2 = config.v2.as_ref().expect("v2 section present");
+        assert_eq!(v2.listen, "127.0.0.1:8443".parse().unwrap());
+        assert_eq!(v2.users.len(), 1);
+    }
+
+    #[test]
+    fn v2_only_config_still_requires_log_limits_and_valid_v2() {
+        let base = v2_only_toml();
+        let log_block = "[log]\nlevel = \"warn\"\n\n";
+        let limits_block = concat!(
+            "[limits]\n",
+            "max_connections = 1024\n",
+            "max_udp_destinations = 2048\n",
+            "max_preauth_per_ip = 128\n",
+            "max_xudp_sessions = 256\n",
+            "listen_backlog = 1024\n",
+            "shutdown_drain_ms = 2000\n",
+            "handshake_timeout_ms = 60000\n",
+            "idle_timeout_ms = 300000\n\n",
+        );
+        for (name, input) in [
+            ("log", base.replace(log_block, "")),
+            ("limits", base.replace(limits_block, "")),
+        ] {
+            let error = Config::from_toml_str(&input).unwrap_err();
+            assert!(matches!(error, ConfigError::Toml { .. }), "{name}: {error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("missing required section `[{name}]`")),
+                "{name}: {error}"
+            );
+        }
+
+        let no_users = base.split("[[v2.users]]").next().unwrap();
+        let error = Config::from_toml_str(no_users).unwrap_err();
+        assert!(matches!(
+            error,
+            ConfigError::Validation(ValidationError::V2Users {
+                source: crate::v2::auth::AuthConfigError::NoIdentities
+            })
+        ));
+    }
+
+    #[test]
+    fn rejects_partial_v1_sections_and_configs_without_v1_or_v2() {
+        let base = v2_only_toml();
+        let partial_blocks = [
+            ("server", "[server]\nlisten = \"127.0.0.1:443\"\n\n"),
+            (
+                "user",
+                "[user]\nid = \"1b4e28ba-2fa1-4d6b-8a3c-1f9d6e2b7a0c\"\nflow = \"xtls-rprx-vision\"\n\n",
+            ),
+            (
+                "reality",
+                "[reality]\nprivate_key = \"ERERERERERERERERERERERERERERERERERERERERERE\"\nshort_ids = [\"deadbeefcafebabe\"]\nserver_names = [\"whatsapp.net\"]\ndest = \"whatsapp.net:443\"\n\n",
+            ),
+        ];
+        for (name, block) in partial_blocks {
+            let input = format!("{block}{base}");
+            let error = Config::from_toml_str(&input).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    ConfigError::Validation(ValidationError::V1SectionsIncomplete)
+                ),
+                "{name}: {error}"
+            );
+        }
+        let server_and_user = format!(
+            "[server]\nlisten = \"127.0.0.1:443\"\n\n[user]\nid = \"{TEST_UUID}\"\nflow = \"xtls-rprx-vision\"\n\n{base}"
+        );
+        assert!(matches!(
+            Config::from_toml_str(&server_and_user).unwrap_err(),
+            ConfigError::Validation(ValidationError::V1SectionsIncomplete)
+        ));
+
+        let v2_offset = base.find("[v2]").expect("v2 section in v2-only fixture");
+        let without_v2 = &base[..v2_offset];
+        let error = Config::from_toml_str(without_v2).unwrap_err();
+        assert!(matches!(error, ConfigError::Toml { .. }), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("missing required section `[server]`"),
+            "{error}"
+        );
+
+        let server_without_v2 = format!("[server]\nlisten = \"127.0.0.1:443\"\n\n{without_v2}");
+        let error = Config::from_toml_str(&server_without_v2).unwrap_err();
+        assert!(matches!(error, ConfigError::Toml { .. }), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("missing required section `[user]`"),
+            "{error}"
+        );
     }
 }

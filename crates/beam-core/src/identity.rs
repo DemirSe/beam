@@ -200,9 +200,10 @@ idle_timeout_ms = 300000
         );
 
         let config = Config::from_toml_str(&toml).expect("generated identity must validate");
-        assert_eq!(config.user.id, user_id);
-        assert_eq!(config.reality.short_ids, vec![short_id]);
-        assert_eq!(config.reality.server_names, vec![SERVER_NAME.to_owned()]);
+        let (_, user, reality) = config.v1().expect("v1 sections present");
+        assert_eq!(user.id, user_id);
+        assert_eq!(reality.short_ids, vec![short_id]);
+        assert_eq!(reality.server_names, vec![SERVER_NAME.to_owned()]);
     }
 
     #[test]

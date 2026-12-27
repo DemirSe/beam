@@ -601,8 +601,9 @@ mod tests {
         );
         let parsed = beam_core::config::Config::from_toml_str(&full_toml)
             .expect("server-toml fragment must form a valid config");
-        assert_eq!(parsed.user.id.to_string(), user_id);
-        assert_eq!(parsed.reality.server_names, vec!["example.com"]);
+        let (_, user, reality) = parsed.v1().expect("v1 sections present");
+        assert_eq!(user.id.to_string(), user_id);
+        assert_eq!(reality.server_names, vec!["example.com"]);
         // The generated guidance budget must comfortably exceed the client
         // pool TTL (30 s) plus a handshake RTT, or every parked warm dies
         // server-side before it can be consumed.

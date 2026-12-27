@@ -411,14 +411,24 @@ async fn async_main(
         // same runtime configuration catches derived failures (XUDP limits,
         // TLS material) before systemd's ExecStartPre says OK and the
         // real start crash-loops. This performs no bind or network I/O.
-        build_tls_config(&config)
-            .with_context(|| format!("invalid runtime configuration in `{config_path}`"))?;
+        if config.v1().is_some() {
+            build_tls_config(&config)
+                .with_context(|| format!("invalid runtime configuration in `{config_path}`"))?;
+        }
         let mut stdout = std::io::stdout().lock();
-        writeln!(
-            stdout,
-            "configuration is valid: {config_path} (beam {VERSION}; listener {} not bound)",
-            config.server.listen
-        )
+        match (&config.server, &config.v2) {
+            (Some(server), _) => writeln!(
+                stdout,
+                "configuration is valid: {config_path} (beam {VERSION}; listener {} not bound)",
+                server.listen
+            ),
+            (None, Some(v2)) => writeln!(
+                stdout,
+                "configuration is valid: {config_path} (beam {VERSION}; v2-only listener {} not bound)",
+                v2.listen
+            ),
+            (None, None) => anyhow::bail!("configuration has no listener"),
+        }
         .context("could not write configuration check result")?;
         if config.limits.max_preauth_per_ip != max_preauth_per_ip {
             writeln!(
@@ -565,15 +575,24 @@ async fn async_main(
         pipe_size = relay_pipe_size,
         "relay pipe budget"
     );
-    let tls_config = Arc::new(
-        build_tls_config(&config)
-            .with_context(|| format!("invalid runtime configuration in `{config_path}`"))?
-            .with_connection_limiter(Arc::clone(&authenticated))
-            .with_splice_limiter(splice_permits)
-            .with_relay_pipe_size(relay_pipe_size),
-    );
-    let listener = bind_listener(config.server.listen, config.limits.listen_backlog)?;
-    let ipv6_only = listener_ipv6_only_label(&listener, config.server.listen);
+    let tls_config = match config.v1() {
+        Some(_) => Some(Arc::new(
+            build_tls_config(&config)
+                .with_context(|| format!("invalid runtime configuration in `{config_path}`"))?
+                .with_connection_limiter(Arc::clone(&authenticated))
+                .with_splice_limiter(splice_permits)
+                .with_relay_pipe_size(relay_pipe_size),
+        )),
+        None => None,
+    };
+    let (listener, ipv6_only) = match &config.server {
+        Some(server) => {
+            let listener = bind_listener(server.listen, config.limits.listen_backlog)?;
+            let ipv6_only = listener_ipv6_only_label(&listener, server.listen);
+            (Some(listener), Some(ipv6_only))
+        }
+        None => (None, None),
+    };
     let (v2_shutdown_tx, v2_shutdown_rx) = tokio::sync::watch::channel(false);
     let v2_task = if let Some(v2) = &config.v2 {
         let v2_cfg =
@@ -588,11 +607,15 @@ async fn async_main(
             users = v2.users.len(),
             replay_window_secs = v2.replay_window_secs,
             allow_private_egress = v2.allow_private_egress,
-            "beam v2 listener active (side-by-side)"
+            v2_only = config.v1().is_none(),
+            "beam v2 listener active"
         );
         let shared_authenticated = Arc::clone(&authenticated);
         let shared_preauth = Arc::clone(&preauth);
-        let shared_metrics = tls_config.metrics();
+        let shared_metrics = tls_config.as_ref().map_or_else(
+            || Arc::new(beam_core::metrics::Metrics::default()),
+            |tls| tls.metrics(),
+        );
         let mut shutdown = v2_shutdown_rx;
         Some(tokio::spawn(async move {
             let mut backoff = ACCEPT_BACKOFF_START;
@@ -670,148 +693,150 @@ async fn async_main(
     } else {
         None
     };
-    let metrics = tls_config.metrics();
-    let xudp_limiter = tls_config.xudp_limiter();
+    if let (Some(server), Some(v1_tls)) = (config.server.as_ref(), tls_config.as_ref()) {
+        let metrics = v1_tls.metrics();
+        let xudp_limiter = v1_tls.xudp_limiter();
 
-    tracing::info!(
-        version = VERSION,
-        listen = %config.server.listen,
-        ipv6_only,
-        max_connections,
-        max_pending_handshakes,
-        max_preauth_per_ip,
-        max_xudp_sessions = config.limits.max_xudp_sessions,
-        xudp_per_mux_limit,
-        xudp_per_mux_binding,
-        listen_backlog_requested = config.limits.listen_backlog,
-        listen_backlog_host_cap = ?host_somaxconn,
-        shutdown_drain_ms = config.limits.shutdown_drain_ms,
-        "beam listening"
-    );
+        tracing::info!(
+            version = VERSION,
+            listen = %server.listen,
+            ipv6_only = ipv6_only.unwrap_or("n/a"),
+            max_connections,
+            max_pending_handshakes,
+            max_preauth_per_ip,
+            max_xudp_sessions = config.limits.max_xudp_sessions,
+            xudp_per_mux_limit,
+            xudp_per_mux_binding,
+            listen_backlog_requested = config.limits.listen_backlog,
+            listen_backlog_host_cap = ?host_somaxconn,
+            shutdown_drain_ms = config.limits.shutdown_drain_ms,
+            "beam listening"
+        );
 
-    let metrics_task = Arc::clone(&metrics);
-    let preauth_gauge = Arc::clone(&preauth);
-    let authenticated_gauge = Arc::clone(&authenticated);
-    let replay_config = Arc::clone(&tls_config);
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_secs(60));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut last = metrics_task.snapshot();
-        let mut last_preauth_active =
-            max_pending_handshakes.saturating_sub(preauth_gauge.available_permits());
-        let mut last_authenticated_active =
-            max_connections.saturating_sub(authenticated_gauge.available_permits());
-        let mut last_xudp = xudp_limiter.stats();
-        let mut last_pressure = PressureCounters::from_snapshot(&last);
-        let mut last_replay = replay_config.replay_stats();
-        loop {
-            ticker.tick().await;
-            let current = metrics_task.snapshot();
-            let preauth_active =
+        let metrics_task = Arc::clone(&metrics);
+        let preauth_gauge = Arc::clone(&preauth);
+        let authenticated_gauge = Arc::clone(&authenticated);
+        let replay_config = Arc::clone(v1_tls);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(60));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last = metrics_task.snapshot();
+            let mut last_preauth_active =
                 max_pending_handshakes.saturating_sub(preauth_gauge.available_permits());
-            let authenticated_active =
+            let mut last_authenticated_active =
                 max_connections.saturating_sub(authenticated_gauge.available_permits());
-            let xudp = xudp_limiter.stats();
-            let replay = replay_config.replay_stats();
-            let pressure = PressureCounters::from_snapshot(&current);
-            if pressure != last_pressure {
-                let delta = pressure.delta(last_pressure);
-                emit_pressure_warning(
-                    delta,
-                    replay,
-                    xudp.high_water,
-                    preauth_active,
-                    authenticated_active,
-                );
-                last_pressure = pressure;
+            let mut last_xudp = xudp_limiter.stats();
+            let mut last_pressure = PressureCounters::from_snapshot(&last);
+            let mut last_replay = replay_config.replay_stats();
+            loop {
+                ticker.tick().await;
+                let current = metrics_task.snapshot();
+                let preauth_active =
+                    max_pending_handshakes.saturating_sub(preauth_gauge.available_permits());
+                let authenticated_active =
+                    max_connections.saturating_sub(authenticated_gauge.available_permits());
+                let xudp = xudp_limiter.stats();
+                let replay = replay_config.replay_stats();
+                let pressure = PressureCounters::from_snapshot(&current);
+                if pressure != last_pressure {
+                    let delta = pressure.delta(last_pressure);
+                    emit_pressure_warning(
+                        delta,
+                        replay,
+                        xudp.high_water,
+                        preauth_active,
+                        authenticated_active,
+                    );
+                    last_pressure = pressure;
+                }
+                if current != last
+                    || preauth_active != last_preauth_active
+                    || authenticated_active != last_authenticated_active
+                    || xudp != last_xudp
+                    || replay != last_replay
+                {
+                    tracing::info!(
+                        preauth_rejected = current.preauth_rejected,
+                        preauth_rejected_global = current.preauth_rejected_global,
+                        preauth_rejected_per_ip = current.preauth_rejected_per_ip,
+                        cover_limited = current.cover_limited,
+                        cover_limited_global = current.cover_limited_global,
+                        cover_limited_per_ip = current.cover_limited_per_ip,
+                        connection_limited = current.connection_limited,
+                        accept_errors = current.accept_errors,
+                        accept_errors_resource = current.accept_errors_resource,
+                        xudp_rejected_per_stream = current.xudp_rejected_per_stream,
+                        xudp_rejected_global = current.xudp_rejected_global,
+                        xudp_retained_evicted = current.xudp_retained_evicted,
+                        xudp_replies_dropped = current.xudp_replies_dropped,
+                        xudp_send_dropped = current.xudp_send_dropped,
+                        xudp_end_dropped = current.xudp_end_dropped,
+                        replay_rejected = current.replay_rejected,
+                        replay_cache_full = current.replay_cache_full,
+                        auth_failures = current.auth_failures,
+                        auth_parse_failed = current.auth_parse_failed,
+                        auth_tls13_required = current.auth_tls13_required,
+                        auth_server_name_mismatch = current.auth_server_name_mismatch,
+                        auth_invalid_session_id = current.auth_invalid_session_id,
+                        auth_key_share_invalid = current.auth_key_share_invalid,
+                        auth_key_agreement_failed = current.auth_key_agreement_failed,
+                        auth_decrypt_failed = current.auth_decrypt_failed,
+                        auth_unsupported_client_version = current.auth_unsupported_client_version,
+                        auth_timestamp_out_of_range = current.auth_timestamp_out_of_range,
+                        auth_unknown_short_id = current.auth_unknown_short_id,
+                        auth_other_failed = current.auth_other_failed,
+                        replay_cache_entries = replay.entries,
+                        replay_in_flight = replay.in_flight,
+                        replay_capacity = replay.capacity,
+                        splice_fallback = current.splice_fallback,
+                        splice_permit_exhausted = current.splice_permit_exhausted,
+                        splice_fd_error = current.splice_fd_error,
+                        relay_shutdown_timeout = current.relay_shutdown_timeout,
+                        xudp_new_frames = current.xudp_new_frames,
+                        xudp_new_global_id = current.xudp_new_global_id,
+                        xudp_new_failed = current.xudp_new_failed,
+                        xudp_resolution_rejected = current.xudp_resolution_rejected,
+                        xudp_end_frames = current.xudp_end_frames,
+                        xudp_admitted_fresh = current.xudp_admitted_fresh,
+                        xudp_admitted_reattach = current.xudp_admitted_reattach,
+                        xudp_closed_end = current.xudp_closed_end,
+                        xudp_closed_replaced = current.xudp_closed_replaced,
+                        xudp_closed_idle = current.xudp_closed_idle,
+                        xudp_closed_error = current.xudp_closed_error,
+                        xudp_closed_mux = current.xudp_closed_mux,
+                        xudp_retained_inserted = current.xudp_retained_inserted,
+                        xudp_retained_reattached = current.xudp_retained_reattached,
+                        xudp_retained_expired = current.xudp_retained_expired,
+                        xudp_retained_replaced = current.xudp_retained_replaced,
+                        xudp_retained_discarded = current.xudp_retained_discarded,
+                        xudp_active = xudp.active,
+                        xudp_retained = xudp.retained,
+                        xudp_live_tables = xudp.live_tables,
+                        xudp_live_handlers = xudp.live_handlers,
+                        xudp_used = xudp.used,
+                        xudp_available = xudp.available,
+                        xudp_high_water = xudp.high_water,
+                        xudp_unattributed = xudp.unattributed,
+                        preauth_active,
+                        authenticated_active,
+                        "runtime counters"
+                    );
+                    last = current;
+                    last_preauth_active = preauth_active;
+                    last_authenticated_active = authenticated_active;
+                    last_xudp = xudp;
+                    last_replay = replay;
+                }
+                // Idle-only: trim freed heap pages to the OS once a minute,
+                // never while handshakes, connections, or XUDP sessions run.
+                if idle_trim_due(preauth_active, authenticated_active, xudp.active)
+                    && beam_sys::trim_allocator_heap()
+                {
+                    tracing::debug!("trimmed idle allocator heap");
+                }
             }
-            if current != last
-                || preauth_active != last_preauth_active
-                || authenticated_active != last_authenticated_active
-                || xudp != last_xudp
-                || replay != last_replay
-            {
-                tracing::info!(
-                    preauth_rejected = current.preauth_rejected,
-                    preauth_rejected_global = current.preauth_rejected_global,
-                    preauth_rejected_per_ip = current.preauth_rejected_per_ip,
-                    cover_limited = current.cover_limited,
-                    cover_limited_global = current.cover_limited_global,
-                    cover_limited_per_ip = current.cover_limited_per_ip,
-                    connection_limited = current.connection_limited,
-                    accept_errors = current.accept_errors,
-                    accept_errors_resource = current.accept_errors_resource,
-                    xudp_rejected_per_stream = current.xudp_rejected_per_stream,
-                    xudp_rejected_global = current.xudp_rejected_global,
-                    xudp_retained_evicted = current.xudp_retained_evicted,
-                    xudp_replies_dropped = current.xudp_replies_dropped,
-                    xudp_send_dropped = current.xudp_send_dropped,
-                    xudp_end_dropped = current.xudp_end_dropped,
-                    replay_rejected = current.replay_rejected,
-                    replay_cache_full = current.replay_cache_full,
-                    auth_failures = current.auth_failures,
-                    auth_parse_failed = current.auth_parse_failed,
-                    auth_tls13_required = current.auth_tls13_required,
-                    auth_server_name_mismatch = current.auth_server_name_mismatch,
-                    auth_invalid_session_id = current.auth_invalid_session_id,
-                    auth_key_share_invalid = current.auth_key_share_invalid,
-                    auth_key_agreement_failed = current.auth_key_agreement_failed,
-                    auth_decrypt_failed = current.auth_decrypt_failed,
-                    auth_unsupported_client_version = current.auth_unsupported_client_version,
-                    auth_timestamp_out_of_range = current.auth_timestamp_out_of_range,
-                    auth_unknown_short_id = current.auth_unknown_short_id,
-                    auth_other_failed = current.auth_other_failed,
-                    replay_cache_entries = replay.entries,
-                    replay_in_flight = replay.in_flight,
-                    replay_capacity = replay.capacity,
-                    splice_fallback = current.splice_fallback,
-                    splice_permit_exhausted = current.splice_permit_exhausted,
-                    splice_fd_error = current.splice_fd_error,
-                    relay_shutdown_timeout = current.relay_shutdown_timeout,
-                    xudp_new_frames = current.xudp_new_frames,
-                    xudp_new_global_id = current.xudp_new_global_id,
-                    xudp_new_failed = current.xudp_new_failed,
-                    xudp_resolution_rejected = current.xudp_resolution_rejected,
-                    xudp_end_frames = current.xudp_end_frames,
-                    xudp_admitted_fresh = current.xudp_admitted_fresh,
-                    xudp_admitted_reattach = current.xudp_admitted_reattach,
-                    xudp_closed_end = current.xudp_closed_end,
-                    xudp_closed_replaced = current.xudp_closed_replaced,
-                    xudp_closed_idle = current.xudp_closed_idle,
-                    xudp_closed_error = current.xudp_closed_error,
-                    xudp_closed_mux = current.xudp_closed_mux,
-                    xudp_retained_inserted = current.xudp_retained_inserted,
-                    xudp_retained_reattached = current.xudp_retained_reattached,
-                    xudp_retained_expired = current.xudp_retained_expired,
-                    xudp_retained_replaced = current.xudp_retained_replaced,
-                    xudp_retained_discarded = current.xudp_retained_discarded,
-                    xudp_active = xudp.active,
-                    xudp_retained = xudp.retained,
-                    xudp_live_tables = xudp.live_tables,
-                    xudp_live_handlers = xudp.live_handlers,
-                    xudp_used = xudp.used,
-                    xudp_available = xudp.available,
-                    xudp_high_water = xudp.high_water,
-                    xudp_unattributed = xudp.unattributed,
-                    preauth_active,
-                    authenticated_active,
-                    "runtime counters"
-                );
-                last = current;
-                last_preauth_active = preauth_active;
-                last_authenticated_active = authenticated_active;
-                last_xudp = xudp;
-                last_replay = replay;
-            }
-            // Idle-only: trim freed heap pages to the OS once a minute,
-            // never while handshakes, connections, or XUDP sessions run.
-            if idle_trim_due(preauth_active, authenticated_active, xudp.active)
-                && beam_sys::trim_allocator_heap()
-            {
-                tracing::debug!("trimmed idle allocator heap");
-            }
-        }
-    });
+        });
+    }
 
     // Only now, with the listener bound and the accept loop about to select on
     // them, do the termination signals become our responsibility. A signal that
@@ -824,63 +849,71 @@ async fn async_main(
     // keep the listener alive and retry with a bounded backoff instead of
     // dropping the runtime (and any in-flight blocking relays) on the first
     // error.
-    let mut accept_backoff = ACCEPT_BACKOFF_START;
-    let first_signal = loop {
-        let accepted = tokio::select! {
-            biased;
-            signal = termination_signal(&mut sigterm, &mut sigint) => break signal,
-            accepted = listener.accept() => accepted,
-        };
-        let (stream, peer) = match accepted {
-            Ok(accepted) => {
-                accept_backoff = ACCEPT_BACKOFF_START;
-                accepted
-            }
-            Err(error) => {
-                let failure = beam_sys::AcceptError::classify(&error);
-                record_accept_failure(&metrics, failure);
-                tracing::warn!(
-                    %error,
-                    reason = failure.as_str(),
-                    backoff_ms = accept_backoff.as_millis(),
-                    "listener accept failed; retrying"
-                );
-                tokio::select! {
+    let first_signal = match (listener, tls_config.as_ref(), config.server.as_ref()) {
+        (Some(listener), Some(v1_tls), Some(_)) => {
+            let metrics = v1_tls.metrics();
+            let mut accept_backoff = ACCEPT_BACKOFF_START;
+            let first_signal = loop {
+                let accepted = tokio::select! {
                     biased;
                     signal = termination_signal(&mut sigterm, &mut sigint) => break signal,
-                    _ = sleep(accept_backoff) => {}
-                }
-                accept_backoff = next_accept_backoff(accept_backoff);
-                continue;
-            }
-        };
-        // Never block the accept loop on data-path capacity. If every
-        // pre-auth slot is held, drop this connection and keep draining the
-        // kernel backlog; a stalled accept loop turns a handshake flood into a
-        // total outage.
-        let preauth_permit = match preauth.try_acquire(peer.ip()) {
-            Ok(permit) => permit,
-            Err(reject) => {
-                metrics.record_preauth_rejection(reject);
-                tracing::debug!(%peer, ?reject, "pre-auth handshake limit reached; dropping");
-                drop(stream);
-                tokio::task::yield_now().await;
-                continue;
-            }
-        };
-        let tls_config = Arc::clone(&tls_config);
+                    accepted = listener.accept() => accepted,
+                };
+                let (stream, peer) = match accepted {
+                    Ok(accepted) => {
+                        accept_backoff = ACCEPT_BACKOFF_START;
+                        accepted
+                    }
+                    Err(error) => {
+                        let failure = beam_sys::AcceptError::classify(&error);
+                        record_accept_failure(&metrics, failure);
+                        tracing::warn!(
+                            %error,
+                            reason = failure.as_str(),
+                            backoff_ms = accept_backoff.as_millis(),
+                            "listener accept failed; retrying"
+                        );
+                        tokio::select! {
+                            biased;
+                            signal = termination_signal(&mut sigterm, &mut sigint) => break signal,
+                            _ = sleep(accept_backoff) => {}
+                        }
+                        accept_backoff = next_accept_backoff(accept_backoff);
+                        continue;
+                    }
+                };
+                // Never block the accept loop on data-path capacity. If every
+                // pre-auth slot is held, drop this connection and keep draining the
+                // kernel backlog; a stalled accept loop turns a handshake flood into a
+                // total outage.
+                let preauth_permit = match preauth.try_acquire(peer.ip()) {
+                    Ok(permit) => permit,
+                    Err(reject) => {
+                        metrics.record_preauth_rejection(reject);
+                        tracing::debug!(%peer, ?reject, "pre-auth handshake limit reached; dropping");
+                        drop(stream);
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
+                };
+                let tls_config = Arc::clone(v1_tls);
 
-        tokio::spawn(async move {
-            configure_accepted_socket(&stream, peer);
+                tokio::spawn(async move {
+                    configure_accepted_socket(&stream, peer);
 
-            match handle_connection_admitted(stream, tls_config, Some(preauth_permit)).await {
-                Ok(outcome) => tracing::debug!(%peer, ?outcome, "connection finished"),
-                Err(error) => tracing::debug!(%peer, %error, "connection failed"),
-            }
-        });
+                    match handle_connection_admitted(stream, tls_config, Some(preauth_permit)).await
+                    {
+                        Ok(outcome) => tracing::debug!(%peer, ?outcome, "connection finished"),
+                        Err(error) => tracing::debug!(%peer, %error, "connection failed"),
+                    }
+                });
+            };
+            // Stop accepting immediately, then let established connections finish.
+            drop(listener);
+            first_signal
+        }
+        _ => termination_signal(&mut sigterm, &mut sigint).await,
     };
-    // Stop accepting immediately, then let established connections finish.
-    drop(listener);
     let _ = v2_shutdown_tx.send(true);
     if let Some(task) = v2_task {
         let _ = task.await;
@@ -895,7 +928,9 @@ async fn async_main(
         // pre-auth. Read the predecessor first to avoid missing that handoff.
         preauth.available_permits() < max_pending_handshakes
             || authenticated.available_permits() < max_connections
-            || tls_config.cover_inflight() > 0
+            || tls_config
+                .as_ref()
+                .is_some_and(|tls| tls.cover_inflight() > 0)
     };
     let drain_deadline = match drain_connections(
         deadline,
@@ -912,7 +947,7 @@ async fn async_main(
             tracing::warn!(
                 authenticated_remaining = max_connections - authenticated.available_permits(),
                 preauth_remaining = max_pending_handshakes - preauth.available_permits(),
-                cover_remaining = tls_config.cover_inflight(),
+                cover_remaining = tls_config.as_ref().map_or(0, |tls| tls.cover_inflight()),
                 "shutdown drain deadline reached; starting runtime shutdown"
             );
             true
@@ -1075,13 +1110,15 @@ fn listener_ipv6_only_label(listener: &TcpListener, address: SocketAddr) -> &'st
 /// Returns the identity fields that still hold the published sample values.
 fn sample_identity_fields(config: &Config) -> Vec<String> {
     let mut fields = Vec::new();
-    if config.user.id.is_nil() {
+    let Some((_, user, reality)) = config.v1() else {
+        return fields;
+    };
+    if user.id.is_nil() {
         fields.push("user.id".to_owned());
     }
     // X25519 clamping ignores the low three bits and fixes the top two bits.
     // Compare every effective key bit without copying the secret.
-    let key_difference = config
-        .reality
+    let key_difference = reality
         .private_key
         .iter()
         .zip(SAMPLE_PRIVATE_KEY)
@@ -1097,7 +1134,7 @@ fn sample_identity_fields(config: &Config) -> Vec<String> {
     if key_difference == 0 {
         fields.push("reality.private_key".to_owned());
     }
-    for (index, short_id) in config.reality.short_ids.iter().enumerate() {
+    for (index, short_id) in reality.short_ids.iter().enumerate() {
         if short_id.eq_ignore_ascii_case(SAMPLE_SHORT_ID) {
             fields.push(format!("reality.short_ids[{index}]"));
         }
@@ -1464,7 +1501,8 @@ fn build_v2_server_config(
 }
 
 fn build_tls_config(config: &Config) -> anyhow::Result<TlsServerConfig> {
-    let destination = &config.reality.dest;
+    let (server, user, reality) = config.v1().context("v1 runtime configuration is absent")?;
+    let destination = &reality.dest;
     let address = match destination.host.parse::<IpAddr>() {
         Ok(IpAddr::V4(address)) => Address::Ipv4(address),
         Ok(IpAddr::V6(address)) => Address::Ipv6(address),
@@ -1474,7 +1512,7 @@ fn build_tls_config(config: &Config) -> anyhow::Result<TlsServerConfig> {
         address,
         port: destination.port,
     };
-    let user_id = *config.user.id.as_bytes();
+    let user_id = *user.id.as_bytes();
 
     let udp_io = udp_io_timeout(config.limits.idle_timeout_ms);
     tracing::info!(udp_io_timeout = ?udp_io, "independent UDP I/O deadline");
@@ -1497,9 +1535,9 @@ fn build_tls_config(config: &Config) -> anyhow::Result<TlsServerConfig> {
     xudp.validate().context("invalid XUDP limits")?;
 
     let tls = TlsServerConfig::new(
-        *config.reality.private_key,
-        config.reality.short_ids.clone(),
-        config.reality.server_names.clone(),
+        *reality.private_key,
+        reality.short_ids.clone(),
+        reality.server_names.clone(),
         [0, 0, 0],
         [255, 255, 255],
         Some(REALITY_TIMESTAMP_WINDOW),
@@ -1521,7 +1559,7 @@ fn build_tls_config(config: &Config) -> anyhow::Result<TlsServerConfig> {
             .with_metrics(metrics),
         )
         .with_relay_idle_timeout(Duration::from_millis(config.limits.idle_timeout_ms))
-        .with_allow_private_egress(config.server.allow_private_egress);
+        .with_allow_private_egress(server.allow_private_egress);
     Ok(tls)
 }
 
@@ -1701,9 +1739,11 @@ idle_timeout_ms = 300000
 
     fn sample_config() -> Config {
         let mut config = valid_test_config();
-        config.user.id = "00000000-0000-0000-0000-000000000000".parse().unwrap();
-        config.reality.private_key = zeroize::Zeroizing::new(SAMPLE_PRIVATE_KEY);
-        config.reality.short_ids = vec![SAMPLE_SHORT_ID.to_owned()];
+        config.user.as_mut().expect("v1 user").id =
+            "00000000-0000-0000-0000-000000000000".parse().unwrap();
+        let reality = config.reality.as_mut().expect("v1 reality");
+        reality.private_key = zeroize::Zeroizing::new(SAMPLE_PRIVATE_KEY);
+        reality.short_ids = vec![SAMPLE_SHORT_ID.to_owned()];
         config
     }
 
@@ -1722,16 +1762,17 @@ idle_timeout_ms = 300000
 
         // A partly replaced identity must still name every leftover field.
         let mut only_user = sample_config();
-        only_user.reality.private_key = zeroize::Zeroizing::new([0x11; 32]);
-        only_user.reality.short_ids = vec!["deadbeef".to_owned()];
+        let reality = only_user.reality.as_mut().expect("v1 reality");
+        reality.private_key = zeroize::Zeroizing::new([0x11; 32]);
+        reality.short_ids = vec!["deadbeef".to_owned()];
         assert_eq!(
             sample_identity_fields(&only_user),
             vec!["user.id".to_owned()]
         );
 
         let mut only_key = sample_config();
-        only_key.user.id = replaced_id;
-        only_key.reality.short_ids = vec!["deadbeef".to_owned()];
+        only_key.user.as_mut().expect("v1 user").id = replaced_id;
+        only_key.reality.as_mut().expect("v1 reality").short_ids = vec!["deadbeef".to_owned()];
         assert_eq!(
             sample_identity_fields(&only_key),
             vec!["reality.private_key".to_owned()]
@@ -1740,18 +1781,20 @@ idle_timeout_ms = 300000
         // The validator accepts uppercase short IDs, so the sample match must
         // not depend on the stored case, and the report must carry the slot.
         let mut later_slot = sample_config();
-        later_slot.user.id = replaced_id;
-        later_slot.reality.private_key = zeroize::Zeroizing::new([0x11; 32]);
-        later_slot.reality.short_ids = vec!["deadbeef".to_owned(), "0123456789ABCDEF".to_owned()];
+        later_slot.user.as_mut().expect("v1 user").id = replaced_id;
+        let reality = later_slot.reality.as_mut().expect("v1 reality");
+        reality.private_key = zeroize::Zeroizing::new([0x11; 32]);
+        reality.short_ids = vec!["deadbeef".to_owned(), "0123456789ABCDEF".to_owned()];
         assert_eq!(
             sample_identity_fields(&later_slot),
             vec!["reality.short_ids[1]".to_owned()]
         );
 
         let mut replaced = sample_config();
-        replaced.user.id = replaced_id;
-        replaced.reality.private_key = zeroize::Zeroizing::new([0x11; 32]);
-        replaced.reality.short_ids = vec!["deadbeef".to_owned()];
+        replaced.user.as_mut().expect("v1 user").id = replaced_id;
+        let reality = replaced.reality.as_mut().expect("v1 reality");
+        reality.private_key = zeroize::Zeroizing::new([0x11; 32]);
+        reality.short_ids = vec!["deadbeef".to_owned()];
         assert!(sample_identity_fields(&replaced).is_empty());
     }
 
@@ -1760,9 +1803,11 @@ idle_timeout_ms = 300000
         assert!(reject_sample_identity(&valid_test_config()).is_ok());
 
         let mut config = valid_test_config();
-        config.user.id = "00000000-0000-0000-0000-000000000000".parse().unwrap();
-        config.reality.private_key = zeroize::Zeroizing::new(SAMPLE_PRIVATE_KEY);
-        config.reality.short_ids = vec![SAMPLE_SHORT_ID.to_owned()];
+        config.user.as_mut().expect("v1 user").id =
+            "00000000-0000-0000-0000-000000000000".parse().unwrap();
+        let reality = config.reality.as_mut().expect("v1 reality");
+        reality.private_key = zeroize::Zeroizing::new(SAMPLE_PRIVATE_KEY);
+        reality.short_ids = vec![SAMPLE_SHORT_ID.to_owned()];
         let error = reject_sample_identity(&config)
             .expect_err("sample identity must fail startup")
             .to_string();
@@ -1784,9 +1829,10 @@ idle_timeout_ms = 300000
         // All 32 encodings differ only in bits discarded by X25519 clamping.
         for low in 0..8 {
             for high in 0..4 {
-                *config.reality.private_key = SAMPLE_PRIVATE_KEY;
-                config.reality.private_key[0] = (SAMPLE_PRIVATE_KEY[0] & 0xf8) | low;
-                config.reality.private_key[31] = (SAMPLE_PRIVATE_KEY[31] & 0x3f) | (high << 6);
+                let reality = config.reality.as_mut().expect("v1 reality");
+                *reality.private_key = SAMPLE_PRIVATE_KEY;
+                reality.private_key[0] = (SAMPLE_PRIVATE_KEY[0] & 0xf8) | low;
+                reality.private_key[31] = (SAMPLE_PRIVATE_KEY[31] & 0x3f) | (high << 6);
                 assert_eq!(sample_identity_fields(&config), vec!["reality.private_key"]);
             }
         }
@@ -1796,11 +1842,38 @@ idle_timeout_ms = 300000
                 if (index == 0 && bit < 3) || (index == 31 && bit >= 6) {
                     continue;
                 }
-                *config.reality.private_key = SAMPLE_PRIVATE_KEY;
-                config.reality.private_key[index] ^= 1 << bit;
+                let reality = config.reality.as_mut().expect("v1 reality");
+                *reality.private_key = SAMPLE_PRIVATE_KEY;
+                reality.private_key[index] ^= 1 << bit;
                 assert!(sample_identity_fields(&config).is_empty());
             }
         }
+    }
+
+    #[test]
+    fn v2_only_config_has_no_v1_sample_identity_fields() {
+        let config = Config::from_toml_str(
+            r#"
+[log]
+level = "warn"
+
+[limits]
+max_connections = 64
+max_udp_destinations = 64
+handshake_timeout_ms = 5000
+idle_timeout_ms = 10000
+
+[v2]
+listen = "127.0.0.1:8443"
+
+[[v2.users]]
+name = "phone"
+key = "AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8"
+"#,
+        )
+        .expect("v2-only config must validate");
+        assert!(sample_identity_fields(&config).is_empty());
+        assert!(reject_sample_identity(&config).is_ok());
     }
 
     #[test]

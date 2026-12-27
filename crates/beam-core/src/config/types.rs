@@ -13,17 +13,17 @@ use zeroize::Zeroizing;
 /// Validated beam configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
-    /// Listener configuration.
-    pub server: ServerConfig,
-    /// The single VLESS user.
-    pub user: UserConfig,
-    /// REALITY authentication material and cover destination.
-    pub reality: RealityConfig,
+    /// v1 listener configuration; `None` for a v2-only server.
+    pub server: Option<ServerConfig>,
+    /// The single v1 VLESS user; `None` for a v2-only server.
+    pub user: Option<UserConfig>,
+    /// v1 REALITY authentication material and cover destination; `None` for a v2-only server.
+    pub reality: Option<RealityConfig>,
     /// Logging configuration.
     pub log: LogConfig,
     /// Resource limits and timeouts.
     pub limits: LimitsConfig,
-    /// Optional side-by-side Beam v2 listener configuration.
+    /// Optional side-by-side or v2-only Beam v2 listener configuration.
     pub v2: Option<V2Config>,
 }
 
@@ -224,9 +224,12 @@ impl fmt::Debug for V2UserConfig {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RawConfig {
-    pub(crate) server: RawServer,
-    pub(crate) user: RawUser,
-    pub(crate) reality: RawReality,
+    #[serde(default)]
+    pub(crate) server: Option<RawServer>,
+    #[serde(default)]
+    pub(crate) user: Option<RawUser>,
+    #[serde(default)]
+    pub(crate) reality: Option<RawReality>,
     pub(crate) log: RawLog,
     pub(crate) limits: RawLimits,
     #[serde(default)]
