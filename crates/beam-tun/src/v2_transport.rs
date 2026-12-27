@@ -229,6 +229,17 @@ pub struct V2Transport {
     inner: Arc<V2TransportInner>,
 }
 
+/// Engine dial-gate admission already held by a caller of
+/// [`V2Transport::open_tcp_admitted`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum V2GateAdmission {
+    /// Normal permit acquired while the server was healthy; re-check the
+    /// outage streak after waiting on the connect lock.
+    Normal,
+    /// The single outage probe; already owns this backoff window's slot.
+    OutageProbe,
+}
+
 impl fmt::Debug for V2Transport {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -289,6 +300,13 @@ impl V2Transport {
         self.inner.config.server_candidate_ips()
     }
 
+    /// Locks the connect lock for tests that queue a dial behind an in-flight
+    /// v2 connect.
+    #[cfg(test)]
+    pub(crate) async fn lock_connect_for_test(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.inner.connect_lock.lock().await
+    }
+
     /// Returns `true` while a live mux is connected.
     pub async fn is_connected(&self) -> bool {
         let guard = self.inner.state.lock().await;
@@ -320,12 +338,12 @@ impl V2Transport {
 
     /// Returns a live mux, connecting lazily and replacing a closed one.
     pub async fn ensure_connected(&self) -> Result<Arc<V2MuxClient>, V2MuxError> {
-        self.ensure_connected_inner(false).await
+        self.ensure_connected_inner(None).await
     }
 
     async fn ensure_connected_inner(
         &self,
-        gate_admitted: bool,
+        admission: Option<V2GateAdmission>,
     ) -> Result<Arc<V2MuxClient>, V2MuxError> {
         if let Some(mux) = self.current_mux().await {
             return Ok(mux);
@@ -342,11 +360,24 @@ impl V2Transport {
             dead.abort();
         }
 
+        // An outage may have begun while a normal flow waited on the connect
+        // lock; reject it before dialing instead of running a full handshake
+        // alongside the single outage probe. The probe already owns its slot.
+        if admission == Some(V2GateAdmission::Normal)
+            && self
+                .inner
+                .dial_gate
+                .as_ref()
+                .is_some_and(|gate| gate.outage_active(self.inner.activity.as_deref()))
+        {
+            self.inner.drops.dial_throttled.incr();
+            return Err(V2MuxError::Closed);
+        }
+
         let generation = self.inner.generation.load(Ordering::Acquire);
-        let _probe_permit = if gate_admitted {
-            None
-        } else {
-            match self.inner.dial_gate.as_ref() {
+        let _probe_permit = match admission {
+            Some(_) => None,
+            None => match self.inner.dial_gate.as_ref() {
                 Some(gate) => match gate.admit_fresh_dial(self.inner.activity.as_deref()) {
                     crate::engine::DialAdmission::Allowed(permit) => permit,
                     crate::engine::DialAdmission::Rejected => {
@@ -355,7 +386,7 @@ impl V2Transport {
                     }
                 },
                 None => None,
-            }
+            },
         };
 
         let started = Instant::now();
@@ -422,7 +453,7 @@ impl V2Transport {
     /// connect. IPv6 and port-0 targets fail closed. A closed mux is replaced
     /// once and the open retried.
     pub async fn open_tcp(&self, dst: SocketAddr) -> Result<V2TcpStream, V2MuxError> {
-        self.open_tcp_inner(dst, false).await
+        self.open_tcp_inner(dst, None).await
     }
 
     /// Opens an interactive TCP stream for a caller that already passed the
@@ -431,18 +462,19 @@ impl V2Transport {
     pub(crate) async fn open_tcp_admitted(
         &self,
         dst: SocketAddr,
+        admission: V2GateAdmission,
     ) -> Result<V2TcpStream, V2MuxError> {
-        self.open_tcp_inner(dst, true).await
+        self.open_tcp_inner(dst, Some(admission)).await
     }
 
     async fn open_tcp_inner(
         &self,
         dst: SocketAddr,
-        gate_admitted: bool,
+        admission: Option<V2GateAdmission>,
     ) -> Result<V2TcpStream, V2MuxError> {
         let _ = TargetAddr::try_from(dst)?;
         for attempt in 0..2 {
-            let mux = self.ensure_connected_inner(gate_admitted).await?;
+            let mux = self.ensure_connected_inner(admission).await?;
             match mux.open_tcp_addr(dst).await {
                 Ok(stream) => return Ok(stream),
                 Err(V2MuxError::Closed) if attempt == 0 => {
@@ -458,7 +490,7 @@ impl V2Transport {
     pub async fn open_udp(&self, dst: SocketAddr) -> Result<V2UdpConnection, V2MuxError> {
         let _ = TargetAddr::try_from(dst)?;
         for attempt in 0..2 {
-            let mux = self.ensure_connected_inner(false).await?;
+            let mux = self.ensure_connected_inner(None).await?;
             match mux.open_udp_addr(dst) {
                 Ok(stream) => {
                     let stream_id = stream.stream_id();

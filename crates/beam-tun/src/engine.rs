@@ -3117,6 +3117,35 @@ pub(crate) enum DialAdmission {
     Rejected,
 }
 
+/// A dial permit acquired through [`DialGate::acquire`], tagged with whether
+/// it is the single outage probe so the v2 transport can enforce one gate
+/// decision across its connect lock.
+pub(crate) struct DialPermit {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    outage_probe: bool,
+}
+
+impl DialPermit {
+    fn normal(permit: tokio::sync::OwnedSemaphorePermit) -> Self {
+        Self {
+            _permit: permit,
+            outage_probe: false,
+        }
+    }
+
+    fn probe(permit: tokio::sync::OwnedSemaphorePermit) -> Self {
+        Self {
+            _permit: permit,
+            outage_probe: true,
+        }
+    }
+
+    /// Returns `true` when this permit is the single outage probe.
+    pub(crate) fn is_outage_probe(&self) -> bool {
+        self.outage_probe
+    }
+}
+
 impl DialGate {
     pub(crate) fn new(max_concurrent: usize, engine_start: Instant) -> Self {
         Self {
@@ -3171,15 +3200,31 @@ impl DialGate {
         &self,
         activity: Option<&TunnelActivity>,
         wait_budget: Duration,
-    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    ) -> Option<DialPermit> {
         let streak = Self::recent_streak(activity);
         if streak >= OUTAGE_BACKOFF_STREAK {
-            return self.try_outage_probe(streak);
+            return self.try_outage_probe(streak).map(DialPermit::probe);
         }
-        timeout(wait_budget, Arc::clone(&self.permits).acquire_owned())
+        let permit = timeout(wait_budget, Arc::clone(&self.permits).acquire_owned())
             .await
             .ok()?
-            .ok()
+            .ok()?;
+        // Re-check after the wait: a flow that queued while healthy must not
+        // keep dialing after the outage threshold was reached. Drop the normal
+        // permit before trying the outage probe so the conversion never holds
+        // two permits or bypasses the single-probe backoff.
+        let streak = Self::recent_streak(activity);
+        if streak >= OUTAGE_BACKOFF_STREAK {
+            drop(permit);
+            return self.try_outage_probe(streak).map(DialPermit::probe);
+        }
+        Some(DialPermit::normal(permit))
+    }
+
+    /// Returns `true` while the recent failure streak has reached the outage
+    /// threshold, so a pre-admitted normal dial must re-check before dialing.
+    pub(crate) fn outage_active(&self, activity: Option<&TunnelActivity>) -> bool {
+        Self::recent_streak(activity) >= OUTAGE_BACKOFF_STREAK
     }
 
     /// Admits a fresh dial without queueing: healthy dials take no permit
@@ -3213,7 +3258,7 @@ async fn acquire_dial_permit(
     gate: &DialGate,
     activity: Option<&TunnelActivity>,
     drops: &DropCounters,
-) -> Option<tokio::sync::OwnedSemaphorePermit> {
+) -> Option<DialPermit> {
     let permit = gate.acquire(activity, DIAL_QUEUE_WAIT).await;
     if permit.is_none() {
         drops.dial_throttled.incr();
@@ -4360,6 +4405,11 @@ fn spawn_tcp_relay(
         let (mut tun_r, mut tun_w) = conn.stream.into_split();
         let (upstream, pooled, upstream_notsent_lowat, write_idle) =
             if let Some(v2_transport) = v2_transport {
+                let admission = if dial_permit.is_outage_probe() {
+                    crate::v2_transport::V2GateAdmission::OutageProbe
+                } else {
+                    crate::v2_transport::V2GateAdmission::Normal
+                };
                 let res = tokio::select! {
                     biased;
                     () = wait_shutdown(&mut shutdown) => {
@@ -4377,7 +4427,7 @@ fn spawn_tcp_relay(
                         tun_w.abort();
                         return;
                     }
-                    res = v2_transport.open_tcp_admitted(conn.dst) => res,
+                    res = v2_transport.open_tcp_admitted(conn.dst, admission) => res,
                 };
                 drop(dial_permit);
                 match res {
@@ -8746,6 +8796,97 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn queued_flow_rechecks_outage_streak_after_permit_wait() {
+        let gate = Arc::new(DialGate::new(1, Instant::now()));
+        let activity = Arc::new(TunnelActivity::new());
+        let held = gate
+            .acquire(Some(&activity), DIAL_QUEUE_WAIT)
+            .await
+            .expect("healthy permit");
+        assert!(!held.is_outage_probe());
+
+        // A flow queues behind the healthy burst while the streak is still zero.
+        let gate_waiter = Arc::clone(&gate);
+        let activity_waiter = Arc::clone(&activity);
+        let waiter = tokio::spawn(async move {
+            gate_waiter
+                .acquire(Some(activity_waiter.as_ref()), Duration::from_secs(2))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        for _ in 0..OUTAGE_BACKOFF_STREAK {
+            activity.record_dial_failure(test_failure());
+        }
+        drop(held);
+
+        let probe = timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("queued flow must finish")
+            .expect("join")
+            .expect("queued flow must become the outage probe");
+        assert!(
+            probe.is_outage_probe(),
+            "a flow queued while healthy must not keep a normal permit after the outage threshold"
+        );
+        assert!(
+            gate.acquire(Some(&activity), Duration::from_millis(50))
+                .await
+                .is_none(),
+            "the queued flow's probe must consume the single outage slot"
+        );
+        drop(probe);
+
+        // Two healthy-started waiters: after the threshold only one probe may
+        // be admitted, the other must be rejected instead of dialing normally.
+        let gate = Arc::new(DialGate::new(1, Instant::now()));
+        let activity = Arc::new(TunnelActivity::new());
+        let held = gate
+            .acquire(Some(&activity), DIAL_QUEUE_WAIT)
+            .await
+            .expect("healthy setup permit");
+        let gate_one = Arc::clone(&gate);
+        let activity_one = Arc::clone(&activity);
+        let one = tokio::spawn(async move {
+            gate_one
+                .acquire(Some(activity_one.as_ref()), Duration::from_secs(2))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let gate_two = Arc::clone(&gate);
+        let activity_two = Arc::clone(&activity);
+        let two = tokio::spawn(async move {
+            gate_two
+                .acquire(Some(activity_two.as_ref()), Duration::from_secs(2))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        for _ in 0..OUTAGE_BACKOFF_STREAK {
+            activity.record_dial_failure(test_failure());
+        }
+        drop(held);
+        let first = timeout(Duration::from_secs(2), one)
+            .await
+            .expect("first queued flow must finish")
+            .expect("join");
+        let second = timeout(Duration::from_secs(2), two)
+            .await
+            .expect("second queued flow must finish")
+            .expect("join");
+        let results = [first, second];
+        let admitted = results.iter().filter(|slot| slot.is_some()).count();
+        let probes = results
+            .iter()
+            .filter(|slot| slot.as_ref().is_some_and(|permit| permit.is_outage_probe()))
+            .count();
+        assert_eq!(admitted, 1, "only one queued flow may dial during outage");
+        assert_eq!(
+            probes, 1,
+            "the admitted queued flow must be the outage probe"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_outage_probe_is_not_consumed_by_a_second_transport_gate() {
         timeout(Duration::from_secs(10), async {
@@ -8773,7 +8914,10 @@ mod tests {
             // take a second admission permit for the same v2 dial.
             let stream = timeout(
                 Duration::from_secs(2),
-                transport.open_tcp_admitted(SocketAddr::from(([127, 0, 0, 1], 9))),
+                transport.open_tcp_admitted(
+                    SocketAddr::from(([127, 0, 0, 1], 9)),
+                    crate::v2_transport::V2GateAdmission::OutageProbe,
+                ),
             )
             .await
             .expect("permitted v2 dial must not stall")
@@ -8787,6 +8931,199 @@ mod tests {
 
             drop(stream);
             transport.reset().await;
+            server_task.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_relay_rechecks_outage_on_connect_lock_and_probe_recovers() {
+        timeout(Duration::from_secs(10), async {
+            let (_addr, v2_config, server_task) =
+                crate::v2_transport::test_support::start_test_v2_server().await;
+            let activity = Arc::new(TunnelActivity::new());
+            let drops = Arc::new(DropCounters::default());
+            let gate = Arc::new(DialGate::new(1, Instant::now()));
+            let transport = V2Transport::new_with_gate(
+                v2_config,
+                Some(Arc::clone(&activity)),
+                Arc::clone(&drops),
+                Some(Arc::clone(&gate)),
+            );
+            let reality = beam_core::reality::RealityClientConfig::new(
+                [1u8; 32],
+                "0123456789abcdef",
+                "whatsapp.net",
+            )
+            .expect("reality");
+            let client = Arc::new(BeamClientConfig::new(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 1)),
+                reality,
+                [2u8; 16],
+            ));
+            let tcp_permits = Arc::new(Semaphore::new(4));
+            let pool = Arc::new(RealityPool::new(0, DEFAULT_POOL_TTL));
+            let warm_gate = Arc::new(WarmBurstGate::new(Instant::now()));
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+            let spawn_v2_flow = |src_port: u16,
+                                 gate: &Arc<DialGate>,
+                                 activity: &Arc<TunnelActivity>,
+                                 drops: &Arc<DropCounters>,
+                                 transport: &V2Transport,
+                                 shutdown_rx: watch::Receiver<bool>|
+             -> (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>) {
+                let (tx_in, rx_in) = mpsc::channel::<Vec<u8>>(4);
+                let (tx_out, rx_out) = mpsc::channel::<Vec<u8>>(4);
+                let stream = TunTcpStream::new_with_accounting(
+                    rx_in,
+                    tx_out,
+                    Arc::new(Notify::new()),
+                    None,
+                    None,
+                    None,
+                    RelayBufPool::new(),
+                );
+                let conn = AcceptedTcpStream {
+                    src: SocketAddr::from((Ipv4Addr::LOCALHOST, src_port)),
+                    dst: SocketAddr::from((Ipv4Addr::LOCALHOST, 9)),
+                    stream,
+                };
+                spawn_tcp_relay(
+                    conn,
+                    Arc::clone(&client),
+                    Arc::clone(&tcp_permits),
+                    Arc::clone(gate),
+                    Arc::clone(&pool),
+                    Arc::clone(&warm_gate),
+                    None,
+                    Some(Arc::clone(activity)),
+                    Arc::clone(drops),
+                    None,
+                    None,
+                    Some(Arc::new(transport.clone())),
+                    shutdown_rx,
+                );
+                (tx_in, rx_out)
+            };
+
+            // A flow takes its normal permit while healthy, then queues on the
+            // v2 connect lock when the outage starts.
+            let connect_guard = transport.lock_connect_for_test().await;
+            let _flow1 = spawn_v2_flow(
+                47_510,
+                &gate,
+                &activity,
+                &drops,
+                &transport,
+                shutdown_rx.clone(),
+            );
+            timeout(Duration::from_secs(2), async {
+                loop {
+                    if gate.permits.available_permits() == 0 {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("flow must acquire its normal dial permit while healthy");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(
+                !transport.is_connected().await,
+                "flow must be waiting on the connect lock"
+            );
+            for _ in 0..OUTAGE_BACKOFF_STREAK {
+                activity.record_dial_failure(test_failure());
+            }
+            drop(connect_guard);
+
+            timeout(Duration::from_secs(2), async {
+                loop {
+                    if drops.snapshot().dial_throttled >= 1 && gate.permits.available_permits() == 1
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("queued normal flow must be rejected and release its permit");
+            assert!(
+                !transport.is_connected().await,
+                "a rejected normal flow must not dial the server"
+            );
+            assert_eq!(
+                activity.recent_failure_streak(FAILURE_STREAK_WINDOW),
+                OUTAGE_BACKOFF_STREAK
+            );
+
+            // The single outage probe is admitted once, connects, and clears
+            // the outage streak.
+            let _flow2 = spawn_v2_flow(
+                47_511,
+                &gate,
+                &activity,
+                &drops,
+                &transport,
+                shutdown_rx.clone(),
+            );
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    if transport.is_connected().await
+                        && gate.permits.available_permits() == 1
+                        && activity.recent_failure_streak(FAILURE_STREAK_WINDOW) == 0
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("outage probe flow must connect and clear the streak");
+            assert_eq!(
+                drops.snapshot().dial_throttled,
+                1,
+                "the outage probe itself must not be throttled"
+            );
+            assert!(
+                activity.last_success_age().is_some(),
+                "probe connect must record a fresh success"
+            );
+
+            // The recovered server admits a fresh normal dial immediately and
+            // the next relay flow connects without throttling.
+            let recovered = timeout(
+                Duration::from_millis(200),
+                gate.acquire(Some(&activity), Duration::from_millis(200)),
+            )
+            .await
+            .expect("recovered server must admit immediately")
+            .expect("normal permit after probe success");
+            assert!(!recovered.is_outage_probe());
+            drop(recovered);
+            let _flow3 = spawn_v2_flow(
+                47_512,
+                &gate,
+                &activity,
+                &drops,
+                &transport,
+                shutdown_rx.clone(),
+            );
+            timeout(Duration::from_secs(2), async {
+                loop {
+                    if activity.active_tcp_flows() >= 2 && gate.permits.available_permits() == 1 {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("recovered server must serve a fresh flow immediately");
+            assert_eq!(drops.snapshot().dial_throttled, 1);
+
+            let _ = shutdown_tx.send(true);
             server_task.abort();
         })
         .await
