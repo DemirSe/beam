@@ -353,6 +353,13 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   adaptive interval (at most half `io_timeout`), bounds pending `Pong` entries
   at 32, and closes the lane when an unanswered ping times out so a silent
   peer cannot hold the reader, writer, keepalive tasks, or socket indefinitely.
+  While the host screen is off (Android `ACTION_SCREEN_OFF` reaches the mux
+  through `TunnelActivity`), the client uses the 120 s screen-off interval.
+  A timed-out screen-off ping clears the pending entry without closing the
+  lane, so a Doze freeze cannot drop all v2 lanes and streams. Screen-on
+  resumes the active interval. Desktop keeps the active interval at all times.
+  The server 180 s idle timeout can still close a lane during an extended
+  Doze freeze; new traffic reconnects the mux.
   A full inbound TCP stream queue resets only that stream
   with `StreamClose(Reset)` without stalling the lane reader. A full outbound
   queue retries `StreamClose` delivery in a bounded task with a fixed attempt
@@ -931,10 +938,14 @@ platform-independent core shared with the Android `VpnService` backend.
 - **Limit visibility:** a rejected SYN over `max_tcp_connections` logs a
   rate-limited `warn` (2 lines per 10 s), and a full UDP session table logs a
   rate-limited `info` (1 line per 30 s). Both lines carry the number of
-  suppressed lines, so a flood cannot fill the journal. On Android the UDP
-  session table is sized `clamp(max_tcp_connections, 64, 128)`, so a 64-flow
-  low-RAM profile does not carry the full 128-session UDP budget and the
-  table never grows past it. The `udp_dropped` counter is approximate on
+  suppressed lines, so a flood cannot fill the journal. On Android, v1 keeps
+  `max_tcp_connections` at `64..=256` and sizes the UDP session table to
+  `clamp(max_tcp_connections, 64, 128)`. A v2 Android config clamps
+  `max_tcp_connections` to `DEFAULT_MAX_STREAMS_PER_LANE` (128) and sizes the
+  UDP session table to `clamp(max_tcp_connections, 64, 96)`. The 32 reserved
+  Control-lane stream slots serve DoH and interactive streams. A 64-flow
+  low-RAM profile does not carry the full UDP budget, and the table never
+  grows past its limit. The `udp_dropped` counter is approximate on
   abort, reset, and bridge-teardown paths. Its snapshot is taken before
   `abort()` on each of those paths. The error
   is bounded by the 32-datagram per-session queue. Task-end counting drains

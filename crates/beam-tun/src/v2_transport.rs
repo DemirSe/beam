@@ -17,7 +17,9 @@ use beam_core::client::{BeamClientConfig, SocketProtector};
 use beam_core::v2::client::{V2ClientConfig, V2ClientError};
 use beam_core::v2::frame::TargetAddr;
 use beam_core::v2::link::BeamV2Link;
-use beam_core::v2::mux::{V2MuxClient, V2MuxError, V2TcpStream, V2UdpReply, V2UdpStream};
+use beam_core::v2::mux::{
+    KeepalivePower, V2MuxClient, V2MuxError, V2TcpStream, V2UdpReply, V2UdpStream,
+};
 use beam_core::v2::{MAX_FRAME_PAYLOAD, MAX_TARGET_LEN};
 use tokio::sync::{Notify, mpsc};
 use tracing::{debug, warn};
@@ -217,6 +219,7 @@ impl TunTransport {
 struct V2TransportInner {
     config: Arc<V2EngineConfig>,
     activity: Option<Arc<TunnelActivity>>,
+    keepalive: Arc<KeepalivePower>,
     drops: Arc<DropCounters>,
     dial_gate: Option<Arc<DialGate>>,
     state: tokio::sync::Mutex<Option<Arc<V2MuxClient>>>,
@@ -310,10 +313,15 @@ impl V2Transport {
         drops: Arc<DropCounters>,
         dial_gate: Option<Arc<DialGate>>,
     ) -> Self {
+        let keepalive = Arc::new(KeepalivePower::new());
+        if let Some(tracker) = activity.as_ref() {
+            keepalive.set_screen_off(!tracker.is_interactive());
+        }
         Self {
             inner: Arc::new(V2TransportInner {
                 config,
                 activity,
+                keepalive,
                 drops,
                 dial_gate,
                 state: tokio::sync::Mutex::new(None),
@@ -345,6 +353,11 @@ impl V2Transport {
     /// Returns deduplicated candidate IPs for route exclusion.
     pub fn server_candidate_ips(&self) -> Vec<IpAddr> {
         self.inner.config.server_candidate_ips()
+    }
+
+    /// Updates the shared keepalive mode for current and future mux lanes.
+    pub fn set_interactive(&self, interactive: bool) {
+        self.inner.keepalive.set_screen_off(!interactive);
     }
 
     /// Monotonic generation of the installed Control mux.
@@ -479,9 +492,10 @@ impl V2Transport {
         };
         let started = Instant::now();
         let candidate_count = self.inner.config.server_candidates().len();
-        let result = V2MuxClient::connect_shared_candidates(
+        let result = V2MuxClient::connect_shared_candidates_with_keepalive(
             Arc::clone(&self.inner.config.server_candidates),
             Arc::clone(self.inner.config.client()),
+            Arc::clone(&self.inner.keepalive),
         )
         .await;
         match result {
@@ -1372,6 +1386,25 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
             vec![a.ip(), b.ip()],
             "duplicate candidate IPs collapse while preserving order"
         );
+    }
+
+    #[test]
+    fn interactivity_updates_shared_v2_keepalive_power() {
+        let parsed = beam_core::v2::link::parse(TEST_V2_LINK).expect("test v2 link");
+        let addr: SocketAddr = "203.0.113.10:8443".parse().expect("candidate");
+        let config = Arc::new(V2EngineConfig::from_link(&parsed, [addr], None).expect("v2 config"));
+        let activity = Arc::new(TunnelActivity::new());
+        activity.set_interactive(false);
+        let transport = V2Transport::new(
+            config,
+            Some(Arc::clone(&activity)),
+            Arc::new(DropCounters::default()),
+        );
+        assert!(transport.inner.keepalive.is_screen_off());
+        transport.set_interactive(true);
+        assert!(!transport.inner.keepalive.is_screen_off());
+        transport.set_interactive(false);
+        assert!(transport.inner.keepalive.is_screen_off());
     }
 
     #[test]

@@ -6,7 +6,7 @@ use std::time::Duration;
 use beam_core::client::{
     BeamClientConfig, ClientLinkError, ParsedClientLink, SocketProtector, parse_client_link,
 };
-use beam_core::v2::client::V2ClientError;
+use beam_core::v2::client::{DEFAULT_MAX_STREAMS_PER_LANE, V2ClientError};
 use beam_sys::validate_ifname;
 use beam_tun::{
     DnsConfig, DnsUpstream, RoutePolicy, TcpStackConfig, TunEngineConfig, TunTransport,
@@ -44,6 +44,8 @@ pub(crate) const MAX_SERVER_IP_LIST_BYTES: usize = 4096;
 pub const MIN_MOBILE_TCP_CONNECTIONS: usize = 64;
 /// Highest accepted mobile TCP connection cap (high-RAM devices).
 pub const MAX_MOBILE_TCP_CONNECTIONS: usize = 256;
+/// Control-lane stream slots reserved for DoH and interactive streams on v2.
+const V2_CONTROL_STREAM_RESERVE: usize = 32;
 
 /// Configuration that `BeamNativeBridge.nativeStart` receives as JSON.
 ///
@@ -270,11 +272,24 @@ impl AndroidEngineConfig {
             }
         };
 
-        let tcp_stack = self.tcp_stack_config();
-        // A 64-flow low-RAM phone must not carry the full 128-session UDP
-        // budget; the high-RAM tier keeps it, and it never grows past it.
+        let is_v2 = transport.is_v2();
+        let mut tcp_stack = self.tcp_stack_config();
+        if is_v2 {
+            // Each v2 lane tracks at most DEFAULT_MAX_STREAMS_PER_LANE streams.
+            tcp_stack.max_connections = tcp_stack.max_connections.min(DEFAULT_MAX_STREAMS_PER_LANE);
+        }
+        // A 64-flow low-RAM phone must not carry the full UDP budget; the
+        // high-RAM tier keeps it, and v2 reserves 32 Control-lane slots for
+        // DoH and interactive streams.
         let mut udp = UdpBridgeConfig::mobile();
-        udp.max_sessions = tcp_stack.max_connections.clamp(64, 128);
+        udp.max_sessions = if is_v2 {
+            tcp_stack.max_connections.clamp(
+                64,
+                DEFAULT_MAX_STREAMS_PER_LANE.saturating_sub(V2_CONTROL_STREAM_RESERVE),
+            )
+        } else {
+            tcp_stack.max_connections.clamp(64, 128)
+        };
         let exclude_ips = transport.server_candidate_ips(&client);
         let config = TunEngineConfig {
             client,
@@ -1195,6 +1210,33 @@ mod tests {
                 .contains(IpAddr::from([203, 0, 113, 10]))
         );
         assert_eq!(parts.config.max_tcp_connections, 128);
+        assert_eq!(parts.config.udp.max_sessions, 96);
+    }
+
+    #[test]
+    fn v2_stream_caps_clamp_high_ram_budget_while_v1_keeps_it() {
+        let high_ram_v2 = AndroidEngineConfig {
+            v2_uri: Some(crate::TEST_V2_URI.to_owned()),
+            max_tcp_connections: Some(256),
+            ..AndroidEngineConfig::default()
+        };
+        let parts = high_ram_v2
+            .build_engine_parts(None, None)
+            .expect("v2 parts");
+        assert!(parts.transport.is_v2());
+        assert_eq!(parts.config.max_tcp_connections, 128);
+        assert_eq!(parts.config.udp.max_sessions, 96);
+
+        let high_ram_v1 = AndroidEngineConfig {
+            vless_uri: TEST_VLESS_URI.to_owned(),
+            max_tcp_connections: Some(256),
+            ..AndroidEngineConfig::default()
+        };
+        let parts = high_ram_v1
+            .build_engine_parts(None, None)
+            .expect("v1 parts");
+        assert!(!parts.transport.is_v2());
+        assert_eq!(parts.config.max_tcp_connections, 256);
         assert_eq!(parts.config.udp.max_sessions, 128);
     }
 

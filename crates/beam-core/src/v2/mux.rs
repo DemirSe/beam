@@ -66,6 +66,7 @@ const CLOSE_DELIVERY_MAX_ATTEMPTS: usize = 3;
 struct KeepaliveTiming {
     interval: Duration,
     timeout: Duration,
+    screen_off_interval: Duration,
 }
 
 /// Derives bounded automatic keepalive timing from the keepalive policy and
@@ -84,7 +85,56 @@ fn keepalive_timing(io_timeout: Duration) -> KeepaliveTiming {
         .saturating_mul(KEEPALIVE_TIMEOUT_INTERVALS)
         .min(keepalive.timeout())
         .max(MIN_AUTO_PING_TIMEOUT);
-    KeepaliveTiming { interval, timeout }
+    let screen_off_interval = keepalive.interval_for(PowerState::ScreenOff);
+    KeepaliveTiming {
+        interval,
+        timeout,
+        screen_off_interval,
+    }
+}
+
+/// Shared keepalive power mode for the lanes of a v2 mux.
+///
+/// Active mode keeps the desktop timing unchanged. Screen-off mode uses the
+/// long keepalive interval and never closes a lane on a pong timeout.
+#[derive(Debug)]
+pub struct KeepalivePower {
+    screen_off: watch::Sender<bool>,
+}
+
+impl Default for KeepalivePower {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KeepalivePower {
+    /// Creates an active (screen-on) keepalive mode.
+    pub fn new() -> Self {
+        let (screen_off, _) = watch::channel(false);
+        Self { screen_off }
+    }
+
+    /// Sets whether the host screen is off.
+    pub fn set_screen_off(&self, screen_off: bool) {
+        self.screen_off.send_if_modified(|current| {
+            if *current == screen_off {
+                false
+            } else {
+                *current = screen_off;
+                true
+            }
+        });
+    }
+
+    /// Returns true while the host screen is off.
+    pub fn is_screen_off(&self) -> bool {
+        *self.screen_off.borrow()
+    }
+
+    fn subscribe(&self) -> watch::Receiver<bool> {
+        self.screen_off.subscribe()
+    }
 }
 
 type StreamMap = Arc<Mutex<HashMap<u32, StreamEntry>>>;
@@ -421,18 +471,6 @@ async fn wait_shutdown(shutdown: &mut watch::Receiver<bool>) {
     let _ = shutdown.wait_for(|stopped| *stopped).await;
 }
 
-/// Waits until the lane writer flushed `seq`, or shutdown/writer exit starts.
-async fn wait_ping_written(
-    written_rx: &mut oneshot::Receiver<()>,
-    shutdown: &mut watch::Receiver<bool>,
-) -> bool {
-    tokio::select! {
-        biased;
-        _ = wait_shutdown(shutdown) => false,
-        result = written_rx => result.is_ok(),
-    }
-}
-
 /// Sends automatic keepalive pings and expires unanswered pongs.
 async fn run_keepalive_loop(
     outbound: mpsc::Sender<Frame>,
@@ -440,17 +478,38 @@ async fn run_keepalive_loop(
     write_waiters: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
     next_ping_seq: Arc<AtomicU64>,
     timing: KeepaliveTiming,
+    power: Arc<KeepalivePower>,
     closer: CloseDelivery,
 ) {
     let mut shutdown = closer.shutdown.subscribe();
+    let mut power_rx = power.subscribe();
     loop {
+        if closer.closed.load(Ordering::Acquire) || outbound.is_closed() {
+            return;
+        }
+        let screen_off = *power_rx.borrow_and_update();
+        let interval = if screen_off {
+            timing.screen_off_interval
+        } else {
+            timing.interval
+        };
         tokio::select! {
             biased;
             _ = wait_shutdown(&mut shutdown) => return,
-            _ = tokio::time::sleep(timing.interval) => {}
+            changed = power_rx.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                continue;
+            }
+            _ = tokio::time::sleep(interval) => {}
         }
         if closer.closed.load(Ordering::Acquire) || outbound.is_closed() {
             return;
+        }
+        let current_screen_off = *power_rx.borrow_and_update();
+        if current_screen_off != screen_off {
+            continue;
         }
         let (tx, mut rx) = oneshot::channel();
         let seq = {
@@ -481,13 +540,30 @@ async fn run_keepalive_loop(
             Err(mpsc::error::TrySendError::Full(_)) => continue,
             Err(mpsc::error::TrySendError::Closed(_)) => return,
         }
-        if !wait_ping_written(&mut written_rx, &mut shutdown).await {
+        let written = tokio::select! {
+            biased;
+            _ = wait_shutdown(&mut shutdown) => return,
+            changed = power_rx.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                continue;
+            }
+            result = &mut written_rx => result.is_ok(),
+        };
+        if !written {
             return;
         }
         written_guard.disarm();
         let pong = tokio::select! {
             biased;
             _ = wait_shutdown(&mut shutdown) => return,
+            changed = power_rx.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                continue;
+            }
             pong = tokio::time::timeout(timing.timeout, &mut rx) => pong,
         };
         match pong {
@@ -496,6 +572,9 @@ async fn run_keepalive_loop(
                 drop(pending_guard);
                 if closer.closed.load(Ordering::Acquire) || outbound.is_closed() {
                     return;
+                }
+                if screen_off || power.is_screen_off() {
+                    continue;
                 }
                 closer.close_lane("keepalive timeout");
                 return;
@@ -625,12 +704,30 @@ struct LaneState {
 }
 
 impl LaneState {
-    fn spawn(stream: TlsStream<TcpStream>, io_timeout: Duration) -> Self {
+    fn spawn(
+        stream: TlsStream<TcpStream>,
+        io_timeout: Duration,
+        keepalive: Arc<KeepalivePower>,
+    ) -> Self {
         let (reader, writer) = split(stream);
-        Self::spawn_parts(reader, writer, io_timeout)
+        Self::spawn_parts_with_power(reader, writer, io_timeout, keepalive)
     }
 
-    fn spawn_parts<R, W>(reader: R, mut writer: W, io_timeout: Duration) -> Self
+    #[cfg(test)]
+    fn spawn_parts<R, W>(reader: R, writer: W, io_timeout: Duration) -> Self
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::spawn_parts_with_power(reader, writer, io_timeout, Arc::new(KeepalivePower::new()))
+    }
+
+    fn spawn_parts_with_power<R, W>(
+        reader: R,
+        mut writer: W,
+        io_timeout: Duration,
+        keepalive: Arc<KeepalivePower>,
+    ) -> Self
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
@@ -758,6 +855,7 @@ impl LaneState {
             Arc::clone(&write_waiters),
             Arc::clone(&next_ping_seq),
             timing,
+            keepalive,
             closer.clone(),
         ));
 
@@ -815,6 +913,7 @@ impl Drop for LaneState {
 pub struct V2MuxClient {
     server_candidates: Arc<RwLock<Vec<SocketAddr>>>,
     config: Arc<V2ClientConfig>,
+    keepalive: Arc<KeepalivePower>,
     control: LaneState,
     bulk: AsyncMutex<Option<Arc<LaneState>>>,
     bulk_handle: Mutex<Option<Arc<LaneState>>>,
@@ -861,6 +960,21 @@ impl V2MuxClient {
         server_candidates: Arc<RwLock<Vec<SocketAddr>>>,
         config: Arc<V2ClientConfig>,
     ) -> Result<Self, V2MuxError> {
+        Self::connect_shared_candidates_with_keepalive(
+            server_candidates,
+            config,
+            Arc::new(KeepalivePower::new()),
+        )
+        .await
+    }
+
+    /// Connects the `Control` lane from a shared candidate list with a shared
+    /// keepalive power mode used by both lanes.
+    pub async fn connect_shared_candidates_with_keepalive(
+        server_candidates: Arc<RwLock<Vec<SocketAddr>>>,
+        config: Arc<V2ClientConfig>,
+        keepalive: Arc<KeepalivePower>,
+    ) -> Result<Self, V2MuxError> {
         let initial_candidates = snapshot_candidates(&server_candidates);
         if initial_candidates.is_empty() {
             return Err(V2MuxError::Client(V2ClientError::Io(io::Error::new(
@@ -875,10 +989,11 @@ impl V2MuxClient {
         )
         .await?;
         let tls_stream = session.into_tls_stream()?;
-        let control = LaneState::spawn(tls_stream, config.io_timeout);
+        let control = LaneState::spawn(tls_stream, config.io_timeout, Arc::clone(&keepalive));
         Ok(Self {
             server_candidates,
             config,
+            keepalive,
             control,
             bulk: AsyncMutex::new(None),
             bulk_handle: Mutex::new(None),
@@ -892,6 +1007,11 @@ impl V2MuxClient {
     /// Returns true when the `Control` lane is no longer usable.
     pub fn is_closed(&self) -> bool {
         self.control.is_closed()
+    }
+
+    /// Sets whether the host screen is off for both lanes of this mux.
+    pub fn set_screen_off(&self, screen_off: bool) {
+        self.keepalive.set_screen_off(screen_off);
     }
 
     /// Returns the epoch of the installed `Bulk` lane.
@@ -989,7 +1109,11 @@ impl V2MuxClient {
                 }
             };
             self.clear_bulk_connect_backoff();
-            let lane = Arc::new(LaneState::spawn(tls_stream, self.config.io_timeout));
+            let lane = Arc::new(LaneState::spawn(
+                tls_stream,
+                self.config.io_timeout,
+                Arc::clone(&self.keepalive),
+            ));
             {
                 let Ok(mut slot) = self.bulk_handle.lock() else {
                     lane.abort();
@@ -1759,12 +1883,30 @@ mod tests {
     }
 
     #[test]
+    fn default_client_config_keeps_active_keepalive_timing() {
+        use crate::v2::client::{DEFAULT_IO_TIMEOUT, DEFAULT_MAX_STREAMS_PER_LANE};
+        use crate::v2::keepalive::{DEFAULT_KEEPALIVE_TIMEOUT, DEFAULT_SCREEN_OFF_INTERVAL};
+
+        let config = test_client_config_with_timeouts(Duration::from_secs(5));
+        assert_eq!(config.io_timeout, DEFAULT_IO_TIMEOUT);
+        assert_eq!(config.max_streams_per_lane, DEFAULT_MAX_STREAMS_PER_LANE);
+        let timing = keepalive_timing(config.io_timeout);
+        assert_eq!(timing.interval, Duration::from_secs(5));
+        assert_eq!(timing.timeout, DEFAULT_KEEPALIVE_TIMEOUT);
+        assert_eq!(timing.screen_off_interval, DEFAULT_SCREEN_OFF_INTERVAL);
+        assert!(!KeepalivePower::new().is_screen_off());
+    }
+
+    #[test]
     fn keepalive_timing_bounds_interval_and_timeout() {
         use crate::v2::keepalive::{DEFAULT_ACTIVE_INTERVAL, DEFAULT_KEEPALIVE_TIMEOUT};
+
+        use crate::v2::keepalive::DEFAULT_SCREEN_OFF_INTERVAL;
 
         let default = keepalive_timing(Duration::ZERO);
         assert_eq!(default.interval, DEFAULT_ACTIVE_INTERVAL);
         assert_eq!(default.timeout, DEFAULT_KEEPALIVE_TIMEOUT);
+        assert_eq!(default.screen_off_interval, DEFAULT_SCREEN_OFF_INTERVAL);
         assert_eq!(keepalive_timing(Duration::from_secs(3600)), default);
         let standard = keepalive_timing(Duration::from_secs(10));
         assert_eq!(standard.interval, Duration::from_secs(5));
@@ -1924,6 +2066,7 @@ mod tests {
         V2MuxClient {
             server_candidates: Arc::new(RwLock::new(Vec::new())),
             config: test_client_config(),
+            keepalive: Arc::new(KeepalivePower::new()),
             control,
             bulk: AsyncMutex::new(None),
             bulk_handle: Mutex::new(None),
@@ -1967,6 +2110,7 @@ mod tests {
         let client = V2MuxClient {
             server_candidates: Arc::new(RwLock::new(Vec::new())),
             config: test_client_config(),
+            keepalive: Arc::new(KeepalivePower::new()),
             control,
             bulk: AsyncMutex::new(Some(Arc::clone(&bulk))),
             bulk_handle: Mutex::new(Some(Arc::clone(&bulk))),
@@ -2530,6 +2674,7 @@ mod tests {
         let timing = KeepaliveTiming {
             interval: Duration::from_secs(10),
             timeout: Duration::from_secs(5),
+            screen_off_interval: Duration::from_secs(120),
         };
         let task = tokio::spawn(run_keepalive_loop(
             outbound,
@@ -2537,6 +2682,7 @@ mod tests {
             Arc::clone(&write_waiters),
             Arc::clone(&next_seq),
             timing,
+            Arc::new(KeepalivePower::new()),
             closer,
         ));
 
@@ -2604,6 +2750,7 @@ mod tests {
             Arc::clone(&write_waiters),
             Arc::clone(&next_seq),
             timing,
+            Arc::new(KeepalivePower::new()),
             closer,
         ));
 
@@ -2675,6 +2822,7 @@ mod tests {
         let timing = KeepaliveTiming {
             interval: Duration::from_secs(1),
             timeout: Duration::from_millis(500),
+            screen_off_interval: Duration::from_secs(120),
         };
         let task = tokio::spawn(run_keepalive_loop(
             outbound,
@@ -2682,6 +2830,7 @@ mod tests {
             Arc::clone(&write_waiters),
             Arc::clone(&next_seq),
             timing,
+            Arc::new(KeepalivePower::new()),
             closer,
         ));
 
@@ -2718,6 +2867,133 @@ mod tests {
             write_waiters.lock().expect("write waiters lock").is_empty(),
             "shutdown must drop the pending write waiter"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn screen_off_uses_long_interval_and_never_closes_on_pong_timeout() {
+        let (outbound, mut outbound_rx) = mpsc::channel::<Frame>(4);
+        let pending_pings = Arc::new(Mutex::new(HashMap::new()));
+        let write_waiters = Arc::new(Mutex::new(HashMap::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let (shutdown_tx, _) = watch::channel(false);
+        let shutdown = Arc::new(shutdown_tx);
+        let closer =
+            CloseDelivery::new(outbound.clone(), Arc::clone(&closed), Arc::clone(&shutdown));
+        let next_seq = Arc::new(AtomicU64::new(1));
+        let timing = keepalive_timing(Duration::from_secs(10));
+        assert_eq!(timing.interval, Duration::from_secs(5));
+        assert_eq!(timing.timeout, Duration::from_secs(15));
+        assert_eq!(timing.screen_off_interval, Duration::from_secs(120));
+        let power = Arc::new(KeepalivePower::new());
+        power.set_screen_off(true);
+        let task = tokio::spawn(run_keepalive_loop(
+            outbound,
+            Arc::clone(&pending_pings),
+            Arc::clone(&write_waiters),
+            Arc::clone(&next_seq),
+            timing,
+            Arc::clone(&power),
+            closer,
+        ));
+
+        tokio::time::sleep(Duration::from_secs(119)).await;
+        assert!(
+            outbound_rx.try_recv().is_err(),
+            "screen-off must suppress the active keepalive interval"
+        );
+        let ping = tokio::time::timeout(Duration::from_secs(2), outbound_rx.recv())
+            .await
+            .expect("screen-off keepalive timeout")
+            .expect("outbound closed");
+        assert_eq!(ping, Frame::Ping { seq: 1 });
+        confirm_ping_written(&write_waiters, 1);
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert!(
+            !closed.load(Ordering::Acquire),
+            "screen-off pong timeout must not close the lane"
+        );
+        assert!(!*shutdown.borrow());
+        assert!(
+            pending_pings.lock().expect("pings lock").is_empty(),
+            "timed-out screen-off ping must be cleared"
+        );
+        assert!(
+            outbound_rx.try_recv().is_err(),
+            "no extra ping before the next screen-off interval"
+        );
+        shutdown.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("keepalive task did not stop")
+            .expect("keepalive task join");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn screen_off_abandons_active_ping_and_wake_resumes_active_interval() {
+        let (outbound, mut outbound_rx) = mpsc::channel::<Frame>(4);
+        let pending_pings = Arc::new(Mutex::new(HashMap::new()));
+        let write_waiters = Arc::new(Mutex::new(HashMap::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let (shutdown_tx, _) = watch::channel(false);
+        let shutdown = Arc::new(shutdown_tx);
+        let closer =
+            CloseDelivery::new(outbound.clone(), Arc::clone(&closed), Arc::clone(&shutdown));
+        let next_seq = Arc::new(AtomicU64::new(1));
+        let timing = keepalive_timing(Duration::from_secs(10));
+        let power = Arc::new(KeepalivePower::new());
+        let task = tokio::spawn(run_keepalive_loop(
+            outbound,
+            Arc::clone(&pending_pings),
+            Arc::clone(&write_waiters),
+            Arc::clone(&next_seq),
+            timing,
+            Arc::clone(&power),
+            closer,
+        ));
+
+        let first = tokio::time::timeout(Duration::from_secs(6), outbound_rx.recv())
+            .await
+            .expect("first active ping timeout")
+            .expect("outbound closed");
+        assert_eq!(first, Frame::Ping { seq: 1 });
+        confirm_ping_written(&write_waiters, 1);
+
+        power.set_screen_off(true);
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert!(
+            !closed.load(Ordering::Acquire),
+            "screen-off must not close the lane on an old pending ping"
+        );
+        assert!(
+            pending_pings.lock().expect("pings lock").is_empty(),
+            "screen-off must clear the pending ping"
+        );
+        assert!(
+            outbound_rx.try_recv().is_err(),
+            "screen-off must not send active pings"
+        );
+
+        let woke = tokio::time::Instant::now();
+        power.set_screen_off(false);
+        let second = tokio::time::timeout(Duration::from_secs(6), outbound_rx.recv())
+            .await
+            .expect("active keepalive did not resume")
+            .expect("outbound closed");
+        assert_eq!(second, Frame::Ping { seq: 2 });
+        assert!(
+            woke.elapsed() <= Duration::from_secs(5),
+            "active keepalive must resume on the active interval"
+        );
+        confirm_ping_written(&write_waiters, 2);
+        tokio::time::sleep(Duration::from_secs(16)).await;
+        assert!(
+            closed.load(Ordering::Acquire),
+            "active pong timeout must still close the lane"
+        );
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("keepalive task did not stop")
+            .expect("keepalive task join");
     }
 
     #[tokio::test]
@@ -3465,6 +3741,7 @@ mod tests {
         let timing = KeepaliveTiming {
             interval: Duration::from_secs(10),
             timeout: Duration::from_secs(5),
+            screen_off_interval: Duration::from_secs(120),
         };
         let task = tokio::spawn(run_keepalive_loop(
             outbound,
@@ -3472,6 +3749,7 @@ mod tests {
             Arc::clone(&write_waiters),
             Arc::clone(&next_seq),
             timing,
+            Arc::new(KeepalivePower::new()),
             closer,
         ));
 

@@ -1448,6 +1448,9 @@ where
     // off-then-on flap the watch coalesced into a single wakeup still
     // counts as that transition.
     let mut last_interactive_state = interactive_rx.as_ref().map(|rx| *rx.borrow());
+    if let (Some(transport), Some(tracker)) = (v2_transport.as_ref(), activity.as_ref()) {
+        transport.set_interactive(tracker.is_interactive());
+    }
     // One-shot idle spare-pool reclaim state (see `IdlePoolReclaim`):
     // desktop never goes screen-off, so this is the only path that drops
     // burst-peak spare TX/relay capacity after a burst. The engine loop
@@ -1843,6 +1846,9 @@ where
                     (interactive_rx.as_mut(), last_interactive_state)
                 {
                     let current = *rx.borrow();
+                    if let Some(transport) = v2_transport.as_ref() {
+                        transport.set_interactive(current.interactive);
+                    }
                     if v2_transport.is_none() {
                         maybe_spawn_reality_warm_on_screen_on_transition(
                             previous,
