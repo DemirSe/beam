@@ -838,6 +838,22 @@ pub fn build_ip_udp_packet_patched(
     payload: &[u8],
     patch: PayloadPatch<'_>,
 ) -> Option<Vec<u8>> {
+    let mut pkt = Vec::new();
+    build_ip_udp_packet_patched_into(&mut pkt, src_ip, src_port, dst_ip, dst_port, payload, patch)?;
+    Some(pkt)
+}
+
+/// Builds a patched UDP/IPv4 or UDP/IPv6 packet into `pkt`, reusing its
+/// allocation instead of allocating a fresh packet per DNS reply.
+pub fn build_ip_udp_packet_patched_into(
+    pkt: &mut Vec<u8>,
+    src_ip: IpAddr,
+    src_port: u16,
+    dst_ip: IpAddr,
+    dst_port: u16,
+    payload: &[u8],
+    patch: PayloadPatch<'_>,
+) -> Option<()> {
     let udp_len = UDP_HEADER_LEN.checked_add(payload.len())?;
     let udp_len_u16 = u16::try_from(udp_len).ok()?;
 
@@ -845,7 +861,8 @@ pub fn build_ip_udp_packet_patched(
         (IpAddr::V4(s4), IpAddr::V4(d4)) => {
             let total_len = IPV4_MIN_HEADER_LEN.checked_add(udp_len)?;
             let total_len_u16 = u16::try_from(total_len).ok()?;
-            let mut pkt = vec![0u8; total_len];
+            pkt.clear();
+            pkt.resize(total_len, 0);
             pkt[0] = 0x45;
             pkt[2..4].copy_from_slice(&total_len_u16.to_be_bytes());
             pkt[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
@@ -861,11 +878,12 @@ pub fn build_ip_udp_packet_patched(
 
             let cksum = l4_ipv4_checksum(s4, d4, IP_PROTO_UDP, udp);
             store_udp_checksum(udp, cksum);
-            Some(pkt)
+            Some(())
         }
         (IpAddr::V6(s6), IpAddr::V6(d6)) => {
             let total_len = IPV6_HEADER_LEN.checked_add(udp_len)?;
-            let mut pkt = vec![0u8; total_len];
+            pkt.clear();
+            pkt.resize(total_len, 0);
             pkt[0] = 0x60;
             pkt[4..6].copy_from_slice(&udp_len_u16.to_be_bytes());
             pkt[6] = IP_PROTO_UDP;
@@ -878,7 +896,7 @@ pub fn build_ip_udp_packet_patched(
 
             let cksum = l4_ipv6_checksum(s6, d6, IP_PROTO_UDP, udp);
             store_udp_checksum(udp, cksum);
-            Some(pkt)
+            Some(())
         }
         _ => None,
     }
@@ -1252,6 +1270,83 @@ fn l4_ipv6_checksum(src: Ipv6Addr, dst: Ipv6Addr, proto: u8, segment: &[u8]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn patched_into_reuses_buffer_and_matches_fresh_builder() {
+        let src4 = Ipv4Addr::new(172, 19, 0, 1);
+        let dst4 = Ipv4Addr::new(1, 1, 1, 1);
+        let src6: Ipv6Addr = "fd00:1::1".parse().expect("v6 src");
+        let dst6: Ipv6Addr = "fd00:2::2".parse().expect("v6 dst");
+        let payload: Vec<u8> = (0u8..32).collect();
+        let ttl_fields = [(4u32, 120u32)];
+        let patch = PayloadPatch {
+            tx_id: Some(0x1234),
+            ttl_fields: &ttl_fields,
+            elapsed_secs: 5,
+            zero_ttl: false,
+        };
+
+        let fresh4 = build_ip_udp_packet_patched(
+            IpAddr::V4(src4),
+            5353,
+            IpAddr::V4(dst4),
+            53,
+            &payload,
+            patch,
+        )
+        .expect("fresh v4");
+        let fresh6 = build_ip_udp_packet_patched(
+            IpAddr::V6(src6),
+            5353,
+            IpAddr::V6(dst6),
+            53,
+            &payload,
+            patch,
+        )
+        .expect("fresh v6");
+
+        // Pre-fill a larger buffer to prove stale bytes are cleared.
+        let mut reused = vec![0xAA; 2048];
+        let original_capacity = reused.capacity();
+        build_ip_udp_packet_patched_into(
+            &mut reused,
+            IpAddr::V4(src4),
+            5353,
+            IpAddr::V4(dst4),
+            53,
+            &payload,
+            patch,
+        )
+        .expect("into v4");
+        assert_eq!(reused, fresh4);
+        assert_eq!(reused.capacity(), original_capacity);
+
+        build_ip_udp_packet_patched_into(
+            &mut reused,
+            IpAddr::V6(src6),
+            5353,
+            IpAddr::V6(dst6),
+            53,
+            &payload,
+            patch,
+        )
+        .expect("into v6");
+        assert_eq!(reused, fresh6);
+        assert_eq!(reused.capacity(), original_capacity);
+
+        assert!(
+            build_ip_udp_packet_patched_into(
+                &mut reused,
+                IpAddr::V4(src4),
+                5353,
+                IpAddr::V6(dst6),
+                53,
+                &payload,
+                patch,
+            )
+            .is_none()
+        );
+    }
 
     #[test]
     fn udp_packet_round_trips_ipv4_and_ipv6() {

@@ -38,7 +38,7 @@ use crate::stack::{
     TunTcpWriter, UploadChunk, release_credits,
 };
 use crate::stats::{DnsCounters, DnsSnapshot, DropCounters, DropSnapshot};
-use crate::udp::{UdpBridgeConfig, UdpNatBridge};
+use crate::udp::{ReplyBufPool, UdpBridgeConfig, UdpNatBridge};
 use crate::v2_transport::{
     TransportCandidates, TunTransport, V2Transport, V2UdpNatBridge, candidate_ips,
 };
@@ -1364,8 +1364,11 @@ where
                 None => DnsInterceptor::new(config.client.clone(), dns_cfg.clone(), tun_tx.clone()),
             };
             match v2_transport.as_ref() {
-                Some(transport) => interceptor.with_v2_transport(transport.as_ref().clone()),
+                Some(transport) => interceptor
+                    .with_reply_pool(udp_bridge.reply_pool())
+                    .with_v2_transport(transport.as_ref().clone()),
                 None => interceptor
+                    .with_reply_pool(udp_bridge.reply_pool())
                     .with_reality_pool(Arc::clone(&reality_pool))
                     .with_dial_gate(Arc::clone(&dial_gate), activity.clone()),
             }
@@ -1863,6 +1866,13 @@ enum EngineUdpBridge {
 }
 
 impl EngineUdpBridge {
+    fn reply_pool(&self) -> Arc<ReplyBufPool> {
+        match self {
+            Self::V1(bridge) => bridge.reply_pool(),
+            Self::V2(bridge) => bridge.reply_pool(),
+        }
+    }
+
     fn poll_connect(&mut self) {
         match self {
             Self::V1(bridge) => bridge.poll_connect(),

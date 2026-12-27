@@ -856,6 +856,11 @@ impl V2UdpNatBridge {
         self.reply_pool.put(buf);
     }
 
+    /// Shares the reply buffer pool with another reply producer (DNS).
+    pub(crate) fn reply_pool(&self) -> Arc<ReplyBufPool> {
+        Arc::clone(&self.reply_pool)
+    }
+
     pub(crate) fn clear_reply_pool(&self) {
         self.reply_pool.clear();
     }

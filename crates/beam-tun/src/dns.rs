@@ -23,10 +23,11 @@ use tokio_rustls::TlsConnector;
 use tracing::{debug, error, info, warn};
 
 use crate::engine::{DialAdmission, DialFailure, DialFailureStage, DialGate, TunnelActivity};
-use crate::packet::{PayloadPatch, build_ip_udp_packet_patched};
+use crate::packet::{PayloadPatch, build_ip_udp_packet_patched_into};
 use crate::ratelimit::RateLimiter;
 use crate::stack::TunTcpStream;
 use crate::stats::{DnsCounters, DnsSnapshot};
+use crate::udp::ReplyBufPool;
 use crate::v2_transport::V2Transport;
 
 const MAX_DNS_QUERY_BYTES: usize = 1232;
@@ -2158,6 +2159,7 @@ enum DnsReplySink {
         src: SocketAddr,
         dst: SocketAddr,
         tun_tx: mpsc::Sender<Vec<u8>>,
+        reply_pool: Option<Arc<ReplyBufPool>>,
     },
     Tcp(Option<oneshot::Sender<Vec<u8>>>),
 }
@@ -2172,7 +2174,12 @@ impl DnsReplySink {
         counters: &DnsCounters,
     ) {
         match self {
-            Self::Udp { src, dst, tun_tx } => {
+            Self::Udp {
+                src,
+                dst,
+                tun_tx,
+                reply_pool,
+            } => {
                 if fit_for_udp {
                     if let Some(reply) = fit_response_for_udp(wire, reply) {
                         send_udp_reply(
@@ -2182,10 +2189,19 @@ impl DnsReplySink {
                             *dst,
                             &reply,
                             PayloadPatch::default(),
+                            reply_pool.as_deref(),
                         );
                     }
                 } else {
-                    send_udp_reply(tun_tx, counters, *src, *dst, reply, patch);
+                    send_udp_reply(
+                        tun_tx,
+                        counters,
+                        *src,
+                        *dst,
+                        reply,
+                        patch,
+                        reply_pool.as_deref(),
+                    );
                 }
             }
             Self::Tcp(sender) => {
@@ -2372,6 +2388,8 @@ pub struct DnsInterceptor {
     /// burning leader permits.
     inflight_followers: Arc<Semaphore>,
     tun_tx: mpsc::Sender<Vec<u8>>,
+    /// Shared engine reply buffer pool (when wired); `None` in standalone use.
+    reply_pool: Option<Arc<ReplyBufPool>>,
     counters: Arc<DnsCounters>,
     /// Bumped by [`DnsInterceptor::on_network_change`] so every in-flight query
     /// aborts at once and releases its pool and inflight permits.
@@ -2451,6 +2469,13 @@ impl DnsInterceptor {
         self
     }
 
+    /// Builder: reuse the engine's bounded TUN reply buffer pool for
+    /// synthesized UDP/53 replies so written packets recycle their buffers.
+    pub(crate) fn with_reply_pool(mut self, pool: Arc<ReplyBufPool>) -> Self {
+        self.reply_pool = Some(pool);
+        self
+    }
+
     /// Clones the shared outage-gate handle for one spawned query, or
     /// `None` when no gate is attached (standalone use).
     fn dial_gate_handle(&self) -> Option<DialGateHandle> {
@@ -2518,6 +2543,7 @@ impl DnsInterceptor {
             inflight: Arc::new(Semaphore::new(MAX_INFLIGHT_DNS_QUERIES)),
             inflight_followers: Arc::new(Semaphore::new(MAX_INFLIGHT_DNS_QUERIES)),
             tun_tx,
+            reply_pool: None,
             counters,
             net_gen: watch::channel(0u64).0,
         }
@@ -2582,6 +2608,7 @@ impl DnsInterceptor {
                 src,
                 dst,
                 tun_tx: self.tun_tx.clone(),
+                reply_pool: self.reply_pool.clone(),
             },
             MAX_DNS_QUERY_BYTES,
         );
@@ -3400,7 +3427,8 @@ fn patch_reply(wire: &[u8], patch: PayloadPatch<'_>) -> Vec<u8> {
 /// Builds and queues one synthesized UDP/53 reply, counting `tun_tx` drops.
 ///
 /// `patch` rewrites the `tx_id` and the RR TTLs while the packet is assembled,
-/// so a cache hit never clones its shared wire buffer.
+/// so a cache hit never clones its shared wire buffer. When `reply_pool` is
+/// supplied, the packet is built into a recycled buffer and returned on drop.
 fn send_udp_reply(
     tun_tx: &mpsc::Sender<Vec<u8>>,
     counters: &DnsCounters,
@@ -3408,18 +3436,36 @@ fn send_udp_reply(
     dst: SocketAddr,
     payload: &[u8],
     patch: PayloadPatch<'_>,
+    reply_pool: Option<&ReplyBufPool>,
 ) {
-    let pkt =
-        build_ip_udp_packet_patched(dst.ip(), dst.port(), src.ip(), src.port(), payload, patch);
-    match pkt {
-        Some(pkt) => {
-            if tun_tx.try_send(pkt).is_err() {
+    let mut pkt = reply_pool.map(ReplyBufPool::take).unwrap_or_default();
+    match build_ip_udp_packet_patched_into(
+        &mut pkt,
+        dst.ip(),
+        dst.port(),
+        src.ip(),
+        src.port(),
+        payload,
+        patch,
+    ) {
+        Some(()) => match tun_tx.try_send(pkt) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(pkt))
+            | Err(mpsc::error::TrySendError::Closed(pkt)) => {
                 counters.tun_tx_dropped.incr();
+                if let Some(pool) = reply_pool {
+                    pool.put(pkt);
+                }
             }
-        }
+        },
         // A payload the packet builder cannot frame is dropped like a full
         // channel so the loss shows up in diagnostics instead of silently.
-        None => counters.tun_tx_dropped.incr(),
+        None => {
+            counters.tun_tx_dropped.incr();
+            if let Some(pool) = reply_pool {
+                pool.put(pkt);
+            }
+        }
     }
 }
 

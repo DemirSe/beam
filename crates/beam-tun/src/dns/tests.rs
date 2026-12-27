@@ -1269,10 +1269,63 @@ async fn unframeable_dns_reply_counts_as_a_tun_tx_drop() {
         dst,
         &vec![0u8; 70_000],
         PayloadPatch::default(),
+        None,
     );
 
     assert_eq!(counters.tun_tx_dropped.get(), 1);
     assert!(tun_rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn send_udp_reply_reuses_and_recycles_pool_buffer() {
+    let pool = Arc::new(crate::udp::ReplyBufPool::default());
+    let (tun_tx, mut tun_rx) = mpsc::channel(4);
+    let counters = DnsCounters::default();
+    let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 55_010);
+    let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
+
+    send_udp_reply(
+        &tun_tx,
+        &counters,
+        src,
+        dst,
+        b"dns-payload",
+        PayloadPatch::default(),
+        Some(&pool),
+    );
+    let first = tun_rx.try_recv().expect("first reply");
+    let capacity = first.capacity();
+    assert!(pool.is_empty(), "take removes the pooled buffer");
+    pool.put(first);
+    assert!(!pool.is_empty(), "recycled buffer returned to pool");
+
+    send_udp_reply(
+        &tun_tx,
+        &counters,
+        src,
+        dst,
+        b"second-payload",
+        PayloadPatch::default(),
+        Some(&pool),
+    );
+    let second = tun_rx.try_recv().expect("second reply");
+    assert!(second.capacity() >= capacity);
+    assert!(pool.is_empty());
+    pool.put(second);
+
+    // A payload the packet builder cannot frame counts the drop and returns
+    // the recycled buffer to the pool.
+    send_udp_reply(
+        &tun_tx,
+        &counters,
+        src,
+        dst,
+        &vec![0u8; 70_000],
+        PayloadPatch::default(),
+        Some(&pool),
+    );
+    assert!(!pool.is_empty(), "unframeable reply recycles its buffer");
+    assert_eq!(counters.tun_tx_dropped.get(), 1);
 }
 
 #[test]
