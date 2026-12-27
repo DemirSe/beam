@@ -2585,4 +2585,453 @@ mod tests {
         .await
         .expect("test timed out");
     }
+
+    #[tokio::test]
+    async fn full_target_queue_with_closed_receiver_does_not_duplicate_normal_close() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let (low_tx, mut low_rx) = mpsc::channel(4);
+        assert!(try_send_frame(
+            &low_tx,
+            Frame::StreamClose {
+                stream_id: 5,
+                code: CloseCode::Timeout,
+            }
+        ));
+        let (high_tx, mut high_rx) = mpsc::channel(4);
+        let (to_target, to_target_rx) = mpsc::channel::<TargetInput>(1);
+        to_target
+            .try_send(TargetInput::Data(Bytes::from_static(b"queued")))
+            .expect("fill target queue");
+        let task = tokio::spawn(std::future::pending::<()>());
+        let mut streams = HashMap::new();
+        streams.insert(
+            5,
+            ActiveStream {
+                token: 1,
+                kind: StreamKind::Tcp { to_target },
+                task,
+            },
+        );
+
+        let mut forward = Box::pin(forward_stream_data(
+            &mut streams,
+            &high_tx,
+            5,
+            Bytes::from_static(b"blocked"),
+        ));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(
+            matches!(forward.as_mut().poll(&mut context), Poll::Pending),
+            "full target queue must enter the async send path"
+        );
+        drop(to_target_rx);
+
+        let keep = forward.await;
+        assert!(keep);
+        assert!(streams.is_empty());
+        assert!(high_rx.try_recv().is_err(), "no duplicate Normal close");
+        assert_eq!(
+            low_rx.try_recv().expect("timeout close preserved"),
+            Frame::StreamClose {
+                stream_id: 5,
+                code: CloseCode::Timeout,
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    fn datagram_target_pair() -> (TcpStream, std::os::unix::net::UnixDatagram) {
+        let (server, peer) = std::os::unix::net::UnixDatagram::pair().expect("datagram pair");
+        server.set_nonblocking(true).expect("nonblocking target");
+        let std_stream = std::net::TcpStream::from(std::os::fd::OwnedFd::from(server));
+        let stream = TcpStream::from_std(std_stream).expect("register datagram target");
+        (stream, peer)
+    }
+
+    #[cfg(unix)]
+    fn read_queued_datagrams(peer: &std::os::unix::net::UnixDatagram) -> Vec<Vec<u8>> {
+        peer.set_nonblocking(true).expect("nonblocking target peer");
+        let mut buf = vec![0u8; MAX_STREAM_WRITE_BYTES + 1];
+        let mut datagrams = Vec::new();
+        loop {
+            match peer.recv(&mut buf) {
+                Ok(len) => datagrams.push(buf[..len].to_vec()),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("recv target datagram: {error}"),
+            }
+        }
+        datagrams
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tcp_stream_coalesces_queued_data_up_to_frame_cap() {
+        let (stream, peer) = datagram_target_pair();
+        let (to_target, to_target_rx) = mpsc::channel(STREAM_WRITE_CAPACITY);
+        for byte in b'a'..=b'j' {
+            to_target
+                .try_send(TargetInput::Data(Bytes::copy_from_slice(&[byte])))
+                .expect("queue data");
+        }
+        to_target
+            .try_send(TargetInput::HalfClose)
+            .expect("queue half-close");
+        drop(to_target);
+        let (cleanup_tx, mut cleanup_rx) = mpsc::channel(4);
+        let (out_tx, _out_rx) = mpsc::channel(4);
+        let task = tokio::spawn(run_tcp_stream(
+            stream,
+            1,
+            9,
+            cleanup_tx,
+            to_target_rx,
+            out_tx,
+            Duration::from_secs(30),
+        ));
+        timeout(Duration::from_secs(2), task)
+            .await
+            .expect("tcp stream timed out")
+            .expect("tcp stream join");
+        assert_eq!(cleanup_rx.try_recv(), Ok((1, 9)));
+        assert_eq!(
+            read_queued_datagrams(&peer),
+            vec![b"abcdefgh".to_vec(), b"ij".to_vec()]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tcp_stream_coalesces_queued_data_up_to_byte_cap() {
+        let (stream, peer) = datagram_target_pair();
+        let (to_target, to_target_rx) = mpsc::channel(STREAM_WRITE_CAPACITY);
+        let mut expected_first = Vec::new();
+        let mut expected_second = Vec::new();
+        for index in 0..5u8 {
+            let data = vec![b'a' + index; MAX_FRAME_PAYLOAD];
+            if index < 4 {
+                expected_first.extend_from_slice(&data);
+            } else {
+                expected_second = data.clone();
+            }
+            to_target
+                .try_send(TargetInput::Data(Bytes::from(data)))
+                .expect("queue data");
+        }
+        to_target
+            .try_send(TargetInput::HalfClose)
+            .expect("queue half-close");
+        drop(to_target);
+        let (cleanup_tx, mut cleanup_rx) = mpsc::channel(4);
+        let (out_tx, _out_rx) = mpsc::channel(4);
+        let task = tokio::spawn(run_tcp_stream(
+            stream,
+            2,
+            10,
+            cleanup_tx,
+            to_target_rx,
+            out_tx,
+            Duration::from_secs(30),
+        ));
+        timeout(Duration::from_secs(2), task)
+            .await
+            .expect("tcp stream timed out")
+            .expect("tcp stream join");
+        assert_eq!(cleanup_rx.try_recv(), Ok((2, 10)));
+        assert_eq!(
+            read_queued_datagrams(&peer),
+            vec![expected_first, expected_second]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tcp_stream_preserves_pending_half_close_order() {
+        let (stream, peer) = datagram_target_pair();
+        let (to_target, to_target_rx) = mpsc::channel(STREAM_WRITE_CAPACITY);
+        to_target
+            .try_send(TargetInput::Data(Bytes::from_static(b"abc")))
+            .expect("queue data");
+        to_target
+            .try_send(TargetInput::Data(Bytes::from_static(b"def")))
+            .expect("queue data");
+        to_target
+            .try_send(TargetInput::HalfClose)
+            .expect("queue half-close");
+        to_target
+            .try_send(TargetInput::Data(Bytes::from_static(b"late")))
+            .expect("queue late data");
+        drop(to_target);
+        let (cleanup_tx, mut cleanup_rx) = mpsc::channel(4);
+        let (out_tx, mut out_rx) = mpsc::channel(4);
+        let task = tokio::spawn(run_tcp_stream(
+            stream,
+            3,
+            11,
+            cleanup_tx,
+            to_target_rx,
+            out_tx,
+            Duration::from_secs(30),
+        ));
+        let frame = timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("close frame timed out")
+            .expect("outbound closed");
+        assert_eq!(
+            frame,
+            Frame::StreamClose {
+                stream_id: 3,
+                code: CloseCode::Reset,
+            }
+        );
+        assert_eq!(cleanup_rx.try_recv(), Ok((3, 11)));
+        timeout(Duration::from_secs(2), task)
+            .await
+            .expect("tcp stream timed out")
+            .expect("tcp stream join");
+        assert_eq!(read_queued_datagrams(&peer), vec![b"abcdef".to_vec()]);
+    }
+
+    #[cfg(unix)]
+    fn full_datagram_target_pair() -> (TcpStream, std::os::unix::net::UnixDatagram) {
+        let (server, peer) = std::os::unix::net::UnixDatagram::pair().expect("datagram pair");
+        server.set_nonblocking(true).expect("nonblocking target");
+        let payload = [0u8; 1024];
+        let mut sent = 0usize;
+        loop {
+            match server.send(&payload) {
+                Ok(_) => {
+                    sent += 1;
+                    assert!(sent < 4096, "datagram buffer did not fill");
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("fill datagram buffer: {error}"),
+            }
+        }
+        assert!(sent > 0);
+        let std_stream = std::net::TcpStream::from(std::os::fd::OwnedFd::from(server));
+        let stream = TcpStream::from_std(std_stream).expect("register datagram target");
+        (stream, peer)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn tcp_stream_write_timeout_closes_with_timeout_code() {
+        let (stream, _peer) = full_datagram_target_pair();
+        let (to_target, to_target_rx) = mpsc::channel(4);
+        to_target
+            .try_send(TargetInput::Data(Bytes::from(vec![
+                b'x';
+                MAX_FRAME_PAYLOAD
+            ])))
+            .expect("queue data");
+        drop(to_target);
+        let (cleanup_tx, mut cleanup_rx) = mpsc::channel(4);
+        let (out_tx, mut out_rx) = mpsc::channel(4);
+        let task = tokio::spawn(run_tcp_stream(
+            stream,
+            4,
+            12,
+            cleanup_tx,
+            to_target_rx,
+            out_tx,
+            Duration::from_secs(60),
+        ));
+        let frame = timeout(Duration::from_secs(30), out_rx.recv())
+            .await
+            .expect("write timeout close timed out")
+            .expect("outbound closed");
+        assert_eq!(
+            frame,
+            Frame::StreamClose {
+                stream_id: 4,
+                code: CloseCode::Timeout,
+            }
+        );
+        assert_eq!(cleanup_rx.try_recv(), Ok((4, 12)));
+        timeout(Duration::from_secs(5), task)
+            .await
+            .expect("tcp stream timed out")
+            .expect("tcp stream join");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tcp_stream_write_error_closes_with_reset_code() {
+        let (stream, peer) = datagram_target_pair();
+        drop(peer);
+        let (to_target, to_target_rx) = mpsc::channel(4);
+        to_target
+            .try_send(TargetInput::Data(Bytes::from_static(b"data")))
+            .expect("queue data");
+        drop(to_target);
+        let (cleanup_tx, mut cleanup_rx) = mpsc::channel(4);
+        let (out_tx, mut out_rx) = mpsc::channel(4);
+        let task = tokio::spawn(run_tcp_stream(
+            stream,
+            5,
+            13,
+            cleanup_tx,
+            to_target_rx,
+            out_tx,
+            Duration::from_secs(30),
+        ));
+        let frame = timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("write error close timed out")
+            .expect("outbound closed");
+        assert_eq!(
+            frame,
+            Frame::StreamClose {
+                stream_id: 5,
+                code: CloseCode::Reset,
+            }
+        );
+        assert_eq!(cleanup_rx.try_recv(), Ok((5, 13)));
+        timeout(Duration::from_secs(2), task)
+            .await
+            .expect("tcp stream timed out")
+            .expect("tcp stream join");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tcp_stream_write_progress_resets_idle_timeout() {
+        let (stream, peer) = datagram_target_pair();
+        let (to_target, to_target_rx) = mpsc::channel(8);
+        let (cleanup_tx, mut cleanup_rx) = mpsc::channel(4);
+        let (out_tx, mut out_rx) = mpsc::channel(4);
+        let task = tokio::spawn(run_tcp_stream(
+            stream,
+            6,
+            14,
+            cleanup_tx,
+            to_target_rx,
+            out_tx,
+            Duration::from_millis(300),
+        ));
+        for _ in 0..8 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            to_target
+                .try_send(TargetInput::Data(Bytes::from_static(b"x")))
+                .expect("queue progress write");
+            assert!(
+                out_rx.try_recv().is_err(),
+                "idle timeout closed before progress writes finished"
+            );
+        }
+        let frame = timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("idle close timed out")
+            .expect("outbound closed");
+        assert_eq!(
+            frame,
+            Frame::StreamClose {
+                stream_id: 6,
+                code: CloseCode::Timeout,
+            }
+        );
+        assert_eq!(cleanup_rx.try_recv(), Ok((6, 14)));
+        timeout(Duration::from_secs(2), task)
+            .await
+            .expect("tcp stream timed out")
+            .expect("tcp stream join");
+        assert_eq!(read_queued_datagrams(&peer).concat(), b"xxxxxxxx");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn tcp_stream_write_deadline_resets_between_writes() {
+        let (stream, control, peer) = {
+            let (server, peer) = std::os::unix::net::UnixDatagram::pair().expect("datagram pair");
+            server.set_nonblocking(true).expect("nonblocking server");
+            let control = server.try_clone().expect("clone datagram server");
+            let std_stream = std::net::TcpStream::from(std::os::fd::OwnedFd::from(server));
+            let stream = TcpStream::from_std(std_stream).expect("register datagram target");
+            (stream, control, peer)
+        };
+        let (to_target, to_target_rx) = mpsc::channel(4);
+        let (cleanup_tx, mut cleanup_rx) = mpsc::channel(4);
+        let (out_tx, mut out_rx) = mpsc::channel(4);
+        let task = tokio::spawn(run_tcp_stream(
+            stream,
+            7,
+            15,
+            cleanup_tx,
+            to_target_rx,
+            out_tx,
+            Duration::from_secs(60),
+        ));
+        peer.set_nonblocking(true).expect("nonblocking target peer");
+        let mut buf = vec![0u8; MAX_STREAM_WRITE_BYTES + 1];
+        to_target
+            .try_send(TargetInput::Data(Bytes::from_static(b"first")))
+            .expect("queue first write");
+        let mut received_first = false;
+        for _ in 0..100 {
+            match peer.recv(&mut buf) {
+                Ok(len) if &buf[..len] == b"first" => {
+                    received_first = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    tokio::task::yield_now().await;
+                }
+                Err(error) => panic!("recv target datagram: {error}"),
+            }
+        }
+        assert!(received_first, "first write not observed");
+        tokio::time::advance(STREAM_SEND_TIMEOUT + Duration::from_secs(1)).await;
+        control.set_nonblocking(true).expect("nonblocking control");
+        let fill = [0u8; 1024];
+        let mut filled = 0usize;
+        loop {
+            match control.send(&fill) {
+                Ok(_) => {
+                    filled += 1;
+                    assert!(filled < 4096, "datagram buffer did not fill");
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("fill datagram buffer: {error}"),
+            }
+        }
+        assert!(filled > 0);
+        let second = vec![b'y'; MAX_FRAME_PAYLOAD];
+        to_target
+            .try_send(TargetInput::Data(Bytes::from(second.clone())))
+            .expect("queue second write");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(
+            out_rx.try_recv().is_err(),
+            "stale write deadline fired on progress"
+        );
+        loop {
+            match peer.recv(&mut buf) {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("drain target datagrams: {error}"),
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        to_target
+            .try_send(TargetInput::HalfClose)
+            .expect("queue half-close");
+        drop(to_target);
+        let cleanup = timeout(Duration::from_secs(5), cleanup_rx.recv())
+            .await
+            .expect("cleanup timed out")
+            .expect("cleanup closed");
+        assert_eq!(cleanup, (7, 15));
+        assert!(
+            out_rx.try_recv().is_err(),
+            "no timeout close frame expected"
+        );
+        timeout(Duration::from_secs(5), task)
+            .await
+            .expect("tcp stream timed out")
+            .expect("tcp stream join");
+        assert_eq!(read_queued_datagrams(&peer), vec![second]);
+    }
 }
