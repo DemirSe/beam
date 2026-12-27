@@ -306,8 +306,9 @@ impl RoutePolicy {
 
 /// Applies IPv4 policy to IPv4-mapped and RFC 4291 IPv4-compatible
 /// destinations. `::1` and `::` are excluded: a blind `to_ipv4()` would turn
-/// loopback into `0.0.0.1`.
-fn normalize_destination(ip: IpAddr) -> IpAddr {
+/// loopback into `0.0.0.1`. Shared with the v2 transport so local packet
+/// policy and v2 target normalization stay identical.
+pub(crate) fn normalize_destination(ip: IpAddr) -> IpAddr {
     let IpAddr::V6(v6) = ip else {
         return ip;
     };

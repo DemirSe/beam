@@ -1641,6 +1641,14 @@ where
                 }
                 if let Some(transport) = v2_transport.as_ref() {
                     transport.reset().await;
+                    maybe_spawn_v2_warm_on_network_change(
+                        Arc::clone(transport),
+                        Arc::clone(&dial_gate),
+                        Arc::clone(&warm_gate),
+                        activity.clone(),
+                        network_reset.clone(),
+                        shutdown.clone(),
+                    );
                 } else {
                     reality_pool.invalidate();
                     // One guarded refill for the invalidated pool: screen-on and
@@ -3288,6 +3296,11 @@ impl DialGate {
     pub(crate) fn record_success(&self) {
         self.next_probe_ms.store(0, Ordering::Relaxed);
     }
+
+    #[cfg(test)]
+    pub(crate) fn available_permits(&self) -> usize {
+        self.permits.available_permits()
+    }
 }
 
 /// Acquires a dial permit with the short queue budget and counts only queue
@@ -4075,6 +4088,122 @@ fn maybe_spawn_reality_warm_on_screen_on_transition(
         network_reset,
         shutdown,
     );
+}
+
+/// Spawns one guarded warm v2 Control reconnect after a network reset.
+///
+/// Mirrors the v1 network-change refill guards (screen-on, no battery saver,
+/// healthy failure streaks, spare dial permit, 3 s network-change cooldown
+/// stamped inside the task) and adds a reset-generation check so shutdown, a
+/// newer network reset, or a newer transport generation cancels the task
+/// before a stale mux can be installed. Warm failures feed only the warm-only
+/// streak, never the user-dial failure streak.
+#[allow(clippy::too_many_arguments)]
+fn maybe_spawn_v2_warm_on_network_change(
+    transport: Arc<V2Transport>,
+    dial_gate: Arc<DialGate>,
+    warm_gate: Arc<WarmBurstGate>,
+    activity: Option<Arc<TunnelActivity>>,
+    network_reset: Option<watch::Receiver<u64>>,
+    shutdown: watch::Receiver<bool>,
+) {
+    if *shutdown.borrow() {
+        return;
+    }
+    if activity
+        .as_deref()
+        .is_some_and(|tracker| tracker.is_battery_saver())
+    {
+        return;
+    }
+    let baseline_off_generation = activity
+        .as_deref()
+        .map(|tracker| tracker.screen_off_generation());
+    if activity
+        .as_deref()
+        .is_some_and(|tracker| !tracker.is_interactive())
+    {
+        debug!("skipping v2 warm reconnect: host is not interactive");
+        return;
+    }
+    if activity.as_deref().is_some_and(|tracker| {
+        tracker.recent_failure_streak(FAILURE_STREAK_WINDOW) >= OUTAGE_BACKOFF_STREAK
+    }) {
+        debug!("skipping v2 warm reconnect: upstream dial failure streak");
+        return;
+    }
+    if warm_gate.warm_outage_suppressed() {
+        debug!("skipping v2 warm reconnect: warm dial failure streak");
+        return;
+    }
+    if !warm_gate.warm_cooldown_elapsed_for(WarmTrigger::NetworkChange) {
+        debug!("skipping v2 warm reconnect: warm cooldown has not elapsed");
+        return;
+    }
+    let Ok(dial_permit) = Arc::clone(&dial_gate.permits).try_acquire_owned() else {
+        return;
+    };
+    if dial_gate.permits.available_permits() < 1 {
+        return;
+    }
+    let expected_generation = transport.generation();
+    #[cfg(test)]
+    warm_gate.spawned_warms.fetch_add(1, Ordering::Relaxed);
+    let mut generation_rx = transport.subscribe_generation();
+    tokio::spawn(async move {
+        let _dial_permit = dial_permit;
+        if activity.as_deref().is_some_and(|tracker| {
+            !tracker.is_interactive()
+                || tracker.is_battery_saver()
+                || baseline_off_generation
+                    .is_some_and(|baseline| tracker.screen_off_generation() != baseline)
+        }) {
+            return;
+        }
+        if activity.as_deref().is_some_and(|tracker| {
+            tracker.recent_failure_streak(FAILURE_STREAK_WINDOW) >= OUTAGE_BACKOFF_STREAK
+        }) || warm_gate.warm_outage_suppressed()
+        {
+            return;
+        }
+        if !warm_gate.try_stamp_warm_burst_for(1, WarmTrigger::NetworkChange) {
+            return;
+        }
+        let mut network_reset = network_reset;
+        let mut shutdown = shutdown;
+        tokio::select! {
+            biased;
+            () = wait_shutdown(&mut shutdown) => {}
+            Ok(()) = async {
+                match network_reset.as_mut() {
+                    Some(rx) => rx.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {}
+            () = async {
+                loop {
+                    if *generation_rx.borrow() != expected_generation {
+                        return;
+                    }
+                    if generation_rx.changed().await.is_err() {
+                        return;
+                    }
+                }
+            } => {}
+            res = transport.warm_connect(expected_generation) => match res {
+                Ok(()) => {
+                    warm_gate.record_warm_success();
+                    debug!("beam v2 warm Control reconnect succeeded");
+                }
+                Err(err) => {
+                    if transport.generation() == expected_generation {
+                        warm_gate.record_warm_failure();
+                    }
+                    debug!(error = %err, "beam v2 warm Control reconnect failed");
+                }
+            },
+        }
+    });
 }
 
 /// Spawns a burst of background REALITY TLS pre-warms (up to
@@ -9074,6 +9203,141 @@ mod tests {
             assert!(activity.last_success_age().is_some());
 
             drop(stream);
+            transport.reset().await;
+            server_task.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_warm_reconnect_after_reset_warms_and_cancels_on_shutdown_or_generation() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let (_addr, config, server_task) =
+                crate::v2_transport::test_support::start_test_v2_server().await;
+            let activity = Arc::new(TunnelActivity::new());
+            // A pre-existing recent failure stays visible: a warm reconnect
+            // proves reachability but must not clear the user-dial streak.
+            activity.record_dial_failure(test_failure());
+            let gate = Arc::new(DialGate::new(4, Instant::now()));
+            let transport = Arc::new(V2Transport::new_with_gate(
+                config,
+                Some(Arc::clone(&activity)),
+                Arc::new(DropCounters::default()),
+                Some(Arc::clone(&gate)),
+            ));
+            let warm_gate = Arc::new(WarmBurstGate::new(Instant::now()));
+            let (_network_tx, network_rx) = watch::channel(0u64);
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+            transport.reset().await;
+            assert!(!transport.is_connected().await);
+            maybe_spawn_v2_warm_on_network_change(
+                Arc::clone(&transport),
+                Arc::clone(&gate),
+                Arc::clone(&warm_gate),
+                Some(Arc::clone(&activity)),
+                Some(network_rx.clone()),
+                shutdown_rx.clone(),
+            );
+            assert_eq!(
+                warm_gate.spawned_warms.load(Ordering::Relaxed),
+                1,
+                "healthy screen-on reset must spawn one warm reconnect"
+            );
+            timeout(Duration::from_secs(5), async {
+                while !transport.is_connected().await {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("warm Control reconnect must install a mux");
+            assert_eq!(
+                activity.consecutive_failure_count(),
+                1,
+                "warm success must not clear the user failure streak"
+            );
+            assert_eq!(
+                activity.dial_failure_count(),
+                1,
+                "warm success must not record another user dial"
+            );
+            timeout(Duration::from_secs(2), async {
+                while gate.available_permits() != 4 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("warm reconnect must release its spare dial permit");
+
+            // Superseding reset generation cancels a queued warm reconnect.
+            transport.reset().await;
+            let superseded_gate = Arc::new(WarmBurstGate::new(Instant::now()));
+            let connect_guard = transport.lock_connect_for_test().await;
+            maybe_spawn_v2_warm_on_network_change(
+                Arc::clone(&transport),
+                Arc::clone(&gate),
+                Arc::clone(&superseded_gate),
+                Some(Arc::clone(&activity)),
+                Some(network_rx.clone()),
+                shutdown_rx.clone(),
+            );
+            assert_eq!(
+                superseded_gate.spawned_warms.load(Ordering::Relaxed),
+                1,
+                "precondition: superseded warm task spawned"
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            transport.reset().await;
+            drop(connect_guard);
+            timeout(Duration::from_secs(2), async {
+                while gate.available_permits() != 4 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("superseded warm reconnect must cancel and release its permit");
+            assert!(
+                !transport.is_connected().await,
+                "superseded warm reconnect must not install a mux"
+            );
+
+            // Shutdown also cancels a queued warm reconnect cleanly.
+            let shutdown_warm_gate = Arc::new(WarmBurstGate::new(Instant::now()));
+            let connect_guard = transport.lock_connect_for_test().await;
+            maybe_spawn_v2_warm_on_network_change(
+                Arc::clone(&transport),
+                Arc::clone(&gate),
+                Arc::clone(&shutdown_warm_gate),
+                Some(Arc::clone(&activity)),
+                Some(network_rx.clone()),
+                shutdown_rx.clone(),
+            );
+            assert_eq!(
+                shutdown_warm_gate.spawned_warms.load(Ordering::Relaxed),
+                1,
+                "precondition: shutdown warm task spawned"
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            shutdown_tx.send_replace(true);
+            drop(connect_guard);
+            timeout(Duration::from_secs(2), async {
+                while gate.available_permits() != 4 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("shutdown must cancel warm reconnect and release its permit");
+            assert!(
+                !transport.is_connected().await,
+                "shutdown-cancelled warm reconnect must not install a mux"
+            );
+            assert_eq!(
+                activity.dial_failure_count(),
+                1,
+                "cancelled warm reconnects must not record user dial failures"
+            );
+
             transport.reset().await;
             server_task.abort();
         })

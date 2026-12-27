@@ -2,13 +2,14 @@
 //!
 //! Provides a lazy, reconnecting [`V2Transport`] around
 //! `beam_core::v2::mux::V2MuxClient`, plus a UDP NAT bridge that maps local
-//! TUN UDP flows onto per-flow v2 UDP streams. IPv6 destinations fail closed
-//! because Beam v2 streams are IPv4-only.
+//! TUN UDP flows onto per-flow v2 UDP streams. IPv4-mapped and IPv4-compatible
+//! IPv6 destinations normalize to IPv4 like the router; genuine IPv6
+//! destinations fail closed because Beam v2 streams are IPv4-only.
 
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -21,11 +22,12 @@ use beam_core::v2::mux::{
     KeepalivePower, V2MuxClient, V2MuxError, V2TcpStream, V2UdpReply, V2UdpStream,
 };
 use beam_core::v2::{MAX_FRAME_PAYLOAD, MAX_TARGET_LEN};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 use tracing::{debug, warn};
 
 use crate::engine::{DialFailure, DialFailureKind, DialFailureStage, DialGate, TunnelActivity};
 use crate::ratelimit::RateLimiter;
+use crate::router::normalize_destination;
 use crate::stats::DropCounters;
 use crate::udp::{ReplyBufPool, UdpBridgeConfig, build_ip_udp_packet_into};
 
@@ -52,6 +54,42 @@ pub(crate) fn candidate_ips(candidates: &[SocketAddr]) -> Vec<IpAddr> {
         }
     }
     ips
+}
+
+/// Normalizes an IPv4-mapped or IPv4-compatible IPv6 target to IPv4 using the
+/// exact rule of [`crate::router::RoutePolicy`]. Genuine IPv6 stays unchanged
+/// and is rejected by [`TargetAddr::try_from`].
+fn normalize_socket_addr(addr: SocketAddr) -> SocketAddr {
+    match normalize_destination(addr.ip()) {
+        IpAddr::V4(ip) => SocketAddr::new(IpAddr::V4(ip), addr.port()),
+        IpAddr::V6(_) => addr,
+    }
+}
+
+/// Maps a v2 IPv4 reply source back to the address form of the local
+/// destination so mapped/compatible IPv6 UDP flows receive IPv6 replies that
+/// match their flow tuple.
+fn reply_source_ip(original_dst: IpAddr, target_ip: IpAddr) -> IpAddr {
+    let IpAddr::V6(original) = original_dst else {
+        return target_ip;
+    };
+    let IpAddr::V4(v4) = target_ip else {
+        return target_ip;
+    };
+    if original.to_ipv4_mapped().is_some() {
+        return IpAddr::V6(v4.to_ipv6_mapped());
+    }
+    let octets = original.octets();
+    if !original.is_loopback()
+        && !original.is_unspecified()
+        && octets[..12].iter().all(|&byte| byte == 0)
+    {
+        let v4 = v4.octets();
+        return IpAddr::V6(Ipv6Addr::from([
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, v4[0], v4[1], v4[2], v4[3],
+        ]));
+    }
+    target_ip
 }
 
 /// Transport-neutral accessors for route-exclusion candidate IPs.
@@ -225,11 +263,23 @@ struct V2TransportInner {
     state: tokio::sync::Mutex<Option<Arc<V2MuxClient>>>,
     connect_lock: tokio::sync::Mutex<()>,
     generation: AtomicU64,
+    /// Broadcasts reset-generation changes so guarded warm reconnects cancel.
+    generation_tx: watch::Sender<u64>,
     /// Bumped on every Control mux install, reset, or dead-mux drop so
     /// dependent pools can invalidate stale streams.
     mux_generation: Arc<AtomicU64>,
     #[cfg(test)]
     fail_next_bulk_closed: AtomicBool,
+}
+
+impl V2TransportInner {
+    fn bump_generation(&self) {
+        let next = self
+            .generation
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
+        let _ = self.generation_tx.send_replace(next);
+    }
 }
 
 /// Lazily connected, reconnecting wrapper around [`V2MuxClient`].
@@ -238,11 +288,59 @@ pub struct V2Transport {
     inner: Arc<V2TransportInner>,
 }
 
+/// How a dropped cold Connect future is accounted to link health.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum V2Cancellation {
+    /// The dial future was abandoned (for example an aborted outage probe):
+    /// record a TCP timeout failure so outage probing cannot stall silently.
+    RecordFailure,
+    /// An outer caller deadline shorter than the v2 connect timeout (DoH
+    /// query budget) or a guarded warm reconnect cancelled the dial: never
+    /// record a false dial failure against link health.
+    Ignore,
+}
+
+#[derive(Clone, Copy)]
+struct V2ConnectOptions {
+    admission: Option<V2GateAdmission>,
+    expected_generation: Option<u64>,
+    cancellation: V2Cancellation,
+    record_outcome: bool,
+}
+
+impl V2ConnectOptions {
+    fn normal(admission: Option<V2GateAdmission>) -> Self {
+        Self {
+            admission,
+            expected_generation: None,
+            cancellation: V2Cancellation::RecordFailure,
+            record_outcome: true,
+        }
+    }
+
+    fn caller_deadline(admission: Option<V2GateAdmission>) -> Self {
+        Self {
+            cancellation: V2Cancellation::Ignore,
+            ..Self::normal(admission)
+        }
+    }
+
+    fn warm(expected_generation: u64) -> Self {
+        Self {
+            admission: Some(V2GateAdmission::Warm),
+            expected_generation: Some(expected_generation),
+            cancellation: V2Cancellation::Ignore,
+            record_outcome: false,
+        }
+    }
+}
+
 /// Records a cancelled fresh connect as a failed dial so an outage probe does
 /// not burn its slot without updating the failure streak.
 struct V2ConnectGuard<'a> {
     inner: &'a V2TransportInner,
     generation: u64,
+    cancellation: V2Cancellation,
     armed: bool,
 }
 
@@ -254,7 +352,7 @@ impl V2ConnectGuard<'_> {
 
 impl Drop for V2ConnectGuard<'_> {
     fn drop(&mut self) {
-        if !self.armed {
+        if !self.armed || self.cancellation == V2Cancellation::Ignore {
             return;
         }
         if self.inner.generation.load(Ordering::Acquire) != self.generation {
@@ -279,6 +377,9 @@ pub(crate) enum V2GateAdmission {
     Normal,
     /// The single outage probe; already owns this backoff window's slot.
     OutageProbe,
+    /// Guarded warm reconnect: reject during an outage without counting a
+    /// throttled user flow or consuming the outage-probe slot.
+    Warm,
 }
 
 #[derive(Clone, Copy)]
@@ -327,6 +428,7 @@ impl V2Transport {
                 state: tokio::sync::Mutex::new(None),
                 connect_lock: tokio::sync::Mutex::new(()),
                 generation: AtomicU64::new(0),
+                generation_tx: watch::channel(0u64).0,
                 mux_generation: Arc::new(AtomicU64::new(0)),
                 #[cfg(test)]
                 fail_next_bulk_closed: AtomicBool::new(false),
@@ -369,6 +471,16 @@ impl V2Transport {
         Arc::clone(&self.inner.mux_generation)
     }
 
+    /// Current reset generation, bumped by [`Self::reset`] and dead-mux drops.
+    pub(crate) fn generation(&self) -> u64 {
+        self.inner.generation.load(Ordering::Acquire)
+    }
+
+    /// Subscribes to reset-generation changes for warm reconnect cancellation.
+    pub(crate) fn subscribe_generation(&self) -> watch::Receiver<u64> {
+        self.inner.generation_tx.subscribe()
+    }
+
     /// Locks the connect lock for tests that queue a dial behind an in-flight
     /// v2 connect.
     #[cfg(test)]
@@ -394,7 +506,7 @@ impl V2Transport {
     pub async fn reset(&self) {
         let old = {
             let mut guard = self.inner.state.lock().await;
-            self.inner.generation.fetch_add(1, Ordering::AcqRel);
+            self.inner.bump_generation();
             self.inner.mux_generation.fetch_add(1, Ordering::AcqRel);
             guard.take()
         };
@@ -418,21 +530,36 @@ impl V2Transport {
 
     /// Returns a live mux, connecting lazily and replacing a closed one.
     pub async fn ensure_connected(&self) -> Result<Arc<V2MuxClient>, V2MuxError> {
-        self.ensure_connected_inner(None).await.map(|(mux, _)| mux)
+        self.ensure_connected_inner(V2ConnectOptions::normal(None))
+            .await
+            .map(|(mux, _)| mux)
+    }
+
+    /// Warms the Control mux for `expected_generation` after a reset without
+    /// updating user dial-health counters. Fails closed when a newer
+    /// generation supersedes the request or an outage is active.
+    pub(crate) async fn warm_connect(&self, expected_generation: u64) -> Result<(), V2MuxError> {
+        self.ensure_connected_inner(V2ConnectOptions::warm(expected_generation))
+            .await
+            .map(|_| ())
     }
 
     fn reject_normal_during_outage(
         &self,
         admission: Option<V2GateAdmission>,
     ) -> Result<(), V2MuxError> {
-        if admission == Some(V2GateAdmission::Normal)
-            && self
-                .inner
-                .dial_gate
-                .as_ref()
-                .is_some_and(|gate| gate.outage_active(self.inner.activity.as_deref()))
+        if matches!(
+            admission,
+            Some(V2GateAdmission::Normal | V2GateAdmission::Warm)
+        ) && self
+            .inner
+            .dial_gate
+            .as_ref()
+            .is_some_and(|gate| gate.outage_active(self.inner.activity.as_deref()))
         {
-            self.inner.drops.dial_throttled.incr();
+            if admission == Some(V2GateAdmission::Normal) {
+                self.inner.drops.dial_throttled.incr();
+            }
             return Err(V2MuxError::Closed);
         }
         Ok(())
@@ -440,16 +567,28 @@ impl V2Transport {
 
     async fn ensure_connected_inner(
         &self,
-        admission: Option<V2GateAdmission>,
+        options: V2ConnectOptions,
     ) -> Result<(Arc<V2MuxClient>, u64), V2MuxError> {
+        if options
+            .expected_generation
+            .is_some_and(|expected| self.inner.generation.load(Ordering::Acquire) != expected)
+        {
+            return Err(V2MuxError::Closed);
+        }
         // Check before reusing a live Control mux so a Normal flow cannot start
         // a fresh Bulk dial during an outage and clear the failure streak.
-        self.reject_normal_during_outage(admission)?;
+        self.reject_normal_during_outage(options.admission)?;
         if let Some(mux) = self.current_mux_with_generation().await {
             return Ok(mux);
         }
         let _connecting = self.inner.connect_lock.lock().await;
-        self.reject_normal_during_outage(admission)?;
+        if options
+            .expected_generation
+            .is_some_and(|expected| self.inner.generation.load(Ordering::Acquire) != expected)
+        {
+            return Err(V2MuxError::Closed);
+        }
+        self.reject_normal_during_outage(options.admission)?;
         if let Some(mux) = self.current_mux_with_generation().await {
             return Ok(mux);
         }
@@ -468,10 +607,16 @@ impl V2Transport {
         // An outage may have begun while a normal flow waited on the connect
         // lock; reject it before dialing instead of running a full handshake
         // alongside the single outage probe. The probe already owns its slot.
-        self.reject_normal_during_outage(admission)?;
+        self.reject_normal_during_outage(options.admission)?;
 
         let generation = self.inner.generation.load(Ordering::Acquire);
-        let _probe_permit = match admission {
+        if options
+            .expected_generation
+            .is_some_and(|expected| expected != generation)
+        {
+            return Err(V2MuxError::Closed);
+        }
+        let _probe_permit = match options.admission {
             Some(_) => None,
             None => match self.inner.dial_gate.as_ref() {
                 Some(gate) => match gate.admit_fresh_dial(self.inner.activity.as_deref()) {
@@ -488,6 +633,7 @@ impl V2Transport {
         let mut connect_guard = V2ConnectGuard {
             inner: &self.inner,
             generation,
+            cancellation: options.cancellation,
             armed: true,
         };
         let started = Instant::now();
@@ -512,30 +658,37 @@ impl V2Transport {
                 self.inner.mux_generation.fetch_add(1, Ordering::AcqRel);
                 let mux_generation = self.inner.mux_generation.load(Ordering::Acquire);
                 drop(guard);
-                if let Some(gate) = self.inner.dial_gate.as_ref() {
-                    gate.record_success();
-                }
-                if let Some(tracker) = self.inner.activity.as_ref() {
-                    let rtt_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    tracker.record_dial_success(rtt_ms);
+                if options.record_outcome {
+                    if let Some(gate) = self.inner.dial_gate.as_ref() {
+                        gate.record_success();
+                    }
+                    if let Some(tracker) = self.inner.activity.as_ref() {
+                        let rtt_ms =
+                            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        tracker.record_dial_success(rtt_ms);
+                    }
                 }
                 connect_guard.disarm();
                 Ok((mux, mux_generation))
             }
             Err(err) => {
                 connect_guard.disarm();
-                if self.inner.generation.load(Ordering::Acquire) == generation
-                    && let Some(tracker) = self.inner.activity.as_ref()
-                {
-                    tracker.record_dial_failure(v2_connect_failure(&err));
-                }
-                if let Some(suppressed) = V2_CONNECT_FAILURE_LOG.allow() {
-                    warn!(
-                        error = %err,
-                        candidates = candidate_count,
-                        suppressed,
-                        "failed to connect Beam v2 mux to server"
-                    );
+                if options.record_outcome {
+                    if self.inner.generation.load(Ordering::Acquire) == generation
+                        && let Some(tracker) = self.inner.activity.as_ref()
+                    {
+                        tracker.record_dial_failure(v2_connect_failure(&err));
+                    }
+                    if let Some(suppressed) = V2_CONNECT_FAILURE_LOG.allow() {
+                        warn!(
+                            error = %err,
+                            candidates = candidate_count,
+                            suppressed,
+                            "failed to connect Beam v2 mux to server"
+                        );
+                    }
+                } else {
+                    debug!(error = %err, "warm Beam v2 mux connect failed");
                 }
                 Err(err)
             }
@@ -546,7 +699,7 @@ impl V2Transport {
         let old = {
             let mut guard = self.inner.state.lock().await;
             if guard.as_ref().is_some_and(|mux| Arc::ptr_eq(mux, expected)) {
-                self.inner.generation.fetch_add(1, Ordering::AcqRel);
+                self.inner.bump_generation();
                 self.inner.mux_generation.fetch_add(1, Ordering::AcqRel);
                 guard.take()
             } else {
@@ -562,8 +715,8 @@ impl V2Transport {
     /// before any connect. IPv6 and port-0 targets fail closed. A closed mux is
     /// replaced once and the open retried.
     pub async fn open_tcp(&self, dst: SocketAddr) -> Result<V2TcpStream, V2MuxError> {
-        let target = TargetAddr::try_from(dst)?;
-        self.open_tcp_target_inner(target, V2TcpLane::Bulk, None)
+        let target = TargetAddr::try_from(normalize_socket_addr(dst))?;
+        self.open_tcp_target_inner(target, V2TcpLane::Bulk, V2ConnectOptions::normal(None))
             .await
             .map(|(stream, _)| stream)
     }
@@ -576,10 +729,14 @@ impl V2Transport {
         dst: SocketAddr,
         admission: V2GateAdmission,
     ) -> Result<V2TcpStream, V2MuxError> {
-        let target = TargetAddr::try_from(dst)?;
-        self.open_tcp_target_inner(target, V2TcpLane::Bulk, Some(admission))
-            .await
-            .map(|(stream, _)| stream)
+        let target = TargetAddr::try_from(normalize_socket_addr(dst))?;
+        self.open_tcp_target_inner(
+            target,
+            V2TcpLane::Bulk,
+            V2ConnectOptions::normal(Some(admission)),
+        )
+        .await
+        .map(|(stream, _)| stream)
     }
 
     /// Opens an interactive TCP stream on the `Control` lane. The stream does
@@ -589,31 +746,37 @@ impl V2Transport {
         &self,
         target: TargetAddr,
     ) -> Result<V2TcpStream, V2MuxError> {
-        self.open_control_tcp_target_with_generation(target)
+        self.open_tcp_target_inner(target, V2TcpLane::Control, V2ConnectOptions::normal(None))
             .await
             .map(|(stream, _)| stream)
     }
 
-    /// Opens a Control-lane stream and returns the `mux_generation` paired
-    /// with the mux it rides so pools can reject stale returns.
-    pub(crate) async fn open_control_tcp_target_with_generation(
+    /// Opens a Control-lane stream with the paired `mux_generation` for a
+    /// caller with its own outer deadline shorter than the v2 connect timeout
+    /// (DoH query budget). Cancelling a cold connect at that deadline must not
+    /// record a failed upstream dial.
+    pub(crate) async fn open_control_tcp_target_with_generation_budgeted(
         &self,
         target: TargetAddr,
     ) -> Result<(V2TcpStream, u64), V2MuxError> {
-        self.open_tcp_target_inner(target, V2TcpLane::Control, None)
-            .await
+        self.open_tcp_target_inner(
+            target,
+            V2TcpLane::Control,
+            V2ConnectOptions::caller_deadline(None),
+        )
+        .await
     }
 
     async fn open_tcp_target_inner(
         &self,
         target: TargetAddr,
         lane: V2TcpLane,
-        admission: Option<V2GateAdmission>,
+        options: V2ConnectOptions,
     ) -> Result<(V2TcpStream, u64), V2MuxError> {
         validate_tcp_target(&target)?;
         let started = Instant::now();
         for attempt in 0..2 {
-            let (mux, mux_generation) = self.ensure_connected_inner(admission).await?;
+            let (mux, mux_generation) = self.ensure_connected_inner(options).await?;
             let result: Result<(V2TcpStream, bool), V2MuxError> = match lane {
                 V2TcpLane::Control => mux
                     .open_tcp(target.clone())
@@ -674,9 +837,12 @@ impl V2Transport {
 
     /// Opens one per-flow UDP stream, validating the target before any connect.
     pub async fn open_udp(&self, dst: SocketAddr) -> Result<V2UdpConnection, V2MuxError> {
+        let dst = normalize_socket_addr(dst);
         let _ = TargetAddr::try_from(dst)?;
         for attempt in 0..2 {
-            let (mux, _) = self.ensure_connected_inner(None).await?;
+            let (mux, _) = self
+                .ensure_connected_inner(V2ConnectOptions::normal(None))
+                .await?;
             match mux.open_udp_addr(dst) {
                 Ok(stream) => {
                     let stream_id = stream.stream_id();
@@ -988,11 +1154,13 @@ impl V2UdpNatBridge {
             self.drops.udp_payload_invalid.incr();
             return;
         }
+        let original_dst = dst;
+        let dst = normalize_socket_addr(dst);
         if TargetAddr::try_from(dst).is_err() {
             self.drops.udp_dropped.incr();
             return;
         }
-        let key = (src, dst);
+        let key = (src, original_dst);
         let now_ms = self.now_ms();
         if let Some(entry) = self.sessions.get_mut(&key) {
             if !entry.tx.is_closed()
@@ -1110,10 +1278,11 @@ impl V2UdpNatBridge {
                     V2UdpEvent::Out(None) => break,
                     V2UdpEvent::Reply(Ok(Some(reply))) => {
                         task_active.store(start.elapsed().as_millis() as u64, Ordering::Release);
-                        let (src_ip, src_port) = match &reply.target {
+                        let (target_ip, src_port) = match &reply.target {
                             TargetAddr::Ipv4(ip, port) => (IpAddr::V4(*ip), *port),
                             TargetAddr::Domain(_, _) => (dst.ip(), dst.port()),
                         };
+                        let src_ip = reply_source_ip(original_dst.ip(), target_ip);
                         if build_ip_udp_packet_into(
                             &mut reply_buf,
                             src_ip,
@@ -1371,6 +1540,7 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::time::timeout;
 
     const TEST_V2_LINK: &str = "beam2://\
 AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw@203.0.113.10:8443?sni=whatsapp.net&\
@@ -2104,6 +2274,177 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
                 reply.expect("inbound reply starved by continuous outbound traffic"),
                 b"flood"
             );
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[test]
+    fn socket_normalization_matches_router_mapped_and_compatible_rules() {
+        for (literal, expected) in [
+            ("[::ffff:8.8.8.8]:443", "8.8.8.8:443"),
+            ("[::8.8.4.4]:53", "8.8.4.4:53"),
+            ("[2001:db8::1]:443", "[2001:db8::1]:443"),
+            ("[::1]:443", "[::1]:443"),
+            ("[::]:443", "[::]:443"),
+        ] {
+            let input: SocketAddr = literal.parse().expect("input socket");
+            let expected: SocketAddr = expected.parse().expect("expected socket");
+            assert_eq!(normalize_socket_addr(input), expected, "{literal}");
+        }
+        assert_eq!(
+            reply_source_ip(
+                "::ffff:127.0.0.1".parse().expect("mapped"),
+                IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            ),
+            "::ffff:127.0.0.1".parse::<IpAddr>().expect("mapped")
+        );
+        assert_eq!(
+            reply_source_ip(
+                "::127.0.0.1".parse().expect("compatible"),
+                IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            ),
+            "::127.0.0.1".parse::<IpAddr>().expect("compatible")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mapped_and_compatible_tcp_targets_work_and_genuine_ipv6_stays_rejected() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (_addr, config, server_task) = test_support::start_test_v2_server().await;
+            let (echo, echo_task) = spawn_test_echo().await;
+            let transport = V2Transport::new(config, None, Arc::new(DropCounters::default()));
+            for (label, target) in [
+                (
+                    "mapped",
+                    format!("[::ffff:127.0.0.1]:{}", echo.port())
+                        .parse::<SocketAddr>()
+                        .expect("mapped target"),
+                ),
+                (
+                    "compatible",
+                    format!("[::127.0.0.1]:{}", echo.port())
+                        .parse::<SocketAddr>()
+                        .expect("compatible target"),
+                ),
+            ] {
+                let mut stream = timeout(Duration::from_secs(5), transport.open_tcp(target))
+                    .await
+                    .expect("mapped TCP open timeout")
+                    .unwrap_or_else(|err| panic!("{label} TCP target must open: {err}"));
+                stream
+                    .write_all(label.as_bytes())
+                    .await
+                    .expect("write mapped TCP");
+                let mut received = vec![0u8; label.len()];
+                timeout(Duration::from_secs(5), stream.read_exact(&mut received))
+                    .await
+                    .expect("mapped TCP read timeout")
+                    .expect("read mapped TCP");
+                assert_eq!(received, label.as_bytes(), "{label} TCP round trip");
+            }
+
+            for rejected in ["[2001:db8::1]:443", "[::1]:443", "[::]:443"] {
+                let target: SocketAddr = rejected.parse().expect("rejected socket");
+                assert!(
+                    matches!(
+                        transport.open_tcp(target).await,
+                        Err(V2MuxError::Ipv6Unsupported)
+                    ),
+                    "{rejected} TCP target must stay Ipv6Unsupported"
+                );
+                assert!(
+                    matches!(
+                        transport.open_udp(target).await,
+                        Err(V2MuxError::Ipv6Unsupported)
+                    ),
+                    "{rejected} UDP target must stay Ipv6Unsupported"
+                );
+            }
+
+            transport.reset().await;
+            echo_task.abort();
+            server_task.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn udp_mapped_ipv6_target_round_trips_and_genuine_ipv6_is_dropped() {
+        use tokio::net::UdpSocket;
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let (_addr, config, server_task) = test_support::start_test_v2_server().await;
+            let echo = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind udp echo");
+            let echo_addr = echo.local_addr().expect("udp echo addr");
+            let echo_task = tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                loop {
+                    let Ok((len, peer)) = echo.recv_from(&mut buf).await else {
+                        break;
+                    };
+                    let _ = echo.send_to(&buf[..len], peer).await;
+                }
+            });
+            let transport = V2Transport::new(config, None, Arc::new(DropCounters::default()));
+            let drops = Arc::new(DropCounters::default());
+            let (tun_tx, mut tun_rx) = mpsc::channel(16);
+            let mut bridge = V2UdpNatBridge::new(
+                transport,
+                UdpBridgeConfig::default(),
+                tun_tx,
+                Arc::new(Notify::new()),
+                Arc::clone(&drops),
+                None,
+            );
+            let src: SocketAddr = "[fd00:be:a::2]:40000".parse().expect("v6 source");
+            let mapped: SocketAddr = format!("[::ffff:127.0.0.1]:{}", echo_addr.port())
+                .parse()
+                .expect("mapped dst");
+            bridge.handle_datagram(src, mapped, b"mapped-udp");
+            let reply = timeout(Duration::from_secs(3), async {
+                loop {
+                    let packet = tun_rx.recv().await.expect("tun reply channel open");
+                    let Some(ip) = crate::packet::parse_ip(&packet) else {
+                        continue;
+                    };
+                    let Some(udp) = crate::packet::parse_udp(ip.payload) else {
+                        continue;
+                    };
+                    return (ip.src_ip, ip.dst_ip, udp.dst_port, udp.payload.to_vec());
+                }
+            })
+            .await
+            .expect("mapped UDP reply timeout");
+            assert_eq!(
+                reply.0,
+                IpAddr::V6(std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+                "reply source keeps the mapped IPv6 flow form"
+            );
+            assert_eq!(
+                reply.1,
+                src.ip(),
+                "reply destination returns to local IPv6 source"
+            );
+            assert_eq!(reply.2, src.port());
+            assert_eq!(reply.3, b"mapped-udp");
+
+            let dropped_before = drops.snapshot().udp_dropped;
+            let genuine: SocketAddr = "[2001:db8::1]:53".parse().expect("genuine v6");
+            bridge.handle_datagram(src, genuine, b"genuine-v6");
+            assert_eq!(
+                drops.snapshot().udp_dropped,
+                dropped_before + 1,
+                "genuine IPv6 UDP target must be dropped"
+            );
+            bridge.reset();
+            echo_task.abort();
+            server_task.abort();
         })
         .await
         .expect("test timed out");
