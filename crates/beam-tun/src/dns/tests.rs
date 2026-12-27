@@ -1328,6 +1328,62 @@ async fn send_udp_reply_reuses_and_recycles_pool_buffer() {
     assert_eq!(counters.tun_tx_dropped.get(), 1);
 }
 
+#[tokio::test]
+async fn send_udp_reply_recycles_pool_buffer_on_full_and_closed_channel() {
+    let pool = Arc::new(crate::udp::ReplyBufPool::default());
+    let (tun_tx, mut tun_rx) = mpsc::channel(1);
+    let counters = DnsCounters::default();
+    let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 55_010);
+    let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
+
+    send_udp_reply(
+        &tun_tx,
+        &counters,
+        src,
+        dst,
+        b"one",
+        PayloadPatch::default(),
+        Some(&pool),
+    );
+    let first = tun_rx.try_recv().expect("first reply");
+    pool.put(first);
+    send_udp_reply(
+        &tun_tx,
+        &counters,
+        src,
+        dst,
+        b"two",
+        PayloadPatch::default(),
+        Some(&pool),
+    );
+    assert_eq!(counters.tun_tx_dropped.get(), 0);
+
+    send_udp_reply(
+        &tun_tx,
+        &counters,
+        src,
+        dst,
+        b"three",
+        PayloadPatch::default(),
+        Some(&pool),
+    );
+    assert_eq!(counters.tun_tx_dropped.get(), 1);
+    assert!(!pool.is_empty(), "full channel returns the pooled buffer");
+
+    drop(tun_rx);
+    send_udp_reply(
+        &tun_tx,
+        &counters,
+        src,
+        dst,
+        b"four",
+        PayloadPatch::default(),
+        Some(&pool),
+    );
+    assert_eq!(counters.tun_tx_dropped.get(), 2);
+    assert!(!pool.is_empty(), "closed channel returns the pooled buffer");
+}
+
 #[test]
 fn empty_noerror_response_for_aaaa_unconditionally() {
     let q = build_query(0xabcd, "example.com", 28);

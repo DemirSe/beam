@@ -2003,6 +2003,39 @@ mod tests {
         assert!(budget.try_reserve(CONNECTION_OVERFLOW_MAX_BYTES));
     }
 
+    #[test]
+    fn two_stream_overflow_queues_share_connection_budget() {
+        let budget = Arc::new(OverflowBudget::new());
+        let mut first = StreamOverflow::new(Arc::clone(&budget));
+        let mut second = StreamOverflow::new(Arc::clone(&budget));
+        let frame = Bytes::from(vec![0u8; MAX_FRAME_PAYLOAD]);
+        for _ in 0..128 {
+            assert!(first.enqueue(TargetInput::Data(frame.clone())));
+        }
+        for _ in 0..128 {
+            assert!(second.enqueue(TargetInput::Data(frame.clone())));
+        }
+        assert_eq!(
+            budget.used(),
+            2 * 128 * MAX_FRAME_PAYLOAD,
+            "both streams account to the shared budget"
+        );
+        assert!(
+            !second.enqueue(TargetInput::Data(frame.clone())),
+            "a further frame must fail closed at the connection budget"
+        );
+        assert!(first.alive && second.alive);
+
+        first.kill();
+        assert_eq!(budget.used(), 128 * MAX_FRAME_PAYLOAD);
+        assert!(second.enqueue(TargetInput::Data(frame.clone())));
+        let popped = second.pop_front().expect("queued frame");
+        assert_eq!(popped.data_len(), MAX_FRAME_PAYLOAD);
+        assert_eq!(budget.used(), 128 * MAX_FRAME_PAYLOAD);
+        second.kill();
+        assert_eq!(budget.used(), 0);
+    }
+
     fn test_overflow() -> Arc<Mutex<StreamOverflow>> {
         Arc::new(Mutex::new(StreamOverflow::new(Arc::new(
             OverflowBudget::new(),
