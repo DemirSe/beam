@@ -47,6 +47,10 @@ internal object TunBuilder {
                     Log.w(TAG, "ignoring invalid bypass CIDR: $cidr")
                     continue
                 }
+                if (Ipv4RouteCalculator.overlapsDnsIpv4(text, dnsServer)) {
+                    Log.w(TAG, "ignoring bypass CIDR overlapping TUN DNS: $cidr")
+                    continue
+                }
                 try {
                     builder.excludeRoute(
                         IpPrefix(
@@ -62,7 +66,7 @@ internal object TunBuilder {
             // API 31-32 has no excludeRoute(): route the complement instead.
             // It always covers 198.19.0.0/30 because overlapping CIDRs were
             // filtered out, and IPv6 bypass is not supported on this path.
-            for ((addr, prefix) in Ipv4RouteCalculator.subtractCidrs(bypass)) {
+            for ((addr, prefix) in Ipv4RouteCalculator.subtractCidrs(bypass, dnsServer)) {
                 builder.addRoute(addr, prefix)
             }
         }

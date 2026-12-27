@@ -72,8 +72,9 @@ object VpnConfigBuilder {
 
     /**
      * Drops entries the engine config or route table would reject: blanks,
-     * malformed CIDRs, `/0` (it would capture all traffic) and prefixes that
-     * overlap the TUN subnet, which would bypass the TUN DNS server.
+     * malformed CIDRs, `/0` (it would capture all traffic), prefixes that
+     * overlap the TUN subnet, and prefixes that overlap the active TUN DNS
+     * IPv4 (which would leak DNS outside the tunnel).
      *
      * IPv6 prefixes are kept only when [allowIpv6] is set: API 31-32 routes the
      * IPv4 complement and cannot honour them.
@@ -81,13 +82,15 @@ object VpnConfigBuilder {
     fun sanitizeBypassCidrs(
         cidrs: List<String>,
         allowIpv6: Boolean = true,
+        dnsIpv4: String = TUN_DNS_IPV4,
     ): List<String> = cidrs
         .map { it.trim() }
         .filter {
             it.isNotEmpty() &&
                 it.substringAfterLast('/').toIntOrNull() != 0 &&
                 Ipv4RouteCalculator.isValidCidr(it, allowIpv6 = allowIpv6) &&
-                !Ipv4RouteCalculator.overlapsTunSubnet(it)
+                !Ipv4RouteCalculator.overlapsTunSubnet(it) &&
+                !Ipv4RouteCalculator.overlapsDnsIpv4(it, dnsIpv4)
         }
         .take(SettingsValidator.MAX_BYPASS_CIDRS)
 

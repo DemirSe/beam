@@ -110,6 +110,28 @@ class Ipv4RouteCalculatorTest {
     }
 
     @Test
+    fun `dns overlap detection blocks public resolver prefixes`() {
+        assertTrue(Ipv4RouteCalculator.overlapsDnsIpv4("1.1.1.1/32", "1.1.1.1"))
+        assertTrue(Ipv4RouteCalculator.overlapsDnsIpv4("1.0.0.0/8", "1.1.1.1"))
+        assertTrue(Ipv4RouteCalculator.overlapsDnsIpv4("0.0.0.0/0", "1.1.1.1"))
+        assertFalse(Ipv4RouteCalculator.overlapsDnsIpv4("192.168.0.0/16", "1.1.1.1"))
+        assertFalse(Ipv4RouteCalculator.overlapsDnsIpv4("1.1.1.2/32", "1.1.1.1"))
+        assertFalse(Ipv4RouteCalculator.overlapsDnsIpv4("not-a-cidr", "1.1.1.1"))
+    }
+
+    @Test
+    fun `subtract with v2 dns keeps dns inside tunnel routes`() {
+        val routes = Ipv4RouteCalculator.subtractCidrs(
+            listOf("1.1.1.1/32", "1.0.0.0/8", "192.168.0.0/16"),
+            dnsIpv4 = "1.1.1.1",
+        ).map(::rangeOf)
+        val dns = ipToLong("1.1.1.1")
+        assertTrue(routes.any { dns in it })
+        val lan = ipToLong("192.168.0.0")..ipToLong("192.168.255.255")
+        assertFalse(routes.any { it.first <= lan.last && lan.first <= it.last })
+    }
+
+    @Test
     fun `default bypass complement is disjoint, sorted and complete`() {
         val ranges = Ipv4RouteCalculator.subtractCidrs(AppSettings.DEFAULT_BYPASS_CIDRS)
             .map(::rangeOf)

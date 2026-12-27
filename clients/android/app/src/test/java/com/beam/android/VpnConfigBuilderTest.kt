@@ -169,6 +169,45 @@ class VpnConfigBuilderTest {
     }
 
     @Test
+    fun `v2 sanitize blocks bypasses overlapping the public tun dns`() {
+        val v2 = "beam2://AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw@203.0.113.10:8443?sni=whatsapp.net&name=phone&pin=ERERERERERERERERERERERERERERERERERERERERERE"
+        val dns = VpnConfigBuilder.tunDnsIpv4(v2)
+        assertEquals("1.1.1.1", dns)
+        val input = listOf(
+            "1.1.1.1/32",
+            "1.0.0.0/8",
+            "1.1.0.0/16",
+            "198.19.0.2/32",
+            "192.168.0.0/16",
+            "10.0.0.0/8",
+        )
+        assertEquals(
+            listOf("192.168.0.0/16", "10.0.0.0/8"),
+            VpnConfigBuilder.sanitizeBypassCidrs(input, dnsIpv4 = dns),
+        )
+    }
+
+    @Test
+    fun `v1 sanitize keeps the existing tun subnet behavior`() {
+        val v1 = "vless://uuid@example.com:443?security=reality#t"
+        val dns = VpnConfigBuilder.tunDnsIpv4(v1)
+        assertEquals("198.19.0.2", dns)
+        assertEquals(
+            listOf("198.19.0.4/30", "1.1.1.1/32", "192.168.0.0/16"),
+            VpnConfigBuilder.sanitizeBypassCidrs(
+                listOf(
+                    "198.19.0.0/30",
+                    "198.19.0.2/32",
+                    "198.19.0.4/30",
+                    "1.1.1.1/32",
+                    "192.168.0.0/16",
+                ),
+                dnsIpv4 = dns,
+            ),
+        )
+    }
+
+    @Test
     fun `sanitize caps bypass entries at the engine limit`() {
         val many = List(SettingsValidator.MAX_BYPASS_CIDRS + 5) { "10.0.0.0/8" }
         assertEquals(

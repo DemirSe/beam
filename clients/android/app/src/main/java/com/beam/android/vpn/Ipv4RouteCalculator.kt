@@ -49,10 +49,13 @@ object Ipv4RouteCalculator {
     }
 
     /** Routes that cover `0.0.0.0/0` except [excludes]. */
-    fun subtractCidrs(excludes: List<String>): List<Pair<String, Int>> {
+    fun subtractCidrs(
+        excludes: List<String>,
+        dnsIpv4: String = VpnConfigBuilder.TUN_DNS_IPV4,
+    ): List<Pair<String, Int>> {
         val ranges = mutableListOf<LongRange>()
         for (cidr in excludes) {
-            if (overlapsTunSubnet(cidr)) continue
+            if (overlapsTunSubnet(cidr) || overlapsDnsIpv4(cidr, dnsIpv4)) continue
             val (start, end) = parseCidr(cidr) ?: continue
             ranges += start..end
         }
@@ -72,10 +75,17 @@ object Ipv4RouteCalculator {
      * True when [cidr] is a valid IPv4 prefix that overlaps the TUN `/30`.
      * Such a prefix would bypass the TUN DNS server, so it is dropped.
      */
-    fun overlapsTunSubnet(cidr: String): Boolean {
+    fun overlapsTunSubnet(cidr: String): Boolean =
+        overlapsCidr(cidr, VpnConfigBuilder.TUN_NETWORK_CIDR)
+
+    /** True when [cidr] overlaps the active TUN DNS IPv4, which would leak DNS. */
+    fun overlapsDnsIpv4(cidr: String, dnsIpv4: String): Boolean =
+        overlapsCidr(cidr, "$dnsIpv4/32")
+
+    private fun overlapsCidr(cidr: String, networkCidr: String): Boolean {
         val (start, end) = parseCidr(cidr) ?: return false
-        val (tunStart, tunEnd) = parseCidr(VpnConfigBuilder.TUN_NETWORK_CIDR) ?: return false
-        return start <= tunEnd && tunStart <= end
+        val (netStart, netEnd) = parseCidr(networkCidr) ?: return false
+        return start <= netEnd && netStart <= end
     }
 
     /** Smallest prefix list that covers exactly `from..to`. */

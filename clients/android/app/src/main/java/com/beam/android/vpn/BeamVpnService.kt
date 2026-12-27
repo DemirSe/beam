@@ -529,11 +529,12 @@ class BeamVpnService : VpnService() {
             // A profile deleted mid-resolve is caught by setActiveProfileIdIfExists
             // post-establish, avoiding a redundant Keystore decrypt on the connect path.
 
-            // A bypass CIDR that covers the TUN /30 would bypass the TUN DNS.
+            // A bypass CIDR that covers the TUN /30 or active TUN DNS would leak DNS.
             val rawBypass = settings.bypassCidrs
             val bypass = VpnConfigBuilder.sanitizeBypassCidrs(
                 rawBypass,
                 allowIpv6 = Build.VERSION.SDK_INT >= 33,
+                dnsIpv4 = VpnConfigBuilder.tunDnsIpv4(profile.uri),
             )
             if (bypass.size != rawBypass.size) {
                 Log.w(TAG, "dropped ${rawBypass.size - bypass.size} unsupported bypass CIDRs")
