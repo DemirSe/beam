@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustls::pki_types::ServerName;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
@@ -190,7 +190,7 @@ impl fmt::Debug for V2ClientConfig {
 
 /// Authenticated Beam v2 session over a TLS 1.3 TCP stream.
 pub struct V2Session {
-    stream: TlsStream<TcpStream>,
+    stream: BufReader<TlsStream<TcpStream>>,
     io_timeout: Duration,
     read_buf: Vec<u8>,
     write_buf: Vec<u8>,
@@ -413,7 +413,7 @@ impl V2Session {
         .map_err(|_| V2ClientError::Timeout)??;
 
         Ok(Self {
-            stream,
+            stream: BufReader::with_capacity(32 * 1024, stream),
             io_timeout: config.io_timeout,
             read_buf: Vec::with_capacity(128),
             write_buf: Vec::with_capacity(128),
@@ -437,7 +437,7 @@ impl V2Session {
         self.write_buf.clear();
         encode_frame_prefixed(frame, &mut self.write_buf).map_err(V2ClientError::Frame)?;
         let io_timeout = self.io_timeout;
-        let stream = &mut self.stream;
+        let stream = self.stream.get_mut();
         let write_buf = &self.write_buf;
         self.poisoned = true;
         match tokio::time::timeout(io_timeout, async move {
@@ -566,7 +566,7 @@ impl V2Session {
     pub async fn shutdown(mut self) -> Result<(), V2ClientError> {
         let io_timeout = self.io_timeout;
         tokio::time::timeout(io_timeout, async {
-            self.stream.shutdown().await?;
+            self.stream.get_mut().shutdown().await?;
             Ok(())
         })
         .await
@@ -577,7 +577,7 @@ impl V2Session {
     /// split reader/writer multiplexing inside `v2::mux`.
     pub(crate) fn into_tls_stream(self) -> Result<TlsStream<TcpStream>, V2ClientError> {
         self.ensure_healthy()?;
-        Ok(self.stream)
+        Ok(self.stream.into_inner())
     }
 }
 

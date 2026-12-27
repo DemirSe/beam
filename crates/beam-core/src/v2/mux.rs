@@ -18,7 +18,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, split};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf, split};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -47,6 +47,8 @@ const MAX_PENDING_PINGS: usize = 32;
 const MIN_AUTO_PING_INTERVAL: Duration = Duration::from_millis(10);
 /// Minimum automatic pong deadline.
 const MIN_AUTO_PING_TIMEOUT: Duration = Duration::from_millis(10);
+/// TLS reader coalesce buffer capacity.
+const TLS_READ_BUF_CAPACITY: usize = 32 * 1024;
 /// Maximum concurrent fallback `StreamClose` delivery tasks per lane.
 const CLOSE_DELIVERY_TASKS: usize = 16;
 /// Timeout for one fallback `StreamClose` send attempt.
@@ -719,7 +721,7 @@ impl LaneState {
         let mut reader_shutdown_rx = reader_shutdown.subscribe();
         let reader_closer = closer.clone();
         let reader_task = tokio::spawn(async move {
-            let mut reader = reader;
+            let mut reader = BufReader::with_capacity(TLS_READ_BUF_CAPACITY, reader);
             let mut read_buf = Vec::with_capacity(128);
             loop {
                 let frame = tokio::select! {
