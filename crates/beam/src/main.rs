@@ -415,6 +415,10 @@ async fn async_main(
             build_tls_config(&config)
                 .with_context(|| format!("invalid runtime configuration in `{config_path}`"))?;
         }
+        if let Some(v2) = &config.v2 {
+            build_v2_server_config(v2, &config.limits, false)
+                .context("invalid [v2] runtime configuration")?;
+        }
         let mut stdout = std::io::stdout().lock();
         match (&config.server, &config.v2) {
             (Some(server), _) => writeln!(
@@ -488,18 +492,6 @@ async fn async_main(
             }
         }
         if let Some(v2) = &config.v2 {
-            let identities = v2
-                .users
-                .iter()
-                .map(|user| beam_core::v2::auth::UserIdentity {
-                    name: user.name.clone(),
-                    key: user.key.clone(),
-                })
-                .collect();
-            beam_core::v2::auth::IdentityStore::from_identities(identities)
-                .context("invalid [v2.users] configuration")?;
-            beam_core::v2::tls::server_name_from_str(&v2.sni)
-                .context("invalid [v2].sni configuration")?;
             writeln!(
                 stdout,
                 "v2 listener: {} (sni={}, users={}, replay_window_secs={}, allow_private_egress={}, not bound)",
@@ -595,10 +587,11 @@ async fn async_main(
     };
     let (v2_shutdown_tx, v2_shutdown_rx) = tokio::sync::watch::channel(false);
     let v2_task = if let Some(v2) = &config.v2 {
-        let v2_cfg =
-            Arc::new(build_v2_server_config(v2, &config.limits).with_context(|| {
+        let v2_cfg = Arc::new(
+            build_v2_server_config(v2, &config.limits, true).with_context(|| {
                 format!("invalid [v2] runtime configuration in `{config_path}`")
-            })?);
+            })?,
+        );
         let v2_listener = bind_listener(v2.listen, config.limits.listen_backlog)?;
         tracing::info!(
             version = VERSION,
@@ -1504,6 +1497,7 @@ fn tcp_with_shutdown_handle(
 fn build_v2_server_config(
     v2: &beam_core::config::V2Config,
     limits: &beam_core::config::LimitsConfig,
+    create_missing_certificate: bool,
 ) -> anyhow::Result<beam_core::v2::server::V2ServerConfig> {
     let identities = v2
         .users
@@ -1518,22 +1512,40 @@ fn build_v2_server_config(
             .context("invalid [v2.users] configuration")?,
     );
     let (cert, key) = match (&v2.cert_path, &v2.key_path) {
-        (Some(cert_path), Some(key_path)) => beam_core::v2::tls::load_or_generate_self_signed(
-            std::path::Path::new(cert_path),
-            std::path::Path::new(key_path),
-            &v2.sni,
-        )
-        .context("failed to load or generate persistent Beam v2 TLS 1.3 certificate")?,
+        (Some(cert_path), Some(key_path)) => {
+            let cert_path = std::path::Path::new(cert_path);
+            let key_path = std::path::Path::new(key_path);
+            if create_missing_certificate {
+                beam_core::v2::tls::load_or_generate_self_signed(cert_path, key_path, &v2.sni)
+                    .context("failed to load or generate persistent Beam v2 TLS 1.3 certificate")?
+            } else {
+                let cert_exists = cert_path
+                    .try_exists()
+                    .context("failed to check Beam v2 TLS certificate path")?;
+                let key_exists = key_path
+                    .try_exists()
+                    .context("failed to check Beam v2 TLS key path")?;
+                if cert_exists || key_exists {
+                    beam_core::v2::tls::load_or_generate_self_signed(cert_path, key_path, &v2.sni)
+                        .context("failed to load persistent Beam v2 TLS 1.3 certificate")?
+                } else {
+                    beam_core::v2::tls::generate_self_signed(&v2.sni)
+                        .context("failed to generate Beam v2 self-signed TLS 1.3 certificate")?
+                }
+            }
+        }
         _ => beam_core::v2::tls::generate_self_signed(&v2.sni)
             .context("failed to generate Beam v2 self-signed TLS 1.3 certificate")?,
     };
-    let cert_pin = beam_core::v2::tls::encode_cert_pin(&cert);
-    tracing::warn!(
-        sni = %v2.sni,
-        cert_pin = %cert_pin,
-        persistent = v2.cert_path.is_some(),
-        "Beam v2 TLS 1.3 certificate ready (pin required for beam2:// links)"
-    );
+    if create_missing_certificate {
+        let cert_pin = beam_core::v2::tls::encode_cert_pin(&cert);
+        tracing::warn!(
+            sni = %v2.sni,
+            cert_pin = %cert_pin,
+            persistent = v2.cert_path.is_some(),
+            "Beam v2 TLS 1.3 certificate ready (pin required for beam2:// links)"
+        );
+    }
     let tls = beam_core::v2::tls::build_server_config(cert, key)
         .context("failed to build Beam v2 TLS 1.3 server configuration")?;
     let mut cfg = beam_core::v2::server::V2ServerConfig::new(tls, identities)
@@ -2417,6 +2429,68 @@ key = "AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8"
         assert!(!idle_trim_due(1, 0, 0));
         assert!(!idle_trim_due(0, 1, 0));
         assert!(!idle_trim_due(0, 0, 1));
+    }
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("beam-{label}-{}-{sequence}", std::process::id()))
+    }
+
+    #[test]
+    fn v2_check_mode_validates_tls_without_creating_files() {
+        let dir = unique_temp_dir("v2-check");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let config = Config::from_toml_str(
+            r#"
+[log]
+level = "warn"
+
+[limits]
+max_connections = 64
+max_udp_destinations = 64
+handshake_timeout_ms = 5000
+idle_timeout_ms = 10000
+
+[v2]
+listen = "127.0.0.1:8443"
+
+[[v2.users]]
+name = "phone"
+key = "AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8"
+"#,
+        )
+        .expect("v2-only config must validate");
+        let cert_path = dir.join("cert.der");
+        let key_path = dir.join("key.der");
+        let mut config = config;
+        {
+            let v2 = config.v2.as_mut().expect("v2 section");
+            v2.cert_path = Some(cert_path.to_string_lossy().into_owned());
+            v2.key_path = Some(key_path.to_string_lossy().into_owned());
+        }
+        let v2 = config.v2.as_ref().expect("v2 section");
+        build_v2_server_config(v2, &config.limits, false)
+            .expect("missing persistent files are validated without writing");
+        assert!(!cert_path.exists());
+        assert!(!key_path.exists());
+
+        build_v2_server_config(v2, &config.limits, true).expect("runtime creates the pair");
+        assert!(cert_path.exists());
+        assert!(key_path.exists());
+        build_v2_server_config(v2, &config.limits, false).expect("check loads the valid pair");
+
+        // One missing half must fail without creating the other file.
+        std::fs::remove_file(&key_path).expect("remove key");
+        assert!(build_v2_server_config(v2, &config.limits, false).is_err());
+        assert!(!key_path.exists());
+
+        // Corrupt files must fail validation.
+        std::fs::write(&cert_path, b"not a certificate").expect("write corrupt cert");
+        std::fs::write(&key_path, b"not a key").expect("write corrupt key");
+        assert!(build_v2_server_config(v2, &config.limits, false).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
