@@ -55,7 +55,29 @@ pub enum V2TlsError {
 fn aws_lc_rs_provider() -> Arc<rustls::crypto::CryptoProvider> {
     static PROVIDER: std::sync::OnceLock<Arc<rustls::crypto::CryptoProvider>> =
         std::sync::OnceLock::new();
-    Arc::clone(PROVIDER.get_or_init(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider())))
+    Arc::clone(PROVIDER.get_or_init(|| {
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        // Prefer AES-128-GCM, then AES-256-GCM, then ChaCha20; keep every suite.
+        provider
+            .cipher_suites
+            .sort_by_key(|suite| match suite.suite() {
+                rustls::CipherSuite::TLS13_AES_128_GCM_SHA256 => 0,
+                rustls::CipherSuite::TLS13_AES_256_GCM_SHA384 => 1,
+                rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256 => 2,
+                _ => 3,
+            });
+        // Put X25519 first so ClientHello includes an X25519 key share and
+        // avoids HelloRetryRequest; keep the post-quantum groups in the list.
+        if let Some(pos) = provider
+            .kx_groups
+            .iter()
+            .position(|group| group.name() == rustls::NamedGroup::X25519)
+        {
+            let x25519 = provider.kx_groups.remove(pos);
+            provider.kx_groups.insert(0, x25519);
+        }
+        Arc::new(provider)
+    }))
 }
 
 /// Parse an SNI string into a static rustls [`ServerName`].
@@ -213,8 +235,9 @@ pub fn build_server_config(
     // Required so a Direct connection can hand traffic to Linux kTLS after
     // flushing the framed handshake; Control and Bulk never call extraction.
     config.enable_secret_extraction = true;
-    // Tickets allow safe TLS 1.3 PSK session resumption; 0-RTT early data stays disabled.
-    config.send_tls13_tickets = 2;
+    // One ticket allows safe TLS 1.3 PSK session resumption with less per-connection
+    // ticket overhead; 0-RTT early data stays disabled.
+    config.send_tls13_tickets = 1;
     config.max_early_data_size = 0;
     Ok(Arc::new(config))
 }
@@ -340,11 +363,20 @@ mod tests {
 
     use super::*;
 
+    struct HandshakeResult {
+        client_kind: rustls::HandshakeKind,
+        server_kind: rustls::HandshakeKind,
+        client_suite: rustls::CipherSuite,
+        server_suite: rustls::CipherSuite,
+        client_group: rustls::NamedGroup,
+        server_group: rustls::NamedGroup,
+    }
+
     fn handshake(
         server_config: Arc<rustls::ServerConfig>,
         client_config: Arc<rustls::ClientConfig>,
         sni: &str,
-    ) -> Result<(rustls::HandshakeKind, rustls::HandshakeKind), rustls::Error> {
+    ) -> Result<HandshakeResult, rustls::Error> {
         let mut server = ServerConnection::new(server_config)?;
         let server_name = server_name_from_str(sni).expect("valid test SNI");
         let mut client = ClientConnection::new(client_config, server_name)?;
@@ -383,7 +415,27 @@ mod tests {
                 let server_kind = server.handshake_kind().ok_or_else(|| {
                     rustls::Error::General("server handshake kind missing".to_owned())
                 })?;
-                return Ok((client_kind, server_kind));
+                let missing = |what: &str| rustls::Error::General(format!("{what} missing"));
+                return Ok(HandshakeResult {
+                    client_kind,
+                    server_kind,
+                    client_suite: client
+                        .negotiated_cipher_suite()
+                        .map(|suite| suite.suite())
+                        .ok_or_else(|| missing("client cipher suite"))?,
+                    server_suite: server
+                        .negotiated_cipher_suite()
+                        .map(|suite| suite.suite())
+                        .ok_or_else(|| missing("server cipher suite"))?,
+                    client_group: client
+                        .negotiated_key_exchange_group()
+                        .map(|group| group.name())
+                        .ok_or_else(|| missing("client key exchange group"))?,
+                    server_group: server
+                        .negotiated_key_exchange_group()
+                        .map(|group| group.name())
+                        .ok_or_else(|| missing("server key exchange group"))?,
+                });
             }
         }
         Err(rustls::Error::General(
@@ -418,6 +470,33 @@ mod tests {
     }
 
     #[test]
+    fn provider_prefers_aes128_gcm_and_x25519() {
+        let provider = aws_lc_rs_provider();
+        let suites: Vec<_> = provider
+            .cipher_suites
+            .iter()
+            .take(3)
+            .map(|suite| suite.suite())
+            .collect();
+        assert_eq!(
+            suites,
+            vec![
+                rustls::CipherSuite::TLS13_AES_128_GCM_SHA256,
+                rustls::CipherSuite::TLS13_AES_256_GCM_SHA384,
+                rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+            ]
+        );
+        assert_eq!(provider.kx_groups[0].name(), rustls::NamedGroup::X25519);
+        assert!(
+            provider
+                .kx_groups
+                .iter()
+                .any(|group| group.name() == rustls::NamedGroup::X25519MLKEM768),
+            "post-quantum X25519MLKEM768 must stay in the provider list"
+        );
+    }
+
+    #[test]
     fn resumption_enabled_and_early_data_disabled() {
         let (cert, key) = generate_self_signed("whatsapp.net").expect("certificate");
         let pin = cert_fingerprint_sha256(&cert);
@@ -425,29 +504,49 @@ mod tests {
         let pinned_client = build_client_config_pinned(cert).expect("pinned client config");
         let sha256_client = build_client_config_pinned_sha256(pin).expect("sha256 client config");
 
-        assert_eq!(server_config.send_tls13_tickets, 2);
+        assert_eq!(server_config.send_tls13_tickets, 1);
         assert_eq!(server_config.max_early_data_size, 0);
         assert!(!pinned_client.enable_early_data);
         assert!(!sha256_client.enable_early_data);
 
         for client_config in [pinned_client, sha256_client] {
-            let (client_kind, server_kind) = handshake(
+            let first = handshake(
                 Arc::clone(&server_config),
                 Arc::clone(&client_config),
                 "whatsapp.net",
             )
             .expect("first handshake");
-            assert_eq!(client_kind, rustls::HandshakeKind::Full);
-            assert_eq!(server_kind, rustls::HandshakeKind::Full);
+            assert_eq!(first.client_kind, rustls::HandshakeKind::Full);
+            assert_eq!(first.server_kind, rustls::HandshakeKind::Full);
+            assert_eq!(
+                first.client_suite,
+                rustls::CipherSuite::TLS13_AES_128_GCM_SHA256
+            );
+            assert_eq!(
+                first.server_suite,
+                rustls::CipherSuite::TLS13_AES_128_GCM_SHA256
+            );
+            assert_eq!(first.client_group, rustls::NamedGroup::X25519);
+            assert_eq!(first.server_group, rustls::NamedGroup::X25519);
 
-            let (client_kind, server_kind) = handshake(
+            let resumed = handshake(
                 Arc::clone(&server_config),
                 Arc::clone(&client_config),
                 "whatsapp.net",
             )
             .expect("resumed handshake");
-            assert_eq!(client_kind, rustls::HandshakeKind::Resumed);
-            assert_eq!(server_kind, rustls::HandshakeKind::Resumed);
+            assert_eq!(resumed.client_kind, rustls::HandshakeKind::Resumed);
+            assert_eq!(resumed.server_kind, rustls::HandshakeKind::Resumed);
+            assert_eq!(
+                resumed.client_suite,
+                rustls::CipherSuite::TLS13_AES_128_GCM_SHA256
+            );
+            assert_eq!(
+                resumed.server_suite,
+                rustls::CipherSuite::TLS13_AES_128_GCM_SHA256
+            );
+            assert_eq!(resumed.client_group, rustls::NamedGroup::X25519);
+            assert_eq!(resumed.server_group, rustls::NamedGroup::X25519);
         }
     }
 
