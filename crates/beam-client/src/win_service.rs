@@ -835,7 +835,7 @@ fn queue(commands: &mpsc::Sender<Command>, command: Command, state: &str) -> Str
     }
 }
 
-/// Writes an imported `vless://` link into the config, atomically.
+/// Writes an imported `vless://` or `beam2://` link into the config, atomically.
 ///
 /// An active tunnel keeps running: a new server only takes effect on the next
 /// `CONNECT` or `RESTART`, so a mistyped link cannot drop a working session.
@@ -873,7 +873,7 @@ fn import_link(shared: &Shared, link: &str) -> String {
             status.server = Some(server);
         }
     });
-    info!(%server, "imported a vless link into the client config");
+    info!(%server, "imported a link into the client config");
     format_ok_reply(&[("server", &server.to_string())])
 }
 

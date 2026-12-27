@@ -12,6 +12,7 @@
 //! DISCONNECT
 //! RESTART
 //! IMPORT_LINK vless://<uuid>@<ip>:<port>?...
+//! IMPORT_LINK beam2://<key>@<host>:<port>?sni=...&name=...&pin=...
 //! ```
 //!
 //! Replies are one line and start with `OK` or `ERR`:
@@ -59,8 +60,9 @@ pub const STATE_IDLE: &str = "idle";
 
 /// Windows client TOML used when no config exists yet.
 ///
-/// The `[server]` table is inserted by [`import_vless_link_to_toml`]; every
-/// other value matches the Windows defaults documented in `clients/windows-tray/README.md`.
+/// The `[server]` or `v2_link` entry is inserted by
+/// [`import_vless_link_to_toml`]; every other value matches the Windows
+/// defaults documented in `clients/windows-tray/README.md`.
 const DEFAULT_WINDOWS_CONFIG: &str = r#"[tun]
 name = "Beam"
 address = "172.19.0.1/30"
@@ -89,7 +91,7 @@ pub enum IpcRequest {
     Disconnect,
     /// Re-read the config and restart the tunnel.
     Restart,
-    /// Replace the server with the given `vless://` link.
+    /// Replace the server or v2 link with the given `vless://` or `beam2://` link.
     ImportLink(String),
 }
 
@@ -165,11 +167,14 @@ pub fn parse_request(line: &[u8]) -> Result<IpcRequest, (&'static str, &'static 
             let Some(link) = link.strip_prefix(' ') else {
                 return Err((
                     "bad_request",
-                    "IMPORT_LINK requires one space and a vless:// link",
+                    "IMPORT_LINK requires one space and a vless:// or beam2:// link",
                 ));
             };
             if link.is_empty() {
-                return Err(("missing_link", "IMPORT_LINK requires a vless:// link"));
+                return Err((
+                    "missing_link",
+                    "IMPORT_LINK requires a vless:// or beam2:// link",
+                ));
             }
             if let Some(reason) = link_argument_error(link) {
                 return Err(("bad_link", reason));
@@ -179,7 +184,8 @@ pub fn parse_request(line: &[u8]) -> Result<IpcRequest, (&'static str, &'static 
     }
 }
 
-/// Rejects an `IMPORT_LINK` argument that cannot be a `vless://` link.
+/// Rejects an `IMPORT_LINK` argument that cannot be a `vless://` or `beam2://`
+/// link.
 ///
 /// The link itself is never echoed. The bound keeps a hostile argument from
 /// reaching the config writer with an unbounded size.
@@ -190,8 +196,8 @@ fn link_argument_error(link: &str) -> Option<&'static str> {
     if link.chars().any(char::is_whitespace) {
         return Some("link must not contain whitespace");
     }
-    if !link.starts_with("vless://") {
-        return Some("link must start with vless://");
+    if !link.starts_with("vless://") && !link.starts_with("beam2://") {
+        return Some("link must start with vless:// or beam2://");
     }
     None
 }
@@ -344,17 +350,21 @@ fn truncate_bytes(value: &mut String, max_bytes: usize) {
     value.truncate(end);
 }
 
-/// Builds a client TOML config from a `vless://` link.
+/// Builds a client TOML config from a `vless://` or `beam2://` link.
 ///
-/// `existing_toml` is the current config text; it is preserved except for the
-/// `[server]` table, and an empty string means "no config yet" and selects
-/// [`DEFAULT_WINDOWS_CONFIG`]. The rendered text is validated with
-/// [`ClientFileConfig::parse_and_validate_bounded`] before it is returned, so a
-/// successful call always yields a config the service can load.
+/// `existing_toml` is the current config text; for `vless://` it is preserved
+/// except for the `[server]` table, and for `beam2://` except for any `[server]`
+/// table and `[dns] enabled` (forced to `false`). An empty string means "no
+/// config yet" and selects [`DEFAULT_WINDOWS_CONFIG`]. The rendered text is
+/// validated with [`ClientFileConfig::parse_and_validate_bounded`] before it is
+/// returned, so a successful call always yields a config the service can load.
 ///
-/// The returned error never contains the link, the UUID, the public key, or the
-/// short id: an invalid link is reported by its category only.
+/// The returned error never contains the link, key, UUID, public key, short id,
+/// or certificate pin: an invalid link is reported by its category only.
 pub fn import_vless_link_to_toml(link: &str, existing_toml: &str) -> Result<String, String> {
+    if link.starts_with("beam2://") {
+        return import_beam2_link_to_toml(link, existing_toml);
+    }
     let parsed = parse_client_link(link).map_err(|err| format!("invalid vless link: {err}"))?;
 
     // A hostname would need DNS before the tunnel exists, which turns a
@@ -364,15 +374,7 @@ pub fn import_vless_link_to_toml(link: &str, existing_toml: &str) -> Result<Stri
     };
     let server = SocketAddr::new(host, parsed.port);
 
-    let mut table: toml::Table = if existing_toml.trim().is_empty() {
-        DEFAULT_WINDOWS_CONFIG
-            .parse()
-            .map_err(|_| "built-in default config is not valid TOML".to_owned())?
-    } else {
-        existing_toml
-            .parse()
-            .map_err(|_| "existing config is not valid TOML".to_owned())?
-    };
+    let mut table = import_table(existing_toml)?;
 
     let mut server_table = toml::Table::new();
     server_table.insert(
@@ -396,8 +398,55 @@ pub fn import_vless_link_to_toml(link: &str, existing_toml: &str) -> Result<Stri
     );
     table.insert("server".to_owned(), toml::Value::Table(server_table));
 
-    let rendered =
-        toml::to_string(&table).map_err(|_| "cannot render config as TOML".to_owned())?;
+    render_and_validate_import(&table)
+}
+
+/// Builds a client TOML config from a `beam2://` link.
+///
+/// Requires the link's SHA-256 certificate `pin=`, removes any `[server]` table,
+/// and forces `[dns] enabled = false` because Beam v2 rejects the built-in DNS
+/// interceptor. Other sections are preserved.
+fn import_beam2_link_to_toml(link: &str, existing_toml: &str) -> Result<String, String> {
+    // Link errors carry static reasons, never the input bytes.
+    let parsed =
+        beam_core::v2::link::parse(link).map_err(|err| format!("invalid beam2 link: {err}"))?;
+    if parsed.pin.is_none() {
+        return Err("beam2 link is missing required certificate pin".to_owned());
+    }
+
+    let mut table = import_table(existing_toml)?;
+    table.remove("server");
+    table.insert("v2_link".to_owned(), toml::Value::String(link.to_owned()));
+    match table.get_mut("dns") {
+        Some(toml::Value::Table(dns)) => {
+            dns.insert("enabled".to_owned(), toml::Value::Boolean(false));
+        }
+        Some(_) => return Err("existing dns section is not a table".to_owned()),
+        None => {
+            let mut dns = toml::Table::new();
+            dns.insert("enabled".to_owned(), toml::Value::Boolean(false));
+            table.insert("dns".to_owned(), toml::Value::Table(dns));
+        }
+    }
+    render_and_validate_import(&table)
+}
+
+/// Parses the existing config text, or the built-in Windows defaults when empty.
+fn import_table(existing_toml: &str) -> Result<toml::Table, String> {
+    if existing_toml.trim().is_empty() {
+        DEFAULT_WINDOWS_CONFIG
+            .parse()
+            .map_err(|_| "built-in default config is not valid TOML".to_owned())
+    } else {
+        existing_toml
+            .parse()
+            .map_err(|_| "existing config is not valid TOML".to_owned())
+    }
+}
+
+/// Renders and validates an imported config before it reaches disk.
+fn render_and_validate_import(table: &toml::Table) -> Result<String, String> {
+    let rendered = toml::to_string(table).map_err(|_| "cannot render config as TOML".to_owned())?;
     // Bounded: validates on a detached thread under the resolution
     // deadline, so an IPC thread can never stall on the OS resolver.
     ClientFileConfig::parse_and_validate_bounded(&rendered).map_err(|err| match err {
@@ -706,9 +755,23 @@ mod tests {
     use super::*;
 
     const USER_ID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
+    const V2_KEY: &str = "ERgfJi00O0JJUFdeZWxzeoGIj5adpKuyucDHztXc4-o";
 
     fn public_key() -> String {
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x5a_u8; 32])
+    }
+
+    fn v2_pin() -> String {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x5a_u8; 32])
+    }
+
+    fn beam2_link(host: &str, port: u16, pin: Option<&str>) -> String {
+        let mut link = format!("beam2://{V2_KEY}@{host}:{port}?sni=whatsapp.net&name=test");
+        if let Some(pin) = pin {
+            link.push_str("&pin=");
+            link.push_str(pin);
+        }
+        link
     }
 
     fn link(host: &str, port: u16) -> String {
@@ -750,6 +813,12 @@ mod tests {
                 "vless://x@203.0.113.10:443?security=reality".to_owned()
             ))
         );
+        let beam2 = "beam2://x@203.0.113.10:8443?sni=whatsapp.net&name=test&pin=y";
+        let line = format!("IMPORT_LINK {beam2}");
+        assert_eq!(
+            parse_request(line.as_bytes()),
+            Ok(IpcRequest::ImportLink(beam2.to_owned()))
+        );
     }
 
     #[test]
@@ -762,6 +831,7 @@ mod tests {
             (b"IMPORT_LINK ", "missing_link"),
             (b"IMPORT_LINK vless://a b", "bad_link"),
             (b"IMPORT_LINK https://example.com", "bad_link"),
+            (b"IMPORT_LINK beam2://a b", "bad_link"),
             (b"STATUS\nCONNECT", "bad_request"),
             (b"STATUS\x07", "bad_request"),
             (b"STATUS\xff", "bad_request"),
@@ -894,6 +964,115 @@ mod tests {
             cfg.engine.client.server_addr.to_string(),
             "[2001:db8::1]:8443"
         );
+    }
+
+    #[test]
+    fn imports_a_beam2_link_with_dns_disabled_and_no_server() {
+        let pin = v2_pin();
+        let link = beam2_link("127.0.0.1", 8443, Some(&pin));
+        let text = import_vless_link_to_toml(&link, "").expect("beam2 import");
+        let table: toml::Table = text.parse().expect("rendered TOML parses");
+        assert!(!table.contains_key("server"));
+        assert_eq!(
+            table.get("v2_link").and_then(toml::Value::as_str),
+            Some(link.as_str())
+        );
+        assert_eq!(
+            table
+                .get("dns")
+                .and_then(toml::Value::as_table)
+                .and_then(|dns| dns.get("enabled"))
+                .and_then(toml::Value::as_bool),
+            Some(false)
+        );
+        let cfg = ClientFileConfig::parse_and_validate(&text).expect("beam2 config validates");
+        let v2 = cfg.v2.as_ref().expect("v2 selected");
+        assert_eq!(v2.server_candidates[0].to_string(), "127.0.0.1:8443");
+        assert!(cfg.engine.dns.is_none());
+        assert_eq!(cfg.tun_dns_peer, None);
+    }
+
+    #[test]
+    fn beam2_import_replaces_server_and_forces_dns_disabled() {
+        let pin = v2_pin();
+        let link = beam2_link("127.0.0.1", 8443, Some(&pin));
+        let existing = format!(
+            "[server]\naddress = \"203.0.113.10:443\"\n\
+             sni = \"old.example\"\npublic_key = \"{}\"\nshort_id = \"00\"\n\
+             user_id = \"{USER_ID}\"\n\n[tun]\nname = \"Custom\"\nmtu = 1280\n\n\
+             [dns]\nenabled = true\nupstream = \"https://9.9.9.9/dns-query\"\n\n\
+             [limits]\nmax_tcp_connections = 64\n\n[log]\nlevel = \"debug\"\n",
+            public_key()
+        );
+        let text = import_vless_link_to_toml(&link, &existing).expect("beam2 import");
+        let table: toml::Table = text.parse().expect("rendered TOML parses");
+        assert!(!table.contains_key("server"));
+        let cfg = ClientFileConfig::parse_and_validate(&text).expect("beam2 config validates");
+        assert_eq!(cfg.tun_name, "Custom");
+        assert_eq!(cfg.mtu, 1280);
+        assert!(cfg.engine.dns.is_none());
+        assert_eq!(cfg.log_level, "debug");
+        assert_eq!(cfg.engine.max_tcp_connections, 64);
+        let v2 = cfg.v2.as_ref().expect("v2 selected");
+        assert_eq!(v2.server_candidates[0].to_string(), "127.0.0.1:8443");
+        let dns = table
+            .get("dns")
+            .and_then(toml::Value::as_table)
+            .expect("dns table");
+        assert_eq!(
+            dns.get("enabled").and_then(toml::Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            dns.get("upstream").and_then(toml::Value::as_str),
+            Some("https://9.9.9.9/dns-query")
+        );
+    }
+
+    #[test]
+    fn beam2_import_rejects_missing_or_malformed_pin_without_echoing_secrets() {
+        let pin = v2_pin();
+        let malformed_secret = "not-a-valid-pin";
+        let cases = [
+            beam2_link("127.0.0.1", 8443, None),
+            beam2_link("127.0.0.1", 8443, Some(malformed_secret)),
+        ];
+        for link in cases {
+            let error = import_vless_link_to_toml(&link, "").expect_err("pin must be required");
+            assert!(error.contains("pin"), "{error}");
+            for secret in [
+                link.as_str(),
+                V2_KEY,
+                pin.as_str(),
+                malformed_secret,
+                "beam2://",
+            ] {
+                assert!(!error.contains(secret), "leaked {secret} in {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn vless_import_is_unchanged_with_beam2_support() {
+        let text = import_vless_link_to_toml(&link("203.0.113.10", 443), "").expect("vless import");
+        let table: toml::Table = text.parse().expect("rendered TOML parses");
+        assert!(table.contains_key("server"));
+        assert!(!table.contains_key("v2_link"));
+        let dns = table
+            .get("dns")
+            .and_then(toml::Value::as_table)
+            .expect("dns table");
+        assert_eq!(
+            dns.get("enabled").and_then(toml::Value::as_bool),
+            Some(true)
+        );
+        let cfg = ClientFileConfig::parse_and_validate(&text).expect("vless config validates");
+        assert!(cfg.v2.is_none());
+        assert_eq!(
+            cfg.engine.client.server_addr.to_string(),
+            "203.0.113.10:443"
+        );
+        assert!(cfg.engine.dns.is_some());
     }
 
     #[test]

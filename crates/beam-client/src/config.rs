@@ -10,7 +10,9 @@ use std::time::Duration;
 use base64::Engine as _;
 use beam_core::client::BeamClientConfig;
 use beam_core::reality::RealityClientConfig;
-use beam_core::v2::client::V2ClientConfig;
+use beam_core::v2::client::{
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_IO_TIMEOUT, DEFAULT_MAX_STREAMS_PER_LANE, V2ClientConfig,
+};
 use beam_core::v2::link;
 use beam_tun::{
     DEFAULT_XUDP_SHARDS, DnsConfig, DnsUpstream, IpNet, RoutePolicy, TcpStackConfig,
@@ -32,6 +34,9 @@ pub const HOSTNAME_RESOLUTION_DEADLINE: Duration = Duration::from_secs(10);
 const TCP_STACK_BUFFER_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 const MIN_TCP_SOCKET_BUFFER_BYTES: usize = 64 * 1024;
 const MAX_TCP_SOCKET_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+
+/// Upper bound for a v2 TLS/auth handshake, independent of the 24 h v1 limit.
+const V2_MAX_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Maximum number of `[tun] bypass_cidrs` entries.
 const MAX_BYPASS_CIDRS: usize = 16;
@@ -182,17 +187,15 @@ impl Default for DnsSection {
 /// User-tunable limits. The XUDP shard count is intentionally not a
 /// user knob here: it is fixed by profile (4 on desktop, 2 on mobile,
 /// clamped to `1..=8` in `beam-tun`), see `docs/COMPATIBILITY.md`.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug)]
 pub struct LimitsSection {
-    #[serde(default = "default_max_tcp")]
     pub max_tcp_connections: usize,
-    #[serde(default = "default_max_udp")]
     pub max_udp_sessions: usize,
-    #[serde(default = "default_handshake_timeout_ms")]
     pub handshake_timeout_ms: u64,
-    #[serde(default = "default_idle_timeout_ms")]
     pub idle_timeout_ms: u64,
+    /// Whether `handshake_timeout_ms` was explicitly set in TOML; an omitted
+    /// value keeps the v2 client's own default instead of the v1 10 s default.
+    handshake_timeout_overridden: bool,
 }
 
 impl Default for LimitsSection {
@@ -202,7 +205,39 @@ impl Default for LimitsSection {
             max_udp_sessions: default_max_udp(),
             handshake_timeout_ms: default_handshake_timeout_ms(),
             idle_timeout_ms: default_idle_timeout_ms(),
+            handshake_timeout_overridden: false,
         }
+    }
+}
+
+impl<'de> Deserialize<'de> for LimitsSection {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawLimits {
+            #[serde(default = "default_max_tcp")]
+            max_tcp_connections: usize,
+            #[serde(default = "default_max_udp")]
+            max_udp_sessions: usize,
+            #[serde(default)]
+            handshake_timeout_ms: Option<u64>,
+            #[serde(default = "default_idle_timeout_ms")]
+            idle_timeout_ms: u64,
+        }
+
+        let raw = RawLimits::deserialize(deserializer)?;
+        Ok(Self {
+            max_tcp_connections: raw.max_tcp_connections,
+            max_udp_sessions: raw.max_udp_sessions,
+            handshake_timeout_ms: raw
+                .handshake_timeout_ms
+                .unwrap_or_else(default_handshake_timeout_ms),
+            idle_timeout_ms: raw.idle_timeout_ms,
+            handshake_timeout_overridden: raw.handshake_timeout_ms.is_some(),
+        })
     }
 }
 
@@ -698,8 +733,23 @@ impl ClientFileConfig {
                 let parsed = link::parse(v2_link.trim())
                     .map_err(|err| ConfigError::Invalid(format!("v2_link: {err}")))?;
                 // `from_link` refuses a missing or malformed 43-char `pin=`.
-                let v2_client = V2ClientConfig::from_link(&parsed)
+                let mut v2_client = V2ClientConfig::from_link(&parsed)
                     .map_err(|err| ConfigError::Invalid(format!("v2_link: {err}")))?;
+                // Apply `[limits]` overrides on top of the v2 client defaults:
+                // omitted fields keep connect 5 s, handshake 5 s, I/O 10 s,
+                // and 128 streams per lane. Explicit overrides are capped so a
+                // large v1 timeout or connection limit cannot park v2 lanes or
+                // exceed the server's default stream limit.
+                if limits.handshake_timeout_overridden {
+                    let handshake = Duration::from_millis(limits.handshake_timeout_ms)
+                        .min(V2_MAX_HANDSHAKE_TIMEOUT);
+                    v2_client.connect_timeout = handshake.min(DEFAULT_CONNECT_TIMEOUT);
+                    v2_client.handshake_timeout = handshake;
+                }
+                v2_client.io_timeout =
+                    Duration::from_millis(limits.idle_timeout_ms).min(DEFAULT_IO_TIMEOUT);
+                v2_client.max_streams_per_lane =
+                    limits.max_tcp_connections.min(DEFAULT_MAX_STREAMS_PER_LANE);
 
                 let address = format!("{}:{}", parsed.host, parsed.port);
                 let server_candidates = resolve_server_candidates(&address).map_err(|_| {
@@ -1598,6 +1648,90 @@ mod tests {
             message.contains("[server]") && message.contains("v2_link"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn v2_limits_propagate_into_v2_client_config() {
+        let pin = test_v2_pin();
+        let link = test_v2_link("127.0.0.1:8443", Some(&pin));
+        let raw = format!(
+            "v2_link = \"{link}\"\n\n\
+             [tun]\nname = \"beamtun0\"\naddress = \"172.19.0.1/30\"\nmtu = 1500\n\
+             auto_route = true\nreject_quic = true\n\n\
+             [dns]\nenabled = false\n\n\
+             [limits]\nmax_tcp_connections = 64\nmax_udp_sessions = 32\n\
+             handshake_timeout_ms = 4500\nidle_timeout_ms = 5000\n\n\
+             [log]\nlevel = \"info\"\n"
+        );
+        let cfg = ClientFileConfig::parse_and_validate(&raw).expect("v2 limits config valid");
+        let v2 = cfg.v2.as_ref().expect("v2 selected");
+        assert_eq!(v2.client.connect_timeout, Duration::from_millis(4500));
+        assert_eq!(v2.client.handshake_timeout, Duration::from_millis(4500));
+        assert_eq!(v2.client.io_timeout, Duration::from_millis(5000));
+        assert_eq!(v2.client.max_streams_per_lane, 64);
+        assert_eq!(cfg.engine.max_tcp_connections, 64);
+        assert_eq!(cfg.engine.udp.max_sessions, 32);
+        assert_eq!(cfg.tcp_stack.handshake_timeout_ms, 4500);
+        assert_eq!(cfg.tcp_stack.idle_timeout_ms, 5000);
+    }
+
+    #[test]
+    fn v2_limits_keep_safe_defaults_and_cap_large_overrides() {
+        let pin = test_v2_pin();
+        let link = test_v2_link("127.0.0.1:8443", Some(&pin));
+        let defaults = ClientFileConfig::parse_and_validate(&v2_config(&link, false))
+            .expect("default v2 config valid");
+        let v2 = defaults.v2.as_ref().expect("v2 selected");
+        assert_eq!(v2.client.connect_timeout, Duration::from_millis(5_000));
+        assert_eq!(v2.client.handshake_timeout, Duration::from_millis(5_000));
+        assert_eq!(v2.client.io_timeout, Duration::from_millis(10_000));
+        assert_eq!(v2.client.max_streams_per_lane, 128);
+
+        let large = v2_config(&link, false).replace(
+            "[log]",
+            "[limits]\nmax_tcp_connections = 4096\nmax_udp_sessions = 4096\n\
+             handshake_timeout_ms = 86400000\nidle_timeout_ms = 300000\n\n[log]",
+        );
+        let cfg = ClientFileConfig::parse_and_validate(&large).expect("bounded v2 config valid");
+        let v2 = cfg.v2.as_ref().expect("v2 selected");
+        assert_eq!(v2.client.connect_timeout, Duration::from_millis(5_000));
+        assert_eq!(v2.client.handshake_timeout, Duration::from_millis(10_000));
+        assert_eq!(v2.client.io_timeout, Duration::from_millis(10_000));
+        assert_eq!(v2.client.max_streams_per_lane, 128);
+        assert_eq!(cfg.engine.max_tcp_connections, 4096);
+    }
+
+    #[test]
+    fn v2_limits_out_of_range_are_rejected_without_leaking_link() {
+        let pin = test_v2_pin();
+        let link = test_v2_link("127.0.0.1:8443", Some(&pin));
+        for (setting, expected) in [
+            (
+                "max_tcp_connections = 0",
+                "max_tcp_connections must be in 1..=4096",
+            ),
+            (
+                "handshake_timeout_ms = 99",
+                "handshake_timeout_ms must be in 100..=86400000",
+            ),
+            (
+                "idle_timeout_ms = 999",
+                "idle_timeout_ms must be in 1000..=86400000",
+            ),
+        ] {
+            let raw =
+                v2_config(&link, false).replace("[log]", &format!("[limits]\n{setting}\n\n[log]"));
+            let err = ClientFileConfig::parse_and_validate(&raw)
+                .expect_err("invalid v2 limits must be rejected");
+            let message = err.to_string();
+            assert!(message.contains(expected), "{message}");
+            for secret in [link.as_str(), TEST_V2_KEY_B64, pin.as_str(), "beam2://"] {
+                assert!(
+                    !message.contains(secret),
+                    "secret leaked in error: {message}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -63,7 +63,7 @@ use crate::linux_tun::{AsyncLinuxTun, LinuxRouteGuard, cleanup_persisted_routes}
 #[cfg(target_os = "linux")]
 const DEFAULT_CONFIG_PATH: &str = "/etc/beam/client.toml";
 
-/// Longest config or `vless://` link `--import-link` accepts from disk/stdin.
+/// Longest config or imported `vless://`/`beam2://` link `--import-link` accepts from disk/stdin.
 #[cfg(windows)]
 const MAX_IMPORT_BYTES: u64 = 256 * 1024;
 
@@ -235,7 +235,7 @@ fn print_help() {
          Options:\n  \
            -c, --config PATH  Path to client TOML config (default: {})\n  \
            --service          Run as the BeamClient Windows service (logs to beam-client.log)\n  \
-           --import-link      Read one vless:// link from stdin and update the config\n  \
+           --import-link      Read one vless:// or beam2:// link from stdin and update the config\n  \
            --check            Validate config and exit without opening the tunnel\n  \
            --cleanup-routes   Remove any orphaned exclusion routes recorded in {}\n  \
            --probe-v2         Read one beam2:// link from stdin and print probe JSON\n  \
@@ -452,7 +452,7 @@ fn rotate_log(path: &Path) {
     let _ = std::fs::rename(path, &rotated);
 }
 
-/// Imports one `vless://` link from stdin into the config.
+/// Imports one `vless://` or `beam2://` link from stdin into the config.
 ///
 /// The link arrives on stdin, never argv, so it cannot leak through a process
 /// listing. Nothing prints the link, the UUID, or the key: success prints only
@@ -470,7 +470,7 @@ fn import_link_from_stdin(config_path: &Path) -> ExitCode {
     // ending must not reach the link parser.
     let link = link.trim();
     if link.is_empty() {
-        eprintln!("import error: no vless:// link on stdin");
+        eprintln!("import error: no vless:// or beam2:// link on stdin");
         return ExitCode::from(1);
     }
     // A fresh install may have no config yet; the importer starts from empty.
