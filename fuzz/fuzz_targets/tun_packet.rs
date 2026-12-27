@@ -1,7 +1,7 @@
 #![no_main]
 
 use beam_tun::dns::{
-    build_servfail_response, clamped_local_query, parse_dns_query, parse_dns_response_meta,
+    build_servfail_response, parse_dns_query, parse_dns_query_borrowed, parse_dns_response_meta,
     response_ttl_fields, try_decode_chunked_body,
 };
 use beam_tun::packet::{
@@ -19,7 +19,7 @@ fuzz_target!(|data: &[u8]| {
         let _ = build_icmp_port_unreachable(&ip);
         if let Some(udp) = parse_udp(ip.payload) {
             let _ = parse_dns_query(udp.payload);
-            let _ = clamped_local_query(udp.payload);
+            let _ = parse_dns_query_borrowed(udp.payload);
             let _ = parse_dns_response_meta(udp.payload);
             let _ = response_ttl_fields(udp.payload);
             let _ = build_servfail_response(udp.payload);

@@ -76,3 +76,24 @@ path = "fuzz_targets/client_link.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "v2_frame"
+path = "fuzz_targets/v2_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "v2_auth"
+path = "fuzz_targets/v2_auth.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "v2_link"
+path = "fuzz_targets/v2_link.rs"
+test = false
+doc = false
+bench = false

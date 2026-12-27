@@ -5,8 +5,9 @@
 > Run IDs from retired experiment workflows no longer resolve; they are kept as
 > historical evidence only. Several referenced files and workflows have since
 > been removed (see the stale-reference notes below). Current `fuzz/Cargo.toml`
-> defines nine fuzz targets: `client_hello`, `reality_auth`, `vless`, `vision`,
-> `xudp`, `config`, `reality_cert`, `tun_packet`, and `client_link`.
+> defines twelve fuzz targets: `client_hello`, `reality_auth`, `vless`, `vision`,
+> `xudp`, `config`, `reality_cert`, `tun_packet`, `client_link`, `v2_frame`,
+> `v2_auth`, and `v2_link`.
 
 Actions-only audit of the beam server. Every claim below came from a GitHub
 Actions run in this repository: a finding is reproduced red, documented, fixed,
@@ -93,7 +94,7 @@ and pinned by four tests.
 |Admission saturation (max_connections = 1, three concurrent dials), SIGKILL, immediate restart|42931924765|One admitted, two rejected, recovery after release, port rebound in 50 ms|
 |Real HTTPS through the tunnel (2 MiB, self-signed server)|42932496207, 42932725508|Every fetch byte-exact and six raw-handoff lines, so Vision Direct engaged|
 |Fuzz: seven targets at the time (ten minutes each, ASAN)|42928333509|All seven completed with no crash|
-|Fuzz round two: xudp, legacy_udp (`legacy_udp` target no longer exists), vless, client_hello (twenty minutes each)|42932207100|All four completed with no crash. Current `fuzz/Cargo.toml` has nine targets|
+|Fuzz round two: xudp, legacy_udp (`legacy_udp` target no longer exists), vless, client_hello (twenty minutes each)|42932207100|All four completed with no crash. Current `fuzz/Cargo.toml` has twelve targets|
 
 ## Historical: a stall seen in the soak (later diagnosed)
 

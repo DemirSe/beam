@@ -1,6 +1,6 @@
 # Fuzz targets
 
-The `fuzz/` crate has nine targets. Each target is a binary in
+The `fuzz/` crate has twelve targets. Each target is a binary in
 `fuzz/fuzz_targets/`:
 
 - `client_hello`
@@ -12,9 +12,12 @@ The `fuzz/` crate has nine targets. Each target is a binary in
 - `reality_cert`
 - `tun_packet`
 - `client_link`
+- `v2_frame`
+- `v2_auth`
+- `v2_link`
 
-`fuzz/Cargo.toml` names the same nine binaries. `scripts/fuzz-smoke.sh` and
-`.github/workflows/fuzz.yml` both run all nine targets by default; set
+`fuzz/Cargo.toml` names the same twelve binaries. `scripts/fuzz-smoke.sh` and
+`.github/workflows/fuzz.yml` both run all twelve targets by default; set
 `BEAM_FUZZ_TARGETS` to run a subset locally.
 
 ## Run one target
@@ -59,7 +62,12 @@ header and again at the production cap. The `vision` target feeds both single
 buffers and bounded multi-chunk sequences into one `TlsDetector` to exercise
 continuation and budget exhaustion. The `reality_auth` target reuses static
 configurations covering wide acceptance, timestamp-window checks, and client
-version bounds.
+version bounds. The `v2_frame` target decodes arbitrary bytes as Beam v2 frame
+bodies and round-trips valid frames through body and length-prefixed encoding.
+The `v2_auth` target verifies decoded `AuthHello` frames with a fixed synthetic
+identity and a bounded replay cache. The `v2_link` target parses `beam2://`
+links up to the bounded rejected length, formats valid links, and exercises the
+key-redacting `Debug` renderer and static error text.
 
 ## Short campaign
 
