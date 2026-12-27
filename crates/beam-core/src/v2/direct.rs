@@ -420,22 +420,53 @@ pub(crate) async fn run_direct_connection(
     apply_push_keepalive(&target_stream, target_port);
     let idle_timeout = tcp_stream_idle_timeout_for_port(config.idle_timeout, target_port);
 
-    if send_direct_ack(&mut tls_stream, DirectAckCode::Ok, config.handshake_timeout)
-        .await
-        .is_err()
-    {
-        return;
-    }
-
+    // Upgrade before DirectAck so the peer cannot send application data or a
+    // FIN before kTLS is installed. Linux rejects TCP_ULP once the socket has
+    // left ESTABLISHED, which would otherwise break a fast client half-close.
     match maybe_upgrade_to_ktls(tls_stream, &config) {
-        Some(DirectTransport::Tls(tls_stream)) => {
+        Some(DirectTransport::Tls(mut tls_stream)) => {
+            if send_direct_ack(&mut tls_stream, DirectAckCode::Ok, config.handshake_timeout)
+                .await
+                .is_err()
+            {
+                return;
+            }
             run_userspace_direct_relay(*tls_stream, target_stream, idle_timeout).await;
         }
         #[cfg(target_os = "linux")]
-        Some(DirectTransport::Ktls(tcp)) => {
+        Some(DirectTransport::Ktls(mut tcp)) => {
+            if send_direct_ack_ktls(&mut tcp, DirectAckCode::Ok, config.handshake_timeout)
+                .await
+                .is_err()
+            {
+                return;
+            }
             run_ktls_direct_relay(tcp, target_stream, idle_timeout).await;
         }
         None => {}
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn send_direct_ack_ktls(
+    tcp: &mut TcpStream,
+    code: DirectAckCode,
+    handshake_timeout: Duration,
+) -> Result<(), ()> {
+    let ack = Frame::DirectAck {
+        ok: code == DirectAckCode::Ok,
+        code,
+    };
+    let mut wire = Vec::with_capacity(16);
+    encode_frame_prefixed(&ack, &mut wire).map_err(|_| ())?;
+    match tokio::time::timeout(handshake_timeout, async {
+        tcp.write_all(&wire).await?;
+        tcp.flush().await
+    })
+    .await
+    {
+        Ok(Ok(())) => Ok(()),
+        _ => Err(()),
     }
 }
 
