@@ -27,7 +27,7 @@ use beam_tun::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
-use tokio::sync::{Notify, broadcast, mpsc, watch};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio::time::timeout;
 
 const TEST_KEY_B64: &str = "ERgfJi00O0JJUFdeZWxzeoGIj5adpKuyucDHztXc4-o";
@@ -529,6 +529,111 @@ async fn v2_candidate_update_retargets_subsequent_dials() {
 
         assert!(!config.update_server_candidates(Vec::new()));
         assert_eq!(transport.server_candidates(), vec![server.addr]);
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_racing_candidate_update_reaches_bulk() {
+    timeout(Duration::from_secs(10), async {
+        let server_a = TestV2Server::start().await;
+        let server_b = server_a.start_sibling().await;
+        let echo = spawn_tcp_echo().await;
+
+        let proxy_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind stall proxy");
+        let proxy_addr = proxy_listener.local_addr().expect("stall proxy addr");
+        let (accepted_tx, accepted_rx) = oneshot::channel();
+        let release = Arc::new(Notify::new());
+        let proxy_task = {
+            let release = Arc::clone(&release);
+            let target_a = server_a.addr;
+            tokio::spawn(async move {
+                let Ok((mut client, _)) = proxy_listener.accept().await else {
+                    return;
+                };
+                let _ = accepted_tx.send(());
+                release.notified().await;
+                let Ok(mut upstream) = tokio::net::TcpStream::connect(target_a).await else {
+                    return;
+                };
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            })
+        };
+
+        let parsed = link::parse(&server_a.link).expect("parse link");
+        let config = Arc::new(
+            V2EngineConfig::from_link(&parsed, [proxy_addr], None).expect("v2 engine config"),
+        );
+        let transport =
+            V2Transport::new(Arc::clone(&config), None, Arc::new(DropCounters::default()));
+
+        let dial_transport = transport.clone();
+        let open_task = tokio::spawn(async move { dial_transport.open_tcp(echo).await });
+        timeout(Duration::from_secs(2), accepted_rx)
+            .await
+            .expect("proxy accept timeout")
+            .expect("proxy accepted signal");
+
+        assert!(config.update_server_candidates(vec![server_b.addr]));
+        assert_eq!(config.server_candidates(), vec![server_b.addr]);
+        assert!(!config.update_server_candidates(Vec::new()));
+        assert_eq!(config.server_candidates(), vec![server_b.addr]);
+
+        release.notify_one();
+
+        let payload: &[u8] = b"v2-racing-candidate-update";
+        let mut stream = timeout(TEST_TIMEOUT, open_task)
+            .await
+            .expect("open timeout")
+            .expect("open task join")
+            .expect("open stream");
+        stream.write_all(payload).await.expect("write payload");
+        let mut received = vec![0u8; payload.len()];
+        timeout(TEST_TIMEOUT, stream.read_exact(&mut received))
+            .await
+            .expect("read timeout")
+            .expect("read payload");
+        assert_eq!(received, payload);
+        let _ = stream.shutdown().await;
+
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if server_a.accepted.load(Ordering::Acquire) >= 1
+                    && server_b.accepted.load(Ordering::Acquire) >= 1
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("accepted counters timeout");
+        assert_eq!(server_a.accepted.load(Ordering::Acquire), 1);
+        assert_eq!(server_b.accepted.load(Ordering::Acquire), 1);
+
+        transport.reset().await;
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if server_a.control_accepted.load(Ordering::Acquire) == 1
+                    && server_b.bulk_accepted.load(Ordering::Acquire) == 1
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("lane counters timeout");
+        assert_eq!(server_a.control_accepted.load(Ordering::Acquire), 1);
+        assert_eq!(server_a.bulk_accepted.load(Ordering::Acquire), 0);
+        assert_eq!(server_b.control_accepted.load(Ordering::Acquire), 0);
+        assert_eq!(server_b.bulk_accepted.load(Ordering::Acquire), 1);
+
+        proxy_task.abort();
+        let _ = proxy_task.await;
     })
     .await
     .expect("test timed out");
