@@ -405,9 +405,7 @@ impl V2Transport {
 
     /// Returns a live mux, connecting lazily and replacing a closed one.
     pub async fn ensure_connected(&self) -> Result<Arc<V2MuxClient>, V2MuxError> {
-        self.ensure_connected_inner(None)
-            .await
-            .map(|(mux, _)| mux)
+        self.ensure_connected_inner(None).await.map(|(mux, _)| mux)
     }
 
     fn reject_normal_during_outage(
