@@ -2223,16 +2223,25 @@ impl<S> KeepAlivePool<S> {
     }
 
     /// Returns a freshly dialed stream to the pool unless an explicit clear
-    /// happened during its dial. Mux-generation changes during the dial (such
-    /// as the dial installing the Control mux) sync the idle pool without
-    /// rejecting the stream, which already rides the current mux.
-    fn put_fresh(&self, stream: S, expected_clear_generation: u64, now: Instant) {
+    /// or mux replacement happened during its dial.
+    fn put_fresh(
+        &self,
+        stream: S,
+        expected_clear_generation: u64,
+        expected_mux_generation: u64,
+        now: Instant,
+    ) {
         let Ok(mut state) = self.state.lock() else {
             log_pool_poisoned(self.pool_name);
             return;
         };
         Self::sync_source_locked(&mut state);
         if state.clear_generation != expected_clear_generation {
+            return;
+        }
+        if state.source_generation.is_some()
+            && state.synced_source_generation != expected_mux_generation
+        {
             return;
         }
         Self::push_idle_locked(&mut state, stream, now, self.max_idle, self.idle_ttl);
@@ -3828,7 +3837,7 @@ async fn dial_doh_stream(
     v2_transport: Option<&V2Transport>,
     host: &str,
     port: u16,
-) -> io::Result<DohTlsStream> {
+) -> io::Result<(DohTlsStream, u64)> {
     if let Some(transport) = v2_transport {
         return dial_doh_stream_v2(transport, tls_cfg, host, port).await;
     }
@@ -3874,7 +3883,7 @@ async fn dial_doh_stream(
                     handle.record_fresh_success(started);
                 }
             }
-            Ok(Box::new(tls))
+            Ok((Box::new(tls), 0))
         }
         Err(err) => {
             if let Some(handle) = dial_gate {
@@ -3924,19 +3933,19 @@ async fn dial_doh_stream_v2(
     tls_cfg: &Arc<ClientConfig>,
     host: &str,
     port: u16,
-) -> io::Result<DohTlsStream> {
+) -> io::Result<(DohTlsStream, u64)> {
     let target = doh_v2_target(host, port)?;
     let server_name = ServerName::try_from(host.to_owned())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid DoH TLS server name"))?;
-    let stream = transport
-        .open_control_tcp_target(target)
+    let (stream, mux_generation) = transport
+        .open_control_tcp_target_with_generation(target)
         .await
         .map_err(map_v2_doh_dial_error)?;
     let connector = TlsConnector::from(Arc::clone(tls_cfg));
     connector
         .connect(server_name, stream)
         .await
-        .map(|tls| Box::new(tls) as DohTlsStream)
+        .map(|tls| (Box::new(tls) as DohTlsStream, mux_generation))
         .map_err(|err| io::Error::other(format!("beam v2 DoH TLS handshake failed: {err}")))
 }
 
@@ -4007,11 +4016,11 @@ async fn resolve_doh_with_slot(
     query: &[u8],
 ) -> io::Result<Vec<u8>> {
     let (pooled, pooled_gen) = doh_pool.take(Instant::now());
-    let (mut tls, dial_gen, from_pool) = match pooled {
-        Some(tls) => (tls, pooled_gen, true),
+    let (mut tls, dial_gen, dial_mux_gen, from_pool) = match pooled {
+        Some(tls) => (tls, pooled_gen, 0, true),
         None => {
             let fresh_clear_gen = doh_pool.clear_generation();
-            let tls = dial_doh_stream(
+            let (tls, fresh_mux_gen) = dial_doh_stream(
                 client_cfg,
                 tls_cfg,
                 reality_pool,
@@ -4021,7 +4030,7 @@ async fn resolve_doh_with_slot(
                 port,
             )
             .await?;
-            (tls, fresh_clear_gen, false)
+            (tls, fresh_clear_gen, fresh_mux_gen, false)
         }
     };
     match send_doh_http_request(&mut tls, prefix, query).await {
@@ -4030,7 +4039,7 @@ async fn resolve_doh_with_slot(
                 if from_pool {
                     doh_pool.put(tls, dial_gen, Instant::now());
                 } else {
-                    doh_pool.put_fresh(tls, dial_gen, Instant::now());
+                    doh_pool.put_fresh(tls, dial_gen, dial_mux_gen, Instant::now());
                 }
             }
             Ok(body)
@@ -4054,7 +4063,7 @@ async fn resolve_doh_with_slot(
                 }
             }
             let fresh_clear_gen = doh_pool.clear_generation();
-            let mut fresh = dial_doh_stream(
+            let (mut fresh, fresh_mux_gen) = dial_doh_stream(
                 client_cfg,
                 tls_cfg,
                 reality_pool,
@@ -4066,7 +4075,7 @@ async fn resolve_doh_with_slot(
             .await?;
             let (body, reusable) = send_doh_http_request(&mut fresh, prefix, query).await?;
             if reusable {
-                doh_pool.put_fresh(fresh, fresh_clear_gen, Instant::now());
+                doh_pool.put_fresh(fresh, fresh_clear_gen, fresh_mux_gen, Instant::now());
             }
             Ok(body)
         }

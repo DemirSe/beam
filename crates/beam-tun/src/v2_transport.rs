@@ -390,19 +390,24 @@ impl V2Transport {
         }
     }
 
-    async fn current_mux(&self) -> Option<Arc<V2MuxClient>> {
+    async fn current_mux_with_generation(&self) -> Option<(Arc<V2MuxClient>, u64)> {
         let guard = self.inner.state.lock().await;
         let mux = guard.as_ref()?;
         if mux.is_closed() {
             None
         } else {
-            Some(Arc::clone(mux))
+            Some((
+                Arc::clone(mux),
+                self.inner.mux_generation.load(Ordering::Acquire),
+            ))
         }
     }
 
     /// Returns a live mux, connecting lazily and replacing a closed one.
     pub async fn ensure_connected(&self) -> Result<Arc<V2MuxClient>, V2MuxError> {
-        self.ensure_connected_inner(None).await
+        self.ensure_connected_inner(None)
+            .await
+            .map(|(mux, _)| mux)
     }
 
     fn reject_normal_during_outage(
@@ -425,24 +430,27 @@ impl V2Transport {
     async fn ensure_connected_inner(
         &self,
         admission: Option<V2GateAdmission>,
-    ) -> Result<Arc<V2MuxClient>, V2MuxError> {
+    ) -> Result<(Arc<V2MuxClient>, u64), V2MuxError> {
         // Check before reusing a live Control mux so a Normal flow cannot start
         // a fresh Bulk dial during an outage and clear the failure streak.
         self.reject_normal_during_outage(admission)?;
-        if let Some(mux) = self.current_mux().await {
+        if let Some(mux) = self.current_mux_with_generation().await {
             return Ok(mux);
         }
         let _connecting = self.inner.connect_lock.lock().await;
         self.reject_normal_during_outage(admission)?;
-        if let Some(mux) = self.current_mux().await {
+        if let Some(mux) = self.current_mux_with_generation().await {
             return Ok(mux);
         }
         let dead = {
             let mut guard = self.inner.state.lock().await;
-            guard.take()
+            let dead = guard.take();
+            if dead.is_some() {
+                self.inner.mux_generation.fetch_add(1, Ordering::AcqRel);
+            }
+            dead
         };
         if let Some(dead) = dead {
-            self.inner.mux_generation.fetch_add(1, Ordering::AcqRel);
             dead.abort();
         }
 
@@ -490,6 +498,7 @@ impl V2Transport {
                 let mux = Arc::new(mux);
                 *guard = Some(Arc::clone(&mux));
                 self.inner.mux_generation.fetch_add(1, Ordering::AcqRel);
+                let mux_generation = self.inner.mux_generation.load(Ordering::Acquire);
                 drop(guard);
                 if let Some(gate) = self.inner.dial_gate.as_ref() {
                     gate.record_success();
@@ -499,7 +508,7 @@ impl V2Transport {
                     tracker.record_dial_success(rtt_ms);
                 }
                 connect_guard.disarm();
-                Ok(mux)
+                Ok((mux, mux_generation))
             }
             Err(err) => {
                 connect_guard.disarm();
@@ -544,6 +553,7 @@ impl V2Transport {
         let target = TargetAddr::try_from(dst)?;
         self.open_tcp_target_inner(target, V2TcpLane::Bulk, None)
             .await
+            .map(|(stream, _)| stream)
     }
 
     /// Opens a relay TCP stream on the `Bulk` lane for a caller that already
@@ -557,14 +567,27 @@ impl V2Transport {
         let target = TargetAddr::try_from(dst)?;
         self.open_tcp_target_inner(target, V2TcpLane::Bulk, Some(admission))
             .await
+            .map(|(stream, _)| stream)
     }
 
     /// Opens an interactive TCP stream on the `Control` lane. The stream does
     /// not use the relay `Bulk` lane, so downloads cannot delay it.
+    #[cfg(test)]
     pub(crate) async fn open_control_tcp_target(
         &self,
         target: TargetAddr,
     ) -> Result<V2TcpStream, V2MuxError> {
+        self.open_control_tcp_target_with_generation(target)
+            .await
+            .map(|(stream, _)| stream)
+    }
+
+    /// Opens a Control-lane stream and returns the `mux_generation` paired
+    /// with the mux it rides so pools can reject stale returns.
+    pub(crate) async fn open_control_tcp_target_with_generation(
+        &self,
+        target: TargetAddr,
+    ) -> Result<(V2TcpStream, u64), V2MuxError> {
         self.open_tcp_target_inner(target, V2TcpLane::Control, None)
             .await
     }
@@ -574,11 +597,11 @@ impl V2Transport {
         target: TargetAddr,
         lane: V2TcpLane,
         admission: Option<V2GateAdmission>,
-    ) -> Result<V2TcpStream, V2MuxError> {
+    ) -> Result<(V2TcpStream, u64), V2MuxError> {
         validate_tcp_target(&target)?;
         let started = Instant::now();
         for attempt in 0..2 {
-            let mux = self.ensure_connected_inner(admission).await?;
+            let (mux, mux_generation) = self.ensure_connected_inner(admission).await?;
             let result: Result<(V2TcpStream, bool), V2MuxError> = match lane {
                 V2TcpLane::Control => mux
                     .open_tcp(target.clone())
@@ -616,7 +639,7 @@ impl V2Transport {
                             tracker.record_dial_success(rtt_ms);
                         }
                     }
-                    return Ok(stream);
+                    return Ok((stream, mux_generation));
                 }
                 Err(V2MuxError::Closed) if attempt == 0 => {
                     if matches!(lane, V2TcpLane::Bulk) && !mux.is_closed() {
@@ -641,7 +664,7 @@ impl V2Transport {
     pub async fn open_udp(&self, dst: SocketAddr) -> Result<V2UdpConnection, V2MuxError> {
         let _ = TargetAddr::try_from(dst)?;
         for attempt in 0..2 {
-            let mux = self.ensure_connected_inner(None).await?;
+            let (mux, _) = self.ensure_connected_inner(None).await?;
             match mux.open_udp_addr(dst) {
                 Ok(stream) => {
                     let stream_id = stream.stream_id();

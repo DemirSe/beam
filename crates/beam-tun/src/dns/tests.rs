@@ -1613,6 +1613,33 @@ async fn keepalive_pool_reuses_expires_bounds_and_clears() {
     assert_eq!(pool.take(t0).0, None);
 }
 
+#[test]
+fn put_fresh_rejects_stale_mux_generation() {
+    let source = Arc::new(AtomicU64::new(7));
+    let pool: KeepAlivePool<u32> = KeepAlivePool::new(
+        "put_fresh_mux_gen_test",
+        MAX_DNS_POOL_SIZE,
+        MAX_DNS_POOL_CONCURRENT,
+        DNS_POOL_IDLE_TTL,
+    );
+    pool.set_source_generation(Arc::clone(&source));
+    let now = Instant::now();
+    let clear_gen = pool.clear_generation();
+
+    pool.put_fresh(1, clear_gen, 7, now);
+    assert_eq!(pool.len(), 1, "current mux generation must be accepted");
+
+    source.fetch_add(1, Ordering::AcqRel);
+    pool.put_fresh(2, clear_gen, 7, now);
+    assert_eq!(
+        pool.len(),
+        0,
+        "fresh stream from a replaced mux must not enter the pool"
+    );
+    pool.put_fresh(3, clear_gen, 8, now);
+    assert_eq!(pool.len(), 1, "stream from the current mux is accepted");
+}
+
 fn build_query_with_edns0(tx_id: u16, name: &str, qtype: u16, udp_payload_size: u16) -> Vec<u8> {
     let mut q = build_query(tx_id, name, qtype);
     q[11] = 1; // ARCOUNT = 1
