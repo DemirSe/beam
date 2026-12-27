@@ -13,7 +13,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -808,7 +808,7 @@ impl Drop for LaneState {
 
 /// Multiplexed Beam v2 client with `Control` + lazy `Bulk` lanes.
 pub struct V2MuxClient {
-    server_candidates: Vec<SocketAddr>,
+    server_candidates: Arc<RwLock<Vec<SocketAddr>>>,
     config: Arc<V2ClientConfig>,
     control: LaneState,
     bulk: AsyncMutex<Option<Arc<LaneState>>>,
@@ -816,6 +816,13 @@ pub struct V2MuxClient {
     bulk_epoch: AtomicU64,
     next_stream_id: AtomicU32,
     tracker: Mutex<HybridChannelTracker>,
+}
+
+fn snapshot_candidates(server_candidates: &RwLock<Vec<SocketAddr>>) -> Vec<SocketAddr> {
+    server_candidates
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
 }
 
 impl V2MuxClient {
@@ -838,15 +845,25 @@ impl V2MuxClient {
     where
         I: IntoIterator<Item = SocketAddr>,
     {
-        let server_candidates: Vec<SocketAddr> = candidates.into_iter().collect();
-        if server_candidates.is_empty() {
+        let server_candidates = Arc::new(RwLock::new(candidates.into_iter().collect()));
+        Self::connect_shared_candidates(server_candidates, config).await
+    }
+
+    /// Connects the `Control` lane from a shared candidate list and re-reads
+    /// it before every lazy `Bulk` connect attempt.
+    pub async fn connect_shared_candidates(
+        server_candidates: Arc<RwLock<Vec<SocketAddr>>>,
+        config: Arc<V2ClientConfig>,
+    ) -> Result<Self, V2MuxError> {
+        let initial_candidates = snapshot_candidates(&server_candidates);
+        if initial_candidates.is_empty() {
             return Err(V2MuxError::Client(V2ClientError::Io(io::Error::new(
                 io::ErrorKind::NotFound,
                 "no candidate addresses for beam2 server",
             ))));
         }
         let session = V2Session::connect_candidates(
-            server_candidates.iter().copied(),
+            initial_candidates.iter().copied(),
             &config,
             ChannelKind::Control,
         )
@@ -923,8 +940,9 @@ impl V2MuxClient {
                 }
                 old.abort();
             }
+            let candidates = snapshot_candidates(&self.server_candidates);
             let session = V2Session::connect_candidates(
-                self.server_candidates.iter().copied(),
+                candidates.iter().copied(),
                 &self.config,
                 ChannelKind::Bulk,
             )
@@ -1830,7 +1848,7 @@ mod tests {
 
     fn test_mux_client(control: LaneState) -> V2MuxClient {
         V2MuxClient {
-            server_candidates: Vec::new(),
+            server_candidates: Arc::new(RwLock::new(Vec::new())),
             config: test_client_config(),
             control,
             bulk: AsyncMutex::new(None),
@@ -1872,7 +1890,7 @@ mod tests {
         let (bulk_lane, mut bulk_probe) = test_lane().await;
         let bulk = Arc::new(bulk_lane);
         let client = V2MuxClient {
-            server_candidates: Vec::new(),
+            server_candidates: Arc::new(RwLock::new(Vec::new())),
             config: test_client_config(),
             control,
             bulk: AsyncMutex::new(Some(Arc::clone(&bulk))),

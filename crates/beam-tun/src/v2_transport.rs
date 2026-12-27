@@ -419,11 +419,12 @@ impl V2Transport {
         };
 
         let started = Instant::now();
-        let candidates = self.inner.config.server_candidates();
-        let candidate_count = candidates.len();
-        let result =
-            V2MuxClient::connect_candidates(candidates, Arc::clone(self.inner.config.client()))
-                .await;
+        let candidate_count = self.inner.config.server_candidates().len();
+        let result = V2MuxClient::connect_shared_candidates(
+            Arc::clone(&self.inner.config.server_candidates),
+            Arc::clone(self.inner.config.client()),
+        )
+        .await;
         match result {
             Ok(mux) => {
                 let mut guard = self.inner.state.lock().await;

@@ -57,9 +57,11 @@ fn make_server_config(addr: SocketAddr) -> (String, Arc<V2ServerConfig>) {
 struct TestV2Server {
     addr: SocketAddr,
     link: String,
+    config: Arc<V2ServerConfig>,
     accepted: Arc<AtomicUsize>,
     control_accepted: Arc<AtomicUsize>,
     bulk_accepted: Arc<AtomicUsize>,
+    connections: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
     kill_tx: broadcast::Sender<()>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -71,12 +73,31 @@ impl TestV2Server {
             .expect("bind v2 test server");
         let addr = listener.local_addr().expect("v2 server addr");
         let (link, config) = make_server_config(addr);
+        Self::from_listener(listener, link, config).await
+    }
+
+    async fn start_sibling(&self) -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind sibling v2 test server");
+        Self::from_listener(listener, self.link.clone(), Arc::clone(&self.config)).await
+    }
+
+    async fn from_listener(
+        listener: TcpListener,
+        link: String,
+        config: Arc<V2ServerConfig>,
+    ) -> Self {
+        let addr = listener.local_addr().expect("v2 server addr");
         let accepted = Arc::new(AtomicUsize::new(0));
         let accept_count = Arc::clone(&accepted);
         let control_accepted = Arc::new(AtomicUsize::new(0));
         let bulk_accepted = Arc::new(AtomicUsize::new(0));
         let control_count = Arc::clone(&control_accepted);
         let bulk_count = Arc::clone(&bulk_accepted);
+        let connections = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let loop_connections = Arc::clone(&connections);
+        let loop_config = Arc::clone(&config);
         let (kill_tx, _) = broadcast::channel::<()>(8);
         let accept_kill = kill_tx.subscribe();
         let task = tokio::spawn(async move {
@@ -85,11 +106,11 @@ impl TestV2Server {
                     break;
                 };
                 accept_count.fetch_add(1, Ordering::AcqRel);
-                let config = Arc::clone(&config);
+                let config = Arc::clone(&loop_config);
                 let control_count = Arc::clone(&control_count);
                 let bulk_count = Arc::clone(&bulk_count);
                 let mut kill = accept_kill.resubscribe();
-                tokio::spawn(async move {
+                let handle = tokio::spawn(async move {
                     let mut conn = Box::pin(handle_connection(stream, config));
                     tokio::select! {
                         result = conn.as_mut() => {
@@ -107,14 +128,19 @@ impl TestV2Server {
                         _ = kill.recv() => {}
                     }
                 });
+                if let Ok(mut handles) = loop_connections.lock() {
+                    handles.push(handle.abort_handle());
+                }
             }
         });
         Self {
             addr,
             link,
+            config,
             accepted,
             control_accepted,
             bulk_accepted,
+            connections,
             kill_tx,
             task,
         }
@@ -127,6 +153,14 @@ impl TestV2Server {
 
     fn kill_connections(&self) {
         let _ = self.kill_tx.send(());
+    }
+
+    fn abort_connection(&self, index: usize) {
+        if let Ok(handles) = self.connections.lock()
+            && let Some(handle) = handles.get(index)
+        {
+            handle.abort();
+        }
     }
 }
 
@@ -495,6 +529,63 @@ async fn v2_candidate_update_retargets_subsequent_dials() {
 
         assert!(!config.update_server_candidates(Vec::new()));
         assert_eq!(transport.server_candidates(), vec![server.addr]);
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_bulk_reconnect_uses_updated_candidates_while_control_stays_live() {
+    timeout(TEST_TIMEOUT * 2, async {
+        let server_a = TestV2Server::start().await;
+        let server_b = server_a.start_sibling().await;
+        let echo = spawn_tcp_echo().await;
+        let parsed = link::parse(&server_a.link).expect("parse link");
+        let config = Arc::new(
+            V2EngineConfig::from_link(&parsed, [server_a.addr], None).expect("v2 engine config"),
+        );
+        let transport =
+            V2Transport::new(Arc::clone(&config), None, Arc::new(DropCounters::default()));
+
+        tcp_round_trip(&transport, echo, b"v2-bulk-on-a").await;
+        assert_eq!(server_a.accepted.load(Ordering::Acquire), 2);
+        assert_eq!(server_b.accepted.load(Ordering::Acquire), 0);
+        let mux = transport.ensure_connected().await.expect("live mux");
+        assert_eq!(mux.bulk_epoch(), 1);
+
+        assert!(config.update_server_candidates(vec![server_b.addr]));
+        assert_eq!(config.server_candidates(), vec![server_b.addr]);
+
+        // Drop only the Bulk connection on A; the Control lane stays live.
+        server_a.abort_connection(1);
+        let mut stream = None;
+        for _ in 0..100 {
+            if let Ok(candidate) = transport.open_tcp(echo).await
+                && mux.bulk_epoch() == 2
+            {
+                stream = Some(candidate);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut stream = stream.expect("Bulk lane must reconnect");
+        assert_eq!(server_a.accepted.load(Ordering::Acquire), 2);
+        assert_eq!(server_b.accepted.load(Ordering::Acquire), 1);
+        timeout(Duration::from_secs(3), mux.ping(Duration::from_secs(2)))
+            .await
+            .expect("ping timeout")
+            .expect("Control lane must stay live");
+        stream
+            .write_all(b"v2-bulk-on-b")
+            .await
+            .expect("write payload");
+        let mut received = [0u8; 12];
+        timeout(TEST_TIMEOUT, stream.read_exact(&mut received))
+            .await
+            .expect("read timeout")
+            .expect("read payload");
+        assert_eq!(&received, b"v2-bulk-on-b");
+        let _ = stream.shutdown().await;
     })
     .await
     .expect("test timed out");
