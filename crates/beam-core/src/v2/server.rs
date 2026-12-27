@@ -50,6 +50,10 @@ const MAX_WRITE_BATCH: usize = 8;
 const CONTROL_WRITE_BATCH: usize = 2;
 /// Bounded capacity of each per-stream target-writer channel (32 × 16 KiB = 512 KiB).
 const STREAM_WRITE_CAPACITY: usize = 32;
+/// Maximum queued target data frames coalesced into one target write.
+const MAX_STREAM_WRITE_FRAMES: usize = 8;
+/// Maximum bytes coalesced into one target write.
+const MAX_STREAM_WRITE_BYTES: usize = 64 * 1024;
 /// Read buffer capacity wrapping the TLS stream to coalesce 4-byte prefix + body reads.
 const TLS_READ_BUF_CAPACITY: usize = 32 * 1024;
 /// Maximum resolved addresses tried for one target.
@@ -660,13 +664,12 @@ async fn run_channel_loop(
     let udp_ops = Arc::new(Semaphore::new(MAX_IN_FLIGHT_UDP_OPS));
     let mut next_token: u64 = 0;
     let mut read_buf = Vec::with_capacity(128);
-    let mut activity_open = true;
+    let idle = tokio::time::sleep(config.idle_timeout);
+    tokio::pin!(idle);
 
     loop {
         let read_future = read_frame_with_buf(&mut reader, &mut read_buf);
         tokio::pin!(read_future);
-        let idle = tokio::time::sleep(config.idle_timeout);
-        tokio::pin!(idle);
         let frame = loop {
             tokio::select! {
                 result = &mut read_future => break match result {
@@ -674,13 +677,15 @@ async fn run_channel_loop(
                     _ => None,
                 },
                 () = &mut idle => break None,
-                activity = activity_rx.recv(), if activity_open => match activity {
+                activity = activity_rx.recv() => match activity {
                     Some(()) => {
                         if let Some(next) = tokio::time::Instant::now().checked_add(config.idle_timeout) {
                             idle.as_mut().reset(next);
                         }
                     }
-                    None => activity_open = false,
+                    // The connection writer exited, so no outbound close can be
+                    // sent; finish promptly instead of holding the reader open.
+                    None => break None,
                 },
                 cleanup = cleanup_rx.recv() => {
                     if let Some((stream_id, token)) = cleanup
@@ -754,6 +759,9 @@ async fn run_channel_loop(
         };
         if !keep_open {
             break;
+        }
+        if let Some(next) = tokio::time::Instant::now().checked_add(config.idle_timeout) {
+            idle.as_mut().reset(next);
         }
     }
 
@@ -896,8 +904,10 @@ async fn forward_to_target(
             match timeout(STREAM_SEND_TIMEOUT, sender.send(input)).await {
                 Ok(Ok(())) => true,
                 Ok(Err(_)) => {
+                    // The stream task exited after queueing its own close frame;
+                    // do not mask it with a second Normal close on the high lane.
                     remove_stream(streams, stream_id);
-                    send_close(out_tx, stream_id, CloseCode::Normal)
+                    true
                 }
                 Err(_) => {
                     remove_stream(streams, stream_id);
@@ -906,8 +916,10 @@ async fn forward_to_target(
             }
         }
         Err(mpsc::error::TrySendError::Closed(_)) => {
+            // The stream task exited after queueing its own close frame; drop
+            // the stale map entry without sending a duplicate high-priority close.
             remove_stream(streams, stream_id);
-            send_close(out_tx, stream_id, CloseCode::Normal)
+            true
         }
     }
 }
@@ -1280,8 +1292,12 @@ async fn run_tcp_stream(
 ) {
     let (mut target_read, mut target_write) = stream.into_split();
     let mut buf = BytesMut::with_capacity(MAX_FRAME_PAYLOAD);
+    let mut write_buf = Vec::new();
     let idle = tokio::time::sleep(idle_timeout);
     tokio::pin!(idle);
+    let write_deadline = tokio::time::sleep(STREAM_SEND_TIMEOUT);
+    tokio::pin!(write_deadline);
+    let mut pending: Option<TargetInput> = None;
     let mut client_done = false;
     let mut target_done = false;
     let mut close_code = None;
@@ -1291,102 +1307,141 @@ async fn run_tcp_stream(
             buf.reserve(MAX_FRAME_PAYLOAD);
         }
         let mut limited_read = (&mut target_read).take(MAX_FRAME_PAYLOAD as u64);
-        tokio::select! {
-            () = &mut idle => {
-                close_code = Some(CloseCode::Timeout);
-                break;
-            }
-            maybe_input = outbound.recv() => match maybe_input {
-                Some(TargetInput::Data(data)) => {
-                    if client_done {
-                        close_code = Some(CloseCode::Reset);
-                        break;
-                    }
-                    match timeout(STREAM_SEND_TIMEOUT, target_write.write_all(&data)).await {
-                        Ok(Ok(())) => {
-                            if let Some(next) = tokio::time::Instant::now().checked_add(idle_timeout) {
-                                idle.as_mut().reset(next);
-                            }
-                        }
-                        Ok(Err(_)) => {
-                            close_code = Some(CloseCode::Reset);
-                            break;
-                        }
-                        Err(_) => {
-                            close_code = Some(CloseCode::Timeout);
-                            break;
-                        }
-                    }
+        let maybe_input = if let Some(input) = pending.take() {
+            Some(input)
+        } else {
+            tokio::select! {
+                () = &mut idle => {
+                    close_code = Some(CloseCode::Timeout);
+                    break;
                 }
-                Some(TargetInput::HalfClose) => {
-                    if client_done {
-                        continue;
-                    }
-                    match timeout(STREAM_SEND_TIMEOUT, target_write.shutdown()).await {
-                        Ok(Ok(())) => {
-                            client_done = true;
+                maybe_input = outbound.recv() => maybe_input,
+                read_result = limited_read.read_buf(&mut buf), if !target_done => {
+                    match read_result {
+                        Ok(0) => {
+                            if out_tx
+                                .send(Frame::StreamHalfClose { stream_id })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            target_done = true;
                             if let Some(next) = tokio::time::Instant::now().checked_add(idle_timeout) {
                                 idle.as_mut().reset(next);
                             }
-                            if target_done {
+                            if client_done {
                                 close_code = Some(CloseCode::Normal);
                                 break;
                             }
                         }
-                        Ok(Err(_)) => {
+                        Ok(_) => {
+                            if let Some(next) = tokio::time::Instant::now().checked_add(idle_timeout) {
+                                idle.as_mut().reset(next);
+                            }
+                            let data = if buf.len() <= MAX_FRAME_PAYLOAD / 2 {
+                                let data = Bytes::copy_from_slice(&buf);
+                                buf.clear();
+                                data
+                            } else {
+                                buf.split().freeze()
+                            };
+                            if out_tx
+                                .send(Frame::StreamData { stream_id, data })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(_) => {
                             close_code = Some(CloseCode::Reset);
                             break;
                         }
-                        Err(_) => {
-                            close_code = Some(CloseCode::Timeout);
-                            break;
-                        }
                     }
+                    continue;
                 }
-                None => break,
-            },
-            read_result = limited_read.read_buf(&mut buf), if !target_done => match read_result {
-                Ok(0) => {
-                    if out_tx
-                        .send(Frame::StreamHalfClose { stream_id })
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                    target_done = true;
-                    if let Some(next) = tokio::time::Instant::now().checked_add(idle_timeout) {
-                        idle.as_mut().reset(next);
-                    }
-                    if client_done {
-                        close_code = Some(CloseCode::Normal);
-                        break;
-                    }
-                }
-                Ok(_) => {
-                    if let Some(next) = tokio::time::Instant::now().checked_add(idle_timeout) {
-                        idle.as_mut().reset(next);
-                    }
-                    let data = if buf.len() <= MAX_FRAME_PAYLOAD / 2 {
-                        let data = Bytes::copy_from_slice(&buf);
-                        buf.clear();
-                        data
-                    } else {
-                        buf.split().freeze()
-                    };
-                    if out_tx
-                        .send(Frame::StreamData { stream_id, data })
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                Err(_) => {
+            }
+        };
+        match maybe_input {
+            Some(TargetInput::Data(data)) => {
+                if client_done {
                     close_code = Some(CloseCode::Reset);
                     break;
                 }
-            },
+                write_buf.clear();
+                write_buf.extend_from_slice(&data);
+                let mut frames = 1usize;
+                while frames < MAX_STREAM_WRITE_FRAMES {
+                    match outbound.try_recv() {
+                        Ok(TargetInput::Data(next))
+                            if write_buf.len().saturating_add(next.len())
+                                <= MAX_STREAM_WRITE_BYTES =>
+                        {
+                            write_buf.extend_from_slice(&next);
+                            frames += 1;
+                        }
+                        Ok(input) => {
+                            pending = Some(input);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if let Some(next) = tokio::time::Instant::now().checked_add(STREAM_SEND_TIMEOUT) {
+                    write_deadline.as_mut().reset(next);
+                }
+                let write_result = tokio::select! {
+                    result = target_write.write_all(&write_buf) => result,
+                    () = &mut write_deadline => {
+                        close_code = Some(CloseCode::Timeout);
+                        break;
+                    }
+                };
+                match write_result {
+                    Ok(()) => {
+                        if let Some(next) = tokio::time::Instant::now().checked_add(idle_timeout) {
+                            idle.as_mut().reset(next);
+                        }
+                    }
+                    Err(_) => {
+                        close_code = Some(CloseCode::Reset);
+                        break;
+                    }
+                }
+            }
+            Some(TargetInput::HalfClose) => {
+                if client_done {
+                    continue;
+                }
+                if let Some(next) = tokio::time::Instant::now().checked_add(STREAM_SEND_TIMEOUT) {
+                    write_deadline.as_mut().reset(next);
+                }
+                let shutdown_result = tokio::select! {
+                    result = target_write.shutdown() => result,
+                    () = &mut write_deadline => {
+                        close_code = Some(CloseCode::Timeout);
+                        break;
+                    }
+                };
+                match shutdown_result {
+                    Ok(()) => {
+                        client_done = true;
+                        if let Some(next) = tokio::time::Instant::now().checked_add(idle_timeout) {
+                            idle.as_mut().reset(next);
+                        }
+                        if target_done {
+                            close_code = Some(CloseCode::Normal);
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        close_code = Some(CloseCode::Reset);
+                        break;
+                    }
+                }
+            }
+            None => break,
         }
     }
     if let Some(code) = close_code {
@@ -1415,9 +1470,9 @@ async fn run_udp_reply_loop(
     let mut buf = vec![0u8; MAX_FRAME_PAYLOAD];
     const UDP_CONTROL_HEADROOM: usize = 8;
     let mut activity_open = true;
+    let idle = tokio::time::sleep(idle_timeout);
+    tokio::pin!(idle);
     loop {
-        let idle = tokio::time::sleep(idle_timeout);
-        tokio::pin!(idle);
         let received = {
             let recv = socket.recv_from(&mut buf);
             tokio::pin!(recv);
@@ -1445,8 +1500,14 @@ async fn run_udp_reply_loop(
             break;
         };
         let Ok((read, peer)) = result else {
+            if !send_close(&out_tx, stream_id, CloseCode::Reset) {
+                signal_shutdown(&shutdown_tx);
+            }
             break;
         };
+        if let Some(next) = tokio::time::Instant::now().checked_add(idle_timeout) {
+            idle.as_mut().reset(next);
+        }
         if out_tx.is_closed() {
             break;
         }
@@ -2327,5 +2388,201 @@ mod tests {
             beam_sys::get_tcp_user_timeout(handle).expect("read TCP_USER_TIMEOUT"),
             Duration::from_secs(210)
         );
+    }
+
+    #[tokio::test]
+    async fn closed_target_queue_does_not_duplicate_timeout_close() {
+        let (low_tx, mut low_rx) = mpsc::channel(4);
+        assert!(try_send_frame(
+            &low_tx,
+            Frame::StreamClose {
+                stream_id: 5,
+                code: CloseCode::Timeout,
+            }
+        ));
+        let (high_tx, mut high_rx) = mpsc::channel(4);
+        let (to_target, to_target_rx) = mpsc::channel::<TargetInput>(1);
+        drop(to_target_rx);
+        let task = tokio::spawn(std::future::pending::<()>());
+        let mut streams = HashMap::new();
+        streams.insert(
+            5,
+            ActiveStream {
+                token: 1,
+                kind: StreamKind::Tcp { to_target },
+                task,
+            },
+        );
+
+        let keep =
+            forward_stream_data(&mut streams, &high_tx, 5, Bytes::from_static(b"late")).await;
+
+        assert!(keep);
+        assert!(streams.is_empty());
+        assert!(high_rx.try_recv().is_err(), "no duplicate Normal close");
+        assert_eq!(
+            low_rx.try_recv().expect("timeout close preserved"),
+            Frame::StreamClose {
+                stream_id: 5,
+                code: CloseCode::Timeout,
+            }
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn udp_reply_loop_recv_error_sends_reset_close() {
+        let socket = Arc::new(
+            UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind udp"),
+        );
+        let closed_port = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind temp udp")
+            .local_addr()
+            .expect("temp addr")
+            .port();
+        socket
+            .connect((Ipv4Addr::LOCALHOST, closed_port))
+            .await
+            .expect("connect udp");
+        assert!(socket.send(b"probe").await.is_ok());
+        let (cleanup_tx, mut cleanup_rx) = mpsc::channel(4);
+        let (out_tx, mut out_rx) = mpsc::channel(4);
+        let (shutdown_tx, mut shutdown_rx) = mpsc::channel(1);
+        let (_activity_tx, activity_rx) = mpsc::channel(1);
+        let handle = tokio::spawn(run_udp_reply_loop(
+            socket,
+            7,
+            9,
+            cleanup_tx,
+            out_tx,
+            shutdown_tx,
+            activity_rx,
+            Duration::from_secs(30),
+        ));
+
+        let frame = timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("recv error close timed out")
+            .expect("outbound closed");
+        assert_eq!(
+            frame,
+            Frame::StreamClose {
+                stream_id: 7,
+                code: CloseCode::Reset,
+            }
+        );
+        let cleanup = timeout(Duration::from_secs(2), cleanup_rx.recv())
+            .await
+            .expect("cleanup timed out")
+            .expect("cleanup closed");
+        assert_eq!(cleanup, (7, 9));
+        assert!(shutdown_rx.try_recv().is_err());
+        handle.await.expect("reply loop join");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn channel_loop_exits_promptly_when_writer_fails() {
+        use rustls::pki_types::ServerName;
+        use tokio_rustls::TlsConnector;
+
+        timeout(Duration::from_secs(8), async {
+            let (mut config, client_tls) = test_server_config_and_client_tls();
+            config.idle_timeout = Duration::from_secs(30);
+            let config = Arc::new(config);
+            let server_tls = Arc::clone(&config.tls);
+            let server_name = ServerName::try_from("whatsapp.net".to_owned()).expect("server name");
+
+            let listener_a = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind reader listener");
+            let addr_a = listener_a.local_addr().expect("reader addr");
+            let accept_a = tokio::spawn(async move {
+                let (tcp, _) = listener_a.accept().await.expect("accept reader");
+                TlsAcceptor::from(server_tls)
+                    .accept(tcp)
+                    .await
+                    .expect("tls accept reader")
+            });
+            let tcp_a = TcpStream::connect(addr_a).await.expect("connect reader");
+            let _client_a = TlsConnector::from(Arc::clone(&client_tls))
+                .connect(server_name.clone(), tcp_a)
+                .await
+                .expect("tls connect reader");
+            let server_a = accept_a.await.expect("reader join");
+            let (reader, _writer_a) = split(server_a);
+
+            let listener_b = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind writer listener");
+            let addr_b = listener_b.local_addr().expect("writer addr");
+            let server_tls_b = Arc::clone(&config.tls);
+            let accept_b = tokio::spawn(async move {
+                let (tcp, _) = listener_b.accept().await.expect("accept writer");
+                TlsAcceptor::from(server_tls_b)
+                    .accept(tcp)
+                    .await
+                    .expect("tls accept writer")
+            });
+            let tcp_b = TcpStream::connect(addr_b).await.expect("connect writer");
+            let client_b = TlsConnector::from(Arc::clone(&client_tls))
+                .connect(server_name, tcp_b)
+                .await
+                .expect("tls connect writer");
+            let server_b = accept_b.await.expect("writer join");
+            let (_reader_b, writer_b) = split(server_b);
+            drop(client_b);
+
+            let (writer_high_tx, writer_high_rx) = mpsc::channel(8);
+            let (_writer_low_tx, writer_low_rx) = mpsc::channel(1);
+            let (activity_tx, activity_rx) = mpsc::channel(1);
+            let writer_task = spawn_writer(
+                writer_b,
+                writer_high_rx,
+                writer_low_rx,
+                ChannelKind::Control,
+                Duration::from_secs(30),
+                activity_tx,
+            );
+            let pump = tokio::spawn(async move {
+                let mut seq = 0u64;
+                loop {
+                    match writer_high_tx.try_send(Frame::Pong { seq }) {
+                        Ok(()) => seq = seq.wrapping_add(1),
+                        Err(mpsc::error::TrySendError::Full(_)) => {}
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            });
+
+            let (high_tx, _high_rx) = mpsc::channel(4);
+            let (low_tx, _low_rx) = mpsc::channel(4);
+            let outbound = Outbound {
+                high: high_tx,
+                low: low_tx,
+            };
+            timeout(
+                Duration::from_secs(3),
+                run_channel_loop(
+                    reader,
+                    outbound,
+                    Arc::clone(&config),
+                    ChannelKind::Control,
+                    activity_rx,
+                ),
+            )
+            .await
+            .expect("channel loop must exit when writer fails");
+            timeout(Duration::from_secs(1), writer_task)
+                .await
+                .expect("writer must exit")
+                .expect("writer join");
+            pump.abort();
+        })
+        .await
+        .expect("test timed out");
     }
 }
