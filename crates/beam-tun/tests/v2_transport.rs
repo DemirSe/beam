@@ -1,0 +1,531 @@
+//! Rootless integration tests for the Beam v2 `beam-tun` transport boundary.
+//!
+//! Each test runs against in-process v1/v2 listeners on loopback only.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use beam_core::client::BeamClientConfig;
+use beam_core::reality::RealityClientConfig;
+use beam_core::v2::auth::{IdentityStore, UserIdentity};
+use beam_core::v2::link;
+use beam_core::v2::mux::V2MuxError;
+use beam_core::v2::server::{V2ServerConfig, handle_connection};
+use beam_core::v2::tls::{build_server_config, encode_cert_pin, generate_self_signed};
+use beam_tun::device::{MemoryTun, TunDevice};
+use beam_tun::packet::{
+    IP_PROTO_TCP, IP_PROTO_UDP, TCP_ACK, TCP_PSH, TCP_SYN, build_ip_tcp_packet_slices,
+    build_ipv4_udp_packet, parse_ip, parse_ipv4, parse_tcp, parse_udp,
+};
+use beam_tun::{
+    DnsConfig, DnsUpstream, DropCounters, EngineError, ExcludeIps, ProxyTcpStack, RoutePolicy,
+    TcpStackConfig, TunEngineConfig, TunTransport, TunnelActivity, UdpBridgeConfig, V2EngineConfig,
+    V2Transport, V2UdpNatBridge, run_tun_engine_with_activity_and_transport,
+    run_tun_engine_with_transport,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::{Notify, broadcast, mpsc, watch};
+use tokio::time::timeout;
+
+const TEST_KEY_B64: &str = "ERgfJi00O0JJUFdeZWxzeoGIj5adpKuyucDHztXc4-o";
+const TEST_SNI: &str = "whatsapp.net";
+const TEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn make_server_config(addr: SocketAddr) -> (String, Arc<V2ServerConfig>) {
+    let (cert, key) = generate_self_signed(TEST_SNI).expect("self-signed cert");
+    let pin = encode_cert_pin(&cert);
+    let tls = build_server_config(cert, key).expect("server TLS config");
+    let link_str = format!(
+        "beam2://{TEST_KEY_B64}@{}:{}?sni={TEST_SNI}&pin={pin}",
+        addr.ip(),
+        addr.port()
+    );
+    let parsed = link::parse(&link_str).expect("test link");
+    let identity = UserIdentity {
+        name: "test".to_owned(),
+        key: parsed.key,
+    };
+    let identities =
+        Arc::new(IdentityStore::from_identities(vec![identity]).expect("identity store"));
+    let config = Arc::new(V2ServerConfig::new(tls, identities).with_allow_private_egress(true));
+    (link_str, config)
+}
+
+struct TestV2Server {
+    addr: SocketAddr,
+    link: String,
+    accepted: Arc<AtomicUsize>,
+    kill_tx: broadcast::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl TestV2Server {
+    async fn start() -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind v2 test server");
+        let addr = listener.local_addr().expect("v2 server addr");
+        let (link, config) = make_server_config(addr);
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accept_count = Arc::clone(&accepted);
+        let (kill_tx, _) = broadcast::channel::<()>(8);
+        let accept_kill = kill_tx.subscribe();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                accept_count.fetch_add(1, Ordering::AcqRel);
+                let config = Arc::clone(&config);
+                let mut kill = accept_kill.resubscribe();
+                tokio::spawn(async move {
+                    let mut conn = Box::pin(handle_connection(stream, config));
+                    tokio::select! {
+                        _ = conn.as_mut() => {}
+                        _ = kill.recv() => {}
+                    }
+                });
+            }
+        });
+        Self {
+            addr,
+            link,
+            accepted,
+            kill_tx,
+            task,
+        }
+    }
+
+    fn engine_config(&self) -> V2EngineConfig {
+        let parsed = link::parse(&self.link).expect("parse link");
+        V2EngineConfig::from_link(&parsed, [self.addr], None).expect("v2 engine config")
+    }
+
+    fn kill_connections(&self) {
+        let _ = self.kill_tx.send(());
+    }
+}
+
+impl Drop for TestV2Server {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn spawn_tcp_echo() -> SocketAddr {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind TCP echo");
+    let addr = listener.local_addr().expect("TCP echo addr");
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if stream.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+async fn spawn_udp_echo() -> SocketAddr {
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind UDP echo");
+    let addr = socket.local_addr().expect("UDP echo addr");
+    tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        loop {
+            let Ok((n, peer)) = socket.recv_from(&mut buf).await else {
+                break;
+            };
+            if socket.send_to(&buf[..n], peer).await.is_err() {
+                break;
+            }
+        }
+    });
+    addr
+}
+
+async fn tcp_round_trip(transport: &V2Transport, dst: SocketAddr, payload: &[u8]) {
+    let mut stream = timeout(TEST_TIMEOUT, transport.open_tcp(dst))
+        .await
+        .expect("open timeout")
+        .expect("open stream");
+    stream.write_all(payload).await.expect("write payload");
+    let mut received = vec![0u8; payload.len()];
+    timeout(TEST_TIMEOUT, stream.read_exact(&mut received))
+        .await
+        .expect("read timeout")
+        .expect("read payload");
+    assert_eq!(received, payload);
+    let _ = stream.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_transport_tcp_round_trip_ipv6_and_reconnect() {
+    timeout(TEST_TIMEOUT * 2, async {
+        let server = TestV2Server::start().await;
+        let echo = spawn_tcp_echo().await;
+        let activity = Arc::new(TunnelActivity::new());
+        let drops = Arc::new(DropCounters::default());
+        let config = Arc::new(server.engine_config());
+
+        assert_eq!(config.server_candidates(), &[server.addr]);
+        assert_eq!(config.server_candidate_ips(), vec![server.addr.ip()]);
+        let debug = format!("{:?}", *config);
+        assert!(debug.contains("server_candidates"));
+        assert!(!debug.contains(TEST_KEY_B64));
+
+        let transport = V2Transport::new(
+            Arc::clone(&config),
+            Some(Arc::clone(&activity)),
+            Arc::clone(&drops),
+        );
+        tcp_round_trip(&transport, echo, b"v2-direct-tcp").await;
+        assert!(activity.last_success_age().is_some());
+        assert_eq!(server.accepted.load(Ordering::Acquire), 1);
+
+        // IPv6 fails closed before any connect or panic.
+        let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), echo.port());
+        let err = match transport.open_tcp(v6).await {
+            Ok(_) => panic!("IPv6 must be rejected"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, V2MuxError::Ipv6Unsupported));
+        assert_eq!(server.accepted.load(Ordering::Acquire), 1);
+
+        // A dead mux is detected and replaced by the next flow.
+        server.kill_connections();
+        timeout(TEST_TIMEOUT, async {
+            while transport.is_connected().await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("dead mux must be detected");
+        tcp_round_trip(&transport, echo, b"v2-after-dead-mux").await;
+        assert!(server.accepted.load(Ordering::Acquire) >= 2);
+
+        // An explicit network reset drops the mux; the next flow reconnects.
+        transport.reset().await;
+        assert!(!transport.is_connected().await);
+        tcp_round_trip(&transport, echo, b"v2-after-reset").await;
+        assert!(server.accepted.load(Ordering::Acquire) >= 3);
+
+        let v1 = BeamClientConfig::new(
+            server.addr,
+            RealityClientConfig::new([1u8; 32], "0123456789abcdef", TEST_SNI).expect("reality"),
+            [2u8; 16],
+        );
+        assert_eq!(TunTransport::V1.server_candidates(&v1), vec![server.addr]);
+        assert_eq!(
+            TunTransport::V2(config).server_candidate_ips(&v1),
+            vec![server.addr.ip()]
+        );
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_udp_bridge_round_trip_idle_cleanup_and_drops() {
+    timeout(TEST_TIMEOUT * 2, async {
+        let server = TestV2Server::start().await;
+        let udp_echo = spawn_udp_echo().await;
+        let activity = Arc::new(TunnelActivity::new());
+        let drops = Arc::new(DropCounters::default());
+        let config = Arc::new(server.engine_config());
+        let transport = V2Transport::new(config, Some(Arc::clone(&activity)), Arc::clone(&drops));
+        let (tun_tx, mut tun_rx) = mpsc::channel::<Vec<u8>>(16);
+        let active_sessions = Arc::new(AtomicU64::new(0));
+        let mut bridge = V2UdpNatBridge::new(
+            transport,
+            UdpBridgeConfig {
+                max_sessions: 1,
+                idle_timeout: Duration::from_millis(80),
+                max_shards: 1,
+            },
+            tun_tx,
+            Arc::new(Notify::new()),
+            Arc::clone(&drops),
+            Some(Arc::clone(&active_sessions)),
+        );
+
+        let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 44_100);
+        let dst = udp_echo;
+        bridge.handle_datagram(src, dst, b"v2-udp-roundtrip");
+
+        let pkt = timeout(TEST_TIMEOUT, tun_rx.recv())
+            .await
+            .expect("UDP reply timeout")
+            .expect("UDP reply channel");
+        let ip = parse_ipv4(&pkt).expect("reply IPv4");
+        assert_eq!(ip.protocol, IP_PROTO_UDP);
+        assert_eq!(ip.src_ip, Ipv4Addr::LOCALHOST);
+        assert_eq!(ip.dst_ip, Ipv4Addr::new(172, 19, 0, 1));
+        let udp = parse_udp(ip.payload).expect("reply UDP");
+        assert_eq!(udp.src_port, dst.port());
+        assert_eq!(udp.dst_port, 44_100);
+        assert_eq!(udp.payload, b"v2-udp-roundtrip");
+        assert_eq!(active_sessions.load(Ordering::Acquire), 1);
+
+        // Session table is bounded; overflow is counted and dropped.
+        let src2 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 44_101);
+        bridge.handle_datagram(src2, dst, b"overflow");
+        assert_eq!(bridge.sessions_len(), 1);
+        assert_eq!(drops.snapshot().udp_session_table_full, 1);
+
+        // Malformed datagrams are counted.
+        bridge.handle_datagram(src2, dst, b"");
+        assert_eq!(drops.snapshot().udp_payload_invalid, 1);
+
+        // Idle sweep closes the flow and releases the active-session counter.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let (swept, _) = bridge.sweep_if_due();
+        assert!(swept, "idle flow should be swept");
+        assert_eq!(bridge.sessions_len(), 0);
+        timeout(Duration::from_secs(3), async {
+            while active_sessions.load(Ordering::Acquire) != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("active UDP counter must return to zero");
+    })
+    .await
+    .expect("test timed out");
+}
+
+fn base_engine_config(network_reset: Option<watch::Receiver<u64>>) -> TunEngineConfig {
+    let reality =
+        RealityClientConfig::new([1u8; 32], "0123456789abcdef", TEST_SNI).expect("reality");
+    let client = BeamClientConfig::new(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9),
+        reality,
+        [2u8; 16],
+    );
+    TunEngineConfig {
+        client,
+        route: RoutePolicy {
+            reject_quic: false,
+            drop_private_destinations: false,
+            exclude_ips: ExcludeIps::default(),
+            intercept_dns: false,
+        },
+        max_tcp_connections: 8,
+        tcp_relay_idle_timeout: Some(Duration::from_secs(5)),
+        udp: UdpBridgeConfig::default(),
+        dns: None,
+        network_reset,
+    }
+}
+
+async fn engine_tcp_round_trip(
+    host_tun: &mut MemoryTun,
+    src_port: u16,
+    iss: u32,
+    dst: SocketAddr,
+    payload: &[u8],
+) -> Vec<u8> {
+    let src_ip = IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1));
+    let segment = |seq: u32, ack: u32, flags: u8, data: &[u8]| {
+        build_ip_tcp_packet_slices(
+            src_ip,
+            src_port,
+            dst.ip(),
+            dst.port(),
+            seq,
+            ack,
+            flags,
+            65_535,
+            &[],
+            data,
+            &[],
+        )
+        .expect("build TCP segment")
+    };
+    host_tun
+        .send(&segment(iss, 0, TCP_SYN, &[]))
+        .await
+        .expect("send SYN");
+
+    let mut buf = vec![0u8; 4096];
+    let mut server_seq = None;
+    timeout(TEST_TIMEOUT, async {
+        while server_seq.is_none() {
+            let n = host_tun.recv(&mut buf).await.expect("recv SYN-ACK");
+            let Some(ip) = parse_ip(&buf[..n]) else {
+                continue;
+            };
+            if ip.protocol != IP_PROTO_TCP || ip.src_ip != dst.ip() {
+                continue;
+            }
+            let Some(tcp) = parse_tcp(ip.payload) else {
+                continue;
+            };
+            if tcp.src_port == dst.port() && tcp.dst_port == src_port && tcp.flags & TCP_SYN != 0 {
+                server_seq = Some(tcp.seq);
+            }
+        }
+    })
+    .await
+    .expect("SYN-ACK timeout");
+    let server_seq = server_seq.expect("server sequence");
+    host_tun
+        .send(&segment(
+            iss.wrapping_add(1),
+            server_seq.wrapping_add(1),
+            TCP_ACK,
+            &[],
+        ))
+        .await
+        .expect("send ACK");
+    host_tun
+        .send(&segment(
+            iss.wrapping_add(1),
+            server_seq.wrapping_add(1),
+            TCP_PSH | TCP_ACK,
+            payload,
+        ))
+        .await
+        .expect("send payload");
+
+    let mut received = Vec::new();
+    timeout(TEST_TIMEOUT, async {
+        while received.len() < payload.len() {
+            let n = host_tun.recv(&mut buf).await.expect("recv TCP reply");
+            let Some(ip) = parse_ip(&buf[..n]) else {
+                continue;
+            };
+            if ip.protocol != IP_PROTO_TCP || ip.src_ip != dst.ip() {
+                continue;
+            }
+            let Some(tcp) = parse_tcp(ip.payload) else {
+                continue;
+            };
+            if tcp.src_port == dst.port() && tcp.dst_port == src_port && !tcp.payload.is_empty() {
+                received.extend_from_slice(tcp.payload);
+            }
+        }
+    })
+    .await
+    .expect("TCP payload timeout");
+    received
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_engine_tcp_udp_round_trip_and_network_reset() {
+    timeout(TEST_TIMEOUT * 2, async {
+        let server = TestV2Server::start().await;
+        let tcp_echo = spawn_tcp_echo().await;
+        let udp_echo = spawn_udp_echo().await;
+        let v2_config = Arc::new(server.engine_config());
+        let (engine_tun, mut host_tun) = MemoryTun::pair(1500, 128);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (reset_tx, reset_rx) = watch::channel(0u64);
+        let activity = Arc::new(TunnelActivity::new());
+        let engine_cfg = base_engine_config(Some(reset_rx));
+        let engine_task = tokio::spawn(run_tun_engine_with_activity_and_transport(
+            engine_tun,
+            ProxyTcpStack::new(TcpStackConfig::default()),
+            engine_cfg,
+            TunTransport::V2(Arc::clone(&v2_config)),
+            shutdown_rx,
+            Some(Arc::clone(&activity)),
+        ));
+
+        // UDP flow through the engine's v2 NAT bridge.
+        let udp_pkt = build_ipv4_udp_packet(
+            Ipv4Addr::new(172, 19, 0, 1),
+            52_100,
+            Ipv4Addr::LOCALHOST,
+            udp_echo.port(),
+            b"engine-v2-udp",
+        )
+        .expect("UDP packet");
+        host_tun.send(&udp_pkt).await.expect("send UDP");
+        let mut buf = vec![0u8; 4096];
+        let n = timeout(TEST_TIMEOUT, host_tun.recv(&mut buf))
+            .await
+            .expect("UDP reply timeout")
+            .expect("recv UDP reply");
+        let ip = parse_ipv4(&buf[..n]).expect("reply IPv4");
+        assert_eq!(ip.protocol, IP_PROTO_UDP);
+        let udp = parse_udp(ip.payload).expect("reply UDP");
+        assert_eq!(udp.src_port, udp_echo.port());
+        assert_eq!(udp.dst_port, 52_100);
+        assert_eq!(udp.payload, b"engine-v2-udp");
+
+        // TCP flow through the engine's v2 relay.
+        let received =
+            engine_tcp_round_trip(&mut host_tun, 45_000, 1_000, tcp_echo, b"engine-v2-tcp").await;
+        assert_eq!(received, b"engine-v2-tcp");
+        assert!(activity.last_success_age().is_some());
+        assert!(activity.bytes_tx() > 0);
+        assert!(activity.bytes_rx() > 0);
+        let before_reset = server.accepted.load(Ordering::Acquire);
+        assert!(before_reset >= 1);
+
+        // Engine network reset drops the mux; the next flow reconnects.
+        reset_tx.send(1).expect("send network reset");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let received_after =
+            engine_tcp_round_trip(&mut host_tun, 45_001, 2_000, tcp_echo, b"engine-v2-reset").await;
+        assert_eq!(received_after, b"engine-v2-reset");
+        assert!(
+            server.accepted.load(Ordering::Acquire) > before_reset,
+            "network reset must close the old v2 mux and reconnect"
+        );
+
+        let _ = shutdown_tx.send(true);
+        engine_task
+            .await
+            .expect("engine task join")
+            .expect("engine stopped cleanly");
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_engine_rejects_built_in_dns() {
+    let server = TestV2Server::start().await;
+    let v2_config = Arc::new(server.engine_config());
+    let (engine_tun, _host_tun) = MemoryTun::pair(1500, 16);
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let mut engine_cfg = base_engine_config(None);
+    engine_cfg.dns = Some(DnsConfig::new(DnsUpstream::Doh {
+        host: "1.1.1.1".to_owned(),
+        port: 443,
+        path: "/dns-query".to_owned(),
+    }));
+    let result = timeout(
+        Duration::from_secs(2),
+        run_tun_engine_with_transport(
+            engine_tun,
+            ProxyTcpStack::new(TcpStackConfig::default()),
+            engine_cfg,
+            TunTransport::V2(v2_config),
+            shutdown_rx,
+        ),
+    )
+    .await
+    .expect("engine must fail fast");
+    assert!(matches!(result, Err(EngineError::V2DnsUnsupported)));
+}

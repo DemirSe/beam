@@ -1,0 +1,1066 @@
+//! Beam v2 transport boundary for the TUN engine.
+//!
+//! Provides a lazy, reconnecting [`V2Transport`] around
+//! `beam_core::v2::mux::V2MuxClient`, plus a UDP NAT bridge that maps local
+//! TUN UDP flows onto per-flow v2 UDP streams. IPv6 destinations fail closed
+//! because Beam v2 streams are IPv4-only.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use beam_core::client::{BeamClientConfig, SocketProtector};
+use beam_core::v2::MAX_FRAME_PAYLOAD;
+use beam_core::v2::client::{V2ClientConfig, V2ClientError};
+use beam_core::v2::frame::TargetAddr;
+use beam_core::v2::link::BeamV2Link;
+use beam_core::v2::mux::{V2MuxClient, V2MuxError, V2TcpStream, V2UdpReply, V2UdpStream};
+use tokio::sync::{Notify, mpsc};
+use tracing::{debug, warn};
+
+use crate::engine::{DialFailure, DialFailureKind, DialFailureStage, DialGate, TunnelActivity};
+use crate::ratelimit::RateLimiter;
+use crate::stats::DropCounters;
+use crate::udp::{ReplyBufPool, UdpBridgeConfig, build_ip_udp_packet_into};
+
+const V2_UDP_SESSION_QUEUE: usize = 32;
+const V2_UDP_REPLY_BUF_RETAIN_CAP: usize = 16 * 1024;
+const V2_SWEEP_CACHE_REFRESH_MS: u64 = 250;
+const V2_CLOSE_WAIT_STEP: Duration = Duration::from_millis(10);
+const V2_CLOSE_WAIT_STEPS: usize = 100;
+const V2_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// At most one v2 mux connect-failure warning per 30 s window.
+static V2_CONNECT_FAILURE_LOG: LazyLock<RateLimiter> =
+    LazyLock::new(|| RateLimiter::new(1, Duration::from_secs(30)));
+/// At most one v2 UDP session-limit warning per 30 s window.
+static V2_UDP_SESSION_LIMIT_LOG: LazyLock<RateLimiter> =
+    LazyLock::new(|| RateLimiter::new(1, Duration::from_secs(30)));
+
+/// Deduplicated IPv4/IPv6 candidate IPs in caller order.
+pub(crate) fn candidate_ips(candidates: &[SocketAddr]) -> Vec<IpAddr> {
+    let mut ips: Vec<IpAddr> = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        let ip = candidate.ip();
+        if !ips.contains(&ip) {
+            ips.push(ip);
+        }
+    }
+    ips
+}
+
+/// Transport-neutral accessors for route-exclusion candidate IPs.
+pub trait TransportCandidates {
+    /// Socket candidates tried for the upstream tunnel.
+    fn server_candidates(&self) -> Vec<SocketAddr>;
+    /// Deduplicated candidate IPs for `RoutePolicy::exclude_ips`.
+    fn server_candidate_ips(&self) -> Vec<IpAddr>;
+}
+
+/// Beam v2 engine configuration: client identity/TLS state plus pre-resolved
+/// server candidates. Key material and socket protectors stay redacted in
+/// [`fmt::Debug`].
+pub struct V2EngineConfig {
+    client: Arc<V2ClientConfig>,
+    server_candidates: Vec<SocketAddr>,
+}
+
+impl V2EngineConfig {
+    /// Builds a v2 engine config from a [`V2ClientConfig`] and pre-resolved
+    /// server candidates (tried in order).
+    pub fn new(client: V2ClientConfig, candidates: impl IntoIterator<Item = SocketAddr>) -> Self {
+        Self {
+            client: Arc::new(client),
+            server_candidates: candidates.into_iter().collect(),
+        }
+    }
+
+    /// Builds a v2 engine config from a validated `beam2://` link, optional
+    /// socket protector, and pre-resolved server candidates.
+    pub fn from_link(
+        link: &BeamV2Link,
+        candidates: impl IntoIterator<Item = SocketAddr>,
+        protector: Option<SocketProtector>,
+    ) -> Result<Self, V2ClientError> {
+        let mut client = V2ClientConfig::from_link(link)?;
+        if let Some(protector) = protector {
+            client.socket_protector = Some(protector);
+        }
+        Ok(Self::new(client, candidates))
+    }
+
+    /// Builds a v2 engine config from a shared [`V2ClientConfig`].
+    pub fn from_shared(
+        client: Arc<V2ClientConfig>,
+        candidates: impl IntoIterator<Item = SocketAddr>,
+    ) -> Self {
+        Self {
+            client,
+            server_candidates: candidates.into_iter().collect(),
+        }
+    }
+
+    /// Returns the wrapped client configuration.
+    pub fn client(&self) -> &Arc<V2ClientConfig> {
+        &self.client
+    }
+
+    /// Returns the pre-resolved server candidates in dial order.
+    pub fn server_candidates(&self) -> &[SocketAddr] {
+        &self.server_candidates
+    }
+
+    /// Returns deduplicated candidate IPs for route exclusion.
+    pub fn server_candidate_ips(&self) -> Vec<IpAddr> {
+        candidate_ips(&self.server_candidates)
+    }
+
+    /// Maximum concurrently tracked streams per lane.
+    pub fn max_streams_per_lane(&self) -> usize {
+        self.client.max_streams_per_lane
+    }
+
+    /// TCP connect timeout.
+    pub fn connect_timeout(&self) -> Duration {
+        self.client.connect_timeout
+    }
+
+    /// TLS and authentication handshake timeout.
+    pub fn handshake_timeout(&self) -> Duration {
+        self.client.handshake_timeout
+    }
+
+    /// Frame write and TLS shutdown timeout (the v2 relay write fallback).
+    pub fn idle_timeout(&self) -> Duration {
+        self.client.io_timeout
+    }
+}
+
+impl fmt::Debug for V2EngineConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("V2EngineConfig")
+            .field("client", &self.client)
+            .field("server_candidates", &self.server_candidates)
+            .finish()
+    }
+}
+
+impl TransportCandidates for V2EngineConfig {
+    fn server_candidates(&self) -> Vec<SocketAddr> {
+        self.server_candidates.clone()
+    }
+
+    fn server_candidate_ips(&self) -> Vec<IpAddr> {
+        candidate_ips(&self.server_candidates)
+    }
+}
+
+/// Selects the upstream tunnel transport for an engine run.
+///
+/// [`Self::V1`] keeps the existing `TunEngineConfig::client` path unchanged;
+/// [`Self::V2`] routes TCP and UDP through a lazy [`V2Transport`].
+#[derive(Clone, Debug, Default)]
+pub enum TunTransport {
+    /// Existing Beam v1 (REALITY + Vision / XUDP) transport.
+    #[default]
+    V1,
+    /// Beam v2 multiplexed TCP + TLS 1.3 transport.
+    V2(Arc<V2EngineConfig>),
+}
+
+impl TunTransport {
+    /// Wraps a v2 engine configuration.
+    pub fn v2(config: V2EngineConfig) -> Self {
+        Self::V2(Arc::new(config))
+    }
+
+    /// Returns `true` when this selects the Beam v2 transport.
+    pub fn is_v2(&self) -> bool {
+        matches!(self, Self::V2(_))
+    }
+
+    /// Transport-neutral server candidates for route exclusion.
+    pub fn server_candidates(&self, v1_client: &BeamClientConfig) -> Vec<SocketAddr> {
+        match self {
+            Self::V1 => v1_client.resolved_server_addrs(),
+            Self::V2(config) => config.server_candidates().to_vec(),
+        }
+    }
+
+    /// Transport-neutral deduplicated candidate IPs for route exclusion.
+    pub fn server_candidate_ips(&self, v1_client: &BeamClientConfig) -> Vec<IpAddr> {
+        candidate_ips(&self.server_candidates(v1_client))
+    }
+}
+
+struct V2TransportInner {
+    config: Arc<V2EngineConfig>,
+    activity: Option<Arc<TunnelActivity>>,
+    drops: Arc<DropCounters>,
+    dial_gate: Option<Arc<DialGate>>,
+    state: tokio::sync::Mutex<Option<Arc<V2MuxClient>>>,
+    connect_lock: tokio::sync::Mutex<()>,
+    generation: AtomicU64,
+}
+
+/// Lazily connected, reconnecting wrapper around [`V2MuxClient`].
+#[derive(Clone)]
+pub struct V2Transport {
+    inner: Arc<V2TransportInner>,
+}
+
+impl fmt::Debug for V2Transport {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("V2Transport")
+            .field("config", &self.inner.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl V2Transport {
+    /// Creates a transport for `config`, recording dial outcomes into
+    /// `activity` and drops into `drops`.
+    pub fn new(
+        config: Arc<V2EngineConfig>,
+        activity: Option<Arc<TunnelActivity>>,
+        drops: Arc<DropCounters>,
+    ) -> Self {
+        Self::new_with_gate(config, activity, drops, None)
+    }
+
+    pub(crate) fn new_with_gate(
+        config: Arc<V2EngineConfig>,
+        activity: Option<Arc<TunnelActivity>>,
+        drops: Arc<DropCounters>,
+        dial_gate: Option<Arc<DialGate>>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(V2TransportInner {
+                config,
+                activity,
+                drops,
+                dial_gate,
+                state: tokio::sync::Mutex::new(None),
+                connect_lock: tokio::sync::Mutex::new(()),
+                generation: AtomicU64::new(0),
+            }),
+        }
+    }
+
+    /// Returns the wrapped engine configuration.
+    pub fn config(&self) -> &Arc<V2EngineConfig> {
+        &self.inner.config
+    }
+
+    /// Returns the configured server candidates in dial order.
+    pub fn server_candidates(&self) -> &[SocketAddr] {
+        self.inner.config.server_candidates()
+    }
+
+    /// Returns deduplicated candidate IPs for route exclusion.
+    pub fn server_candidate_ips(&self) -> Vec<IpAddr> {
+        self.inner.config.server_candidate_ips()
+    }
+
+    /// Returns `true` while a live mux is connected.
+    pub async fn is_connected(&self) -> bool {
+        let guard = self.inner.state.lock().await;
+        guard.as_ref().is_some_and(|mux| !mux.is_closed())
+    }
+
+    /// Drops the active mux and bumps the generation so in-flight connects do
+    /// not install a stale mux. The next flow connects again lazily.
+    pub async fn reset(&self) {
+        let old = {
+            let mut guard = self.inner.state.lock().await;
+            self.inner.generation.fetch_add(1, Ordering::AcqRel);
+            guard.take()
+        };
+        if let Some(mux) = old {
+            close_mux_arc(mux).await;
+        }
+    }
+
+    async fn current_mux(&self) -> Option<Arc<V2MuxClient>> {
+        let guard = self.inner.state.lock().await;
+        let mux = guard.as_ref()?;
+        if mux.is_closed() {
+            None
+        } else {
+            Some(Arc::clone(mux))
+        }
+    }
+
+    /// Returns a live mux, connecting lazily and replacing a closed one.
+    pub async fn ensure_connected(&self) -> Result<Arc<V2MuxClient>, V2MuxError> {
+        if let Some(mux) = self.current_mux().await {
+            return Ok(mux);
+        }
+        let _connecting = self.inner.connect_lock.lock().await;
+        if let Some(mux) = self.current_mux().await {
+            return Ok(mux);
+        }
+        let dead = {
+            let mut guard = self.inner.state.lock().await;
+            guard.take()
+        };
+        if let Some(dead) = dead {
+            spawn_close_mux(dead);
+        }
+
+        let generation = self.inner.generation.load(Ordering::Acquire);
+        let _probe_permit = match self.inner.dial_gate.as_ref() {
+            Some(gate) => match gate.admit_fresh_dial(self.inner.activity.as_deref()) {
+                crate::engine::DialAdmission::Allowed(permit) => permit,
+                crate::engine::DialAdmission::Rejected => {
+                    self.inner.drops.dial_throttled.incr();
+                    return Err(V2MuxError::Closed);
+                }
+            },
+            None => None,
+        };
+
+        let started = Instant::now();
+        let result = V2MuxClient::connect_candidates(
+            self.inner.config.server_candidates().iter().copied(),
+            Arc::clone(self.inner.config.client()),
+        )
+        .await;
+        match result {
+            Ok(mux) => {
+                let mut guard = self.inner.state.lock().await;
+                if self.inner.generation.load(Ordering::Acquire) != generation {
+                    drop(guard);
+                    mux.close().await;
+                    return Err(V2MuxError::Closed);
+                }
+                let mux = Arc::new(mux);
+                *guard = Some(Arc::clone(&mux));
+                drop(guard);
+                if let Some(gate) = self.inner.dial_gate.as_ref() {
+                    gate.record_success();
+                }
+                if let Some(tracker) = self.inner.activity.as_ref() {
+                    let rtt_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    tracker.record_dial_success(rtt_ms);
+                }
+                Ok(mux)
+            }
+            Err(err) => {
+                if self.inner.generation.load(Ordering::Acquire) == generation
+                    && let Some(tracker) = self.inner.activity.as_ref()
+                {
+                    tracker.record_dial_failure(v2_connect_failure(&err));
+                }
+                if let Some(suppressed) = V2_CONNECT_FAILURE_LOG.allow() {
+                    warn!(
+                        error = %err,
+                        candidates = self.inner.config.server_candidates().len(),
+                        suppressed,
+                        "failed to connect Beam v2 mux to server"
+                    );
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn drop_mux_if_current(&self, expected: &Arc<V2MuxClient>) {
+        let old = {
+            let mut guard = self.inner.state.lock().await;
+            if guard.as_ref().is_some_and(|mux| Arc::ptr_eq(mux, expected)) {
+                self.inner.generation.fetch_add(1, Ordering::AcqRel);
+                guard.take()
+            } else {
+                None
+            }
+        };
+        if let Some(old) = old {
+            spawn_close_mux(old);
+        }
+    }
+
+    /// Opens an interactive TCP stream, validating the target before any
+    /// connect. IPv6 and port-0 targets fail closed. A closed mux is replaced
+    /// once and the open retried.
+    pub async fn open_tcp(&self, dst: SocketAddr) -> Result<V2TcpStream, V2MuxError> {
+        let _ = TargetAddr::try_from(dst)?;
+        for attempt in 0..2 {
+            let mux = self.ensure_connected().await?;
+            match mux.open_tcp_addr(dst).await {
+                Ok(stream) => return Ok(stream),
+                Err(V2MuxError::Closed) if attempt == 0 => {
+                    self.drop_mux_if_current(&mux).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(V2MuxError::Closed)
+    }
+
+    /// Opens one per-flow UDP stream, validating the target before any connect.
+    pub async fn open_udp(&self, dst: SocketAddr) -> Result<V2UdpConnection, V2MuxError> {
+        let _ = TargetAddr::try_from(dst)?;
+        for attempt in 0..2 {
+            let mux = self.ensure_connected().await?;
+            match mux.open_udp_addr(dst) {
+                Ok(stream) => {
+                    let stream_id = stream.stream_id();
+                    return Ok(V2UdpConnection {
+                        mux,
+                        stream,
+                        stream_id,
+                    });
+                }
+                Err(V2MuxError::Closed) if attempt == 0 => {
+                    self.drop_mux_if_current(&mux).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(V2MuxError::Closed)
+    }
+}
+
+/// One UDP stream owned by a NAT flow.
+pub struct V2UdpConnection {
+    mux: Arc<V2MuxClient>,
+    stream: V2UdpStream,
+    stream_id: u32,
+}
+
+impl V2UdpConnection {
+    /// Returns this flow's wire stream identifier.
+    pub fn stream_id(&self) -> u32 {
+        self.stream_id
+    }
+
+    fn mux_handle(&self) -> V2UdpHandle {
+        V2UdpHandle {
+            mux: Arc::clone(&self.mux),
+            stream_id: self.stream_id,
+        }
+    }
+
+    /// Sends one datagram without blocking.
+    pub fn send(&self, data: Vec<u8>) -> Result<(), V2MuxError> {
+        self.stream.send(data.into())
+    }
+
+    /// Receives the next reply datagram for this flow.
+    pub async fn recv(&mut self) -> Result<Option<V2UdpReply>, io::Error> {
+        self.stream.recv().await
+    }
+
+    /// Unregisters the stream with `close_udp(StreamClose(Normal))`.
+    pub async fn close(self) -> Result<(), V2MuxError> {
+        let result = self.mux.close_udp(self.stream_id).await;
+        drop(self.stream);
+        result
+    }
+}
+
+#[derive(Clone)]
+struct V2UdpHandle {
+    mux: Arc<V2MuxClient>,
+    stream_id: u32,
+}
+
+fn spawn_close_udp(handle: V2UdpHandle) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    runtime.spawn(async move {
+        let _ =
+            tokio::time::timeout(V2_CLOSE_TIMEOUT, handle.mux.close_udp(handle.stream_id)).await;
+    });
+}
+
+async fn close_mux_arc(mux: Arc<V2MuxClient>) {
+    match Arc::try_unwrap(mux) {
+        Ok(client) => client.close().await,
+        Err(shared) => spawn_close_mux(shared),
+    }
+}
+
+fn spawn_close_mux(mux: Arc<V2MuxClient>) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    runtime.spawn(async move {
+        let mut mux = mux;
+        for _ in 0..V2_CLOSE_WAIT_STEPS {
+            match Arc::try_unwrap(mux) {
+                Ok(client) => {
+                    client.close().await;
+                    return;
+                }
+                Err(shared) => {
+                    mux = shared;
+                    tokio::time::sleep(V2_CLOSE_WAIT_STEP).await;
+                }
+            }
+        }
+    });
+}
+
+fn v2_connect_failure(err: &V2MuxError) -> DialFailure {
+    match err {
+        V2MuxError::Client(client) => match client {
+            V2ClientError::Timeout => DialFailure {
+                stage: DialFailureStage::TcpConnect,
+                kind: DialFailureKind::Timeout,
+            },
+            V2ClientError::Io(error) => {
+                DialFailure::from_io_error(error, DialFailureStage::TcpConnect)
+            }
+            V2ClientError::VersionMismatch { .. }
+            | V2ClientError::AuthRejected
+            | V2ClientError::UnexpectedFrame
+            | V2ClientError::Frame(_) => DialFailure {
+                stage: DialFailureStage::RealityHandshake,
+                kind: DialFailureKind::Other,
+            },
+            V2ClientError::InvalidSni | V2ClientError::MissingPin | V2ClientError::InvalidPin => {
+                DialFailure {
+                    stage: DialFailureStage::Upstream,
+                    kind: DialFailureKind::Other,
+                }
+            }
+        },
+        V2MuxError::Timeout => DialFailure {
+            stage: DialFailureStage::TcpConnect,
+            kind: DialFailureKind::Timeout,
+        },
+        V2MuxError::Closed
+        | V2MuxError::LimitReached
+        | V2MuxError::QueueFull
+        | V2MuxError::Ipv6Unsupported
+        | V2MuxError::InvalidTarget
+        | V2MuxError::PayloadTooLarge => DialFailure {
+            stage: DialFailureStage::Upstream,
+            kind: DialFailureKind::Other,
+        },
+    }
+}
+
+struct V2NatEntry {
+    tx: mpsc::Sender<Vec<u8>>,
+    last_active_ms: Arc<AtomicU64>,
+    finished: Arc<AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+    opened: Arc<Mutex<Option<V2UdpHandle>>>,
+}
+
+struct V2UdpSessionGuard {
+    active_sessions: Option<Arc<AtomicU64>>,
+    finished: Arc<AtomicBool>,
+    bridge_finished: Arc<AtomicBool>,
+    waker: Arc<Notify>,
+}
+
+impl V2UdpSessionGuard {
+    fn enter(
+        active_sessions: Option<Arc<AtomicU64>>,
+        finished: Arc<AtomicBool>,
+        bridge_finished: Arc<AtomicBool>,
+        waker: Arc<Notify>,
+    ) -> Self {
+        if let Some(counter) = active_sessions.as_ref() {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+        Self {
+            active_sessions,
+            finished,
+            bridge_finished,
+            waker,
+        }
+    }
+}
+
+impl Drop for V2UdpSessionGuard {
+    fn drop(&mut self) {
+        if let Some(counter) = self.active_sessions.as_ref() {
+            counter.fetch_sub(1, Ordering::Relaxed);
+        }
+        self.finished.store(true, Ordering::Release);
+        self.bridge_finished.store(true, Ordering::Release);
+        self.waker.notify_one();
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct V2SweepCache {
+    deadline_ms: Option<u64>,
+    computed_ms: u64,
+    valid: bool,
+}
+
+impl V2SweepCache {
+    fn invalidate(&mut self) {
+        self.valid = false;
+    }
+
+    fn needs_refresh(&self, now_ms: u64) -> bool {
+        !self.valid || now_ms >= self.computed_ms.saturating_add(V2_SWEEP_CACHE_REFRESH_MS)
+    }
+
+    fn is_due(&self, now_ms: u64) -> bool {
+        self.valid && self.deadline_ms.is_some_and(|deadline| deadline <= now_ms)
+    }
+
+    fn delay_ms(&self, now_ms: u64) -> Option<u64> {
+        self.deadline_ms
+            .map(|deadline| deadline.saturating_sub(now_ms))
+    }
+}
+
+enum V2UdpEvent {
+    Out(Option<Vec<u8>>),
+    Reply(Result<Option<V2UdpReply>, io::Error>),
+}
+
+/// NAT bridge mapping TUN UDP flows onto per-flow [`V2UdpStream`]s over a
+/// shared [`V2Transport`]. Sessions are keyed by `(src, dst)` because a v2
+/// UDP stream has one fixed target.
+pub struct V2UdpNatBridge {
+    start: Instant,
+    transport: V2Transport,
+    config: UdpBridgeConfig,
+    tun_tx: mpsc::Sender<Vec<u8>>,
+    waker: Arc<Notify>,
+    drops: Arc<DropCounters>,
+    active_sessions: Option<Arc<AtomicU64>>,
+    sessions: HashMap<(SocketAddr, SocketAddr), V2NatEntry>,
+    reply_pool: Arc<ReplyBufPool>,
+    sweep_cache: V2SweepCache,
+    finished_sessions: Arc<AtomicBool>,
+}
+
+impl V2UdpNatBridge {
+    /// Creates a v2 UDP NAT bridge writing synthesized reply packets into
+    /// `tun_tx` and waking the engine loop via `waker`.
+    pub fn new(
+        transport: V2Transport,
+        bridge_config: UdpBridgeConfig,
+        tun_tx: mpsc::Sender<Vec<u8>>,
+        waker: Arc<Notify>,
+        drops: Arc<DropCounters>,
+        active_sessions: Option<Arc<AtomicU64>>,
+    ) -> Self {
+        Self {
+            start: Instant::now(),
+            transport,
+            config: bridge_config,
+            tun_tx,
+            waker,
+            drops,
+            active_sessions,
+            sessions: HashMap::new(),
+            reply_pool: Arc::new(ReplyBufPool::default()),
+            sweep_cache: V2SweepCache::default(),
+            finished_sessions: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// No background connect is required before datagrams: each flow task
+    /// lazily connects and opens its stream.
+    pub fn poll_connect(&mut self) {}
+
+    fn now_ms(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64
+    }
+
+    /// Current number of live NAT flows.
+    pub fn sessions_len(&self) -> usize {
+        self.sessions.len()
+    }
+
+    /// Returns a TUN reply packet buffer to the bounded spare pool.
+    pub fn recycle_reply_buf(&self, buf: Vec<u8>) {
+        self.reply_pool.put(buf);
+    }
+
+    pub(crate) fn clear_reply_pool(&self) {
+        self.reply_pool.clear();
+    }
+
+    pub(crate) fn has_reply_pool_buffers(&self) -> bool {
+        !self.reply_pool.is_empty()
+    }
+
+    fn remove_session(&mut self, key: &(SocketAddr, SocketAddr)) -> Option<V2NatEntry> {
+        let removed = self.sessions.remove(key);
+        if removed.is_some() {
+            self.sweep_cache.invalidate();
+        }
+        removed
+    }
+
+    fn abort_entry(entry: V2NatEntry, drops: &DropCounters) {
+        let queued = entry.tx.max_capacity().saturating_sub(entry.tx.capacity()) as u64;
+        if queued > 0 {
+            drops.udp_dropped.add(queued);
+        }
+        entry.task.abort();
+        let handle = entry.opened.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(handle) = handle {
+            spawn_close_udp(handle);
+        }
+    }
+
+    /// Routes one outbound UDP datagram from `src` to `dst`.
+    pub fn handle_datagram(&mut self, src: SocketAddr, dst: SocketAddr, payload: &[u8]) {
+        if payload.is_empty() || payload.len() > MAX_FRAME_PAYLOAD {
+            self.drops.udp_payload_invalid.incr();
+            return;
+        }
+        if TargetAddr::try_from(dst).is_err() {
+            self.drops.udp_dropped.incr();
+            return;
+        }
+        let key = (src, dst);
+        let now_ms = self.now_ms();
+        if let Some(entry) = self.sessions.get_mut(&key) {
+            if !entry.tx.is_closed()
+                && !entry.task.is_finished()
+                && !entry.finished.load(Ordering::Acquire)
+            {
+                match entry.tx.try_send(payload.to_vec()) {
+                    Ok(()) => {
+                        entry.last_active_ms.store(now_ms, Ordering::Release);
+                    }
+                    Err(_) => self.drops.udp_session_queue_full.incr(),
+                }
+                return;
+            }
+            if let Some(dead) = self.remove_session(&key) {
+                Self::abort_entry(dead, &self.drops);
+            }
+        }
+
+        if self.sessions.len() >= self.config.max_sessions {
+            self.sweep_idle();
+            if self.sessions.len() >= self.config.max_sessions {
+                self.drops.udp_session_table_full.incr();
+                if let Some(suppressed) = V2_UDP_SESSION_LIMIT_LOG.allow() {
+                    debug!(
+                        max_sessions = self.config.max_sessions,
+                        suppressed, "v2 UDP NAT session table full; dropping datagrams"
+                    );
+                }
+                return;
+            }
+        }
+
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(V2_UDP_SESSION_QUEUE);
+        if tx.try_send(payload.to_vec()).is_err() {
+            self.drops.udp_session_queue_full.incr();
+        }
+        let last_active_ms = Arc::new(AtomicU64::new(now_ms));
+        let task_active = Arc::clone(&last_active_ms);
+        let finished = Arc::new(AtomicBool::new(false));
+        let opened = Arc::new(Mutex::new(None));
+        let task_opened = Arc::clone(&opened);
+        let transport = self.transport.clone();
+        let tun_tx = self.tun_tx.clone();
+        let task_drops = Arc::clone(&self.drops);
+        let reply_pool = Arc::clone(&self.reply_pool);
+        let start = self.start;
+        let guard = V2UdpSessionGuard::enter(
+            self.active_sessions.clone(),
+            Arc::clone(&finished),
+            Arc::clone(&self.finished_sessions),
+            Arc::clone(&self.waker),
+        );
+        let task = tokio::spawn(async move {
+            let _guard = guard;
+            let mut reply_buf = reply_pool.take();
+            let mut conn: Option<V2UdpConnection> = None;
+
+            'session: loop {
+                if conn.is_none() {
+                    let Some(first) = rx.recv().await else {
+                        break;
+                    };
+                    match transport.open_udp(dst).await {
+                        Ok(active) => {
+                            if let Ok(mut slot) = task_opened.lock() {
+                                *slot = Some(active.mux_handle());
+                            }
+                            if !send_udp_datagram(Some(&active), first, &task_drops) {
+                                break;
+                            }
+                            conn = Some(active);
+                        }
+                        Err(err) => {
+                            debug!(%dst, error = %err, "v2 UDP stream open failed");
+                            let mut dropped = 1u64;
+                            while rx.try_recv().is_ok() {
+                                dropped += 1;
+                            }
+                            task_drops.udp_dropped.add(dropped);
+                            break;
+                        }
+                    }
+                }
+
+                let event = {
+                    let Some(active) = conn.as_mut() else {
+                        break;
+                    };
+                    tokio::select! {
+                        biased;
+                        maybe_out = rx.recv() => V2UdpEvent::Out(maybe_out),
+                        reply = active.recv() => V2UdpEvent::Reply(reply),
+                    }
+                };
+                match event {
+                    V2UdpEvent::Out(Some(data)) => {
+                        task_active.store(start.elapsed().as_millis() as u64, Ordering::Release);
+                        if !send_udp_datagram(conn.as_ref(), data, &task_drops) {
+                            while rx.try_recv().is_ok() {
+                                task_drops.udp_dropped.incr();
+                            }
+                            break 'session;
+                        }
+                        while let Ok(next) = rx.try_recv() {
+                            if !send_udp_datagram(conn.as_ref(), next, &task_drops) {
+                                break 'session;
+                            }
+                        }
+                    }
+                    V2UdpEvent::Out(None) => break,
+                    V2UdpEvent::Reply(Ok(Some(reply))) => {
+                        task_active.store(start.elapsed().as_millis() as u64, Ordering::Release);
+                        let (src_ip, src_port) = match &reply.target {
+                            TargetAddr::Ipv4(ip, port) => (IpAddr::V4(*ip), *port),
+                            TargetAddr::Domain(_, _) => (dst.ip(), dst.port()),
+                        };
+                        if build_ip_udp_packet_into(
+                            &mut reply_buf,
+                            src_ip,
+                            src_port,
+                            src.ip(),
+                            src.port(),
+                            reply.data.as_ref(),
+                        )
+                        .is_some()
+                        {
+                            match tun_tx.try_send(std::mem::take(&mut reply_buf)) {
+                                Ok(()) => reply_buf = reply_pool.take(),
+                                Err(err) => {
+                                    task_drops.tun_tx_full.incr();
+                                    reply_buf = err.into_inner();
+                                    if reply_buf.capacity() > V2_UDP_REPLY_BUF_RETAIN_CAP {
+                                        reply_buf = reply_pool.take();
+                                    }
+                                }
+                            }
+                        } else {
+                            task_drops.udp_dropped.incr();
+                        }
+                    }
+                    V2UdpEvent::Reply(Ok(None)) => break,
+                    V2UdpEvent::Reply(Err(err)) => {
+                        debug!(%dst, error = %err, "v2 UDP stream closed");
+                        break;
+                    }
+                }
+            }
+
+            let handle = task_opened.lock().ok().and_then(|mut slot| slot.take());
+            if let Some(active) = conn {
+                let _ = tokio::time::timeout(V2_CLOSE_TIMEOUT, active.close()).await;
+            } else if let Some(handle) = handle {
+                let _ =
+                    tokio::time::timeout(V2_CLOSE_TIMEOUT, handle.mux.close_udp(handle.stream_id))
+                        .await;
+            }
+            let mut dropped = 0u64;
+            while rx.try_recv().is_ok() {
+                dropped += 1;
+            }
+            task_drops.udp_dropped.add(dropped);
+            reply_pool.put(reply_buf);
+        });
+
+        self.sessions.insert(
+            key,
+            V2NatEntry {
+                tx,
+                last_active_ms,
+                finished,
+                task,
+                opened,
+            },
+        );
+        self.sweep_cache.invalidate();
+    }
+
+    fn refresh_sweep_cache(&mut self, now_ms: u64) {
+        let idle_ms = self.config.idle_timeout.as_millis() as u64;
+        let mut deadline_ms: Option<u64> = None;
+        for entry in self.sessions.values() {
+            if entry.finished.load(Ordering::Acquire) || entry.task.is_finished() {
+                deadline_ms = Some(now_ms);
+                break;
+            }
+            let deadline = entry
+                .last_active_ms
+                .load(Ordering::Acquire)
+                .saturating_add(idle_ms);
+            deadline_ms = Some(deadline_ms.map_or(deadline, |min| min.min(deadline)));
+        }
+        self.sweep_cache = V2SweepCache {
+            deadline_ms,
+            computed_ms: now_ms,
+            valid: true,
+        };
+    }
+
+    /// Expires idle/finished NAT flows and calls `close_udp` for their streams.
+    pub fn sweep_idle(&mut self) {
+        let now_ms = self.now_ms();
+        let idle_ms = self.config.idle_timeout.as_millis() as u64;
+        let keys: Vec<(SocketAddr, SocketAddr)> = self.sessions.keys().copied().collect();
+        let mut removed = Vec::new();
+        for key in keys {
+            let alive = self.sessions.get(&key).is_some_and(|entry| {
+                let last = entry.last_active_ms.load(Ordering::Acquire);
+                !entry.finished.load(Ordering::Acquire)
+                    && !entry.task.is_finished()
+                    && now_ms.saturating_sub(last) < idle_ms
+            });
+            if !alive && let Some(entry) = self.sessions.remove(&key) {
+                removed.push(entry);
+            }
+        }
+        for entry in removed {
+            let queued = entry.tx.max_capacity().saturating_sub(entry.tx.capacity()) as u64;
+            if queued > 0 {
+                self.drops.udp_dropped.add(queued);
+            }
+            let opened = entry.opened.lock().ok().and_then(|mut slot| slot.take());
+            entry.task.abort();
+            if let Some(handle) = opened {
+                spawn_close_udp(handle);
+            }
+        }
+        self.sweep_cache.invalidate();
+    }
+
+    /// Runs one idle sweep when due and returns the next sweep delay.
+    pub fn sweep_if_due(&mut self) -> (bool, Option<u64>) {
+        if self.finished_sessions.swap(false, Ordering::AcqRel) {
+            self.sweep_cache.invalidate();
+        }
+        let now_ms = self.now_ms();
+        if !self.sweep_cache.is_due(now_ms) && self.sweep_cache.needs_refresh(now_ms) {
+            self.refresh_sweep_cache(now_ms);
+        }
+        if self.sweep_cache.is_due(now_ms) {
+            self.sweep_idle();
+            return (true, self.next_sweep_delay_ms());
+        }
+        (false, self.next_sweep_delay_ms())
+    }
+
+    /// Next timer delay needed for flow expiry or finished-task reaping.
+    pub fn next_sweep_delay_ms(&mut self) -> Option<u64> {
+        if self.finished_sessions.swap(false, Ordering::AcqRel) {
+            self.sweep_cache.invalidate();
+        }
+        let now_ms = self.now_ms();
+        if self.sweep_cache.valid {
+            self.sweep_cache.delay_ms(now_ms)
+        } else {
+            self.refresh_sweep_cache(now_ms);
+            self.sweep_cache.delay_ms(now_ms)
+        }
+    }
+
+    /// Aborts every NAT flow, counts queued drops, and closes each stream.
+    pub fn reset(&mut self) {
+        let entries: Vec<V2NatEntry> = self.sessions.drain().map(|(_, entry)| entry).collect();
+        for entry in entries {
+            let queued = entry.tx.max_capacity().saturating_sub(entry.tx.capacity()) as u64;
+            if queued > 0 {
+                self.drops.udp_dropped.add(queued);
+            }
+            let opened = entry.opened.lock().ok().and_then(|mut slot| slot.take());
+            entry.task.abort();
+            if let Some(handle) = opened {
+                spawn_close_udp(handle);
+            }
+        }
+        self.sweep_cache.invalidate();
+    }
+}
+
+impl Drop for V2UdpNatBridge {
+    fn drop(&mut self) {
+        let entries: Vec<V2NatEntry> = self.sessions.drain().map(|(_, entry)| entry).collect();
+        for entry in entries {
+            let queued = entry.tx.max_capacity().saturating_sub(entry.tx.capacity()) as u64;
+            if queued > 0 {
+                self.drops.udp_dropped.add(queued);
+            }
+            let opened = entry.opened.lock().ok().and_then(|mut slot| slot.take());
+            entry.task.abort();
+            if let Some(handle) = opened {
+                spawn_close_udp(handle);
+            }
+        }
+    }
+}
+
+fn send_udp_datagram(conn: Option<&V2UdpConnection>, data: Vec<u8>, drops: &DropCounters) -> bool {
+    let Some(active) = conn else {
+        drops.udp_dropped.incr();
+        return false;
+    };
+    match active.send(data) {
+        Ok(()) => true,
+        Err(V2MuxError::QueueFull) => {
+            drops.udp_mux_q.incr();
+            true
+        }
+        Err(V2MuxError::PayloadTooLarge) => {
+            drops.udp_payload_invalid.incr();
+            true
+        }
+        Err(V2MuxError::Closed) => {
+            drops.udp_dropped.incr();
+            false
+        }
+        Err(err) => {
+            debug!(error = %err, "v2 UDP send failed");
+            drops.udp_dropped.incr();
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidate_ips_deduplicates_in_order() {
+        let a: SocketAddr = "127.0.0.1:443".parse().expect("v4 addr");
+        let b: SocketAddr = "127.0.0.2:443".parse().expect("v4 addr");
+        let c: SocketAddr = "127.0.0.1:8443".parse().expect("v4 addr");
+        assert_eq!(
+            candidate_ips(&[a, b, c]),
+            vec![a.ip(), b.ip()],
+            "duplicate candidate IPs collapse while preserving order"
+        );
+    }
+}

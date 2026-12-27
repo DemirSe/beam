@@ -4,18 +4,20 @@
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use beam_core::address::{Address, NetLocation};
 use beam_core::client::pool::{DEFAULT_MAX_IN_FLIGHT_WARMS, DEFAULT_POOL_TTL, WarmPoolStats};
 use beam_core::client::{
-    AdaptiveNotsentLowat, BeamClientConfig, ClientError, RealityPool,
+    AdaptiveNotsentLowat, BeamClientConfig, BeamTcpStream, ClientError, RealityPool,
     connect_tcp_vision_pooled_with_initial, dial_reality_tls,
 };
 use beam_core::tls::TlsStreamError;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{Notify, Semaphore, mpsc, watch};
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
@@ -37,6 +39,9 @@ use crate::stack::{
 };
 use crate::stats::{DnsCounters, DnsSnapshot, DropCounters, DropSnapshot};
 use crate::udp::{UdpBridgeConfig, UdpNatBridge};
+use crate::v2_transport::{
+    TransportCandidates, TunTransport, V2Transport, V2UdpNatBridge, candidate_ips,
+};
 
 const MAX_PACKET_BUF: usize = 65_536;
 const TUN_TX_CHANNEL_CAP: usize = 512;
@@ -178,6 +183,28 @@ pub struct TunEngineConfig {
     /// nothing. Callers without that entry point keep `None` here for the
     /// candidate epoch and are unaffected.
     pub network_reset: Option<watch::Receiver<u64>>,
+}
+
+impl TunEngineConfig {
+    /// Returns the v1 server candidates in dial order.
+    pub fn server_candidates(&self) -> Vec<SocketAddr> {
+        self.client.resolved_server_addrs()
+    }
+
+    /// Returns deduplicated v1 candidate IPs for route exclusion.
+    pub fn server_candidate_ips(&self) -> Vec<IpAddr> {
+        candidate_ips(&self.server_candidates())
+    }
+}
+
+impl TransportCandidates for TunEngineConfig {
+    fn server_candidates(&self) -> Vec<SocketAddr> {
+        self.client.resolved_server_addrs()
+    }
+
+    fn server_candidate_ips(&self) -> Vec<IpAddr> {
+        candidate_ips(&self.server_candidates())
+    }
 }
 
 /// Stage of a failed upstream `dial_tcp`, used to tell a bare TCP connect
@@ -967,6 +994,9 @@ pub enum EngineError {
     /// Underlying TUN device I/O error.
     #[error("TUN device I/O error: {0}")]
     Device(#[from] io::Error),
+    /// The Beam v2 transport does not support the built-in DNS interceptor.
+    #[error("beam v2 transport does not support the built-in DNS interceptor; disable dns")]
+    V2DnsUnsupported,
 }
 
 /// Runs the TUN packet engine until `shutdown` becomes `true` or the TUN device
@@ -1003,7 +1033,64 @@ where
     S: NetStack,
 {
     let drops = Arc::new(DropCounters::default());
-    run_engine_inner(device, stack, config, shutdown, activity, drops, None, None).await
+    run_engine_inner(
+        device,
+        stack,
+        config,
+        shutdown,
+        activity,
+        drops,
+        None,
+        None,
+        TunTransport::V1,
+    )
+    .await
+}
+
+/// Runs the TUN packet engine with an explicit [`TunTransport`].
+///
+/// [`TunTransport::V1`] behaves exactly like [`run_tun_engine`].
+/// [`TunTransport::V2`] lazily connects a Beam v2 mux for TCP and UDP flows;
+/// `config.dns` must be `None` in v2 mode and the error is
+/// [`EngineError::V2DnsUnsupported`] otherwise.
+pub async fn run_tun_engine_with_transport<D, S>(
+    device: D,
+    stack: S,
+    config: TunEngineConfig,
+    transport: TunTransport,
+    shutdown: watch::Receiver<bool>,
+) -> Result<(), EngineError>
+where
+    D: TunDevice,
+    S: NetStack,
+{
+    let drops = Arc::new(DropCounters::default());
+    run_engine_inner(
+        device, stack, config, shutdown, None, drops, None, None, transport,
+    )
+    .await
+}
+
+/// Runs the TUN packet engine with activity telemetry and an explicit
+/// [`TunTransport`]. See [`run_tun_engine_with_activity`] and
+/// [`run_tun_engine_with_transport`].
+pub async fn run_tun_engine_with_activity_and_transport<D, S>(
+    device: D,
+    stack: S,
+    config: TunEngineConfig,
+    transport: TunTransport,
+    shutdown: watch::Receiver<bool>,
+    activity: Option<Arc<TunnelActivity>>,
+) -> Result<(), EngineError>
+where
+    D: TunDevice,
+    S: NetStack,
+{
+    let drops = Arc::new(DropCounters::default());
+    run_engine_inner(
+        device, stack, config, shutdown, activity, drops, None, None, transport,
+    )
+    .await
 }
 
 /// Pure-Rust live health handle for Android UI and notification polling.
@@ -1139,6 +1226,36 @@ where
         Arc::clone(&telemetry.drops),
         telemetry.dns.clone(),
         candidate_change,
+        TunTransport::V1,
+    )
+    .await
+}
+
+/// Runs the TUN packet engine with telemetry, candidate epoch, and an
+/// explicit [`TunTransport`]. `config.dns` must be `None` when v2 is selected.
+pub async fn run_tun_engine_with_telemetry_and_candidate_epoch_and_transport<D, S>(
+    device: D,
+    stack: S,
+    config: TunEngineConfig,
+    transport: TunTransport,
+    shutdown: watch::Receiver<bool>,
+    telemetry: EngineTelemetry,
+    candidate_change: Option<watch::Receiver<u64>>,
+) -> Result<(), EngineError>
+where
+    D: TunDevice,
+    S: NetStack,
+{
+    run_engine_inner(
+        device,
+        stack,
+        config,
+        shutdown,
+        Some(Arc::clone(&telemetry.activity)),
+        Arc::clone(&telemetry.drops),
+        telemetry.dns.clone(),
+        candidate_change,
+        transport,
     )
     .await
 }
@@ -1153,11 +1270,15 @@ async fn run_engine_inner<D, S>(
     drops: Arc<DropCounters>,
     dns_counters: Option<Arc<DnsCounters>>,
     mut candidate_change: Option<watch::Receiver<u64>>,
+    transport: TunTransport,
 ) -> Result<(), EngineError>
 where
     D: TunDevice,
     S: NetStack,
 {
+    if matches!(transport, TunTransport::V2(_)) && config.dns.is_some() {
+        return Err(EngineError::V2DnsUnsupported);
+    }
     let start = Instant::now();
     if dns_counters.is_some() && config.dns.is_none() {
         debug!(
@@ -1179,6 +1300,15 @@ where
         dial_concurrency(config.max_tcp_connections),
         start,
     ));
+    let v2_transport = match &transport {
+        TunTransport::V1 => None,
+        TunTransport::V2(v2_config) => Some(Arc::new(V2Transport::new_with_gate(
+            Arc::clone(v2_config),
+            activity.clone(),
+            Arc::clone(&drops),
+            Some(Arc::clone(&dial_gate)),
+        ))),
+    };
     let reality_pool = Arc::new(RealityPool::new(
         reality_pool_size(config.max_tcp_connections),
         DEFAULT_POOL_TTL,
@@ -1196,20 +1326,36 @@ where
             tracker.attach_relay_buf_pool(&relay_pool);
         }
     }
-    let xudp_max_shards = config.udp.max_shards;
-    let mut udp_bridge = UdpNatBridge::with_session_counter(
-        config.client.clone(),
-        config.udp,
-        tun_tx.clone(),
-        Arc::clone(&stack_waker),
-        Arc::clone(&drops),
-        activity
-            .as_ref()
-            .map(|tracker| tracker.udp_session_counter()),
-    )
-    .with_max_shards(xudp_max_shards)
-    .with_reality_pool(Arc::clone(&reality_pool))
-    .with_tunnel_activity(activity.clone());
+    let mut udp_bridge = match v2_transport.as_ref() {
+        Some(transport) => EngineUdpBridge::V2(Box::new(V2UdpNatBridge::new(
+            transport.as_ref().clone(),
+            config.udp,
+            tun_tx.clone(),
+            Arc::clone(&stack_waker),
+            Arc::clone(&drops),
+            activity
+                .as_ref()
+                .map(|tracker| tracker.udp_session_counter()),
+        ))),
+        None => {
+            let xudp_max_shards = config.udp.max_shards;
+            EngineUdpBridge::V1(Box::new(
+                UdpNatBridge::with_session_counter(
+                    config.client.clone(),
+                    config.udp,
+                    tun_tx.clone(),
+                    Arc::clone(&stack_waker),
+                    Arc::clone(&drops),
+                    activity
+                        .as_ref()
+                        .map(|tracker| tracker.udp_session_counter()),
+                )
+                .with_max_shards(xudp_max_shards)
+                .with_reality_pool(Arc::clone(&reality_pool))
+                .with_tunnel_activity(activity.clone()),
+            ))
+        }
+    };
     let dns_interceptor = config
         .dns
         .as_ref()
@@ -1235,7 +1381,10 @@ where
     let mut network_reset = config.network_reset.clone();
     // The server candidate IPs currently excluded from tunneling; a handover
     // swaps the whole set so every new endpoint stays out of the tunnel.
-    let mut active_server_ips = server_candidate_ips(&config.client.resolved_server_addrs());
+    let mut active_server_ips = match v2_transport.as_ref() {
+        Some(transport) => transport.server_candidate_ips(),
+        None => server_candidate_ips(&config.client.resolved_server_addrs()),
+    };
     let client_config = Arc::new(config.client);
 
     let mut recv_buf = vec![0u8; device.mtu().clamp(2048, MAX_PACKET_BUF)];
@@ -1345,6 +1494,7 @@ where
                 Arc::clone(&drops),
                 config.tcp_relay_idle_timeout,
                 relay_activity_registry.clone(),
+                v2_transport.clone(),
                 shutdown.clone(),
             );
         }
@@ -1416,10 +1566,14 @@ where
                 }
             } => {
                 let generation = network_reset.as_ref().map(|rx| *rx.borrow()).unwrap_or(0);
+                let candidates = match v2_transport.as_ref() {
+                    Some(transport) => transport.config().server_candidates().to_vec(),
+                    None => client_config.resolved_server_addrs(),
+                };
                 sync_server_candidate_excludes(
                     &mut config.route.exclude_ips,
                     &mut active_server_ips,
-                    &client_config.resolved_server_addrs(),
+                    &candidates,
                 );
                 info!(generation, "network transition detected; resetting TCP flows, XUDP mux, and local DNS cache");
                 stack.reset_all(&mut tx_batch);
@@ -1445,7 +1599,6 @@ where
                     }
                 }
                 udp_bridge.reset();
-                reality_pool.invalidate();
                 dial_gate.record_success();
                 // Deliberately do NOT reset the consecutive dial-failure
                 // streak here: clearing the outage backoff above (and
@@ -1458,19 +1611,24 @@ where
                 if let Some(dns) = dns_interceptor.as_ref() {
                     dns.on_network_change();
                 }
-                // One guarded refill for the invalidated pool: screen-on and
-                // healthy streak only, spare permit required, cooldown
-                // stamped inside the task bounds flap storms to one warm
-                // per cooldown. Skips are logged inside the helper.
-                maybe_spawn_reality_warm_on_network_change(
-                    Arc::clone(&client_config),
-                    Arc::clone(&dial_gate),
-                    Arc::clone(&reality_pool),
-                    Arc::clone(&warm_gate),
-                    activity.clone(),
-                    network_reset.clone(),
-                    shutdown.clone(),
-                );
+                if let Some(transport) = v2_transport.as_ref() {
+                    transport.reset().await;
+                } else {
+                    reality_pool.invalidate();
+                    // One guarded refill for the invalidated pool: screen-on and
+                    // healthy streak only, spare permit required, cooldown
+                    // stamped inside the task bounds flap storms to one warm
+                    // per cooldown. Skips are logged inside the helper.
+                    maybe_spawn_reality_warm_on_network_change(
+                        Arc::clone(&client_config),
+                        Arc::clone(&dial_gate),
+                        Arc::clone(&reality_pool),
+                        Arc::clone(&warm_gate),
+                        activity.clone(),
+                        network_reset.clone(),
+                        shutdown.clone(),
+                    );
+                }
             }
             Ok(()) = async {
                 match candidate_change.as_mut() {
@@ -1483,10 +1641,14 @@ where
                 // `exclude_ips` for future dials. No flow reset, no
                 // XUDP/DNS/pool reset, and no warm refill: active
                 // flows and the DNS cache stay untouched.
+                let candidates = match v2_transport.as_ref() {
+                    Some(transport) => transport.config().server_candidates().to_vec(),
+                    None => client_config.resolved_server_addrs(),
+                };
                 sync_server_candidate_excludes(
                     &mut config.route.exclude_ips,
                     &mut active_server_ips,
-                    &client_config.resolved_server_addrs(),
+                    &candidates,
                 );
             }
             read_res = device.recv(&mut recv_buf) => {
@@ -1656,17 +1818,19 @@ where
                     (interactive_rx.as_mut(), last_interactive_state)
                 {
                     let current = *rx.borrow();
-                    maybe_spawn_reality_warm_on_screen_on_transition(
-                        previous,
-                        current,
-                        Arc::clone(&client_config),
-                        Arc::clone(&dial_gate),
-                        Arc::clone(&reality_pool),
-                        Arc::clone(&warm_gate),
-                        activity.clone(),
-                        network_reset.clone(),
-                        shutdown.clone(),
-                    );
+                    if v2_transport.is_none() {
+                        maybe_spawn_reality_warm_on_screen_on_transition(
+                            previous,
+                            current,
+                            Arc::clone(&client_config),
+                            Arc::clone(&dial_gate),
+                            Arc::clone(&reality_pool),
+                            Arc::clone(&warm_gate),
+                            activity.clone(),
+                            network_reset.clone(),
+                            shutdown.clone(),
+                        );
+                    }
                     last_interactive_state = Some(current);
                 }
             }
@@ -1688,9 +1852,97 @@ where
         }
     }
 
+    if let Some(transport) = v2_transport.as_ref() {
+        transport.reset().await;
+    }
     reality_pool.invalidate();
     info!("beam-tun engine stopped");
     Ok(())
+}
+
+enum EngineUdpBridge {
+    V1(Box<UdpNatBridge>),
+    V2(Box<V2UdpNatBridge>),
+}
+
+impl EngineUdpBridge {
+    fn poll_connect(&mut self) {
+        match self {
+            Self::V1(bridge) => bridge.poll_connect(),
+            Self::V2(bridge) => bridge.poll_connect(),
+        }
+    }
+
+    fn handle_datagram(&mut self, src: SocketAddr, dst: SocketAddr, payload: &[u8]) {
+        match self {
+            Self::V1(bridge) => bridge.handle_datagram(src, dst, payload),
+            Self::V2(bridge) => bridge.handle_datagram(src, dst, payload),
+        }
+    }
+
+    fn sweep_if_due(&mut self) -> (bool, Option<u64>) {
+        match self {
+            Self::V1(bridge) => bridge.sweep_if_due(),
+            Self::V2(bridge) => bridge.sweep_if_due(),
+        }
+    }
+
+    fn sweep_idle(&mut self) {
+        match self {
+            Self::V1(bridge) => bridge.sweep_idle(),
+            Self::V2(bridge) => bridge.sweep_idle(),
+        }
+    }
+
+    fn reset(&mut self) {
+        match self {
+            Self::V1(bridge) => bridge.reset(),
+            Self::V2(bridge) => bridge.reset(),
+        }
+    }
+}
+
+trait ReplyPoolBridge {
+    fn recycle_reply_buf(&self, buf: Vec<u8>);
+    fn has_reply_pool_buffers(&self) -> bool;
+    fn clear_reply_pool(&self);
+}
+
+impl ReplyPoolBridge for UdpNatBridge {
+    fn recycle_reply_buf(&self, buf: Vec<u8>) {
+        UdpNatBridge::recycle_reply_buf(self, buf);
+    }
+
+    fn has_reply_pool_buffers(&self) -> bool {
+        UdpNatBridge::has_reply_pool_buffers(self)
+    }
+
+    fn clear_reply_pool(&self) {
+        UdpNatBridge::clear_reply_pool(self);
+    }
+}
+
+impl ReplyPoolBridge for EngineUdpBridge {
+    fn recycle_reply_buf(&self, buf: Vec<u8>) {
+        match self {
+            Self::V1(bridge) => bridge.recycle_reply_buf(buf),
+            Self::V2(bridge) => bridge.recycle_reply_buf(buf),
+        }
+    }
+
+    fn has_reply_pool_buffers(&self) -> bool {
+        match self {
+            Self::V1(bridge) => bridge.has_reply_pool_buffers(),
+            Self::V2(bridge) => bridge.has_reply_pool_buffers(),
+        }
+    }
+
+    fn clear_reply_pool(&self) {
+        match self {
+            Self::V1(bridge) => bridge.clear_reply_pool(),
+            Self::V2(bridge) => bridge.clear_reply_pool(),
+        }
+    }
 }
 
 /// Drains at most [`TUN_RX_DRAIN_MAX`] queued replies before the engine reads
@@ -1701,11 +1953,11 @@ where
 /// fresh per-packet budget; on a stall the batch path counts and drops the
 /// undrained remainder (like the main TX batch) instead of re-waiting on
 /// the next engine iteration. Buffers are recycled after the flush.
-async fn drain_reply_queue<D: TunDevice>(
+async fn drain_reply_queue<D: TunDevice, B: ReplyPoolBridge + ?Sized>(
     device: &mut D,
     tun_rx: &mut mpsc::Receiver<Vec<u8>>,
     drops: &DropCounters,
-    udp_bridge: &UdpNatBridge,
+    udp_bridge: &B,
 ) -> Result<(), EngineError> {
     let mut batch: Vec<Vec<u8>> = Vec::new();
     for _ in 0..TUN_RX_DRAIN_MAX {
@@ -3265,9 +3517,9 @@ fn idle_reclaim_blocking_flows<S: NetStack + ?Sized>(stack: &S, now_ms: u64) -> 
 /// Spare-buffer verdict for idle reclaim: any spare pool (TCP stack,
 /// UDP reply pool, idle DNS keep-alive pools) counts, so a
 /// reply-pool-only spare still opens an idle epoch.
-fn idle_reclaim_has_spare_buffers<S: NetStack + ?Sized>(
+fn idle_reclaim_has_spare_buffers<S: NetStack + ?Sized, B: ReplyPoolBridge + ?Sized>(
     stack: &S,
-    udp_bridge: &UdpNatBridge,
+    udp_bridge: &B,
     dns_interceptor: Option<&DnsInterceptor>,
 ) -> bool {
     stack.has_spare_pool_buffers()
@@ -3278,9 +3530,9 @@ fn idle_reclaim_has_spare_buffers<S: NetStack + ?Sized>(
 /// Clears every spare pool at the idle-reclaim deadline. DNS drops only
 /// idle pooled sockets; in-flight queries keep theirs (the pool
 /// generation rejects their return).
-fn clear_idle_spare_pools<S: NetStack + ?Sized>(
+fn clear_idle_spare_pools<S: NetStack + ?Sized, B: ReplyPoolBridge + ?Sized>(
     stack: &mut S,
-    udp_bridge: &UdpNatBridge,
+    udp_bridge: &B,
     dns_interceptor: Option<&DnsInterceptor>,
 ) {
     stack.clear_spare_pools();
@@ -3979,6 +4231,61 @@ fn maybe_spawn_warm_inner(
     }
 }
 
+/// Upstream stream selected by the engine transport.
+enum RelayStream {
+    V1(BeamTcpStream),
+    V2(beam_core::v2::mux::V2TcpStream),
+}
+
+impl RelayStream {
+    fn raw_fd(&self) -> Option<std::os::raw::c_int> {
+        match self {
+            Self::V1(stream) => stream.raw_fd(),
+            Self::V2(_) => None,
+        }
+    }
+}
+
+impl AsyncRead for RelayStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Self::V1(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::V2(stream) => Pin::new(stream).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for RelayStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match &mut *self {
+            Self::V1(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::V2(stream) => Pin::new(stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Self::V1(stream) => Pin::new(stream).poll_flush(cx),
+            Self::V2(stream) => Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Self::V1(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::V2(stream) => Pin::new(stream).poll_shutdown(cx),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_tcp_relay(
     mut conn: AcceptedTcpStream,
@@ -3992,6 +4299,7 @@ fn spawn_tcp_relay(
     drops: Arc<DropCounters>,
     relay_idle: Option<Duration>,
     relay_activity_registry: Option<Arc<RelayActivityRegistry>>,
+    v2_transport: Option<Arc<V2Transport>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let Ok(permit) = permits.try_acquire_owned() else {
@@ -4045,144 +4353,195 @@ fn spawn_tcp_relay(
                 }
             }
         };
-        let address = match conn.dst.ip() {
-            IpAddr::V4(v4) => Address::Ipv4(v4),
-            IpAddr::V6(v6) => Address::Ipv6(v6),
-        };
-        let dest = NetLocation {
-            address,
-            port: conn.dst.port(),
-        };
-        // Split before dialing so the first payload can be read while the
-        // dial permit is held (bounded by FIRST_PAYLOAD_WAIT) and passed
-        // to the dial as its initial bytes: the VLESS header and that
-        // payload then share one outer TLS record instead of two writes.
+        // Split before dialing so the v1 path can read the first payload
+        // while the dial permit is held (bounded by FIRST_PAYLOAD_WAIT) and
+        // pass it as initial bytes: the VLESS header and that payload then
+        // share one outer TLS record. The v2 path opens a mux stream lazily.
         let (mut tun_r, mut tun_w) = conn.stream.into_split();
-        let first_chunk = tokio::select! {
-            biased;
-            () = wait_shutdown(&mut shutdown) => {
-                drop(dial_permit);
-                tun_w.abort();
-                return;
-            }
-            Ok(()) = async {
-                match network_reset.as_mut() {
-                    Some(rx) => rx.changed().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                drop(dial_permit);
-                tun_w.abort();
-                return;
-            }
-            chunk = take_first_payload(&mut tun_r, FIRST_PAYLOAD_WAIT) => chunk,
-        };
-        let (initial, mut initial_credit) = match first_chunk {
-            Some(chunk) => {
-                let (data, credit) = chunk.into_parts();
-                (data, Some(credit))
-            }
-            None => (Vec::new(), None),
-        };
-        let dial_start = Instant::now();
-        let (upstream, pooled) = tokio::select! {
-            biased;
-            () = wait_shutdown(&mut shutdown) => {
-                drop(dial_permit);
-                tun_w.abort();
-                return;
-            }
-            Ok(()) = async {
-                match network_reset.as_mut() {
-                    Some(rx) => rx.changed().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                drop(dial_permit);
-                tun_w.abort();
-                return;
-            }
-            res = async {
-                connect_tcp_vision_pooled_with_initial(
-                    &client_config,
-                    dest.clone(),
-                    &reality_pool,
-                    &initial,
-                )
-                .await
-            } => {
+        let (upstream, pooled, upstream_notsent_lowat, write_idle) =
+            if let Some(v2_transport) = v2_transport {
+                let res = tokio::select! {
+                    biased;
+                    () = wait_shutdown(&mut shutdown) => {
+                        drop(dial_permit);
+                        tun_w.abort();
+                        return;
+                    }
+                    Ok(()) = async {
+                        match network_reset.as_mut() {
+                            Some(rx) => rx.changed().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        drop(dial_permit);
+                        tun_w.abort();
+                        return;
+                    }
+                    res = v2_transport.open_tcp(conn.dst) => res,
+                };
                 drop(dial_permit);
                 match res {
-                    Ok((stream, used_pool)) => {
-                        // Only a fresh TCP+REALITY handshake clears the outage
-                        // backoff/streak. A pooled stream was handshaked
-                        // earlier, so its reuse must not mask a server that
-                        // now refuses fresh handshakes.
-                        if !used_pool {
-                            dial_gate.record_success();
-                        }
-                        if let Some(tracker) = activity.as_ref() {
-                            if used_pool {
-                                tracker.record_pool_hit();
-                                tracker.record_pooled_dial_success();
-                            } else {
-                                tracker.record_pool_miss();
-                                let rtt_ms = u64::try_from(dial_start.elapsed().as_millis())
-                                    .unwrap_or(u64::MAX);
-                                tracker.record_dial_success(rtt_ms);
-                            }
-                        }
-                        maybe_spawn_reality_warm(
-                            Arc::clone(&client_config),
-                            Arc::clone(&dial_gate),
-                            Arc::clone(&reality_pool),
-                            Arc::clone(&warm_gate),
-                            activity.clone(),
-                            network_reset.clone(),
-                            shutdown.clone(),
-                        );
-                        (stream, used_pool)
+                    Ok(stream) => {
+                        let write_idle =
+                            relay_write_idle(relay_idle, v2_transport.config().idle_timeout());
+                        (RelayStream::V2(stream), false, None, write_idle)
                     }
                     Err(err) => {
-                        let failure = DialFailure::from_client_error(&err);
-                        if let Some(tracker) = activity.as_ref() {
-                            tracker.record_dial_failure(failure);
-                        }
-                        debug!(
-                            dst = %conn.dst,
-                            error = %err,
-                            stage = failure.stage.as_str(),
-                            kind = failure.kind.as_str(),
-                            "dial_tcp failed"
-                        );
+                        debug!(dst = %conn.dst, error = %err, "v2 upstream stream open failed");
                         if let Some(suppressed) = DIAL_FAILURE_LOG.allow() {
                             warn!(
                                 dst = %conn.dst,
-                                server = %client_config.resolved_server_addr(),
                                 error = %err,
-                                stage = failure.stage.as_str(),
-                                kind = failure.kind.as_str(),
-                                consecutive = activity
-                                    .as_ref()
-                                    .map(|t| t.consecutive_failure_count())
-                                    .unwrap_or(0),
                                 suppressed,
-                                "upstream dial failed; resetting local flow"
+                                "v2 upstream stream open failed; resetting local flow"
                             );
                         }
                         tun_w.abort();
                         return;
                     }
                 }
-            }
-        };
-        // The initial payload reached upstream inside the dial, so release
-        // its receive-window credit now; on every earlier exit the credit
-        // guard dropped above and released it instead.
-        if let Some(credit) = initial_credit.as_mut() {
-            credit.accept(initial.len());
-        }
-        drop(initial_credit);
+            } else {
+                let address = match conn.dst.ip() {
+                    IpAddr::V4(v4) => Address::Ipv4(v4),
+                    IpAddr::V6(v6) => Address::Ipv6(v6),
+                };
+                let dest = NetLocation {
+                    address,
+                    port: conn.dst.port(),
+                };
+                let first_chunk = tokio::select! {
+                    biased;
+                    () = wait_shutdown(&mut shutdown) => {
+                        drop(dial_permit);
+                        tun_w.abort();
+                        return;
+                    }
+                    Ok(()) = async {
+                        match network_reset.as_mut() {
+                            Some(rx) => rx.changed().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        drop(dial_permit);
+                        tun_w.abort();
+                        return;
+                    }
+                    chunk = take_first_payload(&mut tun_r, FIRST_PAYLOAD_WAIT) => chunk,
+                };
+                let (initial, mut initial_credit) = match first_chunk {
+                    Some(chunk) => {
+                        let (data, credit) = chunk.into_parts();
+                        (data, Some(credit))
+                    }
+                    None => (Vec::new(), None),
+                };
+                let dial_start = Instant::now();
+                let (stream, used_pool) = tokio::select! {
+                    biased;
+                    () = wait_shutdown(&mut shutdown) => {
+                        drop(dial_permit);
+                        tun_w.abort();
+                        return;
+                    }
+                    Ok(()) = async {
+                        match network_reset.as_mut() {
+                            Some(rx) => rx.changed().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        drop(dial_permit);
+                        tun_w.abort();
+                        return;
+                    }
+                    res = async {
+                        connect_tcp_vision_pooled_with_initial(
+                            &client_config,
+                            dest.clone(),
+                            &reality_pool,
+                            &initial,
+                        )
+                        .await
+                    } => {
+                        drop(dial_permit);
+                        match res {
+                            Ok((stream, used_pool)) => {
+                                // Only a fresh TCP+REALITY handshake clears the outage
+                                // backoff/streak. A pooled stream was handshaked
+                                // earlier, so its reuse must not mask a server that
+                                // now refuses fresh handshakes.
+                                if !used_pool {
+                                    dial_gate.record_success();
+                                }
+                                if let Some(tracker) = activity.as_ref() {
+                                    if used_pool {
+                                        tracker.record_pool_hit();
+                                        tracker.record_pooled_dial_success();
+                                    } else {
+                                        tracker.record_pool_miss();
+                                        let rtt_ms = u64::try_from(dial_start.elapsed().as_millis())
+                                            .unwrap_or(u64::MAX);
+                                        tracker.record_dial_success(rtt_ms);
+                                    }
+                                }
+                                maybe_spawn_reality_warm(
+                                    Arc::clone(&client_config),
+                                    Arc::clone(&dial_gate),
+                                    Arc::clone(&reality_pool),
+                                    Arc::clone(&warm_gate),
+                                    activity.clone(),
+                                    network_reset.clone(),
+                                    shutdown.clone(),
+                                );
+                                (stream, used_pool)
+                            }
+                            Err(err) => {
+                                let failure = DialFailure::from_client_error(&err);
+                                if let Some(tracker) = activity.as_ref() {
+                                    tracker.record_dial_failure(failure);
+                                }
+                                debug!(
+                                    dst = %conn.dst,
+                                    error = %err,
+                                    stage = failure.stage.as_str(),
+                                    kind = failure.kind.as_str(),
+                                    "dial_tcp failed"
+                                );
+                                if let Some(suppressed) = DIAL_FAILURE_LOG.allow() {
+                                    warn!(
+                                        dst = %conn.dst,
+                                        server = %client_config.resolved_server_addr(),
+                                        error = %err,
+                                        stage = failure.stage.as_str(),
+                                        kind = failure.kind.as_str(),
+                                        consecutive = activity
+                                            .as_ref()
+                                            .map(|t| t.consecutive_failure_count())
+                                            .unwrap_or(0),
+                                        suppressed,
+                                        "upstream dial failed; resetting local flow"
+                                    );
+                                }
+                                tun_w.abort();
+                                return;
+                            }
+                        }
+                    }
+                };
+                // The initial payload reached upstream inside the dial, so release
+                // its receive-window credit now; on every earlier exit the credit
+                // guard dropped above and released it instead.
+                if let Some(credit) = initial_credit.as_mut() {
+                    credit.accept(initial.len());
+                }
+                drop(initial_credit);
+                let write_idle = relay_write_idle(relay_idle, client_config.idle_timeout);
+                (
+                    RelayStream::V1(stream),
+                    used_pool,
+                    client_config.upstream_tcp_notsent_lowat,
+                    write_idle,
+                )
+            };
 
         let _flow_guard = activity.as_ref().map(TunnelActivity::enter_tcp_flow);
         let c2s_tracker = activity.clone();
@@ -4207,7 +4566,6 @@ fn spawn_tcp_relay(
                 )),
                 _ => None,
             };
-        let write_idle = relay_write_idle(relay_idle, client_config.idle_timeout);
         // Capture the socket descriptor before the split: the copied value
         // is only used inside the `relay_c2s` future, which the select
         // below drops or joins before `up_r`/`up_w` drop at the end of
@@ -4233,7 +4591,7 @@ fn spawn_tcp_relay(
             &c2s_aborted,
             &mut upstream_shutdown,
             pooled,
-            client_config.upstream_tcp_notsent_lowat,
+            upstream_notsent_lowat,
             upstream_fd,
         );
 
@@ -7704,6 +8062,7 @@ mod tests {
                 None,
                 None,
                 Arc::new(DropCounters::default()),
+                None,
                 None,
                 None,
                 shutdown_rx,

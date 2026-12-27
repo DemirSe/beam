@@ -327,6 +327,13 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   length rejected).
 - `beam --check` validates `[v2]` runtime config and prints
   `v2 listener: ... not bound`; no line when `[v2]` is absent.
+- `beam-tun` v2 boundary: TCP relay and UDP NAT flows lazily connect one
+  `Control` mux, reconnect after a closed lane, and drop the mux on a network
+  reset. TCP uses the relay read/write deadlines; UDP allocates one bounded
+  stream per `(src, dst)` flow and closes it with `StreamClose(Normal)` on
+  idle expiry. IPv6 targets fail closed. The built-in DNS interceptor is not
+  supported with v2: engine startup rejects `dns` with an explicit error
+  instead of dialing v1.
 
 ## DNS
 

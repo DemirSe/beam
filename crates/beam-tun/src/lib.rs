@@ -23,6 +23,7 @@ pub mod rx_batch;
 pub mod stack;
 pub mod stats;
 pub mod udp;
+pub mod v2_transport;
 
 pub use beam_core::client::SocketProtector;
 pub use device::{MemoryTun, TUN_TX_WRITABLE_TIMEOUT, TunDevice};
@@ -30,7 +31,9 @@ pub use dns::{DnsConfig, DnsInterceptor, DnsUpstream};
 pub use engine::{
     DialFailure, DialFailureKind, DialFailureStage, EngineError, EngineTelemetry,
     TelemetrySnapshot, TunEngineConfig, TunnelActivity, run_tun_engine,
-    run_tun_engine_with_activity, run_tun_engine_with_telemetry,
+    run_tun_engine_with_activity, run_tun_engine_with_activity_and_transport,
+    run_tun_engine_with_telemetry, run_tun_engine_with_telemetry_and_candidate_epoch,
+    run_tun_engine_with_telemetry_and_candidate_epoch_and_transport, run_tun_engine_with_transport,
 };
 pub use proxy_tcp::ProxyTcpStack;
 pub use ratelimit::RateLimiter;
@@ -43,4 +46,7 @@ pub use stack::{AcceptedTcpStream, NetStack, TcpStackConfig, TunTcpStream};
 pub use stats::{DnsCounters, DnsSnapshot, DropCounters, DropSnapshot};
 pub use udp::{
     DEFAULT_XUDP_SHARDS, MAX_XUDP_SHARDS, MOBILE_XUDP_SHARDS, UdpBridgeConfig, UdpNatBridge,
+};
+pub use v2_transport::{
+    TransportCandidates, TunTransport, V2EngineConfig, V2Transport, V2UdpConnection, V2UdpNatBridge,
 };

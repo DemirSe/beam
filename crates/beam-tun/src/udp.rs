@@ -1404,7 +1404,7 @@ fn l4_udp_checksum(src_ip: IpAddr, dst_ip: IpAddr, segment: &[u8]) -> u16 {
 /// `build_ip_udp_packet_into_matches_the_shared_builder` pins the two together.
 /// Returns `None` when the addresses are mixed-family or the packet does not
 /// fit the 16-bit IP length field.
-fn build_ip_udp_packet_into(
+pub(crate) fn build_ip_udp_packet_into(
     buf: &mut Vec<u8>,
     src_ip: IpAddr,
     src_port: u16,
