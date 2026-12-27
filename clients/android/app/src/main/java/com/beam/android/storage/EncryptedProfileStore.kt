@@ -34,14 +34,6 @@ class EncryptedProfileStore(context: Context) {
     fun getProfile(id: String): VlessProfile? =
         withFileLock(lockFile) { readAll().find { it.id == id } }
 
-    /** Reads the profile and active id under one lock/decrypt for connect. */
-    @Synchronized
-    fun getProfileAndActiveId(id: String): Pair<VlessProfile?, String?> =
-        withFileLock(lockFile) {
-            val payload = readPayload()
-            parseProfiles(payload).find { it.id == id } to activeIdOf(payload)
-        }
-
     @Synchronized
     fun saveProfile(profile: VlessProfile) = withFileLock(lockFile) {
         val payload = readPayload()
@@ -113,15 +105,16 @@ class EncryptedProfileStore(context: Context) {
     }
 
     /**
-     * Persists [id] as active only while it still exists, the stored active id
-     * is still [expectedActiveId] (no newer user selection), and [canPersist]
-     * allows the write (no newer connect generation). The check and write run
-     * under one lock so a superseded attempt cannot clobber a newer selection.
+     * Persists [id] as active only while it still exists, [canPersist] allows
+     * the write (no newer connect generation), and the stored selection passes
+     * [shouldPersistActiveProfileId]. The check and write run under one lock so
+     * a superseded attempt cannot clobber a newer selection.
      */
     @Synchronized
     fun persistActiveProfileIdIfExists(
         id: String,
         expectedActiveId: String?,
+        allowActiveProfileSwitch: Boolean,
         canPersist: () -> Boolean,
     ): ActiveProfilePersistResult = withFileLock(lockFile) {
         val payload = readPayload()
@@ -129,10 +122,18 @@ class EncryptedProfileStore(context: Context) {
         if (all.none { it.id == id }) {
             return@withFileLock ActiveProfilePersistResult.PROFILE_MISSING
         }
-        if (activeIdOf(payload) != expectedActiveId || !canPersist()) {
+        val diskActiveId = activeIdOf(payload)
+        if (!canPersist() ||
+            !shouldPersistActiveProfileId(
+                id,
+                diskActiveId,
+                expectedActiveId,
+                allowActiveProfileSwitch,
+            )
+        ) {
             return@withFileLock ActiveProfilePersistResult.SKIPPED
         }
-        if (activeIdOf(payload) != id) {
+        if (diskActiveId != id) {
             writeAll(all, id)
         }
         ActiveProfilePersistResult.PERSISTED
@@ -226,6 +227,23 @@ class EncryptedProfileStore(context: Context) {
             existingIds: Set<String>,
         ): String = currentActiveId?.takeIf { it.isNotBlank() && it in existingIds }
             ?: savedProfileId
+
+        /**
+         * True when [id] may become the stored active profile. An explicit
+         * connect may switch only if the selection is still [expectedActiveId];
+         * retries/background connects may only fill an empty selection or keep
+         * [id] itself.
+         */
+        fun shouldPersistActiveProfileId(
+            id: String,
+            diskActiveId: String?,
+            expectedActiveId: String?,
+            allowActiveProfileSwitch: Boolean,
+        ): Boolean = when {
+            diskActiveId == id -> true
+            allowActiveProfileSwitch -> diskActiveId == expectedActiveId
+            else -> diskActiveId == null
+        }
 
         fun renameProfileInList(
             profiles: List<VlessProfile>,

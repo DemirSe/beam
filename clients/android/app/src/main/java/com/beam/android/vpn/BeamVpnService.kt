@@ -233,11 +233,15 @@ class BeamVpnService : VpnService() {
 
     private val binder = object : IBeamVpnService.Stub() {
         override fun connect(profileId: String) {
-            this@BeamVpnService.connect(profileId)
+            this@BeamVpnService.connect(profileId, allowActiveProfileSwitch = true)
         }
 
         override fun reconnect(profileId: String) {
-            this@BeamVpnService.connect(profileId, forceReconnect = true)
+            this@BeamVpnService.connect(
+                profileId,
+                forceReconnect = true,
+                allowActiveProfileSwitch = true,
+            )
         }
 
         override fun disconnect() {
@@ -362,7 +366,11 @@ class BeamVpnService : VpnService() {
                         return@launch
                     }
                     if (id != null) {
-                        connect(id, startId = startId)
+                        connect(
+                            id,
+                            startId = startId,
+                            allowActiveProfileSwitch = false,
+                        )
                     } else {
                         // Nothing to connect to: stop instead of idling in foreground.
                         val released = synchronized(stateLock) {
@@ -404,6 +412,7 @@ class BeamVpnService : VpnService() {
         retryGen: Long? = null,
         forceReconnect: Boolean = false,
         startId: Int? = null,
+        allowActiveProfileSwitch: Boolean,
     ) {
         // Never detach an engine/TUN into a full cleanup queue: keeping the live
         // tunnel is better than pinning more descriptors and threads. The pool
@@ -420,6 +429,15 @@ class BeamVpnService : VpnService() {
                 if (changed) publishCurrentState()
             }
             return
+        }
+        // Explicit connects capture the selection they accepted before any
+        // async work; retries/background connects never switch the selection.
+        val expectedActiveId = if (allowActiveProfileSwitch) {
+            runCatching { EncryptedProfileStore(this).getActiveProfileId() }
+                .onFailure { Log.w(TAG, "failed to read active profile id", it) }
+                .getOrNull()
+        } else {
+            null
         }
         val myGen: Long
         val keepOldTunnel: Boolean
@@ -493,7 +511,14 @@ class BeamVpnService : VpnService() {
         publishCurrentState()
         synchronized(stateLock) {
             if (connectGeneration.get() == myGen) {
-                connectJob = serviceScope.launch { runConnect(profileId, myGen) }
+                connectJob = serviceScope.launch {
+                    runConnect(
+                        profileId,
+                        myGen,
+                        expectedActiveId,
+                        allowActiveProfileSwitch,
+                    )
+                }
             }
         }
     }
@@ -534,14 +559,17 @@ class BeamVpnService : VpnService() {
         if (shouldStop) stopServiceIfIdle(startId)
     }
 
-    private suspend fun runConnect(profileId: String, myGen: Long) {
+    private suspend fun runConnect(
+        profileId: String,
+        myGen: Long,
+        expectedActiveId: String?,
+        allowActiveProfileSwitch: Boolean,
+    ) {
         var swapped = false
         try {
             val store = EncryptedProfileStore(this)
-            val loadedProfile = store.getProfileAndActiveId(profileId)
-            val profile = loadedProfile.first
+            val profile = store.getProfile(profileId)
                 ?: throw IllegalArgumentException("unknown profile")
-            val activeIdAtStart = loadedProfile.second
             val settings = SettingsStore(this).load()
 
             // Resolve before establish(): once the TUN is up, a platform lookup
@@ -562,8 +590,8 @@ class BeamVpnService : VpnService() {
                     ?: throw DnsResolutionException("server host could not be resolved")
             }
             if (connectGeneration.get() != myGen) return
-            // A profile deleted mid-resolve is caught by setActiveProfileIdIfExists
-            // post-establish, avoiding a redundant Keystore decrypt on the connect path.
+            // A profile deleted mid-resolve is caught by persistActiveProfileIdIfExists
+            // post-establish instead of adding another store read before establish.
 
             val (dohUrl, dohFellBack) = VpnConfigBuilder.sanitizeDohUrl(settings.dohUrl)
             if (dohFellBack) Log.w(TAG, "invalid stored DoH URL; using the default")
@@ -725,14 +753,17 @@ class BeamVpnService : VpnService() {
             registerIdleExitReceiver(myGen)
 
             // Only persist active profile if this attempt still owns the tunnel,
-            // the active selection did not change, and the profile still exists.
+            // the profile still exists, and the stored selection permits it:
+            // explicit connects may switch an unchanged selection, while
+            // retries/background connects only fill an empty selection or keep id.
             // Transient Keystore/I/O errors here are advisory and must not tear
             // down a healthy tunnel.
             if (connectGeneration.get() != myGen) return
             val persistResult = runCatching {
                 store.persistActiveProfileIdIfExists(
                     profile.id,
-                    activeIdAtStart,
+                    expectedActiveId,
+                    allowActiveProfileSwitch,
                 ) { connectGeneration.get() == myGen }
             }.onFailure { Log.w(TAG, "failed to persist active profile id", it) }.getOrNull()
             if (persistResult == EncryptedProfileStore.ActiveProfilePersistResult.PROFILE_MISSING) {
@@ -1830,7 +1861,7 @@ class BeamVpnService : VpnService() {
         delay(retry.backoffMs)
         // connect() re-checks myGen under stateLock, so a user disconnect(),
         // onRevoke(), onDestroy() or a newer connect() cancels this retry.
-        connect(retry.profileId, retryGen = myGen)
+        connect(retry.profileId, retryGen = myGen, allowActiveProfileSwitch = false)
     }
 
     private fun pollTelemetry(): String {

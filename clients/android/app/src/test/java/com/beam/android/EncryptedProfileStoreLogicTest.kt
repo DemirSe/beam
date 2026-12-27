@@ -94,6 +94,82 @@ class EncryptedProfileStoreLogicTest {
     }
 
     @Test
+    fun `active profile persist rejects stale overwrite`() {
+        // Explicit connect A was accepted while A was active; user later selects B.
+        assertFalse(
+            EncryptedProfileStore.shouldPersistActiveProfileId(
+                "A",
+                diskActiveId = "B",
+                expectedActiveId = "A",
+                allowActiveProfileSwitch = true,
+            ),
+        )
+        // Explicit connect captured no active profile; B appeared before persist.
+        assertFalse(
+            EncryptedProfileStore.shouldPersistActiveProfileId(
+                "A",
+                diskActiveId = "B",
+                expectedActiveId = null,
+                allowActiveProfileSwitch = true,
+            ),
+        )
+        // Auto-retry/background connect of A must never replace selected B.
+        assertFalse(
+            EncryptedProfileStore.shouldPersistActiveProfileId(
+                "A",
+                diskActiveId = "B",
+                expectedActiveId = "B",
+                allowActiveProfileSwitch = false,
+            ),
+        )
+    }
+
+    @Test
+    fun `active profile persist allows empty or matching active profile`() {
+        assertTrue(
+            EncryptedProfileStore.shouldPersistActiveProfileId(
+                "A",
+                diskActiveId = null,
+                expectedActiveId = null,
+                allowActiveProfileSwitch = true,
+            ),
+        )
+        assertTrue(
+            EncryptedProfileStore.shouldPersistActiveProfileId(
+                "A",
+                diskActiveId = null,
+                expectedActiveId = null,
+                allowActiveProfileSwitch = false,
+            ),
+        )
+        assertTrue(
+            EncryptedProfileStore.shouldPersistActiveProfileId(
+                "A",
+                diskActiveId = "A",
+                expectedActiveId = "A",
+                allowActiveProfileSwitch = true,
+            ),
+        )
+        assertTrue(
+            EncryptedProfileStore.shouldPersistActiveProfileId(
+                "A",
+                diskActiveId = "A",
+                expectedActiveId = "A",
+                allowActiveProfileSwitch = false,
+            ),
+        )
+        // Explicit user connect may switch an unchanged selection from B to A.
+        assertTrue(
+            EncryptedProfileStore.shouldPersistActiveProfileId(
+                "A",
+                diskActiveId = "B",
+                expectedActiveId = "B",
+                allowActiveProfileSwitch = true,
+            ),
+        )
+    }
+
+    @Test
     fun `parseProfiles migrates legacy entries and preserves explicit kind`() {
         val arr = JSONArray()
             .put(
