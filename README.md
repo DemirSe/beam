@@ -56,10 +56,17 @@ clients are supported; other clients are not supported.
    target/release/beam --check -c config.toml
    ```
 
-   Optional side-by-side Beam v2 listener:
+   Optional Beam v2 listener:
 
-   - Keep `[server] listen` on 443; add `[v2] listen = "0.0.0.0:8443"` for
-     side-by-side v2.
+   - **Side-by-side:** keep `[server] listen` on 443 and add
+     `[v2] listen = "0.0.0.0:8443"` for side-by-side v2. The v2 listener
+     uses TCP + TLS 1.3 with wire protocol version 3
+     (`PROTOCOL_VERSION = 3`), including TCP `StreamHalfClose`, 1..=64
+     named identities, and `Control`/`Bulk` lanes.
+   - **v2-only:** omit `[server]`, `[user]`, and `[reality]` together and keep
+     `[v2]` with `[log]` and `[limits]`. Partial v1 sections or a config with
+     no listener are rejected. `--check` prints `v2-only listener ... not
+     bound` and the `v2 listener:` line.
    - Generate:
      `(umask 077; target/release/beam generate-v2 --host <host-or-ipv4> > v2-identity.txt)`;
      paste the emitted `[[v2.users]]` under `[v2]`, keep the `beam2://` link,
@@ -69,8 +76,8 @@ clients are supported; other clients are not supported.
    - `generate-v2` refuses group/other-readable stdout files (use umask
      077/0600); `[v2]` requires 1..=64 unique users; defaults
      `sni=whatsapp.net`, `replay_window_secs=60` (1..=300),
-     `allow_private_egress=false`; `--check` prints
-     `v2 listener: ... not bound`.
+     `allow_private_egress=false`. v2 has no cover forwarding; the built-in
+     DoH DNS interceptor sends queries over the v2 `Control` lane.
 
 3. **Install as a systemd service:**
 
@@ -87,7 +94,9 @@ Key server environment overrides: `RUST_LOG` (overrides `[log] level`),
 
 All three clients run the native Rust `beam-core` + `beam-tun` engine (custom
 TCP/IP stack, built-in DoH/DNS cache, kill-switch, and automatic network
-recovery). Only these native clients are supported.
+recovery). The built-in DoH resolver works over both v1 and Beam v2; the
+Android Kotlin UI still leaves DoH off for `beam2://` profiles. Only these
+native clients are supported.
 
 | Platform | Components | Setup |
 |---|---|---|
@@ -100,9 +109,9 @@ recovery). Only these native clients are supported.
 | Path | Role |
 |---|---|
 | `crates/beam` | Linux server binary: CLI, config loading, signals, listener. |
-| `crates/beam-core` | Protocol engine: REALITY, TLS records, VLESS, Vision, XUDP, relay. |
+| `crates/beam-core` | Protocol engine: REALITY, TLS records, VLESS, Vision, XUDP, Beam v2, relay. |
 | `crates/beam-sys` | Low-level OS primitives (`splice`, WinTun, WFP, IP Helper, sockets). Only crate with general `unsafe`. |
-| `crates/beam-tun` | Native full-TUN packet engine, custom proxy TCP/IP stack, DNS interceptor, routing. |
+| `crates/beam-tun` | Native full-TUN packet engine, custom proxy TCP/IP stack, DNS interceptor, v1/v2 transport, routing. |
 | `crates/beam-client` | Native Linux & Windows client daemon/service and IPC. |
 | `crates/beam-android` | JNI bridge for the Android `VpnService` client. |
 | `clients/` | Native Linux GTK tray/installer, Windows Win32 tray/installer, and Android app. |
@@ -131,7 +140,7 @@ before running those campaigns.
 
 ## Documentation
 
-- **Wire protocol & TUN contract:** [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) (single source of truth for REALITY, VLESS, Vision, XUDP, DNS, MTU, and `beam-client` semantics)
+- **Wire protocol & TUN contract:** [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) (single source of truth for REALITY, VLESS, Vision, XUDP, Beam v2, DNS, MTU, and `beam-client` semantics)
 - **Server deployment & tuning:** [`docs/DEPLOY.md`](docs/DEPLOY.md)
 - **Client setup & diagnostics:** [`docs/CLIENT.md`](docs/CLIENT.md)
 - **Historical audits:** [`docs/COMPATIBILITY.md` appendix](docs/COMPATIBILITY.md#appendix-historical-audits)

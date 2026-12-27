@@ -41,8 +41,10 @@ key = "<GENERATED_KEY>"
   `deploy/beam-v2.service` dosyasını `/etc/systemd/system/beam-v2.service`
   olarak kurun ve `/etc/beam-v2/config.toml` ile ayrı servis olarak başlatın.
   `/etc/beam-v2/config.toml` **tam geçerli bir Beam config'i olmalıdır**
-  (`[server]`, `[user]`, `[reality]`, `[log]`, `[limits]` ve `[v2]`);
-  yalnızca `[v2]` bloğu `--check` ve başlatmayı reddettirir. Örnek izole
+  (`[server]`, `[user]`, `[reality]`, `[log]`, `[limits]` ve `[v2]`) veya
+  v2-only bir config olabilir (`[server]`, `[user]`, `[reality]` birlikte
+  kaldırılır; `[v2]`, `[log]` ve `[limits]` kalır). Kısmi v1 bölümleri veya
+  dinleyicisiz config `--check` ve başlatmayı reddettirir. Örnek izole
   şablon (tüm `<...>` yer tutucularını `beam generate` ve
   `beam generate-v2 --host <VPS_IP>` çıktısıyla değiştirin; örnek
   kimlik değerleri kullanmayın):

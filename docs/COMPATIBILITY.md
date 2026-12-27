@@ -303,8 +303,12 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
 
 ## Beam v2 side-by-side listener
 
-- `[v2]` is optional; absent means v1 behavior is unchanged. `listen` is
-  required `IP:PORT` (1..=65535) and must differ from `server.listen`.
+- `[v2]` is optional; absent means v1 behavior is unchanged (the v1 sections
+  `[server]`, `[user]`, and `[reality]` are then required). A v2-only server
+  omits `[server]`, `[user]`, and `[reality]` together and keeps `[v2]` (plus
+  `[log]` and `[limits]`). Partial v1 sections and a config with no listener
+  are rejected. `listen` is required `IP:PORT` (1..=65535) and, when v1 is
+  present, must differ from `server.listen`.
 - Defaults: `sni = "whatsapp.net"` (plausible DNS name),
   `replay_window_secs = 60` (accepted `1..=300`),
   `allow_private_egress = false`.
@@ -325,8 +329,11 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
 - `beam2://` optional `pin=` parameter carries the 32-byte SHA-256 certificate
   fingerprint as canonical 43-char unpadded base64url (duplicates/padding/wrong
   length rejected).
-- `beam --check` validates `[v2]` runtime config and prints
-  `v2 listener: ... not bound`; no line when `[v2]` is absent.
+- `beam --check` validates `[v2]` runtime config without binding and prints
+  `v2 listener: ... not bound`; no line when `[v2]` is absent. A v2-only
+  config also prints `v2-only listener <addr> not bound`, a v1-only config
+  prints `listener <addr> not bound`, and a v2-only summary never lists a v1
+  listener.
 - `beam-tun` v2 boundary: TCP relay and UDP NAT flows lazily connect one
   `Control` mux, gate each dial or reconnect once through `DialGate`, retry one
   closed lane on open, and drop the mux on a network reset. TCP relay streams
@@ -353,16 +360,24 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   close. Reader or writer exit stops both sibling tasks and the keepalive task.
 - Server channel idle time resets on each inbound frame and successful
   outbound write. A full high-priority outbound queue closes the connection
-  instead of dropping `Pong` or `StreamClose`; low-priority stream data uses
-  bounded awaited backpressure, and a closed outbound queue ends the stream
-  task. Server UDP idle time
-  resets on client datagrams and upstream replies, and idle cleanup sends
-  `StreamClose(Timeout)`.
+  instead of dropping `Pong` or `StreamClose`. Low-priority stream data uses a
+  non-blocking per-stream fast path. When a stream's target-writer queue is
+  full, one drain task per stream (bounded by `max_streams_per_conn`) forwards
+  from a bounded overflow queue: at most 256 frames / 4 MiB per stream and
+  4 MiB across one connection. Overflow or a 10 s drain timeout closes only
+  that stream with `StreamClose(Timeout)`; removal drops pending overflow
+  without extra closes. Stream data and `StreamHalfClose` keep their per-stream
+  order, and the demux loop never awaits target backpressure. A closed outbound
+  queue ends the stream task. Server UDP idle time resets on client datagrams
+  and upstream replies, and idle cleanup sends `StreamClose(Timeout)`.
 - The server acquires the global authenticated connection permit only after
   TLS and `AuthHello` authentication, and releases the pre-auth permit.
 - Client candidate failover retries the next candidate after TCP, TLS, auth,
   version, frame, I/O, or timeout errors under one shared deadline. Non-final
   candidates get at most 2 s; Protect and configuration errors stop at once.
+  A candidate-only update replaces the shared dial list; a lazy `Bulk` lane
+  connect reads the latest list instead of the snapshot taken at `Control`
+  connect.
 - The Beam v2 wire protocol version is 3 (`PROTOCOL_VERSION = 3`). This bump
   from version 2 adds the `StreamHalfClose` frame. A peer with a different
   version receives `AuthAck(VersionMismatch)`.
@@ -441,9 +456,11 @@ domain target, and the v2 server resolves it. The v2 mode never calls the v1
 client, the v1 `RealityPool`, or the v1 dial gate. The v2 transport applies the
 `Control` connect gate. UDP/53, TCP/53 on the TUN DNS peer, the cache, query
 timeout, serve-stale grace, custom root certificates, and counters keep the
-same behavior as the v1 path. The Rust Android engine config accepts DoH over
-v2, but the Android Kotlin VPN config builder still pins DoH off for `beam2://`
-profiles until the Android UI wiring follows (deferred).
+same behavior as the v1 path. Synthesized UDP/53 replies build into buffers
+from the engine's shared bounded TUN reply buffer pool, recycle after TUN TX,
+and are cleared by idle reclaim. The Rust Android engine config accepts DoH
+over v2, but the Android Kotlin VPN config builder still pins DoH off for
+`beam2://` profiles until the Android UI wiring follows (deferred).
 
 ## TLS stack, cover, and MTU
 
