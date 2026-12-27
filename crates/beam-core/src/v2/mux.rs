@@ -245,18 +245,18 @@ impl CloseDelivery {
 
     fn spawn_delivery(&self, frame: Frame) {
         let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() else {
-            self.close_lane();
+            self.close_lane("StreamClose delivery backlog full");
             return;
         };
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            self.close_lane();
+            self.close_lane("StreamClose delivery runtime unavailable");
             return;
         };
         let outbound = self.outbound.clone();
         let closed = Arc::clone(&self.closed);
-        let shutdown = Arc::clone(&self.shutdown);
         let attempt_timeout = self.attempt_timeout;
         let max_attempts = self.max_attempts;
+        let closer = self.clone();
         handle.spawn(async move {
             let _permit = permit;
             for _ in 0..max_attempts {
@@ -268,16 +268,13 @@ impl CloseDelivery {
                     Err(_) => {}
                 }
             }
-            if !closed.swap(true, Ordering::AcqRel) {
-                tracing::warn!("v2 mux StreamClose delivery deadline exceeded; closing lane");
-            }
-            shutdown.send_replace(true);
+            closer.close_lane("StreamClose delivery deadline exceeded");
         });
     }
 
-    fn close_lane(&self) {
+    fn close_lane(&self, reason: &'static str) {
         if !self.closed.swap(true, Ordering::AcqRel) {
-            tracing::warn!("v2 mux StreamClose delivery backlog full; closing lane");
+            tracing::warn!("v2 mux {reason}; closing lane");
         }
         self.shutdown.send_replace(true);
     }
@@ -384,7 +381,7 @@ async fn run_keepalive_loop(
                 if closed.load(Ordering::Acquire) || outbound.is_closed() {
                     return;
                 }
-                closer.close_lane();
+                closer.close_lane("keepalive timeout");
                 return;
             }
         }
@@ -2306,6 +2303,32 @@ mod tests {
 
     struct FailingWriter;
 
+    struct CapturingWriter {
+        written: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl AsyncWrite for CapturingWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.written
+                .lock()
+                .expect("written lock")
+                .extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
     impl AsyncWrite for FailingWriter {
         fn poll_write(
             self: Pin<&mut Self>,
@@ -2364,6 +2387,45 @@ mod tests {
         wait_lane_tasks_finished(&lane).await;
         assert!(lane.is_closed());
         lane.abort();
+        lane.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lane_keepalive_timeout_closes_lane_stops_tasks_and_clears_streams() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let lane = LaneState::spawn_parts(
+            PendingReader,
+            CapturingWriter {
+                written: Arc::clone(&written),
+            },
+            Duration::from_millis(100),
+        );
+        let stream_closed = Arc::new(AtomicBool::new(false));
+        let (stream_tx, _stream_rx) = mpsc::channel::<StreamEvent>(4);
+        lane.streams.lock().expect("streams lock").insert(
+            1,
+            StreamEntry {
+                kind: StreamKind::Tcp,
+                tx: stream_tx,
+                closed: Arc::clone(&stream_closed),
+                close_code: Arc::new(OnceLock::new()),
+            },
+        );
+
+        wait_lane_tasks_finished(&lane).await;
+
+        assert!(lane.is_closed());
+        assert!(*lane.shutdown.borrow());
+        assert!(lane.reader_task.is_finished());
+        assert!(lane.writer_task.is_finished());
+        assert!(lane.keepalive_task.is_finished());
+        assert!(stream_closed.load(Ordering::Acquire));
+        assert!(lane.streams.lock().expect("streams lock").is_empty());
+        assert!(lane.pending_pings.lock().expect("pings lock").is_empty());
+        assert!(
+            !written.lock().expect("written lock").is_empty(),
+            "keepalive ping must be written before timeout"
+        );
         lane.abort();
     }
 }

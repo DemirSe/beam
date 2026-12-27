@@ -60,3 +60,11 @@ pub const MAX_NAME_LEN: usize = 64;
 
 /// Maximum UTF-8 byte length of a domain target name.
 pub const MAX_TARGET_LEN: usize = 255;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn protocol_version_is_pinned() {
+        assert_eq!(super::PROTOCOL_VERSION, 3);
+    }
+}
