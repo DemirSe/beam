@@ -1384,6 +1384,101 @@ async fn send_udp_reply_recycles_pool_buffer_on_full_and_closed_channel() {
     assert!(!pool.is_empty(), "closed channel returns the pooled buffer");
 }
 
+#[tokio::test]
+async fn interceptor_handle_query_uses_wired_reply_pool() {
+    let pool = Arc::new(crate::udp::ReplyBufPool::default());
+    let mut seed = Vec::with_capacity(2048);
+    seed.extend_from_slice(b"seed");
+    let seeded_capacity = seed.capacity();
+    pool.put(seed);
+    assert!(!pool.is_empty(), "seeded reply buffer must enter the pool");
+
+    let (tun_tx, mut tun_rx) = mpsc::channel(8);
+    let dummy_reality =
+        beam_core::reality::RealityClientConfig::new([1u8; 32], "0123456789abcdef", "whatsapp.net")
+            .expect("reality");
+    let client_cfg = BeamClientConfig::new(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1),
+        dummy_reality,
+        [2u8; 16],
+    );
+    let dns_cfg = DnsConfig::new(DnsUpstream::Doh {
+        host: "1.1.1.1".to_owned(),
+        port: 443,
+        path: "/dns-query".to_owned(),
+    });
+    let interceptor =
+        DnsInterceptor::new(client_cfg, dns_cfg, tun_tx).with_reply_pool(Arc::clone(&pool));
+
+    let query_wire = build_query(0x9101, "cached.example", 1);
+    let query = parse_dns_query(&query_wire).expect("query");
+    interceptor.cache.lock().expect("cache").insert(
+        &query,
+        Arc::from(build_a_response(
+            &query_wire,
+            Ipv4Addr::new(203, 0, 113, 5),
+            60,
+        )),
+        60,
+        Instant::now(),
+    );
+
+    let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 55_010);
+    let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
+    interceptor.handle_query(src, dst, &query_wire);
+    let first = tun_rx.try_recv().expect("cached reply");
+    assert!(
+        first.capacity() >= seeded_capacity,
+        "interceptor reply must reuse the wired pool buffer: capacity {} < {seeded_capacity}",
+        first.capacity()
+    );
+    let payload = crate::packet::parse_udp(crate::packet::parse_ip(&first).expect("ip").payload)
+        .expect("udp")
+        .payload;
+    assert_eq!(u16::from_be_bytes([payload[0], payload[1]]), 0x9101);
+    assert_eq!(
+        parse_dns_response_meta(payload).1,
+        vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5))]
+    );
+    assert!(
+        pool.is_empty(),
+        "taking the pooled buffer must empty the pool"
+    );
+    pool.put(first);
+    assert!(
+        !pool.is_empty(),
+        "returned reply buffer must recycle into the pool"
+    );
+    let recycled = pool.take();
+    assert!(
+        recycled.capacity() >= seeded_capacity,
+        "recycled buffer capacity must be preserved"
+    );
+    pool.put(recycled);
+
+    // A second cached flow with a different tx_id still patches and builds
+    // a valid reply from the recycled pool buffer.
+    let second_wire = build_query(0x9102, "cached.example", 1);
+    interceptor.handle_query(src, dst, &second_wire);
+    let second = tun_rx.try_recv().expect("second cached reply");
+    assert!(
+        second.capacity() >= seeded_capacity,
+        "second interceptor reply must reuse the wired pool buffer"
+    );
+    let payload = crate::packet::parse_udp(crate::packet::parse_ip(&second).expect("ip").payload)
+        .expect("udp")
+        .payload;
+    assert_eq!(u16::from_be_bytes([payload[0], payload[1]]), 0x9102);
+    assert_eq!(
+        parse_dns_response_meta(payload).1,
+        vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5))]
+    );
+    assert!(
+        pool.is_empty(),
+        "second reply must consume the recycled pool buffer"
+    );
+}
+
 #[test]
 fn empty_noerror_response_for_aaaa_unconditionally() {
     let q = build_query(0xabcd, "example.com", 28);

@@ -1257,6 +1257,43 @@ where
     .await
 }
 
+/// Builds the engine DNS interceptor, sharing `dns_counters` when attached.
+fn new_engine_dns_interceptor(
+    client_config: &BeamClientConfig,
+    dns_config: &DnsConfig,
+    tun_tx: &mpsc::Sender<Vec<u8>>,
+    dns_counters: Option<&Arc<DnsCounters>>,
+) -> DnsInterceptor {
+    match dns_counters {
+        Some(counters) => DnsInterceptor::with_counters(
+            client_config.clone(),
+            dns_config.clone(),
+            tun_tx.clone(),
+            Arc::clone(counters),
+        ),
+        None => DnsInterceptor::new(client_config.clone(), dns_config.clone(), tun_tx.clone()),
+    }
+}
+
+/// Wires the engine DNS interceptor to the shared UDP reply pool and the
+/// selected v2 or v1 dial path.
+fn wire_engine_dns_interceptor(
+    interceptor: DnsInterceptor,
+    udp_bridge: &EngineUdpBridge,
+    v2_transport: Option<&V2Transport>,
+    reality_pool: &Arc<RealityPool>,
+    dial_gate: &Arc<DialGate>,
+    activity: Option<&Arc<TunnelActivity>>,
+) -> DnsInterceptor {
+    let interceptor = interceptor.with_reply_pool(udp_bridge.reply_pool());
+    match v2_transport {
+        Some(transport) => interceptor.with_v2_transport(transport.clone()),
+        None => interceptor
+            .with_reality_pool(Arc::clone(reality_pool))
+            .with_dial_gate(Arc::clone(dial_gate), activity.cloned()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_engine_inner<D, S>(
     mut device: D,
@@ -1350,30 +1387,18 @@ where
             ))
         }
     };
-    let dns_interceptor = config
-        .dns
-        .as_ref()
-        .map(|dns_cfg| {
-            let interceptor = match dns_counters.as_ref() {
-                Some(counters) => DnsInterceptor::with_counters(
-                    config.client.clone(),
-                    dns_cfg.clone(),
-                    tun_tx.clone(),
-                    Arc::clone(counters),
-                ),
-                None => DnsInterceptor::new(config.client.clone(), dns_cfg.clone(), tun_tx.clone()),
-            };
-            match v2_transport.as_ref() {
-                Some(transport) => interceptor
-                    .with_reply_pool(udp_bridge.reply_pool())
-                    .with_v2_transport(transport.as_ref().clone()),
-                None => interceptor
-                    .with_reply_pool(udp_bridge.reply_pool())
-                    .with_reality_pool(Arc::clone(&reality_pool))
-                    .with_dial_gate(Arc::clone(&dial_gate), activity.clone()),
-            }
-        })
-        .map(Arc::new);
+    let dns_interceptor = config.dns.as_ref().map(|dns_cfg| {
+        let interceptor =
+            new_engine_dns_interceptor(&config.client, dns_cfg, &tun_tx, dns_counters.as_ref());
+        Arc::new(wire_engine_dns_interceptor(
+            interceptor,
+            &udp_bridge,
+            v2_transport.as_deref(),
+            &reality_pool,
+            &dial_gate,
+            activity.as_ref(),
+        ))
+    });
     if let (Some(tracker), Some(dns)) = (activity.as_ref(), dns_interceptor.as_ref()) {
         tracker.attach_dns_interceptor(dns);
     }
@@ -6880,6 +6905,112 @@ mod tests {
             "engine-path clear must drop the reply pool"
         );
         assert_eq!(cleared.load(Ordering::Relaxed), 1);
+    }
+
+    fn test_dns_client_and_config() -> (BeamClientConfig, DnsConfig) {
+        let reality = beam_core::reality::RealityClientConfig::new(
+            [1u8; 32],
+            "0123456789abcdef",
+            "whatsapp.net",
+        )
+        .expect("reality");
+        let client = BeamClientConfig::new(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1),
+            reality,
+            [2u8; 16],
+        );
+        let dns_cfg = DnsConfig::new(crate::dns::DnsUpstream::Doh {
+            host: "1.1.1.1".to_owned(),
+            port: 443,
+            path: "/dns-query".to_owned(),
+        });
+        (client, dns_cfg)
+    }
+
+    #[tokio::test]
+    async fn idle_reclaim_dns_keepalive_only_spare_fires_and_clears_via_engine_helpers() {
+        let (client, dns_cfg) = test_dns_client_and_config();
+        let (tun_tx, _tun_rx) = mpsc::channel(8);
+        let dns = DnsInterceptor::new(client, dns_cfg, tun_tx);
+        let generation = dns.seed_idle_doh_pool_for_test();
+        // Seed a second idle stream so one can be checked out as in flight
+        // while another idle entry still drives idle reclaim.
+        let _ = dns.seed_idle_doh_pool_for_test();
+        let inflight_generation = dns
+            .checkout_doh_stream_for_test()
+            .expect("seeded idle DoH stream");
+        assert_eq!(inflight_generation, generation);
+        assert!(dns.has_idle_keepalive_pools());
+
+        let (bridge, _bridge_rx) = test_udp_bridge();
+        assert!(!bridge.has_reply_pool_buffers());
+        let cleared = Arc::new(AtomicUsize::new(0));
+        let mut stack = QuietGateStack {
+            active_within: false,
+            spare: false,
+            cleared: Arc::clone(&cleared),
+            last_window_ms: Arc::new(AtomicU64::new(0)),
+        };
+        assert!(
+            !idle_reclaim_has_spare_buffers(&stack, &bridge, None),
+            "empty stack and reply pool must not count as spare"
+        );
+        assert!(
+            idle_reclaim_has_spare_buffers(&stack, &bridge, Some(&dns)),
+            "idle DNS keepalive pool alone must count as spare"
+        );
+        let mut reclaim = IdlePoolReclaim::new();
+        assert!(!reclaim.observe(
+            0,
+            idle_reclaim_blocking_flows(&stack, 0),
+            idle_reclaim_has_spare_buffers(&stack, &bridge, Some(&dns))
+        ));
+        assert!(reclaim.observe(
+            IDLE_POOL_RECLAIM_AFTER_MS,
+            idle_reclaim_blocking_flows(&stack, IDLE_POOL_RECLAIM_AFTER_MS),
+            idle_reclaim_has_spare_buffers(&stack, &bridge, Some(&dns))
+        ));
+        clear_idle_spare_pools(&mut stack, &bridge, Some(&dns));
+        assert!(
+            !dns.has_idle_keepalive_pools(),
+            "engine-path clear must drop idle DNS keepalive pools"
+        );
+        assert!(!bridge.has_reply_pool_buffers());
+        assert_eq!(cleared.load(Ordering::Relaxed), 1);
+        assert!(
+            !dns.return_doh_stream_for_test(inflight_generation),
+            "in-flight DoH stream return after clear must be rejected"
+        );
+        assert!(!dns.has_idle_keepalive_pools());
+    }
+
+    #[test]
+    fn engine_dns_interceptor_shares_udp_bridge_reply_pool() {
+        let (client, dns_cfg) = test_dns_client_and_config();
+        let (tun_tx, _tun_rx) = mpsc::channel(8);
+        let (bridge, _bridge_rx) = test_udp_bridge();
+        let bridge_pool = bridge.reply_pool();
+        let engine_bridge = EngineUdpBridge::V1(Box::new(bridge));
+        let reality_pool = Arc::new(RealityPool::new(0, DEFAULT_POOL_TTL));
+        let dial_gate = Arc::new(DialGate::new(1, Instant::now()));
+
+        let interceptor = new_engine_dns_interceptor(&client, &dns_cfg, &tun_tx, None);
+        let interceptor = wire_engine_dns_interceptor(
+            interceptor,
+            &engine_bridge,
+            None,
+            &reality_pool,
+            &dial_gate,
+            None,
+        );
+        assert!(
+            interceptor.shares_reply_pool(&bridge_pool),
+            "engine DNS interceptor must share the UDP bridge reply pool"
+        );
+        assert!(
+            !interceptor.shares_reply_pool(&Arc::new(ReplyBufPool::default())),
+            "sharing must be pointer identity, not any pool"
+        );
     }
 
     #[test]

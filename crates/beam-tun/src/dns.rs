@@ -2476,6 +2476,14 @@ impl DnsInterceptor {
         self
     }
 
+    /// Test seam: reports whether this interceptor was wired to `pool`.
+    #[cfg(test)]
+    pub(crate) fn shares_reply_pool(&self, pool: &Arc<ReplyBufPool>) -> bool {
+        self.reply_pool
+            .as_ref()
+            .is_some_and(|own| Arc::ptr_eq(own, pool))
+    }
+
     /// Clones the shared outage-gate handle for one spawned query, or
     /// `None` when no gate is attached (standalone use).
     fn dial_gate_handle(&self) -> Option<DialGateHandle> {
@@ -2597,6 +2605,36 @@ impl DnsInterceptor {
     /// reclaiming on idle (in-flight sockets are not in the pools).
     pub(crate) fn has_idle_keepalive_pools(&self) -> bool {
         self.doh_pool.len() > 0
+    }
+
+    /// Test seam: seeds one idle DoH stream and returns its pool
+    /// generation so tests can simulate an in-flight checkout across clear.
+    #[cfg(test)]
+    pub(crate) fn seed_idle_doh_pool_for_test(&self) -> u64 {
+        let (client, _server) = tokio::io::duplex(64);
+        let stream: DohTlsStream = Box::new(client);
+        let generation = self.doh_pool.generation();
+        self.doh_pool.put(stream, generation, Instant::now());
+        generation
+    }
+
+    /// Test seam: checks out one idle DoH stream as if in flight and
+    /// returns the generation it must use when returned to the pool.
+    #[cfg(test)]
+    pub(crate) fn checkout_doh_stream_for_test(&self) -> Option<u64> {
+        let (stream, generation) = self.doh_pool.take(Instant::now());
+        stream.map(|_| generation)
+    }
+
+    /// Test seam: returns a stream to the DoH pool under `generation` and
+    /// reports whether the pool accepted it.
+    #[cfg(test)]
+    pub(crate) fn return_doh_stream_for_test(&self, generation: u64) -> bool {
+        let before = self.doh_pool.len();
+        let (client, _server) = tokio::io::duplex(64);
+        let stream: DohTlsStream = Box::new(client);
+        self.doh_pool.put(stream, generation, Instant::now());
+        self.doh_pool.len() > before
     }
 
     /// Handles one intercepted UDP/53 query packet without blocking the TUN loop.
