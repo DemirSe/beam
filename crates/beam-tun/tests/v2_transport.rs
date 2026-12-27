@@ -10,9 +10,10 @@ use std::time::Duration;
 use beam_core::client::BeamClientConfig;
 use beam_core::reality::RealityClientConfig;
 use beam_core::v2::auth::{IdentityStore, UserIdentity};
+use beam_core::v2::frame::ChannelKind;
 use beam_core::v2::link;
 use beam_core::v2::mux::V2MuxError;
-use beam_core::v2::server::{V2ServerConfig, handle_connection};
+use beam_core::v2::server::{ConnectionOutcome, V2ServerConfig, handle_connection};
 use beam_core::v2::tls::{build_server_config, encode_cert_pin, generate_self_signed};
 use beam_tun::device::{MemoryTun, TunDevice};
 use beam_tun::packet::{
@@ -58,6 +59,8 @@ struct TestV2Server {
     addr: SocketAddr,
     link: String,
     accepted: Arc<AtomicUsize>,
+    control_accepted: Arc<AtomicUsize>,
+    bulk_accepted: Arc<AtomicUsize>,
     kill_tx: broadcast::Sender<()>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -71,6 +74,10 @@ impl TestV2Server {
         let (link, config) = make_server_config(addr);
         let accepted = Arc::new(AtomicUsize::new(0));
         let accept_count = Arc::clone(&accepted);
+        let control_accepted = Arc::new(AtomicUsize::new(0));
+        let bulk_accepted = Arc::new(AtomicUsize::new(0));
+        let control_count = Arc::clone(&control_accepted);
+        let bulk_count = Arc::clone(&bulk_accepted);
         let (kill_tx, _) = broadcast::channel::<()>(8);
         let accept_kill = kill_tx.subscribe();
         let task = tokio::spawn(async move {
@@ -80,11 +87,24 @@ impl TestV2Server {
                 };
                 accept_count.fetch_add(1, Ordering::AcqRel);
                 let config = Arc::clone(&config);
+                let control_count = Arc::clone(&control_count);
+                let bulk_count = Arc::clone(&bulk_count);
                 let mut kill = accept_kill.resubscribe();
                 tokio::spawn(async move {
                     let mut conn = Box::pin(handle_connection(stream, config));
                     tokio::select! {
-                        _ = conn.as_mut() => {}
+                        result = conn.as_mut() => {
+                            if let Ok(ConnectionOutcome::Accepted { channel, .. }) = result {
+                                match channel {
+                                    ChannelKind::Control => {
+                                        control_count.fetch_add(1, Ordering::AcqRel);
+                                    }
+                                    ChannelKind::Bulk => {
+                                        bulk_count.fetch_add(1, Ordering::AcqRel);
+                                    }
+                                }
+                            }
+                        }
                         _ = kill.recv() => {}
                     }
                 });
@@ -94,6 +114,8 @@ impl TestV2Server {
             addr,
             link,
             accepted,
+            control_accepted,
+            bulk_accepted,
             kill_tx,
             task,
         }
@@ -199,7 +221,7 @@ async fn v2_transport_tcp_round_trip_ipv6_and_reconnect() {
         );
         tcp_round_trip(&transport, echo, b"v2-direct-tcp").await;
         assert!(activity.last_success_age().is_some());
-        assert_eq!(server.accepted.load(Ordering::Acquire), 1);
+        assert_eq!(server.accepted.load(Ordering::Acquire), 2);
 
         // IPv6 fails closed before any connect or panic.
         let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), echo.port());
@@ -208,7 +230,7 @@ async fn v2_transport_tcp_round_trip_ipv6_and_reconnect() {
             Err(err) => err,
         };
         assert!(matches!(err, V2MuxError::Ipv6Unsupported));
-        assert_eq!(server.accepted.load(Ordering::Acquire), 1);
+        assert_eq!(server.accepted.load(Ordering::Acquire), 2);
 
         // A dead mux is detected and replaced by the next flow.
         server.kill_connections();
@@ -220,13 +242,13 @@ async fn v2_transport_tcp_round_trip_ipv6_and_reconnect() {
         .await
         .expect("dead mux must be detected");
         tcp_round_trip(&transport, echo, b"v2-after-dead-mux").await;
-        assert!(server.accepted.load(Ordering::Acquire) >= 2);
+        assert!(server.accepted.load(Ordering::Acquire) >= 4);
 
         // An explicit network reset drops the mux; the next flow reconnects.
         transport.reset().await;
         assert!(!transport.is_connected().await);
         tcp_round_trip(&transport, echo, b"v2-after-reset").await;
-        assert!(server.accepted.load(Ordering::Acquire) >= 3);
+        assert!(server.accepted.load(Ordering::Acquire) >= 6);
 
         let v1 = BeamClientConfig::new(
             server.addr,
@@ -238,6 +260,76 @@ async fn v2_transport_tcp_round_trip_ipv6_and_reconnect() {
             TunTransport::V2(config).server_candidate_ips(&v1),
             vec![server.addr.ip()]
         );
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_tcp_relay_uses_bulk_lane_and_control_stays_available() {
+    timeout(TEST_TIMEOUT * 2, async {
+        let server = TestV2Server::start().await;
+        let tcp_echo = spawn_tcp_echo().await;
+        let udp_echo = spawn_udp_echo().await;
+        let transport = V2Transport::new(
+            Arc::new(server.engine_config()),
+            None,
+            Arc::new(DropCounters::default()),
+        );
+
+        tcp_round_trip(&transport, tcp_echo, b"relay-goes-to-bulk").await;
+        assert_eq!(server.accepted.load(Ordering::Acquire), 2);
+
+        let mux = timeout(TEST_TIMEOUT, transport.ensure_connected())
+            .await
+            .expect("mux timeout")
+            .expect("connected mux");
+        let mut relay = timeout(TEST_TIMEOUT, transport.open_tcp(tcp_echo))
+            .await
+            .expect("open timeout")
+            .expect("open relay stream");
+        timeout(Duration::from_secs(3), mux.ping(Duration::from_secs(2)))
+            .await
+            .expect("ping timeout")
+            .expect("control ping must work");
+        assert_eq!(server.accepted.load(Ordering::Acquire), 2);
+
+        let mut udp = timeout(TEST_TIMEOUT, transport.open_udp(udp_echo))
+            .await
+            .expect("open udp timeout")
+            .expect("open udp stream");
+        udp.send(b"control-udp".to_vec()).expect("send udp");
+        let reply = timeout(TEST_TIMEOUT, udp.recv())
+            .await
+            .expect("udp recv timeout")
+            .expect("udp recv")
+            .expect("udp reply");
+        assert_eq!(reply.data.as_ref(), &b"control-udp"[..]);
+        udp.close().await.expect("close udp");
+
+        relay.write_all(b"still-bulk").await.expect("write relay");
+        let mut received = [0u8; 10];
+        timeout(TEST_TIMEOUT, relay.read_exact(&mut received))
+            .await
+            .expect("read relay timeout")
+            .expect("read relay");
+        assert_eq!(&received, b"still-bulk");
+        assert_eq!(server.accepted.load(Ordering::Acquire), 2);
+
+        // Closing the mux lets the server report the lane of each connection.
+        transport.reset().await;
+        timeout(TEST_TIMEOUT, async {
+            loop {
+                if server.control_accepted.load(Ordering::Acquire) == 1
+                    && server.bulk_accepted.load(Ordering::Acquire) == 1
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("server lane counters timeout");
     })
     .await
     .expect("test timed out");
@@ -270,7 +362,7 @@ async fn v2_candidate_update_retargets_subsequent_dials() {
         assert_eq!(transport.server_candidates(), vec![server.addr]);
         assert_eq!(transport.server_candidate_ips(), vec![server.addr.ip()]);
         tcp_round_trip(&transport, echo, b"v2-after-candidate-update").await;
-        assert_eq!(server.accepted.load(Ordering::Acquire), 1);
+        assert_eq!(server.accepted.load(Ordering::Acquire), 2);
 
         assert!(!config.update_server_candidates(Vec::new()));
         assert_eq!(transport.server_candidates(), vec![server.addr]);

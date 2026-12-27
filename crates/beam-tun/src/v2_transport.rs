@@ -14,11 +14,11 @@ use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use beam_core::client::{BeamClientConfig, SocketProtector};
-use beam_core::v2::MAX_FRAME_PAYLOAD;
 use beam_core::v2::client::{V2ClientConfig, V2ClientError};
 use beam_core::v2::frame::TargetAddr;
 use beam_core::v2::link::BeamV2Link;
 use beam_core::v2::mux::{V2MuxClient, V2MuxError, V2TcpStream, V2UdpReply, V2UdpStream};
+use beam_core::v2::{MAX_FRAME_PAYLOAD, MAX_TARGET_LEN};
 use tokio::sync::{Notify, mpsc};
 use tracing::{debug, warn};
 
@@ -240,6 +240,12 @@ pub(crate) enum V2GateAdmission {
     OutageProbe,
 }
 
+#[derive(Clone, Copy)]
+enum V2TcpLane {
+    Control,
+    Bulk,
+}
+
 impl fmt::Debug for V2Transport {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -449,38 +455,63 @@ impl V2Transport {
         }
     }
 
-    /// Opens an interactive TCP stream, validating the target before any
-    /// connect. IPv6 and port-0 targets fail closed. A closed mux is replaced
-    /// once and the open retried.
+    /// Opens a relay TCP stream on the lazy `Bulk` lane, validating the target
+    /// before any connect. IPv6 and port-0 targets fail closed. A closed mux is
+    /// replaced once and the open retried.
     pub async fn open_tcp(&self, dst: SocketAddr) -> Result<V2TcpStream, V2MuxError> {
-        self.open_tcp_inner(dst, None).await
+        let target = TargetAddr::try_from(dst)?;
+        self.open_tcp_target_inner(target, V2TcpLane::Bulk, None)
+            .await
     }
 
-    /// Opens an interactive TCP stream for a caller that already passed the
-    /// engine [`DialGate`] (and holds its permit for the dial's duration), so
-    /// the outage probe is not consumed twice.
+    /// Opens a relay TCP stream on the `Bulk` lane for a caller that already
+    /// passed the engine [`DialGate`] (and holds its permit for the dial's
+    /// duration), so the outage probe is not consumed twice.
     pub(crate) async fn open_tcp_admitted(
         &self,
         dst: SocketAddr,
         admission: V2GateAdmission,
     ) -> Result<V2TcpStream, V2MuxError> {
-        self.open_tcp_inner(dst, Some(admission)).await
+        let target = TargetAddr::try_from(dst)?;
+        self.open_tcp_target_inner(target, V2TcpLane::Bulk, Some(admission))
+            .await
     }
 
-    async fn open_tcp_inner(
+    /// Opens an interactive TCP stream on the `Control` lane. The stream does
+    /// not use the relay `Bulk` lane, so downloads cannot delay it.
+    #[allow(dead_code)]
+    pub(crate) async fn open_control_tcp_target(
         &self,
-        dst: SocketAddr,
+        target: TargetAddr,
+    ) -> Result<V2TcpStream, V2MuxError> {
+        self.open_tcp_target_inner(target, V2TcpLane::Control, None)
+            .await
+    }
+
+    async fn open_tcp_target_inner(
+        &self,
+        target: TargetAddr,
+        lane: V2TcpLane,
         admission: Option<V2GateAdmission>,
     ) -> Result<V2TcpStream, V2MuxError> {
-        let _ = TargetAddr::try_from(dst)?;
+        validate_tcp_target(&target)?;
         for attempt in 0..2 {
             let mux = self.ensure_connected_inner(admission).await?;
-            match mux.open_tcp_addr(dst).await {
+            let result = match lane {
+                V2TcpLane::Control => mux.open_tcp(target.clone()).await,
+                V2TcpLane::Bulk => mux.open_bulk_tcp(target.clone()).await,
+            };
+            match result {
                 Ok(stream) => return Ok(stream),
                 Err(V2MuxError::Closed) if attempt == 0 => {
                     self.drop_mux_if_current(&mux).await;
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    if let Some(tracker) = self.inner.activity.as_ref() {
+                        tracker.record_dial_failure(v2_connect_failure(&err));
+                    }
+                    return Err(err);
+                }
             }
         }
         Err(V2MuxError::Closed)
@@ -562,6 +593,24 @@ fn spawn_close_udp(handle: V2UdpHandle) {
         let _ =
             tokio::time::timeout(V2_CLOSE_TIMEOUT, handle.mux.close_udp(handle.stream_id)).await;
     });
+}
+
+fn validate_tcp_target(target: &TargetAddr) -> Result<(), V2MuxError> {
+    match target {
+        TargetAddr::Ipv4(_, port) if *port != 0 => Ok(()),
+        TargetAddr::Ipv4(_, _) => Err(V2MuxError::InvalidTarget),
+        TargetAddr::Domain(domain, port)
+            if *port != 0
+                && !domain.is_empty()
+                && domain.len() <= MAX_TARGET_LEN
+                && !domain
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || ch.is_control()) =>
+        {
+            Ok(())
+        }
+        TargetAddr::Domain(_, _) => Err(V2MuxError::InvalidTarget),
+    }
 }
 
 fn v2_connect_failure(err: &V2MuxError) -> DialFailure {
@@ -1218,6 +1267,74 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
         assert_eq!(v2.server_candidates(), vec![next]);
         assert_eq!(TunTransport::V1.server_candidates(&v1), v1_before);
         assert_eq!(TunTransport::V1.server_candidate_ips(&v1), v1_ips_before);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn open_control_tcp_target_validates_and_round_trips() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (_addr, config, server_task) = test_support::start_test_v2_server().await;
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind echo");
+            let echo_addr = listener.local_addr().expect("echo addr");
+            let echo_task = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 64];
+                        loop {
+                            match stream.read(&mut buf).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    if stream.write_all(&buf[..n]).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            let transport = V2Transport::new(config, None, Arc::new(DropCounters::default()));
+            for invalid in [
+                TargetAddr::Ipv4(std::net::Ipv4Addr::LOCALHOST, 0),
+                TargetAddr::Domain(String::new(), 53),
+                TargetAddr::Domain("bad host".to_owned(), 53),
+            ] {
+                assert!(matches!(
+                    transport.open_control_tcp_target(invalid).await,
+                    Err(V2MuxError::InvalidTarget)
+                ));
+            }
+            assert!(
+                !transport.is_connected().await,
+                "invalid targets must fail before any connect"
+            );
+
+            let target = TargetAddr::Ipv4(std::net::Ipv4Addr::LOCALHOST, echo_addr.port());
+            let mut stream = transport
+                .open_control_tcp_target(target)
+                .await
+                .expect("open control tcp");
+            stream
+                .write_all(b"control-tcp")
+                .await
+                .expect("write control tcp");
+            let mut received = [0u8; 11];
+            stream
+                .read_exact(&mut received)
+                .await
+                .expect("read control tcp");
+            assert_eq!(&received, b"control-tcp");
+
+            transport.reset().await;
+            echo_task.abort();
+            server_task.abort();
+        })
+        .await
+        .expect("test timed out");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

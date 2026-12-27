@@ -329,11 +329,15 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   `v2 listener: ... not bound`; no line when `[v2]` is absent.
 - `beam-tun` v2 boundary: TCP relay and UDP NAT flows lazily connect one
   `Control` mux, gate each dial or reconnect once through `DialGate`, retry one
-  closed lane on open, and drop the mux on a network reset. TCP uses the relay
-  read/write deadlines; UDP allocates one bounded stream per `(src, dst)` flow
-  and closes it with `StreamClose(Normal)` on idle expiry. IPv6 targets fail
-  closed. The built-in DNS interceptor is not supported with v2: engine startup
-  rejects `dns` with an explicit error instead of dialing v1.
+  closed lane on open, and drop the mux on a network reset. TCP relay streams
+  open on the lazily created `Bulk` lane, so downloads do not share `Control`
+  with `Ping`, UDP, or interactive streams; the crate-internal
+  `open_control_tcp_target` keeps interactive TCP on `Control` with the same
+  gate and retry rules. TCP uses the relay read/write deadlines; UDP allocates
+  one bounded stream per `(src, dst)` flow and closes it with
+  `StreamClose(Normal)` on idle expiry. IPv6 targets fail closed. The built-in
+  DNS interceptor is not supported with v2: engine startup rejects `dns` with
+  an explicit error instead of dialing v1.
 - Client mux lanes run automatic keepalive: the client sends `Ping` on the
   adaptive interval, bounds pending `Pong` entries at 32, and expires
   unanswered pings. A full inbound TCP stream queue resets only that stream
