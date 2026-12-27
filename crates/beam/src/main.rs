@@ -1494,6 +1494,92 @@ fn tcp_with_shutdown_handle(
     Ok((stream, shutdown_handle))
 }
 
+fn normalize_lexical(path: &std::path::Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn resolve_v2_tls_path(path: &std::path::Path) -> std::io::Result<PathBuf> {
+    let mut current = normalize_lexical(&std::path::absolute(path)?);
+    for _ in 0..16 {
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = std::fs::read_link(&current)?;
+                current = if target.is_absolute() {
+                    target
+                } else {
+                    current
+                        .parent()
+                        .unwrap_or(std::path::Path::new("/"))
+                        .join(target)
+                };
+                current = normalize_lexical(&current);
+            }
+            Ok(_) => return Ok(std::fs::canonicalize(&current).unwrap_or(current)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if let (Some(parent), Some(name)) = (current.parent(), current.file_name())
+                    && let Ok(canon_parent) = std::fs::canonicalize(parent)
+                {
+                    return Ok(normalize_lexical(&canon_parent.join(name)));
+                }
+                return Ok(current);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::TooManyLinks,
+        "too many symlink levels in v2 TLS path",
+    ))
+}
+
+fn v2_tls_paths_distinct(
+    cert_path: &std::path::Path,
+    key_path: &std::path::Path,
+) -> anyhow::Result<bool> {
+    if cert_path == key_path {
+        return Ok(false);
+    }
+    if let (Ok(cert_abs), Ok(key_abs)) = (
+        std::path::absolute(cert_path),
+        std::path::absolute(key_path),
+    ) && normalize_lexical(&cert_abs) == normalize_lexical(&key_abs)
+    {
+        return Ok(false);
+    }
+    let cert_resolved =
+        resolve_v2_tls_path(cert_path).context("failed to resolve Beam v2 TLS certificate path")?;
+    let key_resolved =
+        resolve_v2_tls_path(key_path).context("failed to resolve Beam v2 TLS key path")?;
+    if cert_resolved == key_resolved {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(cert_meta), Ok(key_meta)) =
+            (std::fs::metadata(cert_path), std::fs::metadata(key_path))
+            && cert_meta.dev() == key_meta.dev()
+            && cert_meta.ino() == key_meta.ino()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn build_v2_server_config(
     v2: &beam_core::config::V2Config,
     limits: &beam_core::config::LimitsConfig,
@@ -1515,7 +1601,7 @@ fn build_v2_server_config(
         (Some(cert_path), Some(key_path)) => {
             let cert_path = std::path::Path::new(cert_path);
             let key_path = std::path::Path::new(key_path);
-            if std::path::absolute(cert_path).ok() == std::path::absolute(key_path).ok() {
+            if !v2_tls_paths_distinct(cert_path, key_path)? {
                 anyhow::bail!("[v2] cert_path and key_path must be different files");
             }
             if create_missing_certificate {
@@ -2506,6 +2592,58 @@ key = "AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8"
         assert!(build_v2_server_config(v2, &equal_config.limits, false).is_err());
         assert!(build_v2_server_config(v2, &equal_config.limits, true).is_err());
         assert!(!same_path.exists());
+
+        // Distinct missing paths are valid and stay uncreated during check.
+        let distinct_cert = dir.join("distinct-cert.der");
+        let distinct_key = dir.join("distinct-key.der");
+        let mut distinct_config = config.clone();
+        {
+            let v2 = distinct_config.v2.as_mut().expect("v2 section");
+            v2.cert_path = Some(distinct_cert.to_string_lossy().into_owned());
+            v2.key_path = Some(distinct_key.to_string_lossy().into_owned());
+        }
+        let v2 = distinct_config.v2.as_ref().expect("v2 section");
+        build_v2_server_config(v2, &distinct_config.limits, false)
+            .expect("distinct missing paths must validate");
+        assert!(!distinct_cert.exists() && !distinct_key.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let target = dir.join("symlink-target.der");
+            let link = dir.join("symlink-cert.der");
+            symlink(&target, &link).expect("create dangling symlink");
+            let mut symlink_config = config.clone();
+            {
+                let v2 = symlink_config.v2.as_mut().expect("v2 section");
+                v2.cert_path = Some(link.to_string_lossy().into_owned());
+                v2.key_path = Some(target.to_string_lossy().into_owned());
+            }
+            let v2 = symlink_config.v2.as_ref().expect("v2 section");
+            let err = match build_v2_server_config(v2, &symlink_config.limits, false) {
+                Ok(_) => panic!("symlink alias must fail"),
+                Err(err) => err,
+            };
+            assert!(err.to_string().contains("different files"));
+            assert!(!target.exists());
+
+            let hard_a = dir.join("hardlink-a.der");
+            let hard_b = dir.join("hardlink-b.der");
+            std::fs::write(&hard_a, b"x").expect("write hardlink source");
+            std::fs::hard_link(&hard_a, &hard_b).expect("create hardlink");
+            let mut hard_config = config.clone();
+            {
+                let v2 = hard_config.v2.as_mut().expect("v2 section");
+                v2.cert_path = Some(hard_a.to_string_lossy().into_owned());
+                v2.key_path = Some(hard_b.to_string_lossy().into_owned());
+            }
+            let v2 = hard_config.v2.as_ref().expect("v2 section");
+            let err = match build_v2_server_config(v2, &hard_config.limits, false) {
+                Ok(_) => panic!("hardlink alias must fail"),
+                Err(err) => err,
+            };
+            assert!(err.to_string().contains("different files"));
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
