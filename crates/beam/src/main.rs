@@ -1515,6 +1515,9 @@ fn build_v2_server_config(
         (Some(cert_path), Some(key_path)) => {
             let cert_path = std::path::Path::new(cert_path);
             let key_path = std::path::Path::new(key_path);
+            if std::path::absolute(cert_path).ok() == std::path::absolute(key_path).ok() {
+                anyhow::bail!("[v2] cert_path and key_path must be different files");
+            }
             if create_missing_certificate {
                 beam_core::v2::tls::load_or_generate_self_signed(cert_path, key_path, &v2.sni)
                     .context("failed to load or generate persistent Beam v2 TLS 1.3 certificate")?
@@ -2489,6 +2492,20 @@ key = "AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8"
         std::fs::write(&cert_path, b"not a certificate").expect("write corrupt cert");
         std::fs::write(&key_path, b"not a key").expect("write corrupt key");
         assert!(build_v2_server_config(v2, &config.limits, false).is_err());
+
+        // Equal cert/key paths must fail even when both files are missing.
+        let same_path = dir.join("shared.der");
+        let same = same_path.to_string_lossy().into_owned();
+        let mut equal_config = config.clone();
+        {
+            let v2 = equal_config.v2.as_mut().expect("v2 section");
+            v2.cert_path = Some(same.clone());
+            v2.key_path = Some(same);
+        }
+        let v2 = equal_config.v2.as_ref().expect("v2 section");
+        assert!(build_v2_server_config(v2, &equal_config.limits, false).is_err());
+        assert!(build_v2_server_config(v2, &equal_config.limits, true).is_err());
+        assert!(!same_path.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
