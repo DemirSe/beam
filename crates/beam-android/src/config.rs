@@ -164,9 +164,6 @@ pub enum ConfigError {
     /// The `beam2://` link cannot build a v2 client (for example a missing pin).
     #[error("v2 client rejected: {0}")]
     V2Client(#[from] V2ClientError),
-    /// The v2 transport does not support the built-in DNS interceptor.
-    #[error("invalid configuration: DNS is not supported with beam2:// links")]
-    V2DnsUnsupported,
     /// A field is outside its accepted range or format.
     #[error("invalid configuration: {0}")]
     Invalid(String),
@@ -249,7 +246,7 @@ impl AndroidEngineConfig {
     /// Builds the `beam-tun` engine configuration and explicit transport.
     ///
     /// Exactly one of `vless_uri` or `v2_uri` must be set. v1 behavior is
-    /// unchanged; v2 requires a certificate pin and rejects the DNS interceptor.
+    /// unchanged; v2 requires a certificate pin.
     pub fn build_engine_parts(
         &self,
         socket_protector: Option<SocketProtector>,
@@ -326,9 +323,6 @@ impl AndroidEngineConfig {
         if link.pin.is_none() {
             return Err(ConfigError::V2Client(V2ClientError::MissingPin));
         }
-        if !self.doh_url.trim().is_empty() {
-            return Err(ConfigError::V2DnsUnsupported);
-        }
         let server_candidates = self.server_candidates_for(&link.host, link.port)?;
         let Some((&server_addr, _)) = server_candidates.split_first() else {
             return Err(ConfigError::Unresolved);
@@ -343,7 +337,8 @@ impl AndroidEngineConfig {
         );
         let mut client = placeholder_v1_client(server_addr)?;
         apply_mobile_client_policy(&mut client, socket_protector);
-        Ok((client, transport, None))
+        let dns = self.dns_config()?;
+        Ok((client, transport, dns))
     }
 
     fn server_candidates_for(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, ConfigError> {
@@ -1250,22 +1245,35 @@ mod tests {
     }
 
     #[test]
-    fn v2_rejects_dns_interceptor_cleanly() {
-        for doh_url in ["https://dns.example/dns-query", "ftp://dns.example"] {
-            let cfg = AndroidEngineConfig {
-                doh_url: doh_url.to_owned(),
-                ..v2_config()
-            };
-            match cfg.build_engine_parts(None, None) {
-                Err(error @ ConfigError::V2DnsUnsupported) => {
-                    let message = error.to_string();
-                    assert!(message.contains("DNS"), "{message}");
-                    assert!(message.contains("beam2://"), "{message}");
-                    assert!(!message.contains("ERERERERERERERERERERERERERERERERERERERERERE"));
-                }
-                Err(other) => panic!("unexpected error: {other}"),
-                Ok(_) => panic!("v2 must reject the built-in DNS interceptor"),
+    fn v2_accepts_doh_and_rejects_invalid_upstream() {
+        let cfg = AndroidEngineConfig {
+            doh_url: "https://dns.example/dns-query".to_owned(),
+            ..v2_config()
+        };
+        let parts = cfg.build_engine_parts(None, None).expect("v2 DoH parts");
+        assert!(matches!(parts.transport, TunTransport::V2(_)));
+        assert!(parts.config.route.intercept_dns);
+        let dns = parts.config.dns.as_ref().expect("dns interceptor");
+        assert_eq!(dns.tun_dns_peer, Some(Ipv4Addr::new(198, 19, 0, 2)));
+        assert_eq!(dns.pool_max_size, 4);
+        assert_eq!(dns.pool_max_concurrent, 16);
+        assert_eq!(dns.cache_size, MOBILE_DNS_CACHE_SIZE);
+        assert_eq!(dns.stale_grace, Duration::from_secs(300));
+        assert!(matches!(dns.upstream, DnsUpstream::Doh { .. }));
+
+        let invalid = AndroidEngineConfig {
+            doh_url: "ftp://dns.example".to_owned(),
+            ..v2_config()
+        };
+        match invalid.build_engine_parts(None, None) {
+            Err(error @ ConfigError::Dns) => {
+                let message = error.to_string();
+                assert_eq!(message, "invalid configuration: dns upstream rejected");
+                assert!(!message.contains("ftp://"), "{message}");
+                assert!(!message.contains("dns.example"), "{message}");
             }
+            Err(other) => panic!("unexpected error: {other}"),
+            Ok(_) => panic!("v2 must reject an invalid DoH upstream"),
         }
     }
 
