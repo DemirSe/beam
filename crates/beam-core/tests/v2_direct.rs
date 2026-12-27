@@ -1242,6 +1242,126 @@ async fn direct_pipelined_client_sends_auth_hello_and_direct_open_before_reply()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_multi_candidate_waits_for_auth_ack_before_direct_open() {
+    timeout(TEST_TIMEOUT, async {
+        let TlsMaterial {
+            server: server_tls,
+            client: client_tls,
+            ..
+        } = tls_material();
+        let client = client_config(Arc::clone(&client_tls), test_key(0x11));
+        let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443);
+        let payload = b"multi-candidate-sequential";
+
+        let listener_a = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind candidate A");
+        let addr_a = listener_a.local_addr().expect("candidate A addr");
+        let listener_b = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind candidate B");
+        let addr_b = listener_b.local_addr().expect("candidate B addr");
+        assert_ne!(addr_a, addr_b);
+        // Candidate B is reachable but never completes TLS, so candidate A is
+        // the deterministic winner even if the Happy Eyeballs stagger fires.
+        let sink_task = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener_b.accept().await {
+                let _held = stream;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+
+        let mock_tls = Arc::clone(&server_tls);
+        let expected_target = target.clone();
+        let mock_task = tokio::spawn(async move {
+            let (stream, _) = listener_a.accept().await.expect("accept candidate A");
+            let mut tls = TlsAcceptor::from(mock_tls)
+                .accept(stream)
+                .await
+                .expect("multi-candidate mock tls accept");
+            let first = timeout(IO_TIMEOUT, read_frame_max(&mut tls, 128))
+                .await
+                .expect("first frame timeout")
+                .expect("first frame read")
+                .expect("first frame present");
+            assert!(
+                matches!(
+                    first,
+                    Frame::AuthHello {
+                        channel: ChannelKind::Direct,
+                        ..
+                    }
+                ),
+                "expected AuthHello before AuthAck, got {first:?}"
+            );
+            assert!(
+                timeout(Duration::from_millis(100), read_frame_max(&mut tls, 512))
+                    .await
+                    .is_err(),
+                "multi-candidate dial must not pipeline DirectOpen before AuthAck"
+            );
+            write_frame(
+                &mut tls,
+                &Frame::AuthAck {
+                    version: PROTOCOL_VERSION,
+                    ok: true,
+                    code: AuthCode::Ok,
+                },
+            )
+            .await
+            .expect("write auth ack");
+            let open = timeout(IO_TIMEOUT, read_frame_max(&mut tls, 512))
+                .await
+                .expect("direct open timeout")
+                .expect("direct open read")
+                .expect("direct open present");
+            assert_eq!(
+                open,
+                Frame::DirectOpen {
+                    target: expected_target,
+                }
+            );
+            write_frame(
+                &mut tls,
+                &Frame::DirectAck {
+                    ok: true,
+                    code: DirectAckCode::Ok,
+                },
+            )
+            .await
+            .expect("write direct ack");
+
+            let mut received = vec![0u8; payload.len()];
+            timeout(IO_TIMEOUT, tls.read_exact(&mut received))
+                .await
+                .expect("payload timeout")
+                .expect("payload read");
+            assert_eq!(&received, payload);
+            tls.write_all(payload).await.expect("write echo");
+            tls.flush().await.expect("flush echo");
+            let _ = tls.shutdown().await;
+        });
+
+        let mut stream = open_direct_tcp_candidates([addr_a, addr_b], &client, target)
+            .await
+            .expect("multi-candidate direct open");
+        stream.write_all(payload).await.expect("write payload");
+        stream.flush().await.expect("flush payload");
+        let mut reply = vec![0u8; payload.len()];
+        timeout(IO_TIMEOUT, stream.read_exact(&mut reply))
+            .await
+            .expect("echo timeout")
+            .expect("echo read");
+        assert_eq!(&reply, payload);
+        drop(stream);
+        mock_task.await.expect("multi-candidate mock join");
+        sink_task.abort();
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_sequential_client_still_works_with_server() {
     timeout(TEST_TIMEOUT, async {
         let echo = spawn_tcp_echo().await;
@@ -1456,6 +1576,99 @@ async fn direct_sequential_opens_reuse_client_tls_arc() {
                 })
             );
         }
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_reused_client_tls_resumes() {
+    timeout(TEST_TIMEOUT, async {
+        let TlsMaterial {
+            server: server_tls,
+            client: client_tls,
+            ..
+        } = tls_material();
+        let client = client_config(Arc::clone(&client_tls), test_key(0x11));
+        let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443);
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind resumed mock");
+        let addr = listener.local_addr().expect("resumed mock addr");
+        let mock_tls = Arc::clone(&server_tls);
+        let mock_task = tokio::spawn(async move {
+            let acceptor = TlsAcceptor::from(mock_tls);
+            let mut kinds = Vec::new();
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.expect("accept resumed mock");
+                let mut tls = acceptor
+                    .accept(stream)
+                    .await
+                    .expect("resumed mock tls accept");
+                kinds.push(
+                    tls.get_ref()
+                        .1
+                        .handshake_kind()
+                        .expect("server handshake kind"),
+                );
+                let hello = timeout(IO_TIMEOUT, read_frame_max(&mut tls, 128))
+                    .await
+                    .expect("auth hello timeout")
+                    .expect("auth hello read")
+                    .expect("auth hello present");
+                assert!(matches!(
+                    hello,
+                    Frame::AuthHello {
+                        channel: ChannelKind::Direct,
+                        ..
+                    }
+                ));
+                write_frame(
+                    &mut tls,
+                    &Frame::AuthAck {
+                        version: PROTOCOL_VERSION,
+                        ok: true,
+                        code: AuthCode::Ok,
+                    },
+                )
+                .await
+                .expect("write auth ack");
+                let open = timeout(IO_TIMEOUT, read_frame_max(&mut tls, 512))
+                    .await
+                    .expect("direct open timeout")
+                    .expect("direct open read")
+                    .expect("direct open present");
+                assert!(matches!(open, Frame::DirectOpen { .. }));
+                write_frame(
+                    &mut tls,
+                    &Frame::DirectAck {
+                        ok: true,
+                        code: DirectAckCode::Ok,
+                    },
+                )
+                .await
+                .expect("write direct ack");
+                tls.flush().await.expect("flush direct ack");
+                let _ = timeout(IO_TIMEOUT, tls.shutdown()).await;
+            }
+            kinds
+        });
+
+        let stream = open_direct_tcp(addr, &client, target.clone())
+            .await
+            .expect("first direct open");
+        drop(stream);
+        let stream = open_direct_tcp(addr, &client, target)
+            .await
+            .expect("resumed direct open");
+        drop(stream);
+
+        let kinds = mock_task.await.expect("resumed mock join");
+        assert_eq!(
+            kinds,
+            vec![rustls::HandshakeKind::Full, rustls::HandshakeKind::Resumed]
+        );
     })
     .await
     .expect("test timed out");

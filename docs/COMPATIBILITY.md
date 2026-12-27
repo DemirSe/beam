@@ -501,9 +501,12 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   errors return `DirectError::Client(...)`, never `Unsupported`. Hard TLS,
   timeout, and network errors stay distinct from `Unsupported`, and
   `DirectError::Rejected` marks a target rejection.
-- Direct clients pipeline `AuthHello` and `DirectOpen` in one write after the
-  TLS handshake. The server still sends `AuthAck` before reading `DirectOpen`,
-  so v3 peers that wait for `AuthAck` first remain compatible.
+- Single-candidate Direct dials pipeline `AuthHello` and `DirectOpen` in one
+  write after the TLS handshake. Multi-candidate Happy Eyeballs dials send
+  `AuthHello`, wait for `AuthAck` on the winning session, and only then send
+  `DirectOpen`, so losing attempts never open a target. The server still sends
+  `AuthAck` before reading `DirectOpen`, so v3 peers that wait for `AuthAck`
+  first remain compatible.
 
 ## DNS
 

@@ -285,14 +285,16 @@ impl V2Session {
         Self::connect_candidates_until(candidates, config, channel, version, deadline, None).await
     }
 
-    /// Connects and pipelines `extra_frame` in the same write as `AuthHello`,
-    /// before awaiting `AuthAck`.
+    /// Connects and, for a single unique candidate after family ordering and
+    /// deduplication, pipelines `extra_frame` in the same write as `AuthHello`
+    /// before awaiting `AuthAck`. Returns the session and whether `extra_frame`
+    /// was pipelined.
     pub(crate) async fn connect_candidates_pipelined<I>(
         candidates: I,
         config: &V2ClientConfig,
         channel: ChannelKind,
         extra_frame: &Frame,
-    ) -> Result<Self, V2ClientError>
+    ) -> Result<(Self, bool), V2ClientError>
     where
         I: IntoIterator<Item = SocketAddr>,
     {
@@ -302,15 +304,20 @@ impl V2Session {
         let deadline = tokio::time::Instant::now()
             .checked_add(config.connect_timeout)
             .ok_or(V2ClientError::Timeout)?;
-        Self::connect_candidates_until(
-            candidates,
+        let addrs: Vec<SocketAddr> = candidates.into_iter().collect();
+        let single_candidate =
+            crate::happy_eyeballs::interleave_address_families(&addrs).len() == 1;
+        let extra_frame = single_candidate.then(|| Arc::new(extra_frame.clone()));
+        let session = Self::connect_candidates_until(
+            addrs,
             config,
             channel,
             PROTOCOL_VERSION,
             deadline,
-            Some(Arc::new(extra_frame.clone())),
+            extra_frame,
         )
-        .await
+        .await?;
+        Ok((session, single_candidate))
     }
 
     async fn connect_candidates_until<I>(
@@ -1312,10 +1319,11 @@ mod tests {
             let extra = Frame::DirectOpen {
                 target: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443),
             };
-            let session =
+            let (session, extra_sent) =
                 V2Session::connect_candidates_pipelined([addr], &cfg, ChannelKind::Direct, &extra)
                     .await
                     .expect("pipelined connect");
+            assert!(extra_sent, "single candidate must pipeline DirectOpen");
             drop(session);
             mock_task.await.expect("mock task join");
         })

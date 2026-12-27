@@ -128,7 +128,7 @@ where
 {
     validate_direct_target(&target)?;
     let open = Frame::DirectOpen { target };
-    let mut session = match V2Session::connect_candidates_pipelined(
+    let (mut session, extra_sent) = match V2Session::connect_candidates_pipelined(
         candidates,
         config,
         super::frame::ChannelKind::Direct,
@@ -143,6 +143,9 @@ where
         Err(V2ClientError::AuthRejected) => return Err(DirectError::Unsupported),
         Err(error) => return Err(DirectError::Client(error)),
     };
+    if !extra_sent {
+        session.send(&open).await?;
+    }
 
     let ack = match session.recv_timeout(direct_ack_timeout(config)).await? {
         Some(ack) => ack,
