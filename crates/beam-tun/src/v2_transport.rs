@@ -386,6 +386,7 @@ pub(crate) enum V2GateAdmission {
 enum V2TcpLane {
     Control,
     Bulk,
+    Routed,
 }
 
 impl fmt::Debug for V2Transport {
@@ -721,22 +722,27 @@ impl V2Transport {
             .map(|(stream, _)| stream)
     }
 
-    /// Opens a relay TCP stream on the `Bulk` lane for a caller that already
-    /// passed the engine [`DialGate`] (and holds its permit for the dial's
-    /// duration), so the outage probe is not consumed twice.
+    /// Opens a proxied TCP stream for a caller that already passed the engine
+    /// [`DialGate`] (and holds its permit for the dial's duration), so the
+    /// outage probe is not consumed twice.
+    ///
+    /// Normal flows use Control-first destination-aware routing. The single
+    /// outage probe keeps the fresh `Bulk` dial so it validates a new
+    /// connection instead of reusing the warm `Control` mux.
     pub(crate) async fn open_tcp_admitted(
         &self,
         dst: SocketAddr,
         admission: V2GateAdmission,
     ) -> Result<V2TcpStream, V2MuxError> {
         let target = TargetAddr::try_from(normalize_socket_addr(dst))?;
-        self.open_tcp_target_inner(
-            target,
-            V2TcpLane::Bulk,
-            V2ConnectOptions::normal(Some(admission)),
-        )
-        .await
-        .map(|(stream, _)| stream)
+        let lane = if admission == V2GateAdmission::OutageProbe {
+            V2TcpLane::Bulk
+        } else {
+            V2TcpLane::Routed
+        };
+        self.open_tcp_target_inner(target, lane, V2ConnectOptions::normal(Some(admission)))
+            .await
+            .map(|(stream, _)| stream)
     }
 
     /// Opens an interactive TCP stream on the `Control` lane. The stream does
@@ -801,10 +807,11 @@ impl V2Transport {
                         mux.open_bulk_tcp_with_fresh(target.clone()).await
                     }
                 }
+                V2TcpLane::Routed => mux.open_tcp_routed(target.clone()).await,
             };
             match result {
                 Ok((stream, fresh_bulk_handshake)) => {
-                    if fresh_bulk_handshake && matches!(lane, V2TcpLane::Bulk) {
+                    if fresh_bulk_handshake {
                         if let Some(gate) = self.inner.dial_gate.as_ref() {
                             gate.record_success();
                         }
@@ -817,7 +824,7 @@ impl V2Transport {
                     return Ok((stream, mux_generation));
                 }
                 Err(V2MuxError::Closed) if attempt == 0 => {
-                    if matches!(lane, V2TcpLane::Bulk) && !mux.is_closed() {
+                    if matches!(lane, V2TcpLane::Bulk | V2TcpLane::Routed) && !mux.is_closed() {
                         continue;
                     }
                     self.drop_mux_if_current(&mux).await;
@@ -1695,6 +1702,207 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn routed_tcp_control_first_and_heavy_destination_bulk() {
+        use beam_core::v2::BULK_THRESHOLD_BYTES;
+        use beam_core::v2::frame::TargetAddr;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let (_addr, config, server_task) = test_support::start_test_v2_server().await;
+            let (echo, echo_task) = spawn_test_echo().await;
+            let (sink, sink_task) = spawn_test_sink().await;
+            let transport = V2Transport::new(config, None, Arc::new(DropCounters::default()));
+            let echo_target = TargetAddr::try_from(echo).expect("echo target");
+            let sink_target = TargetAddr::try_from(sink).expect("sink target");
+
+            let mut small = transport
+                .open_tcp_admitted(echo, V2GateAdmission::Normal)
+                .await
+                .expect("small control flow");
+            small.write_all(b"interactive").await.expect("write small");
+            let mut reply = [0u8; 11];
+            small
+                .read_exact(&mut reply)
+                .await
+                .expect("read small reply");
+            assert_eq!(&reply, b"interactive");
+
+            let mux = transport.ensure_connected().await.expect("connect mux");
+            assert_eq!(mux.bulk_epoch(), 0, "small flow must not create Bulk lane");
+            assert_eq!(mux.control_stream_count(), 1);
+            assert!(!mux.is_destination_heavy(&echo_target));
+
+            let mut heavy = transport
+                .open_tcp_admitted(sink, V2GateAdmission::Normal)
+                .await
+                .expect("heavy control flow");
+            assert_eq!(mux.bulk_epoch(), 0);
+            assert_eq!(mux.control_stream_count(), 2);
+            let chunk = vec![0x5au8; 16 * 1024];
+            let mut remaining = BULK_THRESHOLD_BYTES;
+            while remaining > 0 {
+                let n = remaining.min(chunk.len());
+                heavy
+                    .write_all(&chunk[..n])
+                    .await
+                    .expect("write heavy bytes");
+                remaining -= n;
+            }
+            assert!(
+                mux.is_destination_heavy(&sink_target),
+                "256 KiB must mark destination heavy"
+            );
+            heavy
+                .write_all(b"still-open")
+                .await
+                .expect("in-flight Control stream must stay open");
+            assert_eq!(
+                mux.control_stream_count(),
+                2,
+                "in-flight Control stream must not be replaced"
+            );
+
+            let mut heavy_next = transport
+                .open_tcp_admitted(sink, V2GateAdmission::Normal)
+                .await
+                .expect("heavy destination Bulk flow");
+            assert_eq!(
+                mux.bulk_epoch(),
+                1,
+                "heavy destination must open the lazy Bulk lane"
+            );
+            assert_eq!(
+                mux.control_stream_count(),
+                2,
+                "heavy flow must not consume a Control slot"
+            );
+            heavy_next
+                .write_all(b"bulk-data")
+                .await
+                .expect("write heavy Bulk flow");
+
+            let mut small_next = transport
+                .open_tcp_admitted(echo, V2GateAdmission::Normal)
+                .await
+                .expect("second small flow");
+            assert_eq!(
+                mux.bulk_epoch(),
+                1,
+                "Control flow must not create a second Bulk lane"
+            );
+            assert_eq!(
+                mux.control_stream_count(),
+                3,
+                "destination A must still open on Control"
+            );
+            small_next.write_all(b"a").await.expect("write A");
+            let mut a_reply = [0u8; 1];
+            small_next.read_exact(&mut a_reply).await.expect("read A");
+            assert_eq!(&a_reply, b"a");
+
+            drop(small_next);
+            drop(small);
+            drop(heavy);
+            drop(heavy_next);
+            transport.reset().await;
+            echo_task.abort();
+            sink_task.abort();
+            server_task.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn routed_tcp_control_headroom_falls_back_to_bulk() {
+        use beam_core::v2::client::V2ClientConfig;
+        use beam_core::v2::frame::TargetAddr;
+        use beam_core::v2::mux::CONTROL_RESERVED_STREAMS;
+        use tokio::io::AsyncWriteExt;
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let (_addr, config, server_task) = test_support::start_test_v2_server().await;
+            let (echo, echo_task) = spawn_test_echo().await;
+            let limit = CONTROL_RESERVED_STREAMS + 3;
+            let source = config.client();
+            let client = V2ClientConfig::new(
+                Arc::clone(&source.tls),
+                source.sni.clone(),
+                source.key.clone(),
+            )
+            .with_max_streams_per_lane(limit);
+            let config = Arc::new(V2EngineConfig::new(client, config.server_candidates()));
+            let transport = V2Transport::new(config, None, Arc::new(DropCounters::default()));
+            let mux = transport.ensure_connected().await.expect("connect mux");
+            let target = TargetAddr::try_from(echo).expect("echo target");
+
+            let mut held = Vec::new();
+            for _ in 0..limit - CONTROL_RESERVED_STREAMS {
+                held.push(
+                    transport
+                        .open_control_tcp_target(target.clone())
+                        .await
+                        .expect("forced Control flow"),
+                );
+            }
+            assert_eq!(mux.control_stream_count(), 3);
+
+            let mut fallback = transport
+                .open_tcp_admitted(echo, V2GateAdmission::Normal)
+                .await
+                .expect("headroom fallback Bulk flow");
+            assert_eq!(
+                mux.bulk_epoch(),
+                1,
+                "exhausted Control headroom must route new TCP to Bulk"
+            );
+            assert_eq!(
+                mux.control_stream_count(),
+                3,
+                "fallback Bulk flow must not consume a reserved Control slot"
+            );
+
+            let doh_like = transport
+                .open_control_tcp_target(target.clone())
+                .await
+                .expect("reserved Control slot must remain usable");
+            assert_eq!(mux.control_stream_count(), 4);
+            drop(doh_like);
+            assert_eq!(mux.control_stream_count(), 3);
+
+            drop(held.pop().expect("held Control stream"));
+            assert_eq!(mux.control_stream_count(), 2);
+            let mut routed_control = transport
+                .open_tcp_admitted(echo, V2GateAdmission::Normal)
+                .await
+                .expect("restored Control headroom flow");
+            assert_eq!(
+                mux.bulk_epoch(),
+                1,
+                "restored Control open must not create a fresh Bulk lane"
+            );
+            assert_eq!(mux.control_stream_count(), 3);
+            routed_control
+                .write_all(b"ok")
+                .await
+                .expect("write routed Control");
+            fallback
+                .write_all(b"bulk-ok")
+                .await
+                .expect("write fallback Bulk");
+
+            drop(routed_control);
+            drop(fallback);
+            drop(held);
+            transport.reset().await;
+            echo_task.abort();
+            server_task.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reset_aborts_mux_immediately_while_handles_hold_arc() {
         tokio::time::timeout(Duration::from_secs(10), async {
             let (_addr, config, server_task) = test_support::start_test_v2_server().await;
@@ -1746,6 +1954,30 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
                                     break;
                                 }
                             }
+                        }
+                    }
+                });
+            }
+        });
+        (addr, task)
+    }
+
+    async fn spawn_test_sink() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind sink");
+        let addr = listener.local_addr().expect("sink addr");
+        let task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 16 * 1024];
+                    loop {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
                         }
                     }
                 });

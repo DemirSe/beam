@@ -15,7 +15,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf, split};
@@ -44,6 +44,8 @@ const STREAM_RX_QUEUE: usize = 32;
 const UDP_RX_QUEUE: usize = 64;
 /// Maximum concurrent in-flight pings.
 const MAX_PENDING_PINGS: usize = 32;
+/// Control-lane stream slots reserved for DoH, UDP, and control traffic.
+pub const CONTROL_RESERVED_STREAMS: usize = 32;
 /// Minimum automatic ping interval so a tiny `io_timeout` cannot hot-loop.
 const MIN_AUTO_PING_INTERVAL: Duration = Duration::from_millis(10);
 /// Minimum automatic pong deadline.
@@ -920,7 +922,7 @@ pub struct V2MuxClient {
     bulk_connect_backoff: Mutex<Option<tokio::time::Instant>>,
     bulk_epoch: AtomicU64,
     next_stream_id: AtomicU32,
-    tracker: Mutex<HybridChannelTracker>,
+    tracker: Arc<Mutex<HybridChannelTracker>>,
 }
 
 fn snapshot_candidates(server_candidates: &RwLock<Vec<SocketAddr>>) -> Vec<SocketAddr> {
@@ -1000,7 +1002,7 @@ impl V2MuxClient {
             bulk_connect_backoff: Mutex::new(None),
             bulk_epoch: AtomicU64::new(0),
             next_stream_id: AtomicU32::new(1),
-            tracker: Mutex::new(HybridChannelTracker::default()),
+            tracker: Arc::new(Mutex::new(HybridChannelTracker::default())),
         })
     }
 
@@ -1031,6 +1033,46 @@ impl V2MuxClient {
     /// Opens an interactive TCP stream to a socket address (IPv6 fails closed).
     pub async fn open_tcp_addr(&self, target: SocketAddr) -> Result<V2TcpStream, V2MuxError> {
         self.open_tcp(TargetAddr::try_from(target)?).await
+    }
+
+    /// Opens a proxied TCP stream using Control-first destination-aware routing.
+    ///
+    /// A new destination starts on the `Control` lane while the lane keeps at
+    /// least [`CONTROL_RESERVED_STREAMS`] free stream slots and the
+    /// destination is not heavy. Heavy destinations and flows with no Control
+    /// headroom use the lazy `Bulk` lane. The boolean is true when this call
+    /// created a fresh `Bulk` lane.
+    pub async fn open_tcp_routed(
+        &self,
+        target: TargetAddr,
+    ) -> Result<(V2TcpStream, bool), V2MuxError> {
+        validate_target_addr(&target)?;
+        if !self.is_destination_heavy(&target) {
+            let stream = self
+                .open_tcp_on_lane_inner(
+                    &self.control,
+                    target.clone(),
+                    CONTROL_RESERVED_STREAMS,
+                    true,
+                )
+                .await?;
+            if let Some(stream) = stream {
+                return Ok((stream, false));
+            }
+        }
+        self.open_bulk_tcp_with_fresh(target).await
+    }
+
+    /// Returns whether `target` is currently marked heavy.
+    pub fn is_destination_heavy(&self, target: &TargetAddr) -> bool {
+        self.tracker.lock().map_or(true, |mut tracker| {
+            tracker.is_destination_heavy(target, Instant::now())
+        })
+    }
+
+    /// Number of active streams (TCP and UDP) on the `Control` lane.
+    pub fn control_stream_count(&self) -> usize {
+        self.control.streams.lock().map_or(0, |map| map.len())
     }
 
     /// Opens a high-throughput TCP stream on the lazy `Bulk` lane.
@@ -1167,6 +1209,18 @@ impl V2MuxClient {
         lane: &LaneState,
         target: TargetAddr,
     ) -> Result<V2TcpStream, V2MuxError> {
+        self.open_tcp_on_lane_inner(lane, target, 0, false)
+            .await?
+            .ok_or(V2MuxError::LimitReached)
+    }
+
+    async fn open_tcp_on_lane_inner(
+        &self,
+        lane: &LaneState,
+        target: TargetAddr,
+        reserve_slots: usize,
+        track_control: bool,
+    ) -> Result<Option<V2TcpStream>, V2MuxError> {
         if lane.is_closed() {
             return Err(V2MuxError::Closed);
         }
@@ -1178,7 +1232,11 @@ impl V2MuxClient {
             if lane.is_closed() {
                 return Err(V2MuxError::Closed);
             }
-            if map.len() >= self.config.stream_limit() {
+            let limit = self.config.stream_limit();
+            if reserve_slots > 0 && map.len() >= limit.saturating_sub(reserve_slots) {
+                return Ok(None);
+            }
+            if map.len() >= limit {
                 return Err(V2MuxError::LimitReached);
             }
             map.insert(
@@ -1191,6 +1249,10 @@ impl V2MuxClient {
                 },
             );
         }
+        let control_tracking = track_control.then(|| ControlTracking {
+            tracker: Arc::clone(&self.tracker),
+            target: target.clone(),
+        });
         let map_guard = StreamMapGuard::new(Arc::clone(&lane.streams), stream_id);
         let open_frame = Frame::StreamOpen { stream_id, target };
         if lane.outbound.send(open_frame).await.is_err() {
@@ -1200,7 +1262,7 @@ impl V2MuxClient {
             return Err(V2MuxError::Closed);
         }
         map_guard.disarm();
-        Ok(V2TcpStream {
+        Ok(Some(V2TcpStream {
             stream_id,
             outbound: lane.outbound.clone(),
             closer: lane.closer.clone(),
@@ -1215,7 +1277,8 @@ impl V2MuxClient {
             half_close_sent: false,
             close_sent: false,
             close_code,
-        })
+            control_tracking,
+        }))
     }
 
     /// Registers a UDP stream on the `Control` lane with its own bounded reply queue.
@@ -1387,6 +1450,11 @@ impl V2MuxClient {
     }
 }
 
+struct ControlTracking {
+    tracker: Arc<Mutex<HybridChannelTracker>>,
+    target: TargetAddr,
+}
+
 /// Async TCP stream multiplexed over a [`V2MuxClient`] lane.
 pub struct V2TcpStream {
     stream_id: u32,
@@ -1403,6 +1471,7 @@ pub struct V2TcpStream {
     half_close_sent: bool,
     close_sent: bool,
     close_code: Arc<OnceLock<CloseCode>>,
+    control_tracking: Option<ControlTracking>,
 }
 
 #[derive(Clone, Copy)]
@@ -1432,6 +1501,15 @@ impl V2TcpStream {
     }
 }
 
+fn record_control_bytes(stream_id: u32, tracking: Option<&ControlTracking>, bytes: usize) {
+    let Some(tracking) = tracking else {
+        return;
+    };
+    if let Ok(mut tracker) = tracking.tracker.lock() {
+        tracker.record_control_bytes(stream_id, &tracking.target, bytes, Instant::now());
+    }
+}
+
 impl AsyncRead for V2TcpStream {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -1446,6 +1524,7 @@ impl AsyncRead for V2TcpStream {
                 let n = buf.remaining().min(self.read_buf.len());
                 buf.put_slice(&self.read_buf[..n]);
                 let _ = self.read_buf.split_to(n);
+                record_control_bytes(self.stream_id, self.control_tracking.as_ref(), n);
                 return Poll::Ready(Ok(()));
             }
             if let Some(end) = self.read_end {
@@ -1517,6 +1596,7 @@ impl AsyncWrite for V2TcpStream {
                         stream_id: self.stream_id,
                         data,
                     });
+                    record_control_bytes(self.stream_id, self.control_tracking.as_ref(), n);
                     return Poll::Ready(Ok(n));
                 }
                 Poll::Ready(Err(_)) => {
@@ -1535,6 +1615,7 @@ impl AsyncWrite for V2TcpStream {
                         stream_id: self.stream_id,
                         data,
                     });
+                    record_control_bytes(self.stream_id, self.control_tracking.as_ref(), n);
                     return Poll::Ready(Ok(n));
                 }
                 Err(mpsc::error::TrySendError::Closed(())) => {
@@ -1560,6 +1641,7 @@ impl AsyncWrite for V2TcpStream {
                     stream_id: self.stream_id,
                     data,
                 });
+                record_control_bytes(self.stream_id, self.control_tracking.as_ref(), n);
                 Poll::Ready(Ok(n))
             }
             Poll::Ready(Err(_)) => Poll::Ready(Err(io::Error::new(
@@ -1635,6 +1717,11 @@ impl AsyncWrite for V2TcpStream {
 impl Drop for V2TcpStream {
     fn drop(&mut self) {
         self.write_closed = true;
+        if let Some(tracking) = self.control_tracking.as_ref()
+            && let Ok(mut tracker) = tracking.tracker.lock()
+        {
+            tracker.remove_stream(self.stream_id);
+        }
         if let Ok(mut map) = self.streams.lock() {
             map.remove(&self.stream_id);
         }
@@ -2073,7 +2160,7 @@ mod tests {
             bulk_connect_backoff: Mutex::new(None),
             bulk_epoch: AtomicU64::new(0),
             next_stream_id: AtomicU32::new(1),
-            tracker: Mutex::new(HybridChannelTracker::default()),
+            tracker: Arc::new(Mutex::new(HybridChannelTracker::default())),
         }
     }
 
@@ -2117,7 +2204,7 @@ mod tests {
             bulk_connect_backoff: Mutex::new(None),
             bulk_epoch: AtomicU64::new(0),
             next_stream_id: AtomicU32::new(1),
-            tracker: Mutex::new(HybridChannelTracker::default()),
+            tracker: Arc::new(Mutex::new(HybridChannelTracker::default())),
         };
         assert!(!client.is_closed());
         client.abort();
@@ -2354,6 +2441,7 @@ mod tests {
             half_close_sent: false,
             close_sent: false,
             close_code,
+            control_tracking: None,
         }
     }
 

@@ -1223,15 +1223,31 @@ async fn v2_engine_dns_uses_control_while_bulk_relay_active() {
         dns_cfg.custom_root_certs = vec![cert];
         dns_cfg.query_timeout = Duration::from_secs(3);
         engine_cfg.dns = Some(dns_cfg);
+        let parsed = link::parse(&server.link).expect("parse link");
+        let client = beam_core::v2::client::V2ClientConfig::from_link(&parsed)
+            .expect("v2 client config")
+            .with_max_streams_per_lane(beam_core::v2::mux::CONTROL_RESERVED_STREAMS + 1);
+        let v2_config = V2EngineConfig::from_shared(Arc::new(client), [server.addr]);
         let engine_task = tokio::spawn(run_tun_engine_with_transport(
             engine_tun,
             ProxyTcpStack::new(TcpStackConfig::default()),
             engine_cfg,
-            TunTransport::v2(server.engine_config()),
+            TunTransport::v2(v2_config),
             shutdown_rx,
         ));
 
-        // Start a Bulk-lane TCP relay flow and keep it open while DNS runs.
+        // One small relay takes the only non-reserved Control TCP slot.
+        let control_relay =
+            engine_tcp_round_trip(&mut host_tun, 45_399, 3_000, echo, b"control-while-bulk").await;
+        assert_eq!(control_relay, b"control-while-bulk");
+        assert_eq!(
+            server.accepted.load(Ordering::Acquire),
+            1,
+            "first small relay must start on Control"
+        );
+
+        // The next relay falls back to Bulk because the 32 reserved Control
+        // slots for DoH/UDP must stay free. Keep it open while DNS runs.
         let relay =
             engine_tcp_round_trip(&mut host_tun, 45_400, 4_000, echo, b"bulk-while-dns").await;
         assert_eq!(relay, b"bulk-while-dns");

@@ -131,7 +131,7 @@ impl CloseCode {
 }
 
 /// Validated stream or datagram target. IPv6 is intentionally unsupported.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TargetAddr {
     /// IPv4 address and nonzero port.
     Ipv4(Ipv4Addr, u16),

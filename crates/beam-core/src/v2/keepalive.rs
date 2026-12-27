@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
+use crate::v2::frame::TargetAddr;
 use crate::v2::{BULK_THRESHOLD_BYTES, DEBUG_LOG_TTL_SECS};
 
 /// Default keepalive interval while the device is active.
@@ -23,6 +24,12 @@ pub const DEFAULT_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Maximum number of streams tracked by [`HybridChannelTracker`].
 pub const MAX_STREAMS: usize = 4096;
+
+/// Maximum number of destinations tracked by [`HybridChannelTracker`].
+pub const MAX_DESTINATIONS: usize = 256;
+
+/// Lifetime of a tracked destination without transferred bytes.
+pub const DESTINATION_TTL: Duration = Duration::from_secs(5 * 60);
 
 /// Default capacity of the high-priority lane in [`PriorityQueue`].
 pub const DEFAULT_HIGH_CAPACITY: usize = 256;
@@ -162,6 +169,12 @@ pub enum TrackerConfigError {
     /// Promotion threshold was zero.
     #[error("hybrid channel tracker promotion threshold must be non-zero")]
     ZeroThreshold,
+    /// Maximum tracked destination count was zero.
+    #[error("hybrid channel tracker destination capacity must be non-zero")]
+    ZeroDestinationCapacity,
+    /// Tracked destination TTL was zero.
+    #[error("hybrid channel tracker destination TTL must be non-zero")]
+    ZeroDestinationTtl,
 }
 
 #[derive(Debug, Clone)]
@@ -170,13 +183,23 @@ struct StreamState {
     promoted: bool,
 }
 
-/// Bounded per-stream byte tracker that promotes streams from the control
-/// channel to the bulk channel once they cross a byte threshold.
+#[derive(Debug, Clone)]
+struct DestinationState {
+    total_bytes: usize,
+    last_activity: Instant,
+}
+
+/// Bounded per-stream and per-destination byte tracker that promotes streams
+/// and heavy destinations from the control channel to the bulk channel once
+/// they cross a byte threshold.
 #[derive(Debug, Clone)]
 pub struct HybridChannelTracker {
     max_streams: usize,
     threshold: usize,
     streams: HashMap<u32, StreamState>,
+    max_destinations: usize,
+    destination_ttl: Duration,
+    destinations: HashMap<TargetAddr, DestinationState>,
 }
 
 impl Default for HybridChannelTracker {
@@ -185,6 +208,9 @@ impl Default for HybridChannelTracker {
             max_streams: MAX_STREAMS,
             threshold: BULK_THRESHOLD_BYTES,
             streams: HashMap::new(),
+            max_destinations: MAX_DESTINATIONS,
+            destination_ttl: DESTINATION_TTL,
+            destinations: HashMap::new(),
         }
     }
 }
@@ -202,7 +228,27 @@ impl HybridChannelTracker {
             max_streams,
             threshold,
             streams: HashMap::new(),
+            max_destinations: MAX_DESTINATIONS,
+            destination_ttl: DESTINATION_TTL,
+            destinations: HashMap::new(),
         })
+    }
+
+    /// Overrides the destination table capacity and TTL.
+    pub fn with_destination_limits(
+        mut self,
+        max_destinations: usize,
+        destination_ttl: Duration,
+    ) -> Result<Self, TrackerConfigError> {
+        if max_destinations == 0 {
+            return Err(TrackerConfigError::ZeroDestinationCapacity);
+        }
+        if destination_ttl.is_zero() {
+            return Err(TrackerConfigError::ZeroDestinationTtl);
+        }
+        self.max_destinations = max_destinations;
+        self.destination_ttl = destination_ttl;
+        Ok(self)
     }
 
     /// Configured maximum number of tracked streams.
@@ -267,6 +313,95 @@ impl HybridChannelTracker {
     /// Forgets tracking state for `stream_id`, returning whether it existed.
     pub fn remove_stream(&mut self, stream_id: u32) -> bool {
         self.streams.remove(&stream_id).is_some()
+    }
+
+    /// Configured maximum number of tracked destinations.
+    pub const fn max_destinations(&self) -> usize {
+        self.max_destinations
+    }
+
+    /// Configured destination TTL.
+    pub const fn destination_ttl(&self) -> Duration {
+        self.destination_ttl
+    }
+
+    /// Number of destinations currently tracked, including expired entries
+    /// until the next prune.
+    pub fn destination_count(&self) -> usize {
+        self.destinations.len()
+    }
+
+    fn prune_expired_destinations(&mut self, now: Instant) {
+        let ttl = self.destination_ttl;
+        self.destinations
+            .retain(|_, state| now.saturating_duration_since(state.last_activity) < ttl);
+    }
+
+    /// Returns whether `target` is heavy within the current TTL window.
+    pub fn is_destination_heavy(&mut self, target: &TargetAddr, now: Instant) -> bool {
+        self.prune_expired_destinations(now);
+        self.destinations
+            .get(target)
+            .is_some_and(|state| state.total_bytes >= self.threshold)
+    }
+
+    /// Records bytes for `target`. Returns whether the destination is heavy.
+    ///
+    /// New destinations are not tracked when the map is at capacity unless an
+    /// expired entry can be pruned or the oldest entry can be evicted.
+    pub fn record_destination_bytes(
+        &mut self,
+        target: &TargetAddr,
+        len: usize,
+        now: Instant,
+    ) -> bool {
+        self.prune_expired_destinations(now);
+        if len == 0 {
+            return self
+                .destinations
+                .get(target)
+                .is_some_and(|state| state.total_bytes >= self.threshold);
+        }
+        if let Some(state) = self.destinations.get_mut(target) {
+            state.total_bytes = state.total_bytes.saturating_add(len);
+            state.last_activity = now;
+            return state.total_bytes >= self.threshold;
+        }
+        if self.destinations.len() >= self.max_destinations
+            && let Some(oldest) = self
+                .destinations
+                .iter()
+                .min_by_key(|(_, state)| state.last_activity)
+                .map(|(key, _)| key.clone())
+        {
+            self.destinations.remove(&oldest);
+        }
+        if self.max_destinations > 0 {
+            let heavy = len >= self.threshold;
+            self.destinations.insert(
+                target.clone(),
+                DestinationState {
+                    total_bytes: len,
+                    last_activity: now,
+                },
+            );
+            return heavy;
+        }
+        false
+    }
+
+    /// Records control-lane TCP bytes for a stream and its destination.
+    ///
+    /// Returns whether the destination is now heavy.
+    pub fn record_control_bytes(
+        &mut self,
+        stream_id: u32,
+        target: &TargetAddr,
+        len: usize,
+        now: Instant,
+    ) -> bool {
+        let _ = self.record_bytes(stream_id, len);
+        self.record_destination_bytes(target, len, now)
     }
 }
 
@@ -704,6 +839,89 @@ mod tests {
             HybridChannelTracker::with_limits(1, 0).err(),
             Some(TrackerConfigError::ZeroThreshold)
         );
+        let tracker = tracker_with_limits(8, 100);
+        assert_eq!(
+            tracker
+                .clone()
+                .with_destination_limits(0, Duration::from_secs(60))
+                .err(),
+            Some(TrackerConfigError::ZeroDestinationCapacity)
+        );
+        assert_eq!(
+            tracker.with_destination_limits(4, Duration::ZERO).err(),
+            Some(TrackerConfigError::ZeroDestinationTtl)
+        );
+    }
+
+    #[test]
+    fn tracker_destination_defaults_match_policy() {
+        let tracker = HybridChannelTracker::default();
+        assert_eq!(tracker.max_destinations(), MAX_DESTINATIONS);
+        assert_eq!(tracker.max_destinations(), 256);
+        assert_eq!(tracker.destination_ttl(), DESTINATION_TTL);
+        assert_eq!(tracker.destination_ttl(), Duration::from_secs(300));
+        assert_eq!(tracker.destination_count(), 0);
+    }
+
+    #[test]
+    fn tracker_marks_destination_heavy_at_threshold_and_expires_after_ttl() {
+        use std::net::Ipv4Addr;
+
+        let mut tracker = tracker_with_limits(8, 100);
+        let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443);
+        let now = base_time();
+
+        assert!(!tracker.is_destination_heavy(&target, now));
+        assert!(!tracker.record_control_bytes(1, &target, 60, now));
+        assert_eq!(tracker.bytes_for(1), Some(60));
+        assert!(!tracker.record_destination_bytes(&target, 39, now));
+        assert!(!tracker.is_destination_heavy(&target, now));
+        assert!(tracker.record_control_bytes(1, &target, 1, now));
+        assert_eq!(tracker.bytes_for(1), Some(61));
+        assert!(tracker.is_destination_heavy(&target, now));
+
+        let still_window = after(now, 299);
+        assert!(tracker.is_destination_heavy(&target, still_window));
+        let expired = after(now, 301);
+        assert!(!tracker.is_destination_heavy(&target, expired));
+        assert_eq!(tracker.destination_count(), 0);
+    }
+
+    #[test]
+    fn tracker_destination_table_evicts_oldest_at_capacity() {
+        use std::net::Ipv4Addr;
+
+        let mut tracker = tracker_with_limits(8, 10)
+            .with_destination_limits(3, Duration::from_secs(300))
+            .expect("destination limits");
+        let now = base_time();
+        let destination = |port: u16| TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, port);
+        let a = destination(1001);
+        let b = destination(1002);
+        let c = destination(1003);
+        let d = destination(1004);
+
+        assert!(tracker.record_destination_bytes(&a, 10, now));
+        assert!(tracker.record_destination_bytes(&b, 10, after(now, 1)));
+        assert!(tracker.record_destination_bytes(&c, 10, after(now, 2)));
+        assert_eq!(tracker.destination_count(), 3);
+
+        assert!(tracker.record_destination_bytes(&d, 10, after(now, 3)));
+        assert_eq!(tracker.destination_count(), 3, "map must stay bounded");
+        assert!(!tracker.is_destination_heavy(&a, after(now, 3)));
+        assert!(tracker.is_destination_heavy(&b, after(now, 3)));
+        assert!(tracker.is_destination_heavy(&c, after(now, 3)));
+        assert!(tracker.is_destination_heavy(&d, after(now, 3)));
+
+        for index in 0..16u16 {
+            let extra = destination(2000 + index);
+            let _ = tracker.record_destination_bytes(&extra, 1, after(now, 10 + u64::from(index)));
+            assert!(
+                tracker.destination_count() <= tracker.max_destinations(),
+                "destination map must never grow past its bound"
+            );
+        }
+        assert_eq!(tracker.destination_count(), 3);
     }
 
     #[test]

@@ -336,11 +336,17 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   listener.
 - `beam-tun` v2 boundary: TCP relay and UDP NAT flows lazily connect one
   `Control` mux, gate each dial or reconnect once through `DialGate`, retry one
-  closed lane on open, and drop the mux on a network reset. TCP relay streams
-  open on the lazily created `Bulk` lane, so downloads do not share `Control`
-  with `Ping`, UDP, or interactive streams; the crate-internal
-  `open_control_tcp_target` keeps interactive TCP on `Control` with the same
-  gate and retry rules. TCP uses the relay read/write deadlines; UDP allocates
+  closed lane on open, and drop the mux on a network reset. New proxied TCP
+  flows start on `Control` when the destination is not heavy and the lane
+  keeps at least 32 free stream slots for DoH/UDP/Ping; otherwise they use the
+  lazily created `Bulk` lane. A destination `(ip, port)` becomes heavy after
+  256 KiB of Control-lane RX+TX bytes in a 5 min TTL window, tracked in a
+  bounded 256-entry table. Crossing the threshold never closes or resets the
+  in-flight Control stream; only subsequent flows to that destination use
+  `Bulk`. The crate-internal `open_control_tcp_target` keeps DoH and
+  interactive TCP on `Control` with the same gate and retry rules, and the
+  outage probe keeps a fresh `Bulk` dial. This is a client-side policy with no
+  wire protocol change. TCP uses the relay read/write deadlines; UDP allocates
   one bounded stream per `(src, dst)` flow and closes it with
   `StreamClose(Normal)` on idle expiry. IPv4-mapped and IPv4-compatible IPv6
   targets normalize to IPv4. Genuine non-mapped IPv6 targets fail closed as
@@ -960,7 +966,7 @@ platform-independent core shared with the Android `VpnService` backend.
   `clamp(max_tcp_connections, 64, 128)`. A v2 Android config clamps
   `max_tcp_connections` to `DEFAULT_MAX_STREAMS_PER_LANE` (128) and sizes the
   UDP session table to `clamp(max_tcp_connections, 64, 96)`. The 32 reserved
-  Control-lane stream slots serve DoH and interactive streams. A 64-flow
+  Control-lane stream slots serve DoH, UDP, and control traffic. A 64-flow
   low-RAM profile does not carry the full UDP budget, and the table never
   grows past its limit. The `udp_dropped` counter is approximate on
   abort, reset, and bridge-teardown paths. Its snapshot is taken before
