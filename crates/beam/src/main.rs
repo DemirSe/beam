@@ -1494,55 +1494,77 @@ fn tcp_with_shutdown_handle(
     Ok((stream, shutdown_handle))
 }
 
-fn normalize_lexical(path: &std::path::Path) -> PathBuf {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
-                    out.pop();
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
+#[derive(Clone)]
+enum OwnedPathComponent {
+    Prefix(OsString),
+    RootDir,
+    CurDir,
+    ParentDir,
+    Normal(OsString),
 }
 
+fn path_components_owned(path: &std::path::Path) -> Vec<OwnedPathComponent> {
+    use std::path::Component;
+    path.components()
+        .map(|component| match component {
+            Component::Prefix(prefix) => {
+                OwnedPathComponent::Prefix(prefix.as_os_str().to_os_string())
+            }
+            Component::RootDir => OwnedPathComponent::RootDir,
+            Component::CurDir => OwnedPathComponent::CurDir,
+            Component::ParentDir => OwnedPathComponent::ParentDir,
+            Component::Normal(name) => OwnedPathComponent::Normal(name.to_os_string()),
+        })
+        .collect()
+}
+
+/// Resolves symlinks and `.`/`..` components left-to-right like the kernel,
+/// including missing trailing components.
 fn resolve_v2_tls_path(path: &std::path::Path) -> std::io::Result<PathBuf> {
-    let mut current = normalize_lexical(&std::path::absolute(path)?);
-    for _ in 0..16 {
-        match std::fs::symlink_metadata(&current) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                let target = std::fs::read_link(&current)?;
-                current = if target.is_absolute() {
-                    target
-                } else {
-                    current
-                        .parent()
-                        .unwrap_or(std::path::Path::new("/"))
-                        .join(target)
-                };
-                current = normalize_lexical(&current);
+    let absolute = std::path::absolute(path)?;
+    let mut pending: std::collections::VecDeque<OwnedPathComponent> =
+        path_components_owned(&absolute).into();
+    let mut resolved = PathBuf::new();
+    let mut symlinks = 0usize;
+    while let Some(component) = pending.pop_front() {
+        match component {
+            OwnedPathComponent::Prefix(prefix) => resolved.push(prefix),
+            OwnedPathComponent::RootDir => {
+                resolved.clear();
+                resolved.push(std::path::MAIN_SEPARATOR_STR);
             }
-            Ok(_) => return Ok(std::fs::canonicalize(&current).unwrap_or(current)),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                if let (Some(parent), Some(name)) = (current.parent(), current.file_name())
-                    && let Ok(canon_parent) = std::fs::canonicalize(parent)
-                {
-                    return Ok(normalize_lexical(&canon_parent.join(name)));
+            OwnedPathComponent::CurDir => {}
+            OwnedPathComponent::ParentDir => {
+                resolved.pop();
+            }
+            OwnedPathComponent::Normal(name) => {
+                let candidate = resolved.join(&name);
+                match std::fs::symlink_metadata(&candidate) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        symlinks += 1;
+                        if symlinks > 40 {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::TooManyLinks,
+                                "too many symlink levels in v2 TLS path",
+                            ));
+                        }
+                        let target = std::fs::read_link(&candidate)?;
+                        let mut insert = path_components_owned(&target);
+                        insert.reverse();
+                        for item in insert {
+                            pending.push_front(item);
+                        }
+                    }
+                    Ok(_) => resolved = candidate,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        resolved = candidate;
+                    }
+                    Err(err) => return Err(err),
                 }
-                return Ok(current);
             }
-            Err(err) => return Err(err),
         }
     }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::TooManyLinks,
-        "too many symlink levels in v2 TLS path",
-    ))
+    Ok(resolved)
 }
 
 fn v2_tls_paths_distinct(
@@ -1550,13 +1572,6 @@ fn v2_tls_paths_distinct(
     key_path: &std::path::Path,
 ) -> anyhow::Result<bool> {
     if cert_path == key_path {
-        return Ok(false);
-    }
-    if let (Ok(cert_abs), Ok(key_abs)) = (
-        std::path::absolute(cert_path),
-        std::path::absolute(key_path),
-    ) && normalize_lexical(&cert_abs) == normalize_lexical(&key_abs)
-    {
         return Ok(false);
     }
     let cert_resolved =
@@ -2640,6 +2655,56 @@ key = "AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8"
             let v2 = hard_config.v2.as_ref().expect("v2 section");
             let err = match build_v2_server_config(v2, &hard_config.limits, false) {
                 Ok(_) => panic!("hardlink alias must fail"),
+                Err(err) => err,
+            };
+            assert!(err.to_string().contains("different files"));
+
+            // A symlink followed by `..` resolves against the symlink target,
+            // not lexically.
+            let deep = dir.join("deep");
+            let real = deep.join("real");
+            std::fs::create_dir_all(&real).expect("create symlink target dir");
+            let link = dir.join("dir-link");
+            symlink("deep/real", &link).expect("create relative dir symlink");
+            let via_link = link.join("..").join("x.der");
+            let root_x = dir.join("x.der");
+            let deep_x = deep.join("x.der");
+            let mut distinct_dotdot = config.clone();
+            {
+                let v2 = distinct_dotdot.v2.as_mut().expect("v2 section");
+                v2.cert_path = Some(via_link.to_string_lossy().into_owned());
+                v2.key_path = Some(root_x.to_string_lossy().into_owned());
+            }
+            let v2 = distinct_dotdot.v2.as_ref().expect("v2 section");
+            build_v2_server_config(v2, &distinct_dotdot.limits, false)
+                .expect("symlink/.. path differs from root x");
+            assert!(!via_link.exists() && !root_x.exists() && !deep_x.exists());
+
+            let mut same_dotdot = config.clone();
+            {
+                let v2 = same_dotdot.v2.as_mut().expect("v2 section");
+                v2.cert_path = Some(via_link.to_string_lossy().into_owned());
+                v2.key_path = Some(deep_x.to_string_lossy().into_owned());
+            }
+            let v2 = same_dotdot.v2.as_ref().expect("v2 section");
+            let err = match build_v2_server_config(v2, &same_dotdot.limits, false) {
+                Ok(_) => panic!("symlink/.. alias must fail"),
+                Err(err) => err,
+            };
+            assert!(err.to_string().contains("different files"));
+
+            // Missing components under a symlinked ancestor still resolve.
+            let missing_via_link = link.join("missing").join("cert.der");
+            let missing_via_real = real.join("missing").join("cert.der");
+            let mut missing_alias = config.clone();
+            {
+                let v2 = missing_alias.v2.as_mut().expect("v2 section");
+                v2.cert_path = Some(missing_via_link.to_string_lossy().into_owned());
+                v2.key_path = Some(missing_via_real.to_string_lossy().into_owned());
+            }
+            let v2 = missing_alias.v2.as_ref().expect("v2 section");
+            let err = match build_v2_server_config(v2, &missing_alias.limits, false) {
+                Ok(_) => panic!("missing symlink ancestor alias must fail"),
                 Err(err) => err,
             };
             assert!(err.to_string().contains("different files"));
