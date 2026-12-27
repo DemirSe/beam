@@ -432,6 +432,60 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   errors send `StreamClose(Reset)`. Server UDP idle cleanup still sends
   `StreamClose(Timeout)`. Stream idle time resets on reads, writes, and
   half-close shutdown with the same `idle_timeout / 16` refresh throttle.
+- Bulk-Direct keeps `PROTOCOL_VERSION = 3` and adds channel value 3
+  (`ChannelKind::Direct`). The channel byte remains covered by the
+  `AuthHello` HMAC; `Direct` uses the same timestamp window, nonce, and shared
+  server `ReplayCache` as `Control` and `Bulk`. Authentication failures,
+  replays, and invalid frames on `Direct` close silently with no cover or
+  response bytes.
+- `DirectOpen { target }` has wire tag 10 and reuses the exact `TargetAddr`
+  encoding. `DirectAck { ok, code }` has wire tag 11 with codes `Ok = 0`,
+  `Rejected = 1`, `Unsupported = 2`, and `Limit = 3`; `ok` must agree with the
+  code. These two frames are valid only on `Direct`: any other tag or frame on
+  `Direct`, and tags 10 or 11 on `Control` or `Bulk`, close the connection.
+  After `DirectAck(Ok)` the connection carries one raw TCP byte stream inside
+  TLS 1.3 records with zero Beam frame headers. The server validates targets
+  with the existing v2 DNS and outbound egress policy (no SSRF bypass), dials
+  with the existing dial deadline, and applies the existing push-port
+  keepalive and idle floor. One `Direct` connection carries one stream.
+- The server enforces a bounded per-identity direct connection cap:
+  `V2ServerConfig::max_direct_per_user` defaults to 64 and clamps to 512 with
+  `V2ServerConfig::with_max_direct_per_user` (`0` rejects every open). An open
+  over the cap receives `DirectAck(Limit)`, a rejected or failed target dial
+  receives `DirectAck(Rejected)`, and the slot releases when the direct
+  connection ends.
+- Server transport selection is a fallback ladder. On Linux it upgrades to
+  kTLS plus `splice(2)` only when `probe_ktls_support()` is true, the v2
+  server TLS config has `enable_secret_extraction = true`, the negotiated
+  suite is AES-128-GCM, AES-256-GCM, or ChaCha20-Poly1305, and both directions
+  are drained (no queued TLS writes and no buffered plaintext). For AES-GCM the
+  12-byte TLS 1.3 IV splits into the first 4 bytes as kTLS `salt` and the last
+  8 bytes as kTLS `iv`; ChaCha20-Poly1305 uses the 12-byte `iv`; record
+  sequence numbers use big-endian encoding. When the pre-check fails before
+  the socket is touched, the same connection seamlessly uses a userspace TLS
+  1.3 relay. If secret extraction or kernel installation fails after the
+  pre-check, including a partial `TLS_TX` success followed by `TLS_RX`
+  failure, the server aborts and closes the socket immediately and never falls
+  back to userspace TLS on a half-installed kTLS socket.
+- Direct half-close flushes pending TLS records and sends a bare TCP FIN
+  (`shutdown_write`), not `close_notify`; the client maps that FIN
+  (`UnexpectedEof`) to clean EOF and keeps the opposite direction usable. Idle
+  timeout, lifetime expiry, or a relay error shuts down both TCP directions
+  with `shutdown_write`. A single direct stream is capped at 32 GiB per
+  direction and 24 h lifetime, safely below the TLS 1.3 AES-GCM automatic
+  `KeyUpdate` threshold. Any post-Ack TLS control record on kTLS surfaces as a
+  kTLS read or `splice` error and closes both sides instead of risking key
+  state desync.
+- The client API is `beam_core::v2::direct::open_direct_tcp`,
+  `open_direct_tcp_candidates`, and `V2MuxClient::open_direct_tcp`. It reuses
+  existing candidate dialing, certificate pinning, `SocketProtector`, SNI, and
+  `AuthHello` authentication, and returns `V2DirectTcpStream`
+  (`AsyncRead + AsyncWrite + Unpin + Send`). `DirectError::Unsupported`
+  signals that the server closed or rejected the unknown channel (a v3-like
+  server) or returned `DirectAck(Unsupported)` or `DirectAck(Limit)`; callers
+  fall back to the `Bulk` mux without poisoning the outage gate or dial-failure
+  counters. Hard TLS, timeout, and network errors stay distinct from
+  `Unsupported`, and `DirectError::Rejected` marks a target rejection.
 
 ## DNS
 

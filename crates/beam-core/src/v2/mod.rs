@@ -12,6 +12,7 @@
 
 pub mod auth;
 pub mod client;
+pub mod direct;
 pub mod frame;
 pub mod keepalive;
 pub mod link;

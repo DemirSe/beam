@@ -24,6 +24,8 @@ const FRAME_TAG_UDP_DATAGRAM: u8 = 6;
 const FRAME_TAG_PING: u8 = 7;
 const FRAME_TAG_PONG: u8 = 8;
 const FRAME_TAG_STREAM_HALF_CLOSE: u8 = 9;
+const FRAME_TAG_DIRECT_OPEN: u8 = 10;
+const FRAME_TAG_DIRECT_ACK: u8 = 11;
 
 const TARGET_TAG_IPV4: u8 = 1;
 const TARGET_TAG_DOMAIN: u8 = 2;
@@ -45,6 +47,8 @@ pub enum ChannelKind {
     Control = 1,
     /// Bulk transfer traffic.
     Bulk = 2,
+    /// Dedicated raw TCP+TLS 1.3 data plane.
+    Direct = 3,
 }
 
 impl ChannelKind {
@@ -52,6 +56,7 @@ impl ChannelKind {
         match value {
             1 => Ok(Self::Control),
             2 => Ok(Self::Bulk),
+            3 => Ok(Self::Direct),
             other => Err(FrameError::InvalidChannel(other)),
         }
     }
@@ -60,6 +65,7 @@ impl ChannelKind {
         match self {
             Self::Control => 1,
             Self::Bulk => 2,
+            Self::Direct => 3,
         }
     }
 }
@@ -126,6 +132,41 @@ impl CloseCode {
             Self::Rejected => 2,
             Self::EgressBlocked => 3,
             Self::Timeout => 4,
+        }
+    }
+}
+
+/// Outcome code carried by [`Frame::DirectAck`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DirectAckCode {
+    /// The dedicated direct stream is open.
+    Ok = 0,
+    /// The target was rejected or could not be dialed.
+    Rejected = 1,
+    /// The server does not support dedicated direct streams.
+    Unsupported = 2,
+    /// The per-user direct connection limit was reached.
+    Limit = 3,
+}
+
+impl DirectAckCode {
+    fn from_u8(value: u8) -> Result<Self, FrameError> {
+        match value {
+            0 => Ok(Self::Ok),
+            1 => Ok(Self::Rejected),
+            2 => Ok(Self::Unsupported),
+            3 => Ok(Self::Limit),
+            other => Err(FrameError::InvalidDirectAckCode(other)),
+        }
+    }
+
+    const fn as_u8(self) -> u8 {
+        match self {
+            Self::Ok => 0,
+            Self::Rejected => 1,
+            Self::Unsupported => 2,
+            Self::Limit => 3,
         }
     }
 }
@@ -210,6 +251,41 @@ pub enum Frame {
         /// Sequence number.
         seq: u64,
     },
+    /// Open the single direct TCP stream on a `Direct` channel.
+    DirectOpen {
+        /// Destination address.
+        target: TargetAddr,
+    },
+    /// Response to [`Frame::DirectOpen`].
+    DirectAck {
+        /// Whether the direct stream was opened.
+        ok: bool,
+        /// Direct open outcome code.
+        code: DirectAckCode,
+    },
+}
+
+impl Frame {
+    /// Returns whether this frame is valid on `channel`.
+    pub fn is_valid_for_channel(&self, channel: ChannelKind) -> bool {
+        match channel {
+            ChannelKind::Direct => {
+                matches!(self, Self::DirectOpen { .. } | Self::DirectAck { .. })
+            }
+            ChannelKind::Control | ChannelKind::Bulk => {
+                !matches!(self, Self::DirectOpen { .. } | Self::DirectAck { .. })
+            }
+        }
+    }
+
+    /// Rejects a frame that is not valid on `channel`.
+    pub fn validate_for_channel(&self, channel: ChannelKind) -> Result<(), FrameError> {
+        if self.is_valid_for_channel(channel) {
+            Ok(())
+        } else {
+            Err(FrameError::WrongChannel)
+        }
+    }
 }
 
 /// Errors from frame encoding, decoding, and stream I/O.
@@ -245,6 +321,15 @@ pub enum FrameError {
     /// Unknown authentication code discriminant.
     #[error("invalid auth code {0}")]
     InvalidAuthCode(u8),
+    /// Unknown direct acknowledgement code discriminant.
+    #[error("invalid direct ack code {0}")]
+    InvalidDirectAckCode(u8),
+    /// `DirectAck.ok` disagrees with `DirectAck.code`.
+    #[error("inconsistent direct ack status and code")]
+    InvalidDirectAck,
+    /// Frame is not allowed on the connection's channel.
+    #[error("frame is not valid on this channel")]
+    WrongChannel,
     /// Unknown close code discriminant.
     #[error("invalid close code {0}")]
     InvalidCloseCode(u8),
@@ -337,6 +422,19 @@ pub fn encode_frame(frame: &Frame, out: &mut Vec<u8>) -> Result<(), FrameError> 
             out.push(FRAME_TAG_PONG);
             out.extend_from_slice(&seq.to_be_bytes());
         }
+        Frame::DirectOpen { target } => {
+            validate_target(target)?;
+            out.push(FRAME_TAG_DIRECT_OPEN);
+            write_target(target, out)?;
+        }
+        Frame::DirectAck { ok, code } => {
+            if *ok != (*code == DirectAckCode::Ok) {
+                return Err(FrameError::InvalidDirectAck);
+            }
+            out.push(FRAME_TAG_DIRECT_ACK);
+            out.push(u8::from(*ok));
+            out.push(code.as_u8());
+        }
     }
     Ok(())
 }
@@ -410,11 +508,34 @@ pub fn decode_frame(bytes: &[u8]) -> Result<Frame, FrameError> {
             let seq = decoder.take_u64()?;
             Frame::Pong { seq }
         }
+        FRAME_TAG_DIRECT_OPEN => {
+            let target = decode_target(&mut decoder)?;
+            Frame::DirectOpen { target }
+        }
+        FRAME_TAG_DIRECT_ACK => {
+            let ok = match decoder.take_u8()? {
+                0 => false,
+                1 => true,
+                other => return Err(FrameError::InvalidBool(other)),
+            };
+            let code = DirectAckCode::from_u8(decoder.take_u8()?)?;
+            if ok != (code == DirectAckCode::Ok) {
+                return Err(FrameError::InvalidDirectAck);
+            }
+            Frame::DirectAck { ok, code }
+        }
         other => return Err(FrameError::UnknownTag(other)),
     };
     if !decoder.is_empty() {
         return Err(FrameError::TrailingBytes);
     }
+    Ok(frame)
+}
+
+/// Decodes one frame body and rejects frames that are not valid on `channel`.
+pub fn decode_frame_for_channel(bytes: &[u8], channel: ChannelKind) -> Result<Frame, FrameError> {
+    let frame = decode_frame(bytes)?;
+    frame.validate_for_channel(channel)?;
     Ok(frame)
 }
 
@@ -830,6 +951,7 @@ mod tests {
     fn discriminants_match_wire_values() {
         assert_eq!(ChannelKind::Control as u8, 1);
         assert_eq!(ChannelKind::Bulk as u8, 2);
+        assert_eq!(ChannelKind::Direct as u8, 3);
         assert_eq!(AuthCode::Ok as u8, 0);
         assert_eq!(AuthCode::VersionMismatch as u8, 1);
         assert_eq!(CloseCode::Normal as u8, 0);
@@ -837,6 +959,10 @@ mod tests {
         assert_eq!(CloseCode::Rejected as u8, 2);
         assert_eq!(CloseCode::EgressBlocked as u8, 3);
         assert_eq!(CloseCode::Timeout as u8, 4);
+        assert_eq!(DirectAckCode::Ok as u8, 0);
+        assert_eq!(DirectAckCode::Rejected as u8, 1);
+        assert_eq!(DirectAckCode::Unsupported as u8, 2);
+        assert_eq!(DirectAckCode::Limit as u8, 3);
         assert_eq!(FRAME_TAG_AUTH_HELLO, 1);
         assert_eq!(FRAME_TAG_AUTH_ACK, 2);
         assert_eq!(FRAME_TAG_STREAM_OPEN, 3);
@@ -846,6 +972,8 @@ mod tests {
         assert_eq!(FRAME_TAG_PING, 7);
         assert_eq!(FRAME_TAG_PONG, 8);
         assert_eq!(FRAME_TAG_STREAM_HALF_CLOSE, 9);
+        assert_eq!(FRAME_TAG_DIRECT_OPEN, 10);
+        assert_eq!(FRAME_TAG_DIRECT_ACK, 11);
     }
 
     #[test]
@@ -930,6 +1058,28 @@ mod tests {
             Frame::Ping { seq: u64::MAX },
             Frame::Pong { seq: 42 },
             Frame::Pong { seq: u64::MAX },
+            Frame::DirectOpen {
+                target: ipv4_target(),
+            },
+            Frame::DirectOpen {
+                target: domain_target(),
+            },
+            Frame::DirectAck {
+                ok: true,
+                code: DirectAckCode::Ok,
+            },
+            Frame::DirectAck {
+                ok: false,
+                code: DirectAckCode::Rejected,
+            },
+            Frame::DirectAck {
+                ok: false,
+                code: DirectAckCode::Unsupported,
+            },
+            Frame::DirectAck {
+                ok: false,
+                code: DirectAckCode::Limit,
+            },
         ];
         for code in [
             CloseCode::Normal,
@@ -955,7 +1105,7 @@ mod tests {
 
     #[test]
     fn invalid_tags_and_codes_are_rejected() {
-        for tag in [0u8, 10, 42, 255] {
+        for tag in [0u8, 12, 42, 255] {
             assert!(matches!(
                 decode_frame(&[tag]),
                 Err(FrameError::UnknownTag(value)) if value == tag
@@ -969,7 +1119,7 @@ mod tests {
             nonce: [0; NONCE_LEN],
             mac: [0; TAG_LEN],
         });
-        for channel in [0u8, 3, 255] {
+        for channel in [0u8, 4, 255] {
             let mut bytes = hello.clone();
             bytes[2] = channel;
             assert!(matches!(
@@ -1057,6 +1207,13 @@ mod tests {
                 stream_id: 3,
                 target: ipv4_target(),
                 data: Bytes::from_static(b"dgram"),
+            }),
+            encoded(&Frame::DirectOpen {
+                target: ipv4_target(),
+            }),
+            encoded(&Frame::DirectAck {
+                ok: false,
+                code: DirectAckCode::Limit,
             }),
         ];
         for frame in samples {
@@ -1573,6 +1730,86 @@ mod tests {
             .expect_err("port zero write must fail");
         assert!(matches!(error, FrameError::InvalidPort));
         assert!(wire.is_empty());
+    }
+
+    #[test]
+    fn direct_frames_are_valid_only_on_the_direct_channel() {
+        let open = encoded(&Frame::DirectOpen {
+            target: ipv4_target(),
+        });
+        let ack = encoded(&Frame::DirectAck {
+            ok: false,
+            code: DirectAckCode::Rejected,
+        });
+        assert!(decode_frame_for_channel(&open, ChannelKind::Direct).is_ok());
+        assert!(decode_frame_for_channel(&ack, ChannelKind::Direct).is_ok());
+        for channel in [ChannelKind::Control, ChannelKind::Bulk] {
+            assert!(matches!(
+                decode_frame_for_channel(&open, channel),
+                Err(FrameError::WrongChannel)
+            ));
+            assert!(matches!(
+                decode_frame_for_channel(&ack, channel),
+                Err(FrameError::WrongChannel)
+            ));
+        }
+
+        let stream_data = encoded(&Frame::StreamData {
+            stream_id: 1,
+            data: Bytes::from_static(b"payload"),
+        });
+        for frame in [
+            stream_data,
+            encoded(&Frame::StreamOpen {
+                stream_id: 1,
+                target: ipv4_target(),
+            }),
+            encoded(&Frame::Ping { seq: 1 }),
+        ] {
+            assert!(matches!(
+                decode_frame_for_channel(&frame, ChannelKind::Direct),
+                Err(FrameError::WrongChannel)
+            ));
+        }
+    }
+
+    #[test]
+    fn inconsistent_direct_ack_and_invalid_code_are_rejected() {
+        let mut out = Vec::new();
+        let bad_ok = Frame::DirectAck {
+            ok: true,
+            code: DirectAckCode::Rejected,
+        };
+        assert!(matches!(
+            encode_frame(&bad_ok, &mut out),
+            Err(FrameError::InvalidDirectAck)
+        ));
+        assert!(out.is_empty());
+        let bad_err = Frame::DirectAck {
+            ok: false,
+            code: DirectAckCode::Ok,
+        };
+        assert!(matches!(
+            encode_frame(&bad_err, &mut out),
+            Err(FrameError::InvalidDirectAck)
+        ));
+        assert!(out.is_empty());
+
+        let raw_bad_ok = [FRAME_TAG_DIRECT_ACK, 1, DirectAckCode::Rejected.as_u8()];
+        assert!(matches!(
+            decode_frame(&raw_bad_ok),
+            Err(FrameError::InvalidDirectAck)
+        ));
+        let raw_bad_err = [FRAME_TAG_DIRECT_ACK, 0, DirectAckCode::Ok.as_u8()];
+        assert!(matches!(
+            decode_frame(&raw_bad_err),
+            Err(FrameError::InvalidDirectAck)
+        ));
+        let raw_bad_code = [FRAME_TAG_DIRECT_ACK, 0, 9];
+        assert!(matches!(
+            decode_frame(&raw_bad_code),
+            Err(FrameError::InvalidDirectAckCode(9))
+        ));
     }
 
     #[test]

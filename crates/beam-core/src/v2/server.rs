@@ -66,6 +66,11 @@ const MAX_IDLE_RESET_INTERVAL: Duration = Duration::from_secs(1);
 /// Maximum resolved addresses tried for one target.
 const MAX_RESOLVED_ADDRS: usize = 8;
 
+/// Default per-user cap for dedicated `Direct` connections.
+pub const DEFAULT_MAX_DIRECT_PER_USER: usize = 64;
+/// Hard upper bound for [`V2ServerConfig::max_direct_per_user`].
+pub const MAX_DIRECT_PER_USER: usize = 512;
+
 const DEFAULT_MAX_STREAMS_PER_CONN: usize = 128;
 /// Hard upper bound for [`V2ServerConfig::max_streams_per_conn`].
 pub const MAX_STREAMS_PER_CONN: usize = 512;
@@ -108,7 +113,7 @@ const fn is_push_port(port: u16) -> bool {
 }
 
 /// TCP stream idle timeout for `port`: push ports get a 4-hour floor.
-fn tcp_stream_idle_timeout_for_port(configured: Duration, port: u16) -> Duration {
+pub(crate) fn tcp_stream_idle_timeout_for_port(configured: Duration, port: u16) -> Duration {
     if is_push_port(port) {
         configured.max(PUSH_PORT_MIN_IDLE_TIMEOUT)
     } else {
@@ -155,7 +160,7 @@ type KeepaliveHandle = std::os::fd::RawFd;
 type KeepaliveHandle = std::os::windows::io::RawSocket;
 
 /// Applies the v1 push-port keepalive settings to a dialed target socket.
-fn apply_push_keepalive(socket: &TcpStream, port: u16) {
+pub(crate) fn apply_push_keepalive(socket: &TcpStream, port: u16) {
     #[cfg(unix)]
     let handle = socket.as_raw_fd();
     #[cfg(windows)]
@@ -210,6 +215,9 @@ pub struct V2ServerConfig {
     pub dial_timeout: Duration,
     /// Maximum concurrently tracked TCP and UDP streams per connection.
     pub max_streams_per_conn: usize,
+    /// Maximum concurrent dedicated `Direct` connections per identity.
+    pub max_direct_per_user: usize,
+    direct_limiter: Arc<DirectUserLimiter>,
 }
 
 impl V2ServerConfig {
@@ -224,6 +232,8 @@ impl V2ServerConfig {
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             dial_timeout: DEFAULT_DIAL_TIMEOUT,
             max_streams_per_conn: DEFAULT_MAX_STREAMS_PER_CONN,
+            max_direct_per_user: DEFAULT_MAX_DIRECT_PER_USER,
+            direct_limiter: Arc::new(DirectUserLimiter::default()),
         }
     }
 
@@ -240,9 +250,66 @@ impl V2ServerConfig {
         self
     }
 
+    /// Sets the per-identity direct connection cap, clamped to
+    /// [`MAX_DIRECT_PER_USER`]. A value of 0 rejects direct opens with
+    /// `DirectAck::Limit`.
+    pub fn with_max_direct_per_user(mut self, max_direct_per_user: usize) -> Self {
+        self.max_direct_per_user = max_direct_per_user.min(MAX_DIRECT_PER_USER);
+        self
+    }
+
     /// Effective per-connection stream cap after applying [`MAX_STREAMS_PER_CONN`].
     fn stream_limit(&self) -> usize {
         self.max_streams_per_conn.min(MAX_STREAMS_PER_CONN)
+    }
+
+    /// Reserves one direct connection slot for `user_name` when below the cap.
+    pub(crate) fn try_acquire_direct_slot(&self, user_name: &str) -> Option<DirectSlotGuard> {
+        let limit = self.max_direct_per_user.min(MAX_DIRECT_PER_USER);
+        if limit == 0 {
+            return None;
+        }
+        let mut counts = self
+            .direct_limiter
+            .counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let count = counts.entry(user_name.to_owned()).or_insert(0);
+        if *count >= limit {
+            return None;
+        }
+        *count += 1;
+        Some(DirectSlotGuard {
+            limiter: Arc::clone(&self.direct_limiter),
+            user_name: user_name.to_owned(),
+        })
+    }
+}
+
+#[derive(Default)]
+struct DirectUserLimiter {
+    counts: Mutex<HashMap<String, usize>>,
+}
+
+/// RAII reservation of one per-user direct connection slot.
+pub(crate) struct DirectSlotGuard {
+    limiter: Arc<DirectUserLimiter>,
+    user_name: String,
+}
+
+impl Drop for DirectSlotGuard {
+    fn drop(&mut self) {
+        let mut counts = self
+            .limiter
+            .counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = counts.get_mut(&self.user_name) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(&self.user_name);
+            }
+        }
     }
 }
 
@@ -285,7 +352,7 @@ pub enum V2ServerError {
 
 /// Internal target resolution or dial failure mapped to a wire close code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TargetError {
+pub(crate) enum TargetError {
     EgressBlocked,
     Timeout,
     Rejected,
@@ -628,6 +695,16 @@ pub async fn handle_connection_with_on_auth<F: FnOnce()>(
             };
             write_handshake_frame(&mut tls_stream, &ack, config.handshake_timeout).await?;
 
+            if channel == ChannelKind::Direct {
+                crate::v2::direct::run_direct_connection(
+                    tls_stream,
+                    Arc::clone(&config),
+                    &user_name,
+                )
+                .await;
+                return Ok(ConnectionOutcome::Accepted { user_name, channel });
+            }
+
             let (reader, writer) = split(tls_stream);
             let (high_tx, high_rx) = mpsc::channel::<Frame>(HIGH_OUTBOUND_CAPACITY);
             let (low_tx, low_rx) = mpsc::channel::<Frame>(OUTBOUND_CAPACITY);
@@ -742,7 +819,7 @@ where
 {
     let max_batch = match channel {
         ChannelKind::Control => CONTROL_WRITE_BATCH,
-        ChannelKind::Bulk => MAX_WRITE_BATCH,
+        ChannelKind::Bulk | ChannelKind::Direct => MAX_WRITE_BATCH,
     };
     const MAX_PARTS: usize = MAX_WRITE_BATCH * 2;
     tokio::spawn(async move {
@@ -978,6 +1055,9 @@ async fn run_channel_loop(
         let Some(frame) = frame else {
             break;
         };
+        if frame.validate_for_channel(channel).is_err() {
+            break;
+        }
 
         next_token = next_token.wrapping_add(1);
         let token = next_token;
@@ -1037,8 +1117,11 @@ async fn run_channel_loop(
                     )
                     .await
             }
-            // Auth frames are not valid after the handshake; close the tunnel.
-            Frame::AuthHello { .. } | Frame::AuthAck { .. } => false,
+            // Auth frames and Direct-only frames are not valid here; close.
+            Frame::AuthHello { .. }
+            | Frame::AuthAck { .. }
+            | Frame::DirectOpen { .. }
+            | Frame::DirectAck { .. } => false,
         };
         if !keep_open {
             break;
@@ -1997,7 +2080,10 @@ async fn resolve_target(
 }
 
 /// Resolves and connects a target TCP stream within a single shared dial deadline.
-async fn dial_tcp(target: &TargetAddr, config: &V2ServerConfig) -> Result<TcpStream, TargetError> {
+pub(crate) async fn dial_tcp(
+    target: &TargetAddr,
+    config: &V2ServerConfig,
+) -> Result<TcpStream, TargetError> {
     let deadline = tokio::time::Instant::now().checked_add(config.dial_timeout);
     let addresses = resolve_target(target, config).await?;
     let total = addresses.len().max(1);
@@ -2218,6 +2304,29 @@ mod tests {
         let mut config = config.with_max_streams_per_conn(1);
         config.max_streams_per_conn = usize::MAX;
         assert_eq!(config.stream_limit(), MAX_STREAMS_PER_CONN);
+    }
+
+    #[test]
+    fn direct_cap_is_bounded_and_slots_release() {
+        let (config, _) = test_server_config_and_client_tls();
+        assert_eq!(config.max_direct_per_user, DEFAULT_MAX_DIRECT_PER_USER);
+
+        let config = config.with_max_direct_per_user(7);
+        assert_eq!(config.max_direct_per_user, 7);
+        let config = config.with_max_direct_per_user(usize::MAX);
+        assert_eq!(config.max_direct_per_user, MAX_DIRECT_PER_USER);
+
+        let config = config.with_max_direct_per_user(1);
+        let slot = config
+            .try_acquire_direct_slot("alice")
+            .expect("first direct slot");
+        assert!(config.try_acquire_direct_slot("alice").is_none());
+        assert!(config.try_acquire_direct_slot("bob").is_some());
+        drop(slot);
+        assert!(config.try_acquire_direct_slot("alice").is_some());
+
+        let config = config.with_max_direct_per_user(0);
+        assert!(config.try_acquire_direct_slot("alice").is_none());
     }
 
     #[test]

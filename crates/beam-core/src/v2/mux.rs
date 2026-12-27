@@ -25,6 +25,7 @@ use tokio::task::JoinHandle;
 use tokio_rustls::client::TlsStream;
 
 use super::client::{V2ClientConfig, V2ClientError, V2Session};
+use super::direct::{DirectError, V2DirectTcpStream, open_direct_tcp_candidates};
 use super::frame::{
     ChannelKind, CloseCode, Frame, MAX_TLS_ALIGNED_STREAM_PAYLOAD, TargetAddr,
     encode_frame_prefixed, read_frame_with_buf,
@@ -687,7 +688,9 @@ fn handle_inbound_frame(
         Frame::Ping { .. }
         | Frame::StreamOpen { .. }
         | Frame::AuthHello { .. }
-        | Frame::AuthAck { .. } => {}
+        | Frame::AuthAck { .. }
+        | Frame::DirectOpen { .. }
+        | Frame::DirectAck { .. } => {}
     }
 }
 
@@ -710,9 +713,10 @@ impl LaneState {
         stream: TlsStream<TcpStream>,
         io_timeout: Duration,
         keepalive: Arc<KeepalivePower>,
+        channel: ChannelKind,
     ) -> Self {
         let (reader, writer) = split(stream);
-        Self::spawn_parts_with_power(reader, writer, io_timeout, keepalive)
+        Self::spawn_parts_with_power(reader, writer, io_timeout, keepalive, channel)
     }
 
     #[cfg(test)]
@@ -721,7 +725,13 @@ impl LaneState {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        Self::spawn_parts_with_power(reader, writer, io_timeout, Arc::new(KeepalivePower::new()))
+        Self::spawn_parts_with_power(
+            reader,
+            writer,
+            io_timeout,
+            Arc::new(KeepalivePower::new()),
+            ChannelKind::Control,
+        )
     }
 
     fn spawn_parts_with_power<R, W>(
@@ -729,6 +739,7 @@ impl LaneState {
         mut writer: W,
         io_timeout: Duration,
         keepalive: Arc<KeepalivePower>,
+        channel: ChannelKind,
     ) -> Self
     where
         R: AsyncRead + Unpin + Send + 'static,
@@ -836,6 +847,9 @@ impl LaneState {
                         _ => break,
                     },
                 };
+                if frame.validate_for_channel(channel).is_err() {
+                    break;
+                }
                 handle_inbound_frame(frame, &reader_streams, &reader_pings, &reader_closer);
             }
             if let Ok(mut map) = reader_streams.lock() {
@@ -991,7 +1005,12 @@ impl V2MuxClient {
         )
         .await?;
         let tls_stream = session.into_tls_stream()?;
-        let control = LaneState::spawn(tls_stream, config.io_timeout, Arc::clone(&keepalive));
+        let control = LaneState::spawn(
+            tls_stream,
+            config.io_timeout,
+            Arc::clone(&keepalive),
+            ChannelKind::Control,
+        );
         Ok(Self {
             server_candidates,
             config,
@@ -1155,6 +1174,7 @@ impl V2MuxClient {
                 tls_stream,
                 self.config.io_timeout,
                 Arc::clone(&self.keepalive),
+                ChannelKind::Bulk,
             ));
             {
                 let Ok(mut slot) = self.bulk_handle.lock() else {
@@ -1202,6 +1222,16 @@ impl V2MuxClient {
     /// Opens a high-throughput TCP stream to a socket address (IPv6 fails closed).
     pub async fn open_bulk_tcp_addr(&self, target: SocketAddr) -> Result<V2TcpStream, V2MuxError> {
         self.open_bulk_tcp(TargetAddr::try_from(target)?).await
+    }
+
+    /// Opens a dedicated `Direct` TCP stream using the mux's candidates and
+    /// client configuration. Does not touch the `Control` or `Bulk` lanes.
+    pub async fn open_direct_tcp(
+        &self,
+        target: TargetAddr,
+    ) -> Result<V2DirectTcpStream, DirectError> {
+        let candidates = snapshot_candidates(&self.server_candidates);
+        open_direct_tcp_candidates(candidates, &self.config, target).await
     }
 
     async fn open_tcp_on_lane(

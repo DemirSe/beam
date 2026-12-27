@@ -204,12 +204,15 @@ pub fn build_server_config(
     cert: CertificateDer<'static>,
     key: PrivateKeyDer<'static>,
 ) -> Result<Arc<rustls::ServerConfig>, V2TlsError> {
-    let config = rustls::ServerConfig::builder_with_provider(aws_lc_rs_provider())
+    let mut config = rustls::ServerConfig::builder_with_provider(aws_lc_rs_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|_| V2TlsError::Configuration)?
         .with_no_client_auth()
         .with_single_cert(vec![cert], key)
         .map_err(|_| V2TlsError::InvalidCertificateOrKey)?;
+    // Required so a Direct connection can hand traffic to Linux kTLS after
+    // flushing the framed handshake; Control and Bulk never call extraction.
+    config.enable_secret_extraction = true;
     Ok(Arc::new(config))
 }
 

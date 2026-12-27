@@ -198,6 +198,7 @@ impl fmt::Debug for V2ClientConfig {
 /// Authenticated Beam v2 session over a TLS 1.3 TCP stream.
 pub struct V2Session {
     stream: TlsStream<TcpStream>,
+    channel: ChannelKind,
     io_timeout: Duration,
     read_buf: Vec<u8>,
     write_buf: Vec<u8>,
@@ -503,6 +504,7 @@ impl V2Session {
 
         Ok(Self {
             stream,
+            channel,
             io_timeout: config.io_timeout,
             read_buf: Vec::with_capacity(128),
             write_buf: Vec::with_capacity(128),
@@ -523,6 +525,9 @@ impl V2Session {
     /// Writes one frame to the TLS stream, bounded by the configured I/O deadline.
     pub async fn send(&mut self, frame: &Frame) -> Result<(), V2ClientError> {
         self.ensure_healthy()?;
+        frame
+            .validate_for_channel(self.channel)
+            .map_err(V2ClientError::Frame)?;
         self.write_buf.clear();
         encode_frame_prefixed(frame, &mut self.write_buf).map_err(V2ClientError::Frame)?;
         let io_timeout = self.io_timeout;
@@ -563,6 +568,12 @@ impl V2Session {
         .await
         {
             Ok(Ok(frame)) => {
+                if let Some(frame) = &frame
+                    && let Err(error) = frame.validate_for_channel(self.channel)
+                {
+                    self.poisoned = true;
+                    return Err(V2ClientError::Frame(error));
+                }
                 self.poisoned = false;
                 Ok(frame)
             }
@@ -591,6 +602,12 @@ impl V2Session {
         .await
         {
             Ok(Ok(frame)) => {
+                if let Some(frame) = &frame
+                    && let Err(error) = frame.validate_for_channel(self.channel)
+                {
+                    self.poisoned = true;
+                    return Err(V2ClientError::Frame(error));
+                }
                 self.poisoned = false;
                 Ok(frame)
             }
