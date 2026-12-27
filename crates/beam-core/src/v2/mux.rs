@@ -20,7 +20,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader, ReadBuf, split};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_rustls::client::TlsStream;
 
@@ -45,6 +45,10 @@ const MIN_AUTO_PING_INTERVAL: Duration = Duration::from_millis(10);
 const MIN_AUTO_PING_TIMEOUT: Duration = Duration::from_millis(10);
 /// TLS reader coalesce buffer capacity.
 const TLS_READ_BUF_CAPACITY: usize = 32 * 1024;
+/// Maximum concurrent fallback `StreamClose` delivery tasks per lane.
+const CLOSE_DELIVERY_TASKS: usize = 16;
+/// Timeout for one fallback `StreamClose` send attempt.
+const CLOSE_DELIVERY_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct KeepaliveTiming {
@@ -187,17 +191,90 @@ impl Drop for StreamMapGuard {
     }
 }
 
+/// Delivers `StreamClose` frames without blocking callers.
+///
+/// The outbound queue is the fast path. On `Full`, a bounded async task retries
+/// delivery with a short per-attempt timeout. If the bounded task budget is
+/// exhausted, the lane closes instead of dropping the close while alive.
+#[derive(Clone)]
+struct CloseDelivery {
+    outbound: mpsc::Sender<Frame>,
+    permits: Arc<Semaphore>,
+    closed: Arc<AtomicBool>,
+    shutdown: Arc<watch::Sender<bool>>,
+}
+
+impl CloseDelivery {
+    fn new(
+        outbound: mpsc::Sender<Frame>,
+        closed: Arc<AtomicBool>,
+        shutdown: Arc<watch::Sender<bool>>,
+    ) -> Self {
+        Self {
+            outbound,
+            permits: Arc::new(Semaphore::new(CLOSE_DELIVERY_TASKS)),
+            closed,
+            shutdown,
+        }
+    }
+
+    fn send_close(&self, stream_id: u32, code: CloseCode) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let frame = Frame::StreamClose { stream_id, code };
+        match self.outbound.try_send(frame) {
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+            Err(mpsc::error::TrySendError::Full(frame)) => self.spawn_delivery(frame),
+        }
+    }
+
+    fn spawn_delivery(&self, frame: Frame) {
+        let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() else {
+            self.close_lane();
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.close_lane();
+            return;
+        };
+        let outbound = self.outbound.clone();
+        let closed = Arc::clone(&self.closed);
+        handle.spawn(async move {
+            let _permit = permit;
+            loop {
+                if closed.load(Ordering::Acquire) || outbound.is_closed() {
+                    return;
+                }
+                match tokio::time::timeout(CLOSE_DELIVERY_TIMEOUT, outbound.send(frame.clone()))
+                    .await
+                {
+                    Ok(Ok(())) | Ok(Err(_)) => return,
+                    Err(_) => {}
+                }
+            }
+        });
+    }
+
+    fn close_lane(&self) {
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            tracing::warn!("v2 mux StreamClose delivery backlog full; closing lane");
+        }
+        self.shutdown.send_replace(true);
+    }
+}
+
 /// Best-effort close fallback if a UDP close future is cancelled mid-send.
 struct UdpCloseGuard {
-    outbound: mpsc::Sender<Frame>,
+    closer: CloseDelivery,
     stream_id: u32,
     armed: bool,
 }
 
 impl UdpCloseGuard {
-    fn new(outbound: mpsc::Sender<Frame>, stream_id: u32) -> Self {
+    fn new(closer: CloseDelivery, stream_id: u32) -> Self {
         Self {
-            outbound,
+            closer,
             stream_id,
             armed: true,
         }
@@ -213,10 +290,7 @@ impl Drop for UdpCloseGuard {
         if !self.armed {
             return;
         }
-        let _ = self.outbound.try_send(Frame::StreamClose {
-            stream_id: self.stream_id,
-            code: CloseCode::Normal,
-        });
+        self.closer.send_close(self.stream_id, CloseCode::Normal);
     }
 }
 
@@ -226,19 +300,27 @@ fn remove_pending_ping(pending_pings: &Mutex<HashMap<u64, oneshot::Sender<u64>>>
     }
 }
 
+async fn wait_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    let stopped = *shutdown.borrow();
+    if stopped {
+        return;
+    }
+    let _ = shutdown.wait_for(|stopped| *stopped).await;
+}
+
 /// Sends automatic keepalive pings and expires unanswered pongs.
 async fn run_keepalive_loop(
     outbound: mpsc::Sender<Frame>,
     pending_pings: Arc<Mutex<HashMap<u64, oneshot::Sender<u64>>>>,
     closed: Arc<AtomicBool>,
-    shutdown: Arc<Notify>,
+    mut shutdown: watch::Receiver<bool>,
     next_ping_seq: Arc<AtomicU64>,
     timing: KeepaliveTiming,
 ) {
     loop {
         tokio::select! {
             biased;
-            _ = shutdown.notified() => return,
+            _ = wait_shutdown(&mut shutdown) => return,
             _ = tokio::time::sleep(timing.interval) => {}
         }
         if closed.load(Ordering::Acquire) || outbound.is_closed() {
@@ -269,7 +351,7 @@ async fn run_keepalive_loop(
         }
         let pong = tokio::select! {
             biased;
-            _ = shutdown.notified() => {
+            _ = wait_shutdown(&mut shutdown) => {
                 remove_pending_ping(&pending_pings, seq);
                 return;
             }
@@ -293,7 +375,7 @@ fn handle_inbound_frame(
     frame: Frame,
     streams: &StreamMap,
     pending_pings: &Mutex<HashMap<u64, oneshot::Sender<u64>>>,
-    outbound: &mpsc::Sender<Frame>,
+    closer: &CloseDelivery,
 ) {
     match frame {
         Frame::StreamData { stream_id, data } => {
@@ -322,10 +404,7 @@ fn handle_inbound_frame(
                 entry.closed.store(true, Ordering::Release);
                 entry.record_close(CloseCode::Reset);
                 let _ = entry.tx.try_send(StreamEvent::Close(CloseCode::Reset));
-                let _ = outbound.try_send(Frame::StreamClose {
-                    stream_id,
-                    code: CloseCode::Reset,
-                });
+                closer.send_close(stream_id, CloseCode::Reset);
             }
         }
         Frame::StreamClose { stream_id, code } => {
@@ -383,10 +462,11 @@ fn handle_inbound_frame(
 
 struct LaneState {
     outbound: mpsc::Sender<Frame>,
+    closer: CloseDelivery,
     streams: StreamMap,
     pending_pings: Arc<Mutex<HashMap<u64, oneshot::Sender<u64>>>>,
     closed: Arc<AtomicBool>,
-    shutdown: Arc<Notify>,
+    shutdown: Arc<watch::Sender<bool>>,
     next_ping_seq: Arc<AtomicU64>,
     reader_task: JoinHandle<()>,
     writer_task: JoinHandle<()>,
@@ -395,22 +475,42 @@ struct LaneState {
 
 impl LaneState {
     fn spawn(stream: TlsStream<TcpStream>, io_timeout: Duration) -> Self {
-        let (reader, mut writer) = split(stream);
+        let (reader, writer) = split(stream);
+        Self::spawn_parts(reader, writer, io_timeout)
+    }
+
+    fn spawn_parts<R, W>(reader: R, mut writer: W, io_timeout: Duration) -> Self
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
         let (outbound, mut outbound_rx) = mpsc::channel::<Frame>(OUTBOUND_QUEUE);
         let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
         let pending_pings: Arc<Mutex<HashMap<u64, oneshot::Sender<u64>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
-        let shutdown = Arc::new(Notify::new());
+        let (shutdown_tx, _) = watch::channel(false);
+        let shutdown = Arc::new(shutdown_tx);
+        let closer =
+            CloseDelivery::new(outbound.clone(), Arc::clone(&closed), Arc::clone(&shutdown));
         let next_ping_seq = Arc::new(AtomicU64::new(1));
         let timing = keepalive_timing(io_timeout);
 
         let writer_closed = Arc::clone(&closed);
         let writer_shutdown = Arc::clone(&shutdown);
+        let mut writer_shutdown_rx = writer_shutdown.subscribe();
         let writer_pings = Arc::clone(&pending_pings);
         let writer_task = tokio::spawn(async move {
             let mut wire = Vec::with_capacity(1024);
-            while let Some(frame) = outbound_rx.recv().await {
+            loop {
+                let frame = tokio::select! {
+                    biased;
+                    _ = wait_shutdown(&mut writer_shutdown_rx) => break,
+                    frame = outbound_rx.recv() => match frame {
+                        Some(frame) => frame,
+                        None => break,
+                    },
+                };
                 let res = tokio::time::timeout(
                     io_timeout,
                     write_frame_with_buf(&mut writer, &frame, &mut wire),
@@ -424,19 +524,28 @@ impl LaneState {
                 map.clear();
             }
             writer_closed.store(true, Ordering::Release);
-            writer_shutdown.notify_one();
+            writer_shutdown.send_replace(true);
         });
 
         let reader_streams = Arc::clone(&streams);
         let reader_pings = Arc::clone(&pending_pings);
         let reader_closed = Arc::clone(&closed);
         let reader_shutdown = Arc::clone(&shutdown);
-        let reader_outbound = outbound.clone();
+        let mut reader_shutdown_rx = reader_shutdown.subscribe();
+        let reader_closer = closer.clone();
         let reader_task = tokio::spawn(async move {
             let mut reader = BufReader::with_capacity(TLS_READ_BUF_CAPACITY, reader);
             let mut read_buf = Vec::with_capacity(128);
-            while let Ok(Some(frame)) = read_frame_with_buf(&mut reader, &mut read_buf).await {
-                handle_inbound_frame(frame, &reader_streams, &reader_pings, &reader_outbound);
+            loop {
+                let frame = tokio::select! {
+                    biased;
+                    _ = wait_shutdown(&mut reader_shutdown_rx) => break,
+                    result = read_frame_with_buf(&mut reader, &mut read_buf) => match result {
+                        Ok(Some(frame)) => frame,
+                        _ => break,
+                    },
+                };
+                handle_inbound_frame(frame, &reader_streams, &reader_pings, &reader_closer);
             }
             if let Ok(mut map) = reader_streams.lock() {
                 for entry in map.values() {
@@ -448,20 +557,21 @@ impl LaneState {
                 map.clear();
             }
             reader_closed.store(true, Ordering::Release);
-            reader_shutdown.notify_one();
+            reader_shutdown.send_replace(true);
         });
 
         let keepalive_task = tokio::spawn(run_keepalive_loop(
             outbound.clone(),
             Arc::clone(&pending_pings),
             Arc::clone(&closed),
-            Arc::clone(&shutdown),
+            shutdown.subscribe(),
             Arc::clone(&next_ping_seq),
             timing,
         ));
 
         Self {
             outbound,
+            closer,
             streams,
             pending_pings,
             closed,
@@ -483,10 +593,10 @@ impl LaneState {
 
     fn abort(&self) {
         self.closed.store(true, Ordering::Release);
+        self.shutdown.send_replace(true);
         self.reader_task.abort();
         self.writer_task.abort();
         self.keepalive_task.abort();
-        self.shutdown.notify_one();
         if let Ok(mut map) = self.streams.lock() {
             for entry in map.values() {
                 entry.closed.store(true, Ordering::Release);
@@ -668,6 +778,7 @@ impl V2MuxClient {
         Ok(V2TcpStream {
             stream_id,
             outbound: lane.outbound.clone(),
+            closer: lane.closer.clone(),
             streams: Arc::clone(&lane.streams),
             lane_closed: Arc::clone(&lane.closed),
             rx,
@@ -716,6 +827,7 @@ impl V2MuxClient {
             stream_id,
             target,
             outbound: self.control.outbound.clone(),
+            closer: self.control.closer.clone(),
             streams: Arc::clone(&self.control.streams),
             lane_closed: Arc::clone(&self.control.closed),
             rx,
@@ -753,7 +865,7 @@ impl V2MuxClient {
         if self.control.is_closed() {
             return Err(V2MuxError::Closed);
         }
-        let guard = UdpCloseGuard::new(self.control.outbound.clone(), stream_id);
+        let guard = UdpCloseGuard::new(self.control.closer.clone(), stream_id);
         let result = self
             .control
             .outbound
@@ -853,6 +965,7 @@ impl V2MuxClient {
 pub struct V2TcpStream {
     stream_id: u32,
     outbound: mpsc::Sender<Frame>,
+    closer: CloseDelivery,
     streams: StreamMap,
     lane_closed: Arc<AtomicBool>,
     rx: mpsc::Receiver<StreamEvent>,
@@ -1093,10 +1206,7 @@ impl Drop for V2TcpStream {
         if !self.close_sent {
             let code = self.close_frame_code();
             self.close_sent = true;
-            let _ = self.outbound.try_send(Frame::StreamClose {
-                stream_id: self.stream_id,
-                code,
-            });
+            self.closer.send_close(self.stream_id, code);
         }
     }
 }
@@ -1106,6 +1216,7 @@ pub struct V2UdpStream {
     stream_id: u32,
     target: TargetAddr,
     outbound: mpsc::Sender<Frame>,
+    closer: CloseDelivery,
     streams: StreamMap,
     lane_closed: Arc<AtomicBool>,
     rx: mpsc::Receiver<StreamEvent>,
@@ -1189,7 +1300,7 @@ impl V2UdpStream {
         if self.lane_closed.load(Ordering::Acquire) || self.outbound.is_closed() {
             return Err(V2MuxError::Closed);
         }
-        let guard = UdpCloseGuard::new(self.outbound.clone(), self.stream_id);
+        let guard = UdpCloseGuard::new(self.closer.clone(), self.stream_id);
         let result = self
             .outbound
             .send(Frame::StreamClose {
@@ -1213,10 +1324,7 @@ impl Drop for V2UdpStream {
             map.remove(&self.stream_id);
         }
         if !was_closed {
-            let _ = self.outbound.try_send(Frame::StreamClose {
-                stream_id: self.stream_id,
-                code: CloseCode::Normal,
-            });
+            self.closer.send_close(self.stream_id, CloseCode::Normal);
         }
     }
 }
@@ -1241,7 +1349,9 @@ fn close_code_error(code: CloseCode) -> io::Error {
 #[cfg(test)]
 mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::pin::Pin;
     use std::sync::atomic::AtomicUsize;
+    use std::task::{Context, Poll};
 
     use super::*;
 
@@ -1290,11 +1400,13 @@ mod tests {
         drop(entry);
 
         let (outbound, _outbound_rx) = mpsc::channel(1);
+        let closer = test_closer(outbound.clone());
         let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
         let mut stream = V2UdpStream {
             stream_id: 1,
             target,
             outbound,
+            closer,
             streams,
             lane_closed: Arc::new(AtomicBool::new(false)),
             rx,
@@ -1394,7 +1506,10 @@ mod tests {
         let (ping_tx, ping_rx) = oneshot::channel();
         pending_pings.lock().expect("pings lock").insert(7, ping_tx);
         let closed = Arc::new(AtomicBool::new(false));
-        let shutdown = Arc::new(Notify::new());
+        let (shutdown_tx, _) = watch::channel(false);
+        let shutdown = Arc::new(shutdown_tx);
+        let closer =
+            CloseDelivery::new(outbound.clone(), Arc::clone(&closed), Arc::clone(&shutdown));
         let next_ping_seq = Arc::new(AtomicU64::new(1));
         let task_drops = Arc::new(AtomicUsize::new(0));
         let (started_tx, mut started_rx) = mpsc::channel::<()>(3);
@@ -1406,6 +1521,7 @@ mod tests {
         }
         let lane = LaneState {
             outbound,
+            closer,
             streams: Arc::clone(&streams),
             pending_pings,
             closed: Arc::clone(&closed),
@@ -1536,6 +1652,15 @@ mod tests {
         drop(client);
     }
 
+    fn test_closer(outbound: mpsc::Sender<Frame>) -> CloseDelivery {
+        let (shutdown_tx, _) = watch::channel(false);
+        CloseDelivery::new(
+            outbound,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(shutdown_tx),
+        )
+    }
+
     fn test_tcp_stream(
         stream_id: u32,
         outbound: mpsc::Sender<Frame>,
@@ -1543,9 +1668,11 @@ mod tests {
         rx: mpsc::Receiver<StreamEvent>,
         close_code: Arc<OnceLock<CloseCode>>,
     ) -> V2TcpStream {
+        let closer = test_closer(outbound.clone());
         V2TcpStream {
             stream_id,
             outbound,
+            closer,
             streams,
             lane_closed: Arc::new(AtomicBool::new(false)),
             rx,
@@ -1567,6 +1694,7 @@ mod tests {
         let pending_pings: Arc<Mutex<HashMap<u64, oneshot::Sender<u64>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let (outbound, mut outbound_rx) = mpsc::channel::<Frame>(8);
+        let closer = test_closer(outbound.clone());
 
         let (stalled_tx, stalled_rx) = mpsc::channel::<StreamEvent>(STREAM_RX_QUEUE);
         for _ in 0..STREAM_RX_QUEUE {
@@ -1625,9 +1753,9 @@ mod tests {
             },
             &streams,
             &pending_pings,
-            &outbound,
+            &closer,
         );
-        handle_inbound_frame(Frame::Pong { seq: 77 }, &streams, &pending_pings, &outbound);
+        handle_inbound_frame(Frame::Pong { seq: 77 }, &streams, &pending_pings, &closer);
         handle_inbound_frame(
             Frame::UdpDatagram {
                 stream_id: 3,
@@ -1636,7 +1764,7 @@ mod tests {
             },
             &streams,
             &pending_pings,
-            &outbound,
+            &closer,
         );
         handle_inbound_frame(
             Frame::StreamData {
@@ -1645,7 +1773,7 @@ mod tests {
             },
             &streams,
             &pending_pings,
-            &outbound,
+            &closer,
         );
 
         {
@@ -1702,6 +1830,7 @@ mod tests {
         let pending_pings: Arc<Mutex<HashMap<u64, oneshot::Sender<u64>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let (outbound, mut outbound_rx) = mpsc::channel::<Frame>(1);
+        let closer = test_closer(outbound.clone());
         let (tx, rx) = mpsc::channel::<StreamEvent>(STREAM_RX_QUEUE);
         for _ in 0..STREAM_RX_QUEUE {
             tx.try_send(StreamEvent::Data(Bytes::from_static(b"q")))
@@ -1726,7 +1855,7 @@ mod tests {
             },
             &streams,
             &pending_pings,
-            &outbound,
+            &closer,
         );
 
         assert!(streams.lock().expect("streams lock").is_empty());
@@ -1752,7 +1881,7 @@ mod tests {
         let (outbound, mut outbound_rx) = mpsc::channel::<Frame>(4);
         let pending_pings = Arc::new(Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
-        let shutdown = Arc::new(Notify::new());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let next_seq = Arc::new(AtomicU64::new(1));
         let timing = KeepaliveTiming {
             interval: Duration::from_secs(10),
@@ -1762,7 +1891,7 @@ mod tests {
             outbound,
             Arc::clone(&pending_pings),
             Arc::clone(&closed),
-            Arc::clone(&shutdown),
+            shutdown_rx,
             Arc::clone(&next_seq),
             timing,
         ));
@@ -1795,7 +1924,7 @@ mod tests {
             "no ping before the next interval"
         );
 
-        shutdown.notify_one();
+        shutdown_tx.send_replace(true);
         tokio::time::timeout(Duration::from_secs(1), task)
             .await
             .expect("keepalive task did not stop")
@@ -1814,7 +1943,7 @@ mod tests {
             }
         }
         let closed = Arc::new(AtomicBool::new(false));
-        let shutdown = Arc::new(Notify::new());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let next_seq = Arc::new(AtomicU64::new(1));
         let timing = KeepaliveTiming {
             interval: Duration::from_secs(1),
@@ -1824,7 +1953,7 @@ mod tests {
             outbound,
             Arc::clone(&pending_pings),
             Arc::clone(&closed),
-            Arc::clone(&shutdown),
+            shutdown_rx,
             Arc::clone(&next_seq),
             timing,
         ));
@@ -1844,10 +1973,217 @@ mod tests {
             .await
             .expect("ping after map cleared timeout");
         assert_eq!(frame.expect("outbound closed"), Frame::Ping { seq: 1 });
-        shutdown.notify_one();
+        shutdown_tx.send_replace(true);
         tokio::time::timeout(Duration::from_secs(1), task)
             .await
             .expect("keepalive task did not stop")
             .expect("keepalive task join");
+    }
+
+    #[tokio::test]
+    async fn full_outbound_queue_delivers_stalled_stream_close_when_space_frees() {
+        let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let pending_pings: Arc<Mutex<HashMap<u64, oneshot::Sender<u64>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (outbound, mut outbound_rx) = mpsc::channel::<Frame>(1);
+        outbound
+            .try_send(Frame::Ping { seq: 9 })
+            .expect("fill outbound queue");
+        let (shutdown_tx, _) = watch::channel(false);
+        let shutdown = Arc::new(shutdown_tx);
+        let closed = Arc::new(AtomicBool::new(false));
+        let closer =
+            CloseDelivery::new(outbound.clone(), Arc::clone(&closed), Arc::clone(&shutdown));
+
+        let (stalled_tx, _stalled_rx) = mpsc::channel::<StreamEvent>(STREAM_RX_QUEUE);
+        for _ in 0..STREAM_RX_QUEUE {
+            stalled_tx
+                .try_send(StreamEvent::Data(Bytes::from_static(b"q")))
+                .expect("fill stalled stream queue");
+        }
+        streams.lock().expect("streams lock").insert(
+            1,
+            StreamEntry {
+                kind: StreamKind::Tcp,
+                tx: stalled_tx,
+                closed: Arc::new(AtomicBool::new(false)),
+                close_code: Arc::new(OnceLock::new()),
+            },
+        );
+
+        handle_inbound_frame(
+            Frame::StreamData {
+                stream_id: 1,
+                data: Bytes::from_static(b"overflow"),
+            },
+            &streams,
+            &pending_pings,
+            &closer,
+        );
+
+        assert_eq!(
+            outbound_rx.try_recv().expect("queued frame remains first"),
+            Frame::Ping { seq: 9 }
+        );
+        let close = tokio::time::timeout(Duration::from_secs(2), outbound_rx.recv())
+            .await
+            .expect("fallback StreamClose timeout")
+            .expect("outbound receiver closed");
+        assert_eq!(
+            close,
+            Frame::StreamClose {
+                stream_id: 1,
+                code: CloseCode::Reset,
+            }
+        );
+        assert!(!closed.load(Ordering::Acquire));
+        assert!(!*shutdown.borrow());
+    }
+
+    #[tokio::test]
+    async fn dropped_tcp_stream_full_outbound_queue_delivers_stream_close() {
+        let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let (outbound, mut outbound_rx) = mpsc::channel::<Frame>(1);
+        outbound
+            .try_send(Frame::Ping { seq: 1 })
+            .expect("fill outbound queue");
+        let (_tx, rx) = mpsc::channel::<StreamEvent>(1);
+        let stream = test_tcp_stream(
+            5,
+            outbound,
+            Arc::clone(&streams),
+            rx,
+            Arc::new(OnceLock::new()),
+        );
+        drop(stream);
+
+        assert_eq!(
+            outbound_rx.try_recv().expect("queued frame remains first"),
+            Frame::Ping { seq: 1 }
+        );
+        let close = tokio::time::timeout(Duration::from_secs(2), outbound_rx.recv())
+            .await
+            .expect("drop StreamClose timeout")
+            .expect("outbound receiver closed");
+        assert_eq!(
+            close,
+            Frame::StreamClose {
+                stream_id: 5,
+                code: CloseCode::Normal,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn dropped_udp_stream_full_outbound_queue_delivers_stream_close() {
+        let (outbound, mut outbound_rx) = mpsc::channel::<Frame>(1);
+        outbound
+            .try_send(Frame::Ping { seq: 2 })
+            .expect("fill outbound queue");
+        let closer = test_closer(outbound.clone());
+        let (_tx, rx) = mpsc::channel::<StreamEvent>(1);
+        let stream = V2UdpStream {
+            stream_id: 6,
+            target: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 53),
+            outbound,
+            closer,
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            lane_closed: Arc::new(AtomicBool::new(false)),
+            rx,
+            closed: Arc::new(AtomicBool::new(false)),
+            close_code: Arc::new(OnceLock::new()),
+        };
+        drop(stream);
+
+        assert_eq!(
+            outbound_rx.try_recv().expect("queued frame remains first"),
+            Frame::Ping { seq: 2 }
+        );
+        let close = tokio::time::timeout(Duration::from_secs(2), outbound_rx.recv())
+            .await
+            .expect("drop StreamClose timeout")
+            .expect("outbound receiver closed");
+        assert_eq!(
+            close,
+            Frame::StreamClose {
+                stream_id: 6,
+                code: CloseCode::Normal,
+            }
+        );
+    }
+
+    struct PendingReader;
+
+    impl AsyncRead for PendingReader {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    struct FailingWriter;
+
+    impl AsyncWrite for FailingWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "write failed",
+            )))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "flush failed",
+            )))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    async fn wait_lane_tasks_finished(lane: &LaneState) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !lane.reader_task.is_finished()
+                || !lane.writer_task.is_finished()
+                || !lane.keepalive_task.is_finished()
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("lane tasks did not stop after sibling exit");
+    }
+
+    #[tokio::test]
+    async fn lane_reader_eof_stops_writer_and_keepalive() {
+        let (lane_io, peer) = tokio::io::duplex(4096);
+        let (reader, writer) = tokio::io::split(lane_io);
+        let lane = LaneState::spawn_parts(reader, writer, Duration::from_secs(30));
+        drop(peer);
+        wait_lane_tasks_finished(&lane).await;
+        assert!(lane.is_closed());
+        lane.abort();
+        lane.abort();
+    }
+
+    #[tokio::test]
+    async fn lane_writer_failure_stops_reader_and_keepalive_with_sender_alive() {
+        let lane = LaneState::spawn_parts(PendingReader, FailingWriter, Duration::from_secs(30));
+        lane.outbound
+            .try_send(Frame::Ping { seq: 1 })
+            .expect("queue ping");
+        wait_lane_tasks_finished(&lane).await;
+        assert!(lane.is_closed());
+        lane.abort();
+        lane.abort();
     }
 }

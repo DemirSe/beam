@@ -328,12 +328,26 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
 - `beam --check` validates `[v2]` runtime config and prints
   `v2 listener: ... not bound`; no line when `[v2]` is absent.
 - `beam-tun` v2 boundary: TCP relay and UDP NAT flows lazily connect one
-  `Control` mux, reconnect after a closed lane, and drop the mux on a network
-  reset. TCP uses the relay read/write deadlines; UDP allocates one bounded
-  stream per `(src, dst)` flow and closes it with `StreamClose(Normal)` on
-  idle expiry. IPv6 targets fail closed. The built-in DNS interceptor is not
-  supported with v2: engine startup rejects `dns` with an explicit error
-  instead of dialing v1.
+  `Control` mux, gate each dial or reconnect once through `DialGate`, retry one
+  closed lane on open, and drop the mux on a network reset. TCP uses the relay
+  read/write deadlines; UDP allocates one bounded stream per `(src, dst)` flow
+  and closes it with `StreamClose(Normal)` on idle expiry. IPv6 targets fail
+  closed. The built-in DNS interceptor is not supported with v2: engine startup
+  rejects `dns` with an explicit error instead of dialing v1.
+- Client mux lanes run automatic keepalive: the client sends `Ping` on the
+  adaptive interval, bounds pending `Pong` entries at 32, and expires
+  unanswered pings. A full inbound TCP stream queue resets only that stream
+  with `StreamClose(Reset)` without stalling the lane reader. A full outbound
+  queue retries `StreamClose` delivery in a bounded task; if that delivery
+  budget is exhausted, the lane closes instead of dropping the close. Reader
+  or writer exit stops both sibling tasks and the keepalive task.
+- Server channel idle time resets on each inbound frame and successful
+  outbound write. A full high- or low-priority outbound queue closes the
+  connection instead of dropping `Pong` or `StreamClose`. Server UDP idle time
+  resets on client datagrams and upstream replies, and idle cleanup sends
+  `StreamClose(Timeout)`.
+- The server acquires the global authenticated connection permit only after
+  TLS and `AuthHello` authentication, and releases the pre-auth permit.
 
 ## DNS
 
