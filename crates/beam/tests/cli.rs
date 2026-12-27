@@ -40,6 +40,32 @@ fn v2_only_config(listen: &str) -> String {
     )
 }
 
+fn v2_only_config_with_tls_paths(listen: &str, cert_path: &Path, key_path: &Path) -> String {
+    let base = v2_only_config(listen);
+    let needle = format!("[v2]\nlisten = \"{listen}\"\n");
+    assert!(base.contains(&needle), "v2-only config layout changed");
+    base.replace(
+        &needle,
+        &format!(
+            "[v2]\nlisten = \"{listen}\"\ncert_path = \"{}\"\nkey_path = \"{}\"\n",
+            cert_path.display(),
+            key_path.display()
+        ),
+    )
+}
+
+fn temp_test_dir(tag: &str) -> std::path::PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "beam-{tag}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create test temp dir");
+    dir
+}
+
 fn write_temp_config(tag: &str, content: &str, mode: u32) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
 
@@ -901,6 +927,91 @@ fn check_accepts_v2_only_config_without_printing_secrets() {
     let key = "AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8";
     assert!(!stdout.contains(key), "key in stdout: {stdout}");
     assert!(!stderr.contains(key), "key in stderr: {stderr}");
+}
+
+#[test]
+fn check_v2_persistent_tls_identity_paths_validate_without_creating_files() {
+    let listen = "127.0.0.1:8443";
+
+    // Both files missing: --check validates without creating identity files.
+    let dir = temp_test_dir("v2-tls-both-missing");
+    let cert_path = dir.join("cert.der");
+    let key_path = dir.join("key.der");
+    let config = v2_only_config_with_tls_paths(listen, &cert_path, &key_path);
+    let config_path = write_temp_config("v2-tls-both-missing", &config, 0o600);
+    let output = Command::new(env!("CARGO_BIN_EXE_beam"))
+        .args(["--check", "--config"])
+        .arg(&config_path)
+        .env("RUST_LOG", "error")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("configuration is valid"), "{stdout}");
+    assert!(!cert_path.exists(), "--check created the cert file");
+    assert!(!key_path.exists(), "--check created the key file");
+    let _ = std::fs::remove_file(&config_path);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // One missing half in either direction fails without creating the other file.
+    for (tag, cert_exists) in [("cert-only", true), ("key-only", false)] {
+        let dir = temp_test_dir(&format!("v2-tls-{tag}"));
+        let cert_path = dir.join("cert.der");
+        let key_path = dir.join("key.der");
+        let original: &[u8] = if cert_exists {
+            b"only cert"
+        } else {
+            b"only key"
+        };
+        let existing = if cert_exists { &cert_path } else { &key_path };
+        let missing = if cert_exists { &key_path } else { &cert_path };
+        std::fs::write(existing, original).expect("write one identity half");
+        let config = v2_only_config_with_tls_paths(listen, &cert_path, &key_path);
+        let config_path = write_temp_config(&format!("v2-tls-{tag}"), &config, 0o600);
+        let output = Command::new(env!("CARGO_BIN_EXE_beam"))
+            .args(["--check", "--config"])
+            .arg(&config_path)
+            .env("RUST_LOG", "error")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{tag}");
+        assert!(!missing.exists(), "{tag}: --check created the missing half");
+        assert_eq!(std::fs::read(existing).unwrap(), original, "{tag}");
+        assert!(
+            !String::from_utf8_lossy(&output.stdout).contains("configuration is valid"),
+            "{tag}: failed check reported a valid configuration"
+        );
+        let _ = std::fs::remove_file(&config_path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Corrupt existing pair fails and leaves both files untouched.
+    let dir = temp_test_dir("v2-tls-corrupt");
+    let cert_path = dir.join("cert.der");
+    let key_path = dir.join("key.der");
+    std::fs::write(&cert_path, b"not a certificate").expect("write corrupt cert");
+    std::fs::write(&key_path, b"not a key").expect("write corrupt key");
+    let config = v2_only_config_with_tls_paths(listen, &cert_path, &key_path);
+    let config_path = write_temp_config("v2-tls-corrupt", &config, 0o600);
+    let output = Command::new(env!("CARGO_BIN_EXE_beam"))
+        .args(["--check", "--config"])
+        .arg(&config_path)
+        .env("RUST_LOG", "error")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(std::fs::read(&cert_path).unwrap(), b"not a certificate");
+    assert_eq!(std::fs::read(&key_path).unwrap(), b"not a key");
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("configuration is valid"),
+        "corrupt pair reported a valid configuration"
+    );
+    let _ = std::fs::remove_file(&config_path);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

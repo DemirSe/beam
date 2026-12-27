@@ -814,6 +814,58 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failover_skips_stalled_tls_candidate_within_attempt_budget() {
+        timeout(Duration::from_secs(10), async {
+            let (server_tls, client_tls) = tls_material();
+            let (good_addr, good_task) = spawn_server(server_config(server_tls, 0x11)).await;
+
+            let stall_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind stalled TLS listener");
+            let stall_addr = stall_listener.local_addr().expect("stall listener addr");
+            let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+            let stall_task = tokio::spawn(async move {
+                if let Ok((_socket, _)) = stall_listener.accept().await {
+                    let _ = accepted_tx.send(());
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+            });
+
+            let mut cfg = client_config(client_tls, 0x11);
+            cfg.connect_timeout = Duration::from_secs(10);
+            cfg.handshake_timeout = Duration::from_secs(30);
+            let started = std::time::Instant::now();
+            let mut session =
+                V2Session::connect_candidates([stall_addr, good_addr], &cfg, ChannelKind::Control)
+                    .await
+                    .expect("failover after stalled TLS handshake");
+            let elapsed = started.elapsed();
+
+            timeout(Duration::from_secs(1), accepted_rx)
+                .await
+                .expect("first candidate must accept TCP")
+                .expect("accept signal");
+            assert!(
+                elapsed < cfg.handshake_timeout,
+                "failover waited for the full handshake timeout: {elapsed:?}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(5),
+                "failover exceeded MAX_CANDIDATE_ATTEMPT budget: {elapsed:?}"
+            );
+            assert_eq!(
+                session.ping(9, Duration::from_secs(2)).await.expect("ping"),
+                9
+            );
+            session.shutdown().await.expect("shutdown");
+            stall_task.abort();
+            good_task.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn finish_handshake_respects_shared_deadline() {
         timeout(Duration::from_secs(5), async {
             let (_server_tls, client_tls) = tls_material();

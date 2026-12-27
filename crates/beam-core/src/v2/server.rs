@@ -1563,24 +1563,33 @@ mod tests {
     use crate::v2::auth::{IdentityStore, UserIdentity};
     use zeroize::Zeroizing;
 
-    fn test_server_config() -> Arc<V2ServerConfig> {
-        let (cert, key) =
-            crate::v2::tls::generate_self_signed("whatsapp.net").expect("self-signed cert");
-        let tls = crate::v2::tls::build_server_config(cert, key).expect("server tls");
+    fn test_identity_key() -> Zeroizing<[u8; AUTH_KEY_LEN]> {
         let mut key_bytes = [0u8; AUTH_KEY_LEN];
         for (index, byte) in key_bytes.iter_mut().enumerate() {
             *byte = (index as u8).wrapping_mul(7).wrapping_add(0x11);
         }
+        Zeroizing::new(key_bytes)
+    }
+
+    fn test_server_config_and_client_tls() -> (V2ServerConfig, Arc<rustls::ClientConfig>) {
+        let (cert, key) =
+            crate::v2::tls::generate_self_signed("whatsapp.net").expect("self-signed cert");
+        let tls = crate::v2::tls::build_server_config(cert.clone(), key).expect("server tls");
+        let client_tls = crate::v2::tls::build_client_config_pinned(cert).expect("client tls");
         let identities = Arc::new(
             IdentityStore::from_identities(vec![UserIdentity {
                 name: "test".to_owned(),
-                key: Zeroizing::new(key_bytes),
+                key: test_identity_key(),
             }])
             .expect("identity store"),
         );
         let mut config = V2ServerConfig::new(tls, identities);
         config.allow_private_egress = true;
-        Arc::new(config)
+        (config, client_tls)
+    }
+
+    fn test_server_config() -> Arc<V2ServerConfig> {
+        Arc::new(test_server_config_and_client_tls().0)
     }
 
     fn domain_state(resolving: bool, generation: u64) -> UdpStreamState {
@@ -1929,6 +1938,169 @@ mod tests {
             .expect("target recv");
         assert_eq!(&buf[..read], b"ping");
         remove_stream(&mut streams, 7);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn writer_activity_keeps_connection_alive_past_idle_timeout() {
+        use crate::v2::client::{V2ClientConfig, V2Session};
+        use tokio::io::AsyncWriteExt;
+
+        timeout(Duration::from_secs(8), async {
+            let (mut config, client_tls) = test_server_config_and_client_tls();
+            config.idle_timeout = Duration::from_millis(400);
+            let config = Arc::new(config);
+
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind server");
+            let server_addr = listener.local_addr().expect("server addr");
+            let server_task = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let config = Arc::clone(&config);
+                    tokio::spawn(async move {
+                        let _ = handle_connection(stream, config).await;
+                    });
+                }
+            });
+
+            let target_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind target");
+            let target_port = target_listener.local_addr().expect("target addr").port();
+            let target_task = tokio::spawn(async move {
+                let (mut target, _) = target_listener.accept().await.expect("accept target");
+                for _ in 0..12 {
+                    if target.write_all(b"x").await.is_err() {
+                        break;
+                    }
+                    let _ = target.flush().await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            });
+
+            let client_config =
+                V2ClientConfig::new(client_tls, "whatsapp.net", test_identity_key());
+            let mut session = V2Session::connect(server_addr, &client_config, ChannelKind::Control)
+                .await
+                .expect("connect");
+            session
+                .open_stream(1, TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, target_port))
+                .await
+                .expect("open stream");
+
+            let started = tokio::time::Instant::now();
+            let mut received = 0usize;
+            while received < 12 {
+                match timeout(Duration::from_secs(2), session.recv())
+                    .await
+                    .expect("download frame timed out")
+                    .expect("download recv")
+                {
+                    Some(Frame::StreamData { stream_id: 1, data }) => received += data.len(),
+                    Some(Frame::StreamClose { stream_id: 1, .. }) | None => break,
+                    Some(other) => panic!("unexpected frame: {other:?}"),
+                }
+            }
+            let elapsed = started.elapsed();
+            assert_eq!(received, 12, "download stopped after {elapsed:?}");
+            assert!(
+                elapsed >= Duration::from_millis(800),
+                "download did not span multiple idle periods: {elapsed:?}"
+            );
+
+            // Once the target stops writing, idle timeout closes the session cleanly.
+            let close_or_eof = timeout(Duration::from_secs(3), async {
+                loop {
+                    match session.recv().await {
+                        Ok(Some(Frame::StreamClose { stream_id: 1, .. })) => continue,
+                        other => return other,
+                    }
+                }
+            })
+            .await
+            .expect("idle close timed out");
+            assert!(
+                matches!(close_or_eof, Ok(None)),
+                "expected clean EOF after idle timeout, got {close_or_eof:?}"
+            );
+            target_task.abort();
+            server_task.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn channel_loop_closes_when_ping_hits_full_high_queue() {
+        use rustls::pki_types::ServerName;
+        use tokio_rustls::TlsConnector;
+
+        timeout(Duration::from_secs(5), async {
+            let (cert, key) =
+                crate::v2::tls::generate_self_signed("whatsapp.net").expect("self-signed cert");
+            let server_tls =
+                crate::v2::tls::build_server_config(cert.clone(), key).expect("server tls");
+            let client_tls = crate::v2::tls::build_client_config_pinned(cert).expect("client tls");
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind server");
+            let addr = listener.local_addr().expect("server addr");
+            let accept = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.expect("accept tcp");
+                TlsAcceptor::from(server_tls)
+                    .accept(tcp)
+                    .await
+                    .expect("tls accept")
+            });
+            let tcp = TcpStream::connect(addr).await.expect("connect tcp");
+            let server_name = ServerName::try_from("whatsapp.net".to_owned()).expect("server name");
+            let mut client = TlsConnector::from(client_tls)
+                .connect(server_name, tcp)
+                .await
+                .expect("tls connect");
+            write_frame(&mut client, &Frame::Ping { seq: 1 })
+                .await
+                .expect("write ping");
+            let server_stream = accept.await.expect("accept join");
+            let (reader, _writer) = split(server_stream);
+
+            let (high_tx, mut high_rx) = mpsc::channel(HIGH_OUTBOUND_CAPACITY);
+            for seq in 0..HIGH_OUTBOUND_CAPACITY as u64 {
+                high_tx
+                    .try_send(Frame::Pong { seq })
+                    .expect("prefill high queue");
+            }
+            let (low_tx, _low_rx) = mpsc::channel(OUTBOUND_CAPACITY);
+            let outbound = Outbound {
+                high: high_tx,
+                low: low_tx,
+            };
+            let (_activity_tx, activity_rx) = mpsc::channel(1);
+            let config = test_server_config();
+            let started = tokio::time::Instant::now();
+            timeout(
+                Duration::from_secs(2),
+                run_channel_loop(reader, outbound, config, ChannelKind::Control, activity_rx),
+            )
+            .await
+            .expect("channel loop must close when Ping hits a full high queue");
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "full high queue did not close the loop promptly: {:?}",
+                started.elapsed()
+            );
+            let mut preserved = 0usize;
+            while let Ok(frame) = high_rx.try_recv() {
+                assert!(matches!(frame, Frame::Pong { .. }));
+                preserved += 1;
+            }
+            assert_eq!(preserved, HIGH_OUTBOUND_CAPACITY);
+        })
+        .await
+        .expect("test timed out");
     }
 
     #[test]

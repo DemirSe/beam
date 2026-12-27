@@ -212,6 +212,32 @@ mod upstream_redaction_tests {
             }
         }
     }
+
+    #[test]
+    fn invalid_doh_tls_server_name_does_not_echo_host_or_token() {
+        let token = "tok-9f3b-SECRET";
+        let cases = [
+            (
+                format!("-{token}.example"),
+                format!("https://-{token}.example/dns-query"),
+            ),
+            (
+                format!("bad..{token}.example"),
+                format!("https://bad..{token}.example/dns-query"),
+            ),
+            ("bad..host".to_owned(), format!("https://bad..host/{token}")),
+        ];
+        for (host, raw) in cases {
+            let err = DnsUpstream::parse(&raw).expect_err("invalid TLS server name must reject");
+            assert_eq!(err, "invalid DoH TLS server name");
+            for leaked in [token, host.as_str()] {
+                assert!(
+                    !err.contains(leaked),
+                    "error leaked {leaked:?} for input {raw}: {err}"
+                );
+            }
+        }
+    }
 }
 
 impl std::fmt::Display for DnsUpstream {
