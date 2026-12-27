@@ -1386,6 +1386,107 @@ async fn idle_tcp_stream_closes_with_normal_while_session_lives() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_target_write_overflow_closes_with_timeout() {
+    timeout(TEST_TIMEOUT, async {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind stalled target");
+        let port = listener.local_addr().expect("stalled target addr").port();
+        let target_task = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("accept stalled target");
+            let _held = socket;
+            std::future::pending::<()>().await;
+        });
+
+        let TlsMaterial {
+            server: server_tls,
+            client: client_tls,
+        } = tls_material();
+        let server =
+            TestServer::start(server_config(server_tls, alice_bob_identities(), true)).await;
+        let mut tls = raw_tls_connect(server.addr, client_tls).await;
+        let hello = auth_hello(
+            &test_key(0x11),
+            PROTOCOL_VERSION,
+            ChannelKind::Control,
+            [0x5A; NONCE_LEN],
+        );
+        write_frame(&mut tls, &hello).await.expect("auth hello");
+        let ack = timeout(IO_TIMEOUT, read_frame(&mut tls))
+            .await
+            .expect("auth ack timed out")
+            .expect("auth ack read")
+            .expect("auth ack frame");
+        assert!(matches!(
+            ack,
+            Frame::AuthAck {
+                ok: true,
+                code: AuthCode::Ok,
+                ..
+            }
+        ));
+        write_frame(
+            &mut tls,
+            &Frame::StreamOpen {
+                stream_id: 1,
+                target: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, port),
+            },
+        )
+        .await
+        .expect("open stalled target");
+
+        let (mut reader, mut writer) = tokio::io::split(tls);
+        let flood = tokio::spawn(async move {
+            let frame = Frame::StreamData {
+                stream_id: 1,
+                data: Bytes::from(vec![0x5Au8; 8 * 1024]),
+            };
+            let mut wire = Vec::with_capacity(9 * 1024);
+            loop {
+                wire.clear();
+                if encode_frame_prefixed(&frame, &mut wire).is_err() {
+                    break;
+                }
+                if writer.write_all(&wire).await.is_err() || writer.flush().await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut saw_timeout = false;
+        timeout(Duration::from_secs(10), async {
+            while let Some(frame) = read_frame(&mut reader).await.expect("read frame") {
+                match frame {
+                    Frame::StreamClose {
+                        stream_id: 1,
+                        code: CloseCode::Timeout,
+                    } => {
+                        saw_timeout = true;
+                        break;
+                    }
+                    Frame::StreamClose { stream_id: 1, code } => {
+                        panic!("stalled target closed with unexpected code: {code:?}")
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("waiting for timeout close timed out");
+        assert!(
+            saw_timeout,
+            "target write stall/overflow must surface CloseCode::Timeout"
+        );
+
+        flood.abort();
+        drop(reader);
+        target_task.abort();
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn push_port_stream_keeps_idle_floor_while_session_lives() {
     timeout(TEST_TIMEOUT, async {
         // Bind any free well-known push port on loopback.

@@ -6,6 +6,7 @@
 //! unbounded memory use. Unauthenticated and replayed peers close silently.
 
 use std::collections::{HashMap, VecDeque};
+use std::io::IoSlice;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
@@ -28,7 +29,7 @@ use crate::tls::server::is_private_egress_ip;
 use crate::v2::auth::{AuthResult, IdentityStore, ReplayCache};
 use crate::v2::frame::{
     AuthCode, ChannelKind, CloseCode, Frame, MAX_TLS_ALIGNED_STREAM_PAYLOAD, TargetAddr,
-    encode_frame_prefixed, read_frame_max, read_frame_with_buf, write_frame,
+    encode_frame_prefixed_vectored, read_frame_max, read_frame_with_buf, write_frame,
 };
 use crate::v2::keepalive::DEFAULT_MAX_CONSECUTIVE_HIGH;
 use crate::v2::{MAX_FRAME_PAYLOAD, MAX_REPLAY_ENTRIES, PROTOCOL_VERSION, REPLAY_WINDOW_SECS};
@@ -38,14 +39,14 @@ const MAX_AUTH_FRAME_LEN: usize = 128;
 
 /// Bounded capacity of the low-priority outbound `StreamData` channel.
 ///
-/// 8 × 16 KiB = 128 KiB buffered per connection balances Peak RSS (~7.5 MiB)
-/// with peak single-flow (6+ Gbps) and 4-flow (11+ Gbps) TLS 1.3 batching.
-const OUTBOUND_CAPACITY: usize = 8;
+/// 4 × 16 KiB = 64 KiB buffered per connection keeps peak multi-flow RSS lower
+/// while still filling 64 KiB TLS write batches.
+const OUTBOUND_CAPACITY: usize = 4;
 /// Bounded capacity of the high-priority outbound channel (`Pong`, `UdpDatagram`,
 /// immediate `StreamClose` rejections) so interactive traffic bypasses TCP bursts.
 const HIGH_OUTBOUND_CAPACITY: usize = 32;
 /// Maximum number of already-queued frames coalesced into one TLS write+flush on `Bulk`.
-const MAX_WRITE_BATCH: usize = 8;
+const MAX_WRITE_BATCH: usize = 4;
 /// Smaller write batch on `Control` so `Pong`/`UdpDatagram` wait at most ~32 KiB behind TCP.
 const CONTROL_WRITE_BATCH: usize = 2;
 /// Bounded capacity of each per-stream target-writer channel (32 × 16 KiB = 512 KiB).
@@ -724,8 +725,9 @@ impl IdleReset {
 /// Uses a biased 2-lane priority queue (`high_rx` for `Pong`, `UdpDatagram`,
 /// and immediate `StreamClose` rejections; `low_rx` for ordered `StreamData`
 /// and stream-task EOF/reset closes) so interactive traffic is never stalled
-/// behind a TCP burst on a `Control` connection. Reuses one contiguous wire
-/// buffer (grown lazily from 128 bytes) and caps coalescing at
+/// behind a TCP burst on a `Control` connection. Encodes headers into one
+/// small reused buffer and sends frame payloads with vectored writes so no
+/// per-connection wire buffer is retained. Coalescing is capped at
 /// [`CONTROL_WRITE_BATCH`] on `Control` vs [`MAX_WRITE_BATCH`] on `Bulk`.
 fn spawn_writer<W>(
     mut writer: W,
@@ -742,8 +744,11 @@ where
         ChannelKind::Control => CONTROL_WRITE_BATCH,
         ChannelKind::Bulk => MAX_WRITE_BATCH,
     };
+    const MAX_PARTS: usize = MAX_WRITE_BATCH * 2;
     tokio::spawn(async move {
-        let mut wire = Vec::with_capacity(128);
+        let mut headers = Vec::with_capacity(256);
+        let mut batch: Vec<Frame> = Vec::with_capacity(max_batch);
+        let mut header_ranges = [(0usize, 0usize); MAX_WRITE_BATCH];
         let mut write_deadline = std::pin::pin!(tokio::time::sleep(idle_timeout));
         let mut write_reset = IdleReset::new(idle_timeout);
         let mut high_open = true;
@@ -788,10 +793,8 @@ where
             } else {
                 consecutive_high = 0;
             }
-            wire.clear();
-            if encode_frame_prefixed(&first, &mut wire).is_err() {
-                return;
-            }
+            batch.clear();
+            batch.push(first);
             for _ in 1..max_batch {
                 let next = if high_open
                     && (consecutive_high < DEFAULT_MAX_CONSECUTIVE_HIGH || !low_open)
@@ -830,15 +833,76 @@ where
                 let Some(next) = next else {
                     break;
                 };
-                if encode_frame_prefixed(&next, &mut wire).is_err() {
-                    return;
+                batch.push(next);
+            }
+            headers.clear();
+            let mut payloads: [&[u8]; MAX_WRITE_BATCH] = [&[]; MAX_WRITE_BATCH];
+            for (index, frame) in batch.iter().enumerate() {
+                let start = headers.len();
+                match encode_frame_prefixed_vectored(frame, &mut headers) {
+                    Ok(Some(payload)) => payloads[index] = payload,
+                    Ok(None) => {}
+                    Err(_) => return,
+                }
+                header_ranges[index] = (start, headers.len());
+            }
+            let mut parts: [&[u8]; MAX_PARTS] = [&[]; MAX_PARTS];
+            let mut part_count = 0usize;
+            for index in 0..batch.len() {
+                let (start, end) = header_ranges[index];
+                if end > start {
+                    parts[part_count] = &headers[start..end];
+                    part_count += 1;
+                }
+                if !payloads[index].is_empty() {
+                    parts[part_count] = payloads[index];
+                    part_count += 1;
                 }
             }
             if let Some(next) = write_reset.refresh() {
                 write_deadline.as_mut().reset(next);
             }
+            let single_inline = batch.len() == 1 && payloads[0].is_empty();
             let write = async {
-                writer.write_all(&wire).await?;
+                if single_inline {
+                    writer.write_all(parts[0]).await?;
+                } else {
+                    let mut part_index = 0usize;
+                    let mut part_offset = 0usize;
+                    while part_index < part_count {
+                        let slice_count = part_count - part_index;
+                        let slices: [IoSlice<'_>; MAX_PARTS] = std::array::from_fn(|offset| {
+                            if offset < slice_count {
+                                if offset == 0 {
+                                    IoSlice::new(&parts[part_index][part_offset..])
+                                } else {
+                                    IoSlice::new(parts[part_index + offset])
+                                }
+                            } else {
+                                IoSlice::new(&[])
+                            }
+                        });
+                        let written = writer.write_vectored(&slices[..slice_count]).await?;
+                        if written == 0 {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::WriteZero,
+                                "v2 writer wrote zero bytes",
+                            ));
+                        }
+                        let mut left = written;
+                        while left > 0 && part_index < part_count {
+                            let available = parts[part_index].len() - part_offset;
+                            if left >= available {
+                                left -= available;
+                                part_index += 1;
+                                part_offset = 0;
+                            } else {
+                                part_offset += left;
+                                left = 0;
+                            }
+                        }
+                    }
+                }
                 writer.flush().await
             };
             tokio::select! {
