@@ -10,7 +10,7 @@ use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use beam_core::client::{BeamClientConfig, SocketProtector};
@@ -66,7 +66,7 @@ pub trait TransportCandidates {
 /// [`fmt::Debug`].
 pub struct V2EngineConfig {
     client: Arc<V2ClientConfig>,
-    server_candidates: Vec<SocketAddr>,
+    server_candidates: Arc<RwLock<Vec<SocketAddr>>>,
 }
 
 impl V2EngineConfig {
@@ -75,7 +75,7 @@ impl V2EngineConfig {
     pub fn new(client: V2ClientConfig, candidates: impl IntoIterator<Item = SocketAddr>) -> Self {
         Self {
             client: Arc::new(client),
-            server_candidates: candidates.into_iter().collect(),
+            server_candidates: Arc::new(RwLock::new(candidates.into_iter().collect())),
         }
     }
 
@@ -100,7 +100,7 @@ impl V2EngineConfig {
     ) -> Self {
         Self {
             client,
-            server_candidates: candidates.into_iter().collect(),
+            server_candidates: Arc::new(RwLock::new(candidates.into_iter().collect())),
         }
     }
 
@@ -109,14 +109,30 @@ impl V2EngineConfig {
         &self.client
     }
 
-    /// Returns the pre-resolved server candidates in dial order.
-    pub fn server_candidates(&self) -> &[SocketAddr] {
-        &self.server_candidates
+    /// Returns a snapshot of the pre-resolved server candidates in dial order.
+    pub fn server_candidates(&self) -> Vec<SocketAddr> {
+        self.server_candidates
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Replaces the server candidates used by future v2 dials and route
+    /// exclusion. An empty list keeps the previous candidates.
+    pub fn update_server_candidates(&self, candidates: Vec<SocketAddr>) -> bool {
+        if candidates.is_empty() {
+            return false;
+        }
+        *self
+            .server_candidates
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = candidates;
+        true
     }
 
     /// Returns deduplicated candidate IPs for route exclusion.
     pub fn server_candidate_ips(&self) -> Vec<IpAddr> {
-        candidate_ips(&self.server_candidates)
+        candidate_ips(&self.server_candidates())
     }
 
     /// Maximum concurrently tracked streams per lane.
@@ -142,21 +158,22 @@ impl V2EngineConfig {
 
 impl fmt::Debug for V2EngineConfig {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let candidates = self.server_candidates();
         formatter
             .debug_struct("V2EngineConfig")
             .field("client", &self.client)
-            .field("server_candidates", &self.server_candidates)
+            .field("server_candidates", &candidates)
             .finish()
     }
 }
 
 impl TransportCandidates for V2EngineConfig {
     fn server_candidates(&self) -> Vec<SocketAddr> {
-        self.server_candidates.clone()
+        V2EngineConfig::server_candidates(self)
     }
 
     fn server_candidate_ips(&self) -> Vec<IpAddr> {
-        candidate_ips(&self.server_candidates)
+        V2EngineConfig::server_candidate_ips(self)
     }
 }
 
@@ -188,7 +205,7 @@ impl TunTransport {
     pub fn server_candidates(&self, v1_client: &BeamClientConfig) -> Vec<SocketAddr> {
         match self {
             Self::V1 => v1_client.resolved_server_addrs(),
-            Self::V2(config) => config.server_candidates().to_vec(),
+            Self::V2(config) => config.server_candidates(),
         }
     }
 
@@ -259,8 +276,14 @@ impl V2Transport {
     }
 
     /// Returns the configured server candidates in dial order.
-    pub fn server_candidates(&self) -> &[SocketAddr] {
+    pub fn server_candidates(&self) -> Vec<SocketAddr> {
         self.inner.config.server_candidates()
+    }
+
+    /// Replaces the server candidates used by future v2 dials. An empty list
+    /// keeps the previous candidates.
+    pub fn update_server_candidates(&self, candidates: Vec<SocketAddr>) -> bool {
+        self.inner.config.update_server_candidates(candidates)
     }
 
     /// Returns deduplicated candidate IPs for route exclusion.
@@ -327,11 +350,11 @@ impl V2Transport {
         };
 
         let started = Instant::now();
-        let result = V2MuxClient::connect_candidates(
-            self.inner.config.server_candidates().iter().copied(),
-            Arc::clone(self.inner.config.client()),
-        )
-        .await;
+        let candidates = self.inner.config.server_candidates();
+        let candidate_count = candidates.len();
+        let result =
+            V2MuxClient::connect_candidates(candidates, Arc::clone(self.inner.config.client()))
+                .await;
         match result {
             Ok(mux) => {
                 let mut guard = self.inner.state.lock().await;
@@ -361,7 +384,7 @@ impl V2Transport {
                 if let Some(suppressed) = V2_CONNECT_FAILURE_LOG.allow() {
                     warn!(
                         error = %err,
-                        candidates = self.inner.config.server_candidates().len(),
+                        candidates = candidate_count,
                         suppressed,
                         "failed to connect Beam v2 mux to server"
                     );
@@ -1052,6 +1075,10 @@ fn send_udp_datagram(conn: Option<&V2UdpConnection>, data: Vec<u8>, drops: &Drop
 mod tests {
     use super::*;
 
+    const TEST_V2_LINK: &str = "beam2://\
+AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw@203.0.113.10:8443?sni=whatsapp.net&\
+pin=ERERERERERERERERERERERERERERERERERERERERERE";
+
     #[test]
     fn candidate_ips_deduplicates_in_order() {
         let a: SocketAddr = "127.0.0.1:443".parse().expect("v4 addr");
@@ -1062,5 +1089,54 @@ mod tests {
             vec![a.ip(), b.ip()],
             "duplicate candidate IPs collapse while preserving order"
         );
+    }
+
+    #[test]
+    fn candidate_update_replaces_shared_v2_candidates_and_rejects_empty() {
+        use beam_core::reality::RealityClientConfig;
+
+        let parsed = beam_core::v2::link::parse(TEST_V2_LINK).expect("test v2 link");
+        let first: SocketAddr = "203.0.113.10:8443".parse().expect("first candidate");
+        let second: SocketAddr = "[2001:db8::1]:8443".parse().expect("second candidate");
+        let next: SocketAddr = "198.51.100.7:8443".parse().expect("next candidate");
+        let v1_addr: SocketAddr = "192.0.2.20:443".parse().expect("v1 candidate");
+        let v1 = BeamClientConfig::new(
+            v1_addr,
+            RealityClientConfig::new([1u8; 32], "0123456789abcdef", "whatsapp.net")
+                .expect("reality config"),
+            [2u8; 16],
+        );
+        let v1_before = TunTransport::V1.server_candidates(&v1);
+        let v1_ips_before = TunTransport::V1.server_candidate_ips(&v1);
+
+        let config =
+            Arc::new(V2EngineConfig::from_link(&parsed, [first, second], None).expect("v2 config"));
+        let transport = TunTransport::V2(Arc::clone(&config));
+        let v2 = V2Transport::new(Arc::clone(&config), None, Arc::new(DropCounters::default()));
+        assert_eq!(config.server_candidates(), vec![first, second]);
+        assert_eq!(
+            transport.server_candidates(&v1),
+            vec![first, second],
+            "v2 route candidates come from the shared engine config"
+        );
+        assert_eq!(
+            transport.server_candidate_ips(&v1),
+            vec![first.ip(), second.ip()]
+        );
+
+        assert!(v2.update_server_candidates(vec![next]));
+        assert_eq!(config.server_candidates(), vec![next]);
+        assert_eq!(config.server_candidate_ips(), vec![next.ip()]);
+        assert_eq!(v2.server_candidates(), vec![next]);
+        assert_eq!(v2.server_candidate_ips(), vec![next.ip()]);
+        assert_eq!(transport.server_candidates(&v1), vec![next]);
+        assert_eq!(transport.server_candidate_ips(&v1), vec![next.ip()]);
+
+        assert!(!config.update_server_candidates(Vec::new()));
+        assert_eq!(config.server_candidates(), vec![next]);
+        assert_eq!(transport.server_candidates(&v1), vec![next]);
+        assert_eq!(v2.server_candidates(), vec![next]);
+        assert_eq!(TunTransport::V1.server_candidates(&v1), v1_before);
+        assert_eq!(TunTransport::V1.server_candidate_ips(&v1), v1_ips_before);
     }
 }

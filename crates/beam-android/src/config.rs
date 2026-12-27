@@ -1178,7 +1178,7 @@ mod tests {
             panic!("v2_uri must select the v2 transport");
         };
         let expected = SocketAddr::new(IpAddr::from([203, 0, 113, 10]), 8443);
-        assert_eq!(v2.server_candidates(), &[expected]);
+        assert_eq!(v2.server_candidates(), vec![expected]);
         assert_eq!(
             v2.server_candidate_ips(),
             vec![IpAddr::from([203, 0, 113, 10])]
@@ -1287,7 +1287,7 @@ mod tests {
                 8443,
             ),
         ];
-        assert_eq!(v2.server_candidates(), expected.as_slice());
+        assert_eq!(v2.server_candidates(), expected);
         for addr in &expected {
             assert_eq!(addr.port(), 8443);
             assert!(parts.config.route.exclude_ips.contains(addr.ip()));

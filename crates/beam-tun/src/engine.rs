@@ -1567,7 +1567,7 @@ where
             } => {
                 let generation = network_reset.as_ref().map(|rx| *rx.borrow()).unwrap_or(0);
                 let candidates = match v2_transport.as_ref() {
-                    Some(transport) => transport.config().server_candidates().to_vec(),
+                    Some(transport) => transport.config().server_candidates(),
                     None => client_config.resolved_server_addrs(),
                 };
                 sync_server_candidate_excludes(
@@ -1642,7 +1642,7 @@ where
                 // XUDP/DNS/pool reset, and no warm refill: active
                 // flows and the DNS cache stay untouched.
                 let candidates = match v2_transport.as_ref() {
-                    Some(transport) => transport.config().server_candidates().to_vec(),
+                    Some(transport) => transport.config().server_candidates(),
                     None => client_config.resolved_server_addrs(),
                 };
                 sync_server_candidate_excludes(

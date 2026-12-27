@@ -15,7 +15,7 @@ use std::time::Duration;
 use beam_core::client::SocketProtector;
 use beam_sys::LinuxTun;
 use beam_tun::engine::run_tun_engine_with_telemetry_and_candidate_epoch_and_transport;
-use beam_tun::{EngineTelemetry, ProxyTcpStack};
+use beam_tun::{EngineTelemetry, ProxyTcpStack, TunTransport, V2EngineConfig};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::watch;
 
@@ -163,6 +163,9 @@ pub struct AndroidEngine {
     /// wholesale under one lock on every network-change re-resolution, so
     /// readers never see a torn primary/extras pair.
     server_candidates_override: Arc<RwLock<Vec<SocketAddr>>>,
+    /// Shared v2 candidate list when the v2 transport is active, updated on
+    /// network-change and candidate-only re-resolution.
+    v2_config: Option<Arc<V2EngineConfig>>,
     /// Configured upstream port from the selected transport's candidates.
     server_port: u16,
     telemetry: Arc<EngineTelemetry>,
@@ -293,6 +296,10 @@ impl AndroidEngine {
         let server_candidates_override = Arc::new(RwLock::new(server_candidates));
         engine_config.client.server_candidates_override =
             Some(Arc::clone(&server_candidates_override));
+        let v2_config = match &transport {
+            TunTransport::V1 => None,
+            TunTransport::V2(config) => Some(Arc::clone(config)),
+        };
         let telemetry = Arc::new(if engine_config.dns.is_some() {
             EngineTelemetry::with_dns()
         } else {
@@ -365,6 +372,7 @@ impl AndroidEngine {
             path_epoch_tx,
             candidate_epoch_tx,
             server_candidates_override,
+            v2_config,
             server_port,
             telemetry,
             telemetry_cache: Mutex::new((None, String::new())),
@@ -460,7 +468,10 @@ impl AndroidEngine {
         *self
             .server_candidates_override
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = deduped;
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = deduped.clone();
+        if let Some(v2) = self.v2_config.as_ref() {
+            v2.update_server_candidates(deduped);
+        }
         true
     }
 
@@ -952,6 +963,93 @@ mod tests {
                 8443
             )]
         );
+        engine.stop();
+    }
+
+    #[test]
+    fn v2_candidate_updates_reach_shared_config_and_empty_keeps_prior() {
+        let (tun, _peer) = detached_socket();
+        let engine = AndroidEngine::start(AndroidEngineStart {
+            tun,
+            config: AndroidEngineConfig {
+                v2_uri: Some(crate::TEST_V2_URI.to_owned()),
+                ..AndroidEngineConfig::default()
+            },
+            socket_protector: None,
+            on_state: None,
+        })
+        .expect("v2 engine start");
+        let v2 = engine.v2_config.as_ref().expect("v2 config").clone();
+        assert_eq!(
+            v2.server_candidates(),
+            vec![SocketAddr::new(
+                "203.0.113.10".parse::<IpAddr>().expect("v4"),
+                8443
+            )]
+        );
+        assert_eq!(
+            v2.server_candidate_ips(),
+            vec!["203.0.113.10".parse::<IpAddr>().expect("v4")]
+        );
+        assert_eq!(*engine.candidate_epoch_tx.borrow(), 0);
+        assert_eq!(*engine.path_epoch_tx.borrow(), 0);
+
+        engine.update_server_ips(Some("203.0.113.77, 2001:db8::9"));
+        let updated = vec![
+            SocketAddr::new("203.0.113.77".parse::<IpAddr>().expect("v4"), 8443),
+            SocketAddr::new("2001:db8::9".parse::<IpAddr>().expect("v6"), 8443),
+        ];
+        let updated_ips = vec![updated[0].ip(), updated[1].ip()];
+        assert_eq!(v2.server_candidates(), updated);
+        assert_eq!(v2.server_candidate_ips(), updated_ips);
+        assert_eq!(*engine.candidate_epoch_tx.borrow(), 1);
+        assert_eq!(*engine.path_epoch_tx.borrow(), 0);
+
+        engine.update_server_ips(Some("bogus"));
+        engine.update_server_ips(None);
+        assert_eq!(v2.server_candidates(), updated);
+        assert_eq!(v2.server_candidate_ips(), updated_ips);
+        assert_eq!(*engine.candidate_epoch_tx.borrow(), 1);
+        assert_eq!(*engine.path_epoch_tx.borrow(), 0);
+
+        engine.notify_network_change_with_server_ip(Some("198.51.100.7"));
+        assert_eq!(
+            v2.server_candidates(),
+            vec![SocketAddr::new(
+                "198.51.100.7".parse::<IpAddr>().expect("v4"),
+                8443
+            )]
+        );
+        assert_eq!(*engine.candidate_epoch_tx.borrow(), 1);
+        assert_eq!(*engine.path_epoch_tx.borrow(), 1);
+        engine.stop();
+    }
+
+    #[test]
+    fn v1_candidate_updates_leave_v2_inactive() {
+        let (engine, _peer) = test_engine(None);
+        assert!(engine.v2_config.is_none());
+        let original = engine
+            .server_candidates_override
+            .read()
+            .expect("candidates override read")
+            .clone();
+        assert_eq!(original[0].port(), 443);
+
+        engine.update_server_ips(Some("203.0.113.88"));
+        assert_eq!(
+            *engine
+                .server_candidates_override
+                .read()
+                .expect("candidates override read"),
+            vec![SocketAddr::new(
+                "203.0.113.88".parse::<IpAddr>().expect("v4"),
+                443
+            )]
+        );
+        assert!(engine.v2_config.is_none());
+        assert_eq!(*engine.candidate_epoch_tx.borrow(), 1);
+        assert_eq!(*engine.path_epoch_tx.borrow(), 0);
         engine.stop();
     }
 

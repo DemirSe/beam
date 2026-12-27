@@ -186,7 +186,7 @@ async fn v2_transport_tcp_round_trip_ipv6_and_reconnect() {
         let drops = Arc::new(DropCounters::default());
         let config = Arc::new(server.engine_config());
 
-        assert_eq!(config.server_candidates(), &[server.addr]);
+        assert_eq!(config.server_candidates(), vec![server.addr]);
         assert_eq!(config.server_candidate_ips(), vec![server.addr.ip()]);
         let debug = format!("{:?}", *config);
         assert!(debug.contains("server_candidates"));
@@ -238,6 +238,42 @@ async fn v2_transport_tcp_round_trip_ipv6_and_reconnect() {
             TunTransport::V2(config).server_candidate_ips(&v1),
             vec![server.addr.ip()]
         );
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_candidate_update_retargets_subsequent_dials() {
+    timeout(TEST_TIMEOUT * 2, async {
+        let server = TestV2Server::start().await;
+        let echo = spawn_tcp_echo().await;
+        let dead_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind dead candidate");
+        let dead = dead_listener.local_addr().expect("dead candidate addr");
+        drop(dead_listener);
+
+        let parsed = link::parse(&server.link).expect("parse link");
+        let config =
+            Arc::new(V2EngineConfig::from_link(&parsed, [dead], None).expect("v2 engine config"));
+        let transport =
+            V2Transport::new(Arc::clone(&config), None, Arc::new(DropCounters::default()));
+
+        let failed = timeout(TEST_TIMEOUT, transport.open_tcp(echo))
+            .await
+            .expect("dead candidate open timeout");
+        assert!(failed.is_err(), "dead candidate must fail to connect");
+        assert_eq!(server.accepted.load(Ordering::Acquire), 0);
+
+        assert!(config.update_server_candidates(vec![server.addr]));
+        assert_eq!(transport.server_candidates(), vec![server.addr]);
+        assert_eq!(transport.server_candidate_ips(), vec![server.addr.ip()]);
+        tcp_round_trip(&transport, echo, b"v2-after-candidate-update").await;
+        assert_eq!(server.accepted.load(Ordering::Acquire), 1);
+
+        assert!(!config.update_server_candidates(Vec::new()));
+        assert_eq!(transport.server_candidates(), vec![server.addr]);
     })
     .await
     .expect("test timed out");
