@@ -20,7 +20,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader, ReadBuf, split};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_rustls::client::TlsStream;
 
@@ -29,7 +29,7 @@ use super::client::{V2ClientConfig, V2ClientError, V2Session};
 use super::frame::{
     ChannelKind, CloseCode, Frame, TargetAddr, read_frame_with_buf, write_frame_with_buf,
 };
-use super::keepalive::HybridChannelTracker;
+use super::keepalive::{AdaptiveKeepalive, HybridChannelTracker, PowerState};
 
 /// Bounded outbound frame queue per lane.
 const OUTBOUND_QUEUE: usize = 64;
@@ -39,8 +39,38 @@ const STREAM_RX_QUEUE: usize = 32;
 const UDP_RX_QUEUE: usize = 64;
 /// Maximum concurrent in-flight pings.
 const MAX_PENDING_PINGS: usize = 32;
+/// Minimum automatic ping interval so a tiny `io_timeout` cannot hot-loop.
+const MIN_AUTO_PING_INTERVAL: Duration = Duration::from_millis(10);
+/// Minimum automatic pong deadline.
+const MIN_AUTO_PING_TIMEOUT: Duration = Duration::from_millis(10);
 /// TLS reader coalesce buffer capacity.
 const TLS_READ_BUF_CAPACITY: usize = 32 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeepaliveTiming {
+    interval: Duration,
+    timeout: Duration,
+}
+
+/// Derives bounded automatic keepalive timing from the keepalive policy and
+/// the configured I/O deadline.
+fn keepalive_timing(io_timeout: Duration) -> KeepaliveTiming {
+    let keepalive = AdaptiveKeepalive::default();
+    let preferred_interval = keepalive.interval_for(PowerState::Active);
+    let interval = if io_timeout.is_zero() {
+        preferred_interval
+    } else {
+        preferred_interval
+            .min(io_timeout)
+            .max(MIN_AUTO_PING_INTERVAL)
+    };
+    let timeout = keepalive
+        .timeout()
+        .min(interval)
+        .max(MIN_AUTO_PING_TIMEOUT)
+        .min(interval);
+    KeepaliveTiming { interval, timeout }
+}
 
 type StreamMap = Arc<Mutex<HashMap<u32, StreamEntry>>>;
 type ReserveFuture = Pin<
@@ -117,14 +147,12 @@ struct StreamEntry {
     kind: StreamKind,
     tx: mpsc::Sender<StreamEvent>,
     closed: Arc<AtomicBool>,
-    close_code: Option<Arc<OnceLock<CloseCode>>>,
+    close_code: Arc<OnceLock<CloseCode>>,
 }
 
 impl StreamEntry {
-    fn record_udp_close(&self, code: CloseCode) {
-        if let Some(slot) = &self.close_code {
-            let _ = slot.set(code);
-        }
+    fn record_close(&self, code: CloseCode) {
+        let _ = self.close_code.set(code);
     }
 }
 
@@ -161,16 +189,14 @@ impl Drop for StreamMapGuard {
 
 /// Best-effort close fallback if a UDP close future is cancelled mid-send.
 struct UdpCloseGuard {
-    closed: Arc<AtomicBool>,
     outbound: mpsc::Sender<Frame>,
     stream_id: u32,
     armed: bool,
 }
 
 impl UdpCloseGuard {
-    fn new(closed: Arc<AtomicBool>, outbound: mpsc::Sender<Frame>, stream_id: u32) -> Self {
+    fn new(outbound: mpsc::Sender<Frame>, stream_id: u32) -> Self {
         Self {
-            closed,
             outbound,
             stream_id,
             armed: true,
@@ -187,15 +213,171 @@ impl Drop for UdpCloseGuard {
         if !self.armed {
             return;
         }
-        if matches!(
-            self.outbound.try_send(Frame::StreamClose {
-                stream_id: self.stream_id,
-                code: CloseCode::Normal,
-            }),
-            Err(mpsc::error::TrySendError::Full(_))
-        ) {
-            self.closed.store(false, Ordering::Release);
+        let _ = self.outbound.try_send(Frame::StreamClose {
+            stream_id: self.stream_id,
+            code: CloseCode::Normal,
+        });
+    }
+}
+
+fn remove_pending_ping(pending_pings: &Mutex<HashMap<u64, oneshot::Sender<u64>>>, seq: u64) {
+    if let Ok(mut map) = pending_pings.lock() {
+        map.remove(&seq);
+    }
+}
+
+/// Sends automatic keepalive pings and expires unanswered pongs.
+async fn run_keepalive_loop(
+    outbound: mpsc::Sender<Frame>,
+    pending_pings: Arc<Mutex<HashMap<u64, oneshot::Sender<u64>>>>,
+    closed: Arc<AtomicBool>,
+    shutdown: Arc<Notify>,
+    next_ping_seq: Arc<AtomicU64>,
+    timing: KeepaliveTiming,
+) {
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.notified() => return,
+            _ = tokio::time::sleep(timing.interval) => {}
         }
+        if closed.load(Ordering::Acquire) || outbound.is_closed() {
+            return;
+        }
+        let (tx, mut rx) = oneshot::channel();
+        let seq = {
+            let Ok(mut map) = pending_pings.lock() else {
+                return;
+            };
+            if map.len() >= MAX_PENDING_PINGS {
+                continue;
+            }
+            let seq = next_ping_seq.fetch_add(1, Ordering::Relaxed);
+            map.insert(seq, tx);
+            seq
+        };
+        match outbound.try_send(Frame::Ping { seq }) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                remove_pending_ping(&pending_pings, seq);
+                continue;
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                remove_pending_ping(&pending_pings, seq);
+                return;
+            }
+        }
+        let pong = tokio::select! {
+            biased;
+            _ = shutdown.notified() => {
+                remove_pending_ping(&pending_pings, seq);
+                return;
+            }
+            pong = tokio::time::timeout(timing.timeout, &mut rx) => pong,
+        };
+        match pong {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) | Err(_) => {
+                remove_pending_ping(&pending_pings, seq);
+                if closed.load(Ordering::Acquire) || outbound.is_closed() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Dispatches one inbound frame without blocking the lane reader on a stalled
+/// per-stream receiver. Full TCP queues reset only that stream.
+fn handle_inbound_frame(
+    frame: Frame,
+    streams: &StreamMap,
+    pending_pings: &Mutex<HashMap<u64, oneshot::Sender<u64>>>,
+    outbound: &mpsc::Sender<Frame>,
+) {
+    match frame {
+        Frame::StreamData { stream_id, data } => {
+            let stalled = {
+                let Ok(mut map) = streams.lock() else {
+                    return;
+                };
+                let Some(entry) = map.get(&stream_id) else {
+                    return;
+                };
+                if entry.kind != StreamKind::Tcp {
+                    return;
+                }
+                match entry.tx.try_send(StreamEvent::Data(data)) {
+                    Ok(()) => None,
+                    Err(mpsc::error::TrySendError::Full(_)) => map.remove(&stream_id),
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        if let Some(entry) = map.remove(&stream_id) {
+                            entry.closed.store(true, Ordering::Release);
+                        }
+                        None
+                    }
+                }
+            };
+            if let Some(entry) = stalled {
+                entry.closed.store(true, Ordering::Release);
+                entry.record_close(CloseCode::Reset);
+                let _ = entry.tx.try_send(StreamEvent::Close(CloseCode::Reset));
+                let _ = outbound.try_send(Frame::StreamClose {
+                    stream_id,
+                    code: CloseCode::Reset,
+                });
+            }
+        }
+        Frame::StreamClose { stream_id, code } => {
+            let entry = {
+                let Ok(mut map) = streams.lock() else {
+                    return;
+                };
+                let entry = map.remove(&stream_id);
+                if let Some(entry) = &entry {
+                    entry.closed.store(true, Ordering::Release);
+                    entry.record_close(code);
+                }
+                entry
+            };
+            if let Some(entry) = entry
+                && entry.kind == StreamKind::Tcp
+            {
+                let _ = entry.tx.try_send(StreamEvent::Close(code));
+            }
+        }
+        Frame::Pong { seq } => {
+            let waiter = pending_pings
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(&seq));
+            if let Some(tx) = waiter {
+                let _ = tx.send(seq);
+            }
+        }
+        Frame::UdpDatagram {
+            stream_id,
+            target,
+            data,
+        } => {
+            let entry = streams
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&stream_id).cloned());
+            if let Some(entry) = entry
+                && entry.kind == StreamKind::Udp
+            {
+                let _ = entry.tx.try_send(StreamEvent::Udp(V2UdpReply {
+                    stream_id,
+                    target,
+                    data,
+                }));
+            }
+        }
+        Frame::Ping { .. }
+        | Frame::StreamOpen { .. }
+        | Frame::AuthHello { .. }
+        | Frame::AuthAck { .. } => {}
     }
 }
 
@@ -204,8 +386,11 @@ struct LaneState {
     streams: StreamMap,
     pending_pings: Arc<Mutex<HashMap<u64, oneshot::Sender<u64>>>>,
     closed: Arc<AtomicBool>,
+    shutdown: Arc<Notify>,
+    next_ping_seq: Arc<AtomicU64>,
     reader_task: JoinHandle<()>,
     writer_task: JoinHandle<()>,
+    keepalive_task: JoinHandle<()>,
 }
 
 impl LaneState {
@@ -216,8 +401,13 @@ impl LaneState {
         let pending_pings: Arc<Mutex<HashMap<u64, oneshot::Sender<u64>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(Notify::new());
+        let next_ping_seq = Arc::new(AtomicU64::new(1));
+        let timing = keepalive_timing(io_timeout);
 
         let writer_closed = Arc::clone(&closed);
+        let writer_shutdown = Arc::clone(&shutdown);
+        let writer_pings = Arc::clone(&pending_pings);
         let writer_task = tokio::spawn(async move {
             let mut wire = Vec::with_capacity(1024);
             while let Some(frame) = outbound_rx.recv().await {
@@ -230,82 +420,23 @@ impl LaneState {
                     break;
                 }
             }
+            if let Ok(mut map) = writer_pings.lock() {
+                map.clear();
+            }
             writer_closed.store(true, Ordering::Release);
+            writer_shutdown.notify_one();
         });
 
         let reader_streams = Arc::clone(&streams);
         let reader_pings = Arc::clone(&pending_pings);
         let reader_closed = Arc::clone(&closed);
+        let reader_shutdown = Arc::clone(&shutdown);
+        let reader_outbound = outbound.clone();
         let reader_task = tokio::spawn(async move {
             let mut reader = BufReader::with_capacity(TLS_READ_BUF_CAPACITY, reader);
             let mut read_buf = Vec::with_capacity(128);
             while let Ok(Some(frame)) = read_frame_with_buf(&mut reader, &mut read_buf).await {
-                match frame {
-                    Frame::StreamData { stream_id, data } => {
-                        let entry = reader_streams
-                            .lock()
-                            .ok()
-                            .and_then(|map| map.get(&stream_id).cloned());
-                        if let Some(entry) = entry
-                            && entry.kind == StreamKind::Tcp
-                            && entry.tx.send(StreamEvent::Data(data)).await.is_err()
-                            && let Ok(mut map) = reader_streams.lock()
-                        {
-                            map.remove(&stream_id);
-                        }
-                    }
-                    Frame::StreamClose { stream_id, code } => {
-                        let entry = reader_streams.lock().ok().and_then(|mut map| {
-                            let entry = map.remove(&stream_id)?;
-                            entry.closed.store(true, Ordering::Release);
-                            Some(entry)
-                        });
-                        if let Some(entry) = entry {
-                            match entry.kind {
-                                StreamKind::Tcp => {
-                                    let _ = entry.tx.send(StreamEvent::Close(code)).await;
-                                }
-                                StreamKind::Udp => {
-                                    // Record out of band before dropping tx so a full
-                                    // reply queue cannot lose the close code.
-                                    entry.record_udp_close(code);
-                                }
-                            }
-                        }
-                    }
-                    Frame::Pong { seq } => {
-                        let waiter = reader_pings
-                            .lock()
-                            .ok()
-                            .and_then(|mut map| map.remove(&seq));
-                        if let Some(tx) = waiter {
-                            let _ = tx.send(seq);
-                        }
-                    }
-                    Frame::UdpDatagram {
-                        stream_id,
-                        target,
-                        data,
-                    } => {
-                        let entry = reader_streams
-                            .lock()
-                            .ok()
-                            .and_then(|map| map.get(&stream_id).cloned());
-                        if let Some(entry) = entry
-                            && entry.kind == StreamKind::Udp
-                        {
-                            let _ = entry.tx.try_send(StreamEvent::Udp(V2UdpReply {
-                                stream_id,
-                                target,
-                                data,
-                            }));
-                        }
-                    }
-                    Frame::Ping { .. }
-                    | Frame::StreamOpen { .. }
-                    | Frame::AuthHello { .. }
-                    | Frame::AuthAck { .. } => {}
-                }
+                handle_inbound_frame(frame, &reader_streams, &reader_pings, &reader_outbound);
             }
             if let Ok(mut map) = reader_streams.lock() {
                 for entry in map.values() {
@@ -317,15 +448,28 @@ impl LaneState {
                 map.clear();
             }
             reader_closed.store(true, Ordering::Release);
+            reader_shutdown.notify_one();
         });
+
+        let keepalive_task = tokio::spawn(run_keepalive_loop(
+            outbound.clone(),
+            Arc::clone(&pending_pings),
+            Arc::clone(&closed),
+            Arc::clone(&shutdown),
+            Arc::clone(&next_ping_seq),
+            timing,
+        ));
 
         Self {
             outbound,
             streams,
             pending_pings,
             closed,
+            shutdown,
+            next_ping_seq,
             reader_task,
             writer_task,
+            keepalive_task,
         }
     }
 
@@ -333,10 +477,31 @@ impl LaneState {
         self.closed.load(Ordering::Acquire) || self.outbound.is_closed()
     }
 
-    fn abort(self) {
+    fn allocate_ping_seq(&self) -> u64 {
+        self.next_ping_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn abort(&self) {
         self.closed.store(true, Ordering::Release);
         self.reader_task.abort();
         self.writer_task.abort();
+        self.keepalive_task.abort();
+        self.shutdown.notify_one();
+        if let Ok(mut map) = self.streams.lock() {
+            for entry in map.values() {
+                entry.closed.store(true, Ordering::Release);
+            }
+            map.clear();
+        }
+        if let Ok(mut map) = self.pending_pings.lock() {
+            map.clear();
+        }
+    }
+}
+
+impl Drop for LaneState {
+    fn drop(&mut self) {
+        self.abort();
     }
 }
 
@@ -345,9 +510,9 @@ pub struct V2MuxClient {
     server_candidates: Vec<SocketAddr>,
     config: Arc<V2ClientConfig>,
     control: LaneState,
-    bulk: AsyncMutex<Option<LaneState>>,
+    bulk: AsyncMutex<Option<Arc<LaneState>>>,
+    bulk_handle: Mutex<Option<Arc<LaneState>>>,
     next_stream_id: AtomicU32,
-    next_ping_seq: AtomicU64,
     tracker: Mutex<HybridChannelTracker>,
 }
 
@@ -391,8 +556,8 @@ impl V2MuxClient {
             config,
             control,
             bulk: AsyncMutex::new(None),
+            bulk_handle: Mutex::new(None),
             next_stream_id: AtomicU32::new(1),
-            next_ping_seq: AtomicU64::new(1),
             tracker: Mutex::new(HybridChannelTracker::default()),
         })
     }
@@ -414,8 +579,24 @@ impl V2MuxClient {
 
     /// Opens a high-throughput TCP stream on the lazy `Bulk` lane.
     pub async fn open_bulk_tcp(&self, target: TargetAddr) -> Result<V2TcpStream, V2MuxError> {
+        if self.control.is_closed() {
+            return Err(V2MuxError::Closed);
+        }
         let mut guard = self.bulk.lock().await;
-        if guard.as_ref().is_none_or(LaneState::is_closed) {
+        if self.control.is_closed() {
+            return Err(V2MuxError::Closed);
+        }
+        if guard.as_ref().is_none_or(|lane| lane.is_closed()) {
+            if let Some(old) = guard.take() {
+                if let Ok(mut slot) = self.bulk_handle.lock()
+                    && slot
+                        .as_ref()
+                        .is_some_and(|handle| Arc::ptr_eq(handle, &old))
+                {
+                    *slot = None;
+                }
+                old.abort();
+            }
             let session = V2Session::connect_candidates(
                 self.server_candidates.iter().copied(),
                 &self.config,
@@ -423,7 +604,19 @@ impl V2MuxClient {
             )
             .await?;
             let tls_stream = session.into_tls_stream()?;
-            *guard = Some(LaneState::spawn(tls_stream, self.config.io_timeout));
+            let lane = Arc::new(LaneState::spawn(tls_stream, self.config.io_timeout));
+            {
+                let Ok(mut slot) = self.bulk_handle.lock() else {
+                    lane.abort();
+                    return Err(V2MuxError::Closed);
+                };
+                if self.control.is_closed() {
+                    lane.abort();
+                    return Err(V2MuxError::Closed);
+                }
+                *slot = Some(Arc::clone(&lane));
+            }
+            *guard = Some(lane);
         }
         let lane = guard.as_ref().ok_or(V2MuxError::Closed)?;
         self.open_tcp_on_lane(lane, target).await
@@ -444,8 +637,12 @@ impl V2MuxClient {
         }
         let stream_id = self.allocate_stream_id();
         let (tx, rx) = mpsc::channel::<StreamEvent>(STREAM_RX_QUEUE);
+        let close_code = Arc::new(OnceLock::new());
         {
             let mut map = lane.streams.lock().map_err(|_| V2MuxError::Closed)?;
+            if lane.is_closed() {
+                return Err(V2MuxError::Closed);
+            }
             if map.len() >= self.config.max_streams_per_lane {
                 return Err(V2MuxError::LimitReached);
             }
@@ -455,13 +652,16 @@ impl V2MuxClient {
                     kind: StreamKind::Tcp,
                     tx,
                     closed: Arc::new(AtomicBool::new(false)),
-                    close_code: None,
+                    close_code: Arc::clone(&close_code),
                 },
             );
         }
         let map_guard = StreamMapGuard::new(Arc::clone(&lane.streams), stream_id);
         let open_frame = Frame::StreamOpen { stream_id, target };
         if lane.outbound.send(open_frame).await.is_err() {
+            return Err(V2MuxError::Closed);
+        }
+        if lane.is_closed() {
             return Err(V2MuxError::Closed);
         }
         map_guard.disarm();
@@ -477,6 +677,7 @@ impl V2MuxClient {
             reserve: None,
             close_reserve: None,
             close_sent: false,
+            close_code,
         })
     }
 
@@ -495,6 +696,9 @@ impl V2MuxClient {
                 .streams
                 .lock()
                 .map_err(|_| V2MuxError::Closed)?;
+            if self.control.is_closed() {
+                return Err(V2MuxError::Closed);
+            }
             if map.len() >= self.config.max_streams_per_lane {
                 return Err(V2MuxError::LimitReached);
             }
@@ -504,7 +708,7 @@ impl V2MuxClient {
                     kind: StreamKind::Udp,
                     tx,
                     closed: Arc::clone(&closed),
-                    close_code: Some(Arc::clone(&close_code)),
+                    close_code: Arc::clone(&close_code),
                 },
             );
         }
@@ -529,7 +733,7 @@ impl V2MuxClient {
     ///
     /// Unknown and TCP stream identifiers are ignored.
     pub async fn close_udp(&self, stream_id: u32) -> Result<(), V2MuxError> {
-        let closed = {
+        {
             let mut map = self
                 .control
                 .streams
@@ -541,17 +745,15 @@ impl V2MuxClient {
             if entry.kind != StreamKind::Udp {
                 return Ok(());
             }
-            let closed = Arc::clone(&entry.closed);
-            if closed.swap(true, Ordering::AcqRel) {
+            if entry.closed.swap(true, Ordering::AcqRel) {
                 return Ok(());
             }
             map.remove(&stream_id);
-            closed
-        };
-        if self.control.closed.load(Ordering::Acquire) || self.control.outbound.is_closed() {
+        }
+        if self.control.is_closed() {
             return Err(V2MuxError::Closed);
         }
-        let guard = UdpCloseGuard::new(closed, self.control.outbound.clone(), stream_id);
+        let guard = UdpCloseGuard::new(self.control.outbound.clone(), stream_id);
         let result = self
             .control
             .outbound
@@ -587,7 +789,10 @@ impl V2MuxClient {
 
     /// Sends a `Ping` on the `Control` lane and awaits its matching `Pong`.
     pub async fn ping(&self, timeout: Duration) -> Result<u64, V2MuxError> {
-        let seq = self.next_ping_seq.fetch_add(1, Ordering::Relaxed);
+        if self.control.is_closed() {
+            return Err(V2MuxError::Closed);
+        }
+        let seq = self.control.allocate_ping_seq();
         let (tx, rx) = oneshot::channel();
         {
             let mut map = self
@@ -600,6 +805,10 @@ impl V2MuxClient {
             }
             map.insert(seq, tx);
         }
+        if self.control.is_closed() {
+            remove_pending_ping(&self.control.pending_pings, seq);
+            return Err(V2MuxError::Closed);
+        }
         if self
             .control
             .outbound
@@ -607,29 +816,36 @@ impl V2MuxClient {
             .await
             .is_err()
         {
-            if let Ok(mut map) = self.control.pending_pings.lock() {
-                map.remove(&seq);
-            }
+            remove_pending_ping(&self.control.pending_pings, seq);
             return Err(V2MuxError::Closed);
         }
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(echoed)) => Ok(echoed),
             Ok(Err(_)) => Err(V2MuxError::Closed),
             Err(_) => {
-                if let Ok(mut map) = self.control.pending_pings.lock() {
-                    map.remove(&seq);
-                }
+                remove_pending_ping(&self.control.pending_pings, seq);
                 Err(V2MuxError::Timeout)
             }
         }
     }
 
+    /// Marks both lanes closed and aborts their reader, writer, and keepalive
+    /// tasks without consuming `self`.
+    pub fn abort(&self) {
+        self.control.abort();
+        let bulk = self
+            .bulk_handle
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(lane) = bulk {
+            lane.abort();
+        }
+    }
+
     /// Closes both `Control` and `Bulk` lanes cleanly.
     pub async fn close(self) {
-        self.control.abort();
-        if let Some(bulk) = self.bulk.into_inner() {
-            bulk.abort();
-        }
+        self.abort();
     }
 }
 
@@ -646,6 +862,7 @@ pub struct V2TcpStream {
     reserve: Option<ReserveFuture>,
     close_reserve: Option<ReserveFuture>,
     close_sent: bool,
+    close_code: Arc<OnceLock<CloseCode>>,
 }
 
 #[derive(Clone, Copy)]
@@ -664,6 +881,13 @@ impl V2TcpStream {
     /// Returns true when this stream is locally shut down or its lane died.
     pub fn is_closed(&self) -> bool {
         self.closed || self.lane_closed.load(Ordering::Acquire)
+    }
+
+    fn close_frame_code(&self) -> CloseCode {
+        match self.close_code.get() {
+            Some(CloseCode::Reset) => CloseCode::Reset,
+            _ => CloseCode::Normal,
+        }
     }
 }
 
@@ -709,7 +933,11 @@ impl AsyncRead for V2TcpStream {
                 }
                 Poll::Ready(Some(StreamEvent::Udp(_))) => continue,
                 Poll::Ready(None) => {
-                    self.read_end = Some(ReadEnd::LaneClosed);
+                    self.read_end = Some(match self.close_code.get().copied() {
+                        Some(CloseCode::Normal) => ReadEnd::Eof,
+                        Some(code) => ReadEnd::Code(code),
+                        None => ReadEnd::LaneClosed,
+                    });
                 }
                 Poll::Pending => return Poll::Pending,
             }
@@ -810,7 +1038,7 @@ impl AsyncWrite for V2TcpStream {
         }
         let close = Frame::StreamClose {
             stream_id: self.stream_id,
-            code: CloseCode::Normal,
+            code: self.close_frame_code(),
         };
         if let Some(mut reserve) = self.close_reserve.take() {
             match reserve.as_mut().poll(cx) {
@@ -858,15 +1086,16 @@ impl AsyncWrite for V2TcpStream {
 
 impl Drop for V2TcpStream {
     fn drop(&mut self) {
-        if !self.closed
-            && let Ok(mut map) = self.streams.lock()
-        {
+        self.closed = true;
+        if let Ok(mut map) = self.streams.lock() {
             map.remove(&self.stream_id);
         }
         if !self.close_sent {
+            let code = self.close_frame_code();
+            self.close_sent = true;
             let _ = self.outbound.try_send(Frame::StreamClose {
                 stream_id: self.stream_id,
-                code: CloseCode::Normal,
+                code,
             });
         }
     }
@@ -960,11 +1189,7 @@ impl V2UdpStream {
         if self.lane_closed.load(Ordering::Acquire) || self.outbound.is_closed() {
             return Err(V2MuxError::Closed);
         }
-        let guard = UdpCloseGuard::new(
-            Arc::clone(&self.closed),
-            self.outbound.clone(),
-            self.stream_id,
-        );
+        let guard = UdpCloseGuard::new(self.outbound.clone(), self.stream_id);
         let result = self
             .outbound
             .send(Frame::StreamClose {
@@ -979,9 +1204,7 @@ impl V2UdpStream {
 
 impl Drop for V2UdpStream {
     fn drop(&mut self) {
-        if self.closed.swap(true, Ordering::AcqRel) {
-            return;
-        }
+        let was_closed = self.closed.swap(true, Ordering::AcqRel);
         if let Ok(mut map) = self.streams.lock()
             && map
                 .get(&self.stream_id)
@@ -989,10 +1212,12 @@ impl Drop for V2UdpStream {
         {
             map.remove(&self.stream_id);
         }
-        let _ = self.outbound.try_send(Frame::StreamClose {
-            stream_id: self.stream_id,
-            code: CloseCode::Normal,
-        });
+        if !was_closed {
+            let _ = self.outbound.try_send(Frame::StreamClose {
+                stream_id: self.stream_id,
+                code: CloseCode::Normal,
+            });
+        }
     }
 }
 
@@ -1016,6 +1241,7 @@ fn close_code_error(code: CloseCode) -> io::Error {
 #[cfg(test)]
 mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::sync::atomic::AtomicUsize;
 
     use super::*;
 
@@ -1047,7 +1273,7 @@ mod tests {
             kind: StreamKind::Udp,
             tx,
             closed: Arc::new(AtomicBool::new(false)),
-            close_code: Some(Arc::clone(&close_code)),
+            close_code: Arc::clone(&close_code),
         };
         let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 5353);
         for _ in 0..UDP_RX_QUEUE {
@@ -1060,7 +1286,7 @@ mod tests {
                 }))
                 .expect("queue should accept up to capacity");
         }
-        entry.record_udp_close(CloseCode::Reset);
+        entry.record_close(CloseCode::Reset);
         drop(entry);
 
         let (outbound, _outbound_rx) = mpsc::channel(1);
@@ -1107,5 +1333,521 @@ mod tests {
             TargetAddr::try_from(zero),
             Err(V2MuxError::InvalidTarget)
         ));
+    }
+
+    #[test]
+    fn keepalive_timing_bounds_interval_and_timeout() {
+        use crate::v2::keepalive::{DEFAULT_ACTIVE_INTERVAL, DEFAULT_KEEPALIVE_TIMEOUT};
+
+        let default = keepalive_timing(Duration::ZERO);
+        assert_eq!(default.interval, DEFAULT_ACTIVE_INTERVAL);
+        assert_eq!(default.timeout, DEFAULT_KEEPALIVE_TIMEOUT);
+        assert_eq!(keepalive_timing(Duration::from_secs(3600)), default);
+        let tight = keepalive_timing(Duration::from_secs(2));
+        assert_eq!(tight.interval, Duration::from_secs(2));
+        assert_eq!(tight.timeout, Duration::from_secs(2));
+        let tiny = keepalive_timing(Duration::from_millis(1));
+        assert_eq!(tiny.interval, MIN_AUTO_PING_INTERVAL);
+        assert_eq!(tiny.timeout, MIN_AUTO_PING_TIMEOUT);
+    }
+
+    struct DropCount(Arc<AtomicUsize>);
+
+    impl Drop for DropCount {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    async fn pending_task(drops: Arc<AtomicUsize>, started: mpsc::Sender<()>) {
+        let _guard = DropCount(drops);
+        let _ = started.send(()).await;
+        std::future::pending::<()>().await;
+    }
+
+    struct LaneProbe {
+        outbound_rx: mpsc::Receiver<Frame>,
+        closed: Arc<AtomicBool>,
+        streams: StreamMap,
+        stream_closed: Arc<AtomicBool>,
+        close_code: Arc<OnceLock<CloseCode>>,
+        ping_rx: oneshot::Receiver<u64>,
+        task_drops: Arc<AtomicUsize>,
+    }
+
+    async fn test_lane() -> (LaneState, LaneProbe) {
+        let (outbound, outbound_rx) = mpsc::channel::<Frame>(8);
+        let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let stream_closed = Arc::new(AtomicBool::new(false));
+        let close_code = Arc::new(OnceLock::new());
+        let (stream_tx, _stream_rx) = mpsc::channel::<StreamEvent>(4);
+        streams.lock().expect("streams lock").insert(
+            1,
+            StreamEntry {
+                kind: StreamKind::Tcp,
+                tx: stream_tx,
+                closed: Arc::clone(&stream_closed),
+                close_code: Arc::clone(&close_code),
+            },
+        );
+        let pending_pings = Arc::new(Mutex::new(HashMap::new()));
+        let (ping_tx, ping_rx) = oneshot::channel();
+        pending_pings.lock().expect("pings lock").insert(7, ping_tx);
+        let closed = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(Notify::new());
+        let next_ping_seq = Arc::new(AtomicU64::new(1));
+        let task_drops = Arc::new(AtomicUsize::new(0));
+        let (started_tx, mut started_rx) = mpsc::channel::<()>(3);
+        let reader_task = tokio::spawn(pending_task(Arc::clone(&task_drops), started_tx.clone()));
+        let writer_task = tokio::spawn(pending_task(Arc::clone(&task_drops), started_tx.clone()));
+        let keepalive_task = tokio::spawn(pending_task(Arc::clone(&task_drops), started_tx));
+        for _ in 0..3 {
+            started_rx.recv().await.expect("task started");
+        }
+        let lane = LaneState {
+            outbound,
+            streams: Arc::clone(&streams),
+            pending_pings,
+            closed: Arc::clone(&closed),
+            shutdown,
+            next_ping_seq,
+            reader_task,
+            writer_task,
+            keepalive_task,
+        };
+        let probe = LaneProbe {
+            outbound_rx,
+            closed,
+            streams,
+            stream_closed,
+            close_code,
+            ping_rx,
+            task_drops,
+        };
+        (lane, probe)
+    }
+
+    async fn wait_task_drops(counter: &AtomicUsize, expected: usize) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while counter.load(Ordering::SeqCst) < expected {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "tasks did not finish: {}/{}",
+                counter.load(Ordering::SeqCst),
+                expected
+            )
+        });
+    }
+
+    #[tokio::test]
+    async fn lane_abort_is_idempotent_and_cleans_streams_and_tasks() {
+        let (lane, mut probe) = test_lane().await;
+        assert!(!lane.is_closed());
+        lane.abort();
+        lane.abort();
+        assert!(lane.is_closed());
+        assert!(probe.closed.load(Ordering::Acquire));
+        assert!(probe.stream_closed.load(Ordering::Acquire));
+        assert!(probe.close_code.get().is_none());
+        assert!(probe.streams.lock().expect("streams lock").is_empty());
+        assert!((&mut probe.ping_rx).await.is_err());
+        assert!(probe.outbound_rx.try_recv().is_err());
+        wait_task_drops(&probe.task_drops, 3).await;
+    }
+
+    #[tokio::test]
+    async fn lane_drop_marks_closed_and_aborts_tasks() {
+        let (lane, mut probe) = test_lane().await;
+        drop(lane);
+        assert!(probe.closed.load(Ordering::Acquire));
+        assert!(probe.stream_closed.load(Ordering::Acquire));
+        assert!(probe.streams.lock().expect("streams lock").is_empty());
+        assert!((&mut probe.ping_rx).await.is_err());
+        wait_task_drops(&probe.task_drops, 3).await;
+    }
+
+    fn test_client_config() -> Arc<V2ClientConfig> {
+        let (cert, _key) = crate::v2::tls::generate_self_signed("whatsapp.net")
+            .expect("generate test certificate");
+        let tls =
+            crate::v2::tls::build_client_config_pinned(cert).expect("build pinned test TLS config");
+        Arc::new(V2ClientConfig::new(
+            tls,
+            "whatsapp.net",
+            zeroize::Zeroizing::new([0x11; crate::v2::AUTH_KEY_LEN]),
+        ))
+    }
+
+    #[tokio::test]
+    async fn client_abort_closes_control_and_bulk_without_consuming() {
+        let (control, mut control_probe) = test_lane().await;
+        let (bulk_lane, mut bulk_probe) = test_lane().await;
+        let bulk = Arc::new(bulk_lane);
+        let client = V2MuxClient {
+            server_candidates: Vec::new(),
+            config: test_client_config(),
+            control,
+            bulk: AsyncMutex::new(Some(Arc::clone(&bulk))),
+            bulk_handle: Mutex::new(Some(Arc::clone(&bulk))),
+            next_stream_id: AtomicU32::new(1),
+            tracker: Mutex::new(HybridChannelTracker::default()),
+        };
+        assert!(!client.is_closed());
+        client.abort();
+        client.abort();
+        assert!(client.is_closed());
+        assert!(control_probe.closed.load(Ordering::Acquire));
+        assert!(bulk_probe.closed.load(Ordering::Acquire));
+        assert!(bulk.is_closed());
+        assert!(matches!(
+            client.open_udp(TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 53)),
+            Err(V2MuxError::Closed)
+        ));
+        assert!(matches!(
+            client
+                .open_tcp(TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 53))
+                .await,
+            Err(V2MuxError::Closed)
+        ));
+        assert!(matches!(
+            client
+                .open_bulk_tcp(TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 53))
+                .await,
+            Err(V2MuxError::Closed)
+        ));
+        wait_task_drops(&control_probe.task_drops, 3).await;
+        wait_task_drops(&bulk_probe.task_drops, 3).await;
+        assert!((&mut control_probe.ping_rx).await.is_err());
+        assert!((&mut bulk_probe.ping_rx).await.is_err());
+        assert!(control_probe.outbound_rx.try_recv().is_err());
+        assert!(bulk_probe.outbound_rx.try_recv().is_err());
+        assert!(
+            control_probe
+                .streams
+                .lock()
+                .expect("control streams")
+                .is_empty()
+        );
+        assert!(bulk_probe.streams.lock().expect("bulk streams").is_empty());
+        drop(client);
+    }
+
+    fn test_tcp_stream(
+        stream_id: u32,
+        outbound: mpsc::Sender<Frame>,
+        streams: StreamMap,
+        rx: mpsc::Receiver<StreamEvent>,
+        close_code: Arc<OnceLock<CloseCode>>,
+    ) -> V2TcpStream {
+        V2TcpStream {
+            stream_id,
+            outbound,
+            streams,
+            lane_closed: Arc::new(AtomicBool::new(false)),
+            rx,
+            read_buf: Bytes::new(),
+            read_end: None,
+            closed: false,
+            reserve: None,
+            close_reserve: None,
+            close_sent: false,
+            close_code,
+        }
+    }
+
+    #[tokio::test]
+    async fn full_stalled_stream_does_not_block_other_frames() {
+        use tokio::io::AsyncReadExt;
+
+        let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let pending_pings: Arc<Mutex<HashMap<u64, oneshot::Sender<u64>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (outbound, mut outbound_rx) = mpsc::channel::<Frame>(8);
+
+        let (stalled_tx, stalled_rx) = mpsc::channel::<StreamEvent>(STREAM_RX_QUEUE);
+        for _ in 0..STREAM_RX_QUEUE {
+            stalled_tx
+                .try_send(StreamEvent::Data(Bytes::from_static(b"q")))
+                .expect("fill stalled queue");
+        }
+        let stalled_closed = Arc::new(AtomicBool::new(false));
+        let stalled_code = Arc::new(OnceLock::new());
+        let (other_tx, mut other_rx) = mpsc::channel::<StreamEvent>(STREAM_RX_QUEUE);
+        let other_closed = Arc::new(AtomicBool::new(false));
+        let other_code = Arc::new(OnceLock::new());
+        let (udp_tx, mut udp_rx) = mpsc::channel::<StreamEvent>(UDP_RX_QUEUE);
+        let udp_closed = Arc::new(AtomicBool::new(false));
+        let udp_code = Arc::new(OnceLock::new());
+        {
+            let mut map = streams.lock().expect("streams lock");
+            map.insert(
+                1,
+                StreamEntry {
+                    kind: StreamKind::Tcp,
+                    tx: stalled_tx,
+                    closed: Arc::clone(&stalled_closed),
+                    close_code: Arc::clone(&stalled_code),
+                },
+            );
+            map.insert(
+                2,
+                StreamEntry {
+                    kind: StreamKind::Tcp,
+                    tx: other_tx,
+                    closed: Arc::clone(&other_closed),
+                    close_code: Arc::clone(&other_code),
+                },
+            );
+            map.insert(
+                3,
+                StreamEntry {
+                    kind: StreamKind::Udp,
+                    tx: udp_tx,
+                    closed: Arc::clone(&udp_closed),
+                    close_code: Arc::clone(&udp_code),
+                },
+            );
+        }
+        let (pong_tx, mut pong_rx) = oneshot::channel();
+        pending_pings
+            .lock()
+            .expect("pings lock")
+            .insert(77, pong_tx);
+
+        handle_inbound_frame(
+            Frame::StreamData {
+                stream_id: 1,
+                data: Bytes::from_static(b"overflow"),
+            },
+            &streams,
+            &pending_pings,
+            &outbound,
+        );
+        handle_inbound_frame(Frame::Pong { seq: 77 }, &streams, &pending_pings, &outbound);
+        handle_inbound_frame(
+            Frame::UdpDatagram {
+                stream_id: 3,
+                target: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 5353),
+                data: Bytes::from_static(b"u"),
+            },
+            &streams,
+            &pending_pings,
+            &outbound,
+        );
+        handle_inbound_frame(
+            Frame::StreamData {
+                stream_id: 2,
+                data: Bytes::from_static(b"ok"),
+            },
+            &streams,
+            &pending_pings,
+            &outbound,
+        );
+
+        {
+            let map = streams.lock().expect("streams lock");
+            assert!(!map.contains_key(&1));
+            assert!(map.contains_key(&2));
+            assert!(map.contains_key(&3));
+        }
+        assert!(stalled_closed.load(Ordering::Acquire));
+        assert_eq!(stalled_code.get(), Some(&CloseCode::Reset));
+        assert_eq!(
+            outbound_rx
+                .try_recv()
+                .expect("reset close sent best effort"),
+            Frame::StreamClose {
+                stream_id: 1,
+                code: CloseCode::Reset,
+            }
+        );
+        assert_eq!(pong_rx.try_recv().expect("pong delivered"), 77);
+        assert!(matches!(
+            other_rx.try_recv(),
+            Ok(StreamEvent::Data(data)) if data.as_ref() == b"ok"
+        ));
+        assert!(matches!(
+            udp_rx.try_recv(),
+            Ok(StreamEvent::Udp(reply)) if reply.stream_id == 3 && reply.data.as_ref() == b"u"
+        ));
+
+        let mut stalled = test_tcp_stream(
+            1,
+            outbound.clone(),
+            Arc::clone(&streams),
+            stalled_rx,
+            Arc::clone(&stalled_code),
+        );
+        let mut byte = [0u8; 1];
+        for _ in 0..STREAM_RX_QUEUE {
+            stalled
+                .read_exact(&mut byte)
+                .await
+                .expect("queued data must remain readable");
+            assert_eq!(byte, [b'q']);
+        }
+        let error = stalled.read(&mut byte).await.expect_err("reset error");
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+    }
+
+    #[tokio::test]
+    async fn tcp_stream_close_with_full_queue_preserves_close_code() {
+        use tokio::io::AsyncReadExt;
+
+        let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let pending_pings: Arc<Mutex<HashMap<u64, oneshot::Sender<u64>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (outbound, mut outbound_rx) = mpsc::channel::<Frame>(1);
+        let (tx, rx) = mpsc::channel::<StreamEvent>(STREAM_RX_QUEUE);
+        for _ in 0..STREAM_RX_QUEUE {
+            tx.try_send(StreamEvent::Data(Bytes::from_static(b"q")))
+                .expect("fill queue");
+        }
+        let closed = Arc::new(AtomicBool::new(false));
+        let close_code = Arc::new(OnceLock::new());
+        streams.lock().expect("streams lock").insert(
+            4,
+            StreamEntry {
+                kind: StreamKind::Tcp,
+                tx,
+                closed: Arc::clone(&closed),
+                close_code: Arc::clone(&close_code),
+            },
+        );
+
+        handle_inbound_frame(
+            Frame::StreamClose {
+                stream_id: 4,
+                code: CloseCode::Reset,
+            },
+            &streams,
+            &pending_pings,
+            &outbound,
+        );
+
+        assert!(streams.lock().expect("streams lock").is_empty());
+        assert!(closed.load(Ordering::Acquire));
+        assert_eq!(close_code.get(), Some(&CloseCode::Reset));
+        assert!(outbound_rx.try_recv().is_err());
+
+        let mut stream = test_tcp_stream(4, outbound, Arc::clone(&streams), rx, close_code);
+        let mut byte = [0u8; 1];
+        for _ in 0..STREAM_RX_QUEUE {
+            stream
+                .read_exact(&mut byte)
+                .await
+                .expect("queued data must remain readable");
+            assert_eq!(byte, [b'q']);
+        }
+        let error = stream.read(&mut byte).await.expect_err("close error");
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keepalive_loop_pings_and_expires_unanswered_pongs() {
+        let (outbound, mut outbound_rx) = mpsc::channel::<Frame>(4);
+        let pending_pings = Arc::new(Mutex::new(HashMap::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(Notify::new());
+        let next_seq = Arc::new(AtomicU64::new(1));
+        let timing = KeepaliveTiming {
+            interval: Duration::from_secs(10),
+            timeout: Duration::from_secs(5),
+        };
+        let task = tokio::spawn(run_keepalive_loop(
+            outbound,
+            Arc::clone(&pending_pings),
+            Arc::clone(&closed),
+            Arc::clone(&shutdown),
+            Arc::clone(&next_seq),
+            timing,
+        ));
+
+        let first = tokio::time::timeout(Duration::from_secs(11), outbound_rx.recv())
+            .await
+            .expect("first ping timeout")
+            .expect("outbound closed");
+        assert_eq!(first, Frame::Ping { seq: 1 });
+        {
+            let mut map = pending_pings.lock().expect("pings lock");
+            assert_eq!(map.len(), 1);
+            let tx = map.remove(&1).expect("pending ping");
+            drop(map);
+            tx.send(1).expect("deliver pong");
+        }
+
+        let second = tokio::time::timeout(Duration::from_secs(11), outbound_rx.recv())
+            .await
+            .expect("second ping timeout")
+            .expect("outbound closed");
+        assert_eq!(second, Frame::Ping { seq: 2 });
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert!(
+            pending_pings.lock().expect("pings lock").is_empty(),
+            "unanswered pong must be removed after timeout"
+        );
+        assert!(
+            outbound_rx.try_recv().is_err(),
+            "no ping before the next interval"
+        );
+
+        shutdown.notify_one();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("keepalive task did not stop")
+            .expect("keepalive task join");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keepalive_loop_respects_max_pending_pings() {
+        let (outbound, mut outbound_rx) = mpsc::channel::<Frame>(4);
+        let pending_pings = Arc::new(Mutex::new(HashMap::new()));
+        {
+            let mut map = pending_pings.lock().expect("pings lock");
+            for seq in 0..MAX_PENDING_PINGS as u64 {
+                let (tx, _rx) = oneshot::channel();
+                map.insert(seq, tx);
+            }
+        }
+        let closed = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(Notify::new());
+        let next_seq = Arc::new(AtomicU64::new(1));
+        let timing = KeepaliveTiming {
+            interval: Duration::from_secs(1),
+            timeout: Duration::from_millis(500),
+        };
+        let task = tokio::spawn(run_keepalive_loop(
+            outbound,
+            Arc::clone(&pending_pings),
+            Arc::clone(&closed),
+            Arc::clone(&shutdown),
+            Arc::clone(&next_seq),
+            timing,
+        ));
+
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(
+            outbound_rx.try_recv().is_err(),
+            "full pending map must skip the ping"
+        );
+        assert_eq!(
+            pending_pings.lock().expect("pings lock").len(),
+            MAX_PENDING_PINGS
+        );
+        pending_pings.lock().expect("pings lock").clear();
+
+        let frame = tokio::time::timeout(Duration::from_secs(2), outbound_rx.recv())
+            .await
+            .expect("ping after map cleared timeout");
+        assert_eq!(frame.expect("outbound closed"), Frame::Ping { seq: 1 });
+        shutdown.notify_one();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("keepalive task did not stop")
+            .expect("keepalive task join");
     }
 }
