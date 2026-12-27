@@ -41,6 +41,9 @@ const V2_MAX_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum number of `[tun] bypass_cidrs` entries.
 const MAX_BYPASS_CIDRS: usize = 16;
 
+/// Control-lane stream slots reserved for DoH and interactive streams on v2.
+const V2_CONTROL_STREAM_RESERVE: usize = 32;
+
 /// Derives per-direction TCP socket buffer size from `max_tcp_connections`
 /// against a 256 MiB aggregate TCP stack budget, clamped to `64 KiB..=4 MiB`,
 /// keeping memory safely under systemd's `MemoryHigh=384M` / `MemoryMax=512M`.
@@ -686,6 +689,16 @@ impl ClientFileConfig {
                     ConfigError::Invalid("tun.address must be valid IPv4 CIDR".into())
                 })?;
                 let (tun_dns_peer, dns_cfg) = build_dns_settings(&dns, &tun.address)?;
+                if let Some(DnsConfig {
+                    upstream: DnsUpstream::Doh { host, .. },
+                    ..
+                }) = &dns_cfg
+                    && matches!(host.parse::<IpAddr>(), Ok(IpAddr::V6(_)))
+                {
+                    return Err(ConfigError::Invalid(
+                        "dns.upstream: v2 DoH does not support IPv6 literal hosts; use an IPv4 literal or hostname".into(),
+                    ));
+                }
 
                 // Link errors carry static reasons, never the input bytes.
                 let parsed = link::parse(v2_link.trim())
@@ -768,6 +781,35 @@ impl ClientFileConfig {
             }
         };
 
+        let v2_active = v2.is_some();
+        let max_tcp_connections = if v2_active {
+            let clamped = limits.max_tcp_connections.min(DEFAULT_MAX_STREAMS_PER_LANE);
+            if limits.max_tcp_connections > clamped {
+                tracing::warn!(
+                    requested = limits.max_tcp_connections,
+                    clamped,
+                    "v2 limits.max_tcp_connections exceeds per-lane stream cap; clamping"
+                );
+            }
+            clamped
+        } else {
+            limits.max_tcp_connections
+        };
+        let max_udp_sessions = if v2_active {
+            let cap = DEFAULT_MAX_STREAMS_PER_LANE.saturating_sub(V2_CONTROL_STREAM_RESERVE);
+            let clamped = limits.max_udp_sessions.min(cap);
+            if limits.max_udp_sessions > clamped {
+                tracing::warn!(
+                    requested = limits.max_udp_sessions,
+                    clamped,
+                    "v2 limits.max_udp_sessions exceeds Control-lane DoH headroom; clamping"
+                );
+            }
+            clamped
+        } else {
+            limits.max_udp_sessions
+        };
+
         let route = RoutePolicy {
             reject_quic: tun.reject_quic,
             drop_private_destinations: tun.drop_private_destinations,
@@ -778,12 +820,12 @@ impl ClientFileConfig {
         let engine = TunEngineConfig {
             client,
             route,
-            max_tcp_connections: limits.max_tcp_connections,
+            max_tcp_connections,
             // Same as `client.idle_timeout`, so Linux write and read deadlines
             // stay as they were; read timeouts are exactly the classic cap.
             tcp_relay_idle_timeout: Some(Duration::from_millis(limits.idle_timeout_ms)),
             udp: UdpBridgeConfig {
-                max_sessions: limits.max_udp_sessions,
+                max_sessions: max_udp_sessions,
                 idle_timeout: Duration::from_millis(limits.idle_timeout_ms.min(60_000)),
                 max_shards: DEFAULT_XUDP_SHARDS,
             },
@@ -793,8 +835,8 @@ impl ClientFileConfig {
 
         let tcp_stack = TcpStackConfig {
             mtu: tun.mtu,
-            max_connections: limits.max_tcp_connections,
-            socket_buffer_bytes: derive_tcp_socket_buffer_bytes(limits.max_tcp_connections),
+            max_connections: max_tcp_connections,
+            socket_buffer_bytes: derive_tcp_socket_buffer_bytes(max_tcp_connections),
             handshake_timeout_ms: limits.handshake_timeout_ms,
             idle_timeout_ms: limits.idle_timeout_ms,
         };
@@ -1711,7 +1753,64 @@ mod tests {
         assert_eq!(v2.client.handshake_timeout, Duration::from_millis(10_000));
         assert_eq!(v2.client.io_timeout, Duration::from_millis(10_000));
         assert_eq!(v2.client.max_streams_per_lane, 128);
+        assert_eq!(cfg.engine.max_tcp_connections, 128);
+        assert_eq!(cfg.engine.udp.max_sessions, 96);
+        assert_eq!(cfg.tcp_stack.max_connections, 128);
+    }
+
+    #[test]
+    fn v1_limits_keep_large_configured_values() {
+        let raw = EXAMPLE
+            .replace("max_tcp_connections = 256", "max_tcp_connections = 4096")
+            .replace("max_udp_sessions = 256", "max_udp_sessions = 4096");
+        let cfg = ClientFileConfig::parse_and_validate(&raw).expect("large v1 config valid");
+        assert!(cfg.v2.is_none());
         assert_eq!(cfg.engine.max_tcp_connections, 4096);
+        assert_eq!(cfg.engine.udp.max_sessions, 4096);
+        assert_eq!(cfg.tcp_stack.max_connections, 4096);
+    }
+
+    #[test]
+    fn v2_rejects_ipv6_literal_doh_upstream_without_echoing_url() {
+        let pin = test_v2_pin();
+        let link = test_v2_link("127.0.0.1:8443", Some(&pin));
+        let raw = v2_config(&link, true).replace(
+            "[dns]\nenabled = true",
+            "[dns]\nenabled = true\nupstream = \"https://[2606:4700:4700::1111]/tok-SECRET/dns-query\"",
+        );
+        let err = ClientFileConfig::parse_and_validate(&raw)
+            .expect_err("v2 DoH IPv6 literal must be rejected");
+        let message = err.to_string();
+        assert!(message.contains("IPv6"), "{message}");
+        for secret in [
+            "2606:4700",
+            "tok-SECRET",
+            "dns-query",
+            "[",
+            link.as_str(),
+            TEST_V2_KEY_B64,
+            pin.as_str(),
+        ] {
+            assert!(!message.contains(secret), "leaked {secret} in {message}");
+        }
+    }
+
+    #[test]
+    fn v1_accepts_ipv6_literal_doh_upstream() {
+        let raw = EXAMPLE.replace(
+            "https://1.1.1.1/dns-query",
+            "https://[2606:4700:4700::1111]/dns-query",
+        );
+        let cfg = ClientFileConfig::parse_and_validate(&raw).expect("v1 IPv6 DoH valid");
+        let dns = cfg.engine.dns.as_ref().expect("dns config");
+        assert_eq!(
+            dns.upstream,
+            DnsUpstream::Doh {
+                host: "2606:4700:4700::1111".to_owned(),
+                port: 443,
+                path: "/dns-query".to_owned(),
+            }
+        );
     }
 
     #[test]

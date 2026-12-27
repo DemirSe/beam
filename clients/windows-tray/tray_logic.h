@@ -1,14 +1,14 @@
 /*
  * Platform-independent beam-tray (Windows) IPC logic: the parser for the
  * beam-client named-pipe wire format, the tray state mapping, and the
- * `vless://` import request builder.
+ * `vless://`/`beam2://` import request builder.
  *
  * Kept free of Win32 headers so the same code compiles into beam-tray.exe and
  * is unit-tested on Linux by tests/windows-tray/test_tray_logic.c.
  *
  * Wire contract (see crates/beam-client/src/win_ipc.rs):
  *
- *   requests:  STATUS | CONNECT | DISCONNECT | RESTART | IMPORT_LINK <vless://...>
+ *   requests:  STATUS | CONNECT | DISCONNECT | RESTART | IMPORT_LINK <vless://...|beam2://...>
  *   replies :  OK state=<s> ifname=<n|none> server=<host:port|none>
  *                 rtt_ms=<ms|none> reason=<tok>
  *                 dial_failures=<n> generation=<n> drops=<drops|none>
@@ -29,7 +29,7 @@
 
 /* Matches win_ipc::MAX_REQUEST_BYTES; excludes the trailing '\n'. */
 #define BEAM_IPC_MAX_REQUEST_BYTES 4095
-/* Longest `vless://` link the importer accepts. */
+/* Longest `vless://` or `beam2://` link the importer accepts. */
 #define BEAM_IPC_MAX_LINK_BYTES 2048
 
 typedef enum {
@@ -433,9 +433,9 @@ static inline bool beam_ipc_is_blank(char c)
 /*
  * Builds the one-line `IMPORT_LINK <link>\n` request from user input.
  *
- * Surrounding whitespace is trimmed, the link must be `vless://` followed by
- * 1..2040 bytes without whitespace or control characters, and the result
- * (prefix plus link) stays far below the 4095-byte request bound.
+ * Surrounding whitespace is trimmed, the link must be `vless://` or `beam2://`
+ * followed by 1..2040 bytes without whitespace or control characters, and the
+ * result (prefix plus link) stays far below the 4095-byte request bound.
  */
 static inline bool beam_ipc_prepare_import_link(const char *raw, char *out_cmd,
                                                 size_t out_cap)
@@ -461,7 +461,8 @@ static inline bool beam_ipc_prepare_import_link(const char *raw, char *out_cmd,
 
     if (link_len < 9 || link_len > BEAM_IPC_MAX_LINK_BYTES)
         return false;
-    if (memcmp(raw + start, "vless://", 8) != 0)
+    if (memcmp(raw + start, "vless://", 8) != 0 &&
+        memcmp(raw + start, "beam2://", 8) != 0)
         return false;
     for (i = start; i < end; ++i) {
         unsigned char c = (unsigned char)raw[i];

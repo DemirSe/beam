@@ -37,8 +37,8 @@ required beforehand.
    installer deploys the binaries into `%ProgramFiles%\beam\`, registers and
    starts the `BeamClient` Windows Service, records the desktop user's SID in
    `%ProgramData%\beam\allowed-user.sid`, and launches `beam-tray.exe`.
-2. Click the tray icon → **`Import vless:// link...`**, paste your `vless://`
-   URI, and save. The service writes `%ProgramData%\beam\client.toml` with
+2. Click the tray icon → **`Import vless:// or beam2:// link...`**, paste your
+   `vless://` or `beam2://` URI, and save. The service writes `%ProgramData%\beam\client.toml` with
    `SYSTEM`/`Administrators`-only ACLs.
 3. Click **`Connect`**.
 
