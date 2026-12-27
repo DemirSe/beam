@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -395,6 +396,57 @@ mod doh_v2_dial_error_tests {
         assert_eq!(stats.timeout, 1, "v2 dial timeout must increment timeout");
 
         hold.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mux_generation_bump_invalidates_pooled_doh_streams() {
+        let (_addr, config, server_task) =
+            crate::v2_transport::test_support::start_test_v2_server().await;
+        let transport = V2Transport::new(config, None, Arc::new(DropCounters::default()));
+        let mux = transport.ensure_connected().await.expect("connect mux");
+        let connected_generation = transport.mux_generation();
+        assert!(connected_generation > 0);
+
+        let reality =
+            beam_core::reality::RealityClientConfig::new([1u8; 32], "0123456789abcdef", SNI)
+                .expect("reality config");
+        let client_cfg = BeamClientConfig::new(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1),
+            reality,
+            [2u8; 16],
+        );
+        let (tun_tx, _tun_rx) = mpsc::channel(8);
+        let interceptor = DnsInterceptor::new(
+            client_cfg,
+            DnsConfig::new(DnsUpstream::Doh {
+                host: "dns.example".to_owned(),
+                port: 443,
+                path: "/dns-query".to_owned(),
+            }),
+            tun_tx,
+        )
+        .with_v2_transport(transport.clone());
+
+        let _ = interceptor.seed_idle_doh_pool_for_test();
+        let inflight_gen = interceptor
+            .checkout_doh_stream_for_test()
+            .expect("seeded stream");
+        let _ = interceptor.seed_idle_doh_pool_for_test();
+        assert!(interceptor.has_idle_keepalive_pools());
+
+        transport.reset().await;
+        assert!(transport.mux_generation() > connected_generation);
+        assert!(
+            !interceptor.has_idle_keepalive_pools(),
+            "mux bump must drop stale idle DoH streams"
+        );
+        assert!(interceptor.checkout_doh_stream_for_test().is_none());
+        assert!(
+            !interceptor.return_doh_stream_for_test(inflight_gen),
+            "in-flight stream from the old mux must not re-enter the pool"
+        );
+        drop(mux);
+        server_task.abort();
     }
 }
 
@@ -2040,6 +2092,12 @@ struct KeepAlivePool<S = DohTlsStream> {
 struct KeepAlivePoolState<S> {
     idle: Vec<PooledConn<S>>,
     generation: u64,
+    /// Bumped only by explicit `clear()` calls so a fresh dial can reject
+    /// streams that cross a network transition or screen-off clear.
+    clear_generation: u64,
+    /// Underlying v2 Control mux generation attached by the interceptor.
+    source_generation: Option<Arc<AtomicU64>>,
+    synced_source_generation: u64,
 }
 
 impl<S> KeepAlivePool<S> {
@@ -2059,6 +2117,9 @@ impl<S> KeepAlivePool<S> {
             state: Mutex::new(KeepAlivePoolState {
                 idle: Vec::new(),
                 generation: 0,
+                clear_generation: 0,
+                source_generation: None,
+                synced_source_generation: 0,
             }),
             slots: Semaphore::new(max_concurrent),
             max_idle,
@@ -2067,9 +2128,49 @@ impl<S> KeepAlivePool<S> {
         }
     }
 
+    /// Attaches a transport generation; every later pool access updates any
+    /// stale idle entries and rejects old in-flight returns under the same
+    /// mutex, with no `.await` held across the lock.
+    fn set_source_generation(&self, source: Arc<AtomicU64>) {
+        match self.state.lock() {
+            Ok(mut state) => {
+                state.synced_source_generation = source.load(Ordering::Acquire);
+                state.source_generation = Some(source);
+            }
+            Err(_) => log_pool_poisoned(self.pool_name),
+        }
+    }
+
+    fn sync_source_locked(state: &mut KeepAlivePoolState<S>) {
+        let Some(source) = state.source_generation.as_ref() else {
+            return;
+        };
+        let current = source.load(Ordering::Acquire);
+        if state.synced_source_generation == current {
+            return;
+        }
+        state.synced_source_generation = current;
+        state.generation = state.generation.wrapping_add(1);
+        state.idle.clear();
+    }
+
+    #[cfg(test)]
     fn generation(&self) -> u64 {
         match self.state.lock() {
-            Ok(state) => state.generation,
+            Ok(mut state) => {
+                Self::sync_source_locked(&mut state);
+                state.generation
+            }
+            Err(_) => {
+                log_pool_poisoned(self.pool_name);
+                0
+            }
+        }
+    }
+
+    fn clear_generation(&self) -> u64 {
+        match self.state.lock() {
+            Ok(state) => state.clear_generation,
             Err(_) => {
                 log_pool_poisoned(self.pool_name);
                 0
@@ -2099,6 +2200,7 @@ impl<S> KeepAlivePool<S> {
             log_pool_poisoned(self.pool_name);
             return (None, 0);
         };
+        Self::sync_source_locked(&mut state);
         let generation = state.generation;
         while let Some(entry) = state.idle.pop() {
             if now.saturating_duration_since(entry.last_used) < self.idle_ttl {
@@ -2113,13 +2215,40 @@ impl<S> KeepAlivePool<S> {
             log_pool_poisoned(self.pool_name);
             return;
         };
+        Self::sync_source_locked(&mut state);
         if state.generation != expected_generation {
             return;
         }
+        Self::push_idle_locked(&mut state, stream, now, self.max_idle, self.idle_ttl);
+    }
+
+    /// Returns a freshly dialed stream to the pool unless an explicit clear
+    /// happened during its dial. Mux-generation changes during the dial (such
+    /// as the dial installing the Control mux) sync the idle pool without
+    /// rejecting the stream, which already rides the current mux.
+    fn put_fresh(&self, stream: S, expected_clear_generation: u64, now: Instant) {
+        let Ok(mut state) = self.state.lock() else {
+            log_pool_poisoned(self.pool_name);
+            return;
+        };
+        Self::sync_source_locked(&mut state);
+        if state.clear_generation != expected_clear_generation {
+            return;
+        }
+        Self::push_idle_locked(&mut state, stream, now, self.max_idle, self.idle_ttl);
+    }
+
+    fn push_idle_locked(
+        state: &mut KeepAlivePoolState<S>,
+        stream: S,
+        now: Instant,
+        max_idle: usize,
+        idle_ttl: Duration,
+    ) {
         state
             .idle
-            .retain(|entry| now.saturating_duration_since(entry.last_used) < self.idle_ttl);
-        if state.idle.len() < self.max_idle {
+            .retain(|entry| now.saturating_duration_since(entry.last_used) < idle_ttl);
+        if state.idle.len() < max_idle {
             state.idle.push(PooledConn {
                 stream,
                 last_used: now,
@@ -2130,7 +2259,9 @@ impl<S> KeepAlivePool<S> {
     fn clear(&self) {
         match self.state.lock() {
             Ok(mut state) => {
+                Self::sync_source_locked(&mut state);
                 state.generation = state.generation.wrapping_add(1);
+                state.clear_generation = state.clear_generation.wrapping_add(1);
                 state.idle.clear();
             }
             Err(_) => log_pool_poisoned(self.pool_name),
@@ -2138,7 +2269,11 @@ impl<S> KeepAlivePool<S> {
     }
 
     fn len(&self) -> usize {
-        self.state.lock().map(|s| s.idle.len()).unwrap_or(0)
+        let Ok(mut state) = self.state.lock() else {
+            return 0;
+        };
+        Self::sync_source_locked(&mut state);
+        state.idle.len()
     }
 
     #[cfg(test)]
@@ -2465,6 +2600,8 @@ impl DnsInterceptor {
     /// owns the Control connect gate, so the v1 client, `RealityPool`, and
     /// `DialGateHandle` are not used in this mode.
     pub fn with_v2_transport(mut self, transport: V2Transport) -> Self {
+        self.doh_pool
+            .set_source_generation(transport.mux_generation_counter());
         self.v2_transport = Some(transport);
         self
     }
@@ -3873,7 +4010,7 @@ async fn resolve_doh_with_slot(
     let (mut tls, dial_gen, from_pool) = match pooled {
         Some(tls) => (tls, pooled_gen, true),
         None => {
-            let fresh_gen = doh_pool.generation();
+            let fresh_clear_gen = doh_pool.clear_generation();
             let tls = dial_doh_stream(
                 client_cfg,
                 tls_cfg,
@@ -3884,13 +4021,17 @@ async fn resolve_doh_with_slot(
                 port,
             )
             .await?;
-            (tls, fresh_gen, false)
+            (tls, fresh_clear_gen, false)
         }
     };
     match send_doh_http_request(&mut tls, prefix, query).await {
         Ok((body, reusable)) => {
             if reusable {
-                doh_pool.put(tls, dial_gen, Instant::now());
+                if from_pool {
+                    doh_pool.put(tls, dial_gen, Instant::now());
+                } else {
+                    doh_pool.put_fresh(tls, dial_gen, Instant::now());
+                }
             }
             Ok(body)
         }
@@ -3912,7 +4053,7 @@ async fn resolve_doh_with_slot(
                     }
                 }
             }
-            let fresh_gen = doh_pool.generation();
+            let fresh_clear_gen = doh_pool.clear_generation();
             let mut fresh = dial_doh_stream(
                 client_cfg,
                 tls_cfg,
@@ -3925,7 +4066,7 @@ async fn resolve_doh_with_slot(
             .await?;
             let (body, reusable) = send_doh_http_request(&mut fresh, prefix, query).await?;
             if reusable {
-                doh_pool.put(fresh, fresh_gen, Instant::now());
+                doh_pool.put_fresh(fresh, fresh_clear_gen, Instant::now());
             }
             Ok(body)
         }

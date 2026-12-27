@@ -28,6 +28,7 @@ use crate::stats::DropCounters;
 use crate::udp::{ReplyBufPool, UdpBridgeConfig, build_ip_udp_packet_into};
 
 const V2_UDP_SESSION_QUEUE: usize = 32;
+const V2_UDP_OUT_BURST: usize = 8;
 const V2_UDP_REPLY_BUF_RETAIN_CAP: usize = 16 * 1024;
 const V2_SWEEP_CACHE_REFRESH_MS: u64 = 250;
 const V2_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -221,6 +222,9 @@ struct V2TransportInner {
     state: tokio::sync::Mutex<Option<Arc<V2MuxClient>>>,
     connect_lock: tokio::sync::Mutex<()>,
     generation: AtomicU64,
+    /// Bumped on every Control mux install, reset, or dead-mux drop so
+    /// dependent pools can invalidate stale streams.
+    mux_generation: Arc<AtomicU64>,
     #[cfg(test)]
     fail_next_bulk_closed: AtomicBool,
 }
@@ -229,6 +233,38 @@ struct V2TransportInner {
 #[derive(Clone)]
 pub struct V2Transport {
     inner: Arc<V2TransportInner>,
+}
+
+/// Records a cancelled fresh connect as a failed dial so an outage probe does
+/// not burn its slot without updating the failure streak.
+struct V2ConnectGuard<'a> {
+    inner: &'a V2TransportInner,
+    generation: u64,
+    armed: bool,
+}
+
+impl V2ConnectGuard<'_> {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for V2ConnectGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if self.inner.generation.load(Ordering::Acquire) != self.generation {
+            return;
+        }
+        if let Some(tracker) = self.inner.activity.as_ref() {
+            tracker.record_dial_failure(DialFailure {
+                stage: DialFailureStage::TcpConnect,
+                kind: DialFailureKind::Timeout,
+            });
+            debug!("beam v2 connect cancelled before completion");
+        }
+    }
 }
 
 /// Engine dial-gate admission already held by a caller of
@@ -283,6 +319,7 @@ impl V2Transport {
                 state: tokio::sync::Mutex::new(None),
                 connect_lock: tokio::sync::Mutex::new(()),
                 generation: AtomicU64::new(0),
+                mux_generation: Arc::new(AtomicU64::new(0)),
                 #[cfg(test)]
                 fail_next_bulk_closed: AtomicBool::new(false),
             }),
@@ -308,6 +345,15 @@ impl V2Transport {
     /// Returns deduplicated candidate IPs for route exclusion.
     pub fn server_candidate_ips(&self) -> Vec<IpAddr> {
         self.inner.config.server_candidate_ips()
+    }
+
+    /// Monotonic generation of the installed Control mux.
+    pub fn mux_generation(&self) -> u64 {
+        self.inner.mux_generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mux_generation_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.inner.mux_generation)
     }
 
     /// Locks the connect lock for tests that queue a dial behind an in-flight
@@ -336,6 +382,7 @@ impl V2Transport {
         let old = {
             let mut guard = self.inner.state.lock().await;
             self.inner.generation.fetch_add(1, Ordering::AcqRel);
+            self.inner.mux_generation.fetch_add(1, Ordering::AcqRel);
             guard.take()
         };
         if let Some(mux) = old {
@@ -395,6 +442,7 @@ impl V2Transport {
             guard.take()
         };
         if let Some(dead) = dead {
+            self.inner.mux_generation.fetch_add(1, Ordering::AcqRel);
             dead.abort();
         }
 
@@ -418,6 +466,11 @@ impl V2Transport {
             },
         };
 
+        let mut connect_guard = V2ConnectGuard {
+            inner: &self.inner,
+            generation,
+            armed: true,
+        };
         let started = Instant::now();
         let candidate_count = self.inner.config.server_candidates().len();
         let result = V2MuxClient::connect_shared_candidates(
@@ -429,12 +482,14 @@ impl V2Transport {
             Ok(mux) => {
                 let mut guard = self.inner.state.lock().await;
                 if self.inner.generation.load(Ordering::Acquire) != generation {
+                    connect_guard.disarm();
                     drop(guard);
                     mux.close().await;
                     return Err(V2MuxError::Closed);
                 }
                 let mux = Arc::new(mux);
                 *guard = Some(Arc::clone(&mux));
+                self.inner.mux_generation.fetch_add(1, Ordering::AcqRel);
                 drop(guard);
                 if let Some(gate) = self.inner.dial_gate.as_ref() {
                     gate.record_success();
@@ -443,9 +498,11 @@ impl V2Transport {
                     let rtt_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                     tracker.record_dial_success(rtt_ms);
                 }
+                connect_guard.disarm();
                 Ok(mux)
             }
             Err(err) => {
+                connect_guard.disarm();
                 if self.inner.generation.load(Ordering::Acquire) == generation
                     && let Some(tracker) = self.inner.activity.as_ref()
                 {
@@ -469,6 +526,7 @@ impl V2Transport {
             let mut guard = self.inner.state.lock().await;
             if guard.as_ref().is_some_and(|mux| Arc::ptr_eq(mux, expected)) {
                 self.inner.generation.fetch_add(1, Ordering::AcqRel);
+                self.inner.mux_generation.fetch_add(1, Ordering::AcqRel);
                 guard.take()
             } else {
                 None
@@ -990,7 +1048,6 @@ impl V2UdpNatBridge {
                         break;
                     };
                     tokio::select! {
-                        biased;
                         maybe_out = rx.recv() => V2UdpEvent::Out(maybe_out),
                         reply = active.recv() => V2UdpEvent::Reply(reply),
                     }
@@ -1004,7 +1061,12 @@ impl V2UdpNatBridge {
                             }
                             break 'session;
                         }
-                        while let Ok(next) = rx.try_recv() {
+                        // Bound the outbound burst so a continuous upload
+                        // cannot starve inbound reply polling.
+                        for _ in 1..V2_UDP_OUT_BURST {
+                            let Ok(next) = rx.try_recv() else {
+                                break;
+                            };
                             if !send_udp_datagram(conn.as_ref(), next, &task_drops) {
                                 break 'session;
                             }
@@ -1843,6 +1905,151 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
             transport.reset().await;
             echo_task.abort();
             server_task.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_outage_probe_connect_records_dial_failure() {
+        use beam_core::v2::link;
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind blackhole listener");
+            let addr = listener.local_addr().expect("blackhole addr");
+            let (accepted_tx, accepted_rx) = oneshot::channel();
+            let hold = tokio::spawn(async move {
+                let mut held = Vec::new();
+                let mut accepted_tx = Some(accepted_tx);
+                while let Ok((stream, _)) = listener.accept().await {
+                    if let Some(tx) = accepted_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    held.push(stream);
+                }
+            });
+            let link_str = TEST_V2_LINK.replace("203.0.113.10:8443", &addr.to_string());
+            let parsed = link::parse(&link_str).expect("parse test link");
+            let mut client = V2ClientConfig::from_link(&parsed).expect("v2 client config");
+            client.connect_timeout = Duration::from_secs(5);
+            client.handshake_timeout = Duration::from_secs(5);
+            let config = Arc::new(V2EngineConfig::from_shared(Arc::new(client), [addr]));
+            let activity = Arc::new(TunnelActivity::new());
+            let gate = Arc::new(DialGate::new(4, Instant::now()));
+            let transport = V2Transport::new_with_gate(
+                config,
+                Some(Arc::clone(&activity)),
+                Arc::new(DropCounters::default()),
+                Some(Arc::clone(&gate)),
+            );
+            let failure = DialFailure {
+                stage: DialFailureStage::TcpConnect,
+                kind: DialFailureKind::Refused,
+            };
+            for _ in 0..crate::engine::OUTAGE_BACKOFF_STREAK {
+                activity.record_dial_failure(failure);
+            }
+            let failures_before = activity.dial_failure_count();
+            assert!(gate.outage_active(Some(&activity)));
+
+            let connect = tokio::spawn({
+                let transport = transport.clone();
+                async move { transport.ensure_connected().await }
+            });
+            tokio::time::timeout(Duration::from_secs(5), accepted_rx)
+                .await
+                .expect("connect did not reach server")
+                .expect("accept signal");
+            connect.abort();
+            let _ = connect.await;
+
+            assert_eq!(
+                activity.dial_failure_count(),
+                failures_before + 1,
+                "cancelled outage probe must record one failed dial"
+            );
+            assert_eq!(
+                activity.consecutive_failure_count(),
+                crate::engine::OUTAGE_BACKOFF_STREAK + 1,
+                "cancelled probe must rebuild the outage streak"
+            );
+            assert!(gate.outage_active(Some(&activity)));
+            hold.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn udp_nat_bridge_services_replies_under_outbound_flood() {
+        use tokio::net::UdpSocket;
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let (_addr, config, server_task) = test_support::start_test_v2_server().await;
+            let echo = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind udp echo");
+            let echo_addr = echo.local_addr().expect("udp echo addr");
+            let echo_task = tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                loop {
+                    let Ok((len, peer)) = echo.recv_from(&mut buf).await else {
+                        break;
+                    };
+                    let _ = echo.send_to(&buf[..len], peer).await;
+                }
+            });
+            let transport = V2Transport::new(config, None, Arc::new(DropCounters::default()));
+            let (tun_tx, mut tun_rx) = mpsc::channel(64);
+            let bridge = V2UdpNatBridge::new(
+                transport,
+                UdpBridgeConfig::default(),
+                tun_tx,
+                Arc::new(Notify::new()),
+                Arc::new(DropCounters::default()),
+                None,
+            );
+            let bridge = Arc::new(Mutex::new(bridge));
+            let src = SocketAddr::from(([10, 0, 0, 2], 40_000));
+            let stop = Arc::new(AtomicBool::new(false));
+            let feeder_bridge = Arc::clone(&bridge);
+            let feeder_stop = Arc::clone(&stop);
+            let runtime = tokio::runtime::Handle::current();
+            let feeder = std::thread::spawn(move || {
+                let _entered = runtime.enter();
+                let mut guard = feeder_bridge.lock().unwrap_or_else(|p| p.into_inner());
+                while !feeder_stop.load(Ordering::Acquire) {
+                    guard.handle_datagram(src, echo_addr, b"flood");
+                }
+            });
+
+            let reply = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let packet = tun_rx.recv().await.expect("tun reply channel open");
+                    let Some(ip) = crate::packet::parse_ip(&packet) else {
+                        continue;
+                    };
+                    let Some(udp) = crate::packet::parse_udp(ip.payload) else {
+                        continue;
+                    };
+                    return udp.payload.to_vec();
+                }
+            })
+            .await;
+
+            stop.store(true, Ordering::Release);
+            feeder.join().expect("feeder join");
+            bridge.lock().unwrap_or_else(|p| p.into_inner()).reset();
+            echo_task.abort();
+            server_task.abort();
+            assert_eq!(
+                reply.expect("inbound reply starved by continuous outbound traffic"),
+                b"flood"
+            );
         })
         .await
         .expect("test timed out");
