@@ -352,9 +352,14 @@ fn udp_cache_hit(
     .then_some(state.cache.dest)
 }
 
+enum TargetInput {
+    Data(Bytes),
+    HalfClose,
+}
+
 enum StreamKind {
     Tcp {
-        to_target: mpsc::Sender<Bytes>,
+        to_target: mpsc::Sender<TargetInput>,
     },
     Udp {
         socket: Arc<UdpSocket>,
@@ -714,6 +719,9 @@ async fn run_channel_loop(
             Frame::StreamData { stream_id, data } => {
                 forward_stream_data(&mut streams, &outbound.high, stream_id, data).await
             }
+            Frame::StreamHalfClose { stream_id } => {
+                forward_stream_half_close(&mut streams, &outbound.high, stream_id).await
+            }
             Frame::StreamClose { stream_id, .. } => {
                 remove_stream(&mut streams, stream_id);
                 true
@@ -782,7 +790,7 @@ fn open_tcp_stream(
         return send_close(&outbound.high, stream_id, CloseCode::Rejected);
     }
 
-    let (to_target, to_target_rx) = mpsc::channel::<Bytes>(STREAM_WRITE_CAPACITY);
+    let (to_target, to_target_rx) = mpsc::channel::<TargetInput>(STREAM_WRITE_CAPACITY);
     let task = tokio::spawn(dial_and_run_tcp_stream(
         target,
         Arc::clone(config),
@@ -813,7 +821,7 @@ async fn dial_and_run_tcp_stream(
     stream_id: u32,
     token: u64,
     cleanup_tx: mpsc::Sender<(u32, u64)>,
-    to_target_rx: mpsc::Receiver<Bytes>,
+    to_target_rx: mpsc::Receiver<TargetInput>,
     low_tx: mpsc::Sender<Frame>,
     high_tx: mpsc::Sender<Frame>,
     shutdown_tx: mpsc::Sender<()>,
@@ -856,6 +864,25 @@ async fn forward_stream_data(
     stream_id: u32,
     data: Bytes,
 ) -> bool {
+    forward_to_target(streams, out_tx, stream_id, TargetInput::Data(data)).await
+}
+
+/// Queues a client half-close behind preceding data on the same per-stream
+/// channel so the target sees buffered bytes before EOF.
+async fn forward_stream_half_close(
+    streams: &mut HashMap<u32, ActiveStream>,
+    out_tx: &mpsc::Sender<Frame>,
+    stream_id: u32,
+) -> bool {
+    forward_to_target(streams, out_tx, stream_id, TargetInput::HalfClose).await
+}
+
+async fn forward_to_target(
+    streams: &mut HashMap<u32, ActiveStream>,
+    out_tx: &mpsc::Sender<Frame>,
+    stream_id: u32,
+    input: TargetInput,
+) -> bool {
     let Some(entry) = streams.get(&stream_id) else {
         return send_close(out_tx, stream_id, CloseCode::Reset);
     };
@@ -863,10 +890,10 @@ async fn forward_stream_data(
         return send_close(out_tx, stream_id, CloseCode::Rejected);
     };
     let sender = to_target.clone();
-    match sender.try_send(data) {
+    match sender.try_send(input) {
         Ok(()) => true,
-        Err(mpsc::error::TrySendError::Full(data)) => {
-            match timeout(STREAM_SEND_TIMEOUT, sender.send(data)).await {
+        Err(mpsc::error::TrySendError::Full(input)) => {
+            match timeout(STREAM_SEND_TIMEOUT, sender.send(input)).await {
                 Ok(Ok(())) => true,
                 Ok(Err(_)) => {
                     remove_stream(streams, stream_id);
@@ -1236,14 +1263,18 @@ async fn handle_udp_datagram(
     true
 }
 
-/// Pumps bytes between one client stream id and its connected TCP target,
-/// closing half-open idle targets after `idle_timeout`.
+/// Pumps bytes between one client stream id and its connected TCP target.
+///
+/// Client `StreamHalfClose` shuts down only the target write half; target EOF
+/// sends `StreamHalfClose` and stops target reads while client writes continue.
+/// A terminal `StreamClose` is sent once both directions finish or on error,
+/// and half-open idle targets close after `idle_timeout`.
 async fn run_tcp_stream(
     stream: TcpStream,
     stream_id: u32,
     token: u64,
     cleanup_tx: mpsc::Sender<(u32, u64)>,
-    mut outbound: mpsc::Receiver<Bytes>,
+    mut outbound: mpsc::Receiver<TargetInput>,
     out_tx: mpsc::Sender<Frame>,
     idle_timeout: Duration,
 ) {
@@ -1251,6 +1282,9 @@ async fn run_tcp_stream(
     let mut buf = BytesMut::with_capacity(MAX_FRAME_PAYLOAD);
     let idle = tokio::time::sleep(idle_timeout);
     tokio::pin!(idle);
+    let mut client_done = false;
+    let mut target_done = false;
+    let mut close_code = None;
 
     loop {
         if buf.capacity() < MAX_FRAME_PAYLOAD {
@@ -1259,16 +1293,15 @@ async fn run_tcp_stream(
         let mut limited_read = (&mut target_read).take(MAX_FRAME_PAYLOAD as u64);
         tokio::select! {
             () = &mut idle => {
-                let _ = out_tx
-                    .send(Frame::StreamClose {
-                        stream_id,
-                        code: CloseCode::Timeout,
-                    })
-                    .await;
+                close_code = Some(CloseCode::Timeout);
                 break;
             }
-            maybe_data = outbound.recv() => match maybe_data {
-                Some(data) => {
+            maybe_input = outbound.recv() => match maybe_input {
+                Some(TargetInput::Data(data)) => {
+                    if client_done {
+                        close_code = Some(CloseCode::Reset);
+                        break;
+                    }
                     match timeout(STREAM_SEND_TIMEOUT, target_write.write_all(&data)).await {
                         Ok(Ok(())) => {
                             if let Some(next) = tokio::time::Instant::now().checked_add(idle_timeout) {
@@ -1276,36 +1309,59 @@ async fn run_tcp_stream(
                             }
                         }
                         Ok(Err(_)) => {
-                            let _ = out_tx
-                                .send(Frame::StreamClose {
-                                    stream_id,
-                                    code: CloseCode::Reset,
-                                })
-                                .await;
+                            close_code = Some(CloseCode::Reset);
                             break;
                         }
                         Err(_) => {
-                            let _ = out_tx
-                                .send(Frame::StreamClose {
-                                    stream_id,
-                                    code: CloseCode::Timeout,
-                                })
-                                .await;
+                            close_code = Some(CloseCode::Timeout);
+                            break;
+                        }
+                    }
+                }
+                Some(TargetInput::HalfClose) => {
+                    if client_done {
+                        continue;
+                    }
+                    match timeout(STREAM_SEND_TIMEOUT, target_write.shutdown()).await {
+                        Ok(Ok(())) => {
+                            client_done = true;
+                            if let Some(next) = tokio::time::Instant::now().checked_add(idle_timeout) {
+                                idle.as_mut().reset(next);
+                            }
+                            if target_done {
+                                close_code = Some(CloseCode::Normal);
+                                break;
+                            }
+                        }
+                        Ok(Err(_)) => {
+                            close_code = Some(CloseCode::Reset);
+                            break;
+                        }
+                        Err(_) => {
+                            close_code = Some(CloseCode::Timeout);
                             break;
                         }
                     }
                 }
                 None => break,
             },
-            read_result = limited_read.read_buf(&mut buf) => match read_result {
+            read_result = limited_read.read_buf(&mut buf), if !target_done => match read_result {
                 Ok(0) => {
-                    let _ = out_tx
-                        .send(Frame::StreamClose {
-                            stream_id,
-                            code: CloseCode::Normal,
-                        })
-                        .await;
-                    break;
+                    if out_tx
+                        .send(Frame::StreamHalfClose { stream_id })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    target_done = true;
+                    if let Some(next) = tokio::time::Instant::now().checked_add(idle_timeout) {
+                        idle.as_mut().reset(next);
+                    }
+                    if client_done {
+                        close_code = Some(CloseCode::Normal);
+                        break;
+                    }
                 }
                 Ok(_) => {
                     if let Some(next) = tokio::time::Instant::now().checked_add(idle_timeout) {
@@ -1327,16 +1383,14 @@ async fn run_tcp_stream(
                     }
                 }
                 Err(_) => {
-                    let _ = out_tx
-                        .send(Frame::StreamClose {
-                            stream_id,
-                            code: CloseCode::Reset,
-                        })
-                        .await;
+                    close_code = Some(CloseCode::Reset);
                     break;
                 }
             },
         }
+    }
+    if let Some(code) = close_code {
+        let _ = out_tx.send(Frame::StreamClose { stream_id, code }).await;
     }
     let _ = cleanup_tx.send((stream_id, token)).await;
 }
@@ -2000,7 +2054,9 @@ mod tests {
                     .expect("download recv")
                 {
                     Some(Frame::StreamData { stream_id: 1, data }) => received += data.len(),
-                    Some(Frame::StreamClose { stream_id: 1, .. }) | None => break,
+                    Some(Frame::StreamHalfClose { stream_id: 1 })
+                    | Some(Frame::StreamClose { stream_id: 1, .. })
+                    | None => break,
                     Some(other) => panic!("unexpected frame: {other:?}"),
                 }
             }
@@ -2015,7 +2071,8 @@ mod tests {
             let close_or_eof = timeout(Duration::from_secs(3), async {
                 loop {
                     match session.recv().await {
-                        Ok(Some(Frame::StreamClose { stream_id: 1, .. })) => continue,
+                        Ok(Some(Frame::StreamHalfClose { stream_id: 1 }))
+                        | Ok(Some(Frame::StreamClose { stream_id: 1, .. })) => continue,
                         other => return other,
                     }
                 }

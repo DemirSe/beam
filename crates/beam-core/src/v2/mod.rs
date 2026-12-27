@@ -20,7 +20,7 @@ pub mod server;
 pub mod tls;
 
 /// Current Beam v2 wire protocol version.
-pub const PROTOCOL_VERSION: u8 = 2;
+pub const PROTOCOL_VERSION: u8 = 3;
 
 /// Default TLS SNI for Beam v2 connections (configurable per deployment/link).
 pub const DEFAULT_SNI: &str = "whatsapp.net";

@@ -1048,6 +1048,7 @@ async fn control_mixed_tcp_burst_keeps_ping_and_udp_responsive() {
                 Some(Frame::StreamData { stream_id: 1, data }) => {
                     got_tcp += data.len();
                 }
+                Some(Frame::StreamHalfClose { stream_id: 1 }) => {}
                 Some(Frame::StreamClose {
                     stream_id: 1,
                     code: CloseCode::Normal,
@@ -1815,7 +1816,7 @@ async fn mux_tcp_udp_ids_do_not_collide_and_udp_routes_per_stream() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mux_close_udp_and_shutdown_emit_full_stream_close() {
+async fn mux_close_udp_and_shutdown_emit_half_and_terminal_close() {
     use beam_core::v2::mux::V2MuxClient;
 
     timeout(TEST_TIMEOUT, async {
@@ -1838,19 +1839,24 @@ async fn mux_close_udp_and_shutdown_emit_full_stream_close() {
         let udp_id = udp.stream_id();
         assert_ne!(tcp_id, udp_id);
 
-        tcp.shutdown().await.expect("shutdown tcp");
+        tcp.shutdown().await.expect("half-close tcp");
         mux.close_udp(udp_id).await.expect("close udp");
+        drop(tcp);
 
         let mut saw_open = false;
+        let mut saw_tcp_half_close = false;
         let mut saw_tcp_close = false;
         let mut saw_udp_close = false;
-        while !(saw_open && saw_tcp_close && saw_udp_close) {
+        while !(saw_open && saw_tcp_half_close && saw_tcp_close && saw_udp_close) {
             let frame = timeout(IO_TIMEOUT, frames.recv())
                 .await
                 .expect("frame timeout")
                 .expect("frame channel closed");
             match frame {
                 Frame::StreamOpen { stream_id, .. } if stream_id == tcp_id => saw_open = true,
+                Frame::StreamHalfClose { stream_id } if stream_id == tcp_id => {
+                    saw_tcp_half_close = true;
+                }
                 Frame::StreamClose { stream_id, code } if stream_id == tcp_id => {
                     assert_eq!(code, CloseCode::Normal);
                     saw_tcp_close = true;
@@ -1879,9 +1885,239 @@ async fn mux_close_udp_and_shutdown_emit_full_stream_close() {
             other => panic!("unexpected frame after UDP close: {other:?}"),
         }
         drop(probe);
-        drop(tcp);
         mux.close().await;
         task.abort();
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mux_upload_half_close_streams_response_after_client_eof() {
+    use beam_core::v2::mux::V2MuxClient;
+
+    timeout(TEST_TIMEOUT, async {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind upload target");
+        let port = listener.local_addr().expect("upload target addr").port();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        let target_task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept upload target");
+            let mut request = Vec::new();
+            socket
+                .read_to_end(&mut request)
+                .await
+                .expect("target read request");
+            assert_eq!(request, b"upload-request");
+            socket
+                .write_all(b"response-after-eof")
+                .await
+                .expect("target write response");
+            socket.shutdown().await.expect("target shutdown write");
+            let _ = seen_tx.send(request);
+        });
+
+        let TlsMaterial {
+            server: server_tls,
+            client: client_tls,
+        } = tls_material();
+        let server =
+            TestServer::start(server_config(server_tls, alice_bob_identities(), true)).await;
+        let mux = V2MuxClient::connect(
+            server.addr,
+            Arc::new(client_config(client_tls, test_key(0x11))),
+        )
+        .await
+        .expect("mux connect");
+        let mut stream = mux
+            .open_tcp(TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, port))
+            .await
+            .expect("open upload stream");
+        stream
+            .write_all(b"upload-request")
+            .await
+            .expect("write upload request");
+        stream.shutdown().await.expect("half-close upload write");
+        let write_error = stream
+            .write(b"x")
+            .await
+            .expect_err("write after local half-close must fail");
+        assert_eq!(write_error.kind(), ErrorKind::BrokenPipe);
+
+        let mut response = Vec::new();
+        timeout(IO_TIMEOUT, stream.read_to_end(&mut response))
+            .await
+            .expect("response read timeout")
+            .expect("read response after upload EOF");
+        assert_eq!(response, b"response-after-eof");
+        timeout(IO_TIMEOUT, seen_rx)
+            .await
+            .expect("target request timeout")
+            .expect("target request channel");
+        target_task.await.expect("upload target join");
+        stream.shutdown().await.expect("idempotent half-close");
+        drop(stream);
+        mux.close().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mux_download_half_close_keeps_upload_direction_open() {
+    use beam_core::v2::mux::V2MuxClient;
+
+    timeout(TEST_TIMEOUT, async {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind download target");
+        let port = listener.local_addr().expect("download target addr").port();
+        let (upload_tx, upload_rx) = tokio::sync::oneshot::channel();
+        let target_task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept download target");
+            socket
+                .write_all(b"download-data")
+                .await
+                .expect("target write download");
+            socket.shutdown().await.expect("target shutdown write");
+            let mut upload = Vec::new();
+            socket
+                .read_to_end(&mut upload)
+                .await
+                .expect("target read upload");
+            assert_eq!(upload, b"upload-after-eof");
+            let _ = upload_tx.send(upload);
+        });
+
+        let TlsMaterial {
+            server: server_tls,
+            client: client_tls,
+        } = tls_material();
+        let server =
+            TestServer::start(server_config(server_tls, alice_bob_identities(), true)).await;
+        let mux = V2MuxClient::connect(
+            server.addr,
+            Arc::new(client_config(client_tls, test_key(0x11))),
+        )
+        .await
+        .expect("mux connect");
+        let mut stream = mux
+            .open_tcp(TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, port))
+            .await
+            .expect("open download stream");
+        let mut download = Vec::new();
+        timeout(IO_TIMEOUT, stream.read_to_end(&mut download))
+            .await
+            .expect("download read timeout")
+            .expect("read download until EOF");
+        assert_eq!(download, b"download-data");
+        stream
+            .write_all(b"upload-after-eof")
+            .await
+            .expect("upload after peer half-close");
+        stream.shutdown().await.expect("half-close upload write");
+        timeout(IO_TIMEOUT, upload_rx)
+            .await
+            .expect("target upload timeout")
+            .expect("target upload channel");
+        target_task.await.expect("download target join");
+        drop(stream);
+        mux.close().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mux_terminal_stream_close_errors_and_rejects_writes() {
+    use beam_core::v2::mux::V2MuxClient;
+
+    timeout(TEST_TIMEOUT, async {
+        let TlsMaterial {
+            server: server_tls,
+            client: client_tls,
+        } = tls_material();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind scripted server");
+        let addr = listener.local_addr().expect("scripted server addr");
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept scripted client");
+            let _ = tcp.set_nodelay(true);
+            let mut tls = TlsAcceptor::from(server_tls)
+                .accept(tcp)
+                .await
+                .expect("accept scripted TLS");
+            let Some(Frame::AuthHello { version, .. }) =
+                read_frame(&mut tls).await.expect("read auth hello")
+            else {
+                panic!("expected AuthHello");
+            };
+            assert_eq!(version, PROTOCOL_VERSION);
+            write_frame(
+                &mut tls,
+                &Frame::AuthAck {
+                    version: PROTOCOL_VERSION,
+                    ok: true,
+                    code: AuthCode::Ok,
+                },
+            )
+            .await
+            .expect("write auth ack");
+            let Some(Frame::StreamOpen { stream_id, .. }) =
+                read_frame(&mut tls).await.expect("read stream open")
+            else {
+                panic!("expected StreamOpen");
+            };
+            write_frame(
+                &mut tls,
+                &Frame::StreamData {
+                    stream_id,
+                    data: Bytes::from_static(b"partial"),
+                },
+            )
+            .await
+            .expect("write partial data");
+            write_frame(
+                &mut tls,
+                &Frame::StreamClose {
+                    stream_id,
+                    code: CloseCode::Reset,
+                },
+            )
+            .await
+            .expect("write terminal reset");
+            while let Ok(Some(_)) = read_frame(&mut tls).await {}
+        });
+
+        let mux = V2MuxClient::connect(addr, Arc::new(client_config(client_tls, test_key(0x11))))
+            .await
+            .expect("mux connect");
+        let mut stream = mux
+            .open_tcp(TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 53))
+            .await
+            .expect("open scripted stream");
+        let mut partial = [0u8; 7];
+        timeout(IO_TIMEOUT, stream.read_exact(&mut partial))
+            .await
+            .expect("partial read timeout")
+            .expect("read partial data");
+        assert_eq!(&partial, b"partial");
+        let mut next = [0u8; 1];
+        let read_error = timeout(IO_TIMEOUT, stream.read(&mut next))
+            .await
+            .expect("reset read timeout")
+            .expect_err("terminal reset must error");
+        assert_eq!(read_error.kind(), ErrorKind::ConnectionReset);
+        let write_error = stream
+            .write(b"after-reset")
+            .await
+            .expect_err("write after terminal reset must fail");
+        assert_eq!(write_error.kind(), ErrorKind::BrokenPipe);
+        drop(stream);
+        mux.close().await;
+        server_task.await.expect("scripted server join");
     })
     .await
     .expect("test timed out");

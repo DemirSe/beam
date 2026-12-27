@@ -354,6 +354,29 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   `StreamClose(Timeout)`.
 - The server acquires the global authenticated connection permit only after
   TLS and `AuthHello` authentication, and releases the pre-auth permit.
+- The Beam v2 wire protocol version is 3 (`PROTOCOL_VERSION = 3`). This bump
+  from version 2 adds the `StreamHalfClose` frame. A peer with a different
+  version receives `AuthAck(VersionMismatch)`.
+- `StreamHalfClose(stream_id)` has wire tag 9. It means that the sender
+  finished writing this TCP stream. The reverse direction stays open.
+  `StreamClose(stream_id, code)` remains the terminal full close or abort.
+  Its close codes keep their existing meanings.
+- Client mux `poll_shutdown` sends `StreamHalfClose` with bounded
+  backpressure and closes only the write half. Later writes fail with
+  `BrokenPipe`. Reads stay open until a peer `StreamHalfClose` yields EOF or a
+  terminal `StreamClose` yields EOF or its error code. The stream map entry
+  stays while either direction is open. `Drop` sends terminal
+  `StreamClose(Normal)` if no terminal close was sent or received. Unknown and
+  UDP ids ignore `StreamHalfClose` safely.
+- Server `run_channel_loop` queues client `StreamHalfClose` behind stream data
+  on the same bounded per-stream queue. `run_tcp_stream` calls `shutdown()` on
+  the target write half and keeps target-to-client reads running. On target
+  EOF the server sends `StreamHalfClose` and keeps client-to-target writes
+  until the client half-closes. When both directions finish cleanly, the
+  server sends one `StreamClose(Normal)` and cleans up the stream. Idle
+  timeout, reset and timeout close codes, terminal `StreamClose` cleanup, and
+  UDP behavior are unchanged. Stream idle time resets on reads, writes, and
+  half-close shutdown.
 
 ## DNS
 

@@ -22,6 +22,7 @@ const FRAME_TAG_STREAM_CLOSE: u8 = 5;
 const FRAME_TAG_UDP_DATAGRAM: u8 = 6;
 const FRAME_TAG_PING: u8 = 7;
 const FRAME_TAG_PONG: u8 = 8;
+const FRAME_TAG_STREAM_HALF_CLOSE: u8 = 9;
 
 const TARGET_TAG_IPV4: u8 = 1;
 const TARGET_TAG_DOMAIN: u8 = 2;
@@ -172,7 +173,13 @@ pub enum Frame {
         /// Payload bytes, at most [`MAX_FRAME_PAYLOAD`].
         data: Bytes,
     },
-    /// Close a TCP stream.
+    /// Half-close a TCP stream: the sender will send no more `StreamData`,
+    /// but the reverse direction stays open.
+    StreamHalfClose {
+        /// Stream identifier.
+        stream_id: u32,
+    },
+    /// Fully close or abort a TCP stream.
     StreamClose {
         /// Stream identifier.
         stream_id: u32,
@@ -295,6 +302,10 @@ pub fn encode_frame(frame: &Frame, out: &mut Vec<u8>) -> Result<(), FrameError> 
             out.extend_from_slice(&len.to_be_bytes());
             out.extend_from_slice(data);
         }
+        Frame::StreamHalfClose { stream_id } => {
+            out.push(FRAME_TAG_STREAM_HALF_CLOSE);
+            out.extend_from_slice(&stream_id.to_be_bytes());
+        }
         Frame::StreamClose { stream_id, code } => {
             out.push(FRAME_TAG_STREAM_CLOSE);
             out.extend_from_slice(&stream_id.to_be_bytes());
@@ -366,6 +377,10 @@ pub fn decode_frame(bytes: &[u8]) -> Result<Frame, FrameError> {
             let stream_id = decoder.take_u32()?;
             let data = decode_payload(&mut decoder)?;
             Frame::StreamData { stream_id, data }
+        }
+        FRAME_TAG_STREAM_HALF_CLOSE => {
+            let stream_id = decoder.take_u32()?;
+            Frame::StreamHalfClose { stream_id }
         }
         FRAME_TAG_STREAM_CLOSE => {
             let stream_id = decoder.take_u32()?;
@@ -751,6 +766,7 @@ mod tests {
     use bytes::Bytes;
 
     use super::*;
+    use crate::v2::PROTOCOL_VERSION;
 
     fn ipv4_target() -> TargetAddr {
         TargetAddr::Ipv4(Ipv4Addr::new(192, 0, 2, 10), 443)
@@ -785,13 +801,14 @@ mod tests {
         assert_eq!(FRAME_TAG_UDP_DATAGRAM, 6);
         assert_eq!(FRAME_TAG_PING, 7);
         assert_eq!(FRAME_TAG_PONG, 8);
+        assert_eq!(FRAME_TAG_STREAM_HALF_CLOSE, 9);
     }
 
     #[test]
     fn round_trip_every_frame_variant() {
         let mut frames = vec![
             Frame::AuthHello {
-                version: 2,
+                version: PROTOCOL_VERSION,
                 channel: ChannelKind::Control,
                 timestamp_secs: 1_700_000_000,
                 nonce: [0x11; NONCE_LEN],
@@ -805,12 +822,12 @@ mod tests {
                 mac: [0xFF; TAG_LEN],
             },
             Frame::AuthAck {
-                version: 2,
+                version: PROTOCOL_VERSION,
                 ok: true,
                 code: AuthCode::Ok,
             },
             Frame::AuthAck {
-                version: 3,
+                version: PROTOCOL_VERSION.wrapping_add(1),
                 ok: false,
                 code: AuthCode::VersionMismatch,
             },
@@ -837,6 +854,11 @@ mod tests {
             Frame::StreamData {
                 stream_id: u32::MAX,
                 data: Bytes::from(vec![0xA5; MAX_FRAME_PAYLOAD]),
+            },
+            Frame::StreamHalfClose { stream_id: 0 },
+            Frame::StreamHalfClose { stream_id: 11 },
+            Frame::StreamHalfClose {
+                stream_id: u32::MAX,
             },
             Frame::UdpDatagram {
                 stream_id: 9,
@@ -877,7 +899,7 @@ mod tests {
 
     #[test]
     fn invalid_tags_and_codes_are_rejected() {
-        for tag in [0u8, 9, 42, 255] {
+        for tag in [0u8, 10, 42, 255] {
             assert!(matches!(
                 decode_frame(&[tag]),
                 Err(FrameError::UnknownTag(value)) if value == tag
@@ -885,7 +907,7 @@ mod tests {
         }
 
         let hello = encoded(&Frame::AuthHello {
-            version: 2,
+            version: PROTOCOL_VERSION,
             channel: ChannelKind::Control,
             timestamp_secs: 1,
             nonce: [0; NONCE_LEN],
@@ -901,7 +923,7 @@ mod tests {
         }
 
         let ack = encoded(&Frame::AuthAck {
-            version: 2,
+            version: PROTOCOL_VERSION,
             ok: true,
             code: AuthCode::Ok,
         });
@@ -960,7 +982,7 @@ mod tests {
 
         let samples = [
             encoded(&Frame::AuthHello {
-                version: 2,
+                version: PROTOCOL_VERSION,
                 channel: ChannelKind::Control,
                 timestamp_secs: 5,
                 nonce: [1; NONCE_LEN],
@@ -974,6 +996,7 @@ mod tests {
                 stream_id: 3,
                 data: Bytes::from_static(b"payload"),
             }),
+            encoded(&Frame::StreamHalfClose { stream_id: 3 }),
             encoded(&Frame::UdpDatagram {
                 stream_id: 3,
                 target: ipv4_target(),
@@ -1209,13 +1232,14 @@ mod tests {
             assert!(bytes.len() <= MAX_ENCODED_FRAME_LEN);
             assert_eq!(decode_frame(&bytes).expect("decode max frame"), frame);
         }
+        assert!(encoded(&Frame::StreamHalfClose { stream_id: 1 }).len() <= MAX_ENCODED_FRAME_LEN);
     }
 
     #[tokio::test]
     async fn stream_round_trip_and_clean_eof() {
         let frames = [
             Frame::AuthHello {
-                version: 2,
+                version: PROTOCOL_VERSION,
                 channel: ChannelKind::Bulk,
                 timestamp_secs: 123,
                 nonce: [3; NONCE_LEN],
@@ -1229,6 +1253,7 @@ mod tests {
                 stream_id: 5,
                 data: Bytes::from_static(b"stream bytes"),
             },
+            Frame::StreamHalfClose { stream_id: 5 },
             Frame::StreamClose {
                 stream_id: 5,
                 code: CloseCode::EgressBlocked,
@@ -1348,7 +1373,6 @@ mod tests {
 
     #[test]
     fn inconsistent_auth_ack_is_rejected() {
-        use crate::v2::PROTOCOL_VERSION;
         let mut out = Vec::new();
         let bad_ok = Frame::AuthAck {
             version: PROTOCOL_VERSION,

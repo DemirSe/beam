@@ -138,6 +138,7 @@ impl TryFrom<SocketAddr> for TargetAddr {
 #[derive(Clone)]
 enum StreamEvent {
     Data(Bytes),
+    HalfClose,
     Udp(V2UdpReply),
     Close(CloseCode),
 }
@@ -387,6 +388,44 @@ async fn run_keepalive_loop(
     }
 }
 
+/// Queues one ordered event to a registered TCP stream without blocking the
+/// lane reader. Full queues reset only that stream; unknown or UDP ids are
+/// ignored.
+fn route_tcp_event(
+    streams: &StreamMap,
+    stream_id: u32,
+    event: StreamEvent,
+    closer: &CloseDelivery,
+) {
+    let stalled = {
+        let Ok(mut map) = streams.lock() else {
+            return;
+        };
+        let Some(entry) = map.get(&stream_id) else {
+            return;
+        };
+        if entry.kind != StreamKind::Tcp {
+            return;
+        }
+        match entry.tx.try_send(event) {
+            Ok(()) => None,
+            Err(mpsc::error::TrySendError::Full(_)) => map.remove(&stream_id),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                if let Some(entry) = map.remove(&stream_id) {
+                    entry.closed.store(true, Ordering::Release);
+                }
+                None
+            }
+        }
+    };
+    if let Some(entry) = stalled {
+        entry.closed.store(true, Ordering::Release);
+        entry.record_close(CloseCode::Reset);
+        let _ = entry.tx.try_send(StreamEvent::Close(CloseCode::Reset));
+        closer.send_close(stream_id, CloseCode::Reset);
+    }
+}
+
 /// Dispatches one inbound frame without blocking the lane reader on a stalled
 /// per-stream receiver. Full TCP queues reset only that stream.
 fn handle_inbound_frame(
@@ -397,33 +436,10 @@ fn handle_inbound_frame(
 ) {
     match frame {
         Frame::StreamData { stream_id, data } => {
-            let stalled = {
-                let Ok(mut map) = streams.lock() else {
-                    return;
-                };
-                let Some(entry) = map.get(&stream_id) else {
-                    return;
-                };
-                if entry.kind != StreamKind::Tcp {
-                    return;
-                }
-                match entry.tx.try_send(StreamEvent::Data(data)) {
-                    Ok(()) => None,
-                    Err(mpsc::error::TrySendError::Full(_)) => map.remove(&stream_id),
-                    Err(mpsc::error::TrySendError::Closed(_)) => {
-                        if let Some(entry) = map.remove(&stream_id) {
-                            entry.closed.store(true, Ordering::Release);
-                        }
-                        None
-                    }
-                }
-            };
-            if let Some(entry) = stalled {
-                entry.closed.store(true, Ordering::Release);
-                entry.record_close(CloseCode::Reset);
-                let _ = entry.tx.try_send(StreamEvent::Close(CloseCode::Reset));
-                closer.send_close(stream_id, CloseCode::Reset);
-            }
+            route_tcp_event(streams, stream_id, StreamEvent::Data(data), closer);
+        }
+        Frame::StreamHalfClose { stream_id } => {
+            route_tcp_event(streams, stream_id, StreamEvent::HalfClose, closer);
         }
         Frame::StreamClose { stream_id, code } => {
             let entry = {
@@ -802,9 +818,10 @@ impl V2MuxClient {
             rx,
             read_buf: Bytes::new(),
             read_end: None,
-            closed: false,
+            write_closed: false,
             reserve: None,
-            close_reserve: None,
+            half_close_reserve: None,
+            half_close_sent: false,
             close_sent: false,
             close_code,
         })
@@ -989,9 +1006,10 @@ pub struct V2TcpStream {
     rx: mpsc::Receiver<StreamEvent>,
     read_buf: Bytes,
     read_end: Option<ReadEnd>,
-    closed: bool,
+    write_closed: bool,
     reserve: Option<ReserveFuture>,
-    close_reserve: Option<ReserveFuture>,
+    half_close_reserve: Option<ReserveFuture>,
+    half_close_sent: bool,
     close_sent: bool,
     close_code: Arc<OnceLock<CloseCode>>,
 }
@@ -1009,9 +1027,10 @@ impl V2TcpStream {
         self.stream_id
     }
 
-    /// Returns true when this stream is locally shut down or its lane died.
+    /// Returns true when this stream's write half is locally shut down or its
+    /// lane died.
     pub fn is_closed(&self) -> bool {
-        self.closed || self.lane_closed.load(Ordering::Acquire)
+        self.write_closed || self.lane_closed.load(Ordering::Acquire)
     }
 
     fn close_frame_code(&self) -> CloseCode {
@@ -1055,6 +1074,9 @@ impl AsyncRead for V2TcpStream {
                     }
                     self.read_buf = chunk;
                 }
+                Poll::Ready(Some(StreamEvent::HalfClose)) => {
+                    self.read_end = Some(ReadEnd::Eof);
+                }
                 Poll::Ready(Some(StreamEvent::Close(code))) => {
                     self.read_end = Some(if code == CloseCode::Normal {
                         ReadEnd::Eof
@@ -1082,7 +1104,7 @@ impl AsyncWrite for V2TcpStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.closed || self.lane_closed.load(Ordering::Acquire) || self.rx.is_closed() {
+        if self.write_closed || self.lane_closed.load(Ordering::Acquire) || self.rx.is_closed() {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "v2 stream closed",
@@ -1154,59 +1176,57 @@ impl AsyncWrite for V2TcpStream {
         Poll::Ready(Ok(()))
     }
 
-    /// Sends a full `Frame::StreamClose { stream_id, code: Normal }` on the
-    /// lane before completing, waiting for queue capacity when necessary.
+    /// Sends `Frame::StreamHalfClose` on the lane with bounded backpressure,
+    /// closing only the write half; reads stay open until the peer half-closes
+    /// or sends a terminal `StreamClose`.
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if !self.closed {
-            self.closed = true;
+        if !self.write_closed {
+            self.write_closed = true;
             self.reserve = None;
-            if let Ok(mut map) = self.streams.lock() {
-                map.remove(&self.stream_id);
-            }
         }
-        if self.close_sent {
+        if self.half_close_sent || self.close_code.get().is_some() {
+            self.half_close_sent = true;
             return Poll::Ready(Ok(()));
         }
-        let close = Frame::StreamClose {
+        let half_close = Frame::StreamHalfClose {
             stream_id: self.stream_id,
-            code: self.close_frame_code(),
         };
-        if let Some(mut reserve) = self.close_reserve.take() {
+        if let Some(mut reserve) = self.half_close_reserve.take() {
             match reserve.as_mut().poll(cx) {
                 Poll::Pending => {
-                    self.close_reserve = Some(reserve);
+                    self.half_close_reserve = Some(reserve);
                     return Poll::Pending;
                 }
                 Poll::Ready(Ok(permit)) => {
-                    permit.send(close);
-                    self.close_sent = true;
+                    permit.send(half_close);
+                    self.half_close_sent = true;
                     return Poll::Ready(Ok(()));
                 }
                 Poll::Ready(Err(_)) => {
-                    self.close_sent = true;
+                    self.half_close_sent = true;
                     return Poll::Ready(Ok(()));
                 }
             }
         }
-        match self.outbound.try_send(close) {
+        match self.outbound.try_send(half_close) {
             Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {
-                self.close_sent = true;
+                self.half_close_sent = true;
                 Poll::Ready(Ok(()))
             }
-            Err(mpsc::error::TrySendError::Full(close)) => {
+            Err(mpsc::error::TrySendError::Full(half_close)) => {
                 let mut reserve = Box::pin(self.outbound.clone().reserve_owned()) as ReserveFuture;
                 match reserve.as_mut().poll(cx) {
                     Poll::Pending => {
-                        self.close_reserve = Some(reserve);
+                        self.half_close_reserve = Some(reserve);
                         Poll::Pending
                     }
                     Poll::Ready(Ok(permit)) => {
-                        permit.send(close);
-                        self.close_sent = true;
+                        permit.send(half_close);
+                        self.half_close_sent = true;
                         Poll::Ready(Ok(()))
                     }
                     Poll::Ready(Err(_)) => {
-                        self.close_sent = true;
+                        self.half_close_sent = true;
                         Poll::Ready(Ok(()))
                     }
                 }
@@ -1217,11 +1237,11 @@ impl AsyncWrite for V2TcpStream {
 
 impl Drop for V2TcpStream {
     fn drop(&mut self) {
-        self.closed = true;
+        self.write_closed = true;
         if let Ok(mut map) = self.streams.lock() {
             map.remove(&self.stream_id);
         }
-        if !self.close_sent {
+        if !self.close_sent && self.close_code.get().is_none() {
             let code = self.close_frame_code();
             self.close_sent = true;
             self.closer.send_close(self.stream_id, code);
@@ -1294,7 +1314,7 @@ impl V2UdpStream {
                     };
                 }
                 Some(StreamEvent::Close(code)) => return Err(close_code_error(code)),
-                Some(StreamEvent::Data(_)) => continue,
+                Some(StreamEvent::Data(_)) | Some(StreamEvent::HalfClose) => continue,
             }
         }
     }
@@ -1696,12 +1716,77 @@ mod tests {
             rx,
             read_buf: Bytes::new(),
             read_end: None,
-            closed: false,
+            write_closed: false,
             reserve: None,
-            close_reserve: None,
+            half_close_reserve: None,
+            half_close_sent: false,
             close_sent: false,
             close_code,
         }
+    }
+
+    #[tokio::test]
+    async fn tcp_stream_half_close_keeps_map_and_drop_sends_terminal_close() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let (outbound, mut outbound_rx) = mpsc::channel::<Frame>(8);
+        let (tx, rx) = mpsc::channel::<StreamEvent>(4);
+        let close_code = Arc::new(OnceLock::new());
+        streams.lock().expect("streams lock").insert(
+            3,
+            StreamEntry {
+                kind: StreamKind::Tcp,
+                tx: tx.clone(),
+                closed: Arc::new(AtomicBool::new(false)),
+                close_code: Arc::clone(&close_code),
+            },
+        );
+        let mut stream = test_tcp_stream(
+            3,
+            outbound,
+            Arc::clone(&streams),
+            rx,
+            Arc::clone(&close_code),
+        );
+
+        stream.shutdown().await.expect("half-close write");
+        assert_eq!(
+            outbound_rx.recv().await.expect("half-close frame"),
+            Frame::StreamHalfClose { stream_id: 3 }
+        );
+        assert!(streams.lock().expect("streams lock").contains_key(&3));
+        let error = stream
+            .write(b"late")
+            .await
+            .expect_err("write after half-close must fail");
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+
+        tx.send(StreamEvent::Data(Bytes::from_static(b"late-response")))
+            .await
+            .expect("queue response after half-close");
+        let mut response = [0u8; 13];
+        stream
+            .read_exact(&mut response)
+            .await
+            .expect("read after local half-close");
+        assert_eq!(&response, b"late-response");
+
+        tx.send(StreamEvent::HalfClose)
+            .await
+            .expect("queue peer half-close");
+        let mut eof = [0u8; 1];
+        assert_eq!(stream.read(&mut eof).await.expect("peer EOF"), 0);
+
+        drop(stream);
+        assert!(!streams.lock().expect("streams lock").contains_key(&3));
+        assert_eq!(
+            outbound_rx.recv().await.expect("terminal close frame"),
+            Frame::StreamClose {
+                stream_id: 3,
+                code: CloseCode::Normal,
+            }
+        );
     }
 
     #[tokio::test]
@@ -1838,6 +1923,46 @@ mod tests {
         }
         let error = stalled.read(&mut byte).await.expect_err("reset error");
         assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+    }
+
+    #[tokio::test]
+    async fn stream_half_close_ignores_unknown_and_udp_ids() {
+        let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let pending_pings: Arc<Mutex<HashMap<u64, oneshot::Sender<u64>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (outbound, mut outbound_rx) = mpsc::channel::<Frame>(4);
+        let closer = test_closer(outbound);
+        let (udp_tx, _udp_rx) = mpsc::channel::<StreamEvent>(4);
+        let udp_closed = Arc::new(AtomicBool::new(false));
+        streams.lock().expect("streams lock").insert(
+            2,
+            StreamEntry {
+                kind: StreamKind::Udp,
+                tx: udp_tx,
+                closed: Arc::clone(&udp_closed),
+                close_code: Arc::new(OnceLock::new()),
+            },
+        );
+
+        handle_inbound_frame(
+            Frame::StreamHalfClose { stream_id: 99 },
+            &streams,
+            &pending_pings,
+            &closer,
+        );
+        handle_inbound_frame(
+            Frame::StreamHalfClose { stream_id: 2 },
+            &streams,
+            &pending_pings,
+            &closer,
+        );
+
+        let map = streams.lock().expect("streams lock");
+        assert!(!map.contains_key(&99));
+        assert!(map.contains_key(&2));
+        assert!(!udp_closed.load(Ordering::Acquire));
+        drop(map);
+        assert!(outbound_rx.try_recv().is_err());
     }
 
     #[tokio::test]
