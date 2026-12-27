@@ -255,7 +255,8 @@ impl V2Session {
                 }
             })?;
         addrs.sort_by_key(|addr| !addr.is_ipv4());
-        Self::connect_candidates_until(addrs, &config, channel, PROTOCOL_VERSION, deadline).await
+        Self::connect_candidates_until(addrs, &config, channel, PROTOCOL_VERSION, deadline, None)
+            .await
     }
 
     /// Connects like [`Self::connect`] but advertises an explicit protocol
@@ -281,7 +282,35 @@ impl V2Session {
         let deadline = tokio::time::Instant::now()
             .checked_add(config.connect_timeout)
             .ok_or(V2ClientError::Timeout)?;
-        Self::connect_candidates_until(candidates, config, channel, version, deadline).await
+        Self::connect_candidates_until(candidates, config, channel, version, deadline, None).await
+    }
+
+    /// Connects and pipelines `extra_frame` in the same write as `AuthHello`,
+    /// before awaiting `AuthAck`.
+    pub(crate) async fn connect_candidates_pipelined<I>(
+        candidates: I,
+        config: &V2ClientConfig,
+        channel: ChannelKind,
+        extra_frame: &Frame,
+    ) -> Result<Self, V2ClientError>
+    where
+        I: IntoIterator<Item = SocketAddr>,
+    {
+        extra_frame
+            .validate_for_channel(channel)
+            .map_err(V2ClientError::Frame)?;
+        let deadline = tokio::time::Instant::now()
+            .checked_add(config.connect_timeout)
+            .ok_or(V2ClientError::Timeout)?;
+        Self::connect_candidates_until(
+            candidates,
+            config,
+            channel,
+            PROTOCOL_VERSION,
+            deadline,
+            Some(Arc::new(extra_frame.clone())),
+        )
+        .await
     }
 
     async fn connect_candidates_until<I>(
@@ -290,6 +319,7 @@ impl V2Session {
         channel: ChannelKind,
         version: u8,
         deadline: tokio::time::Instant,
+        extra_frame: Option<Arc<Frame>>,
     ) -> Result<Self, V2ClientError>
     where
         I: IntoIterator<Item = SocketAddr>,
@@ -320,6 +350,7 @@ impl V2Session {
                     let fatal_error = Arc::clone(&fatal_error);
                     let last_error = Arc::clone(&last_error);
                     let fatal_notify = Arc::clone(&fatal_notify);
+                    let extra_frame = extra_frame.clone();
                     async move {
                         if fatal_error
                             .lock()
@@ -337,6 +368,7 @@ impl V2Session {
                             &attempt_config,
                             channel,
                             version,
+                            extra_frame.as_deref(),
                             deadline,
                         )
                         .await
@@ -421,6 +453,7 @@ impl V2Session {
         config: &AttemptConfig,
         channel: ChannelKind,
         version: u8,
+        extra_frame: Option<&Frame>,
         deadline: tokio::time::Instant,
     ) -> Result<Self, AttemptError> {
         let tcp = connect_tcp_candidate(addr, config).await?;
@@ -435,6 +468,7 @@ impl V2Session {
             config,
             channel,
             version,
+            extra_frame,
             handshake_deadline,
         )
         .await
@@ -453,6 +487,7 @@ impl V2Session {
         config: &AttemptConfig,
         channel: ChannelKind,
         version: u8,
+        extra_frame: Option<&Frame>,
         deadline: tokio::time::Instant,
     ) -> Result<Self, V2ClientError> {
         let _ = tcp.set_nodelay(true);
@@ -461,7 +496,15 @@ impl V2Session {
         let stream = tokio::time::timeout_at(deadline, async {
             let mut stream = connector.connect(server_name, tcp).await?;
             let hello = build_auth_hello(config, channel, version)?;
-            write_frame(&mut stream, &hello).await?;
+            if let Some(extra_frame) = extra_frame {
+                let mut wire = Vec::with_capacity(512);
+                encode_frame_prefixed(&hello, &mut wire).map_err(V2ClientError::Frame)?;
+                encode_frame_prefixed(extra_frame, &mut wire).map_err(V2ClientError::Frame)?;
+                stream.write_all(&wire).await.map_err(FrameError::Io)?;
+                stream.flush().await.map_err(FrameError::Io)?;
+            } else {
+                write_frame(&mut stream, &hello).await?;
+            }
 
             let ack = match read_frame_max(&mut stream, MAX_AUTH_FRAME_LEN).await {
                 Ok(frame) => frame,
@@ -1215,6 +1258,66 @@ mod tests {
             );
             session.shutdown().await.expect("shutdown");
             server_task.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pipelined_connect_sends_extra_frame_before_auth_ack() {
+        timeout(Duration::from_secs(5), async {
+            let (server_tls, client_tls) = tls_material();
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind pipelined mock");
+            let addr = listener.local_addr().expect("pipelined mock addr");
+            let mock_task = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.expect("accept pipelined");
+                let acceptor = tokio_rustls::TlsAcceptor::from(server_tls);
+                let mut tls = acceptor.accept(tcp).await.expect("mock tls accept");
+                let hello = read_frame_max(&mut tls, MAX_AUTH_FRAME_LEN)
+                    .await
+                    .expect("read auth hello")
+                    .expect("hello present");
+                assert!(matches!(
+                    hello,
+                    Frame::AuthHello {
+                        channel: ChannelKind::Direct,
+                        ..
+                    }
+                ));
+                let extra = read_frame_max(&mut tls, 512)
+                    .await
+                    .expect("read pipelined frame")
+                    .expect("pipelined frame present");
+                assert_eq!(
+                    extra,
+                    Frame::DirectOpen {
+                        target: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443),
+                    }
+                );
+                write_frame(
+                    &mut tls,
+                    &Frame::AuthAck {
+                        version: PROTOCOL_VERSION,
+                        ok: true,
+                        code: AuthCode::Ok,
+                    },
+                )
+                .await
+                .expect("write auth ack");
+            });
+
+            let cfg = client_config(client_tls, 0x11);
+            let extra = Frame::DirectOpen {
+                target: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443),
+            };
+            let session =
+                V2Session::connect_candidates_pipelined([addr], &cfg, ChannelKind::Direct, &extra)
+                    .await
+                    .expect("pipelined connect");
+            drop(session);
+            mock_task.await.expect("mock task join");
         })
         .await
         .expect("test timed out");

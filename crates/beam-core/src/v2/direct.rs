@@ -127,19 +127,23 @@ where
     I: IntoIterator<Item = SocketAddr>,
 {
     validate_direct_target(&target)?;
-    let mut session =
-        match V2Session::connect_candidates(candidates, config, super::frame::ChannelKind::Direct)
-            .await
-        {
-            Ok(session) => session,
-            // An older v3 server rejects the unknown channel byte exactly like a
-            // failed authentication: it closes silently. Treat it as unsupported
-            // so the caller can fall back to the Bulk mux.
-            Err(V2ClientError::AuthRejected) => return Err(DirectError::Unsupported),
-            Err(error) => return Err(DirectError::Client(error)),
-        };
+    let open = Frame::DirectOpen { target };
+    let mut session = match V2Session::connect_candidates_pipelined(
+        candidates,
+        config,
+        super::frame::ChannelKind::Direct,
+        &open,
+    )
+    .await
+    {
+        Ok(session) => session,
+        // An older v3 server rejects the unknown channel byte exactly like a
+        // failed authentication: it closes silently. Treat it as unsupported
+        // so the caller can fall back to the Bulk mux.
+        Err(V2ClientError::AuthRejected) => return Err(DirectError::Unsupported),
+        Err(error) => return Err(DirectError::Client(error)),
+    };
 
-    session.send(&Frame::DirectOpen { target }).await?;
     let ack = match session.recv_timeout(direct_ack_timeout(config)).await? {
         Some(ack) => ack,
         None => {
