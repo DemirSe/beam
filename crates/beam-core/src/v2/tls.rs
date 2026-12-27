@@ -213,6 +213,9 @@ pub fn build_server_config(
     // Required so a Direct connection can hand traffic to Linux kTLS after
     // flushing the framed handshake; Control and Bulk never call extraction.
     config.enable_secret_extraction = true;
+    // Tickets allow safe TLS 1.3 PSK session resumption; 0-RTT early data stays disabled.
+    config.send_tls13_tickets = 2;
+    config.max_early_data_size = 0;
     Ok(Arc::new(config))
 }
 
@@ -229,11 +232,14 @@ pub fn build_client_config_pinned(
     roots
         .add(cert_der)
         .map_err(|_| V2TlsError::InvalidPinnedCertificate)?;
-    let config = rustls::ClientConfig::builder_with_provider(aws_lc_rs_provider())
+    let mut config = rustls::ClientConfig::builder_with_provider(aws_lc_rs_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|_| V2TlsError::Configuration)?
         .with_root_certificates(roots)
         .with_no_client_auth();
+    // Keep PSK resumption in memory only; 0-RTT early data stays disabled.
+    config.resumption = rustls::client::Resumption::in_memory_sessions(256);
+    config.enable_early_data = false;
     Ok(Arc::new(config))
 }
 
@@ -264,12 +270,15 @@ pub fn build_client_config_pinned_sha256(
         expected_pin,
         algorithms: provider.signature_verification_algorithms,
     });
-    let config = rustls::ClientConfig::builder_with_provider(provider)
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|_| V2TlsError::Configuration)?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
+    // Keep PSK resumption in memory only; 0-RTT early data stays disabled.
+    config.resumption = rustls::client::Resumption::in_memory_sessions(256);
+    config.enable_early_data = false;
     Ok(Arc::new(config))
 }
 
@@ -335,7 +344,7 @@ mod tests {
         server_config: Arc<rustls::ServerConfig>,
         client_config: Arc<rustls::ClientConfig>,
         sni: &str,
-    ) -> Result<(), rustls::Error> {
+    ) -> Result<(rustls::HandshakeKind, rustls::HandshakeKind), rustls::Error> {
         let mut server = ServerConnection::new(server_config)?;
         let server_name = server_name_from_str(sni).expect("valid test SNI");
         let mut client = ClientConnection::new(client_config, server_name)?;
@@ -368,7 +377,13 @@ mod tests {
             if !client.is_handshaking() && !server.is_handshaking() {
                 assert_eq!(client.protocol_version(), Some(ProtocolVersion::TLSv1_3));
                 assert_eq!(server.protocol_version(), Some(ProtocolVersion::TLSv1_3));
-                return Ok(());
+                let client_kind = client.handshake_kind().ok_or_else(|| {
+                    rustls::Error::General("client handshake kind missing".to_owned())
+                })?;
+                let server_kind = server.handshake_kind().ok_or_else(|| {
+                    rustls::Error::General("server handshake kind missing".to_owned())
+                })?;
+                return Ok((client_kind, server_kind));
             }
         }
         Err(rustls::Error::General(
@@ -400,6 +415,40 @@ mod tests {
             handshake(server_config, client_config, "example.com",).is_err(),
             "pinned client must reject a certificate whose SAN does not match SNI"
         );
+    }
+
+    #[test]
+    fn resumption_enabled_and_early_data_disabled() {
+        let (cert, key) = generate_self_signed("whatsapp.net").expect("certificate");
+        let pin = cert_fingerprint_sha256(&cert);
+        let server_config = build_server_config(cert.clone(), key).expect("server config");
+        let pinned_client = build_client_config_pinned(cert).expect("pinned client config");
+        let sha256_client = build_client_config_pinned_sha256(pin).expect("sha256 client config");
+
+        assert_eq!(server_config.send_tls13_tickets, 2);
+        assert_eq!(server_config.max_early_data_size, 0);
+        assert!(!pinned_client.enable_early_data);
+        assert!(!sha256_client.enable_early_data);
+
+        for client_config in [pinned_client, sha256_client] {
+            let (client_kind, server_kind) = handshake(
+                Arc::clone(&server_config),
+                Arc::clone(&client_config),
+                "whatsapp.net",
+            )
+            .expect("first handshake");
+            assert_eq!(client_kind, rustls::HandshakeKind::Full);
+            assert_eq!(server_kind, rustls::HandshakeKind::Full);
+
+            let (client_kind, server_kind) = handshake(
+                Arc::clone(&server_config),
+                Arc::clone(&client_config),
+                "whatsapp.net",
+            )
+            .expect("resumed handshake");
+            assert_eq!(client_kind, rustls::HandshakeKind::Resumed);
+            assert_eq!(server_kind, rustls::HandshakeKind::Resumed);
+        }
     }
 
     #[test]
