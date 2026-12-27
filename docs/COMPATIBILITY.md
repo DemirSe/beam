@@ -458,9 +458,10 @@ client, the v1 `RealityPool`, or the v1 dial gate. The v2 transport applies the
 timeout, serve-stale grace, custom root certificates, and counters keep the
 same behavior as the v1 path. Synthesized UDP/53 replies build into buffers
 from the engine's shared bounded TUN reply buffer pool, recycle after TUN TX,
-and are cleared by idle reclaim. The Rust Android engine config accepts DoH
-over v2, but the Android Kotlin VPN config builder still pins DoH off for
-`beam2://` profiles until the Android UI wiring follows (deferred).
+and are cleared by idle reclaim. Both the Rust Android engine config and the
+Android Kotlin VPN config builder support DoH over v2 for `beam2://` profiles
+when a non-blank DoH URL is configured (advertising `198.19.0.2`); blank DoH
+keeps the `1.1.1.1` UDP/53 fallback.
 
 ## TLS stack, cover, and MTU
 

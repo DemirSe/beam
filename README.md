@@ -94,9 +94,9 @@ Key server environment overrides: `RUST_LOG` (overrides `[log] level`),
 
 All three clients run the native Rust `beam-core` + `beam-tun` engine (custom
 TCP/IP stack, built-in DoH/DNS cache, kill-switch, and automatic network
-recovery). The built-in DoH resolver works over both v1 and Beam v2; the
-Android Kotlin UI still leaves DoH off for `beam2://` profiles. Only these
-native clients are supported.
+recovery). The built-in DoH resolver works over both v1 and Beam v2 (including
+Android Kotlin `beam2://` profiles when a DoH URL is configured; blank DoH
+falls back to `1.1.1.1` UDP/53). Only these native clients are supported.
 
 | Platform | Components | Setup |
 |---|---|---|
