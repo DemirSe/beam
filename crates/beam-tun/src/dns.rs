@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 
 use beam_core::address::{Address, NetLocation};
 use beam_core::client::{BeamClientConfig, RealityPool, connect_tcp_vision_pooled, dial_tcp};
-use beam_core::v2::frame::TargetAddr;
+use beam_core::v2::client::V2ClientError;
+use beam_core::v2::frame::{FrameError, TargetAddr};
+use beam_core::v2::mux::V2MuxError;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -270,6 +272,128 @@ mod doh_v2_target_tests {
             !message.contains("dead:beef"),
             "error leaked host: {message}"
         );
+    }
+}
+
+#[cfg(test)]
+mod doh_v2_dial_error_tests {
+    use super::*;
+    use crate::stats::{DnsCounters, DropCounters};
+    use crate::v2_transport::{V2EngineConfig, V2Transport};
+    use beam_core::v2::client::V2ClientConfig;
+    use beam_core::v2::link;
+    use beam_core::v2::tls::{encode_cert_pin, generate_self_signed};
+
+    const KEY_B64: &str = "ERgfJi00O0JJUFdeZWxzeoGIj5adpKuyucDHztXc4-o";
+    const SNI: &str = "whatsapp.net";
+
+    fn build_query(tx_id: u16, name: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&tx_id.to_be_bytes());
+        out.extend_from_slice(&0x0100u16.to_be_bytes()); // RD=1
+        out.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+        out.extend_from_slice(&[0u8; 6]);
+        for label in name.split('.') {
+            out.push(label.len() as u8);
+            out.extend_from_slice(label.as_bytes());
+        }
+        out.push(0);
+        out.extend_from_slice(&1u16.to_be_bytes()); // A
+        out.extend_from_slice(&1u16.to_be_bytes()); // IN
+        out
+    }
+
+    #[test]
+    fn maps_v2_dial_error_kinds_without_leaking_link_material() {
+        assert_eq!(
+            map_v2_doh_dial_error(V2MuxError::Timeout).kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(
+            map_v2_doh_dial_error(V2MuxError::Client(V2ClientError::Timeout)).kind(),
+            io::ErrorKind::TimedOut
+        );
+        let refused = io::Error::new(io::ErrorKind::ConnectionRefused, "refused");
+        assert_eq!(
+            map_v2_doh_dial_error(V2MuxError::Client(V2ClientError::Io(refused))).kind(),
+            io::ErrorKind::ConnectionRefused
+        );
+        let frame_io = FrameError::Io(io::Error::new(io::ErrorKind::BrokenPipe, "pipe"));
+        assert_eq!(
+            map_v2_doh_dial_error(V2MuxError::Client(V2ClientError::Frame(frame_io))).kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(
+            map_v2_doh_dial_error(V2MuxError::Closed).kind(),
+            io::ErrorKind::NotConnected
+        );
+        let message =
+            map_v2_doh_dial_error(V2MuxError::Client(V2ClientError::AuthRejected)).to_string();
+        assert!(!message.contains("beam2://"));
+        assert!(!message.contains(KEY_B64));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_doh_dial_timeout_counts_timeout_and_servfail() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind blackhole listener");
+        let server_addr = listener.local_addr().expect("blackhole addr");
+        let hold = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let (cert, _key) = generate_self_signed(SNI).expect("self-signed cert");
+        let pin = encode_cert_pin(&cert);
+        let link_str = format!("beam2://{KEY_B64}@{server_addr}?sni={SNI}&pin={pin}");
+        let parsed = link::parse(&link_str).expect("parse test link");
+        let mut client = V2ClientConfig::from_link(&parsed).expect("v2 client config");
+        client.connect_timeout = Duration::from_millis(200);
+        client.handshake_timeout = Duration::from_millis(50);
+        client.io_timeout = Duration::from_millis(100);
+        let v2_config = Arc::new(V2EngineConfig::from_shared(Arc::new(client), [server_addr]));
+        let transport = V2Transport::new(v2_config, None, Arc::new(DropCounters::default()));
+
+        let reality =
+            beam_core::reality::RealityClientConfig::new([1u8; 32], "0123456789abcdef", SNI)
+                .expect("reality config");
+        let client_cfg = BeamClientConfig::new(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1),
+            reality,
+            [2u8; 16],
+        );
+        let (tun_tx, mut tun_rx) = mpsc::channel(8);
+        let counters = Arc::new(DnsCounters::default());
+        let mut dns_cfg = DnsConfig::new(DnsUpstream::Doh {
+            host: "dns.example".to_owned(),
+            port: 443,
+            path: "/dns-query".to_owned(),
+        });
+        dns_cfg.query_timeout = Duration::from_secs(2);
+        let interceptor =
+            DnsInterceptor::with_counters(client_cfg, dns_cfg, tun_tx, Arc::clone(&counters))
+                .with_v2_transport(transport);
+
+        let wire = build_query(0x5151, "timeout.example");
+        let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_321);
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
+        interceptor.handle_query(src, dst, &wire);
+
+        let reply = timeout(Duration::from_secs(3), tun_rx.recv())
+            .await
+            .expect("SERVFAIL reply timeout")
+            .expect("reply packet");
+        let udp = crate::packet::parse_udp(crate::packet::parse_ip(&reply).expect("ip").payload)
+            .expect("udp");
+        assert_eq!(udp.payload[3] & 0x0f, 2, "RCODE must be SERVFAIL");
+        let stats = counters.snapshot();
+        assert_eq!(stats.misses, 1);
+        assert_eq!(stats.servfail_upstream, 1);
+        assert_eq!(stats.timeout, 1, "v2 dial timeout must increment timeout");
+
+        hold.abort();
     }
 }
 
@@ -3553,6 +3677,25 @@ fn doh_v2_target(host: &str, port: u16) -> io::Result<TargetAddr> {
     }
 }
 
+/// Maps a v2 Control-lane dial failure to an `io::Error`, preserving timeout
+/// and underlying I/O kinds so DoH callers count and label them correctly.
+/// Messages come from the redacted v2 error types and never include link or
+/// key material.
+fn map_v2_doh_dial_error(err: V2MuxError) -> io::Error {
+    let kind = match &err {
+        V2MuxError::Timeout | V2MuxError::Client(V2ClientError::Timeout) => io::ErrorKind::TimedOut,
+        V2MuxError::Client(V2ClientError::Io(source)) => source.kind(),
+        V2MuxError::Client(V2ClientError::Frame(FrameError::Io(source))) => source.kind(),
+        V2MuxError::Closed => io::ErrorKind::NotConnected,
+        V2MuxError::LimitReached | V2MuxError::QueueFull => io::ErrorKind::WouldBlock,
+        V2MuxError::InvalidTarget => io::ErrorKind::InvalidInput,
+        V2MuxError::Ipv6Unsupported => io::ErrorKind::Unsupported,
+        V2MuxError::PayloadTooLarge => io::ErrorKind::InvalidData,
+        V2MuxError::Client(_) => io::ErrorKind::Other,
+    };
+    io::Error::new(kind, err.to_string())
+}
+
 /// Opens a Control-lane v2 TCP stream to the DoH target and completes TLS
 /// over it. Hostnames travel as v2 domain targets so the server resolves them.
 async fn dial_doh_stream_v2(
@@ -3567,7 +3710,7 @@ async fn dial_doh_stream_v2(
     let stream = transport
         .open_control_tcp_target(target)
         .await
-        .map_err(|err| io::Error::other(err.to_string()))?;
+        .map_err(map_v2_doh_dial_error)?;
     let connector = TlsConnector::from(Arc::clone(tls_cfg));
     connector
         .connect(server_name, stream)

@@ -358,14 +358,35 @@ impl V2Transport {
         self.ensure_connected_inner(None).await
     }
 
+    fn reject_normal_during_outage(
+        &self,
+        admission: Option<V2GateAdmission>,
+    ) -> Result<(), V2MuxError> {
+        if admission == Some(V2GateAdmission::Normal)
+            && self
+                .inner
+                .dial_gate
+                .as_ref()
+                .is_some_and(|gate| gate.outage_active(self.inner.activity.as_deref()))
+        {
+            self.inner.drops.dial_throttled.incr();
+            return Err(V2MuxError::Closed);
+        }
+        Ok(())
+    }
+
     async fn ensure_connected_inner(
         &self,
         admission: Option<V2GateAdmission>,
     ) -> Result<Arc<V2MuxClient>, V2MuxError> {
+        // Check before reusing a live Control mux so a Normal flow cannot start
+        // a fresh Bulk dial during an outage and clear the failure streak.
+        self.reject_normal_during_outage(admission)?;
         if let Some(mux) = self.current_mux().await {
             return Ok(mux);
         }
         let _connecting = self.inner.connect_lock.lock().await;
+        self.reject_normal_during_outage(admission)?;
         if let Some(mux) = self.current_mux().await {
             return Ok(mux);
         }
@@ -380,16 +401,7 @@ impl V2Transport {
         // An outage may have begun while a normal flow waited on the connect
         // lock; reject it before dialing instead of running a full handshake
         // alongside the single outage probe. The probe already owns its slot.
-        if admission == Some(V2GateAdmission::Normal)
-            && self
-                .inner
-                .dial_gate
-                .as_ref()
-                .is_some_and(|gate| gate.outage_active(self.inner.activity.as_deref()))
-        {
-            self.inner.drops.dial_throttled.incr();
-            return Err(V2MuxError::Closed);
-        }
+        self.reject_normal_during_outage(admission)?;
 
         let generation = self.inner.generation.load(Ordering::Acquire);
         let _probe_permit = match admission {
@@ -1668,6 +1680,160 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
             drop(bulk);
             drop(warm_bulk);
             drop(control);
+            transport.reset().await;
+            echo_task.abort();
+            server_task.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn normal_admission_rejected_during_outage_with_live_mux() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (_addr, config, server_task) = test_support::start_test_v2_server().await;
+            let (echo, echo_task) = spawn_test_echo().await;
+            let activity = Arc::new(TunnelActivity::new());
+            let drops = Arc::new(DropCounters::default());
+            let gate = Arc::new(DialGate::new(4, Instant::now()));
+            let transport = V2Transport::new_with_gate(
+                config,
+                Some(Arc::clone(&activity)),
+                Arc::clone(&drops),
+                Some(Arc::clone(&gate)),
+            );
+            let mux = transport
+                .ensure_connected()
+                .await
+                .expect("connect control mux");
+            assert_eq!(mux.bulk_epoch(), 0, "Bulk lane is cold/closed");
+            let failure = DialFailure {
+                stage: DialFailureStage::TcpConnect,
+                kind: DialFailureKind::Refused,
+            };
+            for _ in 0..crate::engine::OUTAGE_BACKOFF_STREAK {
+                activity.record_dial_failure(failure);
+            }
+            assert!(gate.outage_active(Some(&activity)));
+            let throttled_before = drops.dial_throttled.get();
+
+            let err = match transport
+                .open_tcp_admitted(echo, V2GateAdmission::Normal)
+                .await
+            {
+                Ok(_) => panic!("Normal admission must be rejected during outage"),
+                Err(err) => err,
+            };
+            assert!(matches!(err, V2MuxError::Closed));
+            assert_eq!(drops.dial_throttled.get(), throttled_before + 1);
+            assert_eq!(
+                mux.bulk_epoch(),
+                0,
+                "rejected Normal flow must not dial a fresh Bulk lane"
+            );
+            assert_eq!(
+                activity.consecutive_failure_count(),
+                crate::engine::OUTAGE_BACKOFF_STREAK,
+                "rejected Normal flow must not clear the outage streak"
+            );
+            assert!(gate.outage_active(Some(&activity)));
+            assert!(!mux.is_closed(), "live Control mux must stay usable");
+
+            let mut probe = transport
+                .open_tcp_admitted(echo, V2GateAdmission::OutageProbe)
+                .await
+                .expect("OutageProbe must remain allowed");
+            assert_eq!(mux.bulk_epoch(), 1, "OutageProbe dials the Bulk lane");
+            assert_eq!(drops.dial_throttled.get(), throttled_before + 1);
+            assert!(
+                !gate.outage_active(Some(&activity)),
+                "fresh Bulk success must clear the outage gate"
+            );
+            assert_eq!(activity.consecutive_failure_count(), 0);
+            probe.write_all(b"probe-ok").await.expect("write probe");
+            let mut buf = [0u8; 8];
+            tokio::time::timeout(Duration::from_secs(5), probe.read_exact(&mut buf))
+                .await
+                .expect("probe read timeout")
+                .expect("read probe");
+            assert_eq!(&buf, b"probe-ok");
+
+            drop(probe);
+            transport.reset().await;
+            echo_task.abort();
+            server_task.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_cold_bulk_opens_record_dial_success_once() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (_addr, config, server_task) = test_support::start_test_v2_server().await;
+            let (echo, echo_task) = spawn_test_echo().await;
+            let activity = Arc::new(TunnelActivity::new());
+            let transport = V2Transport::new(
+                config,
+                Some(Arc::clone(&activity)),
+                Arc::new(DropCounters::default()),
+            );
+            let mux = transport
+                .ensure_connected()
+                .await
+                .expect("connect control mux");
+            assert_eq!(mux.bulk_epoch(), 0, "Bulk lane is cold");
+            activity.record_dial_failure(DialFailure {
+                stage: DialFailureStage::TcpConnect,
+                kind: DialFailureKind::Refused,
+            });
+            assert_eq!(activity.consecutive_failure_count(), 1);
+
+            let first_transport = transport.clone();
+            let second_transport = transport.clone();
+            let (first, second) = tokio::join!(
+                tokio::spawn(async move { first_transport.open_tcp(echo).await }),
+                tokio::spawn(async move { second_transport.open_tcp(echo).await }),
+            );
+            let mut first = first
+                .expect("first task join")
+                .expect("first cold Bulk open");
+            let mut second = second
+                .expect("second task join")
+                .expect("second cold Bulk open");
+            assert_eq!(
+                mux.bulk_epoch(),
+                1,
+                "concurrent cold Bulk opens must share one fresh handshake"
+            );
+            assert_eq!(
+                activity.consecutive_failure_count(),
+                0,
+                "the single fresh Bulk handshake records dial success"
+            );
+            assert!(activity.last_success_age().is_some());
+
+            first.write_all(b"first").await.expect("write first");
+            let mut first_buf = [0u8; 5];
+            tokio::time::timeout(Duration::from_secs(5), first.read_exact(&mut first_buf))
+                .await
+                .expect("first read timeout")
+                .expect("read first");
+            assert_eq!(&first_buf, b"first");
+            second.write_all(b"second").await.expect("write second");
+            let mut second_buf = [0u8; 6];
+            tokio::time::timeout(Duration::from_secs(5), second.read_exact(&mut second_buf))
+                .await
+                .expect("second read timeout")
+                .expect("read second");
+            assert_eq!(&second_buf, b"second");
+
+            drop(first);
+            drop(second);
             transport.reset().await;
             echo_task.abort();
             server_task.abort();
