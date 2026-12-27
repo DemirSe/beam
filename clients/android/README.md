@@ -167,8 +167,10 @@ reports the state through the `beam` tag.
   entries. `app/src/test/resources/mobile-limits.json` pins these numbers: the
   Kotlin and Rust parity tests read it, so a limit change on either side fails
   until the code and the table agree again.
-- The TUN interface uses `198.19.0.1/30` and the TUN DNS server is
-  `198.19.0.2`. The interface name comes from `VpnService.Builder`, not from the
+- The TUN interface uses `198.19.0.1/30`. v1 (`vless://`) profiles advertise the
+  private interceptor DNS peer `198.19.0.2`; v2 (`beam2://`) profiles disable
+  the interceptor and advertise `1.1.1.1`, so DNS routes as UDP/53 over the
+  tunnel. The interface name comes from `VpnService.Builder`, not from the
   config JSON: the kernel name is fixed before `detachFd()`. A bypass CIDR that
   covers `198.19.0.0/30` is ignored, so the DNS server can never be bypassed.
   Android 12 (API 31–32) has no route exclusion; the app adds the complementary
@@ -178,5 +180,5 @@ reports the state through the `beam` tag.
 - The native library (`beam-core`) parses `vless://` links strictly. The plain
   URI fallback runs only when `libbeam_android.so` is unavailable.
 - The Kotlin link validator checks `beam2://` structure and the required
-  certificate pin. A `beam2://` profile sends `v2_uri` and disables the built-in
-  DoH interceptor.
+  certificate pin. A `beam2://` profile sends `v2_uri`, disables the built-in
+  DoH interceptor, and advertises the public DNS server `1.1.1.1`.

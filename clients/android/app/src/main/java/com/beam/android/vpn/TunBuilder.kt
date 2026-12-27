@@ -19,6 +19,7 @@ internal object TunBuilder {
         packageName: String,
         bypass: List<String>,
         treatAsUnmetered: Boolean,
+        dnsServer: String,
     ): VpnService.Builder {
         builder
             .setMtu(VpnConfigBuilder.MTU)
@@ -26,7 +27,7 @@ internal object TunBuilder {
             // Capture IPv6 so the engine fast-rejects it instead of leaking it clear.
             .addAddress("fd00:be:a::1", 126)
             .addRoute("::", 0)
-            .addDnsServer(VpnConfigBuilder.TUN_DNS_IPV4)
+            .addDnsServer(dnsServer)
             .setBlocking(false)
         if (treatAsUnmetered) {
             builder.setMetered(false)

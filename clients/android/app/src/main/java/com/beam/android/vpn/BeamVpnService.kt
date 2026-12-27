@@ -553,7 +553,11 @@ class BeamVpnService : VpnService() {
             // ANR behind JNI startup while two attempts stay serialised.
             val pfd = synchronized(establishLock) {
                 if (connectGeneration.get() != myGen) return
-                buildTunBuilder(bypass, settings.treatAsUnmetered).establish()
+                buildTunBuilder(
+                    bypass,
+                    settings.treatAsUnmetered,
+                    VpnConfigBuilder.tunDnsIpv4(profile.uri),
+                ).establish()
                     ?: throw IllegalStateException("establish() returned null")
             }
             // Re-check after blocking establish(): a concurrent disconnect/onRevoke/onDestroy
@@ -890,8 +894,12 @@ class BeamVpnService : VpnService() {
     }
 
     /** Builds the TUN parameters; the caller holds [establishLock] for establish(). */
-    private fun buildTunBuilder(bypass: List<String>, treatAsUnmetered: Boolean): Builder =
-        TunBuilder.configure(Builder(), packageName, bypass, treatAsUnmetered)
+    private fun buildTunBuilder(
+        bypass: List<String>,
+        treatAsUnmetered: Boolean,
+        dnsServer: String,
+    ): Builder =
+        TunBuilder.configure(Builder(), packageName, bypass, treatAsUnmetered, dnsServer)
 
     /**
      * Doze freezes every flow without telling the engine. On leaving idle mode

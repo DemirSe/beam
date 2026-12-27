@@ -51,7 +51,21 @@ class VpnConfigBuilderTest {
         assertEquals("203.0.113.10", o.getString("server_ip"))
         assertEquals(VpnConfigBuilder.MTU, o.getInt("mtu"))
         assertEquals("198.19.0.1", o.getString("tun_ipv4"))
+        assertEquals("1.1.1.1", o.getString("tun_dns_ipv4"))
         assertEquals(128, o.getInt("max_tcp_connections"))
+    }
+
+    @Test
+    fun `v1 advertises the private interceptor dns and v2 a public resolver`() {
+        val v1 = "vless://uuid@example.com:443?security=reality#t"
+        val v2 = "beam2://AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw@203.0.113.10:8443?sni=whatsapp.net&name=phone&pin=ERERERERERERERERERERERERERERERERERERERERERE"
+        assertEquals("198.19.0.2", VpnConfigBuilder.tunDnsIpv4(v1))
+        val v2Dns = VpnConfigBuilder.tunDnsIpv4(v2)
+        assertEquals("1.1.1.1", v2Dns)
+        val octets = v2Dns.split('.')
+        assertEquals(4, octets.size)
+        assertTrue(octets.all { octet -> octet.toIntOrNull() in 0..255 })
+        assertFalse(v2Dns == VpnConfigBuilder.TUN_DNS_IPV4)
     }
 
     @Test

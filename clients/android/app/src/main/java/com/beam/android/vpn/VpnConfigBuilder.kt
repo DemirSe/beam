@@ -10,7 +10,8 @@ import org.json.JSONObject
  * Schema: vless_uri (or v2_uri for beam2://), mtu, tun_ipv4, tun_dns_ipv4,
  * doh_url, reject_quic, server_ip, log_level, dns_stale_grace_secs
  * (serve-stale grace in seconds; 0 disables it). The v2 transport rejects
- * the built-in DNS interceptor, so v2 profiles send an empty doh_url.
+ * the built-in DNS interceptor, so v2 profiles send an empty doh_url and
+ * advertise a public IPv4 resolver instead of the private TUN DNS peer.
  * IPv6 handling and bypass routes are not sent: the engine always rejects
  * IPv6 fast, and bypass CIDRs are applied as `VpnService` route exclusions
  * by `TunBuilder` instead.
@@ -27,6 +28,9 @@ object VpnConfigBuilder {
     // server can never be reached through a bypass route.
     const val TUN_IPV4 = "198.19.0.1"
     const val TUN_DNS_IPV4 = "198.19.0.2"
+    // v2 has no DNS interceptor, so the TUN must advertise a public resolver
+    // reachable over the tunnel instead of the private 198.19.0.2 peer.
+    const val TUN_DNS_IPV4_V2 = "1.1.1.1"
     const val TUN_PREFIX = 30
     const val TUN_NETWORK_CIDR = "198.19.0.0/30"
     const val HIGH_RAM_THRESHOLD_BYTES = 6L * 1024 * 1024 * 1024
@@ -37,6 +41,10 @@ object VpnConfigBuilder {
     const val MAX_DNS_STALE_GRACE_SECS = 86_400
     const val DEFAULT_MAX_TCP_CONNECTIONS = 128
     const val HIGH_RAM_MAX_TCP_CONNECTIONS = 256
+
+    /** DNS server advertised by the TUN: v1 uses the private interceptor peer, v2 a public resolver. */
+    fun tunDnsIpv4(uri: String): String =
+        if (ProfileKind.fromUri(uri) == ProfileKind.BEAM2) TUN_DNS_IPV4_V2 else TUN_DNS_IPV4
 
     /**
      * Scales the concurrent TCP flow cap to device RAM: devices with 6 GiB+
@@ -104,7 +112,7 @@ object VpnConfigBuilder {
         }
         json.put("mtu", MTU)
             .put("tun_ipv4", TUN_IPV4)
-            .put("tun_dns_ipv4", TUN_DNS_IPV4)
+            .put("tun_dns_ipv4", tunDnsIpv4(vlessUri))
             .put("doh_url", if (isBeam2) "" else dohUrl)
             .put("reject_quic", rejectQuic)
             .put("dns_stale_grace_secs", dnsStaleGraceSecs)
