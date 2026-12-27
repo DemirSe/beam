@@ -31,23 +31,47 @@ use super::server::{
 
 /// Maximum plaintext bytes relayed in one direction of a single direct stream.
 ///
-/// This keeps a direct stream well below the TLS 1.3 AES-GCM automatic
-/// KeyUpdate threshold before kTLS takes over record processing.
+/// Used together with [`MAX_DIRECT_RECORDS`], this bounds large transfers.
+/// The record cap bounds tiny writes that would otherwise reach the TLS 1.3
+/// AES-GCM `KeyUpdate` limit first.
 pub const MAX_DIRECT_STREAM_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+
+/// Maximum TLS records/writes emitted per direction of one direct stream.
+///
+/// rustls' AES-GCM `confidentiality_limit` is `1 << 24` records, not bytes.
+/// Keeping each direct direction at `1 << 22` records leaves a 4x margin, so
+/// `KeyUpdate` cannot trigger before the stream closes with a clean FIN.
+pub const MAX_DIRECT_RECORDS: u64 = 1 << 22;
 
 /// Maximum lifetime of one direct stream.
 pub const MAX_DIRECT_STREAM_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 
 const MAX_DIRECT_OPEN_FRAME_LEN: usize = 1 + 1 + 1 + MAX_TARGET_LEN + 2;
+const DIRECT_TLS_RECORD_BYTES: u64 = 16 * 1024;
 const DIRECT_COPY_BUFFER: usize = 16 * 1024;
 const DIRECT_SHUTDOWN_TIMEOUT_CAP: Duration = Duration::from_secs(30);
+
+fn record_count_for_bytes(bytes: usize) -> u64 {
+    if bytes == 0 {
+        return 0;
+    }
+    u64::try_from(bytes)
+        .unwrap_or(u64::MAX)
+        .div_ceil(DIRECT_TLS_RECORD_BYTES)
+}
+
+fn record_write_allowance(records: u64) -> usize {
+    usize::try_from(records.saturating_mul(DIRECT_TLS_RECORD_BYTES)).unwrap_or(usize::MAX)
+}
 
 /// Errors returned while opening a dedicated `Direct` stream.
 #[derive(Debug, thiserror::Error)]
 pub enum DirectError {
-    /// The server does not support the Direct channel, or refused it with
-    /// `DirectAck::Unsupported` / `DirectAck::Limit`. Callers should fall back
-    /// to the `Bulk` mux without recording an outage failure.
+    /// Only a pre-`AuthAck` close or rejection of the unknown `Direct` channel
+    /// (a v3-like server), `DirectAck::Unsupported`, or `DirectAck::Limit`
+    /// maps here. Post-`AuthAck` EOF, resets, and protocol errors return
+    /// [`Self::Client`]. Callers should fall back to the `Bulk` mux without
+    /// recording an outage failure.
     #[error("direct channel unavailable")]
     Unsupported,
     /// The server rejected the target or could not dial it.
@@ -67,17 +91,6 @@ impl DirectError {
     pub const fn is_unsupported(&self) -> bool {
         matches!(self, Self::Unsupported)
     }
-}
-
-fn is_closed_io_kind(kind: ErrorKind) -> bool {
-    matches!(
-        kind,
-        ErrorKind::UnexpectedEof
-            | ErrorKind::ConnectionReset
-            | ErrorKind::BrokenPipe
-            | ErrorKind::NotConnected
-            | ErrorKind::ConnectionAborted
-    )
 }
 
 fn direct_ack_timeout(config: &V2ClientConfig) -> Duration {
@@ -126,13 +139,15 @@ where
             Err(error) => return Err(DirectError::Client(error)),
         };
 
-    if let Err(error) = session.send(&Frame::DirectOpen { target }).await {
-        return Err(map_direct_exchange_error(error));
-    }
-    let ack = match session.recv_timeout(direct_ack_timeout(config)).await {
-        Ok(Some(ack)) => ack,
-        Ok(None) => return Err(DirectError::Unsupported),
-        Err(error) => return Err(map_direct_exchange_error(error)),
+    session.send(&Frame::DirectOpen { target }).await?;
+    let ack = match session.recv_timeout(direct_ack_timeout(config)).await? {
+        Some(ack) => ack,
+        None => {
+            return Err(DirectError::Client(V2ClientError::Io(io::Error::new(
+                ErrorKind::UnexpectedEof,
+                "direct connection closed before DirectAck",
+            ))));
+        }
     };
     match ack {
         Frame::DirectAck {
@@ -165,24 +180,11 @@ where
         read_eof: false,
         bytes_read: 0,
         bytes_written: 0,
+        records_written: 0,
         deadline: Instant::now()
             .checked_add(MAX_DIRECT_STREAM_LIFETIME)
             .unwrap_or_else(Instant::now),
     })
-}
-
-fn map_direct_exchange_error(error: V2ClientError) -> DirectError {
-    match &error {
-        V2ClientError::Frame(FrameError::Truncated) => DirectError::Unsupported,
-        V2ClientError::Frame(FrameError::Io(io_error)) if is_closed_io_kind(io_error.kind()) => {
-            DirectError::Unsupported
-        }
-        V2ClientError::UnexpectedFrame => DirectError::Unsupported,
-        V2ClientError::Frame(FrameError::WrongChannel) => DirectError::Unsupported,
-        V2ClientError::Frame(FrameError::UnknownTag(_)) => DirectError::Unsupported,
-        V2ClientError::AuthRejected => DirectError::Unsupported,
-        _ => DirectError::Client(error),
-    }
 }
 
 /// Raw TCP byte stream carried by a `Direct` connection after `DirectAck::Ok`.
@@ -192,6 +194,7 @@ pub struct V2DirectTcpStream {
     read_eof: bool,
     bytes_read: u64,
     bytes_written: u64,
+    records_written: u64,
     deadline: Instant,
 }
 
@@ -210,6 +213,18 @@ impl V2DirectTcpStream {
     #[must_use]
     pub const fn is_closed(&self) -> bool {
         self.write_closed
+    }
+
+    fn finish_write_limit(
+        &mut self,
+        cx: &mut Context<'_>,
+        message: &'static str,
+    ) -> Poll<io::Result<usize>> {
+        match Pin::new(self).poll_shutdown(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(())) => Poll::Ready(Err(io::Error::other(message))),
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+        }
     }
 }
 
@@ -280,16 +295,25 @@ impl AsyncWrite for V2DirectTcpStream {
             )));
         }
         if this.bytes_written >= MAX_DIRECT_STREAM_BYTES {
-            return Poll::Ready(Err(io::Error::other("direct stream byte limit exceeded")));
+            return this.finish_write_limit(cx, "direct stream byte limit exceeded");
+        }
+        if this.records_written >= MAX_DIRECT_RECORDS {
+            return this.finish_write_limit(cx, "direct stream record limit exceeded");
         }
         let remaining = MAX_DIRECT_STREAM_BYTES - this.bytes_written;
         let allowed = usize::try_from(remaining)
             .unwrap_or(usize::MAX)
+            .min(record_write_allowance(
+                MAX_DIRECT_RECORDS - this.records_written,
+            ))
             .min(buf.len());
         match Pin::new(&mut this.stream).poll_write(cx, &buf[..allowed]) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(written)) => {
                 this.bytes_written = this.bytes_written.saturating_add(written as u64);
+                this.records_written = this
+                    .records_written
+                    .saturating_add(record_count_for_bytes(written));
                 Poll::Ready(Ok(written))
             }
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
@@ -462,8 +486,23 @@ fn ktls_precheck(tls_stream: &mut ServerTlsStream<TcpStream>, config: &V2ServerC
     ) {
         return false;
     }
-    // Both directions must be drained: no queued TLS records to write and no
-    // buffered inbound plaintext that the kernel cannot see.
+    // Drain any complete buffered records before the handoff, then require no
+    // pending plaintext, no queued TLS output, and no peer close.
+    let state = match connection.process_new_packets() {
+        Ok(state) => state,
+        Err(_) => return false,
+    };
+    if state.plaintext_bytes_to_read() != 0
+        || state.tls_bytes_to_write() != 0
+        || state.peer_has_closed()
+        || connection.wants_write()
+    {
+        return false;
+    }
+    // Both directions must be drained before `setsockopt`. rustls 0.23 does
+    // not expose its deframer's remaining ciphertext byte count, so a partial
+    // TLS record already consumed from the socket cannot be observed here;
+    // `into_first_chunk` still rejects pending plaintext, close, and EOF.
     matches!(
         connection.reader().into_first_chunk(),
         Err(error) if error.kind() == ErrorKind::WouldBlock
@@ -593,6 +632,7 @@ async fn run_ktls_direct_relay(client: TcpStream, target: TcpStream, idle_timeou
     let relay_config = RelayConfig::new()
         .with_idle_timeout(idle_timeout)
         .with_max_bytes(Some(MAX_DIRECT_STREAM_BYTES))
+        .with_max_writes(Some(MAX_DIRECT_RECORDS))
         .with_shutdown_timeout(idle_timeout.min(DIRECT_SHUTDOWN_TIMEOUT_CAP));
     let activity = RelayActivity::new();
 
@@ -716,6 +756,7 @@ async fn run_userspace_direct_relay(
             idle_timeout,
             &activity,
             MAX_DIRECT_STREAM_BYTES,
+            MAX_DIRECT_RECORDS,
             lifetime_deadline,
         )
         .await?;
@@ -728,6 +769,7 @@ async fn run_userspace_direct_relay(
             idle_timeout,
             &activity,
             MAX_DIRECT_STREAM_BYTES,
+            MAX_DIRECT_RECORDS,
             lifetime_deadline,
         )
         .await?;
@@ -831,8 +873,11 @@ async fn write_all_with_idle<W: AsyncWrite + Unpin>(
     idle_timeout: Duration,
     activity: &crate::relay::RelayActivity,
     lifetime_deadline: Instant,
-) -> io::Result<()> {
-    while !data.is_empty() {
+    records: &mut u64,
+    max_records: u64,
+) -> io::Result<usize> {
+    let total = data.len();
+    while !data.is_empty() && *records < max_records {
         let wait = next_wait(idle_timeout, activity, lifetime_deadline)?;
         match tokio::time::timeout(wait, writer.write(data)).await {
             Ok(Ok(0)) => {
@@ -842,6 +887,7 @@ async fn write_all_with_idle<W: AsyncWrite + Unpin>(
                 ));
             }
             Ok(Ok(written)) => {
+                *records = records.saturating_add(record_count_for_bytes(written));
                 data = &data[written..];
                 activity.touch();
             }
@@ -850,7 +896,7 @@ async fn write_all_with_idle<W: AsyncWrite + Unpin>(
             Err(_) => continue,
         }
     }
-    Ok(())
+    Ok(total - data.len())
 }
 
 async fn flush_with_idle<W: AsyncWrite + Unpin>(
@@ -876,14 +922,22 @@ async fn copy_one_way_plain<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     idle_timeout: Duration,
     activity: &crate::relay::RelayActivity,
     max_bytes: u64,
+    max_records: u64,
     lifetime_deadline: Instant,
 ) -> io::Result<()> {
     let mut buffer = [0u8; DIRECT_COPY_BUFFER];
     let mut moved = 0u64;
-    while moved < max_bytes {
+    let mut records = 0u64;
+    while moved < max_bytes && records < max_records {
+        let read_limit = usize::try_from(max_bytes - moved)
+            .unwrap_or(usize::MAX)
+            .min(buffer.len());
+        if read_limit == 0 {
+            break;
+        }
         let Some(read) = read_with_idle(
             reader,
-            &mut buffer,
+            &mut buffer[..read_limit],
             idle_timeout,
             activity,
             lifetime_deadline,
@@ -896,16 +950,21 @@ async fn copy_one_way_plain<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             break;
         }
         activity.touch();
-        write_all_with_idle(
+        let written = write_all_with_idle(
             writer,
             &buffer[..read],
             idle_timeout,
             activity,
             lifetime_deadline,
+            &mut records,
+            max_records,
         )
         .await?;
         activity.touch();
-        moved = moved.saturating_add(read as u64);
+        moved = moved.saturating_add(written as u64);
+        if written < read {
+            break;
+        }
     }
     flush_with_idle(writer, idle_timeout, activity, lifetime_deadline).await
 }
@@ -947,5 +1006,64 @@ mod tests {
             keys.tx,
             beam_sys::KtlsCipher::ChaCha20Poly1305 { .. }
         ));
+    }
+}
+
+#[cfg(test)]
+mod record_cap_tests {
+    use super::{
+        DIRECT_TLS_RECORD_BYTES, MAX_DIRECT_RECORDS, copy_one_way_plain, record_count_for_bytes,
+        record_write_allowance,
+    };
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn record_cap_is_below_tls13_confidentiality_limit() {
+        assert_eq!(MAX_DIRECT_RECORDS, 1 << 22);
+        const {
+            assert!(MAX_DIRECT_RECORDS < (1 << 24));
+        }
+        assert_eq!(record_count_for_bytes(0), 0);
+        assert_eq!(record_count_for_bytes(1), 1);
+        assert_eq!(record_count_for_bytes(16_384), 1);
+        assert_eq!(record_count_for_bytes(16_385), 2);
+        assert_eq!(
+            u64::try_from(record_write_allowance(1)).unwrap_or(u64::MAX),
+            DIRECT_TLS_RECORD_BYTES
+        );
+        assert_eq!(record_write_allowance(0), 0);
+    }
+
+    #[tokio::test]
+    async fn plain_copy_stops_at_record_limit_and_flushes() {
+        let (mut source_tx, mut source_rx) = tokio::io::duplex(64 * 1024);
+        let payload = vec![0x5a_u8; 64 * 1024];
+        let writer = tokio::spawn(async move {
+            source_tx.write_all(&payload).await.expect("write source");
+            source_tx.shutdown().await.expect("shutdown source");
+        });
+        let (mut sink_tx, mut sink_rx) = tokio::io::duplex(128 * 1024);
+        let activity = crate::relay::RelayActivity::new();
+        let deadline = Instant::now()
+            .checked_add(Duration::from_secs(30))
+            .expect("deadline");
+        copy_one_way_plain(
+            &mut source_rx,
+            &mut sink_tx,
+            Duration::from_secs(5),
+            &activity,
+            u64::MAX,
+            3,
+            deadline,
+        )
+        .await
+        .expect("copy within record limit");
+        sink_tx.shutdown().await.expect("shutdown sink");
+        let mut received = Vec::new();
+        sink_rx.read_to_end(&mut received).await.expect("read sink");
+        assert_eq!(received.len(), 3 * 16 * 1024);
+        assert!(received.iter().all(|&byte| byte == 0x5a));
+        writer.await.expect("writer join");
     }
 }

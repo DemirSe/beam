@@ -72,6 +72,18 @@ const WORK_PER_ROUND: usize = 1024 * 1024;
 /// Tokio executor, bounding repeated `EINTR` or small-chunk bursts.
 const MAX_ROUNDS_WITHOUT_YIELD: usize = 16;
 
+/// Plaintext bytes in the largest TLS 1.3 record used for write accounting.
+const SINK_WRITE_UNIT_BYTES: u64 = 16 * 1024;
+
+fn sink_write_units(bytes: usize) -> u64 {
+    if bytes == 0 {
+        return 0;
+    }
+    u64::try_from(bytes)
+        .unwrap_or(u64::MAX)
+        .div_ceil(SINK_WRITE_UNIT_BYTES)
+}
+
 /// Relay tuning and limits.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RelayConfig {
@@ -86,6 +98,12 @@ pub struct RelayConfig {
     /// When the limit is reached the relay stops reading, drains what it has
     /// already buffered, half-closes the destination, and returns normally.
     pub max_bytes: Option<u64>,
+    /// Maximum sink write units, or `None` for no limit.
+    ///
+    /// Each successful sink `splice(2)` counts as `max(1, ceil(bytes / 16 KiB))`
+    /// units. When the limit is reached the relay stops reading, drains what it
+    /// has already buffered, half-closes the destination, and returns normally.
+    pub max_writes: Option<u64>,
     /// Inactivity timeout while the source is open.
     ///
     /// Must be non-zero.
@@ -103,6 +121,7 @@ impl Default for RelayConfig {
         Self {
             pipe_size: DEFAULT_PIPE_SIZE,
             max_bytes: None,
+            max_writes: None,
             idle_timeout: Duration::from_secs(300),
             shutdown_timeout: Duration::from_secs(30),
         }
@@ -144,6 +163,13 @@ impl RelayConfig {
     #[must_use]
     pub fn with_max_bytes(mut self, max_bytes: Option<u64>) -> Self {
         self.max_bytes = max_bytes;
+        self
+    }
+
+    /// Sets the sink write-unit limit.
+    #[must_use]
+    pub fn with_max_writes(mut self, max_writes: Option<u64>) -> Self {
+        self.max_writes = max_writes;
         self
     }
 
@@ -231,6 +257,8 @@ struct Direction {
     shutdown_sent: bool,
     /// Bytes delivered to `sink`.
     bytes: u64,
+    /// Sink write units delivered to `sink`.
+    writes: u64,
     /// The last `fill` call observed `WouldBlock` on an empty source.
     source_would_block: bool,
     /// The last `drain` call observed `WouldBlock` on a full sink.
@@ -258,6 +286,7 @@ impl Direction {
             read_done: false,
             shutdown_sent: false,
             bytes: 0,
+            writes: 0,
             source_would_block: false,
             sink_would_block: false,
             pipe_capacity,
@@ -492,6 +521,12 @@ async fn run_one_way_async(
 
         let mut activity = false;
 
+        if config
+            .max_writes
+            .is_some_and(|limit| direction.writes >= limit)
+        {
+            direction.read_done = true;
+        }
         if !direction.read_done && !direction.pipe_full && !direction.source_would_block {
             let moved = fill_async(
                 direction,
@@ -515,6 +550,12 @@ async fn run_one_way_async(
                 activity = true;
                 bytes_since_yield = bytes_since_yield.saturating_add(moved);
             }
+        }
+        if config
+            .max_writes
+            .is_some_and(|limit| direction.writes >= limit)
+        {
+            direction.read_done = true;
         }
 
         maybe_shutdown(direction, stats)?;
@@ -923,6 +964,7 @@ fn drain_async(
                 direction.bytes = direction
                     .bytes
                     .saturating_add(u64::try_from(moved).unwrap_or(u64::MAX));
+                direction.writes = direction.writes.saturating_add(sink_write_units(moved));
                 direction.pipe_full = false;
             }
             Ok(moved)
@@ -933,6 +975,7 @@ fn drain_async(
                 direction.bytes = direction
                     .bytes
                     .saturating_add(u64::try_from(moved).unwrap_or(u64::MAX));
+                direction.writes = direction.writes.saturating_add(sink_write_units(moved));
                 direction.pipe_full = false;
             }
             Err(pending_error.unwrap_or_else(|| io::Error::other("splice drain failed")))
@@ -995,6 +1038,7 @@ mod tests {
         RelayConfig {
             pipe_size: 16 * 1024,
             max_bytes: None,
+            max_writes: None,
             idle_timeout: Duration::from_secs(5),
             shutdown_timeout: Duration::from_secs(5),
         }
@@ -1535,6 +1579,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn max_writes_stops_the_relay_cleanly() {
+        let (mut client, relay_a, relay_b, mut target) = relay_pair();
+        let handle = spawn_relay(
+            relay_a,
+            relay_b,
+            RelayConfig {
+                max_writes: Some(2),
+                ..config()
+            },
+            None,
+        );
+
+        let payload = vec![0x7c; 64 * 1024];
+        client.write_all(&payload).unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+
+        let reader = thread::spawn(move || {
+            let mut received = Vec::new();
+            target.read_to_end(&mut received).unwrap();
+            received
+        });
+
+        let stats = wait_handle(handle).await.unwrap();
+        let received = reader.join().unwrap();
+        assert_eq!(received.len(), 2 * 16 * 1024);
+        assert_eq!(received, &payload[..received.len()]);
+        assert_eq!(stats.bytes_a_to_b, received.len() as u64);
+        assert_eq!(stats.half_closes, 1);
+    }
+
+    #[tokio::test]
     async fn broken_pipe_returns_error_promptly() {
         let (mut client, relay_a, relay_b, target) = relay_pair();
         drop(target);
@@ -1591,11 +1666,13 @@ mod tests {
         let config = RelayConfig::new()
             .with_pipe_size(64 * 1024)
             .with_max_bytes(Some(4096))
+            .with_max_writes(Some(512))
             .with_idle_timeout(Duration::from_secs(10))
             .with_shutdown_timeout(Duration::from_secs(1));
 
         assert_eq!(config.pipe_size, 64 * 1024);
         assert_eq!(config.max_bytes, Some(4096));
+        assert_eq!(config.max_writes, Some(512));
         assert_eq!(config.idle_timeout, Duration::from_secs(10));
         assert_eq!(config.shutdown_timeout, Duration::from_secs(1));
     }

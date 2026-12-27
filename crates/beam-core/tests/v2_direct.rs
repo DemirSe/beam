@@ -839,6 +839,7 @@ async fn direct_v3_like_server_and_ack_unsupported_fall_back_cleanly() {
             .await
             .expect_err("v3-like server must yield Unsupported");
         assert!(matches!(error, DirectError::Unsupported));
+        assert!(error.is_unsupported());
         legacy_task.await.expect("legacy task join");
 
         // New server can explicitly answer DirectAck::Unsupported.
@@ -894,7 +895,148 @@ async fn direct_v3_like_server_and_ack_unsupported_fall_back_cleanly() {
             .await
             .expect_err("DirectAck::Unsupported must yield Unsupported");
         assert!(matches!(error, DirectError::Unsupported));
+        assert!(error.is_unsupported());
         mock_task.await.expect("mock task join");
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PostAckAction {
+    CleanEof,
+    Truncated,
+    WrongChannel,
+    UnexpectedFrame,
+    UnknownTag,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_post_auth_ack_failures_are_client_errors() {
+    timeout(TEST_TIMEOUT, async {
+        let TlsMaterial {
+            server: server_tls,
+            client: client_tls,
+            ..
+        } = tls_material();
+        let client = client_config(Arc::clone(&client_tls), test_key(0x11));
+        let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443);
+
+        for action in [
+            PostAckAction::CleanEof,
+            PostAckAction::Truncated,
+            PostAckAction::WrongChannel,
+            PostAckAction::UnexpectedFrame,
+            PostAckAction::UnknownTag,
+        ] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind post-ack mock");
+            let addr = listener.local_addr().expect("post-ack mock addr");
+            let mock_tls = Arc::clone(&server_tls);
+            let mock_task = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.expect("accept post-ack");
+                let mut tls = TlsAcceptor::from(mock_tls)
+                    .accept(stream)
+                    .await
+                    .expect("post-ack tls accept");
+                let hello = read_frame_max(&mut tls, 128)
+                    .await
+                    .expect("read auth hello")
+                    .expect("hello present");
+                assert!(matches!(
+                    hello,
+                    Frame::AuthHello {
+                        channel: ChannelKind::Direct,
+                        ..
+                    }
+                ));
+                write_frame(
+                    &mut tls,
+                    &Frame::AuthAck {
+                        version: PROTOCOL_VERSION,
+                        ok: true,
+                        code: AuthCode::Ok,
+                    },
+                )
+                .await
+                .expect("write auth ack");
+                let open = read_frame_max(&mut tls, 512)
+                    .await
+                    .expect("read direct open")
+                    .expect("open present");
+                assert!(matches!(open, Frame::DirectOpen { .. }));
+                match action {
+                    PostAckAction::CleanEof => {
+                        tls.shutdown().await.expect("clean tls shutdown");
+                    }
+                    PostAckAction::Truncated => {
+                        tls.write_all(&[0, 0, 0, 8, 10])
+                            .await
+                            .expect("write partial frame");
+                        tls.flush().await.expect("flush partial frame");
+                        tls.shutdown().await.expect("truncated tls shutdown");
+                    }
+                    PostAckAction::WrongChannel => {
+                        write_frame(&mut tls, &Frame::Ping { seq: 1 })
+                            .await
+                            .expect("write ping");
+                    }
+                    PostAckAction::UnexpectedFrame => {
+                        write_frame(
+                            &mut tls,
+                            &Frame::DirectOpen {
+                                target: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443),
+                            },
+                        )
+                        .await
+                        .expect("write unexpected direct open");
+                    }
+                    PostAckAction::UnknownTag => {
+                        tls.write_all(&[0, 0, 0, 1, 0xEE])
+                            .await
+                            .expect("write unknown tag");
+                        tls.flush().await.expect("flush unknown tag");
+                    }
+                }
+            });
+
+            let error = open_direct_tcp(addr, &client, target.clone())
+                .await
+                .expect_err("post-AuthAck failure must be a hard Client error");
+            assert!(
+                !error.is_unsupported(),
+                "{action:?} became Unsupported: {error:?}"
+            );
+            assert!(
+                matches!(&error, DirectError::Client(_)),
+                "{action:?}: {error:?}"
+            );
+            match action {
+                PostAckAction::CleanEof => assert!(matches!(
+                    &error,
+                    DirectError::Client(V2ClientError::Io(error))
+                        if error.kind() == ErrorKind::UnexpectedEof
+                )),
+                PostAckAction::Truncated => assert!(matches!(
+                    &error,
+                    DirectError::Client(V2ClientError::Frame(FrameError::Truncated))
+                )),
+                PostAckAction::WrongChannel => assert!(matches!(
+                    &error,
+                    DirectError::Client(V2ClientError::Frame(FrameError::WrongChannel))
+                )),
+                PostAckAction::UnexpectedFrame => assert!(matches!(
+                    &error,
+                    DirectError::Client(V2ClientError::UnexpectedFrame)
+                )),
+                PostAckAction::UnknownTag => assert!(matches!(
+                    &error,
+                    DirectError::Client(V2ClientError::Frame(FrameError::UnknownTag(0xEE)))
+                )),
+            }
+            mock_task.await.expect("mock task join");
+        }
     })
     .await
     .expect("test timed out");

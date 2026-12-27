@@ -458,34 +458,45 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   kTLS plus `splice(2)` only when `probe_ktls_support()` is true, the v2
   server TLS config has `enable_secret_extraction = true`, the negotiated
   suite is AES-128-GCM, AES-256-GCM, or ChaCha20-Poly1305, and both directions
-  are drained (no queued TLS writes and no buffered plaintext). For AES-GCM the
-  12-byte TLS 1.3 IV splits into the first 4 bytes as kTLS `salt` and the last
-  8 bytes as kTLS `iv`; ChaCha20-Poly1305 uses the 12-byte `iv`; record
-  sequence numbers use big-endian encoding. When the pre-check fails before
-  the socket is touched, the same connection seamlessly uses a userspace TLS
-  1.3 relay. If secret extraction or kernel installation fails after the
-  pre-check, including a partial `TLS_TX` success followed by `TLS_RX`
-  failure, the server aborts and closes the socket immediately and never falls
-  back to userspace TLS on a half-installed kTLS socket.
+  are drained (no queued TLS writes, no buffered plaintext, and no peer close).
+  The pre-check also processes any complete buffered records and verifies that
+  rustls has no pending plaintext or queued TLS output before `setsockopt`.
+  rustls does not expose its deframer's remaining ciphertext count, so a
+  partial record already read from the socket is not observable; the pre-check
+  falls back to userspace TLS whenever any observable buffered state remains.
+  For AES-GCM the 12-byte TLS 1.3 IV splits into the first 4 bytes as kTLS
+  `salt` and the last 8 bytes as kTLS `iv`; ChaCha20-Poly1305 uses the 12-byte
+  `iv`; record sequence numbers use big-endian encoding. When the pre-check
+  fails before the socket is touched, the same connection seamlessly uses a
+  userspace TLS 1.3 relay. If secret extraction or kernel installation fails
+  after the pre-check, including a partial `TLS_TX` success followed by
+  `TLS_RX` failure, the server aborts and closes the socket immediately and
+  never falls back to userspace TLS on a half-installed kTLS socket.
 - Direct half-close flushes pending TLS records and sends a bare TCP FIN
   (`shutdown_write`), not `close_notify`; the client maps that FIN
   (`UnexpectedEof`) to clean EOF and keeps the opposite direction usable. Idle
   timeout, lifetime expiry, or a relay error shuts down both TCP directions
-  with `shutdown_write`. A single direct stream is capped at 32 GiB per
-  direction and 24 h lifetime, safely below the TLS 1.3 AES-GCM automatic
-  `KeyUpdate` threshold. Any post-Ack TLS control record on kTLS surfaces as a
-  kTLS read or `splice` error and closes both sides instead of risking key
-  state desync.
+  with `shutdown_write`. A single direct stream is capped at 32 GiB and
+  `MAX_DIRECT_RECORDS = 1 << 22` (4,194,304) TLS records/writes per direction,
+  plus a 24 h lifetime. The per-direction record/write cap on client TX and
+  both server relay directions (userspace and kTLS-splice) stays below the TLS
+  1.3 AES-GCM automatic `KeyUpdate` confidentiality limit of `1 << 24`
+  records, and the relay closes cleanly with FIN before `KeyUpdate` can
+  trigger. Any post-Ack TLS control record on kTLS surfaces as a kTLS read or
+  `splice` error and closes both sides instead of risking key state desync.
 - The client API is `beam_core::v2::direct::open_direct_tcp`,
   `open_direct_tcp_candidates`, and `V2MuxClient::open_direct_tcp`. It reuses
   existing candidate dialing, certificate pinning, `SocketProtector`, SNI, and
   `AuthHello` authentication, and returns `V2DirectTcpStream`
   (`AsyncRead + AsyncWrite + Unpin + Send`). `DirectError::Unsupported`
-  signals that the server closed or rejected the unknown channel (a v3-like
-  server) or returned `DirectAck(Unsupported)` or `DirectAck(Limit)`; callers
-  fall back to the `Bulk` mux without poisoning the outage gate or dial-failure
-  counters. Hard TLS, timeout, and network errors stay distinct from
-  `Unsupported`, and `DirectError::Rejected` marks a target rejection.
+  signals only a pre-`AuthAck` close or rejection of the unknown channel (a
+  v3-like server) or an explicit `DirectAck(Unsupported)` or
+  `DirectAck(Limit)`; callers fall back to the `Bulk` mux without poisoning the
+  outage gate or dial-failure counters. Post-`AuthAck` clean EOF, resets,
+  truncated frames, unknown tags, wrong-channel frames, and other protocol
+  errors return `DirectError::Client(...)`, never `Unsupported`. Hard TLS,
+  timeout, and network errors stay distinct from `Unsupported`, and
+  `DirectError::Rejected` marks a target rejection.
 
 ## DNS
 
