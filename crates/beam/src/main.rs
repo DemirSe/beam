@@ -1661,6 +1661,11 @@ fn build_v2_server_config(
                 let key_exists = key_path
                     .try_exists()
                     .context("failed to check Beam v2 TLS key path")?;
+                let cert_entry_exists = std::fs::symlink_metadata(cert_path).is_ok();
+                let key_entry_exists = std::fs::symlink_metadata(key_path).is_ok();
+                if cert_entry_exists != cert_exists || key_entry_exists != key_exists {
+                    anyhow::bail!("Beam v2 TLS certificate or key path is a dangling symlink");
+                }
                 if cert_exists || key_exists {
                     beam_core::v2::tls::load_or_generate_self_signed(cert_path, key_path, &v2.sni)
                         .context("failed to load persistent Beam v2 TLS 1.3 certificate")?
@@ -2690,6 +2695,26 @@ key = "AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8"
                 Err(err) => err,
             };
             assert!(err.to_string().contains("different files"));
+
+            // Dangling symlink paths cannot pass --check and must not create
+            // their unresolved targets.
+            let dangle_target = dir.join("dangle-target.der");
+            let dangle_link = dir.join("dangle-link.der");
+            symlink(&dangle_target, &dangle_link).expect("create dangling symlink");
+            let other_missing = dir.join("other-missing.der");
+            let mut dangle_config = config.clone();
+            {
+                let v2 = dangle_config.v2.as_mut().expect("v2 section");
+                v2.cert_path = Some(dangle_link.to_string_lossy().into_owned());
+                v2.key_path = Some(other_missing.to_string_lossy().into_owned());
+            }
+            let v2 = dangle_config.v2.as_ref().expect("v2 section");
+            let err = match build_v2_server_config(v2, &dangle_config.limits, false) {
+                Ok(_) => panic!("distinct dangling symlink must fail check"),
+                Err(err) => err,
+            };
+            assert!(err.to_string().contains("dangling symlink"));
+            assert!(!dangle_target.exists() && !other_missing.exists());
 
             // A symlink followed by `..` resolves against the symlink target,
             // not lexically.
