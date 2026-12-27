@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::{Bytes, BytesMut};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf, split};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf, split};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
@@ -60,8 +60,6 @@ const CONNECTION_OVERFLOW_MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_STREAM_WRITE_FRAMES: usize = 8;
 /// Maximum bytes coalesced into one target write.
 const MAX_STREAM_WRITE_BYTES: usize = 64 * 1024;
-/// Read buffer capacity wrapping the TLS stream to coalesce 4-byte prefix + body reads.
-const TLS_READ_BUF_CAPACITY: usize = 32 * 1024;
 /// Maximum resolved addresses tried for one target.
 const MAX_RESOLVED_ADDRS: usize = 8;
 
@@ -680,6 +678,7 @@ fn spawn_writer(
     };
     tokio::spawn(async move {
         let mut wire = Vec::with_capacity(128);
+        let mut write_deadline = std::pin::pin!(tokio::time::sleep(idle_timeout));
         let mut high_open = true;
         let mut low_open = true;
         let mut consecutive_high = 0usize;
@@ -768,15 +767,22 @@ fn spawn_writer(
                     return;
                 }
             }
+            if let Some(next) = tokio::time::Instant::now().checked_add(idle_timeout) {
+                write_deadline.as_mut().reset(next);
+            }
             let write = async {
                 writer.write_all(&wire).await?;
                 writer.flush().await
             };
-            match timeout(idle_timeout, write).await {
-                Ok(Ok(())) => {
+            tokio::select! {
+                biased;
+                result = write => {
+                    if result.is_err() {
+                        return;
+                    }
                     let _ = activity_tx.try_send(());
                 }
-                _ => return,
+                () = &mut write_deadline => return,
             }
         }
         let _ = timeout(idle_timeout, writer.shutdown()).await;
@@ -791,7 +797,7 @@ async fn run_channel_loop(
     channel: ChannelKind,
     mut activity_rx: mpsc::Receiver<()>,
 ) {
-    let mut reader = BufReader::with_capacity(TLS_READ_BUF_CAPACITY, reader);
+    let mut reader = reader;
     let mut streams: HashMap<u32, ActiveStream> = HashMap::new();
     let (cleanup_tx, mut cleanup_rx) = mpsc::channel::<(u32, u64)>(OUTBOUND_CAPACITY);
     let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);

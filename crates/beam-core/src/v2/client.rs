@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustls::pki_types::ServerName;
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpSocket, TcpStream};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
@@ -190,7 +190,7 @@ impl fmt::Debug for V2ClientConfig {
 
 /// Authenticated Beam v2 session over a TLS 1.3 TCP stream.
 pub struct V2Session {
-    stream: BufReader<TlsStream<TcpStream>>,
+    stream: TlsStream<TcpStream>,
     io_timeout: Duration,
     read_buf: Vec<u8>,
     write_buf: Vec<u8>,
@@ -413,7 +413,7 @@ impl V2Session {
         .map_err(|_| V2ClientError::Timeout)??;
 
         Ok(Self {
-            stream: BufReader::with_capacity(32 * 1024, stream),
+            stream,
             io_timeout: config.io_timeout,
             read_buf: Vec::with_capacity(128),
             write_buf: Vec::with_capacity(128),
@@ -437,7 +437,7 @@ impl V2Session {
         self.write_buf.clear();
         encode_frame_prefixed(frame, &mut self.write_buf).map_err(V2ClientError::Frame)?;
         let io_timeout = self.io_timeout;
-        let stream = self.stream.get_mut();
+        let stream = &mut self.stream;
         let write_buf = &self.write_buf;
         self.poisoned = true;
         match tokio::time::timeout(io_timeout, async move {
@@ -522,13 +522,9 @@ impl V2Session {
         self.ensure_healthy()?;
         self.poisoned = true;
         let result = tokio::time::timeout(timeout, async {
-            write_frame_with_buf(
-                self.stream.get_mut(),
-                &Frame::Ping { seq },
-                &mut self.write_buf,
-            )
-            .await
-            .map_err(V2ClientError::Frame)?;
+            write_frame_with_buf(&mut self.stream, &Frame::Ping { seq }, &mut self.write_buf)
+                .await
+                .map_err(V2ClientError::Frame)?;
             match read_frame_with_buf(&mut self.stream, &mut self.read_buf).await? {
                 Some(Frame::Pong { seq: echoed }) if echoed == seq => Ok(echoed),
                 Some(_) => Err(V2ClientError::UnexpectedFrame),
@@ -570,7 +566,7 @@ impl V2Session {
     pub async fn shutdown(mut self) -> Result<(), V2ClientError> {
         let io_timeout = self.io_timeout;
         tokio::time::timeout(io_timeout, async {
-            self.stream.get_mut().shutdown().await?;
+            self.stream.shutdown().await?;
             Ok(())
         })
         .await
@@ -581,7 +577,7 @@ impl V2Session {
     /// split reader/writer multiplexing inside `v2::mux`.
     pub(crate) fn into_tls_stream(self) -> Result<TlsStream<TcpStream>, V2ClientError> {
         self.ensure_healthy()?;
-        Ok(self.stream.into_inner())
+        Ok(self.stream)
     }
 }
 
@@ -983,6 +979,22 @@ mod tests {
                 started.elapsed() < Duration::from_secs(2),
                 "recv timeout took too long: {:?}",
                 started.elapsed()
+            );
+            let poison = session
+                .recv()
+                .await
+                .expect_err("poisoned recv must fail closed");
+            assert!(
+                matches!(&poison, V2ClientError::Io(err) if err.kind() == ErrorKind::BrokenPipe),
+                "unexpected poisoned recv error: {poison:?}"
+            );
+            let send_poison = session
+                .send(&Frame::Ping { seq: 1 })
+                .await
+                .expect_err("poisoned send must fail closed");
+            assert!(
+                matches!(&send_poison, V2ClientError::Io(err) if err.kind() == ErrorKind::BrokenPipe),
+                "unexpected poisoned send error: {send_poison:?}"
             );
             server_task.abort();
         })
