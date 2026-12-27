@@ -1,8 +1,9 @@
 //! Beam v2 TCP + TLS 1.3 client session.
 //!
 //! Wraps a pinned TLS stream in a minimal authenticated frame session. Every
-//! connect, handshake, receive, and ping is bounded by a timeout, and error
-//! messages never contain keys, nonces, or payload bytes.
+//! connect, handshake, frame write, frame read, ping, and TLS shutdown is
+//! bounded by a timeout, and error messages never contain keys, nonces, or
+//! payload bytes.
 
 use std::fmt;
 use std::io::ErrorKind;
@@ -34,7 +35,7 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default TLS and authentication handshake timeout.
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Default deadline for client frame writes and TLS shutdown.
+/// Default deadline for client frame writes, frame reads, and TLS shutdown.
 pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Default maximum concurrently tracked streams per lane (matches the server).
@@ -107,7 +108,8 @@ pub struct V2ClientConfig {
     pub connect_timeout: Duration,
     /// TLS and authentication handshake timeout.
     pub handshake_timeout: Duration,
-    /// Deadline for frame writes and TLS shutdown.
+    /// Deadline for frame writes, frame reads (`recv`/session), and TLS
+    /// shutdown.
     pub io_timeout: Duration,
     /// Hook that protects the socket before it connects. `None` dials directly.
     pub socket_protector: Option<SocketProtector>,
@@ -459,7 +461,8 @@ impl V2Session {
         }
     }
 
-    /// Reads the next frame, or `None` on clean EOF at a frame boundary.
+    /// Reads the next frame, bounded by the configured I/O deadline, or `None`
+    /// on clean EOF at a frame boundary.
     pub async fn recv(&mut self) -> Result<Option<Frame>, V2ClientError> {
         self.ensure_healthy()?;
         let io_timeout = self.io_timeout;

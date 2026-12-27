@@ -20,7 +20,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf, split};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_rustls::client::TlsStream;
 
@@ -373,6 +373,41 @@ impl Drop for PendingPingGuard {
     }
 }
 
+fn remove_write_waiter(waiters: &Mutex<HashMap<u64, oneshot::Sender<()>>>, seq: u64) {
+    if let Ok(mut map) = waiters.lock() {
+        map.remove(&seq);
+    }
+}
+
+/// Removes a per-sequence write confirmation entry on drop unless confirmed.
+struct WriteWaiterGuard {
+    waiters: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
+    seq: u64,
+    armed: bool,
+}
+
+impl WriteWaiterGuard {
+    fn new(waiters: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>, seq: u64) -> Self {
+        Self {
+            waiters,
+            seq,
+            armed: true,
+        }
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for WriteWaiterGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            remove_write_waiter(&self.waiters, self.seq);
+        }
+    }
+}
+
 async fn wait_shutdown(shutdown: &mut watch::Receiver<bool>) {
     let stopped = *shutdown.borrow();
     if stopped {
@@ -381,24 +416,15 @@ async fn wait_shutdown(shutdown: &mut watch::Receiver<bool>) {
     let _ = shutdown.wait_for(|stopped| *stopped).await;
 }
 
-/// Waits until the lane writer flushed `seq`, or shutdown starts.
+/// Waits until the lane writer flushed `seq`, or shutdown/writer exit starts.
 async fn wait_ping_written(
-    pings_written: &AtomicU64,
-    ping_written: &Notify,
-    seq: u64,
+    written_rx: &mut oneshot::Receiver<()>,
     shutdown: &mut watch::Receiver<bool>,
 ) -> bool {
-    loop {
-        if pings_written.load(Ordering::Acquire) >= seq {
-            return true;
-        }
-        let notified = ping_written.notified();
-        tokio::pin!(notified);
-        tokio::select! {
-            biased;
-            _ = wait_shutdown(shutdown) => return false,
-            _ = &mut notified => {}
-        }
+    tokio::select! {
+        biased;
+        _ = wait_shutdown(shutdown) => false,
+        result = written_rx => result.is_ok(),
     }
 }
 
@@ -406,9 +432,8 @@ async fn wait_ping_written(
 async fn run_keepalive_loop(
     outbound: mpsc::Sender<Frame>,
     pending_pings: Arc<Mutex<HashMap<u64, oneshot::Sender<u64>>>>,
+    write_waiters: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
     next_ping_seq: Arc<AtomicU64>,
-    pings_written: Arc<AtomicU64>,
-    ping_written: Arc<Notify>,
     timing: KeepaliveTiming,
     closer: CloseDelivery,
 ) {
@@ -434,24 +459,36 @@ async fn run_keepalive_loop(
             map.insert(seq, tx);
             seq
         };
-        let guard = PendingPingGuard::new(Arc::clone(&pending_pings), seq);
+        let pending_guard = PendingPingGuard::new(Arc::clone(&pending_pings), seq);
+        let written_guard = WriteWaiterGuard::new(Arc::clone(&write_waiters), seq);
+        let (written_tx, mut written_rx) = oneshot::channel();
+        {
+            let Ok(mut waiters) = write_waiters.lock() else {
+                return;
+            };
+            if waiters.len() >= MAX_PENDING_PINGS {
+                continue;
+            }
+            waiters.insert(seq, written_tx);
+        }
         match outbound.try_send(Frame::Ping { seq }) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => continue,
             Err(mpsc::error::TrySendError::Closed(_)) => return,
         }
-        if !wait_ping_written(&pings_written, &ping_written, seq, &mut shutdown).await {
+        if !wait_ping_written(&mut written_rx, &mut shutdown).await {
             return;
         }
+        written_guard.disarm();
         let pong = tokio::select! {
             biased;
             _ = wait_shutdown(&mut shutdown) => return,
             pong = tokio::time::timeout(timing.timeout, &mut rx) => pong,
         };
         match pong {
-            Ok(Ok(_)) => guard.disarm(),
+            Ok(Ok(_)) => pending_guard.disarm(),
             Ok(Err(_)) | Err(_) => {
-                drop(guard);
+                drop(pending_guard);
                 if closer.closed.load(Ordering::Acquire) || outbound.is_closed() {
                     return;
                 }
@@ -573,6 +610,7 @@ struct LaneState {
     closer: CloseDelivery,
     streams: StreamMap,
     pending_pings: Arc<Mutex<HashMap<u64, oneshot::Sender<u64>>>>,
+    write_waiters: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
     closed: Arc<AtomicBool>,
     shutdown: Arc<watch::Sender<bool>>,
     next_ping_seq: Arc<AtomicU64>,
@@ -596,24 +634,24 @@ impl LaneState {
         let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
         let pending_pings: Arc<Mutex<HashMap<u64, oneshot::Sender<u64>>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let write_waiters: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
         let (shutdown_tx, _) = watch::channel(false);
         let shutdown = Arc::new(shutdown_tx);
         let closer =
             CloseDelivery::new(outbound.clone(), Arc::clone(&closed), Arc::clone(&shutdown));
         let next_ping_seq = Arc::new(AtomicU64::new(1));
-        let pings_written = Arc::new(AtomicU64::new(0));
-        let ping_written = Arc::new(Notify::new());
         let timing = keepalive_timing(io_timeout);
 
         let writer_closed = Arc::clone(&closed);
         let writer_shutdown = Arc::clone(&shutdown);
         let mut writer_shutdown_rx = writer_shutdown.subscribe();
         let writer_pings = Arc::clone(&pending_pings);
-        let writer_pings_written = Arc::clone(&pings_written);
-        let writer_ping_written = Arc::clone(&ping_written);
+        let writer_write_waiters = Arc::clone(&write_waiters);
         let writer_task = tokio::spawn(async move {
             let mut wire = Vec::with_capacity(1024);
+            let mut ping_seqs = Vec::with_capacity(WRITER_BATCH_MAX_FRAMES);
             'writer: loop {
                 let first = tokio::select! {
                     biased;
@@ -624,10 +662,10 @@ impl LaneState {
                     },
                 };
                 wire.clear();
+                ping_seqs.clear();
                 let mut frames = 1usize;
-                let mut max_ping_seq = 0u64;
                 if let Frame::Ping { seq } = &first {
-                    max_ping_seq = max_ping_seq.max(*seq);
+                    ping_seqs.push(*seq);
                 }
                 if encode_frame_prefixed(&first, &mut wire).is_err() {
                     break;
@@ -636,7 +674,7 @@ impl LaneState {
                     match outbound_rx.try_recv() {
                         Ok(frame) => {
                             if let Frame::Ping { seq } = &frame {
-                                max_ping_seq = max_ping_seq.max(*seq);
+                                ping_seqs.push(*seq);
                             }
                             if encode_frame_prefixed(&frame, &mut wire).is_err() {
                                 break 'writer;
@@ -655,12 +693,21 @@ impl LaneState {
                 if !matches!(res, Ok(Ok(()))) {
                     break;
                 }
-                if max_ping_seq != 0 {
-                    writer_pings_written.fetch_max(max_ping_seq, Ordering::Release);
-                    writer_ping_written.notify_one();
+                if !ping_seqs.is_empty() {
+                    let Ok(mut waiters) = writer_write_waiters.lock() else {
+                        break;
+                    };
+                    for seq in ping_seqs.drain(..) {
+                        if let Some(tx) = waiters.remove(&seq) {
+                            let _ = tx.send(());
+                        }
+                    }
                 }
             }
             if let Ok(mut map) = writer_pings.lock() {
+                map.clear();
+            }
+            if let Ok(mut map) = writer_write_waiters.lock() {
                 map.clear();
             }
             writer_closed.store(true, Ordering::Release);
@@ -703,9 +750,8 @@ impl LaneState {
         let keepalive_task = tokio::spawn(run_keepalive_loop(
             outbound.clone(),
             Arc::clone(&pending_pings),
+            Arc::clone(&write_waiters),
             Arc::clone(&next_ping_seq),
-            pings_written,
-            ping_written,
             timing,
             closer.clone(),
         ));
@@ -715,6 +761,7 @@ impl LaneState {
             closer,
             streams,
             pending_pings,
+            write_waiters,
             closed,
             shutdown,
             next_ping_seq,
@@ -745,6 +792,9 @@ impl LaneState {
             map.clear();
         }
         if let Ok(mut map) = self.pending_pings.lock() {
+            map.clear();
+        }
+        if let Ok(mut map) = self.write_waiters.lock() {
             map.clear();
         }
     }
@@ -1703,6 +1753,7 @@ mod tests {
             closer,
             streams: Arc::clone(&streams),
             pending_pings,
+            write_waiters: Arc::new(Mutex::new(HashMap::new())),
             closed: Arc::clone(&closed),
             shutdown,
             next_ping_seq,
@@ -1804,6 +1855,7 @@ mod tests {
             closer,
             streams,
             pending_pings,
+            write_waiters: Arc::new(Mutex::new(HashMap::new())),
             closed,
             shutdown,
             next_ping_seq: Arc::new(AtomicU64::new(1)),
@@ -2287,18 +2339,26 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
     }
 
+    fn confirm_ping_written(write_waiters: &Mutex<HashMap<u64, oneshot::Sender<()>>>, seq: u64) {
+        let tx = write_waiters
+            .lock()
+            .expect("write waiters lock")
+            .remove(&seq)
+            .expect("pending write waiter");
+        tx.send(()).expect("confirm ping written");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn keepalive_loop_pings_and_expires_unanswered_pongs() {
         let (outbound, mut outbound_rx) = mpsc::channel::<Frame>(4);
         let pending_pings = Arc::new(Mutex::new(HashMap::new()));
+        let write_waiters = Arc::new(Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
         let (shutdown_tx, _) = watch::channel(false);
         let shutdown = Arc::new(shutdown_tx);
         let closer =
             CloseDelivery::new(outbound.clone(), Arc::clone(&closed), Arc::clone(&shutdown));
         let next_seq = Arc::new(AtomicU64::new(1));
-        let pings_written = Arc::new(AtomicU64::new(0));
-        let ping_written = Arc::new(Notify::new());
         let timing = KeepaliveTiming {
             interval: Duration::from_secs(10),
             timeout: Duration::from_secs(5),
@@ -2306,9 +2366,8 @@ mod tests {
         let task = tokio::spawn(run_keepalive_loop(
             outbound,
             Arc::clone(&pending_pings),
+            Arc::clone(&write_waiters),
             Arc::clone(&next_seq),
-            Arc::clone(&pings_written),
-            Arc::clone(&ping_written),
             timing,
             closer,
         ));
@@ -2318,8 +2377,7 @@ mod tests {
             .expect("first ping timeout")
             .expect("outbound closed");
         assert_eq!(first, Frame::Ping { seq: 1 });
-        pings_written.store(1, Ordering::Release);
-        ping_written.notify_one();
+        confirm_ping_written(&write_waiters, 1);
         {
             let mut map = pending_pings.lock().expect("pings lock");
             assert_eq!(map.len(), 1);
@@ -2333,9 +2391,12 @@ mod tests {
             .expect("second ping timeout")
             .expect("outbound closed");
         assert_eq!(second, Frame::Ping { seq: 2 });
-        pings_written.store(2, Ordering::Release);
-        ping_written.notify_one();
+        confirm_ping_written(&write_waiters, 2);
         tokio::time::sleep(Duration::from_secs(6)).await;
+        assert!(
+            write_waiters.lock().expect("write waiters lock").is_empty(),
+            "write waiter must be removed after confirmation"
+        );
         assert!(
             pending_pings.lock().expect("pings lock").is_empty(),
             "unanswered pong must be removed after timeout"
@@ -2359,6 +2420,7 @@ mod tests {
     async fn keepalive_loop_respects_max_pending_pings() {
         let (outbound, mut outbound_rx) = mpsc::channel::<Frame>(4);
         let pending_pings = Arc::new(Mutex::new(HashMap::new()));
+        let write_waiters = Arc::new(Mutex::new(HashMap::new()));
         {
             let mut map = pending_pings.lock().expect("pings lock");
             for seq in 0..MAX_PENDING_PINGS as u64 {
@@ -2379,9 +2441,8 @@ mod tests {
         let task = tokio::spawn(run_keepalive_loop(
             outbound,
             Arc::clone(&pending_pings),
+            Arc::clone(&write_waiters),
             Arc::clone(&next_seq),
-            Arc::new(AtomicU64::new(0)),
-            Arc::new(Notify::new()),
             timing,
             closer,
         ));
@@ -2395,17 +2456,30 @@ mod tests {
             pending_pings.lock().expect("pings lock").len(),
             MAX_PENDING_PINGS
         );
+        assert!(
+            write_waiters.lock().expect("write waiters lock").is_empty(),
+            "skipped ping must not register a write waiter"
+        );
         pending_pings.lock().expect("pings lock").clear();
 
         let frame = tokio::time::timeout(Duration::from_secs(2), outbound_rx.recv())
             .await
             .expect("ping after map cleared timeout");
         assert_eq!(frame.expect("outbound closed"), Frame::Ping { seq: 1 });
+        assert_eq!(
+            write_waiters.lock().expect("write waiters lock").len(),
+            1,
+            "sent ping must wait for write confirmation"
+        );
         shutdown.send_replace(true);
         tokio::time::timeout(Duration::from_secs(1), task)
             .await
             .expect("keepalive task did not stop")
             .expect("keepalive task join");
+        assert!(
+            write_waiters.lock().expect("write waiters lock").is_empty(),
+            "shutdown must drop the pending write waiter"
+        );
     }
 
     #[tokio::test]
@@ -2603,6 +2677,61 @@ mod tests {
         written: Arc<Mutex<Vec<u8>>>,
     }
 
+    type GatePermit = Result<tokio::sync::OwnedSemaphorePermit, tokio::sync::AcquireError>;
+    type GateWait = Pin<Box<dyn Future<Output = GatePermit> + Send>>;
+
+    struct GatedWriter {
+        written: Arc<Mutex<Vec<u8>>>,
+        gate: Arc<Semaphore>,
+        waiting: Option<GateWait>,
+    }
+
+    impl AsyncWrite for GatedWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.waiting.is_none() {
+                let gate = Arc::clone(&self.gate);
+                self.waiting = Some(Box::pin(async move { gate.acquire_owned().await }));
+            }
+            let poll = self
+                .waiting
+                .as_mut()
+                .expect("gate future")
+                .as_mut()
+                .poll(cx);
+            match poll {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Ok(permit)) => {
+                    self.waiting = None;
+                    permit.forget();
+                    self.written
+                        .lock()
+                        .expect("written lock")
+                        .extend_from_slice(buf);
+                    Poll::Ready(Ok(buf.len()))
+                }
+                Poll::Ready(Err(_)) => {
+                    self.waiting = None;
+                    Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "gate closed",
+                    )))
+                }
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
     impl AsyncWrite for CapturingWriter {
         fn poll_write(
             self: Pin<&mut Self>,
@@ -2721,6 +2850,194 @@ mod tests {
         assert!(
             !written.lock().expect("written lock").is_empty(),
             "keepalive ping must be written before timeout"
+        );
+        lane.abort();
+    }
+
+    async fn yield_until(label: &str, mut condition: impl FnMut() -> bool) {
+        for _ in 0..1000 {
+            if condition() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("{label} not reached");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn real_writer_keepalive_ping_confirmation_drives_pong_timeout() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let lane = LaneState::spawn_parts(
+            PendingReader,
+            CapturingWriter {
+                written: Arc::clone(&written),
+            },
+            Duration::from_millis(100),
+        );
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+
+        tokio::time::advance(Duration::from_millis(50)).await;
+        yield_until("keepalive ping written and confirmed", || {
+            !written.lock().expect("written lock").is_empty()
+                && lane.pending_pings.lock().expect("pings lock").len() == 1
+                && lane
+                    .write_waiters
+                    .lock()
+                    .expect("write waiters lock")
+                    .is_empty()
+        })
+        .await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+
+        tokio::time::advance(Duration::from_millis(40)).await;
+        tokio::task::yield_now().await;
+        assert!(!lane.is_closed(), "pong timeout must not elapse early");
+
+        tokio::time::advance(Duration::from_millis(20)).await;
+        yield_until("keepalive pong timeout closes lane", || lane.is_closed()).await;
+        yield_until("keepalive task stops after timeout", || {
+            lane.keepalive_task.is_finished()
+        })
+        .await;
+        assert!(lane.pending_pings.lock().expect("pings lock").is_empty());
+        lane.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn higher_sequence_ping_write_does_not_confirm_delayed_keepalive_ping() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let gate = Arc::new(Semaphore::new(1));
+        let lane = LaneState::spawn_parts(
+            PendingReader,
+            GatedWriter {
+                written: Arc::clone(&written),
+                gate: Arc::clone(&gate),
+                waiting: None,
+            },
+            Duration::from_millis(100),
+        );
+
+        lane.outbound
+            .try_send(Frame::Ping { seq: 2 })
+            .expect("queue manual ping");
+        yield_until("manual higher-sequence ping written", || {
+            !written.lock().expect("written lock").is_empty()
+        })
+        .await;
+        let manual_len = written.lock().expect("written lock").len();
+
+        tokio::time::advance(Duration::from_millis(50)).await;
+        yield_until("keepalive ping queued", || {
+            lane.pending_pings
+                .lock()
+                .expect("pings lock")
+                .contains_key(&1)
+                && lane
+                    .write_waiters
+                    .lock()
+                    .expect("write waiters lock")
+                    .contains_key(&1)
+        })
+        .await;
+
+        tokio::time::advance(Duration::from_millis(70)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !lane.is_closed(),
+            "higher-sequence manual ping write must not start the keepalive pong timeout"
+        );
+        assert!(
+            lane.pending_pings
+                .lock()
+                .expect("pings lock")
+                .contains_key(&1)
+        );
+        assert!(
+            lane.write_waiters
+                .lock()
+                .expect("write waiters lock")
+                .contains_key(&1)
+        );
+        assert_eq!(
+            written.lock().expect("written lock").len(),
+            manual_len,
+            "delayed keepalive ping must not be written yet"
+        );
+
+        gate.add_permits(1);
+        yield_until("delayed keepalive ping written and confirmed", || {
+            written.lock().expect("written lock").len() > manual_len
+                && lane
+                    .write_waiters
+                    .lock()
+                    .expect("write waiters lock")
+                    .is_empty()
+        })
+        .await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+
+        tokio::time::advance(Duration::from_millis(40)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !lane.is_closed(),
+            "pong timeout must start after write confirmation"
+        );
+
+        tokio::time::advance(Duration::from_millis(20)).await;
+        yield_until("keepalive pong timeout closes lane", || lane.is_closed()).await;
+        assert!(lane.pending_pings.lock().expect("pings lock").is_empty());
+        lane.abort();
+    }
+
+    #[tokio::test]
+    async fn writer_confirms_each_batched_ping_waiter() {
+        let chunks = Arc::new(Mutex::new(Vec::new()));
+        let lane = LaneState::spawn_parts(
+            PendingReader,
+            ChunkCapturingWriter {
+                chunks: Arc::clone(&chunks),
+            },
+            Duration::from_secs(30),
+        );
+        let (tx5, rx5) = oneshot::channel();
+        let (tx2, rx2) = oneshot::channel();
+        let (tx3, _rx3) = oneshot::channel();
+        {
+            let mut waiters = lane.write_waiters.lock().expect("write waiters lock");
+            waiters.insert(5, tx5);
+            waiters.insert(2, tx2);
+            waiters.insert(3, tx3);
+        }
+        lane.outbound
+            .try_send(Frame::Ping { seq: 5 })
+            .expect("queue first ping");
+        lane.outbound
+            .try_send(Frame::Ping { seq: 2 })
+            .expect("queue second ping");
+
+        let confirmations =
+            tokio::time::timeout(Duration::from_secs(2), async { (rx5.await, rx2.await) })
+                .await
+                .expect("batched ping confirmation timeout");
+        assert!(confirmations.0.is_ok(), "first batched ping must confirm");
+        assert!(confirmations.1.is_ok(), "second batched ping must confirm");
+        assert_eq!(
+            chunks.lock().expect("chunks lock").len(),
+            1,
+            "both pings must be written in one batch"
+        );
+        assert!(
+            lane.write_waiters
+                .lock()
+                .expect("write waiters lock")
+                .contains_key(&3),
+            "unwritten ping waiter must remain pending"
         );
         lane.abort();
     }
@@ -2900,14 +3217,13 @@ mod tests {
     async fn keepalive_pong_timeout_starts_after_ping_is_written() {
         let (outbound, mut outbound_rx) = mpsc::channel::<Frame>(4);
         let pending_pings = Arc::new(Mutex::new(HashMap::new()));
+        let write_waiters = Arc::new(Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
         let (shutdown_tx, _) = watch::channel(false);
         let shutdown = Arc::new(shutdown_tx);
         let closer =
             CloseDelivery::new(outbound.clone(), Arc::clone(&closed), Arc::clone(&shutdown));
         let next_seq = Arc::new(AtomicU64::new(1));
-        let pings_written = Arc::new(AtomicU64::new(0));
-        let ping_written = Arc::new(Notify::new());
         let timing = KeepaliveTiming {
             interval: Duration::from_secs(10),
             timeout: Duration::from_secs(5),
@@ -2915,9 +3231,8 @@ mod tests {
         let task = tokio::spawn(run_keepalive_loop(
             outbound,
             Arc::clone(&pending_pings),
+            Arc::clone(&write_waiters),
             Arc::clone(&next_seq),
-            Arc::clone(&pings_written),
-            Arc::clone(&ping_written),
             timing,
             closer,
         ));
@@ -2931,9 +3246,13 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(11)).await;
         assert!(!closed.load(Ordering::Acquire));
         assert!(!*shutdown.borrow());
+        assert_eq!(
+            write_waiters.lock().expect("write waiters lock").len(),
+            1,
+            "unwritten ping must keep its write waiter"
+        );
 
-        pings_written.store(1, Ordering::Release);
-        ping_written.notify_one();
+        confirm_ping_written(&write_waiters, 1);
         {
             let mut map = pending_pings.lock().expect("pings lock");
             let tx = map.remove(&1).expect("pending ping");
@@ -2946,8 +3265,7 @@ mod tests {
             .expect("second ping timeout")
             .expect("outbound closed");
         assert_eq!(second, Frame::Ping { seq: 2 });
-        pings_written.store(2, Ordering::Release);
-        ping_written.notify_one();
+        confirm_ping_written(&write_waiters, 2);
         tokio::time::sleep(Duration::from_secs(6)).await;
         assert!(pending_pings.lock().expect("pings lock").is_empty());
         assert!(closed.load(Ordering::Acquire));
