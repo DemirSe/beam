@@ -49,6 +49,8 @@ const TLS_READ_BUF_CAPACITY: usize = 32 * 1024;
 const CLOSE_DELIVERY_TASKS: usize = 16;
 /// Timeout for one fallback `StreamClose` send attempt.
 const CLOSE_DELIVERY_TIMEOUT: Duration = Duration::from_secs(1);
+/// Total fallback attempts before closing the lane.
+const CLOSE_DELIVERY_MAX_ATTEMPTS: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct KeepaliveTiming {
@@ -202,6 +204,8 @@ struct CloseDelivery {
     permits: Arc<Semaphore>,
     closed: Arc<AtomicBool>,
     shutdown: Arc<watch::Sender<bool>>,
+    attempt_timeout: Duration,
+    max_attempts: usize,
 }
 
 impl CloseDelivery {
@@ -215,7 +219,16 @@ impl CloseDelivery {
             permits: Arc::new(Semaphore::new(CLOSE_DELIVERY_TASKS)),
             closed,
             shutdown,
+            attempt_timeout: CLOSE_DELIVERY_TIMEOUT,
+            max_attempts: CLOSE_DELIVERY_MAX_ATTEMPTS,
         }
+    }
+
+    #[cfg(test)]
+    fn with_budget(mut self, attempt_timeout: Duration, max_attempts: usize) -> Self {
+        self.attempt_timeout = attempt_timeout;
+        self.max_attempts = max_attempts;
+        self
     }
 
     fn send_close(&self, stream_id: u32, code: CloseCode) {
@@ -240,19 +253,24 @@ impl CloseDelivery {
         };
         let outbound = self.outbound.clone();
         let closed = Arc::clone(&self.closed);
+        let shutdown = Arc::clone(&self.shutdown);
+        let attempt_timeout = self.attempt_timeout;
+        let max_attempts = self.max_attempts;
         handle.spawn(async move {
             let _permit = permit;
-            loop {
+            for _ in 0..max_attempts {
                 if closed.load(Ordering::Acquire) || outbound.is_closed() {
                     return;
                 }
-                match tokio::time::timeout(CLOSE_DELIVERY_TIMEOUT, outbound.send(frame.clone()))
-                    .await
-                {
+                match tokio::time::timeout(attempt_timeout, outbound.send(frame.clone())).await {
                     Ok(Ok(())) | Ok(Err(_)) => return,
                     Err(_) => {}
                 }
             }
+            if !closed.swap(true, Ordering::AcqRel) {
+                tracing::warn!("v2 mux StreamClose delivery deadline exceeded; closing lane");
+            }
+            shutdown.send_replace(true);
         });
     }
 
@@ -2072,6 +2090,28 @@ mod tests {
                 code: CloseCode::Normal,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn close_delivery_budget_exhaustion_closes_lane() {
+        let (outbound, _outbound_rx) = mpsc::channel::<Frame>(1);
+        outbound
+            .try_send(Frame::Ping { seq: 1 })
+            .expect("fill outbound queue");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let shutdown = Arc::new(shutdown_tx);
+        let closed = Arc::new(AtomicBool::new(false));
+        let closer =
+            CloseDelivery::new(outbound.clone(), Arc::clone(&closed), Arc::clone(&shutdown))
+                .with_budget(Duration::from_millis(20), 2);
+        closer.send_close(7, CloseCode::Normal);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while !closed.load(Ordering::Acquire) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(closed.load(Ordering::Acquire));
+        assert!(*shutdown_rx.borrow());
     }
 
     #[tokio::test]

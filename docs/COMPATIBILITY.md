@@ -338,12 +338,14 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   adaptive interval, bounds pending `Pong` entries at 32, and expires
   unanswered pings. A full inbound TCP stream queue resets only that stream
   with `StreamClose(Reset)` without stalling the lane reader. A full outbound
-  queue retries `StreamClose` delivery in a bounded task; if that delivery
-  budget is exhausted, the lane closes instead of dropping the close. Reader
-  or writer exit stops both sibling tasks and the keepalive task.
+  queue retries `StreamClose` delivery in a bounded task with a fixed attempt
+  budget; if that budget is exhausted, the lane closes instead of dropping the
+  close. Reader or writer exit stops both sibling tasks and the keepalive task.
 - Server channel idle time resets on each inbound frame and successful
-  outbound write. A full high- or low-priority outbound queue closes the
-  connection instead of dropping `Pong` or `StreamClose`. Server UDP idle time
+  outbound write. A full high-priority outbound queue closes the connection
+  instead of dropping `Pong` or `StreamClose`; low-priority stream data uses
+  bounded awaited backpressure, and a closed outbound queue ends the stream
+  task. Server UDP idle time
   resets on client datagrams and upstream replies, and idle cleanup sends
   `StreamClose(Timeout)`.
 - The server acquires the global authenticated connection permit only after
