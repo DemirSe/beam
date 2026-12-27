@@ -184,17 +184,17 @@ class QrScannerActivity : AppCompatActivity() {
             }
         if (text.isNullOrBlank()) return
 
-        val trimmed = text.trim()
-        if (!trimmed.startsWith("vless://", ignoreCase = true) ||
-            trimmed.length > MAX_RESULT_LENGTH ||
-            trimmed.toByteArray(Charsets.UTF_8).size > MAX_RESULT_LENGTH
+        val classified = LinkImport.classify(text.trim()) as? LinkImport.Result.Accepted
+        if (classified == null ||
+            classified.uri.length > MAX_RESULT_LENGTH ||
+            classified.uri.toByteArray(Charsets.UTF_8).size > MAX_RESULT_LENGTH
         ) {
             notifyInvalidQr()
             return
         }
         if (!handled.compareAndSet(false, true)) return
         runOnUiThread {
-            setResult(RESULT_OK, Intent().putExtra(EXTRA_RESULT, trimmed))
+            setResult(RESULT_OK, Intent().putExtra(EXTRA_RESULT, classified.uri))
             finish()
         }
     }

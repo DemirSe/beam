@@ -1,11 +1,14 @@
 package com.beam.android
 
 import com.beam.android.storage.SettingsValidator
+import com.beam.android.ui.LinkImport
 import com.beam.android.vpn.Ipv4RouteCalculator
 import com.beam.android.vpn.VpnConfigBuilder
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -74,6 +77,36 @@ class ConfigParityTest {
                 VpnConfigBuilder.sanitizeBypassCidrs(listOf(input), allowIpv6 = false),
             )
         }
+    }
+
+    @Test
+    fun `beam2 links keep v1 config parity and use the v2 contract`() {
+        val link = "beam2://AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw@203.0.113.10:8443?sni=whatsapp.net&name=phone&pin=ERERERERERERERERERERERERERERERERERERERERERE"
+        assertTrue(LinkImport.classify(link) is LinkImport.Result.Accepted)
+        val v2 = JSONObject(
+            VpnConfigBuilder.buildConfigJson(
+                vlessUri = link,
+                dohUrl = "https://cloudflare-dns.com/dns-query",
+                rejectQuic = true,
+                serverIp = "203.0.113.10",
+            ),
+        )
+        assertEquals(link, v2.getString("v2_uri"))
+        assertFalse(v2.has("vless_uri"))
+        assertEquals("", v2.getString("doh_url"))
+        assertEquals(v2.getInt("mtu"), resource("mobile-limits.json").getInt("mtu"))
+
+        val v1 = JSONObject(
+            VpnConfigBuilder.buildConfigJson(
+                vlessUri = "vless://uuid@203.0.113.10:443?security=reality",
+                dohUrl = "https://cloudflare-dns.com/dns-query",
+                rejectQuic = true,
+                serverIp = "203.0.113.10",
+            ),
+        )
+        assertEquals("vless://uuid@203.0.113.10:443?security=reality", v1.getString("vless_uri"))
+        assertEquals("https://cloudflare-dns.com/dns-query", v1.getString("doh_url"))
+        assertFalse(v1.has("v2_uri"))
     }
 
     @Test

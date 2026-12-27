@@ -115,22 +115,7 @@ class EncryptedProfileStore(context: Context) {
         parseProfiles(payload)
 
     private fun writeAll(profiles: List<VlessProfile>, activeId: String?) {
-        val arr = JSONArray()
-        for (p in profiles) {
-            arr.put(
-                JSONObject()
-                    .put("id", p.id)
-                    .put("name", p.name)
-                    .put("uri", p.uri)
-                    .put("server_host", p.serverHost)
-                    .put("server_port", p.serverPort)
-                    .put("created_at_ms", p.createdAtMs),
-            )
-        }
-        val payload = JSONObject()
-            .put("profiles", arr)
-            .put("active_id", activeId)
-            .toString()
+        val payload = serializeProfilesWithActiveId(profiles, activeId).toString()
         val tmp = File(dir, "profiles.enc.tmp")
         val encrypted = ProfileCrypto.encrypt(payload.toByteArray(Charsets.UTF_8))
         FileOutputStream(tmp).use { out ->
@@ -212,6 +197,28 @@ class EncryptedProfileStore(context: Context) {
             return profiles.mapIndexed { i, p -> if (i == index) p.copy(name = newName) else p }
         }
 
+        fun serializeProfilesWithActiveId(
+            profiles: List<VlessProfile>,
+            activeId: String?,
+        ): JSONObject {
+            val arr = JSONArray()
+            for (p in profiles) {
+                arr.put(
+                    JSONObject()
+                        .put("id", p.id)
+                        .put("name", p.name)
+                        .put("uri", p.uri)
+                        .put("kind", p.kind.wire)
+                        .put("server_host", p.serverHost)
+                        .put("server_port", p.serverPort)
+                        .put("created_at_ms", p.createdAtMs),
+                )
+            }
+            return JSONObject()
+                .put("profiles", arr)
+                .put("active_id", activeId)
+        }
+
         fun parseProfiles(payload: JSONObject?): List<VlessProfile> {
             if (payload == null) return emptyList()
             val out = mutableListOf<VlessProfile>()
@@ -228,6 +235,7 @@ class EncryptedProfileStore(context: Context) {
                     serverHost = o.optString("server_host"),
                     serverPort = o.optInt("server_port", 443),
                     createdAtMs = o.optLong("created_at_ms"),
+                    kind = ProfileKind.fromStored(o.optString("kind"), uri),
                 )
             }
             return out

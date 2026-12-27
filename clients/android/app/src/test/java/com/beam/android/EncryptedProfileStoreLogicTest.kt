@@ -94,6 +94,67 @@ class EncryptedProfileStoreLogicTest {
     }
 
     @Test
+    fun `parseProfiles migrates legacy entries and preserves explicit kind`() {
+        val arr = JSONArray()
+            .put(
+                JSONObject()
+                    .put("id", "legacy-vless")
+                    .put("name", "Old")
+                    .put("uri", "vless://uuid@1.2.3.4:443")
+                    .put("server_host", "1.2.3.4")
+                    .put("server_port", 443)
+                    .put("created_at_ms", 1L),
+            )
+            .put(
+                JSONObject()
+                    .put("id", "legacy-beam2")
+                    .put("name", "V2")
+                    .put("uri", "beam2://key@1.2.3.4:8443?sni=whatsapp.net&name=v2")
+                    .put("server_host", "1.2.3.4")
+                    .put("server_port", 8443)
+                    .put("created_at_ms", 2L),
+            )
+            .put(
+                JSONObject()
+                    .put("id", "stored-kind")
+                    .put("name", "Stored")
+                    .put("uri", "beam2://key@1.2.3.4:8443")
+                    .put("kind", "beam2")
+                    .put("server_host", "1.2.3.4")
+                    .put("server_port", 8443)
+                    .put("created_at_ms", 3L),
+            )
+        val parsed = EncryptedProfileStore.parseProfiles(JSONObject().put("profiles", arr))
+        assertEquals(3, parsed.size)
+        assertEquals(ProfileKind.VLESS, parsed[0].kind)
+        assertEquals(ProfileKind.BEAM2, parsed[1].kind)
+        assertEquals(ProfileKind.BEAM2, parsed[2].kind)
+    }
+
+    @Test
+    fun `serializeProfilesWithActiveId round trips kinds`() {
+        val profiles = listOf(
+            VlessProfile("p1", "V1", "vless://u@1.1.1.1:443", "1.1.1.1", 443, 1L),
+            VlessProfile(
+                "p2",
+                "V2",
+                "beam2://key@2.2.2.2:8443?sni=whatsapp.net&name=v2",
+                "2.2.2.2",
+                8443,
+                2L,
+                ProfileKind.BEAM2,
+            ),
+        )
+        val payload = EncryptedProfileStore.serializeProfilesWithActiveId(profiles, "p2")
+        val (parsed, activeId) = EncryptedProfileStore.parseProfilesWithActiveId(
+            JSONObject(payload.toString()),
+        )
+        assertEquals("p2", activeId)
+        assertEquals(listOf(ProfileKind.VLESS, ProfileKind.BEAM2), parsed.map { it.kind })
+        assertEquals(profiles, parsed)
+    }
+
+    @Test
     fun `renameProfileInList updates name in place without reordering`() {
         val profiles = listOf(
             VlessProfile("p1", "First", "vless://u@1.1.1.1:443", "1.1.1.1", 443, 1L),

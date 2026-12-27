@@ -30,6 +30,28 @@ class VpnConfigBuilderTest {
         assertEquals("203.0.113.10", o.getString("server_ip"))
         assertEquals("info", o.getString("log_level"))
         assertEquals(300, o.getInt("dns_stale_grace_secs"))
+        assertFalse(o.has("v2_uri"))
+    }
+
+    @Test
+    fun `beam2 profile emits v2_uri and disables dns`() {
+        val link = "beam2://AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw@203.0.113.10:8443?sni=whatsapp.net&name=phone&pin=ERERERERERERERERERERERERERERERERERERERERERE"
+        val o = JSONObject(
+            VpnConfigBuilder.buildConfigJson(
+                vlessUri = link,
+                dohUrl = "https://cloudflare-dns.com/dns-query",
+                rejectQuic = true,
+                serverIp = "203.0.113.10",
+                maxTcpConnections = 128,
+            ),
+        )
+        assertFalse(o.has("vless_uri"))
+        assertEquals(link, o.getString("v2_uri"))
+        assertEquals("", o.getString("doh_url"))
+        assertEquals("203.0.113.10", o.getString("server_ip"))
+        assertEquals(VpnConfigBuilder.MTU, o.getInt("mtu"))
+        assertEquals("198.19.0.1", o.getString("tun_ipv4"))
+        assertEquals(128, o.getInt("max_tcp_connections"))
     }
 
     @Test

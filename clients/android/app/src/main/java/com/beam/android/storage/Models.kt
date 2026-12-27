@@ -1,5 +1,21 @@
 package com.beam.android.storage
 
+enum class ProfileKind(val wire: String) {
+    VLESS("vless"),
+    BEAM2("beam2");
+
+    companion object {
+        fun fromUri(uri: String): ProfileKind =
+            if (uri.trim().startsWith("beam2://", ignoreCase = true)) BEAM2 else VLESS
+
+        fun fromStored(raw: String?, uri: String): ProfileKind = when (raw?.trim()?.lowercase()) {
+            VLESS.wire -> VLESS
+            BEAM2.wire -> BEAM2
+            else -> fromUri(uri)
+        }
+    }
+}
+
 data class VlessProfile(
     val id: String,
     val name: String,
@@ -7,6 +23,7 @@ data class VlessProfile(
     val serverHost: String,
     val serverPort: Int,
     val createdAtMs: Long,
+    val kind: ProfileKind = ProfileKind.fromUri(uri),
 )
 
 data class AppSettings(

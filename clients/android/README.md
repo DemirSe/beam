@@ -86,8 +86,8 @@ release keystore on the local machine.
 ## First run
 
 1. Open **Profiles**.
-2. Tap the add button and paste a `vless://` link, or tap the QR button and scan
-   the QR code.
+2. Tap the add button and paste a `vless://` or `beam2://` link, or tap the QR
+   button and scan the QR code.
 3. Tap the profile. The check mark shows the active profile.
 4. Open **Dashboard** and tap **Connect**.
 5. Accept the Android VPN dialog.
@@ -175,5 +175,8 @@ reports the state through the `beam` tag.
   IPv4 routes instead and drops IPv6 bypass CIDRs on that API level.
 - Split tunneling covers this app and the bypass CIDRs. Per-app proxy is not
   included.
-- The native library (`beam-core`) parses `vless://` links strictly; the plain
+- The native library (`beam-core`) parses `vless://` links strictly. The plain
   URI fallback runs only when `libbeam_android.so` is unavailable.
+- The Kotlin link validator checks `beam2://` structure and the required
+  certificate pin. A `beam2://` profile sends `v2_uri` and disables the built-in
+  DoH interceptor.
