@@ -221,6 +221,10 @@ struct V2TransportInner {
     state: tokio::sync::Mutex<Option<Arc<V2MuxClient>>>,
     connect_lock: tokio::sync::Mutex<()>,
     generation: AtomicU64,
+    /// Mux whose Bulk lane was last observed ready, keyed by `Arc::as_ptr`.
+    bulk_ready: Mutex<Option<usize>>,
+    #[cfg(test)]
+    fail_next_bulk_closed: AtomicBool,
 }
 
 /// Lazily connected, reconnecting wrapper around [`V2MuxClient`].
@@ -281,6 +285,9 @@ impl V2Transport {
                 state: tokio::sync::Mutex::new(None),
                 connect_lock: tokio::sync::Mutex::new(()),
                 generation: AtomicU64::new(0),
+                bulk_ready: Mutex::new(None),
+                #[cfg(test)]
+                fail_next_bulk_closed: AtomicBool::new(false),
             }),
         }
     }
@@ -313,6 +320,13 @@ impl V2Transport {
         self.inner.connect_lock.lock().await
     }
 
+    #[cfg(test)]
+    pub(crate) fn fail_next_bulk_open_closed_for_test(&self) {
+        self.inner
+            .fail_next_bulk_closed
+            .store(true, Ordering::Release);
+    }
+
     /// Returns `true` while a live mux is connected.
     pub async fn is_connected(&self) -> bool {
         let guard = self.inner.state.lock().await;
@@ -325,10 +339,56 @@ impl V2Transport {
         let old = {
             let mut guard = self.inner.state.lock().await;
             self.inner.generation.fetch_add(1, Ordering::AcqRel);
-            guard.take()
+            let old = guard.take();
+            self.clear_bulk_ready();
+            old
         };
         if let Some(mux) = old {
             mux.abort();
+        }
+    }
+
+    fn clear_bulk_ready(&self) {
+        *self
+            .inner
+            .bulk_ready
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    fn clear_bulk_ready_for(&self, mux_ptr: usize) {
+        let mut guard = self
+            .inner
+            .bulk_ready
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *guard == Some(mux_ptr) {
+            *guard = None;
+        }
+    }
+
+    fn bulk_ready_for(&self, mux_ptr: usize) -> bool {
+        *self
+            .inner
+            .bulk_ready
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            == Some(mux_ptr)
+    }
+
+    /// Marks `mux_ptr` ready and returns `true` only for the transition from
+    /// not-ready, so concurrent fresh Bulk opens record one dial success.
+    fn mark_bulk_ready(&self, mux_ptr: usize) -> bool {
+        let mut guard = self
+            .inner
+            .bulk_ready
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *guard == Some(mux_ptr) {
+            false
+        } else {
+            *guard = Some(mux_ptr);
+            true
         }
     }
 
@@ -360,7 +420,9 @@ impl V2Transport {
         }
         let dead = {
             let mut guard = self.inner.state.lock().await;
-            guard.take()
+            let dead = guard.take();
+            self.clear_bulk_ready();
+            dead
         };
         if let Some(dead) = dead {
             dead.abort();
@@ -411,6 +473,7 @@ impl V2Transport {
                 }
                 let mux = Arc::new(mux);
                 *guard = Some(Arc::clone(&mux));
+                self.clear_bulk_ready();
                 drop(guard);
                 if let Some(gate) = self.inner.dial_gate.as_ref() {
                     gate.record_success();
@@ -445,7 +508,9 @@ impl V2Transport {
             let mut guard = self.inner.state.lock().await;
             if guard.as_ref().is_some_and(|mux| Arc::ptr_eq(mux, expected)) {
                 self.inner.generation.fetch_add(1, Ordering::AcqRel);
-                guard.take()
+                let old = guard.take();
+                self.clear_bulk_ready();
+                old
             } else {
                 None
             }
@@ -494,19 +559,66 @@ impl V2Transport {
         admission: Option<V2GateAdmission>,
     ) -> Result<V2TcpStream, V2MuxError> {
         validate_tcp_target(&target)?;
+        let started = Instant::now();
         for attempt in 0..2 {
             let mux = self.ensure_connected_inner(admission).await?;
+            let mux_ptr = Arc::as_ptr(&mux) as usize;
+            let bulk_was_ready = matches!(lane, V2TcpLane::Bulk) && self.bulk_ready_for(mux_ptr);
             let result = match lane {
                 V2TcpLane::Control => mux.open_tcp(target.clone()).await,
-                V2TcpLane::Bulk => mux.open_bulk_tcp(target.clone()).await,
+                V2TcpLane::Bulk => {
+                    let forced_closed = {
+                        #[cfg(test)]
+                        {
+                            self.inner
+                                .fail_next_bulk_closed
+                                .swap(false, Ordering::AcqRel)
+                        }
+                        #[cfg(not(test))]
+                        {
+                            false
+                        }
+                    };
+                    if forced_closed {
+                        Err(V2MuxError::Closed)
+                    } else {
+                        mux.open_bulk_tcp(target.clone()).await
+                    }
+                }
             };
             match result {
-                Ok(stream) => return Ok(stream),
+                Ok(stream) => {
+                    if matches!(lane, V2TcpLane::Bulk)
+                        && !bulk_was_ready
+                        && self.mark_bulk_ready(mux_ptr)
+                    {
+                        if let Some(gate) = self.inner.dial_gate.as_ref() {
+                            gate.record_success();
+                        }
+                        if let Some(tracker) = self.inner.activity.as_ref() {
+                            let rtt_ms =
+                                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            tracker.record_dial_success(rtt_ms);
+                        }
+                    }
+                    return Ok(stream);
+                }
                 Err(V2MuxError::Closed) if attempt == 0 => {
+                    if matches!(lane, V2TcpLane::Bulk) {
+                        self.clear_bulk_ready_for(mux_ptr);
+                        if !mux.is_closed() {
+                            continue;
+                        }
+                    }
                     self.drop_mux_if_current(&mux).await;
                 }
                 Err(err) => {
-                    if let Some(tracker) = self.inner.activity.as_ref() {
+                    if matches!(lane, V2TcpLane::Bulk) {
+                        self.clear_bulk_ready_for(mux_ptr);
+                    }
+                    if is_upstream_dial_failure(&err)
+                        && let Some(tracker) = self.inner.activity.as_ref()
+                    {
                         tracker.record_dial_failure(v2_connect_failure(&err));
                     }
                     return Err(err);
@@ -610,6 +722,10 @@ fn validate_tcp_target(target: &TargetAddr) -> Result<(), V2MuxError> {
         }
         TargetAddr::Domain(_, _) => Err(V2MuxError::InvalidTarget),
     }
+}
+
+fn is_upstream_dial_failure(err: &V2MuxError) -> bool {
+    matches!(err, V2MuxError::Client(_) | V2MuxError::Timeout)
 }
 
 fn v2_connect_failure(err: &V2MuxError) -> DialFailure {
@@ -1362,6 +1478,172 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
                 .await
                 .expect("closing a UDP stream after mux abort is a no-op");
             drop(mux);
+            server_task.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    async fn spawn_test_echo() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind echo");
+        let addr = listener.local_addr().expect("echo addr");
+        let task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    loop {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if stream.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (addr, task)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bulk_fresh_open_records_success_once_and_clears_outage() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (_addr, config, server_task) = test_support::start_test_v2_server().await;
+            let (echo, echo_task) = spawn_test_echo().await;
+            let activity = Arc::new(TunnelActivity::new());
+            let gate = Arc::new(DialGate::new(4, Instant::now()));
+            let transport = V2Transport::new_with_gate(
+                config,
+                Some(Arc::clone(&activity)),
+                Arc::new(DropCounters::default()),
+                Some(Arc::clone(&gate)),
+            );
+
+            let mux = transport
+                .ensure_connected()
+                .await
+                .expect("connect control mux");
+            let failure = DialFailure {
+                stage: DialFailureStage::TcpConnect,
+                kind: DialFailureKind::Refused,
+            };
+            for _ in 0..crate::engine::OUTAGE_BACKOFF_STREAK {
+                activity.record_dial_failure(failure);
+            }
+            assert!(gate.outage_active(Some(&activity)));
+
+            let stream = transport.open_tcp(echo).await.expect("fresh bulk open");
+            assert!(
+                !gate.outage_active(Some(&activity)),
+                "fresh Bulk success must clear the outage gate"
+            );
+            assert_eq!(activity.consecutive_failure_count(), 0);
+            assert!(activity.last_success_age().is_some());
+            assert!(!mux.is_closed());
+
+            activity.record_dial_failure(failure);
+            assert_eq!(activity.consecutive_failure_count(), 1);
+            let stream2 = transport.open_tcp(echo).await.expect("reused bulk open");
+            assert_eq!(
+                activity.consecutive_failure_count(),
+                1,
+                "reused Bulk open must not record another dial success"
+            );
+            drop(stream2);
+            drop(stream);
+            transport.reset().await;
+            echo_task.abort();
+            server_task.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bulk_closed_retries_same_mux_and_keeps_control_alive() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (_addr, config, server_task) = test_support::start_test_v2_server().await;
+            let (echo, echo_task) = spawn_test_echo().await;
+            let activity = Arc::new(TunnelActivity::new());
+            let transport = V2Transport::new(
+                config,
+                Some(Arc::clone(&activity)),
+                Arc::new(DropCounters::default()),
+            );
+            let mux = transport.ensure_connected().await.expect("connect mux");
+            let target = TargetAddr::Ipv4(std::net::Ipv4Addr::LOCALHOST, echo.port());
+            let mut control = transport
+                .open_control_tcp_target(target)
+                .await
+                .expect("open control stream");
+            control
+                .write_all(b"control-a")
+                .await
+                .expect("write control");
+            let mut control_buf = [0u8; 9];
+            tokio::time::timeout(Duration::from_secs(5), control.read_exact(&mut control_buf))
+                .await
+                .expect("control read timeout")
+                .expect("read control");
+            assert_eq!(&control_buf, b"control-a");
+
+            let warm_bulk = transport.open_tcp(echo).await.expect("initial bulk");
+            activity.record_dial_failure(DialFailure {
+                stage: DialFailureStage::TcpConnect,
+                kind: DialFailureKind::Refused,
+            });
+            assert_eq!(activity.consecutive_failure_count(), 1);
+
+            transport.fail_next_bulk_open_closed_for_test();
+            let mut bulk = tokio::time::timeout(Duration::from_secs(5), transport.open_tcp(echo))
+                .await
+                .expect("bulk retry timeout")
+                .expect("Bulk Closed retry must succeed");
+            assert!(
+                !mux.is_closed(),
+                "Bulk Closed must not abort the live Control lane"
+            );
+            let current = transport.ensure_connected().await.expect("current mux");
+            assert!(Arc::ptr_eq(&mux, &current), "retry must keep the same mux");
+            assert_eq!(
+                activity.consecutive_failure_count(),
+                0,
+                "Bulk reopen after a failure must record dial success"
+            );
+
+            control
+                .write_all(b"control-b")
+                .await
+                .expect("write control after retry");
+            let mut control_buf = [0u8; 9];
+            tokio::time::timeout(Duration::from_secs(5), control.read_exact(&mut control_buf))
+                .await
+                .expect("control read timeout")
+                .expect("read control after retry");
+            assert_eq!(&control_buf, b"control-b");
+
+            bulk.write_all(b"bulk-ok").await.expect("write bulk");
+            let mut bulk_buf = [0u8; 7];
+            tokio::time::timeout(Duration::from_secs(5), bulk.read_exact(&mut bulk_buf))
+                .await
+                .expect("bulk read timeout")
+                .expect("read bulk");
+            assert_eq!(&bulk_buf, b"bulk-ok");
+
+            drop(bulk);
+            drop(warm_bulk);
+            drop(control);
+            transport.reset().await;
+            echo_task.abort();
             server_task.abort();
         })
         .await

@@ -242,6 +242,37 @@ mod upstream_redaction_tests {
     }
 }
 
+#[cfg(test)]
+mod doh_v2_target_tests {
+    use super::{Ipv4Addr, TargetAddr, doh_v2_target};
+    use std::io;
+
+    #[test]
+    fn maps_ipv4_literal_hostname_and_rejects_redacted_ipv6() {
+        assert_eq!(
+            doh_v2_target("192.0.2.7", 443).expect("IPv4 target"),
+            TargetAddr::Ipv4(Ipv4Addr::new(192, 0, 2, 7), 443)
+        );
+        assert_eq!(
+            doh_v2_target("dns.example", 8443).expect("domain target"),
+            TargetAddr::Domain("dns.example".to_owned(), 8443)
+        );
+
+        let host = "2001:db8::dead:beef";
+        let err = doh_v2_target(host, 443).expect_err("IPv6 literal must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let message = err.to_string();
+        assert!(
+            !message.contains("2001:db8"),
+            "error leaked host: {message}"
+        );
+        assert!(
+            !message.contains("dead:beef"),
+            "error leaked host: {message}"
+        );
+    }
+}
+
 impl std::fmt::Display for DnsUpstream {
     /// Renders the upstream without the DoH path: profile IDs and tokens live in
     /// that path, and this string reaches startup logs and `--check` stdout.
@@ -3509,6 +3540,19 @@ async fn dial_doh_stream(
     }
 }
 
+/// Maps a DoH upstream host/port to a v2 target, rejecting IPv6 literals.
+/// Error messages never echo the host.
+fn doh_v2_target(host: &str, port: u16) -> io::Result<TargetAddr> {
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => Ok(TargetAddr::Ipv4(ip, port)),
+        Ok(IpAddr::V6(_)) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "beam v2 DoH upstream does not support IPv6 targets",
+        )),
+        Err(_) => Ok(TargetAddr::Domain(host.to_owned(), port)),
+    }
+}
+
 /// Opens a Control-lane v2 TCP stream to the DoH target and completes TLS
 /// over it. Hostnames travel as v2 domain targets so the server resolves them.
 async fn dial_doh_stream_v2(
@@ -3517,16 +3561,7 @@ async fn dial_doh_stream_v2(
     host: &str,
     port: u16,
 ) -> io::Result<DohTlsStream> {
-    let target = match host.parse::<IpAddr>() {
-        Ok(IpAddr::V4(ip)) => TargetAddr::Ipv4(ip, port),
-        Ok(IpAddr::V6(_)) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "beam v2 DoH upstream does not support IPv6 targets",
-            ));
-        }
-        Err(_) => TargetAddr::Domain(host.to_owned(), port),
-    };
+    let target = doh_v2_target(host, port)?;
     let server_name = ServerName::try_from(host.to_owned())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid DoH TLS server name"))?;
     let stream = transport

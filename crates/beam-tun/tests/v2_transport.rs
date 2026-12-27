@@ -359,6 +359,7 @@ async fn v2_transport_tcp_round_trip_ipv6_and_reconnect() {
         };
         assert!(matches!(err, V2MuxError::Ipv6Unsupported));
         assert_eq!(server.accepted.load(Ordering::Acquire), 2);
+        assert_eq!(activity.dial_failure_count(), 0);
 
         // A dead mux is detected and replaced by the next flow.
         server.kill_connections();
@@ -863,6 +864,43 @@ async fn v2_engine_tcp_udp_round_trip_and_network_reset() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_local_limit_reached_does_not_record_dial_failure() {
+    timeout(TEST_TIMEOUT * 2, async {
+        let server = TestV2Server::start().await;
+        let echo = spawn_tcp_echo().await;
+        let parsed = link::parse(&server.link).expect("parse link");
+        let client = beam_core::v2::client::V2ClientConfig::from_link(&parsed)
+            .expect("v2 client config")
+            .with_max_streams_per_lane(0);
+        let config = Arc::new(V2EngineConfig::new(client, [server.addr]));
+        let activity = Arc::new(TunnelActivity::new());
+        let transport = V2Transport::new(
+            config,
+            Some(Arc::clone(&activity)),
+            Arc::new(DropCounters::default()),
+        );
+
+        for _ in 0..8 {
+            let err = match timeout(TEST_TIMEOUT, transport.open_tcp(echo)).await {
+                Ok(Ok(_)) => panic!("local stream cap must reject"),
+                Ok(Err(err)) => err,
+                Err(_) => panic!("open timeout"),
+            };
+            assert!(matches!(err, V2MuxError::LimitReached));
+        }
+        assert_eq!(
+            activity.dial_failure_count(),
+            0,
+            "local stream caps must not record upstream dial failures"
+        );
+        assert_eq!(activity.consecutive_failure_count(), 0);
+        transport.reset().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v2_engine_dns_doh_uses_control_lane_for_udp_and_tcp_53() {
     timeout(TEST_TIMEOUT * 2, async {
         let server = TestV2Server::start().await;
@@ -912,8 +950,8 @@ async fn v2_engine_dns_doh_uses_control_lane_for_udp_and_tcp_53() {
             "v2 engine with DNS must keep running"
         );
         assert!(
-            server.accepted.load(Ordering::Acquire) >= 1,
-            "DNS dial must open a v2 mux"
+            server.accepted.load(Ordering::Acquire) == 1,
+            "DNS dial must open only the Control mux"
         );
 
         let tcp_query = build_dns_query(0x3333, "v2-dns-tcp.example");
@@ -941,6 +979,124 @@ async fn v2_engine_dns_doh_uses_control_lane_for_udp_and_tcp_53() {
             .await
             .expect("engine task join")
             .expect("engine stopped cleanly");
+        timeout(TEST_TIMEOUT, async {
+            loop {
+                if server.control_accepted.load(Ordering::Acquire)
+                    + server.bulk_accepted.load(Ordering::Acquire)
+                    >= 1
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("server lane counters timeout");
+        assert_eq!(
+            server.control_accepted.load(Ordering::Acquire),
+            1,
+            "DoH over v2 must use the Control lane"
+        );
+        assert_eq!(
+            server.bulk_accepted.load(Ordering::Acquire),
+            0,
+            "DNS must not open a Bulk lane"
+        );
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_engine_dns_uses_control_while_bulk_relay_active() {
+    timeout(TEST_TIMEOUT * 2, async {
+        let server = TestV2Server::start().await;
+        let (doh, cert) = spawn_mock_doh_server().await;
+        let echo = spawn_tcp_echo().await;
+        let (engine_tun, mut host_tun) = MemoryTun::pair(1500, 128);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut engine_cfg = base_engine_config(None);
+        engine_cfg.route.intercept_dns = true;
+        let peer = Ipv4Addr::new(172, 19, 0, 2);
+        let mut dns_cfg = DnsConfig::new(DnsUpstream::Doh {
+            host: "127.0.0.1".to_owned(),
+            port: doh.addr.port(),
+            path: "/dns-query".to_owned(),
+        });
+        dns_cfg.tun_dns_peer = Some(peer);
+        dns_cfg.custom_root_certs = vec![cert];
+        dns_cfg.query_timeout = Duration::from_secs(3);
+        engine_cfg.dns = Some(dns_cfg);
+        let engine_task = tokio::spawn(run_tun_engine_with_transport(
+            engine_tun,
+            ProxyTcpStack::new(TcpStackConfig::default()),
+            engine_cfg,
+            TunTransport::v2(server.engine_config()),
+            shutdown_rx,
+        ));
+
+        // Start a Bulk-lane TCP relay flow and keep it open while DNS runs.
+        let relay =
+            engine_tcp_round_trip(&mut host_tun, 45_400, 4_000, echo, b"bulk-while-dns").await;
+        assert_eq!(relay, b"bulk-while-dns");
+        assert_eq!(
+            server.accepted.load(Ordering::Acquire),
+            2,
+            "relay must open the lazy Bulk lane next to Control"
+        );
+
+        let query = build_dns_query(0x4444, "v2-dns-during-bulk.example");
+        let pkt = build_ipv4_udp_packet(Ipv4Addr::new(172, 19, 0, 1), 54_201, peer, 53, &query)
+            .expect("UDP DNS while bulk packet");
+        host_tun.send(&pkt).await.expect("send UDP DNS while bulk");
+        let mut buf = vec![0u8; 4096];
+        let n = timeout(TEST_TIMEOUT, host_tun.recv(&mut buf))
+            .await
+            .expect("UDP DNS while bulk reply timeout")
+            .expect("recv UDP DNS while bulk reply");
+        let ip = parse_ipv4(&buf[..n]).expect("DNS while bulk reply IPv4");
+        assert_eq!(ip.protocol, IP_PROTO_UDP);
+        let udp = parse_udp(ip.payload).expect("DNS while bulk reply UDP");
+        assert_eq!(udp.dst_port, 54_201);
+        assert_eq!(udp.payload[..2], 0x4444u16.to_be_bytes());
+        let (ttl, ips) = beam_tun::dns::parse_dns_response_meta(udp.payload);
+        assert_eq!(ttl, Some(60));
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))]);
+        assert_eq!(doh.requests.load(Ordering::Acquire), 1);
+        assert_eq!(
+            server.accepted.load(Ordering::Acquire),
+            2,
+            "DNS over v2 must reuse the existing Control lane"
+        );
+
+        let _ = shutdown_tx.send(true);
+        engine_task
+            .await
+            .expect("engine task join")
+            .expect("engine stopped cleanly");
+        timeout(TEST_TIMEOUT, async {
+            loop {
+                if server.control_accepted.load(Ordering::Acquire)
+                    + server.bulk_accepted.load(Ordering::Acquire)
+                    >= 2
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("server lane counters timeout");
+        assert_eq!(
+            server.control_accepted.load(Ordering::Acquire),
+            1,
+            "DNS and control traffic must use the Control lane"
+        );
+        assert_eq!(
+            server.bulk_accepted.load(Ordering::Acquire),
+            1,
+            "relay traffic must use the Bulk lane"
+        );
     })
     .await
     .expect("test timed out");
