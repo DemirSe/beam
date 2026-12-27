@@ -1315,7 +1315,7 @@ async fn blackholed_tcp_open_does_not_block_ping_or_healthy_stream() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn idle_tcp_stream_closes_with_timeout_while_session_lives() {
+async fn idle_tcp_stream_closes_with_normal_while_session_lives() {
     timeout(TEST_TIMEOUT, async {
         // Accept TCP stream 1 and keep it completely silent.
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -1346,7 +1346,7 @@ async fn idle_tcp_stream_closes_with_timeout_while_session_lives() {
             .await
             .expect("open silent stream");
 
-        let mut closed_with_timeout = false;
+        let mut closed_with_normal = false;
         for seq in 1u64..=10 {
             // Keep the control channel itself alive with periodic pings.
             session
@@ -1356,9 +1356,9 @@ async fn idle_tcp_stream_closes_with_timeout_while_session_lives() {
             match timeout(Duration::from_millis(80), session.recv()).await {
                 Ok(Ok(Some(Frame::StreamClose {
                     stream_id: 1,
-                    code: CloseCode::Timeout,
+                    code: CloseCode::Normal,
                 }))) => {
-                    closed_with_timeout = true;
+                    closed_with_normal = true;
                     break;
                 }
                 Ok(Ok(Some(Frame::Pong { .. }))) => {}
@@ -1368,8 +1368,8 @@ async fn idle_tcp_stream_closes_with_timeout_while_session_lives() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(
-            closed_with_timeout,
-            "silent TCP stream should close with Timeout"
+            closed_with_normal,
+            "silent TCP stream should close with Normal for a clean FIN"
         );
 
         session.shutdown().await.expect("shutdown");

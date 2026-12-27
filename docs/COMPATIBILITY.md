@@ -382,10 +382,20 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   and upstream replies, and idle cleanup sends `StreamClose(Timeout)`.
 - The server acquires the global authenticated connection permit only after
   TLS and `AuthHello` authentication, and releases the pre-auth permit.
-- Client candidate failover retries the next candidate after TCP, TLS, auth,
-  version, frame, I/O, or timeout errors under one shared deadline. Non-final
-  candidates get at most 2 s; Protect and configuration errors stop at once.
-  A candidate-only update replaces the shared dial list; a lazy `Bulk` lane
+- Per-connection stream caps default to 128 tracked streams on the server
+  (`max_streams_per_conn`) and 128 per lane on the client
+  (`max_streams_per_lane`). Each cap is configurable with a field or builder
+  method (`V2ServerConfig::with_max_streams_per_conn`,
+  `V2ClientConfig::with_max_streams_per_lane`) up to 512
+  (`MAX_STREAMS_PER_CONN`, `MAX_STREAMS_PER_LANE`). Larger values clamp to
+  512. A value of 0 rejects new streams. A larger cap does not increase idle
+  RSS because the stream map allocates state only for active streams.
+- Client candidate failover races TCP, TLS, and authentication attempts with
+  a 250 ms stagger, at most 4 attempts in flight, and one shared connect
+  deadline. The candidate list has a maximum of 16 addresses. When a session
+  wins or the deadline expires, the client aborts losing attempts and drops
+  their sockets. Protect and configuration errors stop the race at once. A
+  candidate-only update replaces the shared dial list. A lazy `Bulk` lane
   connect reads the latest list instead of the snapshot taken at `Control`
   connect.
 - The Beam v2 wire protocol version is 3 (`PROTOCOL_VERSION = 3`). This bump
@@ -407,9 +417,12 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   the target write half and keeps target-to-client reads running. On target
   EOF the server sends `StreamHalfClose` and keeps client-to-target writes
   until the client half-closes. When both directions finish cleanly, the
-  server sends one `StreamClose(Normal)` and cleans up the stream. Idle
-  timeout, reset and timeout close codes, terminal `StreamClose` cleanup, and
-  UDP behavior are unchanged. Stream idle time resets on reads, writes, and
+  server sends one `StreamClose(Normal)` and cleans up the stream. When an
+  idle TCP stream expires, the server sends `StreamClose(Normal)` so the
+  client closes the local TCP flow with a clean FIN. Target write stalls,
+  overflow, and drain timeouts still send `StreamClose(Timeout)`. Target I/O
+  errors send `StreamClose(Reset)`. Server UDP idle cleanup still sends
+  `StreamClose(Timeout)`. Stream idle time resets on reads, writes, and
   half-close shutdown with the same `idle_timeout / 16` refresh throttle.
 
 ## DNS

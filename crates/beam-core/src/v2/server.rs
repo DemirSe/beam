@@ -66,6 +66,8 @@ const MAX_IDLE_RESET_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_RESOLVED_ADDRS: usize = 8;
 
 const DEFAULT_MAX_STREAMS_PER_CONN: usize = 128;
+/// Hard upper bound for [`V2ServerConfig::max_streams_per_conn`].
+pub const MAX_STREAMS_PER_CONN: usize = 512;
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 const DEFAULT_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -228,6 +230,18 @@ impl V2ServerConfig {
     pub fn with_allow_private_egress(mut self, allow: bool) -> Self {
         self.allow_private_egress = allow;
         self
+    }
+
+    /// Sets the maximum concurrently tracked streams per connection, clamped
+    /// to [`MAX_STREAMS_PER_CONN`]. A value of 0 rejects new streams.
+    pub fn with_max_streams_per_conn(mut self, max_streams_per_conn: usize) -> Self {
+        self.max_streams_per_conn = max_streams_per_conn.min(MAX_STREAMS_PER_CONN);
+        self
+    }
+
+    /// Effective per-connection stream cap after applying [`MAX_STREAMS_PER_CONN`].
+    fn stream_limit(&self) -> usize {
+        self.max_streams_per_conn.min(MAX_STREAMS_PER_CONN)
     }
 }
 
@@ -1001,7 +1015,7 @@ fn open_tcp_stream(
     token: u64,
     shutdown_tx: &mpsc::Sender<()>,
 ) -> bool {
-    if streams.contains_key(&stream_id) || streams.len() >= config.max_streams_per_conn {
+    if streams.contains_key(&stream_id) || streams.len() >= config.stream_limit() {
         return send_close(&outbound.high, stream_id, CloseCode::Rejected);
     }
 
@@ -1356,7 +1370,7 @@ async fn handle_udp_datagram(
         Some(_) => return send_close(out_tx, stream_id, CloseCode::Rejected),
         None => (None, None),
     };
-    if existing.is_none() && streams.len() >= config.max_streams_per_conn {
+    if existing.is_none() && streams.len() >= config.stream_limit() {
         return send_close(out_tx, stream_id, CloseCode::Rejected);
     }
 
@@ -1602,7 +1616,7 @@ async fn handle_udp_datagram(
 /// Client `StreamHalfClose` shuts down only the target write half; target EOF
 /// sends `StreamHalfClose` and stops target reads while client writes continue.
 /// A terminal `StreamClose` is sent once both directions finish or on error,
-/// and half-open idle targets close after `idle_timeout`.
+/// and idle targets close with `Normal` after `idle_timeout`.
 #[allow(clippy::too_many_arguments)]
 async fn run_tcp_stream(
     stream: TcpStream,
@@ -1637,7 +1651,7 @@ async fn run_tcp_stream(
         } else {
             tokio::select! {
                 () = &mut idle => {
-                    close_code = Some(CloseCode::Timeout);
+                    close_code = Some(CloseCode::Normal);
                     break;
                 }
                 maybe_input = outbound.recv() => maybe_input,
@@ -2118,6 +2132,28 @@ mod tests {
 
     fn test_server_config() -> Arc<V2ServerConfig> {
         Arc::new(test_server_config_and_client_tls().0)
+    }
+
+    #[test]
+    fn server_stream_cap_is_bounded_and_zero_is_preserved() {
+        let (config, _) = test_server_config_and_client_tls();
+        assert_eq!(config.max_streams_per_conn, DEFAULT_MAX_STREAMS_PER_CONN);
+        assert_eq!(config.stream_limit(), DEFAULT_MAX_STREAMS_PER_CONN);
+
+        let config = config.with_max_streams_per_conn(384);
+        assert_eq!(config.max_streams_per_conn, 384);
+        assert_eq!(config.stream_limit(), 384);
+
+        let config = config.with_max_streams_per_conn(usize::MAX);
+        assert_eq!(config.max_streams_per_conn, MAX_STREAMS_PER_CONN);
+        assert_eq!(config.stream_limit(), MAX_STREAMS_PER_CONN);
+
+        let config = config.with_max_streams_per_conn(0);
+        assert_eq!(config.stream_limit(), 0);
+
+        let mut config = config.with_max_streams_per_conn(1);
+        config.max_streams_per_conn = usize::MAX;
+        assert_eq!(config.stream_limit(), MAX_STREAMS_PER_CONN);
     }
 
     #[test]
@@ -3480,7 +3516,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn tcp_stream_write_progress_resets_idle_timeout() {
+    async fn tcp_stream_write_progress_resets_idle_timeout_and_closes_normal() {
         let (stream, peer) = datagram_target_pair();
         let (to_target, to_target_rx) = mpsc::channel(8);
         let (cleanup_tx, mut cleanup_rx) = mpsc::channel(4);
@@ -3513,7 +3549,7 @@ mod tests {
             frame,
             Frame::StreamClose {
                 stream_id: 6,
-                code: CloseCode::Timeout,
+                code: CloseCode::Normal,
             }
         );
         assert_eq!(cleanup_rx.try_recv(), Ok((6, 14)));

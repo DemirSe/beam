@@ -1178,7 +1178,7 @@ impl V2MuxClient {
             if lane.is_closed() {
                 return Err(V2MuxError::Closed);
             }
-            if map.len() >= self.config.max_streams_per_lane {
+            if map.len() >= self.config.stream_limit() {
                 return Err(V2MuxError::LimitReached);
             }
             map.insert(
@@ -1237,7 +1237,7 @@ impl V2MuxClient {
             if self.control.is_closed() {
                 return Err(V2MuxError::Closed);
             }
-            if map.len() >= self.config.max_streams_per_lane {
+            if map.len() >= self.config.stream_limit() {
                 return Err(V2MuxError::LimitReached);
             }
             map.insert(
