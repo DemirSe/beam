@@ -441,7 +441,9 @@ domain target, and the v2 server resolves it. The v2 mode never calls the v1
 client, the v1 `RealityPool`, or the v1 dial gate. The v2 transport applies the
 `Control` connect gate. UDP/53, TCP/53 on the TUN DNS peer, the cache, query
 timeout, serve-stale grace, custom root certificates, and counters keep the
-same behavior as the v1 path.
+same behavior as the v1 path. The Rust Android engine config accepts DoH over
+v2, but the Android Kotlin VPN config builder still pins DoH off for `beam2://`
+profiles until the Android UI wiring follows (deferred).
 
 ## TLS stack, cover, and MTU
 

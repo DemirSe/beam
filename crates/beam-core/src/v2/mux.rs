@@ -734,9 +734,22 @@ impl V2MuxClient {
 
     /// Opens a high-throughput TCP stream on the lazy `Bulk` lane.
     pub async fn open_bulk_tcp(&self, target: TargetAddr) -> Result<V2TcpStream, V2MuxError> {
+        self.open_bulk_tcp_with_fresh(target)
+            .await
+            .map(|(stream, _)| stream)
+    }
+
+    /// Opens a Bulk TCP stream and reports whether this call created a fresh
+    /// Bulk lane, atomically with the open so concurrent callers cannot both
+    /// claim a new handshake.
+    pub async fn open_bulk_tcp_with_fresh(
+        &self,
+        target: TargetAddr,
+    ) -> Result<(V2TcpStream, bool), V2MuxError> {
         if self.control.is_closed() {
             return Err(V2MuxError::Closed);
         }
+        let mut fresh = false;
         let mut guard = self.bulk.lock().await;
         if self.control.is_closed() {
             return Err(V2MuxError::Closed);
@@ -773,9 +786,11 @@ impl V2MuxClient {
             }
             *guard = Some(lane);
             self.bulk_epoch.fetch_add(1, Ordering::AcqRel);
+            fresh = true;
         }
         let lane = guard.as_ref().ok_or(V2MuxError::Closed)?;
-        self.open_tcp_on_lane(lane, target).await
+        let stream = self.open_tcp_on_lane(lane, target).await?;
+        Ok((stream, fresh))
     }
 
     /// Opens a high-throughput TCP stream to a socket address (IPv6 fails closed).

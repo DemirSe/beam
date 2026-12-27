@@ -508,11 +508,12 @@ impl V2Transport {
         let started = Instant::now();
         for attempt in 0..2 {
             let mux = self.ensure_connected_inner(admission).await?;
-            let mut fresh_bulk_handshake = false;
-            let result = match lane {
-                V2TcpLane::Control => mux.open_tcp(target.clone()).await,
+            let result: Result<(V2TcpStream, bool), V2MuxError> = match lane {
+                V2TcpLane::Control => mux
+                    .open_tcp(target.clone())
+                    .await
+                    .map(|stream| (stream, false)),
                 V2TcpLane::Bulk => {
-                    let epoch_before = mux.bulk_epoch();
                     let forced_closed = {
                         #[cfg(test)]
                         {
@@ -525,26 +526,27 @@ impl V2Transport {
                             false
                         }
                     };
-                    let result = if forced_closed {
+                    if forced_closed {
                         Err(V2MuxError::Closed)
                     } else {
-                        mux.open_bulk_tcp(target.clone()).await
-                    };
-                    fresh_bulk_handshake = mux.bulk_epoch() != epoch_before;
-                    result
+                        mux.open_bulk_tcp_with_fresh(target.clone()).await
+                    }
                 }
             };
-            if fresh_bulk_handshake {
-                if let Some(gate) = self.inner.dial_gate.as_ref() {
-                    gate.record_success();
-                }
-                if let Some(tracker) = self.inner.activity.as_ref() {
-                    let rtt_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    tracker.record_dial_success(rtt_ms);
-                }
-            }
             match result {
-                Ok(stream) => return Ok(stream),
+                Ok((stream, fresh_bulk_handshake)) => {
+                    if fresh_bulk_handshake && matches!(lane, V2TcpLane::Bulk) {
+                        if let Some(gate) = self.inner.dial_gate.as_ref() {
+                            gate.record_success();
+                        }
+                        if let Some(tracker) = self.inner.activity.as_ref() {
+                            let rtt_ms =
+                                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            tracker.record_dial_success(rtt_ms);
+                        }
+                    }
+                    return Ok(stream);
+                }
                 Err(V2MuxError::Closed) if attempt == 0 => {
                     if matches!(lane, V2TcpLane::Bulk) && !mux.is_closed() {
                         continue;
