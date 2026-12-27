@@ -4,7 +4,8 @@
 //! On stream transports [`read_frame`] and [`write_frame`] prefix each body
 //! with a 4-byte big-endian length. Hostile length prefixes are rejected
 //! before any body allocation, and every allocation is bounded by
-//! [`MAX_ENCODED_FRAME_LEN`] and [`MAX_FRAME_PAYLOAD`].
+//! [`MAX_ENCODED_FRAME_LEN`], [`MAX_FRAME_PAYLOAD`], and
+//! [`MAX_TLS_ALIGNED_STREAM_PAYLOAD`].
 
 use std::io::ErrorKind;
 use std::net::Ipv4Addr;
@@ -31,6 +32,10 @@ const MAX_TARGET_ENCODED_LEN: usize = 1 + 1 + 2 + MAX_TARGET_LEN;
 
 /// Maximum encoded frame body length, excluding the 4-byte stream prefix.
 pub const MAX_ENCODED_FRAME_LEN: usize = 1 + 4 + MAX_TARGET_ENCODED_LEN + 2 + MAX_FRAME_PAYLOAD;
+
+/// Maximum `StreamData` payload that fits in one 16 KiB TLS record together
+/// with its 4-byte length prefix and 7-byte frame header.
+pub const MAX_TLS_ALIGNED_STREAM_PAYLOAD: usize = 16_384 - 4 - 7;
 
 /// Logical channel carried by a connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -802,6 +807,18 @@ mod tests {
         assert_eq!(FRAME_TAG_PING, 7);
         assert_eq!(FRAME_TAG_PONG, 8);
         assert_eq!(FRAME_TAG_STREAM_HALF_CLOSE, 9);
+    }
+
+    #[test]
+    fn max_tls_aligned_stream_payload_fills_exactly_one_tls_record() {
+        let frame = Frame::StreamData {
+            stream_id: 0x0102_0304,
+            data: Bytes::from(vec![0x5A; MAX_TLS_ALIGNED_STREAM_PAYLOAD]),
+        };
+        let mut wire = Vec::new();
+        encode_frame_prefixed(&frame, &mut wire).expect("encode aligned stream frame");
+        assert_eq!(wire.len(), 16_384);
+        assert_eq!(decode_frame(&wire[4..]).expect("decode frame"), frame);
     }
 
     #[test]

@@ -26,7 +26,8 @@ use tokio_rustls::client::TlsStream;
 
 use super::client::{V2ClientConfig, V2ClientError, V2Session};
 use super::frame::{
-    ChannelKind, CloseCode, Frame, TargetAddr, encode_frame_prefixed, read_frame_with_buf,
+    ChannelKind, CloseCode, Frame, MAX_TLS_ALIGNED_STREAM_PAYLOAD, TargetAddr,
+    encode_frame_prefixed, read_frame_with_buf,
 };
 use super::keepalive::{AdaptiveKeepalive, HybridChannelTracker, PowerState};
 use super::{MAX_FRAME_PAYLOAD, MAX_TARGET_LEN};
@@ -47,6 +48,11 @@ const MAX_PENDING_PINGS: usize = 32;
 const MIN_AUTO_PING_INTERVAL: Duration = Duration::from_millis(10);
 /// Minimum automatic pong deadline.
 const MIN_AUTO_PING_TIMEOUT: Duration = Duration::from_millis(10);
+/// Number of ping intervals tolerated before a pong deadline expires.
+const KEEPALIVE_TIMEOUT_INTERVALS: u32 = 3;
+/// Short backoff after a failed lazy `Bulk` connect so queued waiters fail
+/// fast instead of running serial handshakes during an outage.
+const BULK_CONNECT_FAILURE_BACKOFF: Duration = Duration::from_secs(1);
 /// TLS reader coalesce buffer capacity.
 const TLS_READ_BUF_CAPACITY: usize = 32 * 1024;
 /// Maximum concurrent fallback `StreamClose` delivery tasks per lane.
@@ -74,11 +80,10 @@ fn keepalive_timing(io_timeout: Duration) -> KeepaliveTiming {
             .min(io_timeout / 2)
             .max(MIN_AUTO_PING_INTERVAL)
     };
-    let timeout = keepalive
-        .timeout()
-        .min(interval)
-        .max(MIN_AUTO_PING_TIMEOUT)
-        .min(interval);
+    let timeout = interval
+        .saturating_mul(KEEPALIVE_TIMEOUT_INTERVALS)
+        .min(keepalive.timeout())
+        .max(MIN_AUTO_PING_TIMEOUT);
     KeepaliveTiming { interval, timeout }
 }
 
@@ -813,6 +818,7 @@ pub struct V2MuxClient {
     control: LaneState,
     bulk: AsyncMutex<Option<Arc<LaneState>>>,
     bulk_handle: Mutex<Option<Arc<LaneState>>>,
+    bulk_connect_backoff: Mutex<Option<tokio::time::Instant>>,
     bulk_epoch: AtomicU64,
     next_stream_id: AtomicU32,
     tracker: Mutex<HybridChannelTracker>,
@@ -876,6 +882,7 @@ impl V2MuxClient {
             control,
             bulk: AsyncMutex::new(None),
             bulk_handle: Mutex::new(None),
+            bulk_connect_backoff: Mutex::new(None),
             bulk_epoch: AtomicU64::new(0),
             next_stream_id: AtomicU32::new(1),
             tracker: Mutex::new(HybridChannelTracker::default()),
@@ -920,12 +927,29 @@ impl V2MuxClient {
         &self,
         target: TargetAddr,
     ) -> Result<(V2TcpStream, bool), V2MuxError> {
+        self.open_bulk_tcp_with_fresh_and_check(target, || Ok(()))
+            .await
+    }
+
+    /// Opens a Bulk TCP stream and re-checks `gate` before waiting on the Bulk
+    /// lane lock and again right after acquiring it, so a queued open can be
+    /// rejected when a connect outage starts while it waits.
+    pub async fn open_bulk_tcp_with_fresh_and_check<F>(
+        &self,
+        target: TargetAddr,
+        mut gate: F,
+    ) -> Result<(V2TcpStream, bool), V2MuxError>
+    where
+        F: FnMut() -> Result<(), V2MuxError>,
+    {
         validate_target_addr(&target)?;
+        gate()?;
         if self.control.is_closed() {
             return Err(V2MuxError::Closed);
         }
         let mut fresh = false;
         let mut guard = self.bulk.lock().await;
+        gate()?;
         if self.control.is_closed() {
             return Err(V2MuxError::Closed);
         }
@@ -940,14 +964,31 @@ impl V2MuxClient {
                 }
                 old.abort();
             }
+            if self.bulk_connect_backoff_active() {
+                return Err(V2MuxError::Closed);
+            }
             let candidates = snapshot_candidates(&self.server_candidates);
-            let session = V2Session::connect_candidates(
+            let session = match V2Session::connect_candidates(
                 candidates.iter().copied(),
                 &self.config,
                 ChannelKind::Bulk,
             )
-            .await?;
-            let tls_stream = session.into_tls_stream()?;
+            .await
+            {
+                Ok(session) => session,
+                Err(err) => {
+                    self.record_bulk_connect_failure();
+                    return Err(err.into());
+                }
+            };
+            let tls_stream = match session.into_tls_stream() {
+                Ok(stream) => stream,
+                Err(err) => {
+                    self.record_bulk_connect_failure();
+                    return Err(err.into());
+                }
+            };
+            self.clear_bulk_connect_backoff();
             let lane = Arc::new(LaneState::spawn(tls_stream, self.config.io_timeout));
             {
                 let Ok(mut slot) = self.bulk_handle.lock() else {
@@ -967,6 +1008,29 @@ impl V2MuxClient {
         let lane = guard.as_ref().ok_or(V2MuxError::Closed)?;
         let stream = self.open_tcp_on_lane(lane, target).await?;
         Ok((stream, fresh))
+    }
+
+    fn bulk_connect_backoff_active(&self) -> bool {
+        let Ok(backoff) = self.bulk_connect_backoff.lock() else {
+            return false;
+        };
+        backoff.is_some_and(|deadline| tokio::time::Instant::now() < deadline)
+    }
+
+    fn record_bulk_connect_failure(&self) {
+        let Some(deadline) = tokio::time::Instant::now().checked_add(BULK_CONNECT_FAILURE_BACKOFF)
+        else {
+            return;
+        };
+        if let Ok(mut backoff) = self.bulk_connect_backoff.lock() {
+            *backoff = Some(deadline);
+        }
+    }
+
+    fn clear_bulk_connect_backoff(&self) {
+        if let Ok(mut backoff) = self.bulk_connect_backoff.lock() {
+            *backoff = None;
+        }
     }
 
     /// Opens a high-throughput TCP stream to a socket address (IPv6 fails closed).
@@ -1316,7 +1380,7 @@ impl AsyncWrite for V2TcpStream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let n = buf.len().min(MAX_FRAME_PAYLOAD);
+        let n = buf.len().min(MAX_TLS_ALIGNED_STREAM_PAYLOAD);
         if let Some(mut reserve) = self.reserve.take() {
             match reserve.as_mut().poll(cx) {
                 Poll::Pending => {
@@ -1702,12 +1766,15 @@ mod tests {
         assert_eq!(default.interval, DEFAULT_ACTIVE_INTERVAL);
         assert_eq!(default.timeout, DEFAULT_KEEPALIVE_TIMEOUT);
         assert_eq!(keepalive_timing(Duration::from_secs(3600)), default);
+        let standard = keepalive_timing(Duration::from_secs(10));
+        assert_eq!(standard.interval, Duration::from_secs(5));
+        assert_eq!(standard.timeout, DEFAULT_KEEPALIVE_TIMEOUT);
         let tight = keepalive_timing(Duration::from_secs(2));
         assert_eq!(tight.interval, Duration::from_secs(1));
-        assert_eq!(tight.timeout, Duration::from_secs(1));
+        assert_eq!(tight.timeout, Duration::from_secs(3));
         let tiny = keepalive_timing(Duration::from_millis(1));
         assert_eq!(tiny.interval, MIN_AUTO_PING_INTERVAL);
-        assert_eq!(tiny.timeout, MIN_AUTO_PING_TIMEOUT);
+        assert_eq!(tiny.timeout, Duration::from_millis(30));
     }
 
     struct DropCount(Arc<AtomicUsize>);
@@ -1835,15 +1902,22 @@ mod tests {
     }
 
     fn test_client_config() -> Arc<V2ClientConfig> {
+        test_client_config_with_timeouts(Duration::from_secs(5))
+    }
+
+    fn test_client_config_with_timeouts(timeout: Duration) -> Arc<V2ClientConfig> {
         let (cert, _key) = crate::v2::tls::generate_self_signed("whatsapp.net")
             .expect("generate test certificate");
         let tls =
             crate::v2::tls::build_client_config_pinned(cert).expect("build pinned test TLS config");
-        Arc::new(V2ClientConfig::new(
+        let mut config = V2ClientConfig::new(
             tls,
             "whatsapp.net",
             zeroize::Zeroizing::new([0x11; crate::v2::AUTH_KEY_LEN]),
-        ))
+        );
+        config.connect_timeout = timeout;
+        config.handshake_timeout = timeout;
+        Arc::new(config)
     }
 
     fn test_mux_client(control: LaneState) -> V2MuxClient {
@@ -1853,6 +1927,7 @@ mod tests {
             control,
             bulk: AsyncMutex::new(None),
             bulk_handle: Mutex::new(None),
+            bulk_connect_backoff: Mutex::new(None),
             bulk_epoch: AtomicU64::new(0),
             next_stream_id: AtomicU32::new(1),
             tracker: Mutex::new(HybridChannelTracker::default()),
@@ -1895,6 +1970,7 @@ mod tests {
             control,
             bulk: AsyncMutex::new(Some(Arc::clone(&bulk))),
             bulk_handle: Mutex::new(Some(Arc::clone(&bulk))),
+            bulk_connect_backoff: Mutex::new(None),
             bulk_epoch: AtomicU64::new(0),
             next_stream_id: AtomicU32::new(1),
             tracker: Mutex::new(HybridChannelTracker::default()),
@@ -2026,6 +2102,80 @@ mod tests {
         })
         .await
         .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn bulk_connect_failure_backoff_fails_queued_waiters_without_serial_dials() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind stalling server");
+        let addr = listener.local_addr().expect("listener addr");
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_task = Arc::clone(&accepted);
+        let accept_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                accepted_task.fetch_add(1, Ordering::SeqCst);
+                held.push(stream);
+            }
+        });
+
+        let (lane, _probe) = test_lane().await;
+        let mut client = test_mux_client(lane);
+        client.server_candidates = Arc::new(RwLock::new(vec![addr]));
+        client.config = test_client_config_with_timeouts(Duration::from_millis(150));
+        let client = Arc::new(client);
+        let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 9);
+
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let client = Arc::clone(&client);
+            let target = target.clone();
+            tasks.push(tokio::spawn(
+                async move { client.open_bulk_tcp(target).await },
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let results = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut results = Vec::new();
+            for task in tasks {
+                results.push(task.await.expect("task join"));
+            }
+            results
+        })
+        .await
+        .expect("queued bulk opens timed out");
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "queued waiters must not start serial handshakes"
+        );
+        assert!(results.iter().all(Result::is_err));
+        assert_eq!(client.bulk_epoch(), 0);
+        client.abort();
+        accept_task.abort();
+    }
+
+    #[tokio::test]
+    async fn bulk_open_gate_recheck_rejects_without_dialing() {
+        let (lane, _probe) = test_lane().await;
+        let client = test_mux_client(lane);
+        let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 9);
+        let error = match client
+            .open_bulk_tcp_with_fresh_and_check(target, || Err(V2MuxError::Timeout))
+            .await
+        {
+            Ok(_) => panic!("gate rejection must fail the open"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, V2MuxError::Timeout));
+        assert_eq!(client.bulk_epoch(), 0);
+        client.abort();
     }
 
     fn test_closer(outbound: mpsc::Sender<Frame>) -> CloseDelivery {
@@ -2428,6 +2578,76 @@ mod tests {
             outbound_rx.try_recv().is_err(),
             "no ping before the next interval"
         );
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("keepalive task did not stop")
+            .expect("keepalive task join");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keepalive_loop_tolerates_slow_pong_but_closes_after_timeout() {
+        let (outbound, mut outbound_rx) = mpsc::channel::<Frame>(4);
+        let pending_pings = Arc::new(Mutex::new(HashMap::new()));
+        let write_waiters = Arc::new(Mutex::new(HashMap::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let (shutdown_tx, _) = watch::channel(false);
+        let shutdown = Arc::new(shutdown_tx);
+        let closer =
+            CloseDelivery::new(outbound.clone(), Arc::clone(&closed), Arc::clone(&shutdown));
+        let next_seq = Arc::new(AtomicU64::new(1));
+        let timing = keepalive_timing(Duration::from_secs(10));
+        assert_eq!(timing.interval, Duration::from_secs(5));
+        assert_eq!(timing.timeout, Duration::from_secs(15));
+        let task = tokio::spawn(run_keepalive_loop(
+            outbound,
+            Arc::clone(&pending_pings),
+            Arc::clone(&write_waiters),
+            Arc::clone(&next_seq),
+            timing,
+            closer,
+        ));
+
+        let first = tokio::time::timeout(Duration::from_secs(6), outbound_rx.recv())
+            .await
+            .expect("first ping timeout")
+            .expect("outbound closed");
+        assert_eq!(first, Frame::Ping { seq: 1 });
+        confirm_ping_written(&write_waiters, 1);
+
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert!(
+            !closed.load(Ordering::Acquire),
+            "a 6s pong delay must not close the lane"
+        );
+        assert!(!*shutdown.borrow());
+        assert_eq!(pending_pings.lock().expect("pings lock").len(), 1);
+
+        {
+            let mut map = pending_pings.lock().expect("pings lock");
+            let tx = map.remove(&1).expect("pending ping");
+            drop(map);
+            tx.send(1).expect("deliver delayed pong");
+        }
+        assert!(!closed.load(Ordering::Acquire));
+
+        let second = tokio::time::timeout(Duration::from_secs(6), outbound_rx.recv())
+            .await
+            .expect("second ping timeout")
+            .expect("outbound closed");
+        assert_eq!(second, Frame::Ping { seq: 2 });
+        confirm_ping_written(&write_waiters, 2);
+        tokio::time::sleep(Duration::from_secs(14)).await;
+        assert!(
+            !closed.load(Ordering::Acquire),
+            "lane must stay open until the pong timeout"
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(
+            closed.load(Ordering::Acquire),
+            "sustained silence past the pong timeout must close the lane"
+        );
+        assert!(*shutdown.borrow());
+        assert!(pending_pings.lock().expect("pings lock").is_empty());
         tokio::time::timeout(Duration::from_secs(1), task)
             .await
             .expect("keepalive task did not stop")
@@ -2911,7 +3131,7 @@ mod tests {
             tokio::task::yield_now().await;
         }
 
-        tokio::time::advance(Duration::from_millis(40)).await;
+        tokio::time::advance(Duration::from_millis(140)).await;
         tokio::task::yield_now().await;
         assert!(!lane.is_closed(), "pong timeout must not elapse early");
 
@@ -3000,7 +3220,7 @@ mod tests {
             tokio::task::yield_now().await;
         }
 
-        tokio::time::advance(Duration::from_millis(40)).await;
+        tokio::time::advance(Duration::from_millis(140)).await;
         tokio::task::yield_now().await;
         assert!(
             !lane.is_closed(),

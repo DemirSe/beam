@@ -34,6 +34,8 @@ pub const BULK_THRESHOLD_BYTES: usize = 256 * 1024;
 /// Maximum payload bytes carried in a single [`frame::Frame`].
 pub const MAX_FRAME_PAYLOAD: usize = 16 * 1024;
 
+pub use frame::MAX_TLS_ALIGNED_STREAM_PAYLOAD;
+
 /// Maximum number of configured identities per server.
 pub const MAX_USERS: usize = 64;
 

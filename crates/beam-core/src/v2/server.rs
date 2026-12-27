@@ -27,8 +27,8 @@ use tokio_rustls::server::TlsStream;
 use crate::tls::server::is_private_egress_ip;
 use crate::v2::auth::{AuthResult, IdentityStore, ReplayCache};
 use crate::v2::frame::{
-    AuthCode, ChannelKind, CloseCode, Frame, TargetAddr, encode_frame_prefixed, read_frame_max,
-    read_frame_with_buf, write_frame,
+    AuthCode, ChannelKind, CloseCode, Frame, MAX_TLS_ALIGNED_STREAM_PAYLOAD, TargetAddr,
+    encode_frame_prefixed, read_frame_max, read_frame_with_buf, write_frame,
 };
 use crate::v2::keepalive::DEFAULT_MAX_CONSECUTIVE_HIGH;
 use crate::v2::{MAX_FRAME_PAYLOAD, MAX_REPLAY_ENTRIES, PROTOCOL_VERSION, REPLAY_WINDOW_SECS};
@@ -1564,7 +1564,7 @@ async fn run_tcp_stream(
     idle_timeout: Duration,
 ) {
     let (mut target_read, mut target_write) = stream.into_split();
-    let mut buf = BytesMut::with_capacity(MAX_FRAME_PAYLOAD);
+    let mut buf = BytesMut::with_capacity(MAX_TLS_ALIGNED_STREAM_PAYLOAD);
     let mut write_buf = Vec::new();
     let idle = tokio::time::sleep(idle_timeout);
     tokio::pin!(idle);
@@ -1576,10 +1576,10 @@ async fn run_tcp_stream(
     let mut close_code = None;
 
     loop {
-        if buf.capacity() < MAX_FRAME_PAYLOAD {
-            buf.reserve(MAX_FRAME_PAYLOAD);
+        if buf.capacity() < MAX_TLS_ALIGNED_STREAM_PAYLOAD {
+            buf.reserve(MAX_TLS_ALIGNED_STREAM_PAYLOAD);
         }
-        let mut limited_read = (&mut target_read).take(MAX_FRAME_PAYLOAD as u64);
+        let mut limited_read = (&mut target_read).take(MAX_TLS_ALIGNED_STREAM_PAYLOAD as u64);
         let maybe_input = if let Some(input) = pending.take() {
             Some(input)
         } else {
@@ -1612,7 +1612,7 @@ async fn run_tcp_stream(
                             if let Some(next) = tokio::time::Instant::now().checked_add(idle_timeout) {
                                 idle.as_mut().reset(next);
                             }
-                            let data = if buf.len() <= MAX_FRAME_PAYLOAD / 2 {
+                            let data = if buf.len() <= MAX_TLS_ALIGNED_STREAM_PAYLOAD / 2 {
                                 let data = Bytes::copy_from_slice(&buf);
                                 buf.clear();
                                 data
