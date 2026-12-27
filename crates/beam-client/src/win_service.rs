@@ -34,7 +34,10 @@ use std::time::Duration;
 
 use beam_sys::windows::pipe::{CancelEvent, DEFAULT_PIPE_NAME};
 use beam_sys::windows::service::{ServiceEvent, ServiceState, ServiceStatusHandle, run_service};
-use beam_tun::{ProxyTcpStack, TunnelActivity, run_tun_engine_with_activity};
+use beam_tun::{
+    ProxyTcpStack, TunTransport, TunnelActivity, V2EngineConfig,
+    run_tun_engine_with_activity_and_transport,
+};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, error, info, warn};
 
@@ -610,12 +613,15 @@ async fn start_tunnel_with_config(
     mut config: ValidatedConfig,
     power_resume_rx: watch::Receiver<u64>,
 ) -> Result<Running, String> {
-    let server_addr = config.engine.client.server_addr;
+    let server_addr = config
+        .v2
+        .as_ref()
+        .and_then(|v2| v2.server_candidates.first().copied())
+        .unwrap_or(config.engine.client.server_addr);
     let auto_route = config.auto_route;
     let mtu = config.mtu;
     let strict_kill_switch = config.strict_kill_switch;
     let tun_dns_peer = config.tun_dns_peer;
-    let server_ips = config.server_ips.clone();
     let tun_cidr = config.tun_cidr.clone();
     let routes_path = shared.routes_path.clone();
 
@@ -640,6 +646,33 @@ async fn start_tunnel_with_config(
     info!(%ifname, mtu, %server_addr, "opened WinTun adapter");
 
     let active_if = ActivePhysicalInterface::new();
+
+    // Upstream dials must leave through the physical adapter, or they loop
+    // back into the tunnel they serve. With `tun.auto_route = false` the host
+    // keeps its own default route, so nothing needs protecting and a loopback
+    // or gateway-less setup still works.
+    if auto_route {
+        // Per-family protectors: Happy Eyeballs may race a candidate of
+        // either family, and each family's bind option only accepts its
+        // own sockets (`connect_candidate` selects by candidate family).
+        let protector_v4 = active_if.make_socket_protector(false);
+        let protector_v6 = active_if.make_socket_protector(true);
+        config.engine.client.socket_protector = Some(Arc::clone(&protector_v4));
+        config.engine.client.socket_protector_v6 = Some(Arc::clone(&protector_v6));
+        if let Some(v2) = config.v2.as_mut() {
+            v2.client.socket_protector = Some(protector_v4);
+            v2.client.socket_protector_v6 = Some(protector_v6);
+        }
+    }
+
+    let transport = match config.v2.take() {
+        Some(v2) => TunTransport::v2(V2EngineConfig::new(v2.client, v2.server_candidates)),
+        None => TunTransport::V1,
+    };
+    let server_ips = transport.server_candidate_ips(&config.engine.client);
+    let monitor_candidates = transport.server_candidates(&config.engine.client);
+    config.engine.route.exclude_ips = server_ips.clone().into();
+
     let guard = {
         let active_if = active_if.clone();
         tokio::task::spawn_blocking(move || {
@@ -661,17 +694,6 @@ async fn start_tunnel_with_config(
     };
     let routes = Arc::new(Mutex::new(Some(guard)));
 
-    // Upstream dials must leave through the physical adapter, or they loop
-    // back into the tunnel they serve. With `tun.auto_route = false` the host
-    // keeps its own default route, so nothing needs protecting and a loopback
-    // or gateway-less setup still works.
-    if auto_route {
-        // Per-family protectors: Happy Eyeballs may race a candidate of
-        // either family, and each family's bind option only accepts its
-        // own sockets (`connect_candidate` selects by candidate family).
-        config.engine.client.socket_protector = Some(active_if.make_socket_protector(false));
-        config.engine.client.socket_protector_v6 = Some(active_if.make_socket_protector(true));
-    }
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (network_reset_tx, network_reset_rx) = watch::channel(0_u64);
     config.engine.network_reset = Some(network_reset_rx);
@@ -689,7 +711,7 @@ async fn start_tunnel_with_config(
     let monitor = spawn_windows_network_monitor(
         ifname.clone(),
         tun_luid,
-        config.engine.client.resolved_server_addrs(),
+        monitor_candidates,
         auto_route,
         Arc::clone(&routes),
         active_if,
@@ -702,9 +724,16 @@ async fn start_tunnel_with_config(
 
     let stack = ProxyTcpStack::new(config.tcp_stack);
     let engine = tokio::spawn(async move {
-        run_tun_engine_with_activity(tun, stack, config.engine, shutdown_rx, Some(activity))
-            .await
-            .map_err(|err| err.to_string())
+        run_tun_engine_with_activity_and_transport(
+            tun,
+            stack,
+            config.engine,
+            transport,
+            shutdown_rx,
+            Some(activity),
+        )
+        .await
+        .map_err(|err| err.to_string())
     });
 
     Ok(Running {

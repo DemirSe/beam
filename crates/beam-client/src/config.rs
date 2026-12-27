@@ -10,6 +10,8 @@ use std::time::Duration;
 use base64::Engine as _;
 use beam_core::client::BeamClientConfig;
 use beam_core::reality::RealityClientConfig;
+use beam_core::v2::client::V2ClientConfig;
+use beam_core::v2::link;
 use beam_tun::{
     DEFAULT_XUDP_SHARDS, DnsConfig, DnsUpstream, IpNet, RoutePolicy, TcpStackConfig,
     TunEngineConfig, UdpBridgeConfig,
@@ -44,10 +46,14 @@ fn derive_tcp_socket_buffer_bytes(max_tcp_connections: usize) -> usize {
 }
 
 /// Top-level `beam-client` TOML configuration.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientFileConfig {
-    pub server: ServerSection,
+    #[serde(default)]
+    pub server: Option<ServerSection>,
+    /// Explicit Beam v2 `beam2://` link, mutually exclusive with `[server]`.
+    #[serde(default)]
+    pub v2_link: Option<String>,
     #[serde(default)]
     pub tun: TunSection,
     #[serde(default)]
@@ -56,6 +62,20 @@ pub struct ClientFileConfig {
     pub limits: LimitsSection,
     #[serde(default)]
     pub log: LogSection,
+}
+
+impl fmt::Debug for ClientFileConfig {
+    /// Never prints `v2_link` because it carries the shared key and pin.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientFileConfig")
+            .field("server", &self.server)
+            .field("v2_link", &self.v2_link.as_ref().map(|_| "<redacted>"))
+            .field("tun", &self.tun)
+            .field("dns", &self.dns)
+            .field("limits", &self.limits)
+            .field("log", &self.log)
+            .finish()
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -364,8 +384,24 @@ where
     }
 }
 
+/// Validated Beam v2 client state ready to build a [`beam_tun::TunTransport`].
+pub struct ValidatedV2Config {
+    pub client: V2ClientConfig,
+    pub server_candidates: Vec<SocketAddr>,
+}
+
+impl fmt::Debug for ValidatedV2Config {
+    /// Keeps key material, TLS state, and pins out of diagnostics.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ValidatedV2Config")
+            .field("client", &"<redacted>")
+            .field("server_candidates", &self.server_candidates)
+            .finish()
+    }
+}
+
 /// Validated runtime configuration ready for `beam-tun`.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct ValidatedConfig {
     pub tun_name: String,
     pub tun_cidr: String,
@@ -381,12 +417,15 @@ pub struct ValidatedConfig {
     pub auto_connect: bool,
     pub log_level: String,
     /// Every dial candidate IP (deduped, capped at
-    /// `MAX_DIAL_CANDIDATES`); element 0 is the primary. The route guards
-    /// install one OS host exclusion route per entry so no candidate's SYN
-    /// can enter the TUN and be dropped as excluded.
+    /// `MAX_DIAL_CANDIDATES`); element 0 is the primary. Runtime route guards
+    /// derive the same set from `TunTransport::server_candidate_ips`; this
+    /// snapshot remains for validation tests and diagnostics.
+    #[allow(dead_code)]
     pub server_ips: Vec<IpAddr>,
     pub engine: TunEngineConfig,
     pub tcp_stack: TcpStackConfig,
+    /// Present when the config selected Beam v2 via `v2_link`.
+    pub v2: Option<ValidatedV2Config>,
 }
 
 /// Published placeholder values from `config.client.example.toml`.
@@ -395,22 +434,18 @@ const SAMPLE_PUBLIC_KEY: &str = "WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo";
 const SAMPLE_SHORT_ID: &str = "0123456789abcdef";
 
 fn check_sample_placeholders(cfg: &ClientFileConfig) -> Option<String> {
+    let server = cfg.server.as_ref()?;
     let mut fields = Vec::new();
-    if cfg.server.address.trim() == SAMPLE_SERVER_ADDRESS {
+    if server.address.trim() == SAMPLE_SERVER_ADDRESS {
         fields.push("server.address");
     }
-    if cfg.server.public_key.trim() == SAMPLE_PUBLIC_KEY {
+    if server.public_key.trim() == SAMPLE_PUBLIC_KEY {
         fields.push("server.public_key");
     }
-    if cfg
-        .server
-        .short_id
-        .trim()
-        .eq_ignore_ascii_case(SAMPLE_SHORT_ID)
-    {
+    if server.short_id.trim().eq_ignore_ascii_case(SAMPLE_SHORT_ID) {
         fields.push("server.short_id");
     }
-    if cfg.server.user_id.is_nil() {
+    if server.user_id.is_nil() {
         fields.push("server.user_id");
     }
     if fields.is_empty() {
@@ -529,112 +564,198 @@ impl ClientFileConfig {
             ));
         }
 
-        let pk_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(self.server.public_key.trim())
-            .map_err(|_| ConfigError::Invalid("server.public_key is not valid base64url".into()))?;
-        let public_key: [u8; 32] = pk_bytes.try_into().map_err(|_| {
-            ConfigError::Invalid("server.public_key must decode to 32 bytes".into())
-        })?;
-        if public_key == [0u8; 32] {
-            return Err(ConfigError::Invalid(
-                "server.public_key must not be all zeroes".into(),
-            ));
-        }
+        let ClientFileConfig {
+            server,
+            v2_link,
+            tun,
+            dns,
+            limits,
+            log,
+        } = self;
 
-        let reality = RealityClientConfig::new(public_key, &self.server.short_id, &self.server.sni)
-            .map_err(|e| ConfigError::Invalid(e.to_string()))?;
-
-        IpNet::parse_cidr(&self.tun.address)
-            .ok_or_else(|| ConfigError::Invalid("tun.address must be valid IPv4 CIDR".into()))?;
-        let tun_dns_peer = if self.dns.enabled {
-            // Without a peer address the resolver has no tunnel address to
-            // answer on, and DNS would stay in the clear while appearing routed.
-            Some(derive_tun_peer_ipv4(&self.tun.address).ok_or_else(|| {
-                ConfigError::Invalid(format!(
-                    "tun.address {} has no DNS peer address; with [dns] enabled = true the prefix must be <= /30",
-                    self.tun.address
-                ))
-            })?)
-        } else {
-            None
-        };
-        let dns_cfg = if self.dns.enabled {
-            if self.dns.cache_size > 16_384 {
-                return Err(ConfigError::Invalid(
-                    "dns.cache_size must be <= 16384".into(),
-                ));
-            }
-            if self.dns.stale_grace_secs > 86_400 {
-                return Err(ConfigError::Invalid(
-                    "dns.stale_grace_secs must be <= 86400 (0 disables serve-stale)".into(),
-                ));
-            }
-            if !(200..=30_000).contains(&self.dns.query_timeout_ms) {
-                return Err(ConfigError::Invalid(
-                    "dns.query_timeout_ms must be in 200..=30000".into(),
-                ));
-            }
-            let upstream = DnsUpstream::parse(&self.dns.upstream)
-                .map_err(|e| ConfigError::Invalid(format!("dns.upstream: {e}")))?;
-            let mut cfg = DnsConfig::new(upstream);
-            cfg.cache_size = self.dns.cache_size;
-            cfg.query_timeout = Duration::from_millis(self.dns.query_timeout_ms);
-            cfg.stale_grace = Duration::from_secs(self.dns.stale_grace_secs);
-            cfg.tun_dns_peer = tun_dns_peer;
-            Some(cfg)
-        } else {
-            None
-        };
-
-        // Resolve last, after every cheap synchronous validation above,
-        // and before the TUN exists: after `auto_route` installs the
-        // default route the platform resolver would loop through our own
-        // tunnel and DNS interceptor. The blocking resolver itself has no
-        // caller-controlled deadline (glibc bounds it by resolv.conf
-        // timeout x attempts x search expansion), so production callers
-        // use the bounded entry points (`load_bounded`,
-        // `parse_and_validate_bounded`, and their async forms), which
-        // abandon the wait after `HOSTNAME_RESOLUTION_DEADLINE` instead
-        // of stalling startup, `--check`, or IPC threads on a broken
-        // resolver. The abandoned thread is not killed; it finishes its
-        // resolver call and drops the result.
-        let server_candidates = resolve_server_candidates(&self.server.address)?;
-        let Some(&server_addr) = server_candidates.first() else {
-            return Err(ConfigError::Invalid(
-                "server.address resolved to no usable address".into(),
-            ));
-        };
-        let mut client =
-            BeamClientConfig::new(server_addr, reality, *self.server.user_id.as_bytes());
-        client.server_addrs = server_candidates[1..].to_vec();
-        client.handshake_timeout = Duration::from_millis(self.limits.handshake_timeout_ms);
-        client.idle_timeout = Duration::from_millis(self.limits.idle_timeout_ms);
-        // Linux desktops get the same 256 KiB initial `TCP_NOTSENT_LOWAT`
-        // as Android, inside the adaptive `TCP_INFO` tracker's 32-256 KiB
-        // clamp. Windows has no `TCP_NOTSENT_LOWAT` / `TCP_INFO`, so it
-        // stays `None`.
-        #[cfg(target_os = "linux")]
-        {
-            client.upstream_tcp_notsent_lowat = Some(256 * 1024);
-        }
-
-        let server_ips: Vec<IpAddr> = {
-            let mut ips = Vec::with_capacity(server_candidates.len());
-            for addr in &server_candidates {
-                if !ips.contains(&addr.ip()) {
-                    ips.push(addr.ip());
+        let (tun_dns_peer, dns_cfg, client, server_ips, exclude_ips, v2) = match (server, v2_link) {
+            (Some(server), None) => {
+                let pk_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(server.public_key.trim())
+                    .map_err(|_| {
+                        ConfigError::Invalid("server.public_key is not valid base64url".into())
+                    })?;
+                let public_key: [u8; 32] = pk_bytes.try_into().map_err(|_| {
+                    ConfigError::Invalid("server.public_key must decode to 32 bytes".into())
+                })?;
+                if public_key == [0u8; 32] {
+                    return Err(ConfigError::Invalid(
+                        "server.public_key must not be all zeroes".into(),
+                    ));
                 }
+
+                let reality = RealityClientConfig::new(public_key, &server.short_id, &server.sni)
+                    .map_err(|e| ConfigError::Invalid(e.to_string()))?;
+
+                IpNet::parse_cidr(&tun.address).ok_or_else(|| {
+                    ConfigError::Invalid("tun.address must be valid IPv4 CIDR".into())
+                })?;
+                let tun_dns_peer = if dns.enabled {
+                    // Without a peer address the resolver has no tunnel address to
+                    // answer on, and DNS would stay in the clear while appearing routed.
+                    Some(derive_tun_peer_ipv4(&tun.address).ok_or_else(|| {
+                            ConfigError::Invalid(format!(
+                                "tun.address {} has no DNS peer address; with [dns] enabled = true the prefix must be <= /30",
+                                tun.address
+                            ))
+                        })?)
+                } else {
+                    None
+                };
+                let dns_cfg = if dns.enabled {
+                    if dns.cache_size > 16_384 {
+                        return Err(ConfigError::Invalid(
+                            "dns.cache_size must be <= 16384".into(),
+                        ));
+                    }
+                    if dns.stale_grace_secs > 86_400 {
+                        return Err(ConfigError::Invalid(
+                            "dns.stale_grace_secs must be <= 86400 (0 disables serve-stale)".into(),
+                        ));
+                    }
+                    if !(200..=30_000).contains(&dns.query_timeout_ms) {
+                        return Err(ConfigError::Invalid(
+                            "dns.query_timeout_ms must be in 200..=30000".into(),
+                        ));
+                    }
+                    let upstream = DnsUpstream::parse(&dns.upstream)
+                        .map_err(|e| ConfigError::Invalid(format!("dns.upstream: {e}")))?;
+                    let mut cfg = DnsConfig::new(upstream);
+                    cfg.cache_size = dns.cache_size;
+                    cfg.query_timeout = Duration::from_millis(dns.query_timeout_ms);
+                    cfg.stale_grace = Duration::from_secs(dns.stale_grace_secs);
+                    cfg.tun_dns_peer = tun_dns_peer;
+                    Some(cfg)
+                } else {
+                    None
+                };
+
+                // Resolve last, after every cheap synchronous validation above,
+                // and before the TUN exists: after `auto_route` installs the
+                // default route the platform resolver would loop through our own
+                // tunnel and DNS interceptor. The blocking resolver itself has no
+                // caller-controlled deadline (glibc bounds it by resolv.conf
+                // timeout x attempts x search expansion), so production callers
+                // use the bounded entry points (`load_bounded`,
+                // `parse_and_validate_bounded`, and their async forms), which
+                // abandon the wait after `HOSTNAME_RESOLUTION_DEADLINE` instead
+                // of stalling startup, `--check`, or IPC threads on a broken
+                // resolver. The abandoned thread is not killed; it finishes its
+                // resolver call and drops the result.
+                let server_candidates = resolve_server_candidates(&server.address)?;
+                let Some(&server_addr) = server_candidates.first() else {
+                    return Err(ConfigError::Invalid(
+                        "server.address resolved to no usable address".into(),
+                    ));
+                };
+                let mut client =
+                    BeamClientConfig::new(server_addr, reality, *server.user_id.as_bytes());
+                client.server_addrs = server_candidates[1..].to_vec();
+                client.handshake_timeout = Duration::from_millis(limits.handshake_timeout_ms);
+                client.idle_timeout = Duration::from_millis(limits.idle_timeout_ms);
+                // Linux desktops get the same 256 KiB initial `TCP_NOTSENT_LOWAT`
+                // as Android, inside the adaptive `TCP_INFO` tracker's 32-256 KiB
+                // clamp. Windows has no `TCP_NOTSENT_LOWAT` / `TCP_INFO`, so it
+                // stays `None`.
+                #[cfg(target_os = "linux")]
+                {
+                    client.upstream_tcp_notsent_lowat = Some(256 * 1024);
+                }
+
+                let server_ips: Vec<IpAddr> = {
+                    let mut ips = Vec::with_capacity(server_candidates.len());
+                    for addr in &server_candidates {
+                        if !ips.contains(&addr.ip()) {
+                            ips.push(addr.ip());
+                        }
+                    }
+                    ips
+                };
+                // Every candidate is excluded, not just the primary: whichever
+                // address wins the Happy Eyeballs race must never route back into
+                // the TUN it serves.
+                let exclude_ips: Vec<IpAddr> =
+                    server_candidates.iter().map(|addr| addr.ip()).collect();
+
+                (tun_dns_peer, dns_cfg, client, server_ips, exclude_ips, None)
             }
-            ips
+            (None, Some(v2_link)) => {
+                if dns.enabled {
+                    return Err(ConfigError::Invalid(
+                        beam_tun::EngineError::V2DnsUnsupported.to_string(),
+                    ));
+                }
+                IpNet::parse_cidr(&tun.address).ok_or_else(|| {
+                    ConfigError::Invalid("tun.address must be valid IPv4 CIDR".into())
+                })?;
+
+                // Link errors carry static reasons, never the input bytes.
+                let parsed = link::parse(v2_link.trim())
+                    .map_err(|err| ConfigError::Invalid(format!("v2_link: {err}")))?;
+                // `from_link` refuses a missing or malformed 43-char `pin=`.
+                let v2_client = V2ClientConfig::from_link(&parsed)
+                    .map_err(|err| ConfigError::Invalid(format!("v2_link: {err}")))?;
+
+                let address = format!("{}:{}", parsed.host, parsed.port);
+                let server_candidates = resolve_server_candidates(&address).map_err(|_| {
+                    ConfigError::Invalid("v2_link host does not resolve to a usable address".into())
+                })?;
+                let Some(&server_addr) = server_candidates.first() else {
+                    return Err(ConfigError::Invalid(
+                        "v2_link host resolved to no usable address".into(),
+                    ));
+                };
+
+                // `TunEngineConfig` still carries a v1 client shape. The v2
+                // transport never dials it, so use a non-secret fail-closed
+                // placeholder with the real resolved candidates.
+                let reality = RealityClientConfig::new([0u8; 32], "00", parsed.sni.clone())
+                    .map_err(|err| ConfigError::Invalid(format!("v2_link: {err}")))?;
+                let mut client = BeamClientConfig::new(server_addr, reality, [0u8; 16]);
+                client.server_addrs = server_candidates[1..].to_vec();
+                client.handshake_timeout = Duration::from_millis(limits.handshake_timeout_ms);
+                client.idle_timeout = Duration::from_millis(limits.idle_timeout_ms);
+                #[cfg(target_os = "linux")]
+                {
+                    client.upstream_tcp_notsent_lowat = Some(256 * 1024);
+                }
+
+                let server_ips: Vec<IpAddr> = {
+                    let mut ips = Vec::with_capacity(server_candidates.len());
+                    for addr in &server_candidates {
+                        if !ips.contains(&addr.ip()) {
+                            ips.push(addr.ip());
+                        }
+                    }
+                    ips
+                };
+                let exclude_ips = server_ips.clone();
+                let v2 = ValidatedV2Config {
+                    client: v2_client,
+                    server_candidates,
+                };
+                (None, None, client, server_ips, exclude_ips, Some(v2))
+            }
+            (Some(_), Some(_)) => {
+                return Err(ConfigError::Invalid(
+                    "config must specify exactly one of [server] or v2_link".into(),
+                ));
+            }
+            (None, None) => {
+                return Err(ConfigError::Invalid(
+                    "config must specify [server] or v2_link".into(),
+                ));
+            }
         };
-        // Every candidate is excluded, not just the primary: whichever
-        // address wins the Happy Eyeballs race must never route back into
-        // the TUN it serves.
-        let exclude_ips: Vec<IpAddr> = server_candidates.iter().map(|addr| addr.ip()).collect();
 
         let route = RoutePolicy {
-            reject_quic: self.tun.reject_quic,
-            drop_private_destinations: self.tun.drop_private_destinations,
+            reject_quic: tun.reject_quic,
+            drop_private_destinations: tun.drop_private_destinations,
             exclude_ips: exclude_ips.into(),
             intercept_dns: dns_cfg.is_some(),
         };
@@ -642,13 +763,13 @@ impl ClientFileConfig {
         let engine = TunEngineConfig {
             client,
             route,
-            max_tcp_connections: self.limits.max_tcp_connections,
+            max_tcp_connections: limits.max_tcp_connections,
             // Same as `client.idle_timeout`, so Linux write and read deadlines
             // stay as they were; read timeouts are exactly the classic cap.
-            tcp_relay_idle_timeout: Some(Duration::from_millis(self.limits.idle_timeout_ms)),
+            tcp_relay_idle_timeout: Some(Duration::from_millis(limits.idle_timeout_ms)),
             udp: UdpBridgeConfig {
-                max_sessions: self.limits.max_udp_sessions,
-                idle_timeout: Duration::from_millis(self.limits.idle_timeout_ms.min(60_000)),
+                max_sessions: limits.max_udp_sessions,
+                idle_timeout: Duration::from_millis(limits.idle_timeout_ms.min(60_000)),
                 max_shards: DEFAULT_XUDP_SHARDS,
             },
             dns: dns_cfg,
@@ -656,26 +777,27 @@ impl ClientFileConfig {
         };
 
         let tcp_stack = TcpStackConfig {
-            mtu: self.tun.mtu,
-            max_connections: self.limits.max_tcp_connections,
-            socket_buffer_bytes: derive_tcp_socket_buffer_bytes(self.limits.max_tcp_connections),
-            handshake_timeout_ms: self.limits.handshake_timeout_ms,
-            idle_timeout_ms: self.limits.idle_timeout_ms,
+            mtu: tun.mtu,
+            max_connections: limits.max_tcp_connections,
+            socket_buffer_bytes: derive_tcp_socket_buffer_bytes(limits.max_tcp_connections),
+            handshake_timeout_ms: limits.handshake_timeout_ms,
+            idle_timeout_ms: limits.idle_timeout_ms,
         };
 
         Ok(ValidatedConfig {
-            tun_name: self.tun.name,
-            tun_cidr: self.tun.address,
+            tun_name: tun.name,
+            tun_cidr: tun.address,
             bypass_cidrs,
             tun_dns_peer,
-            mtu: self.tun.mtu,
-            auto_route: self.tun.auto_route,
-            strict_kill_switch: self.tun.strict_kill_switch,
-            auto_connect: self.tun.auto_connect,
-            log_level: self.log.level,
+            mtu: tun.mtu,
+            auto_route: tun.auto_route,
+            strict_kill_switch: tun.strict_kill_switch,
+            auto_connect: tun.auto_connect,
+            log_level: log.level,
             server_ips,
             engine,
             tcp_stack,
+            v2,
         })
     }
 }
@@ -1361,14 +1483,15 @@ mod tests {
     #[test]
     fn debug_output_redacts_server_credentials() {
         let cfg: ClientFileConfig = toml::from_str(EXAMPLE).expect("example parses");
-        let user_id = cfg.server.user_id.to_string();
+        let server = cfg.server.as_ref().expect("server section");
+        let user_id = server.user_id.to_string();
         let secrets = [
             "user_id",
             "public_key",
             "short_id",
             user_id.as_str(),
-            cfg.server.public_key.as_str(),
-            cfg.server.short_id.as_str(),
+            server.public_key.as_str(),
+            server.short_id.as_str(),
         ];
 
         let rendered = format!("{cfg:?}");
@@ -1378,12 +1501,151 @@ mod tests {
             assert!(!rendered.contains(secret), "leaked {secret} in {rendered}");
         }
 
-        let server_only = format!("{:?}", cfg.server);
+        let server_only = format!("{:?}", server);
         for secret in secrets {
             assert!(
                 !server_only.contains(secret),
                 "leaked {secret} in {server_only}"
             );
+        }
+    }
+
+    const TEST_V2_KEY_B64: &str = "ERgfJi00O0JJUFdeZWxzeoGIj5adpKuyucDHztXc4-o";
+
+    fn test_v2_pin() -> String {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x5au8; 32])
+    }
+
+    fn test_v2_link(host_port: &str, pin: Option<&str>) -> String {
+        let mut link = format!("beam2://{TEST_V2_KEY_B64}@{host_port}?sni=whatsapp.net&name=test");
+        if let Some(pin) = pin {
+            link.push_str("&pin=");
+            link.push_str(pin);
+        }
+        link
+    }
+
+    fn v2_config(link: &str, dns_enabled: bool) -> String {
+        format!(
+            "v2_link = \"{link}\"\n\n\
+             [tun]\nname = \"beamtun0\"\naddress = \"172.19.0.1/30\"\nmtu = 1500\n\
+             auto_route = true\nreject_quic = true\n\n\
+             [dns]\nenabled = {dns_enabled}\n\n\
+             [log]\nlevel = \"info\"\n"
+        )
+    }
+
+    #[test]
+    fn valid_v2_config_parses_and_pre_resolves_candidates() {
+        let pin = test_v2_pin();
+        let link = test_v2_link("localhost:8443", Some(&pin));
+        let raw = v2_config(&link, false);
+        let mut cfg = ClientFileConfig::parse_and_validate(&raw).expect("v2 config valid");
+        let v2 = cfg.v2.as_ref().expect("v2 selected");
+        assert!(!v2.server_candidates.is_empty());
+        assert!(v2.server_candidates.iter().all(|addr| addr.port() == 8443));
+        assert_eq!(v2.server_candidates[0], cfg.engine.client.server_addr);
+        assert!(cfg.engine.dns.is_none());
+        assert_eq!(cfg.tun_dns_peer, None);
+
+        let expected_ips: Vec<IpAddr> = {
+            let mut ips = Vec::new();
+            for addr in &v2.server_candidates {
+                if !ips.contains(&addr.ip()) {
+                    ips.push(addr.ip());
+                }
+            }
+            ips
+        };
+        assert_eq!(cfg.server_ips, expected_ips);
+        for ip in &expected_ips {
+            assert!(cfg.engine.route.exclude_ips.contains(*ip));
+        }
+
+        // The selected transport exposes the v2 candidates, not the v1
+        // placeholder client's view.
+        let v2 = cfg.v2.take().expect("v2 config");
+        let expected_candidates = v2.server_candidates.clone();
+        let transport = beam_tun::TunTransport::v2(beam_tun::V2EngineConfig::new(
+            v2.client,
+            v2.server_candidates,
+        ));
+        assert!(transport.is_v2());
+        assert_eq!(
+            transport.server_candidate_ips(&cfg.engine.client),
+            expected_ips
+        );
+        assert_eq!(
+            transport.server_candidates(&cfg.engine.client),
+            expected_candidates
+        );
+    }
+
+    #[test]
+    fn v2_link_and_server_are_mutually_exclusive_and_required() {
+        let pin = test_v2_pin();
+        let link = test_v2_link("127.0.0.1:8443", Some(&pin));
+        let both = format!("v2_link = \"{link}\"\n{EXAMPLE}");
+        let err = ClientFileConfig::parse_and_validate(&both)
+            .expect_err("both [server] and v2_link must be rejected");
+        assert!(err.to_string().contains("exactly one"), "{err}");
+
+        let neither = "[tun]\nmtu = 1500\n";
+        let err = ClientFileConfig::parse_and_validate(neither)
+            .expect_err("missing [server] and v2_link must be rejected");
+        let message = err.to_string();
+        assert!(
+            message.contains("[server]") && message.contains("v2_link"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn v2_link_requires_a_certificate_pin() {
+        let link = test_v2_link("127.0.0.1:8443", None);
+        let raw = v2_config(&link, false);
+        let err = ClientFileConfig::parse_and_validate(&raw)
+            .expect_err("v2 link without pin must be rejected");
+        let message = err.to_string();
+        assert!(message.contains("pin"), "{message}");
+        assert!(!message.contains(TEST_V2_KEY_B64), "{message}");
+        assert!(!message.contains(&link), "{message}");
+    }
+
+    #[test]
+    fn v2_link_rejects_built_in_dns() {
+        let pin = test_v2_pin();
+        let link = test_v2_link("127.0.0.1:8443", Some(&pin));
+        let raw = v2_config(&link, true);
+        let err = ClientFileConfig::parse_and_validate(&raw)
+            .expect_err("v2 config with dns.enabled = true must be rejected");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "{}: {}",
+                "invalid configuration",
+                beam_tun::EngineError::V2DnsUnsupported
+            )
+        );
+    }
+
+    #[test]
+    fn debug_output_redacts_v2_link_key_and_pin() {
+        let pin = test_v2_pin();
+        let link = test_v2_link("127.0.0.1:8443", Some(&pin));
+        let raw = v2_config(&link, false);
+        let parsed: ClientFileConfig = toml::from_str(&raw).expect("v2 raw parses");
+        let rendered = format!("{parsed:?}");
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+        let validated = ClientFileConfig::parse_and_validate(&raw).expect("v2 valid");
+        let validated_rendered = format!("{validated:?}");
+        for rendered in [rendered.as_str(), validated_rendered.as_str()] {
+            for secret in [link.as_str(), "beam2://", TEST_V2_KEY_B64, pin.as_str()] {
+                assert!(
+                    !rendered.contains(secret),
+                    "leaked {secret} in debug output: {rendered}"
+                );
+            }
         }
     }
 

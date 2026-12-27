@@ -43,7 +43,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[cfg(target_os = "linux")]
-use beam_tun::{ProxyTcpStack, TunnelActivity, run_tun_engine_with_activity};
+use beam_tun::{
+    ProxyTcpStack, TunTransport, TunnelActivity, V2EngineConfig,
+    run_tun_engine_with_activity_and_transport,
+};
 #[cfg(target_os = "linux")]
 use tokio::sync::watch;
 #[cfg(target_os = "linux")]
@@ -524,6 +527,14 @@ fn read_bounded(reader: &mut impl std::io::Read) -> std::io::Result<String> {
 /// Runs the Linux TUN engine in the foreground.
 #[cfg(target_os = "linux")]
 async fn run_client(mut cfg: ValidatedConfig) -> Result<(), Box<dyn std::error::Error>> {
+    let transport = match cfg.v2.take() {
+        Some(v2) => TunTransport::v2(V2EngineConfig::new(v2.client, v2.server_candidates)),
+        None => TunTransport::V1,
+    };
+    let server_ips = transport.server_candidate_ips(&cfg.engine.client);
+    let server_candidates = transport.server_candidates(&cfg.engine.client);
+    cfg.engine.route.exclude_ips = server_ips.clone().into();
+
     let tun = AsyncLinuxTun::open(&cfg.tun_name, cfg.mtu)?;
     let actual_name = tun.name().to_owned();
     info!(ifname = %actual_name, mtu = cfg.mtu, "opened Linux TUN device");
@@ -533,7 +544,7 @@ async fn run_client(mut cfg: ValidatedConfig) -> Result<(), Box<dyn std::error::
         &cfg.tun_cidr,
         cfg.mtu,
         cfg.auto_route,
-        cfg.server_ips.clone(),
+        server_ips,
         &cfg.bypass_cidrs,
         cfg.tun_dns_peer,
     )?));
@@ -546,7 +557,7 @@ async fn run_client(mut cfg: ValidatedConfig) -> Result<(), Box<dyn std::error::
 
     let mut monitor_handle = spawn_network_monitor(
         actual_name.clone(),
-        cfg.engine.client.resolved_server_addrs(),
+        server_candidates,
         cfg.auto_route,
         Arc::clone(&routes),
         Arc::clone(&activity),
@@ -575,8 +586,15 @@ async fn run_client(mut cfg: ValidatedConfig) -> Result<(), Box<dyn std::error::
     });
 
     let stack = ProxyTcpStack::new(cfg.tcp_stack);
-    let res =
-        run_tun_engine_with_activity(tun, stack, cfg.engine, shutdown_rx, Some(activity)).await;
+    let res = run_tun_engine_with_activity_and_transport(
+        tun,
+        stack,
+        cfg.engine,
+        transport,
+        shutdown_rx,
+        Some(activity),
+    )
+    .await;
     let _ = shutdown_tx.send(true);
     signal_handle.abort();
     if tokio::time::timeout(Duration::from_secs(5), &mut monitor_handle)

@@ -213,3 +213,47 @@ fn check_reports_disabled_dns() {
         "expected disabled DNS summary in stdout: {stdout}"
     );
 }
+
+#[test]
+fn check_v2_config_succeeds_without_leaking_link_secrets() {
+    // Synthetic test identity and certificate pin; never real credentials.
+    let key = "ERgfJi00O0JJUFdeZWxzeoGIj5adpKuyucDHztXc4-o";
+    let pin = "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI";
+    let link = format!("beam2://{key}@localhost:8443?sni=whatsapp.net&name=test&pin={pin}");
+    let raw = format!(
+        "v2_link = \"{link}\"\n\n\
+         [tun]\nname = \"beamtun0\"\naddress = \"172.19.0.1/30\"\nmtu = 1500\n\
+         auto_route = true\nreject_quic = true\n\n\
+         [dns]\nenabled = false\n\n\
+         [log]\nlevel = \"info\"\n"
+    );
+    let file = TempFile::write("v2-check", &raw);
+
+    let output = bin()
+        .args(["--check", "--config"])
+        .arg(file.path())
+        .output()
+        .expect("spawn beam-client");
+
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stdout.contains("OK: config valid (tun=beamtun0, mtu=1500"),
+        "unexpected stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("DNS: disabled"),
+        "expected disabled DNS summary in stdout: {stdout}"
+    );
+    for secret in [link.as_str(), key, pin, "beam2://"] {
+        assert!(
+            !stdout.contains(secret),
+            "secret leaked in stdout: {stdout}"
+        );
+        assert!(
+            !stderr.contains(secret),
+            "secret leaked in stderr: {stderr}"
+        );
+    }
+}
