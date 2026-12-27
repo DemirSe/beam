@@ -12,7 +12,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use beam_core::v2::auth::{IdentityStore, UserIdentity, compute_auth_mac};
 use beam_core::v2::client::{V2ClientConfig, V2ClientError, V2Session};
 use beam_core::v2::frame::{
-    AuthCode, ChannelKind, CloseCode, Frame, TargetAddr, read_frame, write_frame,
+    AuthCode, ChannelKind, CloseCode, Frame, TargetAddr, encode_frame_prefixed, read_frame,
+    write_frame,
 };
 use beam_core::v2::server::{ConnectionOutcome, V2ServerConfig, V2ServerError, handle_connection};
 use beam_core::v2::tls::{
@@ -304,6 +305,34 @@ fn auth_hello(
     }
 }
 
+async fn write_tls_chunk(stream: &mut TlsStream<TcpStream>, chunk: &[u8]) {
+    timeout(IO_TIMEOUT, stream.write_all(chunk))
+        .await
+        .expect("partial write timed out")
+        .expect("partial write");
+    timeout(IO_TIMEOUT, stream.flush())
+        .await
+        .expect("partial flush timed out")
+        .expect("partial flush");
+    tokio::task::yield_now().await;
+}
+
+async fn write_partial_frame(stream: &mut TlsStream<TcpStream>, wire: &[u8]) {
+    assert!(wire.len() > 4, "encoded frame has prefix and body");
+    let (prefix, body) = wire.split_at(4);
+    write_tls_chunk(stream, &prefix[..1]).await;
+    write_tls_chunk(stream, &prefix[1..3]).await;
+    write_tls_chunk(stream, &prefix[3..]).await;
+    let mut offset = 0usize;
+    let mut step = 1usize;
+    while offset < body.len() {
+        let end = (offset + step).min(body.len());
+        write_tls_chunk(stream, &body[offset..end]).await;
+        offset = end;
+        step = (step % 3) + 1;
+    }
+}
+
 async fn read_stream_until(
     session: &mut V2Session,
     stream_id: u32,
@@ -536,6 +565,129 @@ async fn version_mismatch_valid_vs_invalid_key() {
         assert!(
             bytes.is_empty(),
             "invalid key with wrong version received {} oracle bytes",
+            bytes.len()
+        );
+        assert_eq!(server.next_outcome().await, ConnectionOutcome::Rejected);
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raw_tls_partial_auth_and_ping_frames_accepted() {
+    timeout(TEST_TIMEOUT, async {
+        let TlsMaterial {
+            server: server_tls,
+            client: client_tls,
+        } = tls_material();
+        let config = server_config(server_tls, alice_bob_identities(), false);
+        let mut server = TestServer::start(config).await;
+
+        let mut raw = raw_tls_connect(server.addr, Arc::clone(&client_tls)).await;
+        let hello = auth_hello(
+            &test_key(0x11),
+            PROTOCOL_VERSION,
+            ChannelKind::Control,
+            [0x51; NONCE_LEN],
+        );
+        let mut hello_wire = Vec::new();
+        encode_frame_prefixed(&hello, &mut hello_wire).expect("encode hello");
+        write_partial_frame(&mut raw, &hello_wire).await;
+
+        let ack = timeout(IO_TIMEOUT, read_frame(&mut raw))
+            .await
+            .expect("ack timeout")
+            .expect("ack read")
+            .expect("ack frame");
+        assert_eq!(
+            ack,
+            Frame::AuthAck {
+                version: PROTOCOL_VERSION,
+                ok: true,
+                code: AuthCode::Ok,
+            }
+        );
+
+        let seq = 0x0102_0304_0506_0708u64;
+        let mut ping_wire = Vec::new();
+        encode_frame_prefixed(&Frame::Ping { seq }, &mut ping_wire).expect("encode ping");
+        write_partial_frame(&mut raw, &ping_wire).await;
+
+        let pong = timeout(IO_TIMEOUT, read_frame(&mut raw))
+            .await
+            .expect("pong timeout")
+            .expect("pong read")
+            .expect("pong frame");
+        assert_eq!(pong, Frame::Pong { seq });
+
+        timeout(IO_TIMEOUT, raw.shutdown())
+            .await
+            .expect("shutdown timeout")
+            .expect("shutdown");
+        assert_eq!(
+            server.next_outcome().await,
+            ConnectionOutcome::Accepted {
+                user_name: "alice".to_owned(),
+                channel: ChannelKind::Control,
+            }
+        );
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raw_tls_truncated_auth_frames_rejected_silently() {
+    timeout(TEST_TIMEOUT, async {
+        let TlsMaterial {
+            server: server_tls,
+            client: client_tls,
+        } = tls_material();
+        let config = server_config(server_tls, alice_bob_identities(), false);
+        let mut server = TestServer::start(config).await;
+
+        let hello_a = auth_hello(
+            &test_key(0x11),
+            PROTOCOL_VERSION,
+            ChannelKind::Control,
+            [0x52; NONCE_LEN],
+        );
+        let mut wire_a = Vec::new();
+        encode_frame_prefixed(&hello_a, &mut wire_a).expect("encode hello a");
+        let mut partial_prefix = raw_tls_connect(server.addr, Arc::clone(&client_tls)).await;
+        write_tls_chunk(&mut partial_prefix, &wire_a[..2]).await;
+        timeout(IO_TIMEOUT, partial_prefix.shutdown())
+            .await
+            .expect("shutdown timeout")
+            .expect("shutdown");
+        let bytes = read_all_until_closed(partial_prefix).await;
+        assert!(
+            bytes.is_empty(),
+            "truncated prefix received {} bytes",
+            bytes.len()
+        );
+        assert_eq!(server.next_outcome().await, ConnectionOutcome::Rejected);
+
+        let hello_b = auth_hello(
+            &test_key(0x11),
+            PROTOCOL_VERSION,
+            ChannelKind::Control,
+            [0x53; NONCE_LEN],
+        );
+        let mut wire_b = Vec::new();
+        encode_frame_prefixed(&hello_b, &mut wire_b).expect("encode hello b");
+        let (prefix_b, body_b) = wire_b.split_at(4);
+        let mut partial_body = raw_tls_connect(server.addr, Arc::clone(&client_tls)).await;
+        write_tls_chunk(&mut partial_body, prefix_b).await;
+        write_tls_chunk(&mut partial_body, &body_b[..3.min(body_b.len())]).await;
+        timeout(IO_TIMEOUT, partial_body.shutdown())
+            .await
+            .expect("shutdown timeout")
+            .expect("shutdown");
+        let bytes = read_all_until_closed(partial_body).await;
+        assert!(
+            bytes.is_empty(),
+            "truncated body received {} bytes",
             bytes.len()
         );
         assert_eq!(server.next_outcome().await, ConnectionOutcome::Rejected);
