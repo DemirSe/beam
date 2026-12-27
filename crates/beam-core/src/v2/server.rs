@@ -11,7 +11,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::fd::AsRawFd;
 #[cfg(windows)]
 use std::os::windows::io::AsRawSocket;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -51,9 +51,11 @@ const CONTROL_WRITE_BATCH: usize = 2;
 /// Bounded capacity of each per-stream target-writer channel (32 × 16 KiB = 512 KiB).
 const STREAM_WRITE_CAPACITY: usize = 32;
 /// Bounded per-stream overflow queue depth when the target writer queue is full.
-const STREAM_OVERFLOW_CAPACITY: usize = STREAM_WRITE_CAPACITY;
-/// Maximum bytes buffered in the per-stream overflow queue (512 KiB).
-const STREAM_OVERFLOW_MAX_BYTES: usize = STREAM_WRITE_CAPACITY * MAX_FRAME_PAYLOAD;
+const STREAM_OVERFLOW_CAPACITY: usize = 256;
+/// Maximum bytes buffered in one stream's overflow queue.
+const STREAM_OVERFLOW_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum bytes buffered across all streams of one connection's overflow queues.
+const CONNECTION_OVERFLOW_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum queued target data frames coalesced into one target write.
 const MAX_STREAM_WRITE_FRAMES: usize = 8;
 /// Maximum bytes coalesced into one target write.
@@ -374,6 +376,54 @@ impl TargetInput {
     }
 }
 
+/// Bounded per-connection byte budget shared by stream overflow queues.
+struct OverflowBudget {
+    used: AtomicUsize,
+}
+
+impl OverflowBudget {
+    fn new() -> Self {
+        Self {
+            used: AtomicUsize::new(0),
+        }
+    }
+
+    fn try_reserve(&self, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let mut current = self.used.load(Ordering::Acquire);
+        loop {
+            let Some(next) = current.checked_add(bytes) else {
+                return false;
+            };
+            if next > CONNECTION_OVERFLOW_MAX_BYTES {
+                return false;
+            }
+            match self.used.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        if bytes > 0 {
+            self.used.fetch_sub(bytes, Ordering::AcqRel);
+        }
+    }
+
+    #[cfg(test)]
+    fn used(&self) -> usize {
+        self.used.load(Ordering::Acquire)
+    }
+}
+
 /// Bounded per-stream overflow while the target writer channel is full.
 ///
 /// `alive` is also the single-owner close claim: whichever component marks it
@@ -383,20 +433,23 @@ struct StreamOverflow {
     forwarding: bool,
     queue: VecDeque<TargetInput>,
     bytes: usize,
+    budget: Arc<OverflowBudget>,
 }
 
 impl StreamOverflow {
-    fn new() -> Self {
+    fn new(budget: Arc<OverflowBudget>) -> Self {
         Self {
             alive: true,
             forwarding: false,
             queue: VecDeque::new(),
             bytes: 0,
+            budget,
         }
     }
 
     fn clear_queue(&mut self) {
         self.queue.clear();
+        self.budget.release(self.bytes);
         self.bytes = 0;
         self.forwarding = false;
     }
@@ -406,6 +459,9 @@ impl StreamOverflow {
         if self.queue.len() >= STREAM_OVERFLOW_CAPACITY || bytes > STREAM_OVERFLOW_MAX_BYTES {
             return false;
         }
+        if !self.budget.try_reserve(input.data_len()) {
+            return false;
+        }
         self.queue.push_back(input);
         self.bytes = bytes;
         true
@@ -413,7 +469,9 @@ impl StreamOverflow {
 
     fn pop_front(&mut self) -> Option<TargetInput> {
         let input = self.queue.pop_front()?;
-        self.bytes = self.bytes.saturating_sub(input.data_len());
+        let len = input.data_len();
+        self.bytes = self.bytes.saturating_sub(len);
+        self.budget.release(len);
         Some(input)
     }
 
@@ -737,6 +795,7 @@ async fn run_channel_loop(
     let mut streams: HashMap<u32, ActiveStream> = HashMap::new();
     let (cleanup_tx, mut cleanup_rx) = mpsc::channel::<(u32, u64)>(OUTBOUND_CAPACITY);
     let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
+    let overflow_budget = Arc::new(OverflowBudget::new());
     let udp_ops = Arc::new(Semaphore::new(MAX_IN_FLIGHT_UDP_OPS));
     let mut next_token: u64 = 0;
     let mut read_buf = Vec::with_capacity(128);
@@ -792,6 +851,7 @@ async fn run_channel_loop(
                 &cleanup_tx,
                 &outbound,
                 &config,
+                &overflow_budget,
                 stream_id,
                 target,
                 token,
@@ -875,6 +935,7 @@ fn open_tcp_stream(
     cleanup_tx: &mpsc::Sender<(u32, u64)>,
     outbound: &Outbound,
     config: &Arc<V2ServerConfig>,
+    overflow_budget: &Arc<OverflowBudget>,
     stream_id: u32,
     target: TargetAddr,
     token: u64,
@@ -885,7 +946,7 @@ fn open_tcp_stream(
     }
 
     let (to_target, to_target_rx) = mpsc::channel::<TargetInput>(STREAM_WRITE_CAPACITY);
-    let overflow = Arc::new(Mutex::new(StreamOverflow::new()));
+    let overflow = Arc::new(Mutex::new(StreamOverflow::new(Arc::clone(overflow_budget))));
     let task = tokio::spawn(dial_and_run_tcp_stream(
         target,
         Arc::clone(config),
@@ -1921,8 +1982,25 @@ mod tests {
         Arc::new(test_server_config_and_client_tls().0)
     }
 
+    #[test]
+    fn overflow_budget_enforces_connection_limit_and_releases() {
+        let budget = OverflowBudget::new();
+        assert!(budget.try_reserve(CONNECTION_OVERFLOW_MAX_BYTES));
+        assert!(!budget.try_reserve(1));
+        assert_eq!(budget.used(), CONNECTION_OVERFLOW_MAX_BYTES);
+        budget.release(1234);
+        assert_eq!(budget.used(), CONNECTION_OVERFLOW_MAX_BYTES - 1234);
+        assert!(budget.try_reserve(1234));
+        assert!(!budget.try_reserve(1));
+        budget.release(CONNECTION_OVERFLOW_MAX_BYTES);
+        assert_eq!(budget.used(), 0);
+        assert!(budget.try_reserve(CONNECTION_OVERFLOW_MAX_BYTES));
+    }
+
     fn test_overflow() -> Arc<Mutex<StreamOverflow>> {
-        Arc::new(Mutex::new(StreamOverflow::new()))
+        Arc::new(Mutex::new(StreamOverflow::new(Arc::new(
+            OverflowBudget::new(),
+        ))))
     }
 
     fn domain_state(resolving: bool, generation: u64) -> UdpStreamState {
@@ -3541,6 +3619,7 @@ mod tests {
             assert!(!guard.alive);
             assert!(guard.queue.is_empty());
             assert_eq!(guard.bytes, 0);
+            assert_eq!(guard.budget.used(), 0);
         }
         tokio::task::yield_now().await;
         assert!(high_rx.try_recv().is_err(), "stale close after cap");
@@ -3619,6 +3698,7 @@ mod tests {
             assert!(!guard.alive);
             assert!(guard.queue.is_empty());
             assert_eq!(guard.bytes, 0);
+            assert_eq!(guard.budget.used(), 0);
         }
 
         remove_stream(&mut streams, 5);
@@ -3677,6 +3757,7 @@ mod tests {
             assert!(!guard.alive);
             assert!(guard.queue.is_empty());
             assert_eq!(guard.bytes, 0);
+            assert_eq!(guard.budget.used(), 0);
         }
         tokio::task::yield_now().await;
         assert!(high_rx.try_recv().is_err(), "close after removal");
@@ -3717,6 +3798,7 @@ mod tests {
             assert!(!guard.alive);
             assert!(guard.queue.is_empty());
             assert_eq!(guard.bytes, 0);
+            assert_eq!(guard.budget.used(), 0);
         }
         tokio::task::yield_now().await;
         assert!(high_rx.try_recv().is_err(), "close after finish");
