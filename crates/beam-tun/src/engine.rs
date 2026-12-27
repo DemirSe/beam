@@ -4377,7 +4377,7 @@ fn spawn_tcp_relay(
                         tun_w.abort();
                         return;
                     }
-                    res = v2_transport.open_tcp(conn.dst) => res,
+                    res = v2_transport.open_tcp_admitted(conn.dst) => res,
                 };
                 drop(dial_permit);
                 match res {
@@ -8744,6 +8744,53 @@ mod tests {
             0,
             "a fresh post-reset dial success clears the streak"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_outage_probe_is_not_consumed_by_a_second_transport_gate() {
+        timeout(Duration::from_secs(10), async {
+            let (_addr, v2_config, server_task) =
+                crate::v2_transport::test_support::start_test_v2_server().await;
+            let activity = Arc::new(TunnelActivity::new());
+            for _ in 0..OUTAGE_BACKOFF_STREAK {
+                activity.record_dial_failure(test_failure());
+            }
+            let drops = Arc::new(DropCounters::default());
+            let gate = Arc::new(DialGate::new(1, Instant::now()));
+            let transport = V2Transport::new_with_gate(
+                v2_config,
+                Some(Arc::clone(&activity)),
+                Arc::clone(&drops),
+                Some(Arc::clone(&gate)),
+            );
+
+            let dial_permit = acquire_dial_permit(&gate, Some(&activity), &drops)
+                .await
+                .expect("first outage probe is admitted");
+            assert_eq!(gate.permits.available_permits(), 0);
+
+            // The engine holds the only dial permit; the transport must not
+            // take a second admission permit for the same v2 dial.
+            let stream = timeout(
+                Duration::from_secs(2),
+                transport.open_tcp_admitted(SocketAddr::from(([127, 0, 0, 1], 9))),
+            )
+            .await
+            .expect("permitted v2 dial must not stall")
+            .expect("permitted v2 probe must not be rejected by a second gate");
+            assert_eq!(gate.permits.available_permits(), 0);
+            drop(dial_permit);
+            assert_eq!(gate.permits.available_permits(), 1);
+            assert_eq!(drops.snapshot().dial_throttled, 0);
+            assert_eq!(activity.consecutive_failure_count(), 0);
+            assert!(activity.last_success_age().is_some());
+
+            drop(stream);
+            transport.reset().await;
+            server_task.abort();
+        })
+        .await
+        .expect("test timed out");
     }
 
     #[test]

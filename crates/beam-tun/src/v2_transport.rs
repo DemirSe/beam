@@ -30,8 +30,6 @@ use crate::udp::{ReplyBufPool, UdpBridgeConfig, build_ip_udp_packet_into};
 const V2_UDP_SESSION_QUEUE: usize = 32;
 const V2_UDP_REPLY_BUF_RETAIN_CAP: usize = 16 * 1024;
 const V2_SWEEP_CACHE_REFRESH_MS: u64 = 250;
-const V2_CLOSE_WAIT_STEP: Duration = Duration::from_millis(10);
-const V2_CLOSE_WAIT_STEPS: usize = 100;
 const V2_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// At most one v2 mux connect-failure warning per 30 s window.
@@ -306,7 +304,7 @@ impl V2Transport {
             guard.take()
         };
         if let Some(mux) = old {
-            close_mux_arc(mux).await;
+            mux.abort();
         }
     }
 
@@ -322,6 +320,13 @@ impl V2Transport {
 
     /// Returns a live mux, connecting lazily and replacing a closed one.
     pub async fn ensure_connected(&self) -> Result<Arc<V2MuxClient>, V2MuxError> {
+        self.ensure_connected_inner(false).await
+    }
+
+    async fn ensure_connected_inner(
+        &self,
+        gate_admitted: bool,
+    ) -> Result<Arc<V2MuxClient>, V2MuxError> {
         if let Some(mux) = self.current_mux().await {
             return Ok(mux);
         }
@@ -334,19 +339,23 @@ impl V2Transport {
             guard.take()
         };
         if let Some(dead) = dead {
-            spawn_close_mux(dead);
+            dead.abort();
         }
 
         let generation = self.inner.generation.load(Ordering::Acquire);
-        let _probe_permit = match self.inner.dial_gate.as_ref() {
-            Some(gate) => match gate.admit_fresh_dial(self.inner.activity.as_deref()) {
-                crate::engine::DialAdmission::Allowed(permit) => permit,
-                crate::engine::DialAdmission::Rejected => {
-                    self.inner.drops.dial_throttled.incr();
-                    return Err(V2MuxError::Closed);
-                }
-            },
-            None => None,
+        let _probe_permit = if gate_admitted {
+            None
+        } else {
+            match self.inner.dial_gate.as_ref() {
+                Some(gate) => match gate.admit_fresh_dial(self.inner.activity.as_deref()) {
+                    crate::engine::DialAdmission::Allowed(permit) => permit,
+                    crate::engine::DialAdmission::Rejected => {
+                        self.inner.drops.dial_throttled.incr();
+                        return Err(V2MuxError::Closed);
+                    }
+                },
+                None => None,
+            }
         };
 
         let started = Instant::now();
@@ -405,7 +414,7 @@ impl V2Transport {
             }
         };
         if let Some(old) = old {
-            spawn_close_mux(old);
+            old.abort();
         }
     }
 
@@ -413,9 +422,27 @@ impl V2Transport {
     /// connect. IPv6 and port-0 targets fail closed. A closed mux is replaced
     /// once and the open retried.
     pub async fn open_tcp(&self, dst: SocketAddr) -> Result<V2TcpStream, V2MuxError> {
+        self.open_tcp_inner(dst, false).await
+    }
+
+    /// Opens an interactive TCP stream for a caller that already passed the
+    /// engine [`DialGate`] (and holds its permit for the dial's duration), so
+    /// the outage probe is not consumed twice.
+    pub(crate) async fn open_tcp_admitted(
+        &self,
+        dst: SocketAddr,
+    ) -> Result<V2TcpStream, V2MuxError> {
+        self.open_tcp_inner(dst, true).await
+    }
+
+    async fn open_tcp_inner(
+        &self,
+        dst: SocketAddr,
+        gate_admitted: bool,
+    ) -> Result<V2TcpStream, V2MuxError> {
         let _ = TargetAddr::try_from(dst)?;
         for attempt in 0..2 {
-            let mux = self.ensure_connected().await?;
+            let mux = self.ensure_connected_inner(gate_admitted).await?;
             match mux.open_tcp_addr(dst).await {
                 Ok(stream) => return Ok(stream),
                 Err(V2MuxError::Closed) if attempt == 0 => {
@@ -431,7 +458,7 @@ impl V2Transport {
     pub async fn open_udp(&self, dst: SocketAddr) -> Result<V2UdpConnection, V2MuxError> {
         let _ = TargetAddr::try_from(dst)?;
         for attempt in 0..2 {
-            let mux = self.ensure_connected().await?;
+            let mux = self.ensure_connected_inner(false).await?;
             match mux.open_udp_addr(dst) {
                 Ok(stream) => {
                     let stream_id = stream.stream_id();
@@ -502,34 +529,6 @@ fn spawn_close_udp(handle: V2UdpHandle) {
     runtime.spawn(async move {
         let _ =
             tokio::time::timeout(V2_CLOSE_TIMEOUT, handle.mux.close_udp(handle.stream_id)).await;
-    });
-}
-
-async fn close_mux_arc(mux: Arc<V2MuxClient>) {
-    match Arc::try_unwrap(mux) {
-        Ok(client) => client.close().await,
-        Err(shared) => spawn_close_mux(shared),
-    }
-}
-
-fn spawn_close_mux(mux: Arc<V2MuxClient>) {
-    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-        return;
-    };
-    runtime.spawn(async move {
-        let mut mux = mux;
-        for _ in 0..V2_CLOSE_WAIT_STEPS {
-            match Arc::try_unwrap(mux) {
-                Ok(client) => {
-                    client.close().await;
-                    return;
-                }
-                Err(shared) => {
-                    mux = shared;
-                    tokio::time::sleep(V2_CLOSE_WAIT_STEP).await;
-                }
-            }
-        }
     });
 }
 
@@ -1072,6 +1071,55 @@ fn send_udp_datagram(conn: Option<&V2UdpConnection>, data: Vec<u8>, drops: &Drop
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    /// Starts a loopback v2 server with a generated cert and returns its
+    /// engine config plus the accept-loop task handle.
+    pub(crate) async fn start_test_v2_server()
+    -> (SocketAddr, Arc<V2EngineConfig>, tokio::task::JoinHandle<()>) {
+        use beam_core::v2::auth::{IdentityStore, UserIdentity};
+        use beam_core::v2::server::{V2ServerConfig, handle_connection};
+        use beam_core::v2::tls::{build_server_config, encode_cert_pin, generate_self_signed};
+        use tokio::net::TcpListener;
+
+        const KEY_B64: &str = "ERgfJi00O0JJUFdeZWxzeoGIj5adpKuyucDHztXc4-o";
+        const SNI: &str = "whatsapp.net";
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind test v2 server");
+        let addr = listener.local_addr().expect("test v2 server addr");
+        let (cert, key) = generate_self_signed(SNI).expect("self-signed cert");
+        let pin = encode_cert_pin(&cert);
+        let tls = build_server_config(cert, key).expect("server TLS config");
+        let link = format!("beam2://{KEY_B64}@{addr}?sni={SNI}&pin={pin}");
+        let parsed = beam_core::v2::link::parse(&link).expect("parse test v2 link");
+        let identity = UserIdentity {
+            name: "test".to_owned(),
+            key: parsed.key.clone(),
+        };
+        let identities =
+            Arc::new(IdentityStore::from_identities(vec![identity]).expect("identity store"));
+        let server_config =
+            Arc::new(V2ServerConfig::new(tls, identities).with_allow_private_egress(true));
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let config = Arc::clone(&server_config);
+                tokio::spawn(async move {
+                    let _ = handle_connection(stream, config).await;
+                });
+            }
+        });
+        let config =
+            Arc::new(V2EngineConfig::from_link(&parsed, [addr], None).expect("v2 engine config"));
+        (addr, config, task)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1138,5 +1186,37 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
         assert_eq!(v2.server_candidates(), vec![next]);
         assert_eq!(TunTransport::V1.server_candidates(&v1), v1_before);
         assert_eq!(TunTransport::V1.server_candidate_ips(&v1), v1_ips_before);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reset_aborts_mux_immediately_while_handles_hold_arc() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (_addr, config, server_task) = test_support::start_test_v2_server().await;
+            let transport = V2Transport::new(config, None, Arc::new(DropCounters::default()));
+            let mux = transport.ensure_connected().await.expect("connect mux");
+            let stream = transport
+                .open_tcp(SocketAddr::from(([127, 0, 0, 1], 9)))
+                .await
+                .expect("open tcp");
+            let udp = transport
+                .open_udp(SocketAddr::from(([127, 0, 0, 1], 9)))
+                .await
+                .expect("open udp");
+            assert!(!mux.is_closed());
+
+            // Keep the mux and UDP handle Arcs alive across reset: abort must
+            // not wait for ownership of every stream/handle.
+            transport.reset().await;
+            assert!(mux.is_closed(), "reset must abort the mux promptly");
+            assert!(!transport.is_connected().await);
+            drop(stream);
+            udp.close()
+                .await
+                .expect("closing a UDP stream after mux abort is a no-op");
+            drop(mux);
+            server_task.abort();
+        })
+        .await
+        .expect("test timed out");
     }
 }
