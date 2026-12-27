@@ -15,6 +15,7 @@ import androidx.lifecycle.lifecycleScope
 import com.beam.android.R
 import com.beam.android.databinding.FragmentSettingsBinding
 import com.beam.android.storage.AppSettings
+import com.beam.android.storage.EncryptedProfileStore
 import com.beam.android.storage.SettingsStore
 import com.beam.android.storage.SettingsValidator
 import com.beam.android.vpn.Ipv4RouteCalculator
@@ -32,6 +33,10 @@ class SettingsFragment : Fragment() {
     private val binding get() = _binding!!
 
     private lateinit var store: SettingsStore
+    /** URI of the active profile, used to validate bypass CIDRs against active DNS. */
+    private var activeProfileUri: String? = null
+    /** DoH URL currently stored on disk (before the user's unsaved edits). */
+    private var storedDohUrl: String = AppSettings.DEFAULT_DOH_URL
 
     /** True once the stored values are in the views; Save stays off until then. */
     private var settingsLoaded = false
@@ -49,28 +54,35 @@ class SettingsFragment : Fragment() {
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
         store = SettingsStore(requireContext())
+        val profileStore = EncryptedProfileStore(requireContext())
         binding.buttonSave.isEnabled = false
         // A restored view already holds the stored values plus the user's edits;
         // binding again would discard them, so only re-enable Save.
         if (savedInstanceState?.getBoolean(KEY_SETTINGS_LOADED, false) == true) {
             settingsLoaded = true
             binding.buttonSave.isEnabled = !saving
+            refreshActiveProfileUri()
         } else {
             viewLifecycleOwner.lifecycleScope.launch {
-                val settings = withContext(Dispatchers.IO) {
-                    try {
+                val loaded = withContext(Dispatchers.IO) {
+                    val settings = try {
                         store.loadOrNull()
                     } catch (e: CancellationException) {
                         throw e
                     } catch (_: Exception) {
                         null
                     }
+                    val activeUri = runCatching { profileStore.getActiveProfile()?.uri }.getOrNull()
+                    settings to activeUri
                 }
                 if (_binding == null) return@launch
+                val (settings, activeUri) = loaded
+                activeProfileUri = activeUri
                 if (settings == null) {
                     // Never overwrite a file we could not read with defaults.
                     toast(R.string.settings_load_failed)
                 } else {
+                    storedDohUrl = settings.dohUrl
                     settingsLoaded = true
                     bind(settings)
                     binding.buttonSave.isEnabled = true
@@ -101,9 +113,30 @@ class SettingsFragment : Fragment() {
         }
     }
 
+    override fun onHiddenChanged(hidden: Boolean) {
+        super.onHiddenChanged(hidden)
+        if (!hidden && _binding != null) refreshActiveProfileUri()
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putBoolean(KEY_SETTINGS_LOADED, settingsLoaded)
+    }
+
+    private fun refreshActiveProfileUri() {
+        val context = context ?: return
+        val profileStore = EncryptedProfileStore(context.applicationContext)
+        viewLifecycleOwner.lifecycleScope.launch {
+            val (uri, doh) = withContext(Dispatchers.IO) {
+                val uri = runCatching { profileStore.getActiveProfile()?.uri }.getOrNull()
+                val doh = runCatching { store.loadOrNull()?.dohUrl }.getOrNull()
+                uri to doh
+            }
+            if (_binding != null) {
+                activeProfileUri = uri
+                if (doh != null) storedDohUrl = doh
+            }
+        }
     }
 
     override fun onDestroyView() {
@@ -195,6 +228,26 @@ class SettingsFragment : Fragment() {
             )
             binding.inputBypass.requestFocus()
             return
+        }
+        val activeUri = activeProfileUri
+        if (activeUri != null) {
+            // Also guard the public fallback DNS (1.1.1.1) used when DoH is blank.
+            for (candidateDoh in listOf(dohUrl, storedDohUrl)) {
+                val dnsOverlap = VpnConfigBuilder.firstBypassOverlappingDns(
+                    cidrs,
+                    activeUri,
+                    candidateDoh,
+                ) ?: continue
+                if (!Ipv4RouteCalculator.overlapsTunSubnet(dnsOverlap)) {
+                    binding.bypassLayout.error = getString(
+                        R.string.settings_bypass_dns_overlap,
+                        dnsOverlap,
+                        VpnConfigBuilder.tunDnsIpv4(activeUri, candidateDoh),
+                    )
+                    binding.inputBypass.requestFocus()
+                    return
+                }
+            }
         }
         val normalizedCidrs = cidrs.map { cidr ->
             val host = cidr.substringBefore('/')

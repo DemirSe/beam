@@ -24,6 +24,22 @@ object VpnServiceDecisions {
     fun adoptsHandle(currentGeneration: Long, attemptGeneration: Long): Boolean =
         currentGeneration == attemptGeneration
 
+    /** True when AIDL callbacks need a push for a state or detail change. */
+    fun shouldPublishCallbacks(
+        state: Int,
+        detail: String,
+        lastPublishedState: Int,
+        lastPublishedDetail: String,
+    ): Boolean = state != lastPublishedState || detail != lastPublishedDetail
+
+    /**
+     * True when the notification must be reconciled to [state] even if the
+     * callback state/detail cache appears unchanged (a stale startForeground
+     * can leave the posted notification out of sync).
+     */
+    fun shouldReconcileNotification(state: Int, lastNotifiedState: Int): Boolean =
+        state != lastNotifiedState
+
     /** Backoff before retry `retriesUsed + 1`, or null when the restart budget is spent. */
     fun retryBackoffMs(retriesUsed: Int, backoffMs: LongArray): Long? =
         backoffMs.getOrNull(retriesUsed)

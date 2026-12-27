@@ -34,6 +34,14 @@ class EncryptedProfileStore(context: Context) {
     fun getProfile(id: String): VlessProfile? =
         withFileLock(lockFile) { readAll().find { it.id == id } }
 
+    /** Reads the profile and active id under one lock/decrypt for connect. */
+    @Synchronized
+    fun getProfileAndActiveId(id: String): Pair<VlessProfile?, String?> =
+        withFileLock(lockFile) {
+            val payload = readPayload()
+            parseProfiles(payload).find { it.id == id } to activeIdOf(payload)
+        }
+
     @Synchronized
     fun saveProfile(profile: VlessProfile) = withFileLock(lockFile) {
         val payload = readPayload()
@@ -102,6 +110,38 @@ class EncryptedProfileStore(context: Context) {
             writeAll(all, id)
         }
         true
+    }
+
+    /**
+     * Persists [id] as active only while it still exists, the stored active id
+     * is still [expectedActiveId] (no newer user selection), and [canPersist]
+     * allows the write (no newer connect generation). The check and write run
+     * under one lock so a superseded attempt cannot clobber a newer selection.
+     */
+    @Synchronized
+    fun persistActiveProfileIdIfExists(
+        id: String,
+        expectedActiveId: String?,
+        canPersist: () -> Boolean,
+    ): ActiveProfilePersistResult = withFileLock(lockFile) {
+        val payload = readPayload()
+        val all = readAll(payload)
+        if (all.none { it.id == id }) {
+            return@withFileLock ActiveProfilePersistResult.PROFILE_MISSING
+        }
+        if (activeIdOf(payload) != expectedActiveId || !canPersist()) {
+            return@withFileLock ActiveProfilePersistResult.SKIPPED
+        }
+        if (activeIdOf(payload) != id) {
+            writeAll(all, id)
+        }
+        ActiveProfilePersistResult.PERSISTED
+    }
+
+    enum class ActiveProfilePersistResult {
+        PERSISTED,
+        SKIPPED,
+        PROFILE_MISSING,
     }
 
     @Synchronized

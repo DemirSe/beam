@@ -28,7 +28,7 @@ object VpnConfigBuilder {
     // server can never be reached through a bypass route.
     const val TUN_IPV4 = "198.19.0.1"
     const val TUN_DNS_IPV4 = "198.19.0.2"
-    // Fallback for v2 profiles without DoH: advertise a public resolver
+    // Fallback for profiles without DoH: advertise a public resolver
     // reachable over the tunnel instead of the private 198.19.0.2 peer.
     const val TUN_DNS_IPV4_V2 = "1.1.1.1"
     const val TUN_PREFIX = 30
@@ -44,14 +44,28 @@ object VpnConfigBuilder {
 
     /**
      * DNS server advertised by the TUN: the private interceptor peer when the
-     * engine runs DoH (always on v1), else the public v2 fallback resolver.
+     * engine runs DoH, else the public fallback resolver reachable over
+     * tunnel UDP/53.
      */
     fun tunDnsIpv4(uri: String, dohUrl: String = ""): String =
-        if (ProfileKind.fromUri(uri) == ProfileKind.BEAM2 && dohUrl.isBlank()) {
+        if (dohUrl.isBlank()) {
             TUN_DNS_IPV4_V2
         } else {
             TUN_DNS_IPV4
         }
+
+    /**
+     * Returns the first CIDR in [cidrs] that would bypass the active TUN DNS
+     * server for [profileUri] and [dohUrl], or null.
+     */
+    fun firstBypassOverlappingDns(
+        cidrs: List<String>,
+        profileUri: String,
+        dohUrl: String,
+    ): String? {
+        val dnsIpv4 = tunDnsIpv4(profileUri, dohUrl)
+        return cidrs.firstOrNull { Ipv4RouteCalculator.overlapsDnsIpv4(it, dnsIpv4) }
+    }
 
     /**
      * Scales the concurrent TCP flow cap to device RAM: devices with 6 GiB+

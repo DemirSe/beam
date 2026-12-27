@@ -471,7 +471,8 @@ from the engine's shared bounded TUN reply buffer pool, recycle after TUN TX,
 and are cleared by idle reclaim. Both the Rust Android engine config and the
 Android Kotlin VPN config builder support DoH over v2 for `beam2://` profiles
 when a non-blank DoH URL is configured (advertising `198.19.0.2`); blank DoH
-keeps the `1.1.1.1` UDP/53 fallback.
+keeps the `1.1.1.1` UDP/53 fallback. The Kotlin builder uses the same fallback
+for v1 (`vless://`) profiles when DoH is blank.
 
 ## TLS stack, cover, and MTU
 

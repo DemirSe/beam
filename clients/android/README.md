@@ -167,14 +167,15 @@ reports the state through the `beam` tag.
   entries. `app/src/test/resources/mobile-limits.json` pins these numbers: the
   Kotlin and Rust parity tests read it, so a limit change on either side fails
   until the code and the table agree again.
-- The TUN interface uses `198.19.0.1/30`. v1 (`vless://`) profiles always
-  advertise the private interceptor DNS peer `198.19.0.2`. v2 (`beam2://`)
-  profiles also advertise `198.19.0.2` and use the built-in DoH interceptor
-  when a DoH URL is configured; a blank DoH URL disables the interceptor and
+- The TUN interface uses `198.19.0.1/30`. Profiles advertise the private
+  interceptor DNS peer `198.19.0.2` and use the built-in DoH interceptor when a
+  DoH URL is configured; a blank DoH URL disables the interceptor and
   advertises `1.1.1.1`, so DNS routes as UDP/53 over the tunnel. The interface
   name comes from `VpnService.Builder`, not from the
   config JSON: the kernel name is fixed before `detachFd()`. A bypass CIDR that
-  covers `198.19.0.0/30` is ignored, so the DNS server can never be bypassed.
+  covers `198.19.0.0/30` or the active TUN DNS IPv4 is ignored, so the DNS
+  server can never be bypassed. Settings rejects CIDRs that overlap the TUN
+  subnet or the active DNS address.
   Android 12 (API 31–32) has no route exclusion; the app adds the complementary
   IPv4 routes instead and drops IPv6 bypass CIDRs on that API level.
 - Split tunneling covers this app and the bypass CIDRs. Per-app proxy is not

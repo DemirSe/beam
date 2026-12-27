@@ -58,6 +58,30 @@ class VpnServiceDecisionsTest {
     }
 
     @Test
+    fun `notification reconciles even when callbacks are unchanged`() {
+        assertFalse(
+            VpnServiceDecisions.shouldPublishCallbacks(VpnState.CONNECTED, "", VpnState.CONNECTED, ""),
+        )
+        assertTrue(
+            VpnServiceDecisions.shouldPublishCallbacks(VpnState.CONNECTED, "x", VpnState.CONNECTED, ""),
+        )
+        // A stale startForeground posted CONNECTING while state was already
+        // DISCONNECTED: the next publish must still cancel the notification.
+        assertTrue(
+            VpnServiceDecisions.shouldReconcileNotification(
+                VpnState.DISCONNECTED,
+                VpnState.CONNECTING,
+            ),
+        )
+        assertFalse(
+            VpnServiceDecisions.shouldReconcileNotification(
+                VpnState.CONNECTED,
+                VpnState.CONNECTED,
+            ),
+        )
+    }
+
+    @Test
     fun `the active physical network handle rejects null and VPN networks`() {
         assertEquals(7L, VpnServiceDecisions.physicalNetworkHandle(7L, activeIsVpn = false))
         assertNull(VpnServiceDecisions.physicalNetworkHandle(null, activeIsVpn = false))

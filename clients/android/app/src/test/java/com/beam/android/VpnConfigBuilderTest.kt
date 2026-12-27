@@ -71,18 +71,33 @@ class VpnConfigBuilderTest {
     }
 
     @Test
-    fun `v1 advertises the private interceptor dns and v2 uses it only with DoH`() {
+    fun `v1 blank DoH advertises public dns and non-blank keeps the interceptor`() {
         val v1 = "vless://uuid@example.com:443?security=reality#t"
         val v2 = "beam2://AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw@203.0.113.10:8443?sni=whatsapp.net&name=phone&pin=ERERERERERERERERERERERERERERERERERERERERERE"
-        assertEquals("198.19.0.2", VpnConfigBuilder.tunDnsIpv4(v1))
-        assertEquals("198.19.0.2", VpnConfigBuilder.tunDnsIpv4(v1, ""))
+        assertEquals("198.19.0.2", VpnConfigBuilder.tunDnsIpv4(v1, AppSettings.DEFAULT_DOH_URL))
+        assertEquals("1.1.1.1", VpnConfigBuilder.tunDnsIpv4(v1, ""))
+        assertEquals("1.1.1.1", VpnConfigBuilder.tunDnsIpv4(v1, "   "))
         assertEquals("198.19.0.2", VpnConfigBuilder.tunDnsIpv4(v2, AppSettings.DEFAULT_DOH_URL))
-        val v2Dns = VpnConfigBuilder.tunDnsIpv4(v2)
-        assertEquals("1.1.1.1", v2Dns)
-        val octets = v2Dns.split('.')
-        assertEquals(4, octets.size)
-        assertTrue(octets.all { octet -> octet.toIntOrNull() in 0..255 })
-        assertFalse(v2Dns == VpnConfigBuilder.TUN_DNS_IPV4)
+        assertEquals("1.1.1.1", VpnConfigBuilder.tunDnsIpv4(v2, ""))
+
+        val v1Blank = JSONObject(
+            VpnConfigBuilder.buildConfigJson(
+                vlessUri = v1,
+                dohUrl = "",
+                rejectQuic = true,
+            ),
+        )
+        assertEquals("1.1.1.1", v1Blank.getString("tun_dns_ipv4"))
+        assertEquals("", v1Blank.getString("doh_url"))
+        val v1Doh = JSONObject(
+            VpnConfigBuilder.buildConfigJson(
+                vlessUri = v1,
+                dohUrl = AppSettings.DEFAULT_DOH_URL,
+                rejectQuic = true,
+            ),
+        )
+        assertEquals("198.19.0.2", v1Doh.getString("tun_dns_ipv4"))
+        assertEquals(AppSettings.DEFAULT_DOH_URL, v1Doh.getString("doh_url"))
     }
 
     @Test
@@ -207,7 +222,7 @@ class VpnConfigBuilderTest {
     @Test
     fun `v1 sanitize keeps the existing tun subnet behavior`() {
         val v1 = "vless://uuid@example.com:443?security=reality#t"
-        val dns = VpnConfigBuilder.tunDnsIpv4(v1)
+        val dns = VpnConfigBuilder.tunDnsIpv4(v1, AppSettings.DEFAULT_DOH_URL)
         assertEquals("198.19.0.2", dns)
         assertEquals(
             listOf("198.19.0.4/30", "1.1.1.1/32", "192.168.0.0/16"),
@@ -241,6 +256,17 @@ class VpnConfigBuilderTest {
             VpnConfigBuilder.sanitizeBypassCidrs(input, allowIpv6 = false),
         )
         assertEquals(input, VpnConfigBuilder.sanitizeBypassCidrs(input))
+    }
+
+    @Test
+    fun `bypass dns helper catches public fallback only when DoH is blank`() {
+        val v1 = "vless://uuid@example.com:443?security=reality#t"
+        val v2 = "beam2://AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw@203.0.113.10:8443?sni=whatsapp.net&name=phone&pin=ERERERERERERERERERERERERERERERERERERERERERE"
+        val cidrs = listOf("192.168.0.0/16", "1.1.1.1/32", "10.0.0.0/8")
+        assertEquals("1.1.1.1/32", VpnConfigBuilder.firstBypassOverlappingDns(cidrs, v1, ""))
+        assertEquals("1.1.1.1/32", VpnConfigBuilder.firstBypassOverlappingDns(cidrs, v2, ""))
+        assertNull(VpnConfigBuilder.firstBypassOverlappingDns(cidrs, v1, AppSettings.DEFAULT_DOH_URL))
+        assertNull(VpnConfigBuilder.firstBypassOverlappingDns(cidrs, v2, AppSettings.DEFAULT_DOH_URL))
     }
 
     @Test

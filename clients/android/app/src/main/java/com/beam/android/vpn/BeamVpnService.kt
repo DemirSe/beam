@@ -54,6 +54,7 @@ class BeamVpnService : VpnService() {
         const val ACTION_STOP = "com.beam.android.action.STOP"
         const val EXTRA_PROFILE_ID = "profile_id"
         private const val EXTRA_KEEP_ALIVE_ONLY = "keep_alive_only"
+        private const val EXTRA_GENERATION = "connect_generation"
 
         /** DNS must never hold up the foreground service start. */
         private const val RESOLVE_TIMEOUT_MS = 5_000L
@@ -81,11 +82,16 @@ class BeamVpnService : VpnService() {
 
         /** Max staleness before a binder state getter re-polls native refresh_state. */
         private const val STATE_REFRESH_STALE_MS = 5_000L
+
+        private fun isStoppingState(state: Int): Boolean =
+            state == VpnState.DISCONNECTED || state == VpnState.DISCONNECTING
     }
 
     private data class ActiveEngine(val handle: Long, val generation: Long)
 
     private data class StateSnapshot(val state: Int, val detail: String)
+
+    private enum class ForegroundPromotion { CURRENT, STALE, STOPPING, FAILED }
 
     private class DnsResolutionException(message: String) : IllegalStateException(message)
 
@@ -295,35 +301,53 @@ class BeamVpnService : VpnService() {
             // ACTION_START, null action, or SERVICE_INTERFACE (Always-on VPN): connect.
             else -> {
                 if (intent?.getBooleanExtra(EXTRA_KEEP_ALIVE_ONLY, false) == true) {
+                    val keepAliveGen = intent?.getLongExtra(EXTRA_GENERATION, -1L) ?: -1L
+                    if (keepAliveGen != connectGeneration.get() || isStoppingState(state)) {
+                        // The connect attempt that started this keep-alive request is
+                        // gone or stopping. Satisfy the startForeground contract for
+                        // the startForegroundService() call, then stop if nothing owns
+                        // the service, so a delayed start cannot leave it headless.
+                        when (promoteForeground(keepAliveGen)) {
+                            ForegroundPromotion.CURRENT,
+                            ForegroundPromotion.STALE,
+                            -> Unit
+                            ForegroundPromotion.STOPPING,
+                            ForegroundPromotion.FAILED,
+                            -> stopServiceIfIdle(startId = startId)
+                        }
+                    }
                     return START_NOT_STICKY
                 }
+                val startGen = connectGeneration.get()
                 // startForegroundService() callers are killed when the foreground
                 // notification is late, so post it before the profile lookup.
                 if (state == VpnState.DISCONNECTED || state == VpnState.DISCONNECTING) {
                     // Serialised with releaseResources() under callbackLock so a
                     // concurrent teardown cannot remove the notification we just posted.
-                    val promoted = synchronized(callbackLock) {
-                        runCatching {
-                            startForeground(
-                                VpnNotificationManager.NOTIFICATION_ID,
-                                notifications.build(VpnState.CONNECTING, ""),
-                            )
-                        }.onSuccess { lastNotifiedState = VpnState.CONNECTING }
-                    }
-                    if (promoted.isFailure) {
-                        Log.e(TAG, "startForeground failed", promoted.exceptionOrNull())
-                        val failedChanged = synchronized(stateLock) {
-                            updateStateLocked(
-                                VpnState.DISCONNECTED,
-                                getString(R.string.vpn_error_generic),
-                            )
+                    when (promoteForeground(startGen, startingFromStopped = true)) {
+                        ForegroundPromotion.FAILED -> {
+                            if (connectGeneration.get() == startGen) {
+                                synchronized(stateLock) {
+                                    updateStateLocked(
+                                        VpnState.DISCONNECTED,
+                                        getString(R.string.vpn_error_generic),
+                                    )
+                                }
+                                publishCurrentState()
+                                stopSelfResult(startId)
+                            } else {
+                                stopServiceIfIdle(startId)
+                            }
+                            return START_NOT_STICKY
                         }
-                        if (failedChanged) publishCurrentState()
-                        stopSelfResult(startId)
-                        return START_NOT_STICKY
+                        ForegroundPromotion.STOPPING -> {
+                            stopServiceIfIdle(startId = startId)
+                            return START_NOT_STICKY
+                        }
+                        ForegroundPromotion.STALE -> return START_NOT_STICKY
+                        ForegroundPromotion.CURRENT -> Unit
                     }
                 }
-                val startGen = connectGeneration.get()
                 serviceScope.launch {
                     if (startGen != connectGeneration.get()) {
                         stopSelfIfIdle(startGen, startId)
@@ -338,7 +362,7 @@ class BeamVpnService : VpnService() {
                         return@launch
                     }
                     if (id != null) {
-                        connect(id)
+                        connect(id, startId = startId)
                     } else {
                         // Nothing to connect to: stop instead of idling in foreground.
                         val released = synchronized(stateLock) {
@@ -346,11 +370,13 @@ class BeamVpnService : VpnService() {
                             detachResources()
                         }
                         releaseResources(released)
-                        val stateChanged = synchronized(stateLock) {
+                        synchronized(stateLock) {
                             if (startGen != connectGeneration.get()) return@launch
                             updateStateLocked(VpnState.DISCONNECTED, "")
                         }
-                        if (stateChanged) publishCurrentState()
+                        // Always reconcile the placeholder CONNECTING notification
+                        // posted before the profile lookup.
+                        publishCurrentState()
                         synchronized(stateLock) {
                             if (startGen == connectGeneration.get()) {
                                 stopSelfResult(startId)
@@ -377,6 +403,7 @@ class BeamVpnService : VpnService() {
         profileId: String,
         retryGen: Long? = null,
         forceReconnect: Boolean = false,
+        startId: Int? = null,
     ) {
         // Never detach an engine/TUN into a full cleanup queue: keeping the live
         // tunnel is better than pinning more descriptors and threads. The pool
@@ -395,7 +422,7 @@ class BeamVpnService : VpnService() {
             return
         }
         val myGen: Long
-        val previous: ReleasedResources
+        val keepOldTunnel: Boolean
         synchronized(stateLock) {
             if (retryGen != null) {
                 // Bounded engine restart: only disconnect(), onRevoke(), onDestroy()
@@ -403,8 +430,10 @@ class BeamVpnService : VpnService() {
                 if (connectGeneration.get() != retryGen) return
             } else {
                 if (!forceReconnect &&
-                    (state == VpnState.CONNECTING || state == VpnState.CONNECTED) &&
-                    (activeProfileId == profileId || pendingProfileId == profileId)
+                    (pendingProfileId == profileId ||
+                        (activeProfileId == profileId &&
+                            (state == VpnState.CONNECTING || state == VpnState.CONNECTED ||
+                                state == VpnState.DEGRADED)))
                 ) {
                     return
                 }
@@ -414,12 +443,15 @@ class BeamVpnService : VpnService() {
             myGen = connectGeneration.incrementAndGet()
             connectJob?.cancel()
             connectJob = null
-            // A new profile detaches the old engine before the new one starts.
-            previous = detachResources(keepForeground = true)
+            // Resolve/validate the new profile before detaching a healthy old
+            // engine/TUN; runConnect swaps only after resolution succeeds.
+            keepOldTunnel = activeEngine != null || tun != null
             // Track pending attempt separately so getActiveProfileId() only
             // publishes a profile once the tunnel is actually established.
             pendingProfileId = profileId
-            updateStateLocked(VpnState.CONNECTING, "")
+            if (!keepOldTunnel) {
+                updateStateLocked(VpnState.CONNECTING, "")
+            }
         }
         // Claim a started-service reference BEFORE startForeground() so API 34+
         // never sees startForeground() on a bound-only stopped service, and
@@ -436,34 +468,28 @@ class BeamVpnService : VpnService() {
                 Intent(this, BeamVpnService::class.java)
                     .setAction(ACTION_START)
                     .putExtra(EXTRA_PROFILE_ID, profileId)
-                    .putExtra(EXTRA_KEEP_ALIVE_ONLY, true),
+                    .putExtra(EXTRA_KEEP_ALIVE_ONLY, true)
+                    .putExtra(EXTRA_GENERATION, myGen),
             )
         }
         if (keepAlive.isFailure) {
             Log.e(TAG, "startForegroundService failed", keepAlive.exceptionOrNull())
-            abortConnect(myGen, previous)
+            abortConnect(myGen, startId, markError = true)
             return
         }
-        // Android 12+ kills the service if the foreground notification is late,
-        // so it goes up before any DNS or Keystore work (outside stateLock) and
-        // under callbackLock so a concurrent teardown cannot stop it first.
-        val promoted = synchronized(callbackLock) {
-            runCatching {
-                startForeground(
-                    VpnNotificationManager.NOTIFICATION_ID,
-                    notifications.build(VpnState.CONNECTING, ""),
-                )
-            }.onSuccess { lastNotifiedState = VpnState.CONNECTING }
+        when (promoteForeground(myGen)) {
+            ForegroundPromotion.FAILED -> {
+                abortConnect(myGen, startId, markError = true)
+                return
+            }
+            ForegroundPromotion.STOPPING,
+            ForegroundPromotion.STALE,
+            -> {
+                abortConnect(myGen, startId, markError = false)
+                return
+            }
+            ForegroundPromotion.CURRENT -> Unit
         }
-        if (promoted.isFailure) {
-            Log.e(TAG, "startForeground failed", promoted.exceptionOrNull())
-            abortConnect(myGen, previous)
-            return
-        }
-        // Always release any detached previous engine/TUN on the dedicated
-        // cleanup executor so cancelling connectJob or serviceScope can never
-        // leak an old Rust runtime or TUN descriptor.
-        scheduleRelease(previous)
         publishCurrentState()
         synchronized(stateLock) {
             if (connectGeneration.get() == myGen) {
@@ -474,38 +500,48 @@ class BeamVpnService : VpnService() {
 
     /**
      * Aborts a connect attempt that could not claim the foreground service.
-     * Releases whatever the attempt already detached, clears the pending
-     * profile, and stops the service while this attempt still owns it.
+     * Clears the pending profile, keeps any existing tunnel alive, and stops
+     * the service when this attempt still owns an empty tunnel.
      */
-    private fun abortConnect(myGen: Long, previous: ReleasedResources) {
-        // previous was detached with keepForeground = true; demote the foreground
-        // service too (still gated on myGen under callbackLock) so a failed
-        // promotion cannot leave a stale notification behind while bound.
-        scheduleRelease(previous.copy(stopForeground = true))
-        val failedChanged = synchronized(stateLock) {
-            if (connectGeneration.get() == myGen) {
-                pendingProfileId = null
-                updateStateLocked(
-                    VpnState.DISCONNECTED,
-                    getString(R.string.vpn_error_generic),
-                )
-            } else {
-                false
-            }
-        }
-        if (failedChanged) publishCurrentState()
+    private fun abortConnect(myGen: Long, startId: Int?, markError: Boolean) {
+        var changed = false
+        var shouldStop = false
         synchronized(stateLock) {
             if (connectGeneration.get() == myGen) {
-                stopSelf()
+                val oldGeneration = activeEngine?.generation
+                if (activeEngine != null && oldGeneration != null && oldGeneration != myGen &&
+                    !connectGeneration.compareAndSet(myGen, oldGeneration)
+                ) {
+                    // A newer request took over concurrently; leave it alone.
+                    return
+                }
+                pendingProfileId = null
+                if (activeEngine == null && tun == null) {
+                    if (markError) {
+                        changed = updateStateLocked(
+                            VpnState.DISCONNECTED,
+                            getString(R.string.vpn_error_generic),
+                        )
+                    }
+                    shouldStop = true
+                }
+            } else {
+                shouldStop = activeEngine == null && tun == null &&
+                    isStoppingState(stateSnapshot.state)
             }
         }
+        if (changed) publishCurrentState()
+        if (shouldStop) stopServiceIfIdle(startId)
     }
 
     private suspend fun runConnect(profileId: String, myGen: Long) {
+        var swapped = false
         try {
             val store = EncryptedProfileStore(this)
-            val profile = store.getProfile(profileId)
+            val loadedProfile = store.getProfileAndActiveId(profileId)
+            val profile = loadedProfile.first
                 ?: throw IllegalArgumentException("unknown profile")
+            val activeIdAtStart = loadedProfile.second
             val settings = SettingsStore(this).load()
 
             // Resolve before establish(): once the TUN is up, a platform lookup
@@ -550,6 +586,19 @@ class BeamVpnService : VpnService() {
                 serverIp = serverIp,
                 maxTcpConnections = recommendedMaxTcpConnections(),
             )
+
+            // Only detach the healthy old engine/TUN after the new profile has
+            // validated and resolved; a failed resolve keeps the old tunnel up.
+            val released = synchronized(stateLock) {
+                if (connectGeneration.get() != myGen) return
+                val detached = detachResources(keepForeground = true)
+                pendingProfileId = profileId
+                updateStateLocked(VpnState.CONNECTING, "")
+                swapped = true
+                detached
+            }
+            scheduleRelease(released)
+            publishCurrentState()
 
             // Narrow establishLock: hold it only for establish(), release before
             // nativeStart() so onDestroy()/disconnect() on the main thread can never
@@ -675,14 +724,18 @@ class BeamVpnService : VpnService() {
             }
             registerIdleExitReceiver(myGen)
 
-            // Only persist active profile if this attempt still owns the tunnel and
-            // the profile was not deleted during connect. Transient Keystore/I/O
-            // errors here are advisory and must not tear down a healthy tunnel.
+            // Only persist active profile if this attempt still owns the tunnel,
+            // the active selection did not change, and the profile still exists.
+            // Transient Keystore/I/O errors here are advisory and must not tear
+            // down a healthy tunnel.
             if (connectGeneration.get() != myGen) return
-            val stillPresent = runCatching { store.setActiveProfileIdIfExists(profile.id) }
-                .onFailure { Log.w(TAG, "failed to persist active profile id", it) }
-                .getOrDefault(true)
-            if (!stillPresent) {
+            val persistResult = runCatching {
+                store.persistActiveProfileIdIfExists(
+                    profile.id,
+                    activeIdAtStart,
+                ) { connectGeneration.get() == myGen }
+            }.onFailure { Log.w(TAG, "failed to persist active profile id", it) }.getOrNull()
+            if (persistResult == EncryptedProfileStore.ActiveProfilePersistResult.PROFILE_MISSING) {
                 disconnect(expectedGen = myGen)
                 return
             }
@@ -696,6 +749,49 @@ class BeamVpnService : VpnService() {
             // Throwable, not Exception: a missing or stale libbeam_android.so
             // surfaces as LinkageError/ExceptionInInitializerError.
             Log.e(TAG, "connect failed", t)
+            if (!swapped) {
+                // The old tunnel (if any) was never detached. Restore its
+                // generation (CAS against any newer request) so its monitor,
+                // idle receiver and native listener keep matching the active
+                // tunnel instead of staying paused behind the failed attempt.
+                var keptOld = false
+                var staleAttempt = false
+                synchronized(stateLock) {
+                    val oldGeneration = activeEngine?.generation
+                    if (oldGeneration != null) {
+                        if (connectGeneration.compareAndSet(myGen, oldGeneration)) {
+                            pendingProfileId = null
+                            keptOld = true
+                        } else {
+                            staleAttempt = true
+                        }
+                    } else if (tun != null) {
+                        if (connectGeneration.get() == myGen) {
+                            pendingProfileId = null
+                            keptOld = true
+                        } else {
+                            staleAttempt = true
+                        }
+                    } else {
+                        if (connectGeneration.get() != myGen) {
+                            staleAttempt = true
+                        } else {
+                            pendingProfileId = null
+                            updateStateLocked(VpnState.DISCONNECTED, userFacingError(t))
+                        }
+                    }
+                }
+                if (keptOld) {
+                    Log.w(TAG, "keeping existing tunnel after reconnect failure", t)
+                    return
+                }
+                if (staleAttempt) return
+                publishCurrentState()
+                synchronized(stateLock) {
+                    if (connectGeneration.get() == myGen) stopSelf()
+                }
+                return
+            }
             val released = synchronized(stateLock) {
                 if (connectGeneration.get() != myGen) return
                 detachResources()
@@ -1504,6 +1600,14 @@ class BeamVpnService : VpnService() {
     )
 
     private fun stopSelfIfIdle(expectedGen: Long, startId: Int) {
+        var stop = false
+        synchronized(stateLock) {
+            if (connectGeneration.get() != expectedGen && state == VpnState.DISCONNECTED) {
+                stop = true
+            }
+        }
+        if (!stop) return
+        publishCurrentState()
         synchronized(stateLock) {
             if (connectGeneration.get() != expectedGen && state == VpnState.DISCONNECTED) {
                 stopSelfResult(startId)
@@ -1900,11 +2004,89 @@ class BeamVpnService : VpnService() {
     }
 
     /**
-     * Publishes the latest [stateSnapshot] to the notification (on state
-     * transitions only) and AIDL callbacks (on state or detail changes) under
-     * [callbackLock], never while holding [stateLock]. Reading a single
-     * immutable volatile snapshot inside [callbackLock] avoids torn pairs and
-     * preserves transition order when threads release [stateLock] concurrently.
+     * Starts the foreground notification for an attempt that already called
+     * startForegroundService(). Android 12+ kills the service if startForeground
+     * is skipped, so it always runs here first; the generation and stopping
+     * state are rechecked before and after to detect a superseding request.
+     */
+    private fun promoteForeground(
+        expectedGen: Long,
+        startingFromStopped: Boolean = false,
+    ): ForegroundPromotion {
+        var outcome = ForegroundPromotion.CURRENT
+        synchronized(callbackLock) {
+            val snap = stateSnapshot
+            val wasCurrent = connectGeneration.get() == expectedGen && !destroyed &&
+                (startingFromStopped || !isStoppingState(snap.state))
+            val buildState = if (startingFromStopped && isStoppingState(snap.state)) {
+                VpnState.CONNECTING
+            } else {
+                snap.state
+            }
+            val buildDetail = if (buildState == snap.state) snap.detail else ""
+            val promoted = runCatching {
+                startForeground(
+                    VpnNotificationManager.NOTIFICATION_ID,
+                    notifications.build(buildState, buildDetail),
+                )
+            }
+            if (promoted.isFailure) {
+                Log.e(TAG, "startForeground failed", promoted.exceptionOrNull())
+                outcome = ForegroundPromotion.FAILED
+            } else {
+                lastNotifiedState = buildState
+                val currentSnap = stateSnapshot
+                val currentGen = connectGeneration.get()
+                val sameGen = currentGen == expectedGen
+                val stateStopping = isStoppingState(currentSnap.state) || destroyed
+                if (wasCurrent && sameGen && !destroyed &&
+                    (startingFromStopped || !stateStopping)
+                ) {
+                    outcome = ForegroundPromotion.CURRENT
+                } else if (destroyed ||
+                    (stateStopping && (!startingFromStopped || !sameGen))
+                ) {
+                    runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                    lastNotifiedState = VpnState.DISCONNECTED
+                    outcome = ForegroundPromotion.STOPPING
+                } else {
+                    // Superseded by a newer active attempt/tunnel: align the
+                    // notification with the snapshot that now owns it.
+                    if (currentSnap.state != lastNotifiedState) {
+                        lastNotifiedState = currentSnap.state
+                        if (currentSnap.state == VpnState.DISCONNECTED) {
+                            notifications.cancel()
+                        } else {
+                            notifications.notify(currentSnap.state, currentSnap.detail)
+                        }
+                    }
+                    outcome = ForegroundPromotion.STALE
+                }
+            }
+        }
+        return outcome
+    }
+
+    /** Stops the service only when no tunnel or active attempt owns it. */
+    private fun stopServiceIfIdle(startId: Int? = null) {
+        synchronized(stateLock) {
+            if (activeEngine != null || tun != null) return
+            if (!isStoppingState(stateSnapshot.state) && !destroyed) return
+            if (startId != null) {
+                stopSelfResult(startId)
+            } else {
+                stopSelf()
+            }
+        }
+    }
+
+    /**
+     * Publishes the latest [stateSnapshot] to AIDL callbacks on state/detail
+     * changes and always reconciles the notification when its state differs
+     * from the last posted state under [callbackLock], never while holding
+     * [stateLock]. Reading a single immutable volatile snapshot inside
+     * [callbackLock] avoids torn pairs and preserves transition order when
+     * threads release [stateLock] concurrently.
      */
     private fun publishCurrentState() {
         synchronized(callbackLock) {
@@ -1912,23 +2094,31 @@ class BeamVpnService : VpnService() {
             val snap = stateSnapshot
             val s = snap.state
             val detail = snap.detail
-            val stateChanged = (s != lastPublishedState)
-            if (!stateChanged && detail == lastPublishedDetail) return
-            lastPublishedState = s
-            lastPublishedDetail = detail
-            val n = callbacks.beginBroadcast()
-            try {
-                for (i in 0 until n) {
-                    try {
-                        callbacks.getBroadcastItem(i).onStateChanged(s, detail)
-                    } catch (_: Exception) {
+            val stateChanged = VpnServiceDecisions.shouldPublishCallbacks(
+                s,
+                detail,
+                lastPublishedState,
+                lastPublishedDetail,
+            )
+            if (stateChanged) {
+                lastPublishedState = s
+                lastPublishedDetail = detail
+                val n = callbacks.beginBroadcast()
+                try {
+                    for (i in 0 until n) {
+                        try {
+                            callbacks.getBroadcastItem(i).onStateChanged(s, detail)
+                        } catch (_: Exception) {
+                        }
                     }
+                } finally {
+                    callbacks.finishBroadcast()
                 }
-            } finally {
-                callbacks.finishBroadcast()
             }
             // Notification ONLY on state transitions not already posted (e.g. by startForeground).
-            if (s != lastNotifiedState) {
+            // Reconcile even when callbacks were unchanged: a stale startForeground or rapid
+            // toggle can differ from lastPublishedState while state/detail match the cache.
+            if (VpnServiceDecisions.shouldReconcileNotification(s, lastNotifiedState)) {
                 lastNotifiedState = s
                 if (s == VpnState.DISCONNECTED) {
                     notifications.cancel()
