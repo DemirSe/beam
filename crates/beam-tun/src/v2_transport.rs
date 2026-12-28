@@ -352,12 +352,12 @@ pub struct V2Transport {
 /// How a dropped cold Connect future is accounted to link health.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum V2Cancellation {
-    /// The dial future was abandoned (for example an aborted outage probe):
+    /// The dial future was abandoned while running the single outage probe:
     /// record a TCP timeout failure so outage probing cannot stall silently.
     RecordFailure,
-    /// An outer caller deadline shorter than the v2 connect timeout (DoH
-    /// query budget) or a guarded warm reconnect cancelled the dial: never
-    /// record a false dial failure against link health.
+    /// A normal/fresh caller, a warm reconnect, or a caller deadline cancelled
+    /// the dial (for example a network reset): never record a false dial
+    /// failure against link health.
     Ignore,
 }
 
@@ -374,7 +374,13 @@ impl V2ConnectOptions {
         Self {
             admission,
             expected_generation: None,
-            cancellation: V2Cancellation::RecordFailure,
+            // Only an abandoned outage probe counts as a failed dial; normal
+            // cold opens are cancelled by network reset or shutdown.
+            cancellation: if admission == Some(V2GateAdmission::OutageProbe) {
+                V2Cancellation::RecordFailure
+            } else {
+                V2Cancellation::Ignore
+            },
             record_outcome: true,
         }
     }
@@ -2575,7 +2581,11 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
 
             let connect = tokio::spawn({
                 let transport = transport.clone();
-                async move { transport.ensure_connected().await }
+                async move {
+                    transport
+                        .open_tcp_admitted(addr, V2GateAdmission::OutageProbe)
+                        .await
+                }
             });
             tokio::time::timeout(Duration::from_secs(5), accepted_rx)
                 .await
@@ -2595,6 +2605,75 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
                 "cancelled probe must rebuild the outage streak"
             );
             assert!(gate.outage_active(Some(&activity)));
+            hold.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_normal_open_does_not_record_dial_failure() {
+        use beam_core::v2::link;
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind blackhole listener");
+            let addr = listener.local_addr().expect("blackhole addr");
+            let (accepted_tx, accepted_rx) = oneshot::channel();
+            let hold = tokio::spawn(async move {
+                let mut held = Vec::new();
+                let mut accepted_tx = Some(accepted_tx);
+                while let Ok((stream, _)) = listener.accept().await {
+                    if let Some(tx) = accepted_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    held.push(stream);
+                }
+            });
+            let link_str = TEST_V2_LINK.replace("203.0.113.10:8443", &addr.to_string());
+            let parsed = link::parse(&link_str).expect("parse test link");
+            let mut client = V2ClientConfig::from_link(&parsed).expect("v2 client config");
+            client.connect_timeout = Duration::from_secs(5);
+            client.handshake_timeout = Duration::from_secs(5);
+            let config = Arc::new(V2EngineConfig::from_shared(Arc::new(client), [addr]));
+            let activity = Arc::new(TunnelActivity::new());
+            let gate = Arc::new(DialGate::new(4, Instant::now()));
+            let transport = V2Transport::new_with_gate(
+                config,
+                Some(Arc::clone(&activity)),
+                Arc::new(DropCounters::default()),
+                Some(Arc::clone(&gate)),
+            );
+
+            let open = tokio::spawn({
+                let transport = transport.clone();
+                async move {
+                    transport
+                        .open_tcp_admitted(addr, V2GateAdmission::Normal)
+                        .await
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(5), accepted_rx)
+                .await
+                .expect("connect did not reach server")
+                .expect("accept signal");
+            open.abort();
+            let _ = open.await;
+
+            assert_eq!(
+                activity.dial_failure_count(),
+                0,
+                "reset-cancelled normal open must not record a failed dial"
+            );
+            assert_eq!(
+                activity.consecutive_failure_count(),
+                0,
+                "reset-cancelled normal open must not extend the outage streak"
+            );
+            assert!(!gate.outage_active(Some(&activity)));
             hold.abort();
         })
         .await
