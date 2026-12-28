@@ -374,20 +374,40 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   budget; if that budget is exhausted, the lane closes instead of dropping the
   close. Reader or writer exit stops both sibling tasks and the keepalive task.
 - Server channel idle time resets on each inbound frame and successful
-  outbound write; the `Sleep` refresh is throttled to at most once per
+  outbound write. The `Sleep` refresh is throttled to at most once per
   `min(idle_timeout / 16, 1 s)` (disabled for zero or sub-16 ns timeouts), so a
   deadline can expire up to one throttle window early. A full high-priority
-  outbound queue closes the connection instead of dropping `Pong` or
-  `StreamClose`. Low-priority stream data uses a
+  outbound lane does not block the demux loop on `Pong`, `StreamClose`, or a
+  rejected `StreamOpen`. The demux loop queues those control frames in a bounded
+  FIFO of 64 entries and sends them in order as space opens. If the writer
+  closes, a deferred send times out, or that FIFO is full, the connection
+  closes instead of dropping a control frame. The high-priority lane holds 64
+  slots. It keeps 8 slots reserved for control frames, so queued UDP replies
+  use at most 56 slots. At the 16 KiB frame cap, one connection can hold at
+  most about 896 KiB of queued UDP payload. Low-priority stream data uses a
   non-blocking per-stream fast path. When a stream's target-writer queue is
   full, one drain task per stream (bounded by `max_streams_per_conn`) forwards
   from a bounded overflow queue: at most 256 frames / 4 MiB per stream and
   4 MiB across one connection. Overflow or a 10 s drain timeout closes only
-  that stream with `StreamClose(Timeout)`; removal drops pending overflow
+  that stream with `StreamClose(Timeout)`. Removal drops pending overflow
   without extra closes. Stream data and `StreamHalfClose` keep their per-stream
-  order, and the demux loop never awaits target backpressure. A closed outbound
-  queue ends the stream task. Server UDP idle time resets on client datagrams
-  and upstream replies, and idle cleanup sends `StreamClose(Timeout)`.
+  order, and the demux loop never awaits target backpressure or control queue
+  space. The demux loop starts each UDP stream bind in a bounded task. A pending
+  UDP bind holds at most 8 datagrams (about 128 KiB at the frame cap) and drops
+  further datagrams during the bind. A closed outbound queue ends the stream
+  task. Server UDP idle time resets on client datagrams and upstream replies,
+  and idle cleanup sends `StreamClose(Timeout)`. While a TCP stream on a push
+  port dials or stays active within its 4-hour floor, the lane idle timer cannot
+  close the lane. When the last active push stream ends, the lane idle timer
+  restarts for one full `idle_timeout`, and the lane then closes if no other
+  activity arrives.
+- The v2 server target dial applies the v1 destination socket tuning before
+  and after connect. On Linux and Android it sets `TCP_MAXSEG = 1400` before
+  connect. After connect it sets `TCP_NODELAY`, `TCP_QUICKACK` on Linux and
+  Android, TCP keepalive (30 s idle, 10 s interval, 4 probes), and
+  `TCP_USER_TIMEOUT = 60 s`. A failed option logs a warning once per process and
+  never fails the dial. The push-port keepalive overrides the default keepalive
+  values for push destinations. The `Direct` target dial uses the same path.
 - The server acquires the global authenticated connection permit only after
   TLS and `AuthHello` authentication, and releases the pre-auth permit.
 - Per-connection stream caps default to 128 tracked streams on the server
@@ -436,6 +456,12 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   while 0-RTT early data stays disabled (`max_early_data_size = 0`, client
   `enable_early_data = false`). The `AuthHello` nonce, HMAC, and shared replay
   checks remain mandatory on every connection, including resumed sessions.
+- The v2 `ReplayCache` exposes a `ReplayCacheStats` snapshot and getters for
+  `capacity`, `entries`, `accepted`, `full`, and `rejected`. The counters are
+  atomic and cheap to read. They never log a nonce or key. `accepted` counts
+  fresh recorded nonces. `rejected` counts duplicate nonces. `full` counts
+  fresh nonces rejected because the cache was at capacity, including a
+  zero-capacity cache.
 - `StreamHalfClose(stream_id)` has wire tag 9. It means that the sender
   finished writing this TCP stream. The reverse direction stays open.
   `StreamClose(stream_id, code)` remains the terminal full close or abort.
@@ -448,17 +474,21 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   `StreamClose(Normal)` if no terminal close was sent or received. Unknown and
   UDP ids ignore `StreamHalfClose` safely.
 - Server `run_channel_loop` queues client `StreamHalfClose` behind stream data
-  on the same bounded per-stream queue. `run_tcp_stream` calls `shutdown()` on
-  the target write half and keeps target-to-client reads running. On target
-  EOF the server sends `StreamHalfClose` and keeps client-to-target writes
-  until the client half-closes. When both directions finish cleanly, the
-  server sends one `StreamClose(Normal)` and cleans up the stream. When an
-  idle TCP stream expires, the server sends `StreamClose(Normal)` so the
-  client closes the local TCP flow with a clean FIN. Target write stalls,
-  overflow, and drain timeouts still send `StreamClose(Timeout)`. Target I/O
-  errors send `StreamClose(Reset)`. Server UDP idle cleanup still sends
-  `StreamClose(Timeout)`. Stream idle time resets on reads, writes, and
-  half-close shutdown with the same `idle_timeout / 16` refresh throttle.
+  on the same bounded per-stream queue. `run_tcp_stream` runs upload and
+  download directions concurrently, so target write backpressure does not block
+  target-to-client reads. `run_tcp_stream` calls `shutdown()` on the target
+  write half and keeps target-to-client reads running. On target EOF the server
+  sends `StreamHalfClose` and keeps client-to-target writes until the client
+  half-closes. When both directions finish cleanly, the server sends one
+  `StreamClose(Normal)` and cleans up the stream. When an idle TCP stream
+  expires, the server sends `StreamClose(Normal)` so the client closes the
+  local TCP flow with a clean FIN. Target write stalls, overflow, and drain
+  timeouts still send `StreamClose(Timeout)`. Target I/O errors send
+  `StreamClose(Reset)`. Server UDP idle cleanup still sends
+  `StreamClose(Timeout)`. Both directions share one stream idle clock. Reads,
+  writes, and half-close shutdown in either direction refresh that clock. The
+  bounded queues, 4 MiB overflow cap, and `STREAM_SEND_TIMEOUT` rules stay
+  unchanged.
 - Bulk-Direct keeps `PROTOCOL_VERSION = 3` and adds channel value 3
   (`ChannelKind::Direct`). The channel byte remains covered by the
   `AuthHello` HMAC; `Direct` uses the same timestamp window, nonce, and shared

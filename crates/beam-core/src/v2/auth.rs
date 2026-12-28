@@ -9,6 +9,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use aws_lc_rs::hmac;
 use subtle::{Choice, ConstantTimeEq};
@@ -330,11 +331,29 @@ fn sign_auth_message(key: &[u8; AUTH_KEY_LEN], message: &[u8; AUTH_MESSAGE_LEN])
     <[u8; TAG_LEN]>::try_from(tag.as_ref()).unwrap_or([0u8; TAG_LEN])
 }
 
+/// Point-in-time snapshot of replay cache bounds and outcome counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReplayCacheStats {
+    /// Configured maximum number of retained nonces.
+    pub capacity: usize,
+    /// Current number of retained nonce entries.
+    pub entries: usize,
+    /// Nonces accepted and recorded as fresh.
+    pub accepted: u64,
+    /// Fresh nonces rejected because the cache was full.
+    pub full: u64,
+    /// Nonces rejected because they were already present.
+    pub rejected: u64,
+}
+
 /// Bounded replay cache for authenticated handshake nonces.
 pub struct ReplayCache {
     state: Mutex<ReplayState>,
     window_secs: u64,
     max_entries: usize,
+    accepted: AtomicU64,
+    full: AtomicU64,
+    rejected: AtomicU64,
 }
 
 struct ReplayState {
@@ -342,17 +361,23 @@ struct ReplayState {
     order: VecDeque<([u8; NONCE_LEN], u64)>,
 }
 
+enum ReplayRecord {
+    Accepted,
+    Duplicate,
+    Full,
+}
+
 impl fmt::Debug for ReplayCache {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let entries = match self.state.lock() {
-            Ok(guard) => guard.entries.len(),
-            Err(poisoned) => poisoned.into_inner().entries.len(),
-        };
+        let stats = self.stats();
         formatter
             .debug_struct("ReplayCache")
             .field("window_secs", &self.window_secs)
             .field("max_entries", &self.max_entries)
-            .field("entries", &entries)
+            .field("entries", &stats.entries)
+            .field("accepted", &stats.accepted)
+            .field("full", &stats.full)
+            .field("rejected", &stats.rejected)
             .finish()
     }
 }
@@ -369,12 +394,54 @@ impl ReplayCache {
             }),
             window_secs,
             max_entries,
+            accepted: AtomicU64::new(0),
+            full: AtomicU64::new(0),
+            rejected: AtomicU64::new(0),
         }
     }
 
     /// Returns the replay and handshake timestamp window in seconds.
     pub fn window_secs(&self) -> u64 {
         self.window_secs
+    }
+
+    /// Returns the configured maximum number of retained nonces.
+    pub fn capacity(&self) -> usize {
+        self.max_entries
+    }
+
+    /// Returns the number of retained nonces.
+    pub fn entries(&self) -> usize {
+        match self.state.lock() {
+            Ok(guard) => guard.entries.len(),
+            Err(poisoned) => poisoned.into_inner().entries.len(),
+        }
+    }
+
+    /// Returns the number of accepted nonces.
+    pub fn accepted(&self) -> u64 {
+        self.accepted.load(Ordering::Relaxed)
+    }
+
+    /// Returns the number of rejections caused by a full cache.
+    pub fn full(&self) -> u64 {
+        self.full.load(Ordering::Relaxed)
+    }
+
+    /// Returns the number of duplicate nonce rejections.
+    pub fn rejected(&self) -> u64 {
+        self.rejected.load(Ordering::Relaxed)
+    }
+
+    /// Returns a snapshot of bounds and outcome counters.
+    pub fn stats(&self) -> ReplayCacheStats {
+        ReplayCacheStats {
+            capacity: self.max_entries,
+            entries: self.entries(),
+            accepted: self.accepted(),
+            full: self.full(),
+            rejected: self.rejected(),
+        }
     }
 
     /// Records `nonce` if it is fresh.
@@ -384,13 +451,27 @@ impl ReplayCache {
     /// expiring entries older than twice the configured window.
     pub fn check_and_record(&self, nonce: &[u8; NONCE_LEN], now_secs: u64) -> bool {
         if self.max_entries == 0 {
+            self.full.fetch_add(1, Ordering::Relaxed);
             return false;
         }
         let mut state = match self.state.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        state.check_and_record(nonce, now_secs, self.window_secs, self.max_entries)
+        match state.check_and_record(nonce, now_secs, self.window_secs, self.max_entries) {
+            ReplayRecord::Accepted => {
+                self.accepted.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            ReplayRecord::Duplicate => {
+                self.rejected.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+            ReplayRecord::Full => {
+                self.full.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        }
     }
 }
 
@@ -415,19 +496,17 @@ impl ReplayState {
         now_secs: u64,
         window_secs: u64,
         max_entries: usize,
-    ) -> bool {
+    ) -> ReplayRecord {
         self.expire(now_secs, window_secs.saturating_mul(2));
+        if self.entries.contains_key(nonce) {
+            return ReplayRecord::Duplicate;
+        }
         if self.entries.len() >= max_entries {
-            return false;
+            return ReplayRecord::Full;
         }
-        match self.entries.entry(*nonce) {
-            std::collections::hash_map::Entry::Occupied(_) => false,
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                slot.insert(now_secs);
-                self.order.push_back((*nonce, now_secs));
-                true
-            }
-        }
+        self.entries.insert(*nonce, now_secs);
+        self.order.push_back((*nonce, now_secs));
+        ReplayRecord::Accepted
     }
 }
 
@@ -912,6 +991,64 @@ mod tests {
         assert!(zero_window.check_and_record(&instant, 100));
         assert!(!zero_window.check_and_record(&instant, 100));
         assert!(zero_window.check_and_record(&instant, 101));
+    }
+
+    #[test]
+    fn replay_cache_stats_count_duplicates_and_full_rejections() {
+        let cache = ReplayCache::new(60, 2);
+        assert_eq!(cache.capacity(), 2);
+        assert_eq!(
+            cache.stats(),
+            ReplayCacheStats {
+                capacity: 2,
+                entries: 0,
+                accepted: 0,
+                full: 0,
+                rejected: 0,
+            }
+        );
+
+        let first = nonce(0xA1);
+        let second = nonce(0xA2);
+        let third = nonce(0xA3);
+        assert!(cache.check_and_record(&first, 100));
+        assert!(cache.check_and_record(&second, 100));
+        assert!(!cache.check_and_record(&first, 100));
+        assert!(!cache.check_and_record(&third, 100));
+        let stats = cache.stats();
+        assert_eq!(stats.entries, 2);
+        assert_eq!(stats.accepted, 2);
+        assert_eq!(stats.rejected, 1);
+        assert_eq!(stats.full, 1);
+        assert_eq!(cache.entries(), 2);
+        assert_eq!(cache.accepted(), 2);
+        assert_eq!(cache.rejected(), 1);
+        assert_eq!(cache.full(), 1);
+
+        // A duplicate while the cache is full counts as a duplicate rejection.
+        assert!(!cache.check_and_record(&second, 100));
+        let stats = cache.stats();
+        assert_eq!(stats.rejected, 2);
+        assert_eq!(stats.full, 1);
+
+        // Expiry frees capacity, so a fresh nonce is accepted again.
+        assert!(cache.check_and_record(&third, 221));
+        let stats = cache.stats();
+        assert_eq!(stats.entries, 1);
+        assert_eq!(stats.accepted, 3);
+        assert_eq!(stats.rejected, 2);
+        assert_eq!(stats.full, 1);
+
+        // Zero capacity rejects as full and retains no entries.
+        let zero = ReplayCache::new(60, 0);
+        assert_eq!(zero.capacity(), 0);
+        assert!(!zero.check_and_record(&first, 100));
+        let stats = zero.stats();
+        assert_eq!(stats.capacity, 0);
+        assert_eq!(stats.entries, 0);
+        assert_eq!(stats.accepted, 0);
+        assert_eq!(stats.full, 1);
+        assert_eq!(stats.rejected, 0);
     }
 
     #[test]

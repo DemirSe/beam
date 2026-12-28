@@ -6,20 +6,22 @@
 //! unbounded memory use. Unauthenticated and replayed peers close silently.
 
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::io::IoSlice;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 #[cfg(windows)]
 use std::os::windows::io::AsRawSocket;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::{Bytes, BytesMut};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, split};
-use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, split};
+use tokio::net::{TcpSocket, TcpStream, UdpSocket};
+use tokio::sync::{Notify, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
@@ -44,11 +46,15 @@ const MAX_AUTH_FRAME_LEN: usize = 128;
 const OUTBOUND_CAPACITY: usize = 4;
 /// Bounded capacity of the high-priority outbound channel (`Pong`, `UdpDatagram`,
 /// immediate `StreamClose` rejections) so interactive traffic bypasses TCP bursts.
-const HIGH_OUTBOUND_CAPACITY: usize = 32;
+const HIGH_OUTBOUND_CAPACITY: usize = 64;
 /// High-lane slots kept available for control frames (`Pong`, `StreamClose`).
 const UDP_CONTROL_HEADROOM: usize = 8;
 /// Maximum queued UDP reply frames; the remaining high-lane slots hold control frames.
 const UDP_QUEUE_LIMIT: usize = HIGH_OUTBOUND_CAPACITY - UDP_CONTROL_HEADROOM;
+/// Maximum demux control frames waiting while the high-priority lane is full.
+const CONTROL_OFFLOAD_CAPACITY: usize = 64;
+/// Maximum datagrams held for one UDP stream while its initial bind runs off-loop.
+const UDP_PENDING_BIND_CAPACITY: usize = 8;
 /// Maximum number of already-queued frames coalesced into one TLS write+flush on `Bulk`.
 const MAX_WRITE_BATCH: usize = 4;
 /// Smaller write batch on `Control` so `Pong`/`UdpDatagram` wait at most ~32 KiB behind TCP.
@@ -97,6 +103,33 @@ const WRITER_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Minimum TCP stream idle timeout for well-known mobile push destinations,
 /// matching the v1 relay floor in `crate::tls::server` (4 hours).
 const PUSH_PORT_MIN_IDLE_TIMEOUT: Duration = Duration::from_millis(14_400_000);
+
+/// Destination TCP keepalive tuning matching the v1 server destination dial.
+const TARGET_TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
+const TARGET_TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const TARGET_TCP_KEEPALIVE_COUNT: u32 = 4;
+const TARGET_TCP_USER_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+static TARGET_MAXSEG_WARNED: AtomicBool = AtomicBool::new(false);
+static TARGET_NODELAY_WARNED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(target_os = "linux", target_os = "android"))]
+static TARGET_QUICKACK_WARNED: AtomicBool = AtomicBool::new(false);
+static TARGET_KEEPALIVE_WARNED: AtomicBool = AtomicBool::new(false);
+static TARGET_KEEPCNT_WARNED: AtomicBool = AtomicBool::new(false);
+static TARGET_USER_TIMEOUT_WARNED: AtomicBool = AtomicBool::new(false);
+
+fn warn_target_option_once(warned: &AtomicBool, error: &std::io::Error, option: &'static str) {
+    if warned.swap(true, Ordering::Relaxed) {
+        tracing::debug!(%error, option, "could not apply a destination socket option");
+    } else {
+        tracing::warn!(
+            %error,
+            option,
+            "could not apply a destination socket option; relay tuning is degraded"
+        );
+    }
+}
 
 /// Default idle time before probing an idle push-port target socket.
 const PUSH_KEEPALIVE_DEFAULT_IDLE_SECS: u64 = 180;
@@ -165,12 +198,44 @@ type KeepaliveHandle = std::os::fd::RawFd;
 #[cfg(windows)]
 type KeepaliveHandle = std::os::windows::io::RawSocket;
 
+fn tcp_stream_handle(socket: &TcpStream) -> KeepaliveHandle {
+    #[cfg(unix)]
+    {
+        socket.as_raw_fd()
+    }
+    #[cfg(windows)]
+    {
+        socket.as_raw_socket()
+    }
+}
+
+/// Applies the v1 destination socket tuning to a connected target.
+fn apply_target_destination_tuning(stream: &TcpStream) {
+    if let Err(error) = stream.set_nodelay(true) {
+        warn_target_option_once(&TARGET_NODELAY_WARNED, &error, "TCP_NODELAY");
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Err(error) = beam_sys::socket::set_tcp_quickack(stream.as_raw_fd(), true) {
+        warn_target_option_once(&TARGET_QUICKACK_WARNED, &error, "TCP_QUICKACK");
+    }
+    let handle = tcp_stream_handle(stream);
+    if let Err(error) = beam_sys::set_tcp_keepcnt(handle, TARGET_TCP_KEEPALIVE_COUNT) {
+        warn_target_option_once(&TARGET_KEEPCNT_WARNED, &error, "TCP_KEEPCNT");
+    }
+    if let Err(error) = beam_sys::set_tcp_keepalive(
+        handle,
+        TARGET_TCP_KEEPALIVE_IDLE,
+        TARGET_TCP_KEEPALIVE_INTERVAL,
+    ) {
+        warn_target_option_once(&TARGET_KEEPALIVE_WARNED, &error, "TCP keepalive");
+    }
+    if let Err(error) = beam_sys::set_tcp_user_timeout(handle, TARGET_TCP_USER_TIMEOUT) {
+        warn_target_option_once(&TARGET_USER_TIMEOUT_WARNED, &error, "TCP_USER_TIMEOUT");
+    }
+}
+
 /// Applies the v1 push-port keepalive settings to a dialed target socket.
 pub(crate) fn apply_push_keepalive(socket: &TcpStream, port: u16) {
-    #[cfg(unix)]
-    let handle = socket.as_raw_fd();
-    #[cfg(windows)]
-    let handle = socket.as_raw_socket();
     if !is_push_port(port) {
         return;
     }
@@ -179,7 +244,7 @@ pub(crate) fn apply_push_keepalive(socket: &TcpStream, port: u16) {
     else {
         return;
     };
-    enable_push_keepalive(handle, idle);
+    enable_push_keepalive(tcp_stream_handle(socket), idle);
 }
 
 fn enable_push_keepalive(handle: KeepaliveHandle, idle: Duration) {
@@ -391,6 +456,63 @@ struct UdpStreamState {
     /// False once the stream is removed or the channel loop shuts down.
     alive: bool,
     cache: CachedUdpTarget,
+}
+
+struct UdpSocketSlotState {
+    socket: Option<Arc<UdpSocket>>,
+    pending: VecDeque<(TargetAddr, Bytes)>,
+}
+
+enum UdpSlotQueue {
+    Ready(Arc<UdpSocket>),
+    Queued,
+    Full,
+}
+
+/// Socket for a UDP stream plus datagrams queued during the initial bind.
+///
+/// The socket and the pending queue share one lock so a bind completion cannot
+/// miss a datagram that the demux loop queues concurrently.
+struct UdpSocketSlot {
+    state: Mutex<UdpSocketSlotState>,
+}
+
+impl UdpSocketSlot {
+    fn pending() -> Self {
+        Self {
+            state: Mutex::new(UdpSocketSlotState {
+                socket: None,
+                pending: VecDeque::new(),
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    fn ready(socket: Arc<UdpSocket>) -> Self {
+        let slot = Self::pending();
+        slot.install(socket);
+        slot
+    }
+
+    /// Publishes the bound socket and returns all datagrams queued before it.
+    fn install(&self, socket: Arc<UdpSocket>) -> VecDeque<(TargetAddr, Bytes)> {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.socket = Some(socket);
+        std::mem::take(&mut guard.pending)
+    }
+
+    /// Returns the bound socket or queues the datagram under the same lock.
+    fn get_or_queue(&self, target: &TargetAddr, data: &Bytes) -> UdpSlotQueue {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(socket) = guard.socket.as_ref() {
+            return UdpSlotQueue::Ready(Arc::clone(socket));
+        }
+        if guard.pending.len() >= UDP_PENDING_BIND_CAPACITY {
+            return UdpSlotQueue::Full;
+        }
+        guard.pending.push_back((target.clone(), data.clone()));
+        UdpSlotQueue::Queued
+    }
 }
 
 fn lock_udp_state(state: &Mutex<UdpStreamState>) -> MutexGuard<'_, UdpStreamState> {
@@ -624,7 +746,7 @@ enum StreamKind {
         overflow: Arc<SharedOverflow>,
     },
     Udp {
-        socket: Arc<UdpSocket>,
+        socket: Arc<UdpSocketSlot>,
         state: Arc<Mutex<UdpStreamState>>,
         activity_tx: mpsc::Sender<()>,
     },
@@ -641,6 +763,121 @@ struct StreamCleanup<'a> {
     tx: &'a mpsc::Sender<(u32, u64)>,
     shutdown: &'a mpsc::Sender<()>,
     token: u64,
+}
+
+/// Tracks active push-port TCP streams so lane idle does not cut their 4-hour floor.
+struct PushIdleState {
+    active: AtomicUsize,
+    changed: watch::Sender<usize>,
+}
+
+#[derive(Clone)]
+struct PushIdleTracker(Arc<PushIdleState>);
+
+struct PushIdleGuard {
+    tracker: PushIdleTracker,
+}
+
+impl PushIdleTracker {
+    fn new() -> (Self, watch::Receiver<usize>) {
+        let (changed, receiver) = watch::channel(0usize);
+        (
+            Self(Arc::new(PushIdleState {
+                active: AtomicUsize::new(0),
+                changed,
+            })),
+            receiver,
+        )
+    }
+
+    fn is_active(&self) -> bool {
+        self.0.active.load(Ordering::Acquire) > 0
+    }
+
+    fn track_push_port(&self, port: u16) -> Option<PushIdleGuard> {
+        if !is_push_port(port) {
+            return None;
+        }
+        let previous = self.0.active.fetch_add(1, Ordering::AcqRel);
+        self.0.changed.send_replace(previous.saturating_add(1));
+        Some(PushIdleGuard {
+            tracker: self.clone(),
+        })
+    }
+}
+
+impl Drop for PushIdleGuard {
+    fn drop(&mut self) {
+        let previous = self.tracker.0.active.fetch_sub(1, Ordering::AcqRel);
+        self.tracker
+            .0
+            .changed
+            .send_replace(previous.saturating_sub(1));
+    }
+}
+
+/// Bounded FIFO queue for control frames the demux loop must not await on.
+struct DemuxControl {
+    high: mpsc::Sender<Frame>,
+    pending: VecDeque<Frame>,
+    in_flight: bool,
+}
+
+impl DemuxControl {
+    fn new(high: mpsc::Sender<Frame>) -> Self {
+        Self {
+            high,
+            pending: VecDeque::new(),
+            in_flight: false,
+        }
+    }
+
+    fn send(&mut self, frame: Frame) -> bool {
+        if self.pending.is_empty() && !self.in_flight {
+            match self.high.try_send(frame) {
+                Ok(()) => return true,
+                Err(mpsc::error::TrySendError::Full(frame)) => {
+                    self.pending.push_back(frame);
+                    return true;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => return false,
+            }
+        }
+        if self.pending.len() + usize::from(self.in_flight) >= CONTROL_OFFLOAD_CAPACITY {
+            return false;
+        }
+        self.pending.push_back(frame);
+        true
+    }
+
+    fn send_close(&mut self, stream_id: u32, code: CloseCode) -> bool {
+        self.send(Frame::StreamClose { stream_id, code })
+    }
+
+    fn take_next(&mut self) -> Option<Frame> {
+        let frame = self.pending.pop_front()?;
+        self.in_flight = true;
+        Some(frame)
+    }
+
+    fn finish_in_flight(&mut self) {
+        self.in_flight = false;
+    }
+}
+
+type ControlSendFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
+
+fn control_send_future(high: &mpsc::Sender<Frame>, frame: Frame) -> ControlSendFuture {
+    let high = high.clone();
+    Box::pin(async move {
+        match timeout(CONTROL_SEND_TIMEOUT, high.reserve_owned()).await {
+            Ok(Ok(permit)) => {
+                permit.send(frame);
+                true
+            }
+            Ok(Err(_)) | Err(_) => false,
+        }
+    })
 }
 
 /// Accounts for high-lane slots occupied by queued UDP reply frames.
@@ -1174,6 +1411,9 @@ async fn run_channel_loop(
     let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
     let overflow_budget = Arc::new(OverflowBudget::new());
     let udp_ops = Arc::new(Semaphore::new(MAX_IN_FLIGHT_UDP_OPS));
+    let (push_idle, mut push_idle_rx) = PushIdleTracker::new();
+    let mut control = DemuxControl::new(outbound.high.clone());
+    let mut control_future: Option<ControlSendFuture> = None;
     let mut next_token: u64 = 0;
     let mut read_buf = Vec::with_capacity(128);
     let idle = tokio::time::sleep(config.idle_timeout);
@@ -1184,6 +1424,11 @@ async fn run_channel_loop(
         let read_future = read_frame_with_buf(&mut reader, &mut read_buf);
         tokio::pin!(read_future);
         let frame = loop {
+            if control_future.is_none()
+                && let Some(frame) = control.take_next()
+            {
+                control_future = Some(control_send_future(&outbound.high, frame));
+            }
             tokio::select! {
                 biased;
                 shutdown = shutdown_rx.recv() => {
@@ -1209,19 +1454,56 @@ async fn run_channel_loop(
                     // sent; finish promptly instead of holding the reader open.
                     None => break None,
                 },
+                push_change = push_idle_rx.changed() => {
+                    if push_change.is_ok() && !push_idle.is_active() {
+                        let Some(next) = tokio::time::Instant::now()
+                            .checked_add(config.idle_timeout)
+                        else {
+                            break None;
+                        };
+                        idle.as_mut().reset(next);
+                        idle_reset = IdleReset::new(config.idle_timeout);
+                    }
+                }
+                sent = async {
+                    match control_future.as_mut() {
+                        Some(future) => future.await,
+                        None => std::future::pending::<bool>().await,
+                    }
+                }, if control_future.is_some() => {
+                    control_future = None;
+                    control.finish_in_flight();
+                    if !sent {
+                        break None;
+                    }
+                    continue;
+                }
                 result = &mut read_future => break match result {
                     Ok(Some(frame)) => Some(frame),
                     _ => None,
                 },
                 () = &mut idle => {
-                    let Some(remaining) = activity.idle_deadline_remaining(config.idle_timeout)
-                    else {
-                        break None;
-                    };
-                    let Some(next) = tokio::time::Instant::now().checked_add(remaining) else {
-                        break None;
-                    };
-                    idle.as_mut().reset(next);
+                    if push_idle.is_active() {
+                        let delay = if config.idle_timeout.is_zero() {
+                            MAX_IDLE_RESET_INTERVAL
+                        } else {
+                            config.idle_timeout
+                        };
+                        let Some(next) = tokio::time::Instant::now().checked_add(delay) else {
+                            break None;
+                        };
+                        idle.as_mut().reset(next);
+                    } else {
+                        let Some(remaining) =
+                            activity.idle_deadline_remaining(config.idle_timeout)
+                        else {
+                            break None;
+                        };
+                        let Some(next) = tokio::time::Instant::now().checked_add(remaining) else {
+                            break None;
+                        };
+                        idle.as_mut().reset(next);
+                    }
                 }
             }
         };
@@ -1235,43 +1517,36 @@ async fn run_channel_loop(
         next_token = next_token.wrapping_add(1);
         let token = next_token;
         let keep_open = match frame {
-            Frame::Ping { seq } => send_control_frame(&outbound.high, Frame::Pong { seq }).await,
+            Frame::Ping { seq } => control.send(Frame::Pong { seq }),
             Frame::Pong { .. } => true,
-            Frame::StreamOpen { stream_id, target } => {
-                open_tcp_stream(
-                    &mut streams,
-                    &cleanup_tx,
-                    &outbound,
-                    &config,
-                    &overflow_budget,
-                    stream_id,
-                    target,
-                    token,
-                    &shutdown_tx,
-                )
-                .await
-            }
-            Frame::StreamData { stream_id, data } => {
-                forward_stream_data(
-                    &mut streams,
-                    &outbound.high,
-                    &cleanup_tx,
-                    &shutdown_tx,
-                    stream_id,
-                    data,
-                )
-                .await
-            }
-            Frame::StreamHalfClose { stream_id } => {
-                forward_stream_half_close(
-                    &mut streams,
-                    &outbound.high,
-                    &cleanup_tx,
-                    &shutdown_tx,
-                    stream_id,
-                )
-                .await
-            }
+            Frame::StreamOpen { stream_id, target } => open_tcp_stream(
+                &mut streams,
+                &cleanup_tx,
+                &outbound,
+                &mut control,
+                &push_idle,
+                &config,
+                &overflow_budget,
+                stream_id,
+                target,
+                token,
+                &shutdown_tx,
+            ),
+            Frame::StreamData { stream_id, data } => forward_stream_data(
+                &mut streams,
+                &mut control,
+                &cleanup_tx,
+                &shutdown_tx,
+                stream_id,
+                data,
+            ),
+            Frame::StreamHalfClose { stream_id } => forward_stream_half_close(
+                &mut streams,
+                &mut control,
+                &cleanup_tx,
+                &shutdown_tx,
+                stream_id,
+            ),
             Frame::StreamClose { stream_id, .. } => {
                 remove_stream(&mut streams, stream_id);
                 true
@@ -1290,7 +1565,7 @@ async fn run_channel_loop(
                             shutdown: &shutdown_tx,
                             token,
                         },
-                        &outbound.high,
+                        &mut control,
                         &outbound.udp_budget,
                         &config,
                         &udp_ops,
@@ -1298,7 +1573,6 @@ async fn run_channel_loop(
                         target,
                         data,
                     )
-                    .await
             }
             // Auth frames and Direct-only frames are not valid here; close.
             Frame::AuthHello { .. }
@@ -1337,10 +1611,12 @@ fn finish_channel_loop(streams: HashMap<u32, ActiveStream>) {
 /// dials the target within `config.dial_timeout` and pumps traffic so a
 /// blackholed destination cannot stall `Ping` or other streams.
 #[allow(clippy::too_many_arguments)]
-async fn open_tcp_stream(
+fn open_tcp_stream(
     streams: &mut HashMap<u32, ActiveStream>,
     cleanup_tx: &mpsc::Sender<(u32, u64)>,
     outbound: &Outbound,
+    control: &mut DemuxControl,
+    push_idle: &PushIdleTracker,
     config: &Arc<V2ServerConfig>,
     overflow_budget: &Arc<OverflowBudget>,
     stream_id: u32,
@@ -1349,7 +1625,7 @@ async fn open_tcp_stream(
     shutdown_tx: &mpsc::Sender<()>,
 ) -> bool {
     if streams.contains_key(&stream_id) || streams.len() >= config.stream_limit() {
-        return send_close(&outbound.high, stream_id, CloseCode::Rejected).await;
+        return control.send_close(stream_id, CloseCode::Rejected);
     }
 
     let (to_target, to_target_rx) = mpsc::channel::<TargetInput>(STREAM_WRITE_CAPACITY);
@@ -1365,6 +1641,7 @@ async fn open_tcp_stream(
         outbound.low.clone(),
         outbound.high.clone(),
         shutdown_tx.clone(),
+        push_idle.clone(),
     ));
     streams.insert(
         stream_id,
@@ -1393,10 +1670,14 @@ async fn dial_and_run_tcp_stream(
     low_tx: mpsc::Sender<Frame>,
     high_tx: mpsc::Sender<Frame>,
     shutdown_tx: mpsc::Sender<()>,
+    push_idle: PushIdleTracker,
 ) {
     let target_port = match &target {
         TargetAddr::Ipv4(_, port) | TargetAddr::Domain(_, port) => *port,
     };
+    // Hold the push floor from before dial so a slow dial cannot be reaped
+    // by the lane idle timer before the stream task starts.
+    let _push_guard = push_idle.track_push_port(target_port);
     let target_stream = match dial_tcp(&target, &config).await {
         Ok(stream) => stream,
         Err(error) => {
@@ -1434,9 +1715,9 @@ async fn dial_and_run_tcp_stream(
 /// When the per-stream queue is full, the frame is appended to a bounded
 /// per-stream overflow queue drained by one task so the demux loop never
 /// awaits target backpressure.
-async fn forward_stream_data(
+fn forward_stream_data(
     streams: &mut HashMap<u32, ActiveStream>,
-    out_tx: &mpsc::Sender<Frame>,
+    control: &mut DemuxControl,
     cleanup_tx: &mpsc::Sender<(u32, u64)>,
     shutdown_tx: &mpsc::Sender<()>,
     stream_id: u32,
@@ -1444,52 +1725,50 @@ async fn forward_stream_data(
 ) -> bool {
     forward_to_target(
         streams,
-        out_tx,
+        control,
         cleanup_tx,
         shutdown_tx,
         stream_id,
         TargetInput::Data(data),
     )
-    .await
 }
 
 /// Queues a client half-close behind preceding data on the same per-stream
 /// channel so the target sees buffered bytes before EOF.
-async fn forward_stream_half_close(
+fn forward_stream_half_close(
     streams: &mut HashMap<u32, ActiveStream>,
-    out_tx: &mpsc::Sender<Frame>,
+    control: &mut DemuxControl,
     cleanup_tx: &mpsc::Sender<(u32, u64)>,
     shutdown_tx: &mpsc::Sender<()>,
     stream_id: u32,
 ) -> bool {
     forward_to_target(
         streams,
-        out_tx,
+        control,
         cleanup_tx,
         shutdown_tx,
         stream_id,
         TargetInput::HalfClose,
     )
-    .await
 }
 
-async fn forward_to_target(
+fn forward_to_target(
     streams: &mut HashMap<u32, ActiveStream>,
-    out_tx: &mpsc::Sender<Frame>,
+    control: &mut DemuxControl,
     cleanup_tx: &mpsc::Sender<(u32, u64)>,
     shutdown_tx: &mpsc::Sender<()>,
     stream_id: u32,
     input: TargetInput,
 ) -> bool {
     let Some(entry) = streams.get(&stream_id) else {
-        return send_close(out_tx, stream_id, CloseCode::Reset).await;
+        return control.send_close(stream_id, CloseCode::Reset);
     };
     let StreamKind::Tcp {
         to_target,
         overflow,
     } = &entry.kind
     else {
-        return send_close(out_tx, stream_id, CloseCode::Rejected).await;
+        return control.send_close(stream_id, CloseCode::Rejected);
     };
     let token = entry.token;
     let mut input = input;
@@ -1559,13 +1838,13 @@ async fn forward_to_target(
         remove_stream(streams, stream_id);
     }
     if let Some(code) = close_code {
-        return send_close(out_tx, stream_id, code).await;
+        return control.send_close(stream_id, code);
     }
     if start_drain {
         spawn_overflow_drain(
             to_target,
             overflow,
-            out_tx.clone(),
+            control.high.clone(),
             cleanup_tx.clone(),
             shutdown_tx.clone(),
             stream_id,
@@ -1713,146 +1992,80 @@ enum UdpSendOutcome {
     Failed,
 }
 
-/// Processes one UDP datagram and lazily binds a per-stream IPv4 socket.
+enum UdpDispatchOutcome {
+    Keep,
+    Close(CloseCode),
+}
+
+struct UdpStreamContext {
+    stream_id: u32,
+    token: u64,
+    cleanup_tx: mpsc::Sender<(u32, u64)>,
+    out_tx: mpsc::Sender<Frame>,
+    shutdown_tx: mpsc::Sender<()>,
+    config: Arc<V2ServerConfig>,
+    udp_ops: Arc<Semaphore>,
+}
+
+/// Sends one UDP datagram on a bound socket without awaiting in the demux loop.
 ///
 /// Cached and literal IPv4 destinations use a non-blocking `try_send_to` fast
-/// path inside the demux loop. Domain cache misses and `WouldBlock` sends
-/// acquire a permit from `udp_ops` (dropping on saturation), coalesce to one
-/// in-flight lookup per stream, and check liveness plus cache generation under
-/// the stream-state lock before every mutation or wire side effect.
-#[allow(clippy::too_many_arguments)]
-async fn handle_udp_datagram(
-    streams: &mut HashMap<u32, ActiveStream>,
-    cleanup: StreamCleanup<'_>,
-    out_tx: &mpsc::Sender<Frame>,
-    udp_budget: &UdpQueueBudget,
-    config: &Arc<V2ServerConfig>,
-    udp_ops: &Arc<Semaphore>,
-    stream_id: u32,
-    target: TargetAddr,
+/// path. Domain cache misses and `WouldBlock` sends acquire a permit from
+/// `udp_ops` (dropping on saturation), coalesce to one in-flight lookup per
+/// stream, and check liveness plus cache generation before every mutation or
+/// wire side effect.
+fn dispatch_udp_datagram(
+    socket: &Arc<UdpSocket>,
+    state: &Arc<Mutex<UdpStreamState>>,
+    target: &TargetAddr,
     data: Bytes,
-) -> bool {
+    ctx: &UdpStreamContext,
+) -> UdpDispatchOutcome {
     let now = tokio::time::Instant::now();
-    let (existing, cached_dest) = match streams.get(&stream_id) {
-        Some(ActiveStream {
-            token: entry_token,
-            kind:
-                StreamKind::Udp {
-                    socket,
-                    state,
-                    activity_tx,
-                },
-            ..
-        }) => {
-            let _ = activity_tx.try_send(());
-            let guard = lock_udp_state(state);
-            let hit = udp_cache_hit(&guard, &target, now);
-            (
-                Some((*entry_token, Arc::clone(socket), Arc::clone(state))),
-                hit,
-            )
+    let immediate_dest = {
+        let mut guard = lock_udp_state(state);
+        if !guard.alive {
+            return UdpDispatchOutcome::Keep;
         }
-        Some(_) => return send_close(out_tx, stream_id, CloseCode::Rejected).await,
-        None => (None, None),
-    };
-    if existing.is_none() && streams.len() >= config.stream_limit() {
-        return send_close(out_tx, stream_id, CloseCode::Rejected).await;
-    }
-
-    // Literal IPv4 egress check runs synchronously with zero I/O.
-    let immediate_dest = match cached_dest {
-        Some(dest) => Some(dest),
-        None => match &target {
-            TargetAddr::Ipv4(ip, port) => {
-                if !config.allow_private_egress && is_private_egress_ip(IpAddr::V4(*ip)) {
-                    remove_stream(streams, stream_id);
-                    return send_close(out_tx, stream_id, CloseCode::EgressBlocked).await;
+        if let Some(dest) = udp_cache_hit(&guard, target, now) {
+            Some(dest)
+        } else {
+            match target {
+                TargetAddr::Ipv4(ip, port) => {
+                    if !ctx.config.allow_private_egress && is_private_egress_ip(IpAddr::V4(*ip)) {
+                        return UdpDispatchOutcome::Close(CloseCode::EgressBlocked);
+                    }
+                    let dest = SocketAddr::from((*ip, *port));
+                    update_literal_udp_cache(&mut guard.cache, target, dest);
+                    Some(dest)
                 }
-                Some(SocketAddr::from((*ip, *port)))
+                TargetAddr::Domain(_, _) => None,
             }
-            TargetAddr::Domain(_, _) => None,
-        },
-    };
-
-    let (stream_token, socket, state) = match existing {
-        Some((entry_token, socket, state)) => {
-            if let Some(dest) = immediate_dest
-                && cached_dest.is_none()
-            {
-                let mut guard = lock_udp_state(&state);
-                if guard.alive {
-                    update_literal_udp_cache(&mut guard.cache, &target, dest);
-                }
-            }
-            (entry_token, socket, state)
-        }
-        None => {
-            let initial_dest =
-                immediate_dest.unwrap_or_else(|| SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)));
-            let initial_expires = immediate_dest.is_none().then_some(now);
-            let state = Arc::new(Mutex::new(UdpStreamState {
-                alive: true,
-                cache: CachedUdpTarget {
-                    target: target.clone(),
-                    dest: initial_dest,
-                    expires_at: initial_expires,
-                    resolving: false,
-                    generation: 0,
-                },
-            }));
-            let socket = match bind_udp_socket(config.dial_timeout).await {
-                Ok(socket) => Arc::new(socket),
-                Err(error) => return send_close(out_tx, stream_id, error.close_code()).await,
-            };
-            let (activity_tx, activity_rx) = mpsc::channel::<()>(1);
-            let task = tokio::spawn(run_udp_reply_loop(
-                Arc::clone(&socket),
-                stream_id,
-                cleanup.token,
-                cleanup.tx.clone(),
-                out_tx.clone(),
-                udp_budget.clone(),
-                cleanup.shutdown.clone(),
-                activity_rx,
-                UDP_IDLE_TIMEOUT,
-            ));
-            streams.insert(
-                stream_id,
-                ActiveStream {
-                    token: cleanup.token,
-                    kind: StreamKind::Udp {
-                        socket: Arc::clone(&socket),
-                        state: Arc::clone(&state),
-                        activity_tx,
-                    },
-                    task,
-                },
-            );
-            (cleanup.token, socket, state)
         }
     };
 
     if let Some(dest) = immediate_dest {
         let (generation, send_result) = {
-            let guard = lock_udp_state(&state);
+            let guard = lock_udp_state(state);
             if !guard.alive {
-                return true;
+                return UdpDispatchOutcome::Keep;
             }
             (guard.cache.generation, socket.try_send_to(&data, dest))
         };
         return match send_result {
-            Ok(_) => true,
+            Ok(_) => UdpDispatchOutcome::Keep,
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                let Ok(permit) = Arc::clone(udp_ops).try_acquire_owned() else {
-                    return true;
+                let Ok(permit) = Arc::clone(&ctx.udp_ops).try_acquire_owned() else {
+                    return UdpDispatchOutcome::Keep;
                 };
-                let dial_timeout = config.dial_timeout;
-                let out_tx = out_tx.clone();
-                let cleanup_tx = cleanup.tx.clone();
-                let shutdown_tx = cleanup.shutdown.clone();
-                let token = stream_token;
-                let state = Arc::clone(&state);
-                let socket = Arc::clone(&socket);
+                let dial_timeout = ctx.config.dial_timeout;
+                let out_tx = ctx.out_tx.clone();
+                let cleanup_tx = ctx.cleanup_tx.clone();
+                let shutdown_tx = ctx.shutdown_tx.clone();
+                let stream_id = ctx.stream_id;
+                let token = ctx.token;
+                let state = Arc::clone(state);
+                let socket = Arc::clone(socket);
                 tokio::spawn(async move {
                     let _permit = permit;
                     match send_udp_gated(&state, &socket, &data, dest, generation, dial_timeout)
@@ -1887,32 +2100,33 @@ async fn handle_udp_datagram(
                         }
                     }
                 });
-                true
+                UdpDispatchOutcome::Keep
             }
-            Err(_) => {
-                remove_stream(streams, stream_id);
-                send_close(out_tx, stream_id, CloseCode::Reset).await
-            }
+            Err(_) => UdpDispatchOutcome::Close(CloseCode::Reset),
         };
     }
 
     // Domain cache miss: single-flight bounded resolution off the demux loop.
-    let Ok(permit) = Arc::clone(udp_ops).try_acquire_owned() else {
-        return true;
+    let Ok(permit) = Arc::clone(&ctx.udp_ops).try_acquire_owned() else {
+        return UdpDispatchOutcome::Keep;
     };
     let generation = {
-        let mut guard = lock_udp_state(&state);
+        let mut guard = lock_udp_state(state);
         if !guard.alive || guard.cache.resolving {
-            return true;
+            return UdpDispatchOutcome::Keep;
         }
         guard.cache.resolving = true;
         guard.cache.generation
     };
-    let config = Arc::clone(config);
-    let out_tx = out_tx.clone();
-    let cleanup_tx = cleanup.tx.clone();
-    let shutdown_tx = cleanup.shutdown.clone();
-    let token = stream_token;
+    let target = target.clone();
+    let config = Arc::clone(&ctx.config);
+    let out_tx = ctx.out_tx.clone();
+    let cleanup_tx = ctx.cleanup_tx.clone();
+    let shutdown_tx = ctx.shutdown_tx.clone();
+    let stream_id = ctx.stream_id;
+    let token = ctx.token;
+    let state = Arc::clone(state);
+    let socket = Arc::clone(socket);
     tokio::spawn(async move {
         let _permit = permit;
         let close_code = match resolve_target(&target, &config).await {
@@ -1994,105 +2208,313 @@ async fn handle_udp_datagram(
             .await;
         }
     });
-    true
+    UdpDispatchOutcome::Keep
 }
 
-/// Pumps bytes between one client stream id and its connected TCP target.
-///
-/// Client `StreamHalfClose` shuts down only the target write half; target EOF
-/// sends `StreamHalfClose` and stops target reads while client writes continue.
-/// A terminal `StreamClose` is sent once both directions finish or on error,
-/// and idle targets close with `Normal` after `idle_timeout`.
+/// Binds one UDP stream off the demux loop, then runs its send/reply lifecycle.
 #[allow(clippy::too_many_arguments)]
-async fn run_tcp_stream(
-    stream: TcpStream,
+async fn run_pending_udp_stream(
     stream_id: u32,
     token: u64,
     cleanup_tx: mpsc::Sender<(u32, u64)>,
-    mut outbound: mpsc::Receiver<TargetInput>,
-    overflow: Arc<SharedOverflow>,
     out_tx: mpsc::Sender<Frame>,
-    idle_timeout: Duration,
+    udp_budget: UdpQueueBudget,
+    shutdown_tx: mpsc::Sender<()>,
+    config: Arc<V2ServerConfig>,
+    udp_ops: Arc<Semaphore>,
+    state: Arc<Mutex<UdpStreamState>>,
+    socket_slot: Arc<UdpSocketSlot>,
+    activity_rx: mpsc::Receiver<()>,
+    target: TargetAddr,
+    data: Bytes,
 ) {
-    let (mut target_read, mut target_write) = stream.into_split();
-    let mut buf = BytesMut::with_capacity(MAX_TLS_ALIGNED_STREAM_PAYLOAD);
-    let mut write_buf = Vec::new();
-    let idle = tokio::time::sleep(idle_timeout);
-    tokio::pin!(idle);
-    let mut idle_reset = IdleReset::new(idle_timeout);
-    let write_deadline = tokio::time::sleep(STREAM_SEND_TIMEOUT);
-    tokio::pin!(write_deadline);
-    let mut pending: Option<TargetInput> = None;
-    let mut client_done = false;
-    let mut target_done = false;
-    let mut close_code = None;
-
-    loop {
-        if buf.capacity() < MAX_TLS_ALIGNED_STREAM_PAYLOAD {
-            buf.reserve(MAX_TLS_ALIGNED_STREAM_PAYLOAD);
-        }
-        let mut limited_read = (&mut target_read).take(MAX_TLS_ALIGNED_STREAM_PAYLOAD as u64);
-        let maybe_input = if let Some(input) = pending.take() {
-            Some(input)
-        } else {
-            tokio::select! {
-                () = &mut idle => {
-                    close_code = Some(CloseCode::Normal);
-                    break;
+    let ctx = UdpStreamContext {
+        stream_id,
+        token,
+        cleanup_tx: cleanup_tx.clone(),
+        out_tx: out_tx.clone(),
+        shutdown_tx: shutdown_tx.clone(),
+        config: Arc::clone(&config),
+        udp_ops: Arc::clone(&udp_ops),
+    };
+    let socket = match bind_udp_socket(config.dial_timeout).await {
+        Ok(socket) => Arc::new(socket),
+        Err(error) => {
+            let send = {
+                let mut guard = lock_udp_state(&state);
+                if guard.alive {
+                    guard.alive = false;
+                    true
+                } else {
+                    false
                 }
-                maybe_input = outbound.recv() => maybe_input,
-                read_result = limited_read.read_buf(&mut buf), if !target_done => {
-                    match read_result {
-                        Ok(0) => {
-                            if out_tx
-                                .send(Frame::StreamHalfClose { stream_id })
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                            target_done = true;
-                            if let Some(next) = idle_reset.refresh() {
-                                idle.as_mut().reset(next);
-                            }
-                            if client_done {
-                                close_code = Some(CloseCode::Normal);
-                                break;
-                            }
-                        }
-                        Ok(_) => {
-                            if let Some(next) = idle_reset.refresh() {
-                                idle.as_mut().reset(next);
-                            }
-                            let data = if buf.len() <= MAX_TLS_ALIGNED_STREAM_PAYLOAD / 2 {
-                                let data = Bytes::copy_from_slice(&buf);
-                                buf.clear();
-                                data
-                            } else {
-                                buf.split().freeze()
-                            };
-                            if out_tx
-                                .send(Frame::StreamData { stream_id, data })
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Err(_) => {
-                            close_code = Some(CloseCode::Reset);
-                            break;
-                        }
-                    }
-                    continue;
+            };
+            if send {
+                if !send_close(&out_tx, stream_id, error.close_code()).await {
+                    signal_shutdown(&shutdown_tx);
+                }
+                let _ = cleanup_tx.send((stream_id, token)).await;
+            }
+            return;
+        }
+    };
+    if !lock_udp_state(&state).alive {
+        return;
+    }
+    let mut close_outcome = None;
+    match dispatch_udp_datagram(&socket, &state, &target, data, &ctx) {
+        UdpDispatchOutcome::Keep => {}
+        UdpDispatchOutcome::Close(code) => close_outcome = Some(code),
+    }
+    if close_outcome.is_none() {
+        for (pending_target, pending_data) in socket_slot.install(Arc::clone(&socket)) {
+            match dispatch_udp_datagram(&socket, &state, &pending_target, pending_data, &ctx) {
+                UdpDispatchOutcome::Keep => {}
+                UdpDispatchOutcome::Close(code) => {
+                    close_outcome = Some(code);
+                    break;
                 }
             }
+        }
+    }
+    if let Some(code) = close_outcome {
+        let send = {
+            let mut guard = lock_udp_state(&state);
+            if guard.alive {
+                guard.alive = false;
+                true
+            } else {
+                false
+            }
         };
-        match maybe_input {
-            Some(TargetInput::Data(data)) => {
+        if send {
+            if !send_close(&out_tx, stream_id, code).await {
+                signal_shutdown(&shutdown_tx);
+            }
+            let _ = cleanup_tx.send((stream_id, token)).await;
+        }
+        return;
+    }
+    run_udp_reply_loop(
+        socket,
+        stream_id,
+        token,
+        cleanup_tx,
+        out_tx,
+        udp_budget,
+        shutdown_tx,
+        activity_rx,
+        UDP_IDLE_TIMEOUT,
+    )
+    .await;
+}
+
+/// Processes one UDP datagram and lazily starts a per-stream IPv4 socket bind.
+///
+/// The demux loop only does synchronous validation and a non-blocking send on
+/// an already-bound socket. The initial bind, domain lookup, and blocked sends
+/// run in bounded tasks so one slow UDP flow cannot stall `Ping` or other
+/// streams.
+#[allow(clippy::too_many_arguments)]
+fn handle_udp_datagram(
+    streams: &mut HashMap<u32, ActiveStream>,
+    cleanup: StreamCleanup<'_>,
+    control: &mut DemuxControl,
+    udp_budget: &UdpQueueBudget,
+    config: &Arc<V2ServerConfig>,
+    udp_ops: &Arc<Semaphore>,
+    stream_id: u32,
+    target: TargetAddr,
+    data: Bytes,
+) -> bool {
+    let existing = match streams.get(&stream_id) {
+        Some(ActiveStream {
+            token: entry_token,
+            kind:
+                StreamKind::Udp {
+                    socket,
+                    state,
+                    activity_tx,
+                },
+            ..
+        }) => {
+            let _ = activity_tx.try_send(());
+            Some((*entry_token, Arc::clone(socket), Arc::clone(state)))
+        }
+        Some(_) => return control.send_close(stream_id, CloseCode::Rejected),
+        None => None,
+    };
+
+    let Some((stream_token, socket_slot, state)) = existing else {
+        if streams.len() >= config.stream_limit() {
+            return control.send_close(stream_id, CloseCode::Rejected);
+        }
+        // Literal IPv4 egress check runs synchronously with zero I/O.
+        let initial_dest = match &target {
+            TargetAddr::Ipv4(ip, port) => {
+                if !config.allow_private_egress && is_private_egress_ip(IpAddr::V4(*ip)) {
+                    return control.send_close(stream_id, CloseCode::EgressBlocked);
+                }
+                SocketAddr::from((*ip, *port))
+            }
+            TargetAddr::Domain(_, _) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+        };
+        let initial_expires =
+            matches!(target, TargetAddr::Domain(_, _)).then(tokio::time::Instant::now);
+        let state = Arc::new(Mutex::new(UdpStreamState {
+            alive: true,
+            cache: CachedUdpTarget {
+                target: target.clone(),
+                dest: initial_dest,
+                expires_at: initial_expires,
+                resolving: false,
+                generation: 0,
+            },
+        }));
+        let socket_slot = Arc::new(UdpSocketSlot::pending());
+        let (activity_tx, activity_rx) = mpsc::channel::<()>(1);
+        let token = cleanup.token;
+        let task = tokio::spawn(run_pending_udp_stream(
+            stream_id,
+            token,
+            cleanup.tx.clone(),
+            control.high.clone(),
+            udp_budget.clone(),
+            cleanup.shutdown.clone(),
+            Arc::clone(config),
+            Arc::clone(udp_ops),
+            Arc::clone(&state),
+            Arc::clone(&socket_slot),
+            activity_rx,
+            target,
+            data,
+        ));
+        streams.insert(
+            stream_id,
+            ActiveStream {
+                token,
+                kind: StreamKind::Udp {
+                    socket: socket_slot,
+                    state,
+                    activity_tx,
+                },
+                task,
+            },
+        );
+        return true;
+    };
+
+    let socket = match socket_slot.get_or_queue(&target, &data) {
+        UdpSlotQueue::Ready(socket) => socket,
+        UdpSlotQueue::Queued | UdpSlotQueue::Full => return true,
+    };
+    let ctx = UdpStreamContext {
+        stream_id,
+        token: stream_token,
+        cleanup_tx: cleanup.tx.clone(),
+        out_tx: control.high.clone(),
+        shutdown_tx: cleanup.shutdown.clone(),
+        config: Arc::clone(config),
+        udp_ops: Arc::clone(udp_ops),
+    };
+    match dispatch_udp_datagram(&socket, &state, &target, data, &ctx) {
+        UdpDispatchOutcome::Keep => true,
+        UdpDispatchOutcome::Close(code) => {
+            remove_stream(streams, stream_id);
+            control.send_close(stream_id, code)
+        }
+    }
+}
+
+struct StreamRelayState {
+    origin: tokio::time::Instant,
+    last_activity_ns: AtomicU64,
+    client_done: AtomicBool,
+    target_done: AtomicBool,
+    upload_op_pending: AtomicBool,
+    upload_op_done: Notify,
+}
+
+struct UploadOpGuard<'a> {
+    state: &'a StreamRelayState,
+}
+
+impl Drop for UploadOpGuard<'_> {
+    fn drop(&mut self) {
+        self.state.upload_op_pending.store(false, Ordering::Release);
+        self.state.upload_op_done.notify_one();
+    }
+}
+
+impl StreamRelayState {
+    fn new() -> Self {
+        Self {
+            origin: tokio::time::Instant::now(),
+            last_activity_ns: AtomicU64::new(0),
+            client_done: AtomicBool::new(false),
+            target_done: AtomicBool::new(false),
+            upload_op_pending: AtomicBool::new(false),
+            upload_op_done: Notify::new(),
+        }
+    }
+
+    fn now_ns(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    fn touch(&self) {
+        self.last_activity_ns
+            .store(self.now_ns(), Ordering::Release);
+    }
+
+    fn begin_upload_op(&self) -> UploadOpGuard<'_> {
+        self.upload_op_pending.store(true, Ordering::Release);
+        self.touch();
+        UploadOpGuard { state: self }
+    }
+
+    fn remaining(&self, idle_timeout: Duration) -> Option<Duration> {
+        let idle_ns = u64::try_from(idle_timeout.as_nanos()).unwrap_or(u64::MAX);
+        let elapsed = self
+            .now_ns()
+            .saturating_sub(self.last_activity_ns.load(Ordering::Acquire));
+        (elapsed < idle_ns).then(|| Duration::from_nanos(idle_ns - elapsed))
+    }
+}
+
+enum UploadOutcome {
+    ClientDone,
+    Closed,
+    Error(CloseCode),
+}
+
+enum DownloadOutcome {
+    TargetEof,
+    Closed,
+    Error(CloseCode),
+}
+
+async fn relay_upload(
+    mut target_write: impl AsyncWrite + Unpin,
+    mut outbound: mpsc::Receiver<TargetInput>,
+    state: Arc<StreamRelayState>,
+) -> UploadOutcome {
+    let mut write_buf = Vec::new();
+    let mut pending: Option<TargetInput> = None;
+    let mut client_done = false;
+    loop {
+        let input = if let Some(input) = pending.take() {
+            input
+        } else {
+            match outbound.recv().await {
+                Some(input) => input,
+                None => return UploadOutcome::Closed,
+            }
+        };
+        match input {
+            TargetInput::Data(data) => {
                 if client_done {
-                    close_code = Some(CloseCode::Reset);
-                    break;
+                    return UploadOutcome::Error(CloseCode::Reset);
                 }
                 write_buf.clear();
                 write_buf.extend_from_slice(&data);
@@ -2113,62 +2535,168 @@ async fn run_tcp_stream(
                         Err(_) => break,
                     }
                 }
-                if let Some(next) = tokio::time::Instant::now().checked_add(STREAM_SEND_TIMEOUT) {
-                    write_deadline.as_mut().reset(next);
-                }
-                let write_result = tokio::select! {
-                    result = target_write.write_all(&write_buf) => result,
-                    () = &mut write_deadline => {
-                        close_code = Some(CloseCode::Timeout);
-                        break;
-                    }
-                };
-                match write_result {
-                    Ok(()) => {
-                        if let Some(next) = idle_reset.refresh() {
-                            idle.as_mut().reset(next);
-                        }
-                    }
-                    Err(_) => {
-                        close_code = Some(CloseCode::Reset);
-                        break;
-                    }
+                let _op = state.begin_upload_op();
+                match timeout(STREAM_SEND_TIMEOUT, target_write.write_all(&write_buf)).await {
+                    Ok(Ok(())) => state.touch(),
+                    Ok(Err(_)) => return UploadOutcome::Error(CloseCode::Reset),
+                    Err(_) => return UploadOutcome::Error(CloseCode::Timeout),
                 }
             }
-            Some(TargetInput::HalfClose) => {
+            TargetInput::HalfClose => {
                 if client_done {
                     continue;
                 }
-                if let Some(next) = tokio::time::Instant::now().checked_add(STREAM_SEND_TIMEOUT) {
-                    write_deadline.as_mut().reset(next);
-                }
-                let shutdown_result = tokio::select! {
-                    result = target_write.shutdown() => result,
-                    () = &mut write_deadline => {
-                        close_code = Some(CloseCode::Timeout);
-                        break;
-                    }
-                };
-                match shutdown_result {
-                    Ok(()) => {
+                let _op = state.begin_upload_op();
+                match timeout(STREAM_SEND_TIMEOUT, target_write.shutdown()).await {
+                    Ok(Ok(())) => {
                         client_done = true;
-                        if let Some(next) = idle_reset.refresh() {
-                            idle.as_mut().reset(next);
-                        }
-                        if target_done {
-                            close_code = Some(CloseCode::Normal);
-                            break;
+                        state.client_done.store(true, Ordering::Release);
+                        state.touch();
+                        if state.target_done.load(Ordering::Acquire) {
+                            return UploadOutcome::ClientDone;
                         }
                     }
-                    Err(_) => {
-                        close_code = Some(CloseCode::Reset);
-                        break;
-                    }
+                    Ok(Err(_)) => return UploadOutcome::Error(CloseCode::Reset),
+                    Err(_) => return UploadOutcome::Error(CloseCode::Timeout),
                 }
             }
-            None => break,
         }
     }
+}
+
+async fn relay_download(
+    mut target_read: impl AsyncRead + Unpin,
+    out_tx: mpsc::Sender<Frame>,
+    stream_id: u32,
+    state: Arc<StreamRelayState>,
+) -> DownloadOutcome {
+    let mut buf = BytesMut::with_capacity(MAX_TLS_ALIGNED_STREAM_PAYLOAD);
+    loop {
+        if buf.capacity() < MAX_TLS_ALIGNED_STREAM_PAYLOAD {
+            buf.reserve(MAX_TLS_ALIGNED_STREAM_PAYLOAD);
+        }
+        let mut limited_read = (&mut target_read).take(MAX_TLS_ALIGNED_STREAM_PAYLOAD as u64);
+        match limited_read.read_buf(&mut buf).await {
+            Ok(0) => {
+                if out_tx
+                    .send(Frame::StreamHalfClose { stream_id })
+                    .await
+                    .is_err()
+                {
+                    return DownloadOutcome::Closed;
+                }
+                state.target_done.store(true, Ordering::Release);
+                state.touch();
+                return DownloadOutcome::TargetEof;
+            }
+            Ok(_) => {
+                state.touch();
+                let data = if buf.len() <= MAX_TLS_ALIGNED_STREAM_PAYLOAD / 2 {
+                    let data = Bytes::copy_from_slice(&buf);
+                    buf.clear();
+                    data
+                } else {
+                    buf.split().freeze()
+                };
+                if out_tx
+                    .send(Frame::StreamData { stream_id, data })
+                    .await
+                    .is_err()
+                {
+                    return DownloadOutcome::Closed;
+                }
+            }
+            Err(_) => return DownloadOutcome::Error(CloseCode::Reset),
+        }
+    }
+}
+
+/// Pumps bytes between one client stream id and its connected TCP target.
+///
+/// The upload and download directions run concurrently so target write
+/// backpressure cannot stall target-to-client reads. Client `StreamHalfClose`
+/// shuts down only the target write half; target EOF sends `StreamHalfClose`
+/// and stops target reads while client writes continue. A terminal
+/// `StreamClose` is sent once both directions finish or on error, and idle
+/// targets close with `Normal` after `idle_timeout`.
+#[allow(clippy::too_many_arguments)]
+async fn run_tcp_stream(
+    stream: TcpStream,
+    stream_id: u32,
+    token: u64,
+    cleanup_tx: mpsc::Sender<(u32, u64)>,
+    outbound: mpsc::Receiver<TargetInput>,
+    overflow: Arc<SharedOverflow>,
+    out_tx: mpsc::Sender<Frame>,
+    idle_timeout: Duration,
+) {
+    let (target_read, target_write) = stream.into_split();
+    let state = Arc::new(StreamRelayState::new());
+    let mut upload = Box::pin(relay_upload(target_write, outbound, Arc::clone(&state)));
+    let mut download = Box::pin(relay_download(
+        target_read,
+        out_tx.clone(),
+        stream_id,
+        Arc::clone(&state),
+    ));
+    let mut upload_active = true;
+    let mut download_active = true;
+    let close_code = loop {
+        if state.client_done.load(Ordering::Acquire) && state.target_done.load(Ordering::Acquire) {
+            break Some(CloseCode::Normal);
+        }
+        if !upload_active && !download_active {
+            break Some(CloseCode::Normal);
+        }
+        let remaining = if state.upload_op_pending.load(Ordering::Acquire) {
+            STREAM_SEND_TIMEOUT
+        } else {
+            let Some(remaining) = state.remaining(idle_timeout) else {
+                break Some(CloseCode::Normal);
+            };
+            remaining
+        };
+        let idle = tokio::time::sleep(remaining);
+        tokio::pin!(idle);
+        let upload_done = state.upload_op_done.notified();
+        tokio::pin!(upload_done);
+        tokio::select! {
+            () = &mut upload_done => continue,
+            () = &mut idle => {
+                if !state.upload_op_pending.load(Ordering::Acquire)
+                    && state.remaining(idle_timeout).is_none()
+                {
+                    break Some(CloseCode::Normal);
+                }
+            }
+            outcome = &mut upload, if upload_active => {
+                upload_active = false;
+                match outcome {
+                    UploadOutcome::ClientDone => {
+                        if state.target_done.load(Ordering::Acquire) {
+                            break Some(CloseCode::Normal);
+                        }
+                    }
+                    UploadOutcome::Closed => break None,
+                    UploadOutcome::Error(code) => break Some(code),
+                }
+            }
+            outcome = &mut download, if download_active => {
+                download_active = false;
+                match outcome {
+                    DownloadOutcome::TargetEof => {
+                        if state.client_done.load(Ordering::Acquire) {
+                            break Some(CloseCode::Normal);
+                        }
+                    }
+                    DownloadOutcome::Closed => break None,
+                    DownloadOutcome::Error(code) => break Some(code),
+                }
+            }
+        }
+    };
+    drop(upload);
+    drop(download);
     let claimed_close = {
         let mut guard = lock_stream_overflow(&overflow);
         let claimed = match close_code {
@@ -2326,6 +2854,22 @@ async fn resolve_target(
     }
 }
 
+/// Creates and tunes one outbound destination TCP socket.
+async fn connect_target_socket(address: SocketAddr) -> std::io::Result<TcpStream> {
+    let socket = match address {
+        SocketAddr::V4(_) => TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => TcpSocket::new_v6()?,
+    };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Err(error) = beam_sys::set_tcp_maxseg(socket.as_raw_fd(), crate::tls::server::TARGET_MSS)
+    {
+        warn_target_option_once(&TARGET_MAXSEG_WARNED, &error, "TCP_MAXSEG");
+    }
+    let stream = socket.connect(address).await?;
+    apply_target_destination_tuning(&stream);
+    Ok(stream)
+}
+
 /// Resolves and connects a target TCP stream within a single shared dial deadline.
 pub(crate) async fn dial_tcp(
     target: &TargetAddr,
@@ -2352,11 +2896,8 @@ pub(crate) async fn dial_tcp(
         if attempts_left > 1 {
             attempt = attempt.min(Duration::from_secs(2));
         }
-        match timeout(attempt, TcpStream::connect(address)).await {
-            Ok(Ok(stream)) => {
-                let _ = stream.set_nodelay(true);
-                return Ok(stream);
-            }
+        match timeout(attempt, connect_target_socket(address)).await {
+            Ok(Ok(stream)) => return Ok(stream),
             Ok(Err(_)) => {}
             Err(_) => {
                 saw_timeout = true;
@@ -2771,6 +3312,9 @@ mod tests {
 
     #[test]
     fn udp_queue_budget_reserves_control_headroom() {
+        assert_eq!(HIGH_OUTBOUND_CAPACITY, 64);
+        assert_eq!(UDP_CONTROL_HEADROOM, 8);
+        assert_eq!(UDP_QUEUE_LIMIT, 56);
         let budget = UdpQueueBudget::new();
         for _ in 0..UDP_QUEUE_LIMIT {
             assert!(budget.try_reserve());
@@ -3063,6 +3607,7 @@ mod tests {
         let (cleanup_tx, _cleanup_rx) = mpsc::channel(4);
         let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
         let (out_tx, _out_rx) = mpsc::channel(4);
+        let mut control = DemuxControl::new(out_tx);
         let udp_budget = UdpQueueBudget::new();
         let udp_ops = Arc::new(Semaphore::new(1));
         let task = tokio::spawn(std::future::pending::<()>());
@@ -3072,7 +3617,7 @@ mod tests {
             ActiveStream {
                 token: 5,
                 kind: StreamKind::Udp {
-                    socket,
+                    socket: Arc::new(UdpSocketSlot::ready(socket)),
                     state,
                     activity_tx,
                 },
@@ -3087,15 +3632,14 @@ mod tests {
                 shutdown: &shutdown_tx,
                 token: 5,
             },
-            &out_tx,
+            &mut control,
             &udp_budget,
             &config,
             &udp_ops,
             7,
             target_spec,
             Bytes::from_static(b"ping"),
-        )
-        .await;
+        );
         assert!(keep);
         assert_eq!(activity_rx.try_recv(), Ok(()));
 
@@ -3644,15 +4188,15 @@ mod tests {
             },
         );
 
+        let mut control = DemuxControl::new(high_tx.clone());
         let keep = forward_stream_data(
             &mut streams,
-            &high_tx,
+            &mut control,
             &cleanup_tx,
             &shutdown_tx,
             5,
             Bytes::from_static(b"late"),
-        )
-        .await;
+        );
 
         assert!(keep);
         assert!(streams.is_empty());
@@ -3993,15 +4537,15 @@ mod tests {
             },
         );
 
+        let mut control = DemuxControl::new(high_tx.clone());
         let keep = forward_stream_data(
             &mut streams,
-            &high_tx,
+            &mut control,
             &cleanup_tx,
             &shutdown_tx,
             5,
             Bytes::from_static(b"blocked"),
-        )
-        .await;
+        );
         assert!(keep);
         drop(to_target_rx);
 
@@ -4236,6 +4780,97 @@ mod tests {
         let std_stream = std::net::TcpStream::from(std::os::fd::OwnedFd::from(server));
         let stream = TcpStream::from_std(std_stream).expect("register datagram target");
         (stream, peer)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn tcp_stream_short_idle_defers_to_write_timeout() {
+        let (stream, _peer) = full_datagram_target_pair();
+        let (to_target, to_target_rx) = mpsc::channel(4);
+        to_target
+            .try_send(TargetInput::Data(Bytes::from(vec![
+                b'x';
+                MAX_FRAME_PAYLOAD
+            ])))
+            .expect("queue data");
+        drop(to_target);
+        let (cleanup_tx, mut cleanup_rx) = mpsc::channel(4);
+        let (out_tx, mut out_rx) = mpsc::channel(4);
+        let task = tokio::spawn(run_tcp_stream(
+            stream,
+            14,
+            22,
+            cleanup_tx,
+            to_target_rx,
+            test_overflow(),
+            out_tx,
+            Duration::from_millis(200),
+        ));
+        let frame = timeout(Duration::from_secs(30), out_rx.recv())
+            .await
+            .expect("write timeout close timed out")
+            .expect("outbound closed");
+        assert_eq!(
+            frame,
+            Frame::StreamClose {
+                stream_id: 14,
+                code: CloseCode::Timeout,
+            }
+        );
+        assert_eq!(cleanup_rx.try_recv(), Ok((14, 22)));
+        timeout(Duration::from_secs(5), task)
+            .await
+            .expect("tcp stream timed out")
+            .expect("tcp stream join");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn tcp_stream_upload_completion_recomputes_short_idle_timeout() {
+        let (stream, peer) = full_datagram_target_pair();
+        let (to_target, to_target_rx) = mpsc::channel(4);
+        to_target
+            .try_send(TargetInput::Data(Bytes::from(vec![
+                b'x';
+                MAX_FRAME_PAYLOAD
+            ])))
+            .expect("queue blocked write");
+        let (cleanup_tx, mut cleanup_rx) = mpsc::channel(4);
+        let (out_tx, mut out_rx) = mpsc::channel(4);
+        let task = tokio::spawn(run_tcp_stream(
+            stream,
+            15,
+            23,
+            cleanup_tx,
+            to_target_rx,
+            test_overflow(),
+            out_tx,
+            Duration::from_millis(200),
+        ));
+        tokio::time::advance(Duration::from_millis(300)).await;
+        let _ = read_queued_datagrams(&peer);
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_millis(250)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            out_rx
+                .try_recv()
+                .expect("idle close after completed upload"),
+            Frame::StreamClose {
+                stream_id: 15,
+                code: CloseCode::Normal,
+            }
+        );
+        assert_eq!(cleanup_rx.try_recv(), Ok((15, 23)));
+        drop(to_target);
+        timeout(Duration::from_secs(2), task)
+            .await
+            .expect("tcp stream timed out")
+            .expect("tcp stream join");
     }
 
     #[cfg(unix)]
@@ -4630,18 +5265,16 @@ mod tests {
                 task,
             },
         );
+        let mut control = DemuxControl::new(high_tx.clone());
 
-        assert!(
-            forward_stream_data(
-                &mut streams,
-                &high_tx,
-                &cleanup_tx,
-                &shutdown_tx,
-                1,
-                Bytes::from_static(b"two"),
-            )
-            .await
-        );
+        assert!(forward_stream_data(
+            &mut streams,
+            &mut control,
+            &cleanup_tx,
+            &shutdown_tx,
+            1,
+            Bytes::from_static(b"two"),
+        ));
         assert!(!overflow.fast_path_ready());
         timeout(Duration::from_secs(1), async {
             loop {
@@ -4659,17 +5292,14 @@ mod tests {
         .expect("drain did not pop queued data");
 
         // While the drain is active, new upload data must stay behind it.
-        assert!(
-            forward_stream_data(
-                &mut streams,
-                &high_tx,
-                &cleanup_tx,
-                &shutdown_tx,
-                1,
-                Bytes::from_static(b"three"),
-            )
-            .await
-        );
+        assert!(forward_stream_data(
+            &mut streams,
+            &mut control,
+            &cleanup_tx,
+            &shutdown_tx,
+            1,
+            Bytes::from_static(b"three"),
+        ));
         assert_eq!(lock_stream_overflow(&overflow).queue.len(), 1);
 
         let mut received = Vec::new();
@@ -4692,17 +5322,14 @@ mod tests {
         .await
         .expect("drain did not clear active gate");
 
-        assert!(
-            forward_stream_data(
-                &mut streams,
-                &high_tx,
-                &cleanup_tx,
-                &shutdown_tx,
-                1,
-                Bytes::from_static(b"four"),
-            )
-            .await
-        );
+        assert!(forward_stream_data(
+            &mut streams,
+            &mut control,
+            &cleanup_tx,
+            &shutdown_tx,
+            1,
+            Bytes::from_static(b"four"),
+        ));
         let fourth = timeout(Duration::from_secs(1), to_target_rx.recv())
             .await
             .expect("post-drain data timed out")
@@ -4737,21 +5364,23 @@ mod tests {
                 task,
             },
         );
+        let mut control = DemuxControl::new(high_tx.clone());
 
-        assert!(
-            forward_stream_data(
-                &mut streams,
-                &high_tx,
-                &cleanup_tx,
-                &shutdown_tx,
-                1,
-                Bytes::from_static(b"second"),
-            )
-            .await
-        );
-        assert!(
-            forward_stream_half_close(&mut streams, &high_tx, &cleanup_tx, &shutdown_tx, 1).await
-        );
+        assert!(forward_stream_data(
+            &mut streams,
+            &mut control,
+            &cleanup_tx,
+            &shutdown_tx,
+            1,
+            Bytes::from_static(b"second"),
+        ));
+        assert!(forward_stream_half_close(
+            &mut streams,
+            &mut control,
+            &cleanup_tx,
+            &shutdown_tx,
+            1
+        ));
 
         let first = timeout(Duration::from_secs(1), to_target_rx.recv())
             .await
@@ -4799,30 +5428,25 @@ mod tests {
             },
         );
 
+        let mut control = DemuxControl::new(high_tx.clone());
         for _ in 0..STREAM_OVERFLOW_CAPACITY {
-            assert!(
-                forward_stream_data(
-                    &mut streams,
-                    &high_tx,
-                    &cleanup_tx,
-                    &shutdown_tx,
-                    3,
-                    Bytes::from_static(b"x"),
-                )
-                .await
-            );
-        }
-        assert!(
-            forward_stream_data(
+            assert!(forward_stream_data(
                 &mut streams,
-                &high_tx,
+                &mut control,
                 &cleanup_tx,
                 &shutdown_tx,
                 3,
-                Bytes::from_static(b"overflow"),
-            )
-            .await
-        );
+                Bytes::from_static(b"x"),
+            ));
+        }
+        assert!(forward_stream_data(
+            &mut streams,
+            &mut control,
+            &cleanup_tx,
+            &shutdown_tx,
+            3,
+            Bytes::from_static(b"overflow"),
+        ));
 
         assert!(streams.is_empty());
         assert_eq!(
@@ -4870,17 +5494,15 @@ mod tests {
             },
         );
 
-        assert!(
-            forward_stream_data(
-                &mut streams,
-                &high_tx,
-                &cleanup_tx,
-                &shutdown_tx,
-                5,
-                Bytes::from_static(b"blocked"),
-            )
-            .await
-        );
+        let mut control = DemuxControl::new(high_tx.clone());
+        assert!(forward_stream_data(
+            &mut streams,
+            &mut control,
+            &cleanup_tx,
+            &shutdown_tx,
+            5,
+            Bytes::from_static(b"blocked"),
+        ));
         for _ in 0..10 {
             tokio::task::yield_now().await;
             let popped = {
@@ -4957,20 +5579,22 @@ mod tests {
                 task: holder,
             },
         );
-        assert!(
-            forward_stream_data(
-                &mut streams,
-                &high_tx,
-                &cleanup_tx,
-                &shutdown_tx,
-                7,
-                Bytes::from_static(b"pending"),
-            )
-            .await
-        );
-        assert!(
-            forward_stream_half_close(&mut streams, &high_tx, &cleanup_tx, &shutdown_tx, 7).await
-        );
+        let mut control = DemuxControl::new(high_tx.clone());
+        assert!(forward_stream_data(
+            &mut streams,
+            &mut control,
+            &cleanup_tx,
+            &shutdown_tx,
+            7,
+            Bytes::from_static(b"pending"),
+        ));
+        assert!(forward_stream_half_close(
+            &mut streams,
+            &mut control,
+            &cleanup_tx,
+            &shutdown_tx,
+            7
+        ));
 
         remove_stream(&mut streams, 7);
         assert!(streams.is_empty());
@@ -5006,17 +5630,14 @@ mod tests {
                 task: holder,
             },
         );
-        assert!(
-            forward_stream_data(
-                &mut streams,
-                &high_tx,
-                &cleanup_tx,
-                &shutdown_tx,
-                9,
-                Bytes::from_static(b"pending"),
-            )
-            .await
-        );
+        assert!(forward_stream_data(
+            &mut streams,
+            &mut control,
+            &cleanup_tx,
+            &shutdown_tx,
+            9,
+            Bytes::from_static(b"pending"),
+        ));
         finish_channel_loop(streams);
         {
             let guard = lock_stream_overflow(&overflow);
@@ -5028,5 +5649,563 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(high_rx.try_recv().is_err(), "close after finish");
         assert!(cleanup_rx.try_recv().is_err(), "cleanup after finish");
+    }
+
+    #[test]
+    fn push_idle_tracker_only_protects_push_ports_and_notifies_end() {
+        let (tracker, mut changed) = PushIdleTracker::new();
+        assert!(!tracker.is_active());
+        assert!(tracker.track_push_port(443).is_none());
+        assert!(!tracker.is_active());
+
+        let guard = tracker.track_push_port(5222).expect("push guard");
+        let second = tracker.track_push_port(5230).expect("second guard");
+        assert!(tracker.is_active());
+        assert!(changed.has_changed().expect("watch open"));
+        let _ = changed.borrow_and_update();
+        drop(second);
+        assert!(tracker.is_active());
+        assert!(changed.has_changed().expect("watch open"));
+        let _ = changed.borrow_and_update();
+        drop(guard);
+        assert!(!tracker.is_active());
+        assert_eq!(*changed.borrow_and_update(), 0);
+    }
+
+    #[test]
+    fn demux_control_bounds_queue_and_preserves_fifo_order() {
+        let (high_tx, mut high_rx) = mpsc::channel(1);
+        high_tx
+            .try_send(Frame::Pong { seq: 0 })
+            .expect("prefill high lane");
+        let mut control = DemuxControl::new(high_tx);
+        for seq in 1..=CONTROL_OFFLOAD_CAPACITY as u64 {
+            assert!(control.send(Frame::Pong { seq }));
+        }
+        assert!(
+            !control.send(Frame::Pong { seq: 999 }),
+            "control backlog must have a hard bound"
+        );
+        assert_eq!(
+            high_rx.try_recv().expect("prefilled"),
+            Frame::Pong { seq: 0 }
+        );
+        let mut seen = Vec::new();
+        while let Some(frame) = control.take_next() {
+            control.finish_in_flight();
+            if let Frame::Pong { seq } = frame {
+                seen.push(seq);
+            }
+        }
+        assert_eq!(
+            seen,
+            (1..=CONTROL_OFFLOAD_CAPACITY as u64).collect::<Vec<_>>()
+        );
+        drop(high_rx);
+        assert!(!control.send(Frame::Pong { seq: 1000 }));
+    }
+
+    #[tokio::test]
+    async fn udp_socket_slot_installs_and_drains_pending_atomically() {
+        let socket = Arc::new(
+            UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind test socket"),
+        );
+        let slot = UdpSocketSlot::pending();
+        for index in 0..UDP_PENDING_BIND_CAPACITY {
+            let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 1000 + index as u16);
+            let data = Bytes::from(vec![index as u8]);
+            assert!(matches!(
+                slot.get_or_queue(&target, &data),
+                UdpSlotQueue::Queued
+            ));
+        }
+        let overflow_target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 2000);
+        let overflow_data = Bytes::from_static(b"overflow");
+        assert!(matches!(
+            slot.get_or_queue(&overflow_target, &overflow_data),
+            UdpSlotQueue::Full
+        ));
+
+        let pending = slot.install(Arc::clone(&socket));
+        assert_eq!(pending.len(), UDP_PENDING_BIND_CAPACITY);
+        for (index, (target, data)) in pending.into_iter().enumerate() {
+            assert_eq!(
+                target,
+                TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 1000 + index as u16)
+            );
+            assert_eq!(data.as_ref(), &[index as u8]);
+        }
+
+        // A datagram that arrives after install gets the socket immediately and
+        // cannot be stranded behind an empty drain.
+        let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 3000);
+        let data = Bytes::from_static(b"after-bind");
+        match slot.get_or_queue(&target, &data) {
+            UdpSlotQueue::Ready(ready) => assert!(Arc::ptr_eq(&ready, &socket)),
+            UdpSlotQueue::Queued | UdpSlotQueue::Full => {
+                panic!("installed socket must be returned immediately")
+            }
+        }
+        assert!(slot.install(Arc::clone(&socket)).is_empty());
+    }
+
+    #[tokio::test]
+    async fn push_dial_releases_guard_on_dial_error() {
+        let (mut config, _) = test_server_config_and_client_tls();
+        config.allow_private_egress = false;
+        let config = Arc::new(config);
+        let (tracker, _changed) = PushIdleTracker::new();
+        let (cleanup_tx, mut cleanup_rx) = mpsc::channel(4);
+        let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
+        let (low_tx, _low_rx) = mpsc::channel(OUTBOUND_CAPACITY);
+        let (high_tx, mut high_rx) = mpsc::channel(OUTBOUND_CAPACITY);
+        let (_to_target, to_target_rx) = mpsc::channel(STREAM_WRITE_CAPACITY);
+        let task = tokio::spawn(dial_and_run_tcp_stream(
+            TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 5222),
+            config,
+            3,
+            7,
+            cleanup_tx,
+            to_target_rx,
+            test_overflow(),
+            low_tx,
+            high_tx,
+            shutdown_tx,
+            tracker.clone(),
+        ));
+        let cleanup = timeout(Duration::from_secs(2), cleanup_rx.recv())
+            .await
+            .expect("cleanup timed out")
+            .expect("cleanup closed");
+        assert_eq!(cleanup, (3, 7));
+        assert!(!tracker.is_active(), "push guard must drop on dial error");
+        assert_eq!(
+            high_rx.try_recv().expect("close frame"),
+            Frame::StreamClose {
+                stream_id: 3,
+                code: CloseCode::EgressBlocked,
+            }
+        );
+        timeout(Duration::from_secs(2), task)
+            .await
+            .expect("dial task timed out")
+            .expect("dial task join");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn channel_loop_keeps_lane_alive_for_push_stream_floor() {
+        use rustls::pki_types::ServerName;
+        use tokio_rustls::TlsConnector;
+
+        timeout(Duration::from_secs(10), async {
+            let mut bound = None;
+            for port in [5222u16, 5223, 5228, 5229, 5230, 8883, 1883] {
+                if let Ok(listener) =
+                    tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await
+                {
+                    bound = Some((listener, port));
+                    break;
+                }
+            }
+            let (push_listener, push_port) = bound.expect("one push port must bind on loopback");
+            let (mut config, client_tls) = test_server_config_and_client_tls();
+            config.idle_timeout = Duration::from_millis(150);
+            let server_tls = Arc::clone(&config.tls);
+            let config = Arc::new(config);
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind server");
+            let addr = listener.local_addr().expect("server addr");
+            let accept = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.expect("accept tcp");
+                TlsAcceptor::from(server_tls)
+                    .accept(tcp)
+                    .await
+                    .expect("tls accept")
+            });
+            let tcp = TcpStream::connect(addr).await.expect("connect tcp");
+            let server_name = ServerName::try_from("whatsapp.net".to_owned()).expect("server name");
+            let mut client = TlsConnector::from(client_tls)
+                .connect(server_name, tcp)
+                .await
+                .expect("tls connect");
+            let server_stream = accept.await.expect("accept join");
+            let (reader, _writer) = split(server_stream);
+            let (high_tx, _high_rx) = mpsc::channel(HIGH_OUTBOUND_CAPACITY);
+            let (low_tx, _low_rx) = mpsc::channel(OUTBOUND_CAPACITY);
+            let outbound = Outbound {
+                high: high_tx,
+                low: low_tx,
+                udp_budget: UdpQueueBudget::new(),
+            };
+            let (_activity_tx, activity_rx) = mpsc::channel(1);
+            let mut loop_task = tokio::spawn(run_channel_loop(
+                reader,
+                outbound,
+                Arc::clone(&config),
+                ChannelKind::Control,
+                ConnectionActivity::new(),
+                activity_rx,
+            ));
+            write_frame(
+                &mut client,
+                &Frame::StreamOpen {
+                    stream_id: 1,
+                    target: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, push_port),
+                },
+            )
+            .await
+            .expect("write stream open");
+            let (_target, _) = timeout(Duration::from_secs(2), push_listener.accept())
+                .await
+                .expect("push target accept timed out")
+                .expect("accept push target");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            tokio::time::sleep(config.idle_timeout * 3).await;
+            assert!(
+                !loop_task.is_finished(),
+                "lane idle must not close while a push stream is active"
+            );
+            write_frame(
+                &mut client,
+                &Frame::StreamClose {
+                    stream_id: 1,
+                    code: CloseCode::Normal,
+                },
+            )
+            .await
+            .expect("write stream close");
+            timeout(Duration::from_secs(2), &mut loop_task)
+                .await
+                .expect("lane must close after the push stream ends")
+                .expect("channel loop join");
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn channel_loop_offloads_rejection_and_ping_when_high_queue_full() {
+        use rustls::pki_types::ServerName;
+        use tokio_rustls::TlsConnector;
+
+        timeout(Duration::from_secs(8), async {
+            let (mut config, client_tls) = test_server_config_and_client_tls();
+            config.max_streams_per_conn = 0;
+            config.idle_timeout = Duration::from_secs(30);
+            let server_tls = Arc::clone(&config.tls);
+            let config = Arc::new(config);
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind server");
+            let addr = listener.local_addr().expect("server addr");
+            let accept = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.expect("accept tcp");
+                TlsAcceptor::from(server_tls)
+                    .accept(tcp)
+                    .await
+                    .expect("tls accept")
+            });
+            let tcp = TcpStream::connect(addr).await.expect("connect tcp");
+            let server_name = ServerName::try_from("whatsapp.net".to_owned()).expect("server name");
+            let mut client = TlsConnector::from(client_tls)
+                .connect(server_name, tcp)
+                .await
+                .expect("tls connect");
+            let server_stream = accept.await.expect("accept join");
+            let (reader, _writer) = split(server_stream);
+            let (high_tx, mut high_rx) = mpsc::channel(HIGH_OUTBOUND_CAPACITY);
+            for seq in 0..HIGH_OUTBOUND_CAPACITY as u64 {
+                high_tx
+                    .try_send(Frame::Pong { seq })
+                    .expect("prefill high queue");
+            }
+            let (low_tx, _low_rx) = mpsc::channel(OUTBOUND_CAPACITY);
+            let outbound = Outbound {
+                high: high_tx,
+                low: low_tx,
+                udp_budget: UdpQueueBudget::new(),
+            };
+            let (_activity_tx, activity_rx) = mpsc::channel(1);
+            let loop_task = tokio::spawn(run_channel_loop(
+                reader,
+                outbound,
+                config,
+                ChannelKind::Control,
+                ConnectionActivity::new(),
+                activity_rx,
+            ));
+            write_frame(
+                &mut client,
+                &Frame::StreamOpen {
+                    stream_id: 1,
+                    target: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 9),
+                },
+            )
+            .await
+            .expect("write rejected open");
+            write_frame(&mut client, &Frame::Ping { seq: 777 })
+                .await
+                .expect("write ping");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                !loop_task.is_finished(),
+                "demux must stay alive while high queue is full"
+            );
+            let mut close_seen = false;
+            let mut pong_seen = false;
+            while !(close_seen && pong_seen) {
+                let frame = timeout(Duration::from_secs(2), high_rx.recv())
+                    .await
+                    .expect("deferred control frame timed out")
+                    .expect("high lane closed");
+                match frame {
+                    Frame::StreamClose {
+                        stream_id: 1,
+                        code: CloseCode::Rejected,
+                    } => {
+                        assert!(!pong_seen, "close must stay ahead of the later Pong");
+                        close_seen = true;
+                    }
+                    Frame::Pong { seq: 777 } => {
+                        assert!(close_seen, "Pong must stay behind the earlier close");
+                        pong_seen = true;
+                    }
+                    Frame::Pong { .. } => {}
+                    other => panic!("unexpected deferred frame: {other:?}"),
+                }
+            }
+            assert!(!loop_task.is_finished());
+            loop_task.abort();
+            let _ = loop_task.await;
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn handle_udp_datagram_offloads_initial_bind_and_sends() {
+        let config = test_server_config();
+        let target = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind udp target");
+        let target_port = target.local_addr().expect("target addr").port();
+        let (cleanup_tx, mut cleanup_rx) = mpsc::channel(4);
+        let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
+        let (out_tx, _out_rx) = mpsc::channel(HIGH_OUTBOUND_CAPACITY);
+        let mut control = DemuxControl::new(out_tx);
+        let udp_budget = UdpQueueBudget::new();
+        let udp_ops = Arc::new(Semaphore::new(1));
+        let mut streams = HashMap::new();
+
+        let keep = handle_udp_datagram(
+            &mut streams,
+            StreamCleanup {
+                tx: &cleanup_tx,
+                shutdown: &shutdown_tx,
+                token: 9,
+            },
+            &mut control,
+            &udp_budget,
+            &config,
+            &udp_ops,
+            44,
+            TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, target_port),
+            Bytes::from_static(b"hello"),
+        );
+        assert!(keep);
+        assert_eq!(streams.len(), 1);
+        let mut buf = [0u8; 16];
+        let (len, _) = timeout(Duration::from_secs(2), target.recv_from(&mut buf))
+            .await
+            .expect("udp target recv timed out")
+            .expect("udp target recv");
+        assert_eq!(&buf[..len], b"hello");
+        assert!(cleanup_rx.try_recv().is_err());
+        remove_stream(&mut streams, 44);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tcp_stream_download_flows_while_upload_write_is_blocked() {
+        let (stream, peer) = full_datagram_target_pair();
+        let (to_target, to_target_rx) = mpsc::channel(2);
+        let (cleanup_tx, _cleanup_rx) = mpsc::channel(4);
+        let (out_tx, mut out_rx) = mpsc::channel(8);
+        let task = tokio::spawn(run_tcp_stream(
+            stream,
+            8,
+            16,
+            cleanup_tx,
+            to_target_rx,
+            test_overflow(),
+            out_tx,
+            Duration::from_secs(30),
+        ));
+        to_target
+            .try_send(TargetInput::Data(Bytes::from(vec![
+                b'x';
+                MAX_FRAME_PAYLOAD
+            ])))
+            .expect("queue blocked upload");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        peer.send(b"download-while-blocked")
+            .expect("send download to blocked target");
+        let frame = timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("download frame timed out while upload was blocked")
+            .expect("outbound closed");
+        match frame {
+            Frame::StreamData { stream_id: 8, data } => {
+                assert_eq!(data.as_ref(), b"download-while-blocked");
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tcp_stream_split_directions_flow_and_half_close_cleanly() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        timeout(Duration::from_secs(8), async {
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind listener");
+            let addr = listener.local_addr().expect("listener addr");
+            let stream = TcpStream::connect(addr).await.expect("connect");
+            let (mut peer, _) = listener.accept().await.expect("accept");
+            let (to_target, to_target_rx) = mpsc::channel(8);
+            let (cleanup_tx, mut cleanup_rx) = mpsc::channel(4);
+            let (out_tx, mut out_rx) = mpsc::channel(16);
+            let task = tokio::spawn(run_tcp_stream(
+                stream,
+                12,
+                24,
+                cleanup_tx,
+                to_target_rx,
+                test_overflow(),
+                out_tx,
+                Duration::from_secs(5),
+            ));
+            to_target
+                .send(TargetInput::Data(Bytes::from_static(b"upload")))
+                .await
+                .expect("queue upload");
+            peer.write_all(b"download").await.expect("write download");
+            let mut upload = [0u8; 6];
+            timeout(Duration::from_secs(2), peer.read_exact(&mut upload))
+                .await
+                .expect("upload read timed out")
+                .expect("read upload");
+            assert_eq!(&upload, b"upload");
+            let mut downloaded = Vec::new();
+            while downloaded.len() < 8 {
+                let frame = timeout(Duration::from_secs(2), out_rx.recv())
+                    .await
+                    .expect("download frame timed out")
+                    .expect("outbound closed");
+                match frame {
+                    Frame::StreamData {
+                        stream_id: 12,
+                        data,
+                    } => {
+                        downloaded.extend_from_slice(&data);
+                    }
+                    other => panic!("unexpected frame: {other:?}"),
+                }
+            }
+            assert_eq!(downloaded, b"download");
+            to_target
+                .send(TargetInput::HalfClose)
+                .await
+                .expect("queue half-close");
+            let mut byte = [0u8; 1];
+            assert_eq!(
+                timeout(Duration::from_secs(2), peer.read(&mut byte))
+                    .await
+                    .expect("target EOF read timed out")
+                    .expect("read target EOF"),
+                0,
+                "target must see the client half-close"
+            );
+            assert!(
+                out_rx.try_recv().is_err(),
+                "stream must stay open until the target EOF"
+            );
+            peer.shutdown().await.expect("shutdown target write half");
+            let mut half_close = false;
+            let mut closed = false;
+            while !(half_close && closed) {
+                let frame = timeout(Duration::from_secs(2), out_rx.recv())
+                    .await
+                    .expect("close frames timed out")
+                    .expect("outbound closed");
+                match frame {
+                    Frame::StreamHalfClose { stream_id: 12 } => {
+                        assert!(!half_close, "duplicate StreamHalfClose");
+                        half_close = true;
+                    }
+                    Frame::StreamClose {
+                        stream_id: 12,
+                        code: CloseCode::Normal,
+                    } => {
+                        assert!(!closed, "duplicate StreamClose");
+                        closed = true;
+                    }
+                    other => panic!("unexpected frame: {other:?}"),
+                }
+            }
+            let cleanup = timeout(Duration::from_secs(2), cleanup_rx.recv())
+                .await
+                .expect("cleanup timed out")
+                .expect("cleanup closed");
+            assert_eq!(cleanup, (12, 24));
+            assert!(cleanup_rx.try_recv().is_err());
+            timeout(Duration::from_secs(2), task)
+                .await
+                .expect("tcp stream timed out")
+                .expect("tcp stream join");
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn dial_tcp_applies_v1_destination_tuning_on_loopback() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind listener");
+        let port = listener.local_addr().expect("listener addr").port();
+        let accept = tokio::spawn(async move { listener.accept().await });
+        let config = test_server_config();
+        let stream = dial_tcp(&TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, port), &config)
+            .await
+            .expect("dial loopback");
+        let _ = timeout(Duration::from_secs(2), accept)
+            .await
+            .expect("accept timed out")
+            .expect("accept join")
+            .expect("accept");
+        let handle = stream.as_raw_fd();
+        let mss = beam_sys::get_tcp_maxseg(handle).expect("read TCP_MAXSEG");
+        assert!(
+            mss == crate::tls::server::TARGET_MSS || mss == crate::tls::server::TARGET_MSS - 12,
+            "unexpected negotiated MSS: {mss}"
+        );
+        assert!(stream.nodelay().expect("read TCP_NODELAY"));
+        assert!(beam_sys::get_tcp_keepalive(handle).expect("read SO_KEEPALIVE"));
+        assert_eq!(
+            beam_sys::get_tcp_keepcnt(handle).expect("read TCP_KEEPCNT"),
+            TARGET_TCP_KEEPALIVE_COUNT
+        );
+        assert_eq!(
+            beam_sys::get_tcp_user_timeout(handle).expect("read TCP_USER_TIMEOUT"),
+            TARGET_TCP_USER_TIMEOUT
+        );
     }
 }
