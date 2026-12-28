@@ -25,7 +25,8 @@ All four arms use the same SOCKS5-level driver journeys:
 - TCP 16-flow download: 16 x 8 MiB
 - TCP single-flow upload: 32 MiB
 - TCP 4-flow upload: 4 x 16 MiB
-- UDP echo through SOCKS5 UDP ASSOCIATE (p50, p95, p99)
+- UDP echo through SOCKS5 UDP ASSOCIATE (p50, p95, p99); the sustained probe
+  matches replies by echoed payload tag and discards stale replies after a stall
 - server plus client peak RSS (VmHWM sum)
 - server plus client CPU time (user plus system)
 

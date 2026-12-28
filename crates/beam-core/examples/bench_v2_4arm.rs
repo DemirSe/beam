@@ -1321,6 +1321,40 @@ async fn udp_request_response(
     Ok(buf[offset..n].to_vec())
 }
 
+/// Sends one tagged UDP request and drains stale/duplicate replies until the
+/// matching payload arrives or the deadline expires. UDP replies can arrive
+/// late after a tunnel stall; matching by echoed tag keeps the probe honest
+/// without counting FIFO-shifted replies as errors.
+async fn udp_request_matching(
+    socket: &UdpSocket,
+    relay: SocketAddr,
+    target_port: u16,
+    payload: &[u8],
+    reply_timeout: Duration,
+) -> io::Result<()> {
+    let mut packet = Vec::with_capacity(10 + payload.len());
+    let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, target_port);
+    encode_socks_udp_ipv4_header(&target, &mut packet);
+    packet.extend_from_slice(payload);
+    socket.send_to(&packet, relay).await?;
+    let deadline = tokio::time::Instant::now() + reply_timeout;
+    let mut buf = vec![0u8; 2048];
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::other("UDP reply timed out"));
+        }
+        let (n, _) = tokio::time::timeout(remaining, socket.recv_from(&mut buf))
+            .await
+            .map_err(|_| io::Error::other("UDP reply timed out"))??;
+        let offset = socks_udp_payload_offset(&buf[..n])
+            .ok_or_else(|| io::Error::other("malformed SOCKS5 UDP reply"))?;
+        if &buf[offset..n] == payload {
+            return Ok(());
+        }
+    }
+}
+
 async fn measure_dns(proxy: SocketAddr, quick: bool) -> Result<(f64, f64, u64)> {
     let responder = spawn_dns_responder().await?;
     let target_port = responder.addr.port();
@@ -1737,7 +1771,7 @@ async fn measure_sustained(
                 let payload = format!("s-{id:04}");
                 let result = tokio::time::timeout(
                     Duration::from_secs(2),
-                    udp_request_response(
+                    udp_request_matching(
                         &socket,
                         association.relay,
                         udp_port,
@@ -1747,7 +1781,7 @@ async fn measure_sustained(
                 )
                 .await;
                 match result {
-                    Ok(Ok(reply)) if reply == payload.as_bytes() => {}
+                    Ok(Ok(())) => {}
                     _ => {
                         errors.fetch_add(1, Ordering::Relaxed);
                     }
