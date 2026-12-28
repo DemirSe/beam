@@ -12,7 +12,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::fd::AsRawFd;
 #[cfg(windows)]
 use std::os::windows::io::AsRawSocket;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -578,14 +578,50 @@ impl StreamOverflow {
     }
 }
 
-fn lock_stream_overflow(overflow: &Mutex<StreamOverflow>) -> MutexGuard<'_, StreamOverflow> {
-    overflow.lock().unwrap_or_else(PoisonError::into_inner)
+/// Overflow state plus a lock-free gate for the upload fast path.
+///
+/// `fast_path_ready` starts true and is cleared whenever overflow/drain is
+/// active or the stream is closed. The upload fast path may call `try_send`
+/// only after an Acquire load sees `true`. The drain restores it with Release
+/// ordering only after every queued item has been accepted by the target
+/// channel.
+struct SharedOverflow {
+    fast_path_ready: AtomicBool,
+    state: Mutex<StreamOverflow>,
+}
+
+impl SharedOverflow {
+    fn new(budget: Arc<OverflowBudget>) -> Self {
+        Self {
+            fast_path_ready: AtomicBool::new(true),
+            state: Mutex::new(StreamOverflow::new(budget)),
+        }
+    }
+
+    fn fast_path_ready(&self) -> bool {
+        self.fast_path_ready.load(Ordering::Acquire)
+    }
+
+    fn block_fast_path(&self) {
+        self.fast_path_ready.store(false, Ordering::Release);
+    }
+
+    fn allow_fast_path(&self) {
+        self.fast_path_ready.store(true, Ordering::Release);
+    }
+}
+
+fn lock_stream_overflow(overflow: &SharedOverflow) -> MutexGuard<'_, StreamOverflow> {
+    overflow
+        .state
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
 enum StreamKind {
     Tcp {
         to_target: mpsc::Sender<TargetInput>,
-        overflow: Arc<Mutex<StreamOverflow>>,
+        overflow: Arc<SharedOverflow>,
     },
     Udp {
         socket: Arc<UdpSocket>,
@@ -782,6 +818,7 @@ pub async fn handle_connection_with_on_auth<F: FnOnce()>(
                 udp_budget: udp_budget.clone(),
             };
             let (activity_tx, activity_rx) = mpsc::channel::<()>(1);
+            let activity = ConnectionActivity::new();
             let writer_task = spawn_writer(
                 writer,
                 high_rx,
@@ -789,10 +826,19 @@ pub async fn handle_connection_with_on_auth<F: FnOnce()>(
                 udp_budget,
                 channel,
                 config.idle_timeout,
+                activity.clone(),
                 activity_tx,
             );
 
-            run_channel_loop(reader, outbound, Arc::clone(&config), channel, activity_rx).await;
+            run_channel_loop(
+                reader,
+                outbound,
+                Arc::clone(&config),
+                channel,
+                activity,
+                activity_rx,
+            )
+            .await;
 
             let mut writer_task = writer_task;
             if timeout(WRITER_DRAIN_TIMEOUT, &mut writer_task)
@@ -867,6 +913,41 @@ impl IdleReset {
     }
 }
 
+/// Writer progress timestamp shared with the reader without channel wakeups.
+#[derive(Clone)]
+struct ConnectionActivity {
+    origin: tokio::time::Instant,
+    writer_progress_ns: Arc<AtomicU64>,
+}
+
+impl ConnectionActivity {
+    fn new() -> Self {
+        Self {
+            origin: tokio::time::Instant::now(),
+            writer_progress_ns: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn now_ns(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    fn record_writer_progress(&self) {
+        self.writer_progress_ns
+            .store(self.now_ns(), Ordering::Release);
+    }
+
+    fn writer_progress_ns(&self) -> u64 {
+        self.writer_progress_ns.load(Ordering::Acquire)
+    }
+
+    fn idle_deadline_remaining(&self, idle_timeout: Duration) -> Option<Duration> {
+        let idle_ns = u64::try_from(idle_timeout.as_nanos()).unwrap_or(u64::MAX);
+        let elapsed_ns = self.now_ns().saturating_sub(self.writer_progress_ns());
+        (elapsed_ns < idle_ns).then(|| Duration::from_nanos(idle_ns - elapsed_ns))
+    }
+}
+
 /// Single writer task for every outbound frame on a connection.
 ///
 /// Uses a biased 2-lane priority queue (`high_rx` for `Pong`, `UdpDatagram`,
@@ -876,6 +957,7 @@ impl IdleReset {
 /// small reused buffer and sends frame payloads with vectored writes so no
 /// per-connection wire buffer is retained. Coalescing is capped at
 /// [`CONTROL_WRITE_BATCH`] on `Control` vs [`MAX_WRITE_BATCH`] on `Bulk`.
+#[allow(clippy::too_many_arguments)]
 fn spawn_writer<W>(
     mut writer: W,
     mut high_rx: mpsc::Receiver<Frame>,
@@ -883,6 +965,7 @@ fn spawn_writer<W>(
     udp_budget: UdpQueueBudget,
     channel: ChannelKind,
     idle_timeout: Duration,
+    activity: ConnectionActivity,
     activity_tx: mpsc::Sender<()>,
 ) -> JoinHandle<()>
 where
@@ -894,6 +977,8 @@ where
     };
     const MAX_PARTS: usize = MAX_WRITE_BATCH * 2;
     tokio::spawn(async move {
+        // Retain the sender only so the reader sees `None` when the writer exits.
+        let liveness = activity_tx;
         let mut headers = Vec::with_capacity(256);
         let mut batch: Vec<Frame> = Vec::with_capacity(max_batch);
         let mut header_ranges = [(0usize, 0usize); MAX_WRITE_BATCH];
@@ -1064,12 +1149,13 @@ where
                     if result.is_err() {
                         return;
                     }
-                    let _ = activity_tx.try_send(());
+                    activity.record_writer_progress();
                 }
                 () = &mut write_deadline => return,
             }
         }
         let _ = timeout(idle_timeout, writer.shutdown()).await;
+        drop(liveness);
     })
 }
 
@@ -1079,6 +1165,7 @@ async fn run_channel_loop(
     outbound: Outbound,
     config: Arc<V2ServerConfig>,
     channel: ChannelKind,
+    activity: ConnectionActivity,
     mut activity_rx: mpsc::Receiver<()>,
 ) {
     let mut reader = reader;
@@ -1098,21 +1185,11 @@ async fn run_channel_loop(
         tokio::pin!(read_future);
         let frame = loop {
             tokio::select! {
-                result = &mut read_future => break match result {
-                    Ok(Some(frame)) => Some(frame),
-                    _ => None,
-                },
-                () = &mut idle => break None,
-                activity = activity_rx.recv() => match activity {
-                    Some(()) => {
-                        if let Some(next) = idle_reset.refresh() {
-                            idle.as_mut().reset(next);
-                        }
-                    }
-                    // The connection writer exited, so no outbound close can be
-                    // sent; finish promptly instead of holding the reader open.
-                    None => break None,
-                },
+                biased;
+                shutdown = shutdown_rx.recv() => {
+                    let _ = shutdown;
+                    break None;
+                }
                 cleanup = cleanup_rx.recv() => {
                     if let Some((stream_id, token)) = cleanup
                         && streams
@@ -1122,9 +1199,29 @@ async fn run_channel_loop(
                         remove_stream(&mut streams, stream_id);
                     }
                 }
-                shutdown = shutdown_rx.recv() => {
-                    let _ = shutdown;
-                    break None;
+                signal = activity_rx.recv() => match signal {
+                    Some(()) => {
+                        if let Some(next) = idle_reset.refresh() {
+                            idle.as_mut().reset(next);
+                        }
+                    }
+                    // The connection writer exited, so no outbound close can be
+                    // sent; finish promptly instead of holding the reader open.
+                    None => break None,
+                },
+                result = &mut read_future => break match result {
+                    Ok(Some(frame)) => Some(frame),
+                    _ => None,
+                },
+                () = &mut idle => {
+                    let Some(remaining) = activity.idle_deadline_remaining(config.idle_timeout)
+                    else {
+                        break None;
+                    };
+                    let Some(next) = tokio::time::Instant::now().checked_add(remaining) else {
+                        break None;
+                    };
+                    idle.as_mut().reset(next);
                 }
             }
         };
@@ -1224,7 +1321,10 @@ async fn run_channel_loop(
 fn finish_channel_loop(streams: HashMap<u32, ActiveStream>) {
     for (_, entry) in streams {
         match &entry.kind {
-            StreamKind::Tcp { overflow, .. } => lock_stream_overflow(overflow).kill(),
+            StreamKind::Tcp { overflow, .. } => {
+                lock_stream_overflow(overflow).kill();
+                overflow.block_fast_path();
+            }
             StreamKind::Udp { state, .. } => lock_udp_state(state).alive = false,
         }
         entry.task.abort();
@@ -1253,7 +1353,7 @@ async fn open_tcp_stream(
     }
 
     let (to_target, to_target_rx) = mpsc::channel::<TargetInput>(STREAM_WRITE_CAPACITY);
-    let overflow = Arc::new(Mutex::new(StreamOverflow::new(Arc::clone(overflow_budget))));
+    let overflow = Arc::new(SharedOverflow::new(Arc::clone(overflow_budget)));
     let task = tokio::spawn(dial_and_run_tcp_stream(
         target,
         Arc::clone(config),
@@ -1289,7 +1389,7 @@ async fn dial_and_run_tcp_stream(
     token: u64,
     cleanup_tx: mpsc::Sender<(u32, u64)>,
     to_target_rx: mpsc::Receiver<TargetInput>,
-    overflow: Arc<Mutex<StreamOverflow>>,
+    overflow: Arc<SharedOverflow>,
     low_tx: mpsc::Sender<Frame>,
     high_tx: mpsc::Sender<Frame>,
     shutdown_tx: mpsc::Sender<()>,
@@ -1300,7 +1400,12 @@ async fn dial_and_run_tcp_stream(
     let target_stream = match dial_tcp(&target, &config).await {
         Ok(stream) => stream,
         Err(error) => {
-            let claimed = lock_stream_overflow(&overflow).claim_close();
+            let claimed = {
+                let mut guard = lock_stream_overflow(&overflow);
+                let claimed = guard.claim_close();
+                overflow.block_fast_path();
+                claimed
+            };
             if claimed && !send_close(&high_tx, stream_id, error.close_code()).await {
                 signal_shutdown(&shutdown_tx);
             }
@@ -1325,9 +1430,10 @@ async fn dial_and_run_tcp_stream(
 
 /// Forwards client stream bytes to the target writer with bounded backpressure.
 ///
-/// Uses a non-blocking `try_send` fast path. When the per-stream queue is full,
-/// the frame is appended to a bounded per-stream overflow queue drained by one
-/// task so the demux loop never awaits target backpressure.
+/// Uses a lock-free non-blocking `try_send` fast path while overflow is idle.
+/// When the per-stream queue is full, the frame is appended to a bounded
+/// per-stream overflow queue drained by one task so the demux loop never
+/// awaits target backpressure.
 async fn forward_stream_data(
     streams: &mut HashMap<u32, ActiveStream>,
     out_tx: &mpsc::Sender<Frame>,
@@ -1386,19 +1492,43 @@ async fn forward_to_target(
         return send_close(out_tx, stream_id, CloseCode::Rejected).await;
     };
     let token = entry.token;
+    let mut input = input;
+
+    if overflow.fast_path_ready() {
+        match to_target.try_send(input) {
+            Ok(()) => return true,
+            Err(mpsc::error::TrySendError::Full(returned)) => input = returned,
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                // The stream task exited after queueing its own close frame; drop
+                // the stale map entry without sending a duplicate close.
+                let overflow = Arc::clone(overflow);
+                {
+                    let mut overflow_guard = lock_stream_overflow(&overflow);
+                    overflow_guard.kill();
+                }
+                overflow.block_fast_path();
+                remove_stream(streams, stream_id);
+                return true;
+            }
+        }
+    }
+
     let to_target = to_target.clone();
     let overflow = Arc::clone(overflow);
 
     let (remove, close_code, start_drain) = {
         let mut overflow_guard = lock_stream_overflow(&overflow);
         if !overflow_guard.alive {
+            overflow.block_fast_path();
             return true;
         }
         if overflow_guard.forwarding || !overflow_guard.queue.is_empty() {
             if overflow_guard.enqueue(input) {
+                overflow.block_fast_path();
                 (false, None, false)
             } else {
                 overflow_guard.kill();
+                overflow.block_fast_path();
                 (true, Some(CloseCode::Timeout), false)
             }
         } else {
@@ -1407,9 +1537,11 @@ async fn forward_to_target(
                 Err(mpsc::error::TrySendError::Full(input)) => {
                     if overflow_guard.enqueue(input) {
                         overflow_guard.forwarding = true;
+                        overflow.block_fast_path();
                         (false, None, true)
                     } else {
                         overflow_guard.kill();
+                        overflow.block_fast_path();
                         (true, Some(CloseCode::Timeout), false)
                     }
                 }
@@ -1417,6 +1549,7 @@ async fn forward_to_target(
                     // The stream task exited after queueing its own close frame; drop
                     // the stale map entry without sending a duplicate close.
                     overflow_guard.kill();
+                    overflow.block_fast_path();
                     (true, None, false)
                 }
             }
@@ -1446,7 +1579,7 @@ async fn forward_to_target(
 #[allow(clippy::too_many_arguments)]
 fn spawn_overflow_drain(
     to_target: mpsc::Sender<TargetInput>,
-    overflow: Arc<Mutex<StreamOverflow>>,
+    overflow: Arc<SharedOverflow>,
     out_tx: mpsc::Sender<Frame>,
     cleanup_tx: mpsc::Sender<(u32, u64)>,
     shutdown_tx: mpsc::Sender<()>,
@@ -1459,10 +1592,12 @@ fn spawn_overflow_drain(
                 let mut guard = lock_stream_overflow(&overflow);
                 if !guard.alive {
                     guard.clear_queue();
+                    overflow.block_fast_path();
                     return;
                 }
                 let Some(input) = guard.pop_front() else {
                     guard.forwarding = false;
+                    overflow.allow_fast_path();
                     return;
                 };
                 input
@@ -1476,6 +1611,7 @@ fn spawn_overflow_drain(
                         let mut guard = lock_stream_overflow(&overflow);
                         let was_alive = guard.alive;
                         guard.kill();
+                        overflow.block_fast_path();
                         was_alive
                     };
                     if should_cleanup {
@@ -1484,7 +1620,12 @@ fn spawn_overflow_drain(
                     return;
                 }
                 Err(_) => {
-                    let claimed = lock_stream_overflow(&overflow).claim_close();
+                    let claimed = {
+                        let mut guard = lock_stream_overflow(&overflow);
+                        let claimed = guard.claim_close();
+                        overflow.block_fast_path();
+                        claimed
+                    };
                     if claimed {
                         if !send_close(&out_tx, stream_id, CloseCode::Timeout).await {
                             signal_shutdown(&shutdown_tx);
@@ -1869,7 +2010,7 @@ async fn run_tcp_stream(
     token: u64,
     cleanup_tx: mpsc::Sender<(u32, u64)>,
     mut outbound: mpsc::Receiver<TargetInput>,
-    overflow: Arc<Mutex<StreamOverflow>>,
+    overflow: Arc<SharedOverflow>,
     out_tx: mpsc::Sender<Frame>,
     idle_timeout: Duration,
 ) {
@@ -2030,13 +2171,15 @@ async fn run_tcp_stream(
     }
     let claimed_close = {
         let mut guard = lock_stream_overflow(&overflow);
-        match close_code {
+        let claimed = match close_code {
             Some(_) => guard.claim_close(),
             None => {
                 guard.kill();
                 false
             }
-        }
+        };
+        overflow.block_fast_path();
+        claimed
     };
     if claimed_close && let Some(code) = close_code {
         let _ = out_tx.send(Frame::StreamClose { stream_id, code }).await;
@@ -2241,7 +2384,10 @@ async fn bind_udp_socket(dial_timeout: Duration) -> Result<UdpSocket, TargetErro
 fn remove_stream(streams: &mut HashMap<u32, ActiveStream>, stream_id: u32) {
     if let Some(entry) = streams.remove(&stream_id) {
         match &entry.kind {
-            StreamKind::Tcp { overflow, .. } => lock_stream_overflow(overflow).kill(),
+            StreamKind::Tcp { overflow, .. } => {
+                lock_stream_overflow(overflow).kill();
+                overflow.block_fast_path();
+            }
             StreamKind::Udp { state, .. } => lock_udp_state(state).alive = false,
         }
         entry.task.abort();
@@ -2489,10 +2635,8 @@ mod tests {
         assert_eq!(budget.used(), 0);
     }
 
-    fn test_overflow() -> Arc<Mutex<StreamOverflow>> {
-        Arc::new(Mutex::new(StreamOverflow::new(Arc::new(
-            OverflowBudget::new(),
-        ))))
+    fn test_overflow() -> Arc<SharedOverflow> {
+        Arc::new(SharedOverflow::new(Arc::new(OverflowBudget::new())))
     }
 
     fn domain_state(resolving: bool, generation: u64) -> UdpStreamState {
@@ -3113,6 +3257,7 @@ mod tests {
                 outbound,
                 config,
                 ChannelKind::Control,
+                ConnectionActivity::new(),
                 activity_rx,
             ));
 
@@ -3200,6 +3345,7 @@ mod tests {
                 outbound,
                 config,
                 ChannelKind::Control,
+                ConnectionActivity::new(),
                 activity_rx,
             ));
 
@@ -3603,6 +3749,7 @@ mod tests {
             budget.clone(),
             ChannelKind::Control,
             Duration::from_secs(30),
+            ConnectionActivity::new(),
             activity_tx,
         );
         timeout(Duration::from_secs(2), task)
@@ -3627,6 +3774,7 @@ mod tests {
             UdpQueueBudget::new(),
             ChannelKind::Control,
             idle,
+            ConnectionActivity::new(),
             activity_tx,
         );
         high_tx
@@ -3651,6 +3799,7 @@ mod tests {
         let (high_tx, high_rx) = mpsc::channel(8);
         let (low_tx, low_rx) = mpsc::channel(8);
         let (activity_tx, mut activity_rx) = mpsc::channel(1);
+        let activity = ConnectionActivity::new();
         let task = spawn_writer(
             writer,
             high_rx,
@@ -3658,20 +3807,38 @@ mod tests {
             UdpQueueBudget::new(),
             ChannelKind::Control,
             idle,
+            activity.clone(),
             activity_tx,
         );
         let start = tokio::time::Instant::now();
         let frames = 5usize;
+        let mut last_progress = 0u64;
         for seq in 0..frames as u64 {
             high_tx
                 .send(Frame::Ping { seq })
                 .await
                 .expect("queue frame");
-            timeout(idle, activity_rx.recv())
-                .await
-                .expect("activity timeout")
-                .expect("activity closed");
+            timeout(idle, async {
+                while writes.load(Ordering::SeqCst) <= seq as usize {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("write progress timeout");
+            let progress = activity.writer_progress_ns();
+            assert!(
+                progress > last_progress,
+                "writer progress timestamp must advance"
+            );
+            last_progress = progress;
         }
+        assert!(
+            matches!(
+                activity_rx.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ),
+            "writer must not wake the activity channel per batch"
+        );
         assert!(
             start.elapsed() > idle,
             "elapsed must exceed one idle window"
@@ -3742,6 +3909,7 @@ mod tests {
             let (writer_high_tx, writer_high_rx) = mpsc::channel(8);
             let (_writer_low_tx, writer_low_rx) = mpsc::channel(1);
             let (activity_tx, activity_rx) = mpsc::channel(1);
+            let activity = ConnectionActivity::new();
             let writer_task = spawn_writer(
                 writer_b,
                 writer_high_rx,
@@ -3749,6 +3917,7 @@ mod tests {
                 UdpQueueBudget::new(),
                 ChannelKind::Control,
                 Duration::from_secs(30),
+                activity.clone(),
                 activity_tx,
             );
             let pump = tokio::spawn(async move {
@@ -3777,6 +3946,7 @@ mod tests {
                     outbound,
                     Arc::clone(&config),
                     ChannelKind::Control,
+                    activity,
                     activity_rx,
                 ),
             )
@@ -3874,6 +4044,22 @@ mod tests {
             }
         }
         datagrams
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connection_activity_tracks_writer_idle_deadline() {
+        let idle = Duration::from_millis(400);
+        let activity = ConnectionActivity::new();
+        assert_eq!(activity.idle_deadline_remaining(idle), Some(idle));
+        tokio::time::advance(Duration::from_millis(300)).await;
+        activity.record_writer_progress();
+        tokio::time::advance(Duration::from_millis(100)).await;
+        assert_eq!(
+            activity.idle_deadline_remaining(idle),
+            Some(Duration::from_millis(300))
+        );
+        tokio::time::advance(Duration::from_millis(300)).await;
+        assert_eq!(activity.idle_deadline_remaining(idle), None);
     }
 
     #[tokio::test(start_paused = true)]
@@ -4419,6 +4605,113 @@ mod tests {
         })
         .await
         .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn upload_fast_path_waits_for_overflow_and_resumes_after_drain() {
+        let (high_tx, mut high_rx) = mpsc::channel(4);
+        let (cleanup_tx, mut cleanup_rx) = mpsc::channel(4);
+        let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
+        let (to_target, mut to_target_rx) = mpsc::channel::<TargetInput>(1);
+        to_target
+            .try_send(TargetInput::Data(Bytes::from_static(b"one")))
+            .expect("fill target queue");
+        let overflow = test_overflow();
+        let task = tokio::spawn(std::future::pending::<()>());
+        let mut streams = HashMap::new();
+        streams.insert(
+            1,
+            ActiveStream {
+                token: 2,
+                kind: StreamKind::Tcp {
+                    to_target: to_target.clone(),
+                    overflow: Arc::clone(&overflow),
+                },
+                task,
+            },
+        );
+
+        assert!(
+            forward_stream_data(
+                &mut streams,
+                &high_tx,
+                &cleanup_tx,
+                &shutdown_tx,
+                1,
+                Bytes::from_static(b"two"),
+            )
+            .await
+        );
+        assert!(!overflow.fast_path_ready());
+        timeout(Duration::from_secs(1), async {
+            loop {
+                let drained = {
+                    let guard = lock_stream_overflow(&overflow);
+                    guard.queue.is_empty() && guard.forwarding
+                };
+                if drained {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("drain did not pop queued data");
+
+        // While the drain is active, new upload data must stay behind it.
+        assert!(
+            forward_stream_data(
+                &mut streams,
+                &high_tx,
+                &cleanup_tx,
+                &shutdown_tx,
+                1,
+                Bytes::from_static(b"three"),
+            )
+            .await
+        );
+        assert_eq!(lock_stream_overflow(&overflow).queue.len(), 1);
+
+        let mut received = Vec::new();
+        for _ in 0..3 {
+            let input = timeout(Duration::from_secs(1), to_target_rx.recv())
+                .await
+                .expect("target recv timed out")
+                .expect("target channel closed");
+            match input {
+                TargetInput::Data(data) => received.extend_from_slice(&data),
+                _ => panic!("unexpected non-data input"),
+            }
+        }
+        assert_eq!(received, b"onetwothree");
+        timeout(Duration::from_secs(1), async {
+            while !overflow.fast_path_ready() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("drain did not clear active gate");
+
+        assert!(
+            forward_stream_data(
+                &mut streams,
+                &high_tx,
+                &cleanup_tx,
+                &shutdown_tx,
+                1,
+                Bytes::from_static(b"four"),
+            )
+            .await
+        );
+        let fourth = timeout(Duration::from_secs(1), to_target_rx.recv())
+            .await
+            .expect("post-drain data timed out")
+            .expect("target channel closed");
+        assert!(matches!(fourth, TargetInput::Data(data) if data.as_ref() == b"four"));
+        assert!(high_rx.try_recv().is_err(), "no close expected");
+        assert!(cleanup_rx.try_recv().is_err(), "no cleanup expected");
+        remove_stream(&mut streams, 1);
+        assert!(!overflow.fast_path_ready());
     }
 
     #[tokio::test]
