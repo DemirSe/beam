@@ -400,12 +400,20 @@ async fn direct_uses_ktls_when_supported() {
             V2ServerConfig::new(server_tls, alice_bob_identities()).with_allow_private_egress(true),
         );
         let mut server = TestServer::start(config).await;
-        let client = client_config(Arc::clone(&client_tls), test_key(0x11));
+        // Keep the client on userspace TLS so the counter deltas prove the
+        // server kTLS path, not the client path.
+        let mut userspace_client_tls = (*client_tls).clone();
+        userspace_client_tls.enable_secret_extraction = false;
+        let client = client_config(Arc::new(userspace_client_tls), test_key(0x11));
         let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, echo.port);
 
         let stream = open_direct_tcp(server.addr, &client, target)
             .await
             .expect("open direct stream");
+        assert!(
+            !stream.uses_kernel_tls(),
+            "server kTLS test must keep the client on userspace TLS"
+        );
         let total = 128 * 1024;
         let payload: Vec<u8> = (0..total)
             .map(|index: usize| (index.wrapping_mul(29) + 5) as u8)
