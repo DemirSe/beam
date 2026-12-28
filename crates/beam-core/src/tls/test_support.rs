@@ -3,15 +3,21 @@
 //! The certificate is generated per call and never leaves the process, so no
 //! key material is stored in the repository.
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::io;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::pin::Pin;
 use std::sync::Arc;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::task::{Context, Poll};
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use tokio::io::AsyncWrite;
 
 /// A live peer that never reads: every write stays pending.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) struct PendingWriter;
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl AsyncWrite for PendingWriter {
     fn poll_write(
         self: Pin<&mut Self>,

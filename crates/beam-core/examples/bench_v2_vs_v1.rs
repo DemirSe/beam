@@ -9,11 +9,17 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use beam_core::address::{Address, NetLocation};
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use beam_core::client::xudp::{XudpClient, XudpClientConfig};
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use beam_core::client::{BeamClientConfig, dial_tcp};
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use beam_core::reality::RealityClientConfig;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use beam_core::tls::server::{TlsServerConfig, handle_connection as handle_v1};
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use beam_core::tls::{MAX_RECORD_LEN, TLS_RECORD_HEADER_LEN};
 use beam_core::v2::auth::{IdentityStore, UserIdentity};
 use beam_core::v2::client::{V2ClientConfig, V2Session};
@@ -24,13 +30,18 @@ use beam_core::v2::tls::{
     generate_self_signed,
 };
 use bytes::Bytes;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use tokio::io::AsyncReadExt;
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, UdpSocket};
 use zeroize::Zeroizing;
 
 const COVER_SNI: &str = "whatsapp.net";
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const SERVER_SECRET: [u8; 32] = [0x55; 32];
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const USER_ID: [u8; 16] = [0xbb; 16];
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const SHORT_ID_HEX: &str = "0123456789abcdef";
 
 const SINGLE_BULK_BYTES: usize = 32 * 1024 * 1024;
@@ -99,6 +110,7 @@ async fn spawn_udp_echo(count: usize) -> SocketAddr {
     addr
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn v1_client_config(beam_addr: SocketAddr) -> BeamClientConfig {
     let priv_key = aws_lc_rs::agreement::PrivateKey::from_private_key(
         &aws_lc_rs::agreement::X25519,
@@ -115,6 +127,7 @@ fn v1_client_config(beam_addr: SocketAddr) -> BeamClientConfig {
     BeamClientConfig::new(beam_addr, reality, USER_ID)
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 async fn bench_v1() {
     let cover = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
@@ -479,7 +492,17 @@ async fn main() {
         }
     }
     match mode.as_str() {
-        "v1" => bench_v1().await,
+        "v1" => {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                bench_v1().await;
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            {
+                eprintln!("v1 mode requires Linux or Android");
+                std::process::exit(2);
+            }
+        }
         "v2" => bench_v2().await,
         _ => {
             eprintln!("usage: bench_v2_vs_v1 --mode v1|v2");
