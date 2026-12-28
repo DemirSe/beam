@@ -469,6 +469,9 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   server TLS config has `enable_secret_extraction = true`, the negotiated
   suite is AES-128-GCM, AES-256-GCM, or ChaCha20-Poly1305, and both directions
   are drained (no queued TLS writes, no buffered plaintext, and no peer close).
+  `probe_ktls_support()` validates TLS 1.3 TX and RX by installing dummy
+  AES-128-GCM keys on a connected loopback TCP socket; it returns true only if
+  every step succeeds, and it caches the result for the process.
   The pre-check also processes any complete buffered records and verifies that
   rustls has no pending plaintext or queued TLS output before `setsockopt`.
   rustls does not expose its deframer's remaining ciphertext count, so a
@@ -482,13 +485,48 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   after the pre-check, including a partial `TLS_TX` success followed by
   `TLS_RX` failure, the server aborts and closes the socket immediately and
   never falls back to userspace TLS on a half-installed kTLS socket.
+- The client also uses Linux kTLS on `Direct` connections. Both pinned v2
+  client TLS configs set `enable_secret_extraction = true` for this handoff;
+  certificate pinning, `AuthHello` HMAC authentication, and replay protection
+  are unchanged, and `enable_early_data = false` with server
+  `max_early_data_size = 0` keeps 0-RTT disabled. On Linux, when
+  `probe_ktls_support()` is true and `enable_secret_extraction` is true, the
+  client attaches the `TCP_ULP` `tls` module to the Direct TCP socket right
+  after TCP connect while the socket is in `ESTABLISHED` state. Until keys are
+  installed, the socket keeps ordinary TCP send and receive behavior for the
+  rustls handshake and Direct frames. The client reads Direct frames one
+  complete TLS record at a time and does not consume ciphertext past a record
+  boundary, so later peer records stay in the socket. The server sends one
+  TLS 1.3 ticket immediately after the handshake, before `AuthAck` and
+  `DirectAck`. After the client reads and validates `DirectAck(Ok)`, it
+  installs `TLS_TX` and `TLS_RX` keys only when the negotiated suite is
+  AES-128-GCM, AES-256-GCM, or ChaCha20-Poly1305, rustls processed at least one
+  server ticket (`tls13_tickets_received() >= 1`), the connection is not
+  handshaking, rustls has no queued TLS writes, no buffered plaintext, and no
+  peer close, and a nonblocking `peek` finds no unread socket input. The check
+  uses no fixed wait and adds no round trip. If a condition fails, the
+  connection stays on the userspace TLS 1.3 stream. A server that sends no
+  TLS 1.3 ticket therefore uses userspace TLS on the client. Because `TCP_ULP`
+  is already attached while the socket is established, key installation
+  still succeeds if target data or a FIN arrives after the check. The kernel
+  decrypts queued records and reports a bare FIN as clean EOF. If secret
+  extraction or cipher conversion fails after the connection is consumed, or
+  kernel key installation fails, including a partial `TLS_TX` success followed
+  by `TLS_RX` failure, the client closes the socket immediately and returns an
+  error. It never falls back to userspace TLS on a half-installed kTLS socket.
+  On Windows, Android, hosts without TLS 1.3 kTLS support, or with
+  `enable_secret_extraction = false`, the client uses userspace TLS and the
+  wire behavior does not change.
 - Direct half-close flushes pending TLS records and sends a bare TCP FIN
   (`shutdown_write`), not `close_notify`; the client maps that FIN
   (`UnexpectedEof`) to clean EOF and keeps the opposite direction usable. Idle
   timeout, lifetime expiry, or a relay error shuts down both TCP directions
   with `shutdown_write`. A single direct stream is capped at 32 GiB and
   `MAX_DIRECT_RECORDS = 1 << 22` (4,194,304) TLS records/writes per direction,
-  plus a 24 h lifetime. The per-direction record/write cap on client TX and
+  plus a 24 h lifetime. Client kTLS writes use the same byte, record, and
+  lifetime caps and charge at least `ceil(written_bytes / 16 KiB)` TLS records
+  for each write, so the 32 GiB byte cap stays below `MAX_DIRECT_RECORDS` for
+  16 KiB records. The per-direction record/write cap on client TX and
   both server relay directions (userspace and kTLS-splice) stays below the TLS
   1.3 AES-GCM automatic `KeyUpdate` confidentiality limit of `1 << 24`
   records, and the relay closes cleanly with FIN before `KeyUpdate` can

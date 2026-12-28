@@ -260,6 +260,9 @@ pub fn build_client_config_pinned(
         .map_err(|_| V2TlsError::Configuration)?
         .with_root_certificates(roots)
         .with_no_client_auth();
+    // Required so a Direct connection can hand traffic to Linux kTLS after
+    // receiving DirectAck; Control and Bulk never call extraction.
+    config.enable_secret_extraction = true;
     // Keep PSK resumption in memory only; 0-RTT early data stays disabled.
     config.resumption = rustls::client::Resumption::in_memory_sessions(256);
     config.enable_early_data = false;
@@ -299,6 +302,9 @@ pub fn build_client_config_pinned_sha256(
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
+    // Required so a Direct connection can hand traffic to Linux kTLS after
+    // receiving DirectAck; Control and Bulk never call extraction.
+    config.enable_secret_extraction = true;
     // Keep PSK resumption in memory only; 0-RTT early data stays disabled.
     config.resumption = rustls::client::Resumption::in_memory_sessions(256);
     config.enable_early_data = false;
@@ -506,6 +512,9 @@ mod tests {
 
         assert_eq!(server_config.send_tls13_tickets, 1);
         assert_eq!(server_config.max_early_data_size, 0);
+        assert!(server_config.enable_secret_extraction);
+        assert!(pinned_client.enable_secret_extraction);
+        assert!(sha256_client.enable_secret_extraction);
         assert!(!pinned_client.enable_early_data);
         assert!(!sha256_client.enable_early_data);
 

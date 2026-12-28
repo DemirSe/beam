@@ -110,7 +110,10 @@ pub mod windows;
 pub use eventfd::EventFd;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use fd::{set_cloexec, set_nonblocking};
-pub use ktls::{KtlsCipher, KtlsError, KtlsKeys, install_tls13_ktls, probe_ktls_support};
+pub use ktls::{
+    KtlsCipher, KtlsError, KtlsKeys, attach_tls_ulp, install_tls13_ktls, install_tls13_ktls_keys,
+    probe_ktls_support,
+};
 #[cfg(target_os = "linux")]
 pub use netlink::NetlinkRouteWatcher;
 #[cfg(any(target_os = "linux", target_os = "android"))]

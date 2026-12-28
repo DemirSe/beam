@@ -32,13 +32,16 @@ All four arms use the same SOCKS5-level driver journeys:
 The harness never prints configs, keys, UUIDs, or links. It writes temporary
 configs with mode `0600` in a mode `0700` directory and removes them on exit.
 
-## sing-box kTLS parity
+## kTLS and sing-box parity
 
 Stock sing-box 1.14.11 defaults `tls.kernel_tx` and `tls.kernel_rx` to
 `false` for both inbound and outbound TLS. The benchmark leaves those defaults
-unchanged. Beam v2 Direct keeps its client TLS in user space and uses Linux
-kTLS plus `splice(2)` on the server only, so the client-side TLS path matches
-the stock sing-box setting.
+unchanged. Beam v2 Direct uses Linux kTLS plus `splice(2)` on the server when
+the host supports it. On Linux the client also uses kTLS when the host supports
+TLS 1.3 kTLS and the pre-check passes. The client falls back to userspace TLS
+1.3 when `probe_ktls_support()` is false, when `enable_secret_extraction` is
+false, or when the pre-check fails. The client TLS path can therefore use
+kernel TLS and does not match the stock sing-box default.
 
 ## Run
 

@@ -10,7 +10,6 @@
 use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::OnceLock;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -20,10 +19,10 @@ use tokio_rustls::client::TlsStream as ClientTlsStream;
 use tokio_rustls::server::TlsStream as ServerTlsStream;
 
 use super::MAX_TARGET_LEN;
-use super::client::{V2ClientConfig, V2ClientError, V2Session};
+use super::client::{V2ClientConfig, V2ClientError, V2Session, read_frame_record_bounded};
 use super::frame::{
-    DirectAckCode, Frame, FrameError, TargetAddr, encode_frame_prefixed, read_frame_max,
-    write_frame,
+    DirectAckCode, Frame, FrameError, MAX_ENCODED_FRAME_LEN, TargetAddr, encode_frame_prefixed,
+    read_frame_max, write_frame,
 };
 use super::server::{
     V2ServerConfig, apply_push_keepalive, dial_tcp, tcp_stream_idle_timeout_for_port,
@@ -153,7 +152,17 @@ where
         session.send(&open).await?;
     }
 
-    let ack = match session.recv_timeout(direct_ack_timeout(config)).await? {
+    let (mut tls_stream, ktls_ulp_attached) = session
+        .into_direct_tls_stream()
+        .map_err(DirectError::Client)?;
+    let ack_result = tokio::time::timeout(direct_ack_timeout(config), async {
+        let (tcp, connection) = tls_stream.get_mut();
+        read_frame_record_bounded(tcp, connection, MAX_ENCODED_FRAME_LEN).await
+    })
+    .await
+    .map_err(|_| DirectError::Client(V2ClientError::Timeout))?
+    .map_err(|error| DirectError::Client(V2ClientError::Frame(error)))?;
+    let ack = match ack_result {
         Some(ack) => ack,
         None => {
             return Err(DirectError::Client(V2ClientError::Io(io::Error::new(
@@ -162,6 +171,8 @@ where
             ))));
         }
     };
+    ack.validate_for_channel(super::frame::ChannelKind::Direct)
+        .map_err(|error| DirectError::Client(V2ClientError::Frame(error)))?;
     match ack {
         Frame::DirectAck {
             ok: true,
@@ -186,7 +197,7 @@ where
         _ => return Err(DirectError::Client(V2ClientError::UnexpectedFrame)),
     }
 
-    let stream = session.into_tls_stream().map_err(DirectError::Client)?;
+    let stream = maybe_upgrade_client_to_ktls(tls_stream, config, ktls_ulp_attached)?;
     Ok(V2DirectTcpStream {
         stream,
         write_closed: false,
@@ -200,9 +211,15 @@ where
     })
 }
 
+enum ClientDirectTransport {
+    Tls(Box<ClientTlsStream<TcpStream>>),
+    #[cfg(target_os = "linux")]
+    Ktls(TcpStream),
+}
+
 /// Raw TCP byte stream carried by a `Direct` connection after `DirectAck::Ok`.
 pub struct V2DirectTcpStream {
-    stream: ClientTlsStream<TcpStream>,
+    stream: ClientDirectTransport,
     write_closed: bool,
     read_eof: bool,
     bytes_read: u64,
@@ -258,7 +275,12 @@ impl AsyncRead for V2DirectTcpStream {
             )));
         }
         let before = buf.filled().len();
-        match Pin::new(&mut this.stream).poll_read(cx, buf) {
+        let polled = match &mut this.stream {
+            ClientDirectTransport::Tls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
+            #[cfg(target_os = "linux")]
+            ClientDirectTransport::Ktls(stream) => Pin::new(stream).poll_read(cx, buf),
+        };
+        match polled {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(())) => {
                 let added = buf.filled().len().saturating_sub(before);
@@ -320,7 +342,14 @@ impl AsyncWrite for V2DirectTcpStream {
                 MAX_DIRECT_RECORDS - this.records_written,
             ))
             .min(buf.len());
-        match Pin::new(&mut this.stream).poll_write(cx, &buf[..allowed]) {
+        let polled = match &mut this.stream {
+            ClientDirectTransport::Tls(stream) => {
+                Pin::new(stream.as_mut()).poll_write(cx, &buf[..allowed])
+            }
+            #[cfg(target_os = "linux")]
+            ClientDirectTransport::Ktls(stream) => Pin::new(stream).poll_write(cx, &buf[..allowed]),
+        };
+        match polled {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(written)) => {
                 this.bytes_written = this.bytes_written.saturating_add(written as u64);
@@ -344,7 +373,11 @@ impl AsyncWrite for V2DirectTcpStream {
                 "direct stream lifetime expired",
             )));
         }
-        Pin::new(&mut this.stream).poll_flush(cx)
+        match &mut this.stream {
+            ClientDirectTransport::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
+            #[cfg(target_os = "linux")]
+            ClientDirectTransport::Ktls(stream) => Pin::new(stream).poll_flush(cx),
+        }
     }
 
     /// Half-closes the raw TCP write side after flushing pending TLS records.
@@ -363,13 +396,25 @@ impl AsyncWrite for V2DirectTcpStream {
                 "direct stream lifetime expired",
             )));
         }
-        match Pin::new(&mut this.stream).poll_flush(cx) {
+        let flushed = match &mut this.stream {
+            ClientDirectTransport::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
+            #[cfg(target_os = "linux")]
+            ClientDirectTransport::Ktls(stream) => Pin::new(stream).poll_flush(cx),
+        };
+        match flushed {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Ok(())) => {}
             Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
         }
-        let (tcp, _connection) = this.stream.get_mut();
-        match Pin::new(tcp).poll_shutdown(cx) {
+        let shutdown = match &mut this.stream {
+            ClientDirectTransport::Tls(stream) => {
+                let (tcp, _connection) = stream.as_mut().get_mut();
+                Pin::new(tcp).poll_shutdown(cx)
+            }
+            #[cfg(target_os = "linux")]
+            ClientDirectTransport::Ktls(tcp) => Pin::new(tcp).poll_shutdown(cx),
+        };
+        match shutdown {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(())) => {
                 this.write_closed = true;
@@ -505,51 +550,131 @@ enum DirectTransport {
 }
 
 #[cfg(target_os = "linux")]
-fn ktls_probe() -> bool {
-    static PROBE: OnceLock<bool> = OnceLock::new();
-    *PROBE.get_or_init(beam_sys::probe_ktls_support)
+pub(crate) fn ktls_probe() -> bool {
+    beam_sys::probe_ktls_support()
 }
 
 #[cfg(target_os = "linux")]
-fn ktls_precheck(tls_stream: &mut ServerTlsStream<TcpStream>, config: &V2ServerConfig) -> bool {
-    if !ktls_probe() || !config.tls.enable_secret_extraction {
-        return false;
-    }
-    let (_, connection) = tls_stream.get_mut();
-    if connection.is_handshaking() || connection.wants_write() {
-        return false;
-    }
-    let Some(suite) = connection.negotiated_cipher_suite() else {
-        return false;
-    };
-    if !matches!(
-        suite.suite(),
+fn ktls_supported_suite(suite: rustls::CipherSuite) -> bool {
+    matches!(
+        suite,
         rustls::CipherSuite::TLS13_AES_128_GCM_SHA256
             | rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
             | rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
-    ) {
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug)]
+struct KtlsPrecheckState {
+    probe_available: bool,
+    secret_extraction_enabled: bool,
+    ticket_received: bool,
+    handshaking: bool,
+    wants_write: bool,
+    suite: Option<rustls::CipherSuite>,
+    plaintext_pending: bool,
+    tls_output_pending: bool,
+    peer_closed: bool,
+    first_chunk_would_block: bool,
+    socket_pending_input: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn ktls_precheck_passes(state: KtlsPrecheckState) -> bool {
+    state.probe_available
+        && state.secret_extraction_enabled
+        && state.ticket_received
+        && !state.handshaking
+        && !state.wants_write
+        && state.suite.is_some_and(ktls_supported_suite)
+        && !state.plaintext_pending
+        && !state.tls_output_pending
+        && !state.peer_closed
+        && state.first_chunk_would_block
+        && !state.socket_pending_input
+}
+
+#[cfg(target_os = "linux")]
+fn ktls_connection_precheck<Data>(
+    connection: &mut rustls::ConnectionCommon<Data>,
+    probe_available: bool,
+    secret_extraction_enabled: bool,
+    socket_pending_input: bool,
+    ticket_received: bool,
+) -> bool {
+    let handshaking = connection.is_handshaking();
+    let wants_write = connection.wants_write();
+    let suite = connection
+        .negotiated_cipher_suite()
+        .map(|suite| suite.suite());
+    if !probe_available
+        || !secret_extraction_enabled
+        || handshaking
+        || wants_write
+        || !suite.is_some_and(ktls_supported_suite)
+    {
         return false;
     }
     // Drain any complete buffered records before the handoff, then require no
     // pending plaintext, no queued TLS output, and no peer close.
-    let state = match connection.process_new_packets() {
-        Ok(state) => state,
-        Err(_) => return false,
-    };
-    if state.plaintext_bytes_to_read() != 0
-        || state.tls_bytes_to_write() != 0
-        || state.peer_has_closed()
-        || connection.wants_write()
-    {
+    let Ok(state) = connection.process_new_packets() else {
         return false;
-    }
-    // Both directions must be drained before `setsockopt`. rustls 0.23 does
-    // not expose its deframer's remaining ciphertext byte count, so a partial
-    // TLS record already consumed from the socket cannot be observed here;
-    // `into_first_chunk` still rejects pending plaintext, close, and EOF.
-    matches!(
+    };
+    let first_chunk_would_block = matches!(
         connection.reader().into_first_chunk(),
         Err(error) if error.kind() == ErrorKind::WouldBlock
+    );
+    ktls_precheck_passes(KtlsPrecheckState {
+        probe_available,
+        secret_extraction_enabled,
+        ticket_received,
+        handshaking,
+        wants_write,
+        suite,
+        plaintext_pending: state.plaintext_bytes_to_read() != 0,
+        tls_output_pending: state.tls_bytes_to_write() != 0 || connection.wants_write(),
+        peer_closed: state.peer_has_closed(),
+        first_chunk_would_block,
+        socket_pending_input,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn ktls_precheck(tls_stream: &mut ServerTlsStream<TcpStream>, config: &V2ServerConfig) -> bool {
+    let (_, connection) = tls_stream.get_mut();
+    let connection: &mut rustls::ConnectionCommon<_> = connection;
+    ktls_connection_precheck(
+        connection,
+        ktls_probe(),
+        config.tls.enable_secret_extraction,
+        false,
+        true,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn ktls_client_precheck(
+    tls_stream: &mut ClientTlsStream<TcpStream>,
+    config: &V2ClientConfig,
+) -> bool {
+    let (tcp, connection) = tls_stream.get_mut();
+    let waker = std::task::Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let mut peek_buf = [0u8; 1];
+    let mut peek = ReadBuf::new(&mut peek_buf);
+    // Unread ciphertext already on the socket stays in rustls, so use the
+    // userspace TLS stream. The kTLS ULP is already attached, so data or a FIN
+    // that arrives after this check still installs keys without ENOTCONN.
+    let socket_pending_input = tcp.poll_peek(&mut cx, &mut peek).is_ready();
+    let ticket_received = connection.tls13_tickets_received() >= 1;
+    let connection: &mut rustls::ConnectionCommon<_> = connection;
+    ktls_connection_precheck(
+        connection,
+        ktls_probe(),
+        config.tls.enable_secret_extraction,
+        socket_pending_input,
+        ticket_received,
     )
 }
 
@@ -652,6 +777,79 @@ fn maybe_upgrade_to_ktls(
     _config: &V2ServerConfig,
 ) -> Option<DirectTransport> {
     Some(DirectTransport::Tls(Box::new(tls_stream)))
+}
+
+#[cfg(target_os = "linux")]
+fn install_client_ktls_or_close(
+    tcp: TcpStream,
+    install: impl FnOnce(std::os::fd::RawFd) -> Result<(), beam_sys::KtlsError>,
+) -> Result<TcpStream, ()> {
+    use std::os::fd::AsRawFd;
+    match install(tcp.as_raw_fd()) {
+        Ok(()) => Ok(tcp),
+        Err(error) => {
+            // A partial install (TLS_TX set, TLS_RX failed) must never fall
+            // back to userspace TLS on the same socket. Dropping `tcp` closes
+            // it immediately.
+            tracing::debug!(%error, "client kTLS install failed; closing direct connection");
+            drop(tcp);
+            Err(())
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn maybe_upgrade_client_to_ktls(
+    mut tls_stream: ClientTlsStream<TcpStream>,
+    config: &V2ClientConfig,
+    ktls_ulp_attached: bool,
+) -> Result<ClientDirectTransport, DirectError> {
+    if !ktls_probe() || !config.tls.enable_secret_extraction || !ktls_ulp_attached {
+        return Ok(ClientDirectTransport::Tls(Box::new(tls_stream)));
+    }
+    if !ktls_client_precheck(&mut tls_stream, config) {
+        return Ok(ClientDirectTransport::Tls(Box::new(tls_stream)));
+    }
+    let (tcp, connection) = tls_stream.into_inner();
+    let secrets = match connection.dangerous_extract_secrets() {
+        Ok(secrets) => secrets,
+        Err(error) => {
+            tracing::debug!(%error, "client kTLS secret extraction failed; closing direct connection");
+            drop(tcp);
+            return Err(DirectError::Client(V2ClientError::Io(io::Error::other(
+                "direct kTLS secret extraction failed",
+            ))));
+        }
+    };
+    let Some(keys) = build_ktls_keys(secrets) else {
+        tracing::debug!("unsupported client kTLS cipher suite; closing direct connection");
+        drop(tcp);
+        return Err(DirectError::Client(V2ClientError::Io(io::Error::other(
+            "direct kTLS cipher suite unsupported",
+        ))));
+    };
+    let tcp = match install_client_ktls_or_close(tcp, |fd| {
+        beam_sys::install_tls13_ktls_keys(fd, &keys)
+    }) {
+        Ok(tcp) => tcp,
+        Err(()) => {
+            drop(keys);
+            return Err(DirectError::Client(V2ClientError::Io(io::Error::other(
+                "direct kTLS install failed",
+            ))));
+        }
+    };
+    drop(keys);
+    Ok(ClientDirectTransport::Ktls(tcp))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn maybe_upgrade_client_to_ktls(
+    tls_stream: ClientTlsStream<TcpStream>,
+    _config: &V2ClientConfig,
+    _ktls_ulp_attached: bool,
+) -> Result<ClientDirectTransport, DirectError> {
+    Ok(ClientDirectTransport::Tls(Box::new(tls_stream)))
 }
 
 #[cfg(target_os = "linux")]
@@ -1016,7 +1214,12 @@ async fn copy_one_way_plain<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::{DIRECT_KTLS_PIPE_SIZE, build_ktls_keys, split_aes_gcm_iv};
+    use std::time::Duration;
+
+    use super::{
+        ClientDirectTransport, DIRECT_KTLS_PIPE_SIZE, KtlsPrecheckState, build_ktls_keys,
+        install_client_ktls_or_close, ktls_precheck_passes, ktls_supported_suite, split_aes_gcm_iv,
+    };
 
     #[test]
     fn direct_ktls_pipe_size_is_valid() {
@@ -1029,6 +1232,114 @@ mod tests {
             .with_pipe_size(DIRECT_KTLS_PIPE_SIZE)
             .validate()
             .expect("direct kTLS pipe size validates");
+    }
+
+    #[test]
+    fn ktls_precheck_selects_userspace_fallback_on_any_failed_condition() {
+        let ready = KtlsPrecheckState {
+            probe_available: true,
+            secret_extraction_enabled: true,
+            ticket_received: true,
+            handshaking: false,
+            wants_write: false,
+            suite: Some(rustls::CipherSuite::TLS13_AES_128_GCM_SHA256),
+            plaintext_pending: false,
+            tls_output_pending: false,
+            peer_closed: false,
+            first_chunk_would_block: true,
+            socket_pending_input: false,
+        };
+        assert!(ktls_precheck_passes(ready));
+        for suite in [
+            rustls::CipherSuite::TLS13_AES_128_GCM_SHA256,
+            rustls::CipherSuite::TLS13_AES_256_GCM_SHA384,
+            rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+        ] {
+            assert!(ktls_supported_suite(suite));
+        }
+        assert!(!ktls_supported_suite(
+            rustls::CipherSuite::TLS13_AES_128_CCM_SHA256
+        ));
+
+        let fallback_cases = [
+            KtlsPrecheckState {
+                probe_available: false,
+                ..ready
+            },
+            KtlsPrecheckState {
+                secret_extraction_enabled: false,
+                ..ready
+            },
+            KtlsPrecheckState {
+                ticket_received: false,
+                ..ready
+            },
+            KtlsPrecheckState {
+                handshaking: true,
+                ..ready
+            },
+            KtlsPrecheckState {
+                wants_write: true,
+                ..ready
+            },
+            KtlsPrecheckState {
+                suite: None,
+                ..ready
+            },
+            KtlsPrecheckState {
+                suite: Some(rustls::CipherSuite::TLS13_AES_128_CCM_SHA256),
+                ..ready
+            },
+            KtlsPrecheckState {
+                plaintext_pending: true,
+                ..ready
+            },
+            KtlsPrecheckState {
+                tls_output_pending: true,
+                ..ready
+            },
+            KtlsPrecheckState {
+                peer_closed: true,
+                ..ready
+            },
+            KtlsPrecheckState {
+                first_chunk_would_block: false,
+                ..ready
+            },
+            KtlsPrecheckState {
+                socket_pending_input: true,
+                ..ready
+            },
+        ];
+        for state in fallback_cases {
+            assert!(
+                !ktls_precheck_passes(state),
+                "expected userspace fallback for {state:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn client_ktls_install_failure_closes_socket() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpStream;
+
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("listener addr");
+        let client = TcpStream::connect(addr).await.expect("connect loopback");
+        let (mut peer, _) = listener.accept().await.expect("accept loopback");
+
+        let result =
+            install_client_ktls_or_close(client, |_fd| Err(beam_sys::KtlsError::Unsupported));
+        assert!(result.is_err(), "install failure must not return a socket");
+        let mut byte = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(5), peer.read(&mut byte))
+            .await
+            .expect("peer read timeout")
+            .expect("peer read");
+        assert_eq!(read, 0, "failed install must close the socket immediately");
     }
 
     #[test]
@@ -1065,13 +1376,91 @@ mod tests {
             beam_sys::KtlsCipher::ChaCha20Poly1305 { .. }
         ));
     }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn client_uses_ktls_transport_with_server_extraction_disabled() {
+        use std::sync::Arc;
+
+        use crate::v2::AUTH_KEY_LEN;
+        use crate::v2::auth::{IdentityStore, UserIdentity};
+        use crate::v2::client::V2ClientConfig;
+        use crate::v2::server::{V2ServerConfig, handle_connection};
+        use crate::v2::tls::{
+            build_client_config_pinned, build_server_config, generate_self_signed,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use zeroize::Zeroizing;
+
+        if !beam_sys::probe_ktls_support() {
+            eprintln!("skipping client kTLS transport test: TLS ULP is not available");
+            return;
+        }
+        let mut key = [0u8; AUTH_KEY_LEN];
+        for (index, byte) in key.iter_mut().enumerate() {
+            *byte = 0x11_u8.wrapping_add((index as u8).wrapping_mul(7));
+        }
+        let (cert, private_key) = generate_self_signed("whatsapp.net").expect("cert");
+        let mut server_tls =
+            (*build_server_config(cert.clone(), private_key).expect("server tls")).clone();
+        server_tls.enable_secret_extraction = false;
+        let identities = Arc::new(
+            IdentityStore::from_identities(vec![UserIdentity {
+                name: "alice".to_owned(),
+                key: Zeroizing::new(key),
+            }])
+            .expect("identities"),
+        );
+        let server_config = Arc::new(
+            V2ServerConfig::new(Arc::new(server_tls), identities).with_allow_private_egress(true),
+        );
+        let server_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind server");
+        let server_addr = server_listener.local_addr().expect("server addr");
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = server_listener.accept().await.expect("accept server");
+            let _ = handle_connection(stream, server_config).await;
+        });
+
+        let echo_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind echo");
+        let echo_port = echo_listener.local_addr().expect("echo addr").port();
+        let echo_task = tokio::spawn(async move {
+            let (mut stream, _) = echo_listener.accept().await.expect("accept echo");
+            let mut buf = [0u8; 32];
+            let read = stream.read(&mut buf).await.expect("echo read");
+            stream.write_all(&buf[..read]).await.expect("echo write");
+            stream.shutdown().await.expect("echo shutdown");
+        });
+
+        let client_tls = build_client_config_pinned(cert).expect("client tls");
+        let client = V2ClientConfig::new(client_tls, "whatsapp.net", Zeroizing::new(key));
+        let target = crate::v2::frame::TargetAddr::Ipv4(std::net::Ipv4Addr::LOCALHOST, echo_port);
+        let mut stream = super::open_direct_tcp(server_addr, &client, target)
+            .await
+            .expect("open direct");
+        assert!(
+            matches!(stream.stream, ClientDirectTransport::Ktls(_)),
+            "client Direct transport must use kTLS when server extraction is disabled"
+        );
+        stream.write_all(b"ktls").await.expect("write");
+        let mut reply = [0u8; 4];
+        stream.read_exact(&mut reply).await.expect("read echo");
+        assert_eq!(&reply, b"ktls");
+        drop(stream);
+        echo_task.await.expect("echo join");
+        server_task.await.expect("server join");
+    }
 }
 
 #[cfg(test)]
 mod record_cap_tests {
     use super::{
-        DIRECT_TLS_RECORD_BYTES, MAX_DIRECT_RECORDS, copy_one_way_plain, record_count_for_bytes,
-        record_write_allowance,
+        DIRECT_TLS_RECORD_BYTES, MAX_DIRECT_RECORDS, MAX_DIRECT_STREAM_BYTES, copy_one_way_plain,
+        record_count_for_bytes, record_write_allowance,
     };
     use std::time::{Duration, Instant};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1082,6 +1471,10 @@ mod record_cap_tests {
         const {
             assert!(MAX_DIRECT_RECORDS < (1 << 24));
         }
+        assert!(
+            MAX_DIRECT_STREAM_BYTES.div_ceil(DIRECT_TLS_RECORD_BYTES) < MAX_DIRECT_RECORDS,
+            "byte cap must imply fewer than MAX_DIRECT_RECORDS 16 KiB TLS records"
+        );
         assert_eq!(record_count_for_bytes(0), 0);
         assert_eq!(record_count_for_bytes(1), 1);
         assert_eq!(record_count_for_bytes(16_384), 1);

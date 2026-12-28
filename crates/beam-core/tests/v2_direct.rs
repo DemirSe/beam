@@ -369,12 +369,16 @@ fn read_tls_stat() -> Option<(u64, u64, u64)> {
 }
 
 #[cfg(target_os = "linux")]
+static TLS_STAT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_uses_ktls_when_supported() {
     if !beam_sys::probe_ktls_support() {
         eprintln!("skipping kTLS Direct test: TLS ULP is not available on this host");
         return;
     }
+    let _stat_guard = TLS_STAT_LOCK.lock().await;
     let Some((before_tx, before_rx, before_decrypt_error)) = read_tls_stat() else {
         eprintln!("skipping kTLS Direct test: /proc/net/tls_stat is not available");
         return;
@@ -441,6 +445,208 @@ async fn direct_uses_ktls_when_supported() {
         after_decrypt_error, before_decrypt_error,
         "expected no TlsDecryptError increase: before={before_decrypt_error} after={after_decrypt_error}"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_client_uses_ktls_when_supported() {
+    if !beam_sys::probe_ktls_support() {
+        eprintln!("skipping client kTLS Direct test: TLS ULP is not available on this host");
+        return;
+    }
+    let _stat_guard = TLS_STAT_LOCK.lock().await;
+    let Some((before_tx, before_rx, before_decrypt_error)) = read_tls_stat() else {
+        eprintln!("skipping client kTLS Direct test: /proc/net/tls_stat is not available");
+        return;
+    };
+
+    timeout(TEST_TIMEOUT, async {
+        let echo = spawn_tcp_echo().await;
+        let TlsMaterial {
+            server: server_tls,
+            client: client_tls,
+            ..
+        } = tls_material();
+        // Disable server kTLS so the counter changes come only from the client.
+        let mut server_config = (*server_tls).clone();
+        server_config.enable_secret_extraction = false;
+        let config = Arc::new(
+            V2ServerConfig::new(Arc::new(server_config), alice_bob_identities())
+                .with_allow_private_egress(true),
+        );
+        let mut server = TestServer::start(config).await;
+        let client = client_config(Arc::clone(&client_tls), test_key(0x11));
+        let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, echo.port);
+
+        let mut stream = open_direct_tcp(server.addr, &client, target)
+            .await
+            .expect("open direct stream");
+        let total = 256 * 1024;
+        let payload: Vec<u8> = (0..total)
+            .map(|index: usize| (index.wrapping_mul(37) + 11) as u8)
+            .collect();
+        stream.write_all(&payload).await.expect("client upload");
+        stream.flush().await.expect("flush client upload");
+        let mut received = vec![0u8; total];
+        stream
+            .read_exact(&mut received)
+            .await
+            .expect("client download echo");
+        assert_eq!(received, payload);
+        drop(stream);
+        assert_eq!(
+            server.next_outcome().await,
+            Ok(ConnectionOutcome::Accepted {
+                user_name: "alice".to_owned(),
+                channel: ChannelKind::Direct,
+            })
+        );
+    })
+    .await
+    .expect("test timed out");
+
+    let (after_tx, after_rx, after_decrypt_error) =
+        read_tls_stat().expect("/proc/net/tls_stat should remain readable");
+    assert!(
+        after_tx > before_tx,
+        "expected client TlsTxSw to increase: before={before_tx} after={after_tx}"
+    );
+    assert!(
+        after_rx > before_rx,
+        "expected client TlsRxSw to increase: before={before_rx} after={after_rx}"
+    );
+    assert_eq!(
+        after_decrypt_error, before_decrypt_error,
+        "expected no TlsDecryptError increase: before={before_decrypt_error} after={after_decrypt_error}"
+    );
+    if before_decrypt_error == 0 {
+        assert_eq!(
+            after_decrypt_error, 0,
+            "expected TlsDecryptError to stay zero on a clean run"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_client_falls_back_to_userspace_tls_without_secret_extraction() {
+    timeout(TEST_TIMEOUT, async {
+        let echo = spawn_tcp_echo().await;
+        let TlsMaterial {
+            server: server_tls,
+            client: client_tls,
+            ..
+        } = tls_material();
+        let config = Arc::new(
+            V2ServerConfig::new(server_tls, alice_bob_identities()).with_allow_private_egress(true),
+        );
+        let mut server = TestServer::start(config).await;
+        let mut fallback_tls = (*client_tls).clone();
+        fallback_tls.enable_secret_extraction = false;
+        let client = client_config(Arc::new(fallback_tls), test_key(0x11));
+        let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, echo.port);
+
+        let mut stream = open_direct_tcp(server.addr, &client, target)
+            .await
+            .expect("open direct fallback stream");
+        let payload = b"userspace-fallback-direct";
+        stream.write_all(payload).await.expect("write fallback");
+        stream.flush().await.expect("flush fallback");
+        let mut reply = vec![0u8; payload.len()];
+        stream
+            .read_exact(&mut reply)
+            .await
+            .expect("read fallback echo");
+        assert_eq!(reply, payload);
+        drop(stream);
+        assert_eq!(
+            server.next_outcome().await,
+            Ok(ConnectionOutcome::Accepted {
+                user_name: "alice".to_owned(),
+                channel: ChannelKind::Direct,
+            })
+        );
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_immediate_target_data_after_ack_has_no_lost_bytes() {
+    timeout(TEST_TIMEOUT, async {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind greeting target");
+        let port = listener.local_addr().expect("greeting target addr").port();
+        let greeting: Vec<u8> = (0..16 * 1024 + 321)
+            .map(|index: usize| (index.wrapping_mul(13) + 3) as u8)
+            .collect();
+        let expected_greeting = greeting.clone();
+        let request_payload = b"upload-after-immediate-greeting".to_vec();
+        let expected_request = request_payload.clone();
+        let target_task = tokio::spawn(async move {
+            let (mut target, _) = listener.accept().await.expect("accept greeting target");
+            let _ = target.set_nodelay(true);
+            target
+                .write_all(&greeting)
+                .await
+                .expect("write immediate greeting");
+            target.flush().await.expect("flush immediate greeting");
+            let mut request = vec![0u8; expected_request.len()];
+            target
+                .read_exact(&mut request)
+                .await
+                .expect("read upload after greeting");
+            assert_eq!(request, expected_request);
+            target.write_all(&request).await.expect("echo upload");
+            target.flush().await.expect("flush echoed upload");
+        });
+
+        let TlsMaterial {
+            server: server_tls,
+            client: client_tls,
+            ..
+        } = tls_material();
+        let config = Arc::new(
+            V2ServerConfig::new(server_tls, alice_bob_identities()).with_allow_private_egress(true),
+        );
+        let mut server = TestServer::start(config).await;
+        let client = client_config(Arc::clone(&client_tls), test_key(0x11));
+        let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, port);
+
+        let mut stream = open_direct_tcp(server.addr, &client, target)
+            .await
+            .expect("open direct stream with immediate target data");
+        let mut received = vec![0u8; expected_greeting.len()];
+        timeout(IO_TIMEOUT, stream.read_exact(&mut received))
+            .await
+            .expect("greeting read timeout")
+            .expect("read greeting");
+        assert_eq!(received, expected_greeting);
+
+        stream
+            .write_all(&request_payload)
+            .await
+            .expect("write upload after greeting");
+        stream.flush().await.expect("flush upload after greeting");
+        let mut echoed = vec![0u8; request_payload.len()];
+        timeout(IO_TIMEOUT, stream.read_exact(&mut echoed))
+            .await
+            .expect("echo timeout")
+            .expect("read echoed upload");
+        assert_eq!(echoed, request_payload);
+
+        drop(stream);
+        target_task.await.expect("greeting target join");
+        assert_eq!(
+            server.next_outcome().await,
+            Ok(ConnectionOutcome::Accepted {
+                user_name: "alice".to_owned(),
+                channel: ChannelKind::Direct,
+            })
+        );
+    })
+    .await
+    .expect("test timed out");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1768,6 +1974,329 @@ async fn direct_reused_client_tls_resumes() {
             kinds,
             vec![rustls::HandshakeKind::Full, rustls::HandshakeKind::Resumed]
         );
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_client_falls_back_when_server_sends_no_tls_ticket() {
+    timeout(TEST_TIMEOUT, async {
+        let echo = spawn_tcp_echo().await;
+        let TlsMaterial {
+            server: server_tls,
+            client: client_tls,
+            ..
+        } = tls_material();
+        let mut server_tls_no_ticket = (*server_tls).clone();
+        server_tls_no_ticket.send_tls13_tickets = 0;
+        let config = Arc::new(
+            V2ServerConfig::new(Arc::new(server_tls_no_ticket), alice_bob_identities())
+                .with_allow_private_egress(true),
+        );
+        let mut server = TestServer::start(config).await;
+        let client = client_config(Arc::clone(&client_tls), test_key(0x11));
+        let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, echo.port);
+
+        let mut stream = open_direct_tcp(server.addr, &client, target)
+            .await
+            .expect("open direct stream without server ticket");
+        let payload = b"ticketless-fallback-direct";
+        stream.write_all(payload).await.expect("write fallback");
+        stream.flush().await.expect("flush fallback");
+        let mut reply = vec![0u8; payload.len()];
+        stream
+            .read_exact(&mut reply)
+            .await
+            .expect("read fallback echo");
+        assert_eq!(reply, payload);
+        drop(stream);
+        assert_eq!(
+            server.next_outcome().await,
+            Ok(ConnectionOutcome::Accepted {
+                user_name: "alice".to_owned(),
+                channel: ChannelKind::Direct,
+            })
+        );
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_target_immediate_fin_around_ack_is_clean() {
+    timeout(TEST_TIMEOUT, async {
+        let TlsMaterial {
+            server: server_tls,
+            client: client_tls,
+            ..
+        } = tls_material();
+        let config = Arc::new(
+            V2ServerConfig::new(server_tls, alice_bob_identities()).with_allow_private_egress(true),
+        );
+        let mut server = TestServer::start(config).await;
+        let client = client_config(Arc::clone(&client_tls), test_key(0x11));
+
+        // Target accepts and closes immediately, racing the client upgrade
+        // with a FIN right behind DirectAck.
+        for _ in 0..8 {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind immediate-fin target");
+            let port = listener.local_addr().expect("fin target addr").port();
+            let target_task = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.expect("accept fin target");
+                drop(stream);
+            });
+            let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, port);
+            let mut stream = open_direct_tcp(server.addr, &client, target)
+                .await
+                .expect("open immediate-fin direct stream");
+            let mut buf = [0u8; 8];
+            let read = timeout(IO_TIMEOUT, stream.read(&mut buf))
+                .await
+                .expect("immediate-fin read timeout")
+                .expect("immediate FIN must be a clean EOF");
+            assert_eq!(read, 0, "immediate-fin target must produce clean EOF");
+            drop(stream);
+            target_task.await.expect("fin target join");
+            assert_eq!(
+                server.next_outcome().await,
+                Ok(ConnectionOutcome::Accepted {
+                    user_name: "alice".to_owned(),
+                    channel: ChannelKind::Direct,
+                })
+            );
+        }
+
+        // Target writes a response and immediately closes, so data and FIN
+        // race the client upgrade. No response byte may be lost.
+        for _ in 0..8 {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind response-fin target");
+            let port = listener.local_addr().expect("response target addr").port();
+            let response = b"response-before-immediate-fin".to_vec();
+            let expected = response.clone();
+            let target_task = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept response target");
+                stream.write_all(&response).await.expect("write response");
+                stream.flush().await.expect("flush response");
+                drop(stream);
+            });
+            let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, port);
+            let mut stream = open_direct_tcp(server.addr, &client, target)
+                .await
+                .expect("open response-fin direct stream");
+            let mut received = Vec::new();
+            timeout(IO_TIMEOUT, stream.read_to_end(&mut received))
+                .await
+                .expect("response-fin read timeout")
+                .expect("response before FIN must read cleanly");
+            assert_eq!(received, expected);
+            drop(stream);
+            target_task.await.expect("response target join");
+            assert_eq!(
+                server.next_outcome().await,
+                Ok(ConnectionOutcome::Accepted {
+                    user_name: "alice".to_owned(),
+                    channel: ChannelKind::Direct,
+                })
+            );
+        }
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_coalesced_handshake_frames_in_one_tls_record() {
+    timeout(TEST_TIMEOUT, async {
+        let TlsMaterial {
+            server: server_tls,
+            client: client_tls,
+            ..
+        } = tls_material();
+        let client = client_config(Arc::clone(&client_tls), test_key(0x11));
+        let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind coalesced mock");
+        let addr = listener.local_addr().expect("coalesced mock addr");
+        let mock_tls = Arc::clone(&server_tls);
+        let expected_target = target.clone();
+        let payload = b"coalesced-handshake-echo";
+        let mock_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept coalesced mock");
+            let mut tls = TlsAcceptor::from(mock_tls)
+                .accept(stream)
+                .await
+                .expect("coalesced mock tls accept");
+            let hello = read_frame_max(&mut tls, 128)
+                .await
+                .expect("read hello")
+                .expect("hello present");
+            assert!(matches!(
+                hello,
+                Frame::AuthHello {
+                    channel: ChannelKind::Direct,
+                    ..
+                }
+            ));
+            let open = read_frame_max(&mut tls, 512)
+                .await
+                .expect("read direct open")
+                .expect("direct open present");
+            assert_eq!(
+                open,
+                Frame::DirectOpen {
+                    target: expected_target,
+                }
+            );
+            let mut wire = Vec::new();
+            encode_frame_prefixed(
+                &Frame::AuthAck {
+                    version: PROTOCOL_VERSION,
+                    ok: true,
+                    code: AuthCode::Ok,
+                },
+                &mut wire,
+            )
+            .expect("encode auth ack");
+            encode_frame_prefixed(
+                &Frame::DirectAck {
+                    ok: true,
+                    code: DirectAckCode::Ok,
+                },
+                &mut wire,
+            )
+            .expect("encode direct ack");
+            // Single write makes rustls place both frames in one TLS record.
+            tls.write_all(&wire).await.expect("write coalesced acks");
+            tls.flush().await.expect("flush coalesced acks");
+
+            let mut received = vec![0u8; payload.len()];
+            timeout(IO_TIMEOUT, tls.read_exact(&mut received))
+                .await
+                .expect("payload timeout")
+                .expect("read coalesced payload");
+            assert_eq!(&received, payload);
+            tls.write_all(payload).await.expect("write coalesced echo");
+            tls.flush().await.expect("flush coalesced echo");
+            let _ = tls.shutdown().await;
+        });
+
+        let mut stream = open_direct_tcp(addr, &client, target)
+            .await
+            .expect("coalesced handshake open");
+        stream.write_all(payload).await.expect("write payload");
+        stream.flush().await.expect("flush payload");
+        let mut reply = vec![0u8; payload.len()];
+        timeout(IO_TIMEOUT, stream.read_exact(&mut reply))
+            .await
+            .expect("echo timeout")
+            .expect("read coalesced echo");
+        assert_eq!(&reply, payload);
+        drop(stream);
+        mock_task.await.expect("coalesced mock join");
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_coalesced_ack_and_target_data_in_one_tls_record() {
+    timeout(TEST_TIMEOUT, async {
+        let TlsMaterial {
+            server: server_tls,
+            client: client_tls,
+            ..
+        } = tls_material();
+        let client = client_config(Arc::clone(&client_tls), test_key(0x11));
+        let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind coalesced ack+data mock");
+        let addr = listener.local_addr().expect("coalesced ack+data addr");
+        let mock_tls = Arc::clone(&server_tls);
+        let expected_target = target.clone();
+        let payload = b"coalesced-immediate-data".to_vec();
+        let expected_payload = payload.clone();
+        let mock_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept ack+data mock");
+            let mut tls = TlsAcceptor::from(mock_tls)
+                .accept(stream)
+                .await
+                .expect("ack+data mock tls accept");
+            let hello = read_frame_max(&mut tls, 128)
+                .await
+                .expect("read hello")
+                .expect("hello present");
+            assert!(matches!(
+                hello,
+                Frame::AuthHello {
+                    channel: ChannelKind::Direct,
+                    ..
+                }
+            ));
+            write_frame(
+                &mut tls,
+                &Frame::AuthAck {
+                    version: PROTOCOL_VERSION,
+                    ok: true,
+                    code: AuthCode::Ok,
+                },
+            )
+            .await
+            .expect("write auth ack");
+            tls.flush().await.expect("flush auth ack");
+            let open = read_frame_max(&mut tls, 512)
+                .await
+                .expect("read direct open")
+                .expect("direct open present");
+            assert_eq!(
+                open,
+                Frame::DirectOpen {
+                    target: expected_target,
+                }
+            );
+            let mut wire = Vec::new();
+            encode_frame_prefixed(
+                &Frame::DirectAck {
+                    ok: true,
+                    code: DirectAckCode::Ok,
+                },
+                &mut wire,
+            )
+            .expect("encode direct ack");
+            wire.extend_from_slice(&payload);
+            // DirectAck and immediate target bytes share one TLS record, so
+            // the client must keep the residual plaintext and fall back to
+            // userspace TLS instead of losing it at the raw kTLS handoff.
+            tls.write_all(&wire)
+                .await
+                .expect("write coalesced ack+data");
+            tls.flush().await.expect("flush coalesced ack+data");
+            let _ = tls.shutdown().await;
+        });
+
+        let mut stream = open_direct_tcp(addr, &client, target)
+            .await
+            .expect("coalesced ack+data open");
+        let mut received = vec![0u8; expected_payload.len()];
+        timeout(IO_TIMEOUT, stream.read_exact(&mut received))
+            .await
+            .expect("coalesced data timeout")
+            .expect("read coalesced target data");
+        assert_eq!(received, expected_payload);
+        let mut eof = [0u8; 1];
+        let read = timeout(IO_TIMEOUT, stream.read(&mut eof))
+            .await
+            .expect("coalesced EOF timeout")
+            .expect("coalesced EOF read");
+        assert_eq!(read, 0, "coalesced stream must end with clean EOF");
+        drop(stream);
+        mock_task.await.expect("ack+data mock join");
     })
     .await
     .expect("test timed out");

@@ -12,6 +12,7 @@ use std::io;
 use std::os::fd::RawFd;
 #[cfg(target_os = "windows")]
 use std::os::windows::io::RawSocket as RawFd;
+use std::sync::OnceLock;
 use std::sync::atomic::{Ordering, compiler_fence};
 
 /// TLS 1.3 traffic keys for one direction.
@@ -133,6 +134,26 @@ fn zeroize_bytes(bytes: &mut [u8]) {
 /// user-space TLS on that socket.
 pub fn install_tls13_ktls(fd: RawFd, keys: &KtlsKeys) -> Result<(), KtlsError> {
     install_tls13_ktls_impl(fd, keys)
+}
+
+/// Attaches the Linux kTLS ULP to a connected TCP socket without installing keys.
+///
+/// The socket must be in `ESTABLISHED` state. Until keys are installed, the
+/// socket keeps its ordinary TCP send and receive behavior. Attaching while
+/// the socket is still established lets the caller install keys later even if
+/// the peer has already sent data or a FIN. Returns [`KtlsError::Unsupported`]
+/// on non-Linux targets.
+pub fn attach_tls_ulp(fd: RawFd) -> Result<(), KtlsError> {
+    attach_tls_ulp_impl(fd)
+}
+
+/// Installs TLS 1.3 TX and RX keys on a socket that already has the kTLS ULP.
+///
+/// If `TLS_TX` succeeds and `TLS_RX` fails, the socket is partially configured
+/// and the caller MUST abort and close it, never continue with user-space TLS
+/// on that socket.
+pub fn install_tls13_ktls_keys(fd: RawFd, keys: &KtlsKeys) -> Result<(), KtlsError> {
+    install_tls13_ktls_keys_impl(fd, keys)
 }
 
 #[cfg(target_os = "linux")]
@@ -356,11 +377,31 @@ fn install_direction(
 }
 
 #[cfg(target_os = "linux")]
-fn install_tls13_ktls_impl(fd: RawFd, keys: &KtlsKeys) -> Result<(), KtlsError> {
-    set_tcp_ulp(fd).map_err(KtlsError::SetUlp)?;
+fn attach_tls_ulp_impl(fd: RawFd) -> Result<(), KtlsError> {
+    set_tcp_ulp(fd).map_err(KtlsError::SetUlp)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn attach_tls_ulp_impl(_fd: RawFd) -> Result<(), KtlsError> {
+    Err(KtlsError::Unsupported)
+}
+
+#[cfg(target_os = "linux")]
+fn install_tls13_ktls_keys_impl(fd: RawFd, keys: &KtlsKeys) -> Result<(), KtlsError> {
     install_direction(fd, TLS_TX, &keys.tx, keys.tx_seq).map_err(KtlsError::SetTx)?;
     install_direction(fd, TLS_RX, &keys.rx, keys.rx_seq).map_err(KtlsError::SetRx)?;
     Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn install_tls13_ktls_keys_impl(_fd: RawFd, _keys: &KtlsKeys) -> Result<(), KtlsError> {
+    Err(KtlsError::Unsupported)
+}
+
+#[cfg(target_os = "linux")]
+fn install_tls13_ktls_impl(fd: RawFd, keys: &KtlsKeys) -> Result<(), KtlsError> {
+    attach_tls_ulp_impl(fd)?;
+    install_tls13_ktls_keys_impl(fd, keys)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -368,18 +409,28 @@ fn install_tls13_ktls_impl(_fd: RawFd, _keys: &KtlsKeys) -> Result<(), KtlsError
     Err(KtlsError::Unsupported)
 }
 
-/// Checks whether the host kernel exposes the kTLS TLS ULP.
+/// Checks whether the host kernel supports TLS 1.3 kTLS TX and RX.
 ///
-/// The probe connects a temporary loopback TCP socket pair, attempts to set
-/// `TCP_ULP` to `"tls"` on one endpoint, and closes both sockets. It returns
-/// `false` on any setup or kernel error and never panics.
+/// The probe connects a temporary loopback TCP socket pair, installs `TCP_ULP`
+/// plus dummy AES-128-GCM `TLS_TX` and `TLS_RX` state on one endpoint, and
+/// closes both sockets. It returns `true` only when every step succeeds, and
+/// `false` on any setup or kernel error. The result is cached for the process
+/// and the probe never panics.
 #[must_use]
 pub fn probe_ktls_support() -> bool {
-    probe_ktls_support_impl()
+    static PROBE: OnceLock<bool> = OnceLock::new();
+    *PROBE.get_or_init(probe_ktls_support_impl)
 }
 
 #[cfg(target_os = "linux")]
 fn probe_ktls_support_impl() -> bool {
+    probe_ktls_support_with(install_tls13_ktls_impl)
+}
+
+#[cfg(target_os = "linux")]
+fn probe_ktls_support_with(
+    install: impl FnOnce(RawFd, &KtlsKeys) -> Result<(), KtlsError>,
+) -> bool {
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
     use std::os::fd::AsRawFd;
     use std::time::Duration;
@@ -397,7 +448,22 @@ fn probe_ktls_support_impl() -> bool {
         return false;
     };
 
-    let supported = set_tcp_ulp(client.as_raw_fd()).is_ok();
+    let keys = KtlsKeys {
+        tx: KtlsCipher::Aes128Gcm {
+            key: [0x11; 16],
+            iv: [0x22; 8],
+            salt: [0x33; 4],
+        },
+        tx_seq: 0,
+        rx: KtlsCipher::Aes128Gcm {
+            key: [0x44; 16],
+            iv: [0x55; 8],
+            salt: [0x66; 4],
+        },
+        rx_seq: 0,
+    };
+    let supported = install(client.as_raw_fd(), &keys).is_ok();
+    drop(keys);
     drop((client, server, listener));
     supported
 }
@@ -413,7 +479,8 @@ mod tests {
         KtlsCipher, KtlsKeys, SOL_TLS, TCP_ULP, TLS_1_3_VERSION, TLS_CIPHER_AES_GCM_128,
         TLS_CIPHER_AES_GCM_256, TLS_CIPHER_CHACHA20_POLY1305, TLS_RX, TLS_TX,
         Tls12CryptoInfoAesGcm128, Tls12CryptoInfoAesGcm256, Tls12CryptoInfoChacha20Poly1305,
-        TlsCryptoInfo, install_tls13_ktls, probe_ktls_support,
+        TlsCryptoInfo, attach_tls_ulp, install_tls13_ktls, install_tls13_ktls_keys,
+        probe_ktls_support,
     };
     use std::fs::File;
     use std::io::{Read, Write};
@@ -445,7 +512,86 @@ mod tests {
 
     #[test]
     fn probe_ktls_support_runs_without_panicking() {
-        let _ = probe_ktls_support();
+        let first = probe_ktls_support();
+        assert_eq!(first, probe_ktls_support());
+        if first {
+            // A supported probe must leave the host able to install keys on a
+            // fresh loopback pair through the split ULP + key API as well.
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let address = listener.local_addr().unwrap();
+            let client = TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap();
+            let (_server, _) = listener.accept().unwrap();
+            attach_tls_ulp(client.as_raw_fd()).expect("attached ULP");
+            install_tls13_ktls_keys(
+                client.as_raw_fd(),
+                &KtlsKeys {
+                    tx: test_cipher(0x71),
+                    tx_seq: 0,
+                    rx: test_cipher(0x72),
+                    rx_seq: 0,
+                },
+            )
+            .expect("dummy TLS 1.3 keys install on supported host");
+        }
+    }
+
+    #[test]
+    fn probe_returns_false_when_any_install_step_fails() {
+        assert!(!super::probe_ktls_support_with(|_, _| {
+            Err(super::KtlsError::Unsupported)
+        }));
+    }
+
+    #[test]
+    fn attach_ulp_then_install_keys_after_peer_fin() {
+        if !probe_ktls_support() {
+            eprintln!("skipping late kTLS key install test: TLS 1.3 kTLS is not available");
+            return;
+        }
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        attach_tls_ulp(client.as_raw_fd()).expect("attach ULP while established");
+        drop(server);
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut byte = [0u8; 1];
+        assert_eq!(
+            client.peek(&mut byte).expect("wait for FIN"),
+            0,
+            "peer close must arrive before key installation"
+        );
+        install_tls13_ktls_keys(
+            client.as_raw_fd(),
+            &KtlsKeys {
+                tx: test_cipher(0x91),
+                tx_seq: 0,
+                rx: test_cipher(0x92),
+                rx_seq: 0,
+            },
+        )
+        .expect("attached ULP accepts keys after FIN");
+    }
+
+    #[test]
+    fn install_on_unconnected_socket_fails_without_panicking() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let error = install_tls13_ktls(
+            listener.as_raw_fd(),
+            &KtlsKeys {
+                tx: test_cipher(0x81),
+                tx_seq: 0,
+                rx: test_cipher(0x82),
+                rx_seq: 0,
+            },
+        )
+        .expect_err("listening socket cannot install kTLS");
+        assert!(matches!(
+            error,
+            super::KtlsError::SetUlp(_) | super::KtlsError::Unsupported
+        ));
     }
 
     fn test_cipher(tag: u8) -> KtlsCipher {
@@ -529,5 +675,15 @@ mod tests {
         let mut reader = File::from(pipe_read);
         reader.read_to_end(&mut plaintext).unwrap();
         assert_eq!(plaintext, spliced);
+    }
+}
+
+#[cfg(all(test, not(target_os = "linux")))]
+mod unsupported_tests {
+    use super::probe_ktls_support;
+
+    #[test]
+    fn probe_returns_false_on_unsupported_target() {
+        assert!(!probe_ktls_support());
     }
 }

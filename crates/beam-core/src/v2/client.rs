@@ -6,13 +6,13 @@
 //! payload bytes.
 
 use std::fmt;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustls::pki_types::ServerName;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::Notify;
 use tokio_rustls::TlsConnector;
@@ -21,8 +21,8 @@ use zeroize::Zeroizing;
 
 use super::auth::compute_auth_mac;
 use super::frame::{
-    AuthCode, ChannelKind, Frame, FrameError, TargetAddr, encode_frame_prefixed, read_frame_max,
-    read_frame_with_buf, write_frame, write_frame_with_buf,
+    AuthCode, ChannelKind, Frame, FrameError, MAX_ENCODED_FRAME_LEN, TargetAddr, decode_frame,
+    encode_frame_prefixed, read_frame_max, read_frame_with_buf, write_frame, write_frame_with_buf,
 };
 use super::{AUTH_KEY_LEN, NONCE_LEN, PROTOCOL_VERSION};
 pub use crate::client::SocketProtector;
@@ -203,6 +203,9 @@ pub struct V2Session {
     read_buf: Vec<u8>,
     write_buf: Vec<u8>,
     poisoned: bool,
+    /// True when the Direct TCP socket already has the Linux kTLS ULP
+    /// attached without keys. See `prepare_direct_ktls_ulp`.
+    ktls_ulp_attached: bool,
 }
 
 impl fmt::Debug for V2Session {
@@ -498,6 +501,7 @@ impl V2Session {
         deadline: tokio::time::Instant,
     ) -> Result<Self, V2ClientError> {
         let _ = tcp.set_nodelay(true);
+        let ktls_ulp_attached = prepare_direct_ktls_ulp(&tcp, config, channel);
 
         let connector = TlsConnector::from(Arc::clone(&config.tls));
         let stream = tokio::time::timeout_at(deadline, async {
@@ -513,7 +517,13 @@ impl V2Session {
                 write_frame(&mut stream, &hello).await?;
             }
 
-            let ack = match read_frame_max(&mut stream, MAX_AUTH_FRAME_LEN).await {
+            let ack_result = if channel == ChannelKind::Direct {
+                let (tcp, connection) = stream.get_mut();
+                read_frame_record_bounded(tcp, connection, MAX_AUTH_FRAME_LEN).await
+            } else {
+                read_frame_max(&mut stream, MAX_AUTH_FRAME_LEN).await
+            };
+            let ack = match ack_result {
                 Ok(frame) => frame,
                 Err(FrameError::Truncated) => return Err(V2ClientError::AuthRejected),
                 Err(FrameError::Io(error))
@@ -559,6 +569,7 @@ impl V2Session {
             read_buf: Vec::with_capacity(128),
             write_buf: Vec::with_capacity(128),
             poisoned: false,
+            ktls_ulp_attached,
         })
     }
 
@@ -735,6 +746,196 @@ impl V2Session {
         self.ensure_healthy()?;
         Ok(self.stream)
     }
+
+    /// Consumes a healthy Direct session and reports whether the Linux kTLS
+    /// ULP was already attached to its TCP socket before the TLS handshake.
+    pub(crate) fn into_direct_tls_stream(
+        self,
+    ) -> Result<(TlsStream<TcpStream>, bool), V2ClientError> {
+        self.ensure_healthy()?;
+        Ok((self.stream, self.ktls_ulp_attached))
+    }
+}
+
+/// Attaches the Linux kTLS ULP to a Direct TCP socket while it is still in
+/// `ESTABLISHED` state, before the TLS handshake sends any bytes.
+///
+/// This keeps `TCP_ULP` from racing a later peer FIN. Installing TLS_TX/TLS_RX
+/// keys after `DirectAck` then works even when target data or a FIN has already
+/// arrived, instead of failing with `ENOTCONN`. Returns false when kTLS is
+/// unavailable, secret extraction is disabled, or the attach fails; the
+/// connection then stays on the ordinary userspace TLS path.
+fn prepare_direct_ktls_ulp(tcp: &TcpStream, config: &AttemptConfig, channel: ChannelKind) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+
+        if channel != ChannelKind::Direct
+            || !config.tls.enable_secret_extraction
+            || !super::direct::ktls_probe()
+        {
+            return false;
+        }
+        match beam_sys::attach_tls_ulp(tcp.as_raw_fd()) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::debug!(%error, "client kTLS ULP attach failed; using userspace TLS");
+                false
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (tcp, config, channel);
+        false
+    }
+}
+
+const MAX_TLS_RECORD_PAYLOAD: usize = 16_384 + 2048;
+
+enum PlainFill {
+    Full,
+    NeedMore,
+    Eof,
+}
+
+fn fill_plain_from_connection(
+    connection: &mut rustls::client::ClientConnection,
+    buffer: &mut [u8],
+    filled: &mut usize,
+    allow_clean_eof: bool,
+) -> Result<PlainFill, FrameError> {
+    use std::io::Read as _;
+
+    while *filled < buffer.len() {
+        let mut reader = connection.reader();
+        match reader.read(&mut buffer[*filled..]) {
+            Ok(0) => {
+                if *filled == 0 && allow_clean_eof {
+                    return Ok(PlainFill::Eof);
+                }
+                return Err(FrameError::Truncated);
+            }
+            Ok(read) => {
+                *filled = filled.checked_add(read).ok_or(FrameError::Truncated)?;
+                if *filled > buffer.len() {
+                    return Err(FrameError::Truncated);
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(PlainFill::NeedMore),
+            Err(error) => return Err(FrameError::Io(error)),
+        }
+    }
+    Ok(PlainFill::Full)
+}
+
+async fn read_tcp_exact_or_eof(tcp: &mut TcpStream, buffer: &mut [u8]) -> Result<bool, io::Error> {
+    let mut filled = 0usize;
+    while filled < buffer.len() {
+        match tcp.read(&mut buffer[filled..]).await {
+            Ok(0) => {
+                if filled == 0 {
+                    return Ok(false);
+                }
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "truncated TLS record",
+                ));
+            }
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(true)
+}
+
+async fn read_and_feed_tls_record(
+    tcp: &mut TcpStream,
+    connection: &mut rustls::client::ClientConnection,
+) -> Result<(), FrameError> {
+    let mut header = [0u8; 5];
+    if !read_tcp_exact_or_eof(tcp, &mut header)
+        .await
+        .map_err(FrameError::Io)?
+    {
+        let mut empty: &[u8] = &[];
+        let _ = connection.read_tls(&mut empty);
+        return Ok(());
+    }
+    let payload_len = usize::from(u16::from_be_bytes([header[3], header[4]]));
+    if payload_len == 0 || payload_len > MAX_TLS_RECORD_PAYLOAD {
+        return Err(FrameError::Io(io::Error::new(
+            ErrorKind::InvalidData,
+            "invalid TLS record length",
+        )));
+    }
+    let mut record = vec![0u8; 5 + payload_len];
+    record[..5].copy_from_slice(&header);
+    if !read_tcp_exact_or_eof(tcp, &mut record[5..])
+        .await
+        .map_err(FrameError::Io)?
+    {
+        return Err(FrameError::Io(io::Error::new(
+            ErrorKind::UnexpectedEof,
+            "truncated TLS record",
+        )));
+    }
+    let mut cursor: &[u8] = &record;
+    while !cursor.is_empty() {
+        let read = connection.read_tls(&mut cursor).map_err(FrameError::Io)?;
+        if read == 0 {
+            return Err(FrameError::Io(io::Error::new(
+                ErrorKind::InvalidData,
+                "TLS record was not accepted",
+            )));
+        }
+        connection
+            .process_new_packets()
+            .map_err(|error| FrameError::Io(io::Error::new(ErrorKind::InvalidData, error)))?;
+    }
+    Ok(())
+}
+
+/// Reads one frame without consuming ciphertext beyond its TLS record.
+///
+/// Direct handoff to kTLS needs the socket to stay at a TLS record boundary.
+/// This reader feeds one complete TLS record at a time into rustls and reads
+/// only the plaintext bytes of one frame, leaving later records in the socket.
+pub(crate) async fn read_frame_record_bounded(
+    tcp: &mut TcpStream,
+    connection: &mut rustls::client::ClientConnection,
+    max_len: usize,
+) -> Result<Option<Frame>, FrameError> {
+    let mut prefix = [0u8; 4];
+    let mut prefix_filled = 0usize;
+    loop {
+        match fill_plain_from_connection(connection, &mut prefix, &mut prefix_filled, true)? {
+            PlainFill::Full => break,
+            PlainFill::Eof => return Ok(None),
+            PlainFill::NeedMore => read_and_feed_tls_record(tcp, connection).await?,
+        }
+    }
+    let raw_len = u32::from_be_bytes(prefix);
+    if raw_len == 0 {
+        return Err(FrameError::InvalidLength);
+    }
+    let len = usize::try_from(raw_len).map_err(|_| FrameError::FrameTooLarge(usize::MAX))?;
+    let limit = max_len.min(MAX_ENCODED_FRAME_LEN);
+    if len > limit {
+        return Err(FrameError::FrameTooLarge(len));
+    }
+    let mut body = vec![0u8; len];
+    let mut body_filled = 0usize;
+    while body_filled < len {
+        match fill_plain_from_connection(connection, &mut body, &mut body_filled, false)? {
+            PlainFill::Full => break,
+            PlainFill::NeedMore => read_and_feed_tls_record(tcp, connection).await?,
+            PlainFill::Eof => return Err(FrameError::Truncated),
+        }
+    }
+    decode_frame(&body).map(Some)
 }
 
 struct AttemptConfig {
