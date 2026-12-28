@@ -31,6 +31,7 @@ const TARGET_TAG_IPV4: u8 = 1;
 const TARGET_TAG_DOMAIN: u8 = 2;
 
 const MAX_TARGET_ENCODED_LEN: usize = 1 + 1 + 2 + MAX_TARGET_LEN;
+const MAX_UDP_HEADER_LEN: usize = 1 + 4 + MAX_TARGET_ENCODED_LEN + 2;
 
 /// Maximum encoded frame body length, excluding the 4-byte stream prefix.
 pub const MAX_ENCODED_FRAME_LEN: usize = 1 + 4 + MAX_TARGET_ENCODED_LEN + 2 + MAX_FRAME_PAYLOAD;
@@ -621,6 +622,98 @@ pub async fn read_frame_with_buf<R: AsyncRead + Unpin>(
         read_fill_bytes_mut(reader, &mut data, data_len).await?;
         return Ok(Some(Frame::StreamData {
             stream_id,
+            data: data.freeze(),
+        }));
+    }
+    if head[0] == FRAME_TAG_UDP_DATAGRAM {
+        if len < 6 {
+            return Err(FrameError::Truncated);
+        }
+        let mut header = [0u8; MAX_UDP_HEADER_LEN];
+        header[..head_len].copy_from_slice(&head[..head_len]);
+        let mut read_total = head_len;
+        let stream_id = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
+        let (target, header_end) = match header[5] {
+            TARGET_TAG_IPV4 => {
+                if len < 12 {
+                    return Err(FrameError::Truncated);
+                }
+                if read_total < 12 {
+                    read_fill(reader, &mut header[read_total..12], false).await?;
+                    read_total = 12;
+                }
+                let octets = [header[6], header[7], header[8], header[9]];
+                let port = u16::from_be_bytes([header[10], header[11]]);
+                validate_port(port)?;
+                (TargetAddr::Ipv4(Ipv4Addr::from(octets), port), 12)
+            }
+            TARGET_TAG_DOMAIN => {
+                if len < 7 {
+                    return Err(FrameError::Truncated);
+                }
+                let domain_len = usize::from(header[6]);
+                if domain_len == 0 || domain_len > MAX_TARGET_LEN {
+                    return Err(FrameError::InvalidDomain);
+                }
+                let domain_end = 7 + domain_len;
+                if len < domain_end {
+                    return Err(FrameError::Truncated);
+                }
+                if read_total < domain_end {
+                    read_fill(reader, &mut header[read_total..domain_end], false).await?;
+                    read_total = domain_end;
+                }
+                let domain = std::str::from_utf8(&header[7..domain_end])
+                    .map_err(|_| FrameError::InvalidDomain)?;
+                validate_domain(domain)?;
+                let domain = domain.to_owned();
+                let port_end = domain_end + 2;
+                if len < port_end {
+                    return Err(FrameError::Truncated);
+                }
+                if read_total < port_end {
+                    read_fill(reader, &mut header[read_total..port_end], false).await?;
+                    read_total = port_end;
+                }
+                let port = u16::from_be_bytes([header[domain_end], header[domain_end + 1]]);
+                validate_port(port)?;
+                (TargetAddr::Domain(domain, port), port_end)
+            }
+            other => return Err(FrameError::UnknownTargetTag(other)),
+        };
+        let payload_start = header_end + 2;
+        if len < payload_start {
+            return Err(FrameError::Truncated);
+        }
+        if read_total < payload_start {
+            read_fill(reader, &mut header[read_total..payload_start], false).await?;
+        }
+        let data_len = usize::from(u16::from_be_bytes([
+            header[header_end],
+            header[header_end + 1],
+        ]));
+        if data_len > MAX_FRAME_PAYLOAD {
+            return Err(FrameError::PayloadTooLarge(data_len));
+        }
+        let expected_len = payload_start + data_len;
+        if len < expected_len {
+            return Err(FrameError::Truncated);
+        }
+        if len > expected_len {
+            return Err(FrameError::TrailingBytes);
+        }
+        if data_len == 0 {
+            return Ok(Some(Frame::UdpDatagram {
+                stream_id,
+                target,
+                data: Bytes::new(),
+            }));
+        }
+        let mut data = BytesMut::with_capacity(data_len);
+        read_fill_bytes_mut(reader, &mut data, data_len).await?;
+        return Ok(Some(Frame::UdpDatagram {
+            stream_id,
+            target,
             data: data.freeze(),
         }));
     }
@@ -1647,6 +1740,273 @@ mod tests {
                     | (Self::TrailingBytes, FrameError::TrailingBytes)
             )
         }
+    }
+
+    struct Fragmented<'a> {
+        data: &'a [u8],
+        max_read: usize,
+    }
+
+    impl tokio::io::AsyncRead for Fragmented<'_> {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            let n = this.data.len().min(this.max_read).min(buf.remaining());
+            let (head, tail) = this.data.split_at(n);
+            buf.put_slice(head);
+            this.data = tail;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_fast_path_round_trips_valid_frames() {
+        let frames = [
+            Frame::UdpDatagram {
+                stream_id: 0x0102_0304,
+                target: ipv4_target(),
+                data: Bytes::new(),
+            },
+            Frame::UdpDatagram {
+                stream_id: 7,
+                target: ipv4_target(),
+                data: Bytes::from_static(b"udp ipv4 payload"),
+            },
+            Frame::UdpDatagram {
+                stream_id: 8,
+                target: domain_target(),
+                data: Bytes::new(),
+            },
+            Frame::UdpDatagram {
+                stream_id: 9,
+                target: domain_target(),
+                data: Bytes::from(vec![0x5A; 512]),
+            },
+            Frame::UdpDatagram {
+                stream_id: 10,
+                target: TargetAddr::Domain("a".repeat(MAX_TARGET_LEN), 65535),
+                data: Bytes::from(vec![0x3C; MAX_FRAME_PAYLOAD]),
+            },
+        ];
+        let mut wire = Vec::new();
+        for frame in &frames {
+            encode_frame_prefixed(frame, &mut wire).expect("encode udp frame");
+        }
+
+        let mut body = Vec::new();
+        let mut cursor = wire.as_slice();
+        for frame in &frames {
+            let decoded = read_frame_with_buf(&mut cursor, &mut body)
+                .await
+                .expect("read udp frame")
+                .expect("frame present");
+            assert_eq!(&decoded, frame);
+            assert!(body.is_empty(), "udp fast path must not resize body");
+            assert_eq!(body.capacity(), 0);
+        }
+        assert!(
+            read_frame_with_buf(&mut cursor, &mut body)
+                .await
+                .expect("clean eof")
+                .is_none()
+        );
+
+        for max_read in [1usize, 3, 7, 11] {
+            let mut fragmented = Fragmented {
+                data: &wire,
+                max_read,
+            };
+            for frame in &frames {
+                let decoded = read_frame_with_buf(&mut fragmented, &mut body)
+                    .await
+                    .expect("read fragmented udp frame")
+                    .expect("frame present");
+                assert_eq!(&decoded, frame);
+                assert!(body.is_empty());
+                assert_eq!(body.capacity(), 0);
+            }
+            assert!(
+                read_frame_with_buf(&mut fragmented, &mut body)
+                    .await
+                    .expect("clean eof")
+                    .is_none()
+            );
+        }
+    }
+
+    async fn read_udp_body(body_bytes: &[u8]) -> (Result<Option<Frame>, FrameError>, Vec<u8>) {
+        let prefix = u32::try_from(body_bytes.len())
+            .expect("body fits u32")
+            .to_be_bytes();
+        let mut wire = prefix.to_vec();
+        wire.extend_from_slice(body_bytes);
+        let mut cursor = wire.as_slice();
+        let mut body = Vec::new();
+        let result = read_frame_with_buf(&mut cursor, &mut body).await;
+        (result, body)
+    }
+
+    #[tokio::test]
+    async fn udp_fast_path_rejects_malformed_frames() {
+        let valid_ipv4 = encoded(&Frame::UdpDatagram {
+            stream_id: 5,
+            target: ipv4_target(),
+            data: Bytes::from_static(b"abc"),
+        });
+        let valid_domain = encoded(&Frame::UdpDatagram {
+            stream_id: 5,
+            target: domain_target(),
+            data: Bytes::from_static(b"abc"),
+        });
+
+        for frame in [&valid_ipv4, &valid_domain] {
+            for cut in 1..frame.len() {
+                let (result, body) = read_udp_body(&frame[..cut]).await;
+                assert!(
+                    matches!(result, Err(FrameError::Truncated)),
+                    "cut {cut} returned {result:?}"
+                );
+                assert!(body.is_empty());
+                assert_eq!(body.capacity(), 0);
+            }
+        }
+
+        let mut ipv4_zero_port = valid_ipv4.clone();
+        ipv4_zero_port[10] = 0;
+        ipv4_zero_port[11] = 0;
+
+        let mut domain_zero_port = valid_domain.clone();
+        let domain_port_index = 7 + "example.com".len();
+        domain_zero_port[domain_port_index] = 0;
+        domain_zero_port[domain_port_index + 1] = 0;
+
+        let mut trailing_ipv4 = valid_ipv4.clone();
+        trailing_ipv4.push(0);
+        let mut trailing_domain = valid_domain.clone();
+        trailing_domain.push(0);
+
+        let mut payload_too_large = valid_ipv4[..14].to_vec();
+        payload_too_large[12] = 0x40;
+        payload_too_large[13] = 0x01;
+
+        enum Expected {
+            InvalidDomain,
+            InvalidPort,
+            UnknownTargetTag(u8),
+            PayloadTooLarge(usize),
+            TrailingBytes,
+        }
+
+        impl Expected {
+            fn matches(&self, err: &FrameError) -> bool {
+                match (self, err) {
+                    (Self::InvalidDomain, FrameError::InvalidDomain) => true,
+                    (Self::InvalidPort, FrameError::InvalidPort) => true,
+                    (Self::UnknownTargetTag(expected), FrameError::UnknownTargetTag(actual)) => {
+                        expected == actual
+                    }
+                    (Self::PayloadTooLarge(expected), FrameError::PayloadTooLarge(actual)) => {
+                        expected == actual
+                    }
+                    (Self::TrailingBytes, FrameError::TrailingBytes) => true,
+                    _ => false,
+                }
+            }
+        }
+
+        let cases: Vec<(Vec<u8>, Expected)> = vec![
+            (
+                vec![FRAME_TAG_UDP_DATAGRAM, 0, 0, 0, 5, 3],
+                Expected::UnknownTargetTag(3),
+            ),
+            (
+                vec![FRAME_TAG_UDP_DATAGRAM, 0, 0, 0, 5, TARGET_TAG_DOMAIN, 0],
+                Expected::InvalidDomain,
+            ),
+            (
+                vec![
+                    FRAME_TAG_UDP_DATAGRAM,
+                    0,
+                    0,
+                    0,
+                    5,
+                    TARGET_TAG_DOMAIN,
+                    1,
+                    0xFF,
+                    0x01,
+                    0xBB,
+                    0,
+                    0,
+                ],
+                Expected::InvalidDomain,
+            ),
+            (
+                vec![
+                    FRAME_TAG_UDP_DATAGRAM,
+                    0,
+                    0,
+                    0,
+                    5,
+                    TARGET_TAG_DOMAIN,
+                    1,
+                    b' ',
+                    0x01,
+                    0xBB,
+                    0,
+                    0,
+                ],
+                Expected::InvalidDomain,
+            ),
+            (
+                vec![
+                    FRAME_TAG_UDP_DATAGRAM,
+                    0,
+                    0,
+                    0,
+                    5,
+                    TARGET_TAG_DOMAIN,
+                    1,
+                    b'\n',
+                ],
+                Expected::InvalidDomain,
+            ),
+            (ipv4_zero_port, Expected::InvalidPort),
+            (domain_zero_port, Expected::InvalidPort),
+            (
+                payload_too_large,
+                Expected::PayloadTooLarge(MAX_FRAME_PAYLOAD + 1),
+            ),
+            (trailing_ipv4, Expected::TrailingBytes),
+            (trailing_domain, Expected::TrailingBytes),
+        ];
+        for (bytes, expected) in cases {
+            let (result, body) = read_udp_body(&bytes).await;
+            let err = result.expect_err("malformed udp frame must fail");
+            assert!(expected.matches(&err), "unexpected error: {err:?}");
+            assert!(body.is_empty());
+            assert_eq!(body.capacity(), 0);
+        }
+
+        let mut body = Vec::new();
+        let zero = 0u32.to_be_bytes();
+        let mut cursor = zero.as_slice();
+        assert!(matches!(
+            read_frame_with_buf(&mut cursor, &mut body).await,
+            Err(FrameError::InvalidLength)
+        ));
+        assert_eq!(body.capacity(), 0);
+
+        let oversized = u32::try_from(MAX_ENCODED_FRAME_LEN + 1).expect("cap fits u32");
+        let prefix = oversized.to_be_bytes();
+        let mut cursor = prefix.as_slice();
+        assert!(matches!(
+            read_frame_with_buf(&mut cursor, &mut body).await,
+            Err(FrameError::FrameTooLarge(len)) if len == MAX_ENCODED_FRAME_LEN + 1
+        ));
+        assert_eq!(body.capacity(), 0);
     }
 
     #[tokio::test]
