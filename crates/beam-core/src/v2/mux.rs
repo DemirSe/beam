@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::io;
+use std::io::{self, IoSlice};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -28,7 +28,7 @@ use super::client::{V2ClientConfig, V2ClientError, V2Session};
 use super::direct::{DirectError, V2DirectTcpStream, open_direct_tcp_candidates};
 use super::frame::{
     ChannelKind, CloseCode, Frame, MAX_TLS_ALIGNED_STREAM_PAYLOAD, TargetAddr,
-    encode_frame_prefixed, read_frame_with_buf,
+    encode_frame_prefixed_vectored, read_frame_with_buf,
 };
 use super::keepalive::{AdaptiveKeepalive, HybridChannelTracker, PowerState};
 use super::{MAX_FRAME_PAYLOAD, MAX_TARGET_LEN};
@@ -765,7 +765,9 @@ impl LaneState {
         let writer_pings = Arc::clone(&pending_pings);
         let writer_write_waiters = Arc::clone(&write_waiters);
         let writer_task = tokio::spawn(async move {
-            let mut wire = Vec::with_capacity(1024);
+            const MAX_PARTS: usize = WRITER_BATCH_MAX_FRAMES * 2;
+            let mut headers = Vec::with_capacity(256);
+            let mut batch: Vec<Frame> = Vec::with_capacity(WRITER_BATCH_MAX_FRAMES);
             let mut ping_seqs = Vec::with_capacity(WRITER_BATCH_MAX_FRAMES);
             'writer: loop {
                 let first = tokio::select! {
@@ -776,32 +778,106 @@ impl LaneState {
                         None => break,
                     },
                 };
-                wire.clear();
+                headers.clear();
+                batch.clear();
                 ping_seqs.clear();
-                let mut frames = 1usize;
-                if let Frame::Ping { seq } = &first {
-                    ping_seqs.push(*seq);
-                }
-                if encode_frame_prefixed(&first, &mut wire).is_err() {
-                    break;
-                }
-                while frames < WRITER_BATCH_MAX_FRAMES && wire.len() < WRITER_BATCH_MAX_BYTES {
-                    match outbound_rx.try_recv() {
-                        Ok(frame) => {
-                            if let Frame::Ping { seq } = &frame {
-                                ping_seqs.push(*seq);
-                            }
-                            if encode_frame_prefixed(&frame, &mut wire).is_err() {
-                                break 'writer;
-                            }
-                            frames += 1;
+                let mut header_ranges = [(0usize, 0usize); WRITER_BATCH_MAX_FRAMES];
+                let mut batch_bytes = 0usize;
+                let mut frames = 0usize;
+                let mut next_frame = Some(first);
+                while frames < WRITER_BATCH_MAX_FRAMES
+                    && (frames == 0 || batch_bytes < WRITER_BATCH_MAX_BYTES)
+                {
+                    let frame = match next_frame.take() {
+                        Some(frame) => frame,
+                        None => match outbound_rx.try_recv() {
+                            Ok(frame) => frame,
+                            Err(mpsc::error::TryRecvError::Empty)
+                            | Err(mpsc::error::TryRecvError::Disconnected) => break,
+                        },
+                    };
+                    batch.push(frame);
+                    let start = headers.len();
+                    let result = encode_frame_prefixed_vectored(&batch[frames], &mut headers);
+                    match result {
+                        Ok(payload) => {
+                            batch_bytes += (headers.len() - start)
+                                + payload.map_or(0, |payload| payload.len());
                         }
-                        Err(mpsc::error::TryRecvError::Empty)
-                        | Err(mpsc::error::TryRecvError::Disconnected) => break,
+                        Err(_) => break 'writer,
+                    }
+                    header_ranges[frames] = (start, headers.len());
+                    if let Frame::Ping { seq } = &batch[frames] {
+                        ping_seqs.push(*seq);
+                    }
+                    frames += 1;
+                }
+                let mut payloads: [&[u8]; WRITER_BATCH_MAX_FRAMES] = [&[]; WRITER_BATCH_MAX_FRAMES];
+                for (index, frame) in batch.iter().enumerate() {
+                    if let Frame::StreamData { data, .. } = frame {
+                        payloads[index] = data.as_ref();
+                    }
+                }
+                let mut parts: [&[u8]; MAX_PARTS] = [&[]; MAX_PARTS];
+                let mut part_count = 0usize;
+                let mut header_group_start = None;
+                for index in 0..batch.len() {
+                    let (start, end) = header_ranges[index];
+                    if end > start {
+                        if let Some(group_start) = header_group_start {
+                            parts[part_count - 1] = &headers[group_start..end];
+                        } else {
+                            parts[part_count] = &headers[start..end];
+                            part_count += 1;
+                            header_group_start = Some(start);
+                        }
+                    }
+                    if !payloads[index].is_empty() {
+                        parts[part_count] = payloads[index];
+                        part_count += 1;
+                        header_group_start = None;
                     }
                 }
                 let write = async {
-                    writer.write_all(&wire).await?;
+                    if part_count == 1 {
+                        writer.write_all(parts[0]).await?;
+                    } else {
+                        let mut part_index = 0usize;
+                        let mut part_offset = 0usize;
+                        while part_index < part_count {
+                            let slice_count = part_count - part_index;
+                            let slices: [IoSlice<'_>; MAX_PARTS] = std::array::from_fn(|offset| {
+                                if offset < slice_count {
+                                    if offset == 0 {
+                                        IoSlice::new(&parts[part_index][part_offset..])
+                                    } else {
+                                        IoSlice::new(parts[part_index + offset])
+                                    }
+                                } else {
+                                    IoSlice::new(&[])
+                                }
+                            });
+                            let written = writer.write_vectored(&slices[..slice_count]).await?;
+                            if written == 0 {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::WriteZero,
+                                    "v2 mux writer wrote zero bytes",
+                                ));
+                            }
+                            let mut left = written;
+                            while left > 0 && part_index < part_count {
+                                let available = parts[part_index].len() - part_offset;
+                                if left >= available {
+                                    left -= available;
+                                    part_index += 1;
+                                    part_offset = 0;
+                                } else {
+                                    part_offset += left;
+                                    left = 0;
+                                }
+                            }
+                        }
+                    }
                     writer.flush().await
                 };
                 let res = tokio::time::timeout(io_timeout, write).await;
@@ -3296,12 +3372,82 @@ mod tests {
             Poll::Ready(Ok(buf.len()))
         }
 
+        fn poll_write_vectored(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            bufs: &[IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            let total: usize = bufs.iter().map(|buf| buf.len()).sum();
+            let mut chunk = Vec::with_capacity(total);
+            for buf in bufs {
+                chunk.extend_from_slice(buf);
+            }
+            self.chunks.lock().expect("chunks lock").push(chunk);
+            Poll::Ready(Ok(total))
+        }
+
         fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
 
         fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+    }
+
+    struct PartialVectoredWriter {
+        written: Arc<Mutex<Vec<u8>>>,
+        max_per_write: usize,
+    }
+
+    impl AsyncWrite for PartialVectoredWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let n = buf.len().min(self.max_per_write);
+            self.written
+                .lock()
+                .expect("written lock")
+                .extend_from_slice(&buf[..n]);
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_write_vectored(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            bufs: &[IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            let mut remaining = self.max_per_write;
+            let mut total = 0usize;
+            let mut written = self.written.lock().expect("written lock");
+            for buf in bufs {
+                if remaining == 0 {
+                    break;
+                }
+                let n = buf.len().min(remaining);
+                written.extend_from_slice(&buf[..n]);
+                total += n;
+                remaining -= n;
+            }
+            Poll::Ready(Ok(total))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
         }
     }
 
@@ -3670,6 +3816,83 @@ mod tests {
                 .expect("write waiters lock")
                 .contains_key(&3),
             "unwritten ping waiter must remain pending"
+        );
+        lane.abort();
+    }
+
+    #[tokio::test]
+    async fn writer_vectored_mixed_batch_matches_scalar_encoding_with_partial_progress() {
+        use crate::v2::frame::encode_frame_prefixed;
+
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let lane = LaneState::spawn_parts(
+            PendingReader,
+            PartialVectoredWriter {
+                written: Arc::clone(&written),
+                max_per_write: 7,
+            },
+            Duration::from_secs(30),
+        );
+        let (tx1, rx1) = oneshot::channel();
+        let (tx2, rx2) = oneshot::channel();
+        {
+            let mut waiters = lane.write_waiters.lock().expect("write waiters lock");
+            waiters.insert(1, tx1);
+            waiters.insert(2, tx2);
+        }
+        let frames = vec![
+            Frame::Ping { seq: 1 },
+            Frame::StreamOpen {
+                stream_id: 3,
+                target: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443),
+            },
+            Frame::StreamData {
+                stream_id: 3,
+                data: Bytes::from_static(b"hello vectored world"),
+            },
+            Frame::StreamData {
+                stream_id: 3,
+                data: Bytes::new(),
+            },
+            Frame::UdpDatagram {
+                stream_id: 4,
+                target: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 53),
+                data: Bytes::from_static(b"dns"),
+            },
+            Frame::StreamHalfClose { stream_id: 3 },
+            Frame::StreamClose {
+                stream_id: 3,
+                code: CloseCode::Normal,
+            },
+            Frame::Ping { seq: 2 },
+        ];
+        let mut expected = Vec::new();
+        for frame in &frames {
+            encode_frame_prefixed(frame, &mut expected).expect("reference encode");
+        }
+        for frame in &frames {
+            lane.outbound.try_send(frame.clone()).expect("queue frame");
+        }
+
+        let confirmations =
+            tokio::time::timeout(Duration::from_secs(2), async { (rx1.await, rx2.await) })
+                .await
+                .expect("ping confirmation timeout");
+        assert!(confirmations.0.is_ok(), "batched ping waiter must confirm");
+        assert!(confirmations.1.is_ok(), "batched ping waiter must confirm");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while written.lock().expect("written lock").len() < expected.len() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("vectored write did not complete");
+        assert_eq!(*written.lock().expect("written lock"), expected);
+        assert!(
+            lane.write_waiters
+                .lock()
+                .expect("write waiters lock")
+                .is_empty()
         );
         lane.abort();
     }
