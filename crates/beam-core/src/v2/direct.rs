@@ -632,7 +632,6 @@ struct KtlsPrecheckState {
     tls_output_pending: bool,
     peer_closed: bool,
     first_chunk_would_block: bool,
-    socket_pending_input: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -650,7 +649,6 @@ fn ktls_precheck_passes_with(
         && !state.tls_output_pending
         && !state.peer_closed
         && state.first_chunk_would_block
-        && !state.socket_pending_input
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -668,7 +666,6 @@ fn ktls_connection_precheck<Data>(
     connection: &mut rustls::ConnectionCommon<Data>,
     probe_available: bool,
     secret_extraction_enabled: bool,
-    socket_pending_input: bool,
     ticket_received: bool,
     suite_supported: fn(rustls::CipherSuite) -> bool,
 ) -> bool {
@@ -686,7 +683,15 @@ fn ktls_connection_precheck<Data>(
         return false;
     }
     // Drain any complete buffered records before the handoff, then require no
-    // pending plaintext, no queued TLS output, and no peer close.
+    // pending plaintext, no queued TLS output, and no peer close. rustls
+    // 0.23.46 dangerous_extract_secrets() returns the record-layer sequence
+    // numbers after these decrypted records and does not inspect its private
+    // deframer buffer; callers must never install kTLS after feeding a partial
+    // TLS record into rustls. The Direct client reads AuthAck and DirectAck
+    // with read_frame_record_bounded(), which feeds only complete records, and
+    // a successful handshake leaves no bytes after Server Finished in the
+    // deframer. Ciphertext still queued on the socket starts at the next record
+    // boundary and is decrypted by kTLS with the extracted rx sequence.
     let Ok(state) = connection.process_new_packets() else {
         return false;
     };
@@ -706,7 +711,6 @@ fn ktls_connection_precheck<Data>(
             tls_output_pending: state.tls_bytes_to_write() != 0 || connection.wants_write(),
             peer_closed: state.peer_has_closed(),
             first_chunk_would_block,
-            socket_pending_input,
         },
         suite_supported,
     )
@@ -720,7 +724,6 @@ fn ktls_precheck(tls_stream: &mut ServerTlsStream<TcpStream>, config: &V2ServerC
         connection,
         ktls_probe(),
         config.tls.enable_secret_extraction,
-        false,
         true,
         ktls_supported_suite,
     )
@@ -731,22 +734,13 @@ fn ktls_client_precheck(
     tls_stream: &mut ClientTlsStream<TcpStream>,
     config: &V2ClientConfig,
 ) -> bool {
-    let (tcp, connection) = tls_stream.get_mut();
-    let waker = std::task::Waker::noop();
-    let mut cx = Context::from_waker(waker);
-    let mut peek_buf = [0u8; 1];
-    let mut peek = ReadBuf::new(&mut peek_buf);
-    // Unread ciphertext already on the socket stays in rustls, so use the
-    // userspace TLS stream. The kTLS ULP is already attached, so data or a FIN
-    // that arrives after this check still installs keys without ENOTCONN.
-    let socket_pending_input = tcp.poll_peek(&mut cx, &mut peek).is_ready();
+    let (_, connection) = tls_stream.get_mut();
     let ticket_received = connection.tls13_tickets_received() >= 1;
     let connection: &mut rustls::ConnectionCommon<_> = connection;
     ktls_connection_precheck(
         connection,
         ktls_probe(),
         config.tls.enable_secret_extraction,
-        socket_pending_input,
         ticket_received,
         ktls_client_supported_suite,
     )
@@ -1322,7 +1316,6 @@ mod tests {
             tls_output_pending: false,
             peer_closed: false,
             first_chunk_would_block: true,
-            socket_pending_input: false,
         };
         assert!(ktls_precheck_passes(ready));
         assert!(ktls_client_precheck_passes(ready));
@@ -1401,10 +1394,6 @@ mod tests {
             },
             KtlsPrecheckState {
                 first_chunk_would_block: false,
-                ..ready
-            },
-            KtlsPrecheckState {
-                socket_pending_input: true,
                 ..ready
             },
         ];

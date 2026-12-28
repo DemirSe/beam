@@ -544,6 +544,179 @@ async fn direct_client_uses_ktls_when_supported() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_client_upgrades_to_ktls_with_pending_server_first_data() {
+    let _guard = test_guard().await;
+    if !beam_sys::probe_ktls_support() {
+        eprintln!("skipping client kTLS pending-data test: TLS ULP is not available on this host");
+        return;
+    }
+    let Some((before_tx, before_rx, before_decrypt_error)) = read_tls_stat() else {
+        eprintln!("skipping client kTLS pending-data test: /proc/net/tls_stat is not available");
+        return;
+    };
+
+    timeout(TEST_TIMEOUT, async {
+        let TlsMaterial {
+            server: server_tls,
+            client: client_tls,
+            ..
+        } = tls_material();
+        let client = client_config(Arc::clone(&client_tls), test_key(0x11));
+        let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443);
+        let greeting: Vec<u8> = (0..16 * 1024 + 321)
+            .map(|index: usize| (index.wrapping_mul(17) + 9) as u8)
+            .collect();
+        let expected_greeting = greeting.clone();
+        let upload = b"ktls-upload-with-pending-server-first-data".to_vec();
+        let expected_upload = upload.clone();
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind pending-data mock");
+        let addr = listener.local_addr().expect("pending-data mock addr");
+        let mock_tls = Arc::clone(&server_tls);
+        let expected_target = target.clone();
+        let mock_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept pending-data mock");
+            let mut tls = TlsAcceptor::from(mock_tls)
+                .accept(stream)
+                .await
+                .expect("pending-data mock tls accept");
+            let hello = timeout(IO_TIMEOUT, read_frame_max(&mut tls, 128))
+                .await
+                .expect("hello timeout")
+                .expect("hello read")
+                .expect("hello present");
+            assert!(matches!(
+                hello,
+                Frame::AuthHello {
+                    channel: ChannelKind::Direct,
+                    ..
+                }
+            ));
+            let open = timeout(IO_TIMEOUT, read_frame_max(&mut tls, 512))
+                .await
+                .expect("open timeout")
+                .expect("open read")
+                .expect("open present");
+            assert_eq!(
+                open,
+                Frame::DirectOpen {
+                    target: expected_target,
+                }
+            );
+
+            let mut auth_ack = Vec::new();
+            encode_frame_prefixed(
+                &Frame::AuthAck {
+                    version: PROTOCOL_VERSION,
+                    ok: true,
+                    code: AuthCode::Ok,
+                },
+                &mut auth_ack,
+            )
+            .expect("encode auth ack");
+            let mut direct_ack = Vec::new();
+            encode_frame_prefixed(
+                &Frame::DirectAck {
+                    ok: true,
+                    code: DirectAckCode::Ok,
+                },
+                &mut direct_ack,
+            )
+            .expect("encode direct ack");
+
+            // Queue AuthAck, DirectAck, and target data as separate TLS
+            // records, then put them on the wire in one socket write. The
+            // client consumes only the AuthAck and DirectAck records, so the
+            // target data record is already in the client socket receive queue
+            // when ktls_client_precheck runs.
+            let (tcp, connection) = tls.get_mut();
+            {
+                let mut writer = connection.writer();
+                std::io::Write::write_all(&mut writer, &auth_ack).expect("queue auth ack record");
+                std::io::Write::write_all(&mut writer, &direct_ack)
+                    .expect("queue direct ack record");
+                std::io::Write::write_all(&mut writer, &greeting)
+                    .expect("queue target data record");
+                std::io::Write::flush(&mut writer).expect("flush queued records");
+            }
+            let mut wire = Vec::new();
+            while connection.wants_write() {
+                connection
+                    .write_tls(&mut wire)
+                    .expect("drain queued records");
+            }
+            assert!(!wire.is_empty(), "mock server must queue TLS records");
+            tcp.write_all(&wire)
+                .await
+                .expect("write batched TLS records");
+
+            let mut uploaded = vec![0u8; expected_upload.len()];
+            timeout(IO_TIMEOUT, tls.read_exact(&mut uploaded))
+                .await
+                .expect("upload timeout")
+                .expect("upload read");
+            assert_eq!(uploaded, expected_upload);
+            tls.write_all(&expected_upload)
+                .await
+                .expect("write echo over mock tls");
+            tls.flush().await.expect("flush echo over mock tls");
+            let _ = tls.shutdown().await;
+        });
+
+        let mut stream = open_direct_tcp(addr, &client, target)
+            .await
+            .expect("open direct stream with pending server-first data");
+        assert!(
+            stream.uses_kernel_tls(),
+            "client Direct stream must use kTLS when server-first data is socket-pending"
+        );
+        let mut received = vec![0u8; expected_greeting.len()];
+        timeout(IO_TIMEOUT, stream.read_exact(&mut received))
+            .await
+            .expect("greeting timeout")
+            .expect("greeting read");
+        assert_eq!(received, expected_greeting);
+
+        stream.write_all(&upload).await.expect("write upload");
+        stream.flush().await.expect("flush upload");
+        let mut echoed = vec![0u8; upload.len()];
+        timeout(IO_TIMEOUT, stream.read_exact(&mut echoed))
+            .await
+            .expect("echo timeout")
+            .expect("echo read");
+        assert_eq!(echoed, upload);
+        drop(stream);
+        mock_task.await.expect("pending-data mock join");
+    })
+    .await
+    .expect("test timed out");
+
+    let (after_tx, after_rx, after_decrypt_error) =
+        read_tls_stat().expect("/proc/net/tls_stat should remain readable");
+    assert!(
+        after_tx > before_tx,
+        "expected client TlsTxSw to increase: before={before_tx} after={after_tx}"
+    );
+    assert!(
+        after_rx > before_rx,
+        "expected client TlsRxSw to increase: before={before_rx} after={after_rx}"
+    );
+    assert_eq!(
+        after_decrypt_error, before_decrypt_error,
+        "expected no TlsDecryptError increase: before={before_decrypt_error} after={after_decrypt_error}"
+    );
+    if before_decrypt_error == 0 {
+        assert_eq!(
+            after_decrypt_error, 0,
+            "expected TlsDecryptError to stay zero on a clean run"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_client_falls_back_to_userspace_tls_without_secret_extraction() {
     let _guard = test_guard().await;
