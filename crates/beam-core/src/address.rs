@@ -1,6 +1,6 @@
 //! VLESS and XUDP address encoding.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// Address type values used by VLESS and XUDP.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,6 +142,81 @@ impl Address {
             Self::Ipv6(_) => AddressType::Ipv6,
         }
     }
+}
+
+/// Returns true when `ip` is not globally routable and is rejected by the
+/// default server egress policy.
+///
+/// IPv4: loopback (`127/8`), unspecified (`0/8`), RFC 1918 private (`10/8`,
+/// `172.16/12`, `192.168/16`), link-local/metadata (`169.254/16`), CGNAT
+/// (`100.64/10`), IETF protocol assignments (`192.0.0/24`), TEST-NETs
+/// (`192.0.2/24`, `198.51.100/24`, `203.0.113/24`), deprecated 6to4 relay
+/// (`192.88.99/24`), benchmarking (`198.18/15`), multicast (`224/4`), and
+/// reserved/broadcast (`240/4`).
+///
+/// IPv6: unspecified, loopback, unique-local (`fc00::/7`), link-local
+/// (`fe80::/10`), deprecated site-local (`fec0::/10`), multicast (`ff00::/8`),
+/// discard (`100::/64`), local-use NAT64 (`64:ff9b:1::/48`), benchmarking
+/// (`2001:2::/48`), ORCHID (`2001:10::/28`, `2001:20::/28`), and documentation
+/// (`2001:db8::/32`, `3fff::/20`).
+/// IPv4-mapped (`::ffff:a.b.c.d`) and IPv4-compatible forms are normalized to
+/// IPv4 so a mapped non-global address cannot bypass the check.
+pub fn is_private_egress_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ipv4) => is_private_egress_ipv4(ipv4),
+        IpAddr::V6(ipv6) => {
+            if ipv6.is_loopback() || ipv6.is_unspecified() {
+                return true;
+            }
+            if let Some(ipv4) = ipv6.to_ipv4_mapped() {
+                return is_private_egress_ipv4(ipv4);
+            }
+            let segments = ipv6.segments();
+            if segments[..6] == [0u16; 6] {
+                let embedded = Ipv4Addr::from(
+                    ((u32::from(segments[6]) << 16) | u32::from(segments[7])).to_be_bytes(),
+                );
+                return is_private_egress_ipv4(embedded);
+            }
+            // Unique-local fc00::/7, link-local fe80::/10, deprecated site-local
+            // fec0::/10, multicast ff00::/8, discard 100::/64, local-use
+            // NAT64 64:ff9b:1::/48, benchmarking 2001:2::/48, ORCHID
+            // 2001:10::/28 and 2001:20::/28, and documentation 2001:db8::/32
+            // and 3fff::/20.
+            (segments[0] & 0xfe00) == 0xfc00
+                || (segments[0] & 0xffc0) == 0xfe80
+                || (segments[0] & 0xffc0) == 0xfec0
+                || (segments[0] & 0xff00) == 0xff00
+                || (segments[0] == 0x0100
+                    && segments[1] == 0
+                    && segments[2] == 0
+                    && segments[3] == 0)
+                || (segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001)
+                || (segments[0] == 0x2001 && segments[1] == 0x0002 && segments[2] == 0)
+                || (segments[0] == 0x2001 && (segments[1] & 0xfff0) == 0x0010)
+                || (segments[0] == 0x2001 && (segments[1] & 0xfff0) == 0x0020)
+                || (segments[0] == 0x2001 && segments[1] == 0x0db8)
+                || (segments[0] == 0x3fff && (segments[1] & 0xf000) == 0)
+        }
+    }
+}
+
+fn is_private_egress_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    a == 0 // 0.0.0.0/8 unspecified
+        || a == 10 // 10.0.0.0/8 private
+        || (a == 100 && (b & 0xc0) == 64) // 100.64.0.0/10 CGNAT
+        || a == 127 // 127.0.0.0/8 loopback
+        || (a == 169 && b == 254) // 169.254.0.0/16 link-local/metadata
+        || (a == 172 && (b & 0xf0) == 16) // 172.16.0.0/12 private
+        || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24 IETF protocol assignments
+        || (a == 192 && b == 0 && c == 2) // 192.0.2.0/24 TEST-NET-1
+        || (a == 192 && b == 88 && c == 99) // 192.88.99.0/24 deprecated 6to4 relay
+        || (a == 192 && b == 168) // 192.168.0.0/16 private
+        || (a == 198 && (b & 0xfe) == 18) // 198.18.0.0/15 benchmarking
+        || (a == 198 && b == 51 && c == 100) // 198.51.100.0/24 TEST-NET-2
+        || (a == 203 && b == 0 && c == 113) // 203.0.113.0/24 TEST-NET-3
+        || a >= 224 // 224.0.0.0/4 multicast, 240.0.0.0/4 reserved/broadcast
 }
 
 #[cfg(test)]
