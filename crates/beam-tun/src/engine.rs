@@ -1765,7 +1765,7 @@ where
                                         if let Some(dns) = dns_interceptor.as_ref() {
                                             dns.handle_query(src, dst, udp.payload);
                                         } else if ip.dst_ip.is_ipv4()
-                                            && !beam_core::tls::server::is_private_egress_ip(
+                                            && !beam_core::address::is_private_egress_ip(
                                                 ip.dst_ip,
                                             )
                                         {

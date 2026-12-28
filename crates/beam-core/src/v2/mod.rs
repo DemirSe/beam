@@ -8,7 +8,7 @@
 //!   streams promote to a separate connection once they cross [`BULK_THRESHOLD_BYTES`].
 //! - Priority scheduling keeps UDP/control traffic ahead of bulk bytes.
 //! - Adaptive keepalive balances responsiveness (active) and battery life (screen off).
-//! - Default server egress stays fail-closed via [`crate::tls::server::is_private_egress_ip`].
+//! - Default server egress stays fail-closed via [`crate::address::is_private_egress_ip`].
 
 pub mod auth;
 pub mod client;
