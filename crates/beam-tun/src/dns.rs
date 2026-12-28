@@ -19,7 +19,7 @@ use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at};
 use tokio_rustls::TlsConnector;
 use tracing::{debug, error, info, warn};
 
@@ -403,7 +403,7 @@ mod doh_v2_dial_error_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn dns_deadline_cancelling_v2_probe_does_not_record_dial_failure() {
+    async fn dns_deadline_cancelling_v2_connect_records_timeout_dial_failure() {
         use crate::engine::{
             DialFailure, DialFailureKind, DialFailureStage, DialGate, OUTAGE_BACKOFF_STREAK,
         };
@@ -479,18 +479,25 @@ mod doh_v2_dial_error_tests {
         assert_eq!(stats.servfail_upstream, 1);
         assert_eq!(
             activity.dial_failure_count(),
-            OUTAGE_BACKOFF_STREAK,
-            "DNS budget cancellation must not record a false dial failure"
+            OUTAGE_BACKOFF_STREAK + 1,
+            "DoH deadline must record a genuine dial timeout failure"
         );
         assert_eq!(
             activity.consecutive_failure_count(),
-            OUTAGE_BACKOFF_STREAK,
-            "DNS budget cancellation must not extend the failure streak"
+            OUTAGE_BACKOFF_STREAK + 1,
+            "DoH deadline must extend the failure streak"
+        );
+        assert_eq!(
+            activity.last_failure(),
+            Some(DialFailure {
+                stage: DialFailureStage::TcpConnect,
+                kind: DialFailureKind::Timeout,
+            })
         );
         assert_eq!(
             gate.available_permits(),
             1,
-            "cancelled outage probe must release its dial permit"
+            "deadline expiry must not consume a dial permit"
         );
         hold.abort();
     }
@@ -3779,7 +3786,8 @@ async fn resolve_tunneled_gated(
 ) -> io::Result<Vec<u8>> {
     let DnsUpstream::Doh { host, port, path } = upstream;
     // DoH acquires a pool slot with its own bounded wait, then gets a
-    // fresh `query_timeout` for I/O (`run_io_after_bounded_slot`).
+    // fresh `query_timeout` and absolute deadline for I/O
+    // (`run_io_after_bounded_slot`).
     resolve_doh_over_beam(
         client_cfg,
         tls_cfg,
@@ -3810,18 +3818,20 @@ async fn resolve_tunneled_gated(
 /// the slot wait plus `query_timeout`; neither wait is unbounded. The
 /// `io` future is not polled until the slot is held, so its timeout
 /// starts fresh at acquisition.
-async fn run_io_after_bounded_slot<S, Fut, T>(
+async fn run_io_after_bounded_slot<S, Fut, T, F>(
     pool: &KeepAlivePool<S>,
     slot_wait: Option<Duration>,
     query_timeout: Duration,
-    io: Fut,
+    io: F,
 ) -> io::Result<T>
 where
+    F: FnOnce(tokio::time::Instant) -> Fut,
     Fut: std::future::Future<Output = io::Result<T>>,
 {
     let effective_slot_wait = slot_wait.unwrap_or(query_timeout);
     let _slot = pool.acquire_slot(Some(effective_slot_wait)).await?;
-    timeout(query_timeout, io)
+    let deadline = tokio::time::Instant::now() + query_timeout;
+    timeout_at(deadline, io(deadline))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tunneled DNS query timed out"))?
 }
@@ -3942,12 +3952,13 @@ async fn send_doh_pooled_http_request<S: tokio::io::AsyncRead + tokio::io::Async
 
 /// Dials a fresh tunneled stream and completes the TLS handshake for a DoH upstream.
 ///
-/// In v2 mode the dial opens a Control-lane v2 TCP stream and never uses
-/// the v1 client, REALITY pool, or v1 dial gate. In v1 mode, when `dial_gate`
-/// is attached the whole dial (REALITY + DoH TLS) is admitted through the
-/// shared outage gate first and holds the probe permit until the TLS
-/// handshake settles. A fresh REALITY success clears the outage; a pooled
-/// reuse only refreshes the success stamp; a failure feeds the activity streak.
+/// In v2 mode the dial opens a Control-lane v2 TCP stream bounded by the
+/// caller `deadline` and never uses the v1 client, REALITY pool, or v1 dial
+/// gate. In v1 mode, when `dial_gate` is attached the whole dial (REALITY +
+/// DoH TLS) is admitted through the shared outage gate first and holds the
+/// probe permit until the TLS handshake settles. A fresh REALITY success
+/// clears the outage; a pooled reuse only refreshes the success stamp; a
+/// failure feeds the activity streak.
 #[allow(clippy::too_many_arguments)]
 async fn dial_doh_stream(
     client_cfg: &BeamClientConfig,
@@ -3957,9 +3968,10 @@ async fn dial_doh_stream(
     v2_transport: Option<&V2Transport>,
     host: &str,
     port: u16,
+    deadline: tokio::time::Instant,
 ) -> io::Result<(DohTlsStream, u64)> {
     if let Some(transport) = v2_transport {
-        return dial_doh_stream_v2(transport, tls_cfg, host, port).await;
+        return dial_doh_stream_v2(transport, tls_cfg, host, port, deadline).await;
     }
     let _probe_permit = match dial_gate {
         Some(handle) => handle.admit()?,
@@ -4053,12 +4065,13 @@ async fn dial_doh_stream_v2(
     tls_cfg: &Arc<ClientConfig>,
     host: &str,
     port: u16,
+    deadline: tokio::time::Instant,
 ) -> io::Result<(DohTlsStream, u64)> {
     let target = doh_v2_target(host, port)?;
     let server_name = ServerName::try_from(host.to_owned())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid DoH TLS server name"))?;
     let (stream, mux_generation) = transport
-        .open_control_tcp_target_with_generation_budgeted(target)
+        .open_control_tcp_target_with_generation_budgeted(target, deadline)
         .await
         .map_err(map_v2_doh_dial_error)?;
     let connector = TlsConnector::from(Arc::clone(tls_cfg));
@@ -4101,11 +4114,9 @@ async fn resolve_doh_over_beam(
     // put`: at most `pool_max_concurrent` concurrent REALITY+TLS handshakes,
     // up to that many queries run I/O in parallel, and `put()` happens
     // before the permit is released so waiters reuse warm connections.
-    // The slot wait is bounded separately; I/O gets a fresh timeout.
-    run_io_after_bounded_slot(
-        doh_pool,
-        slot_wait,
-        query_timeout,
+    // The slot wait is bounded separately; I/O gets a fresh timeout and
+    // absolute deadline so v2 connects count a deadline expiry as a failure.
+    run_io_after_bounded_slot(doh_pool, slot_wait, query_timeout, |deadline| {
         resolve_doh_with_slot(
             client_cfg,
             tls_cfg,
@@ -4118,8 +4129,9 @@ async fn resolve_doh_over_beam(
             prefix,
             query,
             query_timeout,
-        ),
-    )
+            deadline,
+        )
+    })
     .await
 }
 
@@ -4136,6 +4148,7 @@ async fn resolve_doh_with_slot(
     prefix: &[u8],
     query: &[u8],
     query_timeout: Duration,
+    deadline: tokio::time::Instant,
 ) -> io::Result<Vec<u8>> {
     let (pooled, pooled_gen) = doh_pool.take(Instant::now());
     let (mut tls, dial_gen, dial_mux_gen, from_pool) = match pooled {
@@ -4150,6 +4163,7 @@ async fn resolve_doh_with_slot(
                 v2_transport,
                 host,
                 port,
+                deadline,
             )
             .await?;
             (tls, fresh_clear_gen, fresh_mux_gen, false)
@@ -4206,6 +4220,7 @@ async fn resolve_doh_with_slot(
                 v2_transport,
                 host,
                 port,
+                deadline,
             )
             .await?;
             let (body, reusable) = send_doh_http_request(&mut fresh, prefix, query).await?;
@@ -4542,7 +4557,7 @@ mod pool_concurrency_tests {
         let queued_pool = Arc::clone(&pool);
         let started = Instant::now();
         let queued = tokio::spawn(async move {
-            run_io_after_bounded_slot(&queued_pool, None, query_timeout, async {
+            run_io_after_bounded_slot(&queued_pool, None, query_timeout, |_deadline| async {
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 Ok::<(), io::Error>(())
             })
@@ -4567,7 +4582,7 @@ mod pool_concurrency_tests {
         let held = pool.slots.acquire().await.expect("only slot again");
         let err = timeout(
             Duration::from_secs(2),
-            run_io_after_bounded_slot(&pool, None, Duration::from_millis(50), async {
+            run_io_after_bounded_slot(&pool, None, Duration::from_millis(50), |_deadline| async {
                 Ok::<(), io::Error>(())
             }),
         )
@@ -4652,6 +4667,7 @@ mod dial_gate_tests {
                 None,
                 "dns.example",
                 443,
+                tokio::time::Instant::now() + Duration::from_secs(4),
             ),
         )
         .await
@@ -4682,6 +4698,7 @@ mod dial_gate_tests {
                 None,
                 "dns.example",
                 443,
+                tokio::time::Instant::now() + Duration::from_secs(4),
             ),
         )
         .await
@@ -4714,6 +4731,7 @@ mod dial_gate_tests {
                 None,
                 "dns.example",
                 443,
+                tokio::time::Instant::now() + Duration::from_secs(4),
             ),
         )
         .await
@@ -4753,6 +4771,7 @@ mod dial_gate_tests {
                     None,
                     "dns.example",
                     443,
+                    tokio::time::Instant::now() + Duration::from_secs(4),
                 ),
             )
             .await
@@ -4781,6 +4800,7 @@ mod dial_gate_tests {
                 None,
                 "dns.example",
                 443,
+                tokio::time::Instant::now() + Duration::from_secs(4),
             ),
         )
         .await

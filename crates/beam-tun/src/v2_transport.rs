@@ -291,6 +291,8 @@ struct V2TransportInner {
     direct_cooldown: Mutex<Option<DirectCooldown>>,
     #[cfg(test)]
     fail_next_bulk_closed: AtomicBool,
+    #[cfg(test)]
+    post_connect_delay_ms: AtomicU64,
 }
 
 #[derive(Clone, Copy)]
@@ -366,18 +368,20 @@ enum V2Cancellation {
     /// The dial future was abandoned while running the single outage probe:
     /// record a TCP timeout failure so outage probing cannot stall silently.
     RecordFailure,
-    /// A normal/fresh caller, a warm reconnect, or a caller deadline cancelled
-    /// the dial (for example a network reset): never record a false dial
-    /// failure against link health.
+    /// A normal/fresh caller, warm reconnect, or budgeted open cancelled
+    /// before completion (for example a network reset or shutdown): never
+    /// record a false dial failure against link health. Caller deadlines are
+    /// accounted by their open wrapper.
     Ignore,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct V2ConnectOptions {
     admission: Option<V2GateAdmission>,
     expected_generation: Option<u64>,
     cancellation: V2Cancellation,
     record_outcome: bool,
+    connect_resolved: Option<Arc<AtomicBool>>,
 }
 
 impl V2ConnectOptions {
@@ -393,13 +397,33 @@ impl V2ConnectOptions {
                 V2Cancellation::Ignore
             },
             record_outcome: true,
+            connect_resolved: None,
         }
     }
 
-    fn caller_deadline(admission: Option<V2GateAdmission>) -> Self {
+    fn caller_deadline(
+        admission: Option<V2GateAdmission>,
+        connect_resolved: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             cancellation: V2Cancellation::Ignore,
+            connect_resolved: Some(connect_resolved),
             ..Self::normal(admission)
+        }
+    }
+
+    fn outage_probe() -> Self {
+        Self {
+            admission: Some(V2GateAdmission::OutageProbe),
+            expected_generation: None,
+            // The outer probe guard covers the whole Control+Bulk operation;
+            // keep the inner Control guard silent so cancellation records
+            // exactly one failure.
+            cancellation: V2Cancellation::Ignore,
+            // The probe records success only after a fresh Bulk handshake and
+            // records failure itself on every path.
+            record_outcome: false,
+            connect_resolved: None,
         }
     }
 
@@ -409,12 +433,19 @@ impl V2ConnectOptions {
             expected_generation: Some(expected_generation),
             cancellation: V2Cancellation::Ignore,
             record_outcome: false,
+            connect_resolved: None,
+        }
+    }
+
+    fn mark_connect_resolved(&self) {
+        if let Some(resolved) = self.connect_resolved.as_deref() {
+            resolved.store(true, Ordering::Release);
         }
     }
 }
 
-/// Records a cancelled fresh connect as a failed dial so an outage probe does
-/// not burn its slot without updating the failure streak.
+/// Records a cancelled fresh connect as a failed dial when the caller asked
+/// for cancellation accounting.
 struct V2ConnectGuard<'a> {
     inner: &'a V2TransportInner,
     generation: u64,
@@ -443,6 +474,31 @@ impl Drop for V2ConnectGuard<'_> {
             });
             debug!("beam v2 connect cancelled before completion");
         }
+    }
+}
+
+/// Records one dial failure if the whole outage probe future is dropped
+/// before it reaches an explicit success or failure path (for example on
+/// network reset or shutdown during the Bulk handshake).
+struct V2OutageProbeGuard<'a> {
+    transport: &'a V2Transport,
+    armed: bool,
+}
+
+impl V2OutageProbeGuard<'_> {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for V2OutageProbeGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.transport
+            .record_outage_probe_failure(&V2MuxError::Timeout);
+        debug!("beam v2 outage probe cancelled before completion");
     }
 }
 
@@ -563,6 +619,8 @@ impl V2Transport {
                 direct_cooldown: Mutex::new(None),
                 #[cfg(test)]
                 fail_next_bulk_closed: AtomicBool::new(false),
+                #[cfg(test)]
+                post_connect_delay_ms: AtomicU64::new(0),
             }),
         }
     }
@@ -628,6 +686,14 @@ impl V2Transport {
         self.inner
             .fail_next_bulk_closed
             .store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_post_connect_delay_for_test(&self, delay: Duration) {
+        self.inner.post_connect_delay_ms.store(
+            u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+            Ordering::Release,
+        );
     }
 
     /// Returns `true` while a live mux is connected.
@@ -715,6 +781,7 @@ impl V2Transport {
         // a fresh Bulk dial during an outage and clear the failure streak.
         self.reject_normal_during_outage(options.admission)?;
         if let Some(mux) = self.current_mux_with_generation().await {
+            options.mark_connect_resolved();
             return Ok(mux);
         }
         let _connecting = self.inner.connect_lock.lock().await;
@@ -726,6 +793,7 @@ impl V2Transport {
         }
         self.reject_normal_during_outage(options.admission)?;
         if let Some(mux) = self.current_mux_with_generation().await {
+            options.mark_connect_resolved();
             return Ok(mux);
         }
         let dead = {
@@ -782,6 +850,14 @@ impl V2Transport {
         .await;
         match result {
             Ok(mux) => {
+                options.mark_connect_resolved();
+                #[cfg(test)]
+                {
+                    let delay_ms = self.inner.post_connect_delay_ms.load(Ordering::Acquire);
+                    if delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                }
                 let mut guard = self.inner.state.lock().await;
                 if self.inner.generation.load(Ordering::Acquire) != generation {
                     connect_guard.disarm();
@@ -823,6 +899,8 @@ impl V2Transport {
                             "failed to connect Beam v2 mux to server"
                         );
                     }
+                } else if options.admission == Some(V2GateAdmission::OutageProbe) {
+                    debug!(error = %err, "outage probe Control connect failed");
                 } else {
                     debug!(error = %err, "warm Beam v2 mux connect failed");
                 }
@@ -862,22 +940,95 @@ impl V2Transport {
     /// outage probe is not consumed twice.
     ///
     /// Normal flows use Control-first destination-aware routing. The single
-    /// outage probe keeps the fresh `Bulk` dial so it validates a new
-    /// connection instead of reusing the warm `Control` mux.
+    /// outage probe requires a genuinely fresh `Bulk` handshake so it
+    /// validates a new connection; a live `Bulk` lane is dropped first, and a
+    /// concurrent cold open that races the probe is retried with a bounded
+    /// fresh attempt count instead of accepting a reused lane.
     pub(crate) async fn open_tcp_admitted(
         &self,
         dst: SocketAddr,
         admission: V2GateAdmission,
     ) -> Result<V2TcpStream, V2MuxError> {
         let target = TargetAddr::try_from(normalize_socket_addr(dst))?;
-        let lane = if admission == V2GateAdmission::OutageProbe {
-            V2TcpLane::Bulk
-        } else {
-            V2TcpLane::Routed
+        if admission == V2GateAdmission::OutageProbe {
+            return self.open_outage_probe(target).await;
+        }
+        self.open_tcp_target_inner(
+            target,
+            V2TcpLane::Routed,
+            V2ConnectOptions::normal(Some(admission)),
+        )
+        .await
+        .map(|(stream, _)| stream)
+    }
+
+    fn record_outage_probe_failure(&self, err: &V2MuxError) {
+        if let Some(tracker) = self.inner.activity.as_ref() {
+            tracker.record_dial_failure(v2_connect_failure(err));
+        }
+    }
+
+    async fn open_outage_probe(&self, target: TargetAddr) -> Result<V2TcpStream, V2MuxError> {
+        validate_tcp_target(&target)?;
+        let mut probe_guard = V2OutageProbeGuard {
+            transport: self,
+            armed: true,
         };
-        self.open_tcp_target_inner(target, lane, V2ConnectOptions::normal(Some(admission)))
+        let has_live_bulk = self
+            .current_mux_with_generation()
             .await
-            .map(|(stream, _)| stream)
+            .is_some_and(|(mux, _)| mux.bulk_epoch() > 0);
+        if has_live_bulk {
+            self.reset().await;
+        }
+        let options = V2ConnectOptions::outage_probe();
+        let started = Instant::now();
+        const PROBE_ATTEMPTS: usize = 2;
+        let mut last_err = V2MuxError::Closed;
+        for attempt in 0..PROBE_ATTEMPTS {
+            let (mux, _) = match self.ensure_connected_inner(options.clone()).await {
+                Ok(connected) => connected,
+                Err(err) => {
+                    probe_guard.disarm();
+                    self.record_outage_probe_failure(&err);
+                    return Err(err);
+                }
+            };
+            match mux.open_bulk_tcp_with_fresh(target.clone()).await {
+                Ok((stream, true)) => {
+                    probe_guard.disarm();
+                    if let Some(gate) = self.inner.dial_gate.as_ref() {
+                        gate.record_success();
+                    }
+                    if let Some(tracker) = self.inner.activity.as_ref() {
+                        let rtt_ms =
+                            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        tracker.record_dial_success(rtt_ms);
+                    }
+                    return Ok(V2TcpStream::Mux(Box::new(stream)));
+                }
+                Ok((stream, false)) => {
+                    drop(stream);
+                    self.drop_mux_if_current(&mux).await;
+                    last_err = V2MuxError::Closed;
+                }
+                Err(V2MuxError::Closed) => {
+                    self.drop_mux_if_current(&mux).await;
+                    last_err = V2MuxError::Closed;
+                }
+                Err(err) => {
+                    probe_guard.disarm();
+                    self.record_outage_probe_failure(&err);
+                    return Err(err);
+                }
+            }
+            if attempt + 1 == PROBE_ATTEMPTS {
+                break;
+            }
+        }
+        probe_guard.disarm();
+        self.record_outage_probe_failure(&last_err);
+        Err(last_err)
     }
 
     /// Opens an interactive TCP stream on the `Control` lane. The stream does
@@ -894,18 +1045,37 @@ impl V2Transport {
 
     /// Opens a Control-lane stream with the paired `mux_generation` for a
     /// caller with its own outer deadline shorter than the v2 connect timeout
-    /// (DoH query budget). Cancelling a cold connect at that deadline must not
-    /// record a failed upstream dial.
+    /// (DoH query budget). The open is bounded by `deadline` and returns
+    /// [`V2MuxError::Timeout`] when it elapses. A deadline expiry records one
+    /// TCP connect timeout failure only if no connect result (fresh connect or
+    /// live mux reuse) was resolved before it; an early external cancellation
+    /// before the deadline records nothing.
     pub(crate) async fn open_control_tcp_target_with_generation_budgeted(
         &self,
         target: TargetAddr,
+        deadline: tokio::time::Instant,
     ) -> Result<(V2TcpStream, u64), V2MuxError> {
-        self.open_tcp_target_inner(
-            target,
-            V2TcpLane::Control,
-            V2ConnectOptions::caller_deadline(None),
+        let connect_resolved = Arc::new(AtomicBool::new(false));
+        let options = V2ConnectOptions::caller_deadline(None, Arc::clone(&connect_resolved));
+        match tokio::time::timeout_at(
+            deadline,
+            self.open_tcp_target_inner(target, V2TcpLane::Control, options),
         )
         .await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                if !connect_resolved.load(Ordering::Acquire)
+                    && let Some(tracker) = self.inner.activity.as_ref()
+                {
+                    tracker.record_dial_failure(DialFailure {
+                        stage: DialFailureStage::TcpConnect,
+                        kind: DialFailureKind::Timeout,
+                    });
+                }
+                Err(V2MuxError::Timeout)
+            }
+        }
     }
 
     async fn open_tcp_target_inner(
@@ -917,7 +1087,7 @@ impl V2Transport {
         validate_tcp_target(&target)?;
         let started = Instant::now();
         for attempt in 0..2 {
-            let (mux, mux_generation) = self.ensure_connected_inner(options).await?;
+            let (mux, mux_generation) = self.ensure_connected_inner(options.clone()).await?;
             if matches!(lane, V2TcpLane::Routed)
                 && mux.is_destination_heavy(&target)
                 && !self.inner.direct_cooldown_active()
@@ -1777,19 +1947,35 @@ pub(crate) mod test_support {
     pub(crate) async fn start_test_v2_server_with_direct_cap(
         max_direct_per_user: Option<usize>,
     ) -> (SocketAddr, Arc<V2EngineConfig>, tokio::task::JoinHandle<()>) {
-        start_test_v2_server_inner(max_direct_per_user, None).await
+        start_test_v2_server_inner(max_direct_per_user, None, None).await
     }
 
     /// Starts a loopback v2 server whose second TCP connection is reset
     /// immediately after accept, before the TLS handshake can complete.
     pub(crate) async fn start_test_v2_server_resetting_second_connection()
     -> (SocketAddr, Arc<V2EngineConfig>, tokio::task::JoinHandle<()>) {
-        start_test_v2_server_inner(None, Some(2)).await
+        start_test_v2_server_inner(None, Some(2), None).await
+    }
+
+    /// Starts a loopback v2 server that handles the first connection and
+    /// holds the second connection open without a TLS reply. The receiver
+    /// signals when the second connection is accepted.
+    pub(crate) async fn start_test_v2_server_stalling_second_connection() -> (
+        SocketAddr,
+        Arc<V2EngineConfig>,
+        tokio::task::JoinHandle<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let (stalled_tx, stalled_rx) = tokio::sync::oneshot::channel();
+        let (addr, config, task) =
+            start_test_v2_server_inner(None, None, Some((2, stalled_tx))).await;
+        (addr, config, task, stalled_rx)
     }
 
     async fn start_test_v2_server_inner(
         max_direct_per_user: Option<usize>,
         reset_connection: Option<usize>,
+        stall_connection: Option<(usize, tokio::sync::oneshot::Sender<()>)>,
     ) -> (SocketAddr, Arc<V2EngineConfig>, tokio::task::JoinHandle<()>) {
         use beam_core::v2::auth::{IdentityStore, UserIdentity};
         use beam_core::v2::server::{V2ServerConfig, handle_connection};
@@ -1821,6 +2007,8 @@ pub(crate) mod test_support {
         let server_config = Arc::new(server_config);
         let task = tokio::spawn(async move {
             let mut accepted = 0usize;
+            let mut stall_connection = stall_connection;
+            let mut held = Vec::new();
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     break;
@@ -1829,6 +2017,16 @@ pub(crate) mod test_support {
                 if reset_connection == Some(accepted) {
                     let _ = stream.set_zero_linger();
                     drop(stream);
+                    continue;
+                }
+                if stall_connection
+                    .as_ref()
+                    .is_some_and(|(index, _)| *index == accepted)
+                {
+                    if let Some((_, tx)) = stall_connection.take() {
+                        let _ = tx.send(());
+                    }
+                    held.push(stream);
                     continue;
                 }
                 let config = Arc::clone(&server_config);
@@ -2624,6 +2822,328 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn outage_probe_replaces_live_bulk_lane_and_clears_outage() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (_addr, config, server_task) = test_support::start_test_v2_server().await;
+            let (echo, echo_task) = spawn_test_echo().await;
+            let activity = Arc::new(TunnelActivity::new());
+            let gate = Arc::new(DialGate::new(4, Instant::now()));
+            let transport = V2Transport::new_with_gate(
+                config,
+                Some(Arc::clone(&activity)),
+                Arc::new(DropCounters::default()),
+                Some(Arc::clone(&gate)),
+            );
+            let old_mux = transport
+                .ensure_connected()
+                .await
+                .expect("connect control mux");
+            let warm_bulk = transport.open_tcp(echo).await.expect("open live bulk lane");
+            assert_eq!(old_mux.bulk_epoch(), 1);
+            let old_mux_generation = transport.mux_generation();
+
+            let failure = DialFailure {
+                stage: DialFailureStage::TcpConnect,
+                kind: DialFailureKind::Refused,
+            };
+            for _ in 0..crate::engine::OUTAGE_BACKOFF_STREAK {
+                activity.record_dial_failure(failure);
+            }
+            assert!(gate.outage_active(Some(&activity)));
+            let failures_before = activity.dial_failure_count();
+
+            let mut probe = transport
+                .open_tcp_admitted(echo, V2GateAdmission::OutageProbe)
+                .await
+                .expect("outage probe must dial a fresh mux and Bulk lane");
+            assert!(
+                transport.mux_generation() > old_mux_generation,
+                "probe must install a new mux generation"
+            );
+            let current = transport.ensure_connected().await.expect("new mux");
+            assert!(!Arc::ptr_eq(&old_mux, &current));
+            assert!(old_mux.is_closed(), "probe must drop the old mux");
+            assert_eq!(current.bulk_epoch(), 1, "probe must dial a fresh Bulk lane");
+            assert!(!gate.outage_active(Some(&activity)));
+            assert_eq!(activity.consecutive_failure_count(), 0);
+            assert_eq!(activity.dial_failure_count(), failures_before);
+
+            probe.write_all(b"probe-fresh").await.expect("write probe");
+            let mut buf = [0u8; 11];
+            tokio::time::timeout(Duration::from_secs(5), probe.read_exact(&mut buf))
+                .await
+                .expect("probe read timeout")
+                .expect("read probe");
+            assert_eq!(&buf, b"probe-fresh");
+
+            drop(probe);
+            drop(warm_bulk);
+            transport.reset().await;
+            echo_task.abort();
+            server_task.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn outage_probe_bulk_failure_after_control_connect_keeps_outage_active() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (_addr, config, server_task) =
+                test_support::start_test_v2_server_resetting_second_connection().await;
+            let activity = Arc::new(TunnelActivity::new());
+            let gate = Arc::new(DialGate::new(4, Instant::now()));
+            let transport = V2Transport::new_with_gate(
+                config,
+                Some(Arc::clone(&activity)),
+                Arc::new(DropCounters::default()),
+                Some(Arc::clone(&gate)),
+            );
+            let failure = DialFailure {
+                stage: DialFailureStage::TcpConnect,
+                kind: DialFailureKind::Refused,
+            };
+            for _ in 0..crate::engine::OUTAGE_BACKOFF_STREAK {
+                activity.record_dial_failure(failure);
+            }
+            assert!(gate.outage_active(Some(&activity)));
+            let failures_before = activity.dial_failure_count();
+            let target = SocketAddr::from(([127, 0, 0, 1], 9));
+
+            let probe = transport
+                .open_tcp_admitted(target, V2GateAdmission::OutageProbe)
+                .await;
+            assert!(
+                probe.is_err(),
+                "Bulk failure after Control success must fail the probe"
+            );
+            assert!(
+                gate.outage_active(Some(&activity)),
+                "failed probe must not clear the outage gate"
+            );
+            assert_eq!(
+                activity.dial_failure_count(),
+                failures_before + 1,
+                "failed probe must record one dial failure"
+            );
+            assert_eq!(
+                activity.consecutive_failure_count(),
+                crate::engine::OUTAGE_BACKOFF_STREAK + 1,
+                "failed probe must not reset the failure streak"
+            );
+
+            transport.reset().await;
+            server_task.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn budgeted_control_open_deadline_records_timeout_dial_failure() {
+        use beam_core::v2::link;
+        use tokio::net::TcpListener;
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind blackhole listener");
+            let addr = listener.local_addr().expect("blackhole addr");
+            let hold = tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((stream, _)) = listener.accept().await {
+                    held.push(stream);
+                }
+            });
+            let link_str = TEST_V2_LINK.replace("203.0.113.10:8443", &addr.to_string());
+            let parsed = link::parse(&link_str).expect("parse test link");
+            let mut client = V2ClientConfig::from_link(&parsed).expect("v2 client config");
+            client.connect_timeout = Duration::from_secs(5);
+            client.handshake_timeout = Duration::from_secs(5);
+            let config = Arc::new(V2EngineConfig::from_shared(Arc::new(client), [addr]));
+            let activity = Arc::new(TunnelActivity::new());
+            let transport = V2Transport::new(
+                config,
+                Some(Arc::clone(&activity)),
+                Arc::new(DropCounters::default()),
+            );
+            let target = TargetAddr::Ipv4(std::net::Ipv4Addr::LOCALHOST, 443);
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
+            let started = Instant::now();
+            let err = match transport
+                .open_control_tcp_target_with_generation_budgeted(target, deadline)
+                .await
+            {
+                Ok(_) => panic!("blackholed connect must hit the caller deadline"),
+                Err(err) => err,
+            };
+            assert!(matches!(err, V2MuxError::Timeout));
+            assert!(
+                started.elapsed() >= Duration::from_millis(100),
+                "deadline must bound the connect, took {:?}",
+                started.elapsed()
+            );
+            assert_eq!(activity.dial_failure_count(), 1);
+            assert_eq!(activity.consecutive_failure_count(), 1);
+            assert_eq!(
+                activity.last_failure(),
+                Some(DialFailure {
+                    stage: DialFailureStage::TcpConnect,
+                    kind: DialFailureKind::Timeout,
+                })
+            );
+            hold.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn budgeted_open_waiting_on_connect_lock_records_timeout_failure() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let parsed = beam_core::v2::link::parse(TEST_V2_LINK).expect("parse test link");
+            let addr: SocketAddr = "203.0.113.10:8443".parse().expect("candidate");
+            let config =
+                Arc::new(V2EngineConfig::from_link(&parsed, [addr], None).expect("v2 config"));
+            let activity = Arc::new(TunnelActivity::new());
+            let transport = V2Transport::new(
+                config,
+                Some(Arc::clone(&activity)),
+                Arc::new(DropCounters::default()),
+            );
+            let connect_lock = transport.lock_connect_for_test().await;
+            let target = TargetAddr::Ipv4(std::net::Ipv4Addr::LOCALHOST, 443);
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+            let err = match transport
+                .open_control_tcp_target_with_generation_budgeted(target, deadline)
+                .await
+            {
+                Ok(_) => panic!("locked connect must hit the deadline"),
+                Err(err) => err,
+            };
+            assert!(matches!(err, V2MuxError::Timeout));
+            assert_eq!(
+                activity.dial_failure_count(),
+                1,
+                "deadline before connect must record one dial failure"
+            );
+            assert_eq!(activity.consecutive_failure_count(), 1);
+            assert_eq!(
+                activity.last_failure(),
+                Some(DialFailure {
+                    stage: DialFailureStage::TcpConnect,
+                    kind: DialFailureKind::Timeout,
+                })
+            );
+            drop(connect_lock);
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn budgeted_open_deadline_after_connect_does_not_record_dial_failure() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (_addr, config, server_task) = test_support::start_test_v2_server().await;
+            let activity = Arc::new(TunnelActivity::new());
+            let transport = V2Transport::new(
+                config,
+                Some(Arc::clone(&activity)),
+                Arc::new(DropCounters::default()),
+            );
+            transport.set_post_connect_delay_for_test(Duration::from_secs(5));
+            let target = TargetAddr::Ipv4(std::net::Ipv4Addr::LOCALHOST, 443);
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+            let err = match transport
+                .open_control_tcp_target_with_generation_budgeted(target, deadline)
+                .await
+            {
+                Ok(_) => panic!("post-connect delay must hit the caller deadline"),
+                Err(err) => err,
+            };
+            assert!(matches!(err, V2MuxError::Timeout));
+            assert_eq!(
+                activity.dial_failure_count(),
+                0,
+                "deadline after successful connect must not record a dial failure"
+            );
+            assert_eq!(activity.consecutive_failure_count(), 0);
+            assert_eq!(activity.last_failure(), None);
+            transport.reset().await;
+            server_task.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_budgeted_open_before_deadline_does_not_record_dial_failure() {
+        use beam_core::v2::link;
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind blackhole listener");
+            let addr = listener.local_addr().expect("blackhole addr");
+            let (accepted_tx, accepted_rx) = oneshot::channel();
+            let hold = tokio::spawn(async move {
+                let mut held = Vec::new();
+                let mut accepted_tx = Some(accepted_tx);
+                while let Ok((stream, _)) = listener.accept().await {
+                    if let Some(tx) = accepted_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    held.push(stream);
+                }
+            });
+            let link_str = TEST_V2_LINK.replace("203.0.113.10:8443", &addr.to_string());
+            let parsed = link::parse(&link_str).expect("parse test link");
+            let mut client = V2ClientConfig::from_link(&parsed).expect("v2 client config");
+            client.connect_timeout = Duration::from_secs(5);
+            client.handshake_timeout = Duration::from_secs(5);
+            let config = Arc::new(V2EngineConfig::from_shared(Arc::new(client), [addr]));
+            let activity = Arc::new(TunnelActivity::new());
+            let transport = V2Transport::new(
+                config,
+                Some(Arc::clone(&activity)),
+                Arc::new(DropCounters::default()),
+            );
+            let open = tokio::spawn({
+                let transport = transport.clone();
+                async move {
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                    transport
+                        .open_control_tcp_target_with_generation_budgeted(
+                            TargetAddr::Ipv4(std::net::Ipv4Addr::LOCALHOST, 443),
+                            deadline,
+                        )
+                        .await
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(5), accepted_rx)
+                .await
+                .expect("connect did not reach server")
+                .expect("accept signal");
+            open.abort();
+            let _ = open.await;
+
+            assert_eq!(
+                activity.dial_failure_count(),
+                0,
+                "early budgeted cancellation must not record a failed dial"
+            );
+            assert_eq!(activity.consecutive_failure_count(), 0);
+            hold.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn concurrent_cold_bulk_opens_record_dial_success_once() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -2769,6 +3289,73 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
             );
             assert!(gate.outage_active(Some(&activity)));
             hold.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_outage_probe_bulk_handshake_records_one_dial_failure() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (_addr, config, server_task, stalled_rx) =
+                test_support::start_test_v2_server_stalling_second_connection().await;
+            let activity = Arc::new(TunnelActivity::new());
+            let gate = Arc::new(DialGate::new(4, Instant::now()));
+            let transport = V2Transport::new_with_gate(
+                config,
+                Some(Arc::clone(&activity)),
+                Arc::new(DropCounters::default()),
+                Some(Arc::clone(&gate)),
+            );
+            let failure = DialFailure {
+                stage: DialFailureStage::TcpConnect,
+                kind: DialFailureKind::Refused,
+            };
+            for _ in 0..crate::engine::OUTAGE_BACKOFF_STREAK {
+                activity.record_dial_failure(failure);
+            }
+            let failures_before = activity.dial_failure_count();
+            assert!(gate.outage_active(Some(&activity)));
+            let target = SocketAddr::from(([127, 0, 0, 1], 9));
+            let probe = tokio::spawn({
+                let transport = transport.clone();
+                async move {
+                    transport
+                        .open_tcp_admitted(target, V2GateAdmission::OutageProbe)
+                        .await
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(5), stalled_rx)
+                .await
+                .expect("Bulk handshake did not start")
+                .expect("second connection signal");
+            probe.abort();
+            let _ = probe.await;
+
+            assert_eq!(
+                activity.dial_failure_count(),
+                failures_before + 1,
+                "aborted Bulk probe must record exactly one dial failure"
+            );
+            assert_eq!(
+                activity.consecutive_failure_count(),
+                crate::engine::OUTAGE_BACKOFF_STREAK + 1,
+                "aborted Bulk probe must extend the failure streak once"
+            );
+            assert_eq!(
+                activity.last_failure(),
+                Some(DialFailure {
+                    stage: DialFailureStage::TcpConnect,
+                    kind: DialFailureKind::Timeout,
+                })
+            );
+            assert!(
+                gate.outage_active(Some(&activity)),
+                "aborted Bulk probe must keep the outage gate active"
+            );
+
+            transport.reset().await;
+            server_task.abort();
         })
         .await
         .expect("test timed out");

@@ -6,7 +6,7 @@ use std::time::Duration;
 use beam_core::client::{
     BeamClientConfig, ClientLinkError, ParsedClientLink, SocketProtector, parse_client_link,
 };
-use beam_core::v2::client::{DEFAULT_MAX_STREAMS_PER_LANE, V2ClientError};
+use beam_core::v2::client::{DEFAULT_MAX_STREAMS_PER_LANE, V2ClientConfig, V2ClientError};
 use beam_sys::validate_ifname;
 use beam_tun::{
     DnsConfig, DnsUpstream, RoutePolicy, TcpStackConfig, TunEngineConfig, TunTransport,
@@ -342,14 +342,12 @@ impl AndroidEngineConfig {
         let Some((&server_addr, _)) = server_candidates.split_first() else {
             return Err(ConfigError::Unresolved);
         };
-        let transport = TunTransport::v2(
-            V2EngineConfig::from_link(
-                &link,
-                server_candidates.iter().copied(),
-                socket_protector.clone(),
-            )
-            .map_err(ConfigError::V2Client)?,
-        );
+        let mut v2_client = V2ClientConfig::from_link(&link).map_err(ConfigError::V2Client)?;
+        apply_mobile_v2_client_policy(&mut v2_client, socket_protector.clone());
+        let transport = TunTransport::v2(V2EngineConfig::new(
+            v2_client,
+            server_candidates.iter().copied(),
+        ));
         let mut client = placeholder_v1_client(server_addr)?;
         apply_mobile_client_policy(&mut client, socket_protector);
         let dns = self.dns_config()?;
@@ -385,7 +383,17 @@ impl AndroidEngineConfig {
     }
 }
 
-/// Applies the mobile TCP policy shared by v1 and v2 config shells.
+/// Applies the mobile upstream timeouts and socket protector to the v2 client.
+fn apply_mobile_v2_client_policy(
+    client: &mut V2ClientConfig,
+    socket_protector: Option<SocketProtector>,
+) {
+    client.socket_protector = socket_protector;
+    client.io_timeout = MOBILE_IDLE_TIMEOUT;
+    client.upstream_tcp_user_timeout = MOBILE_UPSTREAM_TCP_USER_TIMEOUT;
+}
+
+/// Applies the mobile TCP policy to the v1 client config shell.
 fn apply_mobile_client_policy(
     client: &mut BeamClientConfig,
     socket_protector: Option<SocketProtector>,
@@ -1211,6 +1219,42 @@ mod tests {
         );
         assert_eq!(parts.config.max_tcp_connections, 128);
         assert_eq!(parts.config.udp.max_sessions, 96);
+    }
+
+    #[test]
+    fn v2_transport_applies_mobile_timeouts_and_socket_protector() {
+        let protector: SocketProtector = Arc::new(|_fd| Ok(()));
+        let parts = v2_config()
+            .build_engine_parts(Some(Arc::clone(&protector)), None)
+            .expect("v2 parts");
+        let TunTransport::V2(v2) = &parts.transport else {
+            panic!("v2_uri must select the v2 transport");
+        };
+        let v2_client = v2.client();
+        assert_eq!(v2_client.io_timeout, MOBILE_IDLE_TIMEOUT);
+        assert_eq!(
+            v2_client.upstream_tcp_user_timeout,
+            MOBILE_UPSTREAM_TCP_USER_TIMEOUT
+        );
+        assert!(
+            v2_client
+                .socket_protector
+                .as_ref()
+                .is_some_and(|hook| Arc::ptr_eq(hook, &protector))
+        );
+        assert_eq!(parts.config.client.idle_timeout, MOBILE_IDLE_TIMEOUT);
+        assert_eq!(
+            parts.config.client.upstream_tcp_user_timeout,
+            MOBILE_UPSTREAM_TCP_USER_TIMEOUT
+        );
+        assert!(
+            parts
+                .config
+                .client
+                .socket_protector
+                .as_ref()
+                .is_some_and(|hook| Arc::ptr_eq(hook, &protector))
+        );
     }
 
     #[test]

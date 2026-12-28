@@ -51,7 +51,7 @@ pub const MAX_STREAMS_PER_LANE: usize = 512;
 #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
 const UPSTREAM_TCP_MSS: u16 = 1400;
 
-/// Upstream `TCP_USER_TIMEOUT` matching the v1 client default.
+/// Default upstream `TCP_USER_TIMEOUT` matching the v1 client default.
 const UPSTREAM_TCP_USER_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Initial upstream `TCP_NOTSENT_LOWAT` matching the v1 Linux/Android client.
@@ -133,6 +133,8 @@ pub struct V2ClientConfig {
     /// Deadline for frame writes, frame reads (`recv`/session), and TLS
     /// shutdown.
     pub io_timeout: Duration,
+    /// Upstream `TCP_USER_TIMEOUT` applied after connect on Linux and Android.
+    pub upstream_tcp_user_timeout: Duration,
     /// Hook that protects the socket before it connects. `None` dials directly.
     pub socket_protector: Option<SocketProtector>,
     /// IPv6 variant of [`Self::socket_protector`].
@@ -155,6 +157,7 @@ impl V2ClientConfig {
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             io_timeout: DEFAULT_IO_TIMEOUT,
+            upstream_tcp_user_timeout: UPSTREAM_TCP_USER_TIMEOUT,
             socket_protector: None,
             socket_protector_v6: None,
             max_streams_per_lane: DEFAULT_MAX_STREAMS_PER_LANE,
@@ -164,6 +167,18 @@ impl V2ClientConfig {
     /// Sets the pre-connect socket protector hook.
     pub fn with_socket_protector(mut self, protector: SocketProtector) -> Self {
         self.socket_protector = Some(protector);
+        self
+    }
+
+    /// Sets the deadline for frame writes, frame reads, and TLS shutdown.
+    pub fn with_io_timeout(mut self, io_timeout: Duration) -> Self {
+        self.io_timeout = io_timeout;
+        self
+    }
+
+    /// Sets the upstream `TCP_USER_TIMEOUT` applied after connect.
+    pub fn with_upstream_tcp_user_timeout(mut self, timeout: Duration) -> Self {
+        self.upstream_tcp_user_timeout = timeout;
         self
     }
 
@@ -200,6 +215,7 @@ impl fmt::Debug for V2ClientConfig {
             .field("connect_timeout", &self.connect_timeout)
             .field("handshake_timeout", &self.handshake_timeout)
             .field("io_timeout", &self.io_timeout)
+            .field("upstream_tcp_user_timeout", &self.upstream_tcp_user_timeout)
             .field(
                 "socket_protector",
                 &self.socket_protector.as_ref().map(|_| "<socket_protector>"),
@@ -1006,6 +1022,7 @@ struct AttemptConfig {
     tls: Arc<rustls::ClientConfig>,
     key: Zeroizing<[u8; AUTH_KEY_LEN]>,
     io_timeout: Duration,
+    upstream_tcp_user_timeout: Duration,
     handshake_timeout: Duration,
     socket_protector: Option<SocketProtector>,
     socket_protector_v6: Option<SocketProtector>,
@@ -1023,6 +1040,7 @@ impl AttemptConfig {
             tls: Arc::clone(&config.tls),
             key: Zeroizing::new(*config.key),
             io_timeout: config.io_timeout,
+            upstream_tcp_user_timeout: config.upstream_tcp_user_timeout,
             handshake_timeout: config.handshake_timeout,
             socket_protector: config.socket_protector.clone(),
             socket_protector_v6: config.socket_protector_v6.clone(),
@@ -1103,12 +1121,12 @@ async fn connect_tcp_candidate(
         .connect(addr)
         .await
         .map_err(|err| AttemptError::Retryable(V2ClientError::Io(err)))?;
-    apply_post_connect_tuning(&stream);
+    apply_post_connect_tuning(&stream, config.upstream_tcp_user_timeout);
     Ok(stream)
 }
 
 /// Applies best-effort upstream TCP tuning after `connect`.
-fn apply_post_connect_tuning(stream: &TcpStream) {
+fn apply_post_connect_tuning(stream: &TcpStream, upstream_tcp_user_timeout: Duration) {
     if let Err(err) = stream.set_nodelay(true) {
         tracing::debug!(error = %err, "failed to set v2 TCP_NODELAY");
     }
@@ -1117,10 +1135,10 @@ fn apply_post_connect_tuning(stream: &TcpStream) {
     if let Err(err) = beam_sys::socket::set_tcp_quickack(fd, true) {
         log_v2_option_once(&V2_TCP_QUICKACK_LOGGED, &err, "TCP_QUICKACK");
     }
-    if let Err(err) = beam_sys::set_tcp_user_timeout(fd, UPSTREAM_TCP_USER_TIMEOUT) {
+    if let Err(err) = beam_sys::set_tcp_user_timeout(fd, upstream_tcp_user_timeout) {
         tracing::debug!(
             error = %err,
-            timeout = ?UPSTREAM_TCP_USER_TIMEOUT,
+            timeout = ?upstream_tcp_user_timeout,
             "failed to set v2 TCP_USER_TIMEOUT"
         );
     }
@@ -1454,6 +1472,39 @@ mod tests {
             assert_eq!(
                 beam_sys::get_tcp_notsent_lowat(fd).expect("read notsent lowat"),
                 UPSTREAM_TCP_NOTSENT_LOWAT
+            );
+            drop((stream, accepted));
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connect_tcp_candidate_applies_configured_upstream_user_timeout() {
+        timeout(Duration::from_secs(5), async {
+            let (_server_tls, client_tls) = tls_material();
+            let default_cfg = client_config(client_tls, 0x12);
+            assert_eq!(
+                default_cfg.upstream_tcp_user_timeout,
+                UPSTREAM_TCP_USER_TIMEOUT
+            );
+            let cfg = default_cfg.with_upstream_tcp_user_timeout(Duration::from_secs(60));
+            let attempt = AttemptConfig::from_client_config(&cfg, None, false);
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind listener");
+            let addr = listener.local_addr().expect("listener addr");
+            let accept_task = tokio::spawn(async move { listener.accept().await.expect("accept") });
+
+            let stream = connect_tcp_candidate(addr, &attempt, ChannelKind::Control)
+                .await
+                .expect("connect with configured user timeout");
+            let (accepted, _) = accept_task.await.expect("accept task");
+            let fd = stream.as_raw_fd();
+            assert_eq!(
+                beam_sys::get_tcp_user_timeout(fd).expect("read user timeout"),
+                Duration::from_secs(60)
             );
             drop((stream, accepted));
         })
