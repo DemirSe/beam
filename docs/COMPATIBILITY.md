@@ -409,10 +409,15 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
 - The Beam v2 wire protocol version is 3 (`PROTOCOL_VERSION = 3`). This bump
   from version 2 adds the `StreamHalfClose` frame. A peer with a different
   version receives `AuthAck(VersionMismatch)`.
-- Beam v2 TLS issues TLS 1.3 session tickets for in-memory PSK resumption
+- Beam v2 prefers TLS 1.3 AES-128-GCM first, then AES-256-GCM, then
+  ChaCha20-Poly1305; all three suites stay enabled.
+- Beam v2 orders X25519 first in its key-exchange group list so standard
+  clients send an X25519 key share without HelloRetryRequest;
+  `X25519MLKEM768` remains in the provider group list.
+- Beam v2 issues one TLS 1.3 session ticket for in-memory PSK resumption
   while 0-RTT early data stays disabled (`max_early_data_size = 0`, client
   `enable_early_data = false`). The `AuthHello` nonce, HMAC, and shared replay
-  checks stay mandatory on every connection, including resumed sessions.
+  checks remain mandatory on every connection, including resumed sessions.
 - `StreamHalfClose(stream_id)` has wire tag 9. It means that the sender
   finished writing this TCP stream. The reverse direction stays open.
   `StreamClose(stream_id, code)` remains the terminal full close or abort.

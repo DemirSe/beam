@@ -344,6 +344,105 @@ async fn direct_small_and_multi_mib_loopback_transfer() {
     .expect("test timed out");
 }
 
+#[cfg(target_os = "linux")]
+fn read_tls_stat() -> Option<(u64, u64, u64)> {
+    let contents = std::fs::read_to_string("/proc/net/tls_stat").ok()?;
+    let mut tx_sw = None;
+    let mut rx_sw = None;
+    let mut decrypt_error = None;
+    for line in contents.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(name), Some(value)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let Ok(value) = value.parse::<u64>() else {
+            continue;
+        };
+        match name {
+            "TlsTxSw" => tx_sw = Some(value),
+            "TlsRxSw" => rx_sw = Some(value),
+            "TlsDecryptError" => decrypt_error = Some(value),
+            _ => {}
+        }
+    }
+    Some((tx_sw?, rx_sw?, decrypt_error?))
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_uses_ktls_when_supported() {
+    if !beam_sys::probe_ktls_support() {
+        eprintln!("skipping kTLS Direct test: TLS ULP is not available on this host");
+        return;
+    }
+    let Some((before_tx, before_rx, before_decrypt_error)) = read_tls_stat() else {
+        eprintln!("skipping kTLS Direct test: /proc/net/tls_stat is not available");
+        return;
+    };
+
+    timeout(TEST_TIMEOUT, async {
+        let echo = spawn_tcp_echo().await;
+        let TlsMaterial {
+            server: server_tls,
+            client: client_tls,
+            ..
+        } = tls_material();
+        let config = Arc::new(
+            V2ServerConfig::new(server_tls, alice_bob_identities()).with_allow_private_egress(true),
+        );
+        let mut server = TestServer::start(config).await;
+        let client = client_config(Arc::clone(&client_tls), test_key(0x11));
+        let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, echo.port);
+
+        let stream = open_direct_tcp(server.addr, &client, target)
+            .await
+            .expect("open direct stream");
+        let total = 128 * 1024;
+        let payload: Vec<u8> = (0..total)
+            .map(|index: usize| (index.wrapping_mul(29) + 5) as u8)
+            .collect();
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let write_fut = async {
+            writer.write_all(&payload).await?;
+            writer.flush().await?;
+            Ok::<(), std::io::Error>(())
+        };
+        let read_fut = async {
+            let mut received = vec![0u8; total];
+            reader.read_exact(&mut received).await?;
+            Ok::<Vec<u8>, std::io::Error>(received)
+        };
+        let (received, ()) = tokio::try_join!(read_fut, write_fut).expect("128 KiB round trip");
+        assert_eq!(received, payload);
+        drop(reader);
+        drop(writer);
+        assert_eq!(
+            server.next_outcome().await,
+            Ok(ConnectionOutcome::Accepted {
+                user_name: "alice".to_owned(),
+                channel: ChannelKind::Direct,
+            })
+        );
+    })
+    .await
+    .expect("test timed out");
+
+    let (after_tx, after_rx, after_decrypt_error) =
+        read_tls_stat().expect("/proc/net/tls_stat should remain readable");
+    assert!(
+        after_tx > before_tx,
+        "expected TlsTxSw to increase: before={before_tx} after={after_tx}"
+    );
+    assert!(
+        after_rx > before_rx,
+        "expected TlsRxSw to increase: before={before_rx} after={after_rx}"
+    );
+    assert_eq!(
+        after_decrypt_error, before_decrypt_error,
+        "expected no TlsDecryptError increase: before={before_decrypt_error} after={after_decrypt_error}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_half_close_upload_and_download() {
     timeout(TEST_TIMEOUT, async {
