@@ -1680,7 +1680,11 @@ impl AsyncWrite for V2TcpStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.write_closed || self.lane_closed.load(Ordering::Acquire) || self.rx.is_closed() {
+        if self.write_closed
+            || self.lane_closed.load(Ordering::Acquire)
+            || self.rx.is_closed()
+            || self.close_code.get().is_some()
+        {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "v2 stream closed",
