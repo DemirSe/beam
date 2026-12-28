@@ -59,6 +59,10 @@ const DNS_POOL_IDLE_TTL: Duration = Duration::from_secs(60);
 /// behind eight handshakes; 16 cuts the queue to one wave while `put` still
 /// parks at most [`MAX_DNS_POOL_SIZE`] idle streams.
 const MAX_DNS_POOL_CONCURRENT: usize = 16;
+/// Cap for one stale pooled DoH attempt. A half-open keep-alive stream can
+/// accept the request bytes and never reply; bounding each pooled attempt
+/// leaves enough of `query_timeout` for the fresh-dial fallback.
+const DOH_POOLED_ATTEMPT_TIMEOUT_CAP: Duration = Duration::from_secs(1);
 /// Concurrent pooled queries on the mobile profile: above the old shared
 /// value of 4 so a page-load burst still parallelizes, below desktop so a
 /// burst of REALITY handshakes stays bounded on a low-end phone.
@@ -3913,6 +3917,29 @@ async fn send_doh_http_request<S: tokio::io::AsyncRead + tokio::io::AsyncWrite +
     read_doh_http_response_keepalive(stream).await
 }
 
+/// Budget for one pooled DoH attempt: at most a quarter of the query
+/// timeout, so two pooled tries leave at least half for a fresh dial and
+/// its response, and at most [`DOH_POOLED_ATTEMPT_TIMEOUT_CAP`].
+fn pooled_doh_attempt_timeout(query_timeout: Duration) -> Duration {
+    (query_timeout / 4).min(DOH_POOLED_ATTEMPT_TIMEOUT_CAP)
+}
+
+/// Sends one request on a pooled DoH stream under its own bounded timeout,
+/// so a half-open keep-alive connection cannot consume the whole query budget.
+async fn send_doh_pooled_http_request<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
+    prefix: &[u8],
+    query: &[u8],
+    attempt_timeout: Duration,
+) -> io::Result<(Vec<u8>, bool)> {
+    timeout(
+        attempt_timeout,
+        send_doh_http_request(stream, prefix, query),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "pooled DoH attempt timed out"))?
+}
+
 /// Dials a fresh tunneled stream and completes the TLS handshake for a DoH upstream.
 ///
 /// In v2 mode the dial opens a Control-lane v2 TCP stream and never uses
@@ -4090,6 +4117,7 @@ async fn resolve_doh_over_beam(
             port,
             prefix,
             query,
+            query_timeout,
         ),
     )
     .await
@@ -4107,6 +4135,7 @@ async fn resolve_doh_with_slot(
     port: u16,
     prefix: &[u8],
     query: &[u8],
+    query_timeout: Duration,
 ) -> io::Result<Vec<u8>> {
     let (pooled, pooled_gen) = doh_pool.take(Instant::now());
     let (mut tls, dial_gen, dial_mux_gen, from_pool) = match pooled {
@@ -4126,7 +4155,13 @@ async fn resolve_doh_with_slot(
             (tls, fresh_clear_gen, fresh_mux_gen, false)
         }
     };
-    match send_doh_http_request(&mut tls, prefix, query).await {
+    let pooled_attempt_timeout = pooled_doh_attempt_timeout(query_timeout);
+    let first_result = if from_pool {
+        send_doh_pooled_http_request(&mut tls, prefix, query, pooled_attempt_timeout).await
+    } else {
+        send_doh_http_request(&mut tls, prefix, query).await
+    };
+    match first_result {
         Ok((body, reusable)) => {
             if reusable {
                 if from_pool {
@@ -4143,7 +4178,14 @@ async fn resolve_doh_with_slot(
             // returned concurrently is reused instead of dialing.
             let (pooled2, gen2) = doh_pool.take(Instant::now());
             if let Some(mut retry) = pooled2 {
-                match send_doh_http_request(&mut retry, prefix, query).await {
+                match send_doh_pooled_http_request(
+                    &mut retry,
+                    prefix,
+                    query,
+                    pooled_attempt_timeout,
+                )
+                .await
+                {
                     Ok((body, reusable)) => {
                         if reusable {
                             doh_pool.put(retry, gen2, Instant::now());

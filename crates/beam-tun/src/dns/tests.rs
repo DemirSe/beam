@@ -1576,6 +1576,22 @@ async fn doh_keepalive_reuses_single_stream_for_sequential_queries() {
     srv_task.await.expect("server done");
 }
 
+#[test]
+fn pooled_doh_attempt_timeout_caps_and_leaves_fresh_dial_budget() {
+    assert_eq!(
+        pooled_doh_attempt_timeout(DEFAULT_QUERY_TIMEOUT),
+        DOH_POOLED_ATTEMPT_TIMEOUT_CAP
+    );
+    let small = Duration::from_millis(800);
+    let sub = pooled_doh_attempt_timeout(small);
+    assert_eq!(sub, Duration::from_millis(200));
+    assert!(
+        sub + sub < small,
+        "two pooled attempts must leave budget for a fresh dial"
+    );
+    assert_eq!(pooled_doh_attempt_timeout(Duration::ZERO), Duration::ZERO);
+}
+
 #[tokio::test]
 async fn keepalive_pool_reuses_expires_bounds_and_clears() {
     let t0 = Instant::now();
@@ -3856,6 +3872,7 @@ enum MockDohAction {
     Answer(Ipv4Addr, u32),
     Http500,
     Servfail,
+    Hang,
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -3949,6 +3966,12 @@ async fn start_mock_doh_server(
                             .and_then(|mut q| q.pop_front())
                             .unwrap_or(fallback);
                         let (head, body, close) = match action {
+                            MockDohAction::Hang => {
+                                // Half-open stream: request bytes were read,
+                                // no response is ever written or closed.
+                                std::future::pending::<()>().await;
+                                break;
+                            }
                             MockDohAction::Answer(ip, ttl) => {
                                 let mut body = build_a_response(&query, ip, ttl);
                                 body[0] = 0;
@@ -4204,6 +4227,68 @@ async fn mock_doh_pool_evicts_stream_on_http_500() {
     );
     assert_eq!(doh.conn_count(), 2, "replacement stream must be reused");
     assert_eq!(doh.request_count(), 4);
+
+    reality_task.abort();
+    doh.task.abort();
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[tokio::test]
+async fn mock_doh_half_open_pooled_stream_falls_back_to_fresh_dial() {
+    let (mut interceptor, mut tun_rx, doh, reality_task) = mock_doh_interceptor(
+        vec![
+            MockDohAction::Answer(Ipv4Addr::new(1, 1, 1, 1), 120),
+            MockDohAction::Hang,
+            MockDohAction::Answer(Ipv4Addr::new(2, 2, 2, 2), 120),
+        ],
+        MockDohAction::Answer(Ipv4Addr::new(9, 9, 9, 9), 60),
+    )
+    .await;
+    let query_timeout = Duration::from_secs(1);
+    Arc::get_mut(&mut interceptor.dns_config)
+        .expect("unique dns config before queries")
+        .query_timeout = query_timeout;
+    let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_103);
+    let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
+
+    // First query dials fresh and leaves a warm pooled connection behind.
+    interceptor.handle_query(src, dst, &build_query(0x4001, "warm.example", 1));
+    let payload = mock_doh_next_payload(&mut tun_rx).await;
+    assert_eq!(
+        parse_dns_response_meta(&payload).1,
+        vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))]
+    );
+    assert_eq!(doh.conn_count(), 1);
+    assert_eq!(interceptor.doh_pool.len(), 1);
+
+    // Second query reuses the pooled connection, which accepts the request
+    // and never replies. The stale attempt must time out early enough for a
+    // fresh dial to answer inside the outer query_timeout.
+    let started = Instant::now();
+    interceptor.handle_query(src, dst, &build_query(0x4002, "half-open.example", 1));
+    let payload = mock_doh_next_payload(&mut tun_rx).await;
+    assert_eq!(u16::from_be_bytes([payload[0], payload[1]]), 0x4002);
+    assert_ne!(
+        payload[3] & 0x0f,
+        2,
+        "half-open pooled stream must not end in SERVFAIL"
+    );
+    assert_eq!(
+        parse_dns_response_meta(&payload).1,
+        vec![IpAddr::V4(Ipv4Addr::new(2, 2, 2, 2))],
+        "answer must come from the fresh dial fallback"
+    );
+    assert!(
+        started.elapsed() < query_timeout,
+        "fresh fallback must complete before the outer query_timeout: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        doh.conn_count(),
+        2,
+        "half-open pooled stream must be replaced by a fresh dial"
+    );
+    assert_eq!(doh.request_count(), 3);
 
     reality_task.abort();
     doh.task.abort();
