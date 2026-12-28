@@ -941,8 +941,8 @@ async fn direct_auth_failure_bad_pin_and_replay_are_silent() {
         .await
         .expect_err("bad pin must fail");
         assert!(
-            !matches!(error, DirectError::Unsupported),
-            "bad pin is a hard TLS error, got {error:?}"
+            matches!(&error, DirectError::Client(_)),
+            "bad pin is a hard TLS Client error, got {error:?}"
         );
         assert!(matches!(
             server.next_outcome().await,
@@ -1251,6 +1251,76 @@ async fn direct_v3_like_server_is_ambiguous_and_explicit_unsupported_is_unsuppor
         assert!(matches!(&error, DirectError::Unsupported));
         assert!(error.is_unsupported());
         mock_task.await.expect("mock task join");
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_tls_handshake_reset_and_eof_are_ambiguous() {
+    let _guard = test_guard().await;
+    timeout(TEST_TIMEOUT, async {
+        let TlsMaterial {
+            client: client_tls, ..
+        } = tls_material();
+        let client = client_config(Arc::clone(&client_tls), test_key(0x11));
+        let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443);
+
+        // Peer accepts TCP then resets during the TLS handshake.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind handshake reset listener");
+        let reset_addr = listener.local_addr().expect("reset listener addr");
+        let reset_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept reset peer");
+            stream.set_zero_linger().expect("zero linger");
+            drop(stream);
+        });
+        let error = open_direct_tcp(reset_addr, &client, target.clone())
+            .await
+            .expect_err("TLS handshake reset must not open Direct");
+        assert!(
+            matches!(error, DirectError::Ambiguous),
+            "TLS handshake reset must be Ambiguous, got {error:?}"
+        );
+        reset_task.await.expect("reset task join");
+
+        // Peer accepts TCP then closes before the TLS handshake completes.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind handshake EOF listener");
+        let eof_addr = listener.local_addr().expect("EOF listener addr");
+        let eof_task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept EOF peer");
+            let _ = stream.shutdown().await;
+            drop(stream);
+        });
+        let error = open_direct_tcp(eof_addr, &client, target.clone())
+            .await
+            .expect_err("TLS handshake EOF must not open Direct");
+        assert!(
+            matches!(error, DirectError::Ambiguous),
+            "TLS handshake EOF must be Ambiguous, got {error:?}"
+        );
+        eof_task.await.expect("EOF task join");
+
+        // A real dial failure stays a Client error for outage accounting.
+        let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind dial failure probe");
+        let refused_addr = probe.local_addr().expect("probe addr");
+        drop(probe);
+        let error = open_direct_tcp(refused_addr, &client, target)
+            .await
+            .expect_err("refused dial must fail");
+        assert!(
+            matches!(
+                &error,
+                DirectError::Client(V2ClientError::Io(error))
+                    if error.kind() == ErrorKind::ConnectionRefused
+            ),
+            "refused dial must stay a Client error, got {error:?}"
+        );
     })
     .await
     .expect("test timed out");

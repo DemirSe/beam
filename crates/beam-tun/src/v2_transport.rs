@@ -1743,6 +1743,20 @@ pub(crate) mod test_support {
     pub(crate) async fn start_test_v2_server_with_direct_cap(
         max_direct_per_user: Option<usize>,
     ) -> (SocketAddr, Arc<V2EngineConfig>, tokio::task::JoinHandle<()>) {
+        start_test_v2_server_inner(max_direct_per_user, None).await
+    }
+
+    /// Starts a loopback v2 server whose second TCP connection is reset
+    /// immediately after accept, before the TLS handshake can complete.
+    pub(crate) async fn start_test_v2_server_resetting_second_connection()
+    -> (SocketAddr, Arc<V2EngineConfig>, tokio::task::JoinHandle<()>) {
+        start_test_v2_server_inner(None, Some(2)).await
+    }
+
+    async fn start_test_v2_server_inner(
+        max_direct_per_user: Option<usize>,
+        reset_connection: Option<usize>,
+    ) -> (SocketAddr, Arc<V2EngineConfig>, tokio::task::JoinHandle<()>) {
         use beam_core::v2::auth::{IdentityStore, UserIdentity};
         use beam_core::v2::server::{V2ServerConfig, handle_connection};
         use beam_core::v2::tls::{build_server_config, encode_cert_pin, generate_self_signed};
@@ -1772,10 +1786,17 @@ pub(crate) mod test_support {
         }
         let server_config = Arc::new(server_config);
         let task = tokio::spawn(async move {
+            let mut accepted = 0usize;
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     break;
                 };
+                accepted += 1;
+                if reset_connection == Some(accepted) {
+                    let _ = stream.set_zero_linger();
+                    drop(stream);
+                    continue;
+                }
                 let config = Arc::clone(&server_config);
                 tokio::spawn(async move {
                     let _ = handle_connection(stream, config).await;
@@ -1790,6 +1811,8 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use super::*;
     use tokio::time::timeout;
 
@@ -2228,6 +2251,35 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
             }
         });
         (addr, task)
+    }
+
+    async fn spawn_counting_sink() -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind counting sink");
+        let addr = listener.local_addr().expect("counting sink addr");
+        let total = Arc::new(AtomicUsize::new(0));
+        let task_total = Arc::clone(&total);
+        let task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let total = Arc::clone(&task_total);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 16 * 1024];
+                    loop {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                total.fetch_add(n, Ordering::AcqRel);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (addr, total, task)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3223,6 +3275,69 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
 
             drop(heavy);
             transport.reset().await;
+            server_task.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_handshake_reset_falls_back_to_mux_and_sets_ambiguous_cooldown() {
+        use beam_core::v2::BULK_THRESHOLD_BYTES;
+        use tokio::io::AsyncWriteExt;
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let (_addr, config, server_task) =
+                test_support::start_test_v2_server_resetting_second_connection().await;
+            let (sink, sink_total, sink_task) = spawn_counting_sink().await;
+            let activity = Arc::new(TunnelActivity::new());
+            let transport = V2Transport::new(
+                config,
+                Some(Arc::clone(&activity)),
+                Arc::new(DropCounters::default()),
+            );
+
+            let heavy = open_and_mark_heavy(&transport, sink).await;
+            let mux = transport.ensure_connected().await.expect("connect mux");
+
+            // The Direct TLS handshake is reset; the heavy flow must fall back
+            // to the healthy mux Bulk lane instead of failing the flow.
+            let mut fallback = tokio::time::timeout(
+                Duration::from_secs(5),
+                transport.open_tcp_admitted(sink, V2GateAdmission::Normal),
+            )
+            .await
+            .expect("fallback flow timeout")
+            .expect("handshake reset must fall back to mux");
+            assert!(matches!(fallback, V2TcpStream::Mux(_)));
+            assert_eq!(mux.bulk_epoch(), 1, "fallback must open the Bulk lane");
+            assert!(
+                transport.inner.direct_cooldown_active(),
+                "handshake reset must set the Ambiguous cooldown"
+            );
+            assert_eq!(
+                activity.dial_failure_count(),
+                0,
+                "ambiguous Direct fallback must not record a dial failure"
+            );
+            assert_eq!(activity.consecutive_failure_count(), 0);
+
+            fallback
+                .write_all(b"fallback-ok")
+                .await
+                .expect("write fallback flow");
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while sink_total.load(Ordering::Acquire) < BULK_THRESHOLD_BYTES + 11 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("fallback payload must reach the sink");
+
+            drop(fallback);
+            drop(heavy);
+            transport.reset().await;
+            sink_task.abort();
             server_task.abort();
         })
         .await

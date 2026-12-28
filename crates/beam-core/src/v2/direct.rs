@@ -122,6 +122,27 @@ fn validate_direct_target(target: &TargetAddr) -> Result<(), DirectError> {
     .map_err(|_| DirectError::InvalidTarget)
 }
 
+fn is_handshake_close(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::ConnectionReset
+            | ErrorKind::UnexpectedEof
+            | ErrorKind::BrokenPipe
+            | ErrorKind::ConnectionAborted
+    )
+}
+
+fn map_direct_connect_error(error: V2ClientError) -> DirectError {
+    match error {
+        V2ClientError::AuthRejected => DirectError::Ambiguous,
+        V2ClientError::Io(error) if is_handshake_close(&error) => DirectError::Ambiguous,
+        V2ClientError::Frame(FrameError::Io(error)) if is_handshake_close(&error) => {
+            DirectError::Ambiguous
+        }
+        other => DirectError::Client(other),
+    }
+}
+
 /// Opens a dedicated `Direct` stream to `target` at `server_addr`.
 pub async fn open_direct_tcp(
     server_addr: SocketAddr,
@@ -152,10 +173,12 @@ where
     {
         Ok(session) => session,
         // An older v3 server rejects the unknown channel byte exactly like a
-        // failed authentication: it closes silently. Treat it as ambiguous so
-        // the caller can fall back to the Bulk mux with only a short backoff.
-        Err(V2ClientError::AuthRejected) => return Err(DirectError::Ambiguous),
-        Err(error) => return Err(DirectError::Client(error)),
+        // failed authentication: it closes silently. A peer reset, abort, or
+        // EOF during the TLS handshake is also ambiguous, so the caller falls
+        // back to the Bulk mux with only a short backoff. Real dial failures,
+        // timeouts, certificate/TLS protocol errors, and auth failures stay
+        // distinct.
+        Err(error) => return Err(map_direct_connect_error(error)),
     };
     if !extra_sent {
         session.send(&open).await?;
