@@ -579,6 +579,7 @@ async fn wait_port(addr: SocketAddr, child: &mut ManagedChild, timeout: Duration
 struct Target {
     addr: SocketAddr,
     handle: tokio::task::JoinHandle<()>,
+    warm_done: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
 impl Drop for Target {
@@ -587,19 +588,46 @@ impl Drop for Target {
     }
 }
 
-async fn spawn_tcp_sender(per_conn_bytes: usize, conns: usize) -> Result<Target> {
+impl Target {
+    async fn wait_warm(&mut self) -> Result<()> {
+        let Some(done) = self.warm_done.take() else {
+            return Ok(());
+        };
+        tokio::time::timeout(Duration::from_secs(5), done)
+            .await
+            .map_err(|_| io::Error::other("warm connection teardown timed out"))?
+            .map_err(|_| io::Error::other("warm connection teardown ended early"))?;
+        Ok(())
+    }
+}
+
+async fn spawn_tcp_sender(per_conn_bytes: usize, conns: usize, prewarm: bool) -> Result<Target> {
     let listener = AsyncTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let addr = listener.local_addr()?;
+    let (warm_tx, warm_rx) = if prewarm {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
     let handle = tokio::spawn(async move {
         let mut set = JoinSet::new();
-        for _ in 0..conns {
+        let mut warm_tx = warm_tx;
+        for index in 0..conns + usize::from(prewarm) {
             let Ok((mut socket, _)) = listener.accept().await else {
                 break;
             };
             let _ = socket.set_nodelay(true);
+            let is_warm = prewarm && index == 0;
+            let bytes = if is_warm {
+                WARM_HEAVY_BYTES
+            } else {
+                per_conn_bytes
+            };
+            let done = if is_warm { warm_tx.take() } else { None };
             set.spawn(async move {
                 let chunk = vec![0xab_u8; 64 * 1024];
-                let mut remaining = per_conn_bytes;
+                let mut remaining = bytes;
                 while remaining > 0 {
                     let n = remaining.min(chunk.len());
                     if socket.write_all(&chunk[..n]).await.is_err() {
@@ -608,27 +636,49 @@ async fn spawn_tcp_sender(per_conn_bytes: usize, conns: usize) -> Result<Target>
                     remaining -= n;
                 }
                 let _ = socket.shutdown().await;
+                drop(socket);
+                if let Some(done) = done {
+                    let _ = done.send(());
+                }
             });
         }
         while set.join_next().await.is_some() {}
     });
-    Ok(Target { addr, handle })
+    Ok(Target {
+        addr,
+        handle,
+        warm_done: warm_rx,
+    })
 }
 
-async fn spawn_tcp_sink(per_conn_bytes: usize, conns: usize) -> Result<Target> {
+async fn spawn_tcp_sink(per_conn_bytes: usize, conns: usize, prewarm: bool) -> Result<Target> {
     let listener = AsyncTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let addr = listener.local_addr()?;
+    let (warm_tx, warm_rx) = if prewarm {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
     let handle = tokio::spawn(async move {
         let mut set = JoinSet::new();
-        for _ in 0..conns {
+        let mut warm_tx = warm_tx;
+        for index in 0..conns + usize::from(prewarm) {
             let Ok((mut socket, _)) = listener.accept().await else {
                 break;
             };
             let _ = socket.set_nodelay(true);
+            let is_warm = prewarm && index == 0;
+            let bytes = if is_warm {
+                WARM_HEAVY_BYTES
+            } else {
+                per_conn_bytes
+            };
+            let done = if is_warm { warm_tx.take() } else { None };
             set.spawn(async move {
                 let mut buf = vec![0u8; 64 * 1024];
                 let mut got = 0usize;
-                while got < per_conn_bytes {
+                while got < bytes {
                     match socket.read(&mut buf).await {
                         Ok(0) | Err(_) => break,
                         Ok(n) => got += n,
@@ -636,11 +686,19 @@ async fn spawn_tcp_sink(per_conn_bytes: usize, conns: usize) -> Result<Target> {
                 }
                 let _ = socket.write_all(b"OK").await;
                 let _ = socket.shutdown().await;
+                drop(socket);
+                if let Some(done) = done {
+                    let _ = done.send(());
+                }
             });
         }
         while set.join_next().await.is_some() {}
     });
-    Ok(Target { addr, handle })
+    Ok(Target {
+        addr,
+        handle,
+        warm_done: warm_rx,
+    })
 }
 
 async fn spawn_tcp_echo() -> Result<Target> {
@@ -667,7 +725,11 @@ async fn spawn_tcp_echo() -> Result<Target> {
             });
         }
     });
-    Ok(Target { addr, handle })
+    Ok(Target {
+        addr,
+        handle,
+        warm_done: None,
+    })
 }
 
 async fn spawn_udp_echo() -> Result<Target> {
@@ -682,7 +744,11 @@ async fn spawn_udp_echo() -> Result<Target> {
             let _ = socket.send_to(&buf[..n], peer).await;
         }
     });
-    Ok(Target { addr, handle })
+    Ok(Target {
+        addr,
+        handle,
+        warm_done: None,
+    })
 }
 
 async fn spawn_http_target() -> Result<Target> {
@@ -715,7 +781,11 @@ async fn spawn_http_target() -> Result<Target> {
             });
         }
     });
-    Ok(Target { addr, handle })
+    Ok(Target {
+        addr,
+        handle,
+        warm_done: None,
+    })
 }
 
 async fn spawn_dns_responder() -> Result<Target> {
@@ -737,7 +807,11 @@ async fn spawn_dns_responder() -> Result<Target> {
             let _ = socket.send_to(&reply, peer).await;
         }
     });
-    Ok(Target { addr, handle })
+    Ok(Target {
+        addr,
+        handle,
+        warm_done: None,
+    })
 }
 
 fn dns_query(id: u16) -> Vec<u8> {
@@ -948,10 +1022,12 @@ async fn download_flow(proxy: SocketAddr, target: SocketAddr, bytes: usize) -> i
     Ok(())
 }
 
-async fn warm_heavy_download(proxy: SocketAddr, target: SocketAddr) -> Result<()> {
-    let mut stream = tokio::time::timeout(Duration::from_secs(5), socks5_connect(proxy, target))
-        .await
-        .map_err(|_| io::Error::other("warm download connect timed out"))??;
+async fn warm_heavy_download(proxy: SocketAddr, target: &mut Target) -> Result<()> {
+    let target_addr = target.addr;
+    let mut stream =
+        tokio::time::timeout(Duration::from_secs(5), socks5_connect(proxy, target_addr))
+            .await
+            .map_err(|_| io::Error::other("warm download connect timed out"))??;
     let mut buf = vec![0u8; 64 * 1024];
     let mut got = 0usize;
     while got < WARM_HEAVY_BYTES {
@@ -963,13 +1039,15 @@ async fn warm_heavy_download(proxy: SocketAddr, target: SocketAddr) -> Result<()
         }
         got += n;
     }
-    Ok(())
+    target.wait_warm().await
 }
 
-async fn warm_heavy_upload(proxy: SocketAddr, target: SocketAddr) -> Result<()> {
-    let mut stream = tokio::time::timeout(Duration::from_secs(5), socks5_connect(proxy, target))
-        .await
-        .map_err(|_| io::Error::other("warm upload connect timed out"))??;
+async fn warm_heavy_upload(proxy: SocketAddr, target: &mut Target) -> Result<()> {
+    let target_addr = target.addr;
+    let mut stream =
+        tokio::time::timeout(Duration::from_secs(5), socks5_connect(proxy, target_addr))
+            .await
+            .map_err(|_| io::Error::other("warm upload connect timed out"))??;
     let chunk = vec![0x5a_u8; 64 * 1024];
     let mut sent = 0usize;
     while sent < WARM_HEAVY_BYTES {
@@ -979,7 +1057,7 @@ async fn warm_heavy_upload(proxy: SocketAddr, target: SocketAddr) -> Result<()> 
             .map_err(|_| io::Error::other("warm upload write timed out"))??;
         sent += n;
     }
-    Ok(())
+    target.wait_warm().await
 }
 
 async fn measure_download(
@@ -988,9 +1066,9 @@ async fn measure_download(
     bytes_per_flow: usize,
     prewarm: bool,
 ) -> Result<f64> {
-    let target = spawn_tcp_sender(bytes_per_flow, flows + usize::from(prewarm)).await?;
+    let mut target = spawn_tcp_sender(bytes_per_flow, flows, prewarm).await?;
     if prewarm {
-        warm_heavy_download(proxy, target.addr).await?;
+        warm_heavy_download(proxy, &mut target).await?;
     }
     let started = Instant::now();
     let mut tasks = Vec::with_capacity(flows);
@@ -1031,9 +1109,9 @@ async fn measure_upload(
     bytes_per_flow: usize,
     prewarm: bool,
 ) -> Result<f64> {
-    let target = spawn_tcp_sink(bytes_per_flow, flows + usize::from(prewarm)).await?;
+    let mut target = spawn_tcp_sink(bytes_per_flow, flows, prewarm).await?;
     if prewarm {
-        warm_heavy_upload(proxy, target.addr).await?;
+        warm_heavy_upload(proxy, &mut target).await?;
     }
     let started = Instant::now();
     let mut tasks = Vec::with_capacity(flows);
@@ -1102,9 +1180,9 @@ async fn measure_loaded_ping(
     prewarm: bool,
 ) -> Result<(f64, f64, u64)> {
     let echo = spawn_tcp_echo().await?;
-    let sender = spawn_tcp_sender(download_bytes, 1 + usize::from(prewarm)).await?;
+    let mut sender = spawn_tcp_sender(download_bytes, 1, prewarm).await?;
     if prewarm {
-        warm_heavy_download(proxy, sender.addr).await?;
+        warm_heavy_download(proxy, &mut sender).await?;
     }
     let mut errors = 0u64;
     let mut stream = tokio::time::timeout(Duration::from_secs(5), socks5_connect(proxy, echo.addr))
@@ -1163,11 +1241,11 @@ async fn measure_simul(
     bytes_per_flow: usize,
     prewarm: bool,
 ) -> Result<(f64, u64)> {
-    let dl_target = spawn_tcp_sender(bytes_per_flow, 1 + usize::from(prewarm)).await?;
-    let ul_target = spawn_tcp_sink(bytes_per_flow, 1 + usize::from(prewarm)).await?;
+    let mut dl_target = spawn_tcp_sender(bytes_per_flow, 1, prewarm).await?;
+    let mut ul_target = spawn_tcp_sink(bytes_per_flow, 1, prewarm).await?;
     if prewarm {
-        warm_heavy_download(proxy, dl_target.addr).await?;
-        warm_heavy_upload(proxy, ul_target.addr).await?;
+        warm_heavy_download(proxy, &mut dl_target).await?;
+        warm_heavy_upload(proxy, &mut ul_target).await?;
     }
     let started = Instant::now();
     let flows = async {
@@ -1570,13 +1648,11 @@ async fn measure_sustained(
         let errors = Arc::clone(&errors);
         workers.spawn(async move {
             while Instant::now() < deadline {
-                let Ok(target) =
-                    spawn_tcp_sender(SUSTAIN_CHUNK_BYTES, 1 + usize::from(prewarm)).await
-                else {
+                let Ok(mut target) = spawn_tcp_sender(SUSTAIN_CHUNK_BYTES, 1, prewarm).await else {
                     errors.fetch_add(1, Ordering::Relaxed);
                     break;
                 };
-                if prewarm && warm_heavy_download(proxy, target.addr).await.is_err() {
+                if prewarm && warm_heavy_download(proxy, &mut target).await.is_err() {
                     errors.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
@@ -1607,13 +1683,11 @@ async fn measure_sustained(
         let errors = Arc::clone(&errors);
         workers.spawn(async move {
             while Instant::now() < deadline {
-                let Ok(target) =
-                    spawn_tcp_sink(SUSTAIN_CHUNK_BYTES, 1 + usize::from(prewarm)).await
-                else {
+                let Ok(mut target) = spawn_tcp_sink(SUSTAIN_CHUNK_BYTES, 1, prewarm).await else {
                     errors.fetch_add(1, Ordering::Relaxed);
                     break;
                 };
-                if prewarm && warm_heavy_upload(proxy, target.addr).await.is_err() {
+                if prewarm && warm_heavy_upload(proxy, &mut target).await.is_err() {
                     errors.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
