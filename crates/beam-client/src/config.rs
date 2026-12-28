@@ -11,7 +11,7 @@ use base64::Engine as _;
 use beam_core::client::BeamClientConfig;
 use beam_core::reality::RealityClientConfig;
 use beam_core::v2::client::{
-    DEFAULT_CONNECT_TIMEOUT, DEFAULT_IO_TIMEOUT, DEFAULT_MAX_STREAMS_PER_LANE, V2ClientConfig,
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_STREAMS_PER_LANE, V2ClientConfig,
 };
 use beam_core::v2::link;
 use beam_tun::{
@@ -37,6 +37,9 @@ const MAX_TCP_SOCKET_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 
 /// Upper bound for a v2 TLS/auth handshake, independent of the 24 h v1 limit.
 const V2_MAX_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Upper bound for a v2 client I/O deadline, matching the 24 h validation cap.
+const V2_MAX_IO_TIMEOUT: Duration = Duration::from_secs(86_400);
 
 /// Maximum number of `[tun] bypass_cidrs` entries.
 const MAX_BYPASS_CIDRS: usize = 16;
@@ -199,6 +202,9 @@ pub struct LimitsSection {
     /// Whether `handshake_timeout_ms` was explicitly set in TOML; an omitted
     /// value keeps the v2 client's own default instead of the v1 10 s default.
     handshake_timeout_overridden: bool,
+    /// Whether `idle_timeout_ms` was explicitly set in TOML; an omitted value
+    /// keeps the v2 client's 10 s I/O default instead of the v1 300 s default.
+    idle_timeout_overridden: bool,
 }
 
 impl Default for LimitsSection {
@@ -209,6 +215,7 @@ impl Default for LimitsSection {
             handshake_timeout_ms: default_handshake_timeout_ms(),
             idle_timeout_ms: default_idle_timeout_ms(),
             handshake_timeout_overridden: false,
+            idle_timeout_overridden: false,
         }
     }
 }
@@ -227,8 +234,8 @@ impl<'de> Deserialize<'de> for LimitsSection {
             max_udp_sessions: usize,
             #[serde(default)]
             handshake_timeout_ms: Option<u64>,
-            #[serde(default = "default_idle_timeout_ms")]
-            idle_timeout_ms: u64,
+            #[serde(default)]
+            idle_timeout_ms: Option<u64>,
         }
 
         let raw = RawLimits::deserialize(deserializer)?;
@@ -238,8 +245,9 @@ impl<'de> Deserialize<'de> for LimitsSection {
             handshake_timeout_ms: raw
                 .handshake_timeout_ms
                 .unwrap_or_else(default_handshake_timeout_ms),
-            idle_timeout_ms: raw.idle_timeout_ms,
+            idle_timeout_ms: raw.idle_timeout_ms.unwrap_or_else(default_idle_timeout_ms),
             handshake_timeout_overridden: raw.handshake_timeout_ms.is_some(),
+            idle_timeout_overridden: raw.idle_timeout_ms.is_some(),
         })
     }
 }
@@ -717,8 +725,10 @@ impl ClientFileConfig {
                     v2_client.connect_timeout = handshake.min(DEFAULT_CONNECT_TIMEOUT);
                     v2_client.handshake_timeout = handshake;
                 }
-                v2_client.io_timeout =
-                    Duration::from_millis(limits.idle_timeout_ms).min(DEFAULT_IO_TIMEOUT);
+                if limits.idle_timeout_overridden {
+                    v2_client.io_timeout =
+                        Duration::from_millis(limits.idle_timeout_ms).min(V2_MAX_IO_TIMEOUT);
+                }
                 v2_client.max_streams_per_lane =
                     limits.max_tcp_connections.min(DEFAULT_MAX_STREAMS_PER_LANE);
 
@@ -1731,7 +1741,7 @@ mod tests {
     }
 
     #[test]
-    fn v2_limits_keep_safe_defaults_and_cap_large_overrides() {
+    fn v2_limits_keep_safe_defaults_and_respect_bounded_io_timeout() {
         let pin = test_v2_pin();
         let link = test_v2_link("127.0.0.1:8443", Some(&pin));
         let defaults = ClientFileConfig::parse_and_validate(&v2_config(&link, false))
@@ -1742,6 +1752,17 @@ mod tests {
         assert_eq!(v2.client.io_timeout, Duration::from_millis(10_000));
         assert_eq!(v2.client.max_streams_per_lane, 128);
 
+        // Omitted idle_timeout_ms keeps the 10 s v2 default even when other
+        // limits are set explicitly.
+        let other = v2_config(&link, false).replace(
+            "[log]",
+            "[limits]\nmax_tcp_connections = 64\nhandshake_timeout_ms = 4500\n\n[log]",
+        );
+        let cfg = ClientFileConfig::parse_and_validate(&other).expect("v2 limits valid");
+        let v2 = cfg.v2.as_ref().expect("v2 selected");
+        assert_eq!(v2.client.io_timeout, Duration::from_millis(10_000));
+
+        // Explicit >10 s I/O timeouts are respected within the bounded range.
         let large = v2_config(&link, false).replace(
             "[log]",
             "[limits]\nmax_tcp_connections = 4096\nmax_udp_sessions = 4096\n\
@@ -1751,11 +1772,18 @@ mod tests {
         let v2 = cfg.v2.as_ref().expect("v2 selected");
         assert_eq!(v2.client.connect_timeout, Duration::from_millis(5_000));
         assert_eq!(v2.client.handshake_timeout, Duration::from_millis(10_000));
-        assert_eq!(v2.client.io_timeout, Duration::from_millis(10_000));
+        assert_eq!(v2.client.io_timeout, Duration::from_millis(300_000));
         assert_eq!(v2.client.max_streams_per_lane, 128);
         assert_eq!(cfg.engine.max_tcp_connections, 128);
         assert_eq!(cfg.engine.udp.max_sessions, 96);
         assert_eq!(cfg.tcp_stack.max_connections, 128);
+
+        let max = v2_config(&link, false)
+            .replace("[log]", "[limits]\nidle_timeout_ms = 86400000\n\n[log]");
+        let cfg = ClientFileConfig::parse_and_validate(&max).expect("max v2 timeout valid");
+        let v2 = cfg.v2.as_ref().expect("v2 selected");
+        assert_eq!(v2.client.io_timeout, V2_MAX_IO_TIMEOUT);
+        assert_eq!(v2.client.io_timeout, Duration::from_millis(86_400_000));
     }
 
     #[test]
@@ -1828,6 +1856,10 @@ mod tests {
             ),
             (
                 "idle_timeout_ms = 999",
+                "idle_timeout_ms must be in 1000..=86400000",
+            ),
+            (
+                "idle_timeout_ms = 86400001",
                 "idle_timeout_ms must be in 1000..=86400000",
             ),
         ] {

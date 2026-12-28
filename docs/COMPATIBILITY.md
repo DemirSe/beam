@@ -406,6 +406,22 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   candidate-only update replaces the shared dial list. A lazy `Bulk` lane
   connect reads the latest list instead of the snapshot taken at `Control`
   connect.
+- A v2 client respects an explicit `[limits] idle_timeout_ms` as its I/O
+  deadline, within the validated `1000..=86_400_000` ms range and capped at
+  86400 s (24 h). When `idle_timeout_ms` is omitted, the v2 I/O timeout stays at
+  the 10 s default instead of the v1 300 s default. The v2 connect and
+  handshake defaults stay unchanged.
+- v2 client candidate sockets apply best-effort outer TCP tuning. Pre-connect
+  `TCP_MAXSEG=1400` applies only on Android production and Linux test builds,
+  matching v1. On Linux/Android the primary candidate uses
+  `TCP_FASTOPEN_CONNECT` under the shared process-wide TFO breaker: two
+  consecutive TFO connect/handshake timeouts, or two non-TFO fallback wins
+  while the TFO primary attempt is still pending, disable TFO for 10 minutes;
+  a winning TFO dial clears the consecutive count. After connect, sockets set
+  `TCP_NODELAY`; Linux/Android also set `TCP_QUICKACK` and
+  `TCP_NOTSENT_LOWAT=256 KiB`, and Linux/Android/Windows set
+  `TCP_USER_TIMEOUT=30 s`. Option failures log at `debug` and never abort the
+  dial. The socket protector still runs before `connect`.
 - The Beam v2 wire protocol version is 3 (`PROTOCOL_VERSION = 3`). This bump
   from version 2 adds the `StreamHalfClose` frame. A peer with a different
   version receives `AuthAck(VersionMismatch)`.

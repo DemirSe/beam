@@ -8,6 +8,7 @@
 use std::fmt;
 use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -44,6 +45,26 @@ pub const DEFAULT_MAX_STREAMS_PER_LANE: usize = 128;
 
 /// Hard upper bound for [`V2ClientConfig::max_streams_per_lane`].
 pub const MAX_STREAMS_PER_LANE: usize = 512;
+
+/// Pre-connect upstream MSS clamp for Android production and Linux tests,
+/// matching the v1 client.
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+const UPSTREAM_TCP_MSS: u16 = 1400;
+
+/// Upstream `TCP_USER_TIMEOUT` matching the v1 client default.
+const UPSTREAM_TCP_USER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Initial upstream `TCP_NOTSENT_LOWAT` matching the v1 Linux/Android client.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const UPSTREAM_TCP_NOTSENT_LOWAT: u32 = 256 * 1024;
+
+/// Once-per-process diagnostics for best-effort v2 socket option failures.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+static V2_TCP_FASTOPEN_CONNECT_LOGGED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(target_os = "linux", target_os = "android"))]
+static V2_TCP_QUICKACK_LOGGED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(target_os = "linux", target_os = "android"))]
+static V2_TCP_NOTSENT_LOWAT_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// Errors returned by Beam v2 client operations.
 ///
@@ -344,7 +365,17 @@ impl V2Session {
             )));
         }
 
-        let attempt_config = Arc::new(AttemptConfig::from_client_config(config));
+        let primary_addr = crate::happy_eyeballs::interleave_address_families(&addrs)
+            .first()
+            .copied();
+        let tfo_breaker_armed = crate::client::tfo_enabled_for_dial(addrs.len());
+        let attempt_config = Arc::new(AttemptConfig::from_client_config(
+            config,
+            primary_addr,
+            tfo_breaker_armed,
+        ));
+        let tfo_timeout_recorded = Arc::new(AtomicBool::new(false));
+        let primary_attempt_finished = Arc::new(AtomicBool::new(false));
         let fatal_error: Arc<Mutex<Option<V2ClientError>>> = Arc::new(Mutex::new(None));
         let last_error: Arc<Mutex<Option<V2ClientError>>> = Arc::new(Mutex::new(None));
         let fatal_notify = Arc::new(Notify::new());
@@ -360,7 +391,15 @@ impl V2Session {
                     let fatal_error = Arc::clone(&fatal_error);
                     let last_error = Arc::clone(&last_error);
                     let fatal_notify = Arc::clone(&fatal_notify);
+                    let tfo_timeout_recorded = Arc::clone(&tfo_timeout_recorded);
+                    let primary_attempt_finished = Arc::clone(&primary_attempt_finished);
                     let extra_frame = extra_frame.clone();
+                    let candidate_tfo = crate::client::tfo_for_candidate(
+                        attempt_config.tfo_breaker_armed,
+                        attempt_config.primary_addr,
+                        addr,
+                    );
+                    let is_primary_addr = attempt_config.primary_addr == Some(addr);
                     async move {
                         if fatal_error
                             .lock()
@@ -372,7 +411,7 @@ impl V2Session {
                                 "candidate attempt aborted",
                             ));
                         }
-                        match Self::attempt_candidate(
+                        let result = Self::attempt_candidate(
                             addr,
                             server_name,
                             &attempt_config,
@@ -381,9 +420,12 @@ impl V2Session {
                             extra_frame.as_deref(),
                             deadline,
                         )
-                        .await
-                        {
-                            Ok(session) => Ok(session),
+                        .await;
+                        if is_primary_addr {
+                            primary_attempt_finished.store(true, Ordering::Release);
+                        }
+                        match result {
+                            Ok(session) => Ok((addr, session)),
                             Err(AttemptError::Fatal(error)) => {
                                 let mut slot = fatal_error
                                     .lock()
@@ -399,6 +441,12 @@ impl V2Session {
                                 ))
                             }
                             Err(AttemptError::Retryable(error)) => {
+                                if candidate_tfo
+                                    && is_timeout_error(&error)
+                                    && !tfo_timeout_recorded.swap(true, Ordering::AcqRel)
+                                {
+                                    crate::client::record_tfo_dial_timeout();
+                                }
                                 *last_error
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner) =
@@ -429,8 +477,24 @@ impl V2Session {
         };
 
         match dial_result {
-            Ok(session) => Ok(session),
-            Err(crate::happy_eyeballs::HappyEyeballsError::Timeout) => Err(V2ClientError::Timeout),
+            Ok((winner_addr, session)) => {
+                if crate::client::tfo_for_candidate(tfo_breaker_armed, primary_addr, winner_addr) {
+                    crate::client::record_tfo_dial_success();
+                } else if should_record_pending_tfo_timeout(
+                    tfo_breaker_armed,
+                    &primary_attempt_finished,
+                    &tfo_timeout_recorded,
+                ) {
+                    crate::client::record_tfo_dial_timeout();
+                }
+                Ok(session)
+            }
+            Err(crate::happy_eyeballs::HappyEyeballsError::Timeout) => {
+                if tfo_breaker_armed && !tfo_timeout_recorded.swap(true, Ordering::AcqRel) {
+                    crate::client::record_tfo_dial_timeout();
+                }
+                Err(V2ClientError::Timeout)
+            }
             Err(crate::happy_eyeballs::HappyEyeballsError::Empty) => {
                 Err(V2ClientError::Io(std::io::Error::new(
                     ErrorKind::NotFound,
@@ -500,7 +564,6 @@ impl V2Session {
         extra_frame: Option<&Frame>,
         deadline: tokio::time::Instant,
     ) -> Result<Self, V2ClientError> {
-        let _ = tcp.set_nodelay(true);
         let ktls_ulp_attached = prepare_direct_ktls_ulp(&tcp, config, channel);
 
         let connector = TlsConnector::from(Arc::clone(&config.tls));
@@ -945,10 +1008,16 @@ struct AttemptConfig {
     handshake_timeout: Duration,
     socket_protector: Option<SocketProtector>,
     socket_protector_v6: Option<SocketProtector>,
+    primary_addr: Option<SocketAddr>,
+    tfo_breaker_armed: bool,
 }
 
 impl AttemptConfig {
-    fn from_client_config(config: &V2ClientConfig) -> Self {
+    fn from_client_config(
+        config: &V2ClientConfig,
+        primary_addr: Option<SocketAddr>,
+        tfo_breaker_armed: bool,
+    ) -> Self {
         Self {
             tls: Arc::clone(&config.tls),
             key: Zeroizing::new(*config.key),
@@ -956,16 +1025,42 @@ impl AttemptConfig {
             handshake_timeout: config.handshake_timeout,
             socket_protector: config.socket_protector.clone(),
             socket_protector_v6: config.socket_protector_v6.clone(),
+            primary_addr,
+            tfo_breaker_armed,
         }
     }
 }
 
+#[derive(Debug)]
 enum AttemptError {
     Fatal(V2ClientError),
     Retryable(V2ClientError),
 }
 
-/// Connects one candidate socket after running the pre-connect protector hook.
+/// Whether a non-TFO fallback won while the armed TFO primary attempt is
+/// still pending. Returns true at most once per dial.
+fn should_record_pending_tfo_timeout(
+    tfo_breaker_armed: bool,
+    primary_attempt_finished: &AtomicBool,
+    tfo_timeout_recorded: &AtomicBool,
+) -> bool {
+    tfo_breaker_armed
+        && !primary_attempt_finished.load(Ordering::Acquire)
+        && !tfo_timeout_recorded.swap(true, Ordering::AcqRel)
+}
+
+/// Whether `error` is a connect or handshake timeout for the TFO breaker.
+fn is_timeout_error(error: &V2ClientError) -> bool {
+    matches!(error, V2ClientError::Timeout)
+        || matches!(error, V2ClientError::Io(err) if err.kind() == ErrorKind::TimedOut)
+        || matches!(
+            error,
+            V2ClientError::Frame(FrameError::Io(err)) if err.kind() == ErrorKind::TimedOut
+        )
+}
+
+/// Connects one candidate socket with best-effort outer TCP tuning. The
+/// protector hook runs before `connect`.
 async fn connect_tcp_candidate(
     addr: SocketAddr,
     config: &AttemptConfig,
@@ -975,16 +1070,67 @@ async fn connect_tcp_candidate(
         SocketAddr::V6(_) => TcpSocket::new_v6(),
     }
     .map_err(|err| AttemptError::Retryable(V2ClientError::Io(err)))?;
+    #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+    if let Err(err) = beam_sys::set_tcp_maxseg(raw_socket(&socket), UPSTREAM_TCP_MSS) {
+        tracing::debug!(error = %err, mss = UPSTREAM_TCP_MSS, "failed to set v2 TCP_MAXSEG");
+    }
     // The protector must run before `connect`, or the connect leaves the VPN
     // through the tunnel it is meant to serve.
     if let Some(protector) = protector_for_addr(config, addr) {
         protector(raw_socket(&socket))
             .map_err(|err| AttemptError::Fatal(V2ClientError::Io(err)))?;
     }
-    socket
+    // Only the primary candidate uses TFO, preserving Happy Eyeballs stagger.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let enable_tcp_fastopen =
+        crate::client::tfo_for_candidate(config.tfo_breaker_armed, config.primary_addr, addr);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if enable_tcp_fastopen
+        && let Err(err) = beam_sys::socket::set_tcp_fastopen_connect(raw_socket(&socket), true)
+    {
+        log_v2_option_once(
+            &V2_TCP_FASTOPEN_CONNECT_LOGGED,
+            &err,
+            "TCP_FASTOPEN_CONNECT",
+        );
+    }
+    let stream = socket
         .connect(addr)
         .await
-        .map_err(|err| AttemptError::Retryable(V2ClientError::Io(err)))
+        .map_err(|err| AttemptError::Retryable(V2ClientError::Io(err)))?;
+    apply_post_connect_tuning(&stream);
+    Ok(stream)
+}
+
+/// Applies best-effort upstream TCP tuning after `connect`.
+fn apply_post_connect_tuning(stream: &TcpStream) {
+    if let Err(err) = stream.set_nodelay(true) {
+        tracing::debug!(error = %err, "failed to set v2 TCP_NODELAY");
+    }
+    let fd = raw_socket(stream);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Err(err) = beam_sys::socket::set_tcp_quickack(fd, true) {
+        log_v2_option_once(&V2_TCP_QUICKACK_LOGGED, &err, "TCP_QUICKACK");
+    }
+    if let Err(err) = beam_sys::set_tcp_user_timeout(fd, UPSTREAM_TCP_USER_TIMEOUT) {
+        tracing::debug!(
+            error = %err,
+            timeout = ?UPSTREAM_TCP_USER_TIMEOUT,
+            "failed to set v2 TCP_USER_TIMEOUT"
+        );
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Err(err) = beam_sys::set_tcp_notsent_lowat(fd, UPSTREAM_TCP_NOTSENT_LOWAT) {
+        log_v2_option_once(&V2_TCP_NOTSENT_LOWAT_LOGGED, &err, "TCP_NOTSENT_LOWAT");
+    }
+}
+
+/// Logs one best-effort socket option failure per process at `debug`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn log_v2_option_once(logged: &AtomicBool, error: &io::Error, option: &'static str) {
+    if !logged.swap(true, Ordering::Relaxed) {
+        tracing::debug!(%error, option, "could not apply v2 TCP socket option; continuing");
+    }
 }
 
 fn protector_for_addr(config: &AttemptConfig, addr: SocketAddr) -> Option<SocketProtector> {
@@ -1042,6 +1188,8 @@ fn build_auth_hello(
 #[cfg(test)]
 mod tests {
     use std::net::Ipv4Addr;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    use std::os::fd::AsRawFd;
 
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
@@ -1144,6 +1292,203 @@ mod tests {
         let mut cfg = cfg.with_max_streams_per_lane(1);
         cfg.max_streams_per_lane = usize::MAX;
         assert_eq!(cfg.stream_limit(), MAX_STREAMS_PER_LANE);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn v2_tfo_breaker_disables_after_timeouts_and_rearms_after_cooldown() {
+        use std::sync::atomic::{AtomicU32, AtomicU64};
+
+        use crate::client::{
+            TFO_COOLDOWN_MS, record_tfo_success_at, record_tfo_timeout_at, tfo_allowed_at,
+            tfo_for_candidate,
+        };
+
+        let consecutive = AtomicU32::new(0);
+        let disabled_until = AtomicU64::new(0);
+        let now = 1_000_000;
+        let primary = SocketAddr::from((Ipv4Addr::LOCALHOST, 8443));
+        let fallback = SocketAddr::from((Ipv4Addr::LOCALHOST, 9443));
+
+        // TFO applies to the primary candidate only while the breaker is armed.
+        assert!(tfo_allowed_at(&consecutive, &disabled_until, 2, now));
+        assert!(tfo_for_candidate(true, Some(primary), primary));
+        assert!(!tfo_for_candidate(true, Some(primary), fallback));
+
+        // One timeout does not trip, and a TFO success clears the count.
+        assert!(!record_tfo_timeout_at(&consecutive, &disabled_until, now));
+        assert!(tfo_allowed_at(&consecutive, &disabled_until, 2, now));
+        record_tfo_success_at(&consecutive);
+
+        // Two consecutive TFO timeouts disable TFO for the 10-minute cooldown.
+        assert!(!record_tfo_timeout_at(&consecutive, &disabled_until, now));
+        assert!(record_tfo_timeout_at(&consecutive, &disabled_until, now));
+        let armed = tfo_allowed_at(&consecutive, &disabled_until, 2, now + 1);
+        assert!(!armed);
+        assert!(!tfo_for_candidate(armed, Some(primary), primary));
+        assert!(!tfo_allowed_at(
+            &consecutive,
+            &disabled_until,
+            2,
+            now + TFO_COOLDOWN_MS - 1
+        ));
+
+        // After the cooldown, TFO re-arms with a cleared consecutive count.
+        let armed = tfo_allowed_at(&consecutive, &disabled_until, 2, now + TFO_COOLDOWN_MS);
+        assert!(armed);
+        assert!(tfo_for_candidate(armed, Some(primary), primary));
+        assert!(!record_tfo_timeout_at(
+            &consecutive,
+            &disabled_until,
+            now + TFO_COOLDOWN_MS
+        ));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn fallback_win_while_primary_pending_records_one_timeout_and_trips_breaker() {
+        use std::sync::atomic::{AtomicU32, AtomicU64};
+
+        use crate::client::{
+            TFO_COOLDOWN_MS, record_tfo_timeout_at, tfo_allowed_at, tfo_for_candidate,
+        };
+
+        let consecutive = AtomicU32::new(0);
+        let disabled_until = AtomicU64::new(0);
+        let now = 1_000_000;
+        let primary = SocketAddr::from((Ipv4Addr::LOCALHOST, 8443));
+        let fallback = SocketAddr::from((Ipv4Addr::LOCALHOST, 9443));
+        assert!(!tfo_for_candidate(true, Some(primary), fallback));
+
+        // First fallback win while the TFO primary is pending records one
+        // timeout and is one-shot for the dial.
+        let primary_finished = AtomicBool::new(false);
+        let timeout_recorded = AtomicBool::new(false);
+        assert!(should_record_pending_tfo_timeout(
+            true,
+            &primary_finished,
+            &timeout_recorded
+        ));
+        assert!(!should_record_pending_tfo_timeout(
+            true,
+            &primary_finished,
+            &timeout_recorded
+        ));
+        assert!(!record_tfo_timeout_at(&consecutive, &disabled_until, now));
+        assert!(tfo_allowed_at(&consecutive, &disabled_until, 2, now));
+
+        // A primary attempt that finished normally does not add a pending timeout.
+        let finished = AtomicBool::new(true);
+        let fresh_timeout_recorded = AtomicBool::new(false);
+        assert!(!should_record_pending_tfo_timeout(
+            true,
+            &finished,
+            &fresh_timeout_recorded
+        ));
+
+        // A second consecutive fallback win while the primary is pending trips
+        // the breaker for the existing cooldown.
+        let primary_finished = AtomicBool::new(false);
+        let timeout_recorded = AtomicBool::new(false);
+        assert!(should_record_pending_tfo_timeout(
+            true,
+            &primary_finished,
+            &timeout_recorded
+        ));
+        assert!(record_tfo_timeout_at(&consecutive, &disabled_until, now));
+        let armed = tfo_allowed_at(&consecutive, &disabled_until, 2, now + 1);
+        assert!(!armed);
+        assert!(!tfo_for_candidate(armed, Some(primary), primary));
+        assert!(!tfo_allowed_at(
+            &consecutive,
+            &disabled_until,
+            2,
+            now + TFO_COOLDOWN_MS - 1
+        ));
+        assert!(tfo_allowed_at(
+            &consecutive,
+            &disabled_until,
+            2,
+            now + TFO_COOLDOWN_MS
+        ));
+    }
+
+    #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connect_tcp_candidate_applies_upstream_socket_tuning() {
+        timeout(Duration::from_secs(5), async {
+            let (_server_tls, client_tls) = tls_material();
+            let cfg = client_config(client_tls, 0x11);
+            let attempt = AttemptConfig::from_client_config(&cfg, None, false);
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind listener");
+            let addr = listener.local_addr().expect("listener addr");
+            let accept_task = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.expect("accept");
+                let mss = beam_sys::get_tcp_maxseg(socket.as_raw_fd()).expect("read MSS");
+                (socket, mss)
+            });
+
+            // Disable TFO here: with TFO the SYN waits for the first write, and
+            // this test awaits accept before writing.
+            let stream = connect_tcp_candidate(addr, &attempt)
+                .await
+                .expect("connect tuned candidate");
+            let (accepted, mss) = accept_task.await.expect("accept task");
+            assert!(
+                mss == UPSTREAM_TCP_MSS || mss == UPSTREAM_TCP_MSS - 12,
+                "unexpected negotiated MSS {mss}"
+            );
+            assert!(stream.nodelay().expect("read TCP_NODELAY"));
+            let fd = stream.as_raw_fd();
+            assert_eq!(
+                beam_sys::get_tcp_user_timeout(fd).expect("read user timeout"),
+                UPSTREAM_TCP_USER_TIMEOUT
+            );
+            assert_eq!(
+                beam_sys::get_tcp_notsent_lowat(fd).expect("read notsent lowat"),
+                UPSTREAM_TCP_NOTSENT_LOWAT
+            );
+            drop((stream, accepted));
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connect_candidates_keeps_tuning_through_tls_session() {
+        timeout(Duration::from_secs(5), async {
+            let (server_tls, client_tls) = tls_material();
+            let (addr, server_task) = spawn_server(server_config(server_tls, 0x11)).await;
+            let cfg = client_config(client_tls, 0x11);
+            let mut session = V2Session::connect_candidates([addr], &cfg, ChannelKind::Control)
+                .await
+                .expect("tuned v2 connect");
+            let stream = session.stream.get_ref().0;
+            let fd = stream.as_raw_fd();
+            assert!(stream.nodelay().expect("read TCP_NODELAY"));
+            assert_eq!(
+                beam_sys::get_tcp_user_timeout(fd).expect("read user timeout"),
+                UPSTREAM_TCP_USER_TIMEOUT
+            );
+            assert_eq!(
+                beam_sys::get_tcp_notsent_lowat(fd).expect("read notsent lowat"),
+                UPSTREAM_TCP_NOTSENT_LOWAT
+            );
+            assert_eq!(
+                session
+                    .ping(10, Duration::from_secs(2))
+                    .await
+                    .expect("ping"),
+                10
+            );
+            session.shutdown().await.expect("shutdown");
+            server_task.abort();
+        })
+        .await
+        .expect("test timed out");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

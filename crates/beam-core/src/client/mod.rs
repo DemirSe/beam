@@ -103,7 +103,7 @@ const TFO_TIMEOUT_TRIP_THRESHOLD: u32 = 2;
 /// A TFO-blackholing middlebox must not flap the breaker back on at the next
 /// non-TFO success, so only this cooldown (or process restart) re-arms it.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-const TFO_COOLDOWN_MS: u64 = 10 * 60 * 1000;
+pub(crate) const TFO_COOLDOWN_MS: u64 = 10 * 60 * 1000;
 /// Consecutive TFO-enabled dial timeouts (TCP connect or REALITY handshake).
 #[cfg(any(target_os = "linux", target_os = "android"))]
 static TFO_CONSECUTIVE_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
@@ -533,7 +533,7 @@ fn log_upstream_option_once(logged: &AtomicBool, error: &io::Error, option: &'st
 /// Eyeballs' 250 ms stagger for fallback candidates is unchanged. An
 /// expired cooldown re-arms the breaker and clears the count.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn tfo_allowed_at(
+pub(crate) fn tfo_allowed_at(
     consecutive_timeouts: &AtomicU32,
     disabled_until_ms: &AtomicU64,
     candidate_count: usize,
@@ -558,7 +558,7 @@ fn tfo_allowed_at(
 /// A TFO blackhole surfaces as a connect timeout without a cached cookie
 /// and as a handshake timeout with one (the SYN is deferred to first write).
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn record_tfo_timeout_at(
+pub(crate) fn record_tfo_timeout_at(
     consecutive_timeouts: &AtomicU32,
     disabled_until_ms: &AtomicU64,
     now_ms: u64,
@@ -577,7 +577,7 @@ fn record_tfo_timeout_at(
 /// Only TFO successes reach this, so a non-TFO success during cooldown can
 /// never flap the breaker back on.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn record_tfo_success_at(consecutive_timeouts: &AtomicU32) {
+pub(crate) fn record_tfo_success_at(consecutive_timeouts: &AtomicU32) {
     consecutive_timeouts.store(0, Ordering::Release);
 }
 
@@ -593,12 +593,16 @@ fn tfo_now_ms() -> u64 {
 /// Whether `addr` may set `TCP_FASTOPEN_CONNECT`: only the primary
 /// candidate, and only while the breaker is armed for this dial. All
 /// other candidates connect normally, preserving their stagger.
-fn tfo_for_candidate(breaker_armed: bool, primary: Option<SocketAddr>, addr: SocketAddr) -> bool {
+pub(crate) fn tfo_for_candidate(
+    breaker_armed: bool,
+    primary: Option<SocketAddr>,
+    addr: SocketAddr,
+) -> bool {
     breaker_armed && primary == Some(addr)
 }
 
 /// Whether this dial's TFO breaker is armed (`false` off Linux/Android).
-fn tfo_enabled_for_dial(candidate_count: usize) -> bool {
+pub(crate) fn tfo_enabled_for_dial(candidate_count: usize) -> bool {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         tfo_allowed_at(
@@ -617,7 +621,7 @@ fn tfo_enabled_for_dial(candidate_count: usize) -> bool {
 
 /// Records a timeout of a TFO-enabled dial, tripping (and logging once) the
 /// breaker at [`TFO_TIMEOUT_TRIP_THRESHOLD`] consecutive timeouts.
-fn record_tfo_dial_timeout() {
+pub(crate) fn record_tfo_dial_timeout() {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if record_tfo_timeout_at(
         &TFO_CONSECUTIVE_TIMEOUTS,
@@ -633,7 +637,7 @@ fn record_tfo_dial_timeout() {
 }
 
 /// Records a successful TFO-enabled dial, clearing the consecutive count.
-fn record_tfo_dial_success() {
+pub(crate) fn record_tfo_dial_success() {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     record_tfo_success_at(&TFO_CONSECUTIVE_TIMEOUTS);
 }
