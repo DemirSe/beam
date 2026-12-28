@@ -7,7 +7,7 @@
 //! - Every queue, stream map, and pending ping map is strictly bounded.
 //! - TCP writes apply async backpressure instead of returning `WouldBlock`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io::{self, IoSlice};
 use std::net::SocketAddr;
@@ -30,10 +30,12 @@ use super::frame::{
     ChannelKind, CloseCode, Frame, MAX_TLS_ALIGNED_STREAM_PAYLOAD, TargetAddr,
     encode_frame_prefixed_vectored, read_frame_with_buf,
 };
-use super::keepalive::{AdaptiveKeepalive, HybridChannelTracker, PowerState};
+use super::keepalive::{
+    AdaptiveKeepalive, DEFAULT_MAX_CONSECUTIVE_HIGH, HybridChannelTracker, PowerState,
+};
 use super::{BULK_THRESHOLD_BYTES, MAX_FRAME_PAYLOAD, MAX_TARGET_LEN};
 
-/// Bounded outbound frame queue per lane.
+/// Bounded outbound frame queue capacity per priority lane.
 const OUTBOUND_QUEUE: usize = 64;
 /// Maximum frames encoded into one writer batch.
 const WRITER_BATCH_MAX_FRAMES: usize = 16;
@@ -45,7 +47,7 @@ const STREAM_RX_QUEUE: usize = 32;
 const UDP_RX_QUEUE: usize = 64;
 /// Maximum concurrent in-flight pings.
 const MAX_PENDING_PINGS: usize = 32;
-/// Control-lane stream slots reserved for DoH, UDP, and control traffic.
+/// Control-lane stream slots reserved for DoH and interactive traffic.
 pub const CONTROL_RESERVED_STREAMS: usize = 32;
 /// Minimum automatic ping interval so a tiny `io_timeout` cannot hot-loop.
 const MIN_AUTO_PING_INTERVAL: Duration = Duration::from_millis(10);
@@ -202,6 +204,16 @@ impl TryFrom<SocketAddr> for TargetAddr {
     }
 }
 
+/// Applies Control reservation only when the lane limit leaves room above it.
+/// A tiny configured limit keeps working instead of rejecting all opens.
+fn effective_control_reserve(limit: usize, reserve_slots: usize) -> usize {
+    if limit > reserve_slots {
+        reserve_slots
+    } else {
+        0
+    }
+}
+
 fn validate_target_addr(target: &TargetAddr) -> Result<(), V2MuxError> {
     match target {
         TargetAddr::Ipv4(_, port) => {
@@ -285,6 +297,324 @@ impl Drop for StreamMapGuard {
     }
 }
 
+/// Tracks queued `StreamData` frames per stream so ordered control frames can
+/// wait for their own stream's data without blocking the high-priority lane.
+#[derive(Default)]
+struct OutboundTracker {
+    pending_data: Mutex<HashMap<u32, usize>>,
+}
+
+impl OutboundTracker {
+    fn data_queued(&self, stream_id: u32) {
+        let mut map = self
+            .pending_data
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let count = map.entry(stream_id).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
+    fn data_emitted(&self, stream_id: u32) {
+        let mut map = self
+            .pending_data
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let remove = match map.get_mut(&stream_id) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                false
+            }
+            Some(_) => true,
+            None => false,
+        };
+        if remove {
+            map.remove(&stream_id);
+        }
+    }
+
+    fn has_pending_data(&self, stream_id: u32) -> bool {
+        self.pending_data
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&stream_id)
+            .is_some_and(|count| *count > 0)
+    }
+}
+
+/// Sender side of the client lane's two-lane outbound queue.
+///
+/// High-priority frames (`Ping`/`Pong`, `StreamOpen`, `StreamHalfClose`,
+/// `StreamClose`, and `UdpDatagram`) use the high lane. `StreamData` uses the
+/// bulk lane so bulk TCP bytes cannot fill the queue ahead of interactive
+/// frames. Both lanes stay bounded and keep async backpressure.
+#[derive(Clone)]
+struct OutboundSender {
+    high: mpsc::Sender<Frame>,
+    bulk: mpsc::Sender<Frame>,
+    tracker: Arc<OutboundTracker>,
+}
+
+impl OutboundSender {
+    fn is_closed(&self) -> bool {
+        self.high.is_closed() || self.bulk.is_closed()
+    }
+
+    fn try_send(&self, frame: Frame) -> Result<(), mpsc::error::TrySendError<Frame>> {
+        if let Frame::StreamData { stream_id, .. } = &frame {
+            let stream_id = *stream_id;
+            self.tracker.data_queued(stream_id);
+            return match self.bulk.try_send(frame) {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    self.tracker.data_emitted(stream_id);
+                    Err(error)
+                }
+            };
+        }
+        self.high.try_send(frame)
+    }
+
+    async fn send(&self, frame: Frame) -> Result<(), mpsc::error::SendError<Frame>> {
+        if let Frame::StreamData { stream_id, .. } = &frame {
+            let stream_id = *stream_id;
+            return match self.bulk.reserve().await {
+                Ok(permit) => {
+                    self.tracker.data_queued(stream_id);
+                    permit.send(frame);
+                    Ok(())
+                }
+                Err(_) => Err(mpsc::error::SendError(frame)),
+            };
+        }
+        self.high.send(frame).await
+    }
+
+    fn bulk_capacity(&self) -> usize {
+        self.bulk.capacity()
+    }
+
+    fn try_reserve_bulk(&self) -> Result<mpsc::Permit<'_, Frame>, mpsc::error::TrySendError<()>> {
+        self.bulk.try_reserve()
+    }
+
+    fn reserve_bulk_owned(
+        &self,
+    ) -> impl Future<Output = Result<mpsc::OwnedPermit<Frame>, mpsc::error::SendError<()>>>
+    + Send
+    + 'static {
+        let bulk = self.bulk.clone();
+        async move { bulk.reserve_owned().await }
+    }
+
+    fn reserve_high_owned(
+        &self,
+    ) -> impl Future<Output = Result<mpsc::OwnedPermit<Frame>, mpsc::error::SendError<()>>>
+    + Send
+    + 'static {
+        let high = self.high.clone();
+        async move { high.reserve_owned().await }
+    }
+
+    fn send_data_permit(&self, stream_id: u32, permit: mpsc::Permit<'_, Frame>, data: Bytes) {
+        self.tracker.data_queued(stream_id);
+        permit.send(Frame::StreamData { stream_id, data });
+    }
+
+    fn send_data_owned_permit(
+        &self,
+        stream_id: u32,
+        permit: mpsc::OwnedPermit<Frame>,
+        data: Bytes,
+    ) {
+        self.tracker.data_queued(stream_id);
+        permit.send(Frame::StreamData { stream_id, data });
+    }
+}
+
+/// Receiver side of the client lane's outbound queue with biased priority and
+/// bounded anti-starvation matching the server writer.
+struct OutboundRx {
+    high: mpsc::Receiver<Frame>,
+    bulk: mpsc::Receiver<Frame>,
+    tracker: Arc<OutboundTracker>,
+    high_open: bool,
+    bulk_open: bool,
+    staged_high: Option<Frame>,
+    staged_bulk: Option<Frame>,
+    /// Ordered high frames waiting for their own stream's queued data to drain.
+    deferred: Vec<Frame>,
+    /// Streams whose `StreamOpen` was emitted (or that only appear in tests).
+    opened: HashSet<u32>,
+    consecutive_high: usize,
+}
+
+impl OutboundRx {
+    fn new(
+        high: mpsc::Receiver<Frame>,
+        bulk: mpsc::Receiver<Frame>,
+        tracker: Arc<OutboundTracker>,
+    ) -> Self {
+        Self {
+            high,
+            bulk,
+            tracker,
+            high_open: true,
+            bulk_open: true,
+            staged_high: None,
+            staged_bulk: None,
+            deferred: Vec::new(),
+            opened: HashSet::new(),
+            consecutive_high: 0,
+        }
+    }
+
+    fn fill_staged(&mut self) {
+        if self.staged_high.is_none() && self.high_open {
+            match self.high.try_recv() {
+                Ok(frame) => self.staged_high = Some(frame),
+                Err(mpsc::error::TryRecvError::Empty) => {}
+                Err(mpsc::error::TryRecvError::Disconnected) => self.high_open = false,
+            }
+        }
+        if self.staged_bulk.is_none() && self.bulk_open {
+            match self.bulk.try_recv() {
+                Ok(frame) => self.staged_bulk = Some(frame),
+                Err(mpsc::error::TryRecvError::Empty) => {}
+                Err(mpsc::error::TryRecvError::Disconnected) => self.bulk_open = false,
+            }
+        }
+    }
+
+    fn ordered_ready(&self, frame: &Frame) -> bool {
+        match frame {
+            Frame::StreamHalfClose { stream_id } | Frame::StreamClose { stream_id, .. } => {
+                !self.tracker.has_pending_data(*stream_id)
+            }
+            _ => true,
+        }
+    }
+
+    fn should_defer(&self, frame: &Frame) -> bool {
+        !self.ordered_ready(frame)
+    }
+
+    fn commit(&mut self, frame: Frame, from_high: bool) -> Frame {
+        if from_high {
+            self.consecutive_high = self.consecutive_high.saturating_add(1);
+        } else {
+            self.consecutive_high = 0;
+        }
+        match &frame {
+            Frame::StreamOpen { stream_id, .. } => {
+                self.opened.insert(*stream_id);
+            }
+            Frame::StreamData { stream_id, .. } => {
+                self.tracker.data_emitted(*stream_id);
+                self.opened.insert(*stream_id);
+            }
+            Frame::StreamClose { stream_id, .. } => {
+                self.opened.remove(stream_id);
+            }
+            _ => {}
+        }
+        frame
+    }
+
+    fn try_next(&mut self) -> Option<Frame> {
+        loop {
+            self.fill_staged();
+            if let Some(index) = self
+                .deferred
+                .iter()
+                .position(|frame| self.ordered_ready(frame))
+            {
+                let frame = self.deferred.remove(index);
+                return Some(self.commit(frame, true));
+            }
+            let high_ready = self.staged_high.is_some();
+            let bulk_ready = self.staged_bulk.is_some();
+            if !high_ready && !bulk_ready {
+                return None;
+            }
+            let bulk_emit_ready = self.staged_bulk.as_ref().is_none_or(|frame| match frame {
+                Frame::StreamData { stream_id, .. } => self.opened.contains(stream_id),
+                _ => true,
+            });
+            if bulk_ready
+                && bulk_emit_ready
+                && (!high_ready || self.consecutive_high >= DEFAULT_MAX_CONSECUTIVE_HIGH)
+            {
+                if let Some(frame) = self.staged_bulk.take() {
+                    return Some(self.commit(frame, false));
+                }
+                continue;
+            }
+            if high_ready {
+                if let Some(frame) = self.staged_high.take() {
+                    if self.should_defer(&frame) {
+                        self.deferred.push(frame);
+                        continue;
+                    }
+                    return Some(self.commit(frame, true));
+                }
+                continue;
+            }
+            // Only bulk is staged and its stream was never opened explicitly
+            // (manual tests); real streams always enqueue StreamOpen first.
+            if let Some(frame) = self.staged_bulk.take() {
+                return Some(self.commit(frame, false));
+            }
+            return None;
+        }
+    }
+
+    fn try_recv(&mut self) -> Result<Frame, mpsc::error::TryRecvError> {
+        match self.try_next() {
+            Some(frame) => Ok(frame),
+            None if !self.high_open && !self.bulk_open => {
+                Err(mpsc::error::TryRecvError::Disconnected)
+            }
+            None => Err(mpsc::error::TryRecvError::Empty),
+        }
+    }
+
+    async fn recv(&mut self) -> Option<Frame> {
+        loop {
+            if let Some(frame) = self.try_next() {
+                return Some(frame);
+            }
+            if !self.high_open && !self.bulk_open {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                frame = self.high.recv(), if self.high_open => match frame {
+                    Some(frame) => self.staged_high = Some(frame),
+                    None => self.high_open = false,
+                },
+                frame = self.bulk.recv(), if self.bulk_open => match frame {
+                    Some(frame) => self.staged_bulk = Some(frame),
+                    None => self.bulk_open = false,
+                },
+            }
+        }
+    }
+}
+
+fn outbound_channel(capacity: usize) -> (OutboundSender, OutboundRx) {
+    let tracker = Arc::new(OutboundTracker::default());
+    let (high_tx, high_rx) = mpsc::channel(capacity);
+    let (bulk_tx, bulk_rx) = mpsc::channel(capacity);
+    (
+        OutboundSender {
+            high: high_tx,
+            bulk: bulk_tx,
+            tracker: Arc::clone(&tracker),
+        },
+        OutboundRx::new(high_rx, bulk_rx, tracker),
+    )
+}
+
 /// Delivers `StreamClose` frames without blocking callers.
 ///
 /// The outbound queue is the fast path. On `Full`, a bounded async task retries
@@ -292,7 +622,7 @@ impl Drop for StreamMapGuard {
 /// exhausted, the lane closes instead of dropping the close while alive.
 #[derive(Clone)]
 struct CloseDelivery {
-    outbound: mpsc::Sender<Frame>,
+    outbound: OutboundSender,
     permits: Arc<Semaphore>,
     closed: Arc<AtomicBool>,
     shutdown: Arc<watch::Sender<bool>>,
@@ -302,7 +632,7 @@ struct CloseDelivery {
 
 impl CloseDelivery {
     fn new(
-        outbound: mpsc::Sender<Frame>,
+        outbound: OutboundSender,
         closed: Arc<AtomicBool>,
         shutdown: Arc<watch::Sender<bool>>,
     ) -> Self {
@@ -481,7 +811,7 @@ async fn wait_shutdown(shutdown: &mut watch::Receiver<bool>) {
 
 /// Sends automatic keepalive pings and expires unanswered pongs.
 async fn run_keepalive_loop(
-    outbound: mpsc::Sender<Frame>,
+    outbound: OutboundSender,
     pending_pings: Arc<Mutex<HashMap<u64, oneshot::Sender<u64>>>>,
     write_waiters: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
     next_ping_seq: Arc<AtomicU64>,
@@ -700,7 +1030,7 @@ fn handle_inbound_frame(
 }
 
 struct LaneState {
-    outbound: mpsc::Sender<Frame>,
+    outbound: OutboundSender,
     closer: CloseDelivery,
     streams: StreamMap,
     pending_pings: Arc<Mutex<HashMap<u64, oneshot::Sender<u64>>>>,
@@ -750,7 +1080,7 @@ impl LaneState {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        let (outbound, mut outbound_rx) = mpsc::channel::<Frame>(OUTBOUND_QUEUE);
+        let (outbound, mut outbound_rx) = outbound_channel(OUTBOUND_QUEUE);
         let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
         let pending_pings: Arc<Mutex<HashMap<u64, oneshot::Sender<u64>>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -1144,11 +1474,12 @@ impl V2MuxClient {
 
     /// Opens a proxied TCP stream using Control-first destination-aware routing.
     ///
-    /// A new destination starts on the `Control` lane while the lane keeps at
-    /// least [`CONTROL_RESERVED_STREAMS`] free stream slots and the
-    /// destination is not heavy. Heavy destinations and flows with no Control
-    /// headroom use the lazy `Bulk` lane. The boolean is true when this call
-    /// created a fresh `Bulk` lane.
+    /// A new destination starts on the `Control` lane while the destination is
+    /// not heavy and the lane keeps at least [`CONTROL_RESERVED_STREAMS`] free
+    /// stream slots when its stream limit is above that reserve. Limits at or
+    /// below the reserve degrade safely to no reservation. Heavy destinations
+    /// and flows with no Control headroom use the lazy `Bulk` lane. The boolean
+    /// is true when this call created a fresh `Bulk` lane.
     pub async fn open_tcp_routed(
         &self,
         target: TargetAddr,
@@ -1351,7 +1682,8 @@ impl V2MuxClient {
                 return Err(V2MuxError::Closed);
             }
             let limit = self.config.stream_limit();
-            if reserve_slots > 0 && map.len() >= limit.saturating_sub(reserve_slots) {
+            let reserve = effective_control_reserve(limit, reserve_slots);
+            if reserve_slots > 0 && map.len() >= limit.saturating_sub(reserve) {
                 return Ok(None);
             }
             if map.len() >= limit {
@@ -1402,6 +1734,9 @@ impl V2MuxClient {
     }
 
     /// Registers a UDP stream on the `Control` lane with its own bounded reply queue.
+    ///
+    /// UDP streams keep [`CONTROL_RESERVED_STREAMS`] Control slots free for DoH
+    /// and interactive traffic when the lane stream limit is above that reserve.
     pub fn open_udp(&self, target: TargetAddr) -> Result<V2UdpStream, V2MuxError> {
         validate_target_addr(&target)?;
         if self.control.is_closed() {
@@ -1420,7 +1755,9 @@ impl V2MuxClient {
             if self.control.is_closed() {
                 return Err(V2MuxError::Closed);
             }
-            if map.len() >= self.config.stream_limit() {
+            let limit = self.config.stream_limit();
+            let reserve = effective_control_reserve(limit, CONTROL_RESERVED_STREAMS);
+            if map.len() >= limit.saturating_sub(reserve) {
                 return Err(V2MuxError::LimitReached);
             }
             map.insert(
@@ -1578,7 +1915,7 @@ struct ControlTracking {
 /// Async TCP stream multiplexed over a [`V2MuxClient`] lane.
 pub struct V2TcpStream {
     stream_id: u32,
-    outbound: mpsc::Sender<Frame>,
+    outbound: OutboundSender,
     closer: CloseDelivery,
     streams: StreamMap,
     lane_closed: Arc<AtomicBool>,
@@ -1739,10 +2076,8 @@ impl AsyncWrite for V2TcpStream {
                 }
                 Poll::Ready(Ok(permit)) => {
                     let data = Bytes::copy_from_slice(&buf[..n]);
-                    permit.send(Frame::StreamData {
-                        stream_id: self.stream_id,
-                        data,
-                    });
+                    self.outbound
+                        .send_data_owned_permit(self.stream_id, permit, data);
                     self.record_control_bytes(n);
                     return Poll::Ready(Ok(n));
                 }
@@ -1755,14 +2090,11 @@ impl AsyncWrite for V2TcpStream {
                 }
             }
         }
-        if self.outbound.capacity() > 0 {
-            let reserved = match self.outbound.try_reserve() {
+        if self.outbound.bulk_capacity() > 0 {
+            let reserved = match self.outbound.try_reserve_bulk() {
                 Ok(permit) => {
                     let data = Bytes::copy_from_slice(&buf[..n]);
-                    permit.send(Frame::StreamData {
-                        stream_id: self.stream_id,
-                        data,
-                    });
+                    self.outbound.send_data_permit(self.stream_id, permit, data);
                     Some(true)
                 }
                 Err(mpsc::error::TrySendError::Closed(())) => Some(false),
@@ -1785,7 +2117,7 @@ impl AsyncWrite for V2TcpStream {
         }
         // Queue full: wait for capacity through an owned reservation
         // future so the task waker is registered without busy-spin.
-        let mut reserve = Box::pin(self.outbound.clone().reserve_owned()) as ReserveFuture;
+        let mut reserve = Box::pin(self.outbound.reserve_bulk_owned()) as ReserveFuture;
         match reserve.as_mut().poll(cx) {
             Poll::Pending => {
                 self.reserve = Some(reserve);
@@ -1793,10 +2125,8 @@ impl AsyncWrite for V2TcpStream {
             }
             Poll::Ready(Ok(permit)) => {
                 let data = Bytes::copy_from_slice(&buf[..n]);
-                permit.send(Frame::StreamData {
-                    stream_id: self.stream_id,
-                    data,
-                });
+                self.outbound
+                    .send_data_owned_permit(self.stream_id, permit, data);
                 self.record_control_bytes(n);
                 Poll::Ready(Ok(n))
             }
@@ -1853,7 +2183,7 @@ impl AsyncWrite for V2TcpStream {
                 Poll::Ready(Ok(()))
             }
             Err(mpsc::error::TrySendError::Full(half_close)) => {
-                let mut reserve = Box::pin(self.outbound.clone().reserve_owned()) as ReserveFuture;
+                let mut reserve = Box::pin(self.outbound.reserve_high_owned()) as ReserveFuture;
                 match reserve.as_mut().poll(cx) {
                     Poll::Pending => {
                         self.half_close_reserve = Some(reserve);
@@ -1898,7 +2228,7 @@ impl Drop for V2TcpStream {
 pub struct V2UdpStream {
     stream_id: u32,
     target: TargetAddr,
-    outbound: mpsc::Sender<Frame>,
+    outbound: OutboundSender,
     closer: CloseDelivery,
     streams: StreamMap,
     lane_closed: Arc<AtomicBool>,
@@ -2082,7 +2412,7 @@ mod tests {
         entry.record_close(CloseCode::Reset);
         drop(entry);
 
-        let (outbound, _outbound_rx) = mpsc::channel(1);
+        let (outbound, _outbound_rx) = outbound_channel(1);
         let closer = test_closer(outbound.clone());
         let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
         let mut stream = V2UdpStream {
@@ -2182,7 +2512,7 @@ mod tests {
     }
 
     struct LaneProbe {
-        outbound_rx: mpsc::Receiver<Frame>,
+        outbound_rx: OutboundRx,
         closed: Arc<AtomicBool>,
         streams: StreamMap,
         stream_closed: Arc<AtomicBool>,
@@ -2192,7 +2522,7 @@ mod tests {
     }
 
     async fn test_lane() -> (LaneState, LaneProbe) {
-        let (outbound, outbound_rx) = mpsc::channel::<Frame>(8);
+        let (outbound, outbound_rx) = outbound_channel(8);
         let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
         let stream_closed = Arc::new(AtomicBool::new(false));
         let close_code = Arc::new(OnceLock::new());
@@ -2296,6 +2626,14 @@ mod tests {
     }
 
     fn test_client_config_with_timeouts(timeout: Duration) -> Arc<V2ClientConfig> {
+        test_client_config_with(timeout, None)
+    }
+
+    fn test_client_config_with_limit(limit: usize) -> Arc<V2ClientConfig> {
+        test_client_config_with(Duration::from_secs(5), Some(limit))
+    }
+
+    fn test_client_config_with(timeout: Duration, limit: Option<usize>) -> Arc<V2ClientConfig> {
         let (cert, _key) = crate::v2::tls::generate_self_signed("whatsapp.net")
             .expect("generate test certificate");
         let tls =
@@ -2305,15 +2643,22 @@ mod tests {
             "whatsapp.net",
             zeroize::Zeroizing::new([0x11; crate::v2::AUTH_KEY_LEN]),
         );
+        if let Some(limit) = limit {
+            config = config.with_max_streams_per_lane(limit);
+        }
         config.connect_timeout = timeout;
         config.handshake_timeout = timeout;
         Arc::new(config)
     }
 
     fn test_mux_client(control: LaneState) -> V2MuxClient {
+        test_mux_client_with_config(control, test_client_config())
+    }
+
+    fn test_mux_client_with_config(control: LaneState, config: Arc<V2ClientConfig>) -> V2MuxClient {
         V2MuxClient {
             server_candidates: Arc::new(RwLock::new(Vec::new())),
-            config: test_client_config(),
+            config,
             keepalive: Arc::new(KeepalivePower::new()),
             control,
             bulk: AsyncMutex::new(None),
@@ -2325,8 +2670,8 @@ mod tests {
         }
     }
 
-    fn idle_test_lane(capacity: usize) -> (LaneState, mpsc::Receiver<Frame>) {
-        let (outbound, outbound_rx) = mpsc::channel::<Frame>(capacity);
+    fn idle_test_lane(capacity: usize) -> (LaneState, OutboundRx) {
+        let (outbound, outbound_rx) = outbound_channel(capacity);
         let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
         let pending_pings = Arc::new(Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
@@ -2570,7 +2915,7 @@ mod tests {
         client.abort();
     }
 
-    fn test_closer(outbound: mpsc::Sender<Frame>) -> CloseDelivery {
+    fn test_closer(outbound: OutboundSender) -> CloseDelivery {
         let (shutdown_tx, _) = watch::channel(false);
         CloseDelivery::new(
             outbound,
@@ -2581,7 +2926,7 @@ mod tests {
 
     fn test_tcp_stream(
         stream_id: u32,
-        outbound: mpsc::Sender<Frame>,
+        outbound: OutboundSender,
         streams: StreamMap,
         rx: mpsc::Receiver<StreamEvent>,
         close_code: Arc<OnceLock<CloseCode>>,
@@ -2612,7 +2957,7 @@ mod tests {
     fn control_byte_tracking_batches_and_flushes_pending_bytes() {
         let tracker = Arc::new(Mutex::new(HybridChannelTracker::default()));
         let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443);
-        let (outbound, _outbound_rx) = mpsc::channel::<Frame>(8);
+        let (outbound, _outbound_rx) = outbound_channel(8);
         let (_tx, rx) = mpsc::channel::<StreamEvent>(1);
         let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
         let mut stream = test_tcp_stream(7, outbound, streams, rx, Arc::new(OnceLock::new()));
@@ -2637,7 +2982,7 @@ mod tests {
 
         let heavy_tracker = Arc::new(Mutex::new(HybridChannelTracker::default()));
         let heavy_target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 444);
-        let (outbound, _outbound_rx) = mpsc::channel::<Frame>(8);
+        let (outbound, _outbound_rx) = outbound_channel(8);
         let (_tx, rx) = mpsc::channel::<StreamEvent>(1);
         let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
         let mut heavy_stream = test_tcp_stream(9, outbound, streams, rx, Arc::new(OnceLock::new()));
@@ -2666,7 +3011,7 @@ mod tests {
             HybridChannelTracker::with_limits(8, 100).expect("tracker limits"),
         ));
         let drop_target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 445);
-        let (outbound, _outbound_rx) = mpsc::channel::<Frame>(8);
+        let (outbound, _outbound_rx) = outbound_channel(8);
         let (_tx, rx) = mpsc::channel::<StreamEvent>(1);
         let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
         let mut drop_stream = test_tcp_stream(10, outbound, streams, rx, Arc::new(OnceLock::new()));
@@ -2687,7 +3032,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
-        let (outbound, mut outbound_rx) = mpsc::channel::<Frame>(8);
+        let (outbound, mut outbound_rx) = outbound_channel(8);
         let (tx, rx) = mpsc::channel::<StreamEvent>(4);
         let close_code = Arc::new(OnceLock::new());
         streams.lock().expect("streams lock").insert(
@@ -2753,7 +3098,7 @@ mod tests {
         let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
         let pending_pings: Arc<Mutex<HashMap<u64, oneshot::Sender<u64>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let (outbound, mut outbound_rx) = mpsc::channel::<Frame>(8);
+        let (outbound, mut outbound_rx) = outbound_channel(8);
         let closer = test_closer(outbound.clone());
 
         let (stalled_tx, stalled_rx) = mpsc::channel::<StreamEvent>(STREAM_RX_QUEUE);
@@ -2887,7 +3232,7 @@ mod tests {
         let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
         let pending_pings: Arc<Mutex<HashMap<u64, oneshot::Sender<u64>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let (outbound, mut outbound_rx) = mpsc::channel::<Frame>(4);
+        let (outbound, mut outbound_rx) = outbound_channel(4);
         let closer = test_closer(outbound);
         let (udp_tx, _udp_rx) = mpsc::channel::<StreamEvent>(4);
         let udp_closed = Arc::new(AtomicBool::new(false));
@@ -2929,7 +3274,7 @@ mod tests {
         let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
         let pending_pings: Arc<Mutex<HashMap<u64, oneshot::Sender<u64>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let (outbound, mut outbound_rx) = mpsc::channel::<Frame>(1);
+        let (outbound, mut outbound_rx) = outbound_channel(1);
         let closer = test_closer(outbound.clone());
         let (tx, rx) = mpsc::channel::<StreamEvent>(STREAM_RX_QUEUE);
         for _ in 0..STREAM_RX_QUEUE {
@@ -2987,7 +3332,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn keepalive_loop_pings_and_expires_unanswered_pongs() {
-        let (outbound, mut outbound_rx) = mpsc::channel::<Frame>(4);
+        let (outbound, mut outbound_rx) = outbound_channel(4);
         let pending_pings = Arc::new(Mutex::new(HashMap::new()));
         let write_waiters = Arc::new(Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
@@ -3057,7 +3402,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn keepalive_loop_tolerates_slow_pong_but_closes_after_timeout() {
-        let (outbound, mut outbound_rx) = mpsc::channel::<Frame>(4);
+        let (outbound, mut outbound_rx) = outbound_channel(4);
         let pending_pings = Arc::new(Mutex::new(HashMap::new()));
         let write_waiters = Arc::new(Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
@@ -3128,7 +3473,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn keepalive_loop_respects_max_pending_pings() {
-        let (outbound, mut outbound_rx) = mpsc::channel::<Frame>(4);
+        let (outbound, mut outbound_rx) = outbound_channel(4);
         let pending_pings = Arc::new(Mutex::new(HashMap::new()));
         let write_waiters = Arc::new(Mutex::new(HashMap::new()));
         {
@@ -3196,7 +3541,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn screen_off_uses_long_interval_and_never_closes_on_pong_timeout() {
-        let (outbound, mut outbound_rx) = mpsc::channel::<Frame>(4);
+        let (outbound, mut outbound_rx) = outbound_channel(4);
         let pending_pings = Arc::new(Mutex::new(HashMap::new()));
         let write_waiters = Arc::new(Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
@@ -3255,7 +3600,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn screen_off_abandons_active_ping_and_wake_resumes_active_interval() {
-        let (outbound, mut outbound_rx) = mpsc::channel::<Frame>(4);
+        let (outbound, mut outbound_rx) = outbound_channel(4);
         let pending_pings = Arc::new(Mutex::new(HashMap::new()));
         let write_waiters = Arc::new(Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
@@ -3326,7 +3671,7 @@ mod tests {
         let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
         let pending_pings: Arc<Mutex<HashMap<u64, oneshot::Sender<u64>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let (outbound, mut outbound_rx) = mpsc::channel::<Frame>(1);
+        let (outbound, mut outbound_rx) = outbound_channel(1);
         outbound
             .try_send(Frame::Ping { seq: 9 })
             .expect("fill outbound queue");
@@ -3384,7 +3729,7 @@ mod tests {
     #[tokio::test]
     async fn dropped_tcp_stream_full_outbound_queue_delivers_stream_close() {
         let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
-        let (outbound, mut outbound_rx) = mpsc::channel::<Frame>(1);
+        let (outbound, mut outbound_rx) = outbound_channel(1);
         outbound
             .try_send(Frame::Ping { seq: 1 })
             .expect("fill outbound queue");
@@ -3417,7 +3762,7 @@ mod tests {
 
     #[tokio::test]
     async fn close_delivery_budget_exhaustion_closes_lane() {
-        let (outbound, _outbound_rx) = mpsc::channel::<Frame>(1);
+        let (outbound, _outbound_rx) = outbound_channel(1);
         outbound
             .try_send(Frame::Ping { seq: 1 })
             .expect("fill outbound queue");
@@ -3439,7 +3784,7 @@ mod tests {
 
     #[tokio::test]
     async fn dropped_udp_stream_full_outbound_queue_delivers_stream_close() {
-        let (outbound, mut outbound_rx) = mpsc::channel::<Frame>(1);
+        let (outbound, mut outbound_rx) = outbound_channel(1);
         outbound
             .try_send(Frame::Ping { seq: 2 })
             .expect("fill outbound queue");
@@ -3971,7 +4316,7 @@ mod tests {
             waiters.insert(1, tx1);
             waiters.insert(2, tx2);
         }
-        let frames = vec![
+        let queued = vec![
             Frame::Ping { seq: 1 },
             Frame::StreamOpen {
                 stream_id: 3,
@@ -3997,11 +4342,37 @@ mod tests {
             },
             Frame::Ping { seq: 2 },
         ];
+        let expected_frames = vec![
+            Frame::Ping { seq: 1 },
+            Frame::StreamOpen {
+                stream_id: 3,
+                target: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443),
+            },
+            Frame::UdpDatagram {
+                stream_id: 4,
+                target: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 53),
+                data: Bytes::from_static(b"dns"),
+            },
+            Frame::Ping { seq: 2 },
+            Frame::StreamData {
+                stream_id: 3,
+                data: Bytes::from_static(b"hello vectored world"),
+            },
+            Frame::StreamData {
+                stream_id: 3,
+                data: Bytes::new(),
+            },
+            Frame::StreamHalfClose { stream_id: 3 },
+            Frame::StreamClose {
+                stream_id: 3,
+                code: CloseCode::Normal,
+            },
+        ];
         let mut expected = Vec::new();
-        for frame in &frames {
+        for frame in &expected_frames {
             encode_frame_prefixed(frame, &mut expected).expect("reference encode");
         }
-        for frame in &frames {
+        for frame in &queued {
             lane.outbound.try_send(frame.clone()).expect("queue frame");
         }
 
@@ -4029,7 +4400,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lane_writer_batches_queued_frames_in_fifo_order() {
+    async fn lane_writer_batches_queued_frames_in_priority_order() {
         use crate::v2::frame::decode_frame;
 
         let chunks = Arc::new(Mutex::new(Vec::new()));
@@ -4040,7 +4411,7 @@ mod tests {
             },
             Duration::from_secs(30),
         );
-        let frames = vec![
+        let queued = vec![
             Frame::StreamOpen {
                 stream_id: 1,
                 target: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443),
@@ -4056,7 +4427,23 @@ mod tests {
             },
             Frame::Ping { seq: 7 },
         ];
-        for frame in &frames {
+        let expected = vec![
+            Frame::StreamOpen {
+                stream_id: 1,
+                target: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443),
+            },
+            Frame::Ping { seq: 7 },
+            Frame::StreamData {
+                stream_id: 1,
+                data: Bytes::from_static(b"hello"),
+            },
+            Frame::StreamHalfClose { stream_id: 1 },
+            Frame::StreamClose {
+                stream_id: 1,
+                code: CloseCode::Normal,
+            },
+        ];
+        for frame in &queued {
             lane.outbound.try_send(frame.clone()).expect("queue frame");
         }
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -4083,7 +4470,7 @@ mod tests {
             decoded.push(decode_frame(body).expect("decode batched frame"));
             cursor = &cursor[4 + len..];
         }
-        assert_eq!(decoded, frames);
+        assert_eq!(decoded, expected);
         lane.abort();
     }
 
@@ -4201,7 +4588,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn keepalive_pong_timeout_starts_after_ping_is_written() {
-        let (outbound, mut outbound_rx) = mpsc::channel::<Frame>(4);
+        let (outbound, mut outbound_rx) = outbound_channel(4);
         let pending_pings = Arc::new(Mutex::new(HashMap::new()));
         let write_waiters = Arc::new(Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
@@ -4269,10 +4656,13 @@ mod tests {
         use tokio::io::AsyncWriteExt;
 
         let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
-        let (outbound, mut outbound_rx) = mpsc::channel::<Frame>(1);
+        let (outbound, mut outbound_rx) = outbound_channel(1);
         outbound
-            .try_send(Frame::Ping { seq: 9 })
-            .expect("fill outbound queue");
+            .try_send(Frame::StreamData {
+                stream_id: 9,
+                data: Bytes::from_static(b"blocker"),
+            })
+            .expect("fill bulk outbound queue");
         let (_tx, rx) = mpsc::channel::<StreamEvent>(1);
         let stream = test_tcp_stream(
             3,
@@ -4290,10 +4680,21 @@ mod tests {
             stream
         });
         tokio::task::yield_now().await;
-        assert_eq!(
-            outbound_rx.try_recv().expect("fill frame"),
-            Frame::Ping { seq: 9 }
+        assert!(
+            !writer.is_finished(),
+            "poll_write must wait for bounded bulk capacity"
         );
+        assert_eq!(
+            outbound_rx.try_recv().expect("blocker frame"),
+            Frame::StreamData {
+                stream_id: 9,
+                data: Bytes::from_static(b"blocker"),
+            }
+        );
+        let stream = tokio::time::timeout(Duration::from_secs(2), writer)
+            .await
+            .expect("writer task timeout")
+            .expect("writer join");
         let frame = tokio::time::timeout(Duration::from_secs(2), outbound_rx.recv())
             .await
             .expect("data frame timeout")
@@ -4305,10 +4706,6 @@ mod tests {
                 data: Bytes::from_static(b"queued-payload"),
             }
         );
-        let stream = tokio::time::timeout(Duration::from_secs(2), writer)
-            .await
-            .expect("writer task timeout")
-            .expect("writer join");
         drop(stream);
         assert_eq!(
             outbound_rx.recv().await.expect("close frame"),
@@ -4318,5 +4715,437 @@ mod tests {
             }
         );
         assert!(outbound_rx.try_recv().is_err(), "payload must be sent once");
+    }
+
+    fn decode_written_frames(chunks: &[Vec<u8>]) -> Vec<Frame> {
+        use crate::v2::frame::decode_frame;
+
+        let mut bytes = Vec::new();
+        for chunk in chunks {
+            bytes.extend_from_slice(chunk);
+        }
+        let mut cursor = bytes.as_slice();
+        let mut frames = Vec::new();
+        while cursor.len() >= 4 {
+            let len = u32::from_be_bytes(cursor[..4].try_into().expect("prefix")) as usize;
+            if cursor.len() < 4 + len {
+                break;
+            }
+            let body = &cursor[4..4 + len];
+            match decode_frame(body) {
+                Ok(frame) => frames.push(frame),
+                Err(_) => break,
+            }
+            cursor = &cursor[4 + len..];
+        }
+        frames
+    }
+
+    async fn collect_written_frames(
+        chunks: &Arc<Mutex<Vec<Vec<u8>>>>,
+        expected: usize,
+    ) -> Vec<Frame> {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let frames = decode_written_frames(&chunks.lock().expect("chunks lock"));
+                if frames.len() >= expected {
+                    return frames;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("written frames timeout")
+    }
+
+    #[tokio::test]
+    async fn writer_prioritizes_ping_before_queued_stream_data() {
+        let chunks = Arc::new(Mutex::new(Vec::new()));
+        let lane = LaneState::spawn_parts(
+            PendingReader,
+            ChunkCapturingWriter {
+                chunks: Arc::clone(&chunks),
+            },
+            Duration::from_secs(30),
+        );
+        let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443);
+        lane.outbound
+            .try_send(Frame::StreamOpen {
+                stream_id: 1,
+                target,
+            })
+            .expect("queue open");
+        lane.outbound
+            .try_send(Frame::StreamData {
+                stream_id: 1,
+                data: Bytes::from_static(b"first"),
+            })
+            .expect("queue first data");
+        lane.outbound
+            .try_send(Frame::StreamData {
+                stream_id: 1,
+                data: Bytes::from_static(b"second"),
+            })
+            .expect("queue second data");
+        lane.outbound
+            .try_send(Frame::Ping { seq: 9 })
+            .expect("queue ping");
+
+        let frames = collect_written_frames(&chunks, 4).await;
+        let ping_index = frames
+            .iter()
+            .position(|frame| matches!(frame, Frame::Ping { seq: 9 }))
+            .expect("ping written");
+        let first_data_index = frames
+            .iter()
+            .position(|frame| matches!(frame, Frame::StreamData { stream_id: 1, data } if data.as_ref() == b"first"))
+            .expect("first data written");
+        assert!(
+            ping_index < first_data_index,
+            "ping must be written before queued TCP StreamData"
+        );
+        assert_eq!(frames.len(), 4);
+        lane.abort();
+    }
+
+    #[tokio::test]
+    async fn writer_prioritizes_udp_before_stream_data_without_losing_tcp_order() {
+        let chunks = Arc::new(Mutex::new(Vec::new()));
+        let lane = LaneState::spawn_parts(
+            PendingReader,
+            ChunkCapturingWriter {
+                chunks: Arc::clone(&chunks),
+            },
+            Duration::from_secs(30),
+        );
+        let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443);
+        lane.outbound
+            .try_send(Frame::StreamOpen {
+                stream_id: 1,
+                target,
+            })
+            .expect("queue open");
+        lane.outbound
+            .try_send(Frame::StreamData {
+                stream_id: 1,
+                data: Bytes::from_static(b"tcp-1"),
+            })
+            .expect("queue first tcp data");
+        lane.outbound
+            .try_send(Frame::StreamData {
+                stream_id: 1,
+                data: Bytes::from_static(b"tcp-2"),
+            })
+            .expect("queue second tcp data");
+        lane.outbound
+            .try_send(Frame::UdpDatagram {
+                stream_id: 2,
+                target: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 53),
+                data: Bytes::from_static(b"dns"),
+            })
+            .expect("queue udp datagram");
+
+        let frames = collect_written_frames(&chunks, 4).await;
+        assert_eq!(frames.len(), 4);
+        let udp_index = frames
+            .iter()
+            .position(|frame| matches!(frame, Frame::UdpDatagram { stream_id: 2, data, .. } if data.as_ref() == b"dns"))
+            .expect("udp written");
+        let data: Vec<&[u8]> = frames
+            .iter()
+            .filter_map(|frame| match frame {
+                Frame::StreamData { stream_id: 1, data } => Some(data.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(data, vec![b"tcp-1".as_slice(), b"tcp-2".as_slice()]);
+        let first_data_index = frames
+            .iter()
+            .position(|frame| matches!(frame, Frame::StreamData { stream_id: 1, data } if data.as_ref() == b"tcp-1"))
+            .expect("first tcp data written");
+        assert!(
+            udp_index < first_data_index,
+            "UDP datagram must be written before queued TCP StreamData"
+        );
+        lane.abort();
+    }
+
+    #[tokio::test]
+    async fn writer_preserves_stream_open_data_half_close_close_order() {
+        let chunks = Arc::new(Mutex::new(Vec::new()));
+        let lane = LaneState::spawn_parts(
+            PendingReader,
+            ChunkCapturingWriter {
+                chunks: Arc::clone(&chunks),
+            },
+            Duration::from_secs(30),
+        );
+        let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443);
+        let queued = vec![
+            Frame::StreamOpen {
+                stream_id: 1,
+                target: target.clone(),
+            },
+            Frame::StreamData {
+                stream_id: 1,
+                data: Bytes::from_static(b"one"),
+            },
+            Frame::StreamData {
+                stream_id: 1,
+                data: Bytes::from_static(b"two"),
+            },
+            Frame::StreamHalfClose { stream_id: 1 },
+            Frame::StreamClose {
+                stream_id: 1,
+                code: CloseCode::Normal,
+            },
+            Frame::Ping { seq: 5 },
+            Frame::StreamOpen {
+                stream_id: 2,
+                target,
+            },
+            Frame::StreamData {
+                stream_id: 2,
+                data: Bytes::from_static(b"three"),
+            },
+            Frame::StreamClose {
+                stream_id: 2,
+                code: CloseCode::Normal,
+            },
+        ];
+        for frame in queued {
+            lane.outbound.try_send(frame).expect("queue frame");
+        }
+
+        let frames = collect_written_frames(&chunks, 9).await;
+        assert_eq!(frames.len(), 9);
+        let stream1: Vec<Frame> = frames
+            .iter()
+            .filter(|frame| {
+                matches!(
+                    frame,
+                    Frame::StreamOpen { stream_id: 1, .. }
+                        | Frame::StreamData { stream_id: 1, .. }
+                        | Frame::StreamHalfClose { stream_id: 1 }
+                        | Frame::StreamClose { stream_id: 1, .. }
+                )
+            })
+            .cloned()
+            .collect();
+        assert_eq!(
+            stream1,
+            vec![
+                Frame::StreamOpen {
+                    stream_id: 1,
+                    target: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443),
+                },
+                Frame::StreamData {
+                    stream_id: 1,
+                    data: Bytes::from_static(b"one"),
+                },
+                Frame::StreamData {
+                    stream_id: 1,
+                    data: Bytes::from_static(b"two"),
+                },
+                Frame::StreamHalfClose { stream_id: 1 },
+                Frame::StreamClose {
+                    stream_id: 1,
+                    code: CloseCode::Normal,
+                },
+            ]
+        );
+        let stream2: Vec<Frame> = frames
+            .iter()
+            .filter(|frame| {
+                matches!(
+                    frame,
+                    Frame::StreamOpen { stream_id: 2, .. }
+                        | Frame::StreamData { stream_id: 2, .. }
+                        | Frame::StreamClose { stream_id: 2, .. }
+                )
+            })
+            .cloned()
+            .collect();
+        assert_eq!(
+            stream2,
+            vec![
+                Frame::StreamOpen {
+                    stream_id: 2,
+                    target: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443),
+                },
+                Frame::StreamData {
+                    stream_id: 2,
+                    data: Bytes::from_static(b"three"),
+                },
+                Frame::StreamClose {
+                    stream_id: 2,
+                    code: CloseCode::Normal,
+                },
+            ]
+        );
+        lane.abort();
+    }
+
+    #[test]
+    fn outbound_receiver_bounds_high_priority_burst_before_bulk_data() {
+        let (outbound, mut rx) = outbound_channel(OUTBOUND_QUEUE);
+        let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443);
+        outbound
+            .try_send(Frame::StreamOpen {
+                stream_id: 1,
+                target,
+            })
+            .expect("queue open");
+        outbound
+            .try_send(Frame::StreamData {
+                stream_id: 1,
+                data: Bytes::from_static(b"bulk"),
+            })
+            .expect("queue bulk data");
+        let pings = DEFAULT_MAX_CONSECUTIVE_HIGH + 4;
+        for seq in 0..pings as u64 {
+            outbound.try_send(Frame::Ping { seq }).expect("queue ping");
+        }
+        let mut frames = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            frames.push(frame);
+        }
+        assert_eq!(frames.len(), 1 + 1 + pings);
+        let data_index = frames
+            .iter()
+            .position(|frame| matches!(frame, Frame::StreamData { stream_id: 1, .. }))
+            .expect("bulk data must not be starved");
+        assert_eq!(data_index, DEFAULT_MAX_CONSECUTIVE_HIGH);
+        assert!(
+            frames[data_index + 1..]
+                .iter()
+                .all(|frame| matches!(frame, Frame::Ping { .. })),
+            "remaining high-priority frames continue after the bulk slot"
+        );
+    }
+
+    #[tokio::test]
+    async fn control_reserved_streams_protect_interactive_headroom() {
+        let limit = CONTROL_RESERVED_STREAMS + 2;
+        let (lane, _outbound_rx) = idle_test_lane(OUTBOUND_QUEUE);
+        let client = test_mux_client_with_config(lane, test_client_config_with_limit(limit));
+        let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443);
+        let mut routed = Vec::new();
+        for _ in 0..2 {
+            let stream = client
+                .open_tcp_on_lane_inner(
+                    &client.control,
+                    target.clone(),
+                    CONTROL_RESERVED_STREAMS,
+                    false,
+                )
+                .await
+                .expect("routed open")
+                .expect("non-reserved control slot available");
+            routed.push(stream);
+        }
+        assert!(
+            client
+                .open_tcp_on_lane_inner(
+                    &client.control,
+                    target.clone(),
+                    CONTROL_RESERVED_STREAMS,
+                    false,
+                )
+                .await
+                .expect("routed check")
+                .is_none(),
+            "routed TCP must stop at the reserved headroom"
+        );
+        assert!(matches!(
+            client.open_udp(target.clone()),
+            Err(V2MuxError::LimitReached)
+        ));
+        assert_eq!(client.control_stream_count(), 2);
+
+        let interactive1 = client
+            .open_tcp(target.clone())
+            .await
+            .expect("interactive open uses reserved slot");
+        let interactive2 = client
+            .open_tcp(target.clone())
+            .await
+            .expect("second interactive open uses reserved slot");
+        assert_eq!(client.control_stream_count(), 4);
+        assert!(matches!(
+            client.open_udp(target.clone()),
+            Err(V2MuxError::LimitReached)
+        ));
+        let interactive3 = client
+            .open_tcp(target.clone())
+            .await
+            .expect("interactive open keeps using reserved headroom");
+        assert_eq!(client.control_stream_count(), 5);
+
+        drop(interactive1);
+        drop(interactive2);
+        drop(interactive3);
+        assert_eq!(client.control_stream_count(), 2);
+        drop(routed.pop().expect("routed stream"));
+        assert_eq!(client.control_stream_count(), 1);
+        let udp = client
+            .open_udp(target)
+            .expect("freed non-reserved slot accepts UDP");
+        assert_eq!(client.control_stream_count(), 2);
+        client.abort();
+        drop(udp);
+    }
+
+    #[tokio::test]
+    async fn control_reservation_degrades_for_limits_at_or_below_reserve() {
+        let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443);
+        for limit in [1usize, 2, CONTROL_RESERVED_STREAMS] {
+            let (lane, _outbound_rx) = idle_test_lane(OUTBOUND_QUEUE);
+            let client = test_mux_client_with_config(lane, test_client_config_with_limit(limit));
+            if limit == 1 {
+                let udp = client
+                    .open_udp(target.clone())
+                    .expect("UDP must still open at stream_limit 1");
+                assert_eq!(client.control_stream_count(), 1);
+                assert!(matches!(
+                    client.open_udp(target.clone()),
+                    Err(V2MuxError::LimitReached)
+                ));
+                drop(udp);
+                client.abort();
+                continue;
+            }
+            let routed = client
+                .open_tcp_on_lane_inner(
+                    &client.control,
+                    target.clone(),
+                    CONTROL_RESERVED_STREAMS,
+                    false,
+                )
+                .await
+                .expect("routed open");
+            assert!(
+                routed.is_some(),
+                "routed TCP must still open when stream_limit <= reserve"
+            );
+            let udp = client
+                .open_udp(target.clone())
+                .expect("UDP must still open when stream_limit <= reserve");
+            assert_eq!(client.control_stream_count(), 2);
+            drop(udp);
+            client.abort();
+        }
+
+        let (lane, _outbound_rx) = idle_test_lane(OUTBOUND_QUEUE);
+        let client = test_mux_client_with_config(lane, test_client_config_with_limit(0));
+        assert!(matches!(
+            client.open_udp(target.clone()),
+            Err(V2MuxError::LimitReached)
+        ));
+        assert!(matches!(
+            client.open_tcp(target).await,
+            Err(V2MuxError::LimitReached)
+        ));
+        client.abort();
     }
 }
