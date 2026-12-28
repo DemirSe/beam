@@ -665,8 +665,14 @@ impl StreamOverflow {
     }
 
     fn enqueue(&mut self, input: TargetInput) -> bool {
+        // Allow one zero-byte half-close past the data-frame cap so a full
+        // data queue cannot turn a clean upload FIN into a reset.
+        let capacity = match input {
+            TargetInput::Data(_) => STREAM_OVERFLOW_CAPACITY,
+            TargetInput::HalfClose => STREAM_OVERFLOW_CAPACITY + 1,
+        };
         let bytes = self.bytes.saturating_add(input.data_len());
-        if self.queue.len() >= STREAM_OVERFLOW_CAPACITY || bytes > STREAM_OVERFLOW_MAX_BYTES {
+        if self.queue.len() >= capacity || bytes > STREAM_OVERFLOW_MAX_BYTES {
             return false;
         }
         if !self.budget.try_reserve(input.data_len()) {
@@ -5402,6 +5408,71 @@ mod tests {
         assert!(cleanup_rx.try_recv().is_err(), "no cleanup expected");
 
         remove_stream(&mut streams, 1);
+    }
+
+    #[tokio::test]
+    async fn overflow_half_close_at_data_capacity_is_queued_before_close() {
+        let (high_tx, mut high_rx) = mpsc::channel(4);
+        let (cleanup_tx, mut cleanup_rx) = mpsc::channel(4);
+        let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
+        let (to_target, mut to_target_rx) = mpsc::channel::<TargetInput>(1);
+        to_target
+            .try_send(TargetInput::Data(Bytes::from_static(b"queued")))
+            .expect("fill target queue");
+        let overflow = test_overflow();
+        let task = tokio::spawn(std::future::pending::<()>());
+        let mut streams = HashMap::new();
+        streams.insert(
+            9,
+            ActiveStream {
+                token: 10,
+                kind: StreamKind::Tcp {
+                    to_target: to_target.clone(),
+                    overflow: Arc::clone(&overflow),
+                },
+                task,
+            },
+        );
+        let mut control = DemuxControl::new(high_tx.clone());
+        for _ in 0..STREAM_OVERFLOW_CAPACITY {
+            assert!(forward_stream_data(
+                &mut streams,
+                &mut control,
+                &cleanup_tx,
+                &shutdown_tx,
+                9,
+                Bytes::from_static(b"x"),
+            ));
+        }
+        assert!(forward_stream_half_close(
+            &mut streams,
+            &mut control,
+            &cleanup_tx,
+            &shutdown_tx,
+            9,
+        ));
+        assert!(
+            streams.contains_key(&9),
+            "half-close must not kill the stream"
+        );
+        assert!(high_rx.try_recv().is_err(), "no timeout close expected");
+        assert!(cleanup_rx.try_recv().is_err(), "no cleanup expected");
+
+        let mut data_frames = 0usize;
+        loop {
+            let input = timeout(Duration::from_secs(1), to_target_rx.recv())
+                .await
+                .expect("target input timed out")
+                .expect("target channel closed");
+            match input {
+                TargetInput::Data(_) => data_frames += 1,
+                TargetInput::HalfClose => break,
+            }
+        }
+        assert_eq!(data_frames, STREAM_OVERFLOW_CAPACITY + 1);
+        assert!(high_rx.try_recv().is_err(), "no late close expected");
+
+        remove_stream(&mut streams, 9);
     }
 
     #[tokio::test]

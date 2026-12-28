@@ -3306,6 +3306,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn half_close_while_queue_full_resets_stalled_stream() {
+        use tokio::io::AsyncReadExt;
+
+        let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let pending_pings: Arc<Mutex<HashMap<u64, oneshot::Sender<u64>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (outbound, mut outbound_rx) = outbound_channel(8);
+        let closer = test_closer(outbound.clone());
+        let (tx, rx) = mpsc::channel::<StreamEvent>(STREAM_RX_QUEUE);
+        for _ in 0..STREAM_RX_QUEUE {
+            tx.try_send(StreamEvent::Data(Bytes::from_static(b"q")))
+                .expect("fill queue");
+        }
+        let closed = Arc::new(AtomicBool::new(false));
+        let close_code = Arc::new(OnceLock::new());
+        streams.lock().expect("streams lock").insert(
+            6,
+            StreamEntry {
+                kind: StreamKind::Tcp,
+                tx,
+                closed: Arc::clone(&closed),
+                close_code: Arc::clone(&close_code),
+            },
+        );
+
+        handle_inbound_frame(
+            Frame::StreamHalfClose { stream_id: 6 },
+            &streams,
+            &pending_pings,
+            &closer,
+        )
+        .await;
+
+        assert!(streams.lock().expect("streams lock").is_empty());
+        assert!(closed.load(Ordering::Acquire));
+        assert_eq!(close_code.get(), Some(&CloseCode::Reset));
+        assert_eq!(
+            outbound_rx.try_recv().expect("reset close sent"),
+            Frame::StreamClose {
+                stream_id: 6,
+                code: CloseCode::Reset,
+            }
+        );
+
+        let mut stream = test_tcp_stream(6, outbound, Arc::clone(&streams), rx, close_code);
+        let mut byte = [0u8; 1];
+        for _ in 0..STREAM_RX_QUEUE {
+            stream
+                .read_exact(&mut byte)
+                .await
+                .expect("queued data must remain readable");
+            assert_eq!(byte, [b'q']);
+        }
+        let error = stream.read(&mut byte).await.expect_err("reset error");
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+    }
+
+    #[tokio::test]
     async fn stream_half_close_ignores_unknown_and_udp_ids() {
         let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
         let pending_pings: Arc<Mutex<HashMap<u64, oneshot::Sender<u64>>>> =

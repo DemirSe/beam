@@ -1642,4 +1642,108 @@ mod record_cap_tests {
         assert!(received.iter().all(|&byte| byte == 0x5a));
         writer.await.expect("writer join");
     }
+
+    #[tokio::test]
+    async fn plain_copy_stops_at_byte_limit_without_over_reading() {
+        let (mut source_tx, mut source_rx) = tokio::io::duplex(256);
+        source_tx
+            .write_all(&[0x5a_u8; 100])
+            .await
+            .expect("write source");
+        source_tx.shutdown().await.expect("shutdown source");
+        let (mut sink_tx, mut sink_rx) = tokio::io::duplex(256);
+        let activity = super::RelayActivity::new();
+        let deadline = Instant::now()
+            .checked_add(Duration::from_secs(30))
+            .expect("deadline");
+        copy_one_way_plain(
+            &mut source_rx,
+            &mut sink_tx,
+            Duration::from_secs(5),
+            &activity,
+            64,
+            u64::MAX,
+            deadline,
+        )
+        .await
+        .expect("copy at byte limit");
+        sink_tx.shutdown().await.expect("shutdown sink");
+        let mut received = Vec::new();
+        sink_rx.read_to_end(&mut received).await.expect("read sink");
+        assert_eq!(received, vec![0x5a_u8; 64]);
+        let mut rest = Vec::new();
+        source_rx
+            .read_to_end(&mut rest)
+            .await
+            .expect("read remaining source");
+        assert_eq!(rest.len(), 36, "copy must not read past the byte cap");
+    }
+
+    #[tokio::test]
+    async fn plain_copy_zero_byte_limit_flushes_without_reading() {
+        let (mut source_tx, mut source_rx) = tokio::io::duplex(64);
+        source_tx.write_all(b"data").await.expect("write source");
+        let (mut sink_tx, mut sink_rx) = tokio::io::duplex(64);
+        let activity = super::RelayActivity::new();
+        let deadline = Instant::now()
+            .checked_add(Duration::from_secs(30))
+            .expect("deadline");
+        copy_one_way_plain(
+            &mut source_rx,
+            &mut sink_tx,
+            Duration::from_secs(5),
+            &activity,
+            0,
+            u64::MAX,
+            deadline,
+        )
+        .await
+        .expect("zero-byte limit copy");
+        sink_tx.shutdown().await.expect("shutdown sink");
+        let mut received = Vec::new();
+        sink_rx.read_to_end(&mut received).await.expect("read sink");
+        assert!(received.is_empty(), "zero byte cap must relay nothing");
+        let mut rest = [0u8; 4];
+        source_rx
+            .read_exact(&mut rest)
+            .await
+            .expect("read unread source");
+        assert_eq!(&rest, b"data");
+    }
+
+    #[tokio::test]
+    async fn plain_copy_record_limit_leaves_excess_source_unread() {
+        let (mut source_tx, mut source_rx) = tokio::io::duplex(64 * 1024);
+        source_tx
+            .write_all(&vec![0x33_u8; 20 * 1024])
+            .await
+            .expect("write source");
+        source_tx.shutdown().await.expect("shutdown source");
+        let (mut sink_tx, mut sink_rx) = tokio::io::duplex(64 * 1024);
+        let activity = super::RelayActivity::new();
+        let deadline = Instant::now()
+            .checked_add(Duration::from_secs(30))
+            .expect("deadline");
+        copy_one_way_plain(
+            &mut source_rx,
+            &mut sink_tx,
+            Duration::from_secs(5),
+            &activity,
+            u64::MAX,
+            1,
+            deadline,
+        )
+        .await
+        .expect("copy at record limit");
+        sink_tx.shutdown().await.expect("shutdown sink");
+        let mut received = Vec::new();
+        sink_rx.read_to_end(&mut received).await.expect("read sink");
+        assert_eq!(received.len(), 16 * 1024);
+        let mut rest = Vec::new();
+        source_rx
+            .read_to_end(&mut rest)
+            .await
+            .expect("read remaining source");
+        assert_eq!(rest.len(), 4 * 1024);
+    }
 }

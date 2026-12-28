@@ -389,9 +389,10 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   most about 896 KiB of queued UDP payload. Low-priority stream data uses a
   non-blocking per-stream fast path. When a stream's target-writer queue is
   full, one drain task per stream (bounded by `max_streams_per_conn`) forwards
-  from a bounded overflow queue: at most 256 frames / 4 MiB per stream and
-  4 MiB across one connection. Overflow or a 10 s drain timeout closes only
-  that stream with `StreamClose(Timeout)`. Removal drops pending overflow
+  from a bounded overflow queue: at most 256 data frames / 4 MiB per stream
+  plus one zero-byte `StreamHalfClose` entry when the data frames are full,
+  and 4 MiB across one connection. Overflow or a 10 s drain timeout closes
+  only that stream with `StreamClose(Timeout)`. Removal drops pending overflow
   without extra closes. Stream data and `StreamHalfClose` keep their per-stream
   order, and the demux loop never awaits target backpressure or control queue
   space. The demux loop starts each UDP stream bind in a bounded task. A pending
