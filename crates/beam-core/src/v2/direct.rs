@@ -1042,13 +1042,48 @@ fn shutdown_held(hold: &Option<SocketHold>) {
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn shutdown_held(_hold: &Option<SocketHold>) {}
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use crate::relay::RelayActivity;
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+struct RelayActivity {
+    started: Instant,
+    last_us: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+impl RelayActivity {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            last_us: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn touch(&self) {
+        let us = u64::try_from(
+            Instant::now()
+                .saturating_duration_since(self.started)
+                .as_micros(),
+        )
+        .unwrap_or(u64::MAX);
+        self.last_us
+            .fetch_max(us, std::sync::atomic::Ordering::Release);
+    }
+
+    fn elapsed_at(&self, now: Instant) -> Option<Duration> {
+        let now_us = u64::try_from(now.saturating_duration_since(self.started).as_micros())
+            .unwrap_or(u64::MAX);
+        let last_us = self.last_us.load(std::sync::atomic::Ordering::Acquire);
+        Some(Duration::from_micros(now_us.saturating_sub(last_us)))
+    }
+}
+
 async fn run_userspace_direct_relay(
     tls_stream: ServerTlsStream<TcpStream>,
     target: TcpStream,
     idle_timeout: Duration,
 ) {
-    use crate::relay::RelayActivity;
-
     let client_raw_fd = capture_raw_fd(tls_stream.get_ref().0);
     let client_hold = hold_socket(tls_stream.get_ref().0);
     let target_hold = hold_socket(&target);
@@ -1134,7 +1169,7 @@ async fn shutdown_async_writer<W: AsyncWrite + Unpin>(
 
 fn next_wait(
     idle_timeout: Duration,
-    activity: &crate::relay::RelayActivity,
+    activity: &RelayActivity,
     lifetime_deadline: Instant,
 ) -> io::Result<Duration> {
     let now = Instant::now();
@@ -1162,7 +1197,7 @@ async fn read_with_idle<R: AsyncRead + Unpin>(
     reader: &mut R,
     buffer: &mut [u8],
     idle_timeout: Duration,
-    activity: &crate::relay::RelayActivity,
+    activity: &RelayActivity,
     lifetime_deadline: Instant,
 ) -> io::Result<Option<usize>> {
     loop {
@@ -1182,7 +1217,7 @@ async fn write_all_with_idle<W: AsyncWrite + Unpin>(
     writer: &mut W,
     mut data: &[u8],
     idle_timeout: Duration,
-    activity: &crate::relay::RelayActivity,
+    activity: &RelayActivity,
     lifetime_deadline: Instant,
     records: &mut u64,
     max_records: u64,
@@ -1213,7 +1248,7 @@ async fn write_all_with_idle<W: AsyncWrite + Unpin>(
 async fn flush_with_idle<W: AsyncWrite + Unpin>(
     writer: &mut W,
     idle_timeout: Duration,
-    activity: &crate::relay::RelayActivity,
+    activity: &RelayActivity,
     lifetime_deadline: Instant,
 ) -> io::Result<()> {
     loop {
@@ -1231,7 +1266,7 @@ async fn copy_one_way_plain<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     reader: &mut R,
     writer: &mut W,
     idle_timeout: Duration,
-    activity: &crate::relay::RelayActivity,
+    activity: &RelayActivity,
     max_bytes: u64,
     max_records: u64,
     lifetime_deadline: Instant,
@@ -1585,7 +1620,7 @@ mod record_cap_tests {
             source_tx.shutdown().await.expect("shutdown source");
         });
         let (mut sink_tx, mut sink_rx) = tokio::io::duplex(128 * 1024);
-        let activity = crate::relay::RelayActivity::new();
+        let activity = super::RelayActivity::new();
         let deadline = Instant::now()
             .checked_add(Duration::from_secs(30))
             .expect("deadline");
