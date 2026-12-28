@@ -413,8 +413,9 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   handshake defaults stay unchanged.
 - v2 client candidate sockets apply best-effort outer TCP tuning. Pre-connect
   `TCP_MAXSEG=1400` applies only on Android production and Linux test builds,
-  matching v1. On Linux/Android the primary candidate uses
-  `TCP_FASTOPEN_CONNECT` under the shared process-wide TFO breaker: two
+  matching v1. On Linux/Android the primary Control or Bulk candidate uses
+  `TCP_FASTOPEN_CONNECT` under the shared process-wide TFO breaker; Direct
+  keeps a connected socket for its kTLS ULP. Two
   consecutive TFO connect/handshake timeouts, or two non-TFO fallback wins
   while the TFO primary attempt is still pending, disable TFO for 10 minutes;
   a winning TFO dial clears the consecutive count. After connect, sockets set

@@ -368,7 +368,8 @@ impl V2Session {
         let primary_addr = crate::happy_eyeballs::interleave_address_families(&addrs)
             .first()
             .copied();
-        let tfo_breaker_armed = crate::client::tfo_enabled_for_dial(addrs.len());
+        let tfo_breaker_armed =
+            channel != ChannelKind::Direct && crate::client::tfo_enabled_for_dial(addrs.len());
         let attempt_config = Arc::new(AttemptConfig::from_client_config(
             config,
             primary_addr,
@@ -530,7 +531,7 @@ impl V2Session {
         extra_frame: Option<&Frame>,
         deadline: tokio::time::Instant,
     ) -> Result<Self, AttemptError> {
-        let tcp = connect_tcp_candidate(addr, config).await?;
+        let tcp = connect_tcp_candidate(addr, config, channel).await?;
         let handshake_deadline =
             match tokio::time::Instant::now().checked_add(config.handshake_timeout) {
                 Some(limit) => limit.min(deadline),
@@ -1064,7 +1065,10 @@ fn is_timeout_error(error: &V2ClientError) -> bool {
 async fn connect_tcp_candidate(
     addr: SocketAddr,
     config: &AttemptConfig,
+    channel: ChannelKind,
 ) -> Result<TcpStream, AttemptError> {
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = channel;
     let socket = match addr {
         SocketAddr::V4(_) => TcpSocket::new_v4(),
         SocketAddr::V6(_) => TcpSocket::new_v6(),
@@ -1081,9 +1085,10 @@ async fn connect_tcp_candidate(
             .map_err(|err| AttemptError::Fatal(V2ClientError::Io(err)))?;
     }
     // Only the primary candidate uses TFO, preserving Happy Eyeballs stagger.
+    // Direct needs a connected socket before attaching the kTLS ULP.
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    let enable_tcp_fastopen =
-        crate::client::tfo_for_candidate(config.tfo_breaker_armed, config.primary_addr, addr);
+    let enable_tcp_fastopen = channel != ChannelKind::Direct
+        && crate::client::tfo_for_candidate(config.tfo_breaker_armed, config.primary_addr, addr);
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if enable_tcp_fastopen
         && let Err(err) = beam_sys::socket::set_tcp_fastopen_connect(raw_socket(&socket), true)
@@ -1432,7 +1437,7 @@ mod tests {
 
             // Disable TFO here: with TFO the SYN waits for the first write, and
             // this test awaits accept before writing.
-            let stream = connect_tcp_candidate(addr, &attempt)
+            let stream = connect_tcp_candidate(addr, &attempt, ChannelKind::Control)
                 .await
                 .expect("connect tuned candidate");
             let (accepted, mss) = accept_task.await.expect("accept task");
