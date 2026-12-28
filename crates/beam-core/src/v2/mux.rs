@@ -7,7 +7,7 @@
 //! - Every queue, stream map, and pending ping map is strictly bounded.
 //! - TCP writes apply async backpressure instead of returning `WouldBlock`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io::{self, IoSlice};
 use std::net::SocketAddr;
@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, split};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_rustls::client::TlsStream;
 
@@ -63,12 +63,13 @@ const KEEPALIVE_TIMEOUT_INTERVALS: u32 = 3;
 const BULK_CONNECT_FAILURE_BACKOFF: Duration = Duration::from_secs(1);
 /// Coarse byte batching threshold for Control-routed TCP tracker updates.
 const CONTROL_BYTES_FLUSH_THRESHOLD: usize = 16 * 1024;
-/// Maximum concurrent fallback `StreamClose` delivery tasks per lane.
-const CLOSE_DELIVERY_TASKS: usize = 16;
-/// Timeout for one fallback `StreamClose` send attempt.
-const CLOSE_DELIVERY_TIMEOUT: Duration = Duration::from_secs(1);
-/// Total fallback attempts before closing the lane.
-const CLOSE_DELIVERY_MAX_ATTEMPTS: usize = 3;
+/// Maximum pending coalesced `StreamClose` entries per lane.
+///
+/// At the cap the newest close is rejected; the server's idle timeout
+/// reclaims any stream whose close is never delivered.
+const CLOSE_DELIVERY_BACKLOG_MAX: usize = 256;
+/// Maximum wait for writer space before re-checking lane state.
+const CLOSE_DELIVERY_RETRY_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct KeepaliveTiming {
@@ -618,19 +619,39 @@ fn outbound_channel(capacity: usize) -> (OutboundSender, OutboundRx) {
     )
 }
 
+/// One coalesced pending `StreamClose` in the bounded backlog.
+#[derive(Clone, Copy)]
+struct PendingClose {
+    stream_id: u32,
+    code: CloseCode,
+}
+
+#[derive(Default)]
+struct CloseDeliveryState {
+    pending: VecDeque<PendingClose>,
+    draining: bool,
+}
+
 /// Delivers `StreamClose` frames without blocking callers.
 ///
-/// The outbound queue is the fast path. On `Full`, a bounded async task retries
-/// delivery with a short per-attempt timeout. If the bounded task budget is
-/// exhausted, the lane closes instead of dropping the close while alive.
+/// The outbound queue is the fast path. On `Full`, the close enters a bounded
+/// per-lane backlog that coalesces duplicates by stream id (keeping the first
+/// close code). A single lazy drain task retries with bounded waits and exits
+/// when the backlog is empty or the lane stops. Backlog saturation rejects the
+/// newest close and never closes the lane; the server's idle timeout reclaims
+/// any stream whose close was not delivered.
+///
+/// The Tokio runtime handle is captured at construction, with a `try_current`
+/// fallback at enqueue time. If no handle exists (synchronous-only test
+/// helpers), the bounded pending entry is kept without a drain task and without
+/// panic; the server's idle timeout reclaims that stream.
 #[derive(Clone)]
 struct CloseDelivery {
     outbound: OutboundSender,
-    permits: Arc<Semaphore>,
+    state: Arc<Mutex<CloseDeliveryState>>,
     closed: Arc<AtomicBool>,
     shutdown: Arc<watch::Sender<bool>>,
-    attempt_timeout: Duration,
-    max_attempts: usize,
+    runtime: Option<tokio::runtime::Handle>,
 }
 
 impl CloseDelivery {
@@ -641,59 +662,61 @@ impl CloseDelivery {
     ) -> Self {
         Self {
             outbound,
-            permits: Arc::new(Semaphore::new(CLOSE_DELIVERY_TASKS)),
+            state: Arc::new(Mutex::new(CloseDeliveryState::default())),
             closed,
             shutdown,
-            attempt_timeout: CLOSE_DELIVERY_TIMEOUT,
-            max_attempts: CLOSE_DELIVERY_MAX_ATTEMPTS,
+            runtime: tokio::runtime::Handle::try_current().ok(),
         }
-    }
-
-    #[cfg(test)]
-    fn with_budget(mut self, attempt_timeout: Duration, max_attempts: usize) -> Self {
-        self.attempt_timeout = attempt_timeout;
-        self.max_attempts = max_attempts;
-        self
     }
 
     fn send_close(&self, stream_id: u32, code: CloseCode) {
         if self.closed.load(Ordering::Acquire) {
             return;
         }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state
+            .pending
+            .iter()
+            .any(|queued| queued.stream_id == stream_id)
+        {
+            // Duplicate pending closes coalesce and keep the first close code.
+            return;
+        }
         let frame = Frame::StreamClose { stream_id, code };
         match self.outbound.try_send(frame) {
-            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
-            Err(mpsc::error::TrySendError::Full(frame)) => self.spawn_delivery(frame),
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => return,
+            Err(mpsc::error::TrySendError::Full(_)) => {}
         }
-    }
-
-    fn spawn_delivery(&self, frame: Frame) {
-        let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() else {
-            self.close_lane("StreamClose delivery backlog full");
+        if state.pending.len() >= CLOSE_DELIVERY_BACKLOG_MAX {
+            // Backlog cap reached: reject the newest close. The server's idle
+            // timeout reclaims the stream if this close is never delivered.
+            return;
+        }
+        state.pending.push_back(PendingClose { stream_id, code });
+        if state.draining {
+            return;
+        }
+        let Some(handle) = self
+            .runtime
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+        else {
             return;
         };
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            self.close_lane("StreamClose delivery runtime unavailable");
-            return;
-        };
+        state.draining = true;
+        let drain_state = Arc::clone(&self.state);
         let outbound = self.outbound.clone();
         let closed = Arc::clone(&self.closed);
-        let attempt_timeout = self.attempt_timeout;
-        let max_attempts = self.max_attempts;
-        let closer = self.clone();
-        handle.spawn(async move {
-            let _permit = permit;
-            for _ in 0..max_attempts {
-                if closed.load(Ordering::Acquire) || outbound.is_closed() {
-                    return;
-                }
-                match tokio::time::timeout(attempt_timeout, outbound.send(frame.clone())).await {
-                    Ok(Ok(())) | Ok(Err(_)) => return,
-                    Err(_) => {}
-                }
-            }
-            closer.close_lane("StreamClose delivery deadline exceeded");
-        });
+        let shutdown = Arc::clone(&self.shutdown);
+        handle.spawn(drain_pending_closes(
+            drain_state,
+            outbound,
+            closed,
+            shutdown,
+        ));
     }
 
     fn close_lane(&self, reason: &'static str) {
@@ -701,6 +724,89 @@ impl CloseDelivery {
             tracing::warn!("v2 mux {reason}; closing lane");
         }
         self.shutdown.send_replace(true);
+    }
+}
+
+fn finish_close_delivery(state: &Mutex<CloseDeliveryState>) {
+    let mut state = state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.pending.clear();
+    state.draining = false;
+}
+
+async fn drain_pending_closes(
+    state: Arc<Mutex<CloseDeliveryState>>,
+    outbound: OutboundSender,
+    closed: Arc<AtomicBool>,
+    shutdown: Arc<watch::Sender<bool>>,
+) {
+    let mut shutdown_rx = shutdown.subscribe();
+    loop {
+        if closed.load(Ordering::Acquire) || *shutdown_rx.borrow() || outbound.is_closed() {
+            finish_close_delivery(&state);
+            return;
+        }
+        let pending = {
+            let mut guard = state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match guard.pending.front().copied() {
+                Some(pending) => pending,
+                None => {
+                    guard.draining = false;
+                    return;
+                }
+            }
+        };
+        let frame = Frame::StreamClose {
+            stream_id: pending.stream_id,
+            code: pending.code,
+        };
+        match outbound.try_send(frame.clone()) {
+            Ok(()) => {
+                state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .pending
+                    .pop_front();
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                finish_close_delivery(&state);
+                return;
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                let reserve = outbound.reserve_high_owned();
+                tokio::pin!(reserve);
+                let sent = tokio::select! {
+                    biased;
+                    _ = wait_shutdown(&mut shutdown_rx) => false,
+                    result = &mut reserve => match result {
+                        Ok(permit) => {
+                            if closed.load(Ordering::Acquire) || outbound.is_closed() {
+                                false
+                            } else {
+                                permit.send(frame);
+                                true
+                            }
+                        }
+                        Err(_) => false,
+                    },
+                    _ = tokio::time::sleep(CLOSE_DELIVERY_RETRY_WAIT) => {
+                        continue;
+                    }
+                };
+                if !sent {
+                    finish_close_delivery(&state);
+                    return;
+                }
+                state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .pending
+                    .pop_front();
+            }
+        }
     }
 }
 
@@ -2390,6 +2496,7 @@ mod tests {
     use std::task::{Context, Poll};
 
     use super::*;
+    use tokio::sync::Semaphore;
 
     #[test]
     fn close_codes_map_to_io_error_kinds() {
@@ -3901,25 +4008,281 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn close_delivery_budget_exhaustion_closes_lane() {
-        let (outbound, _outbound_rx) = outbound_channel(1);
+    async fn stalled_close_delivery_burst_preserves_lane_and_coalesces_duplicates() {
+        let (lane, mut outbound_rx) = idle_test_lane(OUTBOUND_QUEUE);
+        let shutdown_rx = lane.shutdown.subscribe();
+        let (healthy_tx, mut healthy_rx) = mpsc::channel::<StreamEvent>(STREAM_RX_QUEUE);
+        let healthy_closed = Arc::new(AtomicBool::new(false));
+        lane.streams.lock().expect("streams lock").insert(
+            1,
+            StreamEntry {
+                kind: StreamKind::Tcp,
+                tx: healthy_tx.clone(),
+                closed: Arc::clone(&healthy_closed),
+                close_code: Arc::new(OnceLock::new()),
+            },
+        );
+        for seq in 0..OUTBOUND_QUEUE as u64 {
+            lane.outbound
+                .try_send(Frame::Ping { seq })
+                .expect("fill high queue");
+        }
+
+        let burst: Vec<u32> = (100..196).collect();
+        assert!(burst.len() > 80);
+        for (index, stream_id) in burst.iter().enumerate() {
+            let code = if index % 2 == 0 {
+                CloseCode::Normal
+            } else {
+                CloseCode::Reset
+            };
+            lane.closer.send_close(*stream_id, code);
+        }
+        lane.closer.send_close(burst[0], CloseCode::Timeout);
+        lane.closer.send_close(burst[0], CloseCode::Reset);
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!lane.closed.load(Ordering::Acquire));
+        assert!(!*shutdown_rx.borrow());
+        assert_eq!(
+            lane.closer
+                .state
+                .lock()
+                .expect("close state lock")
+                .pending
+                .len(),
+            burst.len(),
+            "duplicate pending closes must coalesce into the bounded backlog"
+        );
+        {
+            let map = lane.streams.lock().expect("streams lock");
+            let entry = map.get(&1).expect("healthy stream must stay registered");
+            assert!(!entry.closed.load(Ordering::Acquire));
+        }
+        assert!(!healthy_closed.load(Ordering::Acquire));
+        healthy_tx
+            .send(StreamEvent::Data(Bytes::from_static(b"alive")))
+            .await
+            .expect("healthy stream queue remains usable");
+        assert!(matches!(
+            healthy_rx.recv().await,
+            Some(StreamEvent::Data(data)) if data.as_ref() == b"alive"
+        ));
+
+        let mut closes = HashMap::new();
+        let mut pings = 0usize;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while closes.len() < burst.len() {
+                match outbound_rx.recv().await.expect("outbound open") {
+                    Frame::Ping { .. } => pings += 1,
+                    Frame::StreamClose { stream_id, code } => {
+                        assert!(
+                            closes.insert(stream_id, code).is_none(),
+                            "coalesced close must be delivered once for stream {stream_id}"
+                        );
+                    }
+                    frame => panic!("unexpected outbound frame: {frame:?}"),
+                }
+            }
+        })
+        .await
+        .expect("pending closes must drain after writer resumes");
+        assert_eq!(pings, OUTBOUND_QUEUE);
+        assert_eq!(closes.len(), burst.len());
+        for (index, stream_id) in burst.iter().enumerate() {
+            let expected = if index % 2 == 0 {
+                CloseCode::Normal
+            } else {
+                CloseCode::Reset
+            };
+            assert_eq!(closes.get(stream_id), Some(&expected));
+        }
+        assert_eq!(closes.get(&burst[0]), Some(&CloseCode::Normal));
+        tokio::task::yield_now().await;
+        assert!(
+            outbound_rx.try_recv().is_err(),
+            "coalesced duplicate must not queue an extra frame"
+        );
+        assert!(!lane.closed.load(Ordering::Acquire));
+        assert!(!*shutdown_rx.borrow());
+        assert!(lane.streams.lock().expect("streams lock").contains_key(&1));
+        assert!(!healthy_closed.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn close_delivery_backlog_cap_rejects_newest_without_closing_lane() {
+        let (outbound, mut outbound_rx) = outbound_channel(1);
         outbound
-            .try_send(Frame::Ping { seq: 1 })
+            .try_send(Frame::Ping { seq: 0 })
             .expect("fill outbound queue");
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (shutdown_tx, _) = watch::channel(false);
         let shutdown = Arc::new(shutdown_tx);
         let closed = Arc::new(AtomicBool::new(false));
         let closer =
-            CloseDelivery::new(outbound.clone(), Arc::clone(&closed), Arc::clone(&shutdown))
-                .with_budget(Duration::from_millis(20), 2);
-        closer.send_close(7, CloseCode::Normal);
-
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        while !closed.load(Ordering::Acquire) && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            CloseDelivery::new(outbound.clone(), Arc::clone(&closed), Arc::clone(&shutdown));
+        let total = CLOSE_DELIVERY_BACKLOG_MAX + 4;
+        for index in 0..total {
+            closer.send_close(1000 + index as u32, CloseCode::Normal);
         }
-        assert!(closed.load(Ordering::Acquire));
-        assert!(*shutdown_rx.borrow());
+        assert_eq!(
+            closer.state.lock().expect("close state lock").pending.len(),
+            CLOSE_DELIVERY_BACKLOG_MAX
+        );
+        assert!(!closed.load(Ordering::Acquire));
+        assert!(!*shutdown.borrow());
+
+        assert_eq!(
+            outbound_rx.try_recv().expect("queued frame remains first"),
+            Frame::Ping { seq: 0 }
+        );
+        let mut delivered = HashSet::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while delivered.len() < CLOSE_DELIVERY_BACKLOG_MAX {
+                match outbound_rx.recv().await.expect("outbound open") {
+                    Frame::StreamClose { stream_id, .. } => {
+                        assert!(delivered.insert(stream_id));
+                    }
+                    frame => panic!("unexpected frame: {frame:?}"),
+                }
+            }
+        })
+        .await
+        .expect("capped backlog must drain after writer resumes");
+        for index in 0..CLOSE_DELIVERY_BACKLOG_MAX {
+            assert!(delivered.contains(&(1000 + index as u32)));
+        }
+        for index in CLOSE_DELIVERY_BACKLOG_MAX..total {
+            assert!(!delivered.contains(&(1000 + index as u32)));
+        }
+        tokio::task::yield_now().await;
+        assert!(outbound_rx.try_recv().is_err());
+        assert!(!closed.load(Ordering::Acquire));
+        assert!(!*shutdown.borrow());
+    }
+
+    #[tokio::test]
+    async fn pending_close_coalesces_duplicate_when_outbound_space_frees() {
+        let (outbound, mut outbound_rx) = outbound_channel(1);
+        outbound
+            .try_send(Frame::Ping { seq: 1 })
+            .expect("fill outbound queue");
+        let (shutdown_tx, _) = watch::channel(false);
+        let shutdown = Arc::new(shutdown_tx);
+        let closed = Arc::new(AtomicBool::new(false));
+        let closer =
+            CloseDelivery::new(outbound.clone(), Arc::clone(&closed), Arc::clone(&shutdown));
+        closer.send_close(7, CloseCode::Reset);
+        assert_eq!(
+            closer.state.lock().expect("close state lock").pending.len(),
+            1
+        );
+        assert_eq!(
+            outbound_rx.try_recv().expect("queued frame remains first"),
+            Frame::Ping { seq: 1 }
+        );
+        // Space is free before the drain task runs; the duplicate must still
+        // coalesce with the pending close instead of taking the fast path.
+        closer.send_close(7, CloseCode::Timeout);
+
+        let close = tokio::time::timeout(Duration::from_secs(2), outbound_rx.recv())
+            .await
+            .expect("pending close timeout")
+            .expect("outbound receiver closed");
+        assert_eq!(
+            close,
+            Frame::StreamClose {
+                stream_id: 7,
+                code: CloseCode::Reset,
+            }
+        );
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let drained = {
+                    let state = closer.state.lock().expect("close state lock");
+                    state.pending.is_empty() && !state.draining
+                };
+                if drained {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("drain task must reset after backlog empties");
+        assert!(
+            outbound_rx.try_recv().is_err(),
+            "duplicate close must not be delivered a second time"
+        );
+        assert!(!closed.load(Ordering::Acquire));
+        assert!(!*shutdown.borrow());
+    }
+
+    #[test]
+    fn close_delivery_uses_captured_runtime_handle_outside_context() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test runtime");
+        let (outbound, mut outbound_rx) = outbound_channel(1);
+        outbound
+            .try_send(Frame::Ping { seq: 1 })
+            .expect("fill outbound queue");
+        let (shutdown_tx, _) = watch::channel(false);
+        let shutdown = Arc::new(shutdown_tx);
+        let closed = Arc::new(AtomicBool::new(false));
+        let closer = runtime.block_on(async {
+            CloseDelivery::new(outbound.clone(), Arc::clone(&closed), Arc::clone(&shutdown))
+        });
+        // Outside the runtime context Handle::try_current is None; the
+        // captured handle must still spawn the drain task.
+        closer.send_close(8, CloseCode::Rejected);
+        assert_eq!(
+            closer.state.lock().expect("close state lock").pending.len(),
+            1
+        );
+        runtime.block_on(async {
+            assert_eq!(
+                outbound_rx.try_recv().expect("queued frame remains first"),
+                Frame::Ping { seq: 1 }
+            );
+            let close = tokio::time::timeout(Duration::from_secs(2), outbound_rx.recv())
+                .await
+                .expect("captured handle drain timeout")
+                .expect("outbound receiver closed");
+            assert_eq!(
+                close,
+                Frame::StreamClose {
+                    stream_id: 8,
+                    code: CloseCode::Rejected,
+                }
+            );
+        });
+        assert!(!closed.load(Ordering::Acquire));
+        assert!(!*shutdown.borrow());
+    }
+
+    #[test]
+    fn close_delivery_without_runtime_keeps_bounded_pending_without_panicking() {
+        let (outbound, mut outbound_rx) = outbound_channel(1);
+        outbound
+            .try_send(Frame::Ping { seq: 1 })
+            .expect("fill outbound queue");
+        let (shutdown_tx, _) = watch::channel(false);
+        let shutdown = Arc::new(shutdown_tx);
+        let closed = Arc::new(AtomicBool::new(false));
+        let closer =
+            CloseDelivery::new(outbound.clone(), Arc::clone(&closed), Arc::clone(&shutdown));
+        closer.send_close(9, CloseCode::Normal);
+        let state = closer.state.lock().expect("close state lock");
+        assert_eq!(state.pending.len(), 1);
+        assert!(!state.draining);
+        drop(state);
+        assert_eq!(
+            outbound_rx.try_recv().expect("queued frame remains first"),
+            Frame::Ping { seq: 1 }
+        );
+        assert!(!closed.load(Ordering::Acquire));
+        assert!(!*shutdown.borrow());
     }
 
     #[tokio::test]
