@@ -10,9 +10,10 @@
 #   beam-client TUN 198.18.0.1/15 + fd00:be:a::1/126
 #   routes 10.10.2.0/24 and fd00:2::/64 to tun0
 #
-# The beam-client uses a VLESS+REALITY+Vision outbound with XUDP. Probes
-# cover TCP, UDP, DNS, QUIC and IPv6, including the udp-inner-size row up to
-# a 3000-byte inner datagram, which only beam's own TUN stack can show.
+# The beam-client uses a VLESS+REALITY+Vision outbound with XUDP, or a pinned
+# TLS 1.3 v2 link when TUN_TRANSPORT=v2. Probes cover TCP, UDP, DNS, QUIC and
+# IPv6, including the udp-inner-size row up to a 3000-byte inner datagram,
+# which only beam's own TUN stack can show.
 # Known unimplemented server paths are reported as BLOCKED with the exact beam
 # log line; they do not make the run fail.
 #
@@ -34,6 +35,7 @@
 #                   netem, split evenly across both sides (default 0)
 #   TUN_LOSS_PCT    packet loss percent to apply on both veth sides (default 0)
 #   TUN_MTU         TUN MTU recorded in the environment (default 1500)
+#   TUN_TRANSPORT   Beam transport: v1 or v2 (default v1)
 #   ALLOW_TUN_BLOCKED=1
 #                   accept a run whose matrix contains BLOCKED rows; without it
 #                   a blocked matrix exits 2
@@ -140,6 +142,7 @@ OUT="${TUN_OUT:-}"
 TUN_RTT_MS="${TUN_RTT_MS:-0}"
 TUN_LOSS_PCT="${TUN_LOSS_PCT:-0}"
 TUN_MTU="${TUN_MTU:-1500}"
+TUN_TRANSPORT="${TUN_TRANSPORT:-v1}"
 TUN_LOG_LEVEL="${TUN_LOG_LEVEL:-debug}"
 TC="${TC:-tc}"
 BEAM_ADDR="10.10.1.1:443"
@@ -170,7 +173,7 @@ while [ $# -gt 0 ]; do
       SUITE="$1"
       ;;
     --help|-h)
-      sed -n '2,54p' "$SELF" | sed 's/^# \{0,1\}//'
+      sed -n '2,56p' "$SELF" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -190,6 +193,10 @@ case "$TUN_RTT_MS" in
 esac
 case "$TUN_LOSS_PCT" in
   ''|*[!0-9.]*) echo "tun-harness: TUN_LOSS_PCT must be numeric" >&2; exit 2 ;;
+esac
+case "$TUN_TRANSPORT" in
+  v1|v2) ;;
+  *) echo "tun-harness: unknown transport: $TUN_TRANSPORT" >&2; exit 2 ;;
 esac
 
 if [ ! -f "$TEST_CONFIG" ]; then
@@ -565,6 +572,10 @@ stop_server_scope() {
 # restarted process cannot pass on the previous process's message.
 server_start() {
   local kind=$1 mark=${2:-} ready=1
+  local ready_marker="beam listening"
+  if [ "$TUN_TRANSPORT" = "v2" ]; then
+    ready_marker="beam v2 listener active"
+  fi
   case "$SERVER_STATE" in
     none|stopped) ;;
     *)
@@ -579,9 +590,9 @@ server_start() {
     launch_server beam "$BEAM_BIN" --config "$CONFIG_DIR/beam.toml" || return 1
     BEAM_PID=$SERVER_PID
     if [ -n "$mark" ]; then
-      wait_for_marker_after "$BEAM_LOG" "$mark" "beam listening" "$BEAM_PID" 15 || ready=0
+      wait_for_marker_after "$BEAM_LOG" "$mark" "$ready_marker" "$BEAM_PID" 15 || ready=0
     else
-      wait_for_log "$BEAM_LOG" "beam listening" "$BEAM_PID" 15 || ready=0
+      wait_for_log "$BEAM_LOG" "$ready_marker" "$BEAM_PID" 15 || ready=0
     fi
     if [ "$ready" = "1" ]; then
       SERVER_STATE=running
@@ -714,6 +725,7 @@ write_environment() {
     echo "beam=$BEAM_BIN"
     echo "profile=$PROFILE"
     echo "suite=$SUITE"
+    echo "transport=$TUN_TRANSPORT"
     # beam-client always uses XUDP for UDP; recorded for the preprod gate.
     echo "udp_mode=xudp"
     echo "commit=${GIT_COMMIT:-local}"
@@ -1098,6 +1110,7 @@ RESOURCES
 
 log "worktree $ROOT"
 log "run directory $RUN_DIR"
+log "transport $TUN_TRANSPORT"
 
 if [ "$SKIP_BUILD" != "1" ]; then
   log "building beam and beam-client ($PROFILE)"
@@ -1250,6 +1263,7 @@ export TUN_MTU
   --out-dir "$CONFIG_DIR" \
   --listen "$BEAM_ADDR" \
   --cover "$COVER" \
+  --transport "$TUN_TRANSPORT" \
   --beam-client \
   || { fail_harness "could not render the beam configs"; exit 1; }
 
@@ -1398,6 +1412,7 @@ if [ "$IPV6_AVAILABLE" = "1" ]; then
 fi
 
 {
+  echo "transport=$TUN_TRANSPORT"
   echo "== client =="
   ip netns exec tun-client ip addr show
   ip netns exec tun-client ip route show
