@@ -894,6 +894,195 @@ async fn v2_udp_bridge_backs_off_failed_opens_and_recovers() {
     .expect("test timed out");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_udp_bridge_server_rejection_backs_off_and_recovers() {
+    timeout(TEST_TIMEOUT * 2, async {
+        let server_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind rejecting v2 server");
+        let server_addr = server_listener.local_addr().expect("server addr");
+        let proxy_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind counting proxy");
+        let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+
+        let (cert, key) = generate_self_signed(TEST_SNI).expect("self-signed cert");
+        let pin = encode_cert_pin(&cert);
+        let tls = build_server_config(cert, key).expect("server TLS config");
+        let link_str = format!(
+            "beam2://{TEST_KEY_B64}@{}:{}?sni={TEST_SNI}&pin={pin}",
+            proxy_addr.ip(),
+            proxy_addr.port()
+        );
+        let parsed = link::parse(&link_str).expect("test link");
+        let identity = UserIdentity {
+            name: "test".to_owned(),
+            key: parsed.key.clone(),
+        };
+        let identities =
+            Arc::new(IdentityStore::from_identities(vec![identity]).expect("identity store"));
+        let server_config = Arc::new(
+            V2ServerConfig::new(tls, identities)
+                .with_allow_private_egress(true)
+                .with_max_streams_per_conn(1),
+        );
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = server_listener.accept().await else {
+                    break;
+                };
+                let config = Arc::clone(&server_config);
+                tokio::spawn(async move {
+                    let _ = handle_connection(stream, config).await;
+                });
+            }
+        });
+
+        let client_to_server = Arc::new(AtomicUsize::new(0));
+        let proxy_bytes = Arc::clone(&client_to_server);
+        let proxy_task = tokio::spawn(async move {
+            loop {
+                let Ok((client, _)) = proxy_listener.accept().await else {
+                    break;
+                };
+                let Ok(upstream) = tokio::net::TcpStream::connect(server_addr).await else {
+                    continue;
+                };
+                let (mut client_r, mut client_w) = client.into_split();
+                let (mut upstream_r, mut upstream_w) = upstream.into_split();
+                let proxy_bytes = Arc::clone(&proxy_bytes);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        match client_r.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                proxy_bytes.fetch_add(n, Ordering::AcqRel);
+                                if upstream_w.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let _ = upstream_w.shutdown().await;
+                });
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        match upstream_r.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if client_w.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let _ = client_w.shutdown().await;
+                });
+            }
+        });
+
+        let udp_echo = spawn_udp_echo().await;
+        let tcp_echo = spawn_tcp_echo().await;
+        let drops = Arc::new(DropCounters::default());
+        let transport = V2Transport::new(
+            Arc::new(
+                V2EngineConfig::from_link(&parsed, [proxy_addr], None).expect("v2 engine config"),
+            ),
+            None,
+            Arc::clone(&drops),
+        );
+        let mux = timeout(TEST_TIMEOUT, transport.ensure_connected())
+            .await
+            .expect("mux timeout")
+            .expect("connect mux");
+        let held = timeout(
+            TEST_TIMEOUT,
+            mux.open_tcp(beam_core::v2::frame::TargetAddr::try_from(tcp_echo).expect("tcp target")),
+        )
+        .await
+        .expect("held tcp open timeout")
+        .expect("hold the only server stream slot");
+        assert_eq!(mux.control_stream_count(), 1);
+
+        let (tun_tx, mut tun_rx) = mpsc::channel(16);
+        let mut bridge = V2UdpNatBridge::new(
+            transport.clone(),
+            UdpBridgeConfig::default(),
+            tun_tx,
+            Arc::new(Notify::new()),
+            Arc::clone(&drops),
+            None,
+        );
+        let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 44_300);
+        let dst = udp_echo;
+        bridge.handle_datagram(src, dst, b"first");
+
+        // Let the server reject the first UDP stream with StreamClose(Rejected).
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            mux.control_stream_count(),
+            1,
+            "rejected UDP stream must be closed"
+        );
+        let baseline = client_to_server.load(Ordering::Acquire);
+        let dropped_before = drops.snapshot().udp_dropped;
+        for _ in 0..10 {
+            bridge.handle_datagram(src, dst, b"during-backoff");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            client_to_server.load(Ordering::Acquire),
+            baseline,
+            "datagrams during server-rejection backoff must not open a stream per datagram"
+        );
+        assert_eq!(
+            mux.control_stream_count(),
+            1,
+            "no replacement UDP stream may open during backoff"
+        );
+        assert!(
+            drops.snapshot().udp_dropped >= dropped_before + 10,
+            "datagrams dropped during backoff must be counted"
+        );
+
+        // Releasing the held stream frees the server slot; after the backoff
+        // expires the same flow reopens and delivers a reply.
+        drop(held);
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        bridge.handle_datagram(src, dst, b"recovered");
+        let reply = timeout(Duration::from_secs(3), async {
+            loop {
+                let packet = tun_rx.recv().await.expect("tun reply channel open");
+                let Some(ip) = parse_ipv4(&packet) else {
+                    continue;
+                };
+                if ip.protocol != IP_PROTO_UDP {
+                    continue;
+                }
+                let Some(udp) = parse_udp(ip.payload) else {
+                    continue;
+                };
+                if udp.payload == b"recovered" {
+                    return udp.payload.to_vec();
+                }
+            }
+        })
+        .await
+        .expect("recovered UDP reply timeout");
+        assert_eq!(reply, b"recovered");
+
+        bridge.reset();
+        transport.reset().await;
+        server_task.abort();
+        proxy_task.abort();
+    })
+    .await
+    .expect("test timed out");
+}
+
 async fn spawn_recording_tcp_sink() -> (SocketAddr, Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<u8>>>)
 {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))

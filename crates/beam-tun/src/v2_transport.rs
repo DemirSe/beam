@@ -1454,9 +1454,7 @@ impl V2UdpNatBridge {
                         }
                         Err(err) => {
                             debug!(%dst, error = %err, "v2 UDP stream open failed");
-                            let now = Instant::now();
-                            reopen_after =
-                                Some(now.checked_add(V2_UDP_OPEN_BACKOFF).unwrap_or(now));
+                            reopen_after = udp_backoff_deadline();
                             let mut dropped = 1u64;
                             while rx.try_recv().is_ok() {
                                 dropped += 1;
@@ -1528,10 +1526,26 @@ impl V2UdpNatBridge {
                             task_drops.udp_dropped.incr();
                         }
                     }
-                    V2UdpEvent::Reply(Ok(None)) => break,
+                    V2UdpEvent::Reply(Ok(None)) => {
+                        if let Some(active) = conn.take() {
+                            let _ = tokio::time::timeout(V2_CLOSE_TIMEOUT, active.close()).await;
+                        }
+                        if let Ok(mut slot) = task_opened.lock() {
+                            *slot = None;
+                        }
+                        reopen_after = udp_backoff_deadline();
+                        continue 'session;
+                    }
                     V2UdpEvent::Reply(Err(err)) => {
                         debug!(%dst, error = %err, "v2 UDP stream closed");
-                        break;
+                        if let Some(active) = conn.take() {
+                            let _ = tokio::time::timeout(V2_CLOSE_TIMEOUT, active.close()).await;
+                        }
+                        if let Ok(mut slot) = task_opened.lock() {
+                            *slot = None;
+                        }
+                        reopen_after = udp_backoff_deadline();
+                        continue 'session;
                     }
                 }
             }
@@ -1680,6 +1694,11 @@ impl Drop for V2UdpNatBridge {
             }
         }
     }
+}
+
+fn udp_backoff_deadline() -> Option<Instant> {
+    let now = Instant::now();
+    Some(now.checked_add(V2_UDP_OPEN_BACKOFF).unwrap_or(now))
 }
 
 fn send_udp_datagram(conn: Option<&V2UdpConnection>, data: Vec<u8>, drops: &DropCounters) -> bool {
