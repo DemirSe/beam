@@ -84,6 +84,44 @@ fn sink_write_units(bytes: usize) -> u64 {
         .div_ceil(SINK_WRITE_UNIT_BYTES)
 }
 
+/// Tracks when a non-waiting relay loop must yield to the executor.
+///
+/// Only drained bytes count toward `WORK_PER_ROUND`; fill bytes are already
+/// buffered in the pipe and are counted again when drained. The round limit
+/// still bounds yields when a blocked sink stops draining.
+struct YieldBudget {
+    bytes_since_yield: usize,
+    rounds_since_yield: usize,
+}
+
+impl YieldBudget {
+    fn new() -> Self {
+        Self {
+            bytes_since_yield: 0,
+            rounds_since_yield: 0,
+        }
+    }
+
+    fn count_drained(&mut self, moved: usize) {
+        self.bytes_since_yield = self.bytes_since_yield.saturating_add(moved);
+    }
+
+    fn finish_round(&mut self) -> bool {
+        self.rounds_since_yield = self.rounds_since_yield.saturating_add(1);
+        let due = self.bytes_since_yield >= WORK_PER_ROUND
+            || self.rounds_since_yield >= MAX_ROUNDS_WITHOUT_YIELD;
+        if due {
+            self.reset();
+        }
+        due
+    }
+
+    fn reset(&mut self) {
+        self.bytes_since_yield = 0;
+        self.rounds_since_yield = 0;
+    }
+}
+
 /// Relay tuning and limits.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RelayConfig {
@@ -483,8 +521,7 @@ async fn run_one_way_async(
     let mut committed = 0_u64;
     let mut last_activity = Instant::now();
     let mut shutdown_started: Option<Instant> = None;
-    let mut bytes_since_yield = 0_usize;
-    let mut rounds_since_yield = 0_usize;
+    let mut yield_budget = YieldBudget::new();
     let timer = tokio::time::sleep(Duration::ZERO);
     tokio::pin!(timer);
     let mut timer_armed = false;
@@ -537,7 +574,6 @@ async fn run_one_way_async(
             )?;
             if moved > 0 || direction.read_done {
                 activity = true;
-                bytes_since_yield = bytes_since_yield.saturating_add(moved);
             }
         }
         if config.max_bytes.is_some_and(|limit| committed >= limit) {
@@ -548,7 +584,7 @@ async fn run_one_way_async(
             let moved = drain_async(direction, WORK_PER_ROUND, stats)?;
             if moved > 0 {
                 activity = true;
-                bytes_since_yield = bytes_since_yield.saturating_add(moved);
+                yield_budget.count_drained(moved);
             }
         }
         if config
@@ -581,18 +617,13 @@ async fn run_one_way_async(
             !direction.read_done && !direction.pipe_full && !direction.source_would_block;
         let can_drain = direction.in_pipe > 0 && !direction.sink_would_block;
         if can_fill || can_drain {
-            rounds_since_yield = rounds_since_yield.saturating_add(1);
-            if bytes_since_yield >= WORK_PER_ROUND || rounds_since_yield >= MAX_ROUNDS_WITHOUT_YIELD
-            {
-                bytes_since_yield = 0;
-                rounds_since_yield = 0;
+            if yield_budget.finish_round() {
                 tokio::task::yield_now().await;
             }
             continue;
         }
 
-        bytes_since_yield = 0;
-        rounds_since_yield = 0;
+        yield_budget.reset();
         let wait_read = !direction.read_done && !direction.pipe_full;
         let wait_write = direction.in_pipe > 0;
         stats.polls = stats.polls.saturating_add(1);
@@ -1008,9 +1039,9 @@ fn inactivity_limit(config: &RelayConfig, shutting_down: bool) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_PIPE_SIZE, Direction, MAX_PIPE_SIZE, MIN_PIPE_SIZE, RelayActivity, RelayConfig,
-        RelayStats, WORK_PER_ROUND, copy_one_way_async, copy_one_way_async_with_metrics,
-        drain_async, fill_async, pipe_room, pipe_size_for_budget,
+        DEFAULT_PIPE_SIZE, Direction, MAX_PIPE_SIZE, MAX_ROUNDS_WITHOUT_YIELD, MIN_PIPE_SIZE,
+        RelayActivity, RelayConfig, RelayStats, WORK_PER_ROUND, YieldBudget, copy_one_way_async,
+        copy_one_way_async_with_metrics, drain_async, fill_async, pipe_room, pipe_size_for_budget,
     };
     use crate::metrics::Metrics;
     use std::io::{self, Read, Write};
@@ -1748,6 +1779,35 @@ mod tests {
         };
 
         assert_eq!(stats.total_bytes(), u64::MAX);
+    }
+
+    #[test]
+    fn yield_budget_counts_only_drained_bytes() {
+        let mut budget = YieldBudget::new();
+        // Two rounds moving 384 KiB each: drained bytes total 768 KiB. Counting
+        // the same bytes on fill as well would cross WORK_PER_ROUND on round 2.
+        let chunk = 384 * 1024;
+        for _ in 0..2 {
+            budget.count_drained(chunk);
+            assert!(!budget.finish_round());
+        }
+        budget.count_drained(WORK_PER_ROUND - 2 * chunk);
+        assert!(budget.finish_round());
+        assert!(!budget.finish_round());
+    }
+
+    #[test]
+    fn yield_budget_round_limit_yields_when_only_fill_advances() {
+        let mut budget = YieldBudget::new();
+        for _ in 1..MAX_ROUNDS_WITHOUT_YIELD {
+            assert!(!budget.finish_round());
+        }
+        assert!(budget.finish_round());
+        assert!(!budget.finish_round());
+
+        budget.count_drained(WORK_PER_ROUND);
+        budget.reset();
+        assert!(!budget.finish_round());
     }
 
     #[test]
