@@ -87,7 +87,7 @@ impl TestV2Server {
         Self::from_listener(listener, link, config).await
     }
 
-    async fn start_rejecting_direct() -> Self {
+    async fn start_with_zero_direct_cap() -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .expect("bind v2 test server");
@@ -1092,10 +1092,11 @@ async fn v2_heavy_destination_opens_direct_channel_when_supported() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn v2_direct_rejection_falls_back_to_bulk_and_caches_unsupported() {
+async fn v2_direct_limit_falls_back_to_bulk_without_global_cooldown() {
     timeout(TEST_TIMEOUT * 2, async {
-        let server = TestV2Server::start_rejecting_direct().await;
-        let (sink, sink_total, sink_received) = spawn_recording_tcp_sink().await;
+        let server = TestV2Server::start_with_zero_direct_cap().await;
+        let (sink_a, sink_a_total, sink_a_received) = spawn_recording_tcp_sink().await;
+        let (sink_b, sink_b_total, sink_b_received) = spawn_recording_tcp_sink().await;
         let (engine_tun, mut host_tun) = MemoryTun::pair(65_535, 256);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let activity = Arc::new(TunnelActivity::new());
@@ -1110,62 +1111,57 @@ async fn v2_direct_rejection_falls_back_to_bulk_and_caches_unsupported() {
 
         let heavy_chunk = vec![0x5au8; 60_000];
         let heavy_chunks = vec![heavy_chunk; 5];
-        engine_tcp_send_chunks(&mut host_tun, 47_100, 1_000, sink, &heavy_chunks).await;
-        wait_for_sink_bytes(&sink_total, 5 * 60_000, "heavy control flow").await;
+        engine_tcp_send_chunks(&mut host_tun, 47_100, 1_000, sink_a, &heavy_chunks).await;
+        wait_for_sink_bytes(&sink_a_total, 5 * 60_000, "heavy control flow A").await;
+        engine_tcp_send_chunks(&mut host_tun, 47_103, 1_000, sink_b, &heavy_chunks).await;
+        wait_for_sink_bytes(&sink_b_total, 5 * 60_000, "heavy control flow B").await;
         assert_eq!(server.accepted.load(Ordering::Acquire), 1);
 
-        // First heavy flow tries Direct, gets Unsupported, then uses Bulk.
+        // First heavy flow tries Direct, gets Limit, then falls back to Bulk.
         engine_tcp_send_chunks(
             &mut host_tun,
             47_101,
             2_000,
-            sink,
+            sink_a,
             &[b"first-bulk".to_vec()],
         )
         .await;
-        wait_for_sink_bytes(&sink_total, 5 * 60_000 + 10, "first fallback flow").await;
+        wait_for_sink_bytes(&sink_a_total, 5 * 60_000 + 10, "first fallback flow").await;
         wait_for_counter(&server.accepted, 3, "direct plus bulk dial").await;
-        wait_for_counter(&server.direct_accepted, 1, "rejected direct counter").await;
+        wait_for_counter(&server.direct_accepted, 1, "limited direct counter").await;
         assert!(
-            sink_received
+            sink_a_received
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .ends_with(b"first-bulk"),
             "fallback flow must deliver through the Bulk mux"
         );
 
-        // Second heavy flow skips Direct because Unsupported is cached.
+        // A second heavy destination still tries Direct; Limit is not cached
+        // as a global unsupported server.
         engine_tcp_send_chunks(
             &mut host_tun,
             47_102,
             3_000,
-            sink,
+            sink_b,
             &[b"second-bulk".to_vec()],
         )
         .await;
-        wait_for_sink_bytes(&sink_total, 5 * 60_000 + 21, "cached fallback flow").await;
-        assert_eq!(
-            server.accepted.load(Ordering::Acquire),
-            3,
-            "cached unsupported Direct must not dial another connection"
-        );
-        assert_eq!(
-            server.direct_accepted.load(Ordering::Acquire),
-            1,
-            "cached unsupported Direct must not make a second Direct attempt"
-        );
+        wait_for_sink_bytes(&sink_b_total, 5 * 60_000 + 11, "second fallback flow").await;
+        wait_for_counter(&server.accepted, 4, "second direct attempt").await;
+        wait_for_counter(&server.direct_accepted, 2, "second limited direct counter").await;
         assert_eq!(
             activity.dial_failure_count(),
             0,
-            "Direct Unsupported must not increment dial failure counters"
+            "Direct Limit must not increment dial failure counters"
         );
         assert_eq!(activity.consecutive_failure_count(), 0);
         assert!(
-            sink_received
+            sink_b_received
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .ends_with(b"second-bulk"),
-            "cached flow must deliver through the reused Bulk lane"
+            "second flow must deliver through the reused Bulk lane"
         );
 
         stop_engine(shutdown_tx, engine_task).await;

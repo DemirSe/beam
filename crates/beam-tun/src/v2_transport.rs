@@ -42,8 +42,11 @@ const V2_SWEEP_CACHE_REFRESH_MS: u64 = 250;
 const V2_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Minimum delay between failed v2 UDP stream opens for one NAT flow.
 const V2_UDP_OPEN_BACKOFF: Duration = Duration::from_millis(400);
-/// Cooldown after a server reports `DirectError::Unsupported`.
+/// Cooldown after a server explicitly reports `DirectError::Unsupported`.
 const DIRECT_UNSUPPORTED_TTL: Duration = Duration::from_secs(60);
+/// Short backoff after an ambiguous pre-`AuthAck` Direct close, reset, or auth
+/// rejection, so one transient failure does not disable Direct for 60 s.
+const DIRECT_AMBIGUOUS_TTL: Duration = Duration::from_secs(5);
 
 /// At most one v2 mux connect-failure warning per 30 s window.
 static V2_CONNECT_FAILURE_LOG: LazyLock<RateLimiter> =
@@ -284,14 +287,14 @@ struct V2TransportInner {
     /// Bumped on every Control mux install, reset, or dead-mux drop so
     /// dependent pools can invalidate stale streams.
     mux_generation: Arc<AtomicU64>,
-    /// Bounded cooldown cache for servers that do not support Bulk-Direct.
-    direct_unsupported: Mutex<Option<DirectUnsupported>>,
+    /// Bounded cooldown cache for unavailable Bulk-Direct.
+    direct_cooldown: Mutex<Option<DirectCooldown>>,
     #[cfg(test)]
     fail_next_bulk_closed: AtomicBool,
 }
 
 #[derive(Clone, Copy)]
-struct DirectUnsupported {
+struct DirectCooldown {
     until: tokio::time::Instant,
     candidates_generation: u64,
 }
@@ -305,11 +308,11 @@ impl V2TransportInner {
         let _ = self.generation_tx.send_replace(next);
     }
 
-    fn direct_unsupported_active(&self) -> bool {
+    fn direct_cooldown_active(&self) -> bool {
         let generation = self.config.candidates_generation();
         let now = tokio::time::Instant::now();
         let mut cache = self
-            .direct_unsupported
+            .direct_cooldown
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         match *cache {
@@ -322,24 +325,30 @@ impl V2TransportInner {
         }
     }
 
-    fn record_direct_unsupported(&self) {
+    fn record_direct_cooldown(&self, ttl: Duration) {
+        let now = tokio::time::Instant::now();
+        let until = now.checked_add(ttl).unwrap_or(now);
         let generation = self.config.candidates_generation();
-        let until = tokio::time::Instant::now()
-            .checked_add(DIRECT_UNSUPPORTED_TTL)
-            .unwrap_or_else(tokio::time::Instant::now);
         let mut cache = self
-            .direct_unsupported
+            .direct_cooldown
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *cache = Some(DirectUnsupported {
+        // Never shorten an active cooldown from a concurrent Direct attempt.
+        if cache
+            .as_ref()
+            .is_some_and(|entry| entry.candidates_generation == generation && entry.until > until)
+        {
+            return;
+        }
+        *cache = Some(DirectCooldown {
             until,
             candidates_generation: generation,
         });
     }
 
-    fn clear_direct_unsupported(&self) {
+    fn clear_direct_cooldown(&self) {
         *self
-            .direct_unsupported
+            .direct_cooldown
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
@@ -551,7 +560,7 @@ impl V2Transport {
                 generation: AtomicU64::new(0),
                 generation_tx: watch::channel(0u64).0,
                 mux_generation: Arc::new(AtomicU64::new(0)),
-                direct_unsupported: Mutex::new(None),
+                direct_cooldown: Mutex::new(None),
                 #[cfg(test)]
                 fail_next_bulk_closed: AtomicBool::new(false),
             }),
@@ -573,7 +582,7 @@ impl V2Transport {
     pub fn update_server_candidates(&self, candidates: Vec<SocketAddr>) -> bool {
         let updated = self.inner.config.update_server_candidates(candidates);
         if updated {
-            self.inner.clear_direct_unsupported();
+            self.inner.clear_direct_cooldown();
         }
         updated
     }
@@ -630,7 +639,7 @@ impl V2Transport {
     /// Drops the active mux and bumps the generation so in-flight connects do
     /// not install a stale mux. The next flow connects again lazily.
     pub async fn reset(&self) {
-        self.inner.clear_direct_unsupported();
+        self.inner.clear_direct_cooldown();
         let old = {
             let mut guard = self.inner.state.lock().await;
             self.inner.bump_generation();
@@ -911,7 +920,7 @@ impl V2Transport {
             let (mux, mux_generation) = self.ensure_connected_inner(options).await?;
             if matches!(lane, V2TcpLane::Routed)
                 && mux.is_destination_heavy(&target)
-                && !self.inner.direct_unsupported_active()
+                && !self.inner.direct_cooldown_active()
             {
                 match mux.open_direct_tcp(target.clone()).await {
                     Ok(stream) => {
@@ -925,12 +934,19 @@ impl V2Transport {
                         }
                         return Ok((V2TcpStream::Direct(Box::new(stream)), mux_generation));
                     }
-                    Err(error) if error.is_unsupported() => {
-                        self.inner.record_direct_unsupported();
+                    Err(error)
+                        if matches!(
+                            error,
+                            DirectError::Unsupported | DirectError::Ambiguous | DirectError::Limit
+                        ) =>
+                    {
+                        if let Some(ttl) = direct_fallback_cooldown(&error) {
+                            self.inner.record_direct_cooldown(ttl);
+                        }
                         debug!(
                             ?target,
                             error = %error,
-                            "v2 Bulk-Direct unavailable; falling back to Bulk mux"
+                            "v2 Bulk-Direct unavailable; falling back to mux"
                         );
                     }
                     Err(error) => {
@@ -1106,9 +1122,23 @@ fn is_upstream_dial_failure(err: &V2MuxError) -> bool {
     matches!(err, V2MuxError::Client(_) | V2MuxError::Timeout)
 }
 
+fn direct_fallback_cooldown(error: &DirectError) -> Option<Duration> {
+    match error {
+        DirectError::Unsupported => Some(DIRECT_UNSUPPORTED_TTL),
+        DirectError::Ambiguous => Some(DIRECT_AMBIGUOUS_TTL),
+        DirectError::Limit
+        | DirectError::Rejected
+        | DirectError::InvalidTarget
+        | DirectError::Client(_) => None,
+    }
+}
+
 fn map_direct_error(error: DirectError) -> V2MuxError {
     match error {
-        DirectError::Unsupported | DirectError::Rejected => V2MuxError::Closed,
+        DirectError::Unsupported
+        | DirectError::Ambiguous
+        | DirectError::Limit
+        | DirectError::Rejected => V2MuxError::Closed,
         DirectError::InvalidTarget => V2MuxError::InvalidTarget,
         DirectError::Client(client) => V2MuxError::Client(client),
     }
@@ -1687,6 +1717,13 @@ pub(crate) mod test_support {
     /// engine config plus the accept-loop task handle.
     pub(crate) async fn start_test_v2_server()
     -> (SocketAddr, Arc<V2EngineConfig>, tokio::task::JoinHandle<()>) {
+        start_test_v2_server_with_direct_cap(None).await
+    }
+
+    /// Starts a loopback v2 server with an optional per-user Direct cap.
+    pub(crate) async fn start_test_v2_server_with_direct_cap(
+        max_direct_per_user: Option<usize>,
+    ) -> (SocketAddr, Arc<V2EngineConfig>, tokio::task::JoinHandle<()>) {
         use beam_core::v2::auth::{IdentityStore, UserIdentity};
         use beam_core::v2::server::{V2ServerConfig, handle_connection};
         use beam_core::v2::tls::{build_server_config, encode_cert_pin, generate_self_signed};
@@ -1709,8 +1746,12 @@ pub(crate) mod test_support {
         };
         let identities =
             Arc::new(IdentityStore::from_identities(vec![identity]).expect("identity store"));
-        let server_config =
-            Arc::new(V2ServerConfig::new(tls, identities).with_allow_private_egress(true));
+        let mut server_config =
+            V2ServerConfig::new(tls, identities).with_allow_private_egress(true);
+        if let Some(cap) = max_direct_per_user {
+            server_config = server_config.with_max_direct_per_user(cap);
+        }
+        let server_config = Arc::new(server_config);
         let task = tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
@@ -2933,6 +2974,236 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
             );
             bridge.reset();
             echo_task.abort();
+            server_task.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[test]
+    fn direct_error_classification_uses_long_explicit_and_short_ambiguous_backoff() {
+        assert_eq!(
+            direct_fallback_cooldown(&DirectError::Unsupported),
+            Some(DIRECT_UNSUPPORTED_TTL)
+        );
+        assert_eq!(
+            direct_fallback_cooldown(&DirectError::Ambiguous),
+            Some(DIRECT_AMBIGUOUS_TTL)
+        );
+        assert_eq!(direct_fallback_cooldown(&DirectError::Limit), None);
+        assert_eq!(direct_fallback_cooldown(&DirectError::Rejected), None);
+        assert_eq!(DIRECT_UNSUPPORTED_TTL, Duration::from_secs(60));
+        assert_eq!(DIRECT_AMBIGUOUS_TTL, Duration::from_secs(5));
+
+        for error in [
+            DirectError::Unsupported,
+            DirectError::Ambiguous,
+            DirectError::Limit,
+            DirectError::Rejected,
+            DirectError::InvalidTarget,
+        ] {
+            let mapped = map_direct_error(error);
+            assert!(
+                !is_upstream_dial_failure(&mapped),
+                "non-client Direct errors must not count as upstream dial failures"
+            );
+        }
+        assert!(is_upstream_dial_failure(&map_direct_error(
+            DirectError::Client(V2ClientError::Timeout)
+        )));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_cooldown_respects_ttl_and_never_shortens_active_cooldown() {
+        let parsed = beam_core::v2::link::parse(TEST_V2_LINK).expect("test v2 link");
+        let addr: SocketAddr = "203.0.113.10:8443".parse().expect("candidate");
+        let config = Arc::new(V2EngineConfig::from_link(&parsed, [addr], None).expect("v2 config"));
+        let transport = V2Transport::new(config, None, Arc::new(DropCounters::default()));
+
+        transport
+            .inner
+            .record_direct_cooldown(DIRECT_UNSUPPORTED_TTL);
+        assert!(transport.inner.direct_cooldown_active());
+        tokio::time::advance(Duration::from_secs(59)).await;
+        assert!(transport.inner.direct_cooldown_active());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(!transport.inner.direct_cooldown_active());
+
+        transport.inner.record_direct_cooldown(DIRECT_AMBIGUOUS_TTL);
+        assert!(transport.inner.direct_cooldown_active());
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert!(transport.inner.direct_cooldown_active());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(!transport.inner.direct_cooldown_active());
+
+        transport
+            .inner
+            .record_direct_cooldown(DIRECT_UNSUPPORTED_TTL);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        transport.inner.record_direct_cooldown(DIRECT_AMBIGUOUS_TTL);
+        tokio::time::advance(Duration::from_secs(55)).await;
+        assert!(
+            transport.inner.direct_cooldown_active(),
+            "a short backoff must not shorten an active long cooldown"
+        );
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert!(!transport.inner.direct_cooldown_active());
+    }
+
+    async fn open_and_mark_heavy(transport: &V2Transport, sink: SocketAddr) -> V2TcpStream {
+        use beam_core::v2::BULK_THRESHOLD_BYTES;
+        use tokio::io::AsyncWriteExt;
+
+        let mut stream = transport
+            .open_tcp_admitted(sink, V2GateAdmission::Normal)
+            .await
+            .expect("open heavy control flow");
+        let chunk = vec![0x5au8; 16 * 1024];
+        let mut remaining = BULK_THRESHOLD_BYTES;
+        while remaining > 0 {
+            let n = remaining.min(chunk.len());
+            stream
+                .write_all(&chunk[..n])
+                .await
+                .expect("write heavy bytes");
+            remaining -= n;
+        }
+        stream
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_limit_falls_back_to_bulk_without_global_cooldown_then_retries() {
+        use beam_core::v2::direct::open_direct_tcp;
+        use tokio::io::AsyncWriteExt;
+
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let (addr, config, server_task) =
+                test_support::start_test_v2_server_with_direct_cap(Some(1)).await;
+            let (sink_a, sink_a_task) = spawn_test_sink().await;
+            let (sink_b, sink_b_task) = spawn_test_sink().await;
+            let (hold_target, hold_task) = spawn_test_echo().await;
+            let activity = Arc::new(TunnelActivity::new());
+            let transport = V2Transport::new(
+                Arc::clone(&config),
+                Some(Arc::clone(&activity)),
+                Arc::new(DropCounters::default()),
+            );
+            let target_a = TargetAddr::try_from(sink_a).expect("target A");
+            let target_b = TargetAddr::try_from(sink_b).expect("target B");
+
+            let heavy_a = open_and_mark_heavy(&transport, sink_a).await;
+            let heavy_b = open_and_mark_heavy(&transport, sink_b).await;
+            let mux = transport.ensure_connected().await.expect("connect mux");
+            assert!(mux.is_destination_heavy(&target_a));
+            assert!(mux.is_destination_heavy(&target_b));
+
+            let held = open_direct_tcp(
+                addr,
+                config.client().as_ref(),
+                TargetAddr::try_from(hold_target).expect("hold target"),
+            )
+            .await
+            .expect("hold the single Direct slot");
+
+            let mut fallback = tokio::time::timeout(
+                Duration::from_secs(5),
+                transport.open_tcp_admitted(sink_a, V2GateAdmission::Normal),
+            )
+            .await
+            .expect("Limit flow timeout")
+            .expect("Limit flow must fall back to Bulk");
+            assert!(matches!(fallback, V2TcpStream::Mux(_)));
+            assert_eq!(mux.bulk_epoch(), 1, "Limit fallback must open Bulk lane");
+            assert!(
+                !transport.inner.direct_cooldown_active(),
+                "DirectAck::Limit must not set a global Direct cooldown"
+            );
+            assert_eq!(activity.dial_failure_count(), 0);
+            assert_eq!(activity.consecutive_failure_count(), 0);
+            fallback
+                .write_all(b"limit-bulk")
+                .await
+                .expect("write fallback flow");
+            drop(fallback);
+
+            drop(held);
+            let mut direct = None;
+            for _ in 0..200 {
+                let flow = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    transport.open_tcp_admitted(sink_b, V2GateAdmission::Normal),
+                )
+                .await
+                .expect("retry flow timeout")
+                .expect("retry flow must open");
+                if matches!(flow, V2TcpStream::Direct(_)) {
+                    direct = Some(flow);
+                    break;
+                }
+                drop(flow);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let mut direct =
+                direct.expect("Direct must retry and succeed after Limit without a 60 s cooldown");
+            direct
+                .write_all(b"direct-ok")
+                .await
+                .expect("write direct flow");
+            assert_eq!(activity.dial_failure_count(), 0);
+            assert!(!transport.inner.direct_cooldown_active());
+
+            drop(direct);
+            drop(heavy_a);
+            drop(heavy_b);
+            transport.reset().await;
+            hold_task.abort();
+            sink_a_task.abort();
+            sink_b_task.abort();
+            server_task.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_target_rejection_does_not_record_dial_failure() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let (_addr, config, server_task) = test_support::start_test_v2_server().await;
+            let (sink, sink_task) = spawn_test_sink().await;
+            let activity = Arc::new(TunnelActivity::new());
+            let transport = V2Transport::new(
+                config,
+                Some(Arc::clone(&activity)),
+                Arc::new(DropCounters::default()),
+            );
+            let target = TargetAddr::try_from(sink).expect("sink target");
+            let heavy = open_and_mark_heavy(&transport, sink).await;
+            let mux = transport.ensure_connected().await.expect("connect mux");
+            assert!(mux.is_destination_heavy(&target));
+
+            sink_task.abort();
+            let _ = sink_task.await;
+            let err = match tokio::time::timeout(
+                Duration::from_secs(5),
+                transport.open_tcp_admitted(sink, V2GateAdmission::Normal),
+            )
+            .await
+            .expect("rejection flow timeout")
+            {
+                Ok(_) => panic!("Direct target rejection must fail"),
+                Err(err) => err,
+            };
+            assert!(matches!(err, V2MuxError::Closed));
+            assert_eq!(
+                activity.dial_failure_count(),
+                0,
+                "Direct target rejection must not increment dial failure counters"
+            );
+            assert_eq!(activity.consecutive_failure_count(), 0);
+            assert!(!transport.inner.direct_cooldown_active());
+
+            drop(heavy);
+            transport.reset().await;
             server_task.abort();
         })
         .await

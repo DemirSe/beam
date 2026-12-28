@@ -545,14 +545,19 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   existing candidate dialing, certificate pinning, `SocketProtector`, SNI, and
   `AuthHello` authentication, and returns `V2DirectTcpStream`
   (`AsyncRead + AsyncWrite + Unpin + Send`). `DirectError::Unsupported`
-  signals only a pre-`AuthAck` close or rejection of the unknown channel (a
-  v3-like server) or an explicit `DirectAck(Unsupported)` or
-  `DirectAck(Limit)`; callers fall back to the `Bulk` mux without poisoning the
-  outage gate or dial-failure counters. Post-`AuthAck` clean EOF, resets,
-  truncated frames, unknown tags, wrong-channel frames, and other protocol
-  errors return `DirectError::Client(...)`, never `Unsupported`. Hard TLS,
-  timeout, and network errors stay distinct from `Unsupported`, and
-  `DirectError::Rejected` marks a target rejection.
+  signals only an explicit `DirectAck(Unsupported)`; `beam-tun` falls back to
+  the mux and caches a 60 s server-wide cooldown. `DirectError::Ambiguous`
+  signals a pre-`AuthAck` close, reset, truncation, or auth rejection (a
+  v3-like server or a transient failure); `beam-tun` falls back to the mux and
+  uses a 5 s cooldown before retrying Direct. Authentication checks still run
+  on the fallback mux, so bad keys and replays fail closed. `DirectError::Limit`
+  signals an explicit `DirectAck(Limit)`; `beam-tun` falls back to the mux for
+  that flow only, with no global cooldown. These three fallback errors never
+  record an upstream dial failure. `DirectError::Rejected` marks a target
+  rejection and does not record a dial failure. Post-`AuthAck` clean EOF,
+  resets, truncated frames, unknown tags, wrong-channel frames, and other
+  protocol errors return `DirectError::Client(...)`; hard TLS, timeout, and
+  network errors stay distinct from the explicit and ambiguous fallback cases.
 - Single-candidate Direct dials pipeline `AuthHello` and `DirectOpen` in one
   write after the TLS handshake. Multi-candidate Happy Eyeballs dials send
   `AuthHello`, wait for `AuthAck` on the winning session, and only then send

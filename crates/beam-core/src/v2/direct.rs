@@ -72,13 +72,22 @@ fn record_write_allowance(records: u64) -> usize {
 /// Errors returned while opening a dedicated `Direct` stream.
 #[derive(Debug, thiserror::Error)]
 pub enum DirectError {
-    /// Only a pre-`AuthAck` close or rejection of the unknown `Direct` channel
-    /// (a v3-like server), `DirectAck::Unsupported`, or `DirectAck::Limit`
-    /// maps here. Post-`AuthAck` EOF, resets, and protocol errors return
-    /// [`Self::Client`]. Callers should fall back to the `Bulk` mux without
-    /// recording an outage failure.
-    #[error("direct channel unavailable")]
+    /// The server explicitly answered `DirectAck::Unsupported`. Callers may
+    /// apply the long "Direct unsupported" cooldown and fall back to the
+    /// `Bulk` mux without recording an outage failure.
+    #[error("direct channel unsupported")]
     Unsupported,
+    /// The connection closed, reset, truncated, or rejected authentication
+    /// before `AuthAck` (a v3-like server, bad authentication, or a transient
+    /// network close). Callers should fall back to the `Bulk` mux with only a
+    /// short backoff. Auth failures still fail authentication on that mux.
+    #[error("direct channel closed before authentication acknowledgment")]
+    Ambiguous,
+    /// The server answered `DirectAck::Limit`: the per-user direct connection
+    /// cap was reached. Callers should fall back to the `Bulk` mux for this
+    /// flow only, with no global cooldown or outage failure.
+    #[error("direct channel connection limit reached")]
+    Limit,
     /// The server rejected the target or could not dial it.
     #[error("direct target rejected")]
     Rejected,
@@ -91,7 +100,7 @@ pub enum DirectError {
 }
 
 impl DirectError {
-    /// Returns whether this error means the server does not offer Direct.
+    /// Returns whether the server explicitly does not offer Direct.
     #[must_use]
     pub const fn is_unsupported(&self) -> bool {
         matches!(self, Self::Unsupported)
@@ -143,9 +152,9 @@ where
     {
         Ok(session) => session,
         // An older v3 server rejects the unknown channel byte exactly like a
-        // failed authentication: it closes silently. Treat it as unsupported
-        // so the caller can fall back to the Bulk mux.
-        Err(V2ClientError::AuthRejected) => return Err(DirectError::Unsupported),
+        // failed authentication: it closes silently. Treat it as ambiguous so
+        // the caller can fall back to the Bulk mux with only a short backoff.
+        Err(V2ClientError::AuthRejected) => return Err(DirectError::Ambiguous),
         Err(error) => return Err(DirectError::Client(error)),
     };
     if !extra_sent {
@@ -179,9 +188,13 @@ where
             code: DirectAckCode::Ok,
         } => {}
         Frame::DirectAck {
-            code: DirectAckCode::Unsupported | DirectAckCode::Limit,
+            code: DirectAckCode::Unsupported,
             ..
         } => return Err(DirectError::Unsupported),
+        Frame::DirectAck {
+            code: DirectAckCode::Limit,
+            ..
+        } => return Err(DirectError::Limit),
         Frame::DirectAck {
             code: DirectAckCode::Rejected,
             ..

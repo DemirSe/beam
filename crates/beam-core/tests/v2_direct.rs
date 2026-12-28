@@ -910,6 +910,21 @@ async fn direct_auth_failure_bad_pin_and_replay_are_silent() {
         );
         assert_eq!(server.next_outcome().await, Ok(ConnectionOutcome::Rejected));
 
+        // A wrong client key closes silently before AuthAck; DirectOpen must
+        // not succeed, and the failure is ambiguous rather than explicit
+        // Unsupported so the caller retries Direct with a short backoff.
+        let wrong_key_client = client_config(Arc::clone(&client_tls), test_key(0x99));
+        let error = open_direct_tcp(
+            server.addr,
+            &wrong_key_client,
+            TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443),
+        )
+        .await
+        .expect_err("wrong client key must not open Direct");
+        assert!(matches!(&error, DirectError::Ambiguous));
+        assert!(!error.is_unsupported());
+        assert_eq!(server.next_outcome().await, Ok(ConnectionOutcome::Rejected));
+
         // Bad pin fails at TLS and never reaches authentication.
         let (wrong_cert, _) =
             generate_self_signed(TEST_SNI).expect("generate unrelated certificate");
@@ -1075,8 +1090,8 @@ async fn direct_per_user_limit_returns_limit_and_releases_slot() {
         let second = open_direct_tcp(server.addr, &client, hold_target)
             .await
             .expect_err("second direct open must hit per-user limit");
-        assert!(matches!(second, DirectError::Unsupported));
-        assert!(second.is_unsupported());
+        assert!(matches!(&second, DirectError::Limit));
+        assert!(!second.is_unsupported());
 
         let echo = spawn_tcp_echo().await;
         let echo_target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, echo.port);
@@ -1088,7 +1103,7 @@ async fn direct_per_user_limit_returns_limit_and_releases_slot() {
             for _ in 0..100 {
                 match open_direct_tcp(server.addr, &client, echo_target.clone()).await {
                     Ok(stream) => return stream,
-                    Err(DirectError::Unsupported) => {
+                    Err(DirectError::Limit) => {
                         tokio::time::sleep(Duration::from_millis(20)).await;
                     }
                     Err(error) => panic!("unexpected third open error: {error:?}"),
@@ -1144,7 +1159,7 @@ async fn direct_private_target_rejection_is_fail_closed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn direct_v3_like_server_and_ack_unsupported_fall_back_cleanly() {
+async fn direct_v3_like_server_is_ambiguous_and_explicit_unsupported_is_unsupported() {
     let _guard = test_guard().await;
     timeout(TEST_TIMEOUT, async {
         let TlsMaterial {
@@ -1176,9 +1191,9 @@ async fn direct_v3_like_server_and_ack_unsupported_fall_back_cleanly() {
         });
         let error = open_direct_tcp(legacy_addr, &client, target.clone())
             .await
-            .expect_err("v3-like server must yield Unsupported");
-        assert!(matches!(error, DirectError::Unsupported));
-        assert!(error.is_unsupported());
+            .expect_err("v3-like server must yield Ambiguous");
+        assert!(matches!(&error, DirectError::Ambiguous));
+        assert!(!error.is_unsupported());
         legacy_task.await.expect("legacy task join");
 
         // New server can explicitly answer DirectAck::Unsupported.
@@ -1233,7 +1248,7 @@ async fn direct_v3_like_server_and_ack_unsupported_fall_back_cleanly() {
         let error = open_direct_tcp(unsupported_addr, &client, target)
             .await
             .expect_err("DirectAck::Unsupported must yield Unsupported");
-        assert!(matches!(error, DirectError::Unsupported));
+        assert!(matches!(&error, DirectError::Unsupported));
         assert!(error.is_unsupported());
         mock_task.await.expect("mock task join");
     })
