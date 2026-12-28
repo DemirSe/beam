@@ -31,6 +31,9 @@ pub const MAX_DESTINATIONS: usize = 256;
 /// Lifetime of a tracked destination without transferred bytes.
 pub const DESTINATION_TTL: Duration = Duration::from_secs(5 * 60);
 
+/// Minimum interval between full scans of the destination table.
+const DESTINATION_PRUNE_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Default capacity of the high-priority lane in [`PriorityQueue`].
 pub const DEFAULT_HIGH_CAPACITY: usize = 256;
 
@@ -200,6 +203,7 @@ pub struct HybridChannelTracker {
     max_destinations: usize,
     destination_ttl: Duration,
     destinations: HashMap<TargetAddr, DestinationState>,
+    next_destination_prune: Option<Instant>,
 }
 
 impl Default for HybridChannelTracker {
@@ -211,6 +215,7 @@ impl Default for HybridChannelTracker {
             max_destinations: MAX_DESTINATIONS,
             destination_ttl: DESTINATION_TTL,
             destinations: HashMap::new(),
+            next_destination_prune: None,
         }
     }
 }
@@ -231,6 +236,7 @@ impl HybridChannelTracker {
             max_destinations: MAX_DESTINATIONS,
             destination_ttl: DESTINATION_TTL,
             destinations: HashMap::new(),
+            next_destination_prune: None,
         })
     }
 
@@ -248,6 +254,7 @@ impl HybridChannelTracker {
         }
         self.max_destinations = max_destinations;
         self.destination_ttl = destination_ttl;
+        self.next_destination_prune = None;
         Ok(self)
     }
 
@@ -332,17 +339,27 @@ impl HybridChannelTracker {
     }
 
     fn prune_expired_destinations(&mut self, now: Instant) {
+        if self
+            .next_destination_prune
+            .is_some_and(|deadline| now < deadline)
+        {
+            return;
+        }
         let ttl = self.destination_ttl;
         self.destinations
             .retain(|_, state| now.saturating_duration_since(state.last_activity) < ttl);
+        self.next_destination_prune = now.checked_add(DESTINATION_PRUNE_INTERVAL);
     }
 
     /// Returns whether `target` is heavy within the current TTL window.
     pub fn is_destination_heavy(&mut self, target: &TargetAddr, now: Instant) -> bool {
         self.prune_expired_destinations(now);
-        self.destinations
-            .get(target)
-            .is_some_and(|state| state.total_bytes >= self.threshold)
+        let ttl = self.destination_ttl;
+        let threshold = self.threshold;
+        self.destinations.get(target).is_some_and(|state| {
+            now.saturating_duration_since(state.last_activity) < ttl
+                && state.total_bytes >= threshold
+        })
     }
 
     /// Records bytes for `target`. Returns whether the destination is heavy.
@@ -356,16 +373,22 @@ impl HybridChannelTracker {
         now: Instant,
     ) -> bool {
         self.prune_expired_destinations(now);
+        let ttl = self.destination_ttl;
+        let threshold = self.threshold;
         if len == 0 {
-            return self
-                .destinations
-                .get(target)
-                .is_some_and(|state| state.total_bytes >= self.threshold);
+            return self.destinations.get(target).is_some_and(|state| {
+                now.saturating_duration_since(state.last_activity) < ttl
+                    && state.total_bytes >= threshold
+            });
         }
         if let Some(state) = self.destinations.get_mut(target) {
-            state.total_bytes = state.total_bytes.saturating_add(len);
+            if now.saturating_duration_since(state.last_activity) < ttl {
+                state.total_bytes = state.total_bytes.saturating_add(len);
+            } else {
+                state.total_bytes = len;
+            }
             state.last_activity = now;
-            return state.total_bytes >= self.threshold;
+            return state.total_bytes >= threshold;
         }
         if self.destinations.len() >= self.max_destinations
             && let Some(oldest) = self
@@ -377,7 +400,7 @@ impl HybridChannelTracker {
             self.destinations.remove(&oldest);
         }
         if self.max_destinations > 0 {
-            let heavy = len >= self.threshold;
+            let heavy = len >= threshold;
             self.destinations.insert(
                 target.clone(),
                 DestinationState {
@@ -922,6 +945,96 @@ mod tests {
             );
         }
         assert_eq!(tracker.destination_count(), 3);
+    }
+
+    #[test]
+    fn tracker_amortizes_destination_prune_while_hiding_expired_entries() {
+        use std::net::Ipv4Addr;
+
+        let mut tracker = tracker_with_limits(8, 10)
+            .with_destination_limits(8, Duration::from_millis(100))
+            .expect("destination limits");
+        let now = base_time();
+        let a = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 1001);
+        let b = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 1002);
+
+        assert!(tracker.record_control_bytes(1, &a, 10, now));
+        assert!(tracker.is_destination_heavy(&a, now));
+        assert_eq!(tracker.destination_count(), 1);
+
+        let within_interval = now + Duration::from_millis(200);
+        assert!(!tracker.is_destination_heavy(&a, within_interval));
+        for _ in 0..8 {
+            assert!(!tracker.record_control_bytes(2, &b, 1, within_interval));
+        }
+        assert_eq!(
+            tracker.destination_count(),
+            2,
+            "repeated records before the prune deadline must not scan the map"
+        );
+
+        let near_deadline = now + DESTINATION_PRUNE_INTERVAL - Duration::from_millis(50);
+        assert!(!tracker.is_destination_heavy(&a, near_deadline));
+        assert!(tracker.record_control_bytes(3, &b, 10, near_deadline));
+        assert_eq!(
+            tracker.destination_count(),
+            2,
+            "stale entries remain until the periodic prune deadline"
+        );
+
+        let prune_due = now + DESTINATION_PRUNE_INTERVAL;
+        assert!(!tracker.is_destination_heavy(&a, prune_due));
+        assert_eq!(
+            tracker.destination_count(),
+            1,
+            "periodic prune removes expired destinations"
+        );
+        assert!(tracker.is_destination_heavy(&b, prune_due));
+    }
+
+    #[test]
+    fn tracker_capacity_eviction_and_expired_reset_work_between_prunes() {
+        use std::net::Ipv4Addr;
+
+        let mut tracker = tracker_with_limits(8, 10)
+            .with_destination_limits(2, Duration::from_millis(100))
+            .expect("destination limits");
+        let now = base_time();
+        let destination = |port: u16| TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, port);
+        let a = destination(1001);
+        let b = destination(1002);
+        let c = destination(1003);
+
+        assert!(!tracker.record_destination_bytes(&a, 8, now));
+        assert!(tracker.record_destination_bytes(&b, 10, now + Duration::from_millis(10)));
+        assert_eq!(tracker.destination_count(), 2);
+
+        let stale = now + Duration::from_millis(200);
+        assert!(
+            !tracker.record_destination_bytes(&a, 4, stale),
+            "expired entry bytes must reset instead of accumulating"
+        );
+        assert!(!tracker.is_destination_heavy(&a, stale));
+        assert_eq!(tracker.destination_count(), 2);
+
+        let refreshed = now + Duration::from_millis(310);
+        assert!(tracker.record_destination_bytes(&b, 10, refreshed));
+        let within_interval = now + Duration::from_millis(320);
+        assert!(!tracker.record_destination_bytes(&c, 4, within_interval));
+        assert_eq!(
+            tracker.destination_count(),
+            2,
+            "capacity stays bounded without a prune scan"
+        );
+        assert!(!tracker.is_destination_heavy(&a, within_interval));
+        assert!(tracker.is_destination_heavy(&b, within_interval));
+        assert!(tracker.record_destination_bytes(
+            &c,
+            7,
+            within_interval + Duration::from_millis(10)
+        ));
+        assert!(tracker.is_destination_heavy(&c, within_interval + Duration::from_millis(10)));
+        assert_eq!(tracker.destination_count(), 2);
     }
 
     #[test]
