@@ -411,9 +411,10 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   version receives `AuthAck(VersionMismatch)`.
 - Beam v2 prefers TLS 1.3 AES-128-GCM first, then AES-256-GCM, then
   ChaCha20-Poly1305; all three suites stay enabled.
-- Beam v2 orders X25519 first in its key-exchange group list so standard
-  clients send an X25519 key share without HelloRetryRequest;
-  `X25519MLKEM768` remains in the provider group list.
+- Beam v2 client and server configs order X25519 first in their key-exchange
+  group list. A Beam v2 client sends an X25519 key share and avoids
+  HelloRetryRequest with a matching Beam v2 server; `X25519MLKEM768` remains in
+  the provider group list but is not selected as the default key share.
 - Beam v2 issues one TLS 1.3 session ticket for in-memory PSK resumption
   while 0-RTT early data stays disabled (`max_early_data_size = 0`, client
   `enable_early_data = false`). The `AuthHello` nonce, HMAC, and shared replay
