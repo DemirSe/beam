@@ -45,7 +45,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -205,6 +205,7 @@ struct RunMetrics {
     ktls_decrypt_error_delta: f64,
     direct_ktls_success_rate_pct: f64,
     flow_error_count: f64,
+    ktls_stat_available: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -380,6 +381,46 @@ fn summed_rss_mib(server_pid: u32, client_pid: u32) -> f64 {
     let server = read_rss_kib(server_pid).unwrap_or(0);
     let client = read_rss_kib(client_pid).unwrap_or(0);
     (server + client) as f64 / 1024.0
+}
+
+const MAX_PROC_READ_BYTES: u64 = 4 * 1024 * 1024;
+
+fn read_bounded(path: &str, limit: u64) -> io::Result<String> {
+    let file = fs::File::open(path)?;
+    let mut contents = String::new();
+    file.take(limit.saturating_add(1))
+        .read_to_string(&mut contents)?;
+    if contents.len() as u64 > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{path} exceeds {limit} byte bound"),
+        ));
+    }
+    Ok(contents)
+}
+
+fn direct_ktls_success_rate_pct(
+    arm: Arm,
+    ktls_available: bool,
+    tx_sw_delta: f64,
+    rx_sw_delta: f64,
+    decrypt_error_delta: f64,
+    flow_errors: u64,
+    direct_usage_nonzero: bool,
+) -> f64 {
+    if !arm.uses_direct() || !ktls_available {
+        return -1.0;
+    }
+    if direct_usage_nonzero
+        && flow_errors == 0
+        && tx_sw_delta > 0.0
+        && rx_sw_delta > 0.0
+        && decrypt_error_delta == 0.0
+    {
+        100.0
+    } else {
+        0.0
+    }
 }
 
 fn read_tls_stat() -> Option<(u64, u64, u64)> {
@@ -1407,10 +1448,11 @@ fn read_proc_sockets(
     file: &str,
     is_udp: bool,
     inodes: &BTreeSet<u64>,
-) -> Vec<ProcSocket> {
-    let contents = fs::read_to_string(format!("/proc/{pid}/net/{file}"))
-        .or_else(|_| fs::read_to_string(format!("/proc/net/{file}")))
-        .unwrap_or_default();
+) -> io::Result<Vec<ProcSocket>> {
+    let contents = match read_bounded(&format!("/proc/{pid}/net/{file}"), MAX_PROC_READ_BYTES) {
+        Ok(contents) => contents,
+        Err(_) => read_bounded(&format!("/proc/net/{file}"), MAX_PROC_READ_BYTES)?,
+    };
     let mut sockets = Vec::new();
     for line in contents.lines().skip(1) {
         let fields: Vec<&str> = line.split_whitespace().collect();
@@ -1439,7 +1481,7 @@ fn read_proc_sockets(
             is_udp,
         });
     }
-    sockets
+    Ok(sockets)
 }
 
 fn count_leaks(
@@ -1458,7 +1500,7 @@ fn count_leaks(
         ("udp", true),
         ("udp6", true),
     ] {
-        sockets.extend(read_proc_sockets(client_pid, file, is_udp, &inodes));
+        sockets.extend(read_proc_sockets(client_pid, file, is_udp, &inodes)?);
     }
     let mut leaks = 0u64;
     for socket in sockets {
@@ -1501,8 +1543,6 @@ struct SustainedMetrics {
     errors: u64,
 }
 
-type SustainedRecords = Arc<Mutex<Vec<(Duration, usize)>>>;
-
 async fn measure_sustained(
     proxy: SocketAddr,
     server_pid: u32,
@@ -1519,12 +1559,14 @@ async fn measure_sustained(
     let deadline = start + duration;
     let half = duration / 2;
     let rss_start_mib = summed_rss_mib(server_pid, client_pid);
-    let records: SustainedRecords = Arc::new(Mutex::new(Vec::new()));
+    let first_half_bytes = Arc::new(AtomicU64::new(0));
+    let second_half_bytes = Arc::new(AtomicU64::new(0));
     let errors = Arc::new(AtomicU64::new(0));
     let mut workers = JoinSet::new();
 
     for _ in 0..2 {
-        let records = Arc::clone(&records);
+        let first_half_bytes = Arc::clone(&first_half_bytes);
+        let second_half_bytes = Arc::clone(&second_half_bytes);
         let errors = Arc::clone(&errors);
         workers.spawn(async move {
             while Instant::now() < deadline {
@@ -1545,9 +1587,12 @@ async fn measure_sustained(
                 .await
                 {
                     Ok(Ok(())) => {
-                        let elapsed = start.elapsed();
-                        let mut guard = records.lock().unwrap_or_else(|p| p.into_inner());
-                        guard.push((elapsed, SUSTAIN_CHUNK_BYTES));
+                        let bytes = SUSTAIN_CHUNK_BYTES as u64;
+                        if start.elapsed() <= half {
+                            first_half_bytes.fetch_add(bytes, Ordering::Relaxed);
+                        } else {
+                            second_half_bytes.fetch_add(bytes, Ordering::Relaxed);
+                        }
                     }
                     _ => {
                         errors.fetch_add(1, Ordering::Relaxed);
@@ -1557,7 +1602,8 @@ async fn measure_sustained(
         });
     }
     {
-        let records = Arc::clone(&records);
+        let first_half_bytes = Arc::clone(&first_half_bytes);
+        let second_half_bytes = Arc::clone(&second_half_bytes);
         let errors = Arc::clone(&errors);
         workers.spawn(async move {
             while Instant::now() < deadline {
@@ -1578,9 +1624,12 @@ async fn measure_sustained(
                 .await
                 {
                     Ok(Ok(())) => {
-                        let elapsed = start.elapsed();
-                        let mut guard = records.lock().unwrap_or_else(|p| p.into_inner());
-                        guard.push((elapsed, SUSTAIN_CHUNK_BYTES));
+                        let bytes = SUSTAIN_CHUNK_BYTES as u64;
+                        if start.elapsed() <= half {
+                            first_half_bytes.fetch_add(bytes, Ordering::Relaxed);
+                        } else {
+                            second_half_bytes.fetch_add(bytes, Ordering::Relaxed);
+                        }
                     }
                     _ => {
                         errors.fetch_add(1, Ordering::Relaxed);
@@ -1681,21 +1730,9 @@ async fn measure_sustained(
     workers.abort_all();
     while workers.join_next().await.is_some() {}
 
-    let mut first_bytes = 0u64;
-    let mut second_bytes = 0u64;
-    let mut total_bytes = 0u64;
-    {
-        let guard = records.lock().unwrap_or_else(|p| p.into_inner());
-        for &(elapsed, bytes) in guard.iter() {
-            let bytes = bytes as u64;
-            total_bytes = total_bytes.saturating_add(bytes);
-            if elapsed <= half {
-                first_bytes = first_bytes.saturating_add(bytes);
-            } else {
-                second_bytes = second_bytes.saturating_add(bytes);
-            }
-        }
-    }
+    let first_bytes = first_half_bytes.load(Ordering::Relaxed);
+    let second_bytes = second_half_bytes.load(Ordering::Relaxed);
+    let total_bytes = first_bytes.saturating_add(second_bytes);
     let first_secs = half.as_secs_f64().max(0.001);
     let second_secs = duration.saturating_sub(half).as_secs_f64().max(0.001);
     let first_mibs = (first_bytes as f64 / MIB) / first_secs;
@@ -1953,16 +1990,20 @@ async fn run_arm(arm: Arm, round: usize, ctx: &BenchContext, args: &Args) -> Res
         let stop = Arc::clone(&stop_leaks);
         async move {
             let mut max_seen: Option<u64> = None;
+            let mut scan_failed = false;
             loop {
-                if let Some(count) = probe.sample() {
-                    max_seen = Some(max_seen.map_or(count, |current| current.max(count)));
+                match probe.sample() {
+                    Some(count) => {
+                        max_seen = Some(max_seen.map_or(count, |current| current.max(count)));
+                    }
+                    None => scan_failed = true,
                 }
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            max_seen
+            if scan_failed { None } else { max_seen }
         }
     });
 
@@ -2093,17 +2134,16 @@ async fn run_arm(arm: Arm, round: usize, ctx: &BenchContext, args: &Args) -> Res
         };
     let ktls_available =
         ktls_tx_sw_delta >= 0.0 && ktls_rx_sw_delta >= 0.0 && ktls_decrypt_error_delta >= 0.0;
-    let direct_ktls_success_rate_pct = if !arm.uses_direct() || !ktls_available {
-        -1.0
-    } else if ktls_tx_sw_delta > 0.0
-        && ktls_rx_sw_delta > 0.0
-        && ktls_decrypt_error_delta == 0.0
-        && flow_errors == 0
-    {
-        100.0
-    } else {
-        0.0
-    };
+    let direct_usage_nonzero = arm.uses_direct() && throughput_mib > 0.0;
+    let direct_ktls_success_rate_pct = direct_ktls_success_rate_pct(
+        arm,
+        ktls_available,
+        ktls_tx_sw_delta,
+        ktls_rx_sw_delta,
+        ktls_decrypt_error_delta,
+        flow_errors,
+        direct_usage_nonzero,
+    );
     let cpu_efficiency_mib_per_cpu_s = if cpu_ms > 0.0 {
         throughput_mib / (cpu_ms / 1000.0)
     } else {
@@ -2127,6 +2167,7 @@ async fn run_arm(arm: Arm, round: usize, ctx: &BenchContext, args: &Args) -> Res
     metrics.ktls_decrypt_error_delta = ktls_decrypt_error_delta;
     metrics.direct_ktls_success_rate_pct = direct_ktls_success_rate_pct;
     metrics.flow_error_count = flow_errors as f64;
+    metrics.ktls_stat_available = ktls_available;
     Ok(metrics)
 }
 
@@ -2453,6 +2494,7 @@ async fn run_driver(args: Args) -> Result<()> {
     let dns_warm_samples = if args.quick { 6 } else { DNS_WARM_SAMPLES };
     let flap_stop_ms = if args.quick { 1000 } else { FLAP_STOP_MS };
     let sustained_run = args.sustained_secs > 0;
+    let ktls_stat_available = runs.values().flatten().all(|run| run.ktls_stat_available);
 
     let mut json = String::new();
     json.push_str("{\n");
@@ -2486,6 +2528,16 @@ async fn run_driver(args: Args) -> Result<()> {
     json.push_str(&format!(
         "    \"quick\": {},\n",
         if args.quick { "true" } else { "false" }
+    ));
+    json.push_str(&format!(
+        "    \"ktls_stat_available\": {},\n",
+        if ktls_stat_available { "true" } else { "false" }
+    ));
+    json.push_str(&format!(
+        "    \"ktls_stat_caveat\": {},\n",
+        json_string(
+            "/proc/net/tls_stat is host/netns-wide; official runs must execute in an isolated network namespace (unshare -Urn + ip link set lo up) so per-arm deltas are per-netns and attributable; in a host-wide noisy environment direct_ktls_success_rate_pct is an upper-bound heuristic"
+        )
     ));
     json.push_str(&format!(
         "    \"loaded_download_bytes\": {},\n",
@@ -2538,7 +2590,7 @@ async fn run_driver(args: Args) -> Result<()> {
         ),
         (
             "leak_count",
-            "Linux /proc/<client_pid>/fd socket inodes matched with /proc/<client_pid>/net/{tcp,tcp6,udp,udp6}; counts client sockets not connected to the tunnel server, excluding local SOCKS listener/accepted sockets and loopback UDP relay; max over 100 ms samples during and after flows; -1 if /proc unavailable",
+            "Linux /proc/<client_pid>/fd socket inodes matched with /proc/<client_pid>/net/{tcp,tcp6,udp,udp6}; each proc file read is bounded to 4 MiB; counts client sockets not connected to the tunnel server, excluding local SOCKS listener/accepted sockets and loopback UDP relay; max over 100 ms samples during and after flows; -1 if /proc is missing, unreadable, or a scan fails or exceeds the bound",
         ),
         (
             "cpu_efficiency",
@@ -2546,11 +2598,11 @@ async fn run_driver(args: Args) -> Result<()> {
         ),
         (
             "ktls",
-            "deltas of TlsTxSw, TlsRxSw, and TlsDecryptError from /proc/net/tls_stat before/after each arm run; -1 when unavailable",
+            "deltas of TlsTxSw, TlsRxSw, and TlsDecryptError from /proc/net/tls_stat before/after each arm run; -1 when unavailable; /proc/net/tls_stat is host/netns-wide, so official runs must execute in an isolated network namespace (unshare -Urn + ip link set lo up) so deltas are per-netns and attributable",
         ),
         (
             "direct_ktls_success_rate",
-            "100 when kTLS tx/rx deltas > 0, decrypt error delta == 0, and flow_error_count == 0; 0 when kTLS inactive on Bulk-Direct-capable arms (v2direct, v2auto); -1 for N/A arms or unavailable stats",
+            "100 only on v2direct/v2auto when kTLS tx and rx deltas > 0, decrypt error delta == 0, flow_error_count == 0, and the arm completed Direct flows; 0 on those arms when kTLS is inactive or flows/errors fail; -1 for arms that never use kTLS (v1, v2mux, singbox) or when /proc/net/tls_stat is unavailable; in a host-wide noisy environment this is an upper-bound heuristic",
         ),
         (
             "flow_error_count",
@@ -3598,5 +3650,63 @@ async fn main() {
     if let Err(error) = run_driver(args).await {
         eprintln!("error: {error}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ktls_rate_marks_non_direct_arms_na() {
+        for arm in [Arm::V1, Arm::V2Mux, Arm::SingBox] {
+            assert_eq!(
+                direct_ktls_success_rate_pct(arm, true, 10.0, 20.0, 0.0, 0, true),
+                -1.0
+            );
+        }
+    }
+
+    #[test]
+    fn ktls_rate_requires_active_clean_direct_flows() {
+        assert_eq!(
+            direct_ktls_success_rate_pct(Arm::V2Direct, false, -1.0, -1.0, -1.0, 0, true),
+            -1.0
+        );
+        assert_eq!(
+            direct_ktls_success_rate_pct(Arm::V2Direct, true, 10.0, 20.0, 0.0, 0, false),
+            0.0
+        );
+        assert_eq!(
+            direct_ktls_success_rate_pct(Arm::V2Direct, true, 10.0, 20.0, 0.0, 1, true),
+            0.0
+        );
+        assert_eq!(
+            direct_ktls_success_rate_pct(Arm::V2Direct, true, 10.0, 20.0, 1.0, 0, true),
+            0.0
+        );
+        assert_eq!(
+            direct_ktls_success_rate_pct(Arm::V2Direct, true, 0.0, 20.0, 0.0, 0, true),
+            0.0
+        );
+        assert_eq!(
+            direct_ktls_success_rate_pct(Arm::V2Direct, true, 10.0, 20.0, 0.0, 0, true),
+            100.0
+        );
+        assert_eq!(
+            direct_ktls_success_rate_pct(Arm::V2Auto, true, 10.0, 20.0, 0.0, 0, true),
+            100.0
+        );
+    }
+
+    #[test]
+    fn bounded_read_rejects_missing_and_oversized_files() {
+        assert!(read_bounded("/proc/definitely-not-present-bench", 1024).is_err());
+        let path = std::env::temp_dir().join(format!("bench-bounded-{}", std::process::id()));
+        fs::write(&path, b"0123456789").unwrap();
+        let text = path.to_string_lossy().into_owned();
+        assert_eq!(read_bounded(&text, 10).unwrap(), "0123456789");
+        assert!(read_bounded(&text, 9).is_err());
+        let _ = fs::remove_file(&path);
     }
 }
