@@ -792,6 +792,108 @@ async fn v2_udp_bridge_round_trip_idle_cleanup_and_drops() {
     .expect("test timed out");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_udp_bridge_backs_off_failed_opens_and_recovers() {
+    timeout(TEST_TIMEOUT * 2, async {
+        let server = TestV2Server::start().await;
+        let udp_echo = spawn_udp_echo().await;
+        let dead_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind dead candidate");
+        let dead_addr = dead_listener.local_addr().expect("dead candidate addr");
+        drop(dead_listener);
+
+        let activity = Arc::new(TunnelActivity::new());
+        let drops = Arc::new(DropCounters::default());
+        let transport = V2Transport::new(
+            Arc::new(server.engine_config()),
+            Some(Arc::clone(&activity)),
+            Arc::clone(&drops),
+        );
+        assert!(transport.update_server_candidates(vec![dead_addr]));
+
+        let (tun_tx, mut tun_rx) = mpsc::channel(16);
+        let mut bridge = V2UdpNatBridge::new(
+            transport.clone(),
+            UdpBridgeConfig::default(),
+            tun_tx,
+            Arc::new(Notify::new()),
+            Arc::clone(&drops),
+            None,
+        );
+        let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 44_200);
+        let dst = udp_echo;
+        bridge.handle_datagram(src, dst, b"first");
+        timeout(Duration::from_secs(5), async {
+            while activity.dial_failure_count() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("first open failure must record a dial failure");
+        assert_eq!(activity.dial_failure_count(), 1);
+
+        for _ in 0..10 {
+            bridge.handle_datagram(src, dst, b"during-backoff");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            activity.dial_failure_count(),
+            1,
+            "datagrams during backoff must not spawn new open attempts"
+        );
+        assert_eq!(
+            bridge.sessions_len(),
+            1,
+            "failed flow stays bound during backoff"
+        );
+        assert!(
+            drops.snapshot().udp_dropped > 0,
+            "datagrams dropped during failed open must be counted"
+        );
+
+        transport.update_server_candidates(vec![server.addr]);
+        bridge.handle_datagram(src, dst, b"still-backoff");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            activity.dial_failure_count(),
+            1,
+            "no retry before backoff expires"
+        );
+
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        bridge.handle_datagram(src, dst, b"recovered");
+        let reply = timeout(Duration::from_secs(3), async {
+            loop {
+                let packet = tun_rx.recv().await.expect("tun reply channel open");
+                let Some(ip) = parse_ipv4(&packet) else {
+                    continue;
+                };
+                if ip.protocol != IP_PROTO_UDP {
+                    continue;
+                }
+                let Some(udp) = parse_udp(ip.payload) else {
+                    continue;
+                };
+                if udp.payload == b"recovered" {
+                    return udp.payload.to_vec();
+                }
+            }
+        })
+        .await
+        .expect("recovered flow reply timeout");
+        assert_eq!(reply, b"recovered");
+        assert_eq!(
+            activity.dial_failure_count(),
+            1,
+            "recovered open must not record another failure"
+        );
+        bridge.reset();
+    })
+    .await
+    .expect("test timed out");
+}
+
 async fn spawn_recording_tcp_sink() -> (SocketAddr, Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<u8>>>)
 {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))

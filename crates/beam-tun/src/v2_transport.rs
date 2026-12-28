@@ -40,6 +40,8 @@ const V2_UDP_OUT_BURST: usize = 8;
 const V2_UDP_REPLY_BUF_RETAIN_CAP: usize = 16 * 1024;
 const V2_SWEEP_CACHE_REFRESH_MS: u64 = 250;
 const V2_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Minimum delay between failed v2 UDP stream opens for one NAT flow.
+const V2_UDP_OPEN_BACKOFF: Duration = Duration::from_millis(400);
 /// Cooldown after a server reports `DirectError::Unsupported`.
 const DIRECT_UNSUPPORTED_TTL: Duration = Duration::from_secs(60);
 
@@ -1392,14 +1394,26 @@ impl V2UdpNatBridge {
             let _guard = guard;
             let mut reply_buf = reply_pool.take();
             let mut conn: Option<V2UdpConnection> = None;
+            let mut reopen_after: Option<Instant> = None;
 
             'session: loop {
                 if conn.is_none() {
                     let Some(first) = rx.recv().await else {
                         break;
                     };
+                    if let Some(deadline) = reopen_after
+                        && Instant::now() < deadline
+                    {
+                        let mut dropped = 1u64;
+                        while rx.try_recv().is_ok() {
+                            dropped += 1;
+                        }
+                        task_drops.udp_dropped.add(dropped);
+                        continue;
+                    }
                     match transport.open_udp(dst).await {
                         Ok(active) => {
+                            reopen_after = None;
                             if let Ok(mut slot) = task_opened.lock() {
                                 *slot = Some(active.mux_handle());
                             }
@@ -1410,12 +1424,15 @@ impl V2UdpNatBridge {
                         }
                         Err(err) => {
                             debug!(%dst, error = %err, "v2 UDP stream open failed");
+                            let now = Instant::now();
+                            reopen_after =
+                                Some(now.checked_add(V2_UDP_OPEN_BACKOFF).unwrap_or(now));
                             let mut dropped = 1u64;
                             while rx.try_recv().is_ok() {
                                 dropped += 1;
                             }
                             task_drops.udp_dropped.add(dropped);
-                            break;
+                            continue 'session;
                         }
                     }
                 }
