@@ -245,6 +245,20 @@ impl V2DirectTcpStream {
         self.write_closed
     }
 
+    /// Returns true when this stream uses Linux kTLS.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn uses_kernel_tls(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            matches!(self.stream, ClientDirectTransport::Ktls(_))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
     fn finish_write_limit(
         &mut self,
         cx: &mut Context<'_>,
@@ -565,6 +579,11 @@ fn ktls_supported_suite(suite: rustls::CipherSuite) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+fn ktls_client_supported_suite(suite: rustls::CipherSuite) -> bool {
+    matches!(suite, rustls::CipherSuite::TLS13_AES_128_GCM_SHA256)
+}
+
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug)]
 struct KtlsPrecheckState {
     probe_available: bool,
@@ -581,18 +600,31 @@ struct KtlsPrecheckState {
 }
 
 #[cfg(target_os = "linux")]
-fn ktls_precheck_passes(state: KtlsPrecheckState) -> bool {
+fn ktls_precheck_passes_with(
+    state: KtlsPrecheckState,
+    suite_supported: fn(rustls::CipherSuite) -> bool,
+) -> bool {
     state.probe_available
         && state.secret_extraction_enabled
         && state.ticket_received
         && !state.handshaking
         && !state.wants_write
-        && state.suite.is_some_and(ktls_supported_suite)
+        && state.suite.is_some_and(suite_supported)
         && !state.plaintext_pending
         && !state.tls_output_pending
         && !state.peer_closed
         && state.first_chunk_would_block
         && !state.socket_pending_input
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn ktls_precheck_passes(state: KtlsPrecheckState) -> bool {
+    ktls_precheck_passes_with(state, ktls_supported_suite)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn ktls_client_precheck_passes(state: KtlsPrecheckState) -> bool {
+    ktls_precheck_passes_with(state, ktls_client_supported_suite)
 }
 
 #[cfg(target_os = "linux")]
@@ -602,6 +634,7 @@ fn ktls_connection_precheck<Data>(
     secret_extraction_enabled: bool,
     socket_pending_input: bool,
     ticket_received: bool,
+    suite_supported: fn(rustls::CipherSuite) -> bool,
 ) -> bool {
     let handshaking = connection.is_handshaking();
     let wants_write = connection.wants_write();
@@ -612,7 +645,7 @@ fn ktls_connection_precheck<Data>(
         || !secret_extraction_enabled
         || handshaking
         || wants_write
-        || !suite.is_some_and(ktls_supported_suite)
+        || !suite.is_some_and(suite_supported)
     {
         return false;
     }
@@ -625,19 +658,22 @@ fn ktls_connection_precheck<Data>(
         connection.reader().into_first_chunk(),
         Err(error) if error.kind() == ErrorKind::WouldBlock
     );
-    ktls_precheck_passes(KtlsPrecheckState {
-        probe_available,
-        secret_extraction_enabled,
-        ticket_received,
-        handshaking,
-        wants_write,
-        suite,
-        plaintext_pending: state.plaintext_bytes_to_read() != 0,
-        tls_output_pending: state.tls_bytes_to_write() != 0 || connection.wants_write(),
-        peer_closed: state.peer_has_closed(),
-        first_chunk_would_block,
-        socket_pending_input,
-    })
+    ktls_precheck_passes_with(
+        KtlsPrecheckState {
+            probe_available,
+            secret_extraction_enabled,
+            ticket_received,
+            handshaking,
+            wants_write,
+            suite,
+            plaintext_pending: state.plaintext_bytes_to_read() != 0,
+            tls_output_pending: state.tls_bytes_to_write() != 0 || connection.wants_write(),
+            peer_closed: state.peer_has_closed(),
+            first_chunk_would_block,
+            socket_pending_input,
+        },
+        suite_supported,
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -650,6 +686,7 @@ fn ktls_precheck(tls_stream: &mut ServerTlsStream<TcpStream>, config: &V2ServerC
         config.tls.enable_secret_extraction,
         false,
         true,
+        ktls_supported_suite,
     )
 }
 
@@ -675,6 +712,7 @@ fn ktls_client_precheck(
         config.tls.enable_secret_extraction,
         socket_pending_input,
         ticket_received,
+        ktls_client_supported_suite,
     )
 }
 
@@ -1218,7 +1256,8 @@ mod tests {
 
     use super::{
         ClientDirectTransport, DIRECT_KTLS_PIPE_SIZE, KtlsPrecheckState, build_ktls_keys,
-        install_client_ktls_or_close, ktls_precheck_passes, ktls_supported_suite, split_aes_gcm_iv,
+        install_client_ktls_or_close, ktls_client_precheck_passes, ktls_client_supported_suite,
+        ktls_precheck_passes, ktls_supported_suite, split_aes_gcm_iv,
     };
 
     #[test]
@@ -1250,6 +1289,7 @@ mod tests {
             socket_pending_input: false,
         };
         assert!(ktls_precheck_passes(ready));
+        assert!(ktls_client_precheck_passes(ready));
         for suite in [
             rustls::CipherSuite::TLS13_AES_128_GCM_SHA256,
             rustls::CipherSuite::TLS13_AES_256_GCM_SHA384,
@@ -1258,6 +1298,27 @@ mod tests {
             assert!(ktls_supported_suite(suite));
         }
         assert!(!ktls_supported_suite(
+            rustls::CipherSuite::TLS13_AES_128_CCM_SHA256
+        ));
+        assert!(ktls_client_supported_suite(
+            rustls::CipherSuite::TLS13_AES_128_GCM_SHA256
+        ));
+        for suite in [
+            rustls::CipherSuite::TLS13_AES_256_GCM_SHA384,
+            rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+        ] {
+            assert!(!ktls_client_supported_suite(suite));
+            let client_fallback = KtlsPrecheckState {
+                suite: Some(suite),
+                ..ready
+            };
+            assert!(ktls_precheck_passes(client_fallback));
+            assert!(
+                !ktls_client_precheck_passes(client_fallback),
+                "client must fall back to userspace TLS for {suite:?}"
+            );
+        }
+        assert!(!ktls_client_supported_suite(
             rustls::CipherSuite::TLS13_AES_128_CCM_SHA256
         ));
 
@@ -1314,7 +1375,11 @@ mod tests {
         for state in fallback_cases {
             assert!(
                 !ktls_precheck_passes(state),
-                "expected userspace fallback for {state:?}"
+                "expected server userspace fallback for {state:?}"
+            );
+            assert!(
+                !ktls_client_precheck_passes(state),
+                "expected client userspace fallback for {state:?}"
             );
         }
     }

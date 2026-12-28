@@ -471,7 +471,12 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   are drained (no queued TLS writes, no buffered plaintext, and no peer close).
   `probe_ktls_support()` validates TLS 1.3 TX and RX by installing dummy
   AES-128-GCM keys on a connected loopback TCP socket; it returns true only if
-  every step succeeds, and it caches the result for the process.
+  every step succeeds, and it caches the result for the process. The first
+  Direct connection that checks kTLS support runs the probe synchronously;
+  later connections reuse the cached result. The probe covers only
+  AES-128-GCM. AES-256-GCM and ChaCha20-Poly1305 installation is not probed;
+  if the kernel rejects one of those suites after the pre-check, the server
+  closes the connection instead of falling back.
   The pre-check also processes any complete buffered records and verifies that
   rustls has no pending plaintext or queued TLS output before `setsockopt`.
   rustls does not expose its deframer's remaining ciphertext count, so a
@@ -500,13 +505,16 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   TLS 1.3 ticket immediately after the handshake, before `AuthAck` and
   `DirectAck`. After the client reads and validates `DirectAck(Ok)`, it
   installs `TLS_TX` and `TLS_RX` keys only when the negotiated suite is
-  AES-128-GCM, AES-256-GCM, or ChaCha20-Poly1305, rustls processed at least one
-  server ticket (`tls13_tickets_received() >= 1`), the connection is not
-  handshaking, rustls has no queued TLS writes, no buffered plaintext, and no
-  peer close, and a nonblocking `peek` finds no unread socket input. The check
-  uses no fixed wait and adds no round trip. If a condition fails, the
-  connection stays on the userspace TLS 1.3 stream. A server that sends no
-  TLS 1.3 ticket therefore uses userspace TLS on the client. Because `TCP_ULP`
+  `TLS13_AES_128_GCM_SHA256` (the only suite the probe validates), rustls
+  processed at least one server ticket (`tls13_tickets_received() >= 1`), the
+  connection is not handshaking, rustls has no queued TLS writes, no buffered
+  plaintext, and no peer close, and a nonblocking `peek` finds no unread socket
+  input. The check uses no fixed wait and adds no round trip. If a condition
+  fails, the connection stays on the userspace TLS 1.3 stream. An AES-256-GCM
+  or ChaCha20-Poly1305 connection stays on userspace TLS by design, so the
+  client
+  never attempts an unprobed kTLS install. A server that sends no TLS 1.3
+  ticket therefore uses userspace TLS on the client. Because `TCP_ULP`
   is already attached while the socket is established, key installation
   still succeeds if target data or a FIN arrives after the check. The kernel
   decrypts queued records and reports a bare FIN as clean EOF. If secret
@@ -514,9 +522,9 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   kernel key installation fails, including a partial `TLS_TX` success followed
   by `TLS_RX` failure, the client closes the socket immediately and returns an
   error. It never falls back to userspace TLS on a half-installed kTLS socket.
-  On Windows, Android, hosts without TLS 1.3 kTLS support, or with
-  `enable_secret_extraction = false`, the client uses userspace TLS and the
-  wire behavior does not change.
+  On Windows, Android, hosts without TLS 1.3 kTLS support, non-AES-128-GCM
+  connections, or with `enable_secret_extraction = false`, the client uses
+  userspace TLS and the wire behavior does not change.
 - Direct half-close flushes pending TLS records and sends a bare TCP FIN
   (`shutdown_write`), not `close_notify`; the client maps that FIN
   (`UnexpectedEof`) to clean EOF and keeps the opposite direction usable. Idle

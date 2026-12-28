@@ -34,6 +34,12 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(20);
 const OUTCOME_TIMEOUT: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
+static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn test_guard() -> tokio::sync::MutexGuard<'static, ()> {
+    TEST_LOCK.lock().await
+}
+
 struct TlsMaterial {
     server: Arc<rustls::ServerConfig>,
     client: Arc<rustls::ClientConfig>,
@@ -231,8 +237,9 @@ async fn read_raw_frame_body<R: AsyncRead + Unpin>(stream: &mut R) -> std::io::R
     Ok(body)
 }
 
-#[test]
-fn direct_frames_round_trip_and_cross_channel_rejection() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_frames_round_trip_and_cross_channel_rejection() {
+    let _guard = test_guard().await;
     let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443);
     for frame in [
         Frame::DirectOpen {
@@ -286,6 +293,7 @@ fn direct_frames_round_trip_and_cross_channel_rejection() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_small_and_multi_mib_loopback_transfer() {
+    let _guard = test_guard().await;
     timeout(TEST_TIMEOUT, async {
         let echo = spawn_tcp_echo().await;
         let TlsMaterial {
@@ -369,16 +377,13 @@ fn read_tls_stat() -> Option<(u64, u64, u64)> {
 }
 
 #[cfg(target_os = "linux")]
-static TLS_STAT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_uses_ktls_when_supported() {
+    let _guard = test_guard().await;
     if !beam_sys::probe_ktls_support() {
         eprintln!("skipping kTLS Direct test: TLS ULP is not available on this host");
         return;
     }
-    let _stat_guard = TLS_STAT_LOCK.lock().await;
     let Some((before_tx, before_rx, before_decrypt_error)) = read_tls_stat() else {
         eprintln!("skipping kTLS Direct test: /proc/net/tls_stat is not available");
         return;
@@ -450,11 +455,11 @@ async fn direct_uses_ktls_when_supported() {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_client_uses_ktls_when_supported() {
+    let _guard = test_guard().await;
     if !beam_sys::probe_ktls_support() {
         eprintln!("skipping client kTLS Direct test: TLS ULP is not available on this host");
         return;
     }
-    let _stat_guard = TLS_STAT_LOCK.lock().await;
     let Some((before_tx, before_rx, before_decrypt_error)) = read_tls_stat() else {
         eprintln!("skipping client kTLS Direct test: /proc/net/tls_stat is not available");
         return;
@@ -481,6 +486,10 @@ async fn direct_client_uses_ktls_when_supported() {
         let mut stream = open_direct_tcp(server.addr, &client, target)
             .await
             .expect("open direct stream");
+        assert!(
+            stream.uses_kernel_tls(),
+            "client Direct stream must use kTLS when supported"
+        );
         let total = 256 * 1024;
         let payload: Vec<u8> = (0..total)
             .map(|index: usize| (index.wrapping_mul(37) + 11) as u8)
@@ -529,6 +538,7 @@ async fn direct_client_uses_ktls_when_supported() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_client_falls_back_to_userspace_tls_without_secret_extraction() {
+    let _guard = test_guard().await;
     timeout(TEST_TIMEOUT, async {
         let echo = spawn_tcp_echo().await;
         let TlsMaterial {
@@ -548,6 +558,10 @@ async fn direct_client_falls_back_to_userspace_tls_without_secret_extraction() {
         let mut stream = open_direct_tcp(server.addr, &client, target)
             .await
             .expect("open direct fallback stream");
+        assert!(
+            !stream.uses_kernel_tls(),
+            "client Direct stream must stay on userspace TLS without secret extraction"
+        );
         let payload = b"userspace-fallback-direct";
         stream.write_all(payload).await.expect("write fallback");
         stream.flush().await.expect("flush fallback");
@@ -572,6 +586,7 @@ async fn direct_client_falls_back_to_userspace_tls_without_secret_extraction() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_immediate_target_data_after_ack_has_no_lost_bytes() {
+    let _guard = test_guard().await;
     timeout(TEST_TIMEOUT, async {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
@@ -651,6 +666,7 @@ async fn direct_immediate_target_data_after_ack_has_no_lost_bytes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_half_close_upload_and_download() {
+    let _guard = test_guard().await;
     timeout(TEST_TIMEOUT, async {
         let TlsMaterial {
             server: server_tls,
@@ -754,6 +770,7 @@ async fn direct_half_close_upload_and_download() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_idle_timeout_closes_with_clean_fin() {
+    let _guard = test_guard().await;
     timeout(TEST_TIMEOUT, async {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
@@ -808,6 +825,7 @@ async fn direct_idle_timeout_closes_with_clean_fin() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_auth_failure_bad_pin_and_replay_are_silent() {
+    let _guard = test_guard().await;
     timeout(TEST_TIMEOUT, async {
         let TlsMaterial {
             server: server_tls,
@@ -914,6 +932,7 @@ async fn direct_auth_failure_bad_pin_and_replay_are_silent() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_cross_channel_frames_are_rejected() {
+    let _guard = test_guard().await;
     timeout(TEST_TIMEOUT, async {
         let TlsMaterial {
             server: server_tls,
@@ -1015,6 +1034,7 @@ async fn direct_cross_channel_frames_are_rejected() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_per_user_limit_returns_limit_and_releases_slot() {
+    let _guard = test_guard().await;
     timeout(TEST_TIMEOUT, async {
         let TlsMaterial {
             server: server_tls,
@@ -1078,6 +1098,7 @@ async fn direct_per_user_limit_returns_limit_and_releases_slot() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_private_target_rejection_is_fail_closed() {
+    let _guard = test_guard().await;
     timeout(TEST_TIMEOUT, async {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
@@ -1116,6 +1137,7 @@ async fn direct_private_target_rejection_is_fail_closed() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_v3_like_server_and_ack_unsupported_fall_back_cleanly() {
+    let _guard = test_guard().await;
     timeout(TEST_TIMEOUT, async {
         let TlsMaterial {
             server: server_tls,
@@ -1222,6 +1244,7 @@ enum PostAckAction {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_post_auth_ack_failures_are_client_errors() {
+    let _guard = test_guard().await;
     timeout(TEST_TIMEOUT, async {
         let TlsMaterial {
             server: server_tls,
@@ -1353,6 +1376,7 @@ async fn direct_post_auth_ack_failures_are_client_errors() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_candidates_and_mux_method_and_protector() {
+    let _guard = test_guard().await;
     timeout(TEST_TIMEOUT, async {
         use std::sync::Mutex as StdMutex;
 
@@ -1410,6 +1434,7 @@ async fn direct_candidates_and_mux_method_and_protector() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_invalid_target_is_rejected_before_network() {
+    let _guard = test_guard().await;
     let _tls = tls_material();
     let client = client_config(
         build_client_config_pinned(generate_self_signed(TEST_SNI).expect("cert").0)
@@ -1443,6 +1468,7 @@ async fn direct_invalid_target_is_rejected_before_network() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_pipelined_client_sends_auth_hello_and_direct_open_before_reply() {
+    let _guard = test_guard().await;
     timeout(TEST_TIMEOUT, async {
         let TlsMaterial {
             server: server_tls,
@@ -1548,6 +1574,7 @@ async fn direct_pipelined_client_sends_auth_hello_and_direct_open_before_reply()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_multi_candidate_waits_for_auth_ack_before_direct_open() {
+    let _guard = test_guard().await;
     timeout(TEST_TIMEOUT, async {
         let TlsMaterial {
             server: server_tls,
@@ -1668,6 +1695,7 @@ async fn direct_multi_candidate_waits_for_auth_ack_before_direct_open() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_sequential_client_still_works_with_server() {
+    let _guard = test_guard().await;
     timeout(TEST_TIMEOUT, async {
         let echo = spawn_tcp_echo().await;
         let TlsMaterial {
@@ -1745,6 +1773,7 @@ async fn direct_sequential_client_still_works_with_server() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_pipelined_client_works_with_sequential_server() {
+    let _guard = test_guard().await;
     timeout(TEST_TIMEOUT, async {
         let TlsMaterial {
             server: server_tls,
@@ -1842,6 +1871,7 @@ async fn direct_pipelined_client_works_with_sequential_server() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_sequential_opens_reuse_client_tls_arc() {
+    let _guard = test_guard().await;
     timeout(TEST_TIMEOUT, async {
         let echo = spawn_tcp_echo().await;
         let TlsMaterial {
@@ -1888,6 +1918,7 @@ async fn direct_sequential_opens_reuse_client_tls_arc() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_reused_client_tls_resumes() {
+    let _guard = test_guard().await;
     timeout(TEST_TIMEOUT, async {
         let TlsMaterial {
             server: server_tls,
@@ -1981,6 +2012,7 @@ async fn direct_reused_client_tls_resumes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_client_falls_back_when_server_sends_no_tls_ticket() {
+    let _guard = test_guard().await;
     timeout(TEST_TIMEOUT, async {
         let echo = spawn_tcp_echo().await;
         let TlsMaterial {
@@ -2001,6 +2033,10 @@ async fn direct_client_falls_back_when_server_sends_no_tls_ticket() {
         let mut stream = open_direct_tcp(server.addr, &client, target)
             .await
             .expect("open direct stream without server ticket");
+        assert!(
+            !stream.uses_kernel_tls(),
+            "client Direct stream must stay on userspace TLS without a server ticket"
+        );
         let payload = b"ticketless-fallback-direct";
         stream.write_all(payload).await.expect("write fallback");
         stream.flush().await.expect("flush fallback");
@@ -2025,6 +2061,7 @@ async fn direct_client_falls_back_when_server_sends_no_tls_ticket() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_target_immediate_fin_around_ack_is_clean() {
+    let _guard = test_guard().await;
     timeout(TEST_TIMEOUT, async {
         let TlsMaterial {
             server: server_tls,
@@ -2111,6 +2148,7 @@ async fn direct_target_immediate_fin_around_ack_is_clean() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_coalesced_handshake_frames_in_one_tls_record() {
+    let _guard = test_guard().await;
     timeout(TEST_TIMEOUT, async {
         let TlsMaterial {
             server: server_tls,
@@ -2206,6 +2244,7 @@ async fn direct_coalesced_handshake_frames_in_one_tls_record() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_coalesced_ack_and_target_data_in_one_tls_record() {
+    let _guard = test_guard().await;
     timeout(TEST_TIMEOUT, async {
         let TlsMaterial {
             server: server_tls,
