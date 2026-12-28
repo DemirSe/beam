@@ -1159,7 +1159,14 @@ fi
 
 # Shadow only the netns directory: masking all of /run hides the system bus
 # socket and breaks anything that talks to systemd while the suite runs.
-mkdir -p /run/netns
+if ! mkdir -p /run/netns 2>/dev/null; then
+  # In an unprivileged user namespace the mapped uid cannot create entries in
+  # a host-root-owned /run. Give the private mount namespace its own /run.
+  mount -t tmpfs -o mode=755 tmpfs /run >/dev/null 2>&1 \
+    || { fail_harness "could not prepare a private /run for netns"; exit 1; }
+  mkdir -p /run/netns \
+    || { fail_harness "could not create /run/netns"; exit 1; }
+fi
 mount -t tmpfs tmpfs /run/netns >/dev/null 2>&1 \
   || { fail_harness "could not mount tmpfs on /run/netns"; exit 1; }
 
