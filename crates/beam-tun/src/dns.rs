@@ -4598,13 +4598,16 @@ mod dial_gate_tests {
             "whatsapp.net",
         )
         .expect("reality");
-        // Loopback port 1 refuses fast, so an admitted dial fails quickly
-        // with a dial error (never the gate error) and records a failure.
-        BeamClientConfig::new(
+        // Loopback port 1 refuses fast on Unix; Windows retries the refused
+        // SYN for ~2 s, so bound the dial below the 1 s outage-probe cooldown
+        // to keep the gated-fast-fail assertion deterministic.
+        let mut config = BeamClientConfig::new(
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1),
             dummy_reality,
             [2u8; 16],
-        )
+        );
+        config.handshake_timeout = Duration::from_millis(100);
+        config
     }
 
     fn doh_upstream() -> DnsUpstream {
