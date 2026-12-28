@@ -343,16 +343,24 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   256 KiB of Control-lane RX+TX bytes in a 5 min TTL window, tracked in a
   bounded 256-entry table. Crossing the threshold never closes or resets the
   in-flight Control stream; only subsequent flows to that destination use
-  `Bulk`. The crate-internal `open_control_tcp_target` keeps DoH and
-  interactive TCP on `Control` with the same gate and retry rules, and the
-  outage probe keeps a fresh `Bulk` dial. This is a client-side policy with no
-  wire protocol change. TCP uses the relay read/write deadlines; UDP allocates
+  `Bulk`. DoH dials use the crate-internal deadline-budgeted
+  `open_control_tcp_target_with_generation_budgeted` path on `Control` with
+  the same gate and retry rules, and the test-only `open_control_tcp_target`
+  mirrors that path. Normal relay flows use `open_tcp_admitted` Control-first
+  routing. The outage probe requires a fresh `Bulk` handshake: when the live
+  mux already has a `Bulk` lane it is reset so both handshakes are fresh, and
+  a bounded fresh retry replaces a reused lane (`fresh=false`). Probe success
+  clears the outage gate only after that fresh `Bulk` handshake succeeds;
+  probe cancellation or failure records one dial failure and keeps the gate
+  closed. This is a client-side policy with no wire protocol change. TCP uses
+  the relay read/write deadlines; UDP allocates
   one bounded stream per `(src, dst)` flow and closes it with
   `StreamClose(Normal)` on idle expiry. IPv4-mapped and IPv4-compatible IPv6
   targets normalize to IPv4. Genuine non-mapped IPv6 targets fail closed as
   `Ipv6Unsupported`. The built-in
   DNS interceptor also runs over v2. Each DoH dial opens a `Control` lane
-  stream through `open_control_tcp_target`. An IP literal sends an IPv4 target,
+  stream through the deadline-budgeted
+  `open_control_tcp_target_with_generation_budgeted` path. An IP literal sends an IPv4 target,
   and a hostname sends a domain target for server-side resolution. The v2 path
   never dials the v1 transport. The cache, query timeout, serve-stale grace,
   custom root certificates, and counters stay the same as the v1 path. UDP/53
@@ -372,21 +380,28 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   scheduler for a bounded number of retries so the consumer can drain; if the
   queue stays full, it resets only that stream with `StreamClose(Reset)`
   without stalling the lane reader indefinitely. A full outbound
-  queue retries `StreamClose` delivery in a bounded task with a fixed attempt
-  budget; if that budget is exhausted, the lane closes instead of dropping the
-  close. Reader or writer exit stops both sibling tasks and the keepalive task.
+  queue retries `StreamClose` delivery through a bounded per-lane backlog of
+  256 coalesced entries (duplicate stream ids keep the first close code). The
+  backlog rejects the newest entry at the cap and never closes the lane, so
+  the server's idle timeout reclaims any stream whose close was not delivered.
+  One drain task retries with bounded waits until space frees or the lane
+  stops. Reader or writer exit stops both sibling tasks and the keepalive task.
 - Server channel idle time resets on each inbound frame and successful
   outbound write. The `Sleep` refresh is throttled to at most once per
   `min(idle_timeout / 16, 1 s)` (disabled for zero or sub-16 ns timeouts), so a
-  deadline can expire up to one throttle window early. A full high-priority
-  outbound lane does not block the demux loop on `Pong`, `StreamClose`, or a
-  rejected `StreamOpen`. The demux loop queues those control frames in a bounded
-  FIFO of 64 entries and sends them in order as space opens. If the writer
-  closes, a deferred send times out, or that FIFO is full, the connection
-  closes instead of dropping a control frame. The high-priority lane holds 64
-  slots. It keeps 8 slots reserved for control frames, so queued UDP replies
-  use at most 56 slots. At the 16 KiB frame cap, one connection can hold at
-  most about 896 KiB of queued UDP payload. Low-priority stream data uses a
+  deadline can expire up to one throttle window early. A full control outbound
+  lane does not block the demux loop on `Pong`, `StreamClose`, or a rejected
+  `StreamOpen`. The demux loop queues those control frames in a bounded FIFO of
+  64 entries and sends them in order as space opens. If the writer closes, a
+  deferred send times out, or that FIFO is full, the connection closes instead
+  of dropping a control frame. The writer has three bounded lanes: a dedicated
+  16-slot control queue, a 56-slot UDP reply queue, and a 4-slot low queue for
+  stream data, half-close, and stream-task closes. Control frames have strict priority over
+  UDP replies, and writer batches are lane-pure so a control frame never
+  follows UDP frames in one write. After 32 consecutive high-lane frames, one
+  lane-pure low batch runs first so continuous control or UDP traffic cannot
+  starve stream data. At the 16 KiB frame cap, one connection can hold at most
+  about 896 KiB of queued UDP payload. Low-priority stream data uses a
   non-blocking per-stream fast path. When a stream's target-writer queue is
   full, one drain task per stream (bounded by `max_streams_per_conn`) forwards
   from a bounded overflow queue: at most 256 data frames / 4 MiB per stream
@@ -444,8 +459,12 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   a winning TFO dial clears the consecutive count. After connect, sockets set
   `TCP_NODELAY`; Linux/Android also set `TCP_QUICKACK` and
   `TCP_NOTSENT_LOWAT=256 KiB`, and Linux/Android/Windows set
-  `TCP_USER_TIMEOUT=30 s`. Option failures log at `debug` and never abort the
-  dial. The socket protector still runs before `connect`.
+  `TCP_USER_TIMEOUT` equal to `V2ClientConfig::upstream_tcp_user_timeout`
+  (30 s desktop default). The Android engine config applies its 60 s mobile
+  policy to the v2 client: `io_timeout = 60 s` and
+  `upstream_tcp_user_timeout = 60 s`, including the socket protector. Option
+  failures log at `debug` and never abort the dial. The socket protector still
+  runs before `connect`.
 - The Beam v2 wire protocol version is 3 (`PROTOCOL_VERSION = 3`). This bump
   from version 2 adds the `StreamHalfClose` frame. A peer with a different
   version receives `AuthAck(VersionMismatch)`.
@@ -671,7 +690,12 @@ With Beam v2, the built-in DNS interceptor sends DoH over the v2 `Control`
 lane. An IP-literal DoH host uses a v2 IPv4 target. A DoH hostname uses a v2
 domain target, and the v2 server resolves it. The v2 mode never calls the v1
 client, the v1 `RealityPool`, or the v1 dial gate. The v2 transport applies the
-`Control` connect gate. UDP/53, TCP/53 on the TUN DNS peer, the cache, query
+`Control` connect gate. The DoH caller's absolute query deadline bounds the
+budgeted v2 `Control` open. If the deadline expires before any connect result
+(fresh connect or reused live mux) is reached, the open returns a timeout and
+records one `TcpConnect`/`Timeout` dial failure. If a connect already
+resolved, the timeout records no dial failure. Cancellation before the
+deadline records nothing. UDP/53, TCP/53 on the TUN DNS peer, the cache, query
 timeout, serve-stale grace, custom root certificates, and counters keep the
 same behavior as the v1 path. Synthesized UDP/53 replies build into buffers
 from the engine's shared bounded TUN reply buffer pool, recycle after TUN TX,
