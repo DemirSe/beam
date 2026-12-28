@@ -43,6 +43,9 @@ const WRITER_BATCH_MAX_FRAMES: usize = 16;
 const WRITER_BATCH_MAX_BYTES: usize = 64 * 1024;
 /// Bounded inbound TCP frame queue per stream.
 const STREAM_RX_QUEUE: usize = 32;
+/// Bounded scheduler yields when a TCP stream's inbound queue is transiently
+/// full, so the lane reader does not reset a live stream on a receive burst.
+const STREAM_RX_BACKPRESSURE_YIELDS: u32 = 128;
 /// Bounded inbound UDP reply queue per UDP stream.
 const UDP_RX_QUEUE: usize = 64;
 /// Maximum concurrent in-flight pings.
@@ -921,47 +924,67 @@ async fn run_keepalive_loop(
     }
 }
 
-/// Queues one ordered event to a registered TCP stream without blocking the
-/// lane reader. Full queues reset only that stream; unknown or UDP ids are
-/// ignored.
-fn route_tcp_event(
+/// Queues one ordered event to a registered TCP stream. A transiently full
+/// queue yields the lane reader to the scheduler for bounded retries so the
+/// consumer can drain; a queue that stays full resets only that stream.
+/// Unknown or UDP ids are ignored.
+async fn route_tcp_event(
     streams: &StreamMap,
     stream_id: u32,
     event: StreamEvent,
     closer: &CloseDelivery,
 ) {
-    let stalled = {
-        let Ok(mut map) = streams.lock() else {
-            return;
-        };
-        let Some(entry) = map.get(&stream_id) else {
-            return;
-        };
-        if entry.kind != StreamKind::Tcp {
-            return;
-        }
-        match entry.tx.try_send(event) {
-            Ok(()) => None,
-            Err(mpsc::error::TrySendError::Full(_)) => map.remove(&stream_id),
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                if let Some(entry) = map.remove(&stream_id) {
-                    entry.closed.store(true, Ordering::Release);
-                }
-                None
+    let mut pending = Some(event);
+    for attempt in 0..STREAM_RX_BACKPRESSURE_YIELDS {
+        let (yielded, stalled) = {
+            let Ok(mut map) = streams.lock() else {
+                return;
+            };
+            let Some(entry) = map.get(&stream_id) else {
+                return;
+            };
+            if entry.kind != StreamKind::Tcp {
+                return;
             }
+            let Some(current) = pending.take() else {
+                return;
+            };
+            match entry.tx.try_send(current) {
+                Ok(()) => (false, None),
+                Err(mpsc::error::TrySendError::Full(returned)) => {
+                    pending = Some(returned);
+                    if attempt + 1 == STREAM_RX_BACKPRESSURE_YIELDS {
+                        (false, map.remove(&stream_id))
+                    } else {
+                        (true, None)
+                    }
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    if let Some(entry) = map.remove(&stream_id) {
+                        entry.closed.store(true, Ordering::Release);
+                    }
+                    return;
+                }
+            }
+        };
+        if let Some(entry) = stalled {
+            entry.closed.store(true, Ordering::Release);
+            entry.record_close(CloseCode::Reset);
+            let _ = entry.tx.try_send(StreamEvent::Close(CloseCode::Reset));
+            closer.send_close(stream_id, CloseCode::Reset);
+            return;
         }
-    };
-    if let Some(entry) = stalled {
-        entry.closed.store(true, Ordering::Release);
-        entry.record_close(CloseCode::Reset);
-        let _ = entry.tx.try_send(StreamEvent::Close(CloseCode::Reset));
-        closer.send_close(stream_id, CloseCode::Reset);
+        if !yielded {
+            return;
+        }
+        tokio::task::yield_now().await;
     }
 }
 
-/// Dispatches one inbound frame without blocking the lane reader on a stalled
-/// per-stream receiver. Full TCP queues reset only that stream.
-fn handle_inbound_frame(
+/// Dispatches one inbound frame. TCP events may yield boundedly when a
+/// per-stream queue is transiently full; a permanently full queue resets only
+/// that stream without stalling the lane reader indefinitely.
+async fn handle_inbound_frame(
     frame: Frame,
     streams: &StreamMap,
     pending_pings: &Mutex<HashMap<u64, oneshot::Sender<u64>>>,
@@ -969,10 +992,10 @@ fn handle_inbound_frame(
 ) {
     match frame {
         Frame::StreamData { stream_id, data } => {
-            route_tcp_event(streams, stream_id, StreamEvent::Data(data), closer);
+            route_tcp_event(streams, stream_id, StreamEvent::Data(data), closer).await;
         }
         Frame::StreamHalfClose { stream_id } => {
-            route_tcp_event(streams, stream_id, StreamEvent::HalfClose, closer);
+            route_tcp_event(streams, stream_id, StreamEvent::HalfClose, closer).await;
         }
         Frame::StreamClose { stream_id, code } => {
             let entry = {
@@ -1268,7 +1291,7 @@ impl LaneState {
                 if frame.validate_for_channel(channel).is_err() {
                     break;
                 }
-                handle_inbound_frame(frame, &reader_streams, &reader_pings, &reader_closer);
+                handle_inbound_frame(frame, &reader_streams, &reader_pings, &reader_closer).await;
             }
             if let Ok(mut map) = reader_streams.lock() {
                 for entry in map.values() {
@@ -3159,8 +3182,9 @@ mod tests {
             &streams,
             &pending_pings,
             &closer,
-        );
-        handle_inbound_frame(Frame::Pong { seq: 77 }, &streams, &pending_pings, &closer);
+        )
+        .await;
+        handle_inbound_frame(Frame::Pong { seq: 77 }, &streams, &pending_pings, &closer).await;
         handle_inbound_frame(
             Frame::UdpDatagram {
                 stream_id: 3,
@@ -3170,7 +3194,8 @@ mod tests {
             &streams,
             &pending_pings,
             &closer,
-        );
+        )
+        .await;
         handle_inbound_frame(
             Frame::StreamData {
                 stream_id: 2,
@@ -3179,7 +3204,8 @@ mod tests {
             &streams,
             &pending_pings,
             &closer,
-        );
+        )
+        .await;
 
         {
             let map = streams.lock().expect("streams lock");
@@ -3228,6 +3254,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn full_tcp_queue_yields_until_consumer_drains() {
+        let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let pending_pings: Arc<Mutex<HashMap<u64, oneshot::Sender<u64>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (outbound, mut outbound_rx) = outbound_channel(4);
+        let closer = test_closer(outbound);
+        let (tx, mut rx) = mpsc::channel::<StreamEvent>(STREAM_RX_QUEUE);
+        for _ in 0..STREAM_RX_QUEUE {
+            tx.try_send(StreamEvent::Data(Bytes::from_static(b"q")))
+                .expect("fill queue");
+        }
+        let closed = Arc::new(AtomicBool::new(false));
+        let close_code = Arc::new(OnceLock::new());
+        streams.lock().expect("streams lock").insert(
+            5,
+            StreamEntry {
+                kind: StreamKind::Tcp,
+                tx,
+                closed: Arc::clone(&closed),
+                close_code: Arc::clone(&close_code),
+            },
+        );
+        let drain = tokio::spawn(async move {
+            for _ in 0..STREAM_RX_QUEUE {
+                let _ = rx.recv().await;
+            }
+            match rx.recv().await {
+                Some(StreamEvent::Data(data)) => assert_eq!(data.as_ref(), b"overflow"),
+                _ => panic!("expected overflow frame after drained queue"),
+            }
+        });
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            handle_inbound_frame(
+                Frame::StreamData {
+                    stream_id: 5,
+                    data: Bytes::from_static(b"overflow"),
+                },
+                &streams,
+                &pending_pings,
+                &closer,
+            ),
+        )
+        .await
+        .expect("transiently full queue must yield and deliver");
+        drain.await.expect("drain task");
+        assert!(streams.lock().expect("streams lock").contains_key(&5));
+        assert!(!closed.load(Ordering::Acquire));
+        assert!(outbound_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn stream_half_close_ignores_unknown_and_udp_ids() {
         let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
         let pending_pings: Arc<Mutex<HashMap<u64, oneshot::Sender<u64>>>> =
@@ -3251,13 +3329,15 @@ mod tests {
             &streams,
             &pending_pings,
             &closer,
-        );
+        )
+        .await;
         handle_inbound_frame(
             Frame::StreamHalfClose { stream_id: 2 },
             &streams,
             &pending_pings,
             &closer,
-        );
+        )
+        .await;
 
         let map = streams.lock().expect("streams lock");
         assert!(!map.contains_key(&99));
@@ -3301,7 +3381,8 @@ mod tests {
             &streams,
             &pending_pings,
             &closer,
-        );
+        )
+        .await;
 
         assert!(streams.lock().expect("streams lock").is_empty());
         assert!(closed.load(Ordering::Acquire));
@@ -3705,7 +3786,8 @@ mod tests {
             &streams,
             &pending_pings,
             &closer,
-        );
+        )
+        .await;
 
         assert_eq!(
             outbound_rx.try_recv().expect("queued frame remains first"),
@@ -4526,7 +4608,8 @@ mod tests {
             &client.control.streams,
             &client.control.pending_pings,
             &client.control.closer,
-        );
+        )
+        .await;
         assert_eq!(ping.await.expect("ping after invalid targets"), seq);
         assert!(
             client
@@ -4574,7 +4657,8 @@ mod tests {
             &client.control.streams,
             &client.control.pending_pings,
             &client.control.closer,
-        );
+        )
+        .await;
         assert_eq!(ping.await.expect("ping after cancellations"), seq);
         assert!(
             client

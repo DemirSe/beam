@@ -368,8 +368,10 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   resumes the active interval. Desktop keeps the active interval at all times.
   The server 180 s idle timeout can still close a lane during an extended
   Doze freeze; new traffic reconnects the mux.
-  A full inbound TCP stream queue resets only that stream
-  with `StreamClose(Reset)` without stalling the lane reader. A full outbound
+  A transiently full inbound TCP stream queue yields the lane reader to the
+  scheduler for a bounded number of retries so the consumer can drain; if the
+  queue stays full, it resets only that stream with `StreamClose(Reset)`
+  without stalling the lane reader indefinitely. A full outbound
   queue retries `StreamClose` delivery in a bounded task with a fixed attempt
   budget; if that budget is exhausted, the lane closes instead of dropping the
   close. Reader or writer exit stops both sibling tasks and the keepalive task.
