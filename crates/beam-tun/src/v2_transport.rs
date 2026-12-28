@@ -1448,7 +1448,18 @@ impl V2UdpNatBridge {
                                 *slot = Some(active.mux_handle());
                             }
                             if !send_udp_datagram(Some(&active), first, &task_drops) {
-                                break;
+                                let _ =
+                                    tokio::time::timeout(V2_CLOSE_TIMEOUT, active.close()).await;
+                                if let Ok(mut slot) = task_opened.lock() {
+                                    *slot = None;
+                                }
+                                reopen_after = udp_backoff_deadline();
+                                let mut dropped = 0u64;
+                                while rx.try_recv().is_ok() {
+                                    dropped += 1;
+                                }
+                                task_drops.udp_dropped.add(dropped);
+                                continue 'session;
                             }
                             conn = Some(active);
                         }
@@ -1478,10 +1489,20 @@ impl V2UdpNatBridge {
                     V2UdpEvent::Out(Some(data)) => {
                         task_active.store(start.elapsed().as_millis() as u64, Ordering::Release);
                         if !send_udp_datagram(conn.as_ref(), data, &task_drops) {
-                            while rx.try_recv().is_ok() {
-                                task_drops.udp_dropped.incr();
+                            if let Some(active) = conn.take() {
+                                let _ =
+                                    tokio::time::timeout(V2_CLOSE_TIMEOUT, active.close()).await;
                             }
-                            break 'session;
+                            if let Ok(mut slot) = task_opened.lock() {
+                                *slot = None;
+                            }
+                            reopen_after = udp_backoff_deadline();
+                            let mut dropped = 0u64;
+                            while rx.try_recv().is_ok() {
+                                dropped += 1;
+                            }
+                            task_drops.udp_dropped.add(dropped);
+                            continue 'session;
                         }
                         // Bound the outbound burst so a continuous upload
                         // cannot starve inbound reply polling.
@@ -1490,7 +1511,20 @@ impl V2UdpNatBridge {
                                 break;
                             };
                             if !send_udp_datagram(conn.as_ref(), next, &task_drops) {
-                                break 'session;
+                                if let Some(active) = conn.take() {
+                                    let _ = tokio::time::timeout(V2_CLOSE_TIMEOUT, active.close())
+                                        .await;
+                                }
+                                if let Ok(mut slot) = task_opened.lock() {
+                                    *slot = None;
+                                }
+                                reopen_after = udp_backoff_deadline();
+                                let mut dropped = 0u64;
+                                while rx.try_recv().is_ok() {
+                                    dropped += 1;
+                                }
+                                task_drops.udp_dropped.add(dropped);
+                                continue 'session;
                             }
                         }
                     }

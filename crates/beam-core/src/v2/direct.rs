@@ -176,8 +176,8 @@ where
         // failed authentication: it closes silently. A peer reset, abort, or
         // EOF during the TLS handshake is also ambiguous, so the caller falls
         // back to the Bulk mux with only a short backoff. Real dial failures,
-        // timeouts, certificate/TLS protocol errors, and auth failures stay
-        // distinct.
+        // timeouts, and certificate/TLS protocol errors stay distinct; auth
+        // rejection maps here for the v3-like silent-close fallback.
         Err(error) => return Err(map_direct_connect_error(error)),
     };
     if !extra_sent {
