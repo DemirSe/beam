@@ -18,7 +18,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf, split};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, split};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -31,7 +31,7 @@ use super::frame::{
     encode_frame_prefixed_vectored, read_frame_with_buf,
 };
 use super::keepalive::{AdaptiveKeepalive, HybridChannelTracker, PowerState};
-use super::{MAX_FRAME_PAYLOAD, MAX_TARGET_LEN};
+use super::{BULK_THRESHOLD_BYTES, MAX_FRAME_PAYLOAD, MAX_TARGET_LEN};
 
 /// Bounded outbound frame queue per lane.
 const OUTBOUND_QUEUE: usize = 64;
@@ -56,8 +56,8 @@ const KEEPALIVE_TIMEOUT_INTERVALS: u32 = 3;
 /// Short backoff after a failed lazy `Bulk` connect so queued waiters fail
 /// fast instead of running serial handshakes during an outage.
 const BULK_CONNECT_FAILURE_BACKOFF: Duration = Duration::from_secs(1);
-/// TLS reader coalesce buffer capacity.
-const TLS_READ_BUF_CAPACITY: usize = 32 * 1024;
+/// Coarse byte batching threshold for Control-routed TCP tracker updates.
+const CONTROL_BYTES_FLUSH_THRESHOLD: usize = 16 * 1024;
 /// Maximum concurrent fallback `StreamClose` delivery tasks per lane.
 const CLOSE_DELIVERY_TASKS: usize = 16;
 /// Timeout for one fallback `StreamClose` send attempt.
@@ -70,6 +70,11 @@ struct KeepaliveTiming {
     interval: Duration,
     timeout: Duration,
     screen_off_interval: Duration,
+}
+
+/// Returns the next writer deadline, capped like Tokio timers.
+fn writer_deadline(io_timeout: Duration) -> tokio::time::Instant {
+    tokio::time::Instant::now() + io_timeout.min(Duration::from_secs(86_400 * 365 * 30))
 }
 
 /// Derives bounded automatic keepalive timing from the keepalive policy and
@@ -769,6 +774,8 @@ impl LaneState {
             let mut headers = Vec::with_capacity(256);
             let mut batch: Vec<Frame> = Vec::with_capacity(WRITER_BATCH_MAX_FRAMES);
             let mut ping_seqs = Vec::with_capacity(WRITER_BATCH_MAX_FRAMES);
+            let write_deadline = tokio::time::sleep(io_timeout);
+            tokio::pin!(write_deadline);
             'writer: loop {
                 let first = tokio::select! {
                     biased;
@@ -880,8 +887,13 @@ impl LaneState {
                     }
                     writer.flush().await
                 };
-                let res = tokio::time::timeout(io_timeout, write).await;
-                if !matches!(res, Ok(Ok(()))) {
+                write_deadline.as_mut().reset(writer_deadline(io_timeout));
+                let completed = tokio::select! {
+                    biased;
+                    result = write => result.is_ok(),
+                    _ = &mut write_deadline => false,
+                };
+                if !completed {
                     break;
                 }
                 if !ping_seqs.is_empty() {
@@ -912,7 +924,7 @@ impl LaneState {
         let mut reader_shutdown_rx = reader_shutdown.subscribe();
         let reader_closer = closer.clone();
         let reader_task = tokio::spawn(async move {
-            let mut reader = BufReader::with_capacity(TLS_READ_BUF_CAPACITY, reader);
+            let mut reader = reader;
             let mut read_buf = Vec::with_capacity(128);
             loop {
                 let frame = tokio::select! {
@@ -1384,6 +1396,8 @@ impl V2MuxClient {
             close_sent: false,
             close_code,
             control_tracking,
+            pending_control_bytes: 0,
+            control_bytes_total: 0,
         }))
     }
 
@@ -1578,6 +1592,8 @@ pub struct V2TcpStream {
     close_sent: bool,
     close_code: Arc<OnceLock<CloseCode>>,
     control_tracking: Option<ControlTracking>,
+    pending_control_bytes: usize,
+    control_bytes_total: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -1605,14 +1621,33 @@ impl V2TcpStream {
             _ => CloseCode::Normal,
         }
     }
-}
 
-fn record_control_bytes(stream_id: u32, tracking: Option<&ControlTracking>, bytes: usize) {
-    let Some(tracking) = tracking else {
-        return;
-    };
-    if let Ok(mut tracker) = tracking.tracker.lock() {
-        tracker.record_control_bytes(stream_id, &tracking.target, bytes, Instant::now());
+    fn record_control_bytes(&mut self, bytes: usize) {
+        if bytes == 0 || self.control_tracking.is_none() {
+            return;
+        }
+        let previous = self.control_bytes_total;
+        self.control_bytes_total = previous.saturating_add(bytes);
+        self.pending_control_bytes = self.pending_control_bytes.saturating_add(bytes);
+        if self.pending_control_bytes >= CONTROL_BYTES_FLUSH_THRESHOLD
+            || (previous < BULK_THRESHOLD_BYTES && self.control_bytes_total >= BULK_THRESHOLD_BYTES)
+        {
+            self.flush_control_bytes();
+        }
+    }
+
+    fn flush_control_bytes(&mut self) {
+        if self.pending_control_bytes == 0 {
+            return;
+        }
+        let Some(tracking) = self.control_tracking.as_ref() else {
+            self.pending_control_bytes = 0;
+            return;
+        };
+        if let Ok(mut tracker) = tracking.tracker.lock() {
+            let pending = std::mem::take(&mut self.pending_control_bytes);
+            tracker.record_control_bytes(self.stream_id, &tracking.target, pending, Instant::now());
+        }
     }
 }
 
@@ -1630,10 +1665,11 @@ impl AsyncRead for V2TcpStream {
                 let n = buf.remaining().min(self.read_buf.len());
                 buf.put_slice(&self.read_buf[..n]);
                 let _ = self.read_buf.split_to(n);
-                record_control_bytes(self.stream_id, self.control_tracking.as_ref(), n);
+                self.record_control_bytes(n);
                 return Poll::Ready(Ok(()));
             }
             if let Some(end) = self.read_end {
+                self.flush_control_bytes();
                 return match end {
                     ReadEnd::Eof => Poll::Ready(Ok(())),
                     ReadEnd::Code(code) => Poll::Ready(Err(close_code_error(code))),
@@ -1685,6 +1721,7 @@ impl AsyncWrite for V2TcpStream {
             || self.rx.is_closed()
             || self.close_code.get().is_some()
         {
+            self.flush_control_bytes();
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "v2 stream closed",
@@ -1706,10 +1743,11 @@ impl AsyncWrite for V2TcpStream {
                         stream_id: self.stream_id,
                         data,
                     });
-                    record_control_bytes(self.stream_id, self.control_tracking.as_ref(), n);
+                    self.record_control_bytes(n);
                     return Poll::Ready(Ok(n));
                 }
                 Poll::Ready(Err(_)) => {
+                    self.flush_control_bytes();
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::BrokenPipe,
                         "v2 lane closed",
@@ -1718,23 +1756,31 @@ impl AsyncWrite for V2TcpStream {
             }
         }
         if self.outbound.capacity() > 0 {
-            match self.outbound.try_reserve() {
+            let reserved = match self.outbound.try_reserve() {
                 Ok(permit) => {
                     let data = Bytes::copy_from_slice(&buf[..n]);
                     permit.send(Frame::StreamData {
                         stream_id: self.stream_id,
                         data,
                     });
-                    record_control_bytes(self.stream_id, self.control_tracking.as_ref(), n);
+                    Some(true)
+                }
+                Err(mpsc::error::TrySendError::Closed(())) => Some(false),
+                Err(mpsc::error::TrySendError::Full(())) => None,
+            };
+            match reserved {
+                Some(true) => {
+                    self.record_control_bytes(n);
                     return Poll::Ready(Ok(n));
                 }
-                Err(mpsc::error::TrySendError::Closed(())) => {
+                Some(false) => {
+                    self.flush_control_bytes();
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::BrokenPipe,
                         "v2 lane closed",
                     )));
                 }
-                Err(mpsc::error::TrySendError::Full(())) => {}
+                None => {}
             }
         }
         // Queue full: wait for capacity through an owned reservation
@@ -1751,13 +1797,16 @@ impl AsyncWrite for V2TcpStream {
                     stream_id: self.stream_id,
                     data,
                 });
-                record_control_bytes(self.stream_id, self.control_tracking.as_ref(), n);
+                self.record_control_bytes(n);
                 Poll::Ready(Ok(n))
             }
-            Poll::Ready(Err(_)) => Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "v2 lane closed",
-            ))),
+            Poll::Ready(Err(_)) => {
+                self.flush_control_bytes();
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "v2 lane closed",
+                )))
+            }
         }
     }
 
@@ -1769,6 +1818,7 @@ impl AsyncWrite for V2TcpStream {
     /// closing only the write half; reads stay open until the peer half-closes
     /// or sends a terminal `StreamClose`.
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.flush_control_bytes();
         if !self.write_closed {
             self.write_closed = true;
             self.reserve = None;
@@ -1827,6 +1877,7 @@ impl AsyncWrite for V2TcpStream {
 impl Drop for V2TcpStream {
     fn drop(&mut self) {
         self.write_closed = true;
+        self.flush_control_bytes();
         if let Some(tracking) = self.control_tracking.as_ref()
             && let Ok(mut tracker) = tracking.tracker.lock()
         {
@@ -2552,7 +2603,83 @@ mod tests {
             close_sent: false,
             close_code,
             control_tracking: None,
+            pending_control_bytes: 0,
+            control_bytes_total: 0,
         }
+    }
+
+    #[test]
+    fn control_byte_tracking_batches_and_flushes_pending_bytes() {
+        let tracker = Arc::new(Mutex::new(HybridChannelTracker::default()));
+        let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443);
+        let (outbound, _outbound_rx) = mpsc::channel::<Frame>(8);
+        let (_tx, rx) = mpsc::channel::<StreamEvent>(1);
+        let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let mut stream = test_tcp_stream(7, outbound, streams, rx, Arc::new(OnceLock::new()));
+        stream.control_tracking = Some(ControlTracking {
+            tracker: Arc::clone(&tracker),
+            target: target.clone(),
+        });
+
+        stream.record_control_bytes(CONTROL_BYTES_FLUSH_THRESHOLD - 1);
+        {
+            let tracker = tracker.lock().expect("tracker lock");
+            assert_eq!(tracker.stream_count(), 0);
+            assert_eq!(tracker.destination_count(), 0);
+        }
+        stream.record_control_bytes(1);
+        {
+            let tracker = tracker.lock().expect("tracker lock");
+            assert_eq!(tracker.bytes_for(7), Some(CONTROL_BYTES_FLUSH_THRESHOLD));
+            assert_eq!(tracker.destination_count(), 1);
+        }
+        drop(stream);
+
+        let heavy_tracker = Arc::new(Mutex::new(HybridChannelTracker::default()));
+        let heavy_target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 444);
+        let (outbound, _outbound_rx) = mpsc::channel::<Frame>(8);
+        let (_tx, rx) = mpsc::channel::<StreamEvent>(1);
+        let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let mut heavy_stream = test_tcp_stream(9, outbound, streams, rx, Arc::new(OnceLock::new()));
+        heavy_stream.control_tracking = Some(ControlTracking {
+            tracker: Arc::clone(&heavy_tracker),
+            target: heavy_target.clone(),
+        });
+        heavy_tracker
+            .lock()
+            .expect("tracker lock")
+            .record_control_bytes(9, &heavy_target, BULK_THRESHOLD_BYTES - 1, Instant::now());
+        heavy_stream.control_bytes_total = BULK_THRESHOLD_BYTES - 1;
+        heavy_stream.record_control_bytes(1);
+        {
+            let mut tracker = heavy_tracker.lock().expect("tracker lock");
+            assert!(tracker.is_bulk(9));
+            assert!(tracker.is_destination_heavy(&heavy_target, Instant::now()));
+        }
+        drop(heavy_stream);
+        assert_eq!(
+            heavy_tracker.lock().expect("tracker lock").bytes_for(9),
+            None
+        );
+
+        let drop_tracker = Arc::new(Mutex::new(
+            HybridChannelTracker::with_limits(8, 100).expect("tracker limits"),
+        ));
+        let drop_target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 445);
+        let (outbound, _outbound_rx) = mpsc::channel::<Frame>(8);
+        let (_tx, rx) = mpsc::channel::<StreamEvent>(1);
+        let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let mut drop_stream = test_tcp_stream(10, outbound, streams, rx, Arc::new(OnceLock::new()));
+        drop_stream.control_tracking = Some(ControlTracking {
+            tracker: Arc::clone(&drop_tracker),
+            target: drop_target.clone(),
+        });
+        drop_stream.record_control_bytes(120);
+        assert_eq!(drop_tracker.lock().expect("tracker lock").stream_count(), 0);
+        drop(drop_stream);
+        let mut tracker = drop_tracker.lock().expect("tracker lock");
+        assert_eq!(tracker.bytes_for(10), None);
+        assert!(tracker.is_destination_heavy(&drop_target, Instant::now()));
     }
 
     #[tokio::test]
