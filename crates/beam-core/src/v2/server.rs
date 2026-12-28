@@ -45,6 +45,10 @@ const OUTBOUND_CAPACITY: usize = 4;
 /// Bounded capacity of the high-priority outbound channel (`Pong`, `UdpDatagram`,
 /// immediate `StreamClose` rejections) so interactive traffic bypasses TCP bursts.
 const HIGH_OUTBOUND_CAPACITY: usize = 32;
+/// High-lane slots kept available for control frames (`Pong`, `StreamClose`).
+const UDP_CONTROL_HEADROOM: usize = 8;
+/// Maximum queued UDP reply frames; the remaining high-lane slots hold control frames.
+const UDP_QUEUE_LIMIT: usize = HIGH_OUTBOUND_CAPACITY - UDP_CONTROL_HEADROOM;
 /// Maximum number of already-queued frames coalesced into one TLS write+flush on `Bulk`.
 const MAX_WRITE_BATCH: usize = 4;
 /// Smaller write batch on `Control` so `Pong`/`UdpDatagram` wait at most ~32 KiB behind TCP.
@@ -85,6 +89,8 @@ const UDP_TARGET_CACHE_TTL: Duration = Duration::from_secs(30);
 const MAX_IN_FLIGHT_UDP_OPS: usize = 16;
 /// Bounded wait when forwarding client TCP upload data to a temporarily full target queue.
 const STREAM_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bounded wait to enqueue a critical control frame (`Pong`, `StreamClose`).
+const CONTROL_SEND_TIMEOUT: Duration = STREAM_SEND_TIMEOUT;
 /// Maximum time to flush queued outbound frames and TLS close_notify on exit.
 const WRITER_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -601,12 +607,73 @@ struct StreamCleanup<'a> {
     token: u64,
 }
 
+/// Accounts for high-lane slots occupied by queued UDP reply frames.
+///
+/// A UDP reply reserves a slot before enqueueing and the writer releases it
+/// when it pops the frame. This keeps [`UDP_CONTROL_HEADROOM`] slots free for
+/// control frames without a racy capacity check.
+#[derive(Clone)]
+struct UdpQueueBudget {
+    queued: Arc<AtomicUsize>,
+}
+
+impl UdpQueueBudget {
+    fn new() -> Self {
+        Self {
+            queued: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn try_reserve(&self) -> bool {
+        let mut current = self.queued.load(Ordering::Acquire);
+        loop {
+            if current >= UDP_QUEUE_LIMIT {
+                return false;
+            }
+            match self.queued.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn release(&self) {
+        let mut current = self.queued.load(Ordering::Acquire);
+        loop {
+            let Some(next) = current.checked_sub(1) else {
+                return;
+            };
+            match self.queued.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn queued(&self) -> usize {
+        self.queued.load(Ordering::Acquire)
+    }
+}
+
 #[derive(Clone)]
 struct Outbound {
     /// Interactive frames (`Pong`, `UdpDatagram`, immediate `StreamClose` rejections).
     high: mpsc::Sender<Frame>,
     /// Ordered stream frames (`StreamData` and stream-task `StreamClose` EOF/reset).
     low: mpsc::Sender<Frame>,
+    /// Non-racy accounting for UDP reply frames in the high lane.
+    udp_budget: UdpQueueBudget,
 }
 
 type TlsIo = TlsStream<TcpStream>;
@@ -708,15 +775,18 @@ pub async fn handle_connection_with_on_auth<F: FnOnce()>(
             let (reader, writer) = split(tls_stream);
             let (high_tx, high_rx) = mpsc::channel::<Frame>(HIGH_OUTBOUND_CAPACITY);
             let (low_tx, low_rx) = mpsc::channel::<Frame>(OUTBOUND_CAPACITY);
+            let udp_budget = UdpQueueBudget::new();
             let outbound = Outbound {
                 high: high_tx,
                 low: low_tx,
+                udp_budget: udp_budget.clone(),
             };
             let (activity_tx, activity_rx) = mpsc::channel::<()>(1);
             let writer_task = spawn_writer(
                 writer,
                 high_rx,
                 low_rx,
+                udp_budget,
                 channel,
                 config.idle_timeout,
                 activity_tx,
@@ -810,6 +880,7 @@ fn spawn_writer<W>(
     mut writer: W,
     mut high_rx: mpsc::Receiver<Frame>,
     mut low_rx: mpsc::Receiver<Frame>,
+    udp_budget: UdpQueueBudget,
     channel: ChannelKind,
     idle_timeout: Duration,
     activity_tx: mpsc::Sender<()>,
@@ -911,6 +982,11 @@ where
                     break;
                 };
                 batch.push(next);
+            }
+            for frame in &batch {
+                if matches!(frame, Frame::UdpDatagram { .. }) {
+                    udp_budget.release();
+                }
             }
             headers.clear();
             let mut payloads: [&[u8]; MAX_WRITE_BATCH] = [&[]; MAX_WRITE_BATCH];
@@ -1062,34 +1138,43 @@ async fn run_channel_loop(
         next_token = next_token.wrapping_add(1);
         let token = next_token;
         let keep_open = match frame {
-            Frame::Ping { seq } => try_send_frame(&outbound.high, Frame::Pong { seq }),
+            Frame::Ping { seq } => send_control_frame(&outbound.high, Frame::Pong { seq }).await,
             Frame::Pong { .. } => true,
-            Frame::StreamOpen { stream_id, target } => open_tcp_stream(
-                &mut streams,
-                &cleanup_tx,
-                &outbound,
-                &config,
-                &overflow_budget,
-                stream_id,
-                target,
-                token,
-                &shutdown_tx,
-            ),
-            Frame::StreamData { stream_id, data } => forward_stream_data(
-                &mut streams,
-                &outbound.high,
-                &cleanup_tx,
-                &shutdown_tx,
-                stream_id,
-                data,
-            ),
-            Frame::StreamHalfClose { stream_id } => forward_stream_half_close(
-                &mut streams,
-                &outbound.high,
-                &cleanup_tx,
-                &shutdown_tx,
-                stream_id,
-            ),
+            Frame::StreamOpen { stream_id, target } => {
+                open_tcp_stream(
+                    &mut streams,
+                    &cleanup_tx,
+                    &outbound,
+                    &config,
+                    &overflow_budget,
+                    stream_id,
+                    target,
+                    token,
+                    &shutdown_tx,
+                )
+                .await
+            }
+            Frame::StreamData { stream_id, data } => {
+                forward_stream_data(
+                    &mut streams,
+                    &outbound.high,
+                    &cleanup_tx,
+                    &shutdown_tx,
+                    stream_id,
+                    data,
+                )
+                .await
+            }
+            Frame::StreamHalfClose { stream_id } => {
+                forward_stream_half_close(
+                    &mut streams,
+                    &outbound.high,
+                    &cleanup_tx,
+                    &shutdown_tx,
+                    stream_id,
+                )
+                .await
+            }
             Frame::StreamClose { stream_id, .. } => {
                 remove_stream(&mut streams, stream_id);
                 true
@@ -1109,6 +1194,7 @@ async fn run_channel_loop(
                             token,
                         },
                         &outbound.high,
+                        &outbound.udp_budget,
                         &config,
                         &udp_ops,
                         stream_id,
@@ -1151,7 +1237,7 @@ fn finish_channel_loop(streams: HashMap<u32, ActiveStream>) {
 /// dials the target within `config.dial_timeout` and pumps traffic so a
 /// blackholed destination cannot stall `Ping` or other streams.
 #[allow(clippy::too_many_arguments)]
-fn open_tcp_stream(
+async fn open_tcp_stream(
     streams: &mut HashMap<u32, ActiveStream>,
     cleanup_tx: &mpsc::Sender<(u32, u64)>,
     outbound: &Outbound,
@@ -1163,7 +1249,7 @@ fn open_tcp_stream(
     shutdown_tx: &mpsc::Sender<()>,
 ) -> bool {
     if streams.contains_key(&stream_id) || streams.len() >= config.stream_limit() {
-        return send_close(&outbound.high, stream_id, CloseCode::Rejected);
+        return send_close(&outbound.high, stream_id, CloseCode::Rejected).await;
     }
 
     let (to_target, to_target_rx) = mpsc::channel::<TargetInput>(STREAM_WRITE_CAPACITY);
@@ -1215,7 +1301,7 @@ async fn dial_and_run_tcp_stream(
         Ok(stream) => stream,
         Err(error) => {
             let claimed = lock_stream_overflow(&overflow).claim_close();
-            if claimed && !send_close(&high_tx, stream_id, error.close_code()) {
+            if claimed && !send_close(&high_tx, stream_id, error.close_code()).await {
                 signal_shutdown(&shutdown_tx);
             }
             let _ = cleanup_tx.send((stream_id, token)).await;
@@ -1242,7 +1328,7 @@ async fn dial_and_run_tcp_stream(
 /// Uses a non-blocking `try_send` fast path. When the per-stream queue is full,
 /// the frame is appended to a bounded per-stream overflow queue drained by one
 /// task so the demux loop never awaits target backpressure.
-fn forward_stream_data(
+async fn forward_stream_data(
     streams: &mut HashMap<u32, ActiveStream>,
     out_tx: &mpsc::Sender<Frame>,
     cleanup_tx: &mpsc::Sender<(u32, u64)>,
@@ -1258,11 +1344,12 @@ fn forward_stream_data(
         stream_id,
         TargetInput::Data(data),
     )
+    .await
 }
 
 /// Queues a client half-close behind preceding data on the same per-stream
 /// channel so the target sees buffered bytes before EOF.
-fn forward_stream_half_close(
+async fn forward_stream_half_close(
     streams: &mut HashMap<u32, ActiveStream>,
     out_tx: &mpsc::Sender<Frame>,
     cleanup_tx: &mpsc::Sender<(u32, u64)>,
@@ -1277,9 +1364,10 @@ fn forward_stream_half_close(
         stream_id,
         TargetInput::HalfClose,
     )
+    .await
 }
 
-fn forward_to_target(
+async fn forward_to_target(
     streams: &mut HashMap<u32, ActiveStream>,
     out_tx: &mpsc::Sender<Frame>,
     cleanup_tx: &mpsc::Sender<(u32, u64)>,
@@ -1288,55 +1376,58 @@ fn forward_to_target(
     input: TargetInput,
 ) -> bool {
     let Some(entry) = streams.get(&stream_id) else {
-        return send_close(out_tx, stream_id, CloseCode::Reset);
+        return send_close(out_tx, stream_id, CloseCode::Reset).await;
     };
     let StreamKind::Tcp {
         to_target,
         overflow,
     } = &entry.kind
     else {
-        return send_close(out_tx, stream_id, CloseCode::Rejected);
+        return send_close(out_tx, stream_id, CloseCode::Rejected).await;
     };
     let token = entry.token;
     let to_target = to_target.clone();
     let overflow = Arc::clone(overflow);
 
-    let mut overflow_guard = lock_stream_overflow(&overflow);
-    if !overflow_guard.alive {
-        return true;
-    }
-    let start_drain = if overflow_guard.forwarding || !overflow_guard.queue.is_empty() {
-        if !overflow_guard.enqueue(input) {
-            overflow_guard.kill();
-            drop(overflow_guard);
-            remove_stream(streams, stream_id);
-            return send_close(out_tx, stream_id, CloseCode::Timeout);
+    let (remove, close_code, start_drain) = {
+        let mut overflow_guard = lock_stream_overflow(&overflow);
+        if !overflow_guard.alive {
+            return true;
         }
-        false
-    } else {
-        match to_target.try_send(input) {
-            Ok(()) => return true,
-            Err(mpsc::error::TrySendError::Full(input)) => {
-                if !overflow_guard.enqueue(input) {
-                    overflow_guard.kill();
-                    drop(overflow_guard);
-                    remove_stream(streams, stream_id);
-                    return send_close(out_tx, stream_id, CloseCode::Timeout);
-                }
-                overflow_guard.forwarding = true;
-                true
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                // The stream task exited after queueing its own close frame; drop
-                // the stale map entry without sending a duplicate close.
+        if overflow_guard.forwarding || !overflow_guard.queue.is_empty() {
+            if overflow_guard.enqueue(input) {
+                (false, None, false)
+            } else {
                 overflow_guard.kill();
-                drop(overflow_guard);
-                remove_stream(streams, stream_id);
-                return true;
+                (true, Some(CloseCode::Timeout), false)
+            }
+        } else {
+            match to_target.try_send(input) {
+                Ok(()) => return true,
+                Err(mpsc::error::TrySendError::Full(input)) => {
+                    if overflow_guard.enqueue(input) {
+                        overflow_guard.forwarding = true;
+                        (false, None, true)
+                    } else {
+                        overflow_guard.kill();
+                        (true, Some(CloseCode::Timeout), false)
+                    }
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    // The stream task exited after queueing its own close frame; drop
+                    // the stale map entry without sending a duplicate close.
+                    overflow_guard.kill();
+                    (true, None, false)
+                }
             }
         }
     };
-    drop(overflow_guard);
+    if remove {
+        remove_stream(streams, stream_id);
+    }
+    if let Some(code) = close_code {
+        return send_close(out_tx, stream_id, code).await;
+    }
     if start_drain {
         spawn_overflow_drain(
             to_target,
@@ -1395,7 +1486,7 @@ fn spawn_overflow_drain(
                 Err(_) => {
                     let claimed = lock_stream_overflow(&overflow).claim_close();
                     if claimed {
-                        if !send_close(&out_tx, stream_id, CloseCode::Timeout) {
+                        if !send_close(&out_tx, stream_id, CloseCode::Timeout).await {
                             signal_shutdown(&shutdown_tx);
                         }
                         let _ = cleanup_tx.send((stream_id, token)).await;
@@ -1443,8 +1534,9 @@ async fn send_udp_gated(
     }
 }
 
-/// Emits a close and cleanup only while the stream is alive and its cache
-/// generation matches; both queue operations run under the state lock.
+/// Claims the stream under the state lock when it is alive and its cache
+/// generation matches, then awaits a bounded close enqueue so a temporarily
+/// full queue delays the close instead of shutting down unrelated flows.
 #[allow(clippy::too_many_arguments)]
 async fn close_udp_stream_if_current(
     state: &Arc<Mutex<UdpStreamState>>,
@@ -1459,13 +1551,17 @@ async fn close_udp_stream_if_current(
     let Ok(permit) = cleanup_tx.reserve().await else {
         return;
     };
-    let guard = lock_udp_state(state);
-    if guard.alive && guard.cache.generation == generation {
-        if send_close(out_tx, stream_id, code) {
-            permit.send((stream_id, token));
-        } else {
-            signal_shutdown(shutdown_tx);
+    {
+        let mut guard = lock_udp_state(state);
+        if !guard.alive || guard.cache.generation != generation {
+            return;
         }
+        guard.alive = false;
+    }
+    if send_close(out_tx, stream_id, code).await {
+        permit.send((stream_id, token));
+    } else {
+        signal_shutdown(shutdown_tx);
     }
 }
 
@@ -1488,6 +1584,7 @@ async fn handle_udp_datagram(
     streams: &mut HashMap<u32, ActiveStream>,
     cleanup: StreamCleanup<'_>,
     out_tx: &mpsc::Sender<Frame>,
+    udp_budget: &UdpQueueBudget,
     config: &Arc<V2ServerConfig>,
     udp_ops: &Arc<Semaphore>,
     stream_id: u32,
@@ -1514,11 +1611,11 @@ async fn handle_udp_datagram(
                 hit,
             )
         }
-        Some(_) => return send_close(out_tx, stream_id, CloseCode::Rejected),
+        Some(_) => return send_close(out_tx, stream_id, CloseCode::Rejected).await,
         None => (None, None),
     };
     if existing.is_none() && streams.len() >= config.stream_limit() {
-        return send_close(out_tx, stream_id, CloseCode::Rejected);
+        return send_close(out_tx, stream_id, CloseCode::Rejected).await;
     }
 
     // Literal IPv4 egress check runs synchronously with zero I/O.
@@ -1528,7 +1625,7 @@ async fn handle_udp_datagram(
             TargetAddr::Ipv4(ip, port) => {
                 if !config.allow_private_egress && is_private_egress_ip(IpAddr::V4(*ip)) {
                     remove_stream(streams, stream_id);
-                    return send_close(out_tx, stream_id, CloseCode::EgressBlocked);
+                    return send_close(out_tx, stream_id, CloseCode::EgressBlocked).await;
                 }
                 Some(SocketAddr::from((*ip, *port)))
             }
@@ -1564,7 +1661,7 @@ async fn handle_udp_datagram(
             }));
             let socket = match bind_udp_socket(config.dial_timeout).await {
                 Ok(socket) => Arc::new(socket),
-                Err(error) => return send_close(out_tx, stream_id, error.close_code()),
+                Err(error) => return send_close(out_tx, stream_id, error.close_code()).await,
             };
             let (activity_tx, activity_rx) = mpsc::channel::<()>(1);
             let task = tokio::spawn(run_udp_reply_loop(
@@ -1573,6 +1670,7 @@ async fn handle_udp_datagram(
                 cleanup.token,
                 cleanup.tx.clone(),
                 out_tx.clone(),
+                udp_budget.clone(),
                 cleanup.shutdown.clone(),
                 activity_rx,
                 UDP_IDLE_TIMEOUT,
@@ -1652,7 +1750,7 @@ async fn handle_udp_datagram(
             }
             Err(_) => {
                 remove_stream(streams, stream_id);
-                send_close(out_tx, stream_id, CloseCode::Reset)
+                send_close(out_tx, stream_id, CloseCode::Reset).await
             }
         };
     }
@@ -1952,6 +2050,8 @@ async fn run_tcp_stream(
 /// resets the idle deadline on client datagrams or upstream replies, closes
 /// timed-out streams with [`CloseCode::Timeout`], and drops a single reply
 /// datagram on transient outbound saturation rather than tearing down the flow.
+/// UDP replies reserve only [`UDP_QUEUE_LIMIT`] slots so control frames always
+/// keep their reserved headroom.
 #[allow(clippy::too_many_arguments)]
 async fn run_udp_reply_loop(
     socket: Arc<UdpSocket>,
@@ -1959,12 +2059,12 @@ async fn run_udp_reply_loop(
     token: u64,
     cleanup_tx: mpsc::Sender<(u32, u64)>,
     out_tx: mpsc::Sender<Frame>,
+    udp_budget: UdpQueueBudget,
     shutdown_tx: mpsc::Sender<()>,
     mut activity_rx: mpsc::Receiver<()>,
     idle_timeout: Duration,
 ) {
     let mut buf = vec![0u8; MAX_FRAME_PAYLOAD];
-    const UDP_CONTROL_HEADROOM: usize = 8;
     let mut activity_open = true;
     let idle = tokio::time::sleep(idle_timeout);
     tokio::pin!(idle);
@@ -1989,13 +2089,13 @@ async fn run_udp_reply_loop(
             }
         };
         let Some(result) = received else {
-            if !send_close(&out_tx, stream_id, CloseCode::Timeout) {
+            if !send_close(&out_tx, stream_id, CloseCode::Timeout).await {
                 signal_shutdown(&shutdown_tx);
             }
             break;
         };
         let Ok((read, peer)) = result else {
-            if !send_close(&out_tx, stream_id, CloseCode::Reset) {
+            if !send_close(&out_tx, stream_id, CloseCode::Reset).await {
                 signal_shutdown(&shutdown_tx);
             }
             break;
@@ -2006,21 +2106,25 @@ async fn run_udp_reply_loop(
         if out_tx.is_closed() {
             break;
         }
-        // Keep headroom in outbound.high so UDP bursts never drop Pong/StreamClose.
-        if out_tx.capacity() <= UDP_CONTROL_HEADROOM {
-            continue;
-        }
         let SocketAddr::V4(v4) = peer else {
             continue;
         };
+        if !udp_budget.try_reserve() {
+            continue;
+        }
         let frame = Frame::UdpDatagram {
             stream_id,
             target: TargetAddr::Ipv4(*v4.ip(), v4.port()),
             data: Bytes::copy_from_slice(&buf[..read]),
         };
         match out_tx.try_send(frame) {
-            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
-            Err(mpsc::error::TrySendError::Closed(_)) => break,
+            // The writer releases the reservation when it dequeues the frame.
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => udp_budget.release(),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                udp_budget.release();
+                break;
+            }
         }
     }
     let _ = cleanup_tx.send((stream_id, token)).await;
@@ -2144,17 +2248,25 @@ fn remove_stream(streams: &mut HashMap<u32, ActiveStream>, stream_id: u32) {
     }
 }
 
-/// Attempts to enqueue an outbound frame without blocking.
+/// Enqueues a critical control frame, waiting at most [`CONTROL_SEND_TIMEOUT`]
+/// for a free high-lane slot when the reserved slots are temporarily full.
 ///
-/// Returns `false` when the bounded writer queue is full or closed. Callers
-/// must close the connection instead of silently dropping `Pong`/`StreamClose`.
-fn try_send_frame(out_tx: &mpsc::Sender<Frame>, frame: Frame) -> bool {
-    matches!(out_tx.try_send(frame), Ok(()))
+/// Returns `false` only when the writer is closed or the bounded wait expires.
+async fn send_control_frame(out_tx: &mpsc::Sender<Frame>, frame: Frame) -> bool {
+    match out_tx.try_send(frame) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(frame)) => matches!(
+            timeout(CONTROL_SEND_TIMEOUT, out_tx.send(frame)).await,
+            Ok(Ok(()))
+        ),
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+    }
 }
 
-/// Attempts to send a StreamClose; returns false when the connection must close.
-fn send_close(out_tx: &mpsc::Sender<Frame>, stream_id: u32, code: CloseCode) -> bool {
-    try_send_frame(out_tx, Frame::StreamClose { stream_id, code })
+/// Enqueues a `StreamClose` control frame; returns false when the connection
+/// must close because the writer is closed or the bounded wait expired.
+async fn send_close(out_tx: &mpsc::Sender<Frame>, stream_id: u32, code: CloseCode) -> bool {
+    send_control_frame(out_tx, Frame::StreamClose { stream_id, code }).await
 }
 
 /// Requests connection shutdown; capacity 1 coalesces concurrent requests.
@@ -2514,35 +2626,156 @@ mod tests {
     }
 
     #[test]
-    fn full_high_queue_reports_failure_and_preserves_queued_frame() {
-        let (out_tx, mut out_rx) = mpsc::channel(1);
-        assert!(try_send_frame(&out_tx, Frame::Pong { seq: 1 }));
-        assert!(!try_send_frame(&out_tx, Frame::Pong { seq: 2 }));
-        assert!(!send_close(&out_tx, 9, CloseCode::Normal));
-        assert_eq!(
-            out_rx.try_recv().expect("queued pong intact"),
-            Frame::Pong { seq: 1 }
-        );
-        assert!(out_rx.try_recv().is_err());
+    fn udp_queue_budget_reserves_control_headroom() {
+        let budget = UdpQueueBudget::new();
+        for _ in 0..UDP_QUEUE_LIMIT {
+            assert!(budget.try_reserve());
+        }
+        assert_eq!(budget.queued(), UDP_QUEUE_LIMIT);
+        assert!(!budget.try_reserve());
+        budget.release();
+        assert_eq!(budget.queued(), UDP_QUEUE_LIMIT - 1);
+        assert!(budget.try_reserve());
+        assert_eq!(budget.queued(), UDP_QUEUE_LIMIT);
 
-        assert!(send_close(&out_tx, 9, CloseCode::Normal));
-        assert_eq!(
-            out_rx.try_recv().expect("queued close intact"),
-            Frame::StreamClose {
-                stream_id: 9,
-                code: CloseCode::Normal,
-            }
-        );
-        drop(out_rx);
-        assert!(!try_send_frame(&out_tx, Frame::Pong { seq: 3 }));
-        assert!(!send_close(&out_tx, 10, CloseCode::Rejected));
+        let empty = UdpQueueBudget::new();
+        empty.release();
+        assert_eq!(empty.queued(), 0);
     }
 
     #[tokio::test]
-    async fn udp_cleanup_full_queue_signals_shutdown() {
+    async fn closed_writer_reports_control_send_failure() {
+        let (out_tx, out_rx) = mpsc::channel(1);
+        drop(out_rx);
+        assert!(!send_control_frame(&out_tx, Frame::Pong { seq: 1 }).await);
+        assert!(!send_close(&out_tx, 9, CloseCode::Normal).await);
+    }
+
+    #[tokio::test]
+    async fn udp_cleanup_on_full_queue_waits_without_shutting_down_connection() {
         let live = Arc::new(Mutex::new(domain_state(false, 5)));
         let (out_tx, mut out_rx) = mpsc::channel(1);
-        assert!(try_send_frame(&out_tx, Frame::Pong { seq: 1 }));
+        out_tx
+            .try_send(Frame::Pong { seq: 1 })
+            .expect("prefill outbound");
+        let (cleanup_tx, mut cleanup_rx) = mpsc::channel(4);
+        let (shutdown_tx, mut shutdown_rx) = mpsc::channel(1);
+        let task = tokio::spawn({
+            let live = Arc::clone(&live);
+            let out_tx = out_tx.clone();
+            let cleanup_tx = cleanup_tx.clone();
+            let shutdown_tx = shutdown_tx.clone();
+            async move {
+                close_udp_stream_if_current(
+                    &live,
+                    &out_tx,
+                    &cleanup_tx,
+                    &shutdown_tx,
+                    7,
+                    11,
+                    5,
+                    CloseCode::Reset,
+                )
+                .await;
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !task.is_finished(),
+            "close must wait for bounded queue space instead of returning"
+        );
+        assert!(
+            shutdown_rx.try_recv().is_err(),
+            "full queue must not shut down the whole connection"
+        );
+        assert!(cleanup_rx.try_recv().is_err());
+
+        let preserved = out_rx.recv().await.expect("prefilled frame");
+        assert_eq!(preserved, Frame::Pong { seq: 1 });
+        let frame = timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("close frame timed out")
+            .expect("outbound closed");
+        assert_eq!(
+            frame,
+            Frame::StreamClose {
+                stream_id: 7,
+                code: CloseCode::Reset,
+            }
+        );
+        let cleanup = timeout(Duration::from_secs(2), cleanup_rx.recv())
+            .await
+            .expect("cleanup timed out")
+            .expect("cleanup closed");
+        assert_eq!(cleanup, (7, 11));
+        assert!(shutdown_rx.try_recv().is_err());
+        timeout(Duration::from_secs(2), task)
+            .await
+            .expect("close task timed out")
+            .expect("close task join");
+    }
+
+    #[tokio::test]
+    async fn udp_reply_loop_idle_timeout_on_full_queue_waits_without_shutdown() {
+        let socket = Arc::new(
+            UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind udp"),
+        );
+        let (cleanup_tx, mut cleanup_rx) = mpsc::channel(4);
+        let (out_tx, mut out_rx) = mpsc::channel(1);
+        out_tx
+            .try_send(Frame::Pong { seq: 1 })
+            .expect("prefill outbound");
+        let (shutdown_tx, mut shutdown_rx) = mpsc::channel(1);
+        let (_activity_tx, activity_rx) = mpsc::channel(1);
+        let handle = tokio::spawn(run_udp_reply_loop(
+            socket,
+            7,
+            9,
+            cleanup_tx,
+            out_tx,
+            UdpQueueBudget::new(),
+            shutdown_tx,
+            activity_rx,
+            Duration::from_millis(60),
+        ));
+
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        assert!(
+            shutdown_rx.try_recv().is_err(),
+            "idle timeout close must not shut down the connection on a full queue"
+        );
+        assert_eq!(
+            out_rx.recv().await.expect("prefilled frame"),
+            Frame::Pong { seq: 1 }
+        );
+        let frame = timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("timeout close timed out")
+            .expect("outbound closed");
+        assert_eq!(
+            frame,
+            Frame::StreamClose {
+                stream_id: 7,
+                code: CloseCode::Timeout,
+            }
+        );
+        let cleanup = timeout(Duration::from_secs(2), cleanup_rx.recv())
+            .await
+            .expect("cleanup timed out")
+            .expect("cleanup closed");
+        assert_eq!(cleanup, (7, 9));
+        assert!(shutdown_rx.try_recv().is_err());
+        handle.await.expect("reply loop join");
+    }
+
+    #[tokio::test]
+    async fn udp_cleanup_closed_writer_signals_shutdown() {
+        let live = Arc::new(Mutex::new(domain_state(false, 5)));
+        let (out_tx, out_rx) = mpsc::channel(1);
+        drop(out_rx);
         let (cleanup_tx, mut cleanup_rx) = mpsc::channel(4);
         let (shutdown_tx, mut shutdown_rx) = mpsc::channel(1);
 
@@ -2560,11 +2793,7 @@ mod tests {
 
         assert_eq!(shutdown_rx.try_recv(), Ok(()));
         assert!(cleanup_rx.try_recv().is_err());
-        assert_eq!(
-            out_rx.try_recv().expect("queued pong intact"),
-            Frame::Pong { seq: 1 }
-        );
-        assert!(out_rx.try_recv().is_err());
+        assert!(!lock_udp_state(&live).alive);
     }
 
     #[tokio::test]
@@ -2584,6 +2813,7 @@ mod tests {
             9,
             cleanup_tx,
             out_tx,
+            UdpQueueBudget::new(),
             shutdown_tx,
             activity_rx,
             Duration::from_millis(80),
@@ -2626,6 +2856,7 @@ mod tests {
             9,
             cleanup_tx,
             out_tx,
+            UdpQueueBudget::new(),
             shutdown_tx,
             activity_rx,
             Duration::from_millis(250),
@@ -2688,6 +2919,7 @@ mod tests {
         let (cleanup_tx, _cleanup_rx) = mpsc::channel(4);
         let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
         let (out_tx, _out_rx) = mpsc::channel(4);
+        let udp_budget = UdpQueueBudget::new();
         let udp_ops = Arc::new(Semaphore::new(1));
         let task = tokio::spawn(std::future::pending::<()>());
         let mut streams = HashMap::new();
@@ -2712,6 +2944,7 @@ mod tests {
                 token: 5,
             },
             &out_tx,
+            &udp_budget,
             &config,
             &udp_ops,
             7,
@@ -2828,7 +3061,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn channel_loop_closes_when_ping_hits_full_high_queue() {
+    async fn channel_loop_ping_on_full_high_queue_waits_for_space_and_stays_alive() {
         use rustls::pki_types::ServerName;
         use tokio_rustls::TlsConnector;
 
@@ -2871,27 +3104,198 @@ mod tests {
             let outbound = Outbound {
                 high: high_tx,
                 low: low_tx,
+                udp_budget: UdpQueueBudget::new(),
             };
             let (_activity_tx, activity_rx) = mpsc::channel(1);
             let config = test_server_config();
-            let started = tokio::time::Instant::now();
-            timeout(
-                Duration::from_secs(2),
-                run_channel_loop(reader, outbound, config, ChannelKind::Control, activity_rx),
-            )
-            .await
-            .expect("channel loop must close when Ping hits a full high queue");
+            let loop_task = tokio::spawn(run_channel_loop(
+                reader,
+                outbound,
+                config,
+                ChannelKind::Control,
+                activity_rx,
+            ));
+
+            tokio::time::sleep(Duration::from_millis(100)).await;
             assert!(
-                started.elapsed() < Duration::from_secs(1),
-                "full high queue did not close the loop promptly: {:?}",
-                started.elapsed()
+                !loop_task.is_finished(),
+                "Ping on a full high queue must not close the connection"
             );
-            let mut preserved = 0usize;
-            while let Ok(frame) = high_rx.try_recv() {
-                assert!(matches!(frame, Frame::Pong { .. }));
-                preserved += 1;
+
+            let released = high_rx.recv().await.expect("prefilled frame");
+            assert!(matches!(released, Frame::Pong { .. }));
+            let mut drained = Vec::new();
+            for _ in 0..HIGH_OUTBOUND_CAPACITY {
+                let frame = timeout(Duration::from_secs(2), high_rx.recv())
+                    .await
+                    .expect("pong enqueue timed out")
+                    .expect("high lane closed");
+                drained.push(frame);
             }
-            assert_eq!(preserved, HIGH_OUTBOUND_CAPACITY);
+            assert_eq!(
+                drained.last(),
+                Some(&Frame::Pong { seq: 1 }),
+                "Pong must stay behind frames already queued"
+            );
+
+            write_frame(&mut client, &Frame::Ping { seq: 2 })
+                .await
+                .expect("write second ping");
+            let second = timeout(Duration::from_secs(2), high_rx.recv())
+                .await
+                .expect("second pong timed out")
+                .expect("high lane closed");
+            assert_eq!(second, Frame::Pong { seq: 2 });
+
+            loop_task.abort();
+            let _ = loop_task.await;
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn udp_reply_burst_reserves_headroom_and_ping_stays_alive() {
+        use rustls::pki_types::ServerName;
+        use tokio_rustls::TlsConnector;
+
+        timeout(Duration::from_secs(5), async {
+            let (cert, key) =
+                crate::v2::tls::generate_self_signed("whatsapp.net").expect("self-signed cert");
+            let server_tls =
+                crate::v2::tls::build_server_config(cert.clone(), key).expect("server tls");
+            let client_tls = crate::v2::tls::build_client_config_pinned(cert).expect("client tls");
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind server");
+            let addr = listener.local_addr().expect("server addr");
+            let accept = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.expect("accept tcp");
+                TlsAcceptor::from(server_tls)
+                    .accept(tcp)
+                    .await
+                    .expect("tls accept")
+            });
+            let tcp = TcpStream::connect(addr).await.expect("connect tcp");
+            let server_name = ServerName::try_from("whatsapp.net".to_owned()).expect("server name");
+            let mut client = TlsConnector::from(client_tls)
+                .connect(server_name, tcp)
+                .await
+                .expect("tls connect");
+            let server_stream = accept.await.expect("accept join");
+            let (reader, _writer) = split(server_stream);
+
+            let (high_tx, mut high_rx) = mpsc::channel(HIGH_OUTBOUND_CAPACITY);
+            let (low_tx, _low_rx) = mpsc::channel(OUTBOUND_CAPACITY);
+            let udp_budget = UdpQueueBudget::new();
+            let outbound = Outbound {
+                high: high_tx.clone(),
+                low: low_tx,
+                udp_budget: udp_budget.clone(),
+            };
+            let (_activity_tx, activity_rx) = mpsc::channel(1);
+            let config = test_server_config();
+            let loop_task = tokio::spawn(run_channel_loop(
+                reader,
+                outbound,
+                config,
+                ChannelKind::Control,
+                activity_rx,
+            ));
+
+            let (cleanup_tx, _cleanup_rx) = mpsc::channel(64);
+            let (shutdown_tx, mut shutdown_rx) = mpsc::channel(1);
+            let streams = 4usize;
+            let per_stream = UDP_QUEUE_LIMIT / streams;
+            let mut reply_sockets = Vec::new();
+            let mut reply_tasks = Vec::new();
+            for index in 0..streams {
+                let socket = Arc::new(
+                    UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                        .await
+                        .expect("bind reply socket"),
+                );
+                reply_sockets.push(socket.local_addr().expect("reply socket addr"));
+                let (_activity_tx, activity_rx) = mpsc::channel(1);
+                reply_tasks.push(tokio::spawn(run_udp_reply_loop(
+                    Arc::clone(&socket),
+                    100 + index as u32,
+                    1,
+                    cleanup_tx.clone(),
+                    high_tx.clone(),
+                    udp_budget.clone(),
+                    shutdown_tx.clone(),
+                    activity_rx,
+                    Duration::from_secs(30),
+                )));
+            }
+            let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind sender");
+            for socket_addr in &reply_sockets {
+                for index in 0..per_stream {
+                    sender
+                        .send_to(&[index as u8; 32], socket_addr)
+                        .await
+                        .expect("send reply trigger");
+                }
+            }
+
+            timeout(Duration::from_secs(2), async {
+                while high_tx.capacity() != UDP_CONTROL_HEADROOM {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("UDP burst must fill only the UDP queue share");
+
+            write_frame(&mut client, &Frame::Ping { seq: 7 })
+                .await
+                .expect("write ping");
+            timeout(Duration::from_secs(2), async {
+                while high_tx.capacity() > UDP_CONTROL_HEADROOM - 1 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("Pong must use reserved headroom while UDP frames are queued");
+
+            let mut drained = Vec::new();
+            for _ in 0..UDP_QUEUE_LIMIT + 1 {
+                let frame = timeout(Duration::from_secs(2), high_rx.recv())
+                    .await
+                    .expect("queued frame timed out")
+                    .expect("high lane closed");
+                drained.push(frame);
+            }
+            assert!(
+                drained[..UDP_QUEUE_LIMIT]
+                    .iter()
+                    .all(|frame| matches!(frame, Frame::UdpDatagram { .. })),
+                "UDP frames must stay ahead of the later Pong"
+            );
+            assert_eq!(
+                drained[UDP_QUEUE_LIMIT],
+                Frame::Pong { seq: 7 },
+                "Pong must arrive in order behind queued UDP replies"
+            );
+
+            write_frame(&mut client, &Frame::Ping { seq: 8 })
+                .await
+                .expect("write second ping");
+            let second = timeout(Duration::from_secs(2), high_rx.recv())
+                .await
+                .expect("second pong timed out")
+                .expect("high lane closed");
+            assert_eq!(second, Frame::Pong { seq: 8 });
+            assert!(!loop_task.is_finished());
+            assert!(shutdown_rx.try_recv().is_err());
+
+            for task in reply_tasks {
+                task.abort();
+            }
+            loop_task.abort();
+            let _ = loop_task.await;
         })
         .await
         .expect("test timed out");
@@ -3069,13 +3473,12 @@ mod tests {
     #[tokio::test]
     async fn closed_target_queue_does_not_duplicate_timeout_close() {
         let (low_tx, mut low_rx) = mpsc::channel(4);
-        assert!(try_send_frame(
-            &low_tx,
-            Frame::StreamClose {
+        low_tx
+            .try_send(Frame::StreamClose {
                 stream_id: 5,
                 code: CloseCode::Timeout,
-            }
-        ));
+            })
+            .expect("queue low close");
         let (high_tx, mut high_rx) = mpsc::channel(4);
         let (cleanup_tx, _cleanup_rx) = mpsc::channel(4);
         let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
@@ -3102,7 +3505,8 @@ mod tests {
             &shutdown_tx,
             5,
             Bytes::from_static(b"late"),
-        );
+        )
+        .await;
 
         assert!(keep);
         assert!(streams.is_empty());
@@ -3145,6 +3549,7 @@ mod tests {
             9,
             cleanup_tx,
             out_tx,
+            UdpQueueBudget::new(),
             shutdown_tx,
             activity_rx,
             Duration::from_secs(30),
@@ -3170,6 +3575,44 @@ mod tests {
         handle.await.expect("reply loop join");
     }
 
+    #[tokio::test]
+    async fn writer_releases_udp_budget_for_queued_udp_frames() {
+        let budget = UdpQueueBudget::new();
+        for _ in 0..UDP_QUEUE_LIMIT {
+            assert!(budget.try_reserve());
+        }
+        let (writer, writes, _shutdowns) = MockWriter::delayed(Duration::from_millis(1));
+        let (high_tx, high_rx) = mpsc::channel(HIGH_OUTBOUND_CAPACITY);
+        let (low_tx, low_rx) = mpsc::channel(OUTBOUND_CAPACITY);
+        for _ in 0..UDP_QUEUE_LIMIT {
+            high_tx
+                .try_send(Frame::UdpDatagram {
+                    stream_id: 1,
+                    target: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 53),
+                    data: Bytes::from_static(b"x"),
+                })
+                .expect("queue udp frame");
+        }
+        drop(high_tx);
+        drop(low_tx);
+        let (activity_tx, _activity_rx) = mpsc::channel(1);
+        let task = spawn_writer(
+            writer,
+            high_rx,
+            low_rx,
+            budget.clone(),
+            ChannelKind::Control,
+            Duration::from_secs(30),
+            activity_tx,
+        );
+        timeout(Duration::from_secs(2), task)
+            .await
+            .expect("writer timed out")
+            .expect("writer join");
+        assert_eq!(budget.queued(), 0);
+        assert!(writes.load(Ordering::SeqCst) > 0);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn writer_idle_deadline_reaps_stalled_writer() {
         let idle = Duration::from_millis(200);
@@ -3181,6 +3624,7 @@ mod tests {
             writer,
             high_rx,
             low_rx,
+            UdpQueueBudget::new(),
             ChannelKind::Control,
             idle,
             activity_tx,
@@ -3211,6 +3655,7 @@ mod tests {
             writer,
             high_rx,
             low_rx,
+            UdpQueueBudget::new(),
             ChannelKind::Control,
             idle,
             activity_tx,
@@ -3301,6 +3746,7 @@ mod tests {
                 writer_b,
                 writer_high_rx,
                 writer_low_rx,
+                UdpQueueBudget::new(),
                 ChannelKind::Control,
                 Duration::from_secs(30),
                 activity_tx,
@@ -3322,6 +3768,7 @@ mod tests {
             let outbound = Outbound {
                 high: high_tx,
                 low: low_tx,
+                udp_budget: UdpQueueBudget::new(),
             };
             timeout(
                 Duration::from_secs(3),
@@ -3348,13 +3795,12 @@ mod tests {
     #[tokio::test]
     async fn full_target_queue_with_closed_receiver_does_not_duplicate_normal_close() {
         let (low_tx, mut low_rx) = mpsc::channel(4);
-        assert!(try_send_frame(
-            &low_tx,
-            Frame::StreamClose {
+        low_tx
+            .try_send(Frame::StreamClose {
                 stream_id: 5,
                 code: CloseCode::Timeout,
-            }
-        ));
+            })
+            .expect("queue low close");
         let (high_tx, mut high_rx) = mpsc::channel(4);
         let (cleanup_tx, mut cleanup_rx) = mpsc::channel(4);
         let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
@@ -3384,7 +3830,8 @@ mod tests {
             &shutdown_tx,
             5,
             Bytes::from_static(b"blocked"),
-        );
+        )
+        .await;
         assert!(keep);
         drop(to_target_rx);
 
@@ -3998,21 +4445,20 @@ mod tests {
             },
         );
 
-        assert!(forward_stream_data(
-            &mut streams,
-            &high_tx,
-            &cleanup_tx,
-            &shutdown_tx,
-            1,
-            Bytes::from_static(b"second"),
-        ));
-        assert!(forward_stream_half_close(
-            &mut streams,
-            &high_tx,
-            &cleanup_tx,
-            &shutdown_tx,
-            1,
-        ));
+        assert!(
+            forward_stream_data(
+                &mut streams,
+                &high_tx,
+                &cleanup_tx,
+                &shutdown_tx,
+                1,
+                Bytes::from_static(b"second"),
+            )
+            .await
+        );
+        assert!(
+            forward_stream_half_close(&mut streams, &high_tx, &cleanup_tx, &shutdown_tx, 1).await
+        );
 
         let first = timeout(Duration::from_secs(1), to_target_rx.recv())
             .await
@@ -4061,23 +4507,29 @@ mod tests {
         );
 
         for _ in 0..STREAM_OVERFLOW_CAPACITY {
-            assert!(forward_stream_data(
+            assert!(
+                forward_stream_data(
+                    &mut streams,
+                    &high_tx,
+                    &cleanup_tx,
+                    &shutdown_tx,
+                    3,
+                    Bytes::from_static(b"x"),
+                )
+                .await
+            );
+        }
+        assert!(
+            forward_stream_data(
                 &mut streams,
                 &high_tx,
                 &cleanup_tx,
                 &shutdown_tx,
                 3,
-                Bytes::from_static(b"x"),
-            ));
-        }
-        assert!(forward_stream_data(
-            &mut streams,
-            &high_tx,
-            &cleanup_tx,
-            &shutdown_tx,
-            3,
-            Bytes::from_static(b"overflow"),
-        ));
+                Bytes::from_static(b"overflow"),
+            )
+            .await
+        );
 
         assert!(streams.is_empty());
         assert_eq!(
@@ -4125,14 +4577,17 @@ mod tests {
             },
         );
 
-        assert!(forward_stream_data(
-            &mut streams,
-            &high_tx,
-            &cleanup_tx,
-            &shutdown_tx,
-            5,
-            Bytes::from_static(b"blocked"),
-        ));
+        assert!(
+            forward_stream_data(
+                &mut streams,
+                &high_tx,
+                &cleanup_tx,
+                &shutdown_tx,
+                5,
+                Bytes::from_static(b"blocked"),
+            )
+            .await
+        );
         for _ in 0..10 {
             tokio::task::yield_now().await;
             let popped = {
@@ -4209,21 +4664,20 @@ mod tests {
                 task: holder,
             },
         );
-        assert!(forward_stream_data(
-            &mut streams,
-            &high_tx,
-            &cleanup_tx,
-            &shutdown_tx,
-            7,
-            Bytes::from_static(b"pending"),
-        ));
-        assert!(forward_stream_half_close(
-            &mut streams,
-            &high_tx,
-            &cleanup_tx,
-            &shutdown_tx,
-            7,
-        ));
+        assert!(
+            forward_stream_data(
+                &mut streams,
+                &high_tx,
+                &cleanup_tx,
+                &shutdown_tx,
+                7,
+                Bytes::from_static(b"pending"),
+            )
+            .await
+        );
+        assert!(
+            forward_stream_half_close(&mut streams, &high_tx, &cleanup_tx, &shutdown_tx, 7).await
+        );
 
         remove_stream(&mut streams, 7);
         assert!(streams.is_empty());
@@ -4259,14 +4713,17 @@ mod tests {
                 task: holder,
             },
         );
-        assert!(forward_stream_data(
-            &mut streams,
-            &high_tx,
-            &cleanup_tx,
-            &shutdown_tx,
-            9,
-            Bytes::from_static(b"pending"),
-        ));
+        assert!(
+            forward_stream_data(
+                &mut streams,
+                &high_tx,
+                &cleanup_tx,
+                &shutdown_tx,
+                9,
+                Bytes::from_static(b"pending"),
+            )
+            .await
+        );
         finish_channel_loop(streams);
         {
             let guard = lock_stream_overflow(&overflow);
