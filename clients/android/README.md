@@ -77,7 +77,7 @@ To update an installed app, use the CI artifact:
 2. Download the `beam-android-apk` artifact from the run.
 3. Run `adb install -r app-release.apk`.
 
-The version code is derived from the semantic version (`major * 1_000_000 + minor * 10_000 + patch * 100`, e.g., `1.0.2` -> `1000200`) across both CI workflows and GitHub Releases, so Release APKs always upgrade cleanly over older installs without losing saved profiles.
+The version code is derived from the semantic version (`major * 1_000_000 + minor * 10_000 + patch * 100`, e.g., `2.0.0` -> `2000000`) across both CI workflows and GitHub Releases, so Release APKs always upgrade cleanly over older installs without losing saved profiles.
 
 A local build is still correct for the emulator, and for a device without the
 CI-signed app. To upgrade the CI-signed app from a local build, restore the same
