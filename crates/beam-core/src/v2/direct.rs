@@ -3,26 +3,34 @@
 //! A `Direct` connection authenticates with the normal `AuthHello` using
 //! channel tag 3, exchanges one `DirectOpen` / `DirectAck` frame, then carries
 //! a single raw TCP byte stream with no Beam frame headers. On Linux the server
-//! upgrades eligible connections to kTLS and relays with `splice(2)`; when the
-//! kTLS pre-check fails before touching the socket, it falls back to a
-//! userspace TLS 1.3 relay on the same connection.
+//! upgrades eligible connections to kTLS and relays with `splice(2)` when the
+//! shared v1/v2 or local pipe-page budget allows; when the kTLS pre-check
+//! fails before touching the socket, or no pipe budget is available, it falls
+//! back to a userspace TLS 1.3 relay on the same connection.
 
+use std::future::Future;
 use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
 use std::pin::Pin;
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
+#[cfg(target_os = "linux")]
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::client::TlsStream as ClientTlsStream;
 use tokio_rustls::server::TlsStream as ServerTlsStream;
 
 use super::MAX_TARGET_LEN;
 use super::client::{V2ClientConfig, V2ClientError, V2Session, read_frame_record_bounded};
 use super::frame::{
-    DirectAckCode, Frame, FrameError, MAX_ENCODED_FRAME_LEN, TargetAddr, encode_frame_prefixed,
-    read_frame_max, write_frame,
+    ChannelKind, DirectAckCode, Frame, FrameError, MAX_ENCODED_FRAME_LEN, TargetAddr,
+    encode_frame_prefixed, read_frame_max, write_frame,
 };
 use super::server::{
     V2ServerConfig, apply_push_keepalive, dial_tcp, tcp_stream_idle_timeout_for_port,
@@ -49,12 +57,182 @@ const MAX_DIRECT_OPEN_FRAME_LEN: usize = 1 + 1 + 1 + MAX_TARGET_LEN + 2;
 const DIRECT_TLS_RECORD_BYTES: u64 = 16 * 1024;
 const DIRECT_COPY_BUFFER: usize = 16 * 1024;
 const DIRECT_SHUTDOWN_TIMEOUT_CAP: Duration = Duration::from_secs(30);
-/// Splice pipe size for each direction of a Direct kTLS relay.
+/// Preferred splice pipe size for each direction of a Direct kTLS relay.
 ///
 /// 128 KiB reduces per-flow buffering and measured better for multi-flow and
 /// upload traffic within the pipe-page budget than 256K/512K/1M.
 #[cfg(target_os = "linux")]
 const DIRECT_KTLS_PIPE_SIZE: usize = 128 * 1024;
+
+/// Pipe pages reserved for other pipes owned by the same uid, mirroring
+/// `relay::pipe_size_for_budget`'s 1024-page reserve.
+#[cfg(target_os = "linux")]
+const DIRECT_KTLS_PIPE_RESERVE_PAGES: u64 = 1024;
+
+/// Fallback soft pipe-page limit when sysctl read/parse fails, matching the
+/// `beam` binary's `DEFAULT_PIPE_USER_PAGES_SOFT` (16384 pages).
+#[cfg(target_os = "linux")]
+const DIRECT_KTLS_FALLBACK_SOFT_PAGES: u64 = 16_384;
+
+/// Process-wide Direct kTLS pipe-page budget and atomic reservation counter.
+#[cfg(target_os = "linux")]
+struct DirectKtlsPipePool {
+    max_pages: u64,
+    page_size: u64,
+    reserved_pages: AtomicU64,
+}
+
+#[cfg(target_os = "linux")]
+impl DirectKtlsPipePool {
+    fn from_soft_pages(soft_pages: Option<u64>, page_size: u64) -> Self {
+        let max_pages = match soft_pages {
+            Some(0) => u64::MAX,
+            None => DIRECT_KTLS_FALLBACK_SOFT_PAGES.saturating_sub(DIRECT_KTLS_PIPE_RESERVE_PAGES),
+            Some(pages) => pages.saturating_sub(DIRECT_KTLS_PIPE_RESERVE_PAGES),
+        };
+        Self {
+            max_pages,
+            page_size: page_size.max(1),
+            reserved_pages: AtomicU64::new(0),
+        }
+    }
+
+    fn try_reserve(&self) -> Option<DirectKtlsReservation<'_>> {
+        loop {
+            let used = self.reserved_pages.load(Ordering::Acquire);
+            let remaining = self.max_pages.saturating_sub(used);
+            let (pipe_size, pages) = direct_ktls_pipe_fit(remaining, self.page_size)?;
+            let next = used.checked_add(pages)?;
+            if self
+                .reserved_pages
+                .compare_exchange_weak(used, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(DirectKtlsReservation {
+                    pool: Some(self),
+                    pages,
+                    pipe_size,
+                    _shared_permit: None,
+                });
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn max_pages(&self) -> u64 {
+        self.max_pages
+    }
+
+    #[cfg(test)]
+    fn reserved_pages(&self) -> u64 {
+        self.reserved_pages.load(Ordering::Acquire)
+    }
+}
+
+/// Selects the largest power-of-two two-direction pipe size that fits.
+#[cfg(target_os = "linux")]
+fn direct_ktls_pipe_fit(remaining_pages: u64, page_size: u64) -> Option<(usize, u64)> {
+    let page = page_size.max(1);
+    let mut pipe_size = DIRECT_KTLS_PIPE_SIZE;
+    loop {
+        let pipe_bytes = u64::try_from(pipe_size).ok()?;
+        let pages_per_pipe = pipe_bytes.div_ceil(page).max(1);
+        let paired_pages = pages_per_pipe.saturating_mul(2);
+        if remaining_pages >= paired_pages {
+            return Some((pipe_size, paired_pages));
+        }
+        if pipe_size <= crate::relay::MIN_PIPE_SIZE {
+            return None;
+        }
+        pipe_size /= 2;
+    }
+}
+
+/// Held for the kTLS relay lifetime; dropping releases the pipe reservation.
+#[cfg(target_os = "linux")]
+struct DirectKtlsReservation<'a> {
+    pool: Option<&'a DirectKtlsPipePool>,
+    pages: u64,
+    pipe_size: usize,
+    _shared_permit: Option<OwnedSemaphorePermit>,
+}
+
+#[cfg(target_os = "linux")]
+impl DirectKtlsReservation<'_> {
+    fn pipe_size(&self) -> usize {
+        self.pipe_size
+    }
+
+    #[cfg(test)]
+    fn pages(&self) -> u64 {
+        self.pages
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for DirectKtlsReservation<'_> {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool {
+            let _ =
+                pool.reserved_pages
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                        Some(current.saturating_sub(self.pages))
+                    });
+        }
+    }
+}
+
+/// Uses the shared v1/v2 splice pipe size capped at the Direct target.
+#[cfg(target_os = "linux")]
+fn direct_ktls_shared_pipe_size(shared_pipe_size: usize) -> Option<usize> {
+    let capped = shared_pipe_size.min(DIRECT_KTLS_PIPE_SIZE);
+    let minimum = crate::relay::MIN_PIPE_SIZE;
+    if capped < minimum || !minimum.is_power_of_two() {
+        return None;
+    }
+    let mut size = minimum;
+    while size <= capped / 2 {
+        size *= 2;
+    }
+    Some(size)
+}
+
+/// Reserves the shared v1/v2 splice budget, or the local page pool standalone.
+#[cfg(target_os = "linux")]
+fn reserve_direct_ktls_budget<'a>(
+    shared: Option<(&Arc<Semaphore>, usize)>,
+    local_pool: &'a DirectKtlsPipePool,
+) -> Option<DirectKtlsReservation<'a>> {
+    if let Some((permits, shared_pipe_size)) = shared {
+        let pipe_size = direct_ktls_shared_pipe_size(shared_pipe_size)?;
+        let permit = Arc::clone(permits).try_acquire_many_owned(2).ok()?;
+        return Some(DirectKtlsReservation {
+            pool: None,
+            pages: 0,
+            pipe_size,
+            _shared_permit: Some(permit),
+        });
+    }
+    local_pool.try_reserve()
+}
+
+/// Returns the process-wide Direct kTLS pipe pool initialized once.
+#[cfg(target_os = "linux")]
+fn direct_ktls_pool() -> &'static DirectKtlsPipePool {
+    static POOL: std::sync::OnceLock<DirectKtlsPipePool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let soft_pages = beam_sys::pipe_user_pages_soft();
+        let page_size = beam_sys::page_size();
+        let pool = DirectKtlsPipePool::from_soft_pages(soft_pages, page_size);
+        tracing::debug!(
+            soft_pages = ?soft_pages,
+            page_size,
+            max_pages = pool.max_pages,
+            "direct kTLS local pipe budget"
+        );
+        pool
+    })
+}
 
 fn record_count_for_bytes(bytes: usize) -> u64 {
     if bytes == 0 {
@@ -77,11 +255,13 @@ pub enum DirectError {
     /// `Bulk` mux without recording an outage failure.
     #[error("direct channel unsupported")]
     Unsupported,
-    /// The connection closed, reset, truncated, or rejected authentication
-    /// before `AuthAck` (a v3-like server, bad authentication, or a transient
-    /// network close). Callers should fall back to the `Bulk` mux with only a
-    /// short backoff. Auth failures still fail authentication on that mux.
-    #[error("direct channel closed before authentication acknowledgment")]
+    /// The connection closed, reset, or rejected authentication before
+    /// `AuthAck`, or closed, reset, broke pipe, or aborted before a valid
+    /// `DirectAck` after `AuthAck` (a v3-like server, bad authentication, or
+    /// a transient network close). Callers should fall back to the `Bulk` mux
+    /// with a short cooldown. Auth failures still fail authentication on that
+    /// mux.
+    #[error("direct channel closed before authentication or direct acknowledgment")]
     Ambiguous,
     /// The server answered `DirectAck::Limit`: the per-user direct connection
     /// cap was reached. Callers should fall back to the `Bulk` mux for this
@@ -132,14 +312,58 @@ fn is_handshake_close(error: &io::Error) -> bool {
     )
 }
 
-fn map_direct_connect_error(error: V2ClientError) -> DirectError {
+fn map_pre_ack_error(error: V2ClientError) -> DirectError {
     match error {
-        V2ClientError::AuthRejected => DirectError::Ambiguous,
         V2ClientError::Io(error) if is_handshake_close(&error) => DirectError::Ambiguous,
         V2ClientError::Frame(FrameError::Io(error)) if is_handshake_close(&error) => {
             DirectError::Ambiguous
         }
         other => DirectError::Client(other),
+    }
+}
+
+fn map_pre_ack_frame_error(error: FrameError) -> DirectError {
+    match error {
+        FrameError::Io(error) if is_handshake_close(&error) => DirectError::Ambiguous,
+        other => DirectError::Client(V2ClientError::Frame(other)),
+    }
+}
+
+fn map_direct_ack_frame(frame: Frame) -> Result<(), DirectError> {
+    frame
+        .validate_for_channel(ChannelKind::Direct)
+        .map_err(|error| DirectError::Client(V2ClientError::Frame(error)))?;
+    match frame {
+        Frame::DirectAck {
+            ok: true,
+            code: DirectAckCode::Ok,
+        } => Ok(()),
+        Frame::DirectAck {
+            code: DirectAckCode::Unsupported,
+            ..
+        } => Err(DirectError::Unsupported),
+        Frame::DirectAck {
+            code: DirectAckCode::Limit,
+            ..
+        } => Err(DirectError::Limit),
+        Frame::DirectAck {
+            code: DirectAckCode::Rejected,
+            ..
+        } => Err(DirectError::Rejected),
+        Frame::DirectAck {
+            code: DirectAckCode::Ok,
+            ..
+        } => Err(DirectError::Client(V2ClientError::Frame(
+            FrameError::InvalidDirectAck,
+        ))),
+        _ => Err(DirectError::Client(V2ClientError::UnexpectedFrame)),
+    }
+}
+
+fn map_direct_connect_error(error: V2ClientError) -> DirectError {
+    match error {
+        V2ClientError::AuthRejected => DirectError::Ambiguous,
+        other => map_pre_ack_error(other),
     }
 }
 
@@ -181,7 +405,7 @@ where
         Err(error) => return Err(map_direct_connect_error(error)),
     };
     if !extra_sent {
-        session.send(&open).await?;
+        session.send(&open).await.map_err(map_pre_ack_error)?;
     }
 
     let (mut tls_stream, ktls_ulp_attached) = session
@@ -193,64 +417,25 @@ where
     })
     .await
     .map_err(|_| DirectError::Client(V2ClientError::Timeout))?
-    .map_err(|error| DirectError::Client(V2ClientError::Frame(error)))?;
-    let ack = match ack_result {
-        Some(ack) => ack,
-        None => {
-            return Err(DirectError::Client(V2ClientError::Io(io::Error::new(
-                ErrorKind::UnexpectedEof,
-                "direct connection closed before DirectAck",
-            ))));
-        }
+    .map_err(map_pre_ack_frame_error)?;
+    let Some(ack) = ack_result else {
+        return Err(DirectError::Ambiguous);
     };
-    ack.validate_for_channel(super::frame::ChannelKind::Direct)
-        .map_err(|error| DirectError::Client(V2ClientError::Frame(error)))?;
-    match ack {
-        Frame::DirectAck {
-            ok: true,
-            code: DirectAckCode::Ok,
-        } => {}
-        Frame::DirectAck {
-            code: DirectAckCode::Unsupported,
-            ..
-        } => return Err(DirectError::Unsupported),
-        Frame::DirectAck {
-            code: DirectAckCode::Limit,
-            ..
-        } => return Err(DirectError::Limit),
-        Frame::DirectAck {
-            code: DirectAckCode::Rejected,
-            ..
-        } => return Err(DirectError::Rejected),
-        Frame::DirectAck {
-            code: DirectAckCode::Ok,
-            ..
-        } => {
-            return Err(DirectError::Client(V2ClientError::Frame(
-                FrameError::InvalidDirectAck,
-            )));
-        }
-        _ => return Err(DirectError::Client(V2ClientError::UnexpectedFrame)),
-    }
+    map_direct_ack_frame(ack)?;
 
     let stream = maybe_upgrade_client_to_ktls(tls_stream, config, ktls_ulp_attached)?;
-    Ok(V2DirectTcpStream {
-        stream,
-        write_closed: false,
-        read_eof: false,
-        bytes_read: 0,
-        bytes_written: 0,
-        records_written: 0,
-        deadline: Instant::now()
-            .checked_add(MAX_DIRECT_STREAM_LIFETIME)
-            .unwrap_or_else(Instant::now),
-    })
+    let deadline = Instant::now()
+        .checked_add(MAX_DIRECT_STREAM_LIFETIME)
+        .unwrap_or_else(Instant::now);
+    Ok(V2DirectTcpStream::with_deadline(stream, deadline))
 }
 
 enum ClientDirectTransport {
     Tls(Box<ClientTlsStream<TcpStream>>),
     #[cfg(target_os = "linux")]
     Ktls(TcpStream),
+    #[cfg(test)]
+    PendingForTest,
 }
 
 /// Raw TCP byte stream carried by a `Direct` connection after `DirectAck::Ok`.
@@ -262,6 +447,7 @@ pub struct V2DirectTcpStream {
     bytes_written: u64,
     records_written: u64,
     deadline: Instant,
+    deadline_timer: Pin<Box<tokio::time::Sleep>>,
 }
 
 impl std::fmt::Debug for V2DirectTcpStream {
@@ -275,6 +461,36 @@ impl std::fmt::Debug for V2DirectTcpStream {
 }
 
 impl V2DirectTcpStream {
+    fn with_deadline(stream: ClientDirectTransport, deadline: Instant) -> Self {
+        let deadline_timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::from_std(
+            deadline,
+        )));
+        Self {
+            stream,
+            write_closed: false,
+            read_eof: false,
+            bytes_read: 0,
+            bytes_written: 0,
+            records_written: 0,
+            deadline,
+            deadline_timer,
+        }
+    }
+
+    fn lifetime_expired() -> io::Error {
+        io::Error::new(ErrorKind::TimedOut, "direct stream lifetime expired")
+    }
+
+    fn check_lifetime(&mut self, cx: &mut Context<'_>) -> Result<(), io::Error> {
+        if Instant::now() >= self.deadline {
+            return Err(Self::lifetime_expired());
+        }
+        match self.deadline_timer.as_mut().poll(cx) {
+            Poll::Ready(()) => Err(Self::lifetime_expired()),
+            Poll::Pending => Ok(()),
+        }
+    }
+
     /// Returns true when this stream's write half is closed.
     #[must_use]
     pub const fn is_closed(&self) -> bool {
@@ -318,17 +534,16 @@ impl AsyncRead for V2DirectTcpStream {
         if buf.remaining() == 0 || this.read_eof {
             return Poll::Ready(Ok(()));
         }
-        if Instant::now() >= this.deadline {
-            return Poll::Ready(Err(io::Error::new(
-                ErrorKind::TimedOut,
-                "direct stream lifetime expired",
-            )));
+        if let Err(error) = this.check_lifetime(cx) {
+            return Poll::Ready(Err(error));
         }
         let before = buf.filled().len();
         let polled = match &mut this.stream {
             ClientDirectTransport::Tls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
             #[cfg(target_os = "linux")]
             ClientDirectTransport::Ktls(stream) => Pin::new(stream).poll_read(cx, buf),
+            #[cfg(test)]
+            ClientDirectTransport::PendingForTest => Poll::Pending,
         };
         match polled {
             Poll::Pending => Poll::Pending,
@@ -373,11 +588,8 @@ impl AsyncWrite for V2DirectTcpStream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if Instant::now() >= this.deadline {
-            return Poll::Ready(Err(io::Error::new(
-                ErrorKind::TimedOut,
-                "direct stream lifetime expired",
-            )));
+        if let Err(error) = this.check_lifetime(cx) {
+            return Poll::Ready(Err(error));
         }
         if this.bytes_written >= MAX_DIRECT_STREAM_BYTES {
             return this.finish_write_limit(cx, "direct stream byte limit exceeded");
@@ -398,6 +610,8 @@ impl AsyncWrite for V2DirectTcpStream {
             }
             #[cfg(target_os = "linux")]
             ClientDirectTransport::Ktls(stream) => Pin::new(stream).poll_write(cx, &buf[..allowed]),
+            #[cfg(test)]
+            ClientDirectTransport::PendingForTest => Poll::Pending,
         };
         match polled {
             Poll::Pending => Poll::Pending,
@@ -417,16 +631,15 @@ impl AsyncWrite for V2DirectTcpStream {
         if this.write_closed {
             return Poll::Ready(Ok(()));
         }
-        if Instant::now() >= this.deadline {
-            return Poll::Ready(Err(io::Error::new(
-                ErrorKind::TimedOut,
-                "direct stream lifetime expired",
-            )));
+        if let Err(error) = this.check_lifetime(cx) {
+            return Poll::Ready(Err(error));
         }
         match &mut this.stream {
             ClientDirectTransport::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
             #[cfg(target_os = "linux")]
             ClientDirectTransport::Ktls(stream) => Pin::new(stream).poll_flush(cx),
+            #[cfg(test)]
+            ClientDirectTransport::PendingForTest => Poll::Pending,
         }
     }
 
@@ -440,16 +653,15 @@ impl AsyncWrite for V2DirectTcpStream {
         if this.write_closed {
             return Poll::Ready(Ok(()));
         }
-        if Instant::now() >= this.deadline {
-            return Poll::Ready(Err(io::Error::new(
-                ErrorKind::TimedOut,
-                "direct stream lifetime expired",
-            )));
+        if let Err(error) = this.check_lifetime(cx) {
+            return Poll::Ready(Err(error));
         }
         let flushed = match &mut this.stream {
             ClientDirectTransport::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
             #[cfg(target_os = "linux")]
             ClientDirectTransport::Ktls(stream) => Pin::new(stream).poll_flush(cx),
+            #[cfg(test)]
+            ClientDirectTransport::PendingForTest => Poll::Pending,
         };
         match flushed {
             Poll::Pending => return Poll::Pending,
@@ -463,6 +675,8 @@ impl AsyncWrite for V2DirectTcpStream {
             }
             #[cfg(target_os = "linux")]
             ClientDirectTransport::Ktls(tcp) => Pin::new(tcp).poll_shutdown(cx),
+            #[cfg(test)]
+            ClientDirectTransport::PendingForTest => Poll::Pending,
         };
         match shutdown {
             Poll::Pending => Poll::Pending,
@@ -542,14 +756,15 @@ pub(crate) async fn run_direct_connection(
             run_userspace_direct_relay(*tls_stream, target_stream, idle_timeout).await;
         }
         #[cfg(target_os = "linux")]
-        Some(DirectTransport::Ktls(mut tcp)) => {
+        Some(DirectTransport::Ktls(mut tcp, reservation)) => {
             if send_direct_ack_ktls(&mut tcp, DirectAckCode::Ok, config.handshake_timeout)
                 .await
                 .is_err()
             {
+                drop(reservation);
                 return;
             }
-            run_ktls_direct_relay(tcp, target_stream, idle_timeout).await;
+            run_ktls_direct_relay(tcp, target_stream, idle_timeout, reservation).await;
         }
         None => {}
     }
@@ -596,7 +811,7 @@ async fn send_direct_ack(
 enum DirectTransport {
     Tls(Box<ServerTlsStream<TcpStream>>),
     #[cfg(target_os = "linux")]
-    Ktls(TcpStream),
+    Ktls(TcpStream, DirectKtlsReservation<'static>),
 }
 
 #[cfg(target_os = "linux")]
@@ -606,12 +821,7 @@ pub(crate) fn ktls_probe() -> bool {
 
 #[cfg(target_os = "linux")]
 fn ktls_supported_suite(suite: rustls::CipherSuite) -> bool {
-    matches!(
-        suite,
-        rustls::CipherSuite::TLS13_AES_128_GCM_SHA256
-            | rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
-            | rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
-    )
+    matches!(suite, rustls::CipherSuite::TLS13_AES_128_GCM_SHA256)
 }
 
 #[cfg(target_os = "linux")]
@@ -807,7 +1017,14 @@ fn maybe_upgrade_to_ktls(
 ) -> Option<DirectTransport> {
     use std::os::fd::AsRawFd;
 
+    let Some(reservation) =
+        reserve_direct_ktls_budget(config.direct_splice_budget(), direct_ktls_pool())
+    else {
+        tracing::debug!("direct kTLS pipe budget unavailable; using userspace TLS");
+        return Some(DirectTransport::Tls(Box::new(tls_stream)));
+    };
     if !ktls_precheck(&mut tls_stream, config) {
+        drop(reservation);
         return Some(DirectTransport::Tls(Box::new(tls_stream)));
     }
     let (tcp, connection) = tls_stream.into_inner();
@@ -825,7 +1042,7 @@ fn maybe_upgrade_to_ktls(
     match beam_sys::install_tls13_ktls(tcp.as_raw_fd(), &keys) {
         Ok(()) => {
             drop(keys);
-            Some(DirectTransport::Ktls(tcp))
+            Some(DirectTransport::Ktls(tcp, reservation))
         }
         Err(error) => {
             // A partial install (TLS_TX set, TLS_RX failed) must never fall
@@ -932,7 +1149,32 @@ fn clone_splice_fds(
 }
 
 #[cfg(target_os = "linux")]
-async fn run_ktls_direct_relay(client: TcpStream, target: TcpStream, idle_timeout: Duration) {
+async fn run_ktls_direct_relay(
+    client: TcpStream,
+    target: TcpStream,
+    idle_timeout: Duration,
+    reservation: DirectKtlsReservation<'static>,
+) {
+    let pipe_size = reservation.pipe_size();
+    let _reservation = reservation;
+    run_ktls_direct_relay_with_lifetime(
+        client,
+        target,
+        idle_timeout,
+        MAX_DIRECT_STREAM_LIFETIME,
+        pipe_size,
+    )
+    .await;
+}
+
+#[cfg(target_os = "linux")]
+async fn run_ktls_direct_relay_with_lifetime(
+    client: TcpStream,
+    target: TcpStream,
+    idle_timeout: Duration,
+    lifetime: Duration,
+    pipe_size: usize,
+) {
     use std::os::fd::AsRawFd;
 
     use crate::relay::{RelayActivity, RelayConfig, copy_one_way_async};
@@ -944,7 +1186,7 @@ async fn run_ktls_direct_relay(client: TcpStream, target: TcpStream, idle_timeou
         .with_max_bytes(Some(MAX_DIRECT_STREAM_BYTES))
         .with_max_writes(Some(MAX_DIRECT_RECORDS))
         .with_shutdown_timeout(idle_timeout.min(DIRECT_SHUTDOWN_TIMEOUT_CAP))
-        .with_pipe_size(DIRECT_KTLS_PIPE_SIZE);
+        .with_pipe_size(pipe_size);
     let activity = RelayActivity::new();
 
     let up = async {
@@ -961,7 +1203,7 @@ async fn run_ktls_direct_relay(client: TcpStream, target: TcpStream, idle_timeou
     };
 
     let lifetime_deadline = Instant::now()
-        .checked_add(MAX_DIRECT_STREAM_LIFETIME)
+        .checked_add(lifetime)
         .unwrap_or_else(Instant::now);
     let result =
         tokio::time::timeout_at(tokio::time::Instant::from_std(lifetime_deadline), async {
@@ -1317,12 +1559,14 @@ async fn copy_one_way_plain<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::{
-        ClientDirectTransport, DIRECT_KTLS_PIPE_SIZE, KtlsPrecheckState, build_ktls_keys,
-        install_client_ktls_or_close, ktls_client_precheck_passes, ktls_client_supported_suite,
-        ktls_precheck_passes, ktls_supported_suite, split_aes_gcm_iv,
+        ClientDirectTransport, DIRECT_KTLS_PIPE_RESERVE_PAGES, DIRECT_KTLS_PIPE_SIZE,
+        DirectKtlsPipePool, KtlsPrecheckState, build_ktls_keys, direct_ktls_pool,
+        direct_ktls_shared_pipe_size, install_client_ktls_or_close, ktls_client_precheck_passes,
+        ktls_client_supported_suite, ktls_precheck_passes, ktls_supported_suite,
+        reserve_direct_ktls_budget, split_aes_gcm_iv,
     };
 
     #[test]
@@ -1336,6 +1580,250 @@ mod tests {
             .with_pipe_size(DIRECT_KTLS_PIPE_SIZE)
             .validate()
             .expect("direct kTLS pipe size validates");
+    }
+
+    fn assert_valid_direct_pipe_size(size: usize) {
+        assert!(size.is_power_of_two());
+        assert!((crate::relay::MIN_PIPE_SIZE..=DIRECT_KTLS_PIPE_SIZE).contains(&size));
+        crate::relay::RelayConfig::new()
+            .with_pipe_size(size)
+            .validate()
+            .expect("budget-derived direct kTLS pipe size validates");
+    }
+
+    #[test]
+    fn direct_ktls_pipe_pool_keeps_128k_for_default_direct_concurrency() {
+        let pool = DirectKtlsPipePool::from_soft_pages(Some(16_384), 4096);
+        assert_eq!(pool.max_pages(), 16_384 - DIRECT_KTLS_PIPE_RESERVE_PAGES);
+        let mut reservations = Vec::new();
+        for _ in 0..64 {
+            let reservation = pool
+                .try_reserve()
+                .expect("normal budget fits 64 connections");
+            assert_eq!(reservation.pipe_size(), DIRECT_KTLS_PIPE_SIZE);
+            assert_eq!(reservation.pages(), 64);
+            assert_valid_direct_pipe_size(reservation.pipe_size());
+            reservations.push(reservation);
+        }
+        assert_eq!(pool.reserved_pages(), 64 * 64);
+        let extra = pool
+            .try_reserve()
+            .expect("remaining normal budget still fits a direct stream");
+        assert_eq!(extra.pipe_size(), DIRECT_KTLS_PIPE_SIZE);
+        drop(extra);
+        drop(reservations);
+        assert_eq!(pool.reserved_pages(), 0);
+    }
+
+    #[test]
+    fn direct_ktls_pipe_pool_none_falls_back_and_zero_is_unlimited() {
+        let missing = DirectKtlsPipePool::from_soft_pages(None, 4096);
+        assert_eq!(
+            missing.max_pages(),
+            super::DIRECT_KTLS_FALLBACK_SOFT_PAGES - DIRECT_KTLS_PIPE_RESERVE_PAGES
+        );
+        assert_eq!(
+            missing.max_pages(),
+            DirectKtlsPipePool::from_soft_pages(Some(16_384), 4096).max_pages()
+        );
+        let mut fallback_reservations = Vec::new();
+        for _ in 0..64 {
+            let reservation = missing
+                .try_reserve()
+                .expect("fallback budget fits default direct concurrency");
+            assert_eq!(reservation.pipe_size(), DIRECT_KTLS_PIPE_SIZE);
+            fallback_reservations.push(reservation);
+        }
+        drop(fallback_reservations);
+        assert_eq!(missing.reserved_pages(), 0);
+
+        let pool = DirectKtlsPipePool::from_soft_pages(Some(0), 4096);
+        assert_eq!(pool.max_pages(), u64::MAX);
+        let mut reservations = Vec::new();
+        for _ in 0..512 {
+            let reservation = pool.try_reserve().expect("unlimited budget reserves");
+            assert_eq!(reservation.pipe_size(), DIRECT_KTLS_PIPE_SIZE);
+            assert_valid_direct_pipe_size(reservation.pipe_size());
+            reservations.push(reservation);
+        }
+        assert_eq!(pool.reserved_pages(), 512 * 64);
+        drop(reservations);
+        assert_eq!(pool.reserved_pages(), 0);
+    }
+
+    #[test]
+    fn direct_ktls_pipe_pool_shrinks_and_falls_back_under_constrained_budget() {
+        let pool =
+            DirectKtlsPipePool::from_soft_pages(Some(DIRECT_KTLS_PIPE_RESERVE_PAGES + 100), 4096);
+        let first = pool.try_reserve().expect("first reservation uses 128 KiB");
+        assert_eq!(first.pipe_size(), DIRECT_KTLS_PIPE_SIZE);
+        assert_eq!(first.pages(), 64);
+        let second = pool
+            .try_reserve()
+            .expect("second reservation shrinks to 64 KiB");
+        assert_eq!(second.pipe_size(), 64 * 1024);
+        assert_eq!(second.pages(), 32);
+        let third = pool
+            .try_reserve()
+            .expect("remaining budget shrinks to 8 KiB");
+        assert_eq!(third.pipe_size(), 8 * 1024);
+        assert_eq!(third.pages(), 4);
+        assert!(pool.try_reserve().is_none());
+        for reservation in [&first, &second, &third] {
+            assert_valid_direct_pipe_size(reservation.pipe_size());
+        }
+        assert_eq!(pool.reserved_pages(), 100);
+        drop(third);
+        assert_eq!(pool.reserved_pages(), 96);
+        let reused = pool
+            .try_reserve()
+            .expect("released pages can be reserved again");
+        assert_eq!(reused.pipe_size(), 8 * 1024);
+        assert_eq!(pool.reserved_pages(), 100);
+        drop((first, second, reused));
+        assert_eq!(pool.reserved_pages(), 0);
+    }
+
+    #[test]
+    fn direct_ktls_pipe_pool_min_pipe_and_exhaustion() {
+        let min_pool =
+            DirectKtlsPipePool::from_soft_pages(Some(DIRECT_KTLS_PIPE_RESERVE_PAGES + 2), 4096);
+        let only = min_pool
+            .try_reserve()
+            .expect("minimum pipe fits the last two pages");
+        assert_eq!(only.pipe_size(), crate::relay::MIN_PIPE_SIZE);
+        assert_eq!(only.pages(), 2);
+        assert_valid_direct_pipe_size(only.pipe_size());
+        assert!(min_pool.try_reserve().is_none());
+        drop(only);
+        assert_eq!(min_pool.reserved_pages(), 0);
+
+        for soft_pages in [
+            Some(1),
+            Some(DIRECT_KTLS_PIPE_RESERVE_PAGES),
+            Some(DIRECT_KTLS_PIPE_RESERVE_PAGES + 1),
+        ] {
+            let pool = DirectKtlsPipePool::from_soft_pages(soft_pages, 4096);
+            assert!(
+                pool.try_reserve().is_none(),
+                "soft pages {soft_pages:?} must fall back to userspace TLS"
+            );
+            assert_eq!(pool.reserved_pages(), 0);
+        }
+
+        let large_page_pool =
+            DirectKtlsPipePool::from_soft_pages(Some(DIRECT_KTLS_PIPE_RESERVE_PAGES + 4), 65_536);
+        let large = large_page_pool
+            .try_reserve()
+            .expect("four 64 KiB pages fit a 128 KiB pipe pair");
+        assert_eq!(large.pipe_size(), DIRECT_KTLS_PIPE_SIZE);
+        assert_eq!(large.pages(), 4);
+        assert_valid_direct_pipe_size(large.pipe_size());
+        assert!(large_page_pool.try_reserve().is_none());
+        assert_eq!(direct_ktls_pool().page_size, beam_sys::page_size());
+        assert!(std::ptr::eq(direct_ktls_pool(), direct_ktls_pool()));
+    }
+
+    #[test]
+    fn shared_direct_splice_budget_requires_two_permits_and_releases() {
+        use std::sync::Arc;
+
+        use tokio::sync::Semaphore;
+
+        let local_pool = DirectKtlsPipePool::from_soft_pages(Some(16_384), 4096);
+        for available in 0..=1 {
+            let permits = Arc::new(Semaphore::new(available));
+            assert!(
+                reserve_direct_ktls_budget(Some((&permits, DIRECT_KTLS_PIPE_SIZE)), &local_pool)
+                    .is_none(),
+                "shared budget with {available} permits must yield userspace fallback"
+            );
+            assert_eq!(permits.available_permits(), available);
+            assert_eq!(local_pool.reserved_pages(), 0);
+        }
+        let permits = Arc::new(Semaphore::new(3));
+        let lease =
+            reserve_direct_ktls_budget(Some((&permits, DIRECT_KTLS_PIPE_SIZE)), &local_pool)
+                .expect("two permits are available");
+        assert_eq!(permits.available_permits(), 1);
+        assert_eq!(lease.pipe_size(), DIRECT_KTLS_PIPE_SIZE);
+        assert_eq!(lease.pages(), 0);
+        assert_eq!(local_pool.reserved_pages(), 0);
+        assert_valid_direct_pipe_size(lease.pipe_size());
+        drop(lease);
+        assert_eq!(permits.available_permits(), 3);
+        assert_eq!(local_pool.reserved_pages(), 0);
+
+        let fallback = reserve_direct_ktls_budget(None, &local_pool)
+            .expect("standalone config uses local pipe-page pool");
+        assert!(fallback.pipe_size() <= DIRECT_KTLS_PIPE_SIZE);
+        assert!(fallback.pages() >= 2);
+        assert!(local_pool.reserved_pages() >= 2);
+        assert_valid_direct_pipe_size(fallback.pipe_size());
+        drop(fallback);
+        assert_eq!(local_pool.reserved_pages(), 0);
+    }
+
+    #[test]
+    fn shared_direct_splice_budget_caps_pipe_size() {
+        use std::sync::Arc;
+
+        use tokio::sync::Semaphore;
+
+        assert_eq!(
+            direct_ktls_shared_pipe_size(512 * 1024),
+            Some(DIRECT_KTLS_PIPE_SIZE)
+        );
+        assert_eq!(
+            direct_ktls_shared_pipe_size(DIRECT_KTLS_PIPE_SIZE),
+            Some(DIRECT_KTLS_PIPE_SIZE)
+        );
+        assert_eq!(direct_ktls_shared_pipe_size(64 * 1024), Some(64 * 1024));
+        assert_eq!(direct_ktls_shared_pipe_size(100 * 1024), Some(64 * 1024));
+        assert_eq!(
+            direct_ktls_shared_pipe_size(crate::relay::MIN_PIPE_SIZE),
+            Some(crate::relay::MIN_PIPE_SIZE)
+        );
+        assert_eq!(
+            direct_ktls_shared_pipe_size(crate::relay::MIN_PIPE_SIZE / 2),
+            None
+        );
+
+        let local_pool = DirectKtlsPipePool::from_soft_pages(Some(16_384), 4096);
+        let permits = Arc::new(Semaphore::new(2));
+        let lease = reserve_direct_ktls_budget(Some((&permits, 512 * 1024)), &local_pool)
+            .expect("capped shared pipe size uses two permits");
+        assert_eq!(lease.pipe_size(), DIRECT_KTLS_PIPE_SIZE);
+        assert_eq!(permits.available_permits(), 0);
+        drop(lease);
+        assert_eq!(permits.available_permits(), 2);
+
+        let invalid = reserve_direct_ktls_budget(
+            Some((&permits, crate::relay::MIN_PIPE_SIZE / 2)),
+            &local_pool,
+        );
+        assert!(invalid.is_none());
+        assert_eq!(permits.available_permits(), 2);
+    }
+
+    #[tokio::test]
+    async fn direct_ktls_pipe_reservation_releases_on_cancel() {
+        let pool =
+            DirectKtlsPipePool::from_soft_pages(Some(DIRECT_KTLS_PIPE_RESERVE_PAGES + 64), 4096);
+        let reservation = pool.try_reserve().expect("reserve full budget");
+        assert_eq!(reservation.pipe_size(), DIRECT_KTLS_PIPE_SIZE);
+        assert_eq!(pool.reserved_pages(), 64);
+        let result = tokio::time::timeout(Duration::ZERO, async move {
+            let _reservation = reservation;
+            std::future::pending::<()>().await;
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(pool.reserved_pages(), 0);
+        let reused = pool.try_reserve().expect("released budget is reusable");
+        assert_eq!(reused.pipe_size(), DIRECT_KTLS_PIPE_SIZE);
+        drop(reused);
+        assert_eq!(pool.reserved_pages(), 0);
     }
 
     #[test]
@@ -1354,15 +1842,8 @@ mod tests {
         };
         assert!(ktls_precheck_passes(ready));
         assert!(ktls_client_precheck_passes(ready));
-        for suite in [
-            rustls::CipherSuite::TLS13_AES_128_GCM_SHA256,
-            rustls::CipherSuite::TLS13_AES_256_GCM_SHA384,
-            rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
-        ] {
-            assert!(ktls_supported_suite(suite));
-        }
-        assert!(!ktls_supported_suite(
-            rustls::CipherSuite::TLS13_AES_128_CCM_SHA256
+        assert!(ktls_supported_suite(
+            rustls::CipherSuite::TLS13_AES_128_GCM_SHA256
         ));
         assert!(ktls_client_supported_suite(
             rustls::CipherSuite::TLS13_AES_128_GCM_SHA256
@@ -1370,21 +1851,23 @@ mod tests {
         for suite in [
             rustls::CipherSuite::TLS13_AES_256_GCM_SHA384,
             rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+            rustls::CipherSuite::TLS13_AES_128_CCM_SHA256,
         ] {
+            assert!(!ktls_supported_suite(suite));
             assert!(!ktls_client_supported_suite(suite));
-            let client_fallback = KtlsPrecheckState {
+            let fallback = KtlsPrecheckState {
                 suite: Some(suite),
                 ..ready
             };
-            assert!(ktls_precheck_passes(client_fallback));
             assert!(
-                !ktls_client_precheck_passes(client_fallback),
+                !ktls_precheck_passes(fallback),
+                "server must fall back to userspace TLS for {suite:?}"
+            );
+            assert!(
+                !ktls_client_precheck_passes(fallback),
                 "client must fall back to userspace TLS for {suite:?}"
             );
         }
-        assert!(!ktls_client_supported_suite(
-            rustls::CipherSuite::TLS13_AES_128_CCM_SHA256
-        ));
 
         let fallback_cases = [
             KtlsPrecheckState {
@@ -1442,6 +1925,89 @@ mod tests {
                 "expected client userspace fallback for {state:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn ktls_direct_relay_times_out_quiet_sockets() {
+        use tokio::net::{TcpListener, TcpStream};
+
+        async fn pair() -> (TcpStream, TcpStream) {
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind loopback pair");
+            let addr = listener.local_addr().expect("pair addr");
+            let connect = TcpStream::connect(addr);
+            let (connected, accepted) = tokio::join!(connect, listener.accept());
+            let client = connected.expect("connect loopback pair");
+            let (server, _) = accepted.expect("accept loopback pair");
+            (client, server)
+        }
+
+        let wait = Duration::from_millis(40);
+        {
+            let (client, _client_peer) = pair().await;
+            let (target, _target_peer) = pair().await;
+            let start = Instant::now();
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                super::run_ktls_direct_relay_with_lifetime(
+                    client,
+                    target,
+                    wait,
+                    Duration::from_secs(5),
+                    DIRECT_KTLS_PIPE_SIZE,
+                ),
+            )
+            .await
+            .expect("quiet kTLS relay must wake at idle deadline");
+            assert!(start.elapsed() >= wait / 2);
+        }
+        {
+            let (client, _client_peer) = pair().await;
+            let (target, _target_peer) = pair().await;
+            let start = Instant::now();
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                super::run_ktls_direct_relay_with_lifetime(
+                    client,
+                    target,
+                    Duration::from_secs(5),
+                    wait,
+                    DIRECT_KTLS_PIPE_SIZE,
+                ),
+            )
+            .await
+            .expect("quiet kTLS relay must wake at lifetime deadline");
+            assert!(start.elapsed() >= wait / 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn client_direct_stream_quiet_socket_wakes_at_lifetime_deadline() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind quiet client peer");
+        let addr = listener.local_addr().expect("quiet client peer addr");
+        let connect = TcpStream::connect(addr);
+        let (connected, accepted) = tokio::join!(connect, listener.accept());
+        let client = connected.expect("connect quiet client peer");
+        let (_peer, _) = accepted.expect("accept quiet client peer");
+        let wait = Duration::from_millis(40);
+        let mut stream = super::V2DirectTcpStream::with_deadline(
+            ClientDirectTransport::Ktls(client),
+            Instant::now() + wait,
+        );
+        let mut byte = [0u8; 1];
+        let start = Instant::now();
+        let error = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut byte))
+            .await
+            .expect("quiet client read must wake at lifetime deadline")
+            .expect_err("quiet client read must time out");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(start.elapsed() >= wait / 2);
     }
 
     #[tokio::test]
@@ -1582,13 +2148,184 @@ mod tests {
 }
 
 #[cfg(test)]
-mod record_cap_tests {
+mod pre_ack_tests {
+    use std::io::{self, ErrorKind};
+
     use super::{
-        DIRECT_TLS_RECORD_BYTES, MAX_DIRECT_RECORDS, MAX_DIRECT_STREAM_BYTES, copy_one_way_plain,
-        record_count_for_bytes, record_write_allowance,
+        DirectError, map_direct_ack_frame, map_direct_connect_error, map_pre_ack_error,
+        map_pre_ack_frame_error,
+    };
+    use crate::v2::client::V2ClientError;
+    use crate::v2::frame::{DirectAckCode, Frame, FrameError};
+
+    #[test]
+    fn pre_ack_close_errors_map_to_ambiguous() {
+        for kind in [
+            ErrorKind::UnexpectedEof,
+            ErrorKind::ConnectionReset,
+            ErrorKind::BrokenPipe,
+            ErrorKind::ConnectionAborted,
+        ] {
+            let io_error = || io::Error::new(kind, "peer closed");
+            assert!(matches!(
+                map_pre_ack_error(V2ClientError::Io(io_error())),
+                DirectError::Ambiguous
+            ));
+            assert!(matches!(
+                map_pre_ack_error(V2ClientError::Frame(FrameError::Io(io_error()))),
+                DirectError::Ambiguous
+            ));
+            assert!(matches!(
+                map_pre_ack_frame_error(FrameError::Io(io_error())),
+                DirectError::Ambiguous
+            ));
+        }
+        assert!(matches!(
+            map_direct_connect_error(V2ClientError::AuthRejected),
+            DirectError::Ambiguous
+        ));
+    }
+
+    #[test]
+    fn pre_ack_timeout_protocol_and_other_io_stay_client() {
+        assert!(matches!(
+            map_pre_ack_error(V2ClientError::Timeout),
+            DirectError::Client(V2ClientError::Timeout)
+        ));
+        for error in [
+            V2ClientError::Io(io::Error::new(ErrorKind::InvalidData, "tls protocol")),
+            V2ClientError::Frame(FrameError::Io(io::Error::new(
+                ErrorKind::WriteZero,
+                "full write",
+            ))),
+            V2ClientError::Frame(FrameError::Truncated),
+        ] {
+            assert!(matches!(map_pre_ack_error(error), DirectError::Client(_)));
+        }
+        for error in [
+            FrameError::Truncated,
+            FrameError::InvalidLength,
+            FrameError::Io(io::Error::new(ErrorKind::InvalidData, "tls protocol")),
+        ] {
+            assert!(matches!(
+                map_pre_ack_frame_error(error),
+                DirectError::Client(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn explicit_direct_ack_mapping_is_unchanged() {
+        assert!(
+            map_direct_ack_frame(Frame::DirectAck {
+                ok: true,
+                code: DirectAckCode::Ok,
+            })
+            .is_ok()
+        );
+        for (code, expected) in [
+            (DirectAckCode::Unsupported, "unsupported"),
+            (DirectAckCode::Limit, "limit"),
+            (DirectAckCode::Rejected, "rejected"),
+        ] {
+            let result = map_direct_ack_frame(Frame::DirectAck { ok: false, code });
+            assert!(
+                matches!(
+                    (result, expected),
+                    (Err(DirectError::Unsupported), "unsupported")
+                        | (Err(DirectError::Limit), "limit")
+                        | (Err(DirectError::Rejected), "rejected")
+                ),
+                "explicit DirectAck code {code:?} changed mapping"
+            );
+        }
+        assert!(matches!(
+            map_direct_ack_frame(Frame::DirectAck {
+                ok: false,
+                code: DirectAckCode::Ok,
+            }),
+            Err(DirectError::Client(V2ClientError::Frame(
+                FrameError::InvalidDirectAck
+            )))
+        ));
+        assert!(matches!(
+            map_direct_ack_frame(Frame::DirectOpen {
+                target: crate::v2::frame::TargetAddr::Ipv4(std::net::Ipv4Addr::LOCALHOST, 443),
+            }),
+            Err(DirectError::Client(V2ClientError::UnexpectedFrame))
+        ));
+    }
+}
+
+#[cfg(test)]
+mod timer_tests {
+    use std::io;
+    use std::time::{Duration, Instant};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::{ClientDirectTransport, V2DirectTcpStream};
+
+    fn pending_stream(wait: Duration) -> V2DirectTcpStream {
+        V2DirectTcpStream::with_deadline(
+            ClientDirectTransport::PendingForTest,
+            Instant::now() + wait,
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_operations_wake_at_lifetime_deadline() {
+        let wait = Duration::from_millis(50);
+        let mut reader = pending_stream(wait);
+        let mut writer = pending_stream(wait);
+        let mut flusher = pending_stream(wait);
+        let mut shutdowner = pending_stream(wait);
+        let start = tokio::time::Instant::now();
+        let (read, write, flush, shutdown) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(
+                async {
+                    let mut byte = [0u8; 1];
+                    reader
+                        .read(&mut byte)
+                        .await
+                        .map(|_| ())
+                        .map_err(|error| error.kind())
+                },
+                async {
+                    writer
+                        .write(b"x")
+                        .await
+                        .map(|_| ())
+                        .map_err(|error| error.kind())
+                },
+                async { flusher.flush().await.map_err(|error| error.kind()) },
+                async { shutdowner.shutdown().await.map_err(|error| error.kind()) },
+            )
+        })
+        .await
+        .expect("pending operations must wake at lifetime deadline");
+        for result in [read, write, flush, shutdown] {
+            assert_eq!(result, Err(io::ErrorKind::TimedOut));
+        }
+        assert!(
+            start.elapsed() >= wait / 2,
+            "timer must wait until the lifetime deadline"
+        );
+    }
+}
+
+#[cfg(test)]
+mod record_cap_tests {
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use super::{
+        DIRECT_TLS_RECORD_BYTES, MAX_DIRECT_RECORDS, MAX_DIRECT_STREAM_BYTES, RelayActivity,
+        copy_one_way_plain, record_count_for_bytes, record_write_allowance, write_all_with_idle,
     };
     use std::time::{Duration, Instant};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
     #[test]
     fn record_cap_is_below_tls13_confidentiality_limit() {
@@ -1745,5 +2482,131 @@ mod record_cap_tests {
             .await
             .expect("read remaining source");
         assert_eq!(rest.len(), 4 * 1024);
+    }
+
+    struct PendingWriter;
+
+    impl AsyncWrite for PendingWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_copy_quiet_socket_wakes_at_idle_and_lifetime_deadlines() {
+        let wait = Duration::from_millis(40);
+        {
+            let (_source_tx, mut source_rx) = tokio::io::duplex(64);
+            let (mut sink_tx, _sink_rx) = tokio::io::duplex(64);
+            let activity = RelayActivity::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let start = Instant::now();
+            let error = tokio::time::timeout(
+                Duration::from_secs(1),
+                copy_one_way_plain(
+                    &mut source_rx,
+                    &mut sink_tx,
+                    wait,
+                    &activity,
+                    u64::MAX,
+                    u64::MAX,
+                    deadline,
+                ),
+            )
+            .await
+            .expect("quiet copy must wake at idle deadline")
+            .expect_err("quiet copy must time out");
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert!(start.elapsed() >= wait / 2);
+        }
+        {
+            let (_source_tx, mut source_rx) = tokio::io::duplex(64);
+            let (mut sink_tx, _sink_rx) = tokio::io::duplex(64);
+            let activity = RelayActivity::new();
+            let deadline = Instant::now() + wait;
+            let start = Instant::now();
+            let error = tokio::time::timeout(
+                Duration::from_secs(1),
+                copy_one_way_plain(
+                    &mut source_rx,
+                    &mut sink_tx,
+                    Duration::from_secs(5),
+                    &activity,
+                    u64::MAX,
+                    u64::MAX,
+                    deadline,
+                ),
+            )
+            .await
+            .expect("quiet copy must wake at lifetime deadline")
+            .expect_err("quiet copy must time out");
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert!(start.elapsed() >= wait / 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_write_pending_sink_wakes_at_idle_and_lifetime_deadlines() {
+        let wait = Duration::from_millis(40);
+        {
+            let activity = RelayActivity::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut records = 0;
+            let mut writer = PendingWriter;
+            let start = Instant::now();
+            let error = tokio::time::timeout(
+                Duration::from_secs(1),
+                write_all_with_idle(
+                    &mut writer,
+                    b"data",
+                    wait,
+                    &activity,
+                    deadline,
+                    &mut records,
+                    u64::MAX,
+                ),
+            )
+            .await
+            .expect("pending write must wake at idle deadline")
+            .expect_err("pending write must time out");
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert!(start.elapsed() >= wait / 2);
+        }
+        {
+            let activity = RelayActivity::new();
+            let deadline = Instant::now() + wait;
+            let mut records = 0;
+            let mut writer = PendingWriter;
+            let start = Instant::now();
+            let error = tokio::time::timeout(
+                Duration::from_secs(1),
+                write_all_with_idle(
+                    &mut writer,
+                    b"data",
+                    Duration::from_secs(5),
+                    &activity,
+                    deadline,
+                    &mut records,
+                    u64::MAX,
+                ),
+            )
+            .await
+            .expect("pending write must wake at lifetime deadline")
+            .expect_err("pending write must time out");
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert!(start.elapsed() >= wait / 2);
+        }
     }
 }

@@ -335,6 +335,8 @@ pub struct V2ServerConfig {
     tcp_active_limiter: Arc<StreamLimiter>,
     tcp_dial_limiter: Arc<StreamLimiter>,
     udp_receive_budget: Arc<UdpReceiveBudget>,
+    direct_splice_limiter: Option<Arc<Semaphore>>,
+    direct_splice_pipe_size: usize,
     /// Test-only override allowing one loopback destination for UDP flows.
     #[cfg(test)]
     allowed_private_udp_target: Option<Ipv4Addr>,
@@ -365,6 +367,8 @@ impl V2ServerConfig {
             tcp_active_limiter: Arc::new(StreamLimiter::new()),
             tcp_dial_limiter: Arc::new(StreamLimiter::new()),
             udp_receive_budget: Arc::new(UdpReceiveBudget::new(DEFAULT_UDP_RECEIVE_BUFFER_BYTES)),
+            direct_splice_limiter: None,
+            direct_splice_pipe_size: 0,
             #[cfg(test)]
             allowed_private_udp_target: None,
         }
@@ -389,6 +393,24 @@ impl V2ServerConfig {
     pub fn with_max_direct_per_user(mut self, max_direct_per_user: usize) -> Self {
         self.max_direct_per_user = max_direct_per_user.min(MAX_DIRECT_PER_USER);
         self
+    }
+
+    /// Shares one splice permit pool and pipe-size budget with v1 Vision.
+    ///
+    /// Each Direct kTLS upgrade reserves two permits non-blocking for both
+    /// relay directions. The configured pipe size is capped at 128 KiB and
+    /// rounded down to a valid power of two. Without this budget Direct uses
+    /// its bounded local pipe-page pool.
+    pub fn with_direct_splice_budget(mut self, permits: Arc<Semaphore>, pipe_size: usize) -> Self {
+        self.direct_splice_limiter = Some(permits);
+        self.direct_splice_pipe_size = pipe_size;
+        self
+    }
+
+    pub(crate) fn direct_splice_budget(&self) -> Option<(&Arc<Semaphore>, usize)> {
+        self.direct_splice_limiter
+            .as_ref()
+            .map(|permits| (permits, self.direct_splice_pipe_size))
     }
 
     /// Sets the global active UDP stream cap, clamped to
@@ -3969,6 +3991,20 @@ mod tests {
 
         let config = config.with_max_direct_per_user(0);
         assert!(config.try_acquire_direct_slot("alice").is_none());
+    }
+
+    #[test]
+    fn direct_splice_budget_defaults_none_and_builder_shares_permits() {
+        let (config, _) = test_server_config_and_client_tls();
+        assert!(config.direct_splice_budget().is_none());
+
+        let permits = Arc::new(Semaphore::new(7));
+        let config = config.with_direct_splice_budget(Arc::clone(&permits), 64 * 1024);
+        let (stored, pipe_size) = config
+            .direct_splice_budget()
+            .expect("shared direct splice budget");
+        assert!(Arc::ptr_eq(stored, &permits));
+        assert_eq!(pipe_size, 64 * 1024);
     }
 
     #[test]

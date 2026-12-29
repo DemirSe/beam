@@ -572,7 +572,7 @@ async fn async_main(
             build_tls_config(&config)
                 .with_context(|| format!("invalid runtime configuration in `{config_path}`"))?
                 .with_connection_limiter(Arc::clone(&authenticated))
-                .with_splice_limiter(splice_permits)
+                .with_splice_limiter(Arc::clone(&splice_permits))
                 .with_relay_pipe_size(relay_pipe_size),
         )),
         None => None,
@@ -588,9 +588,9 @@ async fn async_main(
     let (v2_shutdown_tx, v2_shutdown_rx) = tokio::sync::watch::channel(false);
     let v2_task = if let Some(v2) = &config.v2 {
         let v2_cfg = Arc::new(
-            build_v2_server_config(v2, &config.limits, true).with_context(|| {
-                format!("invalid [v2] runtime configuration in `{config_path}`")
-            })?,
+            build_v2_server_config(v2, &config.limits, true)
+                .with_context(|| format!("invalid [v2] runtime configuration in `{config_path}`"))?
+                .with_direct_splice_budget(Arc::clone(&splice_permits), relay_pipe_size),
         );
         let v2_listener = bind_listener(v2.listen, config.limits.listen_backlog)?;
         tracing::info!(

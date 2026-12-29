@@ -43,9 +43,12 @@ const WRITER_BATCH_MAX_FRAMES: usize = 16;
 const WRITER_BATCH_MAX_BYTES: usize = 64 * 1024;
 /// Bounded inbound TCP frame queue per stream.
 const STREAM_RX_QUEUE: usize = 32;
-/// Bounded scheduler yields when a TCP stream's inbound queue is transiently
-/// full, so the lane reader does not reset a live stream on a receive burst.
-const STREAM_RX_BACKPRESSURE_YIELDS: u32 = 128;
+/// Maximum time the lane reader waits for a full TCP stream inbound queue to
+/// drain before resetting only that stream.
+const STREAM_RX_BACKPRESSURE_DEADLINE: Duration = Duration::from_secs(1);
+/// Re-check interval while waiting on a full TCP stream queue so a removed or
+/// closed stream is noticed without waiting for the full deadline.
+const STREAM_RX_BACKPRESSURE_RECHECK: Duration = Duration::from_millis(5);
 /// Bounded inbound UDP reply queue per UDP stream.
 const UDP_RX_QUEUE: usize = 64;
 /// Maximum concurrent in-flight pings.
@@ -1030,66 +1033,143 @@ async fn run_keepalive_loop(
     }
 }
 
+fn remove_closed_tcp_stream(streams: &StreamMap, stream_id: u32, closed: &Arc<AtomicBool>) {
+    let Ok(mut map) = streams.lock() else {
+        return;
+    };
+    let matches = map
+        .get(&stream_id)
+        .is_some_and(|entry| entry.kind == StreamKind::Tcp && Arc::ptr_eq(&entry.closed, closed));
+    if matches && let Some(entry) = map.remove(&stream_id) {
+        entry.closed.store(true, Ordering::Release);
+    }
+}
+
+fn reset_stalled_tcp_stream(
+    streams: &StreamMap,
+    stream_id: u32,
+    closed: &Arc<AtomicBool>,
+    closer: &CloseDelivery,
+) {
+    let stalled = {
+        let Ok(mut map) = streams.lock() else {
+            return;
+        };
+        let matches = map.get(&stream_id).is_some_and(|entry| {
+            entry.kind == StreamKind::Tcp && Arc::ptr_eq(&entry.closed, closed)
+        });
+        if matches {
+            map.remove(&stream_id)
+        } else {
+            None
+        }
+    };
+    let Some(entry) = stalled else {
+        return;
+    };
+    if entry.closed.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    entry.record_close(CloseCode::Reset);
+    let _ = entry.tx.try_send(StreamEvent::Close(CloseCode::Reset));
+    closer.send_close(stream_id, CloseCode::Reset);
+}
+
 /// Queues one ordered event to a registered TCP stream. A transiently full
-/// queue yields the lane reader to the scheduler for bounded retries so the
-/// consumer can drain; a queue that stays full resets only that stream.
-/// Unknown or UDP ids are ignored.
+/// queue waits up to [`STREAM_RX_BACKPRESSURE_DEADLINE`] for the consumer to
+/// drain; a queue that stays full resets only that stream. The streams mutex
+/// is never held across an await, and liveness is re-checked while waiting.
+/// Unknown, removed, closed, or UDP ids are ignored.
 async fn route_tcp_event(
     streams: &StreamMap,
     stream_id: u32,
     event: StreamEvent,
     closer: &CloseDelivery,
 ) {
+    let closed = {
+        let Ok(map) = streams.lock() else {
+            return;
+        };
+        let Some(entry) = map.get(&stream_id) else {
+            return;
+        };
+        if entry.kind != StreamKind::Tcp || entry.closed.load(Ordering::Acquire) {
+            return;
+        }
+        Arc::clone(&entry.closed)
+    };
     let mut pending = Some(event);
-    for attempt in 0..STREAM_RX_BACKPRESSURE_YIELDS {
-        let (yielded, stalled) = {
-            let Ok(mut map) = streams.lock() else {
+    let deadline = tokio::time::Instant::now() + STREAM_RX_BACKPRESSURE_DEADLINE;
+    loop {
+        let current = {
+            let Ok(map) = streams.lock() else {
                 return;
             };
             let Some(entry) = map.get(&stream_id) else {
                 return;
             };
-            if entry.kind != StreamKind::Tcp {
+            if entry.kind != StreamKind::Tcp
+                || entry.closed.load(Ordering::Acquire)
+                || !Arc::ptr_eq(&entry.closed, &closed)
+            {
                 return;
             }
             let Some(current) = pending.take() else {
                 return;
             };
-            match entry.tx.try_send(current) {
-                Ok(()) => (false, None),
-                Err(mpsc::error::TrySendError::Full(returned)) => {
-                    pending = Some(returned);
-                    if attempt + 1 == STREAM_RX_BACKPRESSURE_YIELDS {
-                        (false, map.remove(&stream_id))
-                    } else {
-                        (true, None)
+            (entry.tx.clone(), current)
+        };
+        let (tx, event) = current;
+        match tx.try_send(event) {
+            Ok(()) => return,
+            Err(mpsc::error::TrySendError::Full(returned)) => pending = Some(returned),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                remove_closed_tcp_stream(streams, stream_id, &closed);
+                return;
+            }
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            reset_stalled_tcp_stream(streams, stream_id, &closed, closer);
+            return;
+        }
+        let wait = (deadline - now).min(STREAM_RX_BACKPRESSURE_RECHECK);
+        tokio::select! {
+            biased;
+            permit = tx.reserve() => match permit {
+                Ok(permit) => {
+                    let live = {
+                        let Ok(map) = streams.lock() else {
+                            return;
+                        };
+                        map.get(&stream_id).is_some_and(|entry| {
+                            entry.kind == StreamKind::Tcp
+                                && !entry.closed.load(Ordering::Acquire)
+                                && Arc::ptr_eq(&entry.closed, &closed)
+                        })
+                    };
+                    if !live {
+                        return;
                     }
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    if let Some(entry) = map.remove(&stream_id) {
-                        entry.closed.store(true, Ordering::Release);
+                    if let Some(event) = pending.take() {
+                        permit.send(event);
                     }
                     return;
                 }
-            }
-        };
-        if let Some(entry) = stalled {
-            entry.closed.store(true, Ordering::Release);
-            entry.record_close(CloseCode::Reset);
-            let _ = entry.tx.try_send(StreamEvent::Close(CloseCode::Reset));
-            closer.send_close(stream_id, CloseCode::Reset);
-            return;
+                Err(_) => {
+                    remove_closed_tcp_stream(streams, stream_id, &closed);
+                    return;
+                }
+            },
+            () = tokio::time::sleep(wait) => {}
         }
-        if !yielded {
-            return;
-        }
-        tokio::task::yield_now().await;
     }
 }
 
-/// Dispatches one inbound frame. TCP events may yield boundedly when a
-/// per-stream queue is transiently full; a permanently full queue resets only
-/// that stream without stalling the lane reader indefinitely.
+/// Dispatches one inbound frame. TCP events may wait boundedly when a
+/// per-stream queue is transiently full; a stuck full queue resets only that
+/// stream after the backpressure deadline without stalling the lane reader
+/// indefinitely.
 async fn handle_inbound_frame(
     frame: Frame,
     streams: &StreamMap,
@@ -3284,7 +3364,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn full_stalled_stream_does_not_block_other_frames() {
         use tokio::io::AsyncReadExt;
 
@@ -3423,7 +3503,7 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn full_tcp_queue_yields_until_consumer_drains() {
         let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
         let pending_pings: Arc<Mutex<HashMap<u64, oneshot::Sender<u64>>>> =
@@ -3475,7 +3555,205 @@ mod tests {
         assert!(outbound_rx.try_recv().is_err());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn full_tcp_queue_drains_after_brief_consumer_delay_in_order() {
+        let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let pending_pings: Arc<Mutex<HashMap<u64, oneshot::Sender<u64>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (outbound, mut outbound_rx) = outbound_channel(4);
+        let closer = test_closer(outbound);
+        let (tx, mut rx) = mpsc::channel::<StreamEvent>(STREAM_RX_QUEUE);
+        for index in 0..STREAM_RX_QUEUE {
+            tx.try_send(StreamEvent::Data(Bytes::from(vec![index as u8])))
+                .expect("fill queue");
+        }
+        let closed = Arc::new(AtomicBool::new(false));
+        let close_code = Arc::new(OnceLock::new());
+        streams.lock().expect("streams lock").insert(
+            6,
+            StreamEntry {
+                kind: StreamKind::Tcp,
+                tx,
+                closed: Arc::clone(&closed),
+                close_code: Arc::clone(&close_code),
+            },
+        );
+        let drain = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let mut events = Vec::with_capacity(STREAM_RX_QUEUE + 1);
+            for _ in 0..=STREAM_RX_QUEUE {
+                match rx.recv().await.expect("route keeps queue open") {
+                    StreamEvent::Data(data) => events.push(data),
+                    _ => panic!("unexpected close or half-close"),
+                }
+            }
+            events
+        });
+        handle_inbound_frame(
+            Frame::StreamData {
+                stream_id: 6,
+                data: Bytes::from_static(b"overflow"),
+            },
+            &streams,
+            &pending_pings,
+            &closer,
+        )
+        .await;
+        assert!(streams.lock().expect("streams lock").contains_key(&6));
+        assert!(!closed.load(Ordering::Acquire));
+        assert!(close_code.get().is_none());
+        assert!(outbound_rx.try_recv().is_err());
+        let events = drain.await.expect("drain task");
+        assert_eq!(events.len(), STREAM_RX_QUEUE + 1);
+        for (index, data) in events[..STREAM_RX_QUEUE].iter().enumerate() {
+            assert_eq!(data.as_ref(), &[index as u8]);
+        }
+        assert_eq!(events[STREAM_RX_QUEUE].as_ref(), b"overflow");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_tcp_queue_resets_stalled_stream_at_deadline() {
+        let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let pending_pings: Arc<Mutex<HashMap<u64, oneshot::Sender<u64>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (outbound, mut outbound_rx) = outbound_channel(4);
+        let closer = test_closer(outbound);
+        let (tx, _rx) = mpsc::channel::<StreamEvent>(STREAM_RX_QUEUE);
+        for _ in 0..STREAM_RX_QUEUE {
+            tx.try_send(StreamEvent::Data(Bytes::from_static(b"q")))
+                .expect("fill queue");
+        }
+        let closed = Arc::new(AtomicBool::new(false));
+        let close_code = Arc::new(OnceLock::new());
+        streams.lock().expect("streams lock").insert(
+            7,
+            StreamEntry {
+                kind: StreamKind::Tcp,
+                tx,
+                closed: Arc::clone(&closed),
+                close_code: Arc::clone(&close_code),
+            },
+        );
+        let start = tokio::time::Instant::now();
+        handle_inbound_frame(
+            Frame::StreamData {
+                stream_id: 7,
+                data: Bytes::from_static(b"overflow"),
+            },
+            &streams,
+            &pending_pings,
+            &closer,
+        )
+        .await;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= STREAM_RX_BACKPRESSURE_DEADLINE,
+            "stalled queue reset before deadline: {elapsed:?}"
+        );
+        assert!(
+            elapsed <= STREAM_RX_BACKPRESSURE_DEADLINE + STREAM_RX_BACKPRESSURE_RECHECK,
+            "stalled queue reset past deadline bound: {elapsed:?}"
+        );
+        assert!(streams.lock().expect("streams lock").is_empty());
+        assert!(closed.load(Ordering::Acquire));
+        assert_eq!(close_code.get(), Some(&CloseCode::Reset));
+        assert_eq!(
+            outbound_rx.try_recv().expect("reset close sent"),
+            Frame::StreamClose {
+                stream_id: 7,
+                code: CloseCode::Reset,
+            }
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_tcp_queue_handles_stream_removed_while_waiting() {
+        let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let pending_pings: Arc<Mutex<HashMap<u64, oneshot::Sender<u64>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (outbound, mut outbound_rx) = outbound_channel(4);
+        let closer = test_closer(outbound);
+        let (tx, _rx) = mpsc::channel::<StreamEvent>(STREAM_RX_QUEUE);
+        for _ in 0..STREAM_RX_QUEUE {
+            tx.try_send(StreamEvent::Data(Bytes::from_static(b"q")))
+                .expect("fill queue");
+        }
+        let closed = Arc::new(AtomicBool::new(false));
+        let close_code = Arc::new(OnceLock::new());
+        streams.lock().expect("streams lock").insert(
+            8,
+            StreamEntry {
+                kind: StreamKind::Tcp,
+                tx,
+                closed: Arc::clone(&closed),
+                close_code: Arc::clone(&close_code),
+            },
+        );
+        let task_streams = Arc::clone(&streams);
+        let task = tokio::spawn(async move {
+            handle_inbound_frame(
+                Frame::StreamData {
+                    stream_id: 8,
+                    data: Bytes::from_static(b"overflow"),
+                },
+                &task_streams,
+                &pending_pings,
+                &closer,
+            )
+            .await;
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !task.is_finished(),
+            "route must be waiting on the full queue"
+        );
+        let removed = streams.lock().expect("streams lock").remove(&8);
+        assert!(removed.is_some());
+        tokio::time::timeout(Duration::from_millis(100), task)
+            .await
+            .expect("route must notice removal before deadline")
+            .expect("route task join");
+        assert!(!closed.load(Ordering::Acquire));
+        assert!(close_code.get().is_none());
+        assert!(outbound_rx.try_recv().is_err());
+    }
+
     #[tokio::test]
+    async fn closed_tcp_stream_entry_is_ignored_without_reset() {
+        let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let pending_pings: Arc<Mutex<HashMap<u64, oneshot::Sender<u64>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (outbound, mut outbound_rx) = outbound_channel(4);
+        let closer = test_closer(outbound);
+        let (tx, _rx) = mpsc::channel::<StreamEvent>(STREAM_RX_QUEUE);
+        let closed = Arc::new(AtomicBool::new(true));
+        let close_code = Arc::new(OnceLock::new());
+        streams.lock().expect("streams lock").insert(
+            9,
+            StreamEntry {
+                kind: StreamKind::Tcp,
+                tx,
+                closed: Arc::clone(&closed),
+                close_code: Arc::clone(&close_code),
+            },
+        );
+        handle_inbound_frame(
+            Frame::StreamData {
+                stream_id: 9,
+                data: Bytes::from_static(b"late"),
+            },
+            &streams,
+            &pending_pings,
+            &closer,
+        )
+        .await;
+        assert!(streams.lock().expect("streams lock").contains_key(&9));
+        assert!(closed.load(Ordering::Acquire));
+        assert!(close_code.get().is_none());
+        assert!(outbound_rx.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn half_close_while_queue_full_resets_stalled_stream() {
         use tokio::io::AsyncReadExt;
 
@@ -3975,7 +4253,7 @@ mod tests {
             .expect("keepalive task join");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn full_outbound_queue_delivers_stalled_stream_close_when_space_frees() {
         let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
         let pending_pings: Arc<Mutex<HashMap<u64, oneshot::Sender<u64>>>> =

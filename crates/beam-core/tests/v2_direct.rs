@@ -1509,7 +1509,7 @@ enum PostAckAction {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn direct_post_auth_ack_failures_are_client_errors() {
+async fn direct_pre_ack_eof_is_ambiguous_and_other_failures_are_client_errors() {
     let _guard = test_guard().await;
     timeout(TEST_TIMEOUT, async {
         let TlsMaterial {
@@ -1601,21 +1601,16 @@ async fn direct_post_auth_ack_failures_are_client_errors() {
 
             let error = open_direct_tcp(addr, &client, target.clone())
                 .await
-                .expect_err("post-AuthAck failure must be a hard Client error");
+                .expect_err("post-AuthAck failure must be classified");
             assert!(
                 !error.is_unsupported(),
                 "{action:?} became Unsupported: {error:?}"
             );
-            assert!(
-                matches!(&error, DirectError::Client(_)),
-                "{action:?}: {error:?}"
-            );
             match action {
-                PostAckAction::CleanEof => assert!(matches!(
-                    &error,
-                    DirectError::Client(V2ClientError::Io(error))
-                        if error.kind() == ErrorKind::UnexpectedEof
-                )),
+                PostAckAction::CleanEof => assert!(
+                    matches!(&error, DirectError::Ambiguous),
+                    "{action:?} must be retryable Ambiguous: {error:?}"
+                ),
                 PostAckAction::Truncated => assert!(matches!(
                     &error,
                     DirectError::Client(V2ClientError::Frame(FrameError::Truncated))
