@@ -8565,7 +8565,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn tcp_open_releases_dial_and_active_permits_on_success_error_and_abort() {
-        timeout(Duration::from_secs(8), async {
+        timeout(Duration::from_secs(10), async {
             let (config, _) = test_server_config_and_client_tls();
             let config = Arc::new(
                 config
@@ -8653,7 +8653,8 @@ mod tests {
                 22,
                 &shutdown_tx,
             ));
-            let close = timeout(Duration::from_secs(2), control_rx.recv())
+            // Windows retries loopback SYNs for ~2 s before returning WSAECONNREFUSED.
+            let close = timeout(Duration::from_secs(5), control_rx.recv())
                 .await
                 .expect("dial error close timed out")
                 .expect("control lane closed");
