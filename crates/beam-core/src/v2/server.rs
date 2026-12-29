@@ -91,6 +91,8 @@ const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const UDP_TARGET_CACHE_TTL: Duration = Duration::from_secs(30);
 /// Maximum concurrent off-loop UDP DNS-resolution or WouldBlock send tasks per connection.
 const MAX_IN_FLIGHT_UDP_OPS: usize = 16;
+/// Maximum cached UDP destinations per stream.
+const UDP_TARGET_CACHE_MAX: usize = 16;
 /// Bounded wait when forwarding client TCP upload data to a temporarily full target queue.
 const STREAM_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bounded wait to enqueue a critical control frame (`Pong`, `StreamClose`).
@@ -287,6 +289,9 @@ pub struct V2ServerConfig {
     /// Maximum concurrent dedicated `Direct` connections per identity.
     pub max_direct_per_user: usize,
     direct_limiter: Arc<DirectUserLimiter>,
+    /// Test-only override allowing one loopback destination for UDP flows.
+    #[cfg(test)]
+    allowed_private_udp_target: Option<Ipv4Addr>,
 }
 
 impl V2ServerConfig {
@@ -303,6 +308,8 @@ impl V2ServerConfig {
             max_streams_per_conn: DEFAULT_MAX_STREAMS_PER_CONN,
             max_direct_per_user: DEFAULT_MAX_DIRECT_PER_USER,
             direct_limiter: Arc::new(DirectUserLimiter::default()),
+            #[cfg(test)]
+            allowed_private_udp_target: None,
         }
     }
 
@@ -437,23 +444,72 @@ impl TargetError {
     }
 }
 
+/// One cached UDP destination target for a stream.
 #[derive(Clone)]
 struct CachedUdpTarget {
-    target: TargetAddr,
     dest: SocketAddr,
     /// `None` for literal IPv4 targets; `Some(deadline)` for resolved domains.
     expires_at: Option<tokio::time::Instant>,
-    /// True while one cold-DNS lookup is already in flight for this stream.
+    /// True while one cold-DNS lookup is already in flight for this target.
     resolving: bool,
-    /// Bumped whenever the cached target changes so stale DNS work cannot win
-    /// and pending send retries for a prior target are cancelled.
-    generation: u64,
+    /// Per-entry token so stale lookup completions cannot overwrite newer state.
+    token: u64,
 }
 
 struct UdpStreamState {
     /// False once the stream is removed or the channel loop shuts down.
     alive: bool,
-    cache: CachedUdpTarget,
+    next_token: u64,
+    /// Bounded per-stream cache keyed by wire target.
+    targets: HashMap<TargetAddr, CachedUdpTarget>,
+}
+
+impl UdpStreamState {
+    fn new() -> Self {
+        Self {
+            alive: true,
+            next_token: 1,
+            targets: HashMap::new(),
+        }
+    }
+
+    fn fresh_token(&mut self) -> u64 {
+        let token = self.next_token;
+        self.next_token = self.next_token.wrapping_add(1).max(1);
+        token
+    }
+}
+
+#[derive(Clone, Copy)]
+struct UdpEgressPolicy {
+    allow_private_egress: bool,
+    #[cfg(test)]
+    allowed_private_udp_target: Option<Ipv4Addr>,
+}
+
+impl UdpEgressPolicy {
+    fn from_config(config: &V2ServerConfig) -> Self {
+        Self {
+            allow_private_egress: config.allow_private_egress,
+            #[cfg(test)]
+            allowed_private_udp_target: config.allowed_private_udp_target,
+        }
+    }
+
+    fn allows_ipv4(self, ip: Ipv4Addr) -> bool {
+        if self.allow_private_egress {
+            return true;
+        }
+        #[cfg(test)]
+        if self.allowed_private_udp_target == Some(ip) {
+            return true;
+        }
+        !is_private_egress_ip(IpAddr::V4(ip))
+    }
+}
+
+fn udp_egress_allows(config: &V2ServerConfig, ip: Ipv4Addr) -> bool {
+    UdpEgressPolicy::from_config(config).allows_ipv4(ip)
 }
 
 struct UdpSocketSlotState {
@@ -517,46 +573,101 @@ fn lock_udp_state(state: &Mutex<UdpStreamState>) -> MutexGuard<'_, UdpStreamStat
     state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn update_literal_udp_cache(cache: &mut CachedUdpTarget, target: &TargetAddr, dest: SocketAddr) {
-    if cache.target != *target {
-        cache.generation = cache.generation.wrapping_add(1);
-    }
-    cache.target = target.clone();
-    cache.dest = dest;
-    cache.expires_at = None;
+fn prune_expired_udp_targets(state: &mut UdpStreamState, now: tokio::time::Instant) {
+    state
+        .targets
+        .retain(|_, entry| entry.resolving || entry.expires_at.is_none_or(|expires| now < expires));
 }
 
-/// Applies a DNS completion only if the stream is alive; stale generations clear
-/// their own `resolving` flag without overwriting newer cache state.
-///
-/// On success the cache target is replaced by `target`, and a target change
-/// bumps the generation. Returns the generation the caller must use for
-/// follow-up sends and closes, or `None` when the completion is stale or the
-/// stream is dead. Pending retries for the prior target are invalidated by the
-/// generation bump rather than sent to their captured destination.
+/// Ensures one cache slot is free for a new target, lazily dropping expired
+/// domains first and then evicting a non-resolving entry when full. Returns
+/// false when every slot holds an in-flight lookup.
+fn ensure_udp_target_capacity(state: &mut UdpStreamState, now: tokio::time::Instant) -> bool {
+    if state.targets.len() < UDP_TARGET_CACHE_MAX {
+        return true;
+    }
+    prune_expired_udp_targets(state, now);
+    if state.targets.len() < UDP_TARGET_CACHE_MAX {
+        return true;
+    }
+    let victim = state
+        .targets
+        .iter()
+        .filter(|(_, entry)| !entry.resolving)
+        .min_by_key(|(_, entry)| (entry.expires_at.is_some(), entry.expires_at))
+        .map(|(target, _)| target.clone());
+    match victim {
+        Some(target) => {
+            state.targets.remove(&target);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Caches a literal IPv4 destination with no TTL, returning its entry token.
+fn cache_literal_udp_target(
+    state: &mut UdpStreamState,
+    target: &TargetAddr,
+    dest: SocketAddr,
+    now: tokio::time::Instant,
+) -> Option<u64> {
+    prune_expired_udp_targets(state, now);
+    if let Some(entry) = state.targets.get_mut(target) {
+        entry.dest = dest;
+        entry.expires_at = None;
+        entry.resolving = false;
+        return Some(entry.token);
+    }
+    if !ensure_udp_target_capacity(state, now) {
+        return None;
+    }
+    let token = state.fresh_token();
+    state.targets.insert(
+        target.clone(),
+        CachedUdpTarget {
+            dest,
+            expires_at: None,
+            resolving: false,
+            token,
+        },
+    );
+    Some(token)
+}
+
+/// Applies a DNS completion only when the stream is alive and the target entry
+/// still holds the same pending lookup token. `None` removes the entry after a
+/// failed lookup so a later datagram can retry.
 fn complete_udp_dns_lookup(
     state: &mut UdpStreamState,
-    generation: u64,
     target: &TargetAddr,
+    token: u64,
     resolved: Option<(SocketAddr, tokio::time::Instant)>,
-) -> Option<u64> {
+) -> bool {
     if !state.alive {
-        return None;
+        return false;
     }
-    let current = state.cache.generation == generation;
-    state.cache.resolving = false;
-    if !current {
-        return None;
+    let matches = state
+        .targets
+        .get(target)
+        .is_some_and(|entry| entry.resolving && entry.token == token);
+    if !matches {
+        return false;
     }
-    if let Some((dest, expires_at)) = resolved {
-        if state.cache.target != *target {
-            state.cache.generation = state.cache.generation.wrapping_add(1);
+    match resolved {
+        Some((dest, expires_at)) => {
+            if let Some(entry) = state.targets.get_mut(target) {
+                entry.dest = dest;
+                entry.expires_at = Some(expires_at);
+                entry.resolving = false;
+            }
+            true
         }
-        state.cache.target = target.clone();
-        state.cache.dest = dest;
-        state.cache.expires_at = Some(expires_at);
+        None => {
+            state.targets.remove(target);
+            true
+        }
     }
-    Some(state.cache.generation)
 }
 
 fn udp_cache_hit(
@@ -564,10 +675,11 @@ fn udp_cache_hit(
     target: &TargetAddr,
     now: tokio::time::Instant,
 ) -> Option<SocketAddr> {
-    (state.alive
-        && state.cache.target == *target
-        && state.cache.expires_at.is_none_or(|exp| now < exp))
-    .then_some(state.cache.dest)
+    if !state.alive {
+        return None;
+    }
+    let entry = state.targets.get(target)?;
+    (!entry.resolving && entry.expires_at.is_none_or(|expires| now < expires)).then_some(entry.dest)
 }
 
 enum TargetInput {
@@ -1951,21 +2063,21 @@ fn spawn_overflow_drain(
     });
 }
 
-/// Sends one UDP datagram while re-checking liveness and generation under the
-/// stream-state lock before each non-blocking send attempt.
+/// Sends one UDP datagram while re-checking stream liveness before each
+/// non-blocking send attempt. Cancellation follows only stream liveness so
+/// cache changes for other targets never cancel a retry.
 async fn send_udp_gated(
     state: &Arc<Mutex<UdpStreamState>>,
     socket: &UdpSocket,
     data: &[u8],
     dest: SocketAddr,
-    generation: u64,
     dial_timeout: Duration,
 ) -> UdpSendOutcome {
     let send = async {
         loop {
             let attempt = {
                 let guard = lock_udp_state(state);
-                if !guard.alive || guard.cache.generation != generation {
+                if !guard.alive {
                     return UdpSendOutcome::Cancelled;
                 }
                 socket.try_send_to(data, dest)
@@ -1987,18 +2099,17 @@ async fn send_udp_gated(
     }
 }
 
-/// Claims the stream under the state lock when it is alive and its cache
-/// generation matches, then awaits a bounded close enqueue so a temporarily
-/// full queue delays the close instead of shutting down unrelated flows.
+/// Claims the stream under the state lock when it is alive, then awaits a
+/// bounded close enqueue so a temporarily full queue delays the close instead
+/// of shutting down unrelated flows.
 #[allow(clippy::too_many_arguments)]
-async fn close_udp_stream_if_current(
+async fn close_udp_stream_if_alive(
     state: &Arc<Mutex<UdpStreamState>>,
     out_tx: &mpsc::Sender<Frame>,
     cleanup_tx: &mpsc::Sender<(u32, u64)>,
     shutdown_tx: &mpsc::Sender<()>,
     stream_id: u32,
     token: u64,
-    generation: u64,
     code: CloseCode,
 ) {
     let Ok(permit) = cleanup_tx.reserve().await else {
@@ -2006,7 +2117,7 @@ async fn close_udp_stream_if_current(
     };
     {
         let mut guard = lock_udp_state(state);
-        if !guard.alive || guard.cache.generation != generation {
+        if !guard.alive {
             return;
         }
         guard.alive = false;
@@ -2026,10 +2137,17 @@ enum UdpSendOutcome {
 }
 
 enum UdpDispatchOutcome {
-    Keep,
+    /// The datagram was sent or queued for a bounded retry.
+    Accepted,
+    /// A bounded domain lookup started; activity refreshes on success.
+    Pending,
+    /// The datagram was rejected or dropped without closing the stream.
+    Dropped,
+    /// Fatal stream-local failure requiring a close frame.
     Close(CloseCode),
 }
 
+#[derive(Clone)]
 struct UdpStreamContext {
     stream_id: u32,
     token: u64,
@@ -2038,210 +2156,280 @@ struct UdpStreamContext {
     shutdown_tx: mpsc::Sender<()>,
     config: Arc<V2ServerConfig>,
     udp_ops: Arc<Semaphore>,
+    activity_tx: mpsc::Sender<()>,
 }
 
-/// Sends one UDP datagram on a bound socket without awaiting in the demux loop.
-///
-/// Cached and literal IPv4 destinations use a non-blocking `try_send_to` fast
-/// path. Domain cache misses and `WouldBlock` sends acquire a permit from
-/// `udp_ops` (dropping on saturation), coalesce to one in-flight lookup per
-/// stream, and check liveness plus cache generation before every mutation or
-/// wire side effect.
-fn dispatch_udp_datagram(
+/// Performs the non-blocking fast-path send for an allowed destination and
+/// falls back to one bounded off-loop retry on `WouldBlock`.
+fn send_udp_ready(
     socket: &Arc<UdpSocket>,
     state: &Arc<Mutex<UdpStreamState>>,
-    target: &TargetAddr,
     data: Bytes,
+    dest: SocketAddr,
     ctx: &UdpStreamContext,
 ) -> UdpDispatchOutcome {
-    let now = tokio::time::Instant::now();
-    let immediate_dest = {
-        let mut guard = lock_udp_state(state);
+    let send_result = {
+        let guard = lock_udp_state(state);
         if !guard.alive {
-            return UdpDispatchOutcome::Keep;
+            return UdpDispatchOutcome::Dropped;
         }
-        if let Some(dest) = udp_cache_hit(&guard, target, now) {
-            Some(dest)
-        } else {
-            match target {
-                TargetAddr::Ipv4(ip, port) => {
-                    if !ctx.config.allow_private_egress && is_private_egress_ip(IpAddr::V4(*ip)) {
-                        return UdpDispatchOutcome::Close(CloseCode::EgressBlocked);
-                    }
-                    let dest = SocketAddr::from((*ip, *port));
-                    update_literal_udp_cache(&mut guard.cache, target, dest);
-                    Some(dest)
-                }
-                TargetAddr::Domain(_, _) => None,
-            }
-        }
+        socket.try_send_to(&data, dest)
     };
-
-    if let Some(dest) = immediate_dest {
-        let (generation, send_result) = {
-            let guard = lock_udp_state(state);
-            if !guard.alive {
-                return UdpDispatchOutcome::Keep;
-            }
-            (guard.cache.generation, socket.try_send_to(&data, dest))
-        };
-        return match send_result {
-            Ok(_) => UdpDispatchOutcome::Keep,
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                let Ok(permit) = Arc::clone(&ctx.udp_ops).try_acquire_owned() else {
-                    return UdpDispatchOutcome::Keep;
-                };
-                let dial_timeout = ctx.config.dial_timeout;
-                let out_tx = ctx.out_tx.clone();
-                let cleanup_tx = ctx.cleanup_tx.clone();
-                let shutdown_tx = ctx.shutdown_tx.clone();
-                let stream_id = ctx.stream_id;
-                let token = ctx.token;
+    match send_result {
+        Ok(_) => UdpDispatchOutcome::Accepted,
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+            if let Ok(permit) = Arc::clone(&ctx.udp_ops).try_acquire_owned() {
                 let state = Arc::clone(state);
                 let socket = Arc::clone(socket);
+                let ctx = ctx.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    match send_udp_gated(&state, &socket, &data, dest, generation, dial_timeout)
-                        .await
-                    {
+                    let dial_timeout = ctx.config.dial_timeout;
+                    match send_udp_gated(&state, &socket, &data, dest, dial_timeout).await {
                         UdpSendOutcome::Sent | UdpSendOutcome::Cancelled => {}
                         UdpSendOutcome::Failed => {
-                            close_udp_stream_if_current(
+                            close_udp_stream_if_alive(
                                 &state,
-                                &out_tx,
-                                &cleanup_tx,
-                                &shutdown_tx,
-                                stream_id,
-                                token,
-                                generation,
+                                &ctx.out_tx,
+                                &ctx.cleanup_tx,
+                                &ctx.shutdown_tx,
+                                ctx.stream_id,
+                                ctx.token,
                                 CloseCode::Reset,
                             )
                             .await;
                         }
                         UdpSendOutcome::Timeout => {
-                            close_udp_stream_if_current(
+                            close_udp_stream_if_alive(
                                 &state,
-                                &out_tx,
-                                &cleanup_tx,
-                                &shutdown_tx,
-                                stream_id,
-                                token,
-                                generation,
+                                &ctx.out_tx,
+                                &ctx.cleanup_tx,
+                                &ctx.shutdown_tx,
+                                ctx.stream_id,
+                                ctx.token,
                                 CloseCode::Timeout,
                             )
                             .await;
                         }
                     }
                 });
-                UdpDispatchOutcome::Keep
             }
-            Err(_) => UdpDispatchOutcome::Close(CloseCode::Reset),
-        };
+            UdpDispatchOutcome::Accepted
+        }
+        Err(_) => UdpDispatchOutcome::Close(CloseCode::Reset),
+    }
+}
+
+/// Sends one UDP datagram on a bound socket without awaiting in the demux loop.
+///
+/// Literal and cached destinations use a non-blocking `try_send_to` fast path.
+/// Domain cache misses and `WouldBlock` sends acquire a permit from `udp_ops`
+/// (dropping on saturation). The per-stream target cache is bounded, literal
+/// entries have no TTL, domain entries expire lazily after 30 seconds, and at
+/// most one lookup is in flight per target. When `initial` is true, a domain
+/// resolution failure closes the new stream with the mapped close code; for an
+/// existing stream it drops only the datagram.
+fn dispatch_udp_datagram(
+    socket: &Arc<UdpSocket>,
+    state: &Arc<Mutex<UdpStreamState>>,
+    target: &TargetAddr,
+    data: Bytes,
+    ctx: &UdpStreamContext,
+    initial: bool,
+) -> UdpDispatchOutcome {
+    let now = tokio::time::Instant::now();
+    let mut ready_dest = None;
+    let mut domain_miss = false;
+    {
+        let mut guard = lock_udp_state(state);
+        if !guard.alive {
+            return UdpDispatchOutcome::Dropped;
+        }
+        prune_expired_udp_targets(&mut guard, now);
+        match target {
+            TargetAddr::Ipv4(ip, port) => {
+                if !udp_egress_allows(&ctx.config, *ip) {
+                    return UdpDispatchOutcome::Dropped;
+                }
+                let dest = SocketAddr::from((*ip, *port));
+                if cache_literal_udp_target(&mut guard, target, dest, now).is_none() {
+                    return UdpDispatchOutcome::Dropped;
+                }
+                ready_dest = Some(dest);
+            }
+            TargetAddr::Domain(_, _) => {
+                if let Some(dest) = udp_cache_hit(&guard, target, now) {
+                    ready_dest = Some(dest);
+                } else if guard
+                    .targets
+                    .get(target)
+                    .is_some_and(|entry| entry.resolving)
+                {
+                    return UdpDispatchOutcome::Dropped;
+                } else {
+                    domain_miss = true;
+                }
+            }
+        }
+    }
+    if let Some(dest) = ready_dest {
+        return send_udp_ready(socket, state, data, dest, ctx);
+    }
+    if !domain_miss {
+        return UdpDispatchOutcome::Dropped;
     }
 
     // Domain cache miss: single-flight bounded resolution off the demux loop.
     let Ok(permit) = Arc::clone(&ctx.udp_ops).try_acquire_owned() else {
-        return UdpDispatchOutcome::Keep;
+        return UdpDispatchOutcome::Dropped;
     };
-    let generation = {
+    let lookup = {
         let mut guard = lock_udp_state(state);
-        if !guard.alive || guard.cache.resolving {
-            return UdpDispatchOutcome::Keep;
+        if !guard.alive {
+            return UdpDispatchOutcome::Dropped;
         }
-        guard.cache.resolving = true;
-        guard.cache.generation
+        prune_expired_udp_targets(&mut guard, now);
+        let existing = guard
+            .targets
+            .get(target)
+            .map(|entry| (entry.resolving, entry.dest));
+        match existing {
+            Some((true, _)) => Err(None),
+            Some((false, dest)) => Err(Some(dest)),
+            None => {
+                if !ensure_udp_target_capacity(&mut guard, now) {
+                    Err(None)
+                } else {
+                    let token = guard.fresh_token();
+                    guard.targets.insert(
+                        target.clone(),
+                        CachedUdpTarget {
+                            dest: SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+                            expires_at: None,
+                            resolving: true,
+                            token,
+                        },
+                    );
+                    Ok(token)
+                }
+            }
+        }
+    };
+    let token = match lookup {
+        Ok(token) => token,
+        Err(Some(dest)) => {
+            drop(permit);
+            return send_udp_ready(socket, state, data, dest, ctx);
+        }
+        Err(None) => return UdpDispatchOutcome::Dropped,
     };
     let target = target.clone();
-    let config = Arc::clone(&ctx.config);
-    let out_tx = ctx.out_tx.clone();
-    let cleanup_tx = ctx.cleanup_tx.clone();
-    let shutdown_tx = ctx.shutdown_tx.clone();
-    let stream_id = ctx.stream_id;
-    let token = ctx.token;
+    let ctx = ctx.clone();
     let state = Arc::clone(state);
     let socket = Arc::clone(socket);
     tokio::spawn(async move {
         let _permit = permit;
-        let close_code = match resolve_target(&target, &config).await {
+        match resolve_target(&target, &ctx.config).await {
             Ok(addresses) => match addresses.first().copied() {
                 Some(dest) => {
-                    let expires = tokio::time::Instant::now()
-                        .checked_add(UDP_TARGET_CACHE_TTL)
-                        .unwrap_or_else(tokio::time::Instant::now);
-                    let Some(current_generation) = ({
+                    let now = tokio::time::Instant::now();
+                    let expires = now.checked_add(UDP_TARGET_CACHE_TTL).unwrap_or(now);
+                    let applied = {
                         let mut guard = lock_udp_state(&state);
-                        complete_udp_dns_lookup(
-                            &mut guard,
-                            generation,
-                            &target,
-                            Some((dest, expires)),
-                        )
-                    }) else {
-                        return;
+                        complete_udp_dns_lookup(&mut guard, &target, token, Some((dest, expires)))
                     };
-                    match send_udp_gated(
-                        &state,
-                        &socket,
-                        &data,
-                        dest,
-                        current_generation,
-                        config.dial_timeout,
-                    )
-                    .await
+                    if !applied {
+                        return;
+                    }
+                    match send_udp_gated(&state, &socket, &data, dest, ctx.config.dial_timeout)
+                        .await
                     {
-                        UdpSendOutcome::Sent | UdpSendOutcome::Cancelled => {}
+                        UdpSendOutcome::Sent => {
+                            let _ = ctx.activity_tx.try_send(());
+                        }
+                        UdpSendOutcome::Cancelled => {}
                         UdpSendOutcome::Failed => {
-                            close_udp_stream_if_current(
+                            close_udp_stream_if_alive(
                                 &state,
-                                &out_tx,
-                                &cleanup_tx,
-                                &shutdown_tx,
-                                stream_id,
-                                token,
-                                current_generation,
+                                &ctx.out_tx,
+                                &ctx.cleanup_tx,
+                                &ctx.shutdown_tx,
+                                ctx.stream_id,
+                                ctx.token,
                                 CloseCode::Reset,
                             )
                             .await;
                         }
                         UdpSendOutcome::Timeout => {
-                            close_udp_stream_if_current(
+                            close_udp_stream_if_alive(
                                 &state,
-                                &out_tx,
-                                &cleanup_tx,
-                                &shutdown_tx,
-                                stream_id,
-                                token,
-                                current_generation,
+                                &ctx.out_tx,
+                                &ctx.cleanup_tx,
+                                &ctx.shutdown_tx,
+                                ctx.stream_id,
+                                ctx.token,
                                 CloseCode::Timeout,
                             )
                             .await;
                         }
                     }
-                    return;
                 }
-                None => CloseCode::Rejected,
+                None => {
+                    finish_udp_lookup_failure(
+                        &state,
+                        &target,
+                        token,
+                        initial,
+                        CloseCode::Rejected,
+                        &ctx,
+                    )
+                    .await;
+                }
             },
-            Err(error) => error.close_code(),
-        };
-        let current_generation = {
-            let mut guard = lock_udp_state(&state);
-            complete_udp_dns_lookup(&mut guard, generation, &target, None)
-        };
-        if let Some(current_generation) = current_generation {
-            close_udp_stream_if_current(
-                &state,
-                &out_tx,
-                &cleanup_tx,
-                &shutdown_tx,
-                stream_id,
-                token,
-                current_generation,
-                close_code,
-            )
-            .await;
+            Err(error) => {
+                finish_udp_lookup_failure(
+                    &state,
+                    &target,
+                    token,
+                    initial,
+                    error.close_code(),
+                    &ctx,
+                )
+                .await;
+            }
         }
     });
-    UdpDispatchOutcome::Keep
+    UdpDispatchOutcome::Pending
+}
+
+async fn finish_udp_lookup_failure(
+    state: &Arc<Mutex<UdpStreamState>>,
+    target: &TargetAddr,
+    token: u64,
+    initial: bool,
+    code: CloseCode,
+    ctx: &UdpStreamContext,
+) {
+    let should_close = {
+        let mut guard = lock_udp_state(state);
+        if !guard.alive {
+            return;
+        }
+        complete_udp_dns_lookup(&mut guard, target, token, None);
+        initial
+    };
+    if should_close {
+        close_udp_stream_if_alive(
+            state,
+            &ctx.out_tx,
+            &ctx.cleanup_tx,
+            &ctx.shutdown_tx,
+            ctx.stream_id,
+            ctx.token,
+            code,
+        )
+        .await;
+    }
 }
 
 /// Binds one UDP stream off the demux loop, then runs its send/reply lifecycle.
@@ -2258,6 +2446,7 @@ async fn run_pending_udp_stream(
     udp_ops: Arc<Semaphore>,
     state: Arc<Mutex<UdpStreamState>>,
     socket_slot: Arc<UdpSocketSlot>,
+    activity_tx: mpsc::Sender<()>,
     activity_rx: mpsc::Receiver<()>,
     target: TargetAddr,
     data: Bytes,
@@ -2270,6 +2459,7 @@ async fn run_pending_udp_stream(
         shutdown_tx: shutdown_tx.clone(),
         config: Arc::clone(&config),
         udp_ops: Arc::clone(&udp_ops),
+        activity_tx,
     };
     let socket = match bind_udp_socket(config.dial_timeout).await {
         Ok(socket) => Arc::new(socket),
@@ -2296,14 +2486,20 @@ async fn run_pending_udp_stream(
         return;
     }
     let mut close_outcome = None;
-    match dispatch_udp_datagram(&socket, &state, &target, data, &ctx) {
-        UdpDispatchOutcome::Keep => {}
+    match dispatch_udp_datagram(&socket, &state, &target, data, &ctx, true) {
+        UdpDispatchOutcome::Accepted
+        | UdpDispatchOutcome::Pending
+        | UdpDispatchOutcome::Dropped => {}
         UdpDispatchOutcome::Close(code) => close_outcome = Some(code),
     }
     if close_outcome.is_none() {
         for (pending_target, pending_data) in socket_slot.install(Arc::clone(&socket)) {
-            match dispatch_udp_datagram(&socket, &state, &pending_target, pending_data, &ctx) {
-                UdpDispatchOutcome::Keep => {}
+            match dispatch_udp_datagram(&socket, &state, &pending_target, pending_data, &ctx, false)
+            {
+                UdpDispatchOutcome::Accepted => {
+                    let _ = ctx.activity_tx.try_send(());
+                }
+                UdpDispatchOutcome::Pending | UdpDispatchOutcome::Dropped => {}
                 UdpDispatchOutcome::Close(code) => {
                     close_outcome = Some(code);
                     break;
@@ -2339,6 +2535,7 @@ async fn run_pending_udp_stream(
         udp_budget,
         shutdown_tx,
         activity_rx,
+        UdpEgressPolicy::from_config(&config),
         UDP_IDLE_TIMEOUT,
     )
     .await;
@@ -2373,40 +2570,27 @@ fn handle_udp_datagram(
                     activity_tx,
                 },
             ..
-        }) => {
-            let _ = activity_tx.try_send(());
-            Some((*entry_token, Arc::clone(socket), Arc::clone(state)))
-        }
+        }) => Some((
+            *entry_token,
+            Arc::clone(socket),
+            Arc::clone(state),
+            activity_tx.clone(),
+        )),
         Some(_) => return control.send_close(stream_id, CloseCode::Rejected),
         None => None,
     };
 
-    let Some((stream_token, socket_slot, state)) = existing else {
+    let Some((stream_token, socket_slot, state, activity_tx)) = existing else {
         if streams.len() >= config.stream_limit() {
             return control.send_close(stream_id, CloseCode::Rejected);
         }
         // Literal IPv4 egress check runs synchronously with zero I/O.
-        let initial_dest = match &target {
-            TargetAddr::Ipv4(ip, port) => {
-                if !config.allow_private_egress && is_private_egress_ip(IpAddr::V4(*ip)) {
-                    return control.send_close(stream_id, CloseCode::EgressBlocked);
-                }
-                SocketAddr::from((*ip, *port))
-            }
-            TargetAddr::Domain(_, _) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
-        };
-        let initial_expires =
-            matches!(target, TargetAddr::Domain(_, _)).then(tokio::time::Instant::now);
-        let state = Arc::new(Mutex::new(UdpStreamState {
-            alive: true,
-            cache: CachedUdpTarget {
-                target: target.clone(),
-                dest: initial_dest,
-                expires_at: initial_expires,
-                resolving: false,
-                generation: 0,
-            },
-        }));
+        if let TargetAddr::Ipv4(ip, _) = &target
+            && !udp_egress_allows(config, *ip)
+        {
+            return control.send_close(stream_id, CloseCode::EgressBlocked);
+        }
+        let state = Arc::new(Mutex::new(UdpStreamState::new()));
         let socket_slot = Arc::new(UdpSocketSlot::pending());
         let (activity_tx, activity_rx) = mpsc::channel::<()>(1);
         let token = cleanup.token;
@@ -2422,6 +2606,7 @@ fn handle_udp_datagram(
             Arc::clone(udp_ops),
             Arc::clone(&state),
             Arc::clone(&socket_slot),
+            activity_tx.clone(),
             activity_rx,
             target,
             data,
@@ -2441,9 +2626,20 @@ fn handle_udp_datagram(
         return true;
     };
 
+    if let TargetAddr::Ipv4(ip, _) = &target
+        && !udp_egress_allows(config, *ip)
+    {
+        return true;
+    }
     let socket = match socket_slot.get_or_queue(&target, &data) {
         UdpSlotQueue::Ready(socket) => socket,
-        UdpSlotQueue::Queued | UdpSlotQueue::Full => return true,
+        UdpSlotQueue::Queued => {
+            if matches!(&target, TargetAddr::Ipv4(_, _)) {
+                let _ = activity_tx.try_send(());
+            }
+            return true;
+        }
+        UdpSlotQueue::Full => return true,
     };
     let ctx = UdpStreamContext {
         stream_id,
@@ -2453,9 +2649,14 @@ fn handle_udp_datagram(
         shutdown_tx: cleanup.shutdown.clone(),
         config: Arc::clone(config),
         udp_ops: Arc::clone(udp_ops),
+        activity_tx,
     };
-    match dispatch_udp_datagram(&socket, &state, &target, data, &ctx) {
-        UdpDispatchOutcome::Keep => true,
+    match dispatch_udp_datagram(&socket, &state, &target, data, &ctx, false) {
+        UdpDispatchOutcome::Accepted => {
+            let _ = ctx.activity_tx.try_send(());
+            true
+        }
+        UdpDispatchOutcome::Pending | UdpDispatchOutcome::Dropped => true,
         UdpDispatchOutcome::Close(code) => {
             remove_stream(streams, stream_id);
             control.send_close(stream_id, code)
@@ -2758,8 +2959,10 @@ async fn run_tcp_stream(
 /// resets the idle deadline on client datagrams or upstream replies, closes
 /// timed-out streams with [`CloseCode::Timeout`], and drops a single reply
 /// datagram on transient outbound saturation rather than tearing down the flow.
-/// Replies go to the bounded UDP lane and control notifications go to the
-/// dedicated control lane so a full UDP queue never delays a close or `Pong`.
+/// When private egress is disabled, replies from private peer addresses are
+/// dropped before activity refresh or enqueue. Replies go to the bounded UDP
+/// lane and control notifications go to the dedicated control lane so a full
+/// UDP queue never delays a close or `Pong`.
 #[allow(clippy::too_many_arguments)]
 async fn run_udp_reply_loop(
     socket: Arc<UdpSocket>,
@@ -2771,6 +2974,7 @@ async fn run_udp_reply_loop(
     udp_budget: UdpQueueBudget,
     shutdown_tx: mpsc::Sender<()>,
     mut activity_rx: mpsc::Receiver<()>,
+    egress: UdpEgressPolicy,
     idle_timeout: Duration,
 ) {
     let mut buf = vec![0u8; MAX_FRAME_PAYLOAD];
@@ -2809,15 +3013,18 @@ async fn run_udp_reply_loop(
             }
             break;
         };
+        let SocketAddr::V4(v4) = peer else {
+            continue;
+        };
+        if !egress.allows_ipv4(*v4.ip()) {
+            continue;
+        }
         if let Some(next) = idle_reset.refresh() {
             idle.as_mut().reset(next);
         }
         if control_tx.is_closed() || udp_tx.is_closed() {
             break;
         }
-        let SocketAddr::V4(v4) = peer else {
-            continue;
-        };
         if !udp_budget.try_reserve() {
             continue;
         }
@@ -3121,6 +3328,45 @@ mod tests {
         Arc::new(test_server_config_and_client_tls().0)
     }
 
+    fn test_udp_egress_allow_private() -> UdpEgressPolicy {
+        UdpEgressPolicy {
+            allow_private_egress: true,
+            allowed_private_udp_target: None,
+        }
+    }
+
+    async fn start_loopback_v2_server(
+        config: Arc<V2ServerConfig>,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind server");
+        let addr = listener.local_addr().expect("server addr");
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let config = Arc::clone(&config);
+                tokio::spawn(async move {
+                    let _ = handle_connection(stream, config).await;
+                });
+            }
+        });
+        (addr, task)
+    }
+
+    async fn open_test_session(
+        server_addr: SocketAddr,
+        client_tls: Arc<rustls::ClientConfig>,
+    ) -> crate::v2::client::V2Session {
+        use crate::v2::client::{V2ClientConfig, V2Session};
+        let client_config = V2ClientConfig::new(client_tls, "whatsapp.net", test_identity_key());
+        V2Session::connect(server_addr, &client_config, ChannelKind::Control)
+            .await
+            .expect("connect session")
+    }
+
     #[test]
     fn server_stream_cap_is_bounded_and_zero_is_preserved() {
         let (config, _) = test_server_config_and_client_tls();
@@ -3218,91 +3464,162 @@ mod tests {
         Arc::new(SharedOverflow::new(Arc::new(OverflowBudget::new())))
     }
 
-    fn domain_state(resolving: bool, generation: u64) -> UdpStreamState {
-        UdpStreamState {
-            alive: true,
-            cache: CachedUdpTarget {
-                target: TargetAddr::Domain("example.com".to_owned(), 53),
+    fn domain_state(resolving: bool, token: u64) -> UdpStreamState {
+        let mut state = UdpStreamState::new();
+        state.targets.insert(
+            TargetAddr::Domain("example.com".to_owned(), 53),
+            CachedUdpTarget {
                 dest: SocketAddr::from(([192, 0, 2, 1], 53)),
-                expires_at: Some(tokio::time::Instant::now()),
+                expires_at: Some(tokio::time::Instant::now() + Duration::from_secs(30)),
                 resolving,
-                generation,
+                token,
             },
+        );
+        state
+    }
+
+    #[test]
+    fn udp_target_cache_is_bounded_with_no_ttl_literals_and_lazy_domain_expiry() {
+        let now = tokio::time::Instant::now();
+        let mut state = UdpStreamState::new();
+        for index in 0..UDP_TARGET_CACHE_MAX {
+            let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 1000 + index as u16);
+            let dest = SocketAddr::from(([127, 0, 0, 1], 1000 + index as u16));
+            assert!(cache_literal_udp_target(&mut state, &target, dest, now).is_some());
         }
-    }
-
-    #[test]
-    fn literal_update_preserves_resolving_and_bumps_generation() {
-        let mut state = domain_state(true, 4);
-        let literal = TargetAddr::Ipv4(Ipv4Addr::new(127, 0, 0, 1), 5353);
-        let dest = SocketAddr::from(([127, 0, 0, 1], 5353));
-
-        update_literal_udp_cache(&mut state.cache, &literal, dest);
-
-        assert_eq!(state.cache.generation, 5);
-        assert!(state.cache.resolving);
-        assert_eq!(state.cache.target, literal);
-        assert_eq!(state.cache.dest, dest);
-        assert!(state.cache.expires_at.is_none());
-
-        update_literal_udp_cache(&mut state.cache, &literal, dest);
-        assert_eq!(state.cache.generation, 5);
-    }
-
-    #[test]
-    fn stale_dns_completion_clears_resolving_without_overwriting_newer_cache() {
-        let mut state = domain_state(true, 4);
-        let literal = TargetAddr::Ipv4(Ipv4Addr::new(127, 0, 0, 1), 5353);
-        let literal_dest = SocketAddr::from(([127, 0, 0, 1], 5353));
-        update_literal_udp_cache(&mut state.cache, &literal, literal_dest);
-        let stale_dest = SocketAddr::from(([192, 0, 2, 2], 53));
-        let expires = tokio::time::Instant::now();
-
-        let current = complete_udp_dns_lookup(
-            &mut state,
-            4,
-            &TargetAddr::Domain("other.example".to_owned(), 53),
-            Some((stale_dest, expires)),
+        assert_eq!(state.targets.len(), UDP_TARGET_CACHE_MAX);
+        let extra = TargetAddr::Ipv4(Ipv4Addr::new(127, 0, 0, 2), 2000);
+        let extra_dest = SocketAddr::from(([127, 0, 0, 2], 2000));
+        assert!(cache_literal_udp_target(&mut state, &extra, extra_dest, now).is_some());
+        assert_eq!(state.targets.len(), UDP_TARGET_CACHE_MAX);
+        assert_eq!(
+            udp_cache_hit(&state, &extra, now + Duration::from_secs(3600)),
+            Some(extra_dest)
         );
 
-        assert!(current.is_none());
-        assert!(!state.cache.resolving);
-        assert_eq!(state.cache.generation, 5);
-        assert_eq!(state.cache.target, literal);
-        assert_eq!(state.cache.dest, literal_dest);
-        assert!(state.cache.expires_at.is_none());
+        let mut state = UdpStreamState::new();
+        let domain = TargetAddr::Domain("expired.example".to_owned(), 53);
+        let domain_dest = SocketAddr::from(([192, 0, 2, 5], 53));
+        let expires = now + Duration::from_millis(10);
+        let token = state.fresh_token();
+        state.targets.insert(
+            domain.clone(),
+            CachedUdpTarget {
+                dest: domain_dest,
+                expires_at: Some(expires),
+                resolving: false,
+                token,
+            },
+        );
+        assert_eq!(udp_cache_hit(&state, &domain, now), Some(domain_dest));
+        assert_eq!(udp_cache_hit(&state, &domain, expires), None);
+        prune_expired_udp_targets(&mut state, expires);
+        assert!(!state.targets.contains_key(&domain));
+
+        let mut pending = UdpStreamState::new();
+        for index in 0..UDP_TARGET_CACHE_MAX {
+            let target = TargetAddr::Domain(format!("pending-{index}.example"), 53);
+            let token = pending.fresh_token();
+            pending.targets.insert(
+                target,
+                CachedUdpTarget {
+                    dest: SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+                    expires_at: None,
+                    resolving: true,
+                    token,
+                },
+            );
+        }
+        let extra_literal = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 9999);
+        assert!(
+            cache_literal_udp_target(
+                &mut pending,
+                &extra_literal,
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 9999)),
+                now,
+            )
+            .is_none()
+        );
+        assert_eq!(pending.targets.len(), UDP_TARGET_CACHE_MAX);
+    }
+
+    #[test]
+    fn stale_dns_completion_requires_matching_token() {
+        let now = tokio::time::Instant::now();
+        let mut state = domain_state(true, 4);
+        let domain = TargetAddr::Domain("example.com".to_owned(), 53);
+        let literal = TargetAddr::Ipv4(Ipv4Addr::new(127, 0, 0, 1), 5353);
+        let literal_dest = SocketAddr::from(([127, 0, 0, 1], 5353));
+        assert!(cache_literal_udp_target(&mut state, &literal, literal_dest, now).is_some());
+        let stale_dest = SocketAddr::from(([192, 0, 2, 2], 53));
+        let expires = now + Duration::from_secs(30);
+
+        assert!(!complete_udp_dns_lookup(
+            &mut state,
+            &domain,
+            999,
+            Some((stale_dest, expires))
+        ));
+        let entry = state.targets.get(&domain).expect("domain entry");
+        assert!(entry.resolving);
+        assert_eq!(entry.token, 4);
+        assert!(complete_udp_dns_lookup(
+            &mut state,
+            &domain,
+            4,
+            Some((stale_dest, expires))
+        ));
+        let entry = state.targets.get(&domain).expect("domain entry");
+        assert!(!entry.resolving);
+        assert_eq!(entry.dest, stale_dest);
+        assert_eq!(entry.expires_at, Some(expires));
+        assert_eq!(udp_cache_hit(&state, &literal, now), Some(literal_dest));
+
+        let mut state = domain_state(true, 7);
+        assert!(complete_udp_dns_lookup(&mut state, &domain, 7, None));
+        assert!(!state.targets.contains_key(&domain));
+
+        let mut dead = domain_state(true, 3);
+        dead.alive = false;
+        assert!(!complete_udp_dns_lookup(
+            &mut dead,
+            &domain,
+            3,
+            Some((stale_dest, expires))
+        ));
+        assert!(dead.targets.get(&domain).expect("domain entry").resolving);
     }
 
     #[tokio::test]
-    async fn dead_or_stale_stream_suppresses_dns_cache_and_close_side_effects() {
+    async fn dead_stream_suppresses_dns_cache_and_close_side_effects() {
         let dead = Arc::new(Mutex::new(domain_state(true, 3)));
         let (out_tx, mut out_rx) = mpsc::channel(4);
         let (cleanup_tx, mut cleanup_rx) = mpsc::channel(4);
         let (shutdown_tx, mut shutdown_rx) = mpsc::channel(1);
+        let domain = TargetAddr::Domain("example.com".to_owned(), 53);
         lock_udp_state(&dead).alive = false;
 
         {
             let mut guard = lock_udp_state(&dead);
-            let current = complete_udp_dns_lookup(
+            let applied = complete_udp_dns_lookup(
                 &mut guard,
+                &domain,
                 3,
-                &TargetAddr::Domain("other.example".to_owned(), 53),
                 Some((
                     SocketAddr::from(([192, 0, 2, 9], 53)),
                     tokio::time::Instant::now(),
                 )),
             );
-            assert!(current.is_none());
-            assert!(guard.cache.resolving);
+            assert!(!applied);
+            assert!(guard.targets.get(&domain).expect("domain entry").resolving);
         }
-        close_udp_stream_if_current(
+        close_udp_stream_if_alive(
             &dead,
             &out_tx,
             &cleanup_tx,
             &shutdown_tx,
             7,
             11,
-            3,
             CloseCode::Reset,
         )
         .await;
@@ -3311,29 +3628,13 @@ mod tests {
         assert!(shutdown_rx.try_recv().is_err());
 
         let live = Arc::new(Mutex::new(domain_state(false, 5)));
-        close_udp_stream_if_current(
+        close_udp_stream_if_alive(
             &live,
             &out_tx,
             &cleanup_tx,
             &shutdown_tx,
             7,
             11,
-            4,
-            CloseCode::Reset,
-        )
-        .await;
-        assert!(out_rx.try_recv().is_err());
-        assert!(cleanup_rx.try_recv().is_err());
-        assert!(shutdown_rx.try_recv().is_err());
-
-        close_udp_stream_if_current(
-            &live,
-            &out_tx,
-            &cleanup_tx,
-            &shutdown_tx,
-            7,
-            11,
-            5,
             CloseCode::Reset,
         )
         .await;
@@ -3345,6 +3646,20 @@ mod tests {
             }
         );
         assert_eq!(cleanup_rx.try_recv().expect("cleanup queued"), (7, 11));
+        assert!(shutdown_rx.try_recv().is_err());
+
+        close_udp_stream_if_alive(
+            &live,
+            &out_tx,
+            &cleanup_tx,
+            &shutdown_tx,
+            7,
+            11,
+            CloseCode::Reset,
+        )
+        .await;
+        assert!(out_rx.try_recv().is_err());
+        assert!(cleanup_rx.try_recv().is_err());
         assert!(shutdown_rx.try_recv().is_err());
     }
 
@@ -3391,14 +3706,13 @@ mod tests {
             let cleanup_tx = cleanup_tx.clone();
             let shutdown_tx = shutdown_tx.clone();
             async move {
-                close_udp_stream_if_current(
+                close_udp_stream_if_alive(
                     &live,
                     &out_tx,
                     &cleanup_tx,
                     &shutdown_tx,
                     7,
                     11,
-                    5,
                     CloseCode::Reset,
                 )
                 .await;
@@ -3466,6 +3780,7 @@ mod tests {
             UdpQueueBudget::new(),
             shutdown_tx,
             activity_rx,
+            test_udp_egress_allow_private(),
             Duration::from_millis(60),
         ));
 
@@ -3506,14 +3821,13 @@ mod tests {
         let (cleanup_tx, mut cleanup_rx) = mpsc::channel(4);
         let (shutdown_tx, mut shutdown_rx) = mpsc::channel(1);
 
-        close_udp_stream_if_current(
+        close_udp_stream_if_alive(
             &live,
             &out_tx,
             &cleanup_tx,
             &shutdown_tx,
             7,
             11,
-            5,
             CloseCode::Reset,
         )
         .await;
@@ -3545,6 +3859,7 @@ mod tests {
             UdpQueueBudget::new(),
             shutdown_tx,
             activity_rx,
+            test_udp_egress_allow_private(),
             Duration::from_millis(80),
         ));
 
@@ -3590,6 +3905,7 @@ mod tests {
             UdpQueueBudget::new(),
             shutdown_tx,
             activity_rx,
+            test_udp_egress_allow_private(),
             Duration::from_millis(250),
         ));
 
@@ -3623,29 +3939,309 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejected_secondary_udp_target_does_not_refresh_activity() {
+        let (mut config, _) = test_server_config_and_client_tls();
+        config.allow_private_egress = false;
+        let config = Arc::new(config);
+        let socket = Arc::new(
+            UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind udp"),
+        );
+        let state = Arc::new(Mutex::new(UdpStreamState::new()));
+        let (activity_tx, mut activity_rx) = mpsc::channel(1);
+        let (cleanup_tx, _cleanup_rx) = mpsc::channel(4);
+        let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
+        let (out_tx, mut out_rx) = mpsc::channel(4);
+        let mut control = DemuxControl::new(out_tx);
+        let (udp_tx, _udp_rx) = mpsc::channel(UDP_QUEUE_LIMIT);
+        let udp_budget = UdpQueueBudget::new();
+        let udp_ops = Arc::new(Semaphore::new(1));
+        let task = tokio::spawn(std::future::pending::<()>());
+        let mut streams = HashMap::new();
+        streams.insert(
+            7,
+            ActiveStream {
+                token: 5,
+                kind: StreamKind::Udp {
+                    socket: Arc::new(UdpSocketSlot::ready(socket)),
+                    state,
+                    activity_tx,
+                },
+                task,
+            },
+        );
+
+        let keep = handle_udp_datagram(
+            &mut streams,
+            StreamCleanup {
+                tx: &cleanup_tx,
+                shutdown: &shutdown_tx,
+                token: 5,
+            },
+            &mut control,
+            &udp_tx,
+            &udp_budget,
+            &config,
+            &udp_ops,
+            7,
+            TargetAddr::Ipv4(Ipv4Addr::new(10, 1, 2, 3), 9),
+            Bytes::from_static(b"blocked"),
+        );
+        assert!(keep);
+        assert!(activity_rx.try_recv().is_err());
+        assert!(
+            out_rx.try_recv().is_err(),
+            "blocked secondary target must not enqueue a close frame"
+        );
+        remove_stream(&mut streams, 7);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn udp_private_egress_guard_drops_secondary_target_and_keeps_stream_alive() {
+        let (mut config, client_tls) = test_server_config_and_client_tls();
+        config.allow_private_egress = false;
+        config.allowed_private_udp_target = Some(Ipv4Addr::LOCALHOST);
+        let config = Arc::new(config);
+        let (server_addr, server_task) = start_loopback_v2_server(config).await;
+
+        let echo = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind udp echo");
+        let echo_port = echo.local_addr().expect("echo addr").port();
+        let target_a = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, echo_port);
+        let target_b = TargetAddr::Ipv4(Ipv4Addr::new(10, 1, 2, 3), 9);
+        let mut session = open_test_session(server_addr, client_tls).await;
+        let stream_id = 11u32;
+        let mut buf = [0u8; 32];
+
+        session
+            .send(&Frame::UdpDatagram {
+                stream_id,
+                target: target_a.clone(),
+                data: Bytes::from_static(b"first"),
+            })
+            .await
+            .expect("send first datagram");
+        let (len, peer) = timeout(Duration::from_secs(2), echo.recv_from(&mut buf))
+            .await
+            .expect("echo recv timeout")
+            .expect("echo recv");
+        assert_eq!(&buf[..len], b"first");
+        echo.send_to(&buf[..len], peer).await.expect("echo reply");
+        let reply = timeout(Duration::from_secs(2), session.recv())
+            .await
+            .expect("reply timeout")
+            .expect("reply recv")
+            .expect("reply frame");
+        assert_eq!(
+            reply,
+            Frame::UdpDatagram {
+                stream_id,
+                target: target_a.clone(),
+                data: Bytes::from_static(b"first"),
+            }
+        );
+
+        session
+            .send(&Frame::UdpDatagram {
+                stream_id,
+                target: target_b,
+                data: Bytes::from_static(b"blocked"),
+            })
+            .await
+            .expect("send blocked datagram");
+        session
+            .send(&Frame::UdpDatagram {
+                stream_id,
+                target: target_a.clone(),
+                data: Bytes::from_static(b"second"),
+            })
+            .await
+            .expect("send second datagram");
+        let (len, peer) = timeout(Duration::from_secs(2), echo.recv_from(&mut buf))
+            .await
+            .expect("echo recv timeout")
+            .expect("echo recv");
+        assert_eq!(&buf[..len], b"second");
+        echo.send_to(&buf[..len], peer).await.expect("echo reply");
+        let next = timeout(Duration::from_secs(2), session.recv())
+            .await
+            .expect("second reply timeout")
+            .expect("second reply recv")
+            .expect("second reply frame");
+        assert_eq!(
+            next,
+            Frame::UdpDatagram {
+                stream_id,
+                target: target_a,
+                data: Bytes::from_static(b"second"),
+            },
+            "blocked secondary datagram must not close the stream"
+        );
+        session.shutdown().await.expect("shutdown session");
+        server_task.abort();
+        let _ = server_task.await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn udp_stream_id_multi_target_shares_socket_and_preserves_peer() {
+        let (config, client_tls) = test_server_config_and_client_tls();
+        let config = Arc::new(config);
+        let (server_addr, server_task) = start_loopback_v2_server(config).await;
+        let echo_a = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind echo a");
+        let echo_b = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind echo b");
+        let addr_a = echo_a.local_addr().expect("a addr");
+        let addr_b = echo_b.local_addr().expect("b addr");
+        let target_a = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, addr_a.port());
+        let target_b = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, addr_b.port());
+        let mut session = open_test_session(server_addr, client_tls).await;
+        let stream_id = 9u32;
+        let mut buf = [0u8; 32];
+
+        session
+            .send(&Frame::UdpDatagram {
+                stream_id,
+                target: target_a.clone(),
+                data: Bytes::from_static(b"to-a"),
+            })
+            .await
+            .expect("send to a");
+        let (len, peer_a) = timeout(Duration::from_secs(2), echo_a.recv_from(&mut buf))
+            .await
+            .expect("a recv timeout")
+            .expect("a recv");
+        assert_eq!(&buf[..len], b"to-a");
+        echo_a.send_to(&buf[..len], peer_a).await.expect("a reply");
+        let reply_a = timeout(Duration::from_secs(2), session.recv())
+            .await
+            .expect("a reply timeout")
+            .expect("a reply recv")
+            .expect("a reply frame");
+        assert_eq!(
+            reply_a,
+            Frame::UdpDatagram {
+                stream_id,
+                target: target_a,
+                data: Bytes::from_static(b"to-a"),
+            }
+        );
+
+        session
+            .send(&Frame::UdpDatagram {
+                stream_id,
+                target: target_b.clone(),
+                data: Bytes::from_static(b"to-b"),
+            })
+            .await
+            .expect("send to b");
+        let (len, peer_b) = timeout(Duration::from_secs(2), echo_b.recv_from(&mut buf))
+            .await
+            .expect("b recv timeout")
+            .expect("b recv");
+        assert_eq!(&buf[..len], b"to-b");
+        echo_b.send_to(&buf[..len], peer_b).await.expect("b reply");
+        let reply_b = timeout(Duration::from_secs(2), session.recv())
+            .await
+            .expect("b reply timeout")
+            .expect("b reply recv")
+            .expect("b reply frame");
+        assert_eq!(
+            reply_b,
+            Frame::UdpDatagram {
+                stream_id,
+                target: target_b,
+                data: Bytes::from_static(b"to-b"),
+            }
+        );
+        assert_eq!(
+            peer_a, peer_b,
+            "same stream_id must share one UDP socket and source port"
+        );
+        session.shutdown().await.expect("shutdown session");
+        server_task.abort();
+        let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn udp_reply_loop_drops_private_reply_source_when_egress_blocked() {
+        let socket = Arc::new(
+            UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind reply socket"),
+        );
+        let reply_addr = socket.local_addr().expect("reply addr");
+        let (cleanup_tx, mut cleanup_rx) = mpsc::channel(4);
+        let (control_tx, mut out_rx) = mpsc::channel(4);
+        let (udp_tx, mut udp_rx) = mpsc::channel(UDP_QUEUE_LIMIT);
+        let (shutdown_tx, mut shutdown_rx) = mpsc::channel(1);
+        let (_activity_tx, activity_rx) = mpsc::channel(1);
+        let egress = UdpEgressPolicy {
+            allow_private_egress: false,
+            allowed_private_udp_target: None,
+        };
+        let handle = tokio::spawn(run_udp_reply_loop(
+            Arc::clone(&socket),
+            7,
+            9,
+            cleanup_tx,
+            control_tx,
+            udp_tx,
+            UdpQueueBudget::new(),
+            shutdown_tx,
+            activity_rx,
+            egress,
+            Duration::from_millis(120),
+        ));
+        let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind sender");
+        sender
+            .send_to(b"blocked", reply_addr)
+            .await
+            .expect("send blocked reply");
+        let frame = timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("idle close timeout")
+            .expect("outbound closed");
+        assert_eq!(
+            frame,
+            Frame::StreamClose {
+                stream_id: 7,
+                code: CloseCode::Timeout,
+            }
+        );
+        assert!(
+            udp_rx.try_recv().is_err(),
+            "private reply must be dropped before enqueue"
+        );
+        let cleanup = timeout(Duration::from_secs(2), cleanup_rx.recv())
+            .await
+            .expect("cleanup timeout")
+            .expect("cleanup closed");
+        assert_eq!(cleanup, (7, 9));
+        assert!(shutdown_rx.try_recv().is_err());
+        handle.await.expect("reply loop join");
+    }
+
+    #[tokio::test]
     async fn client_udp_datagram_signals_stream_activity() {
         let config = test_server_config();
         let target = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .expect("bind udp target");
         let target_port = target.local_addr().expect("target addr").port();
-        let target_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, target_port));
         let target_spec = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, target_port);
         let socket = Arc::new(
             UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
                 .await
                 .expect("bind udp"),
         );
-        let state = Arc::new(Mutex::new(UdpStreamState {
-            alive: true,
-            cache: CachedUdpTarget {
-                target: target_spec.clone(),
-                dest: target_addr,
-                expires_at: None,
-                resolving: false,
-                generation: 0,
-            },
-        }));
+        let state = Arc::new(Mutex::new(UdpStreamState::new()));
         let (activity_tx, mut activity_rx) = mpsc::channel(1);
         let (cleanup_tx, _cleanup_rx) = mpsc::channel(4);
         let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
@@ -3966,6 +4562,7 @@ mod tests {
                     udp_budget.clone(),
                     shutdown_tx.clone(),
                     activity_rx,
+                    test_udp_egress_allow_private(),
                     Duration::from_secs(30),
                 )));
             }
@@ -4023,52 +4620,47 @@ mod tests {
     }
 
     #[test]
-    fn dns_success_replaces_target_and_old_target_misses_cache() {
+    fn dns_completions_keep_multiple_targets_independent() {
+        let target_a = TargetAddr::Domain("example.com".to_owned(), 53);
         let target_b = TargetAddr::Domain("b.example".to_owned(), 53);
+        let dest_a = SocketAddr::from(([192, 0, 2, 3], 53));
         let dest_b = SocketAddr::from(([192, 0, 2, 2], 53));
         let expires = tokio::time::Instant::now() + Duration::from_secs(30);
         let now = tokio::time::Instant::now();
 
-        // Prior cache target is domain A.
         let mut state = domain_state(true, 7);
-        let target_a = state.cache.target.clone();
-        let next = complete_udp_dns_lookup(&mut state, 7, &target_b, Some((dest_b, expires)));
-        assert_eq!(next, Some(8));
-        assert_eq!(state.cache.target, target_b);
-        assert_eq!(state.cache.dest, dest_b);
-        assert_eq!(state.cache.expires_at, Some(expires));
-        assert!(!state.cache.resolving);
-        assert_eq!(udp_cache_hit(&state, &target_b, now), Some(dest_b));
-        assert_eq!(udp_cache_hit(&state, &target_a, now), None);
-
-        // Prior cache target is a literal IPv4 address.
-        let literal = TargetAddr::Ipv4(Ipv4Addr::new(127, 0, 0, 1), 5353);
-        let mut state = domain_state(true, 9);
-        update_literal_udp_cache(
-            &mut state.cache,
-            &literal,
-            SocketAddr::from(([127, 0, 0, 1], 5353)),
+        let token_b = state.fresh_token();
+        state.targets.insert(
+            target_b.clone(),
+            CachedUdpTarget {
+                dest: SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+                expires_at: None,
+                resolving: true,
+                token: token_b,
+            },
         );
-        let generation = state.cache.generation;
-        let next =
-            complete_udp_dns_lookup(&mut state, generation, &target_b, Some((dest_b, expires)));
-        assert_eq!(next, Some(generation + 1));
-        assert_eq!(state.cache.target, target_b);
-        assert!(!state.cache.resolving);
-        assert_eq!(udp_cache_hit(&state, &target_b, now), Some(dest_b));
-        assert_eq!(udp_cache_hit(&state, &literal, now), None);
-
-        // Same-target refresh keeps the generation stable.
-        let dest_b2 = SocketAddr::from(([192, 0, 2, 3], 53));
-        let next = complete_udp_dns_lookup(
+        assert!(complete_udp_dns_lookup(
             &mut state,
-            generation + 1,
             &target_b,
-            Some((dest_b2, expires)),
-        );
-        assert_eq!(next, Some(generation + 1));
-        assert_eq!(state.cache.target, target_b);
-        assert_eq!(state.cache.dest, dest_b2);
+            token_b,
+            Some((dest_b, expires))
+        ));
+        assert_eq!(state.targets.get(&target_b).expect("target b").dest, dest_b);
+        assert_eq!(udp_cache_hit(&state, &target_a, now), None);
+        assert!(complete_udp_dns_lookup(
+            &mut state,
+            &target_a,
+            7,
+            Some((dest_a, expires))
+        ));
+        assert_eq!(udp_cache_hit(&state, &target_b, now), Some(dest_b));
+        assert_eq!(udp_cache_hit(&state, &target_a, now), Some(dest_a));
+
+        let literal = TargetAddr::Ipv4(Ipv4Addr::new(127, 0, 0, 1), 5353);
+        let literal_dest = SocketAddr::from(([127, 0, 0, 1], 5353));
+        assert!(cache_literal_udp_target(&mut state, &literal, literal_dest, now).is_some());
+        assert_eq!(udp_cache_hit(&state, &literal, now), Some(literal_dest));
+        assert_eq!(udp_cache_hit(&state, &target_b, now), Some(dest_b));
     }
 
     #[test]
@@ -4275,6 +4867,7 @@ mod tests {
             UdpQueueBudget::new(),
             shutdown_tx,
             activity_rx,
+            test_udp_egress_allow_private(),
             Duration::from_secs(30),
         ));
 

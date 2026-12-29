@@ -2384,8 +2384,14 @@ impl V2UdpStream {
             || self.rx.is_closed()
     }
 
-    /// Sends one UDP datagram without blocking.
+    /// Sends one UDP datagram to this stream's fixed target without blocking.
     pub fn send(&self, data: Bytes) -> Result<(), V2MuxError> {
+        self.send_to(self.target.clone(), data)
+    }
+
+    /// Sends one UDP datagram to a per-datagram target without blocking.
+    pub fn send_to(&self, target: TargetAddr, data: Bytes) -> Result<(), V2MuxError> {
+        validate_target_addr(&target)?;
         if self.is_closed() {
             return Err(V2MuxError::Closed);
         }
@@ -2394,7 +2400,7 @@ impl V2UdpStream {
         }
         match self.outbound.try_send(Frame::UdpDatagram {
             stream_id: self.stream_id,
-            target: self.target.clone(),
+            target,
             data,
         }) {
             Ok(()) => Ok(()),
@@ -2569,6 +2575,63 @@ mod tests {
             .await
             .expect_err("close code must survive a full queue");
         assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+    }
+
+    #[test]
+    fn udp_send_to_emits_per_datagram_target() {
+        let (outbound, mut outbound_rx) = outbound_channel(4);
+        let closer = test_closer(outbound.clone());
+        let (_tx, rx) = mpsc::channel::<StreamEvent>(1);
+        let default_target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 5353);
+        let stream = V2UdpStream {
+            stream_id: 9,
+            target: default_target.clone(),
+            outbound,
+            closer,
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            lane_closed: Arc::new(AtomicBool::new(false)),
+            rx,
+            closed: Arc::new(AtomicBool::new(false)),
+            close_code: Arc::new(OnceLock::new()),
+        };
+        let target_a = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 1001);
+        let target_b = TargetAddr::Domain("example.com".to_owned(), 53);
+
+        stream
+            .send_to(target_a.clone(), Bytes::from_static(b"a"))
+            .expect("send_to target a");
+        stream
+            .send_to(target_b.clone(), Bytes::from_static(b"b"))
+            .expect("send_to target b");
+        assert_eq!(
+            outbound_rx.try_recv().expect("target a frame"),
+            Frame::UdpDatagram {
+                stream_id: 9,
+                target: target_a,
+                data: Bytes::from_static(b"a"),
+            }
+        );
+        assert_eq!(
+            outbound_rx.try_recv().expect("target b frame"),
+            Frame::UdpDatagram {
+                stream_id: 9,
+                target: target_b,
+                data: Bytes::from_static(b"b"),
+            }
+        );
+        stream.send(Bytes::from_static(b"c")).expect("default send");
+        assert_eq!(
+            outbound_rx.try_recv().expect("default target frame"),
+            Frame::UdpDatagram {
+                stream_id: 9,
+                target: default_target,
+                data: Bytes::from_static(b"c"),
+            }
+        );
+        assert!(matches!(
+            stream.send_to(TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 0), Bytes::new()),
+            Err(V2MuxError::InvalidTarget)
+        ));
     }
 
     #[test]
