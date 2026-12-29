@@ -208,6 +208,41 @@ async fn spawn_udp_echo() -> UdpEcho {
     UdpEcho { port, task }
 }
 
+struct RecordingUdpEcho {
+    port: u16,
+    peers: mpsc::UnboundedReceiver<SocketAddr>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for RecordingUdpEcho {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn spawn_recording_udp_echo() -> RecordingUdpEcho {
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind recording UDP echo");
+    let port = socket.local_addr().expect("recording UDP echo addr").port();
+    let (peer_tx, peers) = mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        let mut buf = vec![0u8; MAX_FRAME_PAYLOAD];
+        loop {
+            let Ok((read, peer)) = socket.recv_from(&mut buf).await else {
+                break;
+            };
+            if peer_tx.send(peer).is_err() {
+                break;
+            }
+            if socket.send_to(&buf[..read], peer).await.is_err() {
+                break;
+            }
+        }
+    });
+    RecordingUdpEcho { port, peers, task }
+}
+
 async fn spawn_recording_server(
     server_tls: Arc<rustls::ServerConfig>,
 ) -> (SocketAddr, mpsc::UnboundedReceiver<Frame>, JoinHandle<()>) {
@@ -2063,6 +2098,456 @@ async fn mux_tcp_udp_ids_do_not_collide_and_udp_routes_per_stream() {
         drop(udp_b);
         drop(tcp);
         mux.close().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn udp_full_cone_same_mapping_reaches_multiple_targets() {
+    use beam_core::v2::mux::V2MuxClient;
+
+    timeout(TEST_TIMEOUT, async {
+        let mut echo_a = spawn_recording_udp_echo().await;
+        let mut echo_b = spawn_recording_udp_echo().await;
+        let TlsMaterial {
+            server: server_tls,
+            client: client_tls,
+        } = tls_material();
+        let server =
+            TestServer::start(server_config(server_tls, alice_bob_identities(), true)).await;
+        let mux = V2MuxClient::connect(
+            server.addr,
+            Arc::new(client_config(client_tls, test_key(0x11))),
+        )
+        .await
+        .expect("mux connect");
+
+        let target_a = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, echo_a.port);
+        let target_b = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, echo_b.port);
+        let mut stream = mux.open_udp(target_a.clone()).expect("open udp");
+        let stream_id = stream.stream_id();
+        stream
+            .send(Bytes::from_static(b"via-a"))
+            .expect("send target a");
+        stream
+            .send_to(target_b.clone(), Bytes::from_static(b"via-b"))
+            .expect("send target b");
+
+        let mut replies = Vec::new();
+        while replies.len() < 2 {
+            let reply = timeout(IO_TIMEOUT, stream.recv())
+                .await
+                .expect("udp reply timeout")
+                .expect("udp recv")
+                .expect("udp reply");
+            assert_eq!(reply.stream_id, stream_id);
+            replies.push(reply);
+        }
+        let reply_a = replies
+            .iter()
+            .find(|reply| reply.data.as_ref() == b"via-a")
+            .expect("reply from target a");
+        let reply_b = replies
+            .iter()
+            .find(|reply| reply.data.as_ref() == b"via-b")
+            .expect("reply from target b");
+        assert_eq!(reply_a.target, target_a);
+        assert_eq!(reply_b.target, target_b);
+
+        let peer_a = timeout(IO_TIMEOUT, echo_a.peers.recv())
+            .await
+            .expect("peer a timeout")
+            .expect("peer a");
+        let peer_b = timeout(IO_TIMEOUT, echo_b.peers.recv())
+            .await
+            .expect("peer b timeout")
+            .expect("peer b");
+        assert!(peer_a.ip().is_loopback());
+        assert_eq!(peer_a, peer_b, "both targets must see one mapped source");
+
+        stream.close().await.expect("close udp");
+        mux.close().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn udp_full_cone_accepts_unsolicited_peer_reply() {
+    use beam_core::v2::mux::V2MuxClient;
+
+    timeout(TEST_TIMEOUT, async {
+        let mut echo_a = spawn_recording_udp_echo().await;
+        let TlsMaterial {
+            server: server_tls,
+            client: client_tls,
+        } = tls_material();
+        let server =
+            TestServer::start(server_config(server_tls, alice_bob_identities(), true)).await;
+        let mux = V2MuxClient::connect(
+            server.addr,
+            Arc::new(client_config(client_tls, test_key(0x11))),
+        )
+        .await
+        .expect("mux connect");
+
+        let target_a = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, echo_a.port);
+        let mut stream = mux.open_udp(target_a.clone()).expect("open udp");
+        let stream_id = stream.stream_id();
+        stream
+            .send(Bytes::from_static(b"hello-a"))
+            .expect("send target a");
+        let reply_a = timeout(IO_TIMEOUT, stream.recv())
+            .await
+            .expect("a reply timeout")
+            .expect("a recv")
+            .expect("a reply");
+        assert_eq!(reply_a.stream_id, stream_id);
+        assert_eq!(reply_a.target, target_a);
+        assert_eq!(reply_a.data.as_ref(), b"hello-a");
+
+        let mapped_peer = timeout(IO_TIMEOUT, echo_a.peers.recv())
+            .await
+            .expect("mapped peer timeout")
+            .expect("mapped peer");
+        let peer_c = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind peer c");
+        let target_c =
+            TargetAddr::try_from(peer_c.local_addr().expect("peer c addr")).expect("peer c target");
+
+        peer_c
+            .send_to(b"unsolicited-c", mapped_peer)
+            .await
+            .expect("send from peer c");
+        let reply_c = timeout(IO_TIMEOUT, stream.recv())
+            .await
+            .expect("c reply timeout")
+            .expect("c recv")
+            .expect("c reply");
+        assert_eq!(reply_c.stream_id, stream_id);
+        assert_eq!(reply_c.target, target_c);
+        assert_eq!(reply_c.data.as_ref(), b"unsolicited-c");
+
+        stream.close().await.expect("close udp");
+        mux.close().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn udp_full_cone_separate_streams_use_distinct_mappings() {
+    use beam_core::v2::mux::V2MuxClient;
+
+    timeout(TEST_TIMEOUT, async {
+        let mut echo = spawn_recording_udp_echo().await;
+        let TlsMaterial {
+            server: server_tls,
+            client: client_tls,
+        } = tls_material();
+        let server =
+            TestServer::start(server_config(server_tls, alice_bob_identities(), true)).await;
+        let mux = V2MuxClient::connect(
+            server.addr,
+            Arc::new(client_config(client_tls, test_key(0x11))),
+        )
+        .await
+        .expect("mux connect");
+
+        let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, echo.port);
+        let mut stream_one = mux.open_udp(target.clone()).expect("open udp one");
+        let mut stream_two = mux.open_udp(target.clone()).expect("open udp two");
+        let id_one = stream_one.stream_id();
+        let id_two = stream_two.stream_id();
+        assert_ne!(id_one, id_two);
+        stream_one
+            .send(Bytes::from_static(b"stream-one"))
+            .expect("send stream one");
+        stream_two
+            .send(Bytes::from_static(b"stream-two"))
+            .expect("send stream two");
+
+        let reply_one = timeout(IO_TIMEOUT, stream_one.recv())
+            .await
+            .expect("stream one reply timeout")
+            .expect("stream one recv")
+            .expect("stream one reply");
+        assert_eq!(reply_one.stream_id, id_one);
+        assert_eq!(reply_one.target, target);
+        assert_eq!(reply_one.data.as_ref(), b"stream-one");
+        let reply_two = timeout(IO_TIMEOUT, stream_two.recv())
+            .await
+            .expect("stream two reply timeout")
+            .expect("stream two recv")
+            .expect("stream two reply");
+        assert_eq!(reply_two.stream_id, id_two);
+        assert_eq!(reply_two.target, target);
+        assert_eq!(reply_two.data.as_ref(), b"stream-two");
+
+        let peer_one = timeout(IO_TIMEOUT, echo.peers.recv())
+            .await
+            .expect("peer one timeout")
+            .expect("peer one");
+        let peer_two = timeout(IO_TIMEOUT, echo.peers.recv())
+            .await
+            .expect("peer two timeout")
+            .expect("peer two");
+        assert_eq!(peer_one.ip(), peer_two.ip());
+        assert!(peer_one.ip().is_loopback());
+        assert_ne!(
+            peer_one.port(),
+            peer_two.port(),
+            "separate streams must use distinct mapped ports"
+        );
+
+        stream_one.close().await.expect("close stream one");
+        stream_two.close().await.expect("close stream two");
+        mux.close().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn udp_old_single_target_client_round_trips_unchanged_wire() {
+    timeout(TEST_TIMEOUT, async {
+        assert_eq!(PROTOCOL_VERSION, 3);
+        let mut echo = spawn_recording_udp_echo().await;
+        let TlsMaterial {
+            server: server_tls,
+            client: client_tls,
+        } = tls_material();
+        let mut server =
+            TestServer::start(server_config(server_tls, alice_bob_identities(), true)).await;
+        let client = client_config(Arc::clone(&client_tls), test_key(0x11));
+        let mut session = V2Session::connect(server.addr, &client, ChannelKind::Control)
+            .await
+            .expect("control connect");
+
+        let stream_id = 5u32;
+        let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, echo.port);
+        for payload in [b"old-one".as_slice(), b"old-two".as_slice()] {
+            session
+                .send(&Frame::UdpDatagram {
+                    stream_id,
+                    target: target.clone(),
+                    data: Bytes::copy_from_slice(payload),
+                })
+                .await
+                .expect("send old-style udp");
+            let reply = timeout(IO_TIMEOUT, session.recv())
+                .await
+                .expect("old udp reply timeout")
+                .expect("old udp recv")
+                .expect("old udp reply");
+            assert_eq!(
+                reply,
+                Frame::UdpDatagram {
+                    stream_id,
+                    target: target.clone(),
+                    data: Bytes::copy_from_slice(payload),
+                }
+            );
+        }
+        let peer_one = timeout(IO_TIMEOUT, echo.peers.recv())
+            .await
+            .expect("peer one timeout")
+            .expect("peer one");
+        let peer_two = timeout(IO_TIMEOUT, echo.peers.recv())
+            .await
+            .expect("peer two timeout")
+            .expect("peer two");
+        assert_eq!(
+            peer_one, peer_two,
+            "old single-target stream must reuse one socket"
+        );
+
+        session
+            .send(&Frame::StreamClose {
+                stream_id,
+                code: CloseCode::Normal,
+            })
+            .await
+            .expect("close old-style udp");
+        assert_eq!(
+            session
+                .ping(0x55, IO_TIMEOUT)
+                .await
+                .expect("ping after udp close"),
+            0x55
+        );
+
+        session.shutdown().await.expect("shutdown");
+        assert_eq!(
+            server.next_outcome().await,
+            ConnectionOutcome::Accepted {
+                user_name: "alice".to_owned(),
+                channel: ChannelKind::Control,
+            }
+        );
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn udp_full_cone_burst_keeps_ping_control_responsive() {
+    timeout(TEST_TIMEOUT, async {
+        // Matches the 56-slot server UDP reply queue. This test has no other
+        // UDP frames, so all 56 echo replies fit while the writer drains.
+        const BURST_FRAMES: usize = 56;
+        const PING_SEQ: u64 = 0x51c0;
+        const PONG_TIMEOUT: Duration = Duration::from_secs(2);
+
+        let echo_a = spawn_udp_echo().await;
+        let echo_b = spawn_udp_echo().await;
+        let TlsMaterial {
+            server: server_tls,
+            client: client_tls,
+        } = tls_material();
+        let mut server =
+            TestServer::start(server_config(server_tls, alice_bob_identities(), true)).await;
+        let client = client_config(Arc::clone(&client_tls), test_key(0x11));
+        let mut session = V2Session::connect(server.addr, &client, ChannelKind::Control)
+            .await
+            .expect("control connect");
+
+        let stream_id = 9u32;
+        let target_a = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, echo_a.port);
+        let target_b = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, echo_b.port);
+        session
+            .send(&Frame::UdpDatagram {
+                stream_id,
+                target: target_a.clone(),
+                data: Bytes::from_static(b"warmup"),
+            })
+            .await
+            .expect("send warmup udp");
+        match timeout(IO_TIMEOUT, session.recv())
+            .await
+            .expect("warmup reply timeout")
+            .expect("warmup recv error")
+            .expect("session closed before warmup reply")
+        {
+            Frame::UdpDatagram {
+                stream_id: id,
+                target,
+                data,
+            } => {
+                assert_eq!(id, stream_id);
+                assert_eq!(target, target_a);
+                assert_eq!(data.as_ref(), b"warmup");
+            }
+            other => panic!("unexpected frame before burst: {other:?}"),
+        }
+        for index in 0..BURST_FRAMES {
+            let target = if index % 2 == 0 {
+                target_a.clone()
+            } else {
+                target_b.clone()
+            };
+            let payload = format!("burst-{index:03}");
+            session
+                .send(&Frame::UdpDatagram {
+                    stream_id,
+                    target,
+                    data: Bytes::from(payload),
+                })
+                .await
+                .expect("send burst udp");
+        }
+        session
+            .send(&Frame::Ping { seq: PING_SEQ })
+            .await
+            .expect("send ping");
+        let ping_sent = tokio::time::Instant::now();
+
+        let mut saw_pong = false;
+        let mut burst_replies = 0usize;
+        while !saw_pong || burst_replies < BURST_FRAMES {
+            if !saw_pong {
+                assert!(
+                    ping_sent.elapsed() <= PONG_TIMEOUT,
+                    "Pong exceeded tight timeout during UDP burst"
+                );
+            }
+            match timeout(IO_TIMEOUT, session.recv())
+                .await
+                .expect("recv timeout during UDP burst")
+                .expect("recv error during UDP burst")
+                .expect("session closed during UDP burst")
+            {
+                Frame::UdpDatagram {
+                    stream_id: id,
+                    target,
+                    data,
+                } => {
+                    assert_eq!(id, stream_id);
+                    assert!(target == target_a || target == target_b);
+                    assert!(data.starts_with(b"burst-"));
+                    burst_replies += 1;
+                }
+                Frame::Pong { seq } => {
+                    assert_eq!(seq, PING_SEQ);
+                    assert!(
+                        ping_sent.elapsed() <= PONG_TIMEOUT,
+                        "Pong exceeded tight timeout during UDP burst"
+                    );
+                    saw_pong = true;
+                }
+                Frame::StreamClose {
+                    stream_id: id,
+                    code,
+                } => {
+                    panic!("unexpected StreamClose for udp stream {id}: {code:?}");
+                }
+                other => panic!("unexpected frame during udp burst: {other:?}"),
+            }
+        }
+        assert_eq!(burst_replies, BURST_FRAMES);
+
+        // All 56 burst replies are drained, so the server UDP lane has room
+        // for the single probe reply.
+        session
+            .send(&Frame::UdpDatagram {
+                stream_id,
+                target: target_a.clone(),
+                data: Bytes::from_static(b"alive-probe"),
+            })
+            .await
+            .expect("send alive probe");
+        match timeout(IO_TIMEOUT, session.recv())
+            .await
+            .expect("alive probe reply timeout")
+            .expect("alive probe recv error")
+            .expect("session closed before alive probe reply")
+        {
+            Frame::UdpDatagram {
+                stream_id: id,
+                target,
+                data,
+            } => {
+                assert_eq!(id, stream_id);
+                assert_eq!(target, target_a);
+                assert_eq!(data.as_ref(), b"alive-probe");
+            }
+            Frame::StreamClose {
+                stream_id: id,
+                code,
+            } => panic!("unexpected StreamClose for udp stream {id}: {code:?}"),
+            other => panic!("unexpected frame after udp burst: {other:?}"),
+        }
+
+        session.shutdown().await.expect("shutdown");
+        assert_eq!(
+            server.next_outcome().await,
+            ConnectionOutcome::Accepted {
+                user_name: "alice".to_owned(),
+                channel: ChannelKind::Control,
+            }
+        );
     })
     .await
     .expect("test timed out");

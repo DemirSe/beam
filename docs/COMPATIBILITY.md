@@ -353,11 +353,19 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   clears the outage gate only after that fresh `Bulk` handshake succeeds;
   probe cancellation or failure records one dial failure and keeps the gate
   closed. This is a client-side policy with no wire protocol change. TCP uses
-  the relay read/write deadlines; UDP allocates
-  one bounded stream per `(src, dst)` flow and closes it with
-  `StreamClose(Normal)` on idle expiry. IPv4-mapped and IPv4-compatible IPv6
-  targets normalize to IPv4. Genuine non-mapped IPv6 targets fail closed as
-  `Ipv6Unsupported`. The built-in
+  the relay read/write deadlines. v2 UDP NAT sessions are keyed by local
+  source `SocketAddr` (endpoint-independent mapping) and use one bounded UDP
+  stream per local source. Each datagram carries its own target, and replies
+  from any peer return to that local source. The stream closes with
+  `StreamClose(Normal)` on idle expiry. The session cap, idle timeout, and
+  400 ms reconnect backoff stay unchanged. Queued datagrams refresh the idle
+  clock only when the session task processes them; datagrams dropped during
+  reconnect backoff do not refresh it. Genuine IPv6 targets fail closed as
+  `Ipv6Unsupported`. IPv4-mapped and
+  IPv4-compatible IPv6 targets normalize to IPv4. The client preserves the
+  mapped or compatible reply address form per destination peer with a bounded
+  32-entry per-session form map. Unsolicited peers default to the mapped form.
+  The built-in
   DNS interceptor also runs over v2. Each DoH dial opens a `Control` lane
   stream through the deadline-budgeted
   `open_control_tcp_target_with_generation_budgeted` path. An IP literal sends an IPv4 target,
@@ -419,6 +427,23 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   close the lane. When the last active push stream ends, the lane idle timer
   restarts for one full `idle_timeout`, and the lane then closes if no other
   activity arrives.
+- v2 UDP streams use one unconnected ephemeral IPv4 UDP socket per
+  `stream_id`. This gives full-cone endpoint-independent mapping and filtering
+  (EIM+EIF). Each `UdpDatagram` already carries a per-datagram `TargetAddr`, so
+  one stream can send to multiple targets with no wire change
+  (`PROTOCOL_VERSION = 3`). Replies carry the actual peer source address. Old
+  clients that send one fixed target per stream stay compatible.
+- Every v2 outbound UDP target is validated against `allow_private_egress` and
+  `is_private_egress_ip` for literal IPv4 and resolved domains. Each stream has
+  a bounded 16-entry target cache, and domain entries expire after 30 s. One
+  connection runs at most 16 concurrent off-loop UDP tasks for DNS lookups and
+  blocked sends. An initial blocked or failed datagram on a new stream sends
+  `StreamClose(EgressBlocked)`, `StreamClose(Timeout)`, or
+  `StreamClose(Rejected)`. A blocked or failed secondary target on an existing
+  stream drops only that datagram and never closes working targets. When
+  `allow_private_egress` is false, the server drops inbound replies from private
+  or reserved source IPs. The UDP idle timeout is 60 s. The 56-slot UDP queue,
+  stream cap, and writer priority (`Control` > UDP > low) stay unchanged.
 - The v2 server target dial applies the v1 destination socket tuning before
   and after connect. On Linux and Android it sets `TCP_MAXSEG = 1400` before
   connect. After connect it sets `TCP_NODELAY`, `TCP_QUICKACK` on Linux and
