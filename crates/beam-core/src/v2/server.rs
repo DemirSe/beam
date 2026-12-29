@@ -78,6 +78,34 @@ const MAX_RESOLVED_ADDRS: usize = 8;
 pub const DEFAULT_MAX_DIRECT_PER_USER: usize = 64;
 /// Hard upper bound for [`V2ServerConfig::max_direct_per_user`].
 pub const MAX_DIRECT_PER_USER: usize = 512;
+/// Default global cap for active UDP streams across one server config.
+pub const DEFAULT_MAX_UDP_STREAMS_GLOBAL: usize = 256;
+/// Hard upper bound for [`V2ServerConfig::max_udp_streams_global`].
+pub const MAX_UDP_STREAMS_GLOBAL: usize = 2048;
+/// Default per-user cap for active UDP streams.
+pub const DEFAULT_MAX_UDP_STREAMS_PER_USER: usize = 64;
+/// Hard upper bound for [`V2ServerConfig::max_udp_streams_per_user`].
+pub const MAX_UDP_STREAMS_PER_USER: usize = 512;
+/// Default shared byte budget for UDP receive buffers and pending datagrams.
+pub const DEFAULT_UDP_RECEIVE_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+/// Hard upper bound for [`V2ServerConfig::max_udp_receive_buffer_bytes`].
+pub const MAX_UDP_RECEIVE_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+/// Default global cap for active TCP streams across one server config.
+pub const DEFAULT_MAX_TCP_STREAMS_GLOBAL: usize = 1024;
+/// Hard upper bound for [`V2ServerConfig::max_tcp_streams_global`].
+pub const MAX_TCP_STREAMS_GLOBAL: usize = 4096;
+/// Default per-user cap for active TCP streams.
+pub const DEFAULT_MAX_TCP_STREAMS_PER_USER: usize = 512;
+/// Hard upper bound for [`V2ServerConfig::max_tcp_streams_per_user`].
+pub const MAX_TCP_STREAMS_PER_USER: usize = 2048;
+/// Default global cap for concurrent target TCP dials.
+pub const DEFAULT_MAX_TCP_DIALS_GLOBAL: usize = 256;
+/// Hard upper bound for [`V2ServerConfig::max_tcp_dials_global`].
+pub const MAX_TCP_DIALS_GLOBAL: usize = 1024;
+/// Default per-user cap for concurrent target TCP dials.
+pub const DEFAULT_MAX_TCP_DIALS_PER_USER: usize = 64;
+/// Hard upper bound for [`V2ServerConfig::max_tcp_dials_per_user`].
+pub const MAX_TCP_DIALS_PER_USER: usize = 256;
 
 const DEFAULT_MAX_STREAMS_PER_CONN: usize = 128;
 /// Hard upper bound for [`V2ServerConfig::max_streams_per_conn`].
@@ -288,7 +316,25 @@ pub struct V2ServerConfig {
     pub max_streams_per_conn: usize,
     /// Maximum concurrent dedicated `Direct` connections per identity.
     pub max_direct_per_user: usize,
+    /// Maximum active UDP streams across one server config.
+    pub max_udp_streams_global: usize,
+    /// Maximum active UDP streams per identity.
+    pub max_udp_streams_per_user: usize,
+    /// Shared byte budget for UDP pending-bind datagrams and reply buffers.
+    pub max_udp_receive_buffer_bytes: usize,
+    /// Maximum active TCP streams across one server config.
+    pub max_tcp_streams_global: usize,
+    /// Maximum active TCP streams per identity.
+    pub max_tcp_streams_per_user: usize,
+    /// Maximum concurrent target TCP dials across one server config.
+    pub max_tcp_dials_global: usize,
+    /// Maximum concurrent target TCP dials per identity.
+    pub max_tcp_dials_per_user: usize,
     direct_limiter: Arc<DirectUserLimiter>,
+    udp_limiter: Arc<StreamLimiter>,
+    tcp_active_limiter: Arc<StreamLimiter>,
+    tcp_dial_limiter: Arc<StreamLimiter>,
+    udp_receive_budget: Arc<UdpReceiveBudget>,
     /// Test-only override allowing one loopback destination for UDP flows.
     #[cfg(test)]
     allowed_private_udp_target: Option<Ipv4Addr>,
@@ -307,7 +353,18 @@ impl V2ServerConfig {
             dial_timeout: DEFAULT_DIAL_TIMEOUT,
             max_streams_per_conn: DEFAULT_MAX_STREAMS_PER_CONN,
             max_direct_per_user: DEFAULT_MAX_DIRECT_PER_USER,
+            max_udp_streams_global: DEFAULT_MAX_UDP_STREAMS_GLOBAL,
+            max_udp_streams_per_user: DEFAULT_MAX_UDP_STREAMS_PER_USER,
+            max_udp_receive_buffer_bytes: DEFAULT_UDP_RECEIVE_BUFFER_BYTES,
+            max_tcp_streams_global: DEFAULT_MAX_TCP_STREAMS_GLOBAL,
+            max_tcp_streams_per_user: DEFAULT_MAX_TCP_STREAMS_PER_USER,
+            max_tcp_dials_global: DEFAULT_MAX_TCP_DIALS_GLOBAL,
+            max_tcp_dials_per_user: DEFAULT_MAX_TCP_DIALS_PER_USER,
             direct_limiter: Arc::new(DirectUserLimiter::default()),
+            udp_limiter: Arc::new(StreamLimiter::new()),
+            tcp_active_limiter: Arc::new(StreamLimiter::new()),
+            tcp_dial_limiter: Arc::new(StreamLimiter::new()),
+            udp_receive_budget: Arc::new(UdpReceiveBudget::new(DEFAULT_UDP_RECEIVE_BUFFER_BYTES)),
             #[cfg(test)]
             allowed_private_udp_target: None,
         }
@@ -331,6 +388,57 @@ impl V2ServerConfig {
     /// `DirectAck::Limit`.
     pub fn with_max_direct_per_user(mut self, max_direct_per_user: usize) -> Self {
         self.max_direct_per_user = max_direct_per_user.min(MAX_DIRECT_PER_USER);
+        self
+    }
+
+    /// Sets the global active UDP stream cap, clamped to
+    /// [`MAX_UDP_STREAMS_GLOBAL`]. A value of 0 rejects new UDP streams.
+    pub fn with_max_udp_streams_global(mut self, max_udp_streams_global: usize) -> Self {
+        self.max_udp_streams_global = max_udp_streams_global.min(MAX_UDP_STREAMS_GLOBAL);
+        self
+    }
+
+    /// Sets the per-identity active UDP stream cap, clamped to
+    /// [`MAX_UDP_STREAMS_PER_USER`]. A value of 0 rejects new UDP streams.
+    pub fn with_max_udp_streams_per_user(mut self, max_udp_streams_per_user: usize) -> Self {
+        self.max_udp_streams_per_user = max_udp_streams_per_user.min(MAX_UDP_STREAMS_PER_USER);
+        self
+    }
+
+    /// Sets the shared UDP receive buffer budget in bytes, clamped to
+    /// [`MAX_UDP_RECEIVE_BUFFER_BYTES`].
+    pub fn with_udp_receive_buffer_bytes(mut self, bytes: usize) -> Self {
+        let clamped = bytes.min(MAX_UDP_RECEIVE_BUFFER_BYTES);
+        self.max_udp_receive_buffer_bytes = clamped;
+        self.udp_receive_budget = Arc::new(UdpReceiveBudget::new(clamped));
+        self
+    }
+
+    /// Sets the global active TCP stream cap, clamped to
+    /// [`MAX_TCP_STREAMS_GLOBAL`]. A value of 0 rejects new streams.
+    pub fn with_max_tcp_streams_global(mut self, max_tcp_streams_global: usize) -> Self {
+        self.max_tcp_streams_global = max_tcp_streams_global.min(MAX_TCP_STREAMS_GLOBAL);
+        self
+    }
+
+    /// Sets the per-identity active TCP stream cap, clamped to
+    /// [`MAX_TCP_STREAMS_PER_USER`]. A value of 0 rejects new streams.
+    pub fn with_max_tcp_streams_per_user(mut self, max_tcp_streams_per_user: usize) -> Self {
+        self.max_tcp_streams_per_user = max_tcp_streams_per_user.min(MAX_TCP_STREAMS_PER_USER);
+        self
+    }
+
+    /// Sets the global concurrent target TCP dial cap, clamped to
+    /// [`MAX_TCP_DIALS_GLOBAL`]. A value of 0 rejects new streams.
+    pub fn with_max_tcp_dials_global(mut self, max_tcp_dials_global: usize) -> Self {
+        self.max_tcp_dials_global = max_tcp_dials_global.min(MAX_TCP_DIALS_GLOBAL);
+        self
+    }
+
+    /// Sets the per-identity concurrent target TCP dial cap, clamped to
+    /// [`MAX_TCP_DIALS_PER_USER`]. A value of 0 rejects new streams.
+    pub fn with_max_tcp_dials_per_user(mut self, max_tcp_dials_per_user: usize) -> Self {
+        self.max_tcp_dials_per_user = max_tcp_dials_per_user.min(MAX_TCP_DIALS_PER_USER);
         self
     }
 
@@ -359,6 +467,139 @@ impl V2ServerConfig {
             limiter: Arc::clone(&self.direct_limiter),
             user_name: user_name.to_owned(),
         })
+    }
+
+    fn try_acquire_udp_stream(&self, user_name: &str) -> Option<StreamSlotGuard> {
+        self.udp_limiter.try_acquire(
+            user_name,
+            self.max_udp_streams_global.min(MAX_UDP_STREAMS_GLOBAL),
+            self.max_udp_streams_per_user.min(MAX_UDP_STREAMS_PER_USER),
+        )
+    }
+
+    fn try_acquire_tcp_stream(&self, user_name: &str) -> Option<StreamSlotGuard> {
+        self.tcp_active_limiter.try_acquire(
+            user_name,
+            self.max_tcp_streams_global.min(MAX_TCP_STREAMS_GLOBAL),
+            self.max_tcp_streams_per_user.min(MAX_TCP_STREAMS_PER_USER),
+        )
+    }
+
+    fn try_acquire_tcp_dial(&self, user_name: &str) -> Option<StreamSlotGuard> {
+        self.tcp_dial_limiter.try_acquire(
+            user_name,
+            self.max_tcp_dials_global.min(MAX_TCP_DIALS_GLOBAL),
+            self.max_tcp_dials_per_user.min(MAX_TCP_DIALS_PER_USER),
+        )
+    }
+}
+
+/// Shared global and per-user active/resource limiter.
+struct StreamLimiter {
+    global: AtomicUsize,
+    per_user: Mutex<HashMap<String, usize>>,
+}
+
+impl StreamLimiter {
+    fn new() -> Self {
+        Self {
+            global: AtomicUsize::new(0),
+            per_user: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn try_acquire(
+        self: &Arc<Self>,
+        user_name: &str,
+        global_limit: usize,
+        per_user_limit: usize,
+    ) -> Option<StreamSlotGuard> {
+        if global_limit == 0 || per_user_limit == 0 {
+            return None;
+        }
+        let mut current = self.global.load(Ordering::Acquire);
+        loop {
+            if current >= global_limit {
+                return None;
+            }
+            match self.global.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+        let mut counts = self.per_user.lock().unwrap_or_else(PoisonError::into_inner);
+        match counts.get_mut(user_name) {
+            Some(count) if *count >= per_user_limit => {
+                drop(counts);
+                self.global.fetch_sub(1, Ordering::AcqRel);
+                return None;
+            }
+            Some(count) => *count += 1,
+            None => {
+                counts.insert(user_name.to_owned(), 1);
+            }
+        }
+        drop(counts);
+        Some(StreamSlotGuard {
+            inner: Arc::new(StreamSlotReservation {
+                limiter: Arc::clone(self),
+                user_name: user_name.to_owned(),
+                released: AtomicBool::new(false),
+            }),
+        })
+    }
+
+    #[cfg(test)]
+    fn global_count(&self) -> usize {
+        self.global.load(Ordering::Acquire)
+    }
+}
+
+/// Shared reservation of one global/per-user stream or dial slot.
+struct StreamSlotReservation {
+    limiter: Arc<StreamLimiter>,
+    user_name: String,
+    released: AtomicBool,
+}
+
+/// RAII handle to a [`StreamSlotReservation`].
+///
+/// The reservation releases on the first handle drop so removal and task abort
+/// both free capacity promptly; remaining clones are then no-ops.
+#[derive(Clone)]
+struct StreamSlotGuard {
+    inner: Arc<StreamSlotReservation>,
+}
+
+impl StreamSlotGuard {
+    fn release(&self) {
+        if self.inner.released.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.inner.limiter.global.fetch_sub(1, Ordering::AcqRel);
+        let mut counts = self
+            .inner
+            .limiter
+            .per_user
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = counts.get_mut(&self.inner.user_name) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(&self.inner.user_name);
+            }
+        }
+    }
+}
+
+impl Drop for StreamSlotGuard {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -512,9 +753,103 @@ fn udp_egress_allows(config: &V2ServerConfig, ip: Ipv4Addr) -> bool {
     UdpEgressPolicy::from_config(config).allows_ipv4(ip)
 }
 
+/// Shared byte budget for UDP pending-bind datagrams and reply buffers.
+struct UdpReceiveBudget {
+    limit: usize,
+    used: AtomicUsize,
+}
+
+impl UdpReceiveBudget {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            used: AtomicUsize::new(0),
+        }
+    }
+
+    fn try_reserve(&self, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let mut current = self.used.load(Ordering::Acquire);
+        loop {
+            let Some(next) = current.checked_add(bytes) else {
+                return false;
+            };
+            if next > self.limit {
+                return false;
+            }
+            match self.used.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        if bytes > 0 {
+            let _ = self
+                .used
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                    current.checked_sub(bytes)
+                });
+        }
+    }
+
+    #[cfg(test)]
+    fn used(&self) -> usize {
+        self.used.load(Ordering::Acquire)
+    }
+}
+
+struct UdpReceiveChargeInner {
+    budget: Arc<UdpReceiveBudget>,
+    bytes: usize,
+    released: AtomicBool,
+}
+
+/// Shared RAII byte reservation in a [`UdpReceiveBudget`].
+///
+/// The first handle drop releases the bytes; remaining clones are no-ops.
+#[derive(Clone)]
+struct UdpReceiveCharge {
+    inner: Arc<UdpReceiveChargeInner>,
+}
+
+impl UdpReceiveCharge {
+    fn try_new(budget: &Arc<UdpReceiveBudget>, bytes: usize) -> Option<Self> {
+        budget.try_reserve(bytes).then(|| Self {
+            inner: Arc::new(UdpReceiveChargeInner {
+                budget: Arc::clone(budget),
+                bytes,
+                released: AtomicBool::new(false),
+            }),
+        })
+    }
+}
+
+impl Drop for UdpReceiveCharge {
+    fn drop(&mut self) {
+        if !self.inner.released.swap(true, Ordering::AcqRel) {
+            self.inner.budget.release(self.inner.bytes);
+        }
+    }
+}
+
+struct UdpPendingDatagram {
+    target: TargetAddr,
+    data: Bytes,
+    _charge: UdpReceiveCharge,
+}
+
 struct UdpSocketSlotState {
     socket: Option<Arc<UdpSocket>>,
-    pending: VecDeque<(TargetAddr, Bytes)>,
+    pending: VecDeque<UdpPendingDatagram>,
 }
 
 enum UdpSlotQueue {
@@ -529,27 +864,31 @@ enum UdpSlotQueue {
 /// miss a datagram that the demux loop queues concurrently.
 struct UdpSocketSlot {
     state: Mutex<UdpSocketSlotState>,
+    receive_budget: Arc<UdpReceiveBudget>,
 }
 
 impl UdpSocketSlot {
-    fn pending() -> Self {
+    fn pending(receive_budget: Arc<UdpReceiveBudget>) -> Self {
         Self {
             state: Mutex::new(UdpSocketSlotState {
                 socket: None,
                 pending: VecDeque::new(),
             }),
+            receive_budget,
         }
     }
 
     #[cfg(test)]
     fn ready(socket: Arc<UdpSocket>) -> Self {
-        let slot = Self::pending();
+        let slot = Self::pending(Arc::new(UdpReceiveBudget::new(
+            DEFAULT_UDP_RECEIVE_BUFFER_BYTES,
+        )));
         slot.install(socket);
         slot
     }
 
     /// Publishes the bound socket and returns all datagrams queued before it.
-    fn install(&self, socket: Arc<UdpSocket>) -> VecDeque<(TargetAddr, Bytes)> {
+    fn install(&self, socket: Arc<UdpSocket>) -> VecDeque<UdpPendingDatagram> {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         guard.socket = Some(socket);
         std::mem::take(&mut guard.pending)
@@ -564,7 +903,14 @@ impl UdpSocketSlot {
         if guard.pending.len() >= UDP_PENDING_BIND_CAPACITY {
             return UdpSlotQueue::Full;
         }
-        guard.pending.push_back((target.clone(), data.clone()));
+        let Some(charge) = UdpReceiveCharge::try_new(&self.receive_budget, data.len()) else {
+            return UdpSlotQueue::Full;
+        };
+        guard.pending.push_back(UdpPendingDatagram {
+            target: target.clone(),
+            data: data.clone(),
+            _charge: charge,
+        });
         UdpSlotQueue::Queued
     }
 }
@@ -683,7 +1029,7 @@ fn udp_cache_hit(
 }
 
 enum TargetInput {
-    Data(Bytes),
+    Data(UploadData),
     HalfClose,
 }
 
@@ -693,6 +1039,80 @@ impl TargetInput {
             Self::Data(data) => data.len(),
             Self::HalfClose => 0,
         }
+    }
+
+    #[cfg(test)]
+    fn data(bytes: impl Into<Bytes>) -> Self {
+        let data = bytes.into();
+        let budget = Arc::new(OverflowBudget::new());
+        assert!(budget.try_reserve(data.len()));
+        Self::Data(UploadData {
+            charge: UploadCharge::new(budget, data.len()),
+            data,
+        })
+    }
+
+    #[cfg(test)]
+    fn charged_data(budget: &Arc<OverflowBudget>, bytes: impl Into<Bytes>) -> Option<Self> {
+        let data = bytes.into();
+        budget.try_reserve(data.len()).then(|| {
+            Self::Data(UploadData {
+                charge: UploadCharge::new(Arc::clone(budget), data.len()),
+                data,
+            })
+        })
+    }
+}
+
+/// Reservation of bytes queued for one target upload.
+///
+/// The charge is released exactly once when the queued data is consumed or
+/// dropped, so channel frames, overflow entries, and coalescing buffers all
+/// count against the shared connection budget.
+struct UploadCharge {
+    budget: Arc<OverflowBudget>,
+    bytes: usize,
+}
+
+impl UploadCharge {
+    fn new(budget: Arc<OverflowBudget>, bytes: usize) -> Self {
+        Self { budget, bytes }
+    }
+}
+
+impl Drop for UploadCharge {
+    fn drop(&mut self) {
+        self.budget.release(self.bytes);
+    }
+}
+
+struct UploadData {
+    data: Bytes,
+    charge: UploadCharge,
+}
+
+impl UploadData {
+    fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    fn into_parts(self) -> (Bytes, UploadCharge) {
+        let Self { data, charge } = self;
+        (data, charge)
+    }
+}
+
+impl std::ops::Deref for UploadData {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.data
+    }
+}
+
+impl AsRef<[u8]> for UploadData {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
     }
 }
 
@@ -753,23 +1173,20 @@ struct StreamOverflow {
     forwarding: bool,
     queue: VecDeque<TargetInput>,
     bytes: usize,
-    budget: Arc<OverflowBudget>,
 }
 
 impl StreamOverflow {
-    fn new(budget: Arc<OverflowBudget>) -> Self {
+    fn new() -> Self {
         Self {
             alive: true,
             forwarding: false,
             queue: VecDeque::new(),
             bytes: 0,
-            budget,
         }
     }
 
     fn clear_queue(&mut self) {
         self.queue.clear();
-        self.budget.release(self.bytes);
         self.bytes = 0;
         self.forwarding = false;
     }
@@ -785,9 +1202,6 @@ impl StreamOverflow {
         if self.queue.len() >= capacity || bytes > STREAM_OVERFLOW_MAX_BYTES {
             return false;
         }
-        if !self.budget.try_reserve(input.data_len()) {
-            return false;
-        }
         self.queue.push_back(input);
         self.bytes = bytes;
         true
@@ -795,9 +1209,7 @@ impl StreamOverflow {
 
     fn pop_front(&mut self) -> Option<TargetInput> {
         let input = self.queue.pop_front()?;
-        let len = input.data_len();
-        self.bytes = self.bytes.saturating_sub(len);
-        self.budget.release(len);
+        self.bytes = self.bytes.saturating_sub(input.data_len());
         Some(input)
     }
 
@@ -825,6 +1237,7 @@ impl StreamOverflow {
 /// channel.
 struct SharedOverflow {
     fast_path_ready: AtomicBool,
+    budget: Arc<OverflowBudget>,
     state: Mutex<StreamOverflow>,
 }
 
@@ -832,8 +1245,16 @@ impl SharedOverflow {
     fn new(budget: Arc<OverflowBudget>) -> Self {
         Self {
             fast_path_ready: AtomicBool::new(true),
-            state: Mutex::new(StreamOverflow::new(budget)),
+            budget,
+            state: Mutex::new(StreamOverflow::new()),
         }
+    }
+
+    fn charge_data(&self, data: Bytes) -> Option<UploadData> {
+        self.budget.try_reserve(data.len()).then(|| UploadData {
+            charge: UploadCharge::new(Arc::clone(&self.budget), data.len()),
+            data,
+        })
     }
 
     fn fast_path_ready(&self) -> bool {
@@ -872,6 +1293,8 @@ struct ActiveStream {
     token: u64,
     kind: StreamKind,
     task: JoinHandle<()>,
+    _slot: Option<StreamSlotGuard>,
+    _receive_charge: Option<UdpReceiveCharge>,
 }
 
 #[derive(Clone, Copy)]
@@ -996,30 +1419,54 @@ fn control_send_future(control: &mpsc::Sender<Frame>, frame: Frame) -> ControlSe
     })
 }
 
-/// Accounts for slots occupied by queued UDP reply frames.
+/// Accounts for slots and bytes occupied by queued UDP reply frames.
 ///
-/// A UDP reply reserves a slot before enqueueing and the writer releases it
-/// when it pops the frame, bounding the UDP lane at [`UDP_QUEUE_LIMIT`] without
-/// a racy capacity check.
+/// A UDP reply reserves a slot and its payload bytes before enqueueing and the
+/// writer releases them when it pops the frame, bounding the UDP lane at
+/// [`UDP_QUEUE_LIMIT`] and charging reply memory to the shared receive budget.
 #[derive(Clone)]
 struct UdpQueueBudget {
-    queued: Arc<AtomicUsize>,
+    inner: Arc<UdpQueueBudgetInner>,
+}
+
+struct UdpQueueBudgetInner {
+    queued: AtomicUsize,
+    queued_bytes: AtomicUsize,
+    receive_budget: Arc<UdpReceiveBudget>,
+}
+
+impl Drop for UdpQueueBudgetInner {
+    fn drop(&mut self) {
+        let remaining = self.queued_bytes.swap(0, Ordering::AcqRel);
+        self.receive_budget.release(remaining);
+    }
 }
 
 impl UdpQueueBudget {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_receive_budget(Arc::new(UdpReceiveBudget::new(
+            DEFAULT_UDP_RECEIVE_BUFFER_BYTES,
+        )))
+    }
+
+    fn with_receive_budget(receive_budget: Arc<UdpReceiveBudget>) -> Self {
         Self {
-            queued: Arc::new(AtomicUsize::new(0)),
+            inner: Arc::new(UdpQueueBudgetInner {
+                queued: AtomicUsize::new(0),
+                queued_bytes: AtomicUsize::new(0),
+                receive_budget,
+            }),
         }
     }
 
     fn try_reserve(&self) -> bool {
-        let mut current = self.queued.load(Ordering::Acquire);
+        let mut current = self.inner.queued.load(Ordering::Acquire);
         loop {
             if current >= UDP_QUEUE_LIMIT {
                 return false;
             }
-            match self.queued.compare_exchange_weak(
+            match self.inner.queued.compare_exchange_weak(
                 current,
                 current + 1,
                 Ordering::AcqRel,
@@ -1032,12 +1479,12 @@ impl UdpQueueBudget {
     }
 
     fn release(&self) {
-        let mut current = self.queued.load(Ordering::Acquire);
+        let mut current = self.inner.queued.load(Ordering::Acquire);
         loop {
             let Some(next) = current.checked_sub(1) else {
                 return;
             };
-            match self.queued.compare_exchange_weak(
+            match self.inner.queued.compare_exchange_weak(
                 current,
                 next,
                 Ordering::AcqRel,
@@ -1049,9 +1496,33 @@ impl UdpQueueBudget {
         }
     }
 
+    fn try_reserve_bytes(&self, bytes: usize) -> bool {
+        if !self.inner.receive_budget.try_reserve(bytes) {
+            return false;
+        }
+        self.inner.queued_bytes.fetch_add(bytes, Ordering::AcqRel);
+        true
+    }
+
+    fn release_bytes(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let released = self
+            .inner
+            .queued_bytes
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                current.checked_sub(bytes)
+            })
+            .is_ok();
+        if released {
+            self.inner.receive_budget.release(bytes);
+        }
+    }
+
     #[cfg(test)]
     fn queued(&self) -> usize {
-        self.queued.load(Ordering::Acquire)
+        self.inner.queued.load(Ordering::Acquire)
     }
 }
 
@@ -1167,7 +1638,8 @@ pub async fn handle_connection_with_on_auth<F: FnOnce()>(
             let (control_tx, control_rx) = mpsc::channel::<Frame>(CONTROL_OUTBOUND_CAPACITY);
             let (udp_tx, udp_rx) = mpsc::channel::<Frame>(UDP_QUEUE_LIMIT);
             let (low_tx, low_rx) = mpsc::channel::<Frame>(OUTBOUND_CAPACITY);
-            let udp_budget = UdpQueueBudget::new();
+            let udp_budget =
+                UdpQueueBudget::with_receive_budget(Arc::clone(&config.udp_receive_budget));
             let outbound = Outbound {
                 control: control_tx,
                 udp: udp_tx,
@@ -1192,6 +1664,7 @@ pub async fn handle_connection_with_on_auth<F: FnOnce()>(
                 reader,
                 outbound,
                 Arc::clone(&config),
+                &user_name,
                 channel,
                 activity,
                 activity_rx,
@@ -1450,8 +1923,9 @@ where
                 batch.push(next);
             }
             for frame in &batch {
-                if matches!(frame, Frame::UdpDatagram { .. }) {
+                if let Frame::UdpDatagram { data, .. } = frame {
                     udp_budget.release();
+                    udp_budget.release_bytes(data.len());
                 }
             }
             headers.clear();
@@ -1545,6 +2019,7 @@ async fn run_channel_loop(
     reader: ReadHalf<TlsStream<TcpStream>>,
     outbound: Outbound,
     config: Arc<V2ServerConfig>,
+    user_name: &str,
     channel: ChannelKind,
     activity: ConnectionActivity,
     mut activity_rx: mpsc::Receiver<()>,
@@ -1670,6 +2145,7 @@ async fn run_channel_loop(
                 &mut control,
                 &push_idle,
                 &config,
+                user_name,
                 &overflow_budget,
                 stream_id,
                 target,
@@ -1713,6 +2189,7 @@ async fn run_channel_loop(
                         &outbound.udp,
                         &outbound.udp_budget,
                         &config,
+                        user_name,
                         &udp_ops,
                         stream_id,
                         target,
@@ -1763,6 +2240,7 @@ fn open_tcp_stream(
     control: &mut DemuxControl,
     push_idle: &PushIdleTracker,
     config: &Arc<V2ServerConfig>,
+    user_name: &str,
     overflow_budget: &Arc<OverflowBudget>,
     stream_id: u32,
     target: TargetAddr,
@@ -1772,6 +2250,13 @@ fn open_tcp_stream(
     if streams.contains_key(&stream_id) || streams.len() >= config.stream_limit() {
         return control.send_close(stream_id, CloseCode::Rejected);
     }
+    let Some(active_slot) = config.try_acquire_tcp_stream(user_name) else {
+        return control.send_close(stream_id, CloseCode::Rejected);
+    };
+    let Some(dial_slot) = config.try_acquire_tcp_dial(user_name) else {
+        drop(active_slot);
+        return control.send_close(stream_id, CloseCode::Rejected);
+    };
 
     let (to_target, to_target_rx) = mpsc::channel::<TargetInput>(STREAM_WRITE_CAPACITY);
     let overflow = Arc::new(SharedOverflow::new(Arc::clone(overflow_budget)));
@@ -1787,6 +2272,8 @@ fn open_tcp_stream(
         outbound.control.clone(),
         shutdown_tx.clone(),
         push_idle.clone(),
+        active_slot.clone(),
+        dial_slot,
     ));
     streams.insert(
         stream_id,
@@ -1797,6 +2284,8 @@ fn open_tcp_stream(
                 overflow,
             },
             task,
+            _slot: Some(active_slot),
+            _receive_charge: None,
         },
     );
     true
@@ -1816,6 +2305,8 @@ async fn dial_and_run_tcp_stream(
     control_tx: mpsc::Sender<Frame>,
     shutdown_tx: mpsc::Sender<()>,
     push_idle: PushIdleTracker,
+    _active_slot: StreamSlotGuard,
+    dial_slot: StreamSlotGuard,
 ) {
     let target_port = match &target {
         TargetAddr::Ipv4(_, port) | TargetAddr::Domain(_, port) => *port,
@@ -1823,7 +2314,11 @@ async fn dial_and_run_tcp_stream(
     // Hold the push floor from before dial so a slow dial cannot be reaped
     // by the lane idle timer before the stream task starts.
     let _push_guard = push_idle.track_push_port(target_port);
-    let target_stream = match dial_tcp(&target, &config).await {
+    let dial_result = {
+        let _dial_slot = dial_slot;
+        dial_tcp(&target, &config).await
+    };
+    let target_stream = match dial_result {
         Ok(stream) => stream,
         Err(error) => {
             let claimed = {
@@ -1874,7 +2369,7 @@ fn forward_stream_data(
         cleanup_tx,
         shutdown_tx,
         stream_id,
-        TargetInput::Data(data),
+        PendingTargetInput::Data(data),
     )
 }
 
@@ -1893,8 +2388,13 @@ fn forward_stream_half_close(
         cleanup_tx,
         shutdown_tx,
         stream_id,
-        TargetInput::HalfClose,
+        PendingTargetInput::HalfClose,
     )
+}
+
+enum PendingTargetInput {
+    Data(Bytes),
+    HalfClose,
 }
 
 fn forward_to_target(
@@ -1903,7 +2403,7 @@ fn forward_to_target(
     cleanup_tx: &mpsc::Sender<(u32, u64)>,
     shutdown_tx: &mpsc::Sender<()>,
     stream_id: u32,
-    input: TargetInput,
+    input: PendingTargetInput,
 ) -> bool {
     let Some(entry) = streams.get(&stream_id) else {
         return control.send_close(stream_id, CloseCode::Reset);
@@ -1916,7 +2416,31 @@ fn forward_to_target(
         return control.send_close(stream_id, CloseCode::Rejected);
     };
     let token = entry.token;
-    let mut input = input;
+    let to_target = to_target.clone();
+    let overflow = Arc::clone(overflow);
+    let mut input = match input {
+        PendingTargetInput::HalfClose => TargetInput::HalfClose,
+        PendingTargetInput::Data(data) => {
+            let Some(data) = overflow.charge_data(data) else {
+                let claimed = {
+                    let mut overflow_guard = lock_stream_overflow(&overflow);
+                    if !overflow_guard.alive {
+                        overflow.block_fast_path();
+                        return true;
+                    }
+                    overflow_guard.kill();
+                    overflow.block_fast_path();
+                    true
+                };
+                if claimed {
+                    remove_stream(streams, stream_id);
+                    return control.send_close(stream_id, CloseCode::Timeout);
+                }
+                return true;
+            };
+            TargetInput::Data(data)
+        }
+    };
 
     if overflow.fast_path_ready() {
         match to_target.try_send(input) {
@@ -1925,7 +2449,6 @@ fn forward_to_target(
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 // The stream task exited after queueing its own close frame; drop
                 // the stale map entry without sending a duplicate close.
-                let overflow = Arc::clone(overflow);
                 {
                     let mut overflow_guard = lock_stream_overflow(&overflow);
                     overflow_guard.kill();
@@ -1936,9 +2459,6 @@ fn forward_to_target(
             }
         }
     }
-
-    let to_target = to_target.clone();
-    let overflow = Arc::clone(overflow);
 
     let (remove, close_code, start_drain) = {
         let mut overflow_guard = lock_stream_overflow(&overflow);
@@ -2450,6 +2970,8 @@ async fn run_pending_udp_stream(
     activity_rx: mpsc::Receiver<()>,
     target: TargetAddr,
     data: Bytes,
+    _udp_slot: StreamSlotGuard,
+    _reply_buffer_charge: UdpReceiveCharge,
 ) {
     let ctx = UdpStreamContext {
         stream_id,
@@ -2493,7 +3015,12 @@ async fn run_pending_udp_stream(
         UdpDispatchOutcome::Close(code) => close_outcome = Some(code),
     }
     if close_outcome.is_none() {
-        for (pending_target, pending_data) in socket_slot.install(Arc::clone(&socket)) {
+        for pending in socket_slot.install(Arc::clone(&socket)) {
+            let UdpPendingDatagram {
+                target: pending_target,
+                data: pending_data,
+                _charge,
+            } = pending;
             match dispatch_udp_datagram(&socket, &state, &pending_target, pending_data, &ctx, false)
             {
                 UdpDispatchOutcome::Accepted => {
@@ -2555,6 +3082,7 @@ fn handle_udp_datagram(
     udp_tx: &mpsc::Sender<Frame>,
     udp_budget: &UdpQueueBudget,
     config: &Arc<V2ServerConfig>,
+    user_name: &str,
     udp_ops: &Arc<Semaphore>,
     stream_id: u32,
     target: TargetAddr,
@@ -2590,8 +3118,19 @@ fn handle_udp_datagram(
         {
             return control.send_close(stream_id, CloseCode::EgressBlocked);
         }
+        let Some(udp_slot) = config.try_acquire_udp_stream(user_name) else {
+            return control.send_close(stream_id, CloseCode::Rejected);
+        };
+        let Some(reply_buffer_charge) =
+            UdpReceiveCharge::try_new(&config.udp_receive_budget, MAX_FRAME_PAYLOAD)
+        else {
+            drop(udp_slot);
+            return control.send_close(stream_id, CloseCode::Rejected);
+        };
         let state = Arc::new(Mutex::new(UdpStreamState::new()));
-        let socket_slot = Arc::new(UdpSocketSlot::pending());
+        let socket_slot = Arc::new(UdpSocketSlot::pending(Arc::clone(
+            &config.udp_receive_budget,
+        )));
         let (activity_tx, activity_rx) = mpsc::channel::<()>(1);
         let token = cleanup.token;
         let task = tokio::spawn(run_pending_udp_stream(
@@ -2610,6 +3149,8 @@ fn handle_udp_datagram(
             activity_rx,
             target,
             data,
+            udp_slot.clone(),
+            reply_buffer_charge.clone(),
         ));
         streams.insert(
             stream_id,
@@ -2621,6 +3162,8 @@ fn handle_udp_datagram(
                     activity_tx,
                 },
                 task,
+                _slot: Some(udp_slot),
+                _receive_charge: Some(reply_buffer_charge),
             },
         );
         return true;
@@ -2738,6 +3281,7 @@ async fn relay_upload(
     state: Arc<StreamRelayState>,
 ) -> UploadOutcome {
     let mut write_buf = Vec::new();
+    let mut charges: Vec<UploadCharge> = Vec::with_capacity(MAX_STREAM_WRITE_FRAMES);
     let mut pending: Option<TargetInput> = None;
     let mut client_done = false;
     loop {
@@ -2754,8 +3298,11 @@ async fn relay_upload(
                 if client_done {
                     return UploadOutcome::Error(CloseCode::Reset);
                 }
+                charges.clear();
+                let (data, charge) = data.into_parts();
                 write_buf.clear();
                 write_buf.extend_from_slice(&data);
+                charges.push(charge);
                 let mut frames = 1usize;
                 while frames < MAX_STREAM_WRITE_FRAMES {
                     match outbound.try_recv() {
@@ -2763,7 +3310,9 @@ async fn relay_upload(
                             if write_buf.len().saturating_add(next.len())
                                 <= MAX_STREAM_WRITE_BYTES =>
                         {
-                            write_buf.extend_from_slice(&next);
+                            let (next_data, next_charge) = next.into_parts();
+                            write_buf.extend_from_slice(&next_data);
+                            charges.push(next_charge);
                             frames += 1;
                         }
                         Ok(input) => {
@@ -2774,7 +3323,9 @@ async fn relay_upload(
                     }
                 }
                 let _op = state.begin_upload_op();
-                match timeout(STREAM_SEND_TIMEOUT, target_write.write_all(&write_buf)).await {
+                let result = timeout(STREAM_SEND_TIMEOUT, target_write.write_all(&write_buf)).await;
+                charges.clear();
+                match result {
                     Ok(Ok(())) => state.touch(),
                     Ok(Err(_)) => return UploadOutcome::Error(CloseCode::Reset),
                     Err(_) => return UploadOutcome::Error(CloseCode::Timeout),
@@ -3028,6 +3579,10 @@ async fn run_udp_reply_loop(
         if !udp_budget.try_reserve() {
             continue;
         }
+        if !udp_budget.try_reserve_bytes(read) {
+            udp_budget.release();
+            continue;
+        }
         let frame = Frame::UdpDatagram {
             stream_id,
             target: TargetAddr::Ipv4(*v4.ip(), v4.port()),
@@ -3036,9 +3591,13 @@ async fn run_udp_reply_loop(
         match udp_tx.try_send(frame) {
             // The writer releases the reservation when it dequeues the frame.
             Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => udp_budget.release(),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                udp_budget.release();
+                udp_budget.release_bytes(read);
+            }
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 udp_budget.release();
+                udp_budget.release_bytes(read);
                 break;
             }
         }
@@ -3430,14 +3989,16 @@ mod tests {
     #[test]
     fn two_stream_overflow_queues_share_connection_budget() {
         let budget = Arc::new(OverflowBudget::new());
-        let mut first = StreamOverflow::new(Arc::clone(&budget));
-        let mut second = StreamOverflow::new(Arc::clone(&budget));
+        let mut first = StreamOverflow::new();
+        let mut second = StreamOverflow::new();
         let frame = Bytes::from(vec![0u8; MAX_FRAME_PAYLOAD]);
         for _ in 0..128 {
-            assert!(first.enqueue(TargetInput::Data(frame.clone())));
+            let input = TargetInput::charged_data(&budget, frame.clone()).expect("charge");
+            assert!(first.enqueue(input));
         }
         for _ in 0..128 {
-            assert!(second.enqueue(TargetInput::Data(frame.clone())));
+            let input = TargetInput::charged_data(&budget, frame.clone()).expect("charge");
+            assert!(second.enqueue(input));
         }
         assert_eq!(
             budget.used(),
@@ -3445,16 +4006,23 @@ mod tests {
             "both streams account to the shared budget"
         );
         assert!(
-            !second.enqueue(TargetInput::Data(frame.clone())),
+            TargetInput::charged_data(&budget, frame.clone()).is_none(),
             "a further frame must fail closed at the connection budget"
         );
         assert!(first.alive && second.alive);
 
         first.kill();
         assert_eq!(budget.used(), 128 * MAX_FRAME_PAYLOAD);
-        assert!(second.enqueue(TargetInput::Data(frame.clone())));
+        let input = TargetInput::charged_data(&budget, frame.clone()).expect("charge");
+        assert!(second.enqueue(input));
         let popped = second.pop_front().expect("queued frame");
         assert_eq!(popped.data_len(), MAX_FRAME_PAYLOAD);
+        assert_eq!(
+            budget.used(),
+            129 * MAX_FRAME_PAYLOAD,
+            "popped frame stays charged until consumed"
+        );
+        drop(popped);
         assert_eq!(budget.used(), 128 * MAX_FRAME_PAYLOAD);
         second.kill();
         assert_eq!(budget.used(), 0);
@@ -3969,6 +4537,8 @@ mod tests {
                     activity_tx,
                 },
                 task,
+                _slot: None,
+                _receive_charge: None,
             },
         );
 
@@ -3983,6 +4553,7 @@ mod tests {
             &udp_tx,
             &udp_budget,
             &config,
+            "test",
             &udp_ops,
             7,
             TargetAddr::Ipv4(Ipv4Addr::new(10, 1, 2, 3), 9),
@@ -4262,6 +4833,8 @@ mod tests {
                     activity_tx,
                 },
                 task,
+                _slot: None,
+                _receive_charge: None,
             },
         );
 
@@ -4276,6 +4849,7 @@ mod tests {
             &udp_tx,
             &udp_budget,
             &config,
+            "test",
             &udp_ops,
             7,
             target_spec,
@@ -4443,6 +5017,7 @@ mod tests {
                 reader,
                 outbound,
                 config,
+                "test",
                 ChannelKind::Control,
                 ConnectionActivity::new(),
                 activity_rx,
@@ -4533,6 +5108,7 @@ mod tests {
                 reader,
                 outbound,
                 config,
+                "test",
                 ChannelKind::Control,
                 ConnectionActivity::new(),
                 activity_rx,
@@ -4808,6 +5384,8 @@ mod tests {
                     overflow: test_overflow(),
                 },
                 task,
+                _slot: None,
+                _receive_charge: None,
             },
         );
 
@@ -5364,6 +5942,7 @@ mod tests {
                     reader,
                     outbound,
                     Arc::clone(&config),
+                    "test",
                     ChannelKind::Control,
                     activity,
                     activity_rx,
@@ -5395,7 +5974,7 @@ mod tests {
         let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
         let (to_target, to_target_rx) = mpsc::channel::<TargetInput>(1);
         to_target
-            .try_send(TargetInput::Data(Bytes::from_static(b"queued")))
+            .try_send(TargetInput::data(Bytes::from_static(b"queued")))
             .expect("fill target queue");
         let task = tokio::spawn(std::future::pending::<()>());
         let overflow = test_overflow();
@@ -5409,6 +5988,8 @@ mod tests {
                     overflow: Arc::clone(&overflow),
                 },
                 task,
+                _slot: None,
+                _receive_charge: None,
             },
         );
 
@@ -5511,7 +6092,7 @@ mod tests {
         let (to_target, to_target_rx) = mpsc::channel(STREAM_WRITE_CAPACITY);
         for byte in b'a'..=b'j' {
             to_target
-                .try_send(TargetInput::Data(Bytes::copy_from_slice(&[byte])))
+                .try_send(TargetInput::data(Bytes::copy_from_slice(&[byte])))
                 .expect("queue data");
         }
         to_target
@@ -5556,7 +6137,7 @@ mod tests {
                 expected_second = data.clone();
             }
             to_target
-                .try_send(TargetInput::Data(Bytes::from(data)))
+                .try_send(TargetInput::data(Bytes::from(data)))
                 .expect("queue data");
         }
         to_target
@@ -5592,16 +6173,16 @@ mod tests {
         let (stream, peer) = datagram_target_pair();
         let (to_target, to_target_rx) = mpsc::channel(STREAM_WRITE_CAPACITY);
         to_target
-            .try_send(TargetInput::Data(Bytes::from_static(b"abc")))
+            .try_send(TargetInput::data(Bytes::from_static(b"abc")))
             .expect("queue data");
         to_target
-            .try_send(TargetInput::Data(Bytes::from_static(b"def")))
+            .try_send(TargetInput::data(Bytes::from_static(b"def")))
             .expect("queue data");
         to_target
             .try_send(TargetInput::HalfClose)
             .expect("queue half-close");
         to_target
-            .try_send(TargetInput::Data(Bytes::from_static(b"late")))
+            .try_send(TargetInput::data(Bytes::from_static(b"late")))
             .expect("queue late data");
         drop(to_target);
         let (cleanup_tx, mut cleanup_rx) = mpsc::channel(4);
@@ -5663,7 +6244,7 @@ mod tests {
         let (stream, _peer) = full_datagram_target_pair();
         let (to_target, to_target_rx) = mpsc::channel(4);
         to_target
-            .try_send(TargetInput::Data(Bytes::from(vec![
+            .try_send(TargetInput::data(Bytes::from(vec![
                 b'x';
                 MAX_FRAME_PAYLOAD
             ])))
@@ -5705,7 +6286,7 @@ mod tests {
         let (stream, peer) = full_datagram_target_pair();
         let (to_target, to_target_rx) = mpsc::channel(4);
         to_target
-            .try_send(TargetInput::Data(Bytes::from(vec![
+            .try_send(TargetInput::data(Bytes::from(vec![
                 b'x';
                 MAX_FRAME_PAYLOAD
             ])))
@@ -5754,7 +6335,7 @@ mod tests {
         let (stream, _peer) = full_datagram_target_pair();
         let (to_target, to_target_rx) = mpsc::channel(4);
         to_target
-            .try_send(TargetInput::Data(Bytes::from(vec![
+            .try_send(TargetInput::data(Bytes::from(vec![
                 b'x';
                 MAX_FRAME_PAYLOAD
             ])))
@@ -5797,7 +6378,7 @@ mod tests {
         drop(peer);
         let (to_target, to_target_rx) = mpsc::channel(4);
         to_target
-            .try_send(TargetInput::Data(Bytes::from_static(b"data")))
+            .try_send(TargetInput::data(Bytes::from_static(b"data")))
             .expect("queue data");
         drop(to_target);
         let (cleanup_tx, mut cleanup_rx) = mpsc::channel(4);
@@ -5850,7 +6431,7 @@ mod tests {
         for _ in 0..8 {
             tokio::time::sleep(Duration::from_millis(50)).await;
             to_target
-                .try_send(TargetInput::Data(Bytes::from_static(b"x")))
+                .try_send(TargetInput::data(Bytes::from_static(b"x")))
                 .expect("queue progress write");
             assert!(
                 out_rx.try_recv().is_err(),
@@ -5903,7 +6484,7 @@ mod tests {
         peer.set_nonblocking(true).expect("nonblocking target peer");
         let mut buf = vec![0u8; MAX_STREAM_WRITE_BYTES + 1];
         to_target
-            .try_send(TargetInput::Data(Bytes::from_static(b"first")))
+            .try_send(TargetInput::data(Bytes::from_static(b"first")))
             .expect("queue first write");
         let mut received_first = false;
         for _ in 0..100 {
@@ -5937,7 +6518,7 @@ mod tests {
         assert!(filled > 0);
         let second = vec![b'y'; MAX_FRAME_PAYLOAD];
         to_target
-            .try_send(TargetInput::Data(Bytes::from(second.clone())))
+            .try_send(TargetInput::data(Bytes::from(second.clone())))
             .expect("queue second write");
         tokio::time::sleep(Duration::from_millis(1)).await;
         assert!(
@@ -6124,7 +6705,7 @@ mod tests {
         let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
         let (to_target, mut to_target_rx) = mpsc::channel::<TargetInput>(1);
         to_target
-            .try_send(TargetInput::Data(Bytes::from_static(b"one")))
+            .try_send(TargetInput::data(Bytes::from_static(b"one")))
             .expect("fill target queue");
         let overflow = test_overflow();
         let task = tokio::spawn(std::future::pending::<()>());
@@ -6138,6 +6719,8 @@ mod tests {
                     overflow: Arc::clone(&overflow),
                 },
                 task,
+                _slot: None,
+                _receive_charge: None,
             },
         );
         let mut control = DemuxControl::new(high_tx.clone());
@@ -6223,7 +6806,7 @@ mod tests {
         let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
         let (to_target, mut to_target_rx) = mpsc::channel::<TargetInput>(1);
         to_target
-            .try_send(TargetInput::Data(Bytes::from_static(b"first")))
+            .try_send(TargetInput::data(Bytes::from_static(b"first")))
             .expect("fill target queue");
         let overflow = test_overflow();
         let task = tokio::spawn(std::future::pending::<()>());
@@ -6237,6 +6820,8 @@ mod tests {
                     overflow: Arc::clone(&overflow),
                 },
                 task,
+                _slot: None,
+                _receive_charge: None,
             },
         );
         let mut control = DemuxControl::new(high_tx.clone());
@@ -6286,7 +6871,7 @@ mod tests {
         let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
         let (to_target, mut to_target_rx) = mpsc::channel::<TargetInput>(1);
         to_target
-            .try_send(TargetInput::Data(Bytes::from_static(b"queued")))
+            .try_send(TargetInput::data(Bytes::from_static(b"queued")))
             .expect("fill target queue");
         let overflow = test_overflow();
         let task = tokio::spawn(std::future::pending::<()>());
@@ -6300,6 +6885,8 @@ mod tests {
                     overflow: Arc::clone(&overflow),
                 },
                 task,
+                _slot: None,
+                _receive_charge: None,
             },
         );
         let mut control = DemuxControl::new(high_tx.clone());
@@ -6351,9 +6938,10 @@ mod tests {
         let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
         let (to_target, _to_target_rx) = mpsc::channel::<TargetInput>(1);
         to_target
-            .try_send(TargetInput::Data(Bytes::from_static(b"queued")))
+            .try_send(TargetInput::data(Bytes::from_static(b"queued")))
             .expect("fill target queue");
-        let overflow = test_overflow();
+        let budget = Arc::new(OverflowBudget::new());
+        let overflow = Arc::new(SharedOverflow::new(Arc::clone(&budget)));
         let task = tokio::spawn(std::future::pending::<()>());
         let mut streams = HashMap::new();
         streams.insert(
@@ -6365,6 +6953,8 @@ mod tests {
                     overflow: Arc::clone(&overflow),
                 },
                 task,
+                _slot: None,
+                _receive_charge: None,
             },
         );
 
@@ -6403,7 +6993,7 @@ mod tests {
             assert!(!guard.alive);
             assert!(guard.queue.is_empty());
             assert_eq!(guard.bytes, 0);
-            assert_eq!(guard.budget.used(), 0);
+            assert_eq!(budget.used(), 0);
         }
         tokio::task::yield_now().await;
         assert!(high_rx.try_recv().is_err(), "stale close after cap");
@@ -6417,9 +7007,10 @@ mod tests {
         let (shutdown_tx, mut shutdown_rx) = mpsc::channel(1);
         let (to_target, _to_target_rx) = mpsc::channel::<TargetInput>(1);
         to_target
-            .try_send(TargetInput::Data(Bytes::from_static(b"queued")))
+            .try_send(TargetInput::data(Bytes::from_static(b"queued")))
             .expect("fill target queue");
-        let overflow = test_overflow();
+        let budget = Arc::new(OverflowBudget::new());
+        let overflow = Arc::new(SharedOverflow::new(Arc::clone(&budget)));
         let task = tokio::spawn(std::future::pending::<()>());
         let mut streams = HashMap::new();
         streams.insert(
@@ -6431,6 +7022,8 @@ mod tests {
                     overflow: Arc::clone(&overflow),
                 },
                 task,
+                _slot: None,
+                _receive_charge: None,
             },
         );
 
@@ -6483,7 +7076,7 @@ mod tests {
             assert!(!guard.alive);
             assert!(guard.queue.is_empty());
             assert_eq!(guard.bytes, 0);
-            assert_eq!(guard.budget.used(), 0);
+            assert_eq!(budget.used(), 0);
         }
 
         remove_stream(&mut streams, 5);
@@ -6500,13 +7093,14 @@ mod tests {
         let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
         let (to_target, to_target_rx) = mpsc::channel::<TargetInput>(1);
         to_target
-            .try_send(TargetInput::Data(Bytes::from_static(b"queued")))
+            .try_send(TargetInput::data(Bytes::from_static(b"queued")))
             .expect("fill target queue");
         let holder = tokio::spawn(async move {
             let _held = to_target_rx;
             std::future::pending::<()>().await;
         });
-        let overflow = test_overflow();
+        let budget = Arc::new(OverflowBudget::new());
+        let overflow = Arc::new(SharedOverflow::new(Arc::clone(&budget)));
         let mut streams = HashMap::new();
         streams.insert(
             7,
@@ -6517,6 +7111,8 @@ mod tests {
                     overflow: Arc::clone(&overflow),
                 },
                 task: holder,
+                _slot: None,
+                _receive_charge: None,
             },
         );
         let mut control = DemuxControl::new(high_tx.clone());
@@ -6543,7 +7139,7 @@ mod tests {
             assert!(!guard.alive);
             assert!(guard.queue.is_empty());
             assert_eq!(guard.bytes, 0);
-            assert_eq!(guard.budget.used(), 0);
+            assert_eq!(budget.used(), 0);
         }
         tokio::task::yield_now().await;
         assert!(high_rx.try_recv().is_err(), "close after removal");
@@ -6551,13 +7147,14 @@ mod tests {
 
         let (to_target, to_target_rx) = mpsc::channel::<TargetInput>(1);
         to_target
-            .try_send(TargetInput::Data(Bytes::from_static(b"queued")))
+            .try_send(TargetInput::data(Bytes::from_static(b"queued")))
             .expect("fill second target queue");
         let holder = tokio::spawn(async move {
             let _held = to_target_rx;
             std::future::pending::<()>().await;
         });
-        let overflow = test_overflow();
+        let budget2 = Arc::new(OverflowBudget::new());
+        let overflow = Arc::new(SharedOverflow::new(Arc::clone(&budget2)));
         let mut streams = HashMap::new();
         streams.insert(
             9,
@@ -6568,6 +7165,8 @@ mod tests {
                     overflow: Arc::clone(&overflow),
                 },
                 task: holder,
+                _slot: None,
+                _receive_charge: None,
             },
         );
         assert!(forward_stream_data(
@@ -6584,7 +7183,7 @@ mod tests {
             assert!(!guard.alive);
             assert!(guard.queue.is_empty());
             assert_eq!(guard.bytes, 0);
-            assert_eq!(guard.budget.used(), 0);
+            assert_eq!(budget2.used(), 0);
         }
         tokio::task::yield_now().await;
         assert!(high_rx.try_recv().is_err(), "close after finish");
@@ -6652,7 +7251,8 @@ mod tests {
                 .await
                 .expect("bind test socket"),
         );
-        let slot = UdpSocketSlot::pending();
+        let receive_budget = Arc::new(UdpReceiveBudget::new(1024));
+        let slot = UdpSocketSlot::pending(Arc::clone(&receive_budget));
         for index in 0..UDP_PENDING_BIND_CAPACITY {
             let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 1000 + index as u16);
             let data = Bytes::from(vec![index as u8]);
@@ -6661,6 +7261,7 @@ mod tests {
                 UdpSlotQueue::Queued
             ));
         }
+        assert_eq!(receive_budget.used(), UDP_PENDING_BIND_CAPACITY);
         let overflow_target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 2000);
         let overflow_data = Bytes::from_static(b"overflow");
         assert!(matches!(
@@ -6670,13 +7271,19 @@ mod tests {
 
         let pending = slot.install(Arc::clone(&socket));
         assert_eq!(pending.len(), UDP_PENDING_BIND_CAPACITY);
-        for (index, (target, data)) in pending.into_iter().enumerate() {
+        for (index, pending) in pending.into_iter().enumerate() {
+            let UdpPendingDatagram {
+                target,
+                data,
+                _charge,
+            } = pending;
             assert_eq!(
                 target,
                 TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 1000 + index as u16)
             );
             assert_eq!(data.as_ref(), &[index as u8]);
         }
+        assert_eq!(receive_budget.used(), 0);
 
         // A datagram that arrives after install gets the socket immediately and
         // cannot be stranded behind an empty drain.
@@ -6702,9 +7309,11 @@ mod tests {
         let (low_tx, _low_rx) = mpsc::channel(OUTBOUND_CAPACITY);
         let (high_tx, mut high_rx) = mpsc::channel(OUTBOUND_CAPACITY);
         let (_to_target, to_target_rx) = mpsc::channel(STREAM_WRITE_CAPACITY);
+        let active_slot = config.try_acquire_tcp_stream("test").expect("active slot");
+        let dial_slot = config.try_acquire_tcp_dial("test").expect("dial slot");
         let task = tokio::spawn(dial_and_run_tcp_stream(
             TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 5222),
-            config,
+            Arc::clone(&config),
             3,
             7,
             cleanup_tx,
@@ -6714,6 +7323,8 @@ mod tests {
             high_tx,
             shutdown_tx,
             tracker.clone(),
+            active_slot,
+            dial_slot,
         ));
         let cleanup = timeout(Duration::from_secs(2), cleanup_rx.recv())
             .await
@@ -6787,6 +7398,7 @@ mod tests {
                 reader,
                 outbound,
                 Arc::clone(&config),
+                "test",
                 ChannelKind::Control,
                 ConnectionActivity::new(),
                 activity_rx,
@@ -6877,6 +7489,7 @@ mod tests {
                 reader,
                 outbound,
                 config,
+                "test",
                 ChannelKind::Control,
                 ConnectionActivity::new(),
                 activity_rx,
@@ -6956,6 +7569,7 @@ mod tests {
             &udp_tx,
             &udp_budget,
             &config,
+            "test",
             &udp_ops,
             44,
             TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, target_port),
@@ -6991,7 +7605,7 @@ mod tests {
             Duration::from_secs(30),
         ));
         to_target
-            .try_send(TargetInput::Data(Bytes::from(vec![
+            .try_send(TargetInput::data(Bytes::from(vec![
                 b'x';
                 MAX_FRAME_PAYLOAD
             ])))
@@ -7038,7 +7652,7 @@ mod tests {
                 Duration::from_secs(5),
             ));
             to_target
-                .send(TargetInput::Data(Bytes::from_static(b"upload")))
+                .send(TargetInput::data(Bytes::from_static(b"upload")))
                 .await
                 .expect("queue upload");
             peer.write_all(b"download").await.expect("write download");
@@ -7153,5 +7767,762 @@ mod tests {
             beam_sys::get_tcp_user_timeout(handle).expect("read TCP_USER_TIMEOUT"),
             TARGET_TCP_USER_TIMEOUT
         );
+    }
+    #[tokio::test]
+    async fn many_slow_tcp_streams_share_strict_upload_byte_cap() {
+        let (high_tx, mut high_rx) = mpsc::channel(64);
+        let (cleanup_tx, _cleanup_rx) = mpsc::channel(64);
+        let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
+        let budget = Arc::new(OverflowBudget::new());
+        let mut control = DemuxControl::new(high_tx);
+        let mut streams = HashMap::new();
+        let mut receivers = Vec::new();
+        for stream_id in 1..=16u32 {
+            let (to_target, to_target_rx) = mpsc::channel::<TargetInput>(STREAM_WRITE_CAPACITY);
+            receivers.push(to_target_rx);
+            let overflow = Arc::new(SharedOverflow::new(Arc::clone(&budget)));
+            let task = tokio::spawn(std::future::pending::<()>());
+            streams.insert(
+                stream_id,
+                ActiveStream {
+                    token: u64::from(stream_id),
+                    kind: StreamKind::Tcp {
+                        to_target,
+                        overflow,
+                    },
+                    task,
+                    _slot: None,
+                    _receive_charge: None,
+                },
+            );
+        }
+        let frame = Bytes::from(vec![0u8; MAX_FRAME_PAYLOAD]);
+        let mut accepted = 0usize;
+        let mut rejected_stream = None;
+        'outer: for stream_id in 1..=16u32 {
+            for _ in 0..STREAM_WRITE_CAPACITY {
+                let keep = forward_stream_data(
+                    &mut streams,
+                    &mut control,
+                    &cleanup_tx,
+                    &shutdown_tx,
+                    stream_id,
+                    frame.clone(),
+                );
+                assert!(keep);
+                if streams.contains_key(&stream_id) {
+                    accepted += 1;
+                } else {
+                    rejected_stream = Some(stream_id);
+                    break 'outer;
+                }
+            }
+        }
+        assert_eq!(accepted * MAX_FRAME_PAYLOAD, CONNECTION_OVERFLOW_MAX_BYTES);
+        assert_eq!(budget.used(), CONNECTION_OVERFLOW_MAX_BYTES);
+        assert_eq!(rejected_stream, Some(9));
+        assert_eq!(
+            high_rx.try_recv().expect("timeout close missing"),
+            Frame::StreamClose {
+                stream_id: 9,
+                code: CloseCode::Timeout,
+            }
+        );
+        assert!(high_rx.try_recv().is_err(), "duplicate close");
+        finish_channel_loop(streams);
+        drop(receivers);
+        assert_eq!(budget.used(), 0, "teardown must release all upload bytes");
+    }
+
+    #[tokio::test]
+    async fn upload_budget_releases_when_stream_receiver_is_aborted() {
+        let budget = Arc::new(OverflowBudget::new());
+        let frame = Bytes::from(vec![0u8; MAX_FRAME_PAYLOAD]);
+        let (to_target, to_target_rx) = mpsc::channel(STREAM_WRITE_CAPACITY);
+        for _ in 0..4 {
+            let input = TargetInput::charged_data(&budget, frame.clone()).expect("charged input");
+            to_target.try_send(input).expect("queue upload");
+        }
+        assert_eq!(budget.used(), 4 * MAX_FRAME_PAYLOAD);
+        let holder = tokio::spawn(async move {
+            let _held = to_target_rx;
+            std::future::pending::<()>().await;
+        });
+        let overflow = Arc::new(SharedOverflow::new(Arc::clone(&budget)));
+        let mut streams = HashMap::new();
+        streams.insert(
+            1,
+            ActiveStream {
+                token: 1,
+                kind: StreamKind::Tcp {
+                    to_target,
+                    overflow,
+                },
+                task: holder,
+                _slot: None,
+                _receive_charge: None,
+            },
+        );
+        remove_stream(&mut streams, 1);
+        timeout(Duration::from_secs(1), async {
+            while budget.used() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("aborted stream must release queued upload bytes");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn upload_budget_releases_after_fast_stream_drain_and_half_close() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        timeout(Duration::from_secs(8), async {
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind listener");
+            let addr = listener.local_addr().expect("listener addr");
+            let stream = TcpStream::connect(addr).await.expect("connect");
+            let (mut peer, _) = listener.accept().await.expect("accept");
+            let budget = Arc::new(OverflowBudget::new());
+            let (to_target, to_target_rx) = mpsc::channel(STREAM_WRITE_CAPACITY);
+            for part in [&b"fast"[..], &b"-stream"[..]] {
+                let input = TargetInput::charged_data(&budget, Bytes::from_static(part))
+                    .expect("charge upload");
+                to_target.try_send(input).expect("queue upload");
+            }
+            assert_eq!(budget.used(), 11);
+            to_target
+                .try_send(TargetInput::HalfClose)
+                .expect("queue half-close");
+            drop(to_target);
+            let overflow = Arc::new(SharedOverflow::new(Arc::clone(&budget)));
+            let (cleanup_tx, mut cleanup_rx) = mpsc::channel(4);
+            let (out_tx, _out_rx) = mpsc::channel(16);
+            let task = tokio::spawn(run_tcp_stream(
+                stream,
+                5,
+                6,
+                cleanup_tx,
+                to_target_rx,
+                overflow,
+                out_tx,
+                Duration::from_secs(5),
+            ));
+            let mut upload = [0u8; 11];
+            timeout(Duration::from_secs(2), peer.read_exact(&mut upload))
+                .await
+                .expect("upload read timed out")
+                .expect("read upload");
+            assert_eq!(&upload, b"fast-stream");
+            let mut eof = [0u8; 1];
+            assert_eq!(
+                timeout(Duration::from_secs(2), peer.read(&mut eof))
+                    .await
+                    .expect("target EOF read timed out")
+                    .expect("read target EOF"),
+                0,
+                "half-close must reach the target"
+            );
+            assert_eq!(budget.used(), 0, "drained upload charges must be released");
+            peer.shutdown().await.expect("shutdown target write half");
+            let cleanup = timeout(Duration::from_secs(2), cleanup_rx.recv())
+                .await
+                .expect("cleanup timed out")
+                .expect("cleanup closed");
+            assert_eq!(cleanup, (5, 6));
+            timeout(Duration::from_secs(2), task)
+                .await
+                .expect("tcp stream timed out")
+                .expect("tcp stream join");
+            assert_eq!(budget.used(), 0);
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[test]
+    fn udp_stream_caps_are_bounded_and_per_user_and_global() {
+        let (config, _) = test_server_config_and_client_tls();
+        assert_eq!(
+            config.max_udp_streams_global,
+            DEFAULT_MAX_UDP_STREAMS_GLOBAL
+        );
+        assert_eq!(
+            config.max_udp_streams_per_user,
+            DEFAULT_MAX_UDP_STREAMS_PER_USER
+        );
+        assert_eq!(
+            config.max_udp_receive_buffer_bytes,
+            DEFAULT_UDP_RECEIVE_BUFFER_BYTES
+        );
+
+        let bounded = config
+            .with_max_udp_streams_global(usize::MAX)
+            .with_max_udp_streams_per_user(usize::MAX)
+            .with_udp_receive_buffer_bytes(usize::MAX);
+        assert_eq!(bounded.max_udp_streams_global, MAX_UDP_STREAMS_GLOBAL);
+        assert_eq!(bounded.max_udp_streams_per_user, MAX_UDP_STREAMS_PER_USER);
+        assert_eq!(
+            bounded.max_udp_receive_buffer_bytes,
+            MAX_UDP_RECEIVE_BUFFER_BYTES
+        );
+        assert_eq!(
+            bounded.udp_receive_budget.limit,
+            MAX_UDP_RECEIVE_BUFFER_BYTES
+        );
+
+        let (base, _) = test_server_config_and_client_tls();
+        let config = base
+            .with_max_udp_streams_global(2)
+            .with_max_udp_streams_per_user(1);
+        let alice = config.try_acquire_udp_stream("alice").expect("alice slot");
+        assert!(config.try_acquire_udp_stream("alice").is_none());
+        let bob = config.try_acquire_udp_stream("bob").expect("bob slot");
+        assert!(
+            config.try_acquire_udp_stream("carol").is_none(),
+            "global cap must reject a third user"
+        );
+        assert_eq!(config.udp_limiter.global_count(), 2);
+        drop(alice);
+        let alice_again = config
+            .try_acquire_udp_stream("alice")
+            .expect("released slot");
+        assert_eq!(config.udp_limiter.global_count(), 2);
+        drop(bob);
+        drop(alice_again);
+        assert_eq!(config.udp_limiter.global_count(), 0);
+
+        let zero = config.with_max_udp_streams_per_user(0);
+        assert!(zero.try_acquire_udp_stream("alice").is_none());
+        let zero = zero.with_max_udp_streams_per_user(1);
+        let zero = zero.with_max_udp_streams_global(0);
+        assert!(zero.try_acquire_udp_stream("alice").is_none());
+    }
+
+    #[tokio::test]
+    async fn udp_creation_enforces_cap_and_releases_slot_and_reply_budget() {
+        let (config, _) = test_server_config_and_client_tls();
+        let config = Arc::new(
+            config
+                .with_max_udp_streams_global(1)
+                .with_max_udp_streams_per_user(1),
+        );
+        let target = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind udp target");
+        let port = target.local_addr().expect("target addr").port();
+        let (cleanup_tx, _cleanup_rx) = mpsc::channel(4);
+        let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
+        let (out_tx, mut out_rx) = mpsc::channel(CONTROL_OUTBOUND_CAPACITY);
+        let mut control = DemuxControl::new(out_tx);
+        let (udp_tx, _udp_rx) = mpsc::channel(UDP_QUEUE_LIMIT);
+        let udp_budget = UdpQueueBudget::new();
+        let udp_ops = Arc::new(Semaphore::new(1));
+        let mut streams = HashMap::new();
+        let target_addr = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, port);
+
+        let keep = handle_udp_datagram(
+            &mut streams,
+            StreamCleanup {
+                tx: &cleanup_tx,
+                shutdown: &shutdown_tx,
+                token: 1,
+            },
+            &mut control,
+            &udp_tx,
+            &udp_budget,
+            &config,
+            "alice",
+            &udp_ops,
+            1,
+            target_addr.clone(),
+            Bytes::from_static(b"first"),
+        );
+        assert!(keep);
+        assert_eq!(streams.len(), 1);
+        assert_eq!(config.udp_limiter.global_count(), 1);
+        assert_eq!(config.udp_receive_budget.used(), MAX_FRAME_PAYLOAD);
+
+        let keep = handle_udp_datagram(
+            &mut streams,
+            StreamCleanup {
+                tx: &cleanup_tx,
+                shutdown: &shutdown_tx,
+                token: 2,
+            },
+            &mut control,
+            &udp_tx,
+            &udp_budget,
+            &config,
+            "alice",
+            &udp_ops,
+            2,
+            target_addr.clone(),
+            Bytes::from_static(b"second"),
+        );
+        assert!(keep);
+        assert_eq!(streams.len(), 1, "rejected stream must not be tracked");
+        assert_eq!(config.udp_limiter.global_count(), 1);
+        assert_eq!(
+            out_rx.try_recv().expect("rejection close missing"),
+            Frame::StreamClose {
+                stream_id: 2,
+                code: CloseCode::Rejected,
+            }
+        );
+
+        remove_stream(&mut streams, 1);
+        assert!(streams.is_empty());
+        assert_eq!(config.udp_limiter.global_count(), 0);
+        assert_eq!(config.udp_receive_budget.used(), 0);
+
+        let keep = handle_udp_datagram(
+            &mut streams,
+            StreamCleanup {
+                tx: &cleanup_tx,
+                shutdown: &shutdown_tx,
+                token: 3,
+            },
+            &mut control,
+            &udp_tx,
+            &udp_budget,
+            &config,
+            "bob",
+            &udp_ops,
+            3,
+            target_addr,
+            Bytes::from_static(b"third"),
+        );
+        assert!(keep);
+        assert_eq!(streams.len(), 1);
+        let streams = std::mem::take(&mut streams);
+        finish_channel_loop(streams);
+        assert_eq!(config.udp_limiter.global_count(), 0);
+        assert_eq!(config.udp_receive_budget.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn udp_reply_buffer_budget_rejects_new_streams_and_releases() {
+        let (config, _) = test_server_config_and_client_tls();
+        let config = Arc::new(config.with_udp_receive_buffer_bytes(MAX_FRAME_PAYLOAD));
+        let target = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind udp target");
+        let port = target.local_addr().expect("target addr").port();
+        let (cleanup_tx, _cleanup_rx) = mpsc::channel(4);
+        let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
+        let (out_tx, mut out_rx) = mpsc::channel(CONTROL_OUTBOUND_CAPACITY);
+        let mut control = DemuxControl::new(out_tx);
+        let (udp_tx, _udp_rx) = mpsc::channel(UDP_QUEUE_LIMIT);
+        let udp_budget = UdpQueueBudget::new();
+        let udp_ops = Arc::new(Semaphore::new(1));
+        let mut streams = HashMap::new();
+        let target_addr = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, port);
+
+        let keep = handle_udp_datagram(
+            &mut streams,
+            StreamCleanup {
+                tx: &cleanup_tx,
+                shutdown: &shutdown_tx,
+                token: 1,
+            },
+            &mut control,
+            &udp_tx,
+            &udp_budget,
+            &config,
+            "alice",
+            &udp_ops,
+            1,
+            target_addr.clone(),
+            Bytes::from_static(b"first"),
+        );
+        assert!(keep);
+        assert_eq!(streams.len(), 1);
+        assert_eq!(config.udp_receive_budget.used(), MAX_FRAME_PAYLOAD);
+
+        let keep = handle_udp_datagram(
+            &mut streams,
+            StreamCleanup {
+                tx: &cleanup_tx,
+                shutdown: &shutdown_tx,
+                token: 2,
+            },
+            &mut control,
+            &udp_tx,
+            &udp_budget,
+            &config,
+            "alice",
+            &udp_ops,
+            2,
+            target_addr.clone(),
+            Bytes::from_static(b"second"),
+        );
+        assert!(keep);
+        assert_eq!(streams.len(), 1);
+        assert_eq!(
+            out_rx.try_recv().expect("budget rejection missing"),
+            Frame::StreamClose {
+                stream_id: 2,
+                code: CloseCode::Rejected,
+            }
+        );
+        remove_stream(&mut streams, 1);
+        assert_eq!(config.udp_receive_budget.used(), 0);
+
+        let keep = handle_udp_datagram(
+            &mut streams,
+            StreamCleanup {
+                tx: &cleanup_tx,
+                shutdown: &shutdown_tx,
+                token: 3,
+            },
+            &mut control,
+            &udp_tx,
+            &udp_budget,
+            &config,
+            "alice",
+            &udp_ops,
+            3,
+            target_addr,
+            Bytes::from_static(b"third"),
+        );
+        assert!(keep);
+        assert_eq!(streams.len(), 1);
+        assert_eq!(config.udp_receive_budget.used(), MAX_FRAME_PAYLOAD);
+        let streams = std::mem::take(&mut streams);
+        finish_channel_loop(streams);
+        assert_eq!(config.udp_receive_budget.used(), 0);
+    }
+
+    #[test]
+    fn udp_receive_budget_bounds_pending_datagrams_and_reply_bytes() {
+        let pending_budget = Arc::new(UdpReceiveBudget::new(2));
+        let slot = UdpSocketSlot::pending(Arc::clone(&pending_budget));
+        let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 53);
+        assert!(matches!(
+            slot.get_or_queue(&target, &Bytes::from_static(b"ab")),
+            UdpSlotQueue::Queued
+        ));
+        assert_eq!(pending_budget.used(), 2);
+        assert!(matches!(
+            slot.get_or_queue(&target, &Bytes::from_static(b"c")),
+            UdpSlotQueue::Full
+        ));
+        assert_eq!(pending_budget.used(), 2);
+        drop(slot);
+        assert_eq!(pending_budget.used(), 0);
+
+        let receive = Arc::new(UdpReceiveBudget::new(4));
+        let queue = UdpQueueBudget::with_receive_budget(Arc::clone(&receive));
+        assert!(queue.try_reserve());
+        assert!(queue.try_reserve_bytes(4));
+        assert_eq!(receive.used(), 4);
+        assert!(!queue.try_reserve_bytes(1));
+        queue.release_bytes(4);
+        queue.release();
+        assert_eq!(receive.used(), 0);
+
+        let queue = UdpQueueBudget::with_receive_budget(Arc::clone(&receive));
+        assert!(queue.try_reserve_bytes(4));
+        assert_eq!(receive.used(), 4);
+        drop(queue);
+        assert_eq!(
+            receive.used(),
+            0,
+            "queued reply bytes must be refunded on teardown"
+        );
+    }
+
+    #[test]
+    fn tcp_stream_and_dial_caps_are_bounded_and_per_user_and_global() {
+        let (config, _) = test_server_config_and_client_tls();
+        assert_eq!(
+            config.max_tcp_streams_global,
+            DEFAULT_MAX_TCP_STREAMS_GLOBAL
+        );
+        assert_eq!(
+            config.max_tcp_streams_per_user,
+            DEFAULT_MAX_TCP_STREAMS_PER_USER
+        );
+        assert_eq!(config.max_tcp_dials_global, DEFAULT_MAX_TCP_DIALS_GLOBAL);
+        assert_eq!(
+            config.max_tcp_dials_per_user,
+            DEFAULT_MAX_TCP_DIALS_PER_USER
+        );
+
+        let bounded = config
+            .with_max_tcp_streams_global(usize::MAX)
+            .with_max_tcp_streams_per_user(usize::MAX)
+            .with_max_tcp_dials_global(usize::MAX)
+            .with_max_tcp_dials_per_user(usize::MAX);
+        assert_eq!(bounded.max_tcp_streams_global, MAX_TCP_STREAMS_GLOBAL);
+        assert_eq!(bounded.max_tcp_streams_per_user, MAX_TCP_STREAMS_PER_USER);
+        assert_eq!(bounded.max_tcp_dials_global, MAX_TCP_DIALS_GLOBAL);
+        assert_eq!(bounded.max_tcp_dials_per_user, MAX_TCP_DIALS_PER_USER);
+
+        let (base, _) = test_server_config_and_client_tls();
+        let config = base
+            .with_max_tcp_streams_global(2)
+            .with_max_tcp_streams_per_user(1);
+        let alice = config.try_acquire_tcp_stream("alice").expect("alice slot");
+        assert!(config.try_acquire_tcp_stream("alice").is_none());
+        let bob = config.try_acquire_tcp_stream("bob").expect("bob slot");
+        assert!(
+            config.try_acquire_tcp_stream("carol").is_none(),
+            "global cap must reject a third user"
+        );
+        assert_eq!(config.tcp_active_limiter.global_count(), 2);
+        drop(alice);
+        let alice_again = config
+            .try_acquire_tcp_stream("alice")
+            .expect("released slot");
+        assert_eq!(config.tcp_active_limiter.global_count(), 2);
+        drop(bob);
+        drop(alice_again);
+        assert_eq!(config.tcp_active_limiter.global_count(), 0);
+
+        let (base, _) = test_server_config_and_client_tls();
+        let dials = base
+            .with_max_tcp_dials_global(2)
+            .with_max_tcp_dials_per_user(1);
+        let alice = dials.try_acquire_tcp_dial("alice").expect("alice dial");
+        assert!(dials.try_acquire_tcp_dial("alice").is_none());
+        let bob = dials.try_acquire_tcp_dial("bob").expect("bob dial");
+        assert!(
+            dials.try_acquire_tcp_dial("carol").is_none(),
+            "global dial cap must reject a third user"
+        );
+        assert_eq!(dials.tcp_dial_limiter.global_count(), 2);
+        drop(alice);
+        let alice_again = dials.try_acquire_tcp_dial("alice").expect("released dial");
+        assert_eq!(dials.tcp_dial_limiter.global_count(), 2);
+        drop(bob);
+        drop(alice_again);
+        assert_eq!(dials.tcp_dial_limiter.global_count(), 0);
+
+        let zero = config.with_max_tcp_streams_per_user(0);
+        assert!(zero.try_acquire_tcp_stream("alice").is_none());
+        let zero = dials.with_max_tcp_dials_per_user(0);
+        assert!(zero.try_acquire_tcp_dial("alice").is_none());
+    }
+
+    #[tokio::test]
+    async fn tcp_open_enforces_dial_and_active_limits_without_spawning() {
+        let (config, _) = test_server_config_and_client_tls();
+        let config = Arc::new(
+            config
+                .with_max_tcp_streams_global(2)
+                .with_max_tcp_streams_per_user(1)
+                .with_max_tcp_dials_global(2)
+                .with_max_tcp_dials_per_user(1),
+        );
+        let (control_tx, mut control_rx) = mpsc::channel(CONTROL_OUTBOUND_CAPACITY);
+        let (udp_tx, _udp_rx) = mpsc::channel(UDP_QUEUE_LIMIT);
+        let (low_tx, _low_rx) = mpsc::channel(OUTBOUND_CAPACITY);
+        let udp_budget =
+            UdpQueueBudget::with_receive_budget(Arc::clone(&config.udp_receive_budget));
+        let outbound = Outbound {
+            control: control_tx.clone(),
+            udp: udp_tx,
+            low: low_tx,
+            udp_budget,
+        };
+        let mut control = DemuxControl::new(control_tx);
+        let (cleanup_tx, _cleanup_rx) = mpsc::channel(4);
+        let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
+        let (push_idle, _push_rx) = PushIdleTracker::new();
+        let overflow_budget = Arc::new(OverflowBudget::new());
+        let mut streams = HashMap::new();
+        let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 9);
+
+        let dial_guard = config.try_acquire_tcp_dial("alice").expect("dial guard");
+        assert!(open_tcp_stream(
+            &mut streams,
+            &cleanup_tx,
+            &outbound,
+            &mut control,
+            &push_idle,
+            &config,
+            "alice",
+            &overflow_budget,
+            1,
+            target.clone(),
+            1,
+            &shutdown_tx,
+        ));
+        assert!(streams.is_empty(), "dial cap must reject before spawn");
+        assert_eq!(
+            control_rx.try_recv().expect("dial rejection close missing"),
+            Frame::StreamClose {
+                stream_id: 1,
+                code: CloseCode::Rejected,
+            }
+        );
+        assert_eq!(config.tcp_dial_limiter.global_count(), 1);
+        assert_eq!(config.tcp_active_limiter.global_count(), 0);
+        drop(dial_guard);
+
+        let active_guard = config
+            .try_acquire_tcp_stream("alice")
+            .expect("active guard");
+        assert!(open_tcp_stream(
+            &mut streams,
+            &cleanup_tx,
+            &outbound,
+            &mut control,
+            &push_idle,
+            &config,
+            "alice",
+            &overflow_budget,
+            2,
+            target,
+            2,
+            &shutdown_tx,
+        ));
+        assert!(streams.is_empty(), "active cap must reject before spawn");
+        assert_eq!(
+            control_rx
+                .try_recv()
+                .expect("active rejection close missing"),
+            Frame::StreamClose {
+                stream_id: 2,
+                code: CloseCode::Rejected,
+            }
+        );
+        assert_eq!(
+            config.tcp_dial_limiter.global_count(),
+            0,
+            "active cap rejection must not acquire a dial permit"
+        );
+        assert_eq!(config.tcp_active_limiter.global_count(), 1);
+        drop(active_guard);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tcp_open_releases_dial_and_active_permits_on_success_error_and_abort() {
+        timeout(Duration::from_secs(8), async {
+            let (config, _) = test_server_config_and_client_tls();
+            let config = Arc::new(
+                config
+                    .with_max_tcp_streams_per_user(1)
+                    .with_max_tcp_dials_per_user(1),
+            );
+            let (control_tx, mut control_rx) = mpsc::channel(CONTROL_OUTBOUND_CAPACITY);
+            let (udp_tx, _udp_rx) = mpsc::channel(UDP_QUEUE_LIMIT);
+            let (low_tx, _low_rx) = mpsc::channel(OUTBOUND_CAPACITY);
+            let udp_budget =
+                UdpQueueBudget::with_receive_budget(Arc::clone(&config.udp_receive_budget));
+            let outbound = Outbound {
+                control: control_tx.clone(),
+                udp: udp_tx,
+                low: low_tx,
+                udp_budget,
+            };
+            let mut control = DemuxControl::new(control_tx);
+            let (cleanup_tx, mut cleanup_rx) = mpsc::channel(4);
+            let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
+            let (push_idle, _push_rx) = PushIdleTracker::new();
+            let overflow_budget = Arc::new(OverflowBudget::new());
+            let mut streams = HashMap::new();
+
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind listener");
+            let port = listener.local_addr().expect("listener addr").port();
+            let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, port);
+            assert!(open_tcp_stream(
+                &mut streams,
+                &cleanup_tx,
+                &outbound,
+                &mut control,
+                &push_idle,
+                &config,
+                "alice",
+                &overflow_budget,
+                1,
+                target,
+                11,
+                &shutdown_tx,
+            ));
+            assert_eq!(streams.len(), 1);
+            let (peer, _) = timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .expect("accept timed out")
+                .expect("accept");
+            timeout(Duration::from_secs(2), async {
+                while config.tcp_dial_limiter.global_count() != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("dial permit must release after dial");
+            assert_eq!(config.tcp_active_limiter.global_count(), 1);
+
+            remove_stream(&mut streams, 1);
+            assert_eq!(
+                config.tcp_active_limiter.global_count(),
+                0,
+                "removal/abort must release the active stream permit"
+            );
+            assert!(streams.is_empty());
+            drop(peer);
+
+            let closed_port = {
+                let probe = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                    .await
+                    .expect("bind closed-port probe");
+                probe.local_addr().expect("probe addr").port()
+            };
+            let failed_target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, closed_port);
+            assert!(open_tcp_stream(
+                &mut streams,
+                &cleanup_tx,
+                &outbound,
+                &mut control,
+                &push_idle,
+                &config,
+                "alice",
+                &overflow_budget,
+                2,
+                failed_target,
+                22,
+                &shutdown_tx,
+            ));
+            let close = timeout(Duration::from_secs(2), control_rx.recv())
+                .await
+                .expect("dial error close timed out")
+                .expect("control lane closed");
+            assert_eq!(
+                close,
+                Frame::StreamClose {
+                    stream_id: 2,
+                    code: CloseCode::Rejected,
+                }
+            );
+            let cleanup = loop {
+                let cleanup = timeout(Duration::from_secs(2), cleanup_rx.recv())
+                    .await
+                    .expect("cleanup timed out")
+                    .expect("cleanup channel closed");
+                if cleanup == (1, 11) {
+                    continue;
+                }
+                break cleanup;
+            };
+            assert_eq!(cleanup, (2, 22));
+            assert_eq!(config.tcp_dial_limiter.global_count(), 0);
+            timeout(Duration::from_secs(2), async {
+                while config.tcp_active_limiter.global_count() != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("dial error must release active stream permit");
+            remove_stream(&mut streams, 2);
+            assert_eq!(config.tcp_active_limiter.global_count(), 0);
+        })
+        .await
+        .expect("test timed out");
     }
 }

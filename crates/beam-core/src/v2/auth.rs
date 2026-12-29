@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use aws_lc_rs::hmac;
 use subtle::{Choice, ConstantTimeEq};
@@ -25,6 +26,9 @@ const TIMESTAMP_OFFSET: usize = CHANNEL_TAG_OFFSET + 1;
 const TIMESTAMP_LEN: usize = 8;
 const NONCE_OFFSET: usize = TIMESTAMP_OFFSET + TIMESTAMP_LEN;
 const AUTH_MESSAGE_LEN: usize = NONCE_OFFSET + NONCE_LEN;
+
+/// Minimum interval between warn logs for full-cache rejections.
+const REPLAY_FULL_WARN_INTERVAL: Duration = Duration::from_secs(10);
 
 /// A configured Beam v2 client identity.
 ///
@@ -354,6 +358,30 @@ pub struct ReplayCache {
     accepted: AtomicU64,
     full: AtomicU64,
     rejected: AtomicU64,
+    full_log: Mutex<FullRejectionLog>,
+}
+
+/// Bounded-interval rate limiter for full-rejection warn logs.
+#[derive(Default)]
+struct FullRejectionLog {
+    last_warn: Option<Instant>,
+    suppressed: u64,
+}
+
+impl FullRejectionLog {
+    /// Returns `Some(suppressed_count)` when a warning is due.
+    fn record(&mut self, now: Instant, interval: Duration) -> Option<u64> {
+        let due = self
+            .last_warn
+            .is_none_or(|last| now.saturating_duration_since(last) >= interval);
+        if due {
+            self.last_warn = Some(now);
+            Some(std::mem::take(&mut self.suppressed))
+        } else {
+            self.suppressed = self.suppressed.saturating_add(1);
+            None
+        }
+    }
 }
 
 struct ReplayState {
@@ -397,6 +425,7 @@ impl ReplayCache {
             accepted: AtomicU64::new(0),
             full: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
+            full_log: Mutex::new(FullRejectionLog::default()),
         }
     }
 
@@ -451,7 +480,7 @@ impl ReplayCache {
     /// expiring entries older than twice the configured window.
     pub fn check_and_record(&self, nonce: &[u8; NONCE_LEN], now_secs: u64) -> bool {
         if self.max_entries == 0 {
-            self.full.fetch_add(1, Ordering::Relaxed);
+            self.record_full_rejection(Instant::now());
             return false;
         }
         let mut state = match self.state.lock() {
@@ -468,10 +497,32 @@ impl ReplayCache {
                 false
             }
             ReplayRecord::Full => {
-                self.full.fetch_add(1, Ordering::Relaxed);
+                self.record_full_rejection(Instant::now());
                 false
             }
         }
+    }
+
+    /// Counts one full-cache rejection and emits a rate-limited warning with
+    /// counters only.
+    fn record_full_rejection(&self, now: Instant) -> Option<u64> {
+        let full_rejections = self.full.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        let warned = {
+            let mut log = match self.full_log.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            log.record(now, REPLAY_FULL_WARN_INTERVAL)
+        };
+        if let Some(suppressed) = warned {
+            tracing::warn!(
+                full_rejections,
+                suppressed_full_rejections = suppressed,
+                interval_secs = REPLAY_FULL_WARN_INTERVAL.as_secs(),
+                "replay cache full; rejecting fresh handshake nonces"
+            );
+        }
+        warned
     }
 }
 
@@ -1049,6 +1100,68 @@ mod tests {
         assert_eq!(stats.accepted, 0);
         assert_eq!(stats.full, 1);
         assert_eq!(stats.rejected, 0);
+    }
+
+    #[test]
+    fn replay_cache_full_rejections_fail_closed_and_rate_limit_warns() {
+        let cache = ReplayCache::new(60, 1);
+        let first = nonce(0xB1);
+        let second = nonce(0xB2);
+        assert!(cache.check_and_record(&first, 100));
+        assert!(!cache.check_and_record(&second, 100));
+        assert!(!cache.check_and_record(&second, 100));
+        assert!(!cache.check_and_record(&first, 100));
+        let stats = cache.stats();
+        assert_eq!(stats.accepted, 1);
+        assert_eq!(stats.full, 2);
+        assert_eq!(stats.rejected, 1);
+        assert_eq!(stats.entries, 1);
+
+        // Full rejections fail closed and never accept new nonces until expiry.
+        assert!(!cache.check_and_record(&second, 100));
+        assert_eq!(cache.full(), 3);
+        assert_eq!(cache.rejected(), 1);
+
+        let zero = ReplayCache::new(60, 0);
+        assert!(!zero.check_and_record(&first, 100));
+        let stats = zero.stats();
+        assert_eq!(stats.accepted, 0);
+        assert_eq!(stats.full, 1);
+        assert_eq!(stats.rejected, 0);
+        assert_eq!(stats.entries, 0);
+    }
+
+    #[test]
+    fn replay_full_warn_rate_limiter_bounds_logs_and_counts_suppressed() {
+        let cache = ReplayCache::new(60, 1);
+        let start = Instant::now();
+        assert_eq!(cache.full(), 0);
+        assert_eq!(cache.record_full_rejection(start), Some(0));
+        assert_eq!(
+            cache.record_full_rejection(start + Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(
+            cache.record_full_rejection(start + Duration::from_secs(9)),
+            None
+        );
+        assert_eq!(
+            cache.record_full_rejection(start + REPLAY_FULL_WARN_INTERVAL),
+            Some(2)
+        );
+        assert_eq!(
+            cache.record_full_rejection(start + REPLAY_FULL_WARN_INTERVAL + Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(
+            cache.record_full_rejection(
+                start + REPLAY_FULL_WARN_INTERVAL + REPLAY_FULL_WARN_INTERVAL
+            ),
+            Some(1)
+        );
+        assert_eq!(cache.full(), 6);
+        assert_eq!(cache.rejected(), 0);
+        assert_eq!(cache.accepted(), 0);
     }
 
     #[test]
