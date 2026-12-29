@@ -18,12 +18,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::sync::{Arc, Mutex};
 
-/// Effective receive-window budget shared by active heavy sockets (1.5 MiB).
+/// Effective receive-window budget shared by active heavy sockets (8 MiB).
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub(crate) const DEFAULT_RECV_BUDGET: usize = 1536 * 1024;
-/// Effective send-buffer budget shared by active heavy sockets (192 KiB).
+pub(crate) const DEFAULT_RECV_BUDGET: usize = 8 * 1024 * 1024;
+/// Effective send-buffer budget shared by active heavy sockets (512 KiB).
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub(crate) const DEFAULT_SEND_BUDGET: usize = 192 * 1024;
+pub(crate) const DEFAULT_SEND_BUDGET: usize = 512 * 1024;
 /// Minimum effective buffer per socket.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const MIN_EFFECTIVE_BUFFER: usize = 8 * 1024;
