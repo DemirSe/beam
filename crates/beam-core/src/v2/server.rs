@@ -83,7 +83,7 @@ pub const DEFAULT_MAX_UDP_STREAMS_GLOBAL: usize = 256;
 /// Hard upper bound for [`V2ServerConfig::max_udp_streams_global`].
 pub const MAX_UDP_STREAMS_GLOBAL: usize = 2048;
 /// Default per-user cap for active UDP streams.
-pub const DEFAULT_MAX_UDP_STREAMS_PER_USER: usize = 64;
+pub const DEFAULT_MAX_UDP_STREAMS_PER_USER: usize = 128;
 /// Hard upper bound for [`V2ServerConfig::max_udp_streams_per_user`].
 pub const MAX_UDP_STREAMS_PER_USER: usize = 512;
 /// Default shared byte budget for UDP receive buffers and pending datagrams.
@@ -103,7 +103,7 @@ pub const DEFAULT_MAX_TCP_DIALS_GLOBAL: usize = 256;
 /// Hard upper bound for [`V2ServerConfig::max_tcp_dials_global`].
 pub const MAX_TCP_DIALS_GLOBAL: usize = 1024;
 /// Default per-user cap for concurrent target TCP dials.
-pub const DEFAULT_MAX_TCP_DIALS_PER_USER: usize = 64;
+pub const DEFAULT_MAX_TCP_DIALS_PER_USER: usize = 128;
 /// Hard upper bound for [`V2ServerConfig::max_tcp_dials_per_user`].
 pub const MAX_TCP_DIALS_PER_USER: usize = 256;
 
@@ -7939,6 +7939,83 @@ mod tests {
         })
         .await
         .expect("test timed out");
+    }
+
+    #[test]
+    fn limiter_defaults_cover_client_single_user_caps_and_small_caps_release() {
+        // Client v2 allows 128 lane streams; UDP reserves 32 for Control.
+        let (config, _) = test_server_config_and_client_tls();
+        assert!(config.max_udp_streams_per_user >= 96);
+        assert!(config.max_tcp_dials_per_user >= 128);
+        assert_eq!(config.max_udp_streams_per_user, 128);
+        let udp_slots: Vec<_> = (0..config.max_udp_streams_per_user)
+            .map(|_| {
+                config
+                    .try_acquire_udp_stream("alice")
+                    .expect("default UDP slot must cover the client per-user cap")
+            })
+            .collect();
+        assert!(
+            config.try_acquire_udp_stream("alice").is_none(),
+            "default per-user UDP cap must still bound a single user"
+        );
+        drop(udp_slots);
+        assert_eq!(config.udp_limiter.global_count(), 0);
+
+        assert_eq!(config.max_tcp_dials_per_user, 128);
+        let dial_slots: Vec<_> = (0..config.max_tcp_dials_per_user)
+            .map(|_| {
+                config
+                    .try_acquire_tcp_dial("alice")
+                    .expect("default dial slot must cover the client lane cap")
+            })
+            .collect();
+        assert!(
+            config.try_acquire_tcp_dial("alice").is_none(),
+            "default per-user dial cap must still bound a single user"
+        );
+        drop(dial_slots);
+        assert_eq!(config.tcp_dial_limiter.global_count(), 0);
+
+        let (base, _) = test_server_config_and_client_tls();
+        let small_udp = base.with_max_udp_streams_per_user(2);
+        let first = small_udp
+            .try_acquire_udp_stream("alice")
+            .expect("first small UDP slot");
+        let second = small_udp
+            .try_acquire_udp_stream("alice")
+            .expect("second small UDP slot");
+        assert!(
+            small_udp.try_acquire_udp_stream("alice").is_none(),
+            "explicit small UDP cap must reject over-cap streams"
+        );
+        drop(first);
+        let third = small_udp
+            .try_acquire_udp_stream("alice")
+            .expect("small UDP slot must release");
+        drop(second);
+        drop(third);
+        assert_eq!(small_udp.udp_limiter.global_count(), 0);
+
+        let (base, _) = test_server_config_and_client_tls();
+        let small_dials = base.with_max_tcp_dials_per_user(2);
+        let first = small_dials
+            .try_acquire_tcp_dial("alice")
+            .expect("first small dial slot");
+        let second = small_dials
+            .try_acquire_tcp_dial("alice")
+            .expect("second small dial slot");
+        assert!(
+            small_dials.try_acquire_tcp_dial("alice").is_none(),
+            "explicit small dial cap must reject over-cap dials"
+        );
+        drop(first);
+        let third = small_dials
+            .try_acquire_tcp_dial("alice")
+            .expect("small dial slot must release");
+        drop(second);
+        drop(third);
+        assert_eq!(small_dials.tcp_dial_limiter.global_count(), 0);
     }
 
     #[test]
