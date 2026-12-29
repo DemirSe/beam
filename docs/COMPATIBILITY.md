@@ -528,7 +528,7 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   (30 s desktop default). On Linux/Android, the `Control` socket also
   requests an effective 1.5 MiB receive window and 128 KiB send buffer (the
   kernel doubles the halved request). `Bulk` and `Direct` sockets share one
-  effective 8 MiB receive and 512 KiB send budget split across the active
+  effective 12 MiB receive and 1.5 MiB send budget split across the active
   heavy sockets and rebalanced when a socket opens or closes, so one heavy
   flow gets the full budget and concurrent wide-area heavy flows still sum to
   one bounded window. Low-RTT heavy sockets (measured RTT at most 5 ms) keep
