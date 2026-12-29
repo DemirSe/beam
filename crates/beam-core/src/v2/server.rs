@@ -407,6 +407,7 @@ impl V2ServerConfig {
         self
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn direct_splice_budget(&self) -> Option<(&Arc<Semaphore>, usize)> {
         self.direct_splice_limiter
             .as_ref()
