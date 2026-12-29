@@ -125,9 +125,9 @@ pub use socket::{
     AcceptError, decode_tcp_info, get_ipv6_v6only, get_tcp_congestion, get_tcp_info,
     get_tcp_keepalive, get_tcp_keepcnt, get_tcp_max_pacing_rate, get_tcp_maxseg,
     get_tcp_notsent_lowat, get_tcp_user_timeout, get_udp_recv_buffer, get_udp_send_buffer,
-    set_reuse_addr, set_tcp_congestion, set_tcp_keepalive, set_tcp_keepcnt,
-    set_tcp_max_pacing_rate, set_tcp_maxseg, set_tcp_nodelay, set_tcp_notsent_lowat,
-    set_tcp_user_timeout, set_udp_recv_buffer, set_udp_send_buffer,
+    set_reuse_addr, set_socket_recv_buffer, set_socket_send_buffer, set_tcp_congestion,
+    set_tcp_keepalive, set_tcp_keepcnt, set_tcp_max_pacing_rate, set_tcp_maxseg, set_tcp_nodelay,
+    set_tcp_notsent_lowat, set_tcp_user_timeout, set_udp_recv_buffer, set_udp_send_buffer,
 };
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use splice::{SpliceFlags, pipe, splice};

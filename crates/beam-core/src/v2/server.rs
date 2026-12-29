@@ -1562,6 +1562,32 @@ struct Outbound {
 
 type TlsIo = TlsStream<TcpStream>;
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+static OUTER_NOTSENT_LOWAT_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// Applies best-effort outer TCP send-queue tuning to an accepted connection.
+///
+/// A shallow unsent queue keeps a small probe response from waiting behind a
+/// large unsent burst on the same mux connection. Linux/Android only.
+fn apply_outer_tcp_tuning(stream: &TcpStream, channel: ChannelKind) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let lowat = match channel {
+            ChannelKind::Control => 32 * 1024,
+            ChannelKind::Bulk | ChannelKind::Direct => 64 * 1024,
+        };
+        if let Err(error) = beam_sys::set_tcp_notsent_lowat(stream.as_raw_fd(), lowat)
+            && !OUTER_NOTSENT_LOWAT_WARNED.swap(true, Ordering::Relaxed)
+        {
+            tracing::debug!(%error, "failed to set outer TCP_NOTSENT_LOWAT");
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = (stream, channel);
+    }
+}
+
 /// Handles one accepted TCP connection.
 ///
 /// The TLS accept and first authentication frame are bounded by
@@ -1639,6 +1665,7 @@ pub async fn handle_connection_with_on_auth<F: FnOnce()>(
         }
         AuthResult::Accepted { user_name } => {
             on_auth();
+            apply_outer_tcp_tuning(tls_stream.get_ref().0, channel);
             let ack = Frame::AuthAck {
                 version: PROTOCOL_VERSION,
                 ok: true,
@@ -3807,6 +3834,29 @@ mod tests {
     use crate::v2::AUTH_KEY_LEN;
     use crate::v2::auth::{IdentityStore, UserIdentity};
     use zeroize::Zeroizing;
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn outer_tcp_tuning_sets_channel_lowats() {
+        for (channel, expected) in [
+            (ChannelKind::Control, 32 * 1024),
+            (ChannelKind::Bulk, 64 * 1024),
+            (ChannelKind::Direct, 64 * 1024),
+        ] {
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind listener");
+            let addr = listener.local_addr().expect("listener addr");
+            let accept = tokio::spawn(async move { listener.accept().await.expect("accept").0 });
+            let _client = TcpStream::connect(addr).await.expect("connect");
+            let server = accept.await.expect("accept task");
+            apply_outer_tcp_tuning(&server, channel);
+            assert_eq!(
+                beam_sys::get_tcp_notsent_lowat(server.as_raw_fd()).expect("read lowat"),
+                expected
+            );
+        }
+    }
 
     struct MockWriter {
         delay: Option<Duration>,

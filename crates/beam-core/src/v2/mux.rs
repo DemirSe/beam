@@ -33,10 +33,15 @@ use super::frame::{
 use super::keepalive::{
     AdaptiveKeepalive, DEFAULT_MAX_CONSECUTIVE_HIGH, HybridChannelTracker, PowerState,
 };
+use super::socket_budget::SocketBudgetGuard;
 use super::{BULK_THRESHOLD_BYTES, MAX_FRAME_PAYLOAD, MAX_TARGET_LEN};
 
 /// Bounded outbound frame queue capacity per priority lane.
-const OUTBOUND_QUEUE: usize = 64;
+///
+/// 16 frames (256 KiB at the maximum frame size) batches one control write
+/// without buffering a megabyte ahead of small interactive bytes on the same
+/// lane.
+const OUTBOUND_QUEUE: usize = 16;
 /// Maximum frames encoded into one writer batch.
 const WRITER_BATCH_MAX_FRAMES: usize = 16;
 /// Soft byte cap for one writer batch before draining stops.
@@ -1238,6 +1243,14 @@ async fn handle_inbound_frame(
     }
 }
 
+fn release_socket_guard(guard: &Mutex<Option<SocketBudgetGuard>>) {
+    let taken = guard
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    drop(taken);
+}
+
 struct LaneState {
     outbound: OutboundSender,
     closer: CloseDelivery,
@@ -1250,6 +1263,7 @@ struct LaneState {
     reader_task: JoinHandle<()>,
     writer_task: JoinHandle<()>,
     keepalive_task: JoinHandle<()>,
+    socket_guard: Arc<Mutex<Option<SocketBudgetGuard>>>,
 }
 
 impl LaneState {
@@ -1258,9 +1272,10 @@ impl LaneState {
         io_timeout: Duration,
         keepalive: Arc<KeepalivePower>,
         channel: ChannelKind,
+        socket_guard: Option<SocketBudgetGuard>,
     ) -> Self {
         let (reader, writer) = split(stream);
-        Self::spawn_parts_with_power(reader, writer, io_timeout, keepalive, channel)
+        Self::spawn_parts_with_power(reader, writer, io_timeout, keepalive, channel, socket_guard)
     }
 
     #[cfg(test)]
@@ -1275,6 +1290,7 @@ impl LaneState {
             io_timeout,
             Arc::new(KeepalivePower::new()),
             ChannelKind::Control,
+            None,
         )
     }
 
@@ -1284,6 +1300,7 @@ impl LaneState {
         io_timeout: Duration,
         keepalive: Arc<KeepalivePower>,
         channel: ChannelKind,
+        socket_guard: Option<SocketBudgetGuard>,
     ) -> Self
     where
         R: AsyncRead + Unpin + Send + 'static,
@@ -1308,6 +1325,8 @@ impl LaneState {
         let mut writer_shutdown_rx = writer_shutdown.subscribe();
         let writer_pings = Arc::clone(&pending_pings);
         let writer_write_waiters = Arc::clone(&write_waiters);
+        let socket_guard = Arc::new(Mutex::new(socket_guard));
+        let writer_socket_guard = Arc::clone(&socket_guard);
         let writer_task = tokio::spawn(async move {
             const MAX_PARTS: usize = WRITER_BATCH_MAX_FRAMES * 2;
             let mut headers = Vec::with_capacity(256);
@@ -1454,6 +1473,7 @@ impl LaneState {
             }
             writer_closed.store(true, Ordering::Release);
             writer_shutdown.send_replace(true);
+            release_socket_guard(&writer_socket_guard);
         });
 
         let reader_streams = Arc::clone(&streams);
@@ -1514,6 +1534,7 @@ impl LaneState {
             reader_task,
             writer_task,
             keepalive_task,
+            socket_guard,
         }
     }
 
@@ -1531,6 +1552,7 @@ impl LaneState {
         self.reader_task.abort();
         self.writer_task.abort();
         self.keepalive_task.abort();
+        release_socket_guard(&self.socket_guard);
         if let Ok(mut map) = self.streams.lock() {
             for entry in map.values() {
                 entry.closed.store(true, Ordering::Release);
@@ -1631,12 +1653,13 @@ impl V2MuxClient {
             ChannelKind::Control,
         )
         .await?;
-        let tls_stream = session.into_tls_stream()?;
+        let (tls_stream, socket_guard) = session.into_tls_stream()?;
         let control = LaneState::spawn(
             tls_stream,
             config.io_timeout,
             Arc::clone(&keepalive),
             ChannelKind::Control,
+            socket_guard,
         );
         Ok(Self {
             server_candidates,
@@ -1790,7 +1813,7 @@ impl V2MuxClient {
                     return Err(err.into());
                 }
             };
-            let tls_stream = match session.into_tls_stream() {
+            let (tls_stream, socket_guard) = match session.into_tls_stream() {
                 Ok(stream) => stream,
                 Err(err) => {
                     self.record_bulk_connect_failure();
@@ -1803,6 +1826,7 @@ impl V2MuxClient {
                 self.config.io_timeout,
                 Arc::clone(&self.keepalive),
                 ChannelKind::Bulk,
+                socket_guard,
             ));
             {
                 let Ok(mut slot) = self.bulk_handle.lock() else {
@@ -2842,6 +2866,7 @@ mod tests {
             reader_task,
             writer_task,
             keepalive_task,
+            socket_guard: Arc::new(Mutex::new(None)),
         };
         let probe = LaneProbe {
             outbound_rx,
@@ -2968,6 +2993,7 @@ mod tests {
             reader_task: tokio::spawn(std::future::pending::<()>()),
             writer_task: tokio::spawn(std::future::pending::<()>()),
             keepalive_task: tokio::spawn(std::future::pending::<()>()),
+            socket_guard: Arc::new(Mutex::new(None)),
         };
         (lane, outbound_rx)
     }
@@ -5904,7 +5930,9 @@ mod tests {
 
     #[test]
     fn outbound_receiver_bounds_high_priority_burst_before_bulk_data() {
-        let (outbound, mut rx) = outbound_channel(OUTBOUND_QUEUE);
+        // Use a queue large enough to hold the burst this test inspects; the
+        // bounded production queue can refill between receiver commits.
+        let (outbound, mut rx) = outbound_channel(DEFAULT_MAX_CONSECUTIVE_HIGH + 8);
         let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443);
         outbound
             .try_send(Frame::StreamOpen {

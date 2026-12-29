@@ -588,6 +588,48 @@ pub fn get_ipv6_v6only(fd: RawFd) -> io::Result<bool> {
     getsockopt_int(fd, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY).map(|value| value != 0)
 }
 
+/// Sets the receive buffer for any socket type.
+///
+/// The kernel may clamp the request to `net.core.rmem_max` and doubles the
+/// stored value. The caller should treat a success as a best-effort tuning
+/// hint, not as a guaranteed buffer size.
+pub fn set_socket_recv_buffer(fd: RawFd, bytes: usize) -> io::Result<()> {
+    let size = libc::c_int::try_from(bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "receive buffer size does not fit in c_int",
+        )
+    })?;
+    if size <= 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "receive buffer size must be positive",
+        ));
+    }
+    setsockopt_int(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, size)
+}
+
+/// Sets the send buffer for any socket type.
+///
+/// The kernel may clamp the request to `net.core.wmem_max` and doubles the
+/// stored value. The caller should treat a success as a best-effort tuning
+/// hint, not as a guaranteed buffer size.
+pub fn set_socket_send_buffer(fd: RawFd, bytes: usize) -> io::Result<()> {
+    let size = libc::c_int::try_from(bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "send buffer size does not fit in c_int",
+        )
+    })?;
+    if size <= 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "send buffer size must be positive",
+        ));
+    }
+    setsockopt_int(fd, libc::SOL_SOCKET, libc::SO_SNDBUF, size)
+}
+
 /// Sets the receive buffer for a UDP socket.
 ///
 /// The kernel may clamp the request to `net.core.rmem_max` and doubles the

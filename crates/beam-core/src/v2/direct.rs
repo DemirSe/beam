@@ -34,6 +34,7 @@ use super::frame::{
 use super::server::{
     V2ServerConfig, apply_push_keepalive, dial_tcp, tcp_stream_idle_timeout_for_port,
 };
+use super::socket_budget::SocketBudgetGuard;
 
 /// Maximum plaintext bytes relayed in one direction of a single direct stream.
 ///
@@ -407,7 +408,7 @@ where
         session.send(&open).await.map_err(map_pre_ack_error)?;
     }
 
-    let (mut tls_stream, ktls_ulp_attached) = session
+    let (mut tls_stream, ktls_ulp_attached, socket_guard) = session
         .into_direct_tls_stream()
         .map_err(DirectError::Client)?;
     let ack_result = tokio::time::timeout(direct_ack_timeout(config), async {
@@ -426,7 +427,11 @@ where
     let deadline = Instant::now()
         .checked_add(MAX_DIRECT_STREAM_LIFETIME)
         .unwrap_or_else(Instant::now);
-    Ok(V2DirectTcpStream::with_deadline(stream, deadline))
+    Ok(V2DirectTcpStream::with_deadline(
+        stream,
+        deadline,
+        socket_guard,
+    ))
 }
 
 enum ClientDirectTransport {
@@ -447,6 +452,7 @@ pub struct V2DirectTcpStream {
     records_written: u64,
     deadline: Instant,
     deadline_timer: Pin<Box<tokio::time::Sleep>>,
+    _socket_guard: Option<SocketBudgetGuard>,
 }
 
 impl std::fmt::Debug for V2DirectTcpStream {
@@ -460,7 +466,11 @@ impl std::fmt::Debug for V2DirectTcpStream {
 }
 
 impl V2DirectTcpStream {
-    fn with_deadline(stream: ClientDirectTransport, deadline: Instant) -> Self {
+    fn with_deadline(
+        stream: ClientDirectTransport,
+        deadline: Instant,
+        socket_guard: Option<SocketBudgetGuard>,
+    ) -> Self {
         let deadline_timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::from_std(
             deadline,
         )));
@@ -473,6 +483,7 @@ impl V2DirectTcpStream {
             records_written: 0,
             deadline,
             deadline_timer,
+            _socket_guard: socket_guard,
         }
     }
 
@@ -1998,6 +2009,7 @@ mod tests {
         let mut stream = super::V2DirectTcpStream::with_deadline(
             ClientDirectTransport::Ktls(client),
             Instant::now() + wait,
+            None,
         );
         let mut byte = [0u8; 1];
         let start = Instant::now();
@@ -2269,6 +2281,7 @@ mod timer_tests {
         V2DirectTcpStream::with_deadline(
             ClientDirectTransport::PendingForTest,
             Instant::now() + wait,
+            None,
         )
     }
 

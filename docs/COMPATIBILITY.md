@@ -525,8 +525,18 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   `TCP_NODELAY`; Linux/Android also set `TCP_QUICKACK` and
   `TCP_NOTSENT_LOWAT=256 KiB`, and Linux/Android/Windows set
   `TCP_USER_TIMEOUT` equal to `V2ClientConfig::upstream_tcp_user_timeout`
-  (30 s desktop default). The Android engine config applies its 60 s mobile
-  policy to the v2 client: `io_timeout = 60 s` and
+  (30 s desktop default). On Linux/Android, the `Control` socket also
+  requests an effective 1.5 MiB receive window and 128 KiB send buffer (the
+  kernel doubles the halved request). `Bulk` and `Direct` sockets share one
+  effective 1.5 MiB receive and 192 KiB send budget split across the active
+  heavy sockets and rebalanced when a socket opens or closes, so one heavy
+  flow gets the full budget and concurrent wide-area heavy flows still sum to
+  one bounded window. Low-RTT heavy sockets (measured RTT at most 5 ms) keep
+  at least a 1 MiB receive window each so loopback/LAN throughput is not
+  capped. Each client lane's outbound queues hold 16 frames per
+  priority lane (256 KiB at the frame cap), which bounds same-lane buffering
+  ahead of an interactive frame. The Android engine config applies its 60 s
+  mobile policy to the v2 client: `io_timeout = 60 s` and
   `upstream_tcp_user_timeout = 60 s`, including the socket protector. Option
   failures log at `debug` and never abort the dial. The socket protector still
   runs before `connect`.
@@ -924,8 +934,11 @@ for v1 (`vless://`) profiles when DoH is blank.
 - Server accepted sockets and outbound target sockets inherit the host
   TCP congestion control. Operators enable BBR and the `fq` qdisc
   globally via sysctl (see `docs/DEPLOY.md`); the server does not force
-  per-socket BBR. The server also leaves `TCP_NOTSENT_LOWAT` unset, so
-  high-BDP splice downloads are not gated on `fq`-less paths.
+  per-socket BBR. On Linux/Android the server sets best-effort
+  `TCP_NOTSENT_LOWAT` on an accepted v2 socket after authentication: 32 KiB
+  on `Control` and 64 KiB on `Bulk`/`Direct`. This bounds unsent bytes ahead
+  of a probe response that shares the connection. A failure logs once at
+  `debug`.
 - Best-effort `TCP_FASTOPEN` (listener queue 256) on the Linux server and
   pre-connect `TCP_FASTOPEN_CONNECT` on the Linux/Android client allow cold
   dials to carry the REALITY ClientHello in the SYN when the host kernel
@@ -970,7 +983,7 @@ for v1 (`vless://`) profiles when DoH is blank.
   `TCP_NOTSENT_LOWAT` to 256 KiB at first. An adaptive tracker then moves
   the value between 32 KiB and 256 KiB. Linux desktop sets 256 KiB at
   first. It uses an adaptive `TCP_INFO` tracker. Windows leaves
-  `TCP_NOTSENT_LOWAT` unset. `SO_SNDBUF` is never set.
+  `TCP_NOTSENT_LOWAT` unset. The v1 client never sets `SO_SNDBUF`.
   `SO_MAX_PACING_RATE` is off by default
   (`upstream_tcp_max_pacing_rate_bps = None`); when configured, the
   bits-per-second value is rounded down to whole bytes per second and applied

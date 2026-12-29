@@ -18,6 +18,7 @@ pub mod keepalive;
 pub mod link;
 pub mod mux;
 pub mod server;
+pub(crate) mod socket_budget;
 pub mod tls;
 
 /// Current Beam v2 wire protocol version.

@@ -25,6 +25,7 @@ use super::frame::{
     AuthCode, ChannelKind, Frame, FrameError, MAX_ENCODED_FRAME_LEN, TargetAddr, decode_frame,
     encode_frame_prefixed, read_frame_max, read_frame_with_buf, write_frame, write_frame_with_buf,
 };
+use super::socket_budget::{SocketBudget, SocketBudgetGuard};
 use super::{AUTH_KEY_LEN, NONCE_LEN, PROTOCOL_VERSION};
 pub use crate::client::SocketProtector;
 
@@ -57,6 +58,12 @@ const UPSTREAM_TCP_USER_TIMEOUT: Duration = Duration::from_secs(30);
 /// Initial upstream `TCP_NOTSENT_LOWAT` matching the v1 Linux/Android client.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const UPSTREAM_TCP_NOTSENT_LOWAT: u32 = 256 * 1024;
+/// Effective Control receive window (kernel doubles the request).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const CONTROL_RECV_BUFFER: usize = 1536 * 1024;
+/// Effective Control send buffer (kernel doubles the request).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const CONTROL_SEND_BUFFER: usize = 128 * 1024;
 
 /// Once-per-process diagnostics for best-effort v2 socket option failures.
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -141,6 +148,8 @@ pub struct V2ClientConfig {
     pub socket_protector_v6: Option<SocketProtector>,
     /// Maximum concurrently tracked streams per lane.
     pub max_streams_per_lane: usize,
+    /// Shared outer-socket buffer budget for Bulk and Direct lanes.
+    pub(crate) socket_budget: Arc<SocketBudget>,
 }
 
 impl V2ClientConfig {
@@ -161,6 +170,7 @@ impl V2ClientConfig {
             socket_protector: None,
             socket_protector_v6: None,
             max_streams_per_lane: DEFAULT_MAX_STREAMS_PER_LANE,
+            socket_budget: Arc::new(SocketBudget::new()),
         }
     }
 
@@ -243,6 +253,8 @@ pub struct V2Session {
     /// True when the Direct TCP socket already has the Linux kTLS ULP
     /// attached without keys. See `prepare_direct_ktls_ulp`.
     ktls_ulp_attached: bool,
+    /// Shared outer-socket budget registration for Bulk/Direct lanes.
+    socket_guard: Option<SocketBudgetGuard>,
 }
 
 impl fmt::Debug for V2Session {
@@ -642,6 +654,18 @@ impl V2Session {
         .await
         .map_err(|_| V2ClientError::Timeout)??;
 
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let socket_guard = if matches!(channel, ChannelKind::Bulk | ChannelKind::Direct) {
+            let fd = raw_socket(stream.get_ref().0);
+            config.socket_budget.register(fd)
+        } else {
+            None
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let socket_guard = {
+            let _ = &config.socket_budget;
+            None
+        };
         Ok(Self {
             stream,
             channel,
@@ -650,6 +674,7 @@ impl V2Session {
             write_buf: Vec::with_capacity(128),
             poisoned: false,
             ktls_ulp_attached,
+            socket_guard,
         })
     }
 
@@ -822,18 +847,20 @@ impl V2Session {
 
     /// Consumes a healthy session and returns its underlying TLS stream for
     /// split reader/writer multiplexing inside `v2::mux`.
-    pub(crate) fn into_tls_stream(self) -> Result<TlsStream<TcpStream>, V2ClientError> {
+    pub(crate) fn into_tls_stream(
+        self,
+    ) -> Result<(TlsStream<TcpStream>, Option<SocketBudgetGuard>), V2ClientError> {
         self.ensure_healthy()?;
-        Ok(self.stream)
+        Ok((self.stream, self.socket_guard))
     }
 
     /// Consumes a healthy Direct session and reports whether the Linux kTLS
     /// ULP was already attached to its TCP socket before the TLS handshake.
     pub(crate) fn into_direct_tls_stream(
         self,
-    ) -> Result<(TlsStream<TcpStream>, bool), V2ClientError> {
+    ) -> Result<(TlsStream<TcpStream>, bool, Option<SocketBudgetGuard>), V2ClientError> {
         self.ensure_healthy()?;
-        Ok((self.stream, self.ktls_ulp_attached))
+        Ok((self.stream, self.ktls_ulp_attached, self.socket_guard))
     }
 }
 
@@ -1028,6 +1055,7 @@ struct AttemptConfig {
     socket_protector_v6: Option<SocketProtector>,
     primary_addr: Option<SocketAddr>,
     tfo_breaker_armed: bool,
+    socket_budget: Arc<SocketBudget>,
 }
 
 impl AttemptConfig {
@@ -1046,6 +1074,7 @@ impl AttemptConfig {
             socket_protector_v6: config.socket_protector_v6.clone(),
             primary_addr,
             tfo_breaker_armed,
+            socket_budget: Arc::clone(&config.socket_budget),
         }
     }
 }
@@ -1121,12 +1150,18 @@ async fn connect_tcp_candidate(
         .connect(addr)
         .await
         .map_err(|err| AttemptError::Retryable(V2ClientError::Io(err)))?;
-    apply_post_connect_tuning(&stream, config.upstream_tcp_user_timeout);
+    apply_post_connect_tuning(&stream, config.upstream_tcp_user_timeout, channel);
     Ok(stream)
 }
 
 /// Applies best-effort upstream TCP tuning after `connect`.
-fn apply_post_connect_tuning(stream: &TcpStream, upstream_tcp_user_timeout: Duration) {
+fn apply_post_connect_tuning(
+    stream: &TcpStream,
+    upstream_tcp_user_timeout: Duration,
+    channel: ChannelKind,
+) {
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = channel;
     if let Err(err) = stream.set_nodelay(true) {
         tracing::debug!(error = %err, "failed to set v2 TCP_NODELAY");
     }
@@ -1143,8 +1178,18 @@ fn apply_post_connect_tuning(stream: &TcpStream, upstream_tcp_user_timeout: Dura
         );
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    if let Err(err) = beam_sys::set_tcp_notsent_lowat(fd, UPSTREAM_TCP_NOTSENT_LOWAT) {
-        log_v2_option_once(&V2_TCP_NOTSENT_LOWAT_LOGGED, &err, "TCP_NOTSENT_LOWAT");
+    {
+        if let Err(err) = beam_sys::set_tcp_notsent_lowat(fd, UPSTREAM_TCP_NOTSENT_LOWAT) {
+            log_v2_option_once(&V2_TCP_NOTSENT_LOWAT_LOGGED, &err, "TCP_NOTSENT_LOWAT");
+        }
+        if matches!(channel, ChannelKind::Control) {
+            if let Err(err) = beam_sys::set_socket_recv_buffer(fd, CONTROL_RECV_BUFFER / 2) {
+                tracing::debug!(error = %err, "failed to set v2 Control SO_RCVBUF");
+            }
+            if let Err(err) = beam_sys::set_socket_send_buffer(fd, CONTROL_SEND_BUFFER / 2) {
+                tracing::debug!(error = %err, "failed to set v2 Control SO_SNDBUF");
+            }
+        }
     }
 }
 
@@ -1473,6 +1518,21 @@ mod tests {
                 beam_sys::get_tcp_notsent_lowat(fd).expect("read notsent lowat"),
                 UPSTREAM_TCP_NOTSENT_LOWAT
             );
+            let recv = beam_sys::get_udp_recv_buffer(fd).expect("read SO_RCVBUF");
+            let send = beam_sys::get_udp_send_buffer(fd).expect("read SO_SNDBUF");
+            let rmem_max: usize = std::fs::read_to_string("/proc/sys/net/core/rmem_max")
+                .ok()
+                .and_then(|value| value.trim().parse().ok())
+                .unwrap_or(212_992);
+            let expected_recv = CONTROL_RECV_BUFFER.min(rmem_max.saturating_mul(2));
+            assert!(
+                recv >= expected_recv.saturating_mul(3) / 4,
+                "Control recv window too small: {recv} (expected ~{expected_recv})"
+            );
+            assert!(
+                (CONTROL_SEND_BUFFER / 2..=CONTROL_SEND_BUFFER).contains(&send),
+                "Control send buffer out of range: {send}"
+            );
             drop((stream, accepted));
         })
         .await
@@ -1541,6 +1601,35 @@ mod tests {
                 10
             );
             session.shutdown().await.expect("shutdown");
+            server_task.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bulk_session_applies_shared_socket_budget() {
+        timeout(Duration::from_secs(5), async {
+            let (server_tls, client_tls) = tls_material();
+            let (addr, server_task) = spawn_server(server_config(server_tls, 0x11)).await;
+            let mut cfg = client_config(client_tls, 0x11);
+            cfg.socket_budget = Arc::new(SocketBudget::with_budgets(64 * 1024, 32 * 1024));
+            let session = V2Session::connect_candidates([addr], &cfg, ChannelKind::Bulk)
+                .await
+                .expect("bulk session");
+            let fd = session.stream.get_ref().0.as_raw_fd();
+            let recv = beam_sys::get_udp_recv_buffer(fd).expect("read SO_RCVBUF");
+            let send = beam_sys::get_udp_send_buffer(fd).expect("read SO_SNDBUF");
+            assert!(
+                (48 * 1024..=72 * 1024).contains(&recv),
+                "bulk recv budget mismatch: {recv}"
+            );
+            assert!(
+                (24 * 1024..=36 * 1024).contains(&send),
+                "bulk send budget mismatch: {send}"
+            );
+            drop(session);
             server_task.abort();
         })
         .await
