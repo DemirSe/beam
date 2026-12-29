@@ -1200,7 +1200,12 @@ platform-independent core shared with the Android `VpnService` backend.
   `max_tcp_connections` at `64..=256` and sizes the UDP session table to
   `clamp(max_tcp_connections, 64, 128)`. A v2 Android config clamps
   `max_tcp_connections` to `DEFAULT_MAX_STREAMS_PER_LANE` (128) and sizes the
-  UDP session table to `clamp(max_tcp_connections, 64, 96)`. The 32 reserved
+  UDP session table to `clamp(max_tcp_connections, 64, 96)`. On desktop v2,
+  `max_tcp_connections` clamps to `DEFAULT_MAX_STREAMS_PER_LANE` (128). The UDP
+  session cap is `max_streams_per_lane - min(32, max_streams_per_lane)`. The
+  default cap is 96 at 128 streams per lane. At lower lane caps, the cap
+  shrinks and keeps Control-lane slots free for DoH and control. At lane caps
+  of 32 or less, the UDP cap is 0, so DoH is never starved. The 32 reserved
   Control-lane stream slots serve DoH, UDP, and control traffic. A 64-flow
   low-RAM profile does not carry the full UDP budget, and the table never
   grows past its limit. The `udp_dropped` counter is approximate on

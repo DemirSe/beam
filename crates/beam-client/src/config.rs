@@ -47,6 +47,16 @@ const MAX_BYPASS_CIDRS: usize = 16;
 /// Control-lane stream slots reserved for DoH and interactive streams on v2.
 const V2_CONTROL_STREAM_RESERVE: usize = 32;
 
+/// Derives the v2 UDP session cap from the active per-lane stream cap and
+/// returns whether the request was clamped. At low lane caps the whole lane
+/// stays reserved for DoH/control, so the cap never underflows or starves DoH.
+fn clamp_v2_udp_sessions(requested: usize, max_streams_per_lane: usize) -> (usize, bool) {
+    let reserve = V2_CONTROL_STREAM_RESERVE.min(max_streams_per_lane);
+    let cap = max_streams_per_lane.saturating_sub(reserve);
+    let clamped = requested.min(cap);
+    (clamped, clamped < requested)
+}
+
 /// Derives per-direction TCP socket buffer size from `max_tcp_connections`
 /// against a 256 MiB aggregate TCP stack budget, clamped to `64 KiB..=4 MiB`,
 /// keeping memory safely under systemd's `MemoryHigh=384M` / `MemoryMax=512M`.
@@ -805,13 +815,14 @@ impl ClientFileConfig {
         } else {
             limits.max_tcp_connections
         };
-        let max_udp_sessions = if v2_active {
-            let cap = DEFAULT_MAX_STREAMS_PER_LANE.saturating_sub(V2_CONTROL_STREAM_RESERVE);
-            let clamped = limits.max_udp_sessions.min(cap);
-            if limits.max_udp_sessions > clamped {
+        let max_udp_sessions = if let Some(v2) = &v2 {
+            let lane_cap = v2.client.max_streams_per_lane;
+            let (clamped, was_clamped) = clamp_v2_udp_sessions(limits.max_udp_sessions, lane_cap);
+            if was_clamped {
                 tracing::warn!(
                     requested = limits.max_udp_sessions,
                     clamped,
+                    lane_cap,
                     "v2 limits.max_udp_sessions exceeds Control-lane DoH headroom; clamping"
                 );
             }
@@ -1796,6 +1807,76 @@ mod tests {
         assert_eq!(cfg.engine.max_tcp_connections, 4096);
         assert_eq!(cfg.engine.udp.max_sessions, 4096);
         assert_eq!(cfg.tcp_stack.max_connections, 4096);
+    }
+
+    #[test]
+    fn v1_udp_cap_is_unaffected_by_v2_lane_derivation() {
+        let raw = EXAMPLE
+            .replace("max_tcp_connections = 256", "max_tcp_connections = 64")
+            .replace("max_udp_sessions = 256", "max_udp_sessions = 96");
+        let cfg = ClientFileConfig::parse_and_validate(&raw).expect("v1 config valid");
+        assert!(cfg.v2.is_none());
+        assert_eq!(cfg.engine.max_tcp_connections, 64);
+        assert_eq!(cfg.engine.udp.max_sessions, 96);
+    }
+
+    #[test]
+    fn v2_udp_cap_tracks_actual_lane_headroom() {
+        let pin = test_v2_pin();
+        let link = test_v2_link("127.0.0.1:8443", Some(&pin));
+
+        // Default 128-stream lane cap keeps the existing 96 UDP cap.
+        let defaults = ClientFileConfig::parse_and_validate(&v2_config(&link, false))
+            .expect("default v2 config valid");
+        let v2 = defaults.v2.as_ref().expect("v2 selected");
+        assert_eq!(v2.client.max_streams_per_lane, 128);
+        assert_eq!(defaults.engine.udp.max_sessions, 96);
+
+        // A 64-stream lane cap leaves 32 Control-lane slots for DoH/control.
+        let low = v2_config(&link, false).replace(
+            "[log]",
+            "[limits]\nmax_tcp_connections = 64\nmax_udp_sessions = 256\n\n[log]",
+        );
+        let cfg = ClientFileConfig::parse_and_validate(&low).expect("64-lane v2 config valid");
+        let v2 = cfg.v2.as_ref().expect("v2 selected");
+        assert_eq!(v2.client.max_streams_per_lane, 64);
+        assert_eq!(cfg.engine.max_tcp_connections, 64);
+        assert_eq!(cfg.engine.udp.max_sessions, 32);
+        assert_eq!(cfg.engine.udp.max_sessions, 64 - V2_CONTROL_STREAM_RESERVE);
+
+        // Explicit requests below the derived cap stay unchanged.
+        let under = v2_config(&link, false).replace(
+            "[log]",
+            "[limits]\nmax_tcp_connections = 64\nmax_udp_sessions = 16\n\n[log]",
+        );
+        let cfg = ClientFileConfig::parse_and_validate(&under).expect("under-cap v2 config valid");
+        assert_eq!(cfg.engine.udp.max_sessions, 16);
+
+        // Low lane caps never underflow or zero Control headroom. At caps at or
+        // below the reserve, every lane slot stays free for DoH/control.
+        for (tcp, expected_udp) in [(1, 0), (16, 0), (32, 0), (33, 1)] {
+            let raw = v2_config(&link, false).replace(
+                "[log]",
+                &format!("[limits]\nmax_tcp_connections = {tcp}\nmax_udp_sessions = 4096\n\n[log]"),
+            );
+            let cfg = ClientFileConfig::parse_and_validate(&raw).expect("low-lane v2 config valid");
+            let v2 = cfg.v2.as_ref().expect("v2 selected");
+            assert_eq!(v2.client.max_streams_per_lane, tcp);
+            assert_eq!(cfg.engine.udp.max_sessions, expected_udp);
+            let headroom = v2.client.max_streams_per_lane - cfg.engine.udp.max_sessions;
+            assert_eq!(headroom, V2_CONTROL_STREAM_RESERVE.min(tcp));
+            assert!(headroom > 0, "Control headroom lost at lane cap {tcp}");
+        }
+
+        // Helper reports the warning condition and handles extreme inputs.
+        assert_eq!(clamp_v2_udp_sessions(256, 64), (32, true));
+        assert_eq!(clamp_v2_udp_sessions(16, 64), (16, false));
+        assert_eq!(clamp_v2_udp_sessions(4096, 16), (0, true));
+        assert_eq!(clamp_v2_udp_sessions(1, 0), (0, true));
+        assert_eq!(
+            clamp_v2_udp_sessions(usize::MAX, usize::MAX),
+            (usize::MAX - V2_CONTROL_STREAM_RESERVE, true)
+        );
     }
 
     #[test]

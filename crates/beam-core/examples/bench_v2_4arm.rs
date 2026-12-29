@@ -3357,53 +3357,83 @@ async fn relay_v2_mux(local: TcpStream, tls: TlsStream<TcpStream>) -> Result<()>
     let (mut local_read, mut local_write) = tokio::io::split(local);
     let (mut tls_read, mut tls_write) = tokio::io::split(tls);
     let up = async {
-        let mut buf = vec![0u8; COPY_BUF];
-        let mut batch = Vec::with_capacity(COPY_BUF + 64);
-        loop {
-            let n = local_read.read(&mut buf).await?;
-            batch.clear();
-            if n == 0 {
-                encode_frame_prefixed(&Frame::StreamHalfClose { stream_id: 1 }, &mut batch)
-                    .map_err(io::Error::other)?;
-                tls_write.write_all(&batch).await?;
-                tls_write.flush().await?;
-                return Ok::<(), io::Error>(());
-            }
-            for chunk in buf[..n].chunks(MAX_FRAME_PAYLOAD) {
-                encode_frame_prefixed(
-                    &Frame::StreamData {
-                        stream_id: 1,
-                        data: Bytes::copy_from_slice(chunk),
-                    },
-                    &mut batch,
-                )
-                .map_err(io::Error::other)?;
-            }
-            tls_write.write_all(&batch).await?;
-            tls_write.flush().await?;
-        }
-    };
-    let down = async {
-        let mut body = Vec::with_capacity(MAX_ENCODED_FRAME_LEN);
-        loop {
-            match read_frame_with_buf(&mut tls_read, &mut body)
-                .await
-                .map_err(io::Error::other)?
-            {
-                Some(Frame::StreamData { stream_id: 1, data }) => {
-                    local_write.write_all(&data).await?;
-                }
-                Some(Frame::StreamHalfClose { stream_id: 1 })
-                | Some(Frame::StreamClose { stream_id: 1, .. })
-                | None => {
-                    let _ = local_write.shutdown().await;
+        let result = async {
+            let mut buf = vec![0u8; COPY_BUF];
+            let mut batch = Vec::with_capacity(COPY_BUF + 64);
+            loop {
+                let n = local_read.read(&mut buf).await?;
+                batch.clear();
+                if n == 0 {
+                    encode_frame_prefixed(&Frame::StreamHalfClose { stream_id: 1 }, &mut batch)
+                        .map_err(io::Error::other)?;
+                    tls_write.write_all(&batch).await?;
+                    tls_write.flush().await?;
                     return Ok::<(), io::Error>(());
                 }
-                Some(_) => {}
+                for chunk in buf[..n].chunks(MAX_FRAME_PAYLOAD) {
+                    encode_frame_prefixed(
+                        &Frame::StreamData {
+                            stream_id: 1,
+                            data: Bytes::copy_from_slice(chunk),
+                        },
+                        &mut batch,
+                    )
+                    .map_err(io::Error::other)?;
+                }
+                tls_write.write_all(&batch).await?;
+                tls_write.flush().await?;
             }
         }
+        .await;
+        result.map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("local->tunnel stream 1 relay error: {error}"),
+            )
+        })
     };
-    let _ = tokio::try_join!(up, down);
+    let down = async {
+        let result = async {
+            let mut body = Vec::with_capacity(MAX_ENCODED_FRAME_LEN);
+            loop {
+                match read_frame_with_buf(&mut tls_read, &mut body)
+                    .await
+                    .map_err(io::Error::other)?
+                {
+                    Some(Frame::StreamData { stream_id: 1, data }) => {
+                        local_write.write_all(&data).await?;
+                    }
+                    Some(Frame::StreamHalfClose { stream_id: 1 }) => {
+                        let _ = local_write.shutdown().await;
+                        return Ok::<(), io::Error>(());
+                    }
+                    Some(Frame::StreamClose { stream_id: 1, code }) => {
+                        eprintln!("v2mux tunnel->local stream 1 closed by peer: code={code:?}");
+                        let _ = local_write.shutdown().await;
+                        return Ok::<(), io::Error>(());
+                    }
+                    None => {
+                        eprintln!(
+                            "v2mux tunnel->local stream 1 EOF before StreamHalfClose/StreamClose"
+                        );
+                        let _ = local_write.shutdown().await;
+                        return Ok::<(), io::Error>(());
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        .await;
+        result.map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("tunnel->local stream 1 relay error: {error}"),
+            )
+        })
+    };
+    if let Err(error) = tokio::try_join!(up, down) {
+        eprintln!("v2mux relay failed: {error}");
+    }
     Ok(())
 }
 
