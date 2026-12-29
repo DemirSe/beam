@@ -37,6 +37,7 @@ use crate::udp::{ReplyBufPool, UdpBridgeConfig, build_ip_udp_packet_into};
 
 const V2_UDP_SESSION_QUEUE: usize = 32;
 const V2_UDP_OUT_BURST: usize = 8;
+const V2_UDP_REPLY_FORM_MAX: usize = 32;
 const V2_UDP_REPLY_BUF_RETAIN_CAP: usize = 16 * 1024;
 const V2_SWEEP_CACHE_REFRESH_MS: u64 = 250;
 const V2_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -101,6 +102,63 @@ fn reply_source_ip(original_dst: IpAddr, target_ip: IpAddr) -> IpAddr {
         ]));
     }
     target_ip
+}
+
+/// Reply source address form for one IPv6 local UDP flow peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum V2UdpReplyForm {
+    Mapped,
+    Compatible,
+}
+
+impl V2UdpReplyForm {
+    /// Classifies a pre-normalization destination into mapped or compatible IPv6.
+    fn from_destination(dst: SocketAddr) -> Self {
+        let IpAddr::V6(original) = dst.ip() else {
+            return Self::Mapped;
+        };
+        if original.to_ipv4_mapped().is_some() {
+            return Self::Mapped;
+        }
+        let octets = original.octets();
+        if !original.is_loopback()
+            && !original.is_unspecified()
+            && octets[..12].iter().all(|&byte| byte == 0)
+        {
+            Self::Compatible
+        } else {
+            Self::Mapped
+        }
+    }
+
+    /// Maps an IPv4 reply source into this IPv6 source form.
+    fn reply_source(self, target_ip: IpAddr) -> IpAddr {
+        // Representative original destination for the shared reply_source_ip rule.
+        let original = match self {
+            Self::Mapped => IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0)),
+            Self::Compatible => IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 2)),
+        };
+        match reply_source_ip(original, target_ip) {
+            IpAddr::V6(ip) => IpAddr::V6(ip),
+            IpAddr::V4(ip) => IpAddr::V6(ip.to_ipv6_mapped()),
+        }
+    }
+}
+
+type V2UdpQueueItem = (SocketAddr, Vec<u8>, V2UdpReplyForm);
+
+fn remember_reply_form(
+    forms: &mut HashMap<SocketAddr, V2UdpReplyForm>,
+    peer: SocketAddr,
+    form: V2UdpReplyForm,
+) {
+    if forms.len() >= V2_UDP_REPLY_FORM_MAX
+        && !forms.contains_key(&peer)
+        && let Some(evicted) = forms.keys().next().copied()
+    {
+        forms.remove(&evicted);
+    }
+    forms.insert(peer, form);
 }
 
 /// Transport-neutral accessors for route-exclusion candidate IPs.
@@ -1241,6 +1299,12 @@ impl V2UdpConnection {
         self.stream.send(data.into())
     }
 
+    /// Sends one datagram to `target` without blocking.
+    pub fn send_to(&self, target: SocketAddr, data: Vec<u8>) -> Result<(), V2MuxError> {
+        let target = TargetAddr::try_from(normalize_socket_addr(target))?;
+        self.stream.send_to(target, data.into())
+    }
+
     /// Receives the next reply datagram for this flow.
     pub async fn recv(&mut self) -> Result<Option<V2UdpReply>, io::Error> {
         self.stream.recv().await
@@ -1355,7 +1419,7 @@ fn v2_connect_failure(err: &V2MuxError) -> DialFailure {
 }
 
 struct V2NatEntry {
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: mpsc::Sender<V2UdpQueueItem>,
     last_active_ms: Arc<AtomicU64>,
     finished: Arc<AtomicBool>,
     task: tokio::task::JoinHandle<()>,
@@ -1426,13 +1490,14 @@ impl V2SweepCache {
 }
 
 enum V2UdpEvent {
-    Out(Option<Vec<u8>>),
+    Out(Option<V2UdpQueueItem>),
     Reply(Result<Option<V2UdpReply>, io::Error>),
 }
 
 /// NAT bridge mapping TUN UDP flows onto per-flow [`V2UdpStream`]s over a
-/// shared [`V2Transport`]. Sessions are keyed by `(src, dst)` because a v2
-/// UDP stream has one fixed target.
+/// shared [`V2Transport`]. Sessions are keyed by local source `SocketAddr`;
+/// each stream sends per-datagram targets from one server UDP socket
+/// (full-cone NAT).
 pub struct V2UdpNatBridge {
     start: Instant,
     transport: V2Transport,
@@ -1441,7 +1506,7 @@ pub struct V2UdpNatBridge {
     waker: Arc<Notify>,
     drops: Arc<DropCounters>,
     active_sessions: Option<Arc<AtomicU64>>,
-    sessions: HashMap<(SocketAddr, SocketAddr), V2NatEntry>,
+    sessions: HashMap<SocketAddr, V2NatEntry>,
     reply_pool: Arc<ReplyBufPool>,
     sweep_cache: V2SweepCache,
     finished_sessions: Arc<AtomicBool>,
@@ -1504,7 +1569,7 @@ impl V2UdpNatBridge {
         !self.reply_pool.is_empty()
     }
 
-    fn remove_session(&mut self, key: &(SocketAddr, SocketAddr)) -> Option<V2NatEntry> {
+    fn remove_session(&mut self, key: &SocketAddr) -> Option<V2NatEntry> {
         let removed = self.sessions.remove(key);
         if removed.is_some() {
             self.sweep_cache.invalidate();
@@ -1530,23 +1595,21 @@ impl V2UdpNatBridge {
             self.drops.udp_payload_invalid.incr();
             return;
         }
-        let original_dst = dst;
+        let reply_form = V2UdpReplyForm::from_destination(dst);
         let dst = normalize_socket_addr(dst);
         if TargetAddr::try_from(dst).is_err() {
             self.drops.udp_dropped.incr();
             return;
         }
-        let key = (src, original_dst);
+        let key = src;
         let now_ms = self.now_ms();
         if let Some(entry) = self.sessions.get_mut(&key) {
             if !entry.tx.is_closed()
                 && !entry.task.is_finished()
                 && !entry.finished.load(Ordering::Acquire)
             {
-                match entry.tx.try_send(payload.to_vec()) {
-                    Ok(()) => {
-                        entry.last_active_ms.store(now_ms, Ordering::Release);
-                    }
+                match entry.tx.try_send((dst, payload.to_vec(), reply_form)) {
+                    Ok(()) => {}
                     Err(_) => self.drops.udp_session_queue_full.incr(),
                 }
                 return;
@@ -1570,8 +1633,8 @@ impl V2UdpNatBridge {
             }
         }
 
-        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(V2_UDP_SESSION_QUEUE);
-        if tx.try_send(payload.to_vec()).is_err() {
+        let (tx, mut rx) = mpsc::channel::<V2UdpQueueItem>(V2_UDP_SESSION_QUEUE);
+        if tx.try_send((dst, payload.to_vec(), reply_form)).is_err() {
             self.drops.udp_session_queue_full.incr();
         }
         let last_active_ms = Arc::new(AtomicU64::new(now_ms));
@@ -1595,10 +1658,11 @@ impl V2UdpNatBridge {
             let mut reply_buf = reply_pool.take();
             let mut conn: Option<V2UdpConnection> = None;
             let mut reopen_after: Option<Instant> = None;
+            let mut reply_forms: HashMap<SocketAddr, V2UdpReplyForm> = HashMap::new();
 
             'session: loop {
                 if conn.is_none() {
-                    let Some(first) = rx.recv().await else {
+                    let Some((first_target, first, first_form)) = rx.recv().await else {
                         break;
                     };
                     if let Some(deadline) = reopen_after
@@ -1617,7 +1681,10 @@ impl V2UdpNatBridge {
                             if let Ok(mut slot) = task_opened.lock() {
                                 *slot = Some(active.mux_handle());
                             }
-                            if !send_udp_datagram(Some(&active), first, &task_drops) {
+                            task_active
+                                .store(start.elapsed().as_millis() as u64, Ordering::Release);
+                            remember_reply_form(&mut reply_forms, first_target, first_form);
+                            if !send_udp_datagram(Some(&active), first_target, first, &task_drops) {
                                 let _ =
                                     tokio::time::timeout(V2_CLOSE_TIMEOUT, active.close()).await;
                                 if let Ok(mut slot) = task_opened.lock() {
@@ -1656,9 +1723,10 @@ impl V2UdpNatBridge {
                     }
                 };
                 match event {
-                    V2UdpEvent::Out(Some(data)) => {
+                    V2UdpEvent::Out(Some((target, data, reply_form))) => {
                         task_active.store(start.elapsed().as_millis() as u64, Ordering::Release);
-                        if !send_udp_datagram(conn.as_ref(), data, &task_drops) {
+                        remember_reply_form(&mut reply_forms, target, reply_form);
+                        if !send_udp_datagram(conn.as_ref(), target, data, &task_drops) {
                             if let Some(active) = conn.take() {
                                 let _ =
                                     tokio::time::timeout(V2_CLOSE_TIMEOUT, active.close()).await;
@@ -1677,10 +1745,18 @@ impl V2UdpNatBridge {
                         // Bound the outbound burst so a continuous upload
                         // cannot starve inbound reply polling.
                         for _ in 1..V2_UDP_OUT_BURST {
-                            let Ok(next) = rx.try_recv() else {
+                            let Ok((next_target, next_data, next_form)) = rx.try_recv() else {
                                 break;
                             };
-                            if !send_udp_datagram(conn.as_ref(), next, &task_drops) {
+                            task_active
+                                .store(start.elapsed().as_millis() as u64, Ordering::Release);
+                            remember_reply_form(&mut reply_forms, next_target, next_form);
+                            if !send_udp_datagram(
+                                conn.as_ref(),
+                                next_target,
+                                next_data,
+                                &task_drops,
+                            ) {
                                 if let Some(active) = conn.take() {
                                     let _ = tokio::time::timeout(V2_CLOSE_TIMEOUT, active.close())
                                         .await;
@@ -1700,12 +1776,24 @@ impl V2UdpNatBridge {
                     }
                     V2UdpEvent::Out(None) => break,
                     V2UdpEvent::Reply(Ok(Some(reply))) => {
-                        task_active.store(start.elapsed().as_millis() as u64, Ordering::Release);
                         let (target_ip, src_port) = match &reply.target {
                             TargetAddr::Ipv4(ip, port) => (IpAddr::V4(*ip), *port),
-                            TargetAddr::Domain(_, _) => (dst.ip(), dst.port()),
+                            TargetAddr::Domain(_, _) => {
+                                task_drops.udp_dropped.incr();
+                                continue;
+                            }
                         };
-                        let src_ip = reply_source_ip(original_dst.ip(), target_ip);
+                        task_active.store(start.elapsed().as_millis() as u64, Ordering::Release);
+                        let src_ip = if src.ip().is_ipv4() {
+                            target_ip
+                        } else {
+                            let peer = SocketAddr::new(target_ip, src_port);
+                            reply_forms
+                                .get(&peer)
+                                .copied()
+                                .unwrap_or(V2UdpReplyForm::Mapped)
+                                .reply_source(target_ip)
+                        };
                         if build_ip_udp_packet_into(
                             &mut reply_buf,
                             src_ip,
@@ -1808,7 +1896,7 @@ impl V2UdpNatBridge {
     pub fn sweep_idle(&mut self) {
         let now_ms = self.now_ms();
         let idle_ms = self.config.idle_timeout.as_millis() as u64;
-        let keys: Vec<(SocketAddr, SocketAddr)> = self.sessions.keys().copied().collect();
+        let keys: Vec<SocketAddr> = self.sessions.keys().copied().collect();
         let mut removed = Vec::new();
         for key in keys {
             let alive = self.sessions.get(&key).is_some_and(|entry| {
@@ -1905,12 +1993,17 @@ fn udp_backoff_deadline() -> Option<Instant> {
     Some(now.checked_add(V2_UDP_OPEN_BACKOFF).unwrap_or(now))
 }
 
-fn send_udp_datagram(conn: Option<&V2UdpConnection>, data: Vec<u8>, drops: &DropCounters) -> bool {
+fn send_udp_datagram(
+    conn: Option<&V2UdpConnection>,
+    target: SocketAddr,
+    data: Vec<u8>,
+    drops: &DropCounters,
+) -> bool {
     let Some(active) = conn else {
         drops.udp_dropped.incr();
         return false;
     };
-    match active.send(data) {
+    match active.send_to(target, data) {
         Ok(()) => true,
         Err(V2MuxError::QueueFull) => {
             drops.udp_mux_q.incr();

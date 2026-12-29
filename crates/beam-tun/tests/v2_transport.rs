@@ -244,6 +244,55 @@ async fn spawn_udp_echo() -> SocketAddr {
     addr
 }
 
+async fn spawn_recording_udp_echo() -> (SocketAddr, mpsc::UnboundedReceiver<(Vec<u8>, SocketAddr)>)
+{
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind recording UDP echo");
+    let addr = socket.local_addr().expect("recording UDP echo addr");
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        loop {
+            let Ok((n, peer)) = socket.recv_from(&mut buf).await else {
+                break;
+            };
+            if tx.send((buf[..n].to_vec(), peer)).is_err() {
+                break;
+            }
+            if socket.send_to(&buf[..n], peer).await.is_err() {
+                break;
+            }
+        }
+    });
+    (addr, rx)
+}
+
+async fn recv_tun_udp(tun_rx: &mut mpsc::Receiver<Vec<u8>>) -> (IpAddr, IpAddr, u16, u16, Vec<u8>) {
+    loop {
+        let packet = timeout(TEST_TIMEOUT, tun_rx.recv())
+            .await
+            .expect("tun UDP reply timeout")
+            .expect("tun reply channel open");
+        let Some(ip) = parse_ip(&packet) else {
+            continue;
+        };
+        if ip.protocol != IP_PROTO_UDP {
+            continue;
+        }
+        let Some(udp) = parse_udp(ip.payload) else {
+            continue;
+        };
+        return (
+            ip.src_ip,
+            ip.dst_ip,
+            udp.src_port,
+            udp.dst_port,
+            udp.payload.to_vec(),
+        );
+    }
+}
+
 fn build_dns_query(tx_id: u16, name: &str) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&tx_id.to_be_bytes());
@@ -1078,6 +1127,455 @@ async fn v2_udp_bridge_server_rejection_backs_off_and_recovers() {
         transport.reset().await;
         server_task.abort();
         proxy_task.abort();
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_udp_full_cone_shares_one_external_port_across_targets() {
+    timeout(TEST_TIMEOUT * 2, async {
+        let server = TestV2Server::start().await;
+        let (echo_a, mut seen_a) = spawn_recording_udp_echo().await;
+        let (echo_b, mut seen_b) = spawn_recording_udp_echo().await;
+        let drops = Arc::new(DropCounters::default());
+        let transport =
+            V2Transport::new(Arc::new(server.engine_config()), None, Arc::clone(&drops));
+        let (tun_tx, mut tun_rx) = mpsc::channel(16);
+        let mut bridge = V2UdpNatBridge::new(
+            transport,
+            UdpBridgeConfig::default(),
+            tun_tx,
+            Arc::new(Notify::new()),
+            Arc::clone(&drops),
+            None,
+        );
+        let src = SocketAddr::from(([172, 19, 0, 1], 44_100));
+
+        bridge.handle_datagram(src, echo_a, b"to-a");
+        let (seen_payload_a, peer_a) = timeout(TEST_TIMEOUT, seen_a.recv())
+            .await
+            .expect("echo A timeout")
+            .expect("echo A channel open");
+        assert_eq!(seen_payload_a, b"to-a");
+        let (src_ip, dst_ip, src_port, dst_port, payload) = recv_tun_udp(&mut tun_rx).await;
+        assert_eq!(payload, b"to-a");
+        assert_eq!(src_ip, IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(src_port, echo_a.port());
+        assert_eq!(dst_ip, src.ip());
+        assert_eq!(dst_port, src.port());
+        assert_eq!(bridge.sessions_len(), 1);
+
+        bridge.handle_datagram(src, echo_b, b"to-b");
+        let (seen_payload_b, peer_b) = timeout(TEST_TIMEOUT, seen_b.recv())
+            .await
+            .expect("echo B timeout")
+            .expect("echo B channel open");
+        assert_eq!(seen_payload_b, b"to-b");
+        let (src_ip, dst_ip, src_port, dst_port, payload) = recv_tun_udp(&mut tun_rx).await;
+        assert_eq!(payload, b"to-b");
+        assert_eq!(src_ip, IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(src_port, echo_b.port());
+        assert_eq!(dst_ip, src.ip());
+        assert_eq!(dst_port, src.port());
+        assert_eq!(
+            peer_a, peer_b,
+            "one local source must share one server socket"
+        );
+        assert_eq!(bridge.sessions_len(), 1);
+        bridge.reset();
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_udp_full_cone_delivers_unsolicited_peer_reply() {
+    timeout(TEST_TIMEOUT * 2, async {
+        let server = TestV2Server::start().await;
+        let (echo_a, mut seen_a) = spawn_recording_udp_echo().await;
+        let drops = Arc::new(DropCounters::default());
+        let transport =
+            V2Transport::new(Arc::new(server.engine_config()), None, Arc::clone(&drops));
+        let (tun_tx, mut tun_rx) = mpsc::channel(16);
+        let mut bridge = V2UdpNatBridge::new(
+            transport,
+            UdpBridgeConfig::default(),
+            tun_tx,
+            Arc::new(Notify::new()),
+            Arc::clone(&drops),
+            None,
+        );
+        let src = SocketAddr::from(([172, 19, 0, 1], 44_200));
+
+        bridge.handle_datagram(src, echo_a, b"open-a");
+        let (_, mapped_peer) = timeout(TEST_TIMEOUT, seen_a.recv())
+            .await
+            .expect("echo A timeout")
+            .expect("echo A channel open");
+        let (_, _, _, _, payload) = recv_tun_udp(&mut tun_rx).await;
+        assert_eq!(payload, b"open-a");
+
+        let peer_c = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind peer C");
+        let c_addr = peer_c.local_addr().expect("peer C addr");
+        peer_c
+            .send_to(b"from-c", mapped_peer)
+            .await
+            .expect("send from peer C");
+        let (src_ip, dst_ip, src_port, dst_port, payload) = recv_tun_udp(&mut tun_rx).await;
+        assert_eq!(src_ip, IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(dst_ip, src.ip());
+        assert_eq!(src_port, c_addr.port());
+        assert_eq!(dst_port, src.port());
+        assert_eq!(payload, b"from-c");
+        assert_eq!(bridge.sessions_len(), 1);
+        bridge.reset();
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_udp_full_cone_isolates_separate_local_sources() {
+    timeout(TEST_TIMEOUT * 2, async {
+        let server = TestV2Server::start().await;
+        let (echo_a, mut seen_a) = spawn_recording_udp_echo().await;
+        let drops = Arc::new(DropCounters::default());
+        let transport =
+            V2Transport::new(Arc::new(server.engine_config()), None, Arc::clone(&drops));
+        let (tun_tx, mut tun_rx) = mpsc::channel(16);
+        let mut bridge = V2UdpNatBridge::new(
+            transport,
+            UdpBridgeConfig::default(),
+            tun_tx,
+            Arc::new(Notify::new()),
+            Arc::clone(&drops),
+            None,
+        );
+        let src1 = SocketAddr::from(([172, 19, 0, 1], 44_300));
+        let src2 = SocketAddr::from(([172, 19, 0, 2], 44_301));
+
+        bridge.handle_datagram(src1, echo_a, b"from-s1");
+        bridge.handle_datagram(src2, echo_a, b"from-s2");
+        let mut peers = Vec::new();
+        for _ in 0..2 {
+            let (payload, peer) = timeout(TEST_TIMEOUT, seen_a.recv())
+                .await
+                .expect("echo A timeout")
+                .expect("echo A channel open");
+            peers.push((payload, peer));
+        }
+        let peer1 = peers
+            .iter()
+            .find(|(payload, _)| payload == b"from-s1")
+            .expect("echo must see source 1")
+            .1;
+        let peer2 = peers
+            .iter()
+            .find(|(payload, _)| payload == b"from-s2")
+            .expect("echo must see source 2")
+            .1;
+        assert_ne!(
+            peer1.port(),
+            peer2.port(),
+            "separate local sources must use distinct external ports"
+        );
+
+        for _ in 0..2 {
+            let (src_ip, dst_ip, src_port, dst_port, payload) = recv_tun_udp(&mut tun_rx).await;
+            assert_eq!(src_ip, IpAddr::V4(Ipv4Addr::LOCALHOST));
+            assert_eq!(src_port, echo_a.port());
+            match payload.as_slice() {
+                b"from-s1" => {
+                    assert_eq!(dst_ip, src1.ip());
+                    assert_eq!(dst_port, src1.port());
+                }
+                b"from-s2" => {
+                    assert_eq!(dst_ip, src2.ip());
+                    assert_eq!(dst_port, src2.port());
+                }
+                other => panic!("unexpected reply payload: {other:?}"),
+            }
+        }
+        assert_eq!(bridge.sessions_len(), 2);
+        bridge.reset();
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_udp_mapped_and_compatible_ipv6_reply_forms_and_genuine_ipv6_drop() {
+    timeout(TEST_TIMEOUT * 2, async {
+        let server = TestV2Server::start().await;
+        let (echo, mut seen) = spawn_recording_udp_echo().await;
+        let drops = Arc::new(DropCounters::default());
+        let transport =
+            V2Transport::new(Arc::new(server.engine_config()), None, Arc::clone(&drops));
+        let (tun_tx, mut tun_rx) = mpsc::channel(16);
+        let mut bridge = V2UdpNatBridge::new(
+            transport,
+            UdpBridgeConfig::default(),
+            tun_tx,
+            Arc::new(Notify::new()),
+            Arc::clone(&drops),
+            None,
+        );
+        let src_mapped: SocketAddr = "[fd00:be:a::2]:44400".parse().expect("mapped source");
+        let src_compat: SocketAddr = "[fd00:be:a::3]:44401".parse().expect("compat source");
+        let mapped: SocketAddr = format!("[::ffff:127.0.0.1]:{}", echo.port())
+            .parse()
+            .expect("mapped destination");
+        let compatible: SocketAddr = format!("[::127.0.0.1]:{}", echo.port())
+            .parse()
+            .expect("compatible destination");
+
+        bridge.handle_datagram(src_mapped, mapped, b"mapped");
+        let (payload, _) = timeout(TEST_TIMEOUT, seen.recv())
+            .await
+            .expect("mapped echo timeout")
+            .expect("mapped echo channel open");
+        assert_eq!(payload, b"mapped");
+        let (src_ip, dst_ip, src_port, dst_port, payload) = recv_tun_udp(&mut tun_rx).await;
+        assert_eq!(
+            src_ip,
+            IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+            "mapped destination keeps mapped reply source"
+        );
+        assert_eq!(dst_ip, src_mapped.ip());
+        assert_eq!(src_port, echo.port());
+        assert_eq!(dst_port, src_mapped.port());
+        assert_eq!(payload, b"mapped");
+
+        bridge.handle_datagram(src_compat, compatible, b"compatible");
+        let (payload, _) = timeout(TEST_TIMEOUT, seen.recv())
+            .await
+            .expect("compatible echo timeout")
+            .expect("compatible echo channel open");
+        assert_eq!(payload, b"compatible");
+        let (src_ip, dst_ip, src_port, dst_port, payload) = recv_tun_udp(&mut tun_rx).await;
+        assert_eq!(
+            src_ip,
+            IpAddr::V6(
+                "::127.0.0.1"
+                    .parse::<Ipv6Addr>()
+                    .expect("compatible source")
+            ),
+            "compatible destination keeps compatible reply source"
+        );
+        assert_eq!(dst_ip, src_compat.ip());
+        assert_eq!(src_port, echo.port());
+        assert_eq!(dst_port, src_compat.port());
+        assert_eq!(payload, b"compatible");
+        assert_eq!(bridge.sessions_len(), 2);
+
+        let dropped_before = drops.snapshot().udp_dropped;
+        let genuine_src: SocketAddr = "[fd00:be:a::4]:44402".parse().expect("genuine source");
+        let genuine_dst: SocketAddr = "[2001:db8::1]:53".parse().expect("genuine destination");
+        bridge.handle_datagram(genuine_src, genuine_dst, b"genuine-v6");
+        assert_eq!(
+            drops.snapshot().udp_dropped,
+            dropped_before + 1,
+            "genuine IPv6 destination must be dropped"
+        );
+        assert_eq!(
+            bridge.sessions_len(),
+            2,
+            "genuine IPv6 destination must not create a session"
+        );
+        bridge.reset();
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_udp_ipv6_source_keeps_reply_form_per_destination() {
+    timeout(TEST_TIMEOUT * 2, async {
+        let server = TestV2Server::start().await;
+        let (echo_a, mut seen_a) = spawn_recording_udp_echo().await;
+        let (echo_b, mut seen_b) = spawn_recording_udp_echo().await;
+        let drops = Arc::new(DropCounters::default());
+        let transport =
+            V2Transport::new(Arc::new(server.engine_config()), None, Arc::clone(&drops));
+        let (tun_tx, mut tun_rx) = mpsc::channel(16);
+        let mut bridge = V2UdpNatBridge::new(
+            transport,
+            UdpBridgeConfig::default(),
+            tun_tx,
+            Arc::new(Notify::new()),
+            Arc::clone(&drops),
+            None,
+        );
+        let src: SocketAddr = "[fd00:be:a::5]:44500".parse().expect("IPv6 source");
+        let mapped_a: SocketAddr = format!("[::ffff:127.0.0.1]:{}", echo_a.port())
+            .parse()
+            .expect("mapped destination A");
+        let compatible_b: SocketAddr = format!("[::127.0.0.1]:{}", echo_b.port())
+            .parse()
+            .expect("compatible destination B");
+
+        bridge.handle_datagram(src, mapped_a, b"to-mapped-a");
+        let (payload, _) = timeout(TEST_TIMEOUT, seen_a.recv())
+            .await
+            .expect("echo A timeout")
+            .expect("echo A channel open");
+        assert_eq!(payload, b"to-mapped-a");
+        let (src_ip, dst_ip, src_port, dst_port, payload) = recv_tun_udp(&mut tun_rx).await;
+        assert_eq!(
+            src_ip,
+            IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+            "mapped destination A keeps mapped reply source"
+        );
+        assert_eq!(dst_ip, src.ip());
+        assert_eq!(src_port, echo_a.port());
+        assert_eq!(dst_port, src.port());
+        assert_eq!(payload, b"to-mapped-a");
+
+        bridge.handle_datagram(src, compatible_b, b"to-compatible-b");
+        let (payload, _) = timeout(TEST_TIMEOUT, seen_b.recv())
+            .await
+            .expect("echo B timeout")
+            .expect("echo B channel open");
+        assert_eq!(payload, b"to-compatible-b");
+        let (src_ip, dst_ip, src_port, dst_port, payload) = recv_tun_udp(&mut tun_rx).await;
+        assert_eq!(
+            src_ip,
+            "::127.0.0.1".parse::<IpAddr>().expect("compatible source"),
+            "compatible destination B keeps compatible reply source"
+        );
+        assert_eq!(dst_ip, src.ip());
+        assert_eq!(src_port, echo_b.port());
+        assert_eq!(dst_port, src.port());
+        assert_eq!(payload, b"to-compatible-b");
+        assert_eq!(bridge.sessions_len(), 1);
+        bridge.reset();
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_udp_unsolicited_ipv6_peer_defaults_to_mapped_reply_source() {
+    timeout(TEST_TIMEOUT * 2, async {
+        let server = TestV2Server::start().await;
+        let (echo_b, mut seen_b) = spawn_recording_udp_echo().await;
+        let drops = Arc::new(DropCounters::default());
+        let transport =
+            V2Transport::new(Arc::new(server.engine_config()), None, Arc::clone(&drops));
+        let (tun_tx, mut tun_rx) = mpsc::channel(16);
+        let mut bridge = V2UdpNatBridge::new(
+            transport,
+            UdpBridgeConfig::default(),
+            tun_tx,
+            Arc::new(Notify::new()),
+            Arc::clone(&drops),
+            None,
+        );
+        let src: SocketAddr = "[fd00:be:a::6]:44600".parse().expect("IPv6 source");
+        let compatible_b: SocketAddr = format!("[::127.0.0.1]:{}", echo_b.port())
+            .parse()
+            .expect("compatible destination B");
+
+        bridge.handle_datagram(src, compatible_b, b"open-compatible");
+        let (payload, mapped_peer) = timeout(TEST_TIMEOUT, seen_b.recv())
+            .await
+            .expect("echo B timeout")
+            .expect("echo B channel open");
+        assert_eq!(payload, b"open-compatible");
+        let (src_ip, dst_ip, src_port, dst_port, payload) = recv_tun_udp(&mut tun_rx).await;
+        assert_eq!(
+            src_ip,
+            "::127.0.0.1".parse::<IpAddr>().expect("compatible source"),
+            "recorded compatible peer keeps compatible reply source"
+        );
+        assert_eq!(dst_ip, src.ip());
+        assert_eq!(src_port, echo_b.port());
+        assert_eq!(dst_port, src.port());
+        assert_eq!(payload, b"open-compatible");
+
+        let peer_c = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind peer C");
+        let c_addr = peer_c.local_addr().expect("peer C addr");
+        peer_c
+            .send_to(b"from-c", mapped_peer)
+            .await
+            .expect("send from peer C");
+        let (src_ip, dst_ip, src_port, dst_port, payload) = recv_tun_udp(&mut tun_rx).await;
+        assert_eq!(
+            src_ip,
+            IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+            "unsolicited peer defaults to mapped reply source"
+        );
+        assert_eq!(dst_ip, src.ip());
+        assert_eq!(src_port, c_addr.port());
+        assert_eq!(dst_port, src.port());
+        assert_eq!(payload, b"from-c");
+        assert_eq!(bridge.sessions_len(), 1);
+        bridge.reset();
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_udp_backoff_datagrams_do_not_refresh_idle_timeout() {
+    timeout(TEST_TIMEOUT * 2, async {
+        let server = TestV2Server::start().await;
+        let dead_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind dead candidate");
+        let dead_addr = dead_listener.local_addr().expect("dead candidate addr");
+        drop(dead_listener);
+        let activity = Arc::new(TunnelActivity::new());
+        let drops = Arc::new(DropCounters::default());
+        let transport = V2Transport::new(
+            Arc::new(server.engine_config()),
+            Some(Arc::clone(&activity)),
+            Arc::clone(&drops),
+        );
+        assert!(transport.update_server_candidates(vec![dead_addr]));
+        let (tun_tx, _tun_rx) = mpsc::channel(16);
+        let mut bridge = V2UdpNatBridge::new(
+            transport,
+            UdpBridgeConfig {
+                max_sessions: 4,
+                idle_timeout: Duration::from_millis(120),
+                max_shards: 1,
+            },
+            tun_tx,
+            Arc::new(Notify::new()),
+            Arc::clone(&drops),
+            None,
+        );
+        let src = SocketAddr::from(([172, 19, 0, 1], 44_500));
+        let dst = SocketAddr::from(([127, 0, 0, 1], 9));
+        bridge.handle_datagram(src, dst, b"first");
+        timeout(Duration::from_secs(5), async {
+            while activity.dial_failure_count() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("failed open must record a dial failure");
+        assert_eq!(bridge.sessions_len(), 1);
+
+        let started = tokio::time::Instant::now();
+        while started.elapsed() < Duration::from_millis(200) {
+            bridge.handle_datagram(src, dst, b"during-backoff");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(bridge.sessions_len(), 1);
+        bridge.sweep_idle();
+        assert_eq!(
+            bridge.sessions_len(),
+            0,
+            "failed-backoff datagrams must not keep the session alive"
+        );
+        bridge.reset();
     })
     .await
     .expect("test timed out");
