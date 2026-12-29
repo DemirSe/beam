@@ -8,7 +8,6 @@
 //! fails before touching the socket, or no pipe budget is available, it falls
 //! back to a userspace TLS 1.3 relay on the same connection.
 
-use std::future::Future;
 use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
 use std::pin::Pin;
