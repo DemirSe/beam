@@ -338,8 +338,9 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   `Control` mux, gate each dial or reconnect once through `DialGate`, retry one
   closed lane on open, and drop the mux on a network reset. New proxied TCP
   flows start on `Control` when the destination is not heavy and the lane
-  keeps at least 32 free stream slots for DoH/UDP/Ping; otherwise they use the
-  lazily created `Bulk` lane. A destination `(ip, port)` becomes heavy after
+  keeps at least 32 free stream slots for DoH and control/interactive traffic;
+  otherwise they use the lazily created `Bulk` lane. A destination `(ip, port)`
+  becomes heavy after
   256 KiB of Control-lane RX+TX bytes in a 5 min TTL window, tracked in a
   bounded 256-entry table. Crossing the threshold never closes or resets the
   in-flight Control stream; only subsequent flows to that destination use
@@ -357,8 +358,8 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   source `SocketAddr` (endpoint-independent mapping) and use one bounded UDP
   stream per local source. Each datagram carries its own target, and replies
   from any peer return to that local source. The stream closes with
-  `StreamClose(Normal)` on idle expiry. The session cap, idle timeout, and
-  400 ms reconnect backoff stay unchanged. Queued datagrams refresh the idle
+  `StreamClose(Normal)` on idle expiry. The idle timeout and 400 ms reconnect
+  backoff stay unchanged. Queued datagrams refresh the idle
   clock only when the session task processes them; datagrams dropped during
   reconnect backoff do not refresh it. Genuine IPv6 targets fail closed as
   `Ipv6Unsupported`. IPv4-mapped and
@@ -384,10 +385,13 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   resumes the active interval. Desktop keeps the active interval at all times.
   The server 180 s idle timeout can still close a lane during an extended
   Doze freeze; new traffic reconnects the mux.
-  A transiently full inbound TCP stream queue yields the lane reader to the
-  scheduler for a bounded number of retries so the consumer can drain; if the
-  queue stays full, it resets only that stream with `StreamClose(Reset)`
-  without stalling the lane reader indefinitely. A full outbound
+  A transiently full inbound TCP stream queue waits up to 1 s
+  (`STREAM_RX_BACKPRESSURE_DEADLINE`) for the consumer to drain. The reader
+  rechecks stream liveness every 5 ms (`STREAM_RX_BACKPRESSURE_RECHECK`),
+  does not hold the stream-map mutex across waits, and preserves order. The
+  queue stays bounded at 32. A queue still full at 1 s resets only that stream
+  with `StreamClose(Reset)` so the lane reader stays bounded. Removed or
+  closed streams are ignored safely. A full outbound
   queue retries `StreamClose` delivery through a bounded per-lane backlog of
   256 coalesced entries (duplicate stream ids keep the first close code). The
   backlog rejects the newest entry at the cap and never closes the lane, so
@@ -413,12 +417,17 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   non-blocking per-stream fast path. When a stream's target-writer queue is
   full, one drain task per stream (bounded by `max_streams_per_conn`) forwards
   from a bounded overflow queue: at most 256 data frames / 4 MiB per stream
-  plus one zero-byte `StreamHalfClose` entry when the data frames are full,
-  and 4 MiB across one connection. Overflow or a 10 s drain timeout closes
-  only that stream with `StreamClose(Timeout)`. Removal drops pending overflow
-  without extra closes. Stream data and `StreamHalfClose` keep their per-stream
-  order, and the demux loop never awaits target backpressure or control queue
-  space. The demux loop starts each UDP stream bind in a bounded task. A pending
+  plus one zero-byte `StreamHalfClose` entry when the data frames are full. All
+  buffered upload bytes of one connection are charged to one shared 4 MiB byte
+  budget (`CONNECTION_OVERFLOW_MAX_BYTES`). The charged bytes include the
+  per-stream target-writer channel frames (`STREAM_WRITE_CAPACITY = 32`),
+  overflow queue entries, and `relay_upload` coalescing/write buffers. Charges
+  release on consume, drop, close, or abort. Over-cap buffering or a 10 s
+  `STREAM_SEND_TIMEOUT` closes only that stream with `StreamClose(Timeout)`.
+  Removal drops pending overflow without extra closes. The normal fast path,
+  per-stream order, and `StreamHalfClose` delivery stay unchanged. The demux
+  loop never awaits target backpressure or control queue space. The demux loop
+  starts each UDP stream bind in a bounded task. A pending
   UDP bind holds at most 8 datagrams (about 128 KiB at the frame cap) and drops
   further datagrams during the bind. A closed outbound queue ends the stream
   task. Server UDP idle time resets on client datagrams and upstream replies,
@@ -443,7 +452,8 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   stream drops only that datagram and never closes working targets. When
   `allow_private_egress` is false, the server drops inbound replies from private
   or reserved source IPs. The UDP idle timeout is 60 s. The 56-slot UDP queue,
-  stream cap, and writer priority (`Control` > UDP > low) stay unchanged.
+  per-connection stream cap, and writer priority (`Control` > UDP > low) stay
+  unchanged.
 - The v2 server target dial applies the v1 destination socket tuning before
   and after connect. On Linux and Android it sets `TCP_MAXSEG = 1400` before
   connect. After connect it sets `TCP_NODELAY`, `TCP_QUICKACK` on Linux and
@@ -461,6 +471,32 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   (`MAX_STREAMS_PER_CONN`, `MAX_STREAMS_PER_LANE`). Larger values clamp to
   512. A value of 0 rejects new streams. A larger cap does not increase idle
   RSS because the stream map allocates state only for active streams.
+- Server UDP caps default to `max_udp_streams_per_user = 128` (max 512) and
+  `max_udp_streams_global = 256` (max 2048). The builders
+  `V2ServerConfig::with_max_udp_streams_per_user` and
+  `V2ServerConfig::with_max_udp_streams_global` set them, and a value of 0
+  rejects new UDP streams. A first `UdpDatagram` that opens a UDP stream over a
+  cap (or a reply-buffer receive-budget failure) receives
+  `StreamClose(Rejected)` synchronously before the server spawns the bind task
+  or opens the socket. The slot releases on remove, close, abort, or shutdown.
+  The shared UDP receive-buffer byte budget defaults to
+  8 MiB (max 64 MiB, `V2ServerConfig::with_udp_receive_buffer_bytes`). Each
+  active UDP stream charges a 16 KiB reply buffer. Pending-bind datagrams (up
+  to 8 per stream, charged by payload bytes up to the frame cap, about 128 KiB)
+  and queued UDP reply payload bytes also charge this budget. Charges release
+  on consume, drop, close, or shutdown.
+- Server TCP caps default to `max_tcp_streams_per_user = 512` (max 2048),
+  `max_tcp_streams_global = 1024` (max 4096),
+  `max_tcp_dials_per_user = 128` (max 256), and
+  `max_tcp_dials_global = 256` (max 1024). The builders
+  `with_max_tcp_streams_per_user`, `with_max_tcp_streams_global`,
+  `with_max_tcp_dials_per_user`, and `with_max_tcp_dials_global` set them, and
+  a value of 0 rejects new streams. A TCP `StreamOpen` over an active-stream or
+  dial cap receives `StreamClose(Rejected)` synchronously without spawning a
+  dial task or socket. The per-connection `max_streams_per_conn` cap still
+  applies. A dial permit is held only through the target dial, and an
+  active-stream permit is held for the stream lifetime. Both release on
+  completion, error, removal, shutdown, or abort.
 - Client candidate failover races TCP, TLS, and authentication attempts with
   a 250 ms stagger, at most 4 attempts in flight, and one shared connect
   deadline. The candidate list has a maximum of 16 addresses. When a session
@@ -508,7 +544,11 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   atomic and cheap to read. They never log a nonce or key. `accepted` counts
   fresh recorded nonces. `rejected` counts duplicate nonces. `full` counts
   fresh nonces rejected because the cache was at capacity, including a
-  zero-capacity cache.
+  zero-capacity cache. Full-cache rejections fail closed and emit a
+  rate-limited `warn` at most once every 10 s. The warning carries only the
+  `full_rejections`, `suppressed_full_rejections`, and `interval_secs`
+  counters. It never logs a nonce, key, identity, MAC, or payload. Full
+  rejections stay counted separately from duplicate rejections.
 - `StreamHalfClose(stream_id)` has wire tag 9. It means that the sender
   finished writing this TCP stream. The reverse direction stays open.
   `StreamClose(stream_id, code)` remains the terminal full close or abort.
@@ -534,8 +574,8 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   `StreamClose(Reset)`. Server UDP idle cleanup still sends
   `StreamClose(Timeout)`. Both directions share one stream idle clock. Reads,
   writes, and half-close shutdown in either direction refresh that clock. The
-  bounded queues, 4 MiB overflow cap, and `STREAM_SEND_TIMEOUT` rules stay
-  unchanged.
+  bounded queues, shared 4 MiB per-connection upload budget, and 10 s
+  `STREAM_SEND_TIMEOUT` rules stay unchanged.
 - Bulk-Direct keeps `PROTOCOL_VERSION = 3` and adds channel value 3
   (`ChannelKind::Direct`). The channel byte remains covered by the
   `AuthHello` HMAC; `Direct` uses the same timestamp window, nonce, and shared
@@ -561,29 +601,44 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
 - Server transport selection is a fallback ladder. On Linux it upgrades to
   kTLS plus `splice(2)` only when `probe_ktls_support()` is true, the v2
   server TLS config has `enable_secret_extraction = true`, the negotiated
-  suite is AES-128-GCM, AES-256-GCM, or ChaCha20-Poly1305, and both directions
-  are drained (no queued TLS writes, no buffered plaintext, and no peer close).
-  `probe_ktls_support()` validates TLS 1.3 TX and RX by installing dummy
-  AES-128-GCM keys on a connected loopback TCP socket; it returns true only if
-  every step succeeds, and it caches the result for the process. The first
-  Direct connection that checks kTLS support runs the probe synchronously;
-  later connections reuse the cached result. The probe covers only
-  AES-128-GCM. AES-256-GCM and ChaCha20-Poly1305 installation is not probed;
-  if the kernel rejects one of those suites after the pre-check, the server
-  closes the connection instead of falling back.
+  suite is `TLS13_AES_128_GCM_SHA256`, both directions are drained (no queued
+  TLS writes, no buffered plaintext, and no peer close), and two direction
+  pipe permits are available. `probe_ktls_support()` validates TLS 1.3 TX and
+  RX by installing dummy AES-128-GCM keys on a connected loopback TCP socket;
+  it returns true only if every step succeeds, and it caches the result for
+  the process. The first Direct connection that checks kTLS support runs the
+  probe synchronously; later connections reuse the cached result. The
+  pre-check accepts only `TLS13_AES_128_GCM_SHA256`, the suite that the probe
+  validates. Other suites stay on userspace TLS before the server touches the
+  socket.
+  Direct kTLS needs two direction pipe permits from the same process-wide
+  `Arc<Semaphore>` permit pool and pipe-size budget used by v1 Vision splice
+  pipes. The server shares it with
+  `V2ServerConfig::with_direct_splice_budget`. The pool sizes from
+  `max_connections` and `pipe-user-pages-soft` with a 1024-page reserve. Direct
+  uses `min(shared pipe size, 128 KiB)` rounded down to a valid power-of-two
+  size of at least 4 KiB. If fewer than 2 permits are available or no valid
+  size exists, Direct falls back to userspace TLS before `DirectAck` without
+  touching the socket. The permits stay held for the relay lifetime and
+  release on all failure, end, and cancel paths. A standalone
+  `V2ServerConfig` without a shared budget derives a bounded local page pool.
+  The local pool keeps the 1024-page reserve, uses a 16384-page fallback when
+  the sysctl is unreadable, treats only `soft = 0` as unlimited, and targets
+  128 KiB down to 4 KiB. It falls back to userspace TLS when no budget fits.
+  Total v1 and v2 splice pipes stay within one budget.
   The pre-check also processes any complete buffered records and verifies that
   rustls has no pending plaintext or queued TLS output before `setsockopt`.
   rustls does not expose its deframer's remaining ciphertext count, so a
   partial record already read from the socket is not observable; the pre-check
   falls back to userspace TLS whenever any observable buffered state remains.
   For AES-GCM the 12-byte TLS 1.3 IV splits into the first 4 bytes as kTLS
-  `salt` and the last 8 bytes as kTLS `iv`; ChaCha20-Poly1305 uses the 12-byte
-  `iv`; record sequence numbers use big-endian encoding. When the pre-check
-  fails before the socket is touched, the same connection seamlessly uses a
-  userspace TLS 1.3 relay. If secret extraction or kernel installation fails
-  after the pre-check, including a partial `TLS_TX` success followed by
-  `TLS_RX` failure, the server aborts and closes the socket immediately and
-  never falls back to userspace TLS on a half-installed kTLS socket.
+  `salt` and the last 8 bytes as kTLS `iv`; record sequence numbers use
+  big-endian encoding. When the pre-check fails before the socket is touched,
+  the same connection seamlessly uses a userspace TLS 1.3 relay. If secret
+  extraction or kernel installation fails after the pre-check, including a
+  partial `TLS_TX` success followed by `TLS_RX` failure, the server aborts and
+  closes the socket immediately and never falls back to userspace TLS on a
+  half-installed kTLS socket.
 - The client also uses Linux kTLS on `Direct` connections. Both pinned v2
   client TLS configs set `enable_secret_extraction = true` for this handoff;
   certificate pinning, `AuthHello` HMAC authentication, and replay protection
@@ -601,14 +656,13 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   installs `TLS_TX` and `TLS_RX` keys only when the negotiated suite is
   `TLS13_AES_128_GCM_SHA256` (the only suite the probe validates), rustls
   processed at least one server ticket (`tls13_tickets_received() >= 1`), the
-  connection is not handshaking, rustls has no queued TLS writes, no buffered
-  plaintext, and no peer close, and a nonblocking `peek` finds no unread socket
-  input. The check uses no fixed wait and adds no round trip. If a condition
-  fails, the connection stays on the userspace TLS 1.3 stream. An AES-256-GCM
-  or ChaCha20-Poly1305 connection stays on userspace TLS by design, so the
-  client
-  never attempts an unprobed kTLS install. A server that sends no TLS 1.3
-  ticket therefore uses userspace TLS on the client. Because `TCP_ULP`
+  connection is not handshaking, rustls has no queued TLS output, no buffered
+  plaintext, and no peer close, and `connection.reader().into_first_chunk()`
+  returns `WouldBlock`. The check uses no fixed wait and adds no round trip. If
+  a condition fails, the connection stays on the userspace TLS 1.3 stream. An
+  AES-256-GCM or ChaCha20-Poly1305 connection stays on userspace TLS by design,
+  so the client never attempts an unprobed kTLS install. A server that sends no
+  TLS 1.3 ticket therefore uses userspace TLS on the client. Because `TCP_ULP`
   is already attached while the socket is established, key installation
   still succeeds if target data or a FIN arrives after the check. The kernel
   decrypts queued records and reports a bare FIN as clean EOF. If secret
@@ -625,7 +679,12 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   timeout, lifetime expiry, or a relay error shuts down both TCP directions
   with `shutdown_write`. A single direct stream is capped at 32 GiB and
   `MAX_DIRECT_RECORDS = 1 << 22` (4,194,304) TLS records/writes per direction,
-  plus a 24 h lifetime. Client kTLS writes use the same byte, record, and
+  plus a 24 h lifetime. Client `V2DirectTcpStream` registers a timer-backed
+  24 h lifetime deadline, so pending reads, writes, flushes, and shutdowns wake
+  at the deadline on a quiet socket instead of waiting for the next poll.
+  Server Direct userspace and kTLS relay idle (`idle_timeout`) and 24 h
+  lifetime deadlines are timer-backed on quiet sockets and shut down both
+  directions at expiry. Client kTLS writes use the same byte, record, and
   lifetime caps and charge at least `ceil(written_bytes / 16 KiB)` TLS records
   for each write, so the 32 GiB byte cap stays below `MAX_DIRECT_RECORDS` for
   16 KiB records. The per-direction record/write cap on client TX and
@@ -641,21 +700,25 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   (`AsyncRead + AsyncWrite + Unpin + Send`). `DirectError::Unsupported`
   signals only an explicit `DirectAck(Unsupported)`; `beam-tun` falls back to
   the mux and caches a 60 s server-wide cooldown. `DirectError::Ambiguous`
-  signals a pre-`AuthAck` close, reset, truncation, or auth rejection (a
-  v3-like server or a transient failure), including a peer connection reset,
-  unexpected EOF, broken pipe, or connection abort during the TLS handshake;
-  `beam-tun` falls back to the mux and uses a 5 s cooldown before retrying
-  Direct. Authentication checks still run on the fallback mux, so bad keys and
-  replays fail closed. `DirectError::Limit` signals an explicit
+  signals a pre-`AuthAck` close, reset, truncation, or auth rejection, or a
+  pre-`DirectAck` close or reset after `AuthAck` (a v3-like server or a
+  transient failure). It includes a peer connection reset, unexpected EOF,
+  broken pipe, or connection abort during the TLS handshake. After `AuthAck`,
+  a pre-`DirectAck` EOF, reset, broken pipe, or connection abort also returns
+  `DirectError::Ambiguous`, including a clean EOF before `DirectAck`. `beam-tun`
+  falls back to the mux and uses a 5 s cooldown before retrying Direct, with no
+  upstream dial failure. Authentication checks still run on the fallback mux,
+  so bad keys and replays fail closed. `DirectError::Limit` signals an explicit
   `DirectAck(Limit)`; `beam-tun` falls back to the mux for that flow only, with
   no global cooldown. These three fallback errors never record an upstream dial
   failure. `DirectError::Rejected` marks a target rejection and does not record
-  a dial failure. Post-`AuthAck` clean EOF, resets, truncated frames, unknown
-  tags, wrong-channel frames, and other protocol errors return
-  `DirectError::Client(...)`. Real dial failures, timeouts, certificate/TLS
-  protocol errors, and other network errors also return
-  `DirectError::Client(...)` and stay distinct from the explicit and ambiguous
-  fallback cases.
+  a dial failure. Explicit `DirectAck(Unsupported)`, `DirectAck(Limit)`,
+  `DirectAck(Rejected)`, and `DirectAck(Ok)` behaviors stay unchanged.
+  Truncated frames after `AuthAck` return `DirectError::Client(...)`, as do
+  unknown tags, wrong-channel frames, and other invalid frames. Real dial
+  failures, timeouts, certificate/TLS protocol errors, and other network I/O
+  errors also return `DirectError::Client(...)` and stay distinct from the
+  explicit and ambiguous fallback cases.
 - Single-candidate Direct dials pipeline `AuthHello` and `DirectOpen` in one
   write after the TLS handshake. Multi-candidate Happy Eyeballs dials send
   `AuthHello`, wait for `AuthAck` on the winning session, and only then send
@@ -1206,9 +1269,9 @@ platform-independent core shared with the Android `VpnService` backend.
   default cap is 96 at 128 streams per lane. At lower lane caps, the cap
   shrinks and keeps Control-lane slots free for DoH and control. At lane caps
   of 32 or less, the UDP cap is 0, so DoH is never starved. The 32 reserved
-  Control-lane stream slots serve DoH, UDP, and control traffic. A 64-flow
-  low-RAM profile does not carry the full UDP budget, and the table never
-  grows past its limit. The `udp_dropped` counter is approximate on
+  Control-lane stream slots serve DoH and control/interactive traffic, not UDP.
+  A 64-flow low-RAM profile does not carry the full UDP budget, and the table
+  never grows past its limit. The `udp_dropped` counter is approximate on
   abort, reset, and bridge-teardown paths. Its snapshot is taken before
   `abort()` on each of those paths. The error
   is bounded by the 32-datagram per-session queue. Task-end counting drains
