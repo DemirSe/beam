@@ -2736,14 +2736,14 @@ mod tests {
     #[test]
     fn default_client_config_keeps_active_keepalive_timing() {
         use crate::v2::client::{DEFAULT_IO_TIMEOUT, DEFAULT_MAX_STREAMS_PER_LANE};
-        use crate::v2::keepalive::{DEFAULT_KEEPALIVE_TIMEOUT, DEFAULT_SCREEN_OFF_INTERVAL};
+        use crate::v2::keepalive::DEFAULT_SCREEN_OFF_INTERVAL;
 
         let config = test_client_config_with_timeouts(Duration::from_secs(5));
         assert_eq!(config.io_timeout, DEFAULT_IO_TIMEOUT);
         assert_eq!(config.max_streams_per_lane, DEFAULT_MAX_STREAMS_PER_LANE);
         let timing = keepalive_timing(config.io_timeout);
         assert_eq!(timing.interval, Duration::from_secs(5));
-        assert_eq!(timing.timeout, DEFAULT_KEEPALIVE_TIMEOUT);
+        assert_eq!(timing.timeout, Duration::from_secs(15));
         assert_eq!(timing.screen_off_interval, DEFAULT_SCREEN_OFF_INTERVAL);
         assert!(!KeepalivePower::new().is_screen_off());
     }
@@ -2761,7 +2761,11 @@ mod tests {
         assert_eq!(keepalive_timing(Duration::from_secs(3600)), default);
         let standard = keepalive_timing(Duration::from_secs(10));
         assert_eq!(standard.interval, Duration::from_secs(5));
-        assert_eq!(standard.timeout, DEFAULT_KEEPALIVE_TIMEOUT);
+        assert_eq!(standard.timeout, Duration::from_secs(15));
+        let mobile = keepalive_timing(Duration::from_secs(60));
+        assert_eq!(mobile.interval, Duration::from_secs(25));
+        assert_eq!(mobile.timeout, Duration::from_secs(45));
+        assert_eq!(mobile.timeout, DEFAULT_KEEPALIVE_TIMEOUT);
         let tight = keepalive_timing(Duration::from_secs(2));
         assert_eq!(tight.interval, Duration::from_secs(1));
         assert_eq!(tight.timeout, Duration::from_secs(3));
@@ -4052,6 +4056,72 @@ mod tests {
         );
         assert!(*shutdown.borrow());
         assert!(pending_pings.lock().expect("pings lock").is_empty());
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("keepalive task did not stop")
+            .expect("keepalive task join");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keepalive_loop_mobile_timeout_survives_cellular_stall() {
+        let (outbound, mut outbound_rx) = outbound_channel(4);
+        let pending_pings = Arc::new(Mutex::new(HashMap::new()));
+        let write_waiters = Arc::new(Mutex::new(HashMap::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let (shutdown_tx, _) = watch::channel(false);
+        let shutdown = Arc::new(shutdown_tx);
+        let closer =
+            CloseDelivery::new(outbound.clone(), Arc::clone(&closed), Arc::clone(&shutdown));
+        let next_seq = Arc::new(AtomicU64::new(1));
+        let timing = keepalive_timing(Duration::from_secs(60));
+        assert_eq!(timing.interval, Duration::from_secs(25));
+        assert_eq!(timing.timeout, Duration::from_secs(45));
+        let task = tokio::spawn(run_keepalive_loop(
+            outbound,
+            Arc::clone(&pending_pings),
+            Arc::clone(&write_waiters),
+            Arc::clone(&next_seq),
+            timing,
+            Arc::new(KeepalivePower::new()),
+            closer,
+        ));
+
+        let first = tokio::time::timeout(Duration::from_secs(26), outbound_rx.recv())
+            .await
+            .expect("first mobile ping timeout")
+            .expect("outbound closed");
+        assert_eq!(first, Frame::Ping { seq: 1 });
+        confirm_ping_written(&write_waiters, 1);
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert!(
+            !closed.load(Ordering::Acquire),
+            "a 30 s cellular stall must not close the mobile lane"
+        );
+        assert!(!*shutdown.borrow());
+        {
+            let mut map = pending_pings.lock().expect("pings lock");
+            let tx = map.remove(&1).expect("pending mobile ping");
+            drop(map);
+            tx.send(1).expect("deliver delayed mobile pong");
+        }
+        assert!(!closed.load(Ordering::Acquire));
+
+        let second = tokio::time::timeout(Duration::from_secs(26), outbound_rx.recv())
+            .await
+            .expect("second mobile ping timeout")
+            .expect("outbound closed");
+        assert_eq!(second, Frame::Ping { seq: 2 });
+        confirm_ping_written(&write_waiters, 2);
+        tokio::time::sleep(Duration::from_secs(44)).await;
+        assert!(
+            !closed.load(Ordering::Acquire),
+            "lane must stay open until the 45 s mobile pong timeout"
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(
+            closed.load(Ordering::Acquire),
+            "silence past the 45 s mobile pong timeout must close the lane"
+        );
         tokio::time::timeout(Duration::from_secs(1), task)
             .await
             .expect("keepalive task did not stop")

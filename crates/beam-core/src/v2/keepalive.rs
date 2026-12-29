@@ -19,8 +19,14 @@ pub const DEFAULT_ACTIVE_INTERVAL: Duration = Duration::from_secs(25);
 /// Default keepalive interval while the device screen is off.
 pub const DEFAULT_SCREEN_OFF_INTERVAL: Duration = Duration::from_secs(120);
 
-/// Default keepalive response timeout.
-pub const DEFAULT_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Default maximum keepalive response timeout.
+///
+/// The active desktop timing (`io_timeout = 10 s`) uses a 5 s ping interval,
+/// so its 3x-interval response timeout remains 15 s. A mobile profile with
+/// `io_timeout = 60 s` uses a 25 s ping interval and the 45 s cap, which
+/// tolerates a transient cellular radio reconfiguration without tearing down
+/// both mux lanes.
+pub const DEFAULT_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Maximum number of streams tracked by [`HybridChannelTracker`].
 pub const MAX_STREAMS: usize = 4096;
@@ -639,7 +645,7 @@ mod tests {
         let keepalive = AdaptiveKeepalive::default();
         assert_eq!(keepalive.active_interval(), Duration::from_secs(25));
         assert_eq!(keepalive.screen_off_interval(), Duration::from_secs(120));
-        assert_eq!(keepalive.timeout(), Duration::from_secs(15));
+        assert_eq!(keepalive.timeout(), Duration::from_secs(45));
         assert_eq!(
             keepalive.interval_for(PowerState::Active),
             Duration::from_secs(25)

@@ -27,7 +27,7 @@ class VpnStateControllerTest {
         assertTrue(snapshot.interactive)
         assertFalse(snapshot.batterySaver)
         assertEquals(25_000L, snapshot.keepaliveIntervalMs)
-        assertEquals(15_000L, snapshot.keepaliveTimeoutMs)
+        assertEquals(45_000L, snapshot.keepaliveTimeoutMs)
         assertEquals("", snapshot.networkKey)
         assertEquals(0L, snapshot.networkSequence)
         assertEquals(0, snapshot.coalescedNetworkChanges)
@@ -35,7 +35,7 @@ class VpnStateControllerTest {
 
         assertEquals(25_000L, VpnStateController.ACTIVE_KEEPALIVE_INTERVAL_MS)
         assertEquals(120_000L, VpnStateController.SCREEN_OFF_KEEPALIVE_INTERVAL_MS)
-        assertEquals(15_000L, VpnStateController.KEEPALIVE_TIMEOUT_MS)
+        assertEquals(45_000L, VpnStateController.KEEPALIVE_TIMEOUT_MS)
         assertEquals(300L, VpnStateController.DEFAULT_NETWORK_COALESCE_MS)
     }
 
@@ -289,7 +289,7 @@ class VpnStateControllerTest {
         assertFalse(screenOff.stateChanged)
         assertFalse(screenOff.snapshot.interactive)
         assertEquals(120_000L, screenOff.snapshot.keepaliveIntervalMs)
-        assertEquals(15_000L, screenOff.snapshot.keepaliveTimeoutMs)
+        assertEquals(45_000L, screenOff.snapshot.keepaliveTimeoutMs)
         assertEquals(VpnState.CONNECTING, screenOff.snapshot.state)
         assertEquals(epoch, screenOff.snapshot.epoch)
 
@@ -303,7 +303,7 @@ class VpnStateControllerTest {
         assertTrue(screenOn.flagsChanged)
         assertTrue(screenOn.snapshot.interactive)
         assertEquals(25_000L, screenOn.snapshot.keepaliveIntervalMs)
-        assertEquals(15_000L, screenOn.snapshot.keepaliveTimeoutMs)
+        assertEquals(45_000L, screenOn.snapshot.keepaliveTimeoutMs)
     }
 
     @Test
@@ -317,7 +317,7 @@ class VpnStateControllerTest {
         assertFalse(enabled.stateChanged)
         assertTrue(enabled.snapshot.batterySaver)
         assertEquals(25_000L, enabled.snapshot.keepaliveIntervalMs)
-        assertEquals(15_000L, enabled.snapshot.keepaliveTimeoutMs)
+        assertEquals(45_000L, enabled.snapshot.keepaliveTimeoutMs)
 
         val duplicate = controller.transition(Event.BatterySaverChanged(true), 0L)
         assertTrue(duplicate.accepted)
@@ -771,7 +771,7 @@ class VpnStateControllerTest {
                                             120_000L
                                         },
                                 )
-                                check(snapshot.keepaliveTimeoutMs == 15_000L)
+                                check(snapshot.keepaliveTimeoutMs == 45_000L)
                                 check(snapshot.coalescedNetworkChanges >= 0)
                                 check(snapshot.networkSequence >= 0L)
                             }

@@ -378,6 +378,10 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   adaptive interval (at most half `io_timeout`), bounds pending `Pong` entries
   at 32, and closes the lane when an unanswered ping times out so a silent
   peer cannot hold the reader, writer, keepalive tasks, or socket indefinitely.
+  The active pong timeout is 3x the ping interval capped at 45 s: the desktop
+  10 s `io_timeout` keeps a 5 s interval and 15 s timeout, while the Android
+  60 s `io_timeout` uses a 25 s interval and 45 s timeout so a transient
+  cellular radio reconfiguration does not tear down both lanes.
   While the host screen is off (Android `ACTION_SCREEN_OFF` reaches the mux
   through `TunnelActivity`), the client uses the 120 s screen-off interval.
   A timed-out screen-off ping clears the pending entry without closing the

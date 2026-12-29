@@ -28,8 +28,8 @@ class VpnStateController(
         /** Adaptive keepalive interval while the screen is off. */
         const val SCREEN_OFF_KEEPALIVE_INTERVAL_MS: Long = 120_000L
 
-        /** Keepalive response timeout, independent of the interval. */
-        const val KEEPALIVE_TIMEOUT_MS: Long = 15_000L
+        /** Maximum keepalive response timeout, mirrored from the Rust policy. */
+        const val KEEPALIVE_TIMEOUT_MS: Long = 45_000L
 
         /** Default window for coalescing rapid physical-network switches. */
         const val DEFAULT_NETWORK_COALESCE_MS: Long = 300L

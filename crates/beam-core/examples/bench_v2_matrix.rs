@@ -673,9 +673,9 @@ async fn main() {
         "120s",
     );
     s.record(
-        "policy.keepalive_timeout_15s",
+        "policy.keepalive_timeout_45s",
         ka.timeout() == DEFAULT_KEEPALIVE_TIMEOUT,
-        "15s",
+        "45s",
     );
     s.record(
         "policy.keepalive_reject_zero",
