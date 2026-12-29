@@ -1164,6 +1164,218 @@ mod tests {
         assert_eq!(cache.accepted(), 0);
     }
 
+    struct CapturedWarning {
+        level: tracing::Level,
+        message: Option<String>,
+        fields: Vec<(String, String)>,
+    }
+
+    struct FieldRecorder<'a> {
+        message: &'a mut Option<String>,
+        fields: &'a mut Vec<(String, String)>,
+    }
+
+    impl FieldRecorder<'_> {
+        fn record_value(&mut self, field: &tracing::field::Field, value: String) {
+            if field.name() == "message" {
+                *self.message = Some(value);
+            } else {
+                self.fields.push((field.name().to_owned(), value));
+            }
+        }
+    }
+
+    impl tracing::field::Visit for FieldRecorder<'_> {
+        fn record_f64(&mut self, field: &tracing::field::Field, value: f64) {
+            self.record_value(field, value.to_string());
+        }
+
+        fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+            self.record_value(field, value.to_string());
+        }
+
+        fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+            self.record_value(field, value.to_string());
+        }
+
+        fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+            self.record_value(field, value.to_string());
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.record_value(field, value.to_owned());
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.record_value(field, format!("{value:?}"));
+        }
+    }
+
+    struct CapturingSubscriber {
+        events: std::sync::Arc<Mutex<Vec<CapturedWarning>>>,
+    }
+
+    impl tracing::Subscriber for CapturingSubscriber {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() <= tracing::Level::WARN
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut message = None;
+            let mut fields = Vec::new();
+            {
+                let mut recorder = FieldRecorder {
+                    message: &mut message,
+                    fields: &mut fields,
+                };
+                event.record(&mut recorder);
+            }
+            let mut events = self
+                .events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            events.push(CapturedWarning {
+                level: *event.metadata().level(),
+                message,
+                fields,
+            });
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn full_rejection_warning_logs_counters_only_without_nonce_or_secrets() {
+        let key = test_key(0x5A);
+        let user_name = "secret-user-name";
+        let store = store_for(vec![UserIdentity {
+            name: user_name.to_owned(),
+            key: Zeroizing::new(key),
+        }]);
+        let cache = ReplayCache::new(60, 1);
+        let cached_nonce = nonce(0xC1);
+        assert!(cache.check_and_record(&cached_nonce, NOW));
+        let rejected_nonce = nonce(0xC2);
+        let rejected_mac = mac_for(&key, PROTOCOL_VERSION, NOW, &rejected_nonce);
+        let suppressed_nonce = nonce(0xC3);
+        let suppressed_mac = mac_for(&key, PROTOCOL_VERSION, NOW, &suppressed_nonce);
+        let events = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let subscriber = CapturingSubscriber {
+            events: std::sync::Arc::clone(&events),
+        };
+
+        tracing::subscriber::with_default(subscriber, || {
+            assert_eq!(
+                store.verify_hello(
+                    &cache,
+                    NOW,
+                    PROTOCOL_VERSION,
+                    CHANNEL,
+                    NOW,
+                    &rejected_nonce,
+                    &rejected_mac,
+                ),
+                AuthResult::Reject
+            );
+            assert_eq!(
+                store.verify_hello(
+                    &cache,
+                    NOW,
+                    PROTOCOL_VERSION,
+                    CHANNEL,
+                    NOW,
+                    &suppressed_nonce,
+                    &suppressed_mac,
+                ),
+                AuthResult::Reject
+            );
+        });
+
+        let events = events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(
+            events.len(),
+            1,
+            "one warning per bounded interval must be emitted"
+        );
+        let warning = &events[0];
+        assert_eq!(warning.level, tracing::Level::WARN);
+        let mut names: Vec<&str> = warning
+            .fields
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            vec![
+                "full_rejections",
+                "interval_secs",
+                "suppressed_full_rejections",
+            ]
+        );
+        assert!(
+            warning
+                .fields
+                .iter()
+                .any(|(name, value)| { name == "full_rejections" && value == "1" })
+        );
+        assert!(
+            warning
+                .fields
+                .iter()
+                .any(|(name, value)| { name == "suppressed_full_rejections" && value == "0" })
+        );
+        let interval_secs = REPLAY_FULL_WARN_INTERVAL.as_secs().to_string();
+        assert!(
+            warning
+                .fields
+                .iter()
+                .any(|(name, value)| name == "interval_secs" && value == &interval_secs)
+        );
+        let message = warning.message.as_deref().unwrap_or("");
+        assert!(
+            message.contains("replay cache full"),
+            "message must describe full-cache rejection: {message:?}"
+        );
+
+        let rendered = format!("{:?} {:?}", warning.fields, warning.message);
+        let forbidden = [
+            user_name.to_owned(),
+            hex::encode(cached_nonce),
+            hex::encode(rejected_nonce),
+            hex::encode(suppressed_nonce),
+            format!("{cached_nonce:?}"),
+            format!("{rejected_nonce:?}"),
+            format!("{suppressed_nonce:?}"),
+            hex::encode(key),
+            format!("{key:?}"),
+            hex::encode(rejected_mac),
+            hex::encode(suppressed_mac),
+            format!("{rejected_mac:?}"),
+            format!("{suppressed_mac:?}"),
+        ];
+        for value in forbidden {
+            assert!(
+                !rendered.contains(&value),
+                "warning leaked a forbidden value: {value}"
+            );
+        }
+        assert_eq!(cache.full(), 2);
+        assert_eq!(cache.rejected(), 0);
+    }
+
     #[test]
     fn replay_cache_rejects_future_timestamp_nonce_past_window() {
         let cache = ReplayCache::new(60, 4);
