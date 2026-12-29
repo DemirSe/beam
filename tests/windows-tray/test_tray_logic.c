@@ -518,10 +518,22 @@ static void test_prepare_import_link(void)
     static const char expect[] =
         "IMPORT_LINK vless://11111111-1111-1111-1111-111111111111@203.0.113.10:443"
         "?encryption=none&security=reality&sni=whatsapp.net&fp=chrome&type=tcp\n";
+    static const char beam2_link[] =
+        "beam2://203.0.113.10:8443?sni=whatsapp.net&name=phone&pin=test";
+    static const char beam2_expect[] =
+        "IMPORT_LINK beam2://203.0.113.10:8443?sni=whatsapp.net&name=phone&pin=test\n";
 
     assert(beam_ipc_prepare_import_link(link, cmd, sizeof(cmd)));
     assert(strcmp(cmd, expect) == 0);
     assert(strlen(cmd) < BEAM_IPC_MAX_REQUEST_BYTES);
+
+    /* Beam v2 links are accepted with the same trimming and prefix rule. */
+    assert(beam_ipc_prepare_import_link(beam2_link, cmd, sizeof(cmd)));
+    assert(strcmp(cmd, beam2_expect) == 0);
+    assert(beam_ipc_prepare_import_link("  \t beam2://a \r\n", cmd, sizeof(cmd)));
+    assert(strcmp(cmd, "IMPORT_LINK beam2://a\n") == 0);
+    assert(beam_ipc_prepare_import_link("beam2://a", cmd, sizeof(cmd)));
+    assert(strcmp(cmd, "IMPORT_LINK beam2://a\n") == 0);
 
     /* Leading and trailing spaces, tabs, and CRLF are trimmed. */
     assert(beam_ipc_prepare_import_link("  \t vless://a \r\n\t ", cmd, sizeof(cmd)));
@@ -550,6 +562,17 @@ static void test_prepare_import_link(void)
         "vless://a\x7f" "b",
         "vless://a\x7f",
         " vless://a b ",
+        "beam2://",
+        "beam2:/",
+        "beam2:/a",
+        "BEAM2://a",
+        "beam2://a b",
+        "beam2://a\tb",
+        "beam2://a\nb",
+        "beam2://a\rb",
+        "beam2://a\x01" "b",
+        "beam2://a\x7f" "b",
+        " beam2://a b ",
     };
     size_t i;
 

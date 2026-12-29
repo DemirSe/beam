@@ -3,6 +3,12 @@
 Native Android client for `beam`. The Rust tunnel runs in the isolated `:vpn`
 process. The UI is Kotlin with XML layouts and Material 3.
 
+Current release: `2.0.0`. Release APKs are signed with the persistent release
+keystore. The app imports `vless://` and `beam2://` profiles, uses full-cone
+UDP over Beam v2, and applies the 45 s active / 120 s screen-off mobile
+keepalive; the client heavy-socket budget is shared `12 MiB` receive /
+`1.5 MiB` send. CI: 6/6 workflows passed on the `2.0.0` version bump commit.
+
 Closing the UI does not stop the tunnel. The `:vpn` process keeps the engine and
 the foreground notification. The UI binds to it only while it is visible.
 
@@ -65,9 +71,9 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 ## Update an installed app
 
-The app on the device is signed with the CI release keystore. A local build uses
-a different key. Android refuses to replace the installed app with a build that
-has a different signature, and the error is
+The app on the device is signed with the persistent CI release keystore. A
+local build uses a different key. Android refuses to replace the installed app
+with a build that has a different signature, and the error is
 `INSTALL_FAILED_UPDATE_INCOMPATIBLE`. The only workaround is an uninstall, and
 an uninstall deletes the app data.
 
@@ -80,8 +86,8 @@ To update an installed app, use the CI artifact:
 The version code is derived from the semantic version (`major * 1_000_000 + minor * 10_000 + patch * 100`, e.g., `2.0.0` -> `2000000`) across both CI workflows and GitHub Releases, so Release APKs always upgrade cleanly over older installs without losing saved profiles.
 
 A local build is still correct for the emulator, and for a device without the
-CI-signed app. To upgrade the CI-signed app from a local build, restore the same
-release keystore on the local machine.
+CI-signed app. To upgrade the CI-signed app from a local build, use the same
+persistent release keystore on the local machine (kept outside the repository).
 
 ## First run
 

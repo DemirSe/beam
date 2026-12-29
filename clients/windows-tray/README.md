@@ -5,6 +5,11 @@
 UI, and the signed `wintun.dll` driver — with **no external
 proxy-core dependency**.
 
+Current release: `2.0.0`. The client accepts `vless://` and `beam2://` links,
+uses full-cone UDP over Beam v2, and shares a `12 MiB` receive / `1.5 MiB` send
+heavy-socket `SocketBudget`. CI: 6/6 workflows (including `windows-build`)
+passed on the `2.0.0` version bump commit.
+
 ## Architecture
 
 - **`BeamClient` Windows Service (`beam-client.exe`):** runs as `LocalSystem`

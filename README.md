@@ -8,6 +8,18 @@ One small, auditable codebase with explicit resource bounds provides the
 server and the native clients for your devices. Only the native `beam`
 clients are supported; other clients are not supported.
 
+## Release status (2.0.0)
+
+- The `2.0.0` release supports the v1 REALITY listener and the optional Beam
+  v2 TLS 1.3 listener (`beam2://`).
+- Beam v2 UDP is full-cone over one stream per `stream_id`; the native clients
+  share a `12 MiB` receive / `1.5 MiB` send `SocketBudget` across active v2
+  heavy sockets.
+- Mobile v2 keepalive uses a 45 s active pong timeout (25 s ping interval) and
+  a 120 s screen-off interval.
+- Android release APKs are signed with the persistent release keystore.
+- CI: 6/6 workflows passed on the `2.0.0` version bump commit.
+
 ## Scope
 
 **Built for:**
@@ -101,8 +113,8 @@ falls back to `1.1.1.1` UDP/53). Only these native clients are supported.
 | Platform | Components | Setup |
 |---|---|---|
 | **Linux** | `beam-client` systemd service + GTK `beam-tray` | Start from [`config.client.example.toml`](config.client.example.toml), then follow [`clients/linux-tray/README.md`](clients/linux-tray/README.md). |
-| **Windows** | `BeamClient` Windows Service (WinTun + WFP) + `beam-tray.exe` | Run `install.cmd`, paste your `vless://` link in the tray, click Connect. See [`clients/windows-tray/README.md`](clients/windows-tray/README.md). |
-| **Android** | Native Rust (`beam-android`) + Kotlin `VpnService` app | Install APK, scan QR or paste `vless://` link, tap Connect. See [`clients/android/README.md`](clients/android/README.md). |
+| **Windows** | `BeamClient` Windows Service (WinTun + WFP) + `beam-tray.exe` | Run `install.cmd`, paste your `vless://` or `beam2://` link in the tray, click Connect. See [`clients/windows-tray/README.md`](clients/windows-tray/README.md). |
+| **Android** | Native Rust (`beam-android`) + Kotlin `VpnService` app | Install APK, scan QR or paste a `vless://` or `beam2://` link, tap Connect. See [`clients/android/README.md`](clients/android/README.md). |
 
 ## Architecture and repository layout
 

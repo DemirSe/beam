@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Rootless host tests for clients/windows-tray:
 # - Compiles and runs tray_logic.h unit tests (named-pipe IPC parsing, tray state
-#   mapping, vless:// import request)
+#   mapping, vless:// and beam2:// import requests)
 # - Validates the 4 multi-resolution .ico resources
 # - Validates app.manifest (asInvoker, no requireAdministrator)
 # - Validates legacy config.example.json is removed

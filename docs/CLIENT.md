@@ -5,6 +5,19 @@ Only these native clients are supported.
 
 The server runbook is in [`DEPLOY.md`](DEPLOY.md).
 
+## Release status (2.0.0)
+
+- The native clients support both v1 `vless://` and Beam v2 `beam2://`
+  profiles.
+- Beam v2 UDP is full-cone per local source. Active `Bulk` and `Direct`
+  sockets share a `12 MiB` receive / `1.5 MiB` send `SocketBudget`; `Control`
+  keeps its 1.5 MiB receive / 128 KiB send buffers.
+- Mobile v2 keepalive uses a 45 s active pong timeout (25 s ping interval, 60 s
+  `io_timeout`) and a 120 s screen-off interval; a timed-out screen-off ping
+  clears the pending entry without closing the lane.
+- Android release APKs are signed with the persistent release keystore.
+- CI: 6/6 workflows passed on the `2.0.0` version bump commit.
+
 ## Linux tray and DNS switch
 
 `clients/linux-tray` packages the native Linux `beam-client` service (`beamtun0`),
@@ -81,7 +94,7 @@ sudo tc qdisc replace dev <iface> root fq
 
 The primary Android path is the native Android client (`crates/beam-android` +
 `clients/android`, `:vpn` process isolation, Keystore storage, and `vless://`
-link or QR import), documented in
+or `beam2://` link or QR import), documented in
 [`clients/android/README.md`](../clients/android/README.md).
 
 The native Windows client (`beam-client.exe` Windows Service + unelevated

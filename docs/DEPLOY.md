@@ -20,7 +20,7 @@ its `.sha256` pin into one directory, or build one from a clean checkout with
    downloaded archive):
 
    ```bash
-   ARCHIVE="beam-1.0.2-0123456789ab-x86_64-unknown-linux-gnu.tar.gz"
+   ARCHIVE="beam-2.0.0-0123456789ab-x86_64-unknown-linux-gnu.tar.gz"
    sha256sum -c "$ARCHIVE.sha256"
    tar -xzf "$ARCHIVE"
    ```
@@ -88,7 +88,7 @@ By default `beam-install.sh` preserves `/etc/beam/config.toml` and stops
 `beam-liveness.timer` while swapping files:
 
 ```bash
-ARCHIVE="beam-1.0.2-0123456789ab-x86_64-unknown-linux-gnu.tar.gz"
+ARCHIVE="beam-2.0.0-0123456789ab-x86_64-unknown-linux-gnu.tar.gz"
 sha256sum -c "$ARCHIVE.sha256"
 tar -xzf "$ARCHIVE" beam-install.sh
 sudo env BEAM_ARTIFACT="$ARCHIVE" bash beam-install.sh update
