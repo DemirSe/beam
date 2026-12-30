@@ -1,8 +1,15 @@
 # Native Linux client and tray (`beam-client` + `beam-tray`)
 
-`clients/linux-tray/` builds the minimal GTK tray (`beam-tray`) and
+`clients/linux-tray/` builds the lightweight D-Bus tray (`beam-tray`) and
 fixed-command root helper (`beam-helper`), and installs them alongside the
 native Rust `beam-client` service (`beamtun0`).
+
+`beam-tray` implements `org.kde.StatusNotifierItem` and
+`com.canonical.dbusmenu` directly over `libsystemd.so.0` (`sd-bus`, loaded via
+`dlopen`) with an `epoll` loop over `inotify`, `AF_NETLINK`, `signalfd`, and
+`timerfd` — no GTK, Qt, GLib, or AppIndicator dependency, and compatible with
+GNOME (AppIndicator), KDE Plasma, XFCE, Cinnamon, MATE, LXQt, Sway/Waybar, and
+Hyprland.
 
 Current release: `2.0.0`. `beam-client` supports v1 `vless://` and Beam v2
 `beam2://` configs, full-cone UDP over v2, and the shared `12 MiB` receive /
@@ -17,8 +24,8 @@ Current release: `2.0.0`. `beam-client` supports v1 `vless://` and Beam v2
    cargo build --release -p beam-client
    ```
 
-2. Build the tray and helper (requires a C11 compiler, GTK 3, AppIndicator 3,
-   GObject 2, and GLib 2):
+2. Build the tray and helper (requires a C11 compiler; `libsystemd.so.0` is
+   loaded at runtime, no `-dev` headers required):
 
    ```bash
    cd clients/linux-tray

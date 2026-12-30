@@ -6,9 +6,5 @@ CFLAGS=(-std=c11 -O2 -s -Wall -Wextra -Werror -fPIE -pie \
   -fstack-protector-strong -D_FORTIFY_SOURCE=2 -fcf-protection)
 LDFLAGS=(-Wl,-z,relro,-z,now)
 "$CC" "${CFLAGS[@]}" "${LDFLAGS[@]}" -o beam-helper helper.c
-"$CC" "${CFLAGS[@]}" "${LDFLAGS[@]}" -o beam-tray tray.c \
-    -Wl,-l:libgtk-3.so.0 \
-    -Wl,-l:libgobject-2.0.so.0 \
-    -Wl,-l:libglib-2.0.so.0 \
-    -ldl
+"$CC" "${CFLAGS[@]}" "${LDFLAGS[@]}" -o beam-tray tray.c -ldl
 echo "built beam-tray and beam-helper"

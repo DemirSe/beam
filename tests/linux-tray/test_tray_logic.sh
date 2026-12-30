@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Rootless host tests for clients/linux-tray/tray_logic.h.
-# Compiles the pure logic without glib/gtk: no GTK install, no root, no network.
+# Rootless host tests for clients/linux-tray/tray_logic.h and tray.c.
+# Compiles with only libc: no GTK, no systemd-devel, no root, no network.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -13,18 +13,17 @@ CC="${CC:-cc}"
     -o "$TMP_BIN" "$HERE/test_tray_logic.c"
 "$TMP_BIN"
 
-# Drives the real tray.c publish path with stubbed GTK/AppIndicator symbols and
-# a faked tunnel, so the stale-error scenario is behavioural rather than a grep.
+# Drives the real tray.c state/cooldown/error path with wrapped if_nametoindex,
+# so the stale-error and timer scenarios are behavioural rather than a grep.
 "$CC" -std=c11 -Wall -Wextra -Werror -O2 -ffunction-sections -fdata-sections \
     -o "$TMP_STICKY" "$HERE/test_tray_sticky.c" \
     -Wl,--gc-sections -Wl,--wrap=if_nametoindex
 "$TMP_STICKY"
 
-# The pure logic only helps when the tray uses it: the watched command carries
-# the intent, and the poll clears the label once the tunnel reached that state.
+# Ensure the helper command intent flows through SIGCHLD -> helper_done.
 TRAY="$HERE/../../clients/linux-tray/tray.c"
-grep -qF 'g_child_watch_add(pid, helper_done, (gpointer)command)' "$TRAY" || {
-    echo "tray.c: the child watch does not carry the helper command" >&2
+grep -qF 'helper_done(pid, status, g_helper_command);' "$TRAY" || {
+    echo "tray.c: SIGCHLD reap does not pass g_helper_command to helper_done" >&2
     exit 1
 }
 grep -qF 'g_failed_intent = exit_ok ? TRAY_INTENT_NONE : tray_intent_for_command(intent);' \

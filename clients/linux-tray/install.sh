@@ -7,7 +7,7 @@ Usage:
   sudo [CONFIG_SRC=/path/to/client.toml] [BEAM_CLIENT_BIN=/path/to/beam-client] [INSTALL_USER=<user>] ./install.sh
   sudo ./install.sh --uninstall [--purge]
 
-Installs the native Linux beam-client service, GTK tray (beam-tray), and
+Installs the native Linux beam-client service, lightweight D-Bus tray (beam-tray), and
 fixed-command root helper (beam-helper).
 EOF
 }
@@ -464,8 +464,8 @@ update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
 
 echo "installed native beam-client and beam-tray; service is not enabled or started"
 if command -v ldconfig >/dev/null 2>&1; then
-    if ! ldconfig -p 2>/dev/null | grep -qE 'lib(ayatana-)?appindicator3\.so\.1'; then
-        echo "note: beam-tray needs libayatana-appindicator3-1 (Debian/Ubuntu) or libayatana-appindicator-gtk3 (Fedora)" >&2
+    if ! ldconfig -p 2>/dev/null | grep -qE 'libsystemd\.so\.0'; then
+        echo "note: beam-tray needs libsystemd.so.0" >&2
     fi
 fi
 echo "launch: /usr/local/bin/beam-tray"
