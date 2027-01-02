@@ -120,6 +120,14 @@ impl HugeTargetTable {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .len()
     }
+
+    #[cfg(test)]
+    fn clear(&self) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
 }
 /// Preferred splice pipe size for each direction of a Direct kTLS relay.
 ///
@@ -331,7 +339,7 @@ pub enum DirectError {
     /// target after a kTLS cap), or the target was already marked huge locally
     /// before dialing. Callers mark the target huge and fall back to the
     /// `Bulk` mux, with no global cooldown or outage failure.
-    #[error("direct channel connection limit reached")]
+    #[error("direct channel limit reached or target temporarily marked huge")]
     Limit,
     /// The server rejected the target or could not dial it.
     #[error("direct target rejected")]
@@ -1701,13 +1709,13 @@ mod huge_target_tests {
 mod server_huge_tests {
     use std::net::Ipv4Addr;
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use zeroize::Zeroizing;
 
-    use super::{DirectError, HUGE_TARGET_TTL, open_direct_tcp};
+    use super::{DirectError, open_direct_tcp};
     use crate::v2::AUTH_KEY_LEN;
     use crate::v2::auth::{IdentityStore, UserIdentity};
     use crate::v2::client::V2ClientConfig;
@@ -1801,11 +1809,12 @@ mod server_huge_tests {
             "huge DirectOpen must not dial the target"
         );
 
-        let expired = Instant::now()
-            .checked_sub(HUGE_TARGET_TTL + Duration::from_secs(1))
-            .expect("expired instant");
-        server_config.huge_targets.mark_at(&target, expired);
-        client.huge_targets.mark_at(&target, expired);
+        // Simulate TTL expiry without subtracting from Instant::now(), which
+        // panics on hosts with less than 301 s uptime.
+        server_config.huge_targets.clear();
+        client.huge_targets.clear();
+        assert!(!server_config.huge_targets.is_huge(&target));
+        assert!(!client.is_huge_target(&target));
         let target_task = tokio::spawn(async move {
             let (mut stream, _) = target_listener.accept().await.expect("target accept");
             stream.write_all(b"ok").await.expect("target write");

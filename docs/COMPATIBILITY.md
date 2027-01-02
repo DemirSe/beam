@@ -520,9 +520,10 @@ not the listening socket.
   `DirectError::Ambiguous`, including a clean EOF before `DirectAck`. `beam-tun`
   falls back to the mux and uses a 5 s cooldown before retrying Direct, with no
   upstream dial failure. Authentication checks still run on the fallback mux,
-  so bad keys and replays fail closed. `DirectError::Limit` signals an explicit
-  `DirectAck(Limit)`; the client marks that target temporarily huge and
-  `beam-tun` routes that flow to the `Bulk` mux, with no global cooldown.
+  so bad keys and replays fail closed. `DirectError::Limit` signals
+  `DirectAck(Limit)` or a local huge-target pre-check before dialing; the
+  client marks that target temporarily huge and `beam-tun` routes that flow
+  to the `Bulk` mux, with no global cooldown.
   These three fallback errors never record an upstream dial failure. `DirectError::Rejected` marks a target rejection and does not record
   a dial failure. The wire meanings of `DirectAck(Unsupported)`,
   `DirectAck(Limit)`, `DirectAck(Rejected)`, and `DirectAck(Ok)` stay

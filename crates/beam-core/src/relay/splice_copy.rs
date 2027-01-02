@@ -2196,6 +2196,85 @@ mod tests {
         assert!(second.iter().all(|&byte| byte == 0x33));
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drain_async_counts_each_successful_partial_splice() {
+        // A tiny sink buffer plus a concurrent reader makes one drain_async
+        // call perform multiple partial successful splices. Their units must
+        // sum per splice, not as one ceil(total/16 KiB) batch.
+        let (mut client, relay_a, relay_b, target) = relay_pair();
+        beam_sys::set_socket_send_buffer(relay_b.as_raw_fd(), 4096).unwrap();
+        client.write_all(&[0x5a; 64 * 1024]).unwrap();
+        let mut direction = test_direction(relay_a, relay_b, 0);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let mut committed = 0_u64;
+        let mut stats = RelayStats::default();
+        let filled = fill_async(
+            &mut direction,
+            WORK_PER_ROUND,
+            None,
+            &mut committed,
+            &mut stats,
+        )
+        .unwrap();
+        assert!(filled >= 4096, "pipe must hold enough data: {filled}");
+        let reader = thread::spawn(move || {
+            let mut target = target;
+            let mut buf = [0u8; 4096];
+            let mut total = 0usize;
+            // Drain continuously until the pipe is empty; bounded so a
+            // regression cannot hang the test.
+            for _ in 0..10_000 {
+                match target.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        total += n;
+                        if total >= filled {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            total
+        });
+        let mut moved_total = 0usize;
+        for _ in 0..64 {
+            let moved = drain_async(&mut direction, WORK_PER_ROUND, &mut stats).unwrap();
+            if moved == 0 {
+                break;
+            }
+            moved_total += moved;
+            if direction.in_pipe == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let received = reader.join().unwrap();
+        assert_eq!(moved_total, filled);
+        assert_eq!(received, filled);
+        // With a small sink buffer and 64 KiB of pipe data, multiple partial
+        // splices occur. Their units must exceed a single per-batch ceil.
+        assert!(
+            stats.splice_calls >= 2,
+            "test must exercise multiple splices: calls={}",
+            stats.splice_calls
+        );
+        assert!(
+            direction.writes >= 2,
+            "multiple partial splices must count multiple write units: {:?}",
+            direction.writes
+        );
+        assert!(
+            direction.writes
+                >= u64::try_from(moved_total)
+                    .unwrap_or(u64::MAX)
+                    .div_ceil(16 * 1024),
+            "per-splice units must not undercount batch units: writes={} moved={}",
+            direction.writes,
+            moved_total
+        );
+    }
+
     #[tokio::test]
     async fn paced_stream_delivers_each_chunk_without_coalescing_sleep() {
         const CHUNKS: usize = 100;
