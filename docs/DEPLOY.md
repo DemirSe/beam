@@ -29,21 +29,26 @@ its `.sha256` pin into one directory, or build one from a clean checkout with
 
    ```bash
    cp config.example.toml config.toml
-   (umask 077; ./beam generate-v2 --host your.server.example > identity.txt)
+   (umask 077; ./beam generate-v2 --host your.server.example --port 443 > identity.txt)
    chmod 600 config.toml identity.txt
    ```
 
    Copy the emitted `[[v2.users]]` block into `config.toml`; add the `[v2]`
    listener block from `config.example.toml` if it is missing. `[v2] listen`
-   is required; `[log]` and `[limits]` stay. Keep the generated
-   `beam2://` link for the client. The published sample `[[v2.users]] key` in
-   `config.example.toml` is rejected fail-closed by `beam --check` and
-   startup, so replace it with a generated key before validating or starting.
-   Validate it before installing:
+   is required; `[log]` and `[limits]` stay. The published sample
+   `[[v2.users]] key` in `config.example.toml` is rejected fail-closed by
+   `beam --check` and startup, so replace it with a generated key before
+   validating or starting. Validate it before installing:
 
    ```bash
    ./beam --check -c config.toml
    ```
+
+   Clients accept only a pinned `beam2://` link. After the service starts,
+   copy the public `cert_pin=...` value from its startup log, regenerate with
+   `./beam generate-v2 --host your.server.example --port 443 --pin <CERT_PIN>`,
+   replace the `[[v2.users]]` block in `config.toml`, restart the service, and
+   keep the pinned link for the client.
 
 3. Install the service, unprivileged `beam` account, unit, and liveness timer:
 

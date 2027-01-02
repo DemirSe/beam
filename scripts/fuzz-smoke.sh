@@ -20,8 +20,8 @@ cd "$ROOT"
 for target in $TARGETS; do
     corpus="$CACHE/$target"
     mkdir -p "$corpus"
-    # Checked-in synthetic seeds give each target a valid starting input; the
-    # cache directory stays the writable corpus.
+    # A checked-in seed directory (config only) is passed when present; the
+    # cache directory stays the writable corpus for every target.
     corpora=("$corpus")
     seeds="$ROOT/fuzz/seeds/$target"
     if [ -d "$seeds" ]; then

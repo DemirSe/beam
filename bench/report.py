@@ -1620,7 +1620,7 @@ def render_markdown(summary: dict, *, ratio_only: bool = False) -> str:
                     for name, item in sorted(hits.items())
                 )
             else:
-                detail = "no ERROR, panic or non-zero replay/connection/splice counter"
+                detail = "no ERROR, panic, or non-zero connection_limited counter"
             lines.append(
                 f"- `{arm}`: {entry.get('files_scanned', 0)} log file(s) scanned; {detail}."
             )

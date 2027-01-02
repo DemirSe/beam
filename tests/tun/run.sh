@@ -14,8 +14,8 @@
 # UDP, DNS, QUIC and
 # IPv6, including the udp-inner-size row up to a 3000-byte inner datagram,
 # which only beam's own TUN stack can show.
-# Known unimplemented server paths are reported as BLOCKED with the exact beam
-# log line; they do not make the run fail.
+# A missing probe dependency records BLOCKED with its reason. A BLOCKED matrix
+# fails unless explicitly accepted; beam protocol rows must never be BLOCKED.
 #
 # The QUIC probe uses a real local HTTP/3 origin from tests/tun/h3-origin,
 # built outside the beam workspace before the network namespace is entered.

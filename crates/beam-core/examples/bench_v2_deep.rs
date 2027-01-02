@@ -28,7 +28,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 use zeroize::Zeroizing;
 
-const COVER_SNI: &str = "whatsapp.net";
+const TEST_SNI: &str = "whatsapp.net";
 
 const UPLOAD_BYTES: usize = 32 * 1024 * 1024;
 const RPC_PROBES: usize = 200;
@@ -166,7 +166,7 @@ fn v2_test_key() -> [u8; 32] {
 }
 
 async fn bench_v2() {
-    let (cert, key) = generate_self_signed(COVER_SNI).expect("self signed");
+    let (cert, key) = generate_self_signed(TEST_SNI).expect("self signed");
     let pin = cert_fingerprint_sha256(&cert);
     let srv_tls = build_server_config(cert, key).expect("v2 server tls");
     let cli_tls = build_client_config_pinned_sha256(pin).expect("v2 client tls");
@@ -196,7 +196,7 @@ async fn bench_v2() {
             });
         }
     });
-    let client_cfg = V2ClientConfig::new(cli_tls, COVER_SNI, Zeroizing::new(v2_test_key()));
+    let client_cfg = V2ClientConfig::new(cli_tls, TEST_SNI, Zeroizing::new(v2_test_key()));
 
     // 1. Upload 32 MiB (client -> server on Bulk channel).
     let sink = spawn_tcp_sink(UPLOAD_BYTES).await;
@@ -274,7 +274,7 @@ async fn bench_v2() {
     for i in 0..FLOWS_16 {
         let cfg = V2ClientConfig::new(
             Arc::clone(&client_cfg.tls),
-            COVER_SNI,
+            TEST_SNI,
             Zeroizing::new(v2_test_key()),
         );
         tasks.push(tokio::spawn(async move {
@@ -312,7 +312,7 @@ async fn bench_v2() {
     for _ in 0..BURST_HANDSHAKES {
         let cfg = V2ClientConfig::new(
             Arc::clone(&client_cfg.tls),
-            COVER_SNI,
+            TEST_SNI,
             Zeroizing::new(v2_test_key()),
         );
         htasks.push(tokio::spawn(async move {

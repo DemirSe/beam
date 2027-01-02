@@ -58,13 +58,13 @@ clients are supported; other clients are not supported.
 
    ```bash
    cp config.example.toml config.toml
-   (umask 077; target/release/beam generate-v2 --host example.com > identity.txt)
+   (umask 077; target/release/beam generate-v2 --host example.com --port 443 > identity.txt)
    chmod 600 config.toml identity.txt
    ```
 
    Paste the generated `[[v2.users]]` block into `config.toml` under the
-   `[v2]` listener copied from `config.example.toml`, replace the sample key,
-   and keep the emitted `beam2://` link for the client. The server config is v2-only:
+   `[v2]` listener copied from `config.example.toml` and replace the sample key.
+   The server config is v2-only:
 
    - Required sections are `[log]`, `[limits]`, and `[v2]` with `listen`.
    - `[v2]` accepts optional `sni` (default `whatsapp.net`),
@@ -79,10 +79,14 @@ clients are supported; other clients are not supported.
    - v2 has no cover forwarding. The built-in DoH DNS interceptor sends queries
      over the v2 `Control` lane.
 
-   `generate-v2` flags: `--port` default 8443, `--sni` default `whatsapp.net`,
-   `--name` default `phone`, optional `--pin`, and
-   `--format all|server-toml|client-link`. It refuses loose stdout files
-   (use umask 077/0600) and prints the `beam2://` link.
+   `generate-v2` flags: `--port` default 8443 (pass `--port 443` for this
+   config), `--sni` default `whatsapp.net`, `--name` default `phone`, optional
+   `--pin`, and `--format all|server-toml|client-link`. It refuses loose stdout
+   files (use umask 077/0600). Clients require a pinned `beam2://` link: start
+   the server once, copy the public `cert_pin=...` value from its startup log,
+   then run `generate-v2 --host example.com --port 443 --pin <CERT_PIN>` to
+   emit a fresh `[[v2.users]]` block and pinned link. Replace the server block
+   and restart, then keep the pinned link for the client.
 
    Verify the config:
 

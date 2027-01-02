@@ -31,7 +31,7 @@ Generate a temporary user block and `beam2://` link without a pin first (the
 certificate does not exist yet):
 
 ```bash
-(umask 077; beam generate-v2 --host <VPS_IP> > /tmp/v2-bootstrap.txt)
+(umask 077; beam generate-v2 --host <VPS_IP> --port 443 > /tmp/v2-bootstrap.txt)
 ```
 
 Write `/etc/beam-v2/config.toml` from this template, replacing
@@ -96,7 +96,7 @@ If the line needs `info` level, add a drop-in with
 Generate the user block and pinned link:
 
 ```bash
-(umask 077; beam generate-v2 --host <VPS_IP> --pin <CERT_PIN> > /tmp/v2-user.txt)
+(umask 077; beam generate-v2 --host <VPS_IP> --port 443 --pin <CERT_PIN> > /tmp/v2-user.txt)
 ```
 
 Replace the temporary `[[v2.users]]` block in

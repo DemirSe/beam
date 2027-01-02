@@ -396,7 +396,7 @@ class ReleaseArtifactTest(unittest.TestCase):
         self.assertNotRegex(
             text,
             r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-(?!0{12})[0-9a-f]{12}",
-            "the archive carries a non-placeholder user id",
+            "the archive carries a non-placeholder identity token",
         )
         # The v2 example key is the published all-zero sample value; beam
         # --check rejects it until replaced with a generated key.

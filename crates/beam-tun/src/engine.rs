@@ -1438,13 +1438,10 @@ where
                 udp_bridge.recycle_reply_buf(reply_pkt);
             }
             // Interactivity wake: the loop top clears the stack TX pool
-            // when the screen-off generation advanced. A false -> true
-            // transition additionally triggers the guarded network-change
-            // warm refill (screen-on only, healthy streaks, spare permit,
-            // 3 s cooldown stamped inside the tasks), so a host that
-            // woke from screen-off does not pay cold dials for its first
-            // burst. Duplicate `true` broadcasts are filtered by the
-            // previous-state comparison inside the helper.
+            // when the screen-off generation advanced, and the current
+            // interactive flag updates the v2 transport keepalive power state.
+            // Duplicate `true` broadcasts are filtered by the previous-state
+            // comparison inside the transport.
             Ok(()) = async {
                 match interactive_rx.as_mut() {
                     Some(rx) => rx.changed().await,

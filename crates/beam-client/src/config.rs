@@ -298,24 +298,45 @@ pub enum ConfigError {
     Invalid(String),
 }
 
-/// Builds a `Toml` error carrying the parser message and position only.
-/// The parser's `Display` quotes the offending source line and its `Debug`
-/// embeds the whole input, which can carry credentials (`v2_link` key and
-/// pin); both are printed to stderr on the foreground/`--check`
-/// paths, so neither may propagate. The message itself names fields and
-/// expectations (e.g. an unknown field), never source values.
+/// Extracts only a validated unknown-field name from a TOML parser message.
+///
+/// Parser messages can embed the offending value, which may be a pasted
+/// credential. Only a short identifier-shaped field name is safe to keep.
+fn toml_unknown_field_name(message: &str) -> Option<&str> {
+    let rest = message
+        .strip_prefix("unknown field `")
+        .or_else(|| message.strip_prefix("unknown field \""))?;
+    let end = rest.find(['`', '"'])?;
+    let name = &rest[..end];
+    (!name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+    .then_some(name)
+}
+
+/// Builds a sanitized `Toml` error carrying only a safe field name and the
+/// source position. The parser's rendered message can contain the offending
+/// value (for example a pasted key or link), so it is never propagated.
 fn toml_parse_error(err: toml::de::Error, input: &str) -> ConfigError {
-    let message = err.message();
-    let location = err
-        .span()
-        .and_then(|span| {
-            let before = input.get(..span.start)?;
-            let line = before.matches('\n').count() + 1;
-            let column = before.chars().rev().take_while(|c| *c != '\n').count() + 1;
-            Some(format!("{message} at line {line}, column {column}"))
-        })
-        .unwrap_or_else(|| format!("{message} at unknown position"));
-    ConfigError::Toml(location)
+    let position = err.span().and_then(|span| {
+        let before = input.get(..span.start)?;
+        let line = before.matches('\n').count() + 1;
+        let column = before.chars().rev().take_while(|c| *c != '\n').count() + 1;
+        Some((line, column))
+    });
+    let detail = match (position, toml_unknown_field_name(err.message())) {
+        (Some((line, column)), Some(name)) => {
+            format!("unknown field `{name}` at line {line}, column {column}")
+        }
+        (Some((line, column)), None) => {
+            format!("TOML syntax or schema error at line {line}, column {column}")
+        }
+        (None, Some(name)) => format!("unknown field `{name}`"),
+        (None, None) => "TOML syntax or schema error".to_owned(),
+    };
+    ConfigError::Toml(detail)
 }
 
 /// Fixed timeout error for a config load abandoned at the deadline.
@@ -1765,6 +1786,18 @@ mod tests {
         let debug = format!("{error:?}");
         assert!(!display.contains("secret"), "{display}");
         assert!(!debug.contains("secret"), "{debug}");
+        assert!(display.contains("at line"), "{display}");
+    }
+
+    #[test]
+    fn toml_error_redacts_wrong_typed_secret_values() {
+        let raw = EXAMPLE.replace("mtu = 1500", "mtu = \"SECRETCANARY\"");
+        assert_ne!(raw, EXAMPLE, "example missed the mtu line");
+        let error = ClientFileConfig::parse_and_validate(&raw).expect_err("wrong type must fail");
+        let display = error.to_string();
+        let debug = format!("{error:?}");
+        assert!(!display.contains("SECRETCANARY"), "{display}");
+        assert!(!debug.contains("SECRETCANARY"), "{debug}");
         assert!(display.contains("at line"), "{display}");
     }
 
