@@ -362,10 +362,6 @@ jobs:
         with:
           name: release-android-artifact
           path: ${{ runner.temp }}/release-android-artifact
-      - name: Install Linux tray shared libraries
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgtk-3-0
       - name: Build and package
         # Outside target/: a restored build cache must not make a rerun refuse
         # to replace a stale archive.
@@ -555,9 +551,6 @@ jobs:
             echo "tar -xzf $lc_archive"
             echo 'sudo env CONFIG_SRC=config.client.example.toml ./install.sh'
             echo '```'
-            echo
-            echo 'For the optional GTK tray (`beam-tray`), ensure `libayatana-appindicator3-1`'
-            echo '(Debian/Ubuntu) or `libayatana-appindicator-gtk3` (Fedora) is installed.'
             echo
             echo '## Native Windows client'
             echo

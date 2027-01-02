@@ -78,7 +78,6 @@ test-scripts:
 	bash tests/deploy/test_beam_install.sh
 	bash tests/deploy/test_bundle_integrity.sh
 	bash tests/linux-tray/test_dns_state.sh
-	bash tests/linux-tray/test_tray_logic.sh
 	bash tests/windows-tray/test_tray_logic.sh
 	bash tests/client/test_resolved_dropin.sh
 

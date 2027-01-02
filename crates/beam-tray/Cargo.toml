@@ -1,0 +1,16 @@
+[package]
+name = "beam-tray"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[target.'cfg(target_os = "linux")'.dependencies]
+futures-util = "0.3"
+inotify = "0.11"
+rustix = { version = "1.1", default-features = false, features = ["net", "process", "std"] }
+tokio = { version = "1", features = ["macros", "net", "process", "rt", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt"] }
+zbus = { version = "6.12", default-features = false, features = ["service", "tokio"] }

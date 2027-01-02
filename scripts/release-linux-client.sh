@@ -7,7 +7,7 @@
 #
 # Archive members:
 #   beam-client                native Rust TUN client, 0755
-#   beam-tray                  GTK system tray, 0755
+#   beam-tray                  Rust D-Bus tray, 0755
 #   beam-helper                fixed-command root helper, 0755
 #   install.sh                 native installer / uninstaller, 0755
 #   beam-client.service        systemd unit, 0644

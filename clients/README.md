@@ -10,6 +10,6 @@ profiles only, full-cone UDP over v2, a shared `12 MiB` receive /
 mobile keepalive, and Android release APKs signed with the persistent release
 keystore. CI: 6/6 workflows passed on the `2.0.0` version bump commit.
 
-- [Linux](linux-tray/README.md): native `beam-client` systemd service, GTK tray (`beam-tray`), and fixed-command root helper (`beam-helper`).
+- [Linux](linux-tray/README.md): native `beam-client` systemd service, Rust D-Bus tray (`beam-tray`), and fixed-command root helper (`beam-helper`).
 - [Windows](windows-tray/README.md): native `beam-client.exe` Windows Service (WinTun + WFP) and unelevated `beam-tray.exe` with `beam2://` import.
 - [Android](android/README.md): native Rust (`beam-android`) + Kotlin Android `VpnService` app with QR/link import.

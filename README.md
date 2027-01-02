@@ -131,6 +131,7 @@ clients are supported.
 | `crates/beam-tun` | Native full-TUN packet engine, custom proxy TCP/IP stack, DNS interceptor, v2 transport, routing. |
 | `crates/beam-client` | Native Linux & Windows client daemon/service and IPC. |
 | `crates/beam-android` | JNI bridge for the Android `VpnService` client. |
+| `crates/beam-tray` | Linux-only async Rust D-Bus tray (`beam-tray`) for `beam-client`. |
 | `clients/` | Native Linux tray/installer, Windows Win32 tray/installer, and Android app. |
 | `deploy/` | Systemd units (`beam.service`, `beam-client.service`), server installer, liveness probe, nftables rules. |
 | `tests/`, `bench/`, `fuzz/` | Rootless tests, TUN/protocol/stress/benchmark harnesses, and `cargo-fuzz` targets. |

@@ -463,9 +463,4 @@ prune_config_backups
 update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
 
 echo "installed native beam-client and beam-tray; service is not enabled or started"
-if command -v ldconfig >/dev/null 2>&1; then
-    if ! ldconfig -p 2>/dev/null | grep -qE 'libsystemd\.so\.0'; then
-        echo "note: beam-tray needs libsystemd.so.0" >&2
-    fi
-fi
 echo "launch: /usr/local/bin/beam-tray"

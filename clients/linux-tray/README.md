@@ -1,14 +1,17 @@
 # Native Linux client and tray (`beam-client` + `beam-tray`)
 
-`clients/linux-tray/` builds the lightweight D-Bus tray (`beam-tray`) and
-fixed-command root helper (`beam-helper`), and installs them alongside the
-native Rust `beam-client` service (`beamtun0`).
+`clients/linux-tray/` builds the lightweight Rust D-Bus tray (`beam-tray`, the
+workspace crate `crates/beam-tray`) and fixed-command root helper
+(`beam-helper`), and installs them alongside the native Rust `beam-client`
+service (`beamtun0`).
 
 `beam-tray` implements `org.kde.StatusNotifierItem` and
-`com.canonical.dbusmenu` directly over `libsystemd.so.0` (`sd-bus`, loaded via
-`dlopen`) with an `epoll` loop over `inotify`, `AF_NETLINK`, `signalfd`, and
-`timerfd` — no GTK, Qt, GLib, or AppIndicator dependency, and compatible with
-GNOME (AppIndicator), KDE Plasma, XFCE, Cinnamon, MATE, LXQt, Sway/Waybar, and
+`com.canonical.dbusmenu` over async Rust D-Bus (`zbus`) on Tokio. It has no
+GTK, Qt, GLib, AppIndicator, or `unsafe` code. Status file updates come from
+`inotify` on `/run/beam-client/status`, panel restarts re-register through the
+`org.kde.StatusNotifierWatcher` `NameOwnerChanged` signal, netlink link events
+cover tunnel interface changes, and a 60 s fallback timer refreshes state. It is compatible with GNOME
+(AppIndicator), KDE Plasma, XFCE, Cinnamon, MATE, LXQt, Sway/Waybar, and
 Hyprland.
 
 Current release: `2.0.0`. `beam-client` supports Beam v2 `beam2://` configs,
@@ -24,13 +27,16 @@ full-cone UDP over v2, and the shared `12 MiB` receive /
    cargo build --release -p beam-client
    ```
 
-2. Build the tray and helper (requires a C11 compiler; `libsystemd.so.0` is
-   loaded at runtime, no `-dev` headers required):
+2. Build the Rust `beam-tray` and C `beam-helper` (requires Cargo and a C11
+   compiler):
 
    ```bash
    cd clients/linux-tray
    ./build.sh
    ```
+
+   `./build.sh` runs `cargo build --release -p beam-tray` and copies the
+   binary to `clients/linux-tray/beam-tray`.
 
 ## Install
 

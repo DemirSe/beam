@@ -1022,7 +1022,7 @@ platform-independent core shared with the Android `VpnService` backend.
   routes (`0.0.0.0/1`, `128.0.0.0/1`, `::/1`, `8000::/1`), automatic physical
   gateway & wake-from-sleep detection that migrates excluded routes, sends
   immediate `TCP RST` to dead flows, resets UDP streams and DNS, and publishes live
-  state + RTT to `/run/beam-client/status` for `clients/linux-tray/tray.c`.
+  state + RTT to `/run/beam-client/status` for the Linux `beam-tray`.
   Because the TUN interface is process-scoped (non-persistent), an abrupt
   crash (`SIGKILL`/OOM) causes the kernel to tear down `beamtun0` and its split
   routes automatically (ending the TUN kill-switch until systemd restarts the
@@ -1065,7 +1065,7 @@ platform-independent core shared with the Android `VpnService` backend.
   load/cleanup. With `auto_route = true`,
   `iproute2` (`ip`) must be installed in a fixed system path (`/usr/sbin`,
   `/sbin`, `/usr/bin`, or `/bin`; `PATH` is never searched). Install the native
-  service and optional GTK tray together using [`clients/linux-tray/install.sh`](../clients/linux-tray/README.md).
+  service and optional lightweight D-Bus tray together using [`clients/linux-tray/install.sh`](../clients/linux-tray/README.md).
 
 ## Appendix: historical audits
 

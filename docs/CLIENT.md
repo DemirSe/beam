@@ -56,7 +56,7 @@ sudo env CONFIG_SRC=/path/to/client.toml ./install.sh
 | `CONFIG_SRC` | Path to `client.toml` (start from `config.client.example.toml`). Defaults to `/etc/beam/client.toml` on reinstalls. |
 | `BEAM_CLIENT_BIN` | Path to the compiled `beam-client` binary. Defaults to `target/release/beam-client` or `/usr/local/bin/beam-client`. |
 | `INSTALL_USER` | Desktop user allowed to run `beam-tray`. Taken from `SUDO_USER` under `sudo`; must resolve and must not be uid 0. |
-| `beam-tray`, `beam-helper` | Built in `clients/linux-tray` by `./build.sh`. |
+| `beam-tray`, `beam-helper` | `beam-tray` is the Rust workspace crate `crates/beam-tray`; `./build.sh` builds both binaries. |
 
 Before stopping `beam-client` or modifying live files, the installer stages
 `beam-client` and validates `CONFIG_SRC` with `beam-client --check`. It snapshots
@@ -65,9 +65,8 @@ copies, enables BBR + `fq` when `tcp_bbr` is available, and leaves the service
 stopped and disabled. Run `sudo ./install.sh --uninstall` (add `--purge` to also
 delete `/etc/beam/client.toml`) to remove it cleanly.
 
-Run `bash tests/linux-tray/test_dns_state.sh` and
-`bash tests/linux-tray/test_tray_logic.sh` after changing the helper, tray, or
-installer.
+Run `bash tests/linux-tray/test_dns_state.sh` and `cargo test -p beam-tray`
+after changing the helper, tray, or installer.
 
 ### Linux client TCP tuning
 
