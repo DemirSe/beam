@@ -135,9 +135,11 @@ impl Config {
     /// configurations that pass scalar validation but would hit EMFILE under
     /// the service's `LimitNOFILE`.
     pub fn validate_fd_budget(&self, fd_limit: u64) -> Result<(), ValidationError> {
+        let max_pending = self.limits.max_connections.clamp(16, 256);
+        let effective_preauth = self.limits.max_preauth_per_ip.min(max_pending);
         let estimated = u64::from(self.limits.max_connections)
             .saturating_mul(4)
-            .saturating_add(u64::from(self.limits.max_preauth_per_ip))
+            .saturating_add(u64::from(effective_preauth))
             .saturating_add(256);
         let safe = fd_limit.saturating_sub(fd_limit / 4).max(1);
         if estimated > safe {
@@ -604,6 +606,14 @@ mod tests {
             .validate_fd_budget(1_000)
             .expect_err("low descriptor limit must fail");
         assert!(matches!(error, ValidationError::FdBudget { .. }));
+    }
+
+    #[test]
+    fn validate_fd_budget_clamps_preauth_per_ip_to_pending_slots() {
+        let mut config = valid_config();
+        config.limits.max_connections = 1_024;
+        config.limits.max_preauth_per_ip = 65_536;
+        assert!(config.validate_fd_budget(65_536).is_ok());
     }
 
     #[test]
