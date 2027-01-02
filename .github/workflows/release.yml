@@ -539,7 +539,7 @@ jobs:
             echo '```sh'
             echo "sha256sum -c $archive.sha256"
             echo "tar -xzf $archive"
-            echo '# Replace the sample key, user id, short_ids, server name, and dest.'
+            echo '# Replace the sample [[v2.users]] key with a generated key.'
             echo 'chmod 600 config.example.toml'
             echo "sudo env BEAM_ARTIFACT=$archive BEAM_CONFIG=config.example.toml \\"
             echo '  bash beam-install.sh install'
@@ -564,13 +564,13 @@ jobs:
             echo "Download \`$win_archive\` and \`$win_archive.sha256\`, extract the zip"
             echo '(includes `beam-client.exe`, `beam-tray.exe`, `wintun.dll`,'
             echo '`config.client.example.toml`, and `install.cmd`), then double-click'
-            echo '`install.cmd` and import your `vless://` link from the tray menu.'
+            echo '`install.cmd` and import your `beam2://` link from the tray menu.'
             echo
             echo '## Native Android client'
             echo
             echo "Download \`$and_archive\` and \`$and_archive.sha256\`, verify the"
             echo 'checksum, install the APK on Android 12+ (`arm64-v8a`), and scan'
-            echo 'your QR code or paste your `vless://` link.'
+            echo 'your QR code or paste your `beam2://` link.'
           } > "$notes"
           # Draft first: the release becomes public only after the downloaded
           # bytes match all four pins.

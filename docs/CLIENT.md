@@ -7,8 +7,8 @@ The server runbook is in [`DEPLOY.md`](DEPLOY.md).
 
 ## Release status (2.0.0)
 
-- The native clients support both v1 `vless://` and Beam v2 `beam2://`
-  profiles.
+- The native clients support Beam v2 `beam2://` profiles only. The v1
+  `vless://` profile and transport were removed.
 - Beam v2 UDP is full-cone per local source. Active `Bulk` and `Direct`
   sockets share a `12 MiB` receive / `1.5 MiB` send `SocketBudget`; `Control`
   keeps its 1.5 MiB receive / 128 KiB send buffers.
@@ -21,7 +21,7 @@ The server runbook is in [`DEPLOY.md`](DEPLOY.md).
 ## Linux tray and DNS switch
 
 `clients/linux-tray` packages the native Linux `beam-client` service (`beamtun0`),
-a minimal GTK/AppIndicator tray (`beam-tray`), and a tiny setuid root helper
+a minimal tray (`beam-tray`), and a tiny setuid root helper
 (`beam-helper`) so the desktop user can connect and disconnect without a sudo
 prompt.
 
@@ -93,8 +93,8 @@ sudo tc qdisc replace dev <iface> root fq
 ## Mobile profile
 
 The primary Android path is the native Android client (`crates/beam-android` +
-`clients/android`, `:vpn` process isolation, Keystore storage, and `vless://`
-or `beam2://` link or QR import), documented in
+`clients/android`, `:vpn` process isolation, Keystore storage, and `beam2://`
+link or QR import), documented in
 [`clients/android/README.md`](../clients/android/README.md).
 
 The native Windows client (`beam-client.exe` Windows Service + unelevated
@@ -110,14 +110,15 @@ is no suffix list and no per-name exception.
 
 ## Desktop server address
 
-`[server] address` accepts `ip:port` or `hostname:port`. A hostname
-resolves once, at config load and before the TUN exists. The client
-races every resolved candidate (deduplicated, capped at 16) and
-excludes every candidate IP from the tunnel. The candidate set stays
+The client config carries one `v2_link = "beam2://..."` value; the legacy
+`[server]` block is rejected. The link host accepts `ip:port` or
+`hostname:port`. A hostname resolves once, at config load and before the TUN
+exists. The client races every resolved candidate (deduplicated, capped at
+16) and excludes every candidate IP from the tunnel. The candidate set stays
 pinned for the life of the process. A desktop network change does not
-re-resolve the host. Restart the client to refresh the candidates.
-Android differs. Its initial connect resolves every candidate, and a
-network change re-resolves and swaps the whole set.
+re-resolve the host. Restart the client to refresh the candidates. Android
+differs. Its initial connect resolves every candidate, and a network change
+re-resolves and swaps the whole set.
 
 The hostname must pass the link hostname rules. Legacy numeric forms
 (such as `2130706433` or `0x7f000001`) are rejected. A trailing dot is
@@ -178,7 +179,7 @@ The `drops` value holds `key:value` pairs. The keys are `tun_tx_full`,
 `max_tcp_connections`, and `dial_throttled` counts new TCP flows aborted with
 RST while queued behind too many slow dials. These resets are not `route` drops.
 `tcp_rx_ovf` counts TCP packets dropped because the stack RX queue was full,
-`udp_mux_q` counts UDP frames dropped by a full XUDP mux queue (outbound or
+`udp_mux_q` counts UDP frames dropped by a full v2 mux queue (outbound or
 inbound), and `udp_dropped` counts UDP datagrams lost on reset, mux writer
 timeout, or a dead session (approximate on abort/reset paths).
 `frag` counts a fragmented packet that the reassembly table did not accept,

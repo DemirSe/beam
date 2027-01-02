@@ -133,8 +133,8 @@ jobs:
           & $bin --check -c config.client.example.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $tmpCfg = Join-Path $env:RUNNER_TEMP 'smoke-client.toml'
-          $vless = 'vless://00000000-0000-0000-0000-000000000000@203.0.113.10:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=whatsapp.net&pbk=WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo&sid=0123456789abcdef&type=tcp'
-          $vless | & $bin --import-link -c $tmpCfg
+          $link = 'beam2://AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA@203.0.113.10:443?sni=whatsapp.net&name=phone&pin=ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0-P0A'
+          $link | & $bin --import-link -c $tmpCfg
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $bin --check -c $tmpCfg
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -210,7 +210,7 @@ jobs:
 
             $bad = Invoke-PipeLine 'BOGUS_CMD'
             if (-not $bad.StartsWith('ERR ')) { throw "expected ERR for BOGUS_CMD, got: $bad" }
-            $badImp = Invoke-PipeLine 'IMPORT_LINK not-a-vless-link'
+            $badImp = Invoke-PipeLine 'IMPORT_LINK not-a-beam2-link'
             if (-not $badImp.StartsWith('ERR ')) { throw "expected ERR for bad IMPORT_LINK, got: $badImp" }
 
             $jobs = 1..6 | ForEach-Object {

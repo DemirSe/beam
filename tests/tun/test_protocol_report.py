@@ -61,7 +61,7 @@ def _valid_report(**overrides) -> dict:
         "arm": "beam",
         "commit": "0" * 40,
         "binary_sha256": "1" * 64,
-        "environment": {"rtt_ms": 250, "loss_pct": 0, "udp_mode": "xudp"},
+        "environment": {"rtt_ms": 250, "loss_pct": 0, "udp_mode": "v2"},
         "required": list(report.REQUIRED_CASES),
         "cases": [_case(name) for name in report.REQUIRED_CASES],
         "missing": [],
@@ -481,7 +481,7 @@ class MergeTests(unittest.TestCase):
         }
         _, merged = self._merge(
             extra=extra,
-            environment="rtt_ms=250\nloss_pct=1\nudp_mode=xudp\ntun_mtu=1500\n",
+            environment="rtt_ms=250\nloss_pct=1\nudp_mode=v2\ntun_mtu=1500\n",
         )
         self.assertTrue(merged["complete"])
         self.assertEqual(merged["missing"], [])

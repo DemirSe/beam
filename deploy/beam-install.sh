@@ -117,11 +117,10 @@ usage: beam-install.sh install|update [--allow-sample-identity] | apply-config <
 
 Options (install, update, and apply-config only):
   --allow-sample-identity  deprecated compatibility flag, always rejected.
-                           beam --check rejects the published sample/nil
-                           identity from config.example.toml fail-closed, so
-                           this flag cannot override it. Replace the sample
-                           user.id, reality.private_key, and short_ids with
-                           generated values; generated identities are
+                           beam --check rejects the published sample identity
+                           from config.example.toml fail-closed, so this flag
+                           cannot override it. Replace the sample [[v2.users]]
+                           key with a generated key; generated keys are
                            unaffected.
 
 Environment:
@@ -353,23 +352,20 @@ stage_artifact() {
 
 # ---- config policy -----------------------------------------------------
 
-# The published sample identity in config.example.toml (nil user.id, sample
-# reality.private_key, and sample reality.short_ids[0]; all already public)
-# must never become the live config. beam --check rejects it fail-closed, and
-# the installer refuses it early here as well; --allow-sample-identity is
-# deprecated and cannot override the check. The error names fields only, never
-# config values.
+# The published sample identity in config.example.toml (the fake [[v2.users]]
+# key, already public) must never become the live config. beam --check rejects
+# it fail-closed, and the installer refuses it early here as well;
+# --allow-sample-identity is deprecated and cannot override the check. The
+# error names fields only, never config values.
 #
-# A raw grep for the literal sample strings is not enough: TOML dashed and
-# undashed UUIDs, every X25519-clamp-equivalent base64url spelling of the
-# sample key, a case-variant sample short id, and \u/\U escapes or a
-# backslash-newline continuation inside a basic/multiline string all decode
-# to the same published values. So the scan matches every one of those forms
-# and rejects the escape forms outright (a generated identity never needs them
-# in these fields). The staged binary's own --check runs later via run_check
-# and fails closed on any remaining parsed form, so the installer does not
-# parse or match beam's diagnostic text. A grep error (rc>1) is a failure to
-# scan, never a match miss.
+# A raw grep for the literal sample string is not enough: TOML \xHH, \uXXXX,
+# and \UXXXXXXXX escapes or a backslash-newline continuation inside a
+# basic/multiline string can encode the same published value. The scan rejects
+# those escape forms outright (a generated identity never needs them in this
+# field). The staged binary's own --check runs later via run_check and fails
+# closed on any remaining parsed form, so the installer does not parse or
+# match beam's diagnostic text. A grep error (rc>1) is a failure to scan,
+# never a match miss.
 
 # sample_pattern_found mode pattern path -> 0 found, 1 absent; dies on rc>1.
 sample_pattern_found() {
@@ -387,26 +383,15 @@ sample_pattern_found() {
 
 reject_sample_identity() { # path
   local path="$1" found=0
-  # Nil UUID, dashed or simple 32-zero form (braced/URN spellings contain
-  # the dashed form).
-  if sample_pattern_found E '00000000-0000-0000-0000-000000000000|0{32}' "$path"; then
-    found=1
-  fi
-  # Every clamp-equivalent spelling of the all-0x5a sample key: the first
-  # base64url char varies with the byte-0 bits clamping discards, the char
-  # before the last two varies with the byte-31 bits clamping fixes, and an
-  # optional pad is tolerated. The cross product is exactly the 32 variants.
-  if sample_pattern_found E '[WX][1FVl]pa(Wlpa){9}W[hplt]o=?' "$path"; then
-    found=1
-  fi
-  # Sample reality.short_ids[0], case-insensitively (the validator accepts
-  # uppercase short ids, and beam's own sample check ignores case too).
-  if sample_pattern_found Fi '0123456789abcdef' "$path"; then
+  # The published sample v2 key (32 zero bytes), optionally padded. Only the
+  # exact value is the sample: base64url is case-sensitive and a different
+  # spelling is a different key.
+  if sample_pattern_found E 'A{43}=?' "$path"; then
     found=1
   fi
   # TOML \xHH /\uXXXX /\UXXXXXXXX escapes and backslash-newline continuations
   # (including trailing spaces/tabs or CRLF) in a basic/multiline string can
-  # encode the sample values above without the literal text appearing;
+  # encode the sample value above without the literal text appearing;
   # generated identities never use them here.
   if sample_pattern_found E '\\x[0-9A-Fa-f]{2}|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8}' "$path"; then
     found=1
@@ -425,7 +410,7 @@ reject_sample_identity() { # path
   if [ "$found" = 0 ]; then
     return 0
   fi
-  die "config $path contains the published sample identity (user.id and/or reality.private_key and/or reality.short_ids from config.example.toml, possibly in an encoded form); beam --check rejects sample identities fail-closed, so replace them with a generated identity (--allow-sample-identity is deprecated and cannot override the check)"
+  die "config $path contains the published sample identity (the [[v2.users]] key from config.example.toml, possibly in an encoded form); beam --check rejects sample identities fail-closed, so replace it with a generated identity (--allow-sample-identity is deprecated and cannot override the check)"
 }
 
 # Refuse an oversized config before a staged copy is made, mirroring
@@ -943,7 +928,7 @@ if [ "$VERB" = apply-config ]; then
   fi
   if [ "$#" -gt 3 ]; then usage; die "unexpected argument '${4:-}'"; fi
   if [ "$SAMPLE_FLAG_REQUESTED" = 1 ]; then
-    die "--allow-sample-identity is deprecated and rejected: beam --check rejects published sample/nil identities fail-closed, so this flag cannot override the check; replace the sample identity in the config with a generated identity"
+    die "--allow-sample-identity is deprecated and rejected: beam --check rejects the published sample identity fail-closed, so this flag cannot override the check; replace the sample identity in the config with a generated identity"
   fi
   apply_config "$2"
   exit 0
@@ -965,7 +950,7 @@ if [ "$#" -ge 2 ]; then
 fi
 if [ "$#" -gt 2 ]; then usage; die "unexpected argument '${3:-}'"; fi
 if [ "$SAMPLE_FLAG_REQUESTED" = 1 ]; then
-  die "--allow-sample-identity is deprecated and rejected: beam --check rejects published sample/nil identities fail-closed, so this flag cannot override the check; replace the sample identity in the config with a generated identity"
+  die "--allow-sample-identity is deprecated and rejected: beam --check rejects the published sample identity fail-closed, so this flag cannot override the check; replace the sample identity in the config with a generated identity"
 fi
 case "$VERB" in
   install|update)

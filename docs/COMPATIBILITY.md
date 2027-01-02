@@ -5,317 +5,44 @@ resource bounds, and client TUN/DNS semantics. Update it and add a test
 whenever wire behavior changes. Only the native `beam` clients are
 supported. Clients that are not native `beam` clients are not supported,
 and the server may reject their frames. The server requires the strict
-frame rules in this document, including a nonzero GlobalID on XUDP `New`
-frames and no per-frame destination on XUDP `Keep` frames.
+v2 frame rules in this document.
 
 The tray clients in `clients/` are optional convenience. Nothing in this
 section depends on them.
 
-## REALITY
-
-- REALITY uses the TLS 1.3 ClientHello `legacy_session_id` as a 32-byte
-  envelope: client ciphertext then server tag. The server config file is
-  capped at 256 KiB at load; larger files are rejected before parsing.
-- The plaintext carries client version, timestamp, and 8-byte short ID. The
-  key is X25519 + HKDF-SHA256 with info `REALITY`; the payload is AES-256-GCM
-  with the ClientHello as associated data. No HMAC is in the envelope; the
-  temporary certificate is authenticated separately with HMAC-SHA512.
-- Prefer a standalone X25519 key share; otherwise use the final 32 bytes of
-  an exact 1216-byte `X25519MLKEM768` share. Reject low-order/non-contributory
-  X25519 shares.
-- Check SNI exactly (case-sensitive byte-for-byte match against configured
-  `reality.server_names`, preserving the spelling from `beam generate --sni`),
-  then the share, AEAD, client version range, optional
-  timestamp skew (whole-second granularity), and constant-time short-ID
-  membership. Never expose an
-  authentication oracle: unauthenticated or failed probes go to the cover.
-  `reality.server_names` and `beam generate --sni` require DNS hostnames and
-  reject IP literals (RFC 6066); an existing configuration that lists an IPv4
-  literal in `reality.server_names` will fail validation and startup.
-  `reality.dest` accepts canonical IPv4 literals, bracketed IPv6 literals
-  (brackets are reserved for IPv6), and DNS hostnames (including FQDNs with a
-  trailing dot); it rejects empty labels and legacy decimal, octal, or
-  hexadecimal numeric IPv4 forms (such as `999.0.0.1`, `127.1`, `2130706433`,
-  `0177.0.0.1`, and `0x7f000001`), while allowing non-IP hostnames such as
-  `node.123`; an existing configuration that uses those rejected forms will
-  fail validation and startup. `beam generate --host` continues to accept IPv4
-  and IPv6 literals and DNS hostnames while rejecting malformed dotted-numeric
-  IPv4-like values and allowing non-IP hostnames such as `node.123`.
-- Short IDs are validated and decoded at startup into fixed 8-byte values;
-  comparisons are constant-time.
-- The server reserves in-flight handshakes before TLS and
-  inserts the first Finished handshake into a bounded exact-replay cache.
-  Capacity scales with `max_connections` (128x, clamped to 4096..131072) and is
-  wired to `limits.max_connections`. Each entry is retained until its
-  authenticated envelope timestamp plus the REALITY timestamp window plus one
-  second: a timestamp at the current time is retained for 301 s, and the worst
-  case for a timestamp five minutes in the future is 601 s. A settled entry
-  with admitted concurrent copies is held until those copies drain even past
-  that deadline, so first-wins is preserved. The deadline is monotonic; keep
-  the server clock disciplined, because a backward wall-clock step can keep an
-  envelope timestamp acceptable past the cache deadline. A full cache rejects
-  the new handshake instead of evicting a live id; `replay_cache_full` counts
-  that case separately from a duplicate ClientHello. On the cold full-cache
-  path, a failed insert expires settled entries in all 16 shards before
-  `Full` is returned (one shard lock at a time, never holding two), so a
-  `Full` verdict means no expired entry in any shard could free a slot; if
-  expiry frees one, the insert is retried in its own shard. Concurrent
-  duplicates are first-wins: a second Finished handshake is closed rather
-  than served. This bounds the in-flight permit race, the post-cache
-  window, and cache pressure.
-- Unauthenticated traffic is relayed to the configured cover. Never send a
-  TLS alert or a synthetic response on authentication failure. An exhausted
-  cover pool is a capacity rejection, not an authentication failure, and is
-  answered as the cover bullets below describe.
-- A cover relay ends on the first half-close: once the probe's write side
-  finishes (FIN or reset), beam releases the relay and its cover permit as
-  soon as that direction's shutdown completes, instead of holding them until
-  the 30 s cover idle timeout. This is a deliberate parity tradeoff: a
-  response the cover would send after the probe's FIN is not forwarded, and a
-  cover-first close cancels the remaining upload. The authenticated relay keeps
-  its TCP half-close semantics, so an idle direction cannot cut a
-  download-only Vision stream. Bounding unauthenticated retention keeps the
-  cover cap from being pinned by disconnected probes.
-- A cover relay is also cut at a fixed 120 s maximum lifetime
-  (`COVER_MAX_LIFETIME`), because the idle timeout never fires while a probe
-  keeps both directions busy. Cutting an active relay bounds unauthenticated
-  admission retention; no config key controls it.
-- The cover concurrency cap is global, not per source. `COVER_MAX_CONCURRENCY`
-  (32) bounds unauthenticated cover relays, their sockets, their relay buffers,
-  and their tasks. `COVER_MAX_PER_IP` equals that global cap, so one source can
-  hold every cover slot and no source is closed below the global cap. A smaller
-  per-source cap is a fingerprint: a real cover under the same load answers
-  every probe from one address, so closing one source earlier is observable.
-  Two sources do not block each other while their total stays below the global
-  cap; they share one global pool.
-- The observable cover ceiling for a simultaneous probe burst is
-  `min(effective max_preauth_per_ip, COVER_MAX_CONCURRENCY)`, not the cover
-  constant alone. The pre-auth limiter is checked before the ClientHello is
-  read, so a burst above the effective per-source pre-auth cap is dropped at
-  accept and never reaches the cover cap. The effective `max_preauth_per_ip` is
-  the configured value clamped to the pre-auth slot count, which is
-  `clamp(max_connections, 16, 256)`. The shipped defaults
-  (`max_connections = 1024`, `max_preauth_per_ip = 128`) give a ceiling of 32.
-  A config with `max_preauth_per_ip` below 32, or `max_connections` below 32,
-  lowers the ceiling and makes a smaller burst observable. Startup warns when
-  this happens, and `--check` prints the effective ceiling together with the
-  value that binds it. A slow drip is not bounded by this number: a pre-auth
-  slot is released once the ClientHello is classified, so a drip can hold up to
-  32 concurrent cover relays from one source.
-- When the global cap is reached, beam does not dial the cover. If the probe
-  sent a complete ClientHello, beam sends one fatal TLS `internal_error` alert
-  and closes. A real overloaded TLS listener also answers at the TLS layer; a
-  close with no bytes would be a limiter signature. A probe that did not send a
-  complete TLS record, such as plaintext, a truncated record, or a non-TLS
-  prefix, is closed without bytes: a TLS listener does not answer
-  non-record bytes inside TLS, and a synthetic answer there would be a new
-  signature. The alert is constant and carries no
-  information about the authentication result, so it is not an oracle: this is
-  a capacity rejection, not an authentication failure, and a wrong key still
-  reaches the cover while a slot is free. A dial without a permit would remove
-  the bound on unauthenticated sockets, buffers, and tasks that the cap exists
-  to enforce. Under that flood the alert is the only observable difference from
-  the cover; `cover_limited_global` and the `cover limit reached` message record
-  it.
-
-## VLESS and Vision
-
-- VLESS request: version, 16-byte UUID, addons, command, optional port and
-  target address. Commands: TCP, UDP, Mux, Rvs. The response is always
-  `00 00`; unknown or malformed commands are rejected. Rvs is recognised but
-  not served: the server writes `00 00` and closes, because reverse streams
-  stay out of scope here.
-- Vision first block per direction carries the raw 16-byte UUID. Blocks carry
-  command, content length, padding length, content, and zero padding. Padding
-  follows the stock long/short rules, is clamped to the frame bound, and is
-  symmetric in both directions.
-- Direct is enabled only for a complete inner TLS application-data record
-  after the expected TLS 1.3 ServerHello: TLS detected and the stock enable
-  condition satisfied. A ServerHello record that fails structural validation is
-  treated as non-TLS so filtering continues and the `End` fallback still
-  applies. The last padded block is Direct; subsequent raw reads and writes
-  bypass Vision framing for that direction only.
-- Direct handoff preserves bytes already read ahead and same-record leftovers;
-  write pending outer TLS ciphertext before raw data. Each direction can be
-  raw independently. There is no outer `close_notify` after Direct; FIN ends
-  one direction.
-- Outside a Direct write direction, a relay exit attempts one `close_notify`
-  before FIN, bounded by the 2 s `SHUTDOWN_TIMEOUT`; a timeout increments
-  `upstream_shutdown_timeouts`. A network reset adds none, an already-broken
-  upstream write can fail the attempt, and a shutdown already claimed by
-  another exit is not retried. A Direct write direction still ends with FIN
-  only.
-- Unknown Vision commands, overlong lengths, and malformed state transitions
-  are rejected rather than passed through and desynchronized.
-- A TCP destination with port 0 is rejected before any lookup or dial. On
-  `Command::Udp`, a port-0 destination (including the legacy `packetaddr`
-  sentinel, `sp.packet-addr.v2fly.arpa`) is rejected at header parse
-  (`InvalidAddress`) and the connection closes without a response. A
-  `Command::Udp` destination with a valid port is likewise not served:
-  the server writes `00 00` and closes.
-
-## XUDP
-
-- Legacy VLESS UDP (`Command::Udp`) and `packetaddr`
-  (`sp.packet-addr.v2fly.arpa`) are not served: the wire parser still decodes
-  `Command::Udp`, and the server writes `00 00` and closes cleanly (mirroring
-  `Command::Rvs`). All UDP runs over VLESS `Command::Mux` (XUDP).
-
-- XUDP is carried in VLESS Mux frames: metadata length, stream ID, status,
-  option, optional destination, optional GlobalID, payload length, payload.
-  Statuses are New, Keep, End, KeepAlive; options are Data and Error.
-- Clients generally send New/Keep and close the flow with TCP FIN; do not
-  require an End. A Keep frame must not carry a per-datagram destination; a
-  Keep that carries one is rejected. Empty or non-Data Keeps do not update
-  the session destination, and address-less Keeps reuse the last destination
-  accepted from `New`. The native beam client omits the destination on
-  every Keep frame, reducing steady-state per-datagram overhead to the
-  8-byte header (2 metadata length, 2 session id, 1 status, 1 option, 2
-  payload length) instead of 16 bytes for IPv4 or 28 bytes for IPv6. The
-  server resolves address-less Keeps from the session's remembered
-  destination as described above, so full-cone replies are preserved.
-  Replies are Keep with Data, plus End on closure (Error only when relay
-  failed). The empty-mux timer pauses while an accepted DNS lookup is pending.
-  Only requests accepted by the UDP socket or send queue refresh session idle
-  time. A transient send error (`WouldBlock`, `TimedOut`, `Interrupted`) or the
-  5 ms XUDP send deadline drops only that datagram and never closes the session; a
-  datagram that fails the immediate send is retried once through the bounded
-  send queue (capped at 5 ms per queued datagram so one congested socket cannot
-  head-of-line block VoIP/QUIC sessions behind it), and other send errors close
-  the session with an error End.
-  Removing a live session owns its terminal report, including a reply
-  failure already observed when it closes. An unknown stream ID gets a clean
-  End and is discarded.
-- Require a nonzero GlobalID on `New` frames: a `New` frame with a zero
-  or missing GlobalID is rejected. A nonzero
-  GlobalID may reattach a cleanly stopped retained socket across mux streams
-  of the single configured user via the limiter's bounded `GlobalRetainedPool`
-  (never stealing from a live active mux, never parking on handler abort or
-  panic, and matching the requested address family). Native `beam-tun` clients
-  derive a nonzero 8-byte HMAC-SHA256 `GlobalID` from a per-bridge CSPRNG key
-  and the local `(src_ip, src_port)`, emitting it only on `New` frames while
-  steady-state `Keep` frames stay 8 bytes. Never log raw GlobalID bytes or use
-  GlobalID as identity or policy.
-- XUDP datagram payloads are capped at 8192 bytes. A frame that declares a
-  larger payload closes the mux stream; a payload above the configured
-  `max_datagram_size` closes that session with an error End. An empty Data
-  payload is not forwarded; payload-less control frames are still sent.
-- Session sockets remain unconnected and accept replies from arbitrary UDP
-  sources. This preserves full-cone behavior (STUN, WebRTC, P2P).
-  Only a valid, non-empty reply that passes size/frame/queue/byte-budget checks
-  and is handed to the writer refreshes the idle clock. Zero-length, oversize,
-  encoding-drop, queue-drop, and budget-drop datagrams do **not** refresh it.
-  "Valid" here means size/frame/admission-valid, not application-validated: a
-  sender that can reach the ephemeral port with an admissible datagram can
-  still keep the session active while the mux remains open. The queue and byte
-  budgets bound outstanding memory, not session lifetime; this is inherent to
-  keeping arbitrary-source/full-cone replies.
-- Domain `New`/`Keep` frames are queued per session id while a bounded
-  per-mux resolver performs DNS; the lookup owner and suffix are tracked
-  separately, results carry a generation, and a newer GlobalID cancels older
-  pending New frames. In-flight lookups are coalesced by domain, port, and
-  family, so concurrent sessions for one uncached destination share a single
-  lookup, its waiters are served in arrival order, and its result is cached
-  even when every waiter was superseded. IP frames, queued suffixes, and rejected replies retain
-  their ordering. Resolved domains are cached for 300 seconds. A mux runs at
-  most four concurrent lookups; the resolver permit is held until the result
-  is queued, so a full result channel backpressures the request queue instead
-  of spawning unbounded tasks. Pending payload has a process-wide 4 MiB budget
-  plus bounded metadata, and XUDP queued sends are capped at 5 ms. The
-  cache key is the domain, port, and requested address family, so a
-  family-constrained lookup never answers an unconstrained one. Only a later
-  `New` that would itself be accepted (UDP target, usable destination, payload
-  within the datagram cap) supersedes the pending `New` of the previous
-  attachment: a rejected `New` cannot cancel an accepted lookup. The
-  superseded result is dropped without creating or ending a session, and so
-  are the frames the old attachment queued before that `New` while no session
-  owns the id: they would otherwise answer with an `End` that the peer applies
-  to the replacement created next. A live session keeps those frames and its
-  own terminal `End`. If several acceptable replacements are already queued,
-  only the last is opened; intermediate attachments and their queued frames
-  are dropped without an `End`. Frames after the final replacement run in
-  arrival order, and a frame rejected by a full resolver queue gets an `End`
-  only when no session owns its stream id. A non-UDP or destination-less `New` likewise
-  cannot end an existing session: it is dropped while that session is live.
-  A `New` for an id whose live session carries a different GlobalID is also
-  dropped without an `End`, so that session keeps the id until its own close
-  path ends it. This is not universally nonblocking: a sequence of slow
-  domains, a congested send, or many close operations can still delay a mux
-  briefly.
-- Reply bytes are bounded by a 2 MiB per-mux budget inside the 32 MiB
-  process-wide budget; one slow reader cannot hold the whole global allowance.
-- An empty mux closes after `session_idle_timeout` even while KeepAlive frames
-  arrive or a retained GlobalID socket is waiting for `close_expiry`. Retained
-  sockets do not extend the empty-mux timer.
-- On the client, a mux's shared idle clock refreshes on every positive inbound
-  read and every positive outbound write step of the underlying stream, not
-  when a frame is queued. Queued-but-unwritten frames therefore do not keep a
-  dead mux alive. A truly idle mux (no inbound bytes and no outbound write
-  progress for `max(idle_timeout, 30 s)`) still closes and ends its sessions
-  as before; wire framing, KeepAlive behavior, and server behavior are
-  unchanged. One coalesced client write batch has a 10 s no-progress step
-  budget and an 80 s total budget (eight steps): a slow batch that keeps making
-  progress completes past 10 s, a stalled sink aborts at 10 s, and a 1-byte
-  trickle stops at 80 s with its lost-frame count reported. Flush stays bounded
-  by the 10 s step timeout. A close/shutdown signal observed during a batch
-  aborts that batch promptly instead of waiting out the 80 s total budget.
-- XUDP limits come from `limits.max_xudp_sessions` and
-  `limits.xudp_recv_buffer_bytes` (example defaults: 256 sessions and 128 KiB
-  per socket). A mux holds at most half the global active slots. XUDP idle
-  expiry is at most 60 seconds even with the 30-minute default
-  `idle_timeout_ms` (1800000).
-- A GlobalID socket keeps one global session slot through retention and
-  reattachment (including while parked in the cross-mux `GlobalRetainedPool`
-  and evicted globally earliest-expiry-first under permit pressure, with lazy
-  expiry and zero background timers). The slot is shared with any queued work
-  that still owns the session, so evicting or expiring the retained entry
-  cannot release a permit while an old datagram still owns the socket, and a
-  reattach cannot count the same socket twice. Because parked entries live on
-  the limiter rather than the mux, an empty mux still closes promptly after
-  `session_idle_timeout`.
-- XUDP sockets request `xudp_recv_buffer_bytes` for both `SO_RCVBUF` and
-  `SO_SNDBUF`. If a `setsockopt` call fails or the kernel clamps a request
-  below the requested size, one warning is logged once per subsystem per
-  direction and the socket is still used.
-- UDP bind, resolve, stream-write, and shutdown waits use their own deadline,
-  `min(idle_timeout_ms, 30 s)` with a 1 s floor, instead of the TLS
-  `handshake_timeout_ms`. Retuning the handshake deadline therefore does not
-  change how long UDP work can retain capacity.
-
 ## Outbound egress policy
 
-`server.allow_private_egress` defaults to `false` (fail-closed). Unless it is
-explicitly enabled, outbound TCP target and cover dials and XUDP UDP
-destinations reject loopback, private (RFC 1918), CGNAT (`100.64.0.0/10`),
-link-local and metadata (`169.254.0.0/16`, `169.254.169.254`, `fe80::/10`),
-multicast, broadcast, IPv6 unique-local (ULA, `fc00::/7`), deprecated
-site-local (`fec0::/10`), discard (`100::/64`), local-use NAT64
-(`64:ff9b:1::/48`), benchmarking (`198.18.0.0/15`, `2001:2::/48`), ORCHID
-(`2001:10::/28`, `2001:20::/28`), deprecated 6to4 relay (`192.88.99.0/24`),
-documentation (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`,
-`2001:db8::/32`, `3fff::/20`), and unspecified addresses. IPv4-mapped and
-IPv4-compatible IPv6 forms are normalized to IPv4 and checked under the same policy. A domain name is
+`[v2].allow_private_egress` defaults to `false` (fail-closed). Unless it is
+explicitly enabled, outbound TCP target dials and v2 UDP destinations reject
+loopback, private (RFC 1918), CGNAT (`100.64.0.0/10`), link-local and metadata
+(`169.254.0.0/16`, `169.254.169.254`, `fe80::/10`), multicast, broadcast, IPv6
+unique-local (ULA, `fc00::/7`), deprecated site-local (`fec0::/10`), discard
+(`100::/64`), local-use NAT64 (`64:ff9b:1::/48`), benchmarking
+(`198.18.0.0/15`, `2001:2::/48`), ORCHID (`2001:10::/28`, `2001:20::/28`),
+deprecated 6to4 relay (`192.88.99.0/24`), documentation (`192.0.2.0/24`,
+`198.51.100.0/24`, `203.0.113.0/24`, `2001:db8::/32`, `3fff::/20`), and
+unspecified addresses. IPv4-mapped and IPv4-compatible IPv6 forms are
+normalized to IPv4 and checked under the same policy. A domain name is
 resolved and rejected unless at least one resolved address is permitted.
-Setting `[server] allow_private_egress = true` explicitly enables those
-destinations for both TCP and XUDP. The setting governs outbound egress only,
-not the listening socket. Optional `[v2]` has its own `allow_private_egress`
-(default `false`), independent of `server.allow_private_egress`.
+Setting `[v2].allow_private_egress = true` explicitly enables those
+destinations for both TCP and UDP. The setting governs outbound egress only,
+not the listening socket.
 
-## Beam v2 side-by-side listener
+## Beam v2 listener
 
-- `[v2]` is optional; absent means v1 behavior is unchanged (the v1 sections
-  `[server]`, `[user]`, and `[reality]` are then required). A v2-only server
-  omits `[server]`, `[user]`, and `[reality]` together and keeps `[v2]` (plus
-  `[log]` and `[limits]`). Partial v1 sections and a config with no listener
-  are rejected. `listen` is required `IP:PORT` (1..=65535) and, when v1 is
-  present, must differ from `server.listen`.
+- The server configuration is v2-only. `[log]`, `[limits]`, and a required
+  `[v2]` section are the complete server configuration; v1 sections
+  (`[server]`, `[user]`, `[reality]`) are rejected. `[limits]` keeps
+  `max_connections`, `max_preauth_per_ip`, `listen_backlog`,
+  `shutdown_drain_ms`, `handshake_timeout_ms`, and `idle_timeout_ms`.
+- `listen` is required `IP:PORT` (1..=65535).
 - Defaults: `sni = "whatsapp.net"` (plausible DNS name),
   `replay_window_secs = 60` (accepted `1..=300`),
   `allow_private_egress = false`.
-- `[[v2.users]]` required when `[v2]` present: 1..=64 unique names (1..=64
-  bytes, no controls) and unique 32-byte canonical unpadded-base64url keys;
-  reject empty/malformed/padded/weak/duplicate keys. Keys zeroized and redacted
-  in Debug.
+- `[[v2.users]]` is required: 1..=64 unique names (1..=64 bytes, no controls)
+  and unique 32-byte canonical unpadded-base64url keys; empty, malformed,
+  padded, weak, and duplicate keys are rejected. Keys are zeroized and redacted
+  in Debug output.
 - Listener: TLS 1.3 self-signed cert for `sni`, no cover forwarding, shares
   global `limits.max_connections` permits, uses
   `handshake_timeout_ms`/`idle_timeout_ms`. Optional `cert_path` and `key_path`
@@ -329,11 +56,8 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
 - `beam2://` optional `pin=` parameter carries the 32-byte SHA-256 certificate
   fingerprint as canonical 43-char unpadded base64url (duplicates/padding/wrong
   length rejected).
-- `beam --check` validates `[v2]` runtime config without binding and prints
-  `v2 listener: ... not bound`; no line when `[v2]` is absent. A v2-only
-  config also prints `v2-only listener <addr> not bound`, a v1-only config
-  prints `listener <addr> not bound`, and a v2-only summary never lists a v1
-  listener.
+- `beam --check` validates the `[v2]` runtime config without binding and
+  prints `v2-only listener <addr> not bound` and `v2 listener: ... not bound`.
 - `beam-tun` v2 boundary: TCP relay and UDP NAT flows lazily connect one
   `Control` mux, gate each dial or reconnect once through `DialGate`, retry one
   closed lane on open, and drop the mux on a network reset. New proxied TCP
@@ -370,10 +94,10 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   DNS interceptor also runs over v2. Each DoH dial opens a `Control` lane
   stream through the deadline-budgeted
   `open_control_tcp_target_with_generation_budgeted` path. An IP literal sends an IPv4 target,
-  and a hostname sends a domain target for server-side resolution. The v2 path
-  never dials the v1 transport. The cache, query timeout, serve-stale grace,
-  custom root certificates, and counters stay the same as the v1 path. UDP/53
-  and TCP/53 interception work with the v2 interceptor.
+  and a hostname sends a domain target for server-side resolution. The cache,
+  query timeout, serve-stale grace, custom root certificates, and counters
+  keep their behavior. UDP/53 and TCP/53 interception work with the v2
+  interceptor.
 - Client mux lanes run automatic keepalive: the client sends `Ping` on the
   adaptive interval (at most half `io_timeout`), bounds pending `Pong` entries
   at 32, and closes the lane when an unanswered ping times out so a silent
@@ -458,7 +182,7 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   or reserved source IPs. The UDP idle timeout is 60 s. The 56-slot UDP queue,
   per-connection stream cap, and writer priority (`Control` > UDP > low) stay
   unchanged.
-- The v2 server target dial applies the v1 destination socket tuning before
+- The server target dial applies its destination socket tuning before
   and after connect. On Linux and Android it sets `TCP_MAXSEG = 1400` before
   connect. After connect it sets `TCP_NODELAY`, `TCP_QUICKACK` on Linux and
   Android, TCP keepalive (30 s idle, 10 s interval, 4 probes), and
@@ -512,11 +236,10 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
 - A v2 client respects an explicit `[limits] idle_timeout_ms` as its I/O
   deadline, within the validated `1000..=86_400_000` ms range and capped at
   86400 s (24 h). When `idle_timeout_ms` is omitted, the v2 I/O timeout stays at
-  the 10 s default instead of the v1 300 s default. The v2 connect and
-  handshake defaults stay unchanged.
+  the 10 s default. The v2 connect and handshake defaults stay unchanged.
 - v2 client candidate sockets apply best-effort outer TCP tuning. Pre-connect
-  `TCP_MAXSEG=1400` applies only on Android production and Linux test builds,
-  matching v1. On Linux/Android the primary Control or Bulk candidate uses
+  `TCP_MAXSEG=1400` applies only on Android production and Linux test builds.
+  On Linux/Android the primary Control or Bulk candidate uses
   `TCP_FASTOPEN_CONNECT` under the shared process-wide TFO breaker; Direct
   keeps a connected socket for its kTLS ULP. Two
   consecutive TFO connect/handshake timeouts, or two non-TFO fallback wins
@@ -594,8 +317,8 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   (`ChannelKind::Direct`). The channel byte remains covered by the
   `AuthHello` HMAC; `Direct` uses the same timestamp window, nonce, and shared
   server `ReplayCache` as `Control` and `Bulk`. Authentication failures,
-  replays, and invalid frames on `Direct` close silently with no cover or
-  response bytes.
+  replays, and invalid frames on `Direct` close silently with no response
+  bytes.
 - `DirectOpen { target }` has wire tag 10 and reuses the exact `TargetAddr`
   encoding. `DirectAck { ok, code }` has wire tag 11 with codes `Ok = 0`,
   `Rejected = 1`, `Unsupported = 2`, and `Limit = 3`; `ok` must agree with the
@@ -626,9 +349,8 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   validates. Other suites stay on userspace TLS before the server touches the
   socket.
   Direct kTLS needs two direction pipe permits from the same process-wide
-  `Arc<Semaphore>` permit pool and pipe-size budget used by v1 Vision splice
-  pipes. The server shares it with
-  `V2ServerConfig::with_direct_splice_budget`. The pool sizes from
+  `Arc<Semaphore>` permit pool and pipe-size budget. The server configures it
+  with `V2ServerConfig::with_direct_splice_budget`. The pool sizes from
   `max_connections` and `pipe-user-pages-soft` with a 1024-page reserve. Direct
   uses `min(shared pipe size, 128 KiB)` rounded down to a valid power-of-two
   size of at least 4 KiB. If fewer than 2 permits are available or no valid
@@ -639,7 +361,6 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   The local pool keeps the 1024-page reserve, uses a 16384-page fallback when
   the sysctl is unreadable, treats only `soft = 0` as unlimited, and targets
   128 KiB down to 4 KiB. It falls back to userspace TLS when no budget fits.
-  Total v1 and v2 splice pipes stay within one budget.
   The pre-check also processes any complete buffered records and verifies that
   rustls has no pending plaintext or queued TLS output before `setsockopt`.
   rustls does not expose its deframer's remaining ciphertext count, so a
@@ -715,8 +436,8 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   signals only an explicit `DirectAck(Unsupported)`; `beam-tun` falls back to
   the mux and caches a 60 s server-wide cooldown. `DirectError::Ambiguous`
   signals a pre-`AuthAck` close, reset, truncation, or auth rejection, or a
-  pre-`DirectAck` close or reset after `AuthAck` (a v3-like server or a
-  transient failure). It includes a peer connection reset, unexpected EOF,
+  pre-`DirectAck` close or reset after `AuthAck` (a protocol-version-3 peer or
+  a transient failure). It includes a peer connection reset, unexpected EOF,
   broken pipe, or connection abort during the TLS handshake. After `AuthAck`,
   a pre-`DirectAck` EOF, reset, broken pipe, or connection abort also returns
   `DirectError::Ambiguous`, including a clean EOF before `DirectAck`. `beam-tun`
@@ -737,7 +458,7 @@ not the listening socket. Optional `[v2]` has its own `allow_private_egress`
   write after the TLS handshake. Multi-candidate Happy Eyeballs dials send
   `AuthHello`, wait for `AuthAck` on the winning session, and only then send
   `DirectOpen`, so losing attempts never open a target. The server still sends
-  `AuthAck` before reading `DirectOpen`, so v3 peers that wait for `AuthAck`
+  `AuthAck` before reading `DirectOpen`, so protocol-version-3 peers that wait for `AuthAck`
   first remain compatible.
 
 ## DNS
@@ -761,7 +482,7 @@ silent drop, so Android's opportunistic Private DNS probe fails over promptly.
 Port 853 to any other private destination still drops silently, and other
 ports to the peer keep normal destination policy.
 
-The server resolves target and cover hostnames through the OS `getaddrinfo`
+The server resolves target hostnames through the OS `getaddrinfo`
 resolver inside the bounded 32-job DNS admission semaphore (blocking permits
 stay held past the caller deadline so a resolver outage cannot grow the
 blocking pool), with in-flight coalescing, a 300 s fixed positive cache TTL
@@ -784,107 +505,36 @@ schedule a singleflight proactive refresh-ahead once remaining TTL drops to
 `<= 25%` of original TTL. A failed refresh sleeps for 5 s before the next
 attempt. Only a positive tunneled answer with records and without `TC` can
 serve stale. The default cache entry cap is 4096 and the desktop DoH DNS idle
-pool holds up to 8 keep-alive connections. Tunneled DoH DNS dials and
-`UdpNatBridge` XUDP shards draw from the shared `RealityPool` with cold-dial
-fallback.
+pool holds up to 8 keep-alive connections. Tunneled DoH DNS dials use the
+shared v2 `Control` lane with cold-dial fallback.
 
-With Beam v2, the built-in DNS interceptor sends DoH over the v2 `Control`
-lane. An IP-literal DoH host uses a v2 IPv4 target. A DoH hostname uses a v2
-domain target, and the v2 server resolves it. The v2 mode never calls the v1
-client, the v1 `RealityPool`, or the v1 dial gate. The v2 transport applies the
-`Control` connect gate. The DoH caller's absolute query deadline bounds the
+The built-in DNS interceptor sends DoH over the v2 `Control` lane. An
+IP-literal DoH host uses a v2 IPv4 target. A DoH hostname uses a v2 domain
+target, and the v2 server resolves it. The v2 transport applies the `Control`
+connect gate. The DoH caller's absolute query deadline bounds the
 budgeted v2 `Control` open. If the deadline expires before any connect result
 (fresh connect or reused live mux) is reached, the open returns a timeout and
 records one `TcpConnect`/`Timeout` dial failure. If a connect already
 resolved, the timeout records no dial failure. Cancellation before the
 deadline records nothing. UDP/53, TCP/53 on the TUN DNS peer, the cache, query
 timeout, serve-stale grace, custom root certificates, and counters keep the
-same behavior as the v1 path. Synthesized UDP/53 replies build into buffers
+same behavior. Synthesized UDP/53 replies build into buffers
 from the engine's shared bounded TUN reply buffer pool, recycle after TUN TX,
 and are cleared by idle reclaim. Both the Rust Android engine config and the
 Android Kotlin VPN config builder support DoH over v2 for `beam2://` profiles
 when a non-blank DoH URL is configured (advertising `198.19.0.2`); blank DoH
-keeps the `1.1.1.1` UDP/53 fallback. The Kotlin builder uses the same fallback
-for v1 (`vless://`) profiles when DoH is blank.
+keeps the `1.1.1.1` UDP/53 fallback.
 
-## TLS stack, cover, and MTU
+## TLS stack and MTU
 
 - TLS is rustls 0.23 + aws-lc-rs with the `prefer-post-quantum` feature.
   Initialize `aws_lc_rs::default_provider()` at startup. Do not replace it
-  with BoringSSL or a custom TLS implementation for v1.
-- Cover parity is **SNI-level**: matching SNI, certificate, TLS 1.3/PQ group,
-  cipher behavior, and normal unauthenticated forwarding are enough. Plaintext
-  extension order and encrypted-flight size may differ; do not gate a deploy
-  on them.
-- The default cover is `whatsapp.net:443`, PQ-capable (`X25519MLKEM768`), TLS
-  1.3, AES-128-GCM, ALPN `h2`. Authenticated connections do not dial the cover.
-- Native `beam-tun` clients maintain an activity-gated pre-warmed REALITY
-  TLS pool (disabled at 0 flows; up to 4 slots at `<= 128` flows, 6 above
-  128 flows; 30 s TTL, no idle timers) shared across TCP Vision flows,
-  tunneled DNS, and XUDP shards. Each trigger spawns up to `DEFAULT_MAX_IN_FLIGHT_WARMS` (4)
-  warm tasks back to back until the pool fills or in-flight capacity is
-  reached. A warm starts only when all of these conditions hold:
-  - The host is interactive. Screen off (Android `ACTION_SCREEN_OFF`) stops
-    warming and invalidates parked entries at once. The client then closes
-    the parked sockets. The sockets do not hold FDs until the TTL. Desktop
-    has no screen signal. The interactive value stays true on desktop.
-    The screen-off gate is Android-only. Callers who pass no activity
-    tracker (`activity: None`) disable the interactive gate and the
-    user failure-streak gate. The warm-only failure-streak gate still
-    applies. Production callers pass a tracker.
-  - Battery saver is active. On Android this is
-    `PowerManager.isPowerSaveMode` (initial push plus
-    `ACTION_POWER_SAVE_MODE_CHANGED`). Battery saver stops all
-    speculative warming. It does not stop user dials. The setter only
-    stores the flag. It does not invalidate the pool. It does not
-    change the interactive state.
-  - A successful TCP dial fell within the recent-activity window: 15 s on
-    desktop profiles (above 128 flows) and 8 s on mobile profiles (at or
-    below 128 flows). The `RecentActivity` cooldown is 100 ms on all
-    profiles. Mobile profiles keep the tighter 8 s window and the
-    4-slot pool cap. All profiles burst to `headroom.min(4)` once
-    >= 2 recent dials are seen. The short cooldown starts no warm by
-    itself. A warm needs a successful user dial first. The interactive,
-    spare-permit, outage, and pool-cap gates still apply.
-    `NetworkChange` refills keep target 2 and the 3 s cooldown
-    (`WARM_COOLDOWN_MS`). Pool cap (6), the in-flight cap (4), the 30 s
-    TTL, and the spare-permit and outage gates are unchanged.
-    Isolated background syncs and push reconnects do
-    not warm. Regular polling starts at most one burst (up to 4 in-flight
-    warms, bounded by pool capacity) per cooldown.
-    After a network change invalidates the pool, a refill burst may start
-    through the same gates. An interactive false-to-true screen edge
-    (`ACTION_SCREEN_ON`) triggers the same guarded refill path as a
-    network change. The refill starts at most 2 handshakes. It keeps the
-    3 s cooldown. The interactive, failure-streak, spare-permit, and
-    failure-suppression gates apply. The refill warm does not need the
-    activity test. The host must be interactive for a refill warm. The user
-    dial-failure streak must be healthy for a refill warm. A failed warm
-    dial feeds only the warm-only failure streak. It never feeds the
-    user dial-failure streak behind `DialGate` backoff. Five warm
-    failures inside 30 s suppress refills. The suppression ends when
-    the streak ages out. A later flap then retries from a fresh streak.
-    The retry count stays bounded during an outage.
-  - The dial that triggers the warm succeeded. A failed dial does not start
-    a warm. Backoff fast-fails excess dials before the warm path.
-    A warm task re-checks the failure streak before it dials.
-    A warm already spawned when an outage begins may still complete
-    its bounded dial.
-  - The pool has an empty slot and in-flight warms below the cap of 4. At
-    least two dial permits are free at the decision. The warm acquires one
-    permit first. The warm spawns only if one permit remains after that
-    acquisition. A gate of 1 never warms. Warming never takes the last
-    dial slot from a user flow.
-  - The server can close a parked connection before the TTL expires.
-    The server waits for the VLESS request only until its handshake
-    deadline. A short `limits.handshake_timeout_ms` closes the parked
-    stream early. The generated guidance recommends 40000 ms or more. The
-    example config sets 60000 ms. Both values exceed the 30 s TTL plus one
-    handshake RTT. An authenticated parked socket holds one connection
-    permit until the server deadline. Operators who set a shorter server
-    timeout keep correct fallback behaviour. The client probes parked
-    streams at `take()` and falls back to a fresh dial. The fallback
-    wastes the warm handshake. The pool counters record the waste.
+  with BoringSSL or a custom TLS implementation.
+- The v2 listener uses TLS 1.3 with a self-signed certificate for `sni`, one
+  in-memory session ticket, and no 0-RTT early data. Clients verify the
+  certificate pin carried by the `beam2://` link. Unauthenticated connections
+  receive a normal TLS handshake and are closed when `AuthHello` is missing or
+  invalid.
 - Once no TCP flow has had activity for 60 s (so silent idle flows do not
   block it), the engine arms a one-shot 60 s reclaim epoch (~60 s after the
   last flow closes, or ~120 s after a silent live flow's last activity) and
@@ -893,44 +543,18 @@ for v1 (`vless://`) profiles when DoH is blank.
   queries keep theirs). It also shrinks empty flow containers; non-empty
   containers keep capacity. On Linux with glibc, the client epoch trim then
   calls `malloc_trim(0)` once. The server instead checks pre-auth,
-  authenticated, and XUDP counts on its 60 s tick and trims only when all
+  authenticated, and UDP counts on its 60 s tick and trims only when all
   three counts are zero. Each trim returns freed top-of-heap memory to the
   OS. It sends no RST side effects. No periodic idle timer runs on the
   client. This is a local memory change only; it makes no wire-behavior change.
 - Client upstream dials are capped at 16 concurrent handshakes at `<= 128`
   flows and 32 above 128 flows, also clamped to `max_tcp_connections` itself
-  (minimum 1, so `max_tcp_connections = 0` still allows one dial even though
-  the warm pool is disabled at 0; a smaller configured limit caps dials lower
-  still). Excess dials queue within the dial wait budget instead of failing
-  immediately.
-- `TlsStream::is_peer_gone_at_rest` treats any read that does not return
-  `WouldBlock` as a closed peer. Interrupted probes retry a bounded number
-  of times. Exhausted probes report not-gone. The pooled dial then fails
-  its VLESS open and falls back to a fresh dial. That path counts as
-  `warm_open_failed`. The probe is exact for the `beam` server. The server
-  sets `send_tls13_tickets = 0`. The server sends no bytes before the
-  VLESS request. A server that emits `NewSessionTicket` at rest retires
-  the parked stream. The client then dials fresh. The client writes no
-  payload to that stale socket.
-  One narrow race remains. The probe can miss a FIN that is still in
-  flight. The VLESS header write then succeeds locally. The first payload
-  write or read meets the reset. The local flow sees a reset. The app
-  retries the flow. No payload reaches the wrong peer. TLS protects the
-  payload. The engine counts the first-bytes failure as a late pooled
-  failure (`pool_late_failures`). Operators can measure the race window
-  from that counter.
-- Pool counters classify every spawned stream. A stream ends consumed,
-  expired, peer-gone, invalidated, or failed-open. Consumed means that the
-  VLESS open succeeded. Handout at `take()` alone is not consumption.
-  The wasted-warm ratio is wasted divided by spawned. Wasted counts
-  expired, peer-gone, invalidated, and failed-open streams. Android
-  `telemetry_json` reports `warm_attempted`, `warm_spawned`,
-  `warm_consumed`, `warm_wasted`, and `pool_late_failures`.
-  `EngineTelemetry::snapshot` reports the same pool counters. The desktop
-  status file does not carry warm counters.
-- Set `TCP_MAXSEG=1400` before connecting every target and cover socket. This
-  creates an effective advertised MSS around 1388 and avoids 1460-byte PMTU
-  black holes on some paths. Host TCP traffic is not clamped.
+  (minimum 1, so `max_tcp_connections = 0` still allows one dial; a smaller
+  configured limit caps dials lower still). Excess dials queue within the dial
+  wait budget instead of failing immediately.
+- Set `TCP_MAXSEG=1400` before connecting every target socket. This creates
+  an effective advertised MSS around 1388 and avoids 1460-byte PMTU black
+  holes on some paths. Host TCP traffic is not clamped.
 - Server accepted sockets and outbound target sockets inherit the host
   TCP congestion control. Operators enable BBR and the `fq` qdisc
   globally via sysctl (see `docs/DEPLOY.md`); the server does not force
@@ -941,7 +565,7 @@ for v1 (`vless://`) profiles when DoH is blank.
   `debug`.
 - Best-effort `TCP_FASTOPEN` (listener queue 256) on the Linux server and
   pre-connect `TCP_FASTOPEN_CONNECT` on the Linux/Android client allow cold
-  dials to carry the REALITY ClientHello in the SYN when the host kernel
+  dials to start in the SYN when the host kernel
   enables TFO (`net.ipv4.tcp_fastopen = 3`); unsupported kernels fall back
   transparently and log once at `debug`. To preserve dual-stack Happy
   Eyeballs fallback, `TCP_FASTOPEN_CONNECT` is only applied on single-candidate
@@ -970,10 +594,9 @@ for v1 (`vless://`) profiles when DoH is blank.
   saturated per-flow buffers up to 4 MiB within the global memory budget.
 - Server splice pipes target `128 KiB` (`TARGET_SPLICE_PIPE_SIZE`), doubling
   default concurrent zero-copy capacity under `pipe-user-pages-soft` to ~240
-  fully-spliced connections, and `RealityPool` arms a single one-shot TTL
-  reaper when non-empty (zero periodic idle timers).
+  fully-spliced connections.
 - Upstream client TCP options are applied after `connect` succeeds and before
-  TLS/VLESS data, and a failed option only logs at `debug` without aborting the
+  TLS data, and a failed option only logs at `debug` without aborting the
   dial. `TCP_NODELAY`, keepalive defaults, and the pre-connect
   `TCP_MAXSEG=1400` behavior are unchanged; `TCP_USER_TIMEOUT` comes from
   `BeamClientConfig` (desktop/Windows configured default 30 s, Android
@@ -983,7 +606,7 @@ for v1 (`vless://`) profiles when DoH is blank.
   `TCP_NOTSENT_LOWAT` to 256 KiB at first. An adaptive tracker then moves
   the value between 32 KiB and 256 KiB. Linux desktop sets 256 KiB at
   first. It uses an adaptive `TCP_INFO` tracker. Windows leaves
-  `TCP_NOTSENT_LOWAT` unset. The v1 client never sets `SO_SNDBUF`.
+  `TCP_NOTSENT_LOWAT` unset. The client never sets `SO_SNDBUF`.
   `SO_MAX_PACING_RATE` is off by default
   (`upstream_tcp_max_pacing_rate_bps = None`); when configured, the
   bits-per-second value is rounded down to whole bytes per second and applied
@@ -1002,24 +625,23 @@ for v1 (`vless://`) profiles when DoH is blank.
   `returned_len` is honored so older or shorter returns zero-fill missing
   fields (`complete = returned_len >= 232`). The Windows helpers return
   `Unsupported` without issuing WinSock calls. Only the client process's outer
-  TCP socket is tuned; REALITY ClientHello/SNI and cover behavior are unchanged.
-- Destination and cover dials share a process-wide 32-job DNS admission
+  TCP socket is tuned; the SNI and TLS behavior are unchanged.
+- Destination dials share a process-wide 32-job DNS admission
   limit. Address literals are dialed without a lookup, so an exhausted
   resolver budget never delays an IP target. A blocking `getaddrinfo` job
   keeps its permit after the caller's dial deadline, so a resolver outage
   cannot grow the blocking pool past that bound.
-- Relay idleness is a property of the whole connection, in both the
-  authenticated and the cover relay: a direction with nothing to read, or a
-  sink that stops accepting bytes, is retried while the opposite direction
-  keeps the shared activity clock recent, and the relay ends once the whole
-  connection has been idle for `idle_timeout`. A blocked write retries the same
+- Relay idleness is a property of the whole connection: a direction with
+  nothing to read, or a sink that stops accepting bytes, is retried while the
+  opposite direction keeps the shared activity clock recent, and the relay ends
+  once the whole connection has been idle for `idle_timeout`. A blocked write retries the same
   offset, so a slow sink cannot lose bytes, and it cannot spin: every write is
   bounded and a zero-length write ends the direction. The one-way splice relay
   shares that clock, so a stalled splice sink is kept alive and cut by the same
   rule. Once the source has finished, a sink that no longer accepts the bytes
   still buffered in the pipe ends at the 30 s shutdown deadline and reports a
   timeout, so a half-open sink is not recorded as a completed copy. That error
-  also drops the opposite Vision direction: an upload that stalls at the
+  also drops the opposite relay direction: an upload that stalls at the
   shutdown deadline truncates a download that was still working. The async
   (non-splice) copy caps its final writer shutdown the same way, at
   `min(idle_timeout, 30 s)`, so a half-open sink cannot hold an async relay
@@ -1045,9 +667,9 @@ for v1 (`vless://`) profiles when DoH is blank.
   Non-push sockets get no client keepalive. When an authenticated relay's
   whole-connection idle timeout fires, both relay paths attempt one
   best-effort clean shutdown of the client writer and target writer, bounded
-  by a shared 2 s deadline. A non-raw TLS writer sends `close_notify` before
-  FIN; a Vision writer already switched to Direct raw skips `close_notify`
-  and ends with a raw FIN. A shutdown error or timeout is logged at `debug`
+  by a shared 2 s deadline. A TLS writer sends `close_notify` before FIN; a
+  v2 Direct raw writer skips `close_notify` and ends with a raw FIN. A
+  shutdown error or timeout is logged at `debug`
   and does not replace the idle-timeout error. Both paths count that expiry
   once per direction in the `relay_shutdown_timeout` counter: only
   attempted shutdowns count (a direction dropped as a sibling before its
@@ -1056,7 +678,7 @@ for v1 (`vless://`) profiles when DoH is blank.
   does not. The counter is info-line only and never raises the periodic
   pressure warning.
 - The splice fallback is counted by cause. `splice_permit_exhausted` means the
-  Vision splice task budget was reached, and it is the only splice field that
+  Direct splice task budget was reached, and it is the only splice field that
   raises the periodic `warn`. `splice_fd_error` means a descriptor could not be
   duplicated, which is not resource pressure, so it appears in the info counter
   line only. Both feed the `splice_fallback` total on that line.
@@ -1066,7 +688,7 @@ for v1 (`vless://`) profiles when DoH is blank.
   Short exchanges stay on the async copy and use no splice permit.
   Post-raw fallback async copies (permit-exhausted or fd-demoted) start at
   4 KiB and grow to 64 KiB once 16 KiB of raw bytes have been relayed in
-  that phase (framed, cover, and generic copies stay capped at 16,645 B).
+  that phase (framed and generic copies stay capped at 16,645 B).
   The copy retries after every 1 MiB copied. The copy also retries after
   a write when 500 ms passed since the last try and bytes moved since
   that try. A freed permit then promotes the direction to splice in the
@@ -1125,10 +747,9 @@ for v1 (`vless://`) profiles when DoH is blank.
 - IPv4-compatible IPv6 destinations (`::a.b.c.d`, RFC 4291) follow IPv4 policy:
   they are mapped to the embedded IPv4 for the exclude and
   private-destination checks, as `::ffff:a.b.c.d` already is. `::1`, `::`, and
-  genuine IPv6 destinations keep their own policy. The v1 dial target is
-  unchanged: a proxied destination is still sent as the address from the
-  packet. The v2 dial normalizes IPv4-mapped and IPv4-compatible IPv6 targets
-  to IPv4. Genuine non-mapped IPv6 targets fail closed as `Ipv6Unsupported`.
+  genuine IPv6 destinations keep their own policy. The v2 dial normalizes
+  IPv4-mapped and IPv4-compatible IPv6 targets to IPv4. Genuine non-mapped
+  IPv6 targets fail closed as `Ipv6Unsupported`.
 - Inbound RST handling follows RFC 5961. Only an RST with `seq = rcv_nxt` is
   accepted and closes the flow. An in-window RST at any other sequence gets
   one challenge ACK (`seq = snd_nxt`, `ack = rcv_nxt`) and the flow stays
@@ -1165,17 +786,18 @@ TUN client for `beam`. It natively supports both **Linux** (`/dev/net/tun`
 `BeamClient` Windows Service + unelevated `beam-tray.exe`), alongside the
 platform-independent core shared with the Android `VpnService` backend.
 
-- **Protocol & cover:** pure-Rust REALITY TLS 1.3 (`rustls` + `aws-lc-rs`,
-  default cover SNI `whatsapp.net`), VLESS + Vision Direct handoff, and
-  non-blocking full-cone XUDP. A client-link (`vless://`) host rejects legacy
-  numeric IPv4 forms (for example `2130706433`, `0x7f000001`, `0177.0.0.1`)
-  unless the form is a canonical IPv4 address. Hostnames with numeric labels
-  (`node.123`, `123.example.com`) stay valid.
+- **Protocol:** Beam v2 over pure-Rust TLS 1.3 (`rustls` + `aws-lc-rs`,
+  default SNI `whatsapp.net`) with a pinned certificate, `beam2://` links,
+  the `Control`/`Bulk`/`Direct` lanes, and full-cone v2 UDP. A client-link
+  (`beam2://`) host rejects legacy numeric IPv4 forms (for example
+  `2130706433`, `0x7f000001`, `0177.0.0.1`) unless the form is a canonical
+  IPv4 address. Hostnames with numeric labels (`node.123`,
+  `123.example.com`) stay valid.
 - **Happy Eyeballs to the server:** the client resolves a hostname server
   once before the TUN exists. It races at most 16 candidates under RFC 8305
   rules with a 250 ms stagger and at most 4 attempts in flight. One shared
-  deadline bounds the race. The REALITY handshake runs on the winning
-  stream. If that handshake fails, the client tries candidates that the
+  deadline bounds the race. The TLS handshake and `AuthHello` run on the
+  winning stream. If that handshake fails, the client tries candidates that the
   race never launched, under the same deadline. It does not retry a
   candidate whose TCP connect was already attempted and aborted. If the
   first 4 attempts stall, later candidates stay unattempted in that dial;
@@ -1245,12 +867,10 @@ platform-independent core shared with the Android `VpnService` backend.
   and quotes up to 1232 bytes of the fragment, so the whole reply stays within
   the IPv6 minimum MTU of 1280. A later fragment, or a fragmented ICMPv6
   message, stays silent. TCP needs no reply because its MSS is clamped.
-- **Client XUDP sharding:** the native TUN client spreads UDP sessions
-  over lazy XUDP mux shards: 4 on desktop and 4 on mobile, clamped to
-  `1..=8`. A session stays pinned to its shard for life. A shard opens only
-  under concurrent sessions. Zero muxes exist at idle. An empty shard
-  closes while the other shards stay open. Each shard queues at most 64
-  datagrams before its mux connects.
+- **Client UDP streams:** the native TUN client opens one bounded v2 UDP
+  stream per local source `SocketAddr` on the mux and keeps it for the session
+  lifetime. An idle stream closes with `StreamClose(Normal)`. Zero UDP streams
+  exist at idle, and each stream queues at most 64 datagrams before it opens.
 - **Android validation-flap grace:** a same-handle network validation loss
   shorter than 5 s that regains validation before any handle change keeps
   flows (no native flow reset; the service still re-seats the underlying
@@ -1260,13 +880,12 @@ platform-independent core shared with the Android `VpnService` backend.
   losses), a real handle change, a lost IPv4 address or lost IPv6 `/64` prefix,
   an interface change, a degraded tunnel, a pending reset, or the `onLost`
   recovery path still resets flows. Same-handle DNS, route, or MTU-only churn keeps flows: it does not
-  invalidate existing TCP or XUDP sockets. A validation loss that never
+  invalidate existing TCP or UDP sockets. A validation loss that never
   regains triggers no validation-driven reset; the native idle and
   `TCP_USER_TIMEOUT` bounds apply.
 - **Android handover epochs:** a physical path change and a server candidate
-  update are separate signals. The path signal resets TCP flows, XUDP
-  sessions, the local DNS cache, and the REALITY warm pool, then allows one
-  gated warm refill. A candidate-only update swaps the dial candidates and
+  update are separate signals. The path signal resets TCP flows, UDP streams,
+  and the local DNS cache. A candidate-only update swaps the dial candidates and
   `exclude_ips` for future dials and resets nothing, so the DNS cache and
   active flows stay intact. Post-handover server re-resolution uses the
   candidate-only update, never a second reset. One handover therefore emits
@@ -1276,12 +895,11 @@ platform-independent core shared with the Android `VpnService` backend.
 - **Limit visibility:** a rejected SYN over `max_tcp_connections` logs a
   rate-limited `warn` (2 lines per 10 s), and a full UDP session table logs a
   rate-limited `info` (1 line per 30 s). Both lines carry the number of
-  suppressed lines, so a flood cannot fill the journal. On Android, v1 keeps
-  `max_tcp_connections` at `64..=256` and sizes the UDP session table to
-  `clamp(max_tcp_connections, 64, 128)`. A v2 Android config clamps
-  `max_tcp_connections` to `DEFAULT_MAX_STREAMS_PER_LANE` (128) and sizes the
-  UDP session table to `clamp(max_tcp_connections, 64, 96)`. On desktop v2,
-  `max_tcp_connections` clamps to `DEFAULT_MAX_STREAMS_PER_LANE` (128). The UDP
+  suppressed lines, so a flood cannot fill the journal. A v2 Android config
+  clamps `max_tcp_connections` to `DEFAULT_MAX_STREAMS_PER_LANE` (128) and
+  sizes the UDP session table to `clamp(max_tcp_connections, 64, 96)`. On
+  desktop v2, `max_tcp_connections` clamps to
+  `DEFAULT_MAX_STREAMS_PER_LANE` (128). The UDP
   session cap is an upper bound of
   `max_streams_per_lane - min(32, max_streams_per_lane)`; an explicit lower
   `limits.max_udp_sessions` value stays unchanged. The default cap is 96 at 128
@@ -1317,7 +935,7 @@ platform-independent core shared with the Android `VpnService` backend.
   AAAA queries always get an immediate empty NOERROR answer: IPv4-only is
   unconditional. `reject_quic = true` by default
   (immediate ICMP/ICMPv6 Port Unreachable on UDP/443 so browsers fall back
-  cleanly to TCP/HTTPS + Vision Direct). The derived TUN DNS peer
+  cleanly to TCP/HTTPS). The derived TUN DNS peer
   also serves RFC 1035 DNS-over-TCP on port 53 from the same resolver. It
   bounds each framed query to 16 KiB and serves queries in order, returning the
   full DoH upstream response and keeping EDNS0 DO for queries up to 16 KiB.
@@ -1338,7 +956,7 @@ platform-independent core shared with the Android `VpnService` backend.
 - **Always-on resilience & crash contract:** fail-closed kill-switch split
   routes (`0.0.0.0/1`, `128.0.0.0/1`, `::/1`, `8000::/1`), automatic physical
   gateway & wake-from-sleep detection that migrates excluded routes, sends
-  immediate `TCP RST` to dead flows, resets XUDP/DNS, and publishes live
+  immediate `TCP RST` to dead flows, resets UDP streams and DNS, and publishes live
   state + RTT to `/run/beam-client/status` for `clients/linux-tray/tray.c`.
   Because the TUN interface is process-scoped (non-persistent), an abrupt
   crash (`SIGKILL`/OOM) causes the kernel to tear down `beamtun0` and its split
@@ -1390,10 +1008,11 @@ Two dated audit documents were consolidated here and deleted; their full
 text remains in git history.
 
 **State-machine audit (2026-11-11).** It inventoried 21 lifecycle machines
-plus 11 supporting stateful mechanisms. Explicit types today
-(`VisionReaderMode`, `SessionStatus`, `SessionTable`, `CloseReason`,
-`MuxError`, `ConnectionOutcome`, and similar) are outcomes and containers,
-not phases. Most logical state is still implicit, spread over booleans,
+plus 11 supporting stateful mechanisms of the then-current server and client.
+Explicit types at that time (`VisionReaderMode`, `SessionStatus`,
+`SessionTable`, `CloseReason`, `MuxError`, `ConnectionOutcome`, and similar)
+are outcomes and containers, not phases. The v1-only types were removed with
+the v1 removal commit. Most logical state is still implicit, spread over booleans,
 counters, table membership, and permit ownership (two to five variables per
 state); the standing risk is an edit updating one source of truth and
 missing another. The agreed direction, not yet a completed refactor, is one
@@ -1405,11 +1024,11 @@ replay-counter fixes, and the teardown guard that releases sessions,
 sockets, and permits on handler cancellation or panic.
 
 **Stress findings (2026-11).** Thirteen lab findings were recorded; all are
-resolved except #12 (rootless Android BBR, tracked in
-[`clients/TODO.md`](../clients/TODO.md)). Resolved items include the XUDP
-idle-pin, mux head-of-line blocking, reply-budget coupling, handshake
-deadline, and cover-slot pinning fixes. Remaining evidence gaps: a non-zero
-`xudp_send_dropped` increment is covered by unit tests only (no live
-observation), a client-initiated FIN is not exercised end to end, stable
-Vision promotion still lacks privileged splice/cgroup measurements, and
-exhaustive fuzzing is not claimed (short campaigns are clean).
+resolved except #12 (rootless Android BBR). Resolved items include the v1
+XUDP idle-pin, mux head-of-line blocking, reply-budget coupling, handshake
+deadline, and cover-slot pinning fixes. The v1 stack was removed afterwards;
+the old TODO note was deleted with it. Remaining evidence gaps: a non-zero
+UDP send-drop increment is covered by unit tests only (no live observation),
+a client-initiated FIN is not exercised end to end, Direct promotion still
+lacks privileged splice/cgroup measurements, and exhaustive fuzzing is not
+claimed (short campaigns are clean).

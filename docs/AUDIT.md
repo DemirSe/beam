@@ -1,13 +1,12 @@
 # Hardening pass, 2026-11-11
 
-> **Historical record.** This audit documents the 2026-11-11 hardening pass.
-> I1 and I2 below were later diagnosed and fixed in-tree.
-> Run IDs from retired experiment workflows no longer resolve; they are kept as
-> historical evidence only. Several referenced files and workflows have since
-> been removed (see the stale-reference notes below). Current `fuzz/Cargo.toml`
-> defines twelve fuzz targets: `client_hello`, `reality_auth`, `vless`, `vision`,
-> `xudp`, `config`, `reality_cert`, `tun_packet`, `client_link`, `v2_frame`,
-> `v2_auth`, and `v2_link`.
+> **Historical record.** This audit documents the 2026-11-11 hardening pass on
+> the then-current v1 stack. I1 and I2 below were later diagnosed and fixed
+> in-tree. Run IDs from retired experiment workflows no longer resolve; they
+> are kept as historical evidence only. Several referenced files and workflows
+> have since been removed, including the entire v1 REALITY/VLESS/Vision/XUDP
+> transport and `lab-hosted.yml`. Current `fuzz/Cargo.toml` defines five fuzz
+> targets: `config`, `tun_packet`, `v2_frame`, `v2_auth`, and `v2_link`.
 
 Actions-only audit of the beam server. Every claim below came from a GitHub
 Actions run in this repository: a finding is reproduced red, documented, fixed,
@@ -20,11 +19,11 @@ executed. Branch: `dev`; deployment untouched.
   script, so any run is reproducible from its commit alone.
 - `dev-audit` runs format, clippy, the debug suite, and the release suite on every
   push, with `pipefail`, so a failing suite cannot report a green step.
-- Probes use the real client via `tests/stress/vless_client.py` (now removed).
-  That harness started beam plus a checksum-pinned sing-box (v1.14.4) and derived the
-  REALITY public key from the
-  example fixture with a pure-Python X25519 that carries the RFC 7748
-  known-answer test. It speaks SOCKS5 with IPv4, IPv6, and domain destinations.
+- Probes used the real v1 client via `tests/stress/vless_client.py` (now
+  removed with the v1 transport). That historical harness started beam plus a
+  checksum-pinned sing-box (v1.14.4) and derived the REALITY public key from
+  the example fixture with a pure-Python X25519. It spoke SOCKS5 with IPv4,
+  IPv6, and domain destinations.
 
 ## F1 — mux teardown skipped on cancellation (fixed)
 
@@ -75,7 +74,9 @@ persistent update) and sing-vmess (the writer repeats the destination on every
 packet) and returned **NOT A BUG**. The behaviour is now documented in `README.md`
 and pinned by four tests.
 
-## Negative results
+## Negative results (historical v1 runs)
+
+These results were collected on the v1 transport before it was removed.
 
 |Probe|Run(s)|Result|
 |---|---|---|
@@ -94,7 +95,7 @@ and pinned by four tests.
 |Admission saturation (max_connections = 1, three concurrent dials), SIGKILL, immediate restart|42931924765|One admitted, two rejected, recovery after release, port rebound in 50 ms|
 |Real HTTPS through the tunnel (2 MiB, self-signed server)|42932496207, 42932725508|Every fetch byte-exact and six raw-handoff lines, so Vision Direct engaged|
 |Fuzz: seven targets at the time (ten minutes each, ASAN)|42928333509|All seven completed with no crash|
-|Fuzz round two: xudp, legacy_udp (`legacy_udp` target no longer exists), vless, client_hello (twenty minutes each)|42932207100|All four completed with no crash. Current `fuzz/Cargo.toml` has twelve targets|
+|Fuzz round two: xudp, legacy_udp (`legacy_udp` target no longer exists), vless, client_hello (twenty minutes each)|42932207100|All four completed with no crash. Current `fuzz/Cargo.toml` has five targets|
 
 ## Historical: a stall seen in the soak (later diagnosed)
 
@@ -146,7 +147,7 @@ signal the soak produced, and the soak no longer restarts the client by default
 (`e15bf92`) - restart behaviour is covered by the admission campaign, which kills
 the server rather than the client.
 
-## Not a defect: client-initiated FIN through sing-box
+## Not a defect: client-initiated FIN through sing-box (historical)
 
 A client that sends a payload and half-closes is reset rather than served:
 sing-box does not propagate the FIN, and beam then reports `Connection reset by
@@ -190,9 +191,7 @@ CI, PR, and lab workflows are being redesigned from scratch; see `AGENTS.md`.
 
 ## Open items after this pass
 
-- Non-zero `xudp_send_dropped` was not exercised end-to-end; the field's visibility
-  is proven, its increment is covered only by the unit test.
-- Client-initiated FIN is unverifiable through the current client harness.
-- XUDP oversize frames close the mux by design (8192-byte client contract); not a
-  defect, but a buggy client can drop its own multiplexed stream.
+- Non-zero `xudp_send_dropped` was not exercised end-to-end on the v1 stack;
+  that v1 counter and its transport were removed.
+- A client-initiated FIN is not exercised end to end by the current harness.
 - Replay in-flight peaks and cache occupancy are still not exported.

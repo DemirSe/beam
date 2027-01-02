@@ -22,7 +22,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 DEPLOY = ROOT / "deploy"
 FIREWALL = DEPLOY / "beam-hardening.nft"
-# Kernel default ephemeral range. beam's XUDP session sockets do not filter
+# Kernel default ephemeral range. beam's v2 UDP session sockets do not filter
 # the reply source (full-cone parity), so admitting this range inbound lets a
 # third party inject into a live client flow (#261).
 EPHEMERAL = (32768, 60999)
@@ -449,11 +449,17 @@ class NativeClientUnitTest(unittest.TestCase):
         self.assertEqual(tun_name, "beamtun0")
         self.assertTrue(unit[("Service", "ExecStart")].endswith("/beam-client -c /etc/beam/client.toml"))
 
-        for section in ("server", "tun", "dns", "limits", "log"):
+        for section in ("tun", "dns", "limits", "log"):
             self.assertTrue(
                 any(name == section for name, _ in cfg),
                 f"{section} section missing from the example config",
             )
+        self.assertIn((None, "v2_link"), cfg, "v2_link missing from the example config")
+        self.assertIn("beam2://", cfg[(None, "v2_link")])
+        self.assertFalse(
+            any(name == "server" for name, _ in cfg),
+            "v1 [server] section must not be in the example config",
+        )
 
         mtu = int(cfg[("tun", "mtu")])
         self.assertGreaterEqual(mtu, 576)

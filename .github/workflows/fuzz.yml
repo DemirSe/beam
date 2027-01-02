@@ -31,24 +31,10 @@ jobs:
         run: cargo fmt --manifest-path fuzz/Cargo.toml --all --check
       - name: Build fuzz targets
         run: cargo fuzz build
-      - name: Run client_hello
-        run: cargo fuzz run client_hello -- -max_total_time=60 -timeout=10
-      - name: Run reality_auth
-        run: cargo fuzz run reality_auth -- -max_total_time=60 -timeout=10
-      - name: Run vless
-        run: cargo fuzz run vless -- -max_total_time=60 -timeout=10
-      - name: Run vision
-        run: cargo fuzz run vision -- -max_total_time=60 -timeout=10
-      - name: Run xudp
-        run: cargo fuzz run xudp -- -max_total_time=60 -timeout=10
       - name: Run config
         run: cargo fuzz run config -- -max_total_time=60 -timeout=10
-      - name: Run reality_cert
-        run: cargo fuzz run reality_cert -- -max_total_time=60 -timeout=10
       - name: Run tun_packet
         run: cargo fuzz run tun_packet -- -max_total_time=60 -timeout=10
-      - name: Run client_link
-        run: cargo fuzz run client_link -- -max_total_time=60 -timeout=10
       - name: Run v2_frame
         run: cargo fuzz run v2_frame -- -max_total_time=60 -timeout=10
       - name: Run v2_auth

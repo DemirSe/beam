@@ -1,9 +1,10 @@
 name: windows-live-e2e
 
 # Manual-only live end-to-end test of the native Windows client on
-# windows-latest against a remote VPS. Reads the client link ONLY from the
-# Actions secret BEAM_LIVE_VLESS_LINK (never as an input, never logged) and
-# always restores runner connectivity via try/finally + uninstall.
+# windows-latest against a remote VPS. Reads the client beam2:// link ONLY from
+# the Actions secret BEAM_LIVE_VLESS_LINK (secret name kept stable; never as an
+# input, never logged) and always restores runner connectivity via
+# try/finally + uninstall.
 
 on:
   workflow_dispatch:
@@ -125,11 +126,11 @@ jobs:
           BEAM_LIVE_VLESS_LINK: ${{ secrets.BEAM_LIVE_VLESS_LINK }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:BEAM_LIVE_VLESS_LINK)) {
-            Write-Error 'BEAM_LIVE_VLESS_LINK is empty or unset. Set it in the repository secrets and re-dispatch.'
+            Write-Error 'BEAM_LIVE_VLESS_LINK is empty or unset. Set the beam2:// link in the repository secrets and re-dispatch.'
             exit 1
           }
-          if ($env:BEAM_LIVE_VLESS_LINK -notmatch '^vless://') {
-            Write-Error 'BEAM_LIVE_VLESS_LINK does not start with vless://.'
+          if ($env:BEAM_LIVE_VLESS_LINK -notmatch '^beam2://') {
+            Write-Error 'BEAM_LIVE_VLESS_LINK does not start with beam2://.'
             exit 1
           }
           Write-Host 'Live secret is present; starting the live end-to-end run.'

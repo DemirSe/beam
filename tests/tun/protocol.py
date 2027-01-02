@@ -1204,7 +1204,7 @@ def case_udp_alt_source(args) -> int:
     warnings: list[str] = []
     if replies == 0:
         warnings.append(
-            "the alternate-source reply was dropped (XUDP full-cone limitation)"
+            "the alternate-source reply was dropped (v2 UDP full-cone limitation)"
         )
     elif not alt_source:
         warnings.append(f"replies came from {sorted(sources)}, wanted {args.expected_source}")
@@ -1239,14 +1239,13 @@ def case_udp_alt_source(args) -> int:
 def case_udp_idle_resume(args) -> int:
     """Send, stay silent past the server's UDP idle clock, then resume.
 
-    The server caps an XUDP session at its UDP idle clock (60 s by default,
-    `MAX_UDP_IDLE_TIMEOUT` in `crates/beam/src/main.rs`). A client keeps its
-    own NAT mapping for longer, so the first datagram after a long silence can
-    land in a session the server already closed. The contract is recovery,
-    not zero loss: one lost datagram is a WARN, and no echo inside the retry
-    budget is a FAIL.
+    The server caps a v2 UDP session at its UDP idle clock (60 s by default).
+    A client keeps its own NAT mapping for longer, so the first datagram after
+    a long silence can land in a session the server already closed. The
+    contract is recovery, not zero loss: one lost datagram is a WARN, and no
+    echo inside the retry budget is a FAIL.
 
-    With XUDP this covers the XUDP session clock. The 70 s case sits just
+    This covers the v2 UDP session clock. The 70 s case sits just
     past the 60 s
     clock; the 600 s case covers a long quiet tunnel, where the client has kept
     no state for minutes. A cap raised above the idle window makes a case pass
@@ -2010,7 +2009,7 @@ def build_parser() -> argparse.ArgumentParser:
     item.add_argument("--drain", type=float, default=2.0)
 
     # Saturating upload: 20 000 x 1200 B at 2 000 pps offers ~19 Mbit/s for
-    # 10 s, the regime clients/TODO.md tested. The 1200 B size keeps the inner
+    # 10 s. The 1200 B size keeps the inner
     # datagram under the TUN MTU so the case measures the tunnel, not fragment
     # reassembly.
     item = common("udp-upload-20mbit", case_udp_realtime)

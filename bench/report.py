@@ -74,7 +74,7 @@ SCENARIO_META = {
     "tcp-dl-4": {"label": "TCP download, 4 flows", "unit": "Mbit/s"},
     "tcp-ul-1": {"label": "TCP upload, 1 flow", "unit": "Mbit/s"},
     "tcp-ul-4": {"label": "TCP upload, 4 flows", "unit": "Mbit/s"},
-    "https-bulk": {"label": "HTTPS Vision Direct, 64 MiB", "unit": "MiB/s"},
+    "https-bulk": {"label": "HTTPS Direct, 64 MiB", "unit": "MiB/s"},
     "udp-echo": {"label": "UDP echo", "unit": "kpps"},
     "dns-a": {"label": "DNS A over UDP", "unit": "ms"},
     "h3-latency": {"label": "QUIC/HTTP3 requests", "unit": "ms"},
@@ -381,7 +381,7 @@ def build(
     results = load_results(run_dir)
     if meta.get("large_file"):
         mib = meta["large_file"].get("bytes", 0) / 1048576.0
-        SCENARIO_META["https-bulk"]["label"] = f"HTTPS Vision Direct, {mib:.0f} MiB"
+        SCENARIO_META["https-bulk"]["label"] = f"HTTPS Direct, {mib:.0f} MiB"
     arms_present = sorted({
         item.get("arm") for item in results if isinstance(item.get("arm"), str) and item.get("arm")
     })
@@ -720,7 +720,7 @@ def build(
     )
     rows["resources"].append(
         {
-            "label": "Server CPU per GiB, HTTPS Vision Direct",
+            "label": "Server CPU per GiB, HTTPS Direct",
             "stock": fmt_stats(https_cpu_stock, "s/GiB"),
             "beam": fmt_stats(https_cpu_beam, "s/GiB"),
             "ratio": fmt_ratio(ratio(https_cpu_beam, https_cpu_stock)),
@@ -1408,8 +1408,8 @@ def render_markdown(summary: dict, *, ratio_only: bool = False) -> str:
         "(1-minute average)."
     )
     lines.append(
-        "- Client: beam-client full TUN, "
-        "VLESS + REALITY + Vision, XUDP; byte-identical config for both arms."
+        "- Client: beam-client full TUN over Beam v2 TCP + TLS 1.3; "
+        "byte-identical config for both arms."
     )
     binaries = meta.get("binaries", {})
     for name in ("beam", "baseline", "iperf3", "h3_origin"):

@@ -116,10 +116,10 @@ Agents write and maintain this repository. These rules keep the repository corre
 - After a parser change, run the relevant fuzz target.
 - Run short checks on the development machine.
 - Run lab, TUN, stress, bench, and protocol campaigns on GitHub Actions.
-- Old long lab-hosted runs are NOT to be executed as-is; CI, PR, and lab workflows are being redesigned cleanly from scratch.
+- The retired `lab-hosted.yml` workflow is deleted; CI, PR, and lab workflows are being redesigned cleanly from scratch.
 - Record the commit, purpose, and success criteria for each Actions run.
 - Use `scripts/gh-watch.sh` for a long Actions run.
-- Do not dispatch the retired `lab-hosted.yml` as-is; wait for the redesigned workflow.
+- Do not recreate or dispatch the retired `lab-hosted.yml`; wait for the redesigned workflow.
 - Record the exact name of each failed local test in the report.
 - Require a pass from the matching Actions job before you merge after a local host failure.
 
@@ -140,7 +140,7 @@ CAUTION: A wrong push to prod can stop the production host.
 - Move a commit to `prod` only after all tests pass.
 - `prod` stays on v1 until the full v2.0 milestone passes and the owner explicitly approves.
 - Get a separate request and approval from the owner before each prod move.
-- Run the redesigned lab-hosted campaign before each prod move; do not use the retired `lab-hosted.yml` as-is.
+- Run the redesigned lab campaign before each prod move; do not use the retired lab-hosted workflow.
 - Run the campaign on two machines at the same time.
 - Run old version A and new version B in `A/B/A/B/A/B` order on each machine.
 - Compare the A results with the B results on each machine.
@@ -157,7 +157,7 @@ CAUTION: A wrong push to prod can stop the production host.
 ## Architecture boundaries
 
 - `beam`: program lifecycle, CLI, configuration loading, logging, and signal handling.
-- `beam-core`: REALITY, TLS record handling, VLESS, Vision, XUDP, relay logic.
+- `beam-core`: Beam v2 TLS 1.3 framing, authentication, Control/Bulk/Direct lanes, UDP, relay logic.
 - `beam-sys`: Linux, Android, and Windows low-level primitives, for example splice, io_uring, WinTun, WFP, IP Helper, and socket options.
 - `beam-tun`: client TUN packet engine, proxy TCP/IP stack, DNS, and routing.
 - `beam-client`: headless client binary, desktop service, and Windows IPC.
@@ -194,4 +194,4 @@ test(vision): cover padding flush
 - Keep secrets out of logs, errors, test fixtures, and benchmark output.
 - Compare authentication material in constant time.
 - Use the `subtle` crate for constant-time comparison.
-- Do not weaken REALITY cover behavior without a decision in `docs/COMPATIBILITY.md`.
+- Keep v2 authentication, replay, and egress behavior aligned with `docs/COMPATIBILITY.md`.

@@ -1,5 +1,5 @@
 [Unit]
-Description=beam-client native VLESS REALITY Vision and Beam v2 TUN client
+Description=beam-client native Beam v2 TUN client
 After=network-online.target systemd-resolved.service
 Wants=network-online.target
 StartLimitIntervalSec=300

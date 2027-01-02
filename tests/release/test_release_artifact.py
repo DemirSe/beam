@@ -368,12 +368,17 @@ class ReleaseArtifactTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         with tarfile.open(self.out / f"{NAME}.tar.gz") as tar:
             text = tar.extractfile("config.example.toml").read().decode()
-        self.assertIn("00000000-0000-0000-0000-000000000000", text)
+        self.assertIn("[v2]", text)
+        self.assertIn("[[v2.users]]", text)
+        self.assertIn("listen = ", text)
         self.assertNotRegex(
             text,
             r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-(?!0{12})[0-9a-f]{12}",
             "the archive carries a non-placeholder user id",
         )
+        # The v2 example key is the published all-zero sample value; beam
+        # --check rejects it until replaced with a generated key.
+        self.assertIn("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", text)
 
     def test_liveness_member_names_match_the_unit(self):
         # The unit starts the probe by absolute path; the installer copies the

@@ -6,7 +6,7 @@
 #   client ns                         server ns                     target ns
 #   10.10.1.2/24 -- vc | sc -- 10.10.1.1
 #                                     10.10.2.1/24 -- vs | ts -- 10.10.2.2/24
-#   beam-client TUN 198.18.0.1/15     VLESS+REALITY+Vision :443   HTTP :8080
+#   beam-client TUN 198.18.0.1/15     Beam v2 TCP+TLS 1.3 :443    HTTP :8080
 #   routes 10.10.2.0/24 to tun0                                   HTTPS :4443
 #                                                                 UDP echo :9999
 #                                                                 DNS :53
@@ -14,8 +14,8 @@
 #                                                                 iperf3 :5201
 #
 # The measured path never leaves the host. The client config, target services,
-# REALITY fixture, payload and CPU masks are identical for both arms; only the
-# server binary changes (baseline build vs candidate build).
+# payload and CPU masks are identical for both arms; only the server binary
+# changes (baseline build vs candidate build).
 #
 # Usage:
 #   bash bench/run.sh [--reps N] [--duration SEC] [--arms baseline,beam]
@@ -27,7 +27,6 @@
 # Environment:
 #   IPERF3        iperf3 binary (default: iperf3 from PATH)
 #   IPERF3_LIB    optional LD_LIBRARY_PATH for iperf3
-#   TEST_CONFIG   REALITY fixture (default: config.example.toml)
 #   H3_ORIGIN_BIN prebuilt tests/tun/h3-origin binary
 #   SKIP_BUILD=1  reuse target/release/beam and the H3 origin binary
 #   BENCH_RTT_MS        injected one-way delay per side (total RTT = 2x)
@@ -101,7 +100,6 @@ REPORT="${BENCH_REPORT:-1}"
 
 PYTHON="${PYTHON:-python3}"
 CACHE_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}/beam"
-TEST_CONFIG="${TEST_CONFIG:-$ROOT/config.example.toml}"
 IPERF3="${IPERF3:-iperf3}"
 IPERF3_LIB="${IPERF3_LIB:-}"
 TC="${TC:-tc}"
@@ -350,7 +348,6 @@ if [ "$INNER" != "1" ]; then
     BENCH_HTTPS_PARALLEL="$HTTPS_PARALLEL" BENCH_LOG_LEVEL="$LOG_LEVEL" \
     BENCH_SCENARIOS="$SCENARIOS" BENCH_REPORT="$REPORT" \
     BEAM_BASELINE_BIN="$BASELINE_BIN" BENCH_UDP_WINDOW="$UDP_WINDOW" BENCH_BASELINE_REF="$BASELINE_REF" \
-    TEST_CONFIG="$TEST_CONFIG" \
     BEAM_CLIENT_BIN="$BEAM_CLIENT_BIN" \
     IPERF3="$IPERF3" IPERF3_LIB="$IPERF3_LIB" TC="$TC" H3_ORIGIN_BIN="$H3_ORIGIN_BIN" \
     bash "$SELF" "${ORIGINAL_ARGS[@]}"
@@ -373,7 +370,6 @@ TARGET_ADDR="10.10.2.2/24"
 SERVER_TARGET_ADDR="10.10.2.1/24"
 TARGET_V6="fd00:2::2/64"
 SERVER_TARGET_V6="fd00:2::1/64"
-COVER="10.10.2.2:4443"
 TARGET_HOST="10.10.2.2"
 IPERF3_PORT=5201
 UDP_PORT=9999
@@ -448,7 +444,6 @@ resolve_bin() {
 for command in "$PYTHON" ip curl taskset timeout sha256sum; do
   command -v "$command" >/dev/null 2>&1 || die "required command not found: $command"
 done
-[ -f "$TEST_CONFIG" ] || die "REALITY fixture not found: $TEST_CONFIG (set TEST_CONFIG)"
 [ -c /dev/net/tun ] || die "/dev/net/tun is unavailable"
 IPERF3="$(resolve_bin "$IPERF3")" || die "iperf3 not found: $IPERF3 (set IPERF3)"
 if [ "$RTT_MS" != "0" ]; then
@@ -707,10 +702,8 @@ openssl req -x509 -newkey rsa:2048 -nodes \
   || die "openssl could not generate a TLS test key pair"
 
 "$PYTHON" "$HERE/../tests/tun/config.py" \
-  --test-config "$TEST_CONFIG" \
   --out-dir "$CONFIG_DIR" \
   --listen "$BEAM_ADDR" \
-  --cover "$COVER" \
   --beam-client \
   --log-level "$LOG_LEVEL" \
   || die "could not render the beam configs"
@@ -1038,7 +1031,7 @@ run_warmup() {
       "$IPERF3" -c "$TARGET_HOST" -p "$IPERF3_PORT" -t 2 -P 1 -l 128K -4 \
       > "$base-iperf3.log" 2>&1 || rc=1
   fi
-  # Warm-up only has to open the TLS/Vision path, not move the full payload:
+  # Warm-up only has to open the TLS path, not move the full payload:
   # a 1 MiB marker body exercises the same code as large.bin in ~1 s.
   ip netns exec tun-client taskset -c "$DRIVER_CPU" \
     curl --noproxy '*' -k -sS --http1.1 --max-time 60 \

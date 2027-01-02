@@ -1,16 +1,15 @@
 #!/usr/bin/env bash
-# Beam 3-way benchmark harness: stock sing-box vs Beam v1 vs Beam v2.
+# Beam 2-way benchmark harness: stock sing-box vs Beam v2.
 #
 # Arms:
 #   A = stock sing-box (server port 443)
-#   B = Beam v1        (server port 443)
-#   C = Beam v2        (server port 8443)
-# Order: A -> B -> C, repeated for each round (default 3 rounds, bounded 1..=10).
+#   B = Beam v2        (server port 443)
+# Order: A -> B, repeated for each round (default 3 rounds, bounded 1..=10).
 #
 # Safety:
 #   - Never reads, copies, or prints client/server config contents.
 #   - Never prints credentials, UUIDs, keys, or raw URLs with userinfo/query.
-#   - Never dispatches GitHub Actions workflows (retired lab-hosted.yml is not used).
+#   - Never dispatches GitHub Actions workflows.
 #   - --dry-run executes nothing, writes no files, makes no network calls, and
 #     exits 0 even when tools, root, network, or sing-box are absent.
 
@@ -22,15 +21,14 @@ usage() {
     cat <<'EOF'
 Usage: scripts/bench-3way.sh [options]
 
-Runs a client-side A/B/C/A/B/C benchmark of:
+Runs a client-side A/B/A/B benchmark of:
   A  stock sing-box  (server port 443)
-  B  Beam v1         (server port 443)
-  C  Beam v2         (server port 8443)
+  B  Beam v2         (server port 443)
 
 Options:
   --dry-run                 Print the exact plan and tool checks; execute nothing,
                             write no files, make no network calls; exit 0.
-  --rounds N                Number of A/B/C rounds, integer 1..=10 (default 3).
+  --rounds N                Number of A/B rounds, integer 1..=10 (default 3).
   --out DIR                 Output directory (default: bench-results/3way-<UTC>).
   --duration S              Per-TCP test wall limit in seconds, 1..=120 (default 10).
   --flows N                 Concurrent flows for multi-flow TCP test, 1..=32 (default 4).
@@ -48,9 +46,8 @@ Options:
   --beam-client-bin PATH    Beam client binary (default: target/release/beam-client).
   --beam-server-bin PATH    Beam server binary used only for size reporting
                             (default: target/release/beam).
-  --beam-v1-config PATH     Arm B client config (required for real run).
-  --beam-v2-config PATH     Arm C client config (required for real run).
-  --server-host HOST        Optional TCP preflight check for Beam host ports 443/8443
+  --beam-v2-config PATH     Arm B Beam v2 client config (required for real run).
+  --server-host HOST        Optional TCP preflight check for the Beam host port 443
                             (host is never written to reports).
   --keepalive-notes TEXT    Optional manual screen-off keepalive note (no secrets).
   --client-logs             Keep client stdout/stderr in private logs under --out/raw
@@ -61,7 +58,7 @@ Environment overrides (flags take precedence):
   BENCH_HTTP_URL, BENCH_HEALTH_URL,
   BENCH_SING_BOX_BIN, BENCH_SING_BOX_CONFIG,
   BENCH_BEAM_CLIENT_BIN, BENCH_BEAM_SERVER_BIN,
-  BENCH_BEAM_V1_CONFIG, BENCH_BEAM_V2_CONFIG,
+  BENCH_BEAM_V2_CONFIG,
   BENCH_SERVER_HOST, BENCH_KEEPALIVE_NOTES,
   BENCH_ALLOW_UNPRIVILEGED=1 (skip root check for harness development only),
   BENCH_ALLOW_NO_TUN=1 (skip new-TUN requirement; results become unverified).
@@ -182,7 +179,6 @@ sing_box_bin="${BENCH_SING_BOX_BIN:-}"
 sing_box_config="${BENCH_SING_BOX_CONFIG:-}"
 beam_client_bin="${BENCH_BEAM_CLIENT_BIN:-target/release/beam-client}"
 beam_server_bin="${BENCH_BEAM_SERVER_BIN:-target/release/beam}"
-beam_v1_config="${BENCH_BEAM_V1_CONFIG:-}"
 beam_v2_config="${BENCH_BEAM_V2_CONFIG:-}"
 server_host="${BENCH_SERVER_HOST:-}"
 keepalive_notes="${BENCH_KEEPALIVE_NOTES:-not captured; use the manual checklist in docs/BENCHMARK_3WAY.md}"
@@ -228,8 +224,6 @@ while [ "$#" -gt 0 ]; do
         --beam-client-bin=*) beam_client_bin=${1#*=} ;;
         --beam-server-bin) [ "$#" -ge 2 ] || die "--beam-server-bin requires a value"; beam_server_bin=$2; shift ;;
         --beam-server-bin=*) beam_server_bin=${1#*=} ;;
-        --beam-v1-config) [ "$#" -ge 2 ] || die "--beam-v1-config requires a value"; beam_v1_config=$2; shift ;;
-        --beam-v1-config=*) beam_v1_config=${1#*=} ;;
         --beam-v2-config) [ "$#" -ge 2 ] || die "--beam-v2-config requires a value"; beam_v2_config=$2; shift ;;
         --beam-v2-config=*) beam_v2_config=${1#*=} ;;
         --server-host) [ "$#" -ge 2 ] || die "--server-host requires a value"; server_host=$2; shift ;;
@@ -278,15 +272,13 @@ fi
 arm_label() {
     case "$1" in
         A) printf 'stock sing-box' ;;
-        B) printf 'Beam v1' ;;
-        C) printf 'Beam v2' ;;
+        B) printf 'Beam v2' ;;
     esac
 }
 
 arm_port() {
     case "$1" in
         A|B) printf '443' ;;
-        C) printf '8443' ;;
     esac
 }
 
@@ -299,9 +291,6 @@ arm_command() {
             printf '%s run -c %s' "$(show_path "$b")" "$(show_path "$c")"
             ;;
         B)
-            printf '%s -c %s' "$(show_path "${beam_client_bin:-<beam-client-missing>}")" "$(show_path "${beam_v1_config:-<beam-v1-config>}")"
-            ;;
-        C)
             printf '%s -c %s' "$(show_path "${beam_client_bin:-<beam-client-missing>}")" "$(show_path "${beam_v2_config:-<beam-v2-config>}")"
             ;;
     esac
@@ -354,14 +343,14 @@ check_readable() {
 # Dry run: print exact plan + informational tool checks, execute nothing.
 # ---------------------------------------------------------------------------
 if [ "$dry_run" -eq 1 ]; then
-    printf '=== Beam 3-way benchmark DRY RUN ===\n'
+    printf '=== Beam benchmark DRY RUN ===\n'
     printf 'nothing executed; no files written; no network calls; exit 0 regardless of missing tools\n\n'
     printf '=== configuration ===\n'
-    printf 'rounds: %s (bounded 1..=10); per-round order: A -> B -> C\n' "$rounds"
+    printf 'rounds: %s (bounded 1..=10); per-round order: A -> B\n' "$rounds"
     printf 'sequence: '
     seq_line=""
     for ((r=1; r<=rounds; r++)); do
-        for arm in A B C; do
+        for arm in A B; do
             if [ -n "$seq_line" ]; then seq_line="$seq_line,"; fi
             seq_line="${seq_line}R${r}:${arm}"
         done
@@ -376,19 +365,19 @@ if [ "$dry_run" -eq 1 ]; then
     printf 'reconnect target: <= %ss (expected 3-5s); timeout: %ss\n' "$reconnect_target" "$reconnect_timeout"
     printf 'client logs: %s\n' "$([ "$client_logs" -eq 1 ] && printf 'kept privately under --out/raw (0600)' || printf 'discarded (default)')"
     printf 'screen-off keepalive notes: manual only (no automated measurement)\n'
-    printf 'server host preflight: %s\n' "$([ -n "$server_host" ] && printf 'configured (TCP 443/8443; no network in dry-run)' || printf 'not configured (optional)')"
+    printf 'server host preflight: %s\n' "$([ -n "$server_host" ] && printf 'configured (TCP 443; no network in dry-run)' || printf 'not configured (optional)')"
     printf '\n'
 
     printf '=== arms and exact commands ===\n'
-    for arm in A B C; do
+    for arm in A B; do
         printf 'arm %s (%s), server port %s\n' "$arm" "$(arm_label "$arm")" "$(arm_port "$arm")"
         printf '  start: %s\n' "$(arm_command "$arm")"
     done
     printf '\n'
 
-    printf '=== exact per-arm measurement plan (repeated %s round(s), sequence A/B/C/A/B/C... ) ===\n' "$rounds"
+    printf '=== exact per-arm measurement plan (repeated %s round(s), sequence A/B/A/B... ) ===\n' "$rounds"
     cat <<EOF
-for each round R in 1..$rounds, for each arm X in A, B, C:
+for each round R in 1..$rounds, for each arm X in A, B:
   1. snapshot existing TUN interfaces via /sys/class/net/*/tun_flags
   2. start the arm client (exact command shown in the arms table above; stdout/stderr -> /dev/null unless --client-logs)
   3. wait up to ${connect_timeout}s for: new TUN interface + HTTP 2xx/3xx from health URL + client alive
@@ -426,9 +415,8 @@ EOF
     fi
     check_binary 'arm A binary (sing-box)' "$sing_box_resolved" 1 'sing-box not found; pass --sing-box-bin'
     check_readable 'arm A config' "$sing_box_config" '<sing-box-config not set>'
-    check_binary 'arm B/C client binary' "$beam_client_bin" 1 'beam-client not found; run cargo build --release -p beam-client'
-    check_readable 'arm B config' "$beam_v1_config" '<beam-v1-config not set>'
-    check_readable 'arm C config' "$beam_v2_config" '<beam-v2-config not set>'
+    check_binary 'arm B Beam v2 client binary' "$beam_client_bin" 1 'beam-client not found; run cargo build --release -p beam-client'
+    check_readable 'arm B Beam v2 config' "$beam_v2_config" '<beam-v2-config not set>'
     check_binary 'Beam server binary (size)' "$beam_server_bin" 0 'beam server binary not found'
     printf '\n'
     printf 'dry-run complete: exit 0\n'
@@ -468,20 +456,16 @@ fi
 [ -n "$sing_box_config" ] || fail "arm A requires --sing-box-config (config content is never read or printed by this script)"
 [ -r "$sing_box_config" ] || fail "arm A config not readable: $sing_box_config"
 
-[ -n "$beam_client_bin" ] || fail "arm B/C requires --beam-client-bin"
+[ -n "$beam_client_bin" ] || fail "arm B requires --beam-client-bin"
 [ -x "$beam_client_bin" ] || fail "beam-client binary not executable: $beam_client_bin (build with: cargo build --release -p beam-client)"
-[ -n "$beam_v1_config" ] || fail "arm B requires --beam-v1-config"
-[ -r "$beam_v1_config" ] || fail "arm B config not readable: $beam_v1_config"
-[ -n "$beam_v2_config" ] || fail "arm C requires --beam-v2-config"
-[ -r "$beam_v2_config" ] || fail "arm C config not readable: $beam_v2_config"
+[ -n "$beam_v2_config" ] || fail "arm B requires --beam-v2-config"
+[ -r "$beam_v2_config" ] || fail "arm B config not readable: $beam_v2_config"
 
 server_host_configured=0
 server_tcp_443=""
-server_tcp_8443=""
 if [ -n "$server_host" ]; then
     server_host_configured=1
-    for port in 443 8443; do
-        if python3 - "$server_host" "$port" <<'PY'
+    if python3 - "$server_host" 443 <<'PY'
 import socket, sys
 try:
     sock = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=3)
@@ -489,13 +473,12 @@ try:
 except OSError:
     sys.exit(1)
 PY
-        then
-            if [ "$port" = "443" ]; then server_tcp_443=1; else server_tcp_8443=1; fi
-        else
-            if [ "$port" = "443" ]; then server_tcp_443=0; else server_tcp_8443=0; fi
-            fail "TCP preflight to Beam server port $port failed (server host redacted)"
-        fi
-    done
+    then
+        server_tcp_443=1
+    else
+        server_tcp_443=0
+        fail "TCP preflight to Beam server port 443 failed (server host redacted)"
+    fi
 fi
 
 umask 077
@@ -626,13 +609,6 @@ start_client() {
             fi
             ;;
         B)
-            if [ "$client_logs" -eq 1 ]; then
-                "$beam_client_bin" -c "$beam_v1_config" >>"$log" 2>&1 &
-            else
-                "$beam_client_bin" -c "$beam_v1_config" >/dev/null 2>&1 &
-            fi
-            ;;
-        C)
             if [ "$client_logs" -eq 1 ]; then
                 "$beam_client_bin" -c "$beam_v2_config" >>"$log" 2>&1 &
             else
@@ -770,7 +746,7 @@ run_arm() {
 
     case "$arm" in
         A) arm_binary_bytes=$sing_box_bytes ;;
-        B|C) arm_binary_bytes=$beam_client_bytes ;;
+        B) arm_binary_bytes=$beam_client_bytes ;;
     esac
 
     ERR_ACC=""
@@ -996,11 +972,11 @@ PY
 }
 
 # ---------------------------------------------------------------------------
-# Execute rounds in A/B/C order
+# Execute rounds in A/B order
 # ---------------------------------------------------------------------------
 seq_counter=0
 for ((round=1; round<=rounds; round++)); do
-    for arm in A B C; do
+    for arm in A B; do
         seq_counter=$((seq_counter + 1))
         run_arm "$round" "$seq_counter" "$arm"
     done
@@ -1017,7 +993,7 @@ python3 - "$out_dir" "$runs_tsv" "$rounds" "$duration" "$flows" \
     "$reconnect_target" "$tun_required" "$is_root" "$unprivileged_override" "$no_tun_override" \
     "$keepalive_notes" "$sing_box_resolved" "$sing_box_bytes" \
     "$beam_client_bin" "$beam_client_bytes" "$beam_server_bin" "$beam_server_bytes" \
-    "$server_host_configured" "$server_tcp_443" "$server_tcp_8443" "$client_logs" <<'PY'
+    "$server_host_configured" "$server_tcp_443" "$client_logs" <<'PY'
 import datetime
 import json
 import os
@@ -1030,7 +1006,7 @@ import sys
     is_root, unpriv_override, no_tun_override, keepalive_notes,
     sing_box_bin, sing_box_bytes, beam_client_bin, beam_client_bytes,
     beam_server_bin, beam_server_bytes, server_host_configured,
-    server_tcp_443, server_tcp_8443, client_logs,
+    server_tcp_443, client_logs,
 ) = sys.argv[1:]
 
 def to_int(v):
@@ -1182,7 +1158,7 @@ metric_paths = [
 ]
 
 arm_summary = {}
-for arm in ("A", "B", "C"):
+for arm in ("A", "B"):
     arm_runs = [r for r in runs if r["arm"] == arm]
     metrics = {}
     for key, path in metric_paths:
@@ -1213,16 +1189,8 @@ arms_meta = {
         "server_binary_bytes": sing_sz,
     },
     "B": {
-        "label": "Beam v1",
-        "server_port": 443,
-        "client_binary": beam_client_bin or None,
-        "client_binary_bytes": beam_client_sz,
-        "server_binary": beam_server_bin or None,
-        "server_binary_bytes": beam_server_sz,
-    },
-    "C": {
         "label": "Beam v2",
-        "server_port": 8443,
+        "server_port": 443,
         "client_binary": beam_client_bin or None,
         "client_binary_bytes": beam_client_sz,
         "server_binary": beam_server_bin or None,
@@ -1232,12 +1200,12 @@ arms_meta = {
 
 notes = [
     "A and B both use server port 443; this harness is client-side only. Use separate server hosts/IPs for A and B or an operator-controlled server switch between arms.",
-    "Order is A/B/C repeated per round; default 3 rounds = 9 runs. All failed or partial runs are retained in the summary.",
+    "Order is A/B repeated per round; default 3 rounds = 6 runs. All failed or partial runs are retained in the summary.",
     "Peak RSS is /proc/<pid>/status VmHWM and CPU is /proc/<pid>/stat utime+stime for the client process only; server load is not captured.",
     "Reconnect is measured as time from client restart to new TUN interface plus HTTP health success; target is <= reconnect_target seconds (expected 3-5s).",
     "TCP throughput uses bounded curl transfers through the full TUN; UDP metrics use DNS queries through the tunnel with linear-interpolated percentiles and mean absolute consecutive RTT difference as jitter.",
     "Client stdout/stderr is discarded unless --client-logs is set; config contents and traffic are never read or captured; URLs are reported with path/query/userinfo redacted.",
-    "No GitHub Actions workflow is dispatched by this script; the retired lab-hosted.yml is never used.",
+    "No GitHub Actions workflow is dispatched by this script.",
 ]
 if unpriv_override:
     notes.append("BENCH_ALLOW_UNPRIVILEGED=1 was set: root check bypassed; results may not reflect full-TUN behavior.")
@@ -1245,12 +1213,12 @@ if no_tun_override:
     notes.append("BENCH_ALLOW_NO_TUN=1 was set: TUN detection requirement bypassed; tunnel verification is unverified.")
 
 doc = {
-    "schema": "beam-bench-3way/v1",
+    "schema": "beam-bench-2way/v1",
     "generated_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     "config": {
         "rounds": int(rounds),
-        "order_per_round": ["A", "B", "C"],
-        "order": "A/B/C repeated per round",
+        "order_per_round": ["A", "B"],
+        "order": "A/B repeated per round",
         "tcp_duration_seconds": int(duration),
         "tcp_multi_flows": int(flows),
         "http_url": http_safe,
@@ -1267,7 +1235,6 @@ doc = {
         "server_preflight": {
             "host_configured": flag(server_host_configured),
             "tcp_443_ok": opt_bool(server_tcp_443),
-            "tcp_8443_ok": opt_bool(server_tcp_8443),
         },
     },
     "arms": arms_meta,
@@ -1327,10 +1294,10 @@ def fmt_stat(stat_obj, digits=2):
     return "%s (%s..%s)" % (med, lo, hi)
 
 md = []
-md.append("# 3-Way Benchmark Summary: stock sing-box vs Beam v1 vs Beam v2")
+md.append("# Benchmark Summary: stock sing-box vs Beam v2")
 md.append("")
 md.append("- Generated (UTC): %s" % doc["generated_at_utc"])
-md.append("- Order: A/B/C repeated per round; rounds: %s; total runs: %s" % (rounds, len(runs)))
+md.append("- Order: A/B repeated per round; rounds: %s; total runs: %s" % (rounds, len(runs)))
 md.append("- TCP test: %ss per flow; multi-flow count: %s" % (duration, flows))
 md.append("- HTTP target: `%s` (path/query redacted)" % http_safe)
 md.append("- Health URL: `%s` (path/query redacted)" % health_safe)
@@ -1346,7 +1313,7 @@ md.append("## Arms, ports, and binary sizes")
 md.append("")
 md.append("| Arm | Role | Server port | Client binary | Client size | Server binary | Server size |")
 md.append("|---|---|---:|---|---:|---|---:|")
-for arm in ("A", "B", "C"):
+for arm in ("A", "B"):
     a = arms_meta[arm]
     md.append("| %s | %s | %s | `%s` | %s | `%s` | %s |" % (
         arm, a["label"], a["server_port"],
@@ -1354,43 +1321,41 @@ for arm in ("A", "B", "C"):
         a["server_binary"] or "n/a", fmt_size(a["server_binary_bytes"]),
     ))
 md.append("")
-md.append("Note: Beam v1 and Beam v2 share the same client and server binaries; v2 uses the side-by-side listener on port 8443. A and B both require server port 443, so use separate server hosts/IPs or an operator-controlled server switch outside this harness.")
+md.append("Note: A and B both require server port 443, so use separate server hosts/IPs or an operator-controlled server switch outside this harness.")
 md.append("")
 md.append("## Aggregate metrics (median, min..max across runs)")
 md.append("")
-md.append("| Metric | A: stock sing-box | B: Beam v1 | C: Beam v2 |")
-md.append("|---|---|---|---|")
+md.append("| Metric | A: stock sing-box | B: Beam v2 |")
+md.append("|---|---|---|")
 def s_cell(arm, key, digits=2):
     return fmt_stat(arm_summary[arm]["metrics"][key], digits)
-md.append("| Runs (ok / partial / failed) | %d / %d / %d | %d / %d / %d | %d / %d / %d |" % (
+md.append("| Runs (ok / partial / failed) | %d / %d / %d | %d / %d / %d |" % (
     arm_summary["A"]["runs_ok"], arm_summary["A"]["runs_partial"], arm_summary["A"]["runs_failed"],
     arm_summary["B"]["runs_ok"], arm_summary["B"]["runs_partial"], arm_summary["B"]["runs_failed"],
-    arm_summary["C"]["runs_ok"], arm_summary["C"]["runs_partial"], arm_summary["C"]["runs_failed"],
 ))
 md.append("| TCP single-flow Mbps | %s | %s | %s |" % (
-    s_cell("A", "tcp_single_mbps"), s_cell("B", "tcp_single_mbps"), s_cell("C", "tcp_single_mbps")))
+    s_cell("A", "tcp_single_mbps"), s_cell("B", "tcp_single_mbps"))))
 md.append("| TCP multi-flow Mbps | %s | %s | %s |" % (
-    s_cell("A", "tcp_multi_mbps"), s_cell("B", "tcp_multi_mbps"), s_cell("C", "tcp_multi_mbps")))
+    s_cell("A", "tcp_multi_mbps"), s_cell("B", "tcp_multi_mbps"))))
 md.append("| UDP RTT p50 ms | %s | %s | %s |" % (
-    s_cell("A", "udp_p50_ms"), s_cell("B", "udp_p50_ms"), s_cell("C", "udp_p50_ms")))
+    s_cell("A", "udp_p50_ms"), s_cell("B", "udp_p50_ms"))))
 md.append("| UDP RTT p95 ms | %s | %s | %s |" % (
-    s_cell("A", "udp_p95_ms"), s_cell("B", "udp_p95_ms"), s_cell("C", "udp_p95_ms")))
+    s_cell("A", "udp_p95_ms"), s_cell("B", "udp_p95_ms"))))
 md.append("| UDP RTT p99 ms | %s | %s | %s |" % (
-    s_cell("A", "udp_p99_ms"), s_cell("B", "udp_p99_ms"), s_cell("C", "udp_p99_ms")))
+    s_cell("A", "udp_p99_ms"), s_cell("B", "udp_p99_ms"))))
 md.append("| UDP jitter ms (mean abs delta) | %s | %s | %s |" % (
-    s_cell("A", "udp_jitter_ms"), s_cell("B", "udp_jitter_ms"), s_cell("C", "udp_jitter_ms")))
+    s_cell("A", "udp_jitter_ms"), s_cell("B", "udp_jitter_ms"))))
 md.append("| UDP loss %% | %s | %s | %s |" % (
-    s_cell("A", "udp_loss_pct"), s_cell("B", "udp_loss_pct"), s_cell("C", "udp_loss_pct")))
+    s_cell("A", "udp_loss_pct"), s_cell("B", "udp_loss_pct"))))
 md.append("| Peak RSS KiB (client) | %s | %s | %s |" % (
-    s_cell("A", "peak_rss_kib", 0), s_cell("B", "peak_rss_kib", 0), s_cell("C", "peak_rss_kib", 0)))
+    s_cell("A", "peak_rss_kib", 0), s_cell("B", "peak_rss_kib", 0))))
 md.append("| CPU %% (client, lifetime avg) | %s | %s | %s |" % (
-    s_cell("A", "cpu_percent"), s_cell("B", "cpu_percent"), s_cell("C", "cpu_percent")))
+    s_cell("A", "cpu_percent"), s_cell("B", "cpu_percent"))))
 md.append("| Reconnect seconds | %s | %s | %s |" % (
-    s_cell("A", "reconnect_seconds"), s_cell("B", "reconnect_seconds"), s_cell("C", "reconnect_seconds")))
-md.append("| Reconnect <= target | %d/%d | %d/%d | %d/%d |" % (
+    s_cell("A", "reconnect_seconds"), s_cell("B", "reconnect_seconds"))))
+md.append("| Reconnect <= target | %d/%d | %d/%d |" % (
     arm_summary["A"]["reconnect_pass"], arm_summary["A"]["reconnect_measured"],
     arm_summary["B"]["reconnect_pass"], arm_summary["B"]["reconnect_measured"],
-    arm_summary["C"]["reconnect_pass"], arm_summary["C"]["reconnect_measured"],
 ))
 md.append("")
 md.append("## Per-run results")

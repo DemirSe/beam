@@ -1,5 +1,5 @@
 [Unit]
-Description=beam VLESS REALITY Vision server
+Description=beam v2 TCP + TLS 1.3 tunnel server
 After=network-online.target nss-lookup.target
 Wants=network-online.target
 # A crash must recover without an operator: Restart=always retries forever
@@ -26,13 +26,13 @@ RestartSteps=4
 RestartMaxDelaySec=60s
 TimeoutStartSec=15s
 TimeoutStopSec=20s
-# 1024 authenticated connections + up to 1024 XUDP reply tasks/threads + the
-# blocking pool can exceed 512; memory and fd limits still bound damage.
+# 1024 authenticated connections + v2 stream/UDP tasks + the blocking pool
+# can exceed 512; memory and fd limits still bound damage.
 TasksMax=4096
 OOMPolicy=stop
 RestrictRealtime=yes
 LimitNOFILE=65536
-# Vision splice permits are sized by the pipe budget
+# Direct splice permits are sized by the pipe budget
 # (`fs.pipe-user-pages-soft`), not by this pool. This variable sizes the
 # Tokio blocking pool used by DNS resolution and file I/O.
 Environment=BEAM_MAX_BLOCKING_THREADS=256

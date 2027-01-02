@@ -29,15 +29,16 @@ its `.sha256` pin into one directory, or build one from a clean checkout with
 
    ```bash
    cp config.example.toml config.toml
-   (umask 077; ./beam generate --host your.server.example --sni example.com > identity.txt)
+   (umask 077; ./beam generate-v2 --host your.server.example > identity.txt)
    chmod 600 config.toml identity.txt
    ```
 
-   Edit `config.toml` to replace `user.id`, `reality.private_key`,
-   `reality.short_ids`, `reality.server_names`, and `reality.dest`. The
-   published sample identity in `config.example.toml` is rejected fail-closed
-   by `beam --check` and startup, so replace every identity field before
-   validating or starting. Validate it before installing:
+   Copy the emitted `[v2]` and `[[v2.users]]` blocks into `config.toml`.
+   `[v2] listen` is required; `[log]` and `[limits]` stay. Keep the generated
+   `beam2://` link for the client. The published sample `[[v2.users]] key` in
+   `config.example.toml` is rejected fail-closed by `beam --check` and
+   startup, so replace it with a generated key before validating or starting.
+   Validate it before installing:
 
    ```bash
    ./beam --check -c config.toml
@@ -65,12 +66,11 @@ its `.sha256` pin into one directory, or build one from a clean checkout with
    from the staging directory once the service is running.
 
 The installer refuses a config that still contains the published sample
-identity from `config.example.toml` (the nil `user.id`, the sample
-`reality.private_key`, or the sample `reality.short_ids[0]`, in any of
-their equivalent spellings). The scan is whole-file and fail-closed: a sample
-value appearing anywhere in the file — including in a comment — rejects the
-config, even when the identity fields themselves hold generated values.
-Generated identities are unaffected.
+identity from `config.example.toml` (the sample `[[v2.users]] key`, optionally
+padded, or in TOML escape/continuation spelling). The scan is whole-file and
+fail-closed: a sample value appearing anywhere in the file — including in a
+comment — rejects the config, even when the identity field holds a generated
+value. Generated keys are unaffected.
 
 `--allow-sample-identity` is deprecated and unconditionally rejected by
 `beam-install.sh` (exit nonzero). `beam --check` and server startup also
@@ -182,7 +182,7 @@ mode. It restarts the service only when apply restarted it. It restores
 the timer state captured before apply.
 
 The readiness check proves only five seconds of active state with
-`NRestarts=0`. It does not prove client authentication or cover reachability.
+`NRestarts=0`. It does not prove client authentication or end-to-end connectivity.
 A fault that appears later gets no automatic rollback. Apply a backup file
 by hand to return to the previous config:
 
@@ -229,10 +229,11 @@ and the `beam` system user/group.
 - **`beam-liveness.timer`** runs `/usr/local/lib/beam/liveness-check.py` every
   5 minutes (requires Python 3.11+ for stdlib `tomllib`; `beam-install.sh`
   skips enabling the timer with a warning on older Python). It reads
-  `[server].listen` and `reality.server_names[0]` from `/etc/beam/config.toml`,
-  completes a TLS handshake through `beam`, and restarts `beam.service` after
-  three consecutive unresponsive probes (15 minutes). Cover-side resets/TLS
-  errors are logged as `SKIP` so a cover outage never drops live sessions.
+  `[v2].listen` and `[v2].sni` (default `whatsapp.net`) from
+  `/etc/beam/config.toml`, completes a TLS 1.3 handshake with the v2
+  listener, and restarts `beam.service` after three consecutive unresponsive
+  probes (15 minutes). Resets or TLS errors after the probe connected are
+  logged as `SKIP` so a live process is not restarted.
 - If you stop `beam.service` intentionally for maintenance, stop
   `beam-liveness.timer` first so it does not restart the service after 15
   minutes.
@@ -245,15 +246,14 @@ provider console access open before changing SSH or firewall rules.
 
 ### Outbound egress policy
 
-`[server].allow_private_egress` defaults to `false` and fails closed. Unless
-explicitly enabled, outbound TCP target and cover dials and XUDP UDP
-destinations block the following addresses on both TCP and XUDP: loopback,
-private (RFC 1918), CGNAT (`100.64.0.0/10`), link-local and metadata
-(`169.254.0.0/16`, `169.254.169.254`, `fe80::/10`), multicast, broadcast,
-IPv6 unique-local (ULA, `fc00::/7`), documentation, and unspecified
-addresses. Keep the default on production hosts; set `allow_private_egress =
-true` only when the server must reach a private or loopback destination on a
-trusted network.
+`[v2].allow_private_egress` defaults to `false` and fails closed. Unless
+explicitly enabled, outbound TCP target dials and v2 UDP destinations block
+the following addresses on both TCP and UDP: loopback, private (RFC 1918),
+CGNAT (`100.64.0.0/10`), link-local and metadata (`169.254.0.0/16`,
+`169.254.169.254`, `fe80::/10`), multicast, broadcast, IPv6 unique-local
+(ULA, `fc00::/7`), documentation, and unspecified addresses. Keep the default
+on production hosts; set `allow_private_egress = true` only when the server
+must reach a private or loopback destination on a trusted network.
 
 ### Network and conntrack tuning
 
@@ -261,7 +261,7 @@ Apply via `/etc/sysctl.d/99-beam.conf` (load `tcp_bbr`, `sch_fq`, and
 `nf_conntrack` if built as modules):
 
 ```ini
-# Leave headroom for XUDP SO_RCVBUF requests (128 KiB * 2 per socket) and H3 bursts.
+# Leave headroom for v2 UDP socket buffers and H3 bursts.
 net.core.rmem_max = 4194304
 net.core.wmem_max = 4194304
 
@@ -277,7 +277,7 @@ net.core.somaxconn = 4096
 net.ipv4.tcp_max_syn_backlog = 8192
 net.core.netdev_max_backlog = 4096
 
-# High-concurrency Vision splice capacity. beam budgets splice permits and pipe
+# High-concurrency Direct splice capacity. beam budgets splice permits and pipe
 # buffers from this per-uid soft limit: at beam's 128 KiB target pipe size
 # (32 pages at 4 KiB), the default 16,384 pages (~64 MiB) fits 480 splice
 # directions (240 full-duplex connections) after beam's 1,024-page reserve,
@@ -304,7 +304,7 @@ tc qdisc replace dev <iface> root fq
 ```
 
 Keep `net.ipv4.tcp_mtu_probing = 0` unless a measured PMTU failure justifies
-changing it (see [COMPATIBILITY.md](COMPATIBILITY.md#tls-stack-cover-and-mtu)).
+changing it (see [COMPATIBILITY.md](COMPATIBILITY.md#tls-stack-and-mtu)).
 
 ### Firewall
 
@@ -315,8 +315,9 @@ Use a default-drop inbound policy and allow only:
 - Your SSH port (verify it matches `sshd` before enabling the firewall)
 - `beam`'s listening TCP port (default `443`)
 
-`beam` opens outbound UDP sockets on ephemeral ports. Their replies pass as
-`established,related`, so keep the inbound UDP range closed. Do not add a rule
+`beam` opens outbound UDP sockets on ephemeral ports for v2 UDP sessions.
+Their replies pass as `established,related`, so keep the inbound UDP range
+closed. Do not add a rule
 such as `udp dport 32768-60999 accept`: it admits new datagrams from any source
 into a live relay. A ready template is in
 [`deploy/beam-hardening.nft`](../deploy/beam-hardening.nft).
@@ -337,10 +338,10 @@ so rules are not flushed by a second daemon.
 
 ### Time synchronization
 
-REALITY rejects handshakes whose timestamp differs from the server clock by
-more than 300 seconds. Keep an NTP daemon (`chrony` or `systemd-timesyncd`)
-enabled and synchronized. Prefer non-smearing UTC sources if you configure
-explicit NTP servers.
+The v2 listener rejects `AuthHello` messages whose timestamp differs from the
+server clock by more than `replay_window_secs` (default 60 seconds). Keep an
+NTP daemon (`chrony` or `systemd-timesyncd`) enabled and synchronized. Prefer
+non-smearing UTC sources if you configure explicit NTP servers.
 
 ### Optional IPv4-only service drop-in
 
@@ -382,14 +383,13 @@ inspect its deltas. At most one warning is emitted per 60 s metrics tick.
 `splice_permit_exhausted` is the only splice field in that warning;
 `splice_fd_error` appears in the info-level counter line only, because a failed
 descriptor duplication is not resource pressure. Counter fields in that warning
-are deltas over the sampling window, while `replay_cache_entries_snapshot`,
-`replay_in_flight_snapshot`, `preauth_active`, and `authenticated_active` are
-periodic snapshots and `xudp_high_water` is a lifetime high-water mark. A
-warning where only `splice_permit_exhausted` increased means the Vision splice
-task budget was reached and traffic continued over the async-copy fallback
-(under sustained Vision load above the splice budget, this warning repeats once
-per interval). Descriptor duplication failures are counted separately in the
-info line as `splice_fd_error` and do not raise the warning.
+are deltas over the sampling window, while replay-cache snapshots,
+`preauth_active`, and `authenticated_active` are periodic snapshots and the
+UDP high-water counter is a lifetime high-water mark. A warning where only
+`splice_permit_exhausted` increased means the Direct splice task budget was
+reached and traffic continued over the async-copy fallback. Descriptor
+duplication failures are counted separately in the info line as
+`splice_fd_error` and do not raise the warning.
 
 To roll back to a previous release:
 
@@ -405,7 +405,7 @@ Apply such a backup file with `apply-config` to restore the old config.
 | Symptom | First check |
 |---|---|
 | `beam` will not start | `sudo runuser -u beam -- /usr/local/bin/beam --check -c /etc/beam/config.toml`, then `journalctl -u beam -n 100`. |
-| Auth fails for a valid client | Check server clock drift (`chronyc tracking` or `timedatectl`); REALITY rejects >300 s skew. |
+| Auth fails for a valid client | Check server clock drift (`chronyc tracking` or `timedatectl`); the v2 listener rejects timestamps outside the replay window. |
 | Repeated restarts, then stopped | `journalctl -u beam -n 100`; after fixing the cause, `systemctl reset-failed beam && systemctl start beam`. |
 | Stopped service comes back after 15 min | Stop `beam-liveness.timer` before a planned stop of `beam.service`. |
 | Disk filling | `journalctl --disk-usage` then `journalctl --vacuum-size=256M`. |

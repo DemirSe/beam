@@ -3,9 +3,9 @@
 
 The watchdog has three jobs, and each one has a failure that costs the owner
 a live tunnel. It must restart a beam that answers nothing. It must not
-restart a healthy beam only because the cover is unreachable, and it must not
-target an address or a cover name that the installed config does not use.
-And it must not report a restart that did not happen.
+restart a healthy beam only because the TLS handshake fails after it accepted a
+connection, and it must not target an address or an SNI that the installed
+config does not use. And it must not report a restart that did not happen.
 
 The probe and `systemctl` are stubbed, so no root, network, or host service is
 needed. The tests assert the reported verdict and the counter state, not how
@@ -28,16 +28,22 @@ DEPLOY = ROOT / "deploy"
 SCRIPT = DEPLOY / "liveness-check.py"
 UNIT = DEPLOY / "beam-liveness.service"
 BEAM_UNIT = DEPLOY / "beam.service"
-SERVER_RS = ROOT / "crates" / "beam-core" / "src" / "tls" / "server.rs"
 
 # The production config in one line, and the probe target that it implies.
 CONFIG_TEXT = """
-[server]
-listen = "0.0.0.0:443"
+[log]
+level = "warn"
 
-[reality]
-server_names = ["whatsapp.net"]
-dest = "whatsapp.net:443"
+[limits]
+max_connections = 1024
+
+[v2]
+listen = "0.0.0.0:443"
+sni = "whatsapp.net"
+
+[[v2.users]]
+name = "phone"
+key = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA"
 """
 TARGET = ("127.0.0.1", 443, "whatsapp.net")
 
@@ -63,17 +69,6 @@ def seconds(value):
         if value.endswith(suffix):
             return float(value[: -len(suffix)]) * factor
     return float(value)
-
-
-def rust_seconds(name):
-    """Read one `const NAME: Duration = Duration::from_secs(n);` from beam."""
-    match = re.search(
-        rf"const {name}: Duration = Duration::from_secs\((\d+)\);",
-        SERVER_RS.read_text(),
-    )
-    if match is None:
-        raise AssertionError(f"{SERVER_RS} has no {name} constant")
-    return float(match.group(1))
 
 
 class FakeSystemctl:
@@ -153,9 +148,9 @@ class LivenessCheckTest(unittest.TestCase):
         self.assertEqual(self.count(), 1)
         self.assertEqual(systemctl.restarts, [])
 
-    # The cover-path exception: a healthy beam must survive it.
+    # The TLS-path exception: a healthy beam must survive it.
 
-    def test_a_cover_fault_never_restarts_beam(self):
+    def test_a_tls_fault_never_restarts_beam(self):
         self.seed(self.module.LIMIT - 1)
         for exc in (
             self.module.ssl.SSLError("handshake failure"),
@@ -222,29 +217,8 @@ class LivenessCheckTest(unittest.TestCase):
 
     # The probe itself.
 
-    def test_the_cover_bound_matches_the_server(self):
-        # beam bounds the whole cover relay with one lifetime, so the probe
-        # budget is the ClientHello read, the dial, the ClientHello write, and
-        # that lifetime. COVER_IDLE_TIMEOUT is inside the lifetime, not on top.
-        bound = (
-            rust_seconds("PREAUTH_HANDSHAKE_TIMEOUT")
-            + 2 * rust_seconds("MAX_DIAL_TIMEOUT")
-            + rust_seconds("COVER_MAX_LIFETIME")
-        )
-        self.assertGreaterEqual(
-            self.module.COVER_BOUND_SECONDS,
-            bound,
-            "beam can hold a failing cover relay longer than the probe assumes",
-        )
-        self.assertGreater(
-            self.module.TIMEOUT,
-            bound,
-            "a timeout must mean that beam did not answer, not that the cover "
-            "relay is still running",
-        )
-
     def test_connect_and_handshake_share_one_deadline(self):
-        """The cover dial's cost must come out of the probe's budget.
+        """The dial's cost must come out of the probe's budget.
 
         With a timeout per stage, a slow dial and a slow handshake each get
         the full TIMEOUT, and the probe outlives the bound it claims.
@@ -263,7 +237,7 @@ class LivenessCheckTest(unittest.TestCase):
 
         def connect(address, timeout):
             self.assertLessEqual(timeout, self.module.TIMEOUT)
-            # The cover dial uses all but one second of the probe budget.
+            # The dial uses all but one second of the probe budget.
             now[0] += self.module.TIMEOUT - 1
             return fake_sock
 
@@ -355,10 +329,10 @@ class LivenessCheckTest(unittest.TestCase):
     def test_a_broken_config_never_restarts(self):
         for text in (
             "not toml at all",
-            "[server]\nlisten = 'no port'\n[reality]\nserver_names = ['whatsapp.net']\n",
-            "[server]\nlisten = '0.0.0.0:443'\n",
-            "[server]\nlisten = '0.0.0.0:443'\n[reality]\nserver_names = []\n",
-            "[server]\nlisten = '0.0.0.0:0'\n[reality]\nserver_names = ['whatsapp.net']\n",
+            "[v2]\nlisten = 'no port'\nsni = 'whatsapp.net'\n",
+            "[log]\nlevel = 'warn'\n",
+            "[v2]\nlisten = '0.0.0.0:443'\nsni = ''\n",
+            "[v2]\nlisten = '0.0.0.0:0'\nsni = 'whatsapp.net'\n",
         ):
             with self.subTest(text=text):
                 self.seed(self.module.LIMIT - 1)

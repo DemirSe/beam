@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -18,20 +17,6 @@ spec.loader.exec_module(gate)
 COMMIT = "a" * 40
 BASELINE = "b" * 40
 RUN_ID = "12345"
-WORKFLOW = ROOT / ".github" / "workflows" / "lab-hosted.yml"
-
-
-def _job(name: str) -> str:
-    lines = WORKFLOW.read_text(encoding="utf-8").splitlines()
-    start = lines.index(f"  {name}:")
-    end = next(
-        (index for index in range(start + 1, len(lines))
-         if re.fullmatch(r"  [a-z][a-z-]+:", lines[index])),
-        len(lines),
-    )
-    return "\n".join(lines[start:end])
-
-
 class GateTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -64,7 +49,7 @@ class GateTests(unittest.TestCase):
             "cases": [{"name": name, "status": "PASS"} for name in gate._protocol_cases()],
         }), encoding="utf-8")
         (protocols / "environment.txt").write_text(
-            "rtt_ms=250\nloss_pct=0\nudp_mode=xudp\n", encoding="utf-8"
+            "rtt_ms=250\nloss_pct=0\nudp_mode=v2\n", encoding="utf-8"
         )
         bench = self.root / "bench"
         bench.mkdir()
@@ -205,17 +190,17 @@ class GateTests(unittest.TestCase):
         problems = self._check()
         self.assertTrue(any("stress: failed checks" in item for item in problems))
 
-        path = self.root / "tun" / "xudp" / "results-beam.tsv"
+        path = self.root / "tun" / "v2" / "results-beam.tsv"
         rows = path.read_text(encoding="utf-8")
         path.write_text(rows.replace(f"{gate.PROBES[0]}\tPASS", f"{gate.PROBES[0]}\tFAIL"), encoding="utf-8")
         problems = self._check()
-        self.assertTrue(any(f"tun/xudp: {gate.PROBES[0]}" in item for item in problems))
+        self.assertTrue(any(f"tun/v2: {gate.PROBES[0]}" in item for item in problems))
 
     def test_a_missing_beam_client_row_fails(self) -> None:
         # The inner-datagram sizes are decided only by beam's own TUN stack,
         # so a SKIP or a missing udp-inner-size row must not pass.
         self._good()
-        path = self.root / "tun" / "xudp" / "results-beam.tsv"
+        path = self.root / "tun" / "v2" / "results-beam.tsv"
         rows = path.read_text(encoding="utf-8")
         path.write_text(
             rows.replace("udp-inner-size\tPASS", "udp-inner-size\tSKIP"),
@@ -506,40 +491,6 @@ class GateTests(unittest.TestCase):
         problems = self._check()
         self.assertTrue(any("bench: meta.json does not name" in item for item in problems))
 
-
-class WorkflowTests(unittest.TestCase):
-    def test_parallel_phases_keep_every_preprod_gate(self) -> None:
-        lab = _job("lab")
-        for phase in gate.PHASES:
-            self.assertIn(f"matrix.phase == '{phase}'", lab)
-        self.assertIn("fromJSON(inputs.suite == 'preprod' && '[\"tun\",\"protocols\",\"bench\",\"stress\"]'", lab)
-        self.assertIn("fail-fast: false", lab)
-        self.assertIn("timeout-minutes: ${{ fromJSON(inputs.job_timeout_minutes) }}", lab)
-        self.assertIn("make verify", lab)
-        self.assertIn("config_matrix.py", lab)
-        self.assertIn("python3 bench/preprod.py", lab)
-        self.assertIn('cp -a "$RUNNER_TEMP/bench-out/raw" "$stage/bench/"', lab)
-        self.assertIn("protocol_report.py", lab)
-        # The capability gate, the tool cache and the install step all skip
-        # the stress suite and preprod stress phase, which need neither.
-        self.assertEqual(lab.count("if: inputs.suite != 'stress' && matrix.phase != 'stress'"), 3)
-        self.assertIn("name: Restore pinned lab tools", lab)
-        self.assertIn("(inputs.suite != 'preprod' || matrix.phase == 'bench')", lab)
-        self.assertIn("inputs.suite == 'both' || inputs.suite == 'bench'", lab)
-        self.assertIn("name: preprod-gate-${{ github.run_id }}-${{ matrix.phase }}", lab)
-        self.assertIn("if: always() && inputs.publish && inputs.suite != 'preprod'", lab)
-
-    def test_final_gate_is_fail_closed_and_pinned(self) -> None:
-        gate_job = _job("preprod-gate")
-        self.assertIn("needs: lab", gate_job)
-        self.assertIn("if: ${{ always() && inputs.suite == 'preprod' }}", gate_job)
-        self.assertIn("ref: ${{ github.sha }}", gate_job)
-        self.assertIn("refs/remotes/origin/prod", gate_job)
-        self.assertIn("pattern: preprod-gate-${{ github.run_id }}-*", gate_job)
-        self.assertIn("merge-multiple: true", gate_job)
-        self.assertIn("LAB_RESULT: ${{ needs.lab.result }}", gate_job)
-        self.assertIn('tests/preprod/gate.py" check', gate_job)
-        self.assertNotIn("git push", gate_job)
 
 
 if __name__ == "__main__":

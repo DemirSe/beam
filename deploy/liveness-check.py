@@ -2,23 +2,22 @@
 """Liveness check for beam.
 
 A TCP connect is not enough: the kernel completes it from the listen backlog
-even when the process is stuck. This probe finishes a TLS handshake on the
-listener the service uses, so it proves that the process reads, writes, and
-reaches the cover.
+even when the process is stuck. This probe finishes a TLS 1.3 handshake on the
+v2 listener the service uses, so it proves that the process reads and writes.
 
 Every 5 minutes the timer runs this file. After three failures in a row, that
 is 15 minutes without a working handshake, the script restarts the service.
 A success resets the counter.
 
-The probe is unauthenticated, so beam relays it to the cover. A reset, an early
-EOF, or a TLS error after the probe connected means that beam accepted the
-probe and handled it, so the process is scheduling work. That is not the hung
-process this restart exists for, so the case is logged as SKIP and does not
-count toward a restart; restarting a live process would only drop live
-sessions. It does not prove that the cover is healthy, only that beam is not
-stuck.
+The probe is unauthenticated: it completes the v2 TLS 1.3 handshake and stops
+before sending AuthHello. A reset, an early EOF, or a TLS error after the probe
+connected means that beam accepted the probe and handled it, so the process is
+scheduling work. That is not the hung process this restart exists for, so the
+case is logged as SKIP and does not count toward a restart; restarting a live
+process would only drop live sessions. It does not prove a working identity,
+only that beam is not stuck.
 
-The address and cover name come from the config that the service runs. A fixed
+The address and SNI come from the config that the service runs. A fixed
 address would point a general install at a port that it does not use, and the
 refused connection would then restart a healthy beam every 15 minutes. Without
 a usable target the probe reports a failure and never restarts, because an
@@ -34,16 +33,12 @@ import tomllib
 COUNTER = "/run/beam-liveness.failures"
 LIMIT = 3
 # The unit this probe watches starts beam with this file, so it is the only
-# source of the probe address and the cover name.
+# source of the probe address and the SNI.
 CONFIG = "/etc/beam/config.toml"
 
-# beam bounds every cover step (crates/beam-core/src/tls/server.rs): 5 s for
-# the pre-auth ClientHello read, 5 s for the cover dial, 5 s for the cover
-# write, then one lifetime of COVER_MAX_LIFETIME (120 s) for the whole cover
-# relay. The relay idle timeout is inside that lifetime, not on top of it. A
-# probe deadline above that sum keeps a timeout meaning "beam itself did not
-# answer", which is the only failure that justifies a restart.
-COVER_BOUND_SECONDS = 135
+# A probe deadline above every bounded handshake stage keeps a timeout meaning
+# "beam itself did not answer", which is the only failure that justifies a
+# restart.
 TIMEOUT = 180
 
 
@@ -68,7 +63,7 @@ def split_listen(listen: str) -> tuple[str, int]:
 
 
 def probe_target() -> tuple[str, int, str] | None:
-    """Return the listen address and cover name of the installed beam.
+    """Return the listen address and SNI of the installed v2 beam.
 
     Only the config that the service runs is authoritative: any other value
     could point the probe at a port that this host does not serve, and the
@@ -77,10 +72,11 @@ def probe_target() -> tuple[str, int, str] | None:
     try:
         with open(CONFIG, "rb") as handle:
             config = tomllib.load(handle)
-        host, port = split_listen(config["server"]["listen"])
-        sni = config["reality"]["server_names"][0]
+        v2 = config["v2"]
+        host, port = split_listen(v2["listen"])
+        sni = v2.get("sni", "whatsapp.net")
         if not isinstance(sni, str) or not sni:
-            raise ValueError("empty reality.server_names[0]")
+            raise ValueError("empty v2.sni")
         return host, port, sni
     except (OSError, KeyError, IndexError, TypeError, ValueError) as exc:
         print(
@@ -92,10 +88,10 @@ def probe_target() -> tuple[str, int, str] | None:
 
 
 def probe(host: str, port: int, sni: str) -> str:
-    """Finish one TLS handshake through beam, which relays it to the cover.
+    """Finish one TLS handshake with the beam v2 listener.
 
-    The connect and the handshake share one deadline, so a slow cover dial
-    cannot leave a second full timeout for the rest of the probe.
+    The connect and the handshake share one deadline, so a slow dial cannot
+    leave a second full timeout for the rest of the probe.
     """
     deadline = time.monotonic() + TIMEOUT
 
@@ -118,14 +114,12 @@ def probe(host: str, port: int, sni: str) -> str:
 def is_cover_fault(exc: BaseException) -> bool:
     """True when beam accepted the probe and then closed it.
 
-    beam drops a probe whose cover dial, write, or relay fails, one that hits
-    the cover slot limit, and one that is still open at shutdown, so these
-    cases arrive as a reset, a broken pipe, or a TLS error. The error names the
-    cover path, not a proven cover fault: a code path inside beam can close the
-    probe too. What it does show is that the process accepted and handled the
-    connection, which a stuck process cannot. A refused, timed-out, or
-    otherwise unanswered connection points at beam itself; it is not listed
-    here, so an unexpected error still counts as a local failure.
+    A reset, a broken pipe, or a TLS error after the probe connected means the
+    process accepted and handled the connection, which a stuck process cannot.
+    The error names the TLS path, not a proven beam fault: a code path inside
+    beam can close the probe too. A refused, timed-out, or otherwise
+    unanswered connection points at beam itself; it is not listed here, so an
+    unexpected error still counts as a local failure.
     """
     return isinstance(
         exc,
@@ -190,7 +184,7 @@ def main() -> int:
         if is_cover_fault(exc):
             write_count(0)
             print(
-                f"liveness: SKIP cover path failed ({type(exc).__name__}); "
+                f"liveness: SKIP TLS path failed ({type(exc).__name__}); "
                 "beam answered, so it is not restarted",
                 flush=True,
             )

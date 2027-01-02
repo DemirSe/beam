@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Loopback stress probes for the beam server.
 
-These probes exercise the unauthenticated edges of the server without root,
+These probes exercise the unauthenticated edges of the v2 server without root,
 network namespaces, TUN, or CPU pinning: per-source and global pre-auth
-admission, the ClientHello deadline, fd/memory behavior under churn, and the
-cover fallback (slot cap, slot release on client disconnect, refused cover).
+admission, the handshake deadline, and fd/memory behavior under churn.
 They start their own server on 127.0.0.1 with reduced limits so the whole run
 takes seconds, then assert the bounds the server promises.
 
@@ -38,85 +37,29 @@ MAX_CONNECTIONS = 256
 MAX_PREAUTH_PER_IP = 8
 HANDSHAKE_MS = 1000
 DRAIN_MS = 2000
-COVER_MAX_CONCURRENCY = 32
-# The harness keeps the pre-auth cap at 8 per source, so the cover fill also
-# stays at 8 per source. One source filling the whole pool is covered by the
-# unit test `one_source_can_use_the_whole_cover_bound`.
-COVER_MAX_PER_IP = 8
+TEST_KEY = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA"
 
 CONFIG_TEMPLATE = """\
-[server]
-listen = "127.0.0.1:{port}"
-allow_private_egress = true
-
-[user]
-id = "11111111-2222-3333-4444-555555555555"
-flow = "xtls-rprx-vision"
-
-[reality]
-private_key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"
-short_ids = ["fedcba9876543210"]
-server_names = ["whatsapp.net"]
-dest = "{cover}"
-
 [log]
 level = "debug"
 
 [limits]
 max_connections = {max_connections}
-max_udp_destinations = 128
 max_preauth_per_ip = {max_preauth_per_ip}
-max_xudp_sessions = 64
-xudp_recv_buffer_bytes = 131072
 listen_backlog = 1024
 shutdown_drain_ms = {drain_ms}
 handshake_timeout_ms = {handshake_ms}
 idle_timeout_ms = 5000
+
+[v2]
+listen = "127.0.0.1:{port}"
+sni = "whatsapp.net"
+allow_private_egress = true
+
+[[v2.users]]
+name = "stress"
+key = "{test_key}"
 """
-
-
-class SilentCover:
-    """A cover target that accepts connections and never reads or closes."""
-
-    def __init__(self) -> None:
-        self.listener = socket.socket()
-        self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.listener.bind(("127.0.0.1", 0))
-        self.listener.listen(128)
-        self.listener.settimeout(0.2)
-        self.port = self.listener.getsockname()[1]
-        self.held: list[socket.socket] = []
-        self._lock = threading.Lock()
-        self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
-
-    def _run(self) -> None:
-        while not self._stop.is_set():
-            try:
-                conn, _ = self.listener.accept()
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-            with self._lock:
-                self.held.append(conn)
-
-    def accepted(self) -> int:
-        with self._lock:
-            return len(self.held)
-
-    def close(self) -> None:
-        self._stop.set()
-        self._thread.join(timeout=1)
-        with self._lock:
-            for conn in self.held:
-                try:
-                    conn.close()
-                except OSError:
-                    pass
-            self.held.clear()
-        self.listener.close()
 
 
 def free_port() -> int:
@@ -285,7 +228,6 @@ class Server:
         beam: Path,
         out: Path,
         name: str,
-        cover: str,
         handshake_ms: int = HANDSHAKE_MS,
     ) -> None:
         self.name = name
@@ -294,11 +236,11 @@ class Server:
         config.write_text(
             CONFIG_TEMPLATE.format(
                 port=self.port,
-                cover=cover,
                 max_connections=MAX_CONNECTIONS,
                 max_preauth_per_ip=MAX_PREAUTH_PER_IP,
                 drain_ms=DRAIN_MS,
                 handshake_ms=handshake_ms,
+                test_key=TEST_KEY,
             ),
             encoding="utf-8",
         )
@@ -352,20 +294,8 @@ def check(results: list[dict], name: str, ok: bool, detail: str) -> None:
     print(f"{'PASS' if ok else 'FAIL'} {name}: {detail}")
 
 
-def wait_for_slots(server: Server, expected: int, timeout_s: float = 2.0) -> int:
-    """Return the first fd count at or below the expected cover-slot level."""
-    deadline = time.time() + timeout_s
-    last = server.fds()
-    while time.time() < deadline:
-        if last <= expected:
-            return last
-        time.sleep(0.05)
-        last = server.fds()
-    return last
-
-
 def probe_basic(
-    server: Server, cover: SilentCover, results: list[dict]
+    server: Server, results: list[dict]
 ) -> None:
     port = server.port
 
@@ -388,8 +318,8 @@ def probe_basic(
     time.sleep(0.3)
 
     # 2. The pre-auth deadline bounds how long a probe may hold a slot: an
-    #    idle probe closes, and a partial or trickled ClientHello is handed
-    #    to the cover at the deadline instead of waiting for more bytes.
+    #    idle probe closes, and a partial or trickled TLS ClientHello closes
+    #    at the deadline without opening a connection slot forever.
     idle = connect(port)
     t0 = time.monotonic()
     idle_state = wait_closed(idle, 3.0)
@@ -398,44 +328,35 @@ def probe_basic(
     check(
         results,
         "handshake_deadline_idle",
-        clean_close(idle_state) and idle_s < 2.0,
+        closed_state(idle_state) and idle_s < 2.0,
         f"state={idle_state} after {idle_s}s",
     )
 
-    before = cover.accepted()
     one = connect(port)
     one.sendall(b"\x16")
-    t0 = time.time()
-    while time.time() - t0 < 2.5 and cover.accepted() == before:
-        time.sleep(0.05)
-    one_handoff = cover.accepted() > before
-    one_s = round(time.time() - t0, 3)
+    t0 = time.monotonic()
+    one_state = wait_closed(one, 3.0)
+    one_s = round(time.monotonic() - t0, 3)
     one.close()
     check(
         results,
         "handshake_deadline_partial",
-        one_handoff and one_s < 2.0,
-        f"cover_handoff={one_handoff} after {one_s}s",
+        closed_state(one_state) and one_s < 2.0,
+        f"state={one_state} after {one_s}s",
     )
 
-    before = cover.accepted()
     trickle = connect(port)
     trickle.sendall(b"\x16\x03\x01\x40\x00")
-    t0 = time.time()
-    while time.time() - t0 < 3.0 and cover.accepted() == before:
-        try:
-            trickle.sendall(b"Z")
-        except OSError:
-            break
-        time.sleep(0.2)
-    trickle_handoff = cover.accepted() > before
-    trickle_s = round(time.time() - t0, 3)
+    t0 = time.monotonic()
+    trickle.sendall(b"Z")
+    trickle_state = wait_closed(trickle, 3.0)
+    trickle_s = round(time.monotonic() - t0, 3)
     trickle.close()
     check(
         results,
         "handshake_deadline_trickle",
-        trickle_handoff and trickle_s < 2.5,
-        f"cover_handoff={trickle_handoff} after {trickle_s}s",
+        closed_state(trickle_state) and trickle_s < 2.5,
+        f"state={trickle_state} after {trickle_s}s",
     )
     time.sleep(0.3)
 
@@ -466,7 +387,7 @@ def probe_admission(beam: Path, out: Path, results: list[dict]) -> None:
     # 4. Global admission: fill every permit on a server whose pre-auth
     #    deadline (min(handshake, 5 s)) comfortably outlives this check, so a
     #    naturally expired holder cannot fake a released permit.
-    server = Server(beam, out, "admission", "127.0.0.1:9", handshake_ms=10_000)
+    server = Server(beam, out, "admission", handshake_ms=10_000)
     holders: list[socket.socket] = []
     try:
         sources = MAX_CONNECTIONS // MAX_PREAUTH_PER_IP
@@ -516,101 +437,12 @@ def probe_admission(beam: Path, out: Path, results: list[dict]) -> None:
         server.stop()
 
 
-def probe_cover(server: Server, cover: SilentCover, results: list[dict]) -> None:
-    port = server.port
-    baseline_fds = server.fds()
-
-    # 5. Cover slot cap and the global-limit response.
-    before_upstream = cover.accepted()
-    holders: list[socket.socket] = []
-    for index in range(COVER_MAX_CONCURRENCY // COVER_MAX_PER_IP):
-        src = f"127.0.0.{index + 1}"
-        for _ in range(COVER_MAX_PER_IP):
-            sock = connect(port, src)
-            sock.sendall(b"GET / HTTP/1.1\r\nHost: stress\r\n\r\n")
-            holders.append(sock)
-    time.sleep(1.0)
-    open_cover = sum(1 for sock in holders if is_open(sock))
-    upstream = cover.accepted() - before_upstream
-    check(
-        results,
-        "cover_slot_cap",
-        open_cover == COVER_MAX_CONCURRENCY
-        and upstream == COVER_MAX_CONCURRENCY,
-        f"relays={open_cover} new_upstream={upstream} "
-        f"cap={COVER_MAX_CONCURRENCY}",
-    )
-
-    limited = connect(port, "127.0.0.10")
-    limited.sendall(b"GET / HTTP/1.1\r\nHost: stress\r\n\r\n")
-    limited_state = wait_closed(limited, 0.5)
-    limited_closed = clean_close(limited_state)
-    limited.close()
-    log = server.log_path.read_text(encoding="utf-8", errors="replace")
-    limited_logged = "cover limit reached" in log
-    check(
-        results,
-        "cover_limit_fingerprint",
-        limited_closed and limited_logged,
-        f"fresh_probe_closed={limited_closed} state={limited_state} "
-        f"logged={limited_logged}",
-    )
-
-    # 6. Regression: slots are released when the probes disconnect, not at the
-    #    30 s cover idle timeout. The replacement probe must reach cover, not
-    #    merely stay open.
-    close_all(holders)
-    released_fds = wait_for_slots(server, baseline_fds + 2, timeout_s=3.0)
-    before_accept = cover.accepted()
-    after = connect(port, "127.0.0.11")
-    after.sendall(b"GET / HTTP/1.1\r\nHost: stress\r\n\r\n")
-    after_state = wait_closed(after, 0.5)
-    forwarded = after_state == "timeout" and cover.accepted() > before_accept
-    after.close()
-    check(
-        results,
-        "cover_eof_release",
-        released_fds <= baseline_fds + 2 and forwarded,
-        f"fds {baseline_fds}->{released_fds} state={after_state} "
-        f"new_probe_forwarded={forwarded}",
-    )
-    time.sleep(0.3)
-
-
-def probe_refused_cover(beam: Path, out: Path, results: list[dict]) -> None:
-    # 7. A refused cover dial must close the probe immediately.
-    refused_port = free_port()
-    server = Server(
-        beam,
-        out,
-        "refused",
-        f"127.0.0.1:{refused_port}",
-    )
-    try:
-        baseline = server.fds()
-        sock = connect(server.port)
-        sock.sendall(b"GET / HTTP/1.1\r\nHost: stress\r\n\r\n")
-        state = wait_closed(sock, 1.0)
-        closed = clean_close(state)
-        sock.close()
-        time.sleep(0.3)
-        after = server.fds()
-        check(
-            results,
-            "cover_refused_closes",
-            closed and after <= baseline + 1,
-            f"closed={closed} state={state} fds {baseline}->{after}",
-        )
-    finally:
-        server.stop()
-
-
 def probe_shutdown(beam: Path, out: Path, results: list[dict]) -> None:
     # 8. Graceful shutdown under a full pre-auth pool: the drain deadline must
     #    close the pool before the 5 s pre-auth deadline expires, with a zero
     #    exit status. A server that exits instantly, ignores the drain, or
     #    crashes fails the bounds, the exit code, or the drain log check.
-    server = Server(beam, out, "shutdown", "127.0.0.1:9", handshake_ms=10_000)
+    server = Server(beam, out, "shutdown", handshake_ms=10_000)
     holders: list[socket.socket] = []
     try:
         sources = MAX_CONNECTIONS // MAX_PREAUTH_PER_IP
@@ -665,7 +497,7 @@ def probe_shutdown(beam: Path, out: Path, results: list[dict]) -> None:
 
 
 def probe_second_shutdown_signal(beam: Path, out: Path, results: list[dict]) -> None:
-    server = Server(beam, out, "shutdown-repeat", "127.0.0.1:9", handshake_ms=10_000)
+    server = Server(beam, out, "shutdown-repeat", handshake_ms=10_000)
     try:
         with connect(server.port) as holder:
             time.sleep(0.4)
@@ -708,8 +540,6 @@ def write_reports(out: Path, results: list[dict]) -> bool:
             "handshake_timeout_ms": HANDSHAKE_MS,
             "long_handshake_timeout_ms": 10_000,
             "shutdown_drain_ms": DRAIN_MS,
-            "cover_max_concurrency": COVER_MAX_CONCURRENCY,
-            "cover_max_per_ip": COVER_MAX_PER_IP,
         },
     }
     (out / "summary.json").write_text(
@@ -755,16 +585,12 @@ def main() -> int:
 
     results: list[dict] = []
     probe_classifier(results)
-    cover = SilentCover()
-    server = Server(beam, out, "basic", f"127.0.0.1:{cover.port}")
+    server = Server(beam, out, "basic")
     try:
-        probe_basic(server, cover, results)
-        probe_cover(server, cover, results)
+        probe_basic(server, results)
     finally:
         server.stop()
-        cover.close()
     probe_admission(beam, out, results)
-    probe_refused_cover(beam, out, results)
     probe_shutdown(beam, out, results)
     probe_second_shutdown_signal(beam, out, results)
 

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Rootless contract tests for pinned lab tool versions.
 
-Every workflow that downloads static-curl or iperf3 must read its version and
-SHA-256 digest from `tests/stress/pinned_versions.env` rather than hardcoding
-literals that can drift across workflows.
+The pins file must carry valid versions and SHA-256 digests. No workflow may
+hardcode those versions or digests; a workflow that downloads static-curl or
+iperf3 must read them from `tests/stress/pinned_versions.env`.
 """
 
 from __future__ import annotations
@@ -22,20 +22,6 @@ REQUIRED_KEYS = (
     "IPERF3_VERSION",
     "IPERF3_SHA256",
 )
-
-# Per-workflow required pin variables, so an unused pin or a workflow that
-# stops consuming its pin fails here instead of drifting silently.
-WORKFLOW_EXPECTATIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
-    "lab-hosted.yml": (
-        (
-            "CURL_VERSION",
-            "CURL_SHA256",
-            "IPERF3_VERSION",
-            "IPERF3_SHA256",
-        ),
-        (),
-    ),
-}
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 LINE_RE = re.compile(r'^([A-Z0-9_]+)="([^"]+)"$')
@@ -82,30 +68,6 @@ class PinnedVersionsContractTest(unittest.TestCase):
                 )
             else:
                 self.assertTrue(pins[key].strip(), f"{key} must be non-empty")
-
-    def test_expected_workflows_load_and_consume_the_right_pins(self) -> None:
-        for name, (required_vars, forbidden_vars) in WORKFLOW_EXPECTATIONS.items():
-            text = strip_yaml_comments(
-                (WORKFLOWS_DIR / name).read_text(encoding="utf-8")
-            )
-            with self.subTest(workflow=name):
-                self.assertIn(
-                    "tests/stress/pinned_versions.env",
-                    text,
-                    f"{name} must load tests/stress/pinned_versions.env",
-                )
-                for var in required_vars:
-                    self.assertIn(
-                        var,
-                        text,
-                        f"{name} must consume {var} from pinned_versions.env",
-                    )
-                for var in forbidden_vars:
-                    self.assertNotIn(
-                        var,
-                        text,
-                        f"{name} must not reference {var} (wrong platform digest)",
-                    )
 
     def test_no_workflow_hardcodes_pinned_versions_or_digests(self) -> None:
         pins = load_pins()

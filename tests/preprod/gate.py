@@ -18,7 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMA = "beam-preprod-evidence/1"
 PHASES = ("tun", "protocols", "bench", "stress")
-MODES = ("xudp",)
+MODES = ("v2",)
 PROBES = (
     "tcp-http-v4", "tcp-http-v6", "udp-echo", "udp-echo-v6",
     "dns-udp", "dns-udp-v6", "quic-udp", "https-direct",
@@ -141,7 +141,7 @@ def _protocols(root: Path, commit: str, problems: list[str]) -> None:
             problems.append(f"protocols: rejected case statuses: {bad}")
     env = _text(root / "protocols" / "environment.txt", problems)
     if env is not None:
-        for expected in ("rtt_ms=250", "loss_pct=0", "udp_mode=xudp"):
+        for expected in ("rtt_ms=250", "loss_pct=0", "udp_mode=v2"):
             if expected not in env.splitlines():
                 problems.append(f"protocols: environment.txt has no {expected}")
 

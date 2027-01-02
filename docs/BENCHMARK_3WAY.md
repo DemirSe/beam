@@ -1,23 +1,24 @@
-# 3-Way Benchmark: stock sing-box vs Beam v1 vs Beam v2
+# Benchmark: stock sing-box vs Beam v2
 
 `scripts/bench-3way.sh` is a client-side, reproducible comparison harness for
-three arms, run in `A/B/C` order for each round (`A/B/C/A/B/C...`):
+two arms, run in `A/B` order for each round (`A/B/A/B...`). The filename is
+kept for compatibility.
 
 | Arm | Stack | Server port | Client process |
 |---|---|---:|---|
 | **A** | stock sing-box | 443 | `sing-box run -c <client-config>` |
-| **B** | Beam v1 | 443 | `beam-client -c <client-config>` |
-| **C** | Beam v2 | 8443 | `beam-client -c <client-config>` |
+| **B** | Beam v2 | 443 | `beam-client -c <client-config>` |
 
-The default is 3 rounds (9 runs). `--rounds` is bounded to `1..=10`.
+The default is 3 rounds (6 runs). `--rounds` is bounded to `1..=10`.
 
 ## Honest constraints
 
 - **A and B both use server port 443.** This harness only drives the client.
   It does not restart or switch servers between arms. Use two equivalent server
   hosts/IPs for A and B, or have the operator switch the server between A and B
-  outside the timed window. Beam v2 can run side-by-side with Beam v1 on port
-  8443. Never point a benchmark at production while the owner has not approved it.
+  outside the timed window. Beam is v2-only and listens on its configured
+  `[v2].listen` port. Never point a benchmark at production while the owner
+  has not approved it.
 - **Full-TUN on Linux.** Both stacks are measured with their TUN clients so
   TCP and UDP probes traverse the tunnel. A real run needs root/CAP_NET_ADMIN,
   `/dev/net/tun`, `python3`, and `curl`. The harness refuses to treat a direct
@@ -29,9 +30,9 @@ The default is 3 rounds (9 runs). `--rounds` is bounded to `1..=10`.
   Client stdout/stderr is discarded by default; `--client-logs` keeps it only
   under the private `--out` tree (`umask 077`). Do not commit `--out`.
 - **No GitHub Actions dispatch.** The harness never calls `gh workflow dispatch`.
-  In particular, it never dispatches the retired `lab-hosted.yml`. Local short
-  runs are fine; any lab/stress campaign belongs to the redesigned CI/lab
-  workflows with owner approval.
+  Local short runs are fine; any lab/stress campaign belongs to the redesigned
+  CI/lab workflows with owner approval. The old `lab-hosted.yml` workflow is
+  deleted.
 
 ## Dry run
 
@@ -55,7 +56,6 @@ sudo bash scripts/bench-3way.sh \
   --sing-box-config /etc/sing-box/client.json \
   --beam-client-bin target/release/beam-client \
   --beam-server-bin target/release/beam \
-  --beam-v1-config /etc/beam/v1-client.toml \
   --beam-v2-config /etc/beam/v2-client.toml \
   --http-url 'https://speed.cloudflare.com/__down?bytes=100000000' \
   --udp-target 1.1.1.1:53
@@ -65,8 +65,8 @@ Optional flags: `--duration S` (per TCP test wall limit, default 10s, bounded
 1..=120), `--flows N` (multi-flow count, default 4, bounded 1..=32),
 `--udp-count` (5..=200, default 50), `--udp-interval-ms` (1..=1000, default 20),
 `--connect-timeout`, `--reconnect-timeout`, `--reconnect-target` (default 5.0s),
-`--server-host` (optional TCP 443/8443 preflight for the Beam host; hostname is
-not written to reports), `--keepalive-notes`, `--client-logs`.
+`--server-host` (optional TCP 443 preflight for the Beam host; hostname is not
+written to reports), `--keepalive-notes`, `--client-logs`.
 
 ## Measurements
 
@@ -93,7 +93,7 @@ the TUN default route:
 
 **Binary size** is recorded for the stock sing-box binary, Beam client binary,
 and Beam server binary (the server binary is optional on a client-only host and
-reported as `null` when absent). Beam v1 and v2 share the same Beam binaries.
+reported as `null` when absent).
 
 **Screen-off keepalive** is intentionally manual and marked `automated: false`.
 The harness cannot turn off a phone screen or validate Doze behavior; it embeds
@@ -114,7 +114,7 @@ summaries. Suggested procedure:
 `--out` contains:
 
 ```text
-summary.json   structured results: schema "beam-bench-3way/v1", config, arms,
+summary.json   structured results: schema "beam-bench-2way/v1", config, arms,
                binary sizes, per-run metrics, per-arm aggregates (median/min/max),
                reconnect pass counts, manual keepalive notes
 summary.md     Markdown tables: arms/binary sizes, aggregate metrics, per-run
@@ -140,12 +140,12 @@ contents, URLs with query/userinfo, or credentials.
   default 100 MB target is a starting point).
 - Disable client-host power saving; keep CPU governor and TCP congestion
   control stable across all runs.
-- Run the default `A/B/C` order for at least 3 rounds and use medians; report
+- Run the default `A/B` order for at least 3 rounds and use medians; report
   variance (min..max), failures, and loss rather than best-case numbers.
 - Prefer a warmed cache/connection path only if the same warm-up is applied to
   all arms and documented; otherwise say the first run is cold.
-- Do not run the retired `lab-hosted.yml` as-is; use the redesigned lab workflow
-  only after owner approval and record the commit, purpose, and success criteria.
+- Do not dispatch a retired lab workflow; use the redesigned lab workflow only
+  after owner approval and record the commit, purpose, and success criteria.
 
 ## Verification
 

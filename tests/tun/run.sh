@@ -10,8 +10,8 @@
 #   beam-client TUN 198.18.0.1/15 + fd00:be:a::1/126
 #   routes 10.10.2.0/24 and fd00:2::/64 to tun0
 #
-# The beam-client uses a VLESS+REALITY+Vision outbound with XUDP, or a pinned
-# TLS 1.3 v2 link when TUN_TRANSPORT=v2. Probes cover TCP, UDP, DNS, QUIC and
+# The beam-client uses a pinned TLS 1.3 v2 link (beam2://). Probes cover TCP,
+# UDP, DNS, QUIC and
 # IPv6, including the udp-inner-size row up to a 3000-byte inner datagram,
 # which only beam's own TUN stack can show.
 # Known unimplemented server paths are reported as BLOCKED with the exact beam
@@ -27,7 +27,6 @@
 #
 # Environment:
 #   BEAM_CLIENT_BIN beam-client binary (default: target/<profile>/beam-client)
-#   TEST_CONFIG     beam REALITY fixture (default: config.example.toml)
 #   TUN_OUT         run directory (default: ~/.cache/beam/tun/<timestamp>)
 #   SKIP_BUILD=1    reuse target/<profile>/beam and the H3 origin binary
 #   H3_ORIGIN_BIN   use a prebuilt h3-origin binary instead of building it
@@ -35,7 +34,6 @@
 #                   netem, split evenly across both sides (default 0)
 #   TUN_LOSS_PCT    packet loss percent to apply on both veth sides (default 0)
 #   TUN_MTU         TUN MTU recorded in the environment (default 1500)
-#   TUN_TRANSPORT   Beam transport: v1 or v2 (default v1)
 #   ALLOW_TUN_BLOCKED=1
 #                   accept a run whose matrix contains BLOCKED rows; without it
 #                   a blocked matrix exits 2
@@ -134,7 +132,6 @@ SELF="${TUN_HARNESS_SELF:-$SELF}"
 source "$ROOT/scripts/dev-env.sh"
 
 PYTHON="${PYTHON:-python3}"
-TEST_CONFIG="${TEST_CONFIG:-$ROOT/config.example.toml}"
 SKIP_BUILD="${SKIP_BUILD:-0}"
 PROFILE="debug"
 SUITE="tun"
@@ -142,7 +139,6 @@ OUT="${TUN_OUT:-}"
 TUN_RTT_MS="${TUN_RTT_MS:-0}"
 TUN_LOSS_PCT="${TUN_LOSS_PCT:-0}"
 TUN_MTU="${TUN_MTU:-1500}"
-TUN_TRANSPORT="${TUN_TRANSPORT:-v1}"
 TUN_LOG_LEVEL="${TUN_LOG_LEVEL:-debug}"
 TC="${TC:-tc}"
 BEAM_ADDR="10.10.1.1:443"
@@ -152,7 +148,6 @@ TARGET_ADDR="10.10.2.2/24"
 SERVER_TARGET_ADDR="10.10.2.1/24"
 TARGET_V6="fd00:2::2/64"
 SERVER_TARGET_V6="fd00:2::1/64"
-COVER="10.10.2.2:4443"
 H3_ORIGIN_BIN="${H3_ORIGIN_BIN:-${TUN_H3_BIN:-$HERE/h3-origin/target/debug/h3-origin}}"
 H2_CLIENT_BIN="${H2_CLIENT_BIN:-${TUN_H2_CLIENT_BIN:-$(dirname "$H3_ORIGIN_BIN")/h2-client}}"
 H3_ORIGIN_ERROR="${TUN_H3_BUILD_ERROR:-}"
@@ -194,15 +189,6 @@ esac
 case "$TUN_LOSS_PCT" in
   ''|*[!0-9.]*) echo "tun-harness: TUN_LOSS_PCT must be numeric" >&2; exit 2 ;;
 esac
-case "$TUN_TRANSPORT" in
-  v1|v2) ;;
-  *) echo "tun-harness: unknown transport: $TUN_TRANSPORT" >&2; exit 2 ;;
-esac
-
-if [ ! -f "$TEST_CONFIG" ]; then
-  echo "tun-harness: test config not found: $TEST_CONFIG" >&2
-  exit 1
-fi
 for command in "$PYTHON" ip curl dig tc ping; do
   if ! command -v "$command" >/dev/null 2>&1; then
     echo "tun-harness: required command not found: $command" >&2
@@ -572,10 +558,7 @@ stop_server_scope() {
 # restarted process cannot pass on the previous process's message.
 server_start() {
   local kind=$1 mark=${2:-} ready=1
-  local ready_marker="beam listening"
-  if [ "$TUN_TRANSPORT" = "v2" ]; then
-    ready_marker="beam v2 listener active"
-  fi
+  local ready_marker="beam v2 listener active"
   case "$SERVER_STATE" in
     none|stopped) ;;
     *)
@@ -725,9 +708,9 @@ write_environment() {
     echo "beam=$BEAM_BIN"
     echo "profile=$PROFILE"
     echo "suite=$SUITE"
-    echo "transport=$TUN_TRANSPORT"
-    # beam-client always uses XUDP for UDP; recorded for the preprod gate.
-    echo "udp_mode=xudp"
+    echo "transport=v2"
+    # beam-client uses v2 UDP; recorded for the preprod gate.
+    echo "udp_mode=v2"
     echo "commit=${GIT_COMMIT:-local}"
     echo "rtt_ms=$TUN_RTT_MS"
     echo "loss_pct=$TUN_LOSS_PCT"
@@ -1110,7 +1093,7 @@ RESOURCES
 
 log "worktree $ROOT"
 log "run directory $RUN_DIR"
-log "transport $TUN_TRANSPORT"
+log "transport v2"
 
 if [ "$SKIP_BUILD" != "1" ]; then
   log "building beam and beam-client ($PROFILE)"
@@ -1266,11 +1249,8 @@ openssl req -x509 -newkey rsa:2048 -nodes \
 
 export TUN_MTU
 "$PYTHON" "$HERE/config.py" \
-  --test-config "$TEST_CONFIG" \
   --out-dir "$CONFIG_DIR" \
   --listen "$BEAM_ADDR" \
-  --cover "$COVER" \
-  --transport "$TUN_TRANSPORT" \
   --beam-client \
   || { fail_harness "could not render the beam configs"; exit 1; }
 
@@ -1419,7 +1399,7 @@ if [ "$IPV6_AVAILABLE" = "1" ]; then
 fi
 
 {
-  echo "transport=$TUN_TRANSPORT"
+  echo "transport=v2"
   echo "== client =="
   ip netns exec tun-client ip addr show
   ip netns exec tun-client ip route show
@@ -1453,13 +1433,8 @@ probe_http() {
   local detail
   detail="$(json_field "$out" detail)"
   [ -n "$detail" ] || detail="probe did not produce a result"
-  if [ "$arm" = "beam" ] && has_marker "$server_log" "$start" "Vision Direct mode is not supported"; then
-    record "$RUN_DIR/results-$arm.tsv" "$name" BLOCKED \
-      "Direct unimplemented; probe: $detail; beam: $(marker_line "$server_log" "$start" "Vision Direct mode is not supported")"
-  else
-    record "$RUN_DIR/results-$arm.tsv" "$name" FAIL "$detail"
-    UNEXPECTED_FAIL=1
-  fi
+  record "$RUN_DIR/results-$arm.tsv" "$name" FAIL "$detail"
+  UNEXPECTED_FAIL=1
 }
 
 probe_udp() {
@@ -1476,13 +1451,8 @@ probe_udp() {
   local detail
   detail="$(json_field "$out" detail)"
   [ -n "$detail" ] || detail="probe did not produce a result"
-  if [ "$arm" = "beam" ] && has_marker "$server_log" "$start" "authenticated VLESS command is not implemented yet"; then
-    record "$RUN_DIR/results-$arm.tsv" "$name" BLOCKED \
-      "XUDP unimplemented; probe: $detail; beam: $(marker_line "$server_log" "$start" "authenticated VLESS command is not implemented yet")"
-  else
-    record "$RUN_DIR/results-$arm.tsv" "$name" FAIL "$detail"
-    UNEXPECTED_FAIL=1
-  fi
+  record "$RUN_DIR/results-$arm.tsv" "$name" FAIL "$detail"
+  UNEXPECTED_FAIL=1
 }
 
 probe_udp_sizes() {
@@ -1522,13 +1492,8 @@ probe_dns() {
     record "$RUN_DIR/results-$arm.tsv" "$name" PASS "$status; answer=$expected"
     return
   fi
-  if [ "$arm" = "beam" ] && has_marker "$server_log" "$start" "authenticated VLESS command is not implemented yet"; then
-    record "$RUN_DIR/results-$arm.tsv" "$name" BLOCKED \
-      "XUDP unimplemented; dig: $status; beam: $(marker_line "$server_log" "$start" "authenticated VLESS command is not implemented yet")"
-  else
-    record "$RUN_DIR/results-$arm.tsv" "$name" FAIL "$status"
-    UNEXPECTED_FAIL=1
-  fi
+  record "$RUN_DIR/results-$arm.tsv" "$name" FAIL "$status"
+  UNEXPECTED_FAIL=1
 }
 
 # IPv6 is rejected fast by design (IPv4-only client): the v6 rows pass only
@@ -1637,10 +1602,7 @@ probe_quic() {
     record "$RUN_DIR/results-$arm.tsv" "quic-udp" PASS "HTTP/3 200 body=$body_text"
     return
   fi
-  if [ "$arm" = "beam" ] && has_marker "$server_log" "$start" "authenticated VLESS command is not implemented yet"; then
-    record "$RUN_DIR/results-$arm.tsv" "quic-udp" BLOCKED \
-      "XUDP unimplemented; curl: $curl_error; beam: $(marker_line "$server_log" "$start" "authenticated VLESS command is not implemented yet")"
-  elif has_marker "$H3_LOG" "$origin_start" "status=200"; then
+  if has_marker "$H3_LOG" "$origin_start" "status=200"; then
     record "$RUN_DIR/results-$arm.tsv" "quic-udp" FAIL \
       "HTTP/3 origin answered but curl failed; curl: $curl_error"
     UNEXPECTED_FAIL=1
@@ -1667,13 +1629,8 @@ probe_https_curl() {
     record "$RUN_DIR/results-$arm.tsv" "https-direct" PASS "$detail"
     return
   fi
-  if [ "$arm" = "beam" ] && has_marker "$server_log" "$start" "Vision Direct mode is not supported"; then
-    record "$RUN_DIR/results-$arm.tsv" "https-direct" BLOCKED \
-      "Direct unimplemented; curl: $detail; beam: $(marker_line "$server_log" "$start" "Vision Direct mode is not supported")"
-  else
-    record "$RUN_DIR/results-$arm.tsv" "https-direct" FAIL "$detail"
-    UNEXPECTED_FAIL=1
-  fi
+  record "$RUN_DIR/results-$arm.tsv" "https-direct" FAIL "$detail"
+  UNEXPECTED_FAIL=1
 }
 
 run_suite() {

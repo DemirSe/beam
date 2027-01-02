@@ -18,14 +18,40 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 TEMPLATE = REPO / "config.example.toml"
 
-# Each pair lists accepted then rejected values with the rest of the example
+# Synthetic, non-sample v2 identity for the mutation template. It is a
+# sequential 32-byte key encoded as canonical unpadded base64url.
+TEST_KEY = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA"
+
+# The example file is v2-only. The mutation template below mirrors its managed
+# fields so boundary checks stay independent of commented optional defaults.
+BASE_TEMPLATE = f"""\
+[log]
+level = "warn"
+
+[limits]
+max_connections = 1024
+max_preauth_per_ip = 128
+listen_backlog = 1024
+shutdown_drain_ms = 2000
+handshake_timeout_ms = 60000
+idle_timeout_ms = 1800000
+
+[v2]
+listen = "0.0.0.0:443"
+sni = "whatsapp.net"
+replay_window_secs = 60
+allow_private_egress = false
+
+[[v2.users]]
+name = "phone"
+key = "{TEST_KEY}"
+"""
+
+# Each pair lists accepted then rejected values with the rest of the template
 # configuration intact. The socket budget rejects a 4 MiB buffer at 256 sessions.
 LIMITS = {
     "max_connections": ([1, 2], [0, 4294967295, 18446744073709551615]),
-    "max_udp_destinations": ([1, 16384, 65536], [0, 65537, 18446744073709551615]),
     "max_preauth_per_ip": ([1, 65536], [0, 65537, 4294967295]),
-    "max_xudp_sessions": ([1], [0, 4294967295, 18446744073709551615]),
-    "xudp_recv_buffer_bytes": ([16384], [0, 1, 16383, 4194304, 4194305]),
     "listen_backlog": ([1, 65535], [0, 65536]),
     "shutdown_drain_ms": ([1, 10000], [0, 10001]),
     "handshake_timeout_ms": ([100, 86400000], [0, 1, 99, 86400001]),
@@ -36,15 +62,13 @@ TEXT_CASES = [
     ("listen", 'listen = "not-an-address"'),
     ("listen", 'listen = "127.0.0.1:0"'),
     ("listen", 'listen = "127.0.0.1:70000"'),
-    ("dest", 'dest = "no-port"'),
-    ("dest", 'dest = ":443"'),
-    ("dest", 'dest = "127.0.0.1:99999"'),
-    ("private_key", 'private_key = ""'),
-    ("private_key", 'private_key = "AAAA"'),
-    ("short_ids", 'short_ids = []'),
-    ("short_ids", 'short_ids = ["zz"]'),
-    ("server_names", 'server_names = []'),
-    ("flow", 'flow = "no-such-flow"'),
+    ("sni", 'sni = ""'),
+    ("sni", 'sni = "bad_host"'),
+    ("replay_window_secs", 'replay_window_secs = 0'),
+    ("replay_window_secs", 'replay_window_secs = 301'),
+    ("allow_private_egress", 'allow_private_egress = "yes"'),
+    ("name", 'name = ""'),
+    ("key", 'key = "AAAA"'),
     ("level", 'level = "verbose"'),
 ]
 
@@ -76,16 +100,7 @@ def check(binary: Path, config: Path, label: str, *, accepted: bool = False) -> 
 
 def main() -> int:
     binary = Path(sys.argv[1]) if len(sys.argv) > 1 else REPO / "target/release/beam"
-    raw_template = TEMPLATE.read_text(encoding="utf-8")
-    template = (
-        raw_template
-        .replace("00000000-0000-0000-0000-000000000000", "11111111-2222-3333-4444-555555555555")
-        .replace(
-            "WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo",
-            "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
-        )
-        .replace("0123456789abcdef", "fedcba9876543210")
-    )
+    template = BASE_TEMPLATE
     out = Path(tempfile.mkdtemp(prefix="config-matrix-"))
     cases = 0
 
@@ -93,7 +108,7 @@ def main() -> int:
     cases += 1
     base_path = out / "base-valid.toml"
     base_path.write_text(template, encoding="utf-8")
-    check(binary, base_path, "example-non-sample", accepted=True)
+    check(binary, base_path, "template-valid", accepted=True)
     cases += 1
     for key, (valid, invalid) in LIMITS.items():
         for accepted, values in ((True, valid), (False, invalid)):
@@ -109,9 +124,11 @@ def main() -> int:
                 cases += 1
 
     for index, (_key, line) in enumerate(TEXT_CASES):
-        text = re.sub(rf"^{_key}\s*=.*$", line, template, count=1, flags=re.M)
-        if line.startswith("flow"):
-            text = re.sub(r"^flow\s*=.*$", line, text, count=1, flags=re.M)
+        text, replacements = re.subn(
+            rf"^{_key}\s*=.*$", line, template, count=1, flags=re.M
+        )
+        if replacements != 1:
+            raise ValueError(f"missing config matrix setting: {_key}")
         path = out / f"text-{index}.toml"
         path.write_text(text, encoding="utf-8")
         check(binary, path, line)

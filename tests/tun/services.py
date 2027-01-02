@@ -4,7 +4,7 @@
 One process hosts every target in the target network namespace:
 
 * plain HTTP on IPv4 and IPv6,
-* a self-signed HTTPS origin (used to exercise Vision Direct),
+* a self-signed HTTPS origin (used to exercise HTTPS through the tunnel),
 * UDP echo services on IPv4 and IPv6,
 * tiny DNS responders on IPv4 and IPv6,
 * an optional UDP sink on 4443 so a QUIC probe can be distinguished from a
@@ -351,7 +351,7 @@ def _udp_alt_loop(listen: socket.socket, reply: socket.socket, label: str) -> No
     """Echo back from a different source port than the listener.
 
     This is the STUN-like full-cone shape: a reply arrives from an address the
-    client never sent to, which is where XUDP source-address handling shows up.
+    client never sent to, which is where v2 UDP source-address handling shows up.
     """
     log(
         f"{label} listening on {listen.getsockname()} "
