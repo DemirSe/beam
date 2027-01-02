@@ -2903,9 +2903,11 @@ mod record_cap_tests {
     use std::pin::Pin;
     use std::task::{Context, Poll};
 
+    #[cfg(target_os = "linux")]
+    use super::DIRECT_KTLS_PIPE_SIZE;
     use super::{
-        DIRECT_KTLS_MAX_RECORDS, DIRECT_KTLS_PIPE_SIZE, DIRECT_TLS_RECORD_BYTES, RelayActivity,
-        copy_one_way_plain, record_count_for_bytes, record_write_allowance, write_all_with_idle,
+        DIRECT_KTLS_MAX_RECORDS, DIRECT_TLS_RECORD_BYTES, RelayActivity, copy_one_way_plain,
+        record_count_for_bytes, record_write_allowance, write_all_with_idle,
     };
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -2917,7 +2919,10 @@ mod record_cap_tests {
             assert!(DIRECT_KTLS_MAX_RECORDS < (1 << 24));
             let headroom = (1 << 24) - DIRECT_KTLS_MAX_RECORDS;
             // Worst-case soft-cap overshoot is one pipe chunk in write units.
+            #[cfg(target_os = "linux")]
             assert!(headroom - DIRECT_KTLS_PIPE_SIZE as u64 >= 4_646_144);
+            #[cfg(not(target_os = "linux"))]
+            assert!(headroom >= 4_646_144);
         }
         let suite = rustls::crypto::aws_lc_rs::default_provider()
             .cipher_suites
