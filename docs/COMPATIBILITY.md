@@ -483,12 +483,13 @@ not the listening socket.
   records (`rustls::crypto::aws_lc_rs` exposes the limit as `1 << 24`); normal
   idle/shutdown timeouts, half-close/FIN semantics, flow control, and socket
   budget progress remain. Linux kTLS Direct has no 32 GiB byte cap and no 24 h
-  lifetime timeout. It caps client kTLS TX writes and both server kTLS splice directions at
-  `DIRECT_KTLS_MAX_RECORDS = 12,000,000` write units (~183.1 GiB / ~196.6 GB
-  of 16 KiB write-unit accounting); `ceil(bytes / 16 KiB)` charges
-  each write/splice unit. The server splice limit is soft: post-limit partial
-  drains can overshoot by at most `pipe_size` write units (131,072 for a
-  128 KiB pipe), leaving 4,646,144 units of headroom below the rustls
+  lifetime timeout. Client kTLS TX writes enforce an exact
+  `DIRECT_KTLS_MAX_RECORDS = 12,000,000` write-unit cap (~183.1 GiB / ~196.6
+  GB of 16 KiB write-unit accounting); `ceil(bytes / 16 KiB)` charges each
+  write. Server kTLS splice directions use the same limit as a soft cap,
+  summing `ceil(splice_bytes / 16 KiB)` per successful splice: post-limit
+  partial drains can overshoot by at most `pipe_size` write units (131,072
+  for a 128 KiB pipe), leaving 4,646,144 units of headroom below the rustls
   `1 << 24` confidentiality limit; a post-limit drain/shutdown error still
   reports the limit. On cap hit the target `(IP:port)` (including TUN
   `TargetAddr::Ipv4` targets) is marked temporarily huge in a bounded
@@ -526,7 +527,8 @@ not the listening socket.
   a dial failure. The wire meanings of `DirectAck(Unsupported)`,
   `DirectAck(Limit)`, `DirectAck(Rejected)`, and `DirectAck(Ok)` stay
   unchanged; `Limit` also covers a temporarily huge-marked target, which the
-  client marks before falling back to `Bulk`.
+  client marks before falling back to `Bulk`, and a client that already holds
+  a huge mark returns `Limit` locally before dialing.
   Truncated frames after `AuthAck` return `DirectError::Client(...)`, as do
   unknown tags, wrong-channel frames, and other invalid frames. Real dial
   failures, timeouts, certificate/TLS protocol errors, and other network I/O

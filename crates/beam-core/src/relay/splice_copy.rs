@@ -139,10 +139,10 @@ pub struct RelayConfig {
     /// Soft maximum sink write units, or `None` for no limit.
     ///
     /// Each successful sink `splice(2)` counts as `max(1, ceil(bytes / 16 KiB))`
-    /// units. When the limit is reached the relay stops reading and drains what
-    /// it already buffered; repeated partial drains can overshoot by at most
-    /// `pipe_size` write units (each byte may count as one unit in tiny
-    /// drains). It returns `Ok` with
+    /// units, summed per splice (not per drain batch). When the limit is
+    /// reached the relay stops reading and drains what it already buffered;
+    /// the final partial drain can overshoot by at most its own pipe chunk
+    /// (at most `pipe_size` write units for tiny slices). It returns `Ok` with
     /// [`RelayStats::write_limit_reached`] set even if a later drain or
     /// shutdown wait errors, and does not half-close the destination, so the
     /// caller can mark the target and abort the stream with an error.
@@ -902,8 +902,8 @@ fn sink_has_space(fd: RawFd, stats: &mut RelayStats) -> io::Result<bool> {
 }
 
 enum DrainOutcome {
-    Moved(usize),
-    Failed(usize),
+    Moved(usize, u64),
+    Failed(usize, u64),
 }
 
 fn drain_async(
@@ -922,6 +922,7 @@ fn drain_async(
     // chunks loop directly without re-entering `AsyncFd::try_io`.
     match direction.sink.try_io(Interest::WRITABLE, |sink_fd| {
         let mut total_moved = 0_usize;
+        let mut total_units = 0_u64;
         let mut in_pipe_now = in_pipe_at_start;
         let mut remaining = budget;
         while in_pipe_now > 0 && remaining > 0 {
@@ -947,18 +948,19 @@ fn drain_async(
                         return Err(err);
                     }
                     pending_error = Some(err);
-                    return Ok(DrainOutcome::Failed(total_moved));
+                    return Ok(DrainOutcome::Failed(total_moved, total_units));
                 }
                 Ok(moved) => {
                     in_pipe_now = in_pipe_now.saturating_sub(moved);
                     remaining = remaining.saturating_sub(moved);
                     total_moved = total_moved.saturating_add(moved);
+                    total_units = total_units.saturating_add(sink_write_units(moved));
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     if total_moved == 0 {
                         return Err(error);
                     }
-                    return Ok(DrainOutcome::Moved(total_moved));
+                    return Ok(DrainOutcome::Moved(total_moved, total_units));
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {
                     if total_moved == 0 {
@@ -973,37 +975,37 @@ fn drain_async(
                             Err(poll_error) => return Err(poll_error),
                         }
                     }
-                    return Ok(DrainOutcome::Moved(total_moved));
+                    return Ok(DrainOutcome::Moved(total_moved, total_units));
                 }
                 Err(error) => {
                     if total_moved == 0 {
                         return Err(error);
                     }
                     pending_error = Some(error);
-                    return Ok(DrainOutcome::Failed(total_moved));
+                    return Ok(DrainOutcome::Failed(total_moved, total_units));
                 }
             }
         }
-        Ok(DrainOutcome::Moved(total_moved))
+        Ok(DrainOutcome::Moved(total_moved, total_units))
     }) {
-        Ok(DrainOutcome::Moved(moved)) => {
+        Ok(DrainOutcome::Moved(moved, units)) => {
             if moved > 0 {
                 direction.in_pipe = direction.in_pipe.saturating_sub(moved);
                 direction.bytes = direction
                     .bytes
                     .saturating_add(u64::try_from(moved).unwrap_or(u64::MAX));
-                direction.writes = direction.writes.saturating_add(sink_write_units(moved));
+                direction.writes = direction.writes.saturating_add(units);
                 direction.pipe_full = false;
             }
             Ok(moved)
         }
-        Ok(DrainOutcome::Failed(moved)) => {
+        Ok(DrainOutcome::Failed(moved, units)) => {
             if moved > 0 {
                 direction.in_pipe = direction.in_pipe.saturating_sub(moved);
                 direction.bytes = direction
                     .bytes
                     .saturating_add(u64::try_from(moved).unwrap_or(u64::MAX));
-                direction.writes = direction.writes.saturating_add(sink_write_units(moved));
+                direction.writes = direction.writes.saturating_add(units);
                 direction.pipe_full = false;
             }
             Err(pending_error.unwrap_or_else(|| io::Error::other("splice drain failed")))

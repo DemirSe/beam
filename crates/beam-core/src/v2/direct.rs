@@ -36,12 +36,13 @@ use super::server::{
 };
 use super::socket_budget::{ProgressWindow, SocketBudgetGuard};
 
-/// Soft write-unit cap for client kTLS TX and each server kTLS relay direction.
+/// Write-unit cap for client kTLS TX (exact) and each server kTLS relay
+/// direction (soft cap with at most one final pipe chunk overshoot).
 ///
 /// rustls' AES-128-GCM `confidentiality_limit` is `1 << 24` records. Keeping
 /// Linux kTLS at 12,000,000 write units leaves over 4.6M units of headroom
-/// below that limit even when post-limit partial drains overshoot by at most
-/// `pipe_size` write units (131,072 for a 128 KiB pipe).
+/// below that limit even when post-limit server partial drains overshoot by
+/// at most `pipe_size` write units (131,072 for a 128 KiB pipe).
 /// Userspace Direct relies on rustls automatic TLS 1.3 `KeyUpdate` and has no
 /// byte, record, or lifetime cap.
 pub const DIRECT_KTLS_MAX_RECORDS: u64 = 12_000_000;
@@ -326,9 +327,9 @@ pub enum DirectError {
     /// mux.
     #[error("direct channel closed before authentication or direct acknowledgment")]
     Ambiguous,
-    /// The server answered `DirectAck::Limit`: the per-user direct connection
-    /// cap was reached or the target is temporarily marked huge after a kTLS
-    /// record-cap hit. Callers mark the target huge and fall back to the
+    /// The server answered `DirectAck::Limit` (per-user direct cap or huge
+    /// target after a kTLS cap), or the target was already marked huge locally
+    /// before dialing. Callers mark the target huge and fall back to the
     /// `Bulk` mux, with no global cooldown or outage failure.
     #[error("direct channel connection limit reached")]
     Limit,
