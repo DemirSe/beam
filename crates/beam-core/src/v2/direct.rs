@@ -1697,6 +1697,28 @@ mod server_huge_tests {
         key
     }
 
+    #[tokio::test]
+    async fn premarked_huge_client_target_returns_limit_before_dialing() {
+        let key = test_key(0x55);
+        let (cert, _private_key) = generate_self_signed("whatsapp.net").expect("cert");
+        let client = V2ClientConfig::new(
+            build_client_config_pinned(cert).expect("client tls"),
+            "whatsapp.net",
+            Zeroizing::new(key),
+        );
+        let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443);
+        client.mark_huge_target(&target);
+        let error = open_direct_tcp(
+            "127.0.0.1:9".parse().expect("dead server addr"),
+            &client,
+            target.clone(),
+        )
+        .await
+        .expect_err("pre-marked huge target must fail before dial");
+        assert!(matches!(error, DirectError::Limit), "{error:?}");
+        assert!(client.is_huge_target(&target));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn server_huge_target_gets_limit_without_dial_and_recovers_after_ttl() {
         let key = test_key(0x41);
@@ -2252,6 +2274,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ktls_record_cap_target_to_client_marks_huge_and_resets_peer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        async fn pair() -> (TcpStream, TcpStream) {
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind loopback pair");
+            let addr = listener.local_addr().expect("pair addr");
+            let connect = TcpStream::connect(addr);
+            let (connected, accepted) = tokio::join!(connect, listener.accept());
+            let client = connected.expect("connect loopback pair");
+            let (server, _) = accepted.expect("accept loopback pair");
+            (client, server)
+        }
+
+        let (client, mut client_peer) = pair().await;
+        let (target, mut target_peer) = pair().await;
+        let target_addr = TargetAddr::Ipv4(std::net::Ipv4Addr::LOCALHOST, 443);
+        let huge = HugeTargetTable::new();
+        let writer = tokio::spawn(async move {
+            let _ = target_peer.write_all(&vec![0x5a_u8; 256 * 1024]).await;
+        });
+        let reader = tokio::spawn(async move {
+            let mut buffer = [0u8; 16 * 1024];
+            let mut total = 0usize;
+            loop {
+                match client_peer.read(&mut buffer).await {
+                    Ok(0) => return Ok(total),
+                    Ok(read) => total += read,
+                    Err(error) => return Err((total, error)),
+                }
+            }
+        });
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            super::run_ktls_direct_relay_with_limit(
+                client,
+                target,
+                &target_addr,
+                Duration::from_secs(5),
+                1,
+                DIRECT_KTLS_PIPE_SIZE,
+                &huge,
+            ),
+        )
+        .await
+        .expect("kTLS reverse cap relay must finish promptly");
+        assert_eq!(outcome, KtlsRelayOutcome::RecordLimit);
+        assert!(huge.is_huge(&target_addr));
+        writer.abort();
+        let reader = tokio::time::timeout(Duration::from_secs(1), reader)
+            .await
+            .expect("reverse cap reader timeout")
+            .expect("reverse cap reader join");
+        assert!(
+            reader.is_err(),
+            "reverse cap hit must reset the client peer instead of clean EOF after {reader:?} bytes"
+        );
+    }
+
+    #[tokio::test]
     async fn client_ktls_record_cap_marks_target_and_errors_both_directions() {
         use std::sync::Arc;
 
@@ -2263,7 +2347,7 @@ mod tests {
             .expect("bind loopback");
         let addr = listener.local_addr().expect("listener addr");
         let client = TcpStream::connect(addr).await.expect("connect loopback");
-        let (_peer, _) = listener.accept().await.expect("accept loopback");
+        let (mut peer, _) = listener.accept().await.expect("accept loopback");
         let target = TargetAddr::Ipv4(std::net::Ipv4Addr::LOCALHOST, 443);
         let huge = Arc::new(HugeTargetTable::new());
         let mut stream = super::V2DirectTcpStream::new(
@@ -2289,9 +2373,30 @@ mod tests {
             .expect("failed read must not hang")
             .expect_err("failed stream must also error reads");
         assert!(read.to_string().contains("record cap"), "{read}");
+        let mut saw_reset = false;
+        let mut drained = 0usize;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut buf = [0u8; 1024];
+            loop {
+                match peer.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(read) => drained += read,
+                    Err(_) => {
+                        saw_reset = true;
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("peer must observe reset promptly");
+        assert!(
+            saw_reset,
+            "cap hit must reset the peer instead of clean EOF after {drained} bytes"
+        );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn userspace_client_stream_has_no_ktls_record_cap_or_timer() {
         use std::sync::Arc;
 
@@ -2304,14 +2409,16 @@ mod tests {
             None,
         );
         stream.records_written = DIRECT_KTLS_MAX_RECORDS + 100;
+        // Paused time jumps past the old 24 h lifetime deadline. A pending
+        // write must only hit the 25 h test timeout, never a lifetime error.
         let result = tokio::time::timeout(
-            Duration::from_millis(20),
+            Duration::from_secs(25 * 60 * 60),
             tokio::io::AsyncWriteExt::write(&mut stream, b"x"),
         )
         .await;
         assert!(
             result.is_err(),
-            "userspace Direct must not fail at the kTLS record cap or a lifetime timer"
+            "userspace Direct must stay pending past 24 h with no record cap/timer"
         );
         assert!(!huge.is_huge(&target));
     }
@@ -2705,6 +2812,80 @@ mod record_cap_tests {
             DIRECT_TLS_RECORD_BYTES
         );
         assert_eq!(record_write_allowance(0), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn userspace_direct_relay_has_no_24h_lifetime_cutoff() {
+        use std::net::Ipv4Addr;
+
+        use rustls::pki_types::ServerName;
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+        use crate::v2::tls::{
+            build_client_config_pinned, build_server_config, generate_self_signed,
+        };
+
+        let (cert, key) = generate_self_signed("whatsapp.net").expect("self-signed cert");
+        let server_tls = build_server_config(cert.clone(), key).expect("server tls");
+        let client_tls = build_client_config_pinned(cert).expect("client tls");
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind tls listener");
+        let addr = listener.local_addr().expect("tls addr");
+        let client_handshake = tokio::spawn(async move {
+            let tcp = TcpStream::connect(addr).await.expect("connect tls");
+            let connector = TlsConnector::from(client_tls);
+            let name = ServerName::try_from("whatsapp.net".to_owned()).expect("server name");
+            connector.connect(name, tcp).await.expect("client tls")
+        });
+        let (tcp, _) = listener.accept().await.expect("accept tls");
+        let server_stream = TlsAcceptor::from(server_tls)
+            .accept(tcp)
+            .await
+            .expect("server tls");
+        let mut client_stream = client_handshake.await.expect("handshake join");
+
+        let target_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind target");
+        let target_addr = target_listener.local_addr().expect("target addr");
+        let target_task = tokio::spawn(async move {
+            let mut peer = TcpStream::connect(target_addr)
+                .await
+                .expect("target connect");
+            let mut msg = [0u8; 4];
+            peer.read_exact(&mut msg).await.expect("target read");
+            assert_eq!(&msg, b"ping");
+            peer.write_all(b"pong").await.expect("target write");
+            peer
+        });
+        let (target_stream, _) = target_listener.accept().await.expect("target accept");
+        let mut relay = tokio::spawn(super::run_userspace_direct_relay(
+            server_stream,
+            target_stream,
+            Duration::from_secs(48 * 60 * 60),
+        ));
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(25 * 60 * 60)).await;
+        tokio::time::resume();
+        assert!(
+            !relay.is_finished(),
+            "userspace Direct relay must not expire at 24 h"
+        );
+        client_stream
+            .write_all(b"ping")
+            .await
+            .expect("client write");
+        let _peer = target_task.await.expect("target join");
+        let mut reply = [0u8; 4];
+        client_stream
+            .read_exact(&mut reply)
+            .await
+            .expect("client read");
+        assert_eq!(&reply, b"pong");
+        drop(client_stream);
+        let _ = tokio::time::timeout(Duration::from_secs(5), &mut relay).await;
     }
 
     #[tokio::test]

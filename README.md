@@ -69,8 +69,9 @@ clients are supported; other clients are not supported.
    - Required sections are `[log]`, `[limits]`, and `[v2]` with `listen`.
    - `[v2]` accepts optional `sni` (default `whatsapp.net`),
      `replay_window_secs` (default 60, accepted 1..=300),
-     `allow_private_egress` (default `false`), and the paired `cert_path` /
-     `key_path` for a persistent DER certificate and key.
+     `allow_private_egress` (default `false`), `ktls` (default `true`; `false`
+     keeps Direct on userspace TLS), and the paired `cert_path` / `key_path`
+     for a persistent DER certificate and key.
    - `[[v2.users]]` requires 1..=64 unique names and unique 32-byte keys.
    - `[limits]` keeps `max_connections`, `max_preauth_per_ip`,
      `listen_backlog`, `shutdown_drain_ms`, `handshake_timeout_ms`, and
