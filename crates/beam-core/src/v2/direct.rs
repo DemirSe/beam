@@ -2387,12 +2387,17 @@ mod tests {
             (client, server)
         }
 
+        use std::os::fd::AsRawFd;
+
         let (client, client_peer) = pair().await;
         let (target, mut target_peer) = pair().await;
+        // Force the capped target->client direction to block in its final
+        // drain after reaching max_writes.
+        beam_sys::set_socket_send_buffer(client.as_raw_fd(), 4 * 1024).unwrap();
         let target_addr = TargetAddr::Ipv4(std::net::Ipv4Addr::LOCALHOST, 443);
         let huge = HugeTargetTable::new();
         let writer = tokio::spawn(async move {
-            let _ = target_peer.write_all(&vec![0x5a_u8; 512 * 1024]).await;
+            let _ = target_peer.write_all(&vec![0x5a_u8; 4 * 1024 * 1024]).await;
             target_peer
         });
         let relay = super::run_ktls_direct_relay_with_limit(
@@ -2401,22 +2406,36 @@ mod tests {
             &target_addr,
             Duration::from_secs(5),
             1,
-            64 * 1024,
+            128 * 1024,
             &huge,
         );
         // Let the capped direction reach its limit and block in the final
         // drain, then reset the client peer so the sibling direction errors.
         let reset = async {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
             let _ = client_peer.set_zero_linger();
             drop(client_peer);
         };
-        let (outcome, ()) =
-            tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(relay, reset) })
-                .await
-                .expect("sibling-error relay must finish promptly");
+        let relay_done = async {
+            let relay_start = std::time::Instant::now();
+            let outcome = relay.await;
+            (outcome, relay_start.elapsed())
+        };
+        let ((outcome, relay_elapsed), ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(relay_done, reset)
+        })
+        .await
+        .expect("sibling-error relay must finish promptly");
         assert_eq!(outcome, KtlsRelayOutcome::RecordLimit);
         assert!(huge.is_huge(&target_addr));
+        assert!(
+            relay_elapsed >= Duration::from_millis(80),
+            "capped drain must block until the sibling reset, not finish early: {relay_elapsed:?}"
+        );
+        assert!(
+            relay_elapsed < Duration::from_secs(1),
+            "sibling error must trigger RecordLimit before the 5 s shutdown timeout: {relay_elapsed:?}"
+        );
         writer.abort();
     }
 

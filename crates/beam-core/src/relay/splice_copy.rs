@@ -967,6 +967,20 @@ fn drain_async(
     budget: usize,
     stats: &mut RelayStats,
 ) -> io::Result<usize> {
+    drain_async_with_splice(direction, budget, stats, |source, sink, len, flags| {
+        splice(source, sink, len, flags)
+    })
+}
+
+fn drain_async_with_splice<F>(
+    direction: &mut Direction,
+    budget: usize,
+    stats: &mut RelayStats,
+    mut splice_call: F,
+) -> io::Result<usize>
+where
+    F: FnMut(RawFd, RawFd, usize, SpliceFlags) -> io::Result<usize>,
+{
     if direction.in_pipe == 0 || budget == 0 {
         return Ok(0);
     }
@@ -994,7 +1008,7 @@ fn drain_async(
                 flags |= SpliceFlags::MORE;
             }
             stats.splice_calls = stats.splice_calls.saturating_add(1);
-            match splice(pipe_read_fd, sink_fd.as_raw_fd(), len, flags) {
+            match splice_call(pipe_read_fd, sink_fd.as_raw_fd(), len, flags) {
                 Ok(0) => {
                     let err = io::Error::new(
                         io::ErrorKind::UnexpectedEof,
@@ -1109,7 +1123,8 @@ mod tests {
     use super::{
         DEFAULT_PIPE_SIZE, Direction, MAX_PIPE_SIZE, MAX_ROUNDS_WITHOUT_YIELD, MIN_PIPE_SIZE,
         RelayActivity, RelayConfig, RelayStats, WORK_PER_ROUND, YieldBudget, add_sink_write_units,
-        copy_one_way_async, drain_async, fill_async, pipe_room, pipe_size_for_budget,
+        copy_one_way_async, drain_async, drain_async_with_splice, fill_async, pipe_room,
+        pipe_size_for_budget,
     };
     use std::io::{self, Read, Write};
     use std::net::{Shutdown, TcpListener, TcpStream};
@@ -2196,83 +2211,38 @@ mod tests {
         assert!(second.iter().all(|&byte| byte == 0x33));
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn drain_async_counts_each_successful_partial_splice() {
-        // A tiny sink buffer plus a concurrent reader makes one drain_async
-        // call perform multiple partial successful splices. Their units must
-        // sum per splice, not as one ceil(total/16 KiB) batch.
-        let (mut client, relay_a, relay_b, target) = relay_pair();
-        beam_sys::set_socket_send_buffer(relay_b.as_raw_fd(), 4096).unwrap();
-        client.write_all(&[0x5a; 64 * 1024]).unwrap();
+        // Simulate two successful partial splices in one drain batch followed
+        // by WouldBlock. Per-splice accounting must record two units, not the
+        // single ceil(total/16 KiB) batch unit.
+        let (_client, relay_a, relay_b, _target) = relay_pair();
         let mut direction = test_direction(relay_a, relay_b, 0);
         tokio::time::sleep(Duration::from_millis(1)).await;
-        let mut committed = 0_u64;
+        direction.in_pipe = 32 * 1024;
         let mut stats = RelayStats::default();
-        let filled = fill_async(
+        let mut calls = 0usize;
+        let moved = drain_async_with_splice(
             &mut direction,
-            WORK_PER_ROUND,
-            None,
-            &mut committed,
+            1024 * 1024,
             &mut stats,
+            |_source, _sink, _len, _flags| {
+                calls += 1;
+                match calls {
+                    1 | 2 => Ok(8 * 1024),
+                    _ => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+                }
+            },
         )
         .unwrap();
-        assert!(filled >= 4096, "pipe must hold enough data: {filled}");
-        let reader = thread::spawn(move || {
-            let mut target = target;
-            let mut buf = [0u8; 4096];
-            let mut total = 0usize;
-            // Drain continuously until the pipe is empty; bounded so a
-            // regression cannot hang the test.
-            for _ in 0..10_000 {
-                match target.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        total += n;
-                        if total >= filled {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-            total
-        });
-        let mut moved_total = 0usize;
-        for _ in 0..64 {
-            let moved = drain_async(&mut direction, WORK_PER_ROUND, &mut stats).unwrap();
-            if moved == 0 {
-                break;
-            }
-            moved_total += moved;
-            if direction.in_pipe == 0 {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        let received = reader.join().unwrap();
-        assert_eq!(moved_total, filled);
-        assert_eq!(received, filled);
-        // With a small sink buffer and 64 KiB of pipe data, multiple partial
-        // splices occur. Their units must exceed a single per-batch ceil.
-        assert!(
-            stats.splice_calls >= 2,
-            "test must exercise multiple splices: calls={}",
-            stats.splice_calls
+        assert_eq!(moved, 16 * 1024);
+        assert_eq!(direction.bytes, 16 * 1024);
+        assert_eq!(direction.in_pipe, 16 * 1024);
+        assert_eq!(
+            direction.writes, 2,
+            "two successful 8 KiB splices must count 2 units, not one batch unit"
         );
-        assert!(
-            direction.writes >= 2,
-            "multiple partial splices must count multiple write units: {:?}",
-            direction.writes
-        );
-        assert!(
-            direction.writes
-                >= u64::try_from(moved_total)
-                    .unwrap_or(u64::MAX)
-                    .div_ceil(16 * 1024),
-            "per-splice units must not undercount batch units: writes={} moved={}",
-            direction.writes,
-            moved_total
-        );
+        assert_eq!(stats.splice_calls, 3);
     }
 
     #[tokio::test]
