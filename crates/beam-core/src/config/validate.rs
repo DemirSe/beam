@@ -349,6 +349,7 @@ fn validate_v2(raw: RawV2) -> Result<V2Config, ValidationError> {
         sni: raw.sni,
         replay_window_secs: raw.replay_window_secs,
         allow_private_egress: raw.allow_private_egress,
+        ktls: raw.ktls,
         cert_path,
         key_path,
         users,
@@ -548,6 +549,7 @@ mod tests {
         assert_eq!(config.v2.sni, "whatsapp.net");
         assert_eq!(config.v2.replay_window_secs, 60);
         assert!(!config.v2.allow_private_egress);
+        assert!(config.v2.ktls);
         assert_eq!(config.v2.cert_path, None);
         assert_eq!(config.v2.key_path, None);
         assert_eq!(config.v2.users.len(), 1);
@@ -566,6 +568,7 @@ mod tests {
                 "sni = \"example.com\"\n\
                  replay_window_secs = 30\n\
                  allow_private_egress = true\n\
+                 ktls = false\n\
                  cert_path = \"/etc/beam/cert.pem\"\n\
                  key_path = \"/etc/beam/key.pem\"",
             );
@@ -576,6 +579,7 @@ mod tests {
         assert_eq!(config.v2.sni, "example.com");
         assert_eq!(config.v2.replay_window_secs, 30);
         assert!(config.v2.allow_private_egress);
+        assert!(!config.v2.ktls);
         assert_eq!(config.v2.cert_path.as_deref(), Some("/etc/beam/cert.pem"));
         assert_eq!(config.v2.key_path.as_deref(), Some("/etc/beam/key.pem"));
     }

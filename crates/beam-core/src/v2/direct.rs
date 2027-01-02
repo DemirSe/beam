@@ -8,13 +8,13 @@
 //! fails before touching the socket, or no pipe budget is available, it falls
 //! back to a userspace TLS 1.3 relay on the same connection.
 
+use std::collections::HashMap;
 use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
 use std::pin::Pin;
 #[cfg(target_os = "linux")]
-use std::sync::Arc;
-#[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -36,27 +36,88 @@ use super::server::{
 };
 use super::socket_budget::{ProgressWindow, SocketBudgetGuard};
 
-/// Maximum plaintext bytes relayed in one direction of a single direct stream.
+/// Maximum TLS records/writes emitted per direction of one kTLS direct stream.
 ///
-/// Used together with [`MAX_DIRECT_RECORDS`], this bounds large transfers.
-/// The record cap bounds tiny writes that would otherwise reach the TLS 1.3
-/// AES-GCM `KeyUpdate` limit first.
-pub const MAX_DIRECT_STREAM_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+/// rustls' AES-128-GCM `confidentiality_limit` is `1 << 24` records. Keeping
+/// Linux kTLS at 12,000,000 write units leaves over 4.7M records of headroom
+/// below that limit. Userspace Direct relies on rustls automatic TLS 1.3
+/// `KeyUpdate` and has no byte, record, or lifetime cap.
+pub const DIRECT_KTLS_MAX_RECORDS: u64 = 12_000_000;
 
-/// Maximum TLS records/writes emitted per direction of one direct stream.
-///
-/// rustls' AES-GCM `confidentiality_limit` is `1 << 24` records, not bytes.
-/// Keeping each direct direction at `1 << 22` records leaves a 4x margin, so
-/// `KeyUpdate` cannot trigger before the stream closes with a clean FIN.
-pub const MAX_DIRECT_RECORDS: u64 = 1 << 22;
-
-/// Maximum lifetime of one direct stream.
-pub const MAX_DIRECT_STREAM_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
+/// Maximum destinations remembered in the temporary huge-target table.
+pub(crate) const MAX_HUGE_TARGETS: usize = 256;
+/// Lifetime of a temporary huge-target mark.
+pub(crate) const HUGE_TARGET_TTL: Duration = Duration::from_secs(5 * 60);
 
 const MAX_DIRECT_OPEN_FRAME_LEN: usize = 1 + 1 + 1 + MAX_TARGET_LEN + 2;
 const DIRECT_TLS_RECORD_BYTES: u64 = 16 * 1024;
 const DIRECT_COPY_BUFFER: usize = 16 * 1024;
 const DIRECT_SHUTDOWN_TIMEOUT_CAP: Duration = Duration::from_secs(30);
+
+/// Bounded, timer-free table of destinations temporarily routed to `Bulk`.
+///
+/// Entries expire lazily after [`HUGE_TARGET_TTL`]. The table holds at most
+/// [`MAX_HUGE_TARGETS`] entries and evicts the earliest expiry when full.
+#[derive(Debug, Default)]
+pub(crate) struct HugeTargetTable {
+    entries: Mutex<HashMap<TargetAddr, Instant>>,
+}
+
+impl HugeTargetTable {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn is_huge(&self, target: &TargetAddr) -> bool {
+        self.is_huge_at(target, Instant::now())
+    }
+
+    fn is_huge_at(&self, target: &TargetAddr, now: Instant) -> bool {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match entries.get(target).copied() {
+            Some(expiry) if now < expiry => true,
+            Some(_) => {
+                entries.remove(target);
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub(crate) fn mark(&self, target: &TargetAddr) {
+        self.mark_at(target, Instant::now());
+    }
+
+    fn mark_at(&self, target: &TargetAddr, now: Instant) {
+        let expiry = now.checked_add(HUGE_TARGET_TTL).unwrap_or(now);
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        entries.retain(|_, entry_expiry| *entry_expiry > now);
+        if !entries.contains_key(target)
+            && entries.len() >= MAX_HUGE_TARGETS
+            && let Some(oldest) = entries
+                .iter()
+                .min_by_key(|(_, entry_expiry)| **entry_expiry)
+                .map(|(key, _)| key.clone())
+        {
+            entries.remove(&oldest);
+        }
+        entries.insert(target.clone(), expiry);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+}
 /// Preferred splice pipe size for each direction of a Direct kTLS relay.
 ///
 /// 128 KiB reduces per-flow buffering and measured better for multi-flow and
@@ -386,7 +447,13 @@ where
     I: IntoIterator<Item = SocketAddr>,
 {
     validate_direct_target(&target)?;
-    let open = Frame::DirectOpen { target };
+    // A target that hit the kTLS cap recently resumes through the Bulk mux.
+    if config.is_huge_target(&target) {
+        return Err(DirectError::Limit);
+    }
+    let open = Frame::DirectOpen {
+        target: target.clone(),
+    };
     let (mut session, extra_sent) = match V2Session::connect_candidates_pipelined(
         candidates,
         config,
@@ -421,15 +488,23 @@ where
     let Some(ack) = ack_result else {
         return Err(DirectError::Ambiguous);
     };
-    map_direct_ack_frame(ack)?;
+    match map_direct_ack_frame(ack) {
+        Ok(()) => {}
+        Err(DirectError::Limit) => {
+            // The server capped this target (including huge-target marking)
+            // or the per-user direct slot; skip Direct for this target until
+            // the temporary mark expires.
+            config.mark_huge_target(&target);
+            return Err(DirectError::Limit);
+        }
+        Err(error) => return Err(error),
+    }
 
     let stream = maybe_upgrade_client_to_ktls(tls_stream, config, ktls_ulp_attached)?;
-    let deadline = Instant::now()
-        .checked_add(MAX_DIRECT_STREAM_LIFETIME)
-        .unwrap_or_else(Instant::now);
-    Ok(V2DirectTcpStream::with_deadline(
+    Ok(V2DirectTcpStream::new(
         stream,
-        deadline,
+        target,
+        Arc::clone(&config.huge_targets),
         socket_guard,
     ))
 }
@@ -438,6 +513,7 @@ enum ClientDirectTransport {
     Tls(Box<ClientTlsStream<TcpStream>>),
     #[cfg(target_os = "linux")]
     Ktls(TcpStream),
+    Closed,
     #[cfg(test)]
     PendingForTest,
 }
@@ -447,11 +523,11 @@ pub struct V2DirectTcpStream {
     stream: ClientDirectTransport,
     write_closed: bool,
     read_eof: bool,
-    bytes_read: u64,
-    bytes_written: u64,
     records_written: u64,
-    deadline: Instant,
-    deadline_timer: Pin<Box<tokio::time::Sleep>>,
+    ktls_record_limit: u64,
+    failed: Option<&'static str>,
+    target: TargetAddr,
+    huge_targets: Arc<HugeTargetTable>,
     socket_guard: Option<SocketBudgetGuard>,
     rx_progress: ProgressWindow,
     tx_progress: ProgressWindow,
@@ -468,40 +544,24 @@ impl std::fmt::Debug for V2DirectTcpStream {
 }
 
 impl V2DirectTcpStream {
-    fn with_deadline(
+    fn new(
         stream: ClientDirectTransport,
-        deadline: Instant,
+        target: TargetAddr,
+        huge_targets: Arc<HugeTargetTable>,
         socket_guard: Option<SocketBudgetGuard>,
     ) -> Self {
-        let deadline_timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::from_std(
-            deadline,
-        )));
         Self {
             stream,
             write_closed: false,
             read_eof: false,
-            bytes_read: 0,
-            bytes_written: 0,
             records_written: 0,
-            deadline,
-            deadline_timer,
+            ktls_record_limit: DIRECT_KTLS_MAX_RECORDS,
+            failed: None,
+            target,
+            huge_targets,
             socket_guard,
             rx_progress: ProgressWindow::new(),
             tx_progress: ProgressWindow::new(),
-        }
-    }
-
-    fn lifetime_expired() -> io::Error {
-        io::Error::new(ErrorKind::TimedOut, "direct stream lifetime expired")
-    }
-
-    fn check_lifetime(&mut self, cx: &mut Context<'_>) -> Result<(), io::Error> {
-        if Instant::now() >= self.deadline {
-            return Err(Self::lifetime_expired());
-        }
-        match self.deadline_timer.as_mut().poll(cx) {
-            Poll::Ready(()) => Err(Self::lifetime_expired()),
-            Poll::Pending => Ok(()),
         }
     }
 
@@ -525,16 +585,33 @@ impl V2DirectTcpStream {
         }
     }
 
-    fn finish_write_limit(
-        &mut self,
-        cx: &mut Context<'_>,
-        message: &'static str,
-    ) -> Poll<io::Result<usize>> {
-        match Pin::new(self).poll_shutdown(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(())) => Poll::Ready(Err(io::Error::other(message))),
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+    fn is_ktls(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            matches!(self.stream, ClientDirectTransport::Ktls(_))
         }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    fn failed_error(&self) -> Option<io::Error> {
+        self.failed.map(io::Error::other)
+    }
+
+    fn ktls_record_cap_reached(&mut self) -> io::Error {
+        self.huge_targets.mark(&self.target);
+        self.failed = Some("direct kTLS record cap reached");
+        self.write_closed = true;
+        let old = std::mem::replace(&mut self.stream, ClientDirectTransport::Closed);
+        self.socket_guard = None;
+        #[cfg(target_os = "linux")]
+        if let ClientDirectTransport::Ktls(tcp) = &old {
+            let _ = tcp.set_zero_linger();
+        }
+        drop(old);
+        io::Error::other("direct kTLS record cap reached")
     }
 }
 
@@ -545,17 +622,20 @@ impl AsyncRead for V2DirectTcpStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if let Some(error) = this.failed_error() {
+            return Poll::Ready(Err(error));
+        }
         if buf.remaining() == 0 || this.read_eof {
             return Poll::Ready(Ok(()));
-        }
-        if let Err(error) = this.check_lifetime(cx) {
-            return Poll::Ready(Err(error));
         }
         let before = buf.filled().len();
         let polled = match &mut this.stream {
             ClientDirectTransport::Tls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
             #[cfg(target_os = "linux")]
             ClientDirectTransport::Ktls(stream) => Pin::new(stream).poll_read(cx, buf),
+            ClientDirectTransport::Closed => {
+                Poll::Ready(Err(io::Error::other("direct stream closed")))
+            }
             #[cfg(test)]
             ClientDirectTransport::PendingForTest => Poll::Pending,
         };
@@ -565,18 +645,10 @@ impl AsyncRead for V2DirectTcpStream {
                 let added = buf.filled().len().saturating_sub(before);
                 if added == 0 {
                     this.read_eof = true;
-                } else {
-                    this.bytes_read = this.bytes_read.saturating_add(added as u64);
-                    if this.bytes_read > MAX_DIRECT_STREAM_BYTES {
-                        return Poll::Ready(Err(io::Error::other(
-                            "direct stream byte limit exceeded",
-                        )));
-                    }
-                    if let Some((progressed, elapsed)) = this.rx_progress.record(added)
-                        && let Some(guard) = &this.socket_guard
-                    {
-                        guard.refresh(progressed as u64, elapsed, 0, Duration::ZERO);
-                    }
+                } else if let Some((progressed, elapsed)) = this.rx_progress.record(added)
+                    && let Some(guard) = &this.socket_guard
+                {
+                    guard.refresh(progressed as u64, elapsed, 0, Duration::ZERO);
                 }
                 Poll::Ready(Ok(()))
             }
@@ -598,6 +670,9 @@ impl AsyncWrite for V2DirectTcpStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
+        if let Some(error) = this.failed_error() {
+            return Poll::Ready(Err(error));
+        }
         if this.write_closed {
             return Poll::Ready(Err(io::Error::new(
                 ErrorKind::BrokenPipe,
@@ -607,38 +682,35 @@ impl AsyncWrite for V2DirectTcpStream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if let Err(error) = this.check_lifetime(cx) {
-            return Poll::Ready(Err(error));
+        let ktls = this.is_ktls();
+        if ktls && this.records_written >= this.ktls_record_limit {
+            return Poll::Ready(Err(this.ktls_record_cap_reached()));
         }
-        if this.bytes_written >= MAX_DIRECT_STREAM_BYTES {
-            return this.finish_write_limit(cx, "direct stream byte limit exceeded");
-        }
-        if this.records_written >= MAX_DIRECT_RECORDS {
-            return this.finish_write_limit(cx, "direct stream record limit exceeded");
-        }
-        let remaining = MAX_DIRECT_STREAM_BYTES - this.bytes_written;
-        let allowed = usize::try_from(remaining)
-            .unwrap_or(usize::MAX)
-            .min(record_write_allowance(
-                MAX_DIRECT_RECORDS - this.records_written,
-            ))
-            .min(buf.len());
+        let allowed = if ktls {
+            record_write_allowance(this.ktls_record_limit - this.records_written).min(buf.len())
+        } else {
+            buf.len()
+        };
         let polled = match &mut this.stream {
             ClientDirectTransport::Tls(stream) => {
                 Pin::new(stream.as_mut()).poll_write(cx, &buf[..allowed])
             }
             #[cfg(target_os = "linux")]
             ClientDirectTransport::Ktls(stream) => Pin::new(stream).poll_write(cx, &buf[..allowed]),
+            ClientDirectTransport::Closed => {
+                Poll::Ready(Err(io::Error::other("direct stream closed")))
+            }
             #[cfg(test)]
             ClientDirectTransport::PendingForTest => Poll::Pending,
         };
         match polled {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(written)) => {
-                this.bytes_written = this.bytes_written.saturating_add(written as u64);
-                this.records_written = this
-                    .records_written
-                    .saturating_add(record_count_for_bytes(written));
+                if ktls {
+                    this.records_written = this
+                        .records_written
+                        .saturating_add(record_count_for_bytes(written));
+                }
                 if let Some((progressed, elapsed)) = this.tx_progress.record(written)
                     && let Some(guard) = &this.socket_guard
                 {
@@ -652,16 +724,19 @@ impl AsyncWrite for V2DirectTcpStream {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if let Some(error) = this.failed_error() {
+            return Poll::Ready(Err(error));
+        }
         if this.write_closed {
             return Poll::Ready(Ok(()));
-        }
-        if let Err(error) = this.check_lifetime(cx) {
-            return Poll::Ready(Err(error));
         }
         match &mut this.stream {
             ClientDirectTransport::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
             #[cfg(target_os = "linux")]
             ClientDirectTransport::Ktls(stream) => Pin::new(stream).poll_flush(cx),
+            ClientDirectTransport::Closed => {
+                Poll::Ready(Err(io::Error::other("direct stream closed")))
+            }
             #[cfg(test)]
             ClientDirectTransport::PendingForTest => Poll::Pending,
         }
@@ -674,16 +749,19 @@ impl AsyncWrite for V2DirectTcpStream {
     /// switch.
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if let Some(error) = this.failed_error() {
+            return Poll::Ready(Err(error));
+        }
         if this.write_closed {
             return Poll::Ready(Ok(()));
-        }
-        if let Err(error) = this.check_lifetime(cx) {
-            return Poll::Ready(Err(error));
         }
         let flushed = match &mut this.stream {
             ClientDirectTransport::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
             #[cfg(target_os = "linux")]
             ClientDirectTransport::Ktls(stream) => Pin::new(stream).poll_flush(cx),
+            ClientDirectTransport::Closed => {
+                return Poll::Ready(Err(io::Error::other("direct stream closed")));
+            }
             #[cfg(test)]
             ClientDirectTransport::PendingForTest => Poll::Pending,
         };
@@ -699,6 +777,9 @@ impl AsyncWrite for V2DirectTcpStream {
             }
             #[cfg(target_os = "linux")]
             ClientDirectTransport::Ktls(tcp) => Pin::new(tcp).poll_shutdown(cx),
+            ClientDirectTransport::Closed => {
+                return Poll::Ready(Err(io::Error::other("direct stream closed")));
+            }
             #[cfg(test)]
             ClientDirectTransport::PendingForTest => Poll::Pending,
         };
@@ -735,6 +816,16 @@ pub(crate) async fn run_direct_connection(
     let Frame::DirectOpen { target } = first else {
         return;
     };
+    if config.huge_targets.is_huge(&target) {
+        let _ = send_direct_ack(
+            &mut tls_stream,
+            DirectAckCode::Limit,
+            config.handshake_timeout,
+        )
+        .await;
+        let _ = tokio::time::timeout(config.handshake_timeout, tls_stream.shutdown()).await;
+        return;
+    }
 
     let Some(_slot) = config.try_acquire_direct_slot(user_name) else {
         let _ = send_direct_ack(
@@ -788,7 +879,15 @@ pub(crate) async fn run_direct_connection(
                 drop(reservation);
                 return;
             }
-            run_ktls_direct_relay(tcp, target_stream, idle_timeout, reservation).await;
+            run_ktls_direct_relay(
+                tcp,
+                target_stream,
+                &target,
+                idle_timeout,
+                reservation,
+                &config.huge_targets,
+            )
+            .await;
         }
         None => {}
     }
@@ -1041,6 +1140,9 @@ fn maybe_upgrade_to_ktls(
 ) -> Option<DirectTransport> {
     use std::os::fd::AsRawFd;
 
+    if !config.ktls {
+        return Some(DirectTransport::Tls(Box::new(tls_stream)));
+    }
     let Some(reservation) =
         reserve_direct_ktls_budget(config.direct_splice_budget(), direct_ktls_pool())
     else {
@@ -1113,7 +1215,7 @@ fn maybe_upgrade_client_to_ktls(
     config: &V2ClientConfig,
     ktls_ulp_attached: bool,
 ) -> Result<ClientDirectTransport, DirectError> {
-    if !ktls_probe() || !config.tls.enable_secret_extraction || !ktls_ulp_attached {
+    if !config.ktls || !ktls_probe() || !config.tls.enable_secret_extraction || !ktls_ulp_attached {
         return Ok(ClientDirectTransport::Tls(Box::new(tls_stream)));
     }
     if !ktls_client_precheck(&mut tls_stream, config) {
@@ -1173,86 +1275,108 @@ fn clone_splice_fds(
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum KtlsRelayOutcome {
+    Completed,
+    RecordLimit,
+}
+
+#[cfg(target_os = "linux")]
 async fn run_ktls_direct_relay(
     client: TcpStream,
     target: TcpStream,
+    target_addr: &TargetAddr,
     idle_timeout: Duration,
     reservation: DirectKtlsReservation<'static>,
+    huge_targets: &HugeTargetTable,
 ) {
     let pipe_size = reservation.pipe_size();
     let _reservation = reservation;
-    run_ktls_direct_relay_with_lifetime(
+    run_ktls_direct_relay_with_limit(
         client,
         target,
+        target_addr,
         idle_timeout,
-        MAX_DIRECT_STREAM_LIFETIME,
+        DIRECT_KTLS_MAX_RECORDS,
         pipe_size,
+        huge_targets,
     )
     .await;
 }
 
 #[cfg(target_os = "linux")]
-async fn run_ktls_direct_relay_with_lifetime(
+async fn run_ktls_direct_relay_with_limit(
     client: TcpStream,
     target: TcpStream,
+    target_addr: &TargetAddr,
     idle_timeout: Duration,
-    lifetime: Duration,
+    record_limit: u64,
     pipe_size: usize,
-) {
+    huge_targets: &HugeTargetTable,
+) -> KtlsRelayOutcome {
     use std::os::fd::AsRawFd;
 
     use crate::relay::{RelayActivity, RelayConfig, copy_one_way_async};
+
+    enum DirectionError {
+        RecordLimit,
+        Io(io::Error),
+    }
 
     let client_fd = client.as_raw_fd();
     let target_fd = target.as_raw_fd();
     let relay_config = RelayConfig::new()
         .with_idle_timeout(idle_timeout)
-        .with_max_bytes(Some(MAX_DIRECT_STREAM_BYTES))
-        .with_max_writes(Some(MAX_DIRECT_RECORDS))
+        .with_max_writes(Some(record_limit))
         .with_shutdown_timeout(idle_timeout.min(DIRECT_SHUTDOWN_TIMEOUT_CAP))
         .with_pipe_size(pipe_size);
     let activity = RelayActivity::new();
 
     let up = async {
-        let (source, sink) = clone_splice_fds(&client, &target)?;
-        copy_one_way_async(source, sink, &relay_config, Some(&activity))
+        let (source, sink) = clone_splice_fds(&client, &target).map_err(DirectionError::Io)?;
+        let stats = copy_one_way_async(source, sink, &relay_config, Some(&activity))
             .await
-            .map(|_| ())
+            .map_err(DirectionError::Io)?;
+        if stats.write_limit_reached {
+            Err(DirectionError::RecordLimit)
+        } else {
+            Ok(())
+        }
     };
     let down = async {
-        let (source, sink) = clone_splice_fds(&target, &client)?;
-        copy_one_way_async(source, sink, &relay_config, Some(&activity))
+        let (source, sink) = clone_splice_fds(&target, &client).map_err(DirectionError::Io)?;
+        let stats = copy_one_way_async(source, sink, &relay_config, Some(&activity))
             .await
-            .map(|_| ())
+            .map_err(DirectionError::Io)?;
+        if stats.write_limit_reached {
+            Err(DirectionError::RecordLimit)
+        } else {
+            Ok(())
+        }
     };
 
-    let lifetime_deadline = Instant::now()
-        .checked_add(lifetime)
-        .unwrap_or_else(Instant::now);
-    let result =
-        tokio::time::timeout_at(tokio::time::Instant::from_std(lifetime_deadline), async {
-            tokio::try_join!(up, down)
-        })
-        .await;
-
-    match result {
-        Ok(Ok(_)) => {}
-        Ok(Err(error)) if error.kind() == ErrorKind::TimedOut => {
-            let _ = beam_sys::shutdown_write(client_fd);
-            let _ = beam_sys::shutdown_write(target_fd);
+    match tokio::try_join!(up, down) {
+        Ok(_) => KtlsRelayOutcome::Completed,
+        Err(DirectionError::RecordLimit) => {
+            huge_targets.mark(target_addr);
+            tracing::debug!(
+                ?target_addr,
+                record_limit,
+                "direct kTLS relay reached record cap; marking target huge"
+            );
+            // Abort both sides with RST instead of presenting a clean FIN.
+            let _ = client.set_zero_linger();
+            let _ = target.set_zero_linger();
+            KtlsRelayOutcome::RecordLimit
         }
-        Ok(Err(error)) => {
+        Err(DirectionError::Io(error)) => {
             // A post-Ack TLS control record appears here as a kTLS read error
-            // (for example splice EINVAL). Close both sides instead of risking
-            // a key-state desync.
-            tracing::debug!(%error, "direct kTLS relay ended with error");
+            // (for example splice EINVAL), or an idle/shutdown deadline
+            // elapsed. Close both sides instead of risking key-state desync.
+            tracing::debug!(%error, "direct kTLS relay ended with error/idle");
             let _ = beam_sys::shutdown_write(client_fd);
             let _ = beam_sys::shutdown_write(target_fd);
-        }
-        Err(_) => {
-            tracing::debug!("direct kTLS relay reached lifetime cap");
-            let _ = beam_sys::shutdown_write(client_fd);
-            let _ = beam_sys::shutdown_write(target_fd);
+            KtlsRelayOutcome::Completed
         }
     }
 }
@@ -1356,42 +1480,14 @@ async fn run_userspace_direct_relay(
     let (mut client_read, mut client_write) = tokio::io::split(tls_stream);
     let (mut target_read, mut target_write) = target.into_split();
     let activity = RelayActivity::new();
-    let lifetime_deadline = Instant::now()
-        .checked_add(MAX_DIRECT_STREAM_LIFETIME)
-        .unwrap_or_else(Instant::now);
     let shutdown_timeout = idle_timeout.min(DIRECT_SHUTDOWN_TIMEOUT_CAP);
 
     let up = async {
-        copy_one_way_plain(
-            &mut client_read,
-            &mut target_write,
-            idle_timeout,
-            &activity,
-            MAX_DIRECT_STREAM_BYTES,
-            MAX_DIRECT_RECORDS,
-            lifetime_deadline,
-        )
-        .await?;
+        copy_one_way_plain(&mut client_read, &mut target_write, idle_timeout, &activity).await?;
         shutdown_async_writer(&mut target_write, shutdown_timeout).await
     };
     let down = async {
-        copy_one_way_plain(
-            &mut target_read,
-            &mut client_write,
-            idle_timeout,
-            &activity,
-            MAX_DIRECT_STREAM_BYTES,
-            MAX_DIRECT_RECORDS,
-            lifetime_deadline,
-        )
-        .await?;
-        flush_with_idle(
-            &mut client_write,
-            idle_timeout,
-            &activity,
-            lifetime_deadline,
-        )
-        .await?;
+        copy_one_way_plain(&mut target_read, &mut client_write, idle_timeout, &activity).await?;
         if !shutdown_raw_fd(client_raw_fd) {
             shutdown_async_writer(&mut client_write, shutdown_timeout).await?;
         }
@@ -1433,18 +1529,8 @@ async fn shutdown_async_writer<W: AsyncWrite + Unpin>(
     }
 }
 
-fn next_wait(
-    idle_timeout: Duration,
-    activity: &RelayActivity,
-    lifetime_deadline: Instant,
-) -> io::Result<Duration> {
+fn next_wait(idle_timeout: Duration, activity: &RelayActivity) -> io::Result<Duration> {
     let now = Instant::now();
-    if now >= lifetime_deadline {
-        return Err(io::Error::new(
-            ErrorKind::TimedOut,
-            "direct stream lifetime expired",
-        ));
-    }
     let elapsed = activity.elapsed_at(now).unwrap_or_default();
     if elapsed >= idle_timeout {
         return Err(io::Error::new(
@@ -1452,7 +1538,7 @@ fn next_wait(
             "direct stream idle timeout",
         ));
     }
-    let wait = (idle_timeout - elapsed).min(lifetime_deadline - now);
+    let wait = idle_timeout - elapsed;
     if wait.is_zero() {
         return Err(io::Error::new(ErrorKind::TimedOut, "direct stream timeout"));
     }
@@ -1464,10 +1550,9 @@ async fn read_with_idle<R: AsyncRead + Unpin>(
     buffer: &mut [u8],
     idle_timeout: Duration,
     activity: &RelayActivity,
-    lifetime_deadline: Instant,
 ) -> io::Result<Option<usize>> {
     loop {
-        let wait = next_wait(idle_timeout, activity, lifetime_deadline)?;
+        let wait = next_wait(idle_timeout, activity)?;
         match tokio::time::timeout(wait, reader.read(buffer)).await {
             Ok(Ok(0)) => return Ok(None),
             Ok(Ok(read)) => return Ok(Some(read)),
@@ -1484,13 +1569,9 @@ async fn write_all_with_idle<W: AsyncWrite + Unpin>(
     mut data: &[u8],
     idle_timeout: Duration,
     activity: &RelayActivity,
-    lifetime_deadline: Instant,
-    records: &mut u64,
-    max_records: u64,
-) -> io::Result<usize> {
-    let total = data.len();
-    while !data.is_empty() && *records < max_records {
-        let wait = next_wait(idle_timeout, activity, lifetime_deadline)?;
+) -> io::Result<()> {
+    while !data.is_empty() {
+        let wait = next_wait(idle_timeout, activity)?;
         match tokio::time::timeout(wait, writer.write(data)).await {
             Ok(Ok(0)) => {
                 return Err(io::Error::new(
@@ -1499,7 +1580,6 @@ async fn write_all_with_idle<W: AsyncWrite + Unpin>(
                 ));
             }
             Ok(Ok(written)) => {
-                *records = records.saturating_add(record_count_for_bytes(written));
                 data = &data[written..];
                 activity.touch();
             }
@@ -1508,17 +1588,16 @@ async fn write_all_with_idle<W: AsyncWrite + Unpin>(
             Err(_) => continue,
         }
     }
-    Ok(total - data.len())
+    Ok(())
 }
 
 async fn flush_with_idle<W: AsyncWrite + Unpin>(
     writer: &mut W,
     idle_timeout: Duration,
     activity: &RelayActivity,
-    lifetime_deadline: Instant,
 ) -> io::Result<()> {
     loop {
-        let wait = next_wait(idle_timeout, activity, lifetime_deadline)?;
+        let wait = next_wait(idle_timeout, activity)?;
         match tokio::time::timeout(wait, writer.flush()).await {
             Ok(Ok(())) => return Ok(()),
             Ok(Err(error)) if error.kind() == ErrorKind::Interrupted => continue,
@@ -1533,64 +1612,182 @@ async fn copy_one_way_plain<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     writer: &mut W,
     idle_timeout: Duration,
     activity: &RelayActivity,
-    max_bytes: u64,
-    max_records: u64,
-    lifetime_deadline: Instant,
 ) -> io::Result<()> {
     let mut buffer = [0u8; DIRECT_COPY_BUFFER];
-    let mut moved = 0u64;
-    let mut records = 0u64;
-    while moved < max_bytes && records < max_records {
-        let read_limit = usize::try_from(max_bytes - moved)
-            .unwrap_or(usize::MAX)
-            .min(buffer.len());
-        if read_limit == 0 {
-            break;
-        }
-        let Some(read) = read_with_idle(
-            reader,
-            &mut buffer[..read_limit],
-            idle_timeout,
-            activity,
-            lifetime_deadline,
-        )
-        .await?
-        else {
+    loop {
+        let Some(read) = read_with_idle(reader, &mut buffer, idle_timeout, activity).await? else {
             break;
         };
         if read == 0 {
             break;
         }
         activity.touch();
-        let written = write_all_with_idle(
-            writer,
-            &buffer[..read],
-            idle_timeout,
-            activity,
-            lifetime_deadline,
-            &mut records,
-            max_records,
-        )
-        .await?;
+        write_all_with_idle(writer, &buffer[..read], idle_timeout, activity).await?;
         activity.touch();
-        moved = moved.saturating_add(written as u64);
-        if written < read {
-            break;
-        }
     }
-    flush_with_idle(writer, idle_timeout, activity, lifetime_deadline).await
+    flush_with_idle(writer, idle_timeout, activity).await
+}
+
+#[cfg(test)]
+mod huge_target_tests {
+    use std::net::Ipv4Addr;
+    use std::time::{Duration, Instant};
+
+    use super::{HUGE_TARGET_TTL, HugeTargetTable, MAX_HUGE_TARGETS};
+    use crate::v2::frame::TargetAddr;
+
+    #[test]
+    fn huge_table_keys_ipv4_expires_and_stays_bounded() {
+        let table = HugeTargetTable::new();
+        let start = Instant::now();
+        let a = TargetAddr::Ipv4(Ipv4Addr::new(192, 0, 2, 1), 443);
+        let b = TargetAddr::Ipv4(Ipv4Addr::new(192, 0, 2, 1), 8443);
+        table.mark_at(&a, start);
+        assert!(table.is_huge_at(&a, start + Duration::from_secs(1)));
+        assert!(!table.is_huge_at(&b, start + Duration::from_secs(1)));
+        assert!(!table.is_huge_at(&a, start + HUGE_TARGET_TTL));
+        assert_eq!(table.len(), 0, "expired entry must be removed lazily");
+
+        for index in 0..MAX_HUGE_TARGETS + 20 {
+            let target = TargetAddr::Ipv4(
+                Ipv4Addr::new(198, 51, 100, 1),
+                1000 + u16::try_from(index).unwrap_or(0),
+            );
+            table.mark_at(&target, start + Duration::from_millis(index as u64));
+        }
+        assert_eq!(table.len(), MAX_HUGE_TARGETS);
+        let first = TargetAddr::Ipv4(Ipv4Addr::new(198, 51, 100, 1), 1000);
+        let last = TargetAddr::Ipv4(
+            Ipv4Addr::new(198, 51, 100, 1),
+            1000 + u16::try_from(MAX_HUGE_TARGETS + 19).unwrap(),
+        );
+        let now = start + Duration::from_millis((MAX_HUGE_TARGETS + 20) as u64);
+        assert!(
+            !table.is_huge_at(&first, now),
+            "oldest entry must be evicted"
+        );
+        assert!(table.is_huge_at(&last, now));
+        assert!(table.len() <= MAX_HUGE_TARGETS);
+    }
+}
+
+#[cfg(test)]
+mod server_huge_tests {
+    use std::net::Ipv4Addr;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use zeroize::Zeroizing;
+
+    use super::{DirectError, HUGE_TARGET_TTL, open_direct_tcp};
+    use crate::v2::AUTH_KEY_LEN;
+    use crate::v2::auth::{IdentityStore, UserIdentity};
+    use crate::v2::client::V2ClientConfig;
+    use crate::v2::frame::TargetAddr;
+    use crate::v2::server::{V2ServerConfig, handle_connection};
+    use crate::v2::tls::{build_client_config_pinned, build_server_config, generate_self_signed};
+
+    fn test_key(seed: u8) -> [u8; AUTH_KEY_LEN] {
+        let mut key = [0u8; AUTH_KEY_LEN];
+        for (index, byte) in key.iter_mut().enumerate() {
+            *byte = seed.wrapping_add((index as u8).wrapping_mul(7));
+        }
+        key
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn server_huge_target_gets_limit_without_dial_and_recovers_after_ttl() {
+        let key = test_key(0x41);
+        let (cert, private_key) = generate_self_signed("whatsapp.net").expect("cert");
+        let server_tls = build_server_config(cert.clone(), private_key).expect("server tls");
+        let identities = Arc::new(
+            IdentityStore::from_identities(vec![UserIdentity {
+                name: "alice".to_owned(),
+                key: Zeroizing::new(key),
+            }])
+            .expect("identities"),
+        );
+        let server_config =
+            Arc::new(V2ServerConfig::new(server_tls, identities).with_allow_private_egress(true));
+        let target_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind target");
+        let target = TargetAddr::Ipv4(
+            Ipv4Addr::LOCALHOST,
+            target_listener.local_addr().expect("target addr").port(),
+        );
+        server_config.huge_targets.mark(&target);
+        let server_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind server");
+        let server_addr = server_listener.local_addr().expect("server addr");
+        let server_task_config = Arc::clone(&server_config);
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = server_listener.accept().await else {
+                    break;
+                };
+                let config = Arc::clone(&server_task_config);
+                tokio::spawn(async move {
+                    let _ = handle_connection(stream, config).await;
+                });
+            }
+        });
+
+        let client = V2ClientConfig::new(
+            build_client_config_pinned(cert).expect("client tls"),
+            "whatsapp.net",
+            Zeroizing::new(key),
+        );
+        let error = open_direct_tcp(server_addr, &client, target.clone())
+            .await
+            .expect_err("huge target must receive DirectAck(Limit)");
+        assert!(matches!(error, DirectError::Limit), "{error:?}");
+        assert!(client.is_huge_target(&target));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), target_listener.accept())
+                .await
+                .is_err(),
+            "huge DirectOpen must not dial the target"
+        );
+
+        let expired = Instant::now()
+            .checked_sub(HUGE_TARGET_TTL + Duration::from_secs(1))
+            .expect("expired instant");
+        server_config.huge_targets.mark_at(&target, expired);
+        client.huge_targets.mark_at(&target, expired);
+        let target_task = tokio::spawn(async move {
+            let (mut stream, _) = target_listener.accept().await.expect("target accept");
+            stream.write_all(b"ok").await.expect("target write");
+            stream.shutdown().await.expect("target shutdown");
+        });
+        let mut stream = open_direct_tcp(server_addr, &client, target.clone())
+            .await
+            .expect("Direct must return after huge TTL expires");
+        let mut reply = [0u8; 2];
+        stream.read_exact(&mut reply).await.expect("read reply");
+        assert_eq!(&reply, b"ok");
+        assert!(!client.is_huge_target(&target));
+        drop(stream);
+        target_task.await.expect("target join");
+        server_task.abort();
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::time::{Duration, Instant};
 
+    use crate::v2::frame::TargetAddr;
+
     use super::{
-        ClientDirectTransport, DIRECT_KTLS_PIPE_RESERVE_PAGES, DIRECT_KTLS_PIPE_SIZE,
-        DirectKtlsPipePool, KtlsPrecheckState, build_ktls_keys, direct_ktls_pool,
-        direct_ktls_shared_pipe_size, install_client_ktls_or_close, ktls_client_precheck_passes,
-        ktls_client_supported_suite, ktls_precheck_passes, ktls_supported_suite,
-        reserve_direct_ktls_budget, split_aes_gcm_iv,
+        ClientDirectTransport, DIRECT_KTLS_MAX_RECORDS, DIRECT_KTLS_PIPE_RESERVE_PAGES,
+        DIRECT_KTLS_PIPE_SIZE, DirectKtlsPipePool, HugeTargetTable, KtlsPrecheckState,
+        KtlsRelayOutcome, build_ktls_keys, direct_ktls_pool, direct_ktls_shared_pipe_size,
+        install_client_ktls_or_close, ktls_client_precheck_passes, ktls_client_supported_suite,
+        ktls_precheck_passes, ktls_supported_suite, reserve_direct_ktls_budget, split_aes_gcm_iv,
     };
 
     #[test]
@@ -1968,71 +2165,155 @@ mod tests {
         }
 
         let wait = Duration::from_millis(40);
-        {
-            let (client, _client_peer) = pair().await;
-            let (target, _target_peer) = pair().await;
-            let start = Instant::now();
-            tokio::time::timeout(
-                Duration::from_secs(1),
-                super::run_ktls_direct_relay_with_lifetime(
-                    client,
-                    target,
-                    wait,
-                    Duration::from_secs(5),
-                    DIRECT_KTLS_PIPE_SIZE,
-                ),
-            )
-            .await
-            .expect("quiet kTLS relay must wake at idle deadline");
-            assert!(start.elapsed() >= wait / 2);
-        }
-        {
-            let (client, _client_peer) = pair().await;
-            let (target, _target_peer) = pair().await;
-            let start = Instant::now();
-            tokio::time::timeout(
-                Duration::from_secs(1),
-                super::run_ktls_direct_relay_with_lifetime(
-                    client,
-                    target,
-                    Duration::from_secs(5),
-                    wait,
-                    DIRECT_KTLS_PIPE_SIZE,
-                ),
-            )
-            .await
-            .expect("quiet kTLS relay must wake at lifetime deadline");
-            assert!(start.elapsed() >= wait / 2);
-        }
+        let (client, _client_peer) = pair().await;
+        let (target, _target_peer) = pair().await;
+        let target_addr = TargetAddr::Ipv4(std::net::Ipv4Addr::LOCALHOST, 443);
+        let huge = HugeTargetTable::new();
+        let start = Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(1),
+            super::run_ktls_direct_relay_with_limit(
+                client,
+                target,
+                &target_addr,
+                wait,
+                DIRECT_KTLS_MAX_RECORDS,
+                DIRECT_KTLS_PIPE_SIZE,
+                &huge,
+            ),
+        )
+        .await
+        .expect("quiet kTLS relay must wake at idle deadline");
+        assert_eq!(outcome, KtlsRelayOutcome::Completed);
+        assert!(start.elapsed() >= wait / 2);
+        assert!(!huge.is_huge(&target_addr));
     }
 
     #[tokio::test]
-    async fn client_direct_stream_quiet_socket_wakes_at_lifetime_deadline() {
-        use tokio::io::AsyncReadExt;
+    async fn ktls_record_cap_marks_target_huge_and_resets_relay() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        async fn pair() -> (TcpStream, TcpStream) {
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind loopback pair");
+            let addr = listener.local_addr().expect("pair addr");
+            let connect = TcpStream::connect(addr);
+            let (connected, accepted) = tokio::join!(connect, listener.accept());
+            let client = connected.expect("connect loopback pair");
+            let (server, _) = accepted.expect("accept loopback pair");
+            (client, server)
+        }
+
+        let (client, mut client_peer) = pair().await;
+        let (target, mut target_peer) = pair().await;
+        let target_addr = TargetAddr::Ipv4(std::net::Ipv4Addr::LOCALHOST, 443);
+        let huge = HugeTargetTable::new();
+        let writer = tokio::spawn(async move {
+            let _ = client_peer.write_all(&vec![0x5a_u8; 256 * 1024]).await;
+        });
+        let reader = tokio::spawn(async move {
+            let mut buffer = [0u8; 16 * 1024];
+            let mut total = 0usize;
+            loop {
+                match target_peer.read(&mut buffer).await {
+                    Ok(0) => return Ok(total),
+                    Ok(read) => total += read,
+                    Err(error) => return Err((total, error)),
+                }
+            }
+        });
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            super::run_ktls_direct_relay_with_limit(
+                client,
+                target,
+                &target_addr,
+                Duration::from_secs(5),
+                1,
+                DIRECT_KTLS_PIPE_SIZE,
+                &huge,
+            ),
+        )
+        .await
+        .expect("kTLS cap relay must finish promptly");
+        assert_eq!(outcome, KtlsRelayOutcome::RecordLimit);
+        assert!(huge.is_huge(&target_addr));
+        writer.abort();
+        let reader = tokio::time::timeout(Duration::from_secs(1), reader)
+            .await
+            .expect("cap reader timeout")
+            .expect("cap reader join");
+        assert!(
+            reader.is_err(),
+            "cap hit must reset the peer instead of a clean EOF after {reader:?} bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn client_ktls_record_cap_marks_target_and_errors_both_directions() {
+        use std::sync::Arc;
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::{TcpListener, TcpStream};
 
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
-            .expect("bind quiet client peer");
-        let addr = listener.local_addr().expect("quiet client peer addr");
-        let connect = TcpStream::connect(addr);
-        let (connected, accepted) = tokio::join!(connect, listener.accept());
-        let client = connected.expect("connect quiet client peer");
-        let (_peer, _) = accepted.expect("accept quiet client peer");
-        let wait = Duration::from_millis(40);
-        let mut stream = super::V2DirectTcpStream::with_deadline(
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("listener addr");
+        let client = TcpStream::connect(addr).await.expect("connect loopback");
+        let (_peer, _) = listener.accept().await.expect("accept loopback");
+        let target = TargetAddr::Ipv4(std::net::Ipv4Addr::LOCALHOST, 443);
+        let huge = Arc::new(HugeTargetTable::new());
+        let mut stream = super::V2DirectTcpStream::new(
             ClientDirectTransport::Ktls(client),
-            Instant::now() + wait,
+            target.clone(),
+            Arc::clone(&huge),
             None,
         );
-        let mut byte = [0u8; 1];
-        let start = Instant::now();
-        let error = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut byte))
+        stream.ktls_record_limit = 1;
+        stream
+            .write_all(&vec![0x5a_u8; 16 * 1024])
             .await
-            .expect("quiet client read must wake at lifetime deadline")
-            .expect_err("quiet client read must time out");
-        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
-        assert!(start.elapsed() >= wait / 2);
+            .expect("first kTLS record");
+        let error = stream
+            .write_all(b"x")
+            .await
+            .expect_err("kTLS record cap must fail the write");
+        assert!(error.to_string().contains("record cap"), "{error}");
+        assert!(huge.is_huge(&target));
+        let mut byte = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut byte))
+            .await
+            .expect("failed read must not hang")
+            .expect_err("failed stream must also error reads");
+        assert!(read.to_string().contains("record cap"), "{read}");
+    }
+
+    #[tokio::test]
+    async fn userspace_client_stream_has_no_ktls_record_cap_or_timer() {
+        use std::sync::Arc;
+
+        let target = TargetAddr::Ipv4(std::net::Ipv4Addr::LOCALHOST, 443);
+        let huge = Arc::new(HugeTargetTable::new());
+        let mut stream = super::V2DirectTcpStream::new(
+            ClientDirectTransport::PendingForTest,
+            target.clone(),
+            Arc::clone(&huge),
+            None,
+        );
+        stream.records_written = DIRECT_KTLS_MAX_RECORDS + 100;
+        let result = tokio::time::timeout(
+            Duration::from_millis(20),
+            tokio::io::AsyncWriteExt::write(&mut stream, b"x"),
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "userspace Direct must not fail at the kTLS record cap or a lifetime timer"
+        );
+        assert!(!huge.is_huge(&target));
     }
 
     #[tokio::test]
@@ -2170,6 +2451,112 @@ mod tests {
         echo_task.await.expect("echo join");
         server_task.await.expect("server join");
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ktls_false_skips_server_and_client_upgrade() {
+        use std::sync::Arc;
+
+        use crate::v2::AUTH_KEY_LEN;
+        use crate::v2::auth::{IdentityStore, UserIdentity};
+        use crate::v2::client::V2ClientConfig;
+        use crate::v2::server::{V2ServerConfig, handle_connection};
+        use crate::v2::tls::{
+            build_client_config_pinned, build_server_config, generate_self_signed,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+        use zeroize::Zeroizing;
+
+        let mut key = [0u8; AUTH_KEY_LEN];
+        for (index, byte) in key.iter_mut().enumerate() {
+            *byte = 0x31_u8.wrapping_add((index as u8).wrapping_mul(5));
+        }
+        let (cert, private_key) = generate_self_signed("whatsapp.net").expect("cert");
+        let server_tls = build_server_config(cert.clone(), private_key).expect("server tls");
+        let identities = Arc::new(
+            IdentityStore::from_identities(vec![UserIdentity {
+                name: "alice".to_owned(),
+                key: Zeroizing::new(key),
+            }])
+            .expect("identities"),
+        );
+        let server_config = Arc::new(
+            V2ServerConfig::new(Arc::clone(&server_tls), identities)
+                .with_allow_private_egress(true)
+                .with_ktls(false),
+        );
+
+        // Prove the server selects userspace transport when ktls=false.
+        let probe_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind probe listener");
+        let probe_addr = probe_listener.local_addr().expect("probe addr");
+        let probe_config = Arc::clone(&server_config);
+        let probe_task = tokio::spawn(async move {
+            let (stream, _) = probe_listener.accept().await.expect("accept probe");
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&probe_config.tls));
+            let tls = acceptor.accept(stream).await.expect("probe tls accept");
+            let transport =
+                super::maybe_upgrade_to_ktls(tls, &probe_config).expect("server transport");
+            assert!(
+                matches!(transport, super::DirectTransport::Tls(_)),
+                "server ktls=false must stay userspace"
+            );
+        });
+        let client_probe_tls = build_client_config_pinned(cert.clone()).expect("client tls");
+        let connector = tokio_rustls::TlsConnector::from(client_probe_tls);
+        let probe_tcp = TcpStream::connect(probe_addr).await.expect("connect probe");
+        let _probe_conn = connector
+            .connect(
+                rustls::pki_types::ServerName::try_from("whatsapp.net".to_owned())
+                    .expect("server name"),
+                probe_tcp,
+            )
+            .await
+            .expect("probe tls connect");
+        probe_task.await.expect("probe join");
+
+        let echo_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind echo");
+        let echo_port = echo_listener.local_addr().expect("echo addr").port();
+        let echo_task = tokio::spawn(async move {
+            let (mut stream, _) = echo_listener.accept().await.expect("accept echo");
+            let mut buf = [0u8; 32];
+            let read = stream.read(&mut buf).await.expect("echo read");
+            stream.write_all(&buf[..read]).await.expect("echo write");
+            stream.shutdown().await.expect("echo shutdown");
+        });
+        let server_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind server");
+        let server_addr = server_listener.local_addr().expect("server addr");
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = server_listener.accept().await.expect("accept server");
+            let _ = handle_connection(stream, server_config).await;
+        });
+        let client = V2ClientConfig::new(
+            build_client_config_pinned(cert).expect("client tls"),
+            "whatsapp.net",
+            Zeroizing::new(key),
+        )
+        .with_ktls(false);
+        let target = TargetAddr::Ipv4(std::net::Ipv4Addr::LOCALHOST, echo_port);
+        let mut stream = super::open_direct_tcp(server_addr, &client, target)
+            .await
+            .expect("open direct with ktls=false");
+        assert!(
+            !stream.uses_kernel_tls(),
+            "client ktls=false must stay userspace"
+        );
+        stream.write_all(b"userspace").await.expect("write");
+        let mut reply = [0u8; 9];
+        stream.read_exact(&mut reply).await.expect("read");
+        assert_eq!(&reply, b"userspace");
+        drop(stream);
+        echo_task.await.expect("echo join");
+        server_task.await.expect("server join");
+    }
 }
 
 #[cfg(test)]
@@ -2283,86 +2670,32 @@ mod pre_ack_tests {
 }
 
 #[cfg(test)]
-mod timer_tests {
-    use std::io;
-    use std::time::{Duration, Instant};
-
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    use super::{ClientDirectTransport, V2DirectTcpStream};
-
-    fn pending_stream(wait: Duration) -> V2DirectTcpStream {
-        V2DirectTcpStream::with_deadline(
-            ClientDirectTransport::PendingForTest,
-            Instant::now() + wait,
-            None,
-        )
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn pending_operations_wake_at_lifetime_deadline() {
-        let wait = Duration::from_millis(50);
-        let mut reader = pending_stream(wait);
-        let mut writer = pending_stream(wait);
-        let mut flusher = pending_stream(wait);
-        let mut shutdowner = pending_stream(wait);
-        let start = tokio::time::Instant::now();
-        let (read, write, flush, shutdown) = tokio::time::timeout(Duration::from_secs(1), async {
-            tokio::join!(
-                async {
-                    let mut byte = [0u8; 1];
-                    reader
-                        .read(&mut byte)
-                        .await
-                        .map(|_| ())
-                        .map_err(|error| error.kind())
-                },
-                async {
-                    writer
-                        .write(b"x")
-                        .await
-                        .map(|_| ())
-                        .map_err(|error| error.kind())
-                },
-                async { flusher.flush().await.map_err(|error| error.kind()) },
-                async { shutdowner.shutdown().await.map_err(|error| error.kind()) },
-            )
-        })
-        .await
-        .expect("pending operations must wake at lifetime deadline");
-        for result in [read, write, flush, shutdown] {
-            assert_eq!(result, Err(io::ErrorKind::TimedOut));
-        }
-        assert!(
-            start.elapsed() >= wait / 2,
-            "timer must wait until the lifetime deadline"
-        );
-    }
-}
-
-#[cfg(test)]
 mod record_cap_tests {
     use std::io;
     use std::pin::Pin;
     use std::task::{Context, Poll};
 
     use super::{
-        DIRECT_TLS_RECORD_BYTES, MAX_DIRECT_RECORDS, MAX_DIRECT_STREAM_BYTES, RelayActivity,
-        copy_one_way_plain, record_count_for_bytes, record_write_allowance, write_all_with_idle,
+        DIRECT_KTLS_MAX_RECORDS, DIRECT_TLS_RECORD_BYTES, RelayActivity, copy_one_way_plain,
+        record_count_for_bytes, record_write_allowance, write_all_with_idle,
     };
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
     #[test]
-    fn record_cap_is_below_tls13_confidentiality_limit() {
-        assert_eq!(MAX_DIRECT_RECORDS, 1 << 22);
+    fn ktls_record_cap_is_below_tls13_confidentiality_limit() {
+        assert_eq!(DIRECT_KTLS_MAX_RECORDS, 12_000_000);
         const {
-            assert!(MAX_DIRECT_RECORDS < (1 << 24));
+            assert!(DIRECT_KTLS_MAX_RECORDS < (1 << 24));
+            assert!((1 << 24) - DIRECT_KTLS_MAX_RECORDS > 4_700_000);
         }
-        assert!(
-            MAX_DIRECT_STREAM_BYTES.div_ceil(DIRECT_TLS_RECORD_BYTES) < MAX_DIRECT_RECORDS,
-            "byte cap must imply fewer than MAX_DIRECT_RECORDS 16 KiB TLS records"
-        );
+        let suite = rustls::crypto::aws_lc_rs::default_provider()
+            .cipher_suites
+            .into_iter()
+            .find(|suite| suite.suite() == rustls::CipherSuite::TLS13_AES_128_GCM_SHA256)
+            .and_then(|suite| suite.tls13())
+            .expect("TLS13_AES_128_GCM_SHA256 must exist");
+        assert_eq!(suite.common.confidentiality_limit, 1 << 24);
         assert_eq!(record_count_for_bytes(0), 0);
         assert_eq!(record_count_for_bytes(1), 1);
         assert_eq!(record_count_for_bytes(16_384), 1);
@@ -2375,139 +2708,29 @@ mod record_cap_tests {
     }
 
     #[tokio::test]
-    async fn plain_copy_stops_at_record_limit_and_flushes() {
-        let (mut source_tx, mut source_rx) = tokio::io::duplex(64 * 1024);
-        let payload = vec![0x5a_u8; 64 * 1024];
+    async fn plain_copy_relays_all_bytes_without_limits() {
+        let (mut source_tx, mut source_rx) = tokio::io::duplex(512 * 1024);
+        let payload = vec![0x5a_u8; 256 * 1024];
         let writer = tokio::spawn(async move {
             source_tx.write_all(&payload).await.expect("write source");
             source_tx.shutdown().await.expect("shutdown source");
         });
-        let (mut sink_tx, mut sink_rx) = tokio::io::duplex(128 * 1024);
+        let (mut sink_tx, mut sink_rx) = tokio::io::duplex(512 * 1024);
         let activity = super::RelayActivity::new();
-        let deadline = Instant::now()
-            .checked_add(Duration::from_secs(30))
-            .expect("deadline");
         copy_one_way_plain(
             &mut source_rx,
             &mut sink_tx,
             Duration::from_secs(5),
             &activity,
-            u64::MAX,
-            3,
-            deadline,
         )
         .await
-        .expect("copy within record limit");
+        .expect("unlimited plain copy");
         sink_tx.shutdown().await.expect("shutdown sink");
         let mut received = Vec::new();
         sink_rx.read_to_end(&mut received).await.expect("read sink");
-        assert_eq!(received.len(), 3 * 16 * 1024);
+        assert_eq!(received.len(), 256 * 1024);
         assert!(received.iter().all(|&byte| byte == 0x5a));
         writer.await.expect("writer join");
-    }
-
-    #[tokio::test]
-    async fn plain_copy_stops_at_byte_limit_without_over_reading() {
-        let (mut source_tx, mut source_rx) = tokio::io::duplex(256);
-        source_tx
-            .write_all(&[0x5a_u8; 100])
-            .await
-            .expect("write source");
-        source_tx.shutdown().await.expect("shutdown source");
-        let (mut sink_tx, mut sink_rx) = tokio::io::duplex(256);
-        let activity = super::RelayActivity::new();
-        let deadline = Instant::now()
-            .checked_add(Duration::from_secs(30))
-            .expect("deadline");
-        copy_one_way_plain(
-            &mut source_rx,
-            &mut sink_tx,
-            Duration::from_secs(5),
-            &activity,
-            64,
-            u64::MAX,
-            deadline,
-        )
-        .await
-        .expect("copy at byte limit");
-        sink_tx.shutdown().await.expect("shutdown sink");
-        let mut received = Vec::new();
-        sink_rx.read_to_end(&mut received).await.expect("read sink");
-        assert_eq!(received, vec![0x5a_u8; 64]);
-        let mut rest = Vec::new();
-        source_rx
-            .read_to_end(&mut rest)
-            .await
-            .expect("read remaining source");
-        assert_eq!(rest.len(), 36, "copy must not read past the byte cap");
-    }
-
-    #[tokio::test]
-    async fn plain_copy_zero_byte_limit_flushes_without_reading() {
-        let (mut source_tx, mut source_rx) = tokio::io::duplex(64);
-        source_tx.write_all(b"data").await.expect("write source");
-        let (mut sink_tx, mut sink_rx) = tokio::io::duplex(64);
-        let activity = super::RelayActivity::new();
-        let deadline = Instant::now()
-            .checked_add(Duration::from_secs(30))
-            .expect("deadline");
-        copy_one_way_plain(
-            &mut source_rx,
-            &mut sink_tx,
-            Duration::from_secs(5),
-            &activity,
-            0,
-            u64::MAX,
-            deadline,
-        )
-        .await
-        .expect("zero-byte limit copy");
-        sink_tx.shutdown().await.expect("shutdown sink");
-        let mut received = Vec::new();
-        sink_rx.read_to_end(&mut received).await.expect("read sink");
-        assert!(received.is_empty(), "zero byte cap must relay nothing");
-        let mut rest = [0u8; 4];
-        source_rx
-            .read_exact(&mut rest)
-            .await
-            .expect("read unread source");
-        assert_eq!(&rest, b"data");
-    }
-
-    #[tokio::test]
-    async fn plain_copy_record_limit_leaves_excess_source_unread() {
-        let (mut source_tx, mut source_rx) = tokio::io::duplex(64 * 1024);
-        source_tx
-            .write_all(&vec![0x33_u8; 20 * 1024])
-            .await
-            .expect("write source");
-        source_tx.shutdown().await.expect("shutdown source");
-        let (mut sink_tx, mut sink_rx) = tokio::io::duplex(64 * 1024);
-        let activity = super::RelayActivity::new();
-        let deadline = Instant::now()
-            .checked_add(Duration::from_secs(30))
-            .expect("deadline");
-        copy_one_way_plain(
-            &mut source_rx,
-            &mut sink_tx,
-            Duration::from_secs(5),
-            &activity,
-            u64::MAX,
-            1,
-            deadline,
-        )
-        .await
-        .expect("copy at record limit");
-        sink_tx.shutdown().await.expect("shutdown sink");
-        let mut received = Vec::new();
-        sink_rx.read_to_end(&mut received).await.expect("read sink");
-        assert_eq!(received.len(), 16 * 1024);
-        let mut rest = Vec::new();
-        source_rx
-            .read_to_end(&mut rest)
-            .await
-            .expect("read remaining source");
-        assert_eq!(rest.len(), 4 * 1024);
     }
 
     struct PendingWriter;
@@ -2531,109 +2754,38 @@ mod record_cap_tests {
     }
 
     #[tokio::test]
-    async fn plain_copy_quiet_socket_wakes_at_idle_and_lifetime_deadlines() {
+    async fn plain_copy_quiet_socket_wakes_at_idle_deadline() {
         let wait = Duration::from_millis(40);
-        {
-            let (_source_tx, mut source_rx) = tokio::io::duplex(64);
-            let (mut sink_tx, _sink_rx) = tokio::io::duplex(64);
-            let activity = RelayActivity::new();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let start = Instant::now();
-            let error = tokio::time::timeout(
-                Duration::from_secs(1),
-                copy_one_way_plain(
-                    &mut source_rx,
-                    &mut sink_tx,
-                    wait,
-                    &activity,
-                    u64::MAX,
-                    u64::MAX,
-                    deadline,
-                ),
-            )
-            .await
-            .expect("quiet copy must wake at idle deadline")
-            .expect_err("quiet copy must time out");
-            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-            assert!(start.elapsed() >= wait / 2);
-        }
-        {
-            let (_source_tx, mut source_rx) = tokio::io::duplex(64);
-            let (mut sink_tx, _sink_rx) = tokio::io::duplex(64);
-            let activity = RelayActivity::new();
-            let deadline = Instant::now() + wait;
-            let start = Instant::now();
-            let error = tokio::time::timeout(
-                Duration::from_secs(1),
-                copy_one_way_plain(
-                    &mut source_rx,
-                    &mut sink_tx,
-                    Duration::from_secs(5),
-                    &activity,
-                    u64::MAX,
-                    u64::MAX,
-                    deadline,
-                ),
-            )
-            .await
-            .expect("quiet copy must wake at lifetime deadline")
-            .expect_err("quiet copy must time out");
-            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-            assert!(start.elapsed() >= wait / 2);
-        }
+        let (_source_tx, mut source_rx) = tokio::io::duplex(64);
+        let (mut sink_tx, _sink_rx) = tokio::io::duplex(64);
+        let activity = RelayActivity::new();
+        let start = std::time::Instant::now();
+        let error = tokio::time::timeout(
+            Duration::from_secs(1),
+            copy_one_way_plain(&mut source_rx, &mut sink_tx, wait, &activity),
+        )
+        .await
+        .expect("quiet copy must wake at idle deadline")
+        .expect_err("quiet copy must time out");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() >= wait / 2);
     }
 
     #[tokio::test]
-    async fn plain_write_pending_sink_wakes_at_idle_and_lifetime_deadlines() {
+    async fn plain_write_pending_sink_wakes_at_idle_deadline() {
         let wait = Duration::from_millis(40);
-        {
-            let activity = RelayActivity::new();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let mut records = 0;
-            let mut writer = PendingWriter;
-            let start = Instant::now();
-            let error = tokio::time::timeout(
-                Duration::from_secs(1),
-                write_all_with_idle(
-                    &mut writer,
-                    b"data",
-                    wait,
-                    &activity,
-                    deadline,
-                    &mut records,
-                    u64::MAX,
-                ),
-            )
-            .await
-            .expect("pending write must wake at idle deadline")
-            .expect_err("pending write must time out");
-            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-            assert!(start.elapsed() >= wait / 2);
-        }
-        {
-            let activity = RelayActivity::new();
-            let deadline = Instant::now() + wait;
-            let mut records = 0;
-            let mut writer = PendingWriter;
-            let start = Instant::now();
-            let error = tokio::time::timeout(
-                Duration::from_secs(1),
-                write_all_with_idle(
-                    &mut writer,
-                    b"data",
-                    Duration::from_secs(5),
-                    &activity,
-                    deadline,
-                    &mut records,
-                    u64::MAX,
-                ),
-            )
-            .await
-            .expect("pending write must wake at lifetime deadline")
-            .expect_err("pending write must time out");
-            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-            assert!(start.elapsed() >= wait / 2);
-        }
+        let activity = RelayActivity::new();
+        let mut writer = PendingWriter;
+        let start = std::time::Instant::now();
+        let error = tokio::time::timeout(
+            Duration::from_secs(1),
+            write_all_with_idle(&mut writer, b"data", wait, &activity),
+        )
+        .await
+        .expect("pending write must wake at idle deadline")
+        .expect_err("pending write must time out");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() >= wait / 2);
     }
 }
 
@@ -2641,13 +2793,13 @@ mod record_cap_tests {
 mod socket_budget_tests {
     use std::os::fd::AsRawFd;
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
-    use super::{ClientDirectTransport, V2DirectTcpStream};
-    use crate::v2::frame::ChannelKind;
+    use super::{ClientDirectTransport, HugeTargetTable, V2DirectTcpStream};
+    use crate::v2::frame::{ChannelKind, TargetAddr};
     use crate::v2::socket_budget::{REFRESH_BYTES_THRESHOLD, SocketBudget};
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2662,9 +2814,11 @@ mod socket_budget_tests {
         let guard = budget
             .register(client.as_raw_fd(), ChannelKind::Direct)
             .expect("register direct socket");
-        let mut stream = V2DirectTcpStream::with_deadline(
+        let target = TargetAddr::Ipv4(std::net::Ipv4Addr::LOCALHOST, 443);
+        let mut stream = V2DirectTcpStream::new(
             ClientDirectTransport::Ktls(client),
-            Instant::now() + Duration::from_secs(10),
+            target,
+            Arc::new(HugeTargetTable::new()),
             Some(guard),
         );
         let len = REFRESH_BYTES_THRESHOLD + 1024;

@@ -429,6 +429,9 @@ impl V2TransportInner {
         generation: u64,
         mux_generation: u64,
     ) {
+        if self.config.client().is_huge_target(&target) {
+            return;
+        }
         if !self.preopen_allowed() {
             self.cancel_direct_preopen();
             return;
@@ -541,6 +544,9 @@ impl V2TransportInner {
                 debug!(?target, "pre-opened v2 Direct stream");
             }
             Err(error) => {
+                if matches!(error, DirectError::Limit) {
+                    self.config.client().mark_huge_target(&target);
+                }
                 let valid = self.generation.load(Ordering::Acquire) == generation
                     && self.mux_generation.load(Ordering::Acquire) == mux_generation
                     && self.config.candidates_generation() == candidates_generation
@@ -580,6 +586,10 @@ impl V2TransportInner {
     }
 
     fn take_direct_preopen(&self, target: &TargetAddr) -> Option<V2DirectTcpStream> {
+        if self.config.client().is_huge_target(target) {
+            self.cancel_direct_preopen();
+            return None;
+        }
         if !self.preopen_allowed() {
             self.cancel_direct_preopen();
             return None;
@@ -1395,7 +1405,11 @@ impl V2Transport {
         let started = Instant::now();
         for attempt in 0..2 {
             let (mux, mux_generation) = self.ensure_connected_inner(options.clone()).await?;
-            if matches!(lane, V2TcpLane::Routed) && mux.is_destination_heavy(&target) {
+            let huge_target = self.inner.config.client().is_huge_target(&target);
+            if matches!(lane, V2TcpLane::Routed)
+                && !huge_target
+                && mux.is_destination_heavy(&target)
+            {
                 if let Some(stream) = self.inner.take_direct_preopen(&target) {
                     if let Some(gate) = self.inner.dial_gate.as_ref() {
                         gate.record_success();
@@ -1429,6 +1443,9 @@ impl V2Transport {
                                     | DirectError::Limit
                             ) =>
                         {
+                            if matches!(error, DirectError::Limit) {
+                                self.inner.config.client().mark_huge_target(&target);
+                            }
                             if let Some(ttl) = direct_fallback_cooldown(&error) {
                                 self.inner.record_direct_cooldown(ttl);
                             }
@@ -1473,6 +1490,9 @@ impl V2Transport {
                     } else {
                         mux.open_bulk_tcp_with_fresh(target.clone()).await
                     }
+                }
+                V2TcpLane::Routed if self.inner.config.client().is_huge_target(&target) => {
+                    mux.open_bulk_tcp_with_fresh(target.clone()).await
                 }
                 V2TcpLane::Routed => mux.open_tcp_routed(target.clone()).await,
             };
@@ -4291,6 +4311,10 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
             );
             assert_eq!(activity.dial_failure_count(), 0);
             assert_eq!(activity.consecutive_failure_count(), 0);
+            assert!(
+                transport.config().client().is_huge_target(&target_a),
+                "DirectError::Limit must mark the target temporarily huge"
+            );
             fallback
                 .write_all(b"limit-bulk")
                 .await
@@ -4330,6 +4354,65 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
             hold_task.abort();
             sink_a_task.abort();
             sink_b_task.abort();
+            server_task.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn huge_target_skips_direct_and_uses_bulk() {
+        use tokio::io::AsyncWriteExt;
+
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let (_addr, config, server_task) = test_support::start_test_v2_server().await;
+            let (sink, sink_total, _accepts, _active, sink_task) =
+                spawn_counting_accept_sink().await;
+            let activity = Arc::new(TunnelActivity::new());
+            activity.set_battery_saver(true);
+            let transport = V2Transport::new(
+                config,
+                Some(Arc::clone(&activity)),
+                Arc::new(DropCounters::default()),
+            );
+            let target = TargetAddr::try_from(sink).expect("sink target");
+            let mut heavy = write_heavy_control_flow(&transport, sink).await;
+            wait_for_sink_bytes(&sink_total, 16 * 16 * 1024).await;
+            let mux = transport.ensure_connected().await.expect("connect mux");
+            assert!(mux.is_destination_heavy(&target));
+            assert_eq!(mux.bulk_epoch(), 0);
+
+            transport.config().client().mark_huge_target(&target);
+            let mut flow = transport
+                .open_tcp_admitted(sink, V2GateAdmission::Normal)
+                .await
+                .expect("huge target flow must open");
+            assert!(
+                matches!(flow, V2TcpStream::Mux(_)),
+                "huge target must skip Direct and use the Bulk mux"
+            );
+            assert_eq!(
+                mux.bulk_epoch(),
+                1,
+                "huge target must create the Bulk lane instead of Direct"
+            );
+            flow.write_all(b"bulk-resume")
+                .await
+                .expect("write bulk resume flow");
+            wait_for_sink_bytes(&sink_total, 16 * 16 * 1024 + 11).await;
+            assert!(
+                transport.config().client().is_huge_target(&target),
+                "temporary huge mark must remain until TTL expiry"
+            );
+
+            drop(flow);
+            heavy
+                .write_all(b"alive")
+                .await
+                .expect("original flow alive");
+            drop(heavy);
+            transport.reset().await;
+            sink_task.abort();
             server_task.abort();
         })
         .await

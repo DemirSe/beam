@@ -233,6 +233,43 @@ fn check_v2_config_succeeds_without_leaking_link_secrets() {
 }
 
 #[test]
+fn check_v2_ktls_default_accepts_false_and_rejects_non_bool() {
+    let key = "ERgfJi00O0JJUFZeZWxzeoGIj5adpKuyucDHztXc4-o";
+    let pin = "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI";
+    let link = format!("beam2://{key}@localhost:8443?sni=whatsapp.net&name=test&pin={pin}");
+    let raw = format!(
+        "v2_link = \"{link}\"\n\n\
+         [tun]\nname = \"beamtun0\"\naddress = \"172.19.0.1/30\"\nmtu = 1500\n\
+         auto_route = true\nreject_quic = true\n\n\
+         [dns]\nenabled = false\n\n\
+         [log]\nlevel = \"info\"\n"
+    );
+    for (label, config, accepted) in [
+        ("default", raw.clone(), true),
+        ("false", format!("ktls = false\n{raw}"), true),
+        ("invalid", format!("ktls = \"yes\"\n{raw}"), false),
+    ] {
+        let file = TempFile::write(label, &config);
+        let output = bin()
+            .args(["--check", "--config"])
+            .arg(file.path())
+            .output()
+            .expect("spawn beam-client");
+        if accepted {
+            assert!(output.status.success(), "{label}: {output:?}");
+        } else {
+            assert_eq!(output.status.code(), Some(1), "{label}: {output:?}");
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        for secret in [link.as_str(), key, pin, "beam2://"] {
+            assert!(!stdout.contains(secret), "{label}: secret leaked in stdout");
+            assert!(!stderr.contains(secret), "{label}: secret leaked in stderr");
+        }
+    }
+}
+
+#[test]
 fn check_rejects_legacy_server_section_and_missing_v2_link() {
     let legacy = "[server]\naddress = \"203.0.113.10:443\"\n\
                   sni = \"whatsapp.net\"\npublic_key = \"x\"\nshort_id = \"00\"\n\

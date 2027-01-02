@@ -41,6 +41,7 @@ listen = "0.0.0.0:443"
 sni = "whatsapp.net"
 replay_window_secs = 60
 allow_private_egress = false
+ktls = true
 
 [[v2.users]]
 name = "phone"
@@ -67,6 +68,7 @@ TEXT_CASES = [
     ("replay_window_secs", 'replay_window_secs = 0'),
     ("replay_window_secs", 'replay_window_secs = 301'),
     ("allow_private_egress", 'allow_private_egress = "yes"'),
+    ("ktls", 'ktls = "yes"'),
     ("name", 'name = ""'),
     ("key", 'key = "AAAA"'),
     ("level", 'level = "verbose"'),
@@ -110,6 +112,17 @@ def main() -> int:
     base_path.write_text(template, encoding="utf-8")
     check(binary, base_path, "template-valid", accepted=True)
     cases += 1
+    for value in ("true", "false"):
+        text, replacements = re.subn(
+            r"^ktls\s*=.*$", f"ktls = {value}", template, count=1, flags=re.M
+        )
+        if replacements != 1:
+            raise ValueError("missing config matrix setting: ktls")
+        path = out / f"ktls-{value}.toml"
+        path.write_text(text, encoding="utf-8")
+        check(binary, path, f"ktls={value}", accepted=True)
+        cases += 1
+
     for key, (valid, invalid) in LIMITS.items():
         for accepted, values in ((True, valid), (False, invalid)):
             for value in values:

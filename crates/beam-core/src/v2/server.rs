@@ -29,6 +29,7 @@ use tokio_rustls::server::TlsStream;
 
 use crate::address::is_private_egress_ip;
 use crate::v2::auth::{AuthResult, IdentityStore, ReplayCache};
+use crate::v2::direct::HugeTargetTable;
 use crate::v2::frame::{
     AuthCode, ChannelKind, CloseCode, Frame, MAX_TLS_ALIGNED_STREAM_PAYLOAD, TargetAddr,
     encode_frame_prefixed_vectored, read_frame_max, read_frame_with_buf, write_frame,
@@ -312,6 +313,8 @@ pub struct V2ServerConfig {
     pub replay: Arc<ReplayCache>,
     /// Whether outbound TCP/UDP may use non-global addresses (default false).
     pub allow_private_egress: bool,
+    /// Whether Linux Direct connections may upgrade to kTLS (default true).
+    pub ktls: bool,
     /// Deadline for TLS accept and the authentication frame exchange.
     pub handshake_timeout: Duration,
     /// Inactivity deadline for the authenticated channel loop.
@@ -343,6 +346,8 @@ pub struct V2ServerConfig {
     udp_receive_budget: Arc<UdpReceiveBudget>,
     direct_splice_limiter: Option<Arc<Semaphore>>,
     direct_splice_pipe_size: usize,
+    /// Bounded temporary huge-target marks from Direct kTLS caps.
+    pub(crate) huge_targets: HugeTargetTable,
     /// Test-only override allowing one loopback destination for UDP flows.
     #[cfg(test)]
     allowed_private_udp_target: Option<Ipv4Addr>,
@@ -356,6 +361,7 @@ impl V2ServerConfig {
             identities,
             replay: Arc::new(ReplayCache::new(REPLAY_WINDOW_SECS, MAX_REPLAY_ENTRIES)),
             allow_private_egress: false,
+            ktls: true,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             dial_timeout: DEFAULT_DIAL_TIMEOUT,
@@ -375,6 +381,7 @@ impl V2ServerConfig {
             udp_receive_budget: Arc::new(UdpReceiveBudget::new(DEFAULT_UDP_RECEIVE_BUFFER_BYTES)),
             direct_splice_limiter: None,
             direct_splice_pipe_size: 0,
+            huge_targets: HugeTargetTable::new(),
             #[cfg(test)]
             allowed_private_udp_target: None,
         }
@@ -383,6 +390,12 @@ impl V2ServerConfig {
     /// Sets whether outbound TCP/UDP egress may target private addresses.
     pub fn with_allow_private_egress(mut self, allow: bool) -> Self {
         self.allow_private_egress = allow;
+        self
+    }
+
+    /// Enables or disables Linux Direct kTLS upgrades (default enabled).
+    pub fn with_ktls(mut self, ktls: bool) -> Self {
+        self.ktls = ktls;
         self
     }
 

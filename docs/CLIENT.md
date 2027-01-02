@@ -130,6 +130,14 @@ is not killed. It finishes the resolver call and drops the result.
 `beam-client --check` on a hostname config performs this resolution
 under the same bound. It fails when resolution times out or fails.
 
+The top-level client option `ktls = false` (default `true`) disables Linux
+Direct kTLS upgrades on the client and keeps Direct on userspace TLS. Userspace
+Direct has no artificial byte, record, or lifetime cap; it relies on rustls
+automatic TLS 1.3 `KeyUpdate`. The server `[v2] ktls = false` switch does the
+same for the server Direct path. Linux kTLS Direct caps each direction at
+12,000,000 records/write units and marks a target temporarily huge on cap hit
+so later or resumed flows use the `Bulk` mux lane.
+
 Set `stale_grace_secs` in `[dns]` to control serve-stale for tunneled
 answers. The default is 300 s. An expired answer can serve with TTL 0 inside
 the grace while one background refresh runs. Set the value to 0 to disable

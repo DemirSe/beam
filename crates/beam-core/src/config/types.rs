@@ -89,6 +89,8 @@ pub struct V2Config {
     pub replay_window_secs: u64,
     /// Whether outbound v2 TCP/UDP egress may use non-global addresses. Defaults to false.
     pub allow_private_egress: bool,
+    /// Whether Linux Direct connections may upgrade to kTLS. Defaults to true.
+    pub ktls: bool,
     /// Optional TLS certificate chain path; must be set together with `key_path`.
     pub cert_path: Option<String>,
     /// Optional TLS private key path; must be set together with `cert_path`.
@@ -133,6 +135,8 @@ pub(crate) struct RawV2 {
     pub(crate) replay_window_secs: u64,
     #[serde(default)]
     pub(crate) allow_private_egress: bool,
+    #[serde(default = "default_v2_ktls")]
+    pub(crate) ktls: bool,
     #[serde(default)]
     pub(crate) cert_path: Option<String>,
     #[serde(default)]
@@ -155,6 +159,10 @@ fn default_v2_sni() -> String {
 
 fn default_v2_replay_window_secs() -> u64 {
     crate::v2::REPLAY_WINDOW_SECS
+}
+
+fn default_v2_ktls() -> bool {
+    true
 }
 
 #[derive(Deserialize)]

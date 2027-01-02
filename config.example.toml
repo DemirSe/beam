@@ -30,6 +30,8 @@ replay_window_secs = 60
 # multicast, broadcast, ULA, documentation, and unspecified addresses. Enable
 # only on a trusted network.
 allow_private_egress = false
+# Linux Direct kTLS upgrade (default true). false keeps Direct on userspace TLS.
+# ktls = true
 # Optional persistent DER certificate and PKCS#8 key paths (set both together,
 # key file mode 0600).
 # cert_path = "/etc/beam/v2-cert.der"

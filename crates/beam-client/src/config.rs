@@ -71,6 +71,9 @@ pub struct ClientFileConfig {
     /// Beam v2 `beam2://` link with a required certificate pin.
     #[serde(default)]
     pub v2_link: Option<String>,
+    /// Whether Linux Direct connections may upgrade to kTLS (default true).
+    #[serde(default = "default_true")]
+    pub ktls: bool,
     #[serde(default)]
     pub tun: TunSection,
     #[serde(default)]
@@ -86,6 +89,7 @@ impl fmt::Debug for ClientFileConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClientFileConfig")
             .field("v2_link", &self.v2_link.as_ref().map(|_| "<redacted>"))
+            .field("ktls", &self.ktls)
             .field("tun", &self.tun)
             .field("dns", &self.dns)
             .field("limits", &self.limits)
@@ -495,6 +499,7 @@ impl ValidatedConfig {
         client.io_timeout = existing.io_timeout;
         client.upstream_tcp_user_timeout = existing.upstream_tcp_user_timeout;
         client.max_streams_per_lane = existing.max_streams_per_lane;
+        client.ktls = existing.ktls;
         client.socket_protector = protector_v4;
         client.socket_protector_v6 = protector_v6;
         let candidates = self.engine.server_candidates();
@@ -631,6 +636,7 @@ impl ClientFileConfig {
 
         let ClientFileConfig {
             v2_link,
+            ktls,
             tun,
             dns,
             limits,
@@ -662,7 +668,8 @@ impl ClientFileConfig {
             .map_err(|err| ConfigError::Invalid(format!("v2_link: {err}")))?;
         // `from_link` refuses a missing or malformed 43-char `pin=`.
         let mut v2_client = V2ClientConfig::from_link(&parsed)
-            .map_err(|err| ConfigError::Invalid(format!("v2_link: {err}")))?;
+            .map_err(|err| ConfigError::Invalid(format!("v2_link: {err}")))?
+            .with_ktls(ktls);
         // Apply `[limits]` overrides on top of the v2 client defaults:
         // omitted fields keep connect 5 s, handshake 5 s, I/O 10 s,
         // and 128 streams per lane. Explicit overrides are capped so a
@@ -1104,6 +1111,18 @@ mod tests {
                 .exclude_ips
                 .contains(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)))
         );
+    }
+
+    #[test]
+    fn ktls_defaults_true_and_accepts_false() {
+        let cfg = ClientFileConfig::parse_and_validate(EXAMPLE).expect("example config valid");
+        assert!(cfg.engine.transport.client().ktls);
+        let raw = EXAMPLE.replace("# ktls = true", "ktls = false");
+        assert_ne!(raw, EXAMPLE, "example must contain the ktls comment");
+        let cfg = ClientFileConfig::parse_and_validate(&raw).expect("ktls=false valid");
+        assert!(!cfg.engine.transport.client().ktls);
+        let bad = EXAMPLE.replace("# ktls = true", "ktls = \"yes\"");
+        assert!(ClientFileConfig::parse_and_validate(&bad).is_err());
     }
 
     #[test]
@@ -1717,8 +1736,9 @@ mod tests {
     fn set_socket_protectors_rebuilds_transport_and_refreshes_exclusions() {
         let pin = test_v2_pin();
         let link = test_v2_link("127.0.0.1:8443", Some(&pin));
-        let mut cfg =
-            ClientFileConfig::parse_and_validate(&v2_config(&link, false)).expect("valid");
+        let raw = format!("ktls = false\n{}", v2_config(&link, false));
+        let mut cfg = ClientFileConfig::parse_and_validate(&raw).expect("valid");
+        assert!(!cfg.engine.transport.client().ktls);
         let protector_v4: SocketProtector = Arc::new(|_| Ok(()));
         let protector_v6: SocketProtector = Arc::new(|_| Ok(()));
         let before_candidates = cfg.engine.server_candidates();
@@ -1741,6 +1761,7 @@ mod tests {
                 .is_some_and(|p| Arc::ptr_eq(p, &protector_v6))
         );
         assert_eq!(cfg.engine.server_candidates(), before_candidates);
+        assert!(!client.ktls, "rebuild must preserve ktls=false");
         for ip in cfg.engine.server_candidate_ips() {
             assert!(cfg.engine.route.exclude_ips.contains(ip));
         }

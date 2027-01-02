@@ -1227,7 +1227,8 @@ fn build_v2_server_config(
     let tls = beam_core::v2::tls::build_server_config(cert, key)
         .context("failed to build Beam v2 TLS 1.3 server configuration")?;
     let mut cfg = beam_core::v2::server::V2ServerConfig::new(tls, identities)
-        .with_allow_private_egress(v2.allow_private_egress);
+        .with_allow_private_egress(v2.allow_private_egress)
+        .with_ktls(v2.ktls);
     cfg.replay = Arc::new(beam_core::v2::auth::ReplayCache::new(
         v2.replay_window_secs,
         beam_core::v2::MAX_REPLAY_ENTRIES,
@@ -1641,11 +1642,14 @@ key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
             cfg.idle_timeout,
             Duration::from_millis(config.limits.idle_timeout_ms)
         );
+        assert!(cfg.ktls);
 
         config.v2.allow_private_egress = true;
+        config.v2.ktls = false;
         let cfg = build_v2_server_config(&config.v2, &config.limits, false)
             .expect("egress override config must build");
         assert!(cfg.allow_private_egress);
+        assert!(!cfg.ktls);
     }
 
     #[test]

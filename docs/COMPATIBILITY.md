@@ -38,7 +38,9 @@ not the listening socket.
 - `listen` is required `IP:PORT` (1..=65535).
 - Defaults: `sni = "whatsapp.net"` (plausible DNS name),
   `replay_window_secs = 60` (accepted `1..=300`),
-  `allow_private_egress = false`.
+  `allow_private_egress = false`, `ktls = true`. `[v2] ktls = false`
+  disables the Linux Direct kTLS pre-check and upgrade and keeps the server
+  Direct path on userspace TLS.
 - `[[v2.users]]` is required: 1..=64 unique names (1..=64 bytes, no controls)
   and unique 32-byte canonical unpadded-base64url keys; empty, malformed,
   padded, weak, and duplicate keys are rejected. Keys are zeroized and redacted
@@ -390,12 +392,15 @@ not the listening socket.
   receives `DirectAck(Rejected)`, and the slot releases when the direct
   connection ends.
 - Server transport selection is a fallback ladder. On Linux it upgrades to
-  kTLS plus `splice(2)` only when `probe_ktls_support()` is true, the v2
-  server TLS config has `enable_secret_extraction = true`, the negotiated
-  suite is `TLS13_AES_128_GCM_SHA256`, both directions are drained (no queued
-  TLS writes, no buffered plaintext, and no peer close), and two direction
-  pipe permits are available. `probe_ktls_support()` validates TLS 1.3 TX and
-  RX by installing dummy AES-128-GCM keys on a connected loopback TCP socket;
+  kTLS plus `splice(2)` only when `V2ServerConfig::ktls` is true (default
+  true), `probe_ktls_support()` is true, the v2 server TLS config has
+  `enable_secret_extraction = true`, the negotiated suite is
+  `TLS13_AES_128_GCM_SHA256`, both directions are drained (no queued TLS
+  writes, no buffered plaintext, and no peer close), and two direction pipe
+  permits are available. When `ktls` is false the server skips the pre-check
+  and upgrade and stays on userspace TLS. `probe_ktls_support()` validates
+  TLS 1.3 TX and RX by installing dummy AES-128-GCM keys on a connected
+  loopback TCP socket;
   it returns true only if every step succeeds, and it caches the result for
   the process. The first Direct connection that checks kTLS support runs the
   probe synchronously; later connections reuse the cached result. The
@@ -432,10 +437,13 @@ not the listening socket.
   client TLS configs set `enable_secret_extraction = true` for this handoff;
   certificate pinning, `AuthHello` HMAC authentication, and replay protection
   are unchanged, and `enable_early_data = false` with server
-  `max_early_data_size = 0` keeps 0-RTT disabled. On Linux, when
-  `probe_ktls_support()` is true and `enable_secret_extraction` is true, the
-  client attaches the `TCP_ULP` `tls` module to the Direct TCP socket right
-  after TCP connect while the socket is in `ESTABLISHED` state. Until keys are
+  `max_early_data_size = 0` keeps 0-RTT disabled. The client config accepts
+  top-level `ktls = false` (default true); when false the client skips the
+  `TCP_ULP` attach and key installation and keeps Direct on userspace TLS. On
+  Linux, when `ktls` is true, `probe_ktls_support()` is true, and
+  `enable_secret_extraction` is true, the client attaches the `TCP_ULP` `tls`
+  module to the Direct TCP socket right after TCP connect while the socket is
+  in `ESTABLISHED` state. Until keys are
   installed, the socket keeps ordinary TCP send and receive behavior for the
   rustls handshake and Direct frames. The client reads Direct frames one
   complete TLS record at a time and does not consume ciphertext past a record
@@ -465,23 +473,32 @@ not the listening socket.
 - Direct half-close flushes pending TLS records and sends a bare TCP FIN
   (`shutdown_write`), not `close_notify`; the client maps that FIN
   (`UnexpectedEof`) to clean EOF and keeps the opposite direction usable. Idle
-  timeout, lifetime expiry, or a relay error shuts down both TCP directions
-  with `shutdown_write`. A single direct stream is capped at 32 GiB and
-  `MAX_DIRECT_RECORDS = 1 << 22` (4,194,304) TLS records/writes per direction,
-  plus a 24 h lifetime. Client `V2DirectTcpStream` registers a timer-backed
-  24 h lifetime deadline, so pending reads, writes, flushes, and shutdowns wake
-  at the deadline on a quiet socket instead of waiting for the next poll.
-  Server Direct userspace and kTLS relay idle (`idle_timeout`) and 24 h
-  lifetime deadlines are timer-backed on quiet sockets and shut down both
-  directions at expiry. Client kTLS writes use the same byte, record, and
-  lifetime caps and charge at least `ceil(written_bytes / 16 KiB)` TLS records
-  for each write, so the 32 GiB byte cap stays below `MAX_DIRECT_RECORDS` for
-  16 KiB records. The per-direction record/write cap on client TX and
-  both server relay directions (userspace and kTLS-splice) stays below the TLS
-  1.3 AES-GCM automatic `KeyUpdate` confidentiality limit of `1 << 24`
-  records, and the relay closes cleanly with FIN before `KeyUpdate` can
-  trigger. Any post-Ack TLS control record on kTLS surfaces as a kTLS read or
-  `splice` error and closes both sides instead of risking key state desync.
+  timeout, shutdown timeout, or a relay error shuts down both TCP directions
+  with `shutdown_write`. Userspace Direct has no artificial byte, record/write,
+  or lifetime cap on client or server. It relies on rustls automatic TLS 1.3
+  `KeyUpdate` before the AES-128-GCM confidentiality limit of `1 << 24`
+  records (`rustls::crypto::aws_lc_rs` exposes the limit as `1 << 24`); normal
+  idle/shutdown timeouts, half-close/FIN semantics, flow control, and socket
+  budget progress remain. Linux kTLS Direct has no 32 GiB byte cap and no 24 h
+  lifetime timeout. It enforces `DIRECT_KTLS_MAX_RECORDS = 12,000,000`
+  records/write units per direction (~187.5 GiB / ~192 GB of 16 KiB write-unit
+  accounting), strictly below `1 << 24` with over 4.7M records of headroom, on
+  client kTLS writes and both server kTLS splice directions
+  (`RelayConfig::with_max_writes(Some(...))`); `ceil(bytes / 16 KiB)` charges
+  each write/splice unit. On cap hit the target `(IP:port)` (including TUN
+  `TargetAddr::Ipv4` targets) is marked temporarily huge in a bounded
+  256-entry, 5 min TTL, timer-free table shared through `V2ServerConfig` on
+  the server and `V2ClientConfig`/`V2Transport` on the client. Both relay
+  directions close promptly with an error/RST instead of a clean FIN so the
+  active stream fails and can retry/resume; `RelayStats` exposes write units
+  and the write-limit flag. A later server `DirectOpen` for a huge-marked
+  target receives `DirectAck(Limit)` without dialing, and server
+  `DirectOpen` checks that table before allocating a direct slot. The client
+  checks its huge table before Direct and routes huge targets to the `Bulk`
+  mux lane; `DirectError::Limit` marks the target huge temporarily. Marks
+  expire lazily, so Direct can return after the TTL. Any post-Ack TLS control
+  record on kTLS surfaces as a kTLS read or `splice` error and closes both
+  sides instead of risking key state desync.
 - The client API is `beam_core::v2::direct::open_direct_tcp`,
   `open_direct_tcp_candidates`, and `V2MuxClient::open_direct_tcp`. It reuses
   existing candidate dialing, certificate pinning, `SocketProtector`, SNI, and
@@ -498,9 +515,9 @@ not the listening socket.
   falls back to the mux and uses a 5 s cooldown before retrying Direct, with no
   upstream dial failure. Authentication checks still run on the fallback mux,
   so bad keys and replays fail closed. `DirectError::Limit` signals an explicit
-  `DirectAck(Limit)`; `beam-tun` falls back to the mux for that flow only, with
-  no global cooldown. These three fallback errors never record an upstream dial
-  failure. `DirectError::Rejected` marks a target rejection and does not record
+  `DirectAck(Limit)`; the client marks that target temporarily huge and
+  `beam-tun` routes that flow to the `Bulk` mux, with no global cooldown.
+  These three fallback errors never record an upstream dial failure. `DirectError::Rejected` marks a target rejection and does not record
   a dial failure. Explicit `DirectAck(Unsupported)`, `DirectAck(Limit)`,
   `DirectAck(Rejected)`, and `DirectAck(Ok)` behaviors stay unchanged.
   Truncated frames after `AuthAck` return `DirectError::Client(...)`, as do

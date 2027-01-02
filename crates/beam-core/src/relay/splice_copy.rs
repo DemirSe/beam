@@ -140,7 +140,9 @@ pub struct RelayConfig {
     ///
     /// Each successful sink `splice(2)` counts as `max(1, ceil(bytes / 16 KiB))`
     /// units. When the limit is reached the relay stops reading, drains what it
-    /// has already buffered, half-closes the destination, and returns normally.
+    /// has already buffered, and returns normally with
+    /// [`RelayStats::write_limit_reached`] set. It does not half-close the
+    /// destination, so the caller can abort the stream with an error.
     pub max_writes: Option<u64>,
     /// Inactivity timeout while the source is open.
     ///
@@ -270,6 +272,10 @@ pub struct RelayStats {
     pub eofs: u64,
     /// Successful `shutdown(SHUT_WR)` calls, zero or one.
     pub half_closes: u64,
+    /// Sink write units delivered to the destination.
+    pub writes: u64,
+    /// True when the configured [`RelayConfig::max_writes`] limit was reached.
+    pub write_limit_reached: bool,
 }
 
 impl RelayStats {
@@ -474,6 +480,10 @@ pub async fn copy_one_way_async(
     let result = run_one_way_async(&mut direction, &mut stats, config, activity_clock).await;
 
     stats.bytes_a_to_b = direction.bytes;
+    stats.writes = direction.writes;
+    stats.write_limit_reached = config
+        .max_writes
+        .is_some_and(|limit| direction.writes >= limit);
     let bytes_per_splice = stats
         .bytes_a_to_b
         .checked_div(stats.splice_calls)
@@ -569,7 +579,7 @@ async fn run_one_way_async(
             direction.read_done = true;
         }
 
-        maybe_shutdown(direction, stats)?;
+        maybe_shutdown(direction, stats, config)?;
 
         let now = Instant::now();
         if activity {
@@ -994,8 +1004,21 @@ fn drain_async(
     }
 }
 
-fn maybe_shutdown(direction: &mut Direction, stats: &mut RelayStats) -> io::Result<()> {
+fn maybe_shutdown(
+    direction: &mut Direction,
+    stats: &mut RelayStats,
+    config: &RelayConfig,
+) -> io::Result<()> {
     if direction.read_done && direction.in_pipe == 0 && !direction.shutdown_sent {
+        if config
+            .max_writes
+            .is_some_and(|limit| direction.writes >= limit)
+        {
+            // Leave the socket open for the caller to abort instead of
+            // presenting a clean truncated FIN.
+            direction.shutdown_sent = true;
+            return Ok(());
+        }
         beam_sys::shutdown_write(direction.sink.as_raw_fd())?;
         direction.shutdown_sent = true;
         stats.half_closes = stats.half_closes.saturating_add(1);
@@ -1501,7 +1524,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn max_writes_stops_the_relay_cleanly() {
+    async fn max_writes_stops_the_relay_without_half_close() {
         let (mut client, relay_a, relay_b, mut target) = relay_pair();
         let handle = spawn_relay(
             relay_a,
@@ -1528,7 +1551,9 @@ mod tests {
         assert_eq!(received.len(), 2 * 16 * 1024);
         assert_eq!(received, &payload[..received.len()]);
         assert_eq!(stats.bytes_a_to_b, received.len() as u64);
-        assert_eq!(stats.half_closes, 1);
+        assert_eq!(stats.writes, 2);
+        assert!(stats.write_limit_reached);
+        assert_eq!(stats.half_closes, 0);
     }
 
     #[tokio::test]

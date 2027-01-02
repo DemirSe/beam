@@ -261,6 +261,19 @@ CGNAT (`100.64.0.0/10`), link-local and metadata (`169.254.0.0/16`,
 on production hosts; set `allow_private_egress = true` only when the server
 must reach a private or loopback destination on a trusted network.
 
+### Direct kTLS switch
+
+`[v2].ktls` defaults to `true`. On Linux the server upgrades eligible Direct
+connections to kTLS plus `splice(2)` and enforces a 12,000,000 record/write
+cap per direction (~187.5 GiB); cap hit marks the target `(IP:port)`
+temporarily huge and
+later Direct opens receive `DirectAck(Limit)`, so the client resumes over the
+`Bulk` mux lane. Set `ktls = false` to skip the server kTLS pre-check and
+upgrade and keep the server Direct path on userspace TLS, which has no
+artificial byte, record, or lifetime limit and relies on rustls automatic TLS
+1.3 `KeyUpdate`. The client has a matching top-level `ktls` switch (default
+`true`). No wire protocol change is involved.
+
 ### Network and conntrack tuning
 
 Apply via `/etc/sysctl.d/99-beam.conf` (load `tcp_bbr`, `sch_fq`, and

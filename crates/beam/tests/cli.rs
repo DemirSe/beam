@@ -800,6 +800,61 @@ fn check_accepts_v2_only_config_without_printing_secrets() {
 }
 
 #[test]
+fn check_v2_ktls_defaults_true_accepts_false_and_rejects_non_bool() {
+    let listen = "127.0.0.1:8443";
+    let base = v2_only_config(listen);
+    let enabled = write_temp_config("v2-ktls-default", &base, 0o600);
+    let output = Command::new(env!("CARGO_BIN_EXE_beam"))
+        .args(["--check", "--config"])
+        .arg(&enabled)
+        .env("RUST_LOG", "error")
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&enabled);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let disabled = base.replace(
+        &format!("[v2]\nlisten = \"{listen}\"\n"),
+        &format!("[v2]\nlisten = \"{listen}\"\nktls = false\n"),
+    );
+    assert_ne!(disabled, base);
+    let disabled_path = write_temp_config("v2-ktls-false", &disabled, 0o600);
+    let output = Command::new(env!("CARGO_BIN_EXE_beam"))
+        .args(["--check", "--config"])
+        .arg(&disabled_path)
+        .env("RUST_LOG", "error")
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&disabled_path);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let invalid = base.replace(
+        &format!("[v2]\nlisten = \"{listen}\"\n"),
+        &format!("[v2]\nlisten = \"{listen}\"\nktls = \"yes\"\n"),
+    );
+    assert_ne!(invalid, base);
+    let invalid_path = write_temp_config("v2-ktls-invalid", &invalid, 0o600);
+    let output = Command::new(env!("CARGO_BIN_EXE_beam"))
+        .args(["--check", "--config"])
+        .arg(&invalid_path)
+        .env("RUST_LOG", "error")
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&invalid_path);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("configuration is valid"), "{stdout}");
+}
+
+#[test]
 fn check_v2_persistent_tls_identity_paths_validate_without_creating_files() {
     let listen = "127.0.0.1:8443";
 

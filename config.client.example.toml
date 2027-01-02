@@ -4,6 +4,9 @@
 # Beam v2 server link: beam2://<key>@<host>:<port>?sni=<sni>&name=<label>&pin=<cert-pin>
 v2_link = "beam2://AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8@203.0.113.10:8443?sni=whatsapp.net&name=example&pin=gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp8"
 
+# Linux Direct kTLS upgrade (default true). false keeps Direct on userspace TLS.
+# ktls = true
+
 [tun]
 name = "beamtun0"
 address = "172.19.0.1/30"

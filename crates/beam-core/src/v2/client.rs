@@ -21,6 +21,7 @@ use tokio_rustls::client::TlsStream;
 use zeroize::Zeroizing;
 
 use super::auth::compute_auth_mac;
+use super::direct::HugeTargetTable;
 use super::frame::{
     AuthCode, ChannelKind, Frame, FrameError, MAX_ENCODED_FRAME_LEN, TargetAddr, decode_frame,
     encode_frame_prefixed, read_frame_max, read_frame_with_buf, write_frame, write_frame_with_buf,
@@ -137,8 +138,12 @@ pub struct V2ClientConfig {
     pub socket_protector_v6: Option<SocketProtector>,
     /// Maximum concurrently tracked streams per lane.
     pub max_streams_per_lane: usize,
+    /// Whether Linux Direct connections may upgrade to kTLS (default true).
+    pub ktls: bool,
     /// Shared outer-socket buffer budget for Bulk and Direct lanes.
     pub(crate) socket_budget: Arc<SocketBudget>,
+    /// Bounded temporary huge-target marks from Direct kTLS caps or limits.
+    pub(crate) huge_targets: Arc<HugeTargetTable>,
 }
 
 impl V2ClientConfig {
@@ -159,8 +164,27 @@ impl V2ClientConfig {
             socket_protector: None,
             socket_protector_v6: None,
             max_streams_per_lane: DEFAULT_MAX_STREAMS_PER_LANE,
+            ktls: true,
             socket_budget: Arc::new(SocketBudget::new()),
+            huge_targets: Arc::new(HugeTargetTable::new()),
         }
+    }
+
+    /// Enables or disables Linux Direct kTLS upgrades (default enabled).
+    pub fn with_ktls(mut self, ktls: bool) -> Self {
+        self.ktls = ktls;
+        self
+    }
+
+    /// Returns whether `target` is temporarily marked as a huge target.
+    #[must_use]
+    pub fn is_huge_target(&self, target: &TargetAddr) -> bool {
+        self.huge_targets.is_huge(target)
+    }
+
+    /// Temporarily marks `target` to use the Bulk lane instead of Direct.
+    pub fn mark_huge_target(&self, target: &TargetAddr) {
+        self.huge_targets.mark(target);
     }
 
     /// Sets the pre-connect socket protector hook.
@@ -227,6 +251,7 @@ impl fmt::Debug for V2ClientConfig {
                     .map(|_| "<socket_protector>"),
             )
             .field("max_streams_per_lane", &self.max_streams_per_lane)
+            .field("ktls", &self.ktls)
             .finish()
     }
 }
@@ -865,6 +890,7 @@ fn prepare_direct_ktls_ulp(tcp: &TcpStream, config: &AttemptConfig, channel: Cha
         use std::os::fd::AsRawFd;
 
         if channel != ChannelKind::Direct
+            || !config.ktls
             || !config.tls.enable_secret_extraction
             || !super::direct::ktls_probe()
         {
@@ -880,7 +906,7 @@ fn prepare_direct_ktls_ulp(tcp: &TcpStream, config: &AttemptConfig, channel: Cha
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (tcp, config, channel);
+        let _ = (tcp, config.ktls, channel);
         false
     }
 }
@@ -1038,6 +1064,7 @@ struct AttemptConfig {
     io_timeout: Duration,
     upstream_tcp_user_timeout: Duration,
     handshake_timeout: Duration,
+    ktls: bool,
     socket_protector: Option<SocketProtector>,
     socket_protector_v6: Option<SocketProtector>,
     primary_addr: Option<SocketAddr>,
@@ -1057,6 +1084,7 @@ impl AttemptConfig {
             io_timeout: config.io_timeout,
             upstream_tcp_user_timeout: config.upstream_tcp_user_timeout,
             handshake_timeout: config.handshake_timeout,
+            ktls: config.ktls,
             socket_protector: config.socket_protector.clone(),
             socket_protector_v6: config.socket_protector_v6.clone(),
             primary_addr,
