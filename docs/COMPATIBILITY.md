@@ -379,7 +379,7 @@ not the listening socket.
   encoding. `DirectAck { ok, code }` has wire tag 11 with codes `Ok = 0`,
   `Rejected = 1`, `Unsupported = 2`, and `Limit = 3`; `ok` must agree with the
   code. `Limit` covers the per-user direct cap and a target temporarily marked
-  huge after a kTLS record cap. These two frames are valid only on `Direct`:
+  huge after a kTLS write-unit cap. These two frames are valid only on `Direct`:
   any other tag or frame on `Direct`, and tags 10 or 11 on `Control` or
   `Bulk`, close the connection.
   After `DirectAck(Ok)` the connection carries one raw TCP byte stream inside
