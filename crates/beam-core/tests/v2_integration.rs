@@ -2395,9 +2395,10 @@ async fn udp_old_single_target_client_round_trips_unchanged_wire() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn udp_full_cone_burst_keeps_ping_control_responsive() {
     timeout(TEST_TIMEOUT, async {
-        // Matches the 56-slot server UDP reply queue. This test has no other
-        // UDP frames, so all 56 echo replies fit while the writer drains.
-        const BURST_FRAMES: usize = 56;
+        // Matches the 24-slot priority UDP reply queue. This test sends only
+        // small low-rate datagrams, so all echoes are priority class and fit
+        // while the writer drains.
+        const BURST_FRAMES: usize = 24;
         const PING_SEQ: u64 = 0x51c0;
         const PONG_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -2508,8 +2509,8 @@ async fn udp_full_cone_burst_keeps_ping_control_responsive() {
         }
         assert_eq!(burst_replies, BURST_FRAMES);
 
-        // All 56 burst replies are drained, so the server UDP lane has room
-        // for the single probe reply.
+        // All burst replies are drained, so the server priority UDP lane has
+        // room for the single probe reply.
         session
             .send(&Frame::UdpDatagram {
                 stream_id,

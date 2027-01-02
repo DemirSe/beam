@@ -16,7 +16,7 @@ use std::os::windows::io::AsRawSocket;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, split};
@@ -34,6 +34,7 @@ use crate::v2::frame::{
     encode_frame_prefixed_vectored, read_frame_max, read_frame_with_buf, write_frame,
 };
 use crate::v2::keepalive::DEFAULT_MAX_CONSECUTIVE_HIGH;
+use crate::v2::mux::{UdpClass, UdpPriorityTracker};
 use crate::v2::{MAX_FRAME_PAYLOAD, MAX_REPLAY_ENTRIES, PROTOCOL_VERSION, REPLAY_WINDOW_SECS};
 
 /// Tight upper bound for pre-auth `AuthHello` frames.
@@ -47,8 +48,13 @@ const OUTBOUND_CAPACITY: usize = 4;
 /// Bounded capacity of the dedicated control outbound lane (`Pong`,
 /// `StreamClose`, rejections) so control frames never wait behind UDP replies.
 const CONTROL_OUTBOUND_CAPACITY: usize = 16;
-/// Maximum queued UDP reply frames; the bounded UDP lane drops replies above it.
+/// Maximum queued UDP reply frames across both UDP classes; the bounded UDP
+/// lanes drop replies above it.
 const UDP_QUEUE_LIMIT: usize = 56;
+/// Priority UDP reply slots within [`UDP_QUEUE_LIMIT`].
+const UDP_PRIORITY_QUEUE_LIMIT: usize = 24;
+/// Bulk UDP reply slots within [`UDP_QUEUE_LIMIT`].
+const UDP_BULK_QUEUE_LIMIT: usize = UDP_QUEUE_LIMIT - UDP_PRIORITY_QUEUE_LIMIT;
 /// Maximum demux control frames waiting while the control lane is full.
 const CONTROL_OFFLOAD_CAPACITY: usize = 64;
 /// Maximum datagrams held for one UDP stream while its initial bind runs off-loop.
@@ -1549,16 +1555,67 @@ impl UdpQueueBudget {
     }
 }
 
+/// Outcome of enqueueing one classified UDP reply frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UdpEnqueueOutcome {
+    Sent,
+    Dropped,
+    Closed,
+}
+
+/// Bounded per-class UDP reply senders with one shared slot/byte budget.
+#[derive(Clone)]
+struct UdpOutbound {
+    priority: mpsc::Sender<Frame>,
+    bulk: mpsc::Sender<Frame>,
+    budget: UdpQueueBudget,
+}
+
+impl UdpOutbound {
+    fn is_closed(&self) -> bool {
+        self.priority.is_closed() || self.bulk.is_closed()
+    }
+
+    fn enqueue(&self, frame: Frame, class: UdpClass) -> UdpEnqueueOutcome {
+        let len = match &frame {
+            Frame::UdpDatagram { data, .. } => data.len(),
+            _ => 0,
+        };
+        if !self.budget.try_reserve() {
+            return UdpEnqueueOutcome::Dropped;
+        }
+        if !self.budget.try_reserve_bytes(len) {
+            self.budget.release();
+            return UdpEnqueueOutcome::Dropped;
+        }
+        let sender = match class {
+            UdpClass::Priority => &self.priority,
+            UdpClass::Bulk => &self.bulk,
+        };
+        match sender.try_send(frame) {
+            Ok(()) => UdpEnqueueOutcome::Sent,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.budget.release();
+                self.budget.release_bytes(len);
+                UdpEnqueueOutcome::Dropped
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.budget.release();
+                self.budget.release_bytes(len);
+                UdpEnqueueOutcome::Closed
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Outbound {
     /// Control frames (`Pong`, `StreamClose`, rejections); strict writer priority.
     control: mpsc::Sender<Frame>,
-    /// UDP reply frames; bounded separately so they cannot delay control frames.
-    udp: mpsc::Sender<Frame>,
+    /// Classified UDP reply lanes with one shared bounded budget.
+    udp: UdpOutbound,
     /// Ordered stream frames (`StreamData` and stream-task `StreamClose` EOF/reset).
     low: mpsc::Sender<Frame>,
-    /// Non-racy accounting for UDP reply frames in the UDP lane.
-    udp_budget: UdpQueueBudget,
 }
 
 type TlsIo = TlsStream<TcpStream>;
@@ -1686,22 +1743,28 @@ pub async fn handle_connection_with_on_auth<F: FnOnce()>(
 
             let (reader, writer) = split(tls_stream);
             let (control_tx, control_rx) = mpsc::channel::<Frame>(CONTROL_OUTBOUND_CAPACITY);
-            let (udp_tx, udp_rx) = mpsc::channel::<Frame>(UDP_QUEUE_LIMIT);
+            let (udp_priority_tx, udp_priority_rx) =
+                mpsc::channel::<Frame>(UDP_PRIORITY_QUEUE_LIMIT);
+            let (udp_bulk_tx, udp_bulk_rx) = mpsc::channel::<Frame>(UDP_BULK_QUEUE_LIMIT);
             let (low_tx, low_rx) = mpsc::channel::<Frame>(OUTBOUND_CAPACITY);
             let udp_budget =
                 UdpQueueBudget::with_receive_budget(Arc::clone(&config.udp_receive_budget));
             let outbound = Outbound {
                 control: control_tx,
-                udp: udp_tx,
+                udp: UdpOutbound {
+                    priority: udp_priority_tx,
+                    bulk: udp_bulk_tx,
+                    budget: udp_budget.clone(),
+                },
                 low: low_tx,
-                udp_budget: udp_budget.clone(),
             };
             let (activity_tx, activity_rx) = mpsc::channel::<()>(1);
             let activity = ConnectionActivity::new();
             let writer_task = spawn_writer(
                 writer,
                 control_rx,
-                udp_rx,
+                udp_priority_rx,
+                udp_bulk_rx,
                 low_rx,
                 udp_budget,
                 channel,
@@ -1833,28 +1896,30 @@ impl ConnectionActivity {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WriterLane {
     Control,
-    Udp,
+    UdpPriority,
+    UdpBulk,
     Low,
 }
 
 /// Single writer task for every outbound frame on a connection.
 ///
-/// Uses a biased 3-lane priority queue: normally `control_rx` (`Pong`,
-/// `StreamClose`, rejections) drains first, then `udp_rx` reply datagrams, then
-/// `low_rx` ordered `StreamData`/stream-task closes. Once high-lane frames hit
-/// [`DEFAULT_MAX_CONSECUTIVE_HIGH`], one lane-pure `low_rx` batch is forced
-/// ahead of control and UDP so continuous control or UDP traffic cannot starve
-/// stream data; control frames still stay ahead of UDP replies. Encodes headers
-/// into one small reused buffer and sends frame payloads with vectored writes
-/// so no per-connection wire buffer is retained. Coalescing is capped at
-/// [`CONTROL_WRITE_BATCH`] on `Control` vs [`MAX_WRITE_BATCH`] on `Bulk`, and
-/// each batch contains frames from one lane only so control frames never
-/// follow UDP frames in a write.
+/// Uses a biased four-lane priority queue: normally `control_rx` (`Pong`,
+/// `StreamClose`, rejections) drains first, then priority UDP replies, then
+/// bulk UDP replies, then `low_rx` ordered `StreamData`/stream-task closes.
+/// Once high-class frames hit [`DEFAULT_MAX_CONSECUTIVE_HIGH`], one lane-pure
+/// `low_rx` batch is forced ahead of control and UDP so continuous control or
+/// UDP traffic cannot starve stream data; control frames still stay ahead of
+/// UDP replies. Encodes headers into one small reused buffer and sends frame
+/// payloads with vectored writes so no per-connection wire buffer is retained.
+/// Coalescing is capped at [`CONTROL_WRITE_BATCH`] on `Control` vs
+/// [`MAX_WRITE_BATCH`] on `Bulk`, and each batch contains frames from one lane
+/// only so control frames never follow UDP frames in a write.
 #[allow(clippy::too_many_arguments)]
 fn spawn_writer<W>(
     mut writer: W,
     mut control_rx: mpsc::Receiver<Frame>,
-    mut udp_rx: mpsc::Receiver<Frame>,
+    mut udp_priority_rx: mpsc::Receiver<Frame>,
+    mut udp_bulk_rx: mpsc::Receiver<Frame>,
     mut low_rx: mpsc::Receiver<Frame>,
     udp_budget: UdpQueueBudget,
     channel: ChannelKind,
@@ -1879,10 +1944,11 @@ where
         let mut write_deadline = std::pin::pin!(tokio::time::sleep(idle_timeout));
         let mut write_reset = IdleReset::new(idle_timeout);
         let mut control_open = true;
-        let mut udp_open = true;
+        let mut udp_priority_open = true;
+        let mut udp_bulk_open = true;
         let mut low_open = true;
         let mut consecutive_high = 0usize;
-        while control_open || udp_open || low_open {
+        while control_open || udp_priority_open || udp_bulk_open || low_open {
             let prefer_low = consecutive_high >= DEFAULT_MAX_CONSECUTIVE_HIGH && low_open;
             let (first, lane) = if prefer_low {
                 tokio::select! {
@@ -1895,9 +1961,13 @@ where
                         Some(frame) => (frame, WriterLane::Control),
                         None => { control_open = false; continue; }
                     },
-                    frame = udp_rx.recv(), if udp_open => match frame {
-                        Some(frame) => (frame, WriterLane::Udp),
-                        None => { udp_open = false; continue; }
+                    frame = udp_priority_rx.recv(), if udp_priority_open => match frame {
+                        Some(frame) => (frame, WriterLane::UdpPriority),
+                        None => { udp_priority_open = false; continue; }
+                    },
+                    frame = udp_bulk_rx.recv(), if udp_bulk_open => match frame {
+                        Some(frame) => (frame, WriterLane::UdpBulk),
+                        None => { udp_bulk_open = false; continue; }
                     },
                 }
             } else {
@@ -1907,9 +1977,13 @@ where
                         Some(frame) => (frame, WriterLane::Control),
                         None => { control_open = false; continue; }
                     },
-                    frame = udp_rx.recv(), if udp_open => match frame {
-                        Some(frame) => (frame, WriterLane::Udp),
-                        None => { udp_open = false; continue; }
+                    frame = udp_priority_rx.recv(), if udp_priority_open => match frame {
+                        Some(frame) => (frame, WriterLane::UdpPriority),
+                        None => { udp_priority_open = false; continue; }
+                    },
+                    frame = udp_bulk_rx.recv(), if udp_bulk_open => match frame {
+                        Some(frame) => (frame, WriterLane::UdpBulk),
+                        None => { udp_bulk_open = false; continue; }
                     },
                     frame = low_rx.recv(), if low_open => match frame {
                         Some(frame) => (frame, WriterLane::Low),
@@ -1918,7 +1992,7 @@ where
                 }
             };
             match lane {
-                WriterLane::Control | WriterLane::Udp => {
+                WriterLane::Control | WriterLane::UdpPriority | WriterLane::UdpBulk => {
                     consecutive_high = consecutive_high.saturating_add(1);
                 }
                 WriterLane::Low => consecutive_high = 0,
@@ -1938,17 +2012,33 @@ where
                         }
                         Err(mpsc::error::TryRecvError::Empty) => None,
                     },
-                    WriterLane::Udp
-                        if udp_open
+                    WriterLane::UdpPriority
+                        if udp_priority_open
                             && (consecutive_high < DEFAULT_MAX_CONSECUTIVE_HIGH || !low_open) =>
                     {
-                        match udp_rx.try_recv() {
+                        match udp_priority_rx.try_recv() {
                             Ok(frame) => {
                                 consecutive_high = consecutive_high.saturating_add(1);
                                 Some(frame)
                             }
                             Err(mpsc::error::TryRecvError::Disconnected) => {
-                                udp_open = false;
+                                udp_priority_open = false;
+                                None
+                            }
+                            Err(mpsc::error::TryRecvError::Empty) => None,
+                        }
+                    }
+                    WriterLane::UdpBulk
+                        if udp_bulk_open
+                            && (consecutive_high < DEFAULT_MAX_CONSECUTIVE_HIGH || !low_open) =>
+                    {
+                        match udp_bulk_rx.try_recv() {
+                            Ok(frame) => {
+                                consecutive_high = consecutive_high.saturating_add(1);
+                                Some(frame)
+                            }
+                            Err(mpsc::error::TryRecvError::Disconnected) => {
+                                udp_bulk_open = false;
                                 None
                             }
                             Err(mpsc::error::TryRecvError::Empty) => None,
@@ -2237,7 +2327,6 @@ async fn run_channel_loop(
                         },
                         &mut control,
                         &outbound.udp,
-                        &outbound.udp_budget,
                         &config,
                         user_name,
                         &udp_ops,
@@ -3009,8 +3098,7 @@ async fn run_pending_udp_stream(
     token: u64,
     cleanup_tx: mpsc::Sender<(u32, u64)>,
     control_tx: mpsc::Sender<Frame>,
-    udp_tx: mpsc::Sender<Frame>,
-    udp_budget: UdpQueueBudget,
+    udp: UdpOutbound,
     shutdown_tx: mpsc::Sender<()>,
     config: Arc<V2ServerConfig>,
     udp_ops: Arc<Semaphore>,
@@ -3108,8 +3196,7 @@ async fn run_pending_udp_stream(
         token,
         cleanup_tx,
         control_tx,
-        udp_tx,
-        udp_budget,
+        udp,
         shutdown_tx,
         activity_rx,
         UdpEgressPolicy::from_config(&config),
@@ -3129,8 +3216,7 @@ fn handle_udp_datagram(
     streams: &mut HashMap<u32, ActiveStream>,
     cleanup: StreamCleanup<'_>,
     control: &mut DemuxControl,
-    udp_tx: &mpsc::Sender<Frame>,
-    udp_budget: &UdpQueueBudget,
+    udp: &UdpOutbound,
     config: &Arc<V2ServerConfig>,
     user_name: &str,
     udp_ops: &Arc<Semaphore>,
@@ -3188,8 +3274,7 @@ fn handle_udp_datagram(
             token,
             cleanup.tx.clone(),
             control.control.clone(),
-            udp_tx.clone(),
-            udp_budget.clone(),
+            udp.clone(),
             cleanup.shutdown.clone(),
             Arc::clone(config),
             Arc::clone(udp_ops),
@@ -3571,14 +3656,14 @@ async fn run_udp_reply_loop(
     token: u64,
     cleanup_tx: mpsc::Sender<(u32, u64)>,
     control_tx: mpsc::Sender<Frame>,
-    udp_tx: mpsc::Sender<Frame>,
-    udp_budget: UdpQueueBudget,
+    udp: UdpOutbound,
     shutdown_tx: mpsc::Sender<()>,
     mut activity_rx: mpsc::Receiver<()>,
     egress: UdpEgressPolicy,
     idle_timeout: Duration,
 ) {
     let mut buf = vec![0u8; MAX_FRAME_PAYLOAD];
+    let mut priority = UdpPriorityTracker::default();
     let mut activity_open = true;
     let idle = tokio::time::sleep(idle_timeout);
     tokio::pin!(idle);
@@ -3623,33 +3708,19 @@ async fn run_udp_reply_loop(
         if let Some(next) = idle_reset.refresh() {
             idle.as_mut().reset(next);
         }
-        if control_tx.is_closed() || udp_tx.is_closed() {
+        if control_tx.is_closed() || udp.is_closed() {
             break;
         }
-        if !udp_budget.try_reserve() {
-            continue;
-        }
-        if !udp_budget.try_reserve_bytes(read) {
-            udp_budget.release();
-            continue;
-        }
+        let class = priority.classify(Instant::now(), v4.port(), read);
         let frame = Frame::UdpDatagram {
             stream_id,
             target: TargetAddr::Ipv4(*v4.ip(), v4.port()),
             data: Bytes::copy_from_slice(&buf[..read]),
         };
-        match udp_tx.try_send(frame) {
-            // The writer releases the reservation when it dequeues the frame.
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                udp_budget.release();
-                udp_budget.release_bytes(read);
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                udp_budget.release();
-                udp_budget.release_bytes(read);
-                break;
-            }
+        // The writer releases the reservation when it dequeues the frame.
+        match udp.enqueue(frame, class) {
+            UdpEnqueueOutcome::Sent | UdpEnqueueOutcome::Dropped => {}
+            UdpEnqueueOutcome::Closed => break,
         }
     }
     let _ = cleanup_tx.send((stream_id, token)).await;
@@ -3964,6 +4035,36 @@ mod tests {
             allow_private_egress: true,
             allowed_private_udp_target: None,
         }
+    }
+
+    fn test_udp_outbound() -> (UdpOutbound, mpsc::Receiver<Frame>, mpsc::Receiver<Frame>) {
+        let (priority_tx, priority_rx) = mpsc::channel(UDP_PRIORITY_QUEUE_LIMIT);
+        let (bulk_tx, bulk_rx) = mpsc::channel(UDP_BULK_QUEUE_LIMIT);
+        (
+            UdpOutbound {
+                priority: priority_tx,
+                bulk: bulk_tx,
+                budget: UdpQueueBudget::new(),
+            },
+            priority_rx,
+            bulk_rx,
+        )
+    }
+
+    fn test_udp_outbound_with_budget(
+        budget: UdpQueueBudget,
+    ) -> (UdpOutbound, mpsc::Receiver<Frame>, mpsc::Receiver<Frame>) {
+        let (priority_tx, priority_rx) = mpsc::channel(UDP_PRIORITY_QUEUE_LIMIT);
+        let (bulk_tx, bulk_rx) = mpsc::channel(UDP_BULK_QUEUE_LIMIT);
+        (
+            UdpOutbound {
+                priority: priority_tx,
+                bulk: bulk_tx,
+                budget,
+            },
+            priority_rx,
+            bulk_rx,
+        )
     }
 
     async fn start_loopback_v2_server(
@@ -4321,6 +4422,12 @@ mod tests {
     fn udp_queue_budget_bounds_udp_lane() {
         assert_eq!(CONTROL_OUTBOUND_CAPACITY, 16);
         assert_eq!(UDP_QUEUE_LIMIT, 56);
+        assert_eq!(UDP_PRIORITY_QUEUE_LIMIT, 24);
+        assert_eq!(UDP_BULK_QUEUE_LIMIT, 32);
+        assert_eq!(
+            UDP_PRIORITY_QUEUE_LIMIT + UDP_BULK_QUEUE_LIMIT,
+            UDP_QUEUE_LIMIT
+        );
         let budget = UdpQueueBudget::new();
         for _ in 0..UDP_QUEUE_LIMIT {
             assert!(budget.try_reserve());
@@ -4421,7 +4528,7 @@ mod tests {
         control_tx
             .try_send(Frame::Pong { seq: 1 })
             .expect("prefill outbound");
-        let (udp_tx, _udp_rx) = mpsc::channel(UDP_QUEUE_LIMIT);
+        let (udp, _udp_priority_rx, _udp_bulk_rx) = test_udp_outbound();
         let (shutdown_tx, mut shutdown_rx) = mpsc::channel(1);
         let (_activity_tx, activity_rx) = mpsc::channel(1);
         let handle = tokio::spawn(run_udp_reply_loop(
@@ -4430,8 +4537,7 @@ mod tests {
             9,
             cleanup_tx,
             control_tx,
-            udp_tx,
-            UdpQueueBudget::new(),
+            udp,
             shutdown_tx,
             activity_rx,
             test_udp_egress_allow_private(),
@@ -4500,7 +4606,7 @@ mod tests {
         );
         let (cleanup_tx, mut cleanup_rx) = mpsc::channel(4);
         let (control_tx, mut out_rx) = mpsc::channel(4);
-        let (udp_tx, _udp_rx) = mpsc::channel(UDP_QUEUE_LIMIT);
+        let (udp, _udp_priority_rx, _udp_bulk_rx) = test_udp_outbound();
         let (shutdown_tx, mut shutdown_rx) = mpsc::channel(1);
         let (_activity_tx, activity_rx) = mpsc::channel(1);
         let handle = tokio::spawn(run_udp_reply_loop(
@@ -4509,8 +4615,7 @@ mod tests {
             9,
             cleanup_tx,
             control_tx,
-            udp_tx,
-            UdpQueueBudget::new(),
+            udp,
             shutdown_tx,
             activity_rx,
             test_udp_egress_allow_private(),
@@ -4546,7 +4651,7 @@ mod tests {
         );
         let (cleanup_tx, mut cleanup_rx) = mpsc::channel(4);
         let (control_tx, mut out_rx) = mpsc::channel(4);
-        let (udp_tx, _udp_rx) = mpsc::channel(UDP_QUEUE_LIMIT);
+        let (udp, _udp_priority_rx, _udp_bulk_rx) = test_udp_outbound();
         let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
         let (activity_tx, activity_rx) = mpsc::channel(1);
         let handle = tokio::spawn(run_udp_reply_loop(
@@ -4555,8 +4660,7 @@ mod tests {
             9,
             cleanup_tx,
             control_tx,
-            udp_tx,
-            UdpQueueBudget::new(),
+            udp,
             shutdown_tx,
             activity_rx,
             test_udp_egress_allow_private(),
@@ -4608,8 +4712,7 @@ mod tests {
         let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
         let (out_tx, mut out_rx) = mpsc::channel(4);
         let mut control = DemuxControl::new(out_tx);
-        let (udp_tx, _udp_rx) = mpsc::channel(UDP_QUEUE_LIMIT);
-        let udp_budget = UdpQueueBudget::new();
+        let (udp, _udp_priority_rx, _udp_bulk_rx) = test_udp_outbound();
         let udp_ops = Arc::new(Semaphore::new(1));
         let task = tokio::spawn(std::future::pending::<()>());
         let mut streams = HashMap::new();
@@ -4636,8 +4739,7 @@ mod tests {
                 token: 5,
             },
             &mut control,
-            &udp_tx,
-            &udp_budget,
+            &udp,
             &config,
             "test",
             &udp_ops,
@@ -4834,7 +4936,7 @@ mod tests {
         let reply_addr = socket.local_addr().expect("reply addr");
         let (cleanup_tx, mut cleanup_rx) = mpsc::channel(4);
         let (control_tx, mut out_rx) = mpsc::channel(4);
-        let (udp_tx, mut udp_rx) = mpsc::channel(UDP_QUEUE_LIMIT);
+        let (udp, mut _udp_priority_rx, _udp_bulk_rx) = test_udp_outbound();
         let (shutdown_tx, mut shutdown_rx) = mpsc::channel(1);
         let (_activity_tx, activity_rx) = mpsc::channel(1);
         let egress = UdpEgressPolicy {
@@ -4847,8 +4949,7 @@ mod tests {
             9,
             cleanup_tx,
             control_tx,
-            udp_tx,
-            UdpQueueBudget::new(),
+            udp,
             shutdown_tx,
             activity_rx,
             egress,
@@ -4873,7 +4974,7 @@ mod tests {
             }
         );
         assert!(
-            udp_rx.try_recv().is_err(),
+            _udp_priority_rx.try_recv().is_err(),
             "private reply must be dropped before enqueue"
         );
         let cleanup = timeout(Duration::from_secs(2), cleanup_rx.recv())
@@ -4904,8 +5005,7 @@ mod tests {
         let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
         let (out_tx, _out_rx) = mpsc::channel(4);
         let mut control = DemuxControl::new(out_tx);
-        let (udp_tx, _udp_rx) = mpsc::channel(UDP_QUEUE_LIMIT);
-        let udp_budget = UdpQueueBudget::new();
+        let (udp, _udp_priority_rx, _udp_bulk_rx) = test_udp_outbound();
         let udp_ops = Arc::new(Semaphore::new(1));
         let task = tokio::spawn(std::future::pending::<()>());
         let mut streams = HashMap::new();
@@ -4932,8 +5032,7 @@ mod tests {
                 token: 5,
             },
             &mut control,
-            &udp_tx,
-            &udp_budget,
+            &udp,
             &config,
             "test",
             &udp_ops,
@@ -5089,13 +5188,12 @@ mod tests {
                     .try_send(Frame::Pong { seq })
                     .expect("prefill control queue");
             }
-            let (udp_tx, _udp_rx) = mpsc::channel(UDP_QUEUE_LIMIT);
+            let (udp, _udp_priority_rx, _udp_bulk_rx) = test_udp_outbound();
             let (low_tx, _low_rx) = mpsc::channel(OUTBOUND_CAPACITY);
             let outbound = Outbound {
                 control: control_tx,
-                udp: udp_tx,
+                udp,
                 low: low_tx,
-                udp_budget: UdpQueueBudget::new(),
             };
             let (_activity_tx, activity_rx) = mpsc::channel(1);
             let config = test_server_config();
@@ -5179,14 +5277,19 @@ mod tests {
             let (reader, _writer) = split(server_stream);
 
             let (control_tx, mut control_rx) = mpsc::channel(CONTROL_OUTBOUND_CAPACITY);
-            let (udp_tx, _udp_rx) = mpsc::channel(UDP_QUEUE_LIMIT);
-            let (low_tx, _low_rx) = mpsc::channel(OUTBOUND_CAPACITY);
+            let (udp_priority_tx, _udp_priority_rx) = mpsc::channel(UDP_PRIORITY_QUEUE_LIMIT);
+            let (udp_bulk_tx, _udp_bulk_rx) = mpsc::channel(UDP_BULK_QUEUE_LIMIT);
             let udp_budget = UdpQueueBudget::new();
+            let udp = UdpOutbound {
+                priority: udp_priority_tx.clone(),
+                bulk: udp_bulk_tx.clone(),
+                budget: udp_budget.clone(),
+            };
+            let (low_tx, _low_rx) = mpsc::channel(OUTBOUND_CAPACITY);
             let outbound = Outbound {
                 control: control_tx.clone(),
-                udp: udp_tx.clone(),
+                udp: udp.clone(),
                 low: low_tx,
-                udp_budget: udp_budget.clone(),
             };
             let (_activity_tx, activity_rx) = mpsc::channel(1);
             let config = test_server_config();
@@ -5203,7 +5306,7 @@ mod tests {
             let (cleanup_tx, _cleanup_rx) = mpsc::channel(64);
             let (shutdown_tx, mut shutdown_rx) = mpsc::channel(1);
             let streams = 4usize;
-            let per_stream = UDP_QUEUE_LIMIT / streams;
+            let per_stream = (UDP_PRIORITY_QUEUE_LIMIT / streams).max(1);
             let mut reply_sockets = Vec::new();
             let mut reply_tasks = Vec::new();
             for index in 0..streams {
@@ -5220,8 +5323,7 @@ mod tests {
                     1,
                     cleanup_tx.clone(),
                     control_tx.clone(),
-                    udp_tx.clone(),
-                    udp_budget.clone(),
+                    udp.clone(),
                     shutdown_tx.clone(),
                     activity_rx,
                     test_udp_egress_allow_private(),
@@ -5236,17 +5338,27 @@ mod tests {
                     sender
                         .send_to(&[index as u8; 32], socket_addr)
                         .await
-                        .expect("send reply trigger");
+                        .expect("send priority reply trigger");
+                }
+            }
+            let bulk_per_stream = (UDP_BULK_QUEUE_LIMIT / streams + 2).max(1);
+            for socket_addr in &reply_sockets {
+                for _ in 0..bulk_per_stream {
+                    sender
+                        .send_to(&[0x5au8; 1024], socket_addr)
+                        .await
+                        .expect("send bulk reply trigger");
                 }
             }
 
             timeout(Duration::from_secs(2), async {
-                while udp_tx.capacity() != 0 {
+                while udp_priority_tx.capacity() != 0 || udp_bulk_tx.capacity() != 0 {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             })
             .await
-            .expect("UDP burst must fill the bounded UDP lane");
+            .expect("UDP burst must fill both bounded UDP lanes");
+            assert_eq!(udp_budget.queued(), UDP_QUEUE_LIMIT);
 
             write_frame(&mut client, &Frame::Ping { seq: 7 })
                 .await
@@ -5256,7 +5368,16 @@ mod tests {
                 .expect("Pong timed out behind saturated UDP queue")
                 .expect("control lane closed");
             assert_eq!(pong, Frame::Pong { seq: 7 });
-            assert_eq!(udp_tx.capacity(), 0, "UDP lane must stay saturated");
+            assert_eq!(
+                udp_priority_tx.capacity(),
+                0,
+                "priority UDP lane must stay saturated"
+            );
+            assert_eq!(
+                udp_bulk_tx.capacity(),
+                0,
+                "bulk UDP lane must stay saturated"
+            );
             assert_eq!(udp_budget.queued(), UDP_QUEUE_LIMIT);
 
             write_frame(&mut client, &Frame::Ping { seq: 8 })
@@ -5267,7 +5388,16 @@ mod tests {
                 .expect("second pong timed out")
                 .expect("control lane closed");
             assert_eq!(second, Frame::Pong { seq: 8 });
-            assert_eq!(udp_tx.capacity(), 0, "UDP lane must stay saturated");
+            assert_eq!(
+                udp_priority_tx.capacity(),
+                0,
+                "priority UDP lane must stay saturated"
+            );
+            assert_eq!(
+                udp_bulk_tx.capacity(),
+                0,
+                "bulk UDP lane must stay saturated"
+            );
             assert!(!loop_task.is_finished());
             assert!(shutdown_rx.try_recv().is_err());
 
@@ -5518,7 +5648,7 @@ mod tests {
         assert!(socket.send(b"probe").await.is_ok());
         let (cleanup_tx, mut cleanup_rx) = mpsc::channel(4);
         let (control_tx, mut out_rx) = mpsc::channel(4);
-        let (udp_tx, _udp_rx) = mpsc::channel(UDP_QUEUE_LIMIT);
+        let (udp, _udp_priority_rx, _udp_bulk_rx) = test_udp_outbound();
         let (shutdown_tx, mut shutdown_rx) = mpsc::channel(1);
         let (_activity_tx, activity_rx) = mpsc::channel(1);
         let handle = tokio::spawn(run_udp_reply_loop(
@@ -5527,8 +5657,7 @@ mod tests {
             9,
             cleanup_tx,
             control_tx,
-            udp_tx,
-            UdpQueueBudget::new(),
+            udp,
             shutdown_tx,
             activity_rx,
             test_udp_egress_allow_private(),
@@ -5563,25 +5692,35 @@ mod tests {
         }
         let (writer, writes, _shutdowns) = MockWriter::delayed(Duration::from_millis(1));
         let (control_tx, control_rx) = mpsc::channel(CONTROL_OUTBOUND_CAPACITY);
-        let (udp_tx, udp_rx) = mpsc::channel(UDP_QUEUE_LIMIT);
+        let (udp, udp_priority_rx, udp_bulk_rx) = test_udp_outbound_with_budget(budget.clone());
         let (low_tx, low_rx) = mpsc::channel(OUTBOUND_CAPACITY);
-        for _ in 0..UDP_QUEUE_LIMIT {
-            udp_tx
+        for _ in 0..UDP_PRIORITY_QUEUE_LIMIT {
+            udp.priority
                 .try_send(Frame::UdpDatagram {
                     stream_id: 1,
                     target: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 53),
                     data: Bytes::from_static(b"x"),
                 })
-                .expect("queue udp frame");
+                .expect("queue priority udp frame");
+        }
+        for _ in 0..UDP_BULK_QUEUE_LIMIT {
+            udp.bulk
+                .try_send(Frame::UdpDatagram {
+                    stream_id: 1,
+                    target: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443),
+                    data: Bytes::from_static(b"y"),
+                })
+                .expect("queue bulk udp frame");
         }
         drop(control_tx);
-        drop(udp_tx);
+        drop(udp);
         drop(low_tx);
         let (activity_tx, _activity_rx) = mpsc::channel(1);
         let task = spawn_writer(
             writer,
             control_rx,
-            udp_rx,
+            udp_priority_rx,
+            udp_bulk_rx,
             low_rx,
             budget.clone(),
             ChannelKind::Control,
@@ -5657,16 +5796,25 @@ mod tests {
             assert!(budget.try_reserve());
         }
         let (control_tx, control_rx) = mpsc::channel(CONTROL_OUTBOUND_CAPACITY);
-        let (udp_tx, udp_rx) = mpsc::channel(UDP_QUEUE_LIMIT);
+        let (udp, udp_priority_rx, udp_bulk_rx) = test_udp_outbound_with_budget(budget.clone());
         let (_low_tx, low_rx) = mpsc::channel(OUTBOUND_CAPACITY);
-        for _ in 0..UDP_QUEUE_LIMIT {
-            udp_tx
+        for _ in 0..UDP_PRIORITY_QUEUE_LIMIT {
+            udp.priority
                 .try_send(Frame::UdpDatagram {
                     stream_id: 1,
                     target: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 53),
                     data: Bytes::from_static(b"udp"),
                 })
-                .expect("queue udp frame");
+                .expect("queue priority udp frame");
+        }
+        for _ in 0..UDP_BULK_QUEUE_LIMIT {
+            udp.bulk
+                .try_send(Frame::UdpDatagram {
+                    stream_id: 1,
+                    target: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443),
+                    data: Bytes::from_static(b"bulk"),
+                })
+                .expect("queue bulk udp frame");
         }
         control_tx
             .try_send(Frame::Pong { seq: 42 })
@@ -5681,7 +5829,8 @@ mod tests {
         let task = spawn_writer(
             writer,
             control_rx,
-            udp_rx,
+            udp_priority_rx,
+            udp_bulk_rx,
             low_rx,
             budget.clone(),
             ChannelKind::Control,
@@ -5701,7 +5850,16 @@ mod tests {
             .expect("decode first written frame")
             .expect("first frame present");
         assert_eq!(frame, Frame::Pong { seq: 42 });
-        assert_eq!(udp_tx.capacity(), 0, "UDP lane must remain saturated");
+        assert_eq!(
+            udp.priority.capacity(),
+            0,
+            "priority UDP lane must remain saturated"
+        );
+        assert_eq!(
+            udp.bulk.capacity(),
+            0,
+            "bulk UDP lane must remain saturated"
+        );
         assert_eq!(budget.queued(), UDP_QUEUE_LIMIT);
         assert!(
             control_tx.capacity() == CONTROL_OUTBOUND_CAPACITY,
@@ -5743,16 +5901,16 @@ mod tests {
         let control_count = DEFAULT_MAX_CONSECUTIVE_HIGH * 2;
         let control_capacity = control_count + MAX_WRITE_BATCH;
         let (control_tx, control_rx) = mpsc::channel(control_capacity);
-        let (udp_tx, udp_rx) = mpsc::channel(UDP_QUEUE_LIMIT);
-        let (low_tx, low_rx) = mpsc::channel(OUTBOUND_CAPACITY);
         let budget = UdpQueueBudget::new();
+        let (udp, udp_priority_rx, udp_bulk_rx) = test_udp_outbound_with_budget(budget.clone());
+        let (low_tx, low_rx) = mpsc::channel(OUTBOUND_CAPACITY);
         for seq in 0..control_count as u64 {
             control_tx
                 .try_send(Frame::Pong { seq })
                 .expect("prefill control queue");
         }
         assert!(budget.try_reserve());
-        udp_tx
+        udp.priority
             .try_send(Frame::UdpDatagram {
                 stream_id: 1,
                 target: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 53),
@@ -5766,7 +5924,7 @@ mod tests {
             })
             .expect("queue low frame");
         drop(control_tx);
-        drop(udp_tx);
+        drop(udp);
         drop(low_tx);
 
         let bytes = Arc::new(Mutex::new(Vec::new()));
@@ -5777,7 +5935,8 @@ mod tests {
         let task = spawn_writer(
             writer,
             control_rx,
-            udp_rx,
+            udp_priority_rx,
+            udp_bulk_rx,
             low_rx,
             budget.clone(),
             ChannelKind::Control,
@@ -5839,13 +5998,15 @@ mod tests {
         let idle = Duration::from_millis(200);
         let (writer, writes, _shutdowns) = MockWriter::stalled();
         let (control_tx, control_rx) = mpsc::channel(8);
-        let (_udp_tx, udp_rx) = mpsc::channel(8);
+        let (_udp_priority_tx, udp_priority_rx) = mpsc::channel(8);
+        let (_udp_bulk_tx, udp_bulk_rx) = mpsc::channel(8);
         let (_low_tx, low_rx) = mpsc::channel(8);
         let (activity_tx, mut activity_rx) = mpsc::channel(1);
         let task = spawn_writer(
             writer,
             control_rx,
-            udp_rx,
+            udp_priority_rx,
+            udp_bulk_rx,
             low_rx,
             UdpQueueBudget::new(),
             ChannelKind::Control,
@@ -5873,14 +6034,16 @@ mod tests {
         let delay = Duration::from_millis(50);
         let (writer, writes, shutdowns) = MockWriter::delayed(delay);
         let (control_tx, control_rx) = mpsc::channel(8);
-        let (udp_tx, udp_rx) = mpsc::channel(8);
+        let (udp_priority_tx, udp_priority_rx) = mpsc::channel(8);
+        let (udp_bulk_tx, udp_bulk_rx) = mpsc::channel(8);
         let (low_tx, low_rx) = mpsc::channel(8);
         let (activity_tx, mut activity_rx) = mpsc::channel(1);
         let activity = ConnectionActivity::new();
         let task = spawn_writer(
             writer,
             control_rx,
-            udp_rx,
+            udp_priority_rx,
+            udp_bulk_rx,
             low_rx,
             UdpQueueBudget::new(),
             ChannelKind::Control,
@@ -5924,7 +6087,8 @@ mod tests {
         assert_eq!(writes.load(Ordering::SeqCst), frames);
         assert!(!task.is_finished(), "writer must stay alive across writes");
         drop(control_tx);
-        drop(udp_tx);
+        drop(udp_priority_tx);
+        drop(udp_bulk_tx);
         drop(low_tx);
         timeout(idle, task)
             .await
@@ -5986,14 +6150,16 @@ mod tests {
             drop(client_b);
 
             let (writer_control_tx, writer_control_rx) = mpsc::channel(8);
-            let (_writer_udp_tx, writer_udp_rx) = mpsc::channel(8);
+            let (_writer_udp_priority_tx, writer_udp_priority_rx) = mpsc::channel(8);
+            let (_writer_udp_bulk_tx, writer_udp_bulk_rx) = mpsc::channel(8);
             let (_writer_low_tx, writer_low_rx) = mpsc::channel(1);
             let (activity_tx, activity_rx) = mpsc::channel(1);
             let activity = ConnectionActivity::new();
             let writer_task = spawn_writer(
                 writer_b,
                 writer_control_rx,
-                writer_udp_rx,
+                writer_udp_priority_rx,
+                writer_udp_bulk_rx,
                 writer_low_rx,
                 UdpQueueBudget::new(),
                 ChannelKind::Control,
@@ -6014,13 +6180,12 @@ mod tests {
             });
 
             let (control_tx, _control_rx) = mpsc::channel(4);
-            let (udp_tx, _udp_rx) = mpsc::channel(4);
+            let (udp, _udp_priority_rx, _udp_bulk_rx) = test_udp_outbound();
             let (low_tx, _low_rx) = mpsc::channel(4);
             let outbound = Outbound {
                 control: control_tx,
-                udp: udp_tx,
+                udp,
                 low: low_tx,
-                udp_budget: UdpQueueBudget::new(),
             };
             timeout(
                 Duration::from_secs(3),
@@ -7471,13 +7636,12 @@ mod tests {
             let server_stream = accept.await.expect("accept join");
             let (reader, _writer) = split(server_stream);
             let (control_tx, _control_rx) = mpsc::channel(CONTROL_OUTBOUND_CAPACITY);
-            let (udp_tx, _udp_rx) = mpsc::channel(UDP_QUEUE_LIMIT);
+            let (udp, _udp_priority_rx, _udp_bulk_rx) = test_udp_outbound();
             let (low_tx, _low_rx) = mpsc::channel(OUTBOUND_CAPACITY);
             let outbound = Outbound {
                 control: control_tx,
-                udp: udp_tx,
+                udp,
                 low: low_tx,
-                udp_budget: UdpQueueBudget::new(),
             };
             let (_activity_tx, activity_rx) = mpsc::channel(1);
             let mut loop_task = tokio::spawn(run_channel_loop(
@@ -7562,13 +7726,12 @@ mod tests {
                     .try_send(Frame::Pong { seq })
                     .expect("prefill control queue");
             }
-            let (udp_tx, _udp_rx) = mpsc::channel(UDP_QUEUE_LIMIT);
+            let (udp, _udp_priority_rx, _udp_bulk_rx) = test_udp_outbound();
             let (low_tx, _low_rx) = mpsc::channel(OUTBOUND_CAPACITY);
             let outbound = Outbound {
                 control: control_tx,
-                udp: udp_tx,
+                udp,
                 low: low_tx,
-                udp_budget: UdpQueueBudget::new(),
             };
             let (_activity_tx, activity_rx) = mpsc::channel(1);
             let loop_task = tokio::spawn(run_channel_loop(
@@ -7639,8 +7802,7 @@ mod tests {
         let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
         let (out_tx, _out_rx) = mpsc::channel(CONTROL_OUTBOUND_CAPACITY);
         let mut control = DemuxControl::new(out_tx);
-        let (udp_tx, _udp_rx) = mpsc::channel(UDP_QUEUE_LIMIT);
-        let udp_budget = UdpQueueBudget::new();
+        let (udp, _udp_priority_rx, _udp_bulk_rx) = test_udp_outbound();
         let udp_ops = Arc::new(Semaphore::new(1));
         let mut streams = HashMap::new();
 
@@ -7652,8 +7814,7 @@ mod tests {
                 token: 9,
             },
             &mut control,
-            &udp_tx,
-            &udp_budget,
+            &udp,
             &config,
             "test",
             &udp_ops,
@@ -8179,8 +8340,7 @@ mod tests {
         let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
         let (out_tx, mut out_rx) = mpsc::channel(CONTROL_OUTBOUND_CAPACITY);
         let mut control = DemuxControl::new(out_tx);
-        let (udp_tx, _udp_rx) = mpsc::channel(UDP_QUEUE_LIMIT);
-        let udp_budget = UdpQueueBudget::new();
+        let (udp, _udp_priority_rx, _udp_bulk_rx) = test_udp_outbound();
         let udp_ops = Arc::new(Semaphore::new(1));
         let mut streams = HashMap::new();
         let target_addr = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, port);
@@ -8193,8 +8353,7 @@ mod tests {
                 token: 1,
             },
             &mut control,
-            &udp_tx,
-            &udp_budget,
+            &udp,
             &config,
             "alice",
             &udp_ops,
@@ -8215,8 +8374,7 @@ mod tests {
                 token: 2,
             },
             &mut control,
-            &udp_tx,
-            &udp_budget,
+            &udp,
             &config,
             "alice",
             &udp_ops,
@@ -8248,8 +8406,7 @@ mod tests {
                 token: 3,
             },
             &mut control,
-            &udp_tx,
-            &udp_budget,
+            &udp,
             &config,
             "bob",
             &udp_ops,
@@ -8277,8 +8434,7 @@ mod tests {
         let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
         let (out_tx, mut out_rx) = mpsc::channel(CONTROL_OUTBOUND_CAPACITY);
         let mut control = DemuxControl::new(out_tx);
-        let (udp_tx, _udp_rx) = mpsc::channel(UDP_QUEUE_LIMIT);
-        let udp_budget = UdpQueueBudget::new();
+        let (udp, _udp_priority_rx, _udp_bulk_rx) = test_udp_outbound();
         let udp_ops = Arc::new(Semaphore::new(1));
         let mut streams = HashMap::new();
         let target_addr = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, port);
@@ -8291,8 +8447,7 @@ mod tests {
                 token: 1,
             },
             &mut control,
-            &udp_tx,
-            &udp_budget,
+            &udp,
             &config,
             "alice",
             &udp_ops,
@@ -8312,8 +8467,7 @@ mod tests {
                 token: 2,
             },
             &mut control,
-            &udp_tx,
-            &udp_budget,
+            &udp,
             &config,
             "alice",
             &udp_ops,
@@ -8341,8 +8495,7 @@ mod tests {
                 token: 3,
             },
             &mut control,
-            &udp_tx,
-            &udp_budget,
+            &udp,
             &config,
             "alice",
             &udp_ops,
@@ -8481,15 +8634,14 @@ mod tests {
                 .with_max_tcp_dials_per_user(1),
         );
         let (control_tx, mut control_rx) = mpsc::channel(CONTROL_OUTBOUND_CAPACITY);
-        let (udp_tx, _udp_rx) = mpsc::channel(UDP_QUEUE_LIMIT);
+        let (udp, _udp_priority_rx, _udp_bulk_rx) = test_udp_outbound_with_budget(
+            UdpQueueBudget::with_receive_budget(Arc::clone(&config.udp_receive_budget)),
+        );
         let (low_tx, _low_rx) = mpsc::channel(OUTBOUND_CAPACITY);
-        let udp_budget =
-            UdpQueueBudget::with_receive_budget(Arc::clone(&config.udp_receive_budget));
         let outbound = Outbound {
             control: control_tx.clone(),
-            udp: udp_tx,
+            udp,
             low: low_tx,
-            udp_budget,
         };
         let mut control = DemuxControl::new(control_tx);
         let (cleanup_tx, _cleanup_rx) = mpsc::channel(4);
@@ -8572,15 +8724,14 @@ mod tests {
                     .with_max_tcp_dials_per_user(1),
             );
             let (control_tx, mut control_rx) = mpsc::channel(CONTROL_OUTBOUND_CAPACITY);
-            let (udp_tx, _udp_rx) = mpsc::channel(UDP_QUEUE_LIMIT);
+            let (udp, _udp_priority_rx, _udp_bulk_rx) = test_udp_outbound_with_budget(
+                UdpQueueBudget::with_receive_budget(Arc::clone(&config.udp_receive_budget)),
+            );
             let (low_tx, _low_rx) = mpsc::channel(OUTBOUND_CAPACITY);
-            let udp_budget =
-                UdpQueueBudget::with_receive_budget(Arc::clone(&config.udp_receive_budget));
             let outbound = Outbound {
                 control: control_tx.clone(),
-                udp: udp_tx,
+                udp,
                 low: low_tx,
-                udp_budget,
             };
             let mut control = DemuxControl::new(control_tx);
             let (cleanup_tx, mut cleanup_rx) = mpsc::channel(4);
@@ -8688,5 +8839,274 @@ mod tests {
         })
         .await
         .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn udp_reply_loop_classifies_priority_and_bulk_replies() {
+        let socket = Arc::new(
+            UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind reply socket"),
+        );
+        let reply_addr = socket.local_addr().expect("reply addr");
+        let (cleanup_tx, _cleanup_rx) = mpsc::channel(4);
+        let (control_tx, _control_rx) = mpsc::channel(4);
+        let (udp, mut priority_rx, mut bulk_rx) = test_udp_outbound();
+        let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
+        let (_activity_tx, activity_rx) = mpsc::channel(1);
+        let handle = tokio::spawn(run_udp_reply_loop(
+            Arc::clone(&socket),
+            7,
+            9,
+            cleanup_tx,
+            control_tx,
+            udp,
+            shutdown_tx,
+            activity_rx,
+            test_udp_egress_allow_private(),
+            Duration::from_secs(30),
+        ));
+        let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind sender");
+        sender
+            .send_to(&[0x11u8; 64], reply_addr)
+            .await
+            .expect("send small reply");
+        let small = timeout(Duration::from_secs(2), priority_rx.recv())
+            .await
+            .expect("priority reply timeout")
+            .expect("priority reply missing");
+        match small {
+            Frame::UdpDatagram { data, .. } => assert_eq!(data.len(), 64),
+            other => panic!("unexpected priority frame: {other:?}"),
+        }
+        sender
+            .send_to(&[0x22u8; 1024], reply_addr)
+            .await
+            .expect("send large reply");
+        let large = timeout(Duration::from_secs(2), bulk_rx.recv())
+            .await
+            .expect("bulk reply timeout")
+            .expect("bulk reply missing");
+        match large {
+            Frame::UdpDatagram { data, .. } => assert_eq!(data.len(), 1024),
+            other => panic!("unexpected bulk frame: {other:?}"),
+        }
+        assert!(priority_rx.try_recv().is_err());
+        assert!(bulk_rx.try_recv().is_err());
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn writer_prioritizes_priority_udp_over_bulk_udp_and_low_stream_data() {
+        struct RecordingWriter {
+            bytes: Arc<Mutex<Vec<u8>>>,
+        }
+
+        impl AsyncWrite for RecordingWriter {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.get_mut()
+                    .bytes
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .extend_from_slice(buf);
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let budget = UdpQueueBudget::new();
+        let (control_tx, control_rx) = mpsc::channel(CONTROL_OUTBOUND_CAPACITY);
+        let (udp, udp_priority_rx, udp_bulk_rx) = test_udp_outbound_with_budget(budget.clone());
+        let (low_tx, low_rx) = mpsc::channel(OUTBOUND_CAPACITY);
+        assert!(budget.try_reserve());
+        udp.priority
+            .try_send(Frame::UdpDatagram {
+                stream_id: 1,
+                target: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 53),
+                data: Bytes::from_static(b"dns"),
+            })
+            .expect("queue priority udp");
+        assert!(budget.try_reserve());
+        udp.bulk
+            .try_send(Frame::UdpDatagram {
+                stream_id: 2,
+                target: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443),
+                data: Bytes::from_static(b"quic-bulk"),
+            })
+            .expect("queue bulk udp");
+        low_tx
+            .try_send(Frame::StreamData {
+                stream_id: 3,
+                data: Bytes::from_static(b"low-data"),
+            })
+            .expect("queue low data");
+        drop(control_tx);
+        drop(udp);
+        drop(low_tx);
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let (activity_tx, _activity_rx) = mpsc::channel(1);
+        let task = spawn_writer(
+            RecordingWriter {
+                bytes: Arc::clone(&bytes),
+            },
+            control_rx,
+            udp_priority_rx,
+            udp_bulk_rx,
+            low_rx,
+            budget.clone(),
+            ChannelKind::Control,
+            Duration::from_secs(30),
+            ConnectionActivity::new(),
+            activity_tx,
+        );
+        timeout(Duration::from_secs(2), task)
+            .await
+            .expect("writer timeout")
+            .expect("writer join");
+        assert_eq!(budget.queued(), 0);
+        let raw = bytes.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let mut frames = Vec::new();
+        let mut cursor = raw.as_slice();
+        while !cursor.is_empty() {
+            frames.push(
+                read_frame_max(&mut cursor, MAX_FRAME_PAYLOAD)
+                    .await
+                    .expect("decode frame")
+                    .expect("frame present"),
+            );
+        }
+        let index = |pred: &dyn Fn(&Frame) -> bool| frames.iter().position(pred).expect("present");
+        let priority = index(
+            &|frame| matches!(frame, Frame::UdpDatagram { data, .. } if data.as_ref() == b"dns"),
+        );
+        let bulk = index(
+            &|frame| matches!(frame, Frame::UdpDatagram { data, .. } if data.as_ref() == b"quic-bulk"),
+        );
+        let low = index(
+            &|frame| matches!(frame, Frame::StreamData { data, .. } if data.as_ref() == b"low-data"),
+        );
+        assert!(priority < bulk, "priority UDP must precede bulk UDP");
+        assert!(priority < low, "priority UDP must precede low StreamData");
+        assert!(bulk < low, "bulk UDP must precede low StreamData");
+    }
+
+    #[tokio::test]
+    async fn writer_forces_low_turn_under_priority_udp_pressure() {
+        struct RecordingWriter {
+            bytes: Arc<Mutex<Vec<u8>>>,
+        }
+
+        impl AsyncWrite for RecordingWriter {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.get_mut()
+                    .bytes
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .extend_from_slice(buf);
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let udp_count = DEFAULT_MAX_CONSECUTIVE_HIGH + 8;
+        let budget = UdpQueueBudget::new();
+        let (control_tx, control_rx) = mpsc::channel(4);
+        drop(control_tx);
+        let (udp_priority_tx, udp_priority_rx) = mpsc::channel(udp_count);
+        let (udp_bulk_tx, udp_bulk_rx) = mpsc::channel(4);
+        let (low_tx, low_rx) = mpsc::channel(OUTBOUND_CAPACITY);
+        for seq in 0..udp_count {
+            assert!(budget.try_reserve());
+            udp_priority_tx
+                .try_send(Frame::UdpDatagram {
+                    stream_id: 1,
+                    target: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 53),
+                    data: Bytes::from(vec![seq as u8; 32]),
+                })
+                .expect("queue priority udp");
+        }
+        low_tx
+            .try_send(Frame::StreamData {
+                stream_id: 7,
+                data: Bytes::from_static(b"low"),
+            })
+            .expect("queue low frame");
+        drop(udp_priority_tx);
+        drop(udp_bulk_tx);
+        drop(low_tx);
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let (activity_tx, _activity_rx) = mpsc::channel(1);
+        let task = spawn_writer(
+            RecordingWriter {
+                bytes: Arc::clone(&bytes),
+            },
+            control_rx,
+            udp_priority_rx,
+            udp_bulk_rx,
+            low_rx,
+            budget.clone(),
+            ChannelKind::Control,
+            Duration::from_secs(30),
+            ConnectionActivity::new(),
+            activity_tx,
+        );
+        timeout(Duration::from_secs(2), task)
+            .await
+            .expect("writer timeout")
+            .expect("writer join");
+        assert_eq!(budget.queued(), 0);
+        let raw = bytes.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let mut frames = Vec::new();
+        let mut cursor = raw.as_slice();
+        while !cursor.is_empty() {
+            frames.push(
+                read_frame_max(&mut cursor, MAX_FRAME_PAYLOAD)
+                    .await
+                    .expect("decode frame")
+                    .expect("frame present"),
+            );
+        }
+        assert_eq!(frames.len(), udp_count + 1);
+        let low_index = frames
+            .iter()
+            .position(|frame| {
+                matches!(frame, Frame::StreamData { stream_id: 7, data } if data.as_ref() == b"low")
+            })
+            .expect("low frame present");
+        assert!(
+            low_index <= DEFAULT_MAX_CONSECUTIVE_HIGH,
+            "M8 must force a low batch after 32 high frames: {low_index}"
+        );
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|frame| matches!(frame, Frame::UdpDatagram { .. }))
+                .count(),
+            udp_count
+        );
     }
 }

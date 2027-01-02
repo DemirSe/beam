@@ -70,7 +70,28 @@ not the listening socket.
   256 KiB of Control-lane RX+TX bytes in a 5 min TTL window, tracked in a
   bounded 256-entry table. Crossing the threshold never closes or resets the
   in-flight Control stream; only subsequent flows to that destination use
-  `Bulk`. DoH dials use the crate-internal deadline-budgeted
+  `Bulk`. Early Direct pre-open is invisible and client-side. When a
+  Control-routed TCP flow reaches `DIRECT_PREOPEN_THRESHOLD_BYTES = 192 KiB`
+  and its observed rate (`bytes / elapsed`) is at least
+  `DIRECT_PREOPEN_RATE_BYTES_PER_SEC = 1 MiB/s`, `beam-tun` starts at most one
+  background Direct preparation for that flow's target through the existing
+  `open_direct_tcp` path. Single-candidate dials use the pipelined
+  `AuthHello` + `DirectOpen` handshake and the same `V2ClientConfig.tls`
+  in-memory PSK resumption store; 0-RTT stays disabled. The active Control
+  flow is untouched. `V2TransportInner` caches at most one pre-opened
+  `V2DirectTcpStream` keyed by `TargetAddr` with transport, mux, and candidate
+  generations plus `created_at`. A later heavy flow to the same target takes
+  that stream when it is valid and younger than `DIRECT_PREOPEN_TTL = 20 s`;
+  otherwise the normal Direct open and cooldown path runs. One expiry task
+  closes an unused stream at 20 s. Pre-open is disabled while
+  `TunnelActivity::is_interactive()` is false or `is_battery_saver()` is true;
+  a battery-saver change is observed on the next trigger or access, and no
+  trigger or new cache exists in those states. `set_interactive(false)`,
+  `reset()`, `update_server_candidates()`, a mux generation change, or
+  transport drop cancels the in-flight task and drops a cached stream. Optional pre-open failures log at `debug`; `Unsupported` and
+  `Ambiguous` apply the existing cooldowns, `Limit` applies none, and none
+  record dial failures or degrade the tunnel. This adds no wire message.
+  DoH dials use the crate-internal deadline-budgeted
   `open_control_tcp_target_with_generation_budgeted` path on `Control` with
   the same gate and retry rules, and the test-only `open_control_tcp_target`
   mirrors that path. Normal relay flows use `open_tcp_admitted` Control-first
@@ -136,14 +157,17 @@ not the listening socket.
   `StreamOpen`. The demux loop queues those control frames in a bounded FIFO of
   64 entries and sends them in order as space opens. If the writer closes, a
   deferred send times out, or that FIFO is full, the connection closes instead
-  of dropping a control frame. The writer has three bounded lanes: a dedicated
-  16-slot control queue, a 56-slot UDP reply queue, and a 4-slot low queue for
-  stream data, half-close, and stream-task closes. Control frames have strict priority over
-  UDP replies, and writer batches are lane-pure so a control frame never
-  follows UDP frames in one write. After 32 consecutive high-lane frames, one
-  lane-pure low batch runs first so continuous control or UDP traffic cannot
-  starve stream data. At the 16 KiB frame cap, one connection can hold at most
-  about 896 KiB of queued UDP payload. Low-priority stream data uses a
+  of dropping a control frame. The writer has four bounded lanes: a dedicated
+  16-slot control queue, a 24-slot priority UDP reply queue, a 32-slot bulk UDP
+  reply queue, and a 4-slot low queue for stream data, half-close, and
+  stream-task closes. The two UDP queues share one 56-slot budget and drop
+  replies when their class queue is full. Priority order is strict: control,
+  then priority UDP, then bulk UDP, then low stream data. Writer batches are
+  lane-pure so a control frame never follows UDP frames in one write. After 32
+  consecutive high-class frames (control or either UDP lane), one lane-pure low
+  batch runs first so continuous control or UDP traffic cannot starve stream
+  data. At the 16 KiB frame cap, the 56 total UDP slots bound queued UDP
+  payload at about 896 KiB per connection. Low-priority stream data uses a
   non-blocking per-stream fast path. When a stream's target-writer queue is
   full, one drain task per stream (bounded by `max_streams_per_conn`) forwards
   from a bounded overflow queue: at most 256 data frames / 4 MiB per stream
@@ -181,9 +205,21 @@ not the listening socket.
   `StreamClose(Rejected)`. A blocked or failed secondary target on an existing
   stream drops only that datagram and never closes working targets. When
   `allow_private_egress` is false, the server drops inbound replies from private
-  or reserved source IPs. The UDP idle timeout is 60 s. The 56-slot UDP queue,
-  per-connection stream cap, and writer priority (`Control` > UDP > low) stay
-  unchanged.
+  or reserved source IPs. The UDP idle timeout is 60 s. UDP datagrams use one
+  shared deterministic O(1) classifier on client and server. A datagram is
+  priority when the stream's fixed 1 s byte window is at most 256 KiB and the
+  target port is 53, 3478, or 5349, or its payload is at most 512 bytes.
+  High-rate streams and larger non-priority-port datagrams are bulk. Only port
+  and payload length are read, the classifier allocates nothing, and one
+  bounded window state is kept per UDP stream; an idle window of at least 1 s
+  resets it. Server replies are classified per stream the same way. The
+  server keeps its 56 UDP slots as 24 priority slots plus 32 bulk slots, and
+  its writer priority is `Control` > priority UDP > bulk UDP > low. The client
+  has four bounded outbound queues per lane (control, priority UDP, bulk UDP,
+  and `StreamData`), 16 frames each. Its writer order is the same, and M8
+  forces a bulk/low batch after 32 consecutive control, priority-UDP, or
+  bulk-UDP frames. Stream closes wait for queued `StreamData` and UDP frames of
+  the same stream. The per-connection stream cap stays unchanged.
 - The server target dial applies its destination socket tuning before
   and after connect. On Linux and Android it sets `TCP_MAXSEG = 1400` before
   connect. After connect it sets `TCP_NODELAY`, `TCP_QUICKACK` on Linux and
@@ -272,8 +308,11 @@ not the listening socket.
   data progress causes no sample or wakeup, including in ScreenOff mode.
   Socket-budget state is O(1) per socket, the active heavy-socket count is
   cached in O(1), and entries are removed when the guard drops. Each client
-  lane's outbound queues hold 16 frames per priority lane (256 KiB at the
-  frame cap), which bounds same-lane buffering ahead of an interactive frame. The Android engine config applies its 60 s
+  lane has four bounded outbound queues (control, priority UDP, bulk UDP, and
+  `StreamData`) of 16 frames each (256 KiB at the frame cap), so one lane
+  bounds 64 frames / 1 MiB. Priority UDP stays ahead of bulk UDP and bulk
+  `StreamData`, while M8 forces a bulk/low batch after 32 consecutive
+  control/priority/bulk-UDP frames. The Android engine config applies its 60 s
   mobile policy to the v2 client: `io_timeout = 60 s` and
   `upstream_tcp_user_timeout = 60 s`, including the socket protector. Option
   failures log at `debug` and never abort the dial. The socket protector still

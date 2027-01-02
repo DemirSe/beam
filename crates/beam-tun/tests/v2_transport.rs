@@ -1707,6 +1707,7 @@ async fn v2_heavy_destination_opens_direct_channel_when_supported() {
         let (engine_tun, mut host_tun) = MemoryTun::pair(65_535, 256);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let activity = Arc::new(TunnelActivity::new());
+        activity.set_battery_saver(true);
         let engine_task = tokio::spawn(run_tun_engine_with_activity(
             engine_tun,
             ProxyTcpStack::new(TcpStackConfig::default()),
@@ -1771,6 +1772,7 @@ async fn v2_direct_limit_falls_back_to_bulk_without_global_cooldown() {
         let (engine_tun, mut host_tun) = MemoryTun::pair(65_535, 256);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let activity = Arc::new(TunnelActivity::new());
+        activity.set_battery_saver(true);
         let engine_task = tokio::spawn(run_tun_engine_with_activity(
             engine_tun,
             ProxyTcpStack::new(TcpStackConfig::default()),

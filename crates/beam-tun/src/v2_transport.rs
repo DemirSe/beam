@@ -12,7 +12,7 @@ use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -48,6 +48,8 @@ const DIRECT_UNSUPPORTED_TTL: Duration = Duration::from_secs(60);
 /// Short backoff after an ambiguous pre-`AuthAck` Direct close, reset, or auth
 /// rejection, so one transient failure does not disable Direct for 60 s.
 const DIRECT_AMBIGUOUS_TTL: Duration = Duration::from_secs(5);
+/// Lifetime of one unused pre-opened Direct stream before it is closed.
+const DIRECT_PREOPEN_TTL: Duration = Duration::from_secs(20);
 
 /// At most one v2 mux connect-failure warning per 30 s window.
 static V2_CONNECT_FAILURE_LOG: LazyLock<RateLimiter> =
@@ -275,10 +277,36 @@ impl fmt::Debug for V2EngineConfig {
     }
 }
 
+struct PreopenedDirect {
+    id: u64,
+    target: TargetAddr,
+    stream: V2DirectTcpStream,
+    created_at: tokio::time::Instant,
+    generation: u64,
+    mux_generation: u64,
+    candidates_generation: u64,
+    expiry_abort: Option<tokio::task::AbortHandle>,
+}
+
+struct DirectPreopenFlight {
+    id: u64,
+    abort: tokio::task::AbortHandle,
+}
+
+#[derive(Default)]
+struct DirectPreopenState {
+    next_id: u64,
+    cached: Option<PreopenedDirect>,
+    in_flight: Option<DirectPreopenFlight>,
+}
+
 struct V2TransportInner {
     config: Arc<V2EngineConfig>,
     activity: Option<Arc<TunnelActivity>>,
     keepalive: Arc<KeepalivePower>,
+    /// Mirrors `set_interactive` so screen-off cancels pre-open even when the
+    /// caller updates only the transport.
+    interactive: AtomicBool,
     drops: Arc<DropCounters>,
     dial_gate: Option<Arc<DialGate>>,
     state: tokio::sync::Mutex<Option<Arc<V2MuxClient>>>,
@@ -291,6 +319,8 @@ struct V2TransportInner {
     mux_generation: Arc<AtomicU64>,
     /// Bounded cooldown cache for unavailable Bulk-Direct.
     direct_cooldown: Mutex<Option<DirectCooldown>>,
+    /// At most one speculative Direct connection, cached or in flight.
+    direct_preopen: Mutex<DirectPreopenState>,
     #[cfg(test)]
     fail_next_bulk_closed: AtomicBool,
     #[cfg(test)]
@@ -355,6 +385,239 @@ impl V2TransportInner {
             .direct_cooldown
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    fn preopen_allowed(&self) -> bool {
+        self.interactive.load(Ordering::Acquire)
+            && self
+                .activity
+                .as_deref()
+                .is_none_or(|activity| activity.is_interactive() && !activity.is_battery_saver())
+    }
+
+    fn cached_preopen_valid(&self, cached: &PreopenedDirect, now: tokio::time::Instant) -> bool {
+        now.saturating_duration_since(cached.created_at) < DIRECT_PREOPEN_TTL
+            && cached.generation == self.generation.load(Ordering::Acquire)
+            && cached.mux_generation == self.mux_generation.load(Ordering::Acquire)
+            && cached.candidates_generation == self.config.candidates_generation()
+            && self.preopen_allowed()
+    }
+
+    fn cancel_direct_preopen(&self) {
+        let (flight, cached) = {
+            let mut state = self
+                .direct_preopen
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (state.in_flight.take(), state.cached.take())
+        };
+        if let Some(flight) = flight {
+            flight.abort.abort();
+        }
+        if let Some(cached) = cached {
+            if let Some(abort) = cached.expiry_abort {
+                abort.abort();
+            }
+            drop(cached.stream);
+        }
+    }
+
+    fn maybe_start_direct_preopen(
+        self: &Arc<Self>,
+        target: TargetAddr,
+        mux: Weak<V2MuxClient>,
+        generation: u64,
+        mux_generation: u64,
+    ) {
+        if !self.preopen_allowed() {
+            self.cancel_direct_preopen();
+            return;
+        }
+        if self.direct_cooldown_active()
+            || self.generation.load(Ordering::Acquire) != generation
+            || self.mux_generation.load(Ordering::Acquire) != mux_generation
+        {
+            return;
+        }
+        let Some(mux) = mux.upgrade() else {
+            return;
+        };
+        if mux.is_closed() {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let mut state = self
+            .direct_preopen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !self.preopen_allowed()
+            || self.direct_cooldown_active()
+            || self.generation.load(Ordering::Acquire) != generation
+            || self.mux_generation.load(Ordering::Acquire) != mux_generation
+            || state.cached.is_some()
+            || state.in_flight.is_some()
+        {
+            return;
+        }
+        let candidates_generation = self.config.candidates_generation();
+        state.next_id = state.next_id.wrapping_add(1).max(1);
+        let id = state.next_id;
+        let weak_inner = Arc::downgrade(self);
+        let task_target = target.clone();
+        let task = runtime.spawn(async move {
+            let result = mux.open_direct_tcp(task_target.clone()).await;
+            let Some(inner) = weak_inner.upgrade() else {
+                return;
+            };
+            inner.finish_direct_preopen(
+                id,
+                task_target,
+                generation,
+                mux_generation,
+                candidates_generation,
+                result,
+            );
+        });
+        state.in_flight = Some(DirectPreopenFlight {
+            id,
+            abort: task.abort_handle(),
+        });
+    }
+
+    fn finish_direct_preopen(
+        self: &Arc<Self>,
+        id: u64,
+        target: TargetAddr,
+        generation: u64,
+        mux_generation: u64,
+        candidates_generation: u64,
+        result: Result<V2DirectTcpStream, DirectError>,
+    ) {
+        let mut state = self
+            .direct_preopen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !state
+            .in_flight
+            .as_ref()
+            .is_some_and(|flight| flight.id == id)
+        {
+            return;
+        }
+        state.in_flight = None;
+        match result {
+            Ok(stream) => {
+                let valid = state.cached.is_none()
+                    && self.generation.load(Ordering::Acquire) == generation
+                    && self.mux_generation.load(Ordering::Acquire) == mux_generation
+                    && self.config.candidates_generation() == candidates_generation
+                    && self.preopen_allowed();
+                if !valid {
+                    drop(state);
+                    drop(stream);
+                    debug!(?target, "dropping stale pre-opened v2 Direct stream");
+                    return;
+                }
+                let weak_inner = Arc::downgrade(self);
+                let expiry = tokio::spawn(async move {
+                    tokio::time::sleep(DIRECT_PREOPEN_TTL).await;
+                    if let Some(inner) = weak_inner.upgrade() {
+                        inner.expire_direct_preopen(id);
+                    }
+                });
+                state.cached = Some(PreopenedDirect {
+                    id,
+                    target: target.clone(),
+                    stream,
+                    created_at: tokio::time::Instant::now(),
+                    generation,
+                    mux_generation,
+                    candidates_generation,
+                    expiry_abort: Some(expiry.abort_handle()),
+                });
+                drop(state);
+                debug!(?target, "pre-opened v2 Direct stream");
+            }
+            Err(error) => {
+                let valid = self.generation.load(Ordering::Acquire) == generation
+                    && self.mux_generation.load(Ordering::Acquire) == mux_generation
+                    && self.config.candidates_generation() == candidates_generation
+                    && self.preopen_allowed();
+                if valid && let Some(ttl) = direct_fallback_cooldown(&error) {
+                    // Keep the pre-open state lock while recording so reset or
+                    // candidate updates (which cancel under this lock before
+                    // clearing the cooldown) serialize with this failure.
+                    self.record_direct_cooldown(ttl);
+                }
+                drop(state);
+                if valid {
+                    debug!(?target, error = %error, "pre-opened v2 Direct stream failed");
+                } else {
+                    debug!(?target, error = %error, "ignoring stale pre-opened v2 Direct failure");
+                }
+            }
+        }
+    }
+
+    fn expire_direct_preopen(&self, id: u64) {
+        let cached = {
+            let mut state = self
+                .direct_preopen
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.cached.as_ref().is_some_and(|cached| cached.id == id) {
+                state.cached.take()
+            } else {
+                None
+            }
+        };
+        if let Some(cached) = cached {
+            drop(cached.stream);
+            debug!(target = ?cached.target, "expired pre-opened v2 Direct stream");
+        }
+    }
+
+    fn take_direct_preopen(&self, target: &TargetAddr) -> Option<V2DirectTcpStream> {
+        if !self.preopen_allowed() {
+            self.cancel_direct_preopen();
+            return None;
+        }
+        let now = tokio::time::Instant::now();
+        let (cached, valid) = {
+            let mut state = self
+                .direct_preopen
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match state.cached.as_ref() {
+                Some(cached) if &cached.target == target => {
+                    let valid = self.cached_preopen_valid(cached, now);
+                    (state.cached.take(), valid)
+                }
+                Some(cached) if !self.cached_preopen_valid(cached, now) => {
+                    (state.cached.take(), false)
+                }
+                _ => (None, false),
+            }
+        };
+        let cached = cached?;
+        if let Some(abort) = cached.expiry_abort {
+            abort.abort();
+        }
+        if valid {
+            debug!(?target, "using pre-opened v2 Direct stream");
+            Some(cached.stream)
+        } else {
+            drop(cached.stream);
+            None
+        }
+    }
+}
+
+impl Drop for V2TransportInner {
+    fn drop(&mut self) {
+        self.cancel_direct_preopen();
     }
 }
 
@@ -603,6 +866,9 @@ impl V2Transport {
         dial_gate: Option<Arc<DialGate>>,
     ) -> Self {
         let keepalive = Arc::new(KeepalivePower::new());
+        let interactive = activity
+            .as_ref()
+            .is_none_or(|tracker| tracker.is_interactive());
         if let Some(tracker) = activity.as_ref() {
             keepalive.set_screen_off(!tracker.is_interactive());
         }
@@ -611,6 +877,7 @@ impl V2Transport {
                 config,
                 activity,
                 keepalive,
+                interactive: AtomicBool::new(interactive),
                 drops,
                 dial_gate,
                 state: tokio::sync::Mutex::new(None),
@@ -619,6 +886,7 @@ impl V2Transport {
                 generation_tx: watch::channel(0u64).0,
                 mux_generation: Arc::new(AtomicU64::new(0)),
                 direct_cooldown: Mutex::new(None),
+                direct_preopen: Mutex::new(DirectPreopenState::default()),
                 #[cfg(test)]
                 fail_next_bulk_closed: AtomicBool::new(false),
                 #[cfg(test)]
@@ -642,6 +910,7 @@ impl V2Transport {
     pub fn update_server_candidates(&self, candidates: Vec<SocketAddr>) -> bool {
         let updated = self.inner.config.update_server_candidates(candidates);
         if updated {
+            self.inner.cancel_direct_preopen();
             self.inner.clear_direct_cooldown();
         }
         updated
@@ -654,6 +923,10 @@ impl V2Transport {
 
     /// Updates the shared keepalive mode for current and future mux lanes.
     pub fn set_interactive(&self, interactive: bool) {
+        self.inner.interactive.store(interactive, Ordering::Release);
+        if !interactive {
+            self.inner.cancel_direct_preopen();
+        }
         self.inner.keepalive.set_screen_off(!interactive);
     }
 
@@ -707,13 +980,16 @@ impl V2Transport {
     /// Drops the active mux and bumps the generation so in-flight connects do
     /// not install a stale mux. The next flow connects again lazily.
     pub async fn reset(&self) {
-        self.inner.clear_direct_cooldown();
         let old = {
             let mut guard = self.inner.state.lock().await;
             self.inner.bump_generation();
             self.inner.mux_generation.fetch_add(1, Ordering::AcqRel);
             guard.take()
         };
+        // Cancel/await any in-flight pre-open before clearing the cooldown so
+        // a stale pre-open failure cannot repopulate it after the reset.
+        self.inner.cancel_direct_preopen();
+        self.inner.clear_direct_cooldown();
         if let Some(mux) = old {
             mux.abort();
         }
@@ -806,6 +1082,9 @@ impl V2Transport {
             }
             dead
         };
+        if dead.is_some() {
+            self.inner.cancel_direct_preopen();
+        }
         if let Some(dead) = dead {
             dead.abort();
         }
@@ -868,9 +1147,32 @@ impl V2Transport {
                     return Err(V2MuxError::Closed);
                 }
                 let mux = Arc::new(mux);
+                let next_mux_generation = self
+                    .inner
+                    .mux_generation
+                    .load(Ordering::Acquire)
+                    .saturating_add(1);
+                let weak_inner = Arc::downgrade(&self.inner);
+                let weak_mux = Arc::downgrade(&mux);
+                let hook_generation = generation;
+                mux.set_control_flow_hook(Arc::new(move |target| {
+                    if let Some(inner) = weak_inner.upgrade()
+                        && inner.generation.load(Ordering::Acquire) == hook_generation
+                        && inner.mux_generation.load(Ordering::Acquire) == next_mux_generation
+                    {
+                        inner.maybe_start_direct_preopen(
+                            target,
+                            weak_mux.clone(),
+                            hook_generation,
+                            next_mux_generation,
+                        );
+                    }
+                }));
                 *guard = Some(Arc::clone(&mux));
-                self.inner.mux_generation.fetch_add(1, Ordering::AcqRel);
-                let mux_generation = self.inner.mux_generation.load(Ordering::Acquire);
+                self.inner
+                    .mux_generation
+                    .store(next_mux_generation, Ordering::Release);
+                let mux_generation = next_mux_generation;
                 drop(guard);
                 if options.record_outcome {
                     if let Some(gate) = self.inner.dial_gate.as_ref() {
@@ -922,6 +1224,9 @@ impl V2Transport {
                 None
             }
         };
+        if old.is_some() {
+            self.inner.cancel_direct_preopen();
+        }
         if let Some(old) = old {
             old.abort();
         }
@@ -1090,45 +1395,58 @@ impl V2Transport {
         let started = Instant::now();
         for attempt in 0..2 {
             let (mux, mux_generation) = self.ensure_connected_inner(options.clone()).await?;
-            if matches!(lane, V2TcpLane::Routed)
-                && mux.is_destination_heavy(&target)
-                && !self.inner.direct_cooldown_active()
-            {
-                match mux.open_direct_tcp(target.clone()).await {
-                    Ok(stream) => {
-                        if let Some(gate) = self.inner.dial_gate.as_ref() {
-                            gate.record_success();
-                        }
-                        if let Some(tracker) = self.inner.activity.as_ref() {
-                            let rtt_ms =
-                                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                            tracker.record_dial_success(rtt_ms);
-                        }
-                        return Ok((V2TcpStream::Direct(Box::new(stream)), mux_generation));
+            if matches!(lane, V2TcpLane::Routed) && mux.is_destination_heavy(&target) {
+                if let Some(stream) = self.inner.take_direct_preopen(&target) {
+                    if let Some(gate) = self.inner.dial_gate.as_ref() {
+                        gate.record_success();
                     }
-                    Err(error)
-                        if matches!(
-                            error,
-                            DirectError::Unsupported | DirectError::Ambiguous | DirectError::Limit
-                        ) =>
-                    {
-                        if let Some(ttl) = direct_fallback_cooldown(&error) {
-                            self.inner.record_direct_cooldown(ttl);
-                        }
-                        debug!(
-                            ?target,
-                            error = %error,
-                            "v2 Bulk-Direct unavailable; falling back to mux"
-                        );
+                    if let Some(tracker) = self.inner.activity.as_ref() {
+                        let rtt_ms =
+                            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        tracker.record_dial_success(rtt_ms);
                     }
-                    Err(error) => {
-                        let err = map_direct_error(error);
-                        if is_upstream_dial_failure(&err)
-                            && let Some(tracker) = self.inner.activity.as_ref()
+                    return Ok((V2TcpStream::Direct(Box::new(stream)), mux_generation));
+                }
+                if !self.inner.direct_cooldown_active() {
+                    self.inner.cancel_direct_preopen();
+                    match mux.open_direct_tcp(target.clone()).await {
+                        Ok(stream) => {
+                            if let Some(gate) = self.inner.dial_gate.as_ref() {
+                                gate.record_success();
+                            }
+                            if let Some(tracker) = self.inner.activity.as_ref() {
+                                let rtt_ms = u64::try_from(started.elapsed().as_millis())
+                                    .unwrap_or(u64::MAX);
+                                tracker.record_dial_success(rtt_ms);
+                            }
+                            return Ok((V2TcpStream::Direct(Box::new(stream)), mux_generation));
+                        }
+                        Err(error)
+                            if matches!(
+                                error,
+                                DirectError::Unsupported
+                                    | DirectError::Ambiguous
+                                    | DirectError::Limit
+                            ) =>
                         {
-                            tracker.record_dial_failure(v2_connect_failure(&err));
+                            if let Some(ttl) = direct_fallback_cooldown(&error) {
+                                self.inner.record_direct_cooldown(ttl);
+                            }
+                            debug!(
+                                ?target,
+                                error = %error,
+                                "v2 Bulk-Direct unavailable; falling back to mux"
+                            );
                         }
-                        return Err(err);
+                        Err(error) => {
+                            let err = map_direct_error(error);
+                            if is_upstream_dial_failure(&err)
+                                && let Some(tracker) = self.inner.activity.as_ref()
+                            {
+                                tracker.record_dial_failure(v2_connect_failure(&err));
+                            }
+                            return Err(err);
+                        }
                     }
                 }
             }
@@ -2567,6 +2885,113 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
         (addr, total, task)
     }
 
+    async fn spawn_counting_accept_sink() -> (
+        SocketAddr,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind accept-counting sink");
+        let addr = listener.local_addr().expect("accept-counting sink addr");
+        let total = Arc::new(AtomicUsize::new(0));
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let task_total = Arc::clone(&total);
+        let task_accepts = Arc::clone(&accepts);
+        let task_active = Arc::clone(&active);
+        let task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                task_accepts.fetch_add(1, Ordering::AcqRel);
+                task_active.fetch_add(1, Ordering::AcqRel);
+                let total = Arc::clone(&task_total);
+                let active = Arc::clone(&task_active);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 16 * 1024];
+                    loop {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                total.fetch_add(n, Ordering::AcqRel);
+                            }
+                        }
+                    }
+                    active.fetch_sub(1, Ordering::AcqRel);
+                });
+            }
+        });
+        (addr, total, accepts, active, task)
+    }
+
+    async fn write_heavy_control_flow(transport: &V2Transport, sink: SocketAddr) -> V2TcpStream {
+        use tokio::io::AsyncWriteExt;
+        let mut stream = transport
+            .open_tcp_admitted(sink, V2GateAdmission::Normal)
+            .await
+            .expect("open Control flow");
+        let chunk = vec![0x5a; 16 * 1024];
+        for _ in 0..16 {
+            stream.write_all(&chunk).await.expect("write heavy bytes");
+        }
+        stream
+    }
+
+    async fn wait_for_preopen_cache(transport: &V2Transport, target: &TargetAddr) {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let ready = transport
+                    .inner
+                    .direct_preopen
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .cached
+                    .as_ref()
+                    .is_some_and(|cached| &cached.target == target);
+                if ready {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("pre-open cache timeout");
+    }
+
+    async fn wait_for_sink_bytes(total: &AtomicUsize, expected: usize) {
+        timeout(Duration::from_secs(5), async {
+            while total.load(Ordering::Acquire) < expected {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("sink byte timeout");
+    }
+
+    async fn wait_for_preopen_idle(transport: &V2Transport) {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let idle = transport
+                    .inner
+                    .direct_preopen
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .in_flight
+                    .is_none();
+                if idle {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("pre-open idle timeout");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn bulk_fresh_open_records_success_once_and_clears_outage() {
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -3828,6 +4253,7 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
             let (sink_b, sink_b_task) = spawn_test_sink().await;
             let (hold_target, hold_task) = spawn_test_echo().await;
             let activity = Arc::new(TunnelActivity::new());
+            activity.set_battery_saver(true);
             let transport = V2Transport::new(
                 Arc::clone(&config),
                 Some(Arc::clone(&activity)),
@@ -3916,6 +4342,7 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
             let (_addr, config, server_task) = test_support::start_test_v2_server().await;
             let (sink, sink_task) = spawn_test_sink().await;
             let activity = Arc::new(TunnelActivity::new());
+            activity.set_battery_saver(true);
             let transport = V2Transport::new(
                 config,
                 Some(Arc::clone(&activity)),
@@ -3965,6 +4392,7 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
                 test_support::start_test_v2_server_resetting_second_connection().await;
             let (sink, sink_total, sink_task) = spawn_counting_sink().await;
             let activity = Arc::new(TunnelActivity::new());
+            activity.set_battery_saver(true);
             let transport = V2Transport::new(
                 config,
                 Some(Arc::clone(&activity)),
@@ -4013,6 +4441,636 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
             transport.reset().await;
             sink_task.abort();
             server_task.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_preopen_triggers_once_and_reuses_stream_for_heavy_target() {
+        use tokio::io::AsyncWriteExt;
+
+        timeout(Duration::from_secs(20), async {
+            let (_addr, config, server_task) = test_support::start_test_v2_server().await;
+            let (sink, sink_total, accepts, active, sink_task) = spawn_counting_accept_sink().await;
+            let (sink_b, sink_b_total, _accepts_b, _active_b, sink_b_task) =
+                spawn_counting_accept_sink().await;
+            let activity = Arc::new(TunnelActivity::new());
+            let transport = V2Transport::new(
+                config,
+                Some(Arc::clone(&activity)),
+                Arc::new(DropCounters::default()),
+            );
+            let target = TargetAddr::try_from(sink).expect("sink target");
+
+            let mut heavy = write_heavy_control_flow(&transport, sink).await;
+            wait_for_preopen_cache(&transport, &target).await;
+            assert!(
+                transport
+                    .inner
+                    .direct_preopen
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .in_flight
+                    .is_none(),
+                "completed pre-open must clear the in-flight slot"
+            );
+            heavy
+                .write_all(b"alive")
+                .await
+                .expect("active Control flow must stay usable");
+            wait_for_sink_bytes(&sink_total, 16 * 16 * 1024 + 5).await;
+
+            // A second heavy destination cannot start another pre-open while
+            // the cache slot is occupied.
+            let target_b = TargetAddr::try_from(sink_b).expect("sink b target");
+            let mut heavy_b = write_heavy_control_flow(&transport, sink_b).await;
+            wait_for_sink_bytes(&sink_b_total, 16 * 16 * 1024).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            {
+                let state = transport
+                    .inner
+                    .direct_preopen
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                assert!(
+                    state
+                        .cached
+                        .as_ref()
+                        .is_some_and(|cached| cached.target == target),
+                    "only the first target may own the single pre-open slot"
+                );
+                assert!(state.in_flight.is_none());
+            }
+            assert!(!target_b.eq(&target));
+
+            let mut direct = transport
+                .open_tcp_admitted(sink, V2GateAdmission::Normal)
+                .await
+                .expect("heavy flow must take pre-opened Direct");
+            assert!(matches!(direct, V2TcpStream::Direct(_)));
+            {
+                let state = transport
+                    .inner
+                    .direct_preopen
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                assert!(state.cached.is_none(), "take must empty the cache");
+                assert!(state.in_flight.is_none());
+            }
+            direct.write_all(b"ok").await.expect("write Direct flow");
+            wait_for_sink_bytes(&sink_total, 16 * 16 * 1024 + 7).await;
+            assert_eq!(
+                accepts.load(Ordering::Acquire),
+                2,
+                "reused pre-opened Direct must not dial the target again"
+            );
+            assert_eq!(active.load(Ordering::Acquire), 2);
+
+            heavy_b
+                .write_all(b"b")
+                .await
+                .expect("second Control flow stays usable");
+            drop(direct);
+            drop(heavy_b);
+            drop(heavy);
+            transport.reset().await;
+            sink_task.abort();
+            sink_b_task.abort();
+            server_task.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_preopen_gated_by_battery_saver_and_screen_off() {
+        use tokio::io::AsyncWriteExt;
+
+        timeout(Duration::from_secs(20), async {
+            let (_addr, config, server_task) = test_support::start_test_v2_server().await;
+            let (sink, sink_total, accepts, _active, sink_task) =
+                spawn_counting_accept_sink().await;
+            let activity = Arc::new(TunnelActivity::new());
+            activity.set_battery_saver(true);
+            let transport = V2Transport::new(
+                config,
+                Some(Arc::clone(&activity)),
+                Arc::new(DropCounters::default()),
+            );
+            let target = TargetAddr::try_from(sink).expect("sink target");
+            let mut heavy = write_heavy_control_flow(&transport, sink).await;
+            wait_for_sink_bytes(&sink_total, 16 * 16 * 1024).await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            {
+                let state = transport
+                    .inner
+                    .direct_preopen
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                assert!(state.cached.is_none(), "battery saver must not cache");
+                assert!(state.in_flight.is_none(), "battery saver must not dial");
+            }
+            assert_eq!(
+                accepts.load(Ordering::Acquire),
+                1,
+                "battery saver must not open a Direct connection"
+            );
+            assert!(transport.inner.take_direct_preopen(&target).is_none());
+
+            activity.set_battery_saver(false);
+            activity.set_interactive(false);
+            transport.set_interactive(false);
+            let (sink2, sink2_total, accepts2, _active2, sink_task2) =
+                spawn_counting_accept_sink().await;
+            let mut heavy2 = write_heavy_control_flow(&transport, sink2).await;
+            wait_for_sink_bytes(&sink2_total, 16 * 16 * 1024).await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            {
+                let state = transport
+                    .inner
+                    .direct_preopen
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                assert!(state.cached.is_none(), "screen-off must not cache");
+                assert!(state.in_flight.is_none(), "screen-off must not dial");
+            }
+            assert_eq!(
+                accepts2.load(Ordering::Acquire),
+                1,
+                "screen-off must not open a Direct connection"
+            );
+
+            heavy.write_all(b"alive").await.expect("battery flow alive");
+            heavy2
+                .write_all(b"alive")
+                .await
+                .expect("screen-off flow alive");
+            drop(heavy);
+            drop(heavy2);
+            transport.reset().await;
+            sink_task.abort();
+            sink_task2.abort();
+            server_task.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn battery_saver_change_is_observed_on_next_preopen_access() {
+        timeout(Duration::from_secs(20), async {
+            let (_addr, config, server_task) = test_support::start_test_v2_server().await;
+            let (sink, _total, accepts, active, sink_task) = spawn_counting_accept_sink().await;
+            let activity = Arc::new(TunnelActivity::new());
+            let transport = V2Transport::new(
+                config,
+                Some(Arc::clone(&activity)),
+                Arc::new(DropCounters::default()),
+            );
+            let target = TargetAddr::try_from(sink).expect("sink target");
+            let heavy = write_heavy_control_flow(&transport, sink).await;
+            wait_for_preopen_cache(&transport, &target).await;
+            assert_eq!(accepts.load(Ordering::Acquire), 2);
+            assert_eq!(active.load(Ordering::Acquire), 2);
+
+            activity.set_battery_saver(true);
+            assert!(
+                transport.inner.take_direct_preopen(&target).is_none(),
+                "battery-saver access must reject and drop the cached stream"
+            );
+            assert!(
+                transport
+                    .inner
+                    .direct_preopen
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .cached
+                    .is_none(),
+                "battery-saver access must clear the cache"
+            );
+            timeout(Duration::from_secs(5), async {
+                while active.load(Ordering::Acquire) != 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("battery-saver access must close cached direct socket");
+            assert_eq!(accepts.load(Ordering::Acquire), 2);
+
+            drop(heavy);
+            transport.reset().await;
+            sink_task.abort();
+            server_task.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn direct_preopen_expires_after_ttl_and_closes_stream() {
+        timeout(Duration::from_secs(60), async {
+            let (_addr, config, server_task) = test_support::start_test_v2_server().await;
+            let (sink, _sink_total, accepts, active, sink_task) =
+                spawn_counting_accept_sink().await;
+            let activity = Arc::new(TunnelActivity::new());
+            let transport = V2Transport::new(
+                config,
+                Some(Arc::clone(&activity)),
+                Arc::new(DropCounters::default()),
+            );
+            let target = TargetAddr::try_from(sink).expect("sink target");
+            let heavy = write_heavy_control_flow(&transport, sink).await;
+            wait_for_preopen_cache(&transport, &target).await;
+            assert_eq!(accepts.load(Ordering::Acquire), 2);
+            assert_eq!(active.load(Ordering::Acquire), 2);
+
+            tokio::time::pause();
+            tokio::time::advance(DIRECT_PREOPEN_TTL + Duration::from_secs(1)).await;
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let cached = transport
+                        .inner
+                        .direct_preopen
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .cached
+                        .is_some();
+                    if !cached && active.load(Ordering::Acquire) == 1 {
+                        return;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("TTL expiry must drop cached stream and close it");
+
+            drop(heavy);
+            transport.reset().await;
+            sink_task.abort();
+            server_task.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_preopen_limit_failure_leaves_active_flow_usable() {
+        use tokio::io::AsyncWriteExt;
+
+        timeout(Duration::from_secs(20), async {
+            let (_addr, config, server_task) =
+                test_support::start_test_v2_server_with_direct_cap(Some(0)).await;
+            let (sink, sink_total, accepts, _active, sink_task) =
+                spawn_counting_accept_sink().await;
+            let activity = Arc::new(TunnelActivity::new());
+            let transport = V2Transport::new(
+                config,
+                Some(Arc::clone(&activity)),
+                Arc::new(DropCounters::default()),
+            );
+            let mut heavy = write_heavy_control_flow(&transport, sink).await;
+            wait_for_preopen_idle(&transport).await;
+            {
+                let state = transport
+                    .inner
+                    .direct_preopen
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                assert!(state.cached.is_none());
+            }
+            assert_eq!(
+                accepts.load(Ordering::Acquire),
+                1,
+                "Limit pre-open must not dial the target"
+            );
+            heavy
+                .write_all(b"alive")
+                .await
+                .expect("active flow must survive pre-open Limit");
+            wait_for_sink_bytes(&sink_total, 16 * 16 * 1024 + 5).await;
+            assert_eq!(activity.dial_failure_count(), 0);
+            assert_eq!(activity.consecutive_failure_count(), 0);
+            assert!(!transport.inner.direct_cooldown_active());
+
+            let fallback = transport
+                .open_tcp_admitted(sink, V2GateAdmission::Normal)
+                .await
+                .expect("Limit must fall back to mux");
+            assert!(matches!(fallback, V2TcpStream::Mux(_)));
+            drop(fallback);
+            drop(heavy);
+            transport.reset().await;
+            sink_task.abort();
+            server_task.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_preopen_ambiguous_failure_sets_cooldown_without_breaking_flow() {
+        use tokio::io::AsyncWriteExt;
+
+        timeout(Duration::from_secs(20), async {
+            let (_addr, config, server_task) =
+                test_support::start_test_v2_server_resetting_second_connection().await;
+            let (sink, sink_total, accepts, _active, sink_task) =
+                spawn_counting_accept_sink().await;
+            let activity = Arc::new(TunnelActivity::new());
+            let transport = V2Transport::new(
+                config,
+                Some(Arc::clone(&activity)),
+                Arc::new(DropCounters::default()),
+            );
+            let mut heavy = write_heavy_control_flow(&transport, sink).await;
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    if transport.inner.direct_cooldown_active() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("ambiguous pre-open must set the short cooldown");
+            wait_for_preopen_idle(&transport).await;
+            assert!(
+                transport
+                    .inner
+                    .direct_preopen
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .cached
+                    .is_none()
+            );
+            assert_eq!(accepts.load(Ordering::Acquire), 1);
+            heavy
+                .write_all(b"alive")
+                .await
+                .expect("active flow must survive pre-open reset");
+            wait_for_sink_bytes(&sink_total, 16 * 16 * 1024 + 5).await;
+            assert_eq!(activity.dial_failure_count(), 0);
+            assert_eq!(activity.consecutive_failure_count(), 0);
+            let fallback = transport
+                .open_tcp_admitted(sink, V2GateAdmission::Normal)
+                .await
+                .expect("cooldown must fall back to mux");
+            assert!(matches!(fallback, V2TcpStream::Mux(_)));
+            drop(fallback);
+            drop(heavy);
+            transport.reset().await;
+            sink_task.abort();
+            server_task.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_preopen_max_one_in_flight_and_cancel_on_reset() {
+        timeout(Duration::from_secs(20), async {
+            let (_addr, config, server_task, stalled_rx) =
+                test_support::start_test_v2_server_stalling_second_connection().await;
+            let (sink, _sink_total, _accepts, _active, sink_task) =
+                spawn_counting_accept_sink().await;
+            let (sink_b, sink_b_total, _accepts_b, _active_b, sink_b_task) =
+                spawn_counting_accept_sink().await;
+            let activity = Arc::new(TunnelActivity::new());
+            let transport = V2Transport::new(
+                config,
+                Some(Arc::clone(&activity)),
+                Arc::new(DropCounters::default()),
+            );
+            let heavy = write_heavy_control_flow(&transport, sink).await;
+            stalled_rx.await.expect("second connection stalled");
+            let first_id = {
+                let state = transport
+                    .inner
+                    .direct_preopen
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let flight = state.in_flight.as_ref().expect("pre-open in flight");
+                assert!(state.cached.is_none());
+                flight.id
+            };
+            let _heavy_b = write_heavy_control_flow(&transport, sink_b).await;
+            wait_for_sink_bytes(&sink_b_total, 16 * 16 * 1024).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            {
+                let state = transport
+                    .inner
+                    .direct_preopen
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let flight = state.in_flight.as_ref().expect("first flight remains");
+                assert_eq!(flight.id, first_id, "a second pre-open must not start");
+                assert!(state.cached.is_none());
+            }
+            transport.reset().await;
+            {
+                let state = transport
+                    .inner
+                    .direct_preopen
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                assert!(state.in_flight.is_none(), "reset must cancel in-flight");
+                assert!(state.cached.is_none());
+            }
+            drop(heavy);
+            drop(_heavy_b);
+            sink_task.abort();
+            sink_b_task.abort();
+            server_task.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_preopen_failure_does_not_record_cooldown_after_candidate_update() {
+        let (_addr, config, server_task) = test_support::start_test_v2_server().await;
+        let transport = V2Transport::new(config, None, Arc::new(DropCounters::default()));
+        let target = TargetAddr::Ipv4(std::net::Ipv4Addr::LOCALHOST, 443);
+        let generation = transport.inner.generation.load(Ordering::Acquire);
+        let mux_generation = transport.inner.mux_generation.load(Ordering::Acquire);
+        let candidates_generation = transport.inner.config.candidates_generation();
+        let task = tokio::spawn(async {});
+        {
+            let mut state = transport
+                .inner
+                .direct_preopen
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.next_id = 7;
+            state.in_flight = Some(DirectPreopenFlight {
+                id: 7,
+                abort: task.abort_handle(),
+            });
+        }
+        // Simulate the candidate update racing the in-flight failure: the
+        // candidates generation advances before the old failure completes.
+        let replacement = transport.server_candidates()[0];
+        assert!(
+            transport
+                .config()
+                .update_server_candidates(vec![replacement])
+        );
+        transport.inner.finish_direct_preopen(
+            7,
+            target,
+            generation,
+            mux_generation,
+            candidates_generation,
+            Err(DirectError::Unsupported),
+        );
+        assert!(
+            !transport.inner.direct_cooldown_active(),
+            "stale pre-open failure must not block Direct on new candidates"
+        );
+        assert!(
+            transport
+                .inner
+                .direct_preopen
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .in_flight
+                .is_none()
+        );
+        task.abort();
+        server_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_preopen_rejects_stale_cache_and_cancels_on_screen_off_candidates_and_drop() {
+        timeout(Duration::from_secs(25), async {
+            // Screen-off cancels a ready cached stream.
+            {
+                let (_addr, config, server_task) = test_support::start_test_v2_server().await;
+                let (sink, _total, accepts, active, sink_task) = spawn_counting_accept_sink().await;
+                let activity = Arc::new(TunnelActivity::new());
+                let transport =
+                    V2Transport::new(config, Some(activity), Arc::new(DropCounters::default()));
+                let target = TargetAddr::try_from(sink).expect("sink target");
+                let heavy = write_heavy_control_flow(&transport, sink).await;
+                wait_for_preopen_cache(&transport, &target).await;
+                assert_eq!(accepts.load(Ordering::Acquire), 2);
+                assert_eq!(active.load(Ordering::Acquire), 2);
+                transport.set_interactive(false);
+                {
+                    let state = transport
+                        .inner
+                        .direct_preopen
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    assert!(state.cached.is_none(), "screen-off must drop cache");
+                }
+                timeout(Duration::from_secs(5), async {
+                    while active.load(Ordering::Acquire) != 1 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("screen-off must close cached direct socket");
+                drop(heavy);
+                transport.reset().await;
+                sink_task.abort();
+                server_task.abort();
+            }
+
+            // Stale generation and candidate checks reject a cached stream.
+            {
+                let (_addr, config, server_task) = test_support::start_test_v2_server().await;
+                let (sink, _total, accepts, _active, sink_task) =
+                    spawn_counting_accept_sink().await;
+                let activity = Arc::new(TunnelActivity::new());
+                let transport =
+                    V2Transport::new(config, Some(activity), Arc::new(DropCounters::default()));
+                let target = TargetAddr::try_from(sink).expect("sink target");
+                let heavy = write_heavy_control_flow(&transport, sink).await;
+                wait_for_preopen_cache(&transport, &target).await;
+                {
+                    let mut state = transport
+                        .inner
+                        .direct_preopen
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let cached = state.cached.as_mut().expect("cached stream");
+                    cached.generation = cached.generation.wrapping_sub(1);
+                }
+                assert!(transport.inner.take_direct_preopen(&target).is_none());
+                assert!(
+                    transport
+                        .inner
+                        .direct_preopen
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .cached
+                        .is_none()
+                );
+
+                // Trigger another cached stream and cancel it via candidates update.
+                let (sink2, _total2, accepts2, active2, sink_task2) =
+                    spawn_counting_accept_sink().await;
+                let target2 = TargetAddr::try_from(sink2).expect("sink2 target");
+                let heavy2 = write_heavy_control_flow(&transport, sink2).await;
+                wait_for_preopen_cache(&transport, &target2).await;
+                assert_eq!(
+                    accepts2.load(Ordering::Acquire),
+                    2,
+                    "sink2 must have its pre-opened Direct connection before cancel"
+                );
+                let candidate = transport.server_candidates()[0];
+                assert!(transport.update_server_candidates(vec![candidate]));
+                assert!(
+                    transport
+                        .inner
+                        .direct_preopen
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .cached
+                        .is_none(),
+                    "candidate update must drop cache"
+                );
+                timeout(Duration::from_secs(5), async {
+                    while active2.load(Ordering::Acquire) != 1 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("candidate update must close cached direct socket");
+                assert_eq!(accepts.load(Ordering::Acquire), 2);
+                assert_eq!(accepts2.load(Ordering::Acquire), 2);
+
+                // Transport drop cancels cache and releases the inner strong refs.
+                let (sink3, _total3, _accepts3, active3, sink_task3) =
+                    spawn_counting_accept_sink().await;
+                let target3 = TargetAddr::try_from(sink3).expect("sink3 target");
+                let transport3 = V2Transport::new(
+                    transport.config().clone(),
+                    Some(Arc::new(TunnelActivity::new())),
+                    Arc::new(DropCounters::default()),
+                );
+                let heavy3 = write_heavy_control_flow(&transport3, sink3).await;
+                wait_for_preopen_cache(&transport3, &target3).await;
+                let weak = Arc::downgrade(&transport3.inner);
+                drop(transport3);
+                assert!(weak.upgrade().is_none(), "drop must release inner");
+                timeout(Duration::from_secs(5), async {
+                    while active3.load(Ordering::Acquire) != 0 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("transport drop must close cached direct socket and lanes");
+                drop(heavy3);
+                drop(heavy);
+                drop(heavy2);
+                sink_task.abort();
+                sink_task2.abort();
+                sink_task3.abort();
+                server_task.abort();
+            }
         })
         .await
         .expect("test timed out");

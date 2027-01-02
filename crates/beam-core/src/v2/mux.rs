@@ -78,6 +78,76 @@ const CONTROL_BYTES_FLUSH_THRESHOLD: usize = 16 * 1024;
 const CLOSE_DELIVERY_BACKLOG_MAX: usize = 256;
 /// Maximum wait for writer space before re-checking lane state.
 const CLOSE_DELIVERY_RETRY_WAIT: Duration = Duration::from_secs(1);
+/// Control-routed TCP bytes that trigger one speculative Direct pre-open.
+pub const DIRECT_PREOPEN_THRESHOLD_BYTES: usize = 192 * 1024;
+/// Minimum observed Control-flow rate for a speculative Direct pre-open.
+pub const DIRECT_PREOPEN_RATE_BYTES_PER_SEC: usize = 1024 * 1024;
+/// Maximum priority UDP payload for a low-rate stream.
+pub(crate) const UDP_PRIORITY_SMALL_PAYLOAD_MAX: usize = 512;
+/// Maximum low-rate stream bytes in one second before UDP becomes bulk.
+pub(crate) const UDP_PRIORITY_RATE_LIMIT_BYTES: usize = 256 * 1024;
+/// Fixed rate window for UDP priority classification.
+pub(crate) const UDP_PRIORITY_RATE_WINDOW: Duration = Duration::from_secs(1);
+/// DNS and STUN UDP ports that stay priority while a stream is low-rate.
+pub(crate) const UDP_PRIORITY_PORTS: [u16; 3] = [53, 3478, 5349];
+
+/// Returns whether `bytes` over `elapsed` reaches the pre-open rate threshold.
+pub fn direct_preopen_rate_high(bytes: usize, elapsed: Duration) -> bool {
+    if bytes < DIRECT_PREOPEN_THRESHOLD_BYTES {
+        return false;
+    }
+    if elapsed.is_zero() {
+        return true;
+    }
+    let bytes_ns = u128::try_from(bytes)
+        .unwrap_or(u128::MAX)
+        .saturating_mul(1_000_000_000);
+    let rate_ns = u128::try_from(DIRECT_PREOPEN_RATE_BYTES_PER_SEC)
+        .unwrap_or(u128::MAX)
+        .saturating_mul(elapsed.as_nanos());
+    bytes_ns >= rate_ns
+}
+
+/// Deterministic UDP scheduling class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UdpClass {
+    Priority,
+    Bulk,
+}
+
+/// Bounded O(1) per-stream UDP classifier: only target port and payload length
+/// are read. A fixed one-second byte window resets after idle.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct UdpPriorityTracker {
+    window_start: Option<Instant>,
+    window_bytes: usize,
+}
+
+impl UdpPriorityTracker {
+    /// Classifies one datagram and updates the stream's bounded rate window.
+    pub(crate) fn classify(&mut self, now: Instant, port: u16, len: usize) -> UdpClass {
+        let start = *self.window_start.get_or_insert(now);
+        if now.saturating_duration_since(start) >= UDP_PRIORITY_RATE_WINDOW {
+            self.window_start = Some(now);
+            self.window_bytes = 0;
+        }
+        let within_rate = self.window_bytes.saturating_add(len) <= UDP_PRIORITY_RATE_LIMIT_BYTES;
+        self.window_bytes = self.window_bytes.saturating_add(len);
+        let known_port = UDP_PRIORITY_PORTS.contains(&port);
+        let small = len <= UDP_PRIORITY_SMALL_PAYLOAD_MAX;
+        if within_rate && (known_port || small) {
+            UdpClass::Priority
+        } else {
+            UdpClass::Bulk
+        }
+    }
+}
+
+fn target_port(target: &TargetAddr) -> u16 {
+    match target {
+        TargetAddr::Ipv4(_, port) | TargetAddr::Domain(_, port) => *port,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct KeepaliveTiming {
@@ -163,6 +233,9 @@ type StreamMap = Arc<Mutex<HashMap<u32, StreamEntry>>>;
 type ReserveFuture = Pin<
     Box<dyn Future<Output = Result<mpsc::OwnedPermit<Frame>, mpsc::error::SendError<()>>> + Send>,
 >;
+/// Callback fired once when a Control-routed TCP flow crosses the pre-open
+/// threshold at a high enough rate.
+pub type ControlFlowHook = Arc<dyn Fn(TargetAddr) + Send + Sync>;
 
 /// Errors returned by [`V2MuxClient`].
 #[derive(Debug, thiserror::Error)]
@@ -353,43 +426,85 @@ impl OutboundTracker {
     }
 }
 
-/// Sender side of the client lane's two-lane outbound queue.
+/// Sender side of the client lane's four-class outbound queues.
 ///
-/// High-priority frames (`Ping`/`Pong`, `StreamOpen`, `StreamHalfClose`,
-/// `StreamClose`, and `UdpDatagram`) use the high lane. `StreamData` uses the
-/// bulk lane so bulk TCP bytes cannot fill the queue ahead of interactive
-/// frames. Both lanes stay bounded and keep async backpressure.
+/// Control frames (`Ping`/`Pong`, `StreamOpen`, `StreamHalfClose`,
+/// `StreamClose`) use `high`. Low-rate small/DNS/STUN UDP datagrams use
+/// `udp_priority`; bulk-class UDP uses `udp_bulk`; `StreamData` uses `bulk`.
+/// Each queue is bounded and keeps async backpressure.
 #[derive(Clone)]
 struct OutboundSender {
     high: mpsc::Sender<Frame>,
+    udp_priority: mpsc::Sender<Frame>,
+    udp_bulk: mpsc::Sender<Frame>,
     bulk: mpsc::Sender<Frame>,
     tracker: Arc<OutboundTracker>,
 }
 
 impl OutboundSender {
     fn is_closed(&self) -> bool {
-        self.high.is_closed() || self.bulk.is_closed()
+        self.high.is_closed()
+            || self.udp_priority.is_closed()
+            || self.udp_bulk.is_closed()
+            || self.bulk.is_closed()
     }
 
     fn try_send(&self, frame: Frame) -> Result<(), mpsc::error::TrySendError<Frame>> {
-        if let Frame::StreamData { stream_id, .. } = &frame {
-            let stream_id = *stream_id;
-            self.tracker.data_queued(stream_id);
-            return match self.bulk.try_send(frame) {
-                Ok(()) => Ok(()),
-                Err(error) => {
-                    self.tracker.data_emitted(stream_id);
-                    Err(error)
+        match &frame {
+            Frame::StreamData { stream_id, .. } => {
+                let stream_id = *stream_id;
+                self.tracker.data_queued(stream_id);
+                match self.bulk.try_send(frame) {
+                    Ok(()) => Ok(()),
+                    Err(error) => {
+                        self.tracker.data_emitted(stream_id);
+                        Err(error)
+                    }
                 }
-            };
+            }
+            Frame::UdpDatagram { .. } => self.try_send_udp(frame, UdpClass::Priority),
+            _ => self.high.try_send(frame),
         }
-        self.high.try_send(frame)
+    }
+
+    fn try_send_udp(
+        &self,
+        frame: Frame,
+        class: UdpClass,
+    ) -> Result<(), mpsc::error::TrySendError<Frame>> {
+        let Frame::UdpDatagram { stream_id, .. } = &frame else {
+            return self.try_send(frame);
+        };
+        let stream_id = *stream_id;
+        self.tracker.data_queued(stream_id);
+        let sender = match class {
+            UdpClass::Priority => &self.udp_priority,
+            UdpClass::Bulk => &self.udp_bulk,
+        };
+        match sender.try_send(frame) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.tracker.data_emitted(stream_id);
+                Err(error)
+            }
+        }
     }
 
     async fn send(&self, frame: Frame) -> Result<(), mpsc::error::SendError<Frame>> {
         if let Frame::StreamData { stream_id, .. } = &frame {
             let stream_id = *stream_id;
             return match self.bulk.reserve().await {
+                Ok(permit) => {
+                    self.tracker.data_queued(stream_id);
+                    permit.send(frame);
+                    Ok(())
+                }
+                Err(_) => Err(mpsc::error::SendError(frame)),
+            };
+        }
+        if let Frame::UdpDatagram { stream_id, .. } = &frame {
+            let stream_id = *stream_id;
+            return match self.udp_priority.reserve().await {
                 Ok(permit) => {
                     self.tracker.data_queued(stream_id);
                     permit.send(frame);
@@ -443,40 +558,56 @@ impl OutboundSender {
     }
 }
 
-/// Receiver side of the client lane's outbound queue with biased priority and
-/// bounded anti-starvation matching the server writer.
+/// Receiver side of the client lane's outbound queues with biased priority
+/// and bounded anti-starvation matching the server writer.
 struct OutboundRx {
     high: mpsc::Receiver<Frame>,
+    udp_priority: mpsc::Receiver<Frame>,
+    udp_bulk: mpsc::Receiver<Frame>,
     bulk: mpsc::Receiver<Frame>,
     tracker: Arc<OutboundTracker>,
     high_open: bool,
+    udp_priority_open: bool,
+    udp_bulk_open: bool,
     bulk_open: bool,
     staged_high: Option<Frame>,
+    staged_udp_priority: Option<Frame>,
+    staged_udp_bulk: Option<Frame>,
     staged_bulk: Option<Frame>,
-    /// Ordered high frames waiting for their own stream's queued data to drain.
+    /// Ordered high frames waiting for their own stream's queued payload.
     deferred: Vec<Frame>,
     /// Streams whose `StreamOpen` was emitted (or that only appear in tests).
     opened: HashSet<u32>,
     consecutive_high: usize,
+    prefer_udp_bulk_turn: bool,
 }
 
 impl OutboundRx {
     fn new(
         high: mpsc::Receiver<Frame>,
+        udp_priority: mpsc::Receiver<Frame>,
+        udp_bulk: mpsc::Receiver<Frame>,
         bulk: mpsc::Receiver<Frame>,
         tracker: Arc<OutboundTracker>,
     ) -> Self {
         Self {
             high,
+            udp_priority,
+            udp_bulk,
             bulk,
             tracker,
             high_open: true,
+            udp_priority_open: true,
+            udp_bulk_open: true,
             bulk_open: true,
             staged_high: None,
+            staged_udp_priority: None,
+            staged_udp_bulk: None,
             staged_bulk: None,
             deferred: Vec::new(),
             opened: HashSet::new(),
             consecutive_high: 0,
+            prefer_udp_bulk_turn: false,
         }
     }
 
@@ -486,6 +617,22 @@ impl OutboundRx {
                 Ok(frame) => self.staged_high = Some(frame),
                 Err(mpsc::error::TryRecvError::Empty) => {}
                 Err(mpsc::error::TryRecvError::Disconnected) => self.high_open = false,
+            }
+        }
+        if self.staged_udp_priority.is_none() && self.udp_priority_open {
+            match self.udp_priority.try_recv() {
+                Ok(frame) => self.staged_udp_priority = Some(frame),
+                Err(mpsc::error::TryRecvError::Empty) => {}
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    self.udp_priority_open = false;
+                }
+            }
+        }
+        if self.staged_udp_bulk.is_none() && self.udp_bulk_open {
+            match self.udp_bulk.try_recv() {
+                Ok(frame) => self.staged_udp_bulk = Some(frame),
+                Err(mpsc::error::TryRecvError::Empty) => {}
+                Err(mpsc::error::TryRecvError::Disconnected) => self.udp_bulk_open = false,
             }
         }
         if self.staged_bulk.is_none() && self.bulk_open {
@@ -510,12 +657,7 @@ impl OutboundRx {
         !self.ordered_ready(frame)
     }
 
-    fn commit(&mut self, frame: Frame, from_high: bool) -> Frame {
-        if from_high {
-            self.consecutive_high = self.consecutive_high.saturating_add(1);
-        } else {
-            self.consecutive_high = 0;
-        }
+    fn commit_frame(&mut self, frame: Frame) -> Frame {
         match &frame {
             Frame::StreamOpen { stream_id, .. } => {
                 self.opened.insert(*stream_id);
@@ -524,12 +666,29 @@ impl OutboundRx {
                 self.tracker.data_emitted(*stream_id);
                 self.opened.insert(*stream_id);
             }
+            Frame::UdpDatagram { stream_id, .. } => {
+                self.tracker.data_emitted(*stream_id);
+            }
             Frame::StreamClose { stream_id, .. } => {
                 self.opened.remove(stream_id);
             }
             _ => {}
         }
         frame
+    }
+
+    fn commit(&mut self, frame: Frame, from_high: bool) -> Frame {
+        if from_high {
+            self.consecutive_high = self.consecutive_high.saturating_add(1);
+        } else {
+            self.consecutive_high = 0;
+        }
+        self.commit_frame(frame)
+    }
+
+    fn commit_bulk_turn(&mut self, frame: Frame) -> Frame {
+        self.consecutive_high = 0;
+        self.commit_frame(frame)
     }
 
     fn try_next(&mut self) -> Option<Frame> {
@@ -544,18 +703,38 @@ impl OutboundRx {
                 return Some(self.commit(frame, true));
             }
             let high_ready = self.staged_high.is_some();
+            let priority_ready = self.staged_udp_priority.is_some();
+            let udp_bulk_ready = self.staged_udp_bulk.is_some();
             let bulk_ready = self.staged_bulk.is_some();
-            if !high_ready && !bulk_ready {
+            if !high_ready && !priority_ready && !udp_bulk_ready && !bulk_ready {
                 return None;
             }
+            let any_high = high_ready || priority_ready || udp_bulk_ready;
             let bulk_emit_ready = self.staged_bulk.as_ref().is_none_or(|frame| match frame {
                 Frame::StreamData { stream_id, .. } => self.opened.contains(stream_id),
                 _ => true,
             });
-            if bulk_ready
-                && bulk_emit_ready
-                && (!high_ready || self.consecutive_high >= DEFAULT_MAX_CONSECUTIVE_HIGH)
+            let stream_bulk_ready = bulk_ready && bulk_emit_ready;
+            if self.consecutive_high >= DEFAULT_MAX_CONSECUTIVE_HIGH
+                && (stream_bulk_ready || udp_bulk_ready)
             {
+                let take_stream = match (stream_bulk_ready, udp_bulk_ready) {
+                    (true, false) => true,
+                    (false, true) => false,
+                    (true, true) => !self.prefer_udp_bulk_turn,
+                    (false, false) => false,
+                };
+                self.prefer_udp_bulk_turn = take_stream;
+                if take_stream {
+                    if let Some(frame) = self.staged_bulk.take() {
+                        return Some(self.commit(frame, false));
+                    }
+                } else if let Some(frame) = self.staged_udp_bulk.take() {
+                    return Some(self.commit_bulk_turn(frame));
+                }
+                continue;
+            }
+            if stream_bulk_ready && !any_high {
                 if let Some(frame) = self.staged_bulk.take() {
                     return Some(self.commit(frame, false));
                 }
@@ -571,6 +750,18 @@ impl OutboundRx {
                 }
                 continue;
             }
+            if priority_ready {
+                if let Some(frame) = self.staged_udp_priority.take() {
+                    return Some(self.commit(frame, true));
+                }
+                continue;
+            }
+            if udp_bulk_ready {
+                if let Some(frame) = self.staged_udp_bulk.take() {
+                    return Some(self.commit(frame, true));
+                }
+                continue;
+            }
             // Only bulk is staged and its stream was never opened explicitly
             // (manual tests); real streams always enqueue StreamOpen first.
             if let Some(frame) = self.staged_bulk.take() {
@@ -580,12 +771,14 @@ impl OutboundRx {
         }
     }
 
+    fn all_closed(&self) -> bool {
+        !self.high_open && !self.udp_priority_open && !self.udp_bulk_open && !self.bulk_open
+    }
+
     fn try_recv(&mut self) -> Result<Frame, mpsc::error::TryRecvError> {
         match self.try_next() {
             Some(frame) => Ok(frame),
-            None if !self.high_open && !self.bulk_open => {
-                Err(mpsc::error::TryRecvError::Disconnected)
-            }
+            None if self.all_closed() => Err(mpsc::error::TryRecvError::Disconnected),
             None => Err(mpsc::error::TryRecvError::Empty),
         }
     }
@@ -595,7 +788,7 @@ impl OutboundRx {
             if let Some(frame) = self.try_next() {
                 return Some(frame);
             }
-            if !self.high_open && !self.bulk_open {
+            if self.all_closed() {
                 return None;
             }
             tokio::select! {
@@ -603,6 +796,14 @@ impl OutboundRx {
                 frame = self.high.recv(), if self.high_open => match frame {
                     Some(frame) => self.staged_high = Some(frame),
                     None => self.high_open = false,
+                },
+                frame = self.udp_priority.recv(), if self.udp_priority_open => match frame {
+                    Some(frame) => self.staged_udp_priority = Some(frame),
+                    None => self.udp_priority_open = false,
+                },
+                frame = self.udp_bulk.recv(), if self.udp_bulk_open => match frame {
+                    Some(frame) => self.staged_udp_bulk = Some(frame),
+                    None => self.udp_bulk_open = false,
                 },
                 frame = self.bulk.recv(), if self.bulk_open => match frame {
                     Some(frame) => self.staged_bulk = Some(frame),
@@ -616,14 +817,18 @@ impl OutboundRx {
 fn outbound_channel(capacity: usize) -> (OutboundSender, OutboundRx) {
     let tracker = Arc::new(OutboundTracker::default());
     let (high_tx, high_rx) = mpsc::channel(capacity);
+    let (udp_priority_tx, udp_priority_rx) = mpsc::channel(capacity);
+    let (udp_bulk_tx, udp_bulk_rx) = mpsc::channel(capacity);
     let (bulk_tx, bulk_rx) = mpsc::channel(capacity);
     (
         OutboundSender {
             high: high_tx,
+            udp_priority: udp_priority_tx,
+            udp_bulk: udp_bulk_tx,
             bulk: bulk_tx,
             tracker: Arc::clone(&tracker),
         },
-        OutboundRx::new(high_rx, bulk_rx, tracker),
+        OutboundRx::new(high_rx, udp_priority_rx, udp_bulk_rx, bulk_rx, tracker),
     )
 }
 
@@ -1631,6 +1836,7 @@ pub struct V2MuxClient {
     bulk_epoch: AtomicU64,
     next_stream_id: AtomicU32,
     tracker: Arc<Mutex<HybridChannelTracker>>,
+    control_flow_hook: OnceLock<ControlFlowHook>,
 }
 
 fn snapshot_candidates(server_candidates: &RwLock<Vec<SocketAddr>>) -> Vec<SocketAddr> {
@@ -1717,7 +1923,13 @@ impl V2MuxClient {
             bulk_epoch: AtomicU64::new(0),
             next_stream_id: AtomicU32::new(1),
             tracker: Arc::new(Mutex::new(HybridChannelTracker::default())),
+            control_flow_hook: OnceLock::new(),
         })
+    }
+
+    /// Installs the one-shot Control-flow pre-open callback for this mux.
+    pub fn set_control_flow_hook(&self, hook: ControlFlowHook) {
+        let _ = self.control_flow_hook.set(hook);
     }
 
     /// Returns true when the `Control` lane is no longer usable.
@@ -1980,6 +2192,9 @@ impl V2MuxClient {
         let control_tracking = track_control.then(|| ControlTracking {
             tracker: Arc::clone(&self.tracker),
             target: target.clone(),
+            hook: self.control_flow_hook.get().cloned(),
+            started_at: None,
+            direct_preopen_triggered: false,
         });
         let map_guard = StreamMapGuard::new(Arc::clone(&lane.streams), stream_id);
         let open_frame = Frame::StreamOpen { stream_id, target };
@@ -2058,6 +2273,7 @@ impl V2MuxClient {
             rx,
             closed,
             close_code,
+            priority: Mutex::new(UdpPriorityTracker::default()),
         })
     }
 
@@ -2188,6 +2404,9 @@ impl V2MuxClient {
 struct ControlTracking {
     tracker: Arc<Mutex<HybridChannelTracker>>,
     target: TargetAddr,
+    hook: Option<ControlFlowHook>,
+    started_at: Option<Instant>,
+    direct_preopen_triggered: bool,
 }
 
 /// Async TCP stream multiplexed over a [`V2MuxClient`] lane.
@@ -2242,10 +2461,33 @@ impl V2TcpStream {
             return;
         }
         let previous = self.control_bytes_total;
-        self.control_bytes_total = previous.saturating_add(bytes);
+        let total = previous.saturating_add(bytes);
+        self.control_bytes_total = total;
         self.pending_control_bytes = self.pending_control_bytes.saturating_add(bytes);
+        let trigger = {
+            let Some(tracking) = self.control_tracking.as_mut() else {
+                return;
+            };
+            let started = *tracking.started_at.get_or_insert_with(Instant::now);
+            if !tracking.direct_preopen_triggered && total >= DIRECT_PREOPEN_THRESHOLD_BYTES {
+                if direct_preopen_rate_high(total, started.elapsed()) {
+                    tracking.direct_preopen_triggered = true;
+                    tracking
+                        .hook
+                        .clone()
+                        .map(|hook| (hook, tracking.target.clone()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((hook, target)) = trigger {
+            hook(target);
+        }
         if self.pending_control_bytes >= CONTROL_BYTES_FLUSH_THRESHOLD
-            || (previous < BULK_THRESHOLD_BYTES && self.control_bytes_total >= BULK_THRESHOLD_BYTES)
+            || (previous < BULK_THRESHOLD_BYTES && total >= BULK_THRESHOLD_BYTES)
         {
             self.flush_control_bytes();
         }
@@ -2513,6 +2755,7 @@ pub struct V2UdpStream {
     rx: mpsc::Receiver<StreamEvent>,
     closed: Arc<AtomicBool>,
     close_code: Arc<OnceLock<CloseCode>>,
+    priority: Mutex<UdpPriorityTracker>,
 }
 
 impl V2UdpStream {
@@ -2547,11 +2790,19 @@ impl V2UdpStream {
         if data.len() > MAX_FRAME_PAYLOAD {
             return Err(V2MuxError::PayloadTooLarge);
         }
-        match self.outbound.try_send(Frame::UdpDatagram {
-            stream_id: self.stream_id,
-            target,
-            data,
-        }) {
+        let class = self
+            .priority
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .classify(Instant::now(), target_port(&target), data.len());
+        match self.outbound.try_send_udp(
+            Frame::UdpDatagram {
+                stream_id: self.stream_id,
+                target,
+                data,
+            },
+            class,
+        ) {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Full(_)) => Err(V2MuxError::QueueFull),
             Err(mpsc::error::TrySendError::Closed(_)) => Err(V2MuxError::Closed),
@@ -2710,6 +2961,7 @@ mod tests {
             rx,
             closed: Arc::new(AtomicBool::new(false)),
             close_code,
+            priority: Mutex::new(UdpPriorityTracker::default()),
         };
         for _ in 0..UDP_RX_QUEUE {
             let reply = stream
@@ -2742,6 +2994,7 @@ mod tests {
             rx,
             closed: Arc::new(AtomicBool::new(false)),
             close_code: Arc::new(OnceLock::new()),
+            priority: Mutex::new(UdpPriorityTracker::default()),
         };
         let target_a = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 1001);
         let target_b = TargetAddr::Domain("example.com".to_owned(), 53);
@@ -3014,6 +3267,7 @@ mod tests {
             bulk_epoch: AtomicU64::new(0),
             next_stream_id: AtomicU32::new(1),
             tracker: Arc::new(Mutex::new(HybridChannelTracker::default())),
+            control_flow_hook: OnceLock::new(),
         }
     }
 
@@ -3059,6 +3313,7 @@ mod tests {
             bulk_epoch: AtomicU64::new(0),
             next_stream_id: AtomicU32::new(1),
             tracker: Arc::new(Mutex::new(HybridChannelTracker::default())),
+            control_flow_hook: OnceLock::new(),
         };
         assert!(!client.is_closed());
         client.abort();
@@ -3312,6 +3567,9 @@ mod tests {
         stream.control_tracking = Some(ControlTracking {
             tracker: Arc::clone(&tracker),
             target: target.clone(),
+            hook: None,
+            started_at: Some(Instant::now()),
+            direct_preopen_triggered: false,
         });
 
         stream.record_control_bytes(CONTROL_BYTES_FLUSH_THRESHOLD - 1);
@@ -3337,6 +3595,9 @@ mod tests {
         heavy_stream.control_tracking = Some(ControlTracking {
             tracker: Arc::clone(&heavy_tracker),
             target: heavy_target.clone(),
+            hook: None,
+            started_at: Some(Instant::now()),
+            direct_preopen_triggered: false,
         });
         heavy_tracker
             .lock()
@@ -3366,6 +3627,9 @@ mod tests {
         drop_stream.control_tracking = Some(ControlTracking {
             tracker: Arc::clone(&drop_tracker),
             target: drop_target.clone(),
+            hook: None,
+            started_at: Some(Instant::now()),
+            direct_preopen_triggered: false,
         });
         drop_stream.record_control_bytes(120);
         assert_eq!(drop_tracker.lock().expect("tracker lock").stream_count(), 0);
@@ -4785,6 +5049,7 @@ mod tests {
             rx,
             closed: Arc::new(AtomicBool::new(false)),
             close_code: Arc::new(OnceLock::new()),
+            priority: Mutex::new(UdpPriorityTracker::default()),
         };
         drop(stream);
 
@@ -5333,12 +5598,12 @@ mod tests {
                 stream_id: 3,
                 target: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443),
             },
+            Frame::Ping { seq: 2 },
             Frame::UdpDatagram {
                 stream_id: 4,
                 target: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 53),
                 data: Bytes::from_static(b"dns"),
             },
-            Frame::Ping { seq: 2 },
             Frame::StreamData {
                 stream_id: 3,
                 data: Bytes::from_static(b"hello vectored world"),
@@ -6210,5 +6475,427 @@ mod tests {
         .await
         .expect("reader progress must refresh the socket budget");
         lane.abort();
+    }
+
+    #[test]
+    fn direct_preopen_rate_helper_uses_threshold_and_elapsed() {
+        assert!(!direct_preopen_rate_high(
+            DIRECT_PREOPEN_THRESHOLD_BYTES - 1,
+            Duration::from_millis(1)
+        ));
+        assert!(direct_preopen_rate_high(
+            DIRECT_PREOPEN_THRESHOLD_BYTES,
+            Duration::from_millis(100)
+        ));
+        assert!(direct_preopen_rate_high(
+            DIRECT_PREOPEN_THRESHOLD_BYTES,
+            Duration::ZERO
+        ));
+        assert!(!direct_preopen_rate_high(
+            DIRECT_PREOPEN_THRESHOLD_BYTES,
+            Duration::from_secs(1)
+        ));
+        assert!(direct_preopen_rate_high(
+            DIRECT_PREOPEN_RATE_BYTES_PER_SEC,
+            Duration::from_secs(1)
+        ));
+    }
+
+    #[test]
+    fn udp_priority_classifier_uses_ports_length_and_rate_window() {
+        let base = Instant::now();
+        let mut tracker = UdpPriorityTracker::default();
+        assert_eq!(tracker.classify(base, 53, 128), UdpClass::Priority);
+        assert_eq!(
+            tracker.classify(base + Duration::from_millis(10), 3478, 512),
+            UdpClass::Priority
+        );
+        assert_eq!(
+            tracker.classify(base + Duration::from_millis(20), 5349, 1200),
+            UdpClass::Priority
+        );
+        assert_eq!(
+            tracker.classify(base + Duration::from_millis(30), 443, 1024),
+            UdpClass::Bulk
+        );
+        assert_eq!(
+            tracker.classify(base + Duration::from_millis(40), 9, 100),
+            UdpClass::Priority
+        );
+
+        let mut high_rate = UdpPriorityTracker::default();
+        for _ in 0..512 {
+            assert_eq!(high_rate.classify(base, 9, 512), UdpClass::Priority);
+        }
+        assert_eq!(high_rate.classify(base, 9, 512), UdpClass::Bulk);
+        assert_eq!(high_rate.classify(base, 53, 64), UdpClass::Bulk);
+        assert_eq!(
+            high_rate.classify(base + UDP_PRIORITY_RATE_WINDOW, 53, 64),
+            UdpClass::Priority,
+            "idle window reset restores low-rate priority"
+        );
+    }
+
+    #[tokio::test]
+    async fn control_flow_hook_fires_once_at_threshold_only_when_fast() {
+        let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443);
+        let count = Arc::new(AtomicUsize::new(0));
+        let hook_count = Arc::clone(&count);
+        let expected_target = target.clone();
+        let hook: ControlFlowHook = Arc::new(move |seen| {
+            assert_eq!(seen, expected_target);
+            hook_count.fetch_add(1, Ordering::AcqRel);
+        });
+        let tracker = Arc::new(Mutex::new(HybridChannelTracker::default()));
+        let (outbound, _outbound_rx) = outbound_channel(8);
+        let (_tx, rx) = mpsc::channel::<StreamEvent>(1);
+        let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let mut fast = test_tcp_stream(11, outbound, streams, rx, Arc::new(OnceLock::new()));
+        fast.control_tracking = Some(ControlTracking {
+            tracker: Arc::clone(&tracker),
+            target: target.clone(),
+            hook: Some(hook),
+            started_at: None,
+            direct_preopen_triggered: false,
+        });
+        for _ in 0..16 {
+            fast.record_control_bytes(16 * 1024);
+        }
+        assert_eq!(count.load(Ordering::Acquire), 1);
+        drop(fast);
+
+        let slow_count = Arc::new(AtomicUsize::new(0));
+        let hook_slow_count = Arc::clone(&slow_count);
+        let slow_hook: ControlFlowHook = Arc::new(move |_| {
+            hook_slow_count.fetch_add(1, Ordering::AcqRel);
+        });
+        let slow_tracker = Arc::new(Mutex::new(HybridChannelTracker::default()));
+        let (outbound, _outbound_rx) = outbound_channel(8);
+        let (_tx, rx) = mpsc::channel::<StreamEvent>(1);
+        let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let mut slow = test_tcp_stream(12, outbound, streams, rx, Arc::new(OnceLock::new()));
+        slow.control_tracking = Some(ControlTracking {
+            tracker: slow_tracker,
+            target,
+            hook: Some(slow_hook),
+            started_at: Instant::now().checked_sub(Duration::from_secs(2)),
+            direct_preopen_triggered: false,
+        });
+        for _ in 0..16 {
+            slow.record_control_bytes(16 * 1024);
+        }
+        assert_eq!(
+            slow_count.load(Ordering::Acquire),
+            0,
+            "slow flow must not trigger pre-open"
+        );
+    }
+
+    #[tokio::test]
+    async fn outbound_receiver_orders_control_priority_udp_bulk_udp_and_stream_data() {
+        let (outbound, mut rx) = outbound_channel(64);
+        let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443);
+        outbound
+            .try_send(Frame::StreamOpen {
+                stream_id: 1,
+                target: target.clone(),
+            })
+            .expect("queue open");
+        outbound
+            .try_send(Frame::StreamData {
+                stream_id: 1,
+                data: Bytes::from_static(b"bulk-data"),
+            })
+            .expect("queue stream data");
+        outbound
+            .try_send_udp(
+                Frame::UdpDatagram {
+                    stream_id: 2,
+                    target: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443),
+                    data: Bytes::from_static(b"bulk-udp"),
+                },
+                UdpClass::Bulk,
+            )
+            .expect("queue bulk udp");
+        outbound
+            .try_send_udp(
+                Frame::UdpDatagram {
+                    stream_id: 3,
+                    target: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 53),
+                    data: Bytes::from_static(b"dns"),
+                },
+                UdpClass::Priority,
+            )
+            .expect("queue priority udp");
+        outbound
+            .try_send(Frame::Ping { seq: 7 })
+            .expect("queue ping");
+
+        let mut frames = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            frames.push(frame);
+        }
+        let position =
+            |pred: &dyn Fn(&Frame) -> bool| frames.iter().position(pred).expect("present");
+        let ping = position(&|frame| matches!(frame, Frame::Ping { seq: 7 }));
+        let priority = position(
+            &|frame| matches!(frame, Frame::UdpDatagram { data, .. } if data.as_ref() == b"dns"),
+        );
+        let bulk_udp = position(
+            &|frame| matches!(frame, Frame::UdpDatagram { data, .. } if data.as_ref() == b"bulk-udp"),
+        );
+        let stream_data = position(
+            &|frame| matches!(frame, Frame::StreamData { data, .. } if data.as_ref() == b"bulk-data"),
+        );
+        assert!(ping < priority, "control must precede priority UDP");
+        assert!(
+            priority < bulk_udp,
+            "priority UDP must precede bulk UDP and StreamData"
+        );
+        assert!(
+            bulk_udp < stream_data,
+            "bulk UDP must precede bulk StreamData"
+        );
+    }
+
+    #[tokio::test]
+    async fn m8_forces_alternating_stream_data_and_bulk_udp_turns() {
+        let (outbound, mut rx) = outbound_channel(256);
+        let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443);
+        outbound
+            .try_send(Frame::StreamOpen {
+                stream_id: 1,
+                target: target.clone(),
+            })
+            .expect("queue open");
+        outbound
+            .try_send(Frame::StreamData {
+                stream_id: 1,
+                data: Bytes::from_static(b"stream-1"),
+            })
+            .expect("queue stream 1");
+        outbound
+            .try_send(Frame::StreamData {
+                stream_id: 1,
+                data: Bytes::from_static(b"stream-2"),
+            })
+            .expect("queue stream 2");
+        for marker in [b"bulk-udp-1".as_slice(), b"bulk-udp-2".as_slice()] {
+            outbound
+                .try_send_udp(
+                    Frame::UdpDatagram {
+                        stream_id: 2,
+                        target: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443),
+                        data: Bytes::copy_from_slice(marker),
+                    },
+                    UdpClass::Bulk,
+                )
+                .expect("queue bulk udp");
+        }
+        // Enough high frames for repeated M8 forced turns.
+        for seq in 0..96 {
+            outbound.try_send(Frame::Ping { seq }).expect("queue ping");
+        }
+        let mut frames = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            frames.push(frame);
+        }
+        let pos = |needle: &[u8]| {
+            frames
+                .iter()
+                .position(|frame| match frame {
+                    Frame::StreamData { data, .. } | Frame::UdpDatagram { data, .. } => {
+                        data.as_ref() == needle
+                    }
+                    _ => false,
+                })
+                .expect("ready frame must be emitted")
+        };
+        let order = [
+            pos(b"stream-1"),
+            pos(b"bulk-udp-1"),
+            pos(b"stream-2"),
+            pos(b"bulk-udp-2"),
+        ];
+        assert!(
+            order.windows(2).all(|pair| pair[0] < pair[1]),
+            "M8 forced turns must alternate StreamData and bulk UDP, got {order:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn outbound_receiver_bounds_priority_udp_burst_before_stream_data() {
+        let (outbound, mut rx) = outbound_channel(DEFAULT_MAX_CONSECUTIVE_HIGH + 8);
+        let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443);
+        outbound
+            .try_send(Frame::StreamOpen {
+                stream_id: 1,
+                target,
+            })
+            .expect("queue open");
+        outbound
+            .try_send(Frame::StreamData {
+                stream_id: 1,
+                data: Bytes::from_static(b"bulk"),
+            })
+            .expect("queue bulk data");
+        let udp_burst = DEFAULT_MAX_CONSECUTIVE_HIGH + 4;
+        for seq in 0..udp_burst {
+            outbound
+                .try_send_udp(
+                    Frame::UdpDatagram {
+                        stream_id: 2,
+                        target: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 53),
+                        data: Bytes::from(vec![seq as u8; 32]),
+                    },
+                    UdpClass::Priority,
+                )
+                .expect("queue priority udp");
+        }
+        let mut frames = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            frames.push(frame);
+        }
+        let data_index = frames
+            .iter()
+            .position(|frame| matches!(frame, Frame::StreamData { stream_id: 1, .. }))
+            .expect("bulk data must not be starved");
+        assert_eq!(data_index, DEFAULT_MAX_CONSECUTIVE_HIGH);
+        assert!(matches!(frames[0], Frame::StreamOpen { .. }));
+        assert!(
+            frames[1..data_index]
+                .iter()
+                .all(|frame| matches!(frame, Frame::UdpDatagram { .. }))
+        );
+    }
+
+    #[tokio::test]
+    async fn udp_stream_moves_high_rate_small_packets_to_bulk_class() {
+        let (outbound, mut rx) = outbound_channel(600);
+        let closer = test_closer(outbound.clone());
+        let (_tx, low_rate_rx) = mpsc::channel::<StreamEvent>(1);
+        let low_rate = V2UdpStream {
+            stream_id: 10,
+            target: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 53),
+            outbound: outbound.clone(),
+            closer: closer.clone(),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            lane_closed: Arc::new(AtomicBool::new(false)),
+            rx: low_rate_rx,
+            closed: Arc::new(AtomicBool::new(false)),
+            close_code: Arc::new(OnceLock::new()),
+            priority: Mutex::new(UdpPriorityTracker::default()),
+        };
+        low_rate
+            .send_to(
+                TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 53),
+                Bytes::from_static(b"dns"),
+            )
+            .expect("send dns");
+        let (_tx, stream_rx) = mpsc::channel::<StreamEvent>(1);
+        let stream = V2UdpStream {
+            stream_id: 9,
+            target: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 9),
+            outbound,
+            closer,
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            lane_closed: Arc::new(AtomicBool::new(false)),
+            rx: stream_rx,
+            closed: Arc::new(AtomicBool::new(false)),
+            close_code: Arc::new(OnceLock::new()),
+            priority: Mutex::new(UdpPriorityTracker::default()),
+        };
+        let zero = Bytes::from(vec![0u8; 512]);
+        for _ in 0..512 {
+            stream
+                .send_to(TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 9), zero.clone())
+                .expect("send low-rate small udp");
+        }
+        let unique = Bytes::from(vec![0xEEu8; 512]);
+        stream
+            .send_to(TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 9), unique)
+            .expect("send high-rate datagram");
+
+        let mut frames = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            frames.push(frame);
+        }
+        assert_eq!(frames.len(), 514);
+        assert!(
+            matches!(
+                &frames[0],
+                Frame::UdpDatagram {
+                    target: TargetAddr::Ipv4(_, 53),
+                    ..
+                }
+            ),
+            "first low-rate DNS datagram must stay priority"
+        );
+        let bulk_index = frames
+            .iter()
+            .position(|frame| {
+                matches!(frame, Frame::UdpDatagram { data, .. } if data.first() == Some(&0xEE))
+            })
+            .expect("high-rate datagram present");
+        assert_eq!(
+            bulk_index, DEFAULT_MAX_CONSECUTIVE_HIGH,
+            "high-rate datagram is bulk class and M8 still forces it after 32 high frames"
+        );
+        assert!(
+            frames[1..bulk_index].iter().all(
+                |frame| matches!(frame, Frame::UdpDatagram { data, .. } if data.first() == Some(&0))
+            ),
+            "low-rate small datagrams remain priority ahead of bulk class"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_close_does_not_overtake_queued_udp_for_same_stream() {
+        let (outbound, mut rx) = outbound_channel(8);
+        let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 53);
+        outbound
+            .try_send_udp(
+                Frame::UdpDatagram {
+                    stream_id: 5,
+                    target: target.clone(),
+                    data: Bytes::from_static(b"priority"),
+                },
+                UdpClass::Priority,
+            )
+            .expect("queue priority udp");
+        outbound
+            .try_send_udp(
+                Frame::UdpDatagram {
+                    stream_id: 5,
+                    target,
+                    data: Bytes::from_static(b"bulk"),
+                },
+                UdpClass::Bulk,
+            )
+            .expect("queue bulk udp");
+        outbound
+            .try_send(Frame::StreamClose {
+                stream_id: 5,
+                code: CloseCode::Normal,
+            })
+            .expect("queue close");
+
+        let mut frames = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            frames.push(frame);
+        }
+        assert_eq!(frames.len(), 3);
+        let close_index = frames
+            .iter()
+            .position(|frame| matches!(frame, Frame::StreamClose { stream_id: 5, .. }))
+            .expect("close present");
+        assert_eq!(
+            close_index, 2,
+            "close must follow all queued UDP for the stream"
+        );
+        assert!(
+            matches!(&frames[0], Frame::UdpDatagram { data, .. } if data.as_ref() == b"priority")
+        );
+        assert!(matches!(&frames[1], Frame::UdpDatagram { data, .. } if data.as_ref() == b"bulk"));
     }
 }
