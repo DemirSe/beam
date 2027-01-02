@@ -166,8 +166,7 @@ impl Default for DnsSection {
     }
 }
 
-/// User-tunable limits. The UDP mux shard count is intentionally not a
-/// user knob here: it is fixed by profile, see `docs/COMPATIBILITY.md`.
+/// User-tunable limits.
 #[derive(Clone, Debug)]
 pub struct LimitsSection {
     pub max_tcp_connections: usize,

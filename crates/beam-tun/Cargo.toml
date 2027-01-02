@@ -10,7 +10,6 @@ publish = false
 beam-core = { workspace = true }
 beam-sys = { path = "../beam-sys" }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
-rustls-pki-types = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }

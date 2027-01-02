@@ -192,8 +192,8 @@ mod tests {
 
     #[test]
     fn one_source_can_hold_the_whole_global_bound() {
-        // The production cover limiter uses one value for both bounds; a single
-        // source must reach it without a per-source rejection.
+        // The pre-auth limiter can use equal global and per-source bounds; a
+        // single source must reach it without a per-source rejection.
         let limiter = Arc::new(IpLimiter::new(32, 32));
         let mut permits = Vec::new();
         for _ in 0..32 {

@@ -179,11 +179,11 @@ CAUTION: A wrong push to prod can stop the production host.
 - Use a short conventional-commit message.
 
 ```text
-feat(reality): authenticate client hello
-fix(xudp): reject zero-length frames
+feat(v2): authenticate client hello
+fix(frame): reject zero-length frames
 perf(relay): batch splice wakeups
-docs(scope): record the single-user constraint
-test(vision): cover padding flush
+docs(scope): record the personal multi-identity limit
+test(direct): cover half-close flush
 ```
 
 - Keep each commit to one concern.
