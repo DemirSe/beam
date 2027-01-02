@@ -1279,6 +1279,14 @@ mod tests {
 
     const TEST_SNI: &str = "whatsapp.net";
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn read_sysctl(name: &str) -> usize {
+        std::fs::read_to_string(format!("/proc/sys/net/core/{name}"))
+            .ok()
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(212_992)
+    }
+
     fn test_key(seed: u8) -> [u8; AUTH_KEY_LEN] {
         let mut key = [0u8; AUTH_KEY_LEN];
         for (index, byte) in key.iter_mut().enumerate() {
@@ -1589,18 +1597,15 @@ mod tests {
             assert!((lowat_min..=lowat_max).contains(&lowat));
             let recv = beam_sys::get_udp_recv_buffer(fd).expect("read SO_RCVBUF");
             let send = beam_sys::get_udp_send_buffer(fd).expect("read SO_SNDBUF");
-            let rmem_max: usize = std::fs::read_to_string("/proc/sys/net/core/rmem_max")
-                .ok()
-                .and_then(|value| value.trim().parse().ok())
-                .unwrap_or(212_992);
-            let expected_recv = CONTROL_RECV_BUFFER.min(rmem_max.saturating_mul(2));
+            let expected_recv = CONTROL_RECV_BUFFER.min(read_sysctl("rmem_max").saturating_mul(2));
+            let expected_send = CONTROL_SEND_BUFFER.min(read_sysctl("wmem_max").saturating_mul(2));
             assert!(
-                recv >= expected_recv.saturating_mul(3) / 4,
-                "Control recv window too small: {recv} (expected ~{expected_recv})"
+                recv.abs_diff(expected_recv) <= 8192,
+                "Control recv mismatch: {recv} vs {expected_recv}"
             );
             assert!(
-                (CONTROL_SEND_BUFFER / 2..=CONTROL_SEND_BUFFER).contains(&send),
-                "Control send buffer out of range: {send}"
+                send.abs_diff(expected_send) <= 8192,
+                "Control send mismatch: {send} vs {expected_send}"
             );
             assert_eq!(
                 session
@@ -1630,16 +1635,19 @@ mod tests {
             let fd = session.stream.get_ref().0.as_raw_fd();
             let recv = beam_sys::get_udp_recv_buffer(fd).expect("read SO_RCVBUF");
             let send = beam_sys::get_udp_send_buffer(fd).expect("read SO_SNDBUF");
+            let expected_recv = (64 * 1024).min(read_sysctl("rmem_max").saturating_mul(2));
+            let expected_send = (32 * 1024).min(read_sysctl("wmem_max").saturating_mul(2));
             assert!(
-                (48 * 1024..=72 * 1024).contains(&recv),
-                "bulk recv budget mismatch: {recv}"
+                recv.abs_diff(expected_recv) <= 8192,
+                "bulk recv budget mismatch: {recv} vs {expected_recv}"
             );
             assert!(
-                (24 * 1024..=36 * 1024).contains(&send),
-                "bulk send budget mismatch: {send}"
+                send.abs_diff(expected_send) <= 8192,
+                "bulk send budget mismatch: {send} vs {expected_send}"
             );
             let (lowat_min, lowat_max) = lane_lowat_range(ChannelKind::Bulk);
             let lowat = beam_sys::get_tcp_notsent_lowat(fd).expect("read notsent lowat");
+            assert_eq!(lowat, initial_lowat(ChannelKind::Bulk));
             assert!((lowat_min..=lowat_max).contains(&lowat));
             drop(session);
             server_task.abort();

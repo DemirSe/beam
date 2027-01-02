@@ -379,8 +379,8 @@ mod tests {
 
     use super::{
         CONTROL_LOWAT, CONTROL_RECV_BUFFER, CONTROL_SEND_BUFFER, ChannelKind, DEFAULT_RECV_BUDGET,
-        DEFAULT_SEND_BUDGET, HEAVY_LOWAT, MIN_EFFECTIVE_BUFFER, SocketBudget, initial_lowat,
-        lane_caps, lane_lowat_range, request_for,
+        DEFAULT_SEND_BUDGET, HEAVY_LOWAT, LOW_RTT_RECV_FLOOR, MIN_EFFECTIVE_BUFFER, SocketBudget,
+        initial_lowat, lane_caps, lane_lowat_range, request_for,
     };
 
     fn loopback_pair() -> (TcpStream, TcpStream) {
@@ -423,6 +423,70 @@ mod tests {
         assert!(is_low_rtt(30_000, 4_999));
         assert!(!is_low_rtt(30_000, 5_001));
         assert!(!is_low_rtt(30_000, 0));
+    }
+
+    #[test]
+    fn default_budgets_match_documented_literals() {
+        assert_eq!(DEFAULT_RECV_BUDGET, 12 * 1024 * 1024);
+        assert_eq!(DEFAULT_SEND_BUDGET, 1536 * 1024);
+        assert_eq!(CONTROL_RECV_BUFFER, 1536 * 1024);
+        assert_eq!(CONTROL_SEND_BUFFER, 128 * 1024);
+        assert_eq!(CONTROL_LOWAT, 32 * 1024);
+        assert_eq!(HEAVY_LOWAT, 256 * 1024);
+        assert_eq!(LOW_RTT_RECV_FLOOR, 1024 * 1024);
+        assert_eq!(MIN_EFFECTIVE_BUFFER, 8 * 1024);
+        assert_eq!(
+            lane_caps(
+                ChannelKind::Control,
+                true,
+                64,
+                DEFAULT_RECV_BUDGET,
+                DEFAULT_SEND_BUDGET,
+                LOW_RTT_RECV_FLOOR
+            ),
+            (1536 * 1024, 128 * 1024)
+        );
+        assert_eq!(
+            lane_caps(
+                ChannelKind::Bulk,
+                false,
+                1,
+                DEFAULT_RECV_BUDGET,
+                DEFAULT_SEND_BUDGET,
+                LOW_RTT_RECV_FLOOR
+            ),
+            (12 * 1024 * 1024, 1536 * 1024)
+        );
+        assert_eq!(
+            lane_caps(
+                ChannelKind::Direct,
+                false,
+                4,
+                DEFAULT_RECV_BUDGET,
+                DEFAULT_SEND_BUDGET,
+                LOW_RTT_RECV_FLOOR
+            ),
+            (3 * 1024 * 1024, 384 * 1024)
+        );
+        assert_eq!(
+            lane_caps(
+                ChannelKind::Direct,
+                true,
+                32,
+                DEFAULT_RECV_BUDGET,
+                DEFAULT_SEND_BUDGET,
+                LOW_RTT_RECV_FLOOR
+            ),
+            (1024 * 1024, 48 * 1024)
+        );
+        let budget = SocketBudget::new();
+        let state = budget
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(state.recv_budget, 12 * 1024 * 1024);
+        assert_eq!(state.send_budget, 1536 * 1024);
+        assert_eq!(state.low_rtt_recv_floor, 1024 * 1024);
     }
 
     #[test]
