@@ -247,20 +247,33 @@ not the listening socket.
   consecutive TFO connect/handshake timeouts, or two non-TFO fallback wins
   while the TFO primary attempt is still pending, disable TFO for 10 minutes;
   a winning TFO dial clears the consecutive count. After connect, sockets set
-  `TCP_NODELAY`; Linux/Android also set `TCP_QUICKACK` and
-  `TCP_NOTSENT_LOWAT=256 KiB`, and Linux/Android/Windows set
+  `TCP_NODELAY`; Linux/Android also set `TCP_QUICKACK` and a lane-based
+  `TCP_NOTSENT_LOWAT` inside `16..=32 KiB` for `Control` and `32..=64 KiB` for
+  `Bulk`/`Direct`, starting at the lane maximum. The server keeps 32 KiB on
+  `Control` and 64 KiB on `Bulk`/`Direct`. Linux/Android/Windows set
   `TCP_USER_TIMEOUT` equal to `V2ClientConfig::upstream_tcp_user_timeout`
-  (30 s desktop default). On Linux/Android, the `Control` socket also
-  requests an effective 1.5 MiB receive window and 128 KiB send buffer (the
-  kernel doubles the halved request). `Bulk` and `Direct` sockets share one
-  effective 12 MiB receive and 1.5 MiB send budget split across the active
-  heavy sockets and rebalanced when a socket opens or closes, so one heavy
-  flow gets the full budget and concurrent wide-area heavy flows still sum to
-  one bounded window. Low-RTT heavy sockets (measured RTT at most 5 ms) keep
-  at least a 1 MiB receive window each so loopback/LAN throughput is not
-  capped. Each client lane's outbound queues hold 16 frames per
-  priority lane (256 KiB at the frame cap), which bounds same-lane buffering
-  ahead of an interactive frame. The Android engine config applies its 60 s
+  (30 s desktop default). On Linux/Android, `Control` has independent effective
+  upper caps of 1.5 MiB receive and 128 KiB send; `Bulk` and `Direct` share one
+  effective 12 MiB receive and 1.5 MiB send pool split across the active heavy
+  sockets and rebalanced when a socket opens or closes, with a 1 MiB receive
+  floor for low-RTT heavy sockets (measured RTT at most 5 ms). Each registered
+  socket keeps separate receive and send targets of 1.25 times its live BDP.
+  The receive target uses observed RX bytes over a progress window anchored at
+  the first byte; the send target and `TCP_NOTSENT_LOWAT` use observed TX
+  bytes, `TCP_INFO` `bytes_acked` delta, and kernel `delivery_rate`, with
+  `min_rtt` (falling back to `rtt`). A direction with no progress keeps its
+  previous target, so download and upload rates do not size each other.
+  Missing or zero-throughput samples keep the lane cap. Each option applies
+  only when its clamped value changes by more than 17% from the last applied
+  value; the first application always applies. Sampling runs synchronously
+  only on existing data-path progress every 256 KiB in the mux reader/writer
+  tasks and `Direct` read/write polls; an idle gap before the window does not
+  dilute the rate. There are no timers, loops, or background tasks, and no
+  data progress causes no sample or wakeup, including in ScreenOff mode.
+  Socket-budget state is O(1) per socket, the active heavy-socket count is
+  cached in O(1), and entries are removed when the guard drops. Each client
+  lane's outbound queues hold 16 frames per priority lane (256 KiB at the
+  frame cap), which bounds same-lane buffering ahead of an interactive frame. The Android engine config applies its 60 s
   mobile policy to the v2 client: `io_timeout = 60 s` and
   `upstream_tcp_user_timeout = 60 s`, including the socket protector. Option
   failures log at `debug` and never abort the dial. The socket protector still
@@ -602,10 +615,25 @@ keeps the `1.1.1.1` UDP/53 fallback.
   `TCP_MAXSEG=1400` applies on Android production and Linux test builds. After
   connect the client sets `TCP_NODELAY`; Linux/Android also set `TCP_QUICKACK`
   and `TCP_USER_TIMEOUT` from `V2ClientConfig` (30 s desktop default, 60 s on
-  Android). On Linux/Android the client sets `TCP_NOTSENT_LOWAT=256 KiB`; the
-  Windows client leaves it unset. Linux/Android `Control` requests effective
-  1.5 MiB receive and 128 KiB send buffers; `Bulk` and `Direct` share the
-  12 MiB receive / 1.5 MiB send `SocketBudget`. The client does not force
+  Android). On Linux/Android the client sets `TCP_NOTSENT_LOWAT` inside
+  `16..=32 KiB` for `Control` and `32..=64 KiB` for `Bulk`/`Direct`; the
+  Windows client leaves it unset. Linux/Android `Control` has independent
+  effective 1.5 MiB receive and 128 KiB send upper caps; `Bulk` and `Direct`
+  share the 12 MiB receive / 1.5 MiB send `SocketBudget`, with a 1 MiB receive
+  floor for low-RTT heavy sockets. Receive and send caps are adaptive
+  separately: receive uses observed RX bytes over a progress window anchored at
+  the first byte, and send/lowat use observed TX bytes plus `TCP_INFO`
+  `bytes_acked` delta and `delivery_rate`, with `min_rtt` (falling back to
+  `rtt`). Each target is 1.25 times the live BDP, clamped to its hard minimum
+  and lane cap; a direction without progress keeps its previous target and
+  missing/zero-throughput samples keep the lane cap. Receive, send, and lowat
+  options change only when the clamped value moves by more than 17% from the
+  last applied value; the first application always applies. Samples run
+  synchronously only after 256 KiB of data-path progress in the mux
+  reader/writer tasks and `Direct` read/write polls, so idle gaps do not dilute
+  the rate and there are no timers or background tasks; no data progress does
+  no work or wakeups (including ScreenOff). Per-socket state and the heavy
+  socket count are O(1); entries are removed on guard drop. The client does not force
   `TCP_CONGESTION`, keepalive, or `SO_MAX_PACING_RATE`. `TCP_INFO` uses the
   verified 232-byte Linux 6.1 / Android common 6.1 layout; compile-time
   size/offset assertions guard the struct and the kernel's `returned_len` is

@@ -25,6 +25,8 @@ use super::frame::{
     AuthCode, ChannelKind, Frame, FrameError, MAX_ENCODED_FRAME_LEN, TargetAddr, decode_frame,
     encode_frame_prefixed, read_frame_max, read_frame_with_buf, write_frame, write_frame_with_buf,
 };
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use super::socket_budget::initial_lowat;
 use super::socket_budget::{SocketBudget, SocketBudgetGuard};
 use super::{AUTH_KEY_LEN, NONCE_LEN, PROTOCOL_VERSION};
 pub use crate::socket::SocketProtector;
@@ -54,23 +56,11 @@ const UPSTREAM_TCP_MSS: u16 = 1400;
 /// Default upstream `TCP_USER_TIMEOUT`.
 const UPSTREAM_TCP_USER_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Initial upstream `TCP_NOTSENT_LOWAT`.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const UPSTREAM_TCP_NOTSENT_LOWAT: u32 = 256 * 1024;
-/// Effective Control receive window (kernel doubles the request).
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const CONTROL_RECV_BUFFER: usize = 1536 * 1024;
-/// Effective Control send buffer (kernel doubles the request).
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const CONTROL_SEND_BUFFER: usize = 128 * 1024;
-
 /// Once-per-process diagnostics for best-effort v2 socket option failures.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 static V2_TCP_FASTOPEN_CONNECT_LOGGED: AtomicBool = AtomicBool::new(false);
 #[cfg(any(target_os = "linux", target_os = "android"))]
 static V2_TCP_QUICKACK_LOGGED: AtomicBool = AtomicBool::new(false);
-#[cfg(any(target_os = "linux", target_os = "android"))]
-static V2_TCP_NOTSENT_LOWAT_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// Errors returned by Beam v2 client operations.
 ///
@@ -252,7 +242,7 @@ pub struct V2Session {
     /// True when the Direct TCP socket already has the Linux kTLS ULP
     /// attached without keys. See `prepare_direct_ktls_ulp`.
     ktls_ulp_attached: bool,
-    /// Shared outer-socket budget registration for Bulk/Direct lanes.
+    /// Shared outer-socket budget registration for this lane.
     socket_guard: Option<SocketBudgetGuard>,
 }
 
@@ -654,15 +644,13 @@ impl V2Session {
         .map_err(|_| V2ClientError::Timeout)??;
 
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        let socket_guard = if matches!(channel, ChannelKind::Bulk | ChannelKind::Direct) {
+        let socket_guard = {
             let fd = raw_socket(stream.get_ref().0);
-            config.socket_budget.register(fd)
-        } else {
-            None
+            config.socket_budget.register(fd, channel)
         };
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let socket_guard = {
-            let _ = &config.socket_budget;
+            let _ = (&config.socket_budget, channel);
             None
         };
         Ok(Self {
@@ -1177,18 +1165,8 @@ fn apply_post_connect_tuning(
         );
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        if let Err(err) = beam_sys::set_tcp_notsent_lowat(fd, UPSTREAM_TCP_NOTSENT_LOWAT) {
-            log_v2_option_once(&V2_TCP_NOTSENT_LOWAT_LOGGED, &err, "TCP_NOTSENT_LOWAT");
-        }
-        if matches!(channel, ChannelKind::Control) {
-            if let Err(err) = beam_sys::set_socket_recv_buffer(fd, CONTROL_RECV_BUFFER / 2) {
-                tracing::debug!(error = %err, "failed to set v2 Control SO_RCVBUF");
-            }
-            if let Err(err) = beam_sys::set_socket_send_buffer(fd, CONTROL_SEND_BUFFER / 2) {
-                tracing::debug!(error = %err, "failed to set v2 Control SO_SNDBUF");
-            }
-        }
+    if let Err(err) = beam_sys::set_tcp_notsent_lowat(fd, initial_lowat(channel)) {
+        super::socket_budget::log_lowat_option_error(&err);
     }
 }
 
@@ -1265,6 +1243,10 @@ mod tests {
     use super::*;
     use crate::v2::auth::{IdentityStore, UserIdentity};
     use crate::v2::server::{V2ServerConfig, handle_connection};
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    use crate::v2::socket_budget::{
+        CONTROL_RECV_BUFFER, CONTROL_SEND_BUFFER, initial_lowat, lane_lowat_range,
+    };
     use crate::v2::tls::{build_client_config_pinned, build_server_config, generate_self_signed};
 
     const TEST_SNI: &str = "whatsapp.net";
@@ -1513,25 +1495,10 @@ mod tests {
                 beam_sys::get_tcp_user_timeout(fd).expect("read user timeout"),
                 UPSTREAM_TCP_USER_TIMEOUT
             );
-            assert_eq!(
-                beam_sys::get_tcp_notsent_lowat(fd).expect("read notsent lowat"),
-                UPSTREAM_TCP_NOTSENT_LOWAT
-            );
-            let recv = beam_sys::get_udp_recv_buffer(fd).expect("read SO_RCVBUF");
-            let send = beam_sys::get_udp_send_buffer(fd).expect("read SO_SNDBUF");
-            let rmem_max: usize = std::fs::read_to_string("/proc/sys/net/core/rmem_max")
-                .ok()
-                .and_then(|value| value.trim().parse().ok())
-                .unwrap_or(212_992);
-            let expected_recv = CONTROL_RECV_BUFFER.min(rmem_max.saturating_mul(2));
-            assert!(
-                recv >= expected_recv.saturating_mul(3) / 4,
-                "Control recv window too small: {recv} (expected ~{expected_recv})"
-            );
-            assert!(
-                (CONTROL_SEND_BUFFER / 2..=CONTROL_SEND_BUFFER).contains(&send),
-                "Control send buffer out of range: {send}"
-            );
+            let (lowat_min, lowat_max) = lane_lowat_range(ChannelKind::Control);
+            let lowat = beam_sys::get_tcp_notsent_lowat(fd).expect("read notsent lowat");
+            assert_eq!(lowat, initial_lowat(ChannelKind::Control));
+            assert!((lowat_min..=lowat_max).contains(&lowat));
             drop((stream, accepted));
         })
         .await
@@ -1588,9 +1555,24 @@ mod tests {
                 beam_sys::get_tcp_user_timeout(fd).expect("read user timeout"),
                 UPSTREAM_TCP_USER_TIMEOUT
             );
-            assert_eq!(
-                beam_sys::get_tcp_notsent_lowat(fd).expect("read notsent lowat"),
-                UPSTREAM_TCP_NOTSENT_LOWAT
+            let (lowat_min, lowat_max) = lane_lowat_range(ChannelKind::Control);
+            let lowat = beam_sys::get_tcp_notsent_lowat(fd).expect("read notsent lowat");
+            assert_eq!(lowat, initial_lowat(ChannelKind::Control));
+            assert!((lowat_min..=lowat_max).contains(&lowat));
+            let recv = beam_sys::get_udp_recv_buffer(fd).expect("read SO_RCVBUF");
+            let send = beam_sys::get_udp_send_buffer(fd).expect("read SO_SNDBUF");
+            let rmem_max: usize = std::fs::read_to_string("/proc/sys/net/core/rmem_max")
+                .ok()
+                .and_then(|value| value.trim().parse().ok())
+                .unwrap_or(212_992);
+            let expected_recv = CONTROL_RECV_BUFFER.min(rmem_max.saturating_mul(2));
+            assert!(
+                recv >= expected_recv.saturating_mul(3) / 4,
+                "Control recv window too small: {recv} (expected ~{expected_recv})"
+            );
+            assert!(
+                (CONTROL_SEND_BUFFER / 2..=CONTROL_SEND_BUFFER).contains(&send),
+                "Control send buffer out of range: {send}"
             );
             assert_eq!(
                 session
@@ -1628,6 +1610,9 @@ mod tests {
                 (24 * 1024..=36 * 1024).contains(&send),
                 "bulk send budget mismatch: {send}"
             );
+            let (lowat_min, lowat_max) = lane_lowat_range(ChannelKind::Bulk);
+            let lowat = beam_sys::get_tcp_notsent_lowat(fd).expect("read notsent lowat");
+            assert!((lowat_min..=lowat_max).contains(&lowat));
             drop(session);
             server_task.abort();
         })
