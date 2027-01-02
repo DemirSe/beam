@@ -135,7 +135,7 @@ Direct kTLS upgrades on the client and keeps Direct on userspace TLS. Userspace
 Direct has no artificial byte, record, or lifetime cap; it relies on rustls
 automatic TLS 1.3 `KeyUpdate`. The server `[v2] ktls = false` switch does the
 same for the server Direct path. Linux kTLS Direct caps each direction at
-12,000,000 records/write units and marks a target temporarily huge on cap hit
+a soft 12,000,000 write-unit cap (the final drain chunk may overshoot by at most 8 units) and marks a target temporarily huge on cap hit
 so later or resumed flows use the `Bulk` mux lane.
 
 Set `stale_grace_secs` in `[dns]` to control serve-stale for tunneled

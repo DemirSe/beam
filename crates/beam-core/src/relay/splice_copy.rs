@@ -136,13 +136,15 @@ pub struct RelayConfig {
     /// When the limit is reached the relay stops reading, drains what it has
     /// already buffered, half-closes the destination, and returns normally.
     pub max_bytes: Option<u64>,
-    /// Maximum sink write units, or `None` for no limit.
+    /// Soft maximum sink write units, or `None` for no limit.
     ///
     /// Each successful sink `splice(2)` counts as `max(1, ceil(bytes / 16 KiB))`
-    /// units. When the limit is reached the relay stops reading, drains what it
-    /// has already buffered, and returns normally with
-    /// [`RelayStats::write_limit_reached`] set. It does not half-close the
-    /// destination, so the caller can abort the stream with an error.
+    /// units. When the limit is reached the relay stops reading and drains what
+    /// it already buffered; the final drain chunk can overshoot by at most
+    /// `ceil(pipe_size / 16 KiB)` units. It returns `Ok` with
+    /// [`RelayStats::write_limit_reached`] set even if a later drain or
+    /// shutdown wait errors, and does not half-close the destination, so the
+    /// caller can mark the target and abort the stream with an error.
     pub max_writes: Option<u64>,
     /// Inactivity timeout while the source is open.
     ///
@@ -499,7 +501,16 @@ pub async fn copy_one_way_async(
         "one-way async relay finished"
     );
 
-    result?;
+    if let Err(error) = result {
+        if stats.write_limit_reached {
+            tracing::debug!(
+                %error,
+                "one-way relay reached the write limit before a later error"
+            );
+            return Ok(stats);
+        }
+        return Err(error);
+    }
     Ok(stats)
 }
 
@@ -1554,6 +1565,33 @@ mod tests {
         assert_eq!(stats.writes, 2);
         assert!(stats.write_limit_reached);
         assert_eq!(stats.half_closes, 0);
+    }
+
+    #[tokio::test]
+    async fn write_limit_still_reported_after_drain_shutdown_error() {
+        let (mut client, relay_a, relay_b, target) = relay_pair();
+        let writer = thread::spawn(move || {
+            let payload = vec![0x7c; 4 * 1024 * 1024];
+            let _ = client.write_all(&payload);
+        });
+        let handle = spawn_relay(
+            relay_a,
+            relay_b,
+            RelayConfig {
+                max_writes: Some(1),
+                shutdown_timeout: Duration::from_millis(50),
+                ..config()
+            },
+            None,
+        );
+        let stats = wait_handle(handle)
+            .await
+            .expect("write-limit relay must still return stats after a later drain/shutdown error");
+        assert!(stats.write_limit_reached);
+        assert_eq!(stats.writes, 1);
+        assert_eq!(stats.half_closes, 0);
+        drop(target);
+        writer.join().unwrap();
     }
 
     #[tokio::test]

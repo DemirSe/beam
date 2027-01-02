@@ -147,7 +147,8 @@ pub enum DirectAckCode {
     Rejected = 1,
     /// The server does not support dedicated direct streams.
     Unsupported = 2,
-    /// The per-user direct connection limit was reached.
+    /// The per-user direct connection limit was reached or the target is
+    /// temporarily marked huge after a kTLS record cap.
     Limit = 3,
 }
 

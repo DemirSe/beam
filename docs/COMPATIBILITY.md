@@ -378,8 +378,10 @@ not the listening socket.
 - `DirectOpen { target }` has wire tag 10 and reuses the exact `TargetAddr`
   encoding. `DirectAck { ok, code }` has wire tag 11 with codes `Ok = 0`,
   `Rejected = 1`, `Unsupported = 2`, and `Limit = 3`; `ok` must agree with the
-  code. These two frames are valid only on `Direct`: any other tag or frame on
-  `Direct`, and tags 10 or 11 on `Control` or `Bulk`, close the connection.
+  code. `Limit` covers the per-user direct cap and a target temporarily marked
+  huge after a kTLS record cap. These two frames are valid only on `Direct`:
+  any other tag or frame on `Direct`, and tags 10 or 11 on `Control` or
+  `Bulk`, close the connection.
   After `DirectAck(Ok)` the connection carries one raw TCP byte stream inside
   TLS 1.3 records with zero Beam frame headers. The server validates targets
   with the existing v2 DNS and outbound egress policy (no SSRF bypass), dials
@@ -388,9 +390,10 @@ not the listening socket.
 - The server enforces a bounded per-identity direct connection cap:
   `V2ServerConfig::max_direct_per_user` defaults to 64 and clamps to 512 with
   `V2ServerConfig::with_max_direct_per_user` (`0` rejects every open). An open
-  over the cap receives `DirectAck(Limit)`, a rejected or failed target dial
-  receives `DirectAck(Rejected)`, and the slot releases when the direct
-  connection ends.
+  over the cap or for a temporarily huge-marked target receives
+  `DirectAck(Limit)`, a rejected or failed target dial receives
+  `DirectAck(Rejected)`, and the slot releases when the direct connection
+  ends.
 - Server transport selection is a fallback ladder. On Linux it upgrades to
   kTLS plus `splice(2)` only when `V2ServerConfig::ktls` is true (default
   true), `probe_ktls_support()` is true, the v2 server TLS config has
@@ -480,12 +483,15 @@ not the listening socket.
   records (`rustls::crypto::aws_lc_rs` exposes the limit as `1 << 24`); normal
   idle/shutdown timeouts, half-close/FIN semantics, flow control, and socket
   budget progress remain. Linux kTLS Direct has no 32 GiB byte cap and no 24 h
-  lifetime timeout. It enforces `DIRECT_KTLS_MAX_RECORDS = 12,000,000`
-  records/write units per direction (~187.5 GiB / ~192 GB of 16 KiB write-unit
-  accounting), strictly below `1 << 24` with over 4.7M records of headroom, on
-  client kTLS writes and both server kTLS splice directions
+  lifetime timeout. It caps each direction at `DIRECT_KTLS_MAX_RECORDS =
+  12,000,000` write units (~187.5 GiB / ~192 GB of 16 KiB write-unit
+  accounting) on client kTLS writes and both server kTLS splice directions
   (`RelayConfig::with_max_writes(Some(...))`); `ceil(bytes / 16 KiB)` charges
-  each write/splice unit. On cap hit the target `(IP:port)` (including TUN
+  each write/splice unit. The server splice limit is soft: the final drain
+  chunk can overshoot by at most `ceil(pipe_size / 16 KiB)` units (at most 8
+  units for a 128 KiB pipe), leaving over 4.7M units below the rustls
+  `1 << 24` confidentiality limit; a post-limit drain/shutdown error still
+  reports the limit. On cap hit the target `(IP:port)` (including TUN
   `TargetAddr::Ipv4` targets) is marked temporarily huge in a bounded
   256-entry, 5 min TTL, timer-free table shared through `V2ServerConfig` on
   the server and `V2ClientConfig`/`V2Transport` on the client. Both relay
@@ -518,8 +524,10 @@ not the listening socket.
   `DirectAck(Limit)`; the client marks that target temporarily huge and
   `beam-tun` routes that flow to the `Bulk` mux, with no global cooldown.
   These three fallback errors never record an upstream dial failure. `DirectError::Rejected` marks a target rejection and does not record
-  a dial failure. Explicit `DirectAck(Unsupported)`, `DirectAck(Limit)`,
-  `DirectAck(Rejected)`, and `DirectAck(Ok)` behaviors stay unchanged.
+  a dial failure. The wire meanings of `DirectAck(Unsupported)`,
+  `DirectAck(Limit)`, `DirectAck(Rejected)`, and `DirectAck(Ok)` stay
+  unchanged; `Limit` also covers a temporarily huge-marked target, which the
+  client marks before falling back to `Bulk`.
   Truncated frames after `AuthAck` return `DirectError::Client(...)`, as do
   unknown tags, wrong-channel frames, and other invalid frames. Real dial
   failures, timeouts, certificate/TLS protocol errors, and other network I/O
