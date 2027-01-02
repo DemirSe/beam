@@ -3012,6 +3012,16 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
         .expect("pre-open idle timeout");
     }
 
+    async fn wait_for_counter_equal(counter: &AtomicUsize, expected: usize, what: &str) {
+        timeout(Duration::from_secs(5), async {
+            while counter.load(Ordering::Acquire) != expected {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect(what);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn bulk_fresh_open_records_success_once_and_clears_outage() {
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -4603,6 +4613,8 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
             }
             direct.write_all(b"ok").await.expect("write Direct flow");
             wait_for_sink_bytes(&sink_total, 16 * 16 * 1024 + 7).await;
+            wait_for_counter_equal(&accepts, 2, "Direct accept timeout").await;
+            wait_for_counter_equal(&active, 2, "Direct active timeout").await;
             assert_eq!(
                 accepts.load(Ordering::Acquire),
                 2,
@@ -4714,8 +4726,8 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
             let target = TargetAddr::try_from(sink).expect("sink target");
             let heavy = write_heavy_control_flow(&transport, sink).await;
             wait_for_preopen_cache(&transport, &target).await;
-            assert_eq!(accepts.load(Ordering::Acquire), 2);
-            assert_eq!(active.load(Ordering::Acquire), 2);
+            wait_for_counter_equal(&accepts, 2, "pre-opened Direct accept timeout").await;
+            wait_for_counter_equal(&active, 2, "pre-opened Direct active timeout").await;
 
             activity.set_battery_saver(true);
             assert!(
@@ -4765,8 +4777,8 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
             let target = TargetAddr::try_from(sink).expect("sink target");
             let heavy = write_heavy_control_flow(&transport, sink).await;
             wait_for_preopen_cache(&transport, &target).await;
-            assert_eq!(accepts.load(Ordering::Acquire), 2);
-            assert_eq!(active.load(Ordering::Acquire), 2);
+            wait_for_counter_equal(&accepts, 2, "pre-opened Direct accept timeout").await;
+            wait_for_counter_equal(&active, 2, "pre-opened Direct active timeout").await;
 
             tokio::time::pause();
             tokio::time::advance(DIRECT_PREOPEN_TTL + Duration::from_secs(1)).await;
@@ -4822,6 +4834,8 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 assert!(state.cached.is_none());
             }
+            wait_for_sink_bytes(&sink_total, 16 * 16 * 1024).await;
+            wait_for_counter_equal(&accepts, 1, "Control sink accept timeout").await;
             assert_eq!(
                 accepts.load(Ordering::Acquire),
                 1,
@@ -4887,6 +4901,8 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
                     .cached
                     .is_none()
             );
+            wait_for_sink_bytes(&sink_total, 16 * 16 * 1024).await;
+            wait_for_counter_equal(&accepts, 1, "Control sink accept timeout").await;
             assert_eq!(accepts.load(Ordering::Acquire), 1);
             heavy
                 .write_all(b"alive")
@@ -5037,8 +5053,8 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
                 let target = TargetAddr::try_from(sink).expect("sink target");
                 let heavy = write_heavy_control_flow(&transport, sink).await;
                 wait_for_preopen_cache(&transport, &target).await;
-                assert_eq!(accepts.load(Ordering::Acquire), 2);
-                assert_eq!(active.load(Ordering::Acquire), 2);
+                wait_for_counter_equal(&accepts, 2, "pre-opened Direct accept timeout").await;
+                wait_for_counter_equal(&active, 2, "pre-opened Direct active timeout").await;
                 transport.set_interactive(false);
                 {
                     let state = transport
@@ -5098,6 +5114,8 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
                 let target2 = TargetAddr::try_from(sink2).expect("sink2 target");
                 let heavy2 = write_heavy_control_flow(&transport, sink2).await;
                 wait_for_preopen_cache(&transport, &target2).await;
+                wait_for_counter_equal(&accepts2, 2, "sink2 pre-open accept timeout").await;
+                wait_for_counter_equal(&active2, 2, "sink2 pre-open active timeout").await;
                 assert_eq!(
                     accepts2.load(Ordering::Acquire),
                     2,
